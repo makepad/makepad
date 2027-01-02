@@ -295,7 +295,7 @@ static IMAGE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 #[cfg(test)]
 pub fn no_image_roles() -> bool {
     let jit = std::env::var_os("RELAX_SELF_EXEC").is_some();
-    if jit { eprintln!("not under the JIT: this tests the image's roles before main"); }
+    if jit { eprintln!("not under Relax: this tests the image's roles before main"); }
     jit
 }
 

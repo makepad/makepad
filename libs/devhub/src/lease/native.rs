@@ -194,14 +194,15 @@ fn arch_word(arch: &str) -> String {
 }
 
 /// The platform a lease runs on, (os, arch): its named node's, else its needs' (the pool's
-/// default: x64 Linux; an arm64 Mac for `os=macos`).
+/// default: x64 Linux; an arm64 Mac for `os=macos`). `arch=any` widens where the scheduler places
+/// a lease and names no platform, so it is reviewed as that default.
 pub fn platform(needs: &[(String, String)], node: &str, nodes: &[NodeView]) -> (String, String) {
     if let Some(c) = nodes.iter().find(|n| n.name == node).and_then(|n| n.caps.as_ref()) {
         return (c.os.to_ascii_lowercase(), arch_word(&c.arch));
     }
     let need = |k: &str| needs.iter().find(|(n, _)| n == k).map(|(_, v)| v.to_ascii_lowercase());
     let os = need("os").unwrap_or_else(|| "linux".into());
-    let arch = need("arch").map(|a| arch_word(&a)).unwrap_or_else(|| if os == "macos" { "arm64" } else { "x64" }.into());
+    let arch = need("arch").filter(|a| a != "any").map(|a| arch_word(&a)).unwrap_or_else(|| if os == "macos" { "arm64" } else { "x64" }.into());
     (os, arch)
 }
 
@@ -224,7 +225,7 @@ fn jit_runs(os: &str, arch: &str) -> bool {
 fn hint(lane: &str, rev: &str, b: &Built) -> String {
     let pkg = if b.pkg == "*" { "<pkg>" } else { &b.pkg };
     if matches!(b.verb, "test" | "bench") && !rev.is_empty() {
-        format!("`devhub test {lane} {pkg} --rev {rev}` runs it under the JIT at those commits alone")
+        format!("`devhub test {lane} {pkg} --rev {rev}` runs it under Relax at those commits alone")
     } else if matches!(b.verb, "test" | "bench") {
         format!("`devhub test {lane} {pkg} --live` while iterating, `devhub test {lane} {pkg}` for the final check")
     } else {
@@ -364,7 +365,7 @@ fn review(home: &Path, a: &Ask, gated: &[Built], not_over: &str) -> Option<Strin
         .filter(|v| v.get("closed_ms").and_then(Value::as_u64) == Some(0))
         .filter_map(|v| v.get("id")?.as_str().map(str::to_string)).collect();
     if words(a.reason).iter().any(|w| open.contains(w.trim_end_matches(['.', ':']))) { return None; }
-    Some("it is no timed or bench series (a timed series is a `timed` lease, which drains its box, with `--needs gui=1` when it opens windows: its box's WM display), no native-vs-JIT baseline (the same command runs the JIT), no crate of the JIT binary, and its reason names no open JIT miss".into())
+    Some("it is no timed or bench series (a timed series is a `timed` lease, which drains its box, with `--needs gui=1` when it opens windows: its box's WM display), no native-vs-Relax baseline (the same command runs Relax), no crate of the Relax binary, and its reason names no open Relax miss".into())
 }
 
 /// What a review that refuses says: where the run goes instead, the JIT's command and the
@@ -472,7 +473,7 @@ fn verdict(home: &Path, a: &Ask, gated: &[Built], elsewhere: &[Built], not_over:
         let pkgs = names(elsewhere);
         let b = &elsewhere[0];
         let on = if b.target.is_empty() { format!("{} {}", a.os, a.arch) } else { b.target.clone() };
-        let answer = Ok(format!("devhub: native build of {} for {on}: no JIT runs there (no JIT leg verifies it), so cargo is the way", pkgs.join(", ")));
+        let answer = Ok(format!("devhub: native build of {} for {on}: Relax does not run there (no Relax leg verifies it), so cargo is the way", pkgs.join(", ")));
         ("platform", pkgs, answer)
     } else {
         let pkgs = names(gated);
@@ -487,7 +488,7 @@ fn verdict(home: &Path, a: &Ask, gated: &[Built], elsewhere: &[Built], not_over:
         let routed = class.and_then(|_| own.clone().or_else(|| selected_class(gated))).and_then(|c| (a.route)(&c))
             .or_else(|| own.filter(|_| !a.granted.is_empty()).map(|_| format!("{}, as granted at its run's start (the measure moved since)", a.granted)));
         let (word, answer) = if let Some((pkg, id)) = &miss {
-            ("miss", Ok(format!("devhub: native build of {list}: {pkg} has the open JIT miss {id}, so cargo is the way until it closes")))
+            ("miss", Ok(format!("devhub: native build of {list}: {pkg} has the open Relax miss {id}, so cargo is the way until it closes")))
         } else if !declared.is_empty() {
             ("declared", Ok(format!("devhub: native test of {list}: its Cargo.toml runs {declared} (native-tests)")))
         } else if let Some(why) = &routed {
@@ -505,7 +506,7 @@ fn verdict(home: &Path, a: &Ask, gated: &[Built], elsewhere: &[Built], not_over:
                 }
             }
         } else {
-            ("refused", Err(format!("native build of {list} refused: lanes iterate and check under the JIT: {}. Native runs only for the JIT's own crates, a package with an open JIT miss, a platform without a JIT, a test devhub's measured routing sends to cargo, a test target its Cargo.toml's native-tests names, or with --native \"<reason>\" (a native-vs-JIT baseline, a timed perf series; logged)", hint(a.lane, a.rev, &gated[0]))))
+            ("refused", Err(format!("native build of {list} refused: lanes iterate and check under Relax: {}. Native runs only for Relax's own crates, a package with an open Relax miss, a platform without a Relax Compiler, a test devhub's measured routing sends to cargo, a test target its Cargo.toml's native-tests names, or with --native \"<reason>\" (a native-vs-Relax baseline, a timed perf series; logged)", hint(a.lane, a.rev, &gated[0]))))
         };
         (word, pkgs, answer)
     };
@@ -586,29 +587,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let cmd = argv("cargo test --release -p demo-model");
-        let route = |class: &str| (class == "test:demo-model:lib").then(|| "cargo (cargo 2m, JIT 4m)".to_string());
+        let route = |class: &str| (class == "test:demo-model:lib").then(|| "cargo (cargo 2m, Relax 4m)".to_string());
         let ask = |reason, class, os| Ask { lane: "l1", agent: "", kind: Kind::Test, cmd: &cmd, repo_dir: &home, cwd: ".", rev: "", reason, class, route: &route, granted: "", os, arch: "x64" };
         let test = [built("demo-model", "test", "")];
         let refused = verdict(&home, &ask("", "", "linux"), &test, &[], "", "", 1).unwrap_err();
         assert!(refused.contains("`devhub test l1 demo-model --live`") && refused.contains("--native"), "{refused}");
         // a cargo test of a landed commit is pointed at the JIT's run of those commits
         let refused = verdict(&home, &Ask { rev: "work@0123456789", ..ask("", "", "linux") }, &test, &[], "", "", 1).unwrap_err();
-        assert!(refused.contains("`devhub test l1 demo-model --rev work@0123456789` runs it under the JIT at those commits alone"), "{refused}");
+        assert!(refused.contains("`devhub test l1 demo-model --rev work@0123456789` runs it under Relax at those commits alone"), "{refused}");
         assert!(verdict(&home, &ask("perf baseline", "", "linux"), &test, &[], "baseline", "", 2).unwrap().contains("perf baseline"));
         assert!(verdict(&home, &ask("", "native:test:other:lib", "linux"), &test, &[], "", "", 3).is_err(), "another package's class routes nothing");
-        assert!(verdict(&home, &ask("", "native:test:demo-model:lib", "linux"), &test, &[], "", "", 3).unwrap().contains("cargo 2m, JIT 4m"));
-        assert!(verdict(&home, &ask("", "", "windows"), &[], &test, "", "", 4).unwrap().contains("for windows x64: no JIT runs there"));
-        assert!(verdict(&home, &ask("", "", "linux"), &[], &[built("app", "build", "wasm32-unknown-unknown")], "", "", 5).unwrap().contains("for wasm32-unknown-unknown: no JIT runs there"));
+        assert!(verdict(&home, &ask("", "native:test:demo-model:lib", "linux"), &test, &[], "", "", 3).unwrap().contains("cargo 2m, Relax 4m"));
+        assert!(verdict(&home, &ask("", "", "windows"), &[], &test, "", "", 4).unwrap().contains("for windows x64: Relax does not run there"));
+        assert!(verdict(&home, &ask("", "", "linux"), &[], &[built("app", "build", "wasm32-unknown-unknown")], "", "", 5).unwrap().contains("for wasm32-unknown-unknown: Relax does not run there"));
         // a test of a target its Cargo.toml runs under cargo (native-tests)
         let said = verdict(&home, &ask("", "", "linux"), &test, &[], "", "demo-model test:spawns: its runner is its own binary", 6).unwrap();
         assert!(said.contains("its Cargo.toml runs demo-model test:spawns: its runner is its own binary (native-tests)"), "{said}");
         std::fs::write(home.join("jit_misses.jsonl"), "{\"id\":\"M7\",\"pkg\":\"demo-model\",\"target\":\"--lib\",\"error\":[\"e\"],\"closed_ms\":0}\n").unwrap();
-        assert!(verdict(&home, &ask("", "", "linux"), &test, &[], "", "", 6).unwrap().contains("open JIT miss M7"));
+        assert!(verdict(&home, &ask("", "", "linux"), &test, &[], "", "", 6).unwrap().contains("open Relax miss M7"));
         let ledger = std::fs::read_to_string(home.join(LEDGER)).unwrap();
         let verdicts: Vec<&str> = ledger.lines().map(|l| l.split("\"verdict\":\"").nth(1).unwrap().split('"').next().unwrap()).collect();
         assert_eq!(verdicts, ["refused", "refused", "reason", "refused", "measured", "platform", "platform", "declared", "miss"]);
         let measured = makepad_strict_json::parse_depth(ledger.lines().nth(4).unwrap().as_bytes(), 8).unwrap();
-        assert_eq!(measured.get("reason").and_then(Value::as_str), Some("cargo (cargo 2m, JIT 4m)"), "a measured native verdict records the route and both medians");
+        assert_eq!(measured.get("reason").and_then(Value::as_str), Some("cargo (cargo 2m, Relax 4m)"), "a measured native verdict records the route and both medians");
         assert!(ledger.lines().nth(2).unwrap().contains(r#""not_over":"baseline""#), "{ledger}");
         // A reason is reviewed by what devhub knows, not by its words (main, 11-23): a timed or
         // bench series, a baseline, a crate of the JIT binary, or a reason naming an open JIT miss
@@ -626,7 +627,7 @@ mod tests {
             verdict(&home, &ask("bench", "", "linux"), &[built("demo-view", "bench", "")], &[], "", "", 10).unwrap(),
             verdict(&home, &ask("platform crate", "", "linux"), &other, &[], "jit crate", "", 11).unwrap(),
         ];
-        assert!(passed.iter().all(|said| !said.contains("Review")), "an open miss it names, a timed run, a bench, a crate of the JIT binary: {passed:?}");
+        assert!(passed.iter().all(|said| !said.contains("Review")), "an open miss it names, a timed run, a bench, a crate of the Relax binary: {passed:?}");
         let reviews: Vec<bool> = std::fs::read_to_string(home.join(LEDGER)).unwrap().lines().skip(9).map(|l| l.contains("\"review\":")).collect();
         assert_eq!(reviews, [true, false, false, false, false], "the ledger marks the run it would refuse");
         // a run of a custom --class (a timed series' `--class timed`) is routed by its package's
@@ -637,7 +638,7 @@ mod tests {
         std::fs::remove_file(home.join("jit_misses.jsonl")).unwrap();
         let lib = [Built { select: vec!["lib".into()], ..built("demo-model", "test", "") }];
         let routed = verdict(&home, &ask("", "native:timed", "linux"), &lib, &[], "", "", 12).unwrap();
-        assert!(routed.contains("measured routing picked cargo (cargo 2m, JIT 4m)"), "{routed}");
+        assert!(routed.contains("measured routing picked cargo (cargo 2m, Relax 4m)"), "{routed}");
         let one_test = [Built { select: vec!["test:zz_drag".into()], ..built("demo-model", "test", "") }];
         assert!(verdict(&home, &ask("", "native:timed", "linux"), &one_test, &[], "", "", 13).is_err(), "test:demo-model:zz_drag is measured JIT-first");
         assert!(verdict(&home, &ask("", "timed", "linux"), &lib, &[], "", "", 14).is_err(), "a class devhub did not send to cargo routes nothing");
@@ -647,9 +648,9 @@ mod tests {
         // a run devhub's routing sent to cargo keeps that route when the measure moved after its
         // route ask (a run ended between, or the master restarted, 11-25): its check carries the
         // route it was granted. Another package's class still routes nothing, granted or not
-        let granted = |class| Ask { granted: "cargo (cargo 1m, JIT 3m)", ..ask("", class, "linux") };
+        let granted = |class| Ask { granted: "cargo (cargo 1m, Relax 3m)", ..ask("", class, "linux") };
         let kept = verdict(&home, &granted("native:test:demo-view:lib"), &other, &[], "", "", 15).unwrap();
-        assert!(kept.contains("measured routing picked cargo (cargo 1m, JIT 3m), as granted at its run's start"), "{kept}");
+        assert!(kept.contains("measured routing picked cargo (cargo 1m, Relax 3m), as granted at its run's start"), "{kept}");
         assert!(verdict(&home, &ask("", "native:test:demo-view:lib", "linux"), &other, &[], "", "", 16).is_err(), "no grant, no measure: refused");
         assert!(verdict(&home, &granted("native:test:other:lib"), &other, &[], "", "", 17).is_err(), "a grant routes only its own package's class");
         std::fs::write(home.join("jit_misses.jsonl"), misses).unwrap();
@@ -687,6 +688,7 @@ mod tests {
         assert_eq!(p(""), ("linux".to_string(), "x64".to_string()));
         assert_eq!(p("os=macos"), ("macos".to_string(), "arm64".to_string()));
         assert_eq!(p("arch=x86_64,os=windows"), ("windows".to_string(), "x64".to_string()));
+        assert_eq!([p("os=linux,arch=any"), p("os=macos,arch=ANY")], [p("os=linux"), p("os=macos")]);
         assert_eq!(target_platform("aarch64-linux-android"), ("android".to_string(), "arm64".to_string()));
         assert_eq!(target_platform("x86_64-pc-windows-msvc"), ("windows".to_string(), "x64".to_string()));
         assert!(jit_runs("linux", "x64") && jit_runs("macos", "arm64"));

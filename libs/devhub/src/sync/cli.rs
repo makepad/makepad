@@ -27,13 +27,13 @@ pub const HELP: &str = "  sync words (the master; nodes by hub name, `all` = eve
                                                 push branches (default work + commercial main, and each
                                                 other followed nested repository's branch) as signed
                                                 bundles, fast-forward the node's checkout, prebuild,
-                                                restart; --session: every listed JIT patches at one tick
+                                                restart; --session: every listed Relax app patches at one tick
   lanes [--json]                                the open lane branches the master keeps merged with work/main:
                                                 branch, worktree, tip, last merge result, conflicts
   hold <branch> [why...] | unhold <branch>      keep the master's merge bot off a lane branch (held)
   gitexecs                                      git processes the master started (since start, last minute)
                                                 and its busiest call sites: a loop must start none
-  prewarm                                       per node, the last pre-warm after a landing (JIT built, cache
+  prewarm                                       per node, the last pre-warm after a landing (Relax built, cache
                                                 warm for the smoke apps; a lease preempts it)
   prewarm run [--cancel-after <s>]              the pre-warm of this tree, here, in the foreground (a dry run;
                                                 --cancel-after: preempted then, the way a lease does)
@@ -42,13 +42,13 @@ pub const HELP: &str = "  sync words (the master; nodes by hub name, `all` = eve
   wm-restart <node>                             restart the node's WM (and AI Hub) through its service
   launch <node> --lease <id> [--visible|--hidden] [--lan] [--release] [K=V...] <app> [args...]
                                                 start <app> (registry name or package) under makepad run on the
-                                                node; prints its JIT id (--lease defaults to $DEVHUB_LEASE)
+                                                node; prints its Relax id (--lease defaults to $DEVHUB_LEASE)
                                                 (a lane's TEST instance: badged, not the dock's app, LAN off
                                                 unless --lan, muted unless MAKEPAD_MUTE=0, also --visible;
                                                 --release: standalone with the Runner's
                                                 features, what a Mac's Dock entries run and so warm)
   show <node> <app>                             open the node's WM dock app <app> (launch-or-focus: the user's
-                                                one instance, the latest synced tree under the JIT); how a lane
+                                                one instance, the latest synced tree under Relax); how a lane
                                                 shows the user what it landed; on a Mac its Runner entry, as a
                                                 click in the Dock opens it
   dock <node>                                   a Mac's dock: the Runner's entries, each with the tree and
@@ -66,7 +66,7 @@ pub const HELP: &str = "  sync words (the master; nodes by hub name, `all` = eve
   open <app>                                    on a WM machine's shell: open this machine's dock app <app>
                                                 (what clicking it in the dock does)
   restart <node>/<pid>                          stop a launch and start it again (same lease, env, args)
-  stop <node>/<pid>                             stop a launch by its JIT id (also <node>/<app>#<pid>)
+  stop <node>/<pid>                             stop a launch by its Relax id (also <node>/<app>#<pid>)
   launched <node>                               the node's running launches (present_ms: their first frame
                                                 after the start)
   launch-log <node>/<pid|app> [n]               the tail of a launch's log (an app's: its latest launch,
@@ -1100,7 +1100,7 @@ fn sync_push(c: &Client, args: &[&str]) -> i32 {
     }
     let at = ticks.iter().max().copied().unwrap_or(0) + lead;
     let id = format!("s{}", proto::wall_ms() % 1_000_000_000);
-    out("", &format!("session {id}: ticks {ticks:?}: every JIT patches at tick {at}"));
+    out("", &format!("session {id}: ticks {ticks:?}: every Relax app patches at tick {at}"));
     let orders: Vec<(String, String)> = jits.iter().filter(|(n, _, _)| ready.contains(n)).map(|(n, pid, arg)| (n.clone(), format!("apply{revs} build={build} restart={restart} session={id} at={at} jit={pid} tickcmd={}", hexcmd(arg)))).collect();
     let answers: Vec<(String, Result<Vec<String>, String>)> = std::thread::scope(|s| {
         let hs: Vec<_> = orders.iter().map(|(n, words)| {

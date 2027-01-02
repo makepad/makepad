@@ -786,7 +786,7 @@ pub fn start(ctx: Arc<Ctx>) {
                         let started = c.services.iter().find(|(x, _)| x == s)?.1;
                         let dirs = &closures[*s];
                         let at = changed[*s];
-                        let asked = current.lock().unwrap().get(&(n.name.clone(), s.to_string())) == Some(&(at, c.deploy.clone()));
+                        let asked = current.lock().unwrap().get(&(n.name.clone(), s.to_string())) == Some(&(at, c.deploy.to_string()));
                         let rebuilt = c.services_stale.iter().any(|x| x == s);
                         service_due(started, at, rebuilt, asked, wall_ms()).then(|| (*s, dirs.clone()))
                     })
@@ -794,7 +794,7 @@ pub fn start(ctx: Arc<Ctx>) {
                 let Some((svc, dirs)) = job else { continue };
                 busy.lock().unwrap().insert(n.name.clone());
                 let target = if svc == "devhub" { good.clone() } else { work.clone() };
-                let from = if svc == "devhub" { c.hub_rev.clone() } else { String::new() };
+                let from = if svc == "devhub" { c.hub_rev.clone() } else { Default::default() };
                 let why = if svc == "devhub" {
                     built_changes(&ctx.repo, &from, &target, &dirs).map_or("the commit it runs is not known here".to_string(), |c| why_of(&c))
                 } else if c.services_stale.iter().any(|x| x == svc) {
@@ -807,7 +807,7 @@ pub fn start(ctx: Arc<Ctx>) {
                 let (at, deploy, rn) = (changed.get(svc).copied().unwrap_or(0), c.deploy.clone(), runs.clone());
                 let _ = std::thread::Builder::new().name("devhub-update-node".into()).spawn(move || {
                     let end = roll_node(&c2, &node, svc, &dirs, &target, d2, &|| note_roll(&node, svc, &[("from", &from), ("to", &target), ("why", &why)]));
-                    let now = c2.leases.nodes().into_iter().find(|n| n.name == node).and_then(|n| n.caps).map_or(String::new(), |c| c.hub_rev);
+                    let now = c2.leases.nodes().into_iter().find(|n| n.name == node).and_then(|n| n.caps).map_or(String::new(), |c| c.hub_rev.into());
                     let ended = match &end {
                         RollEnd::Broke(at) => Some(format!("its new hub does not build at {}; it runs on at {}", super::short(at), super::short(&now))),
                         RollEnd::Back if svc == "devhub" => Some(format!("runs {}", super::short(&now))),
@@ -824,7 +824,7 @@ pub fn start(ctx: Arc<Ctx>) {
                         rn.lock().unwrap().insert(node.clone(), super::short(&now).to_string());
                     }
                     if matches!(end, RollEnd::Current) {
-                        cur.lock().unwrap().insert((node.clone(), svc.to_string()), (at, deploy));
+                        cur.lock().unwrap().insert((node.clone(), svc.to_string()), (at, deploy.into()));
                     }
                     match &end {
                         RollEnd::Broke(at) => br.lock().unwrap().insert(node.clone(), at.clone()),
@@ -1089,7 +1089,7 @@ fn push_back_behind(ctx: &Arc<Ctx>, tips: &str, busy: &Arc<Mutex<BTreeSet<String
     let user_wm = |name: &str| nodes.iter().any(|n| n.name == name && n.role() == crate::lease::Role::UserWm);
     let up: Vec<(String, String)> = nodes.iter()
         .filter(|n| n.up && n.caps.as_ref().is_some_and(desktop_roll))
-        .filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.deploy.clone())))
+        .filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.deploy.to_string())))
         .collect();
     let names: BTreeSet<String> = up.iter().map(|(n, _)| n.clone()).collect();
     let Some(before) = was_up.replace(names) else { return };
@@ -2415,7 +2415,7 @@ mod tests {
         use crate::lease::{Caps, Role};
         let target = "b".repeat(40);
         let candidate = |role, os: &str, apply: &str| {
-            let caps = Caps { role: Some(role), os: os.into(), apply: apply.into(), hub_rev: "a".repeat(40), deploy: target.clone(), ..Default::default() };
+            let caps = Caps { role: Some(role), os: os.into(), apply: apply.into(), hub_rev: "a".repeat(40).into(), deploy: target.as_str().into(), ..Default::default() };
             Some(caps).filter(super::desktop_roll).is_some_and(|c| !c.hub_rev.is_empty() && c.hub_rev != target)
         };
         assert!(!candidate(Role::Pool, "makepados", "store"));

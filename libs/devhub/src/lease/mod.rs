@@ -28,6 +28,7 @@ pub mod client;
 pub(crate) mod costs;
 pub mod jit;
 pub mod disk;
+pub mod domain;
 pub mod exec;
 pub mod history;
 pub mod master;
@@ -47,6 +48,7 @@ pub mod user;
 pub mod hand;
 pub mod wt;
 
+use makepad_compact_str::CompactStr;
 use makepad_remote::json_str;
 use std::time::Duration;
 
@@ -215,11 +217,11 @@ impl Src {
     /// Jobs and live sessions persist the placement needs alongside the source.
     /// A plain tree can run from a guest's private copy of the pinned files.
     #[cfg(feature = "checkout")]
-    pub(crate) fn with_checkout(self, needs: &mut String, required: bool) -> Result<Self, String> {
+    pub(crate) fn with_checkout(self, needs: &mut CompactStr, required: bool) -> Result<Self, String> {
         let mut pairs = sched::parse_needs(needs);
         if required {
             sched::add_needs(&mut pairs, "checkout=1")?;
-            *needs = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+            *needs = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",").into();
         }
         Ok(if sched::needs_checkout(&pairs) { Self::Tree } else { self })
     }
@@ -350,9 +352,14 @@ pub const JIT_BUILD_RUN: &str = " +jit-build";
 /// What a run's output says as cargo starts building its tree's JIT ([`JIT_BUILT`] once built): a
 /// live session's run is building between the two, not silent, whatever its log's quiet says
 /// (cargo's lines come with the notice that it built).
+/// Like every line a master reads from a node's output, it says "JIT" until no master that knows
+/// only that word is left: nodes update before or after their master. Readers take either word.
 pub const JIT_BUILD_PENDING: &str = "cargo builds this tree's JIT first; the command runs on it once built";
 /// What a run's output says once cargo built its tree's JIT, before the build's time in seconds.
 pub const JIT_BUILT: &str = "devhub: cargo built this tree's JIT in ";
+/// [`JIT_BUILD_PENDING`] and [`JIT_BUILT`] as nodes may say them later.
+pub const RELAX_BUILD_PENDING: &str = "cargo builds this tree's Relax Compiler first; the command runs on it once built";
+pub const RELAX_BUILT: &str = "devhub: cargo built this tree's Relax Compiler in ";
 
 /// The class a lease is measured by: the one it asked, else its first run's ([`run_class`]); and
 /// when its box said cargo builds its JIT first ([`JIT_BUILD_RUN`]), that job.
@@ -532,7 +539,7 @@ pub fn native_lane(lane: &str, kind: Kind, role: Role) -> bool {
 /// One temperature in Celsius; an unclassified sensor without a sane limit is display-only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Temp {
-    pub sensor: String,
+    pub sensor: CompactStr,
     pub c: f64,
     pub limit: Option<f64>,
 }
@@ -544,7 +551,7 @@ impl Temp {
 
     fn parse(v: &makepad_strict_json::Value) -> Option<Self> {
         Some(Self {
-            sensor: v.get("sensor")?.as_str()?.to_string(),
+            sensor: v.get("sensor")?.as_str()?.into(),
             c: v.get("c").and_then(num).filter(|c| c.is_finite())?,
             limit: v.get("limit").and_then(num).filter(|l| l.is_finite() && *l > 0.0),
         })
@@ -554,7 +561,7 @@ impl Temp {
 /// A sensor still above its hub's cooling threshold; new leases wait for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HotTemp {
-    pub sensor: String,
+    pub sensor: CompactStr,
     pub c: f64,
     pub limit: f64,
 }
@@ -576,7 +583,10 @@ impl HotTemp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VmPool {
     pub slots: u32,
+    /// What a guest without a GPU takes from the box.
     pub reserve_gb: f64,
+    /// The same with the RAM behind a GPU's frames and mappings.
+    pub gpu_reserve_gb: f64,
     pub venus: bool,
     pub exclusive: bool,
     pub cpu_ready: bool,
@@ -586,8 +596,12 @@ pub struct VmPool {
 
 impl VmPool {
     pub fn new(slots: u32, reserve_gb: f64, venus: bool, exclusive: bool) -> Self {
-        Self { slots, reserve_gb, venus, exclusive, cpu_ready: slots != 0,
+        Self { slots, reserve_gb, gpu_reserve_gb: reserve_gb, venus, exclusive, cpu_ready: slots != 0,
             venus_ready: venus, exclusive_ready: exclusive }
+    }
+
+    pub fn reserve(&self, gpu: runner::VmGpu) -> f64 {
+        if gpu == runner::VmGpu::None { self.reserve_gb } else { self.gpu_reserve_gb }
     }
 
     pub fn ready(&self, gpu: runner::VmGpu) -> bool {
@@ -600,15 +614,17 @@ impl VmPool {
     }
 
     fn json(self) -> String {
-        let Self { slots, reserve_gb, venus, exclusive, cpu_ready, venus_ready, exclusive_ready } = self;
-        format!(r#","vm_pool":{{"slots":{slots},"reserve_gb":{reserve_gb},"venus":{venus},"exclusive":{exclusive},"cpu_ready":{cpu_ready},"venus_ready":{venus_ready},"exclusive_ready":{exclusive_ready}}}"#)
+        let Self { slots, reserve_gb, gpu_reserve_gb, venus, exclusive, cpu_ready, venus_ready, exclusive_ready } = self;
+        format!(r#","vm_pool":{{"slots":{slots},"reserve_gb":{reserve_gb},"gpu_reserve_gb":{gpu_reserve_gb},"venus":{venus},"exclusive":{exclusive},"cpu_ready":{cpu_ready},"venus_ready":{venus_ready},"exclusive_ready":{exclusive_ready}}}"#)
     }
 
     fn parse(v: &makepad_strict_json::Value) -> Option<Self> {
         let slots = u32::try_from(v.get("slots")?.as_u64()?).ok()?;
         let reserve_gb = num(v.get("reserve_gb")?)?;
-        if !reserve_gb.is_finite() || reserve_gb <= 0.0 { return None; }
-        Some(Self { slots, reserve_gb,
+        // A node that charges every guest alike says one number.
+        let gpu_reserve_gb = match v.get("gpu_reserve_gb") { Some(gb) => num(gb)?, None => reserve_gb };
+        if !reserve_gb.is_finite() || reserve_gb <= 0.0 || !gpu_reserve_gb.is_finite() || gpu_reserve_gb < reserve_gb { return None; }
+        Some(Self { slots, reserve_gb, gpu_reserve_gb,
             venus: v.get("venus")?.as_bool()?,
             exclusive: v.get("exclusive")?.as_bool()?,
             cpu_ready: v.get("cpu_ready")?.as_bool()?,
@@ -623,20 +639,24 @@ impl VmPool {
 pub struct Caps {
     /// None on older hubs and Windows; measured by the node, never inferred by the master.
     pub exec_limits: Option<crate::os::ExecLimits>,
-    pub node: String,
-    pub arch: String,
-    pub os: String,
+    pub node: CompactStr,
+    pub arch: CompactStr,
+    pub os: CompactStr,
     /// Guest platforms this node can start, and the resources of its build VM.
     pub vm: Vec<String>,
+    /// Why a MakepadOS node has no guest (empty: it has one, or an older hub).
+    pub no_vm: String,
     pub vm_cores: u32,
     pub vm_ram_gb: f64,
+    /// Per-guest disk swap. Older hubs report RAM alone.
+    pub vm_swap_gb: f64,
     pub vm_pool: Option<VmPool>,
     /// Empty unless this node provides a Vulkan implementation.
-    pub vulkan: String,
-    pub cpu: String,
+    pub vulkan: CompactStr,
+    pub cpu: CompactStr,
     /// the `-C target-cpu` every program it runs may be built for ([`caps::cpu_target`]): what a
     /// build `--for` it takes in place of `native` (empty: an older hub)
-    pub cpu_target: String,
+    pub cpu_target: CompactStr,
     pub cores: u32,
     /// The CPUs its lease.conf pins shared kinds (`cpus.shared`) and timed leases (`cpus.timed`)
     /// to, counted (0: not pinned, all of `cores`): what a lease of each can use
@@ -662,7 +682,7 @@ pub struct Caps {
     /// with their VRAM: gpu lease slots), but what a `--needs gpu=1` ask asks for: without it every
     /// Mac read gpu=none, and a Metal session pinned to a Mac was denied (L1616264, 11-23).
     /// Empty: none, or an older hub.
-    pub shared_gpu: String,
+    pub shared_gpu: CompactStr,
     /// Temperatures and the hub's hysteresis state; empty on older hubs and other platforms.
     pub temps: Vec<Temp>,
     pub hot: Vec<HotTemp>,
@@ -726,7 +746,7 @@ pub struct Caps {
     /// (`timed = spare`, [`sched`]'s spare rule)
     pub timed_spare: bool,
     /// `checkout` (desktop) or `store` (JIT hosts): DEVHUB2's applier
-    pub apply: String,
+    pub apply: CompactStr,
     /// The Desk Link endpoint of a JIT host that embeds one ([`crate::embed`]); None elsewhere.
     pub desk_link: Option<crate::embed::DeskLinkState>,
     /// A dev switch flip made on the node itself (its tray / task view), not yet taken by the
@@ -734,12 +754,12 @@ pub struct Caps {
     pub dev_req: Option<bool>,
     /// the commits the node's work tree holds (`<makepad sha>[,<commercial sha>]`, [`tree::Pin`];
     /// empty: unknown): the scheduler prefers a node already there for a lease of those commits
-    pub tree: String,
+    pub tree: CompactStr,
     /// Lanes with native trees (and warm targets) on this box; the configured capacity.
     pub native: Vec<String>,
     pub native_trees: u32,
     /// the deployment checkout's commits, in the same form as `tree`; empty: no deployment
-    pub deploy: String,
+    pub deploy: CompactStr,
     /// a sync apply moves and builds the deployment now: no timed lease starts until it ends
     pub applying: bool,
     /// the hub builds itself now ([`exec::build_hub`]): no timed lease starts beside it (its cores
@@ -756,7 +776,7 @@ pub struct Caps {
     /// among the residents passes
     pub prewarming: bool,
     /// the commit the node's hub was started from (empty: a hub from before it said so)
-    pub hub_rev: String,
+    pub hub_rev: CompactStr,
     /// the hub's resident memory and its live heap ([`crate::heap`]), MB (0: not said)
     pub hub_rss_mb: u64,
     pub hub_heap_mb: u64,
@@ -764,7 +784,7 @@ pub struct Caps {
     pub sick: String,
     /// the kernel's clock source on an x86 Linux box (`tsc`, `hpet`); empty elsewhere
     /// ([`caps::slow_clock`])
-    pub clocksource: String,
+    pub clocksource: CompactStr,
     /// the CEF distribution its checkout holds ([`caps::cef_dist`]): a live session's app is given
     /// it (`MAKEPAD_CEF_DIST_DIR`); empty: none, or a hub too old to say, and the app is given none
     pub cef_dist: String,
@@ -787,12 +807,12 @@ pub struct Caps {
     /// waits on <lock> held by <holder>` (a deadlock said as one)
     pub stalls: Vec<String>,
     /// the node's rustc (`1.97.1`; empty: not known)
-    pub rustc: String,
+    pub rustc: CompactStr,
     /// the targets its toolchain holds a std for (`x86_64-pc-windows-msvc`; [`caps::rust_targets`]):
     /// a run that builds for one goes only where it is. Empty: a hub from before the report.
     pub rust_targets: Vec<String>,
     /// the facilities the hub has ([`FEATURES`]); empty: a hub from before feature reports
-    pub features: Vec<String>,
+    pub features: Vec<CompactStr>,
     /// Optional per-box dev JIT store report.
     pub jit_store: Option<std::sync::Arc<jitstore::Snapshot>>,
     /// the services the node's WM supervises (`~/.makepad/wm/<name>.state`): name, start wall ms
@@ -939,7 +959,11 @@ impl Caps {
             })
             .collect();
         let vm = self.vm.iter().map(|v| json_str(v)).collect::<Vec<_>>().join(",");
-        let vm_pool = self.vm_pool.map_or_else(String::new, VmPool::json);
+        let mut vm_pool = self.vm_pool.map_or_else(String::new, VmPool::json)
+            + &if self.no_vm.is_empty() { String::new() } else { format!(",\"no_vm\":{}", json_str(&self.no_vm)) };
+        if self.vm_swap_gb != 0.0 {
+            vm_pool.push_str(&format!(",\"vm_swap_gb\":{}", makepad_strict_json::Value::F64(self.vm_swap_gb).to_json()));
+        }
         let exec_limits = self.exec_limits.map_or("null".into(), |l| l.to_json());
         let temps = self.temps.iter().map(Temp::to_json).collect::<Vec<_>>().join(",");
         let hot = self.hot.iter().map(HotTemp::to_json).collect::<Vec<_>>().join(",");
@@ -1018,22 +1042,27 @@ impl Caps {
 
     pub fn parse(text: &str) -> Option<Caps> {
         let v = makepad_strict_json::parse(text.as_bytes()).ok()?;
-        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let f = |k: &str| v.get(k).and_then(num).unwrap_or(0.0);
         let mut c = Caps {
             exec_limits: v.get("exec_limits").and_then(crate::os::ExecLimits::parse),
             temps: v.get("temps").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(Temp::parse).collect(),
             hot: v.get("hot").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(HotTemp::parse).collect(),
-            node: s("node"),
-            arch: s("arch"),
-            os: s("os"),
+            node: s("node").into(),
+            arch: s("arch").into(),
+            os: s("os").into(),
             vm: v.get("vm").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            no_vm: s("no_vm").into(),
             vm_cores: f("vm_cores") as u32,
             vm_ram_gb: f("vm_ram_gb"),
+            vm_swap_gb: match v.get("vm_swap_gb") {
+                Some(gb) => num(gb).filter(|n| n.is_finite() && *n >= 0.0)?,
+                None => 0.0,
+            },
             vm_pool: match v.get("vm_pool") { Some(pool) => Some(VmPool::parse(pool)?), None => None },
-            vulkan: s("vulkan"),
-            cpu: s("cpu"),
-            cpu_target: s("cpu_target"),
+            vulkan: s("vulkan").into(),
+            cpu: s("cpu").into(),
+            cpu_target: s("cpu_target").into(),
             cores: f("cores") as u32,
             cpus_shared: f("cpus_shared") as u32,
             cpus_timed: f("cpus_timed") as u32,
@@ -1047,43 +1076,43 @@ impl Caps {
             disk_free_gb: f("disk_free_gb"),
             disk_total_gb: f("disk_total_gb"),
             display: v.get("display").and_then(|x| x.as_str()).map(str::to_string),
-            role: Role::parse(&s("role")),
-            spec: s("spec"),
+            role: Role::parse(s("role")),
+            spec: s("spec").into(),
             disk_floor_gb: f("disk_floor_gb"),
             disk_warn_gb: f("disk_warn_gb"),
             timed: v.get("timed").and_then(|x| x.as_bool()).unwrap_or(false),
             timed_spare: v.get("timed_spare").and_then(|x| x.as_bool()).unwrap_or(false),
-            apply: s("apply"),
+            apply: s("apply").into(),
             desk_link: v.get("desk_link").and_then(crate::embed::DeskLinkState::parse),
             dev_req: v.get("dev_req").and_then(|x| x.as_bool()),
-            tree: s("tree"),
+            tree: s("tree").into(),
             native: v.get("native").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             native_trees: v.get("native_trees").and_then(num).map_or(caps::NATIVE_TREES, |n| n as u32),
-            deploy: s("deploy"),
+            deploy: s("deploy").into(),
             applying: v.get("applying").and_then(|x| x.as_bool()).unwrap_or(false),
             hub_building: v.get("hub_building").and_then(|x| x.as_bool()).unwrap_or(false),
             background_qos: v.get("background_qos").and_then(|x| x.as_bool()).unwrap_or(false),
             audio_out: v.get("audio_out").and_then(|x| x.as_bool()),
             prewarming: v.get("prewarming").and_then(|x| x.as_bool()).unwrap_or(false),
-            hub_rev: s("hub_rev"),
+            hub_rev: s("hub_rev").into(),
             hub_rss_mb: f("hub_rss_mb") as u64,
             hub_heap_mb: f("hub_heap_mb") as u64,
-            sick: s("sick"),
-            clocksource: s("clocksource"),
-            cef_dist: s("cef_dist"),
+            sick: s("sick").into(),
+            clocksource: s("clocksource").into(),
+            cef_dist: s("cef_dist").into(),
             mem_pressure: f("mem_pressure") as u32,
             mem_stall: f("mem_stall"),
             mem_some: f("mem_some"),
-            trouble: s("trouble"),
+            trouble: s("trouble").into(),
             stalls: v.get("stalls").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            wm_wire: s("wm_wire"),
-            wm_dark: s("wm_dark"),
-            wm_drain: s("wm_drain"),
-            stale: s("stale"),
+            wm_wire: s("wm_wire").into(),
+            wm_dark: s("wm_dark").into(),
+            wm_drain: s("wm_drain").into(),
+            stale: s("stale").into(),
             stale_since_ms: f("stale_since_ms") as u64,
-            rustc: s("rustc"),
+            rustc: s("rustc").into(),
             rust_targets: v.get("rust_targets").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            features: v.get("features").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            features: v.get("features").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(CompactStr::from)).collect(),
             jit_store: v.get("jit_store").filter(|v| !v.is_null()).map(|v| std::sync::Arc::new(jitstore::Snapshot::parse(v))),
             services: match v.get("services") {
                 Some(makepad_strict_json::Value::Obj(o)) => o.iter().filter_map(|(k, x)| num(x).map(|t| (k.clone(), t as u64))).collect(),
@@ -1093,7 +1122,7 @@ impl Caps {
             input_idle_ms: v.get("input_idle_ms").and_then(num).map(|m| m as u64),
             watched: v.get("watched").and_then(|x| x.as_bool()).unwrap_or(false),
             hand_held: v.get("hand_held").and_then(HandHeld::parse),
-            shared_gpu: v.get("shared_gpu").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            shared_gpu: v.get("shared_gpu").and_then(|x| x.as_str()).unwrap_or("").into(),
             ..Default::default()
         };
         if let Some(a) = v.get("gpus").and_then(|x| x.as_arr()) {
@@ -1372,7 +1401,7 @@ mod tests {
         assert_eq!(un("env A=1 makepad run app"), "env A=1 makepad run --unattended app");
         assert_eq!(un("cargo run --profile host -q -p makepad-run --bin makepad -- run app"), "cargo run --profile host -q -p makepad-run --bin makepad -- run --unattended app");
         assert_eq!(un("makepad run --unattended app"), "makepad run --unattended app", "once");
-        assert_eq!(un("makepad run app -- --unattended"), "makepad run --unattended app -- --unattended", "the app's own words are not the JIT's");
+        assert_eq!(un("makepad run app -- --unattended"), "makepad run --unattended app -- --unattended", "the app's own words are not Relax's");
         for same in ["makepad test makepad-x", "makepad check app", "sh -c walk.py", "cargo run -p other -- run"] {
             assert_eq!(un(same), same);
         }
@@ -1508,10 +1537,10 @@ mod tests {
             apply: "checkout".into(),
             desk_link: Some(crate::embed::DeskLinkState { on: true, port: 8790, note: "listens on 192.0.2.85:8790".into() }),
             dev_req: Some(true),
-            tree: format!("{},commercial={}", "a".repeat(40), "c".repeat(40)),
+            tree: format!("{},commercial={}", "a".repeat(40), "c".repeat(40)).into(),
             native: vec!["lane-a".into()],
             native_trees: caps::NATIVE_TREES,
-            deploy: format!("{},commercial={}", "b".repeat(40), "d".repeat(40)),
+            deploy: format!("{},commercial={}", "b".repeat(40), "d".repeat(40)).into(),
             applying: true,
             hub_building: true,
             background_qos: true,
@@ -1519,12 +1548,14 @@ mod tests {
             prewarming: true,
             rustc: "1.97.1".into(),
             vm: vec!["linux-x64".into()],
+            no_vm: "no guest kernel".into(),
             vm_cores: 4,
             vm_ram_gb: 5.25,
-            vm_pool: Some(VmPool { venus_ready: false, ..VmPool::new(3, 7.0, true, true) }),
+            vm_swap_gb: 8.0,
+            vm_pool: Some(VmPool { venus_ready: false, gpu_reserve_gb: 8.5, ..VmPool::new(3, 7.0, true, true) }),
             vulkan: "venus".into(),
             rust_targets: vec!["aarch64-apple-darwin".into(), "x86_64-pc-windows-msvc".into()],
-            hub_rev: "b".repeat(40),
+            hub_rev: "b".repeat(40).into(),
             hub_rss_mb: 3_840,
             hub_heap_mb: 410,
             sick: String::new(),
@@ -1540,7 +1571,7 @@ mod tests {
             wm_drain: "screen lease L9 of lane-s (its windows)".into(),
             stale: "makepad-wm#41 runs a build replaced 7d 2h ago; its WM restart waits since 7d 2h ago for: makepad-sandbox runs".into(),
             stale_since_ms: 1_700_000_000_000,
-            features: FEATURES.iter().map(|f| f.to_string()).collect(),
+            features: FEATURES.iter().map(|&f| f.into()).collect(),
             jit_store: None,
             services: vec![("ai-hub".into(), 1_700_000_000_000)],
             services_stale: vec!["ai-hub".into()],
@@ -1556,7 +1587,18 @@ mod tests {
         let pool = c.vm_pool.unwrap();
         assert!(pool.ready(runner::VmGpu::Exclusive) && pool.ready(runner::VmGpu::None));
         assert!(!pool.ready(runner::VmGpu::Venus));
+        assert_eq!([runner::VmGpu::None, runner::VmGpu::Venus, runner::VmGpu::Exclusive].map(|gpu| pool.reserve(gpu)), [7.0, 8.5, 8.5]);
+        let one = Caps::parse(&c.to_json().replace(r#""gpu_reserve_gb":8.5,"#, "")).unwrap().vm_pool.unwrap();
+        assert_eq!(one.reserve(runner::VmGpu::Venus), 7.0, "a node that names one reservation charges it to both");
         assert_eq!((old.vm_cores, old.vm_ram_gb), (0, 0.0));
+        assert_eq!(old.vm_swap_gb, 0.0);
+        assert!(old.rustc.is_empty() && old.rust_targets.is_empty());
+        assert_eq!(Caps::parse(r#"{"vm_ram_gb":6}"#).unwrap().vm_swap_gb, 0.0);
+        for bad in ["-1", "null", r#""NaN""#] {
+            assert!(Caps::parse(&format!(r#"{{"vm_swap_gb":{bad}}}"#)).is_none());
+        }
+        let invalid = Caps { vm_swap_gb: f64::NAN, ..Default::default() }.to_json();
+        assert!(makepad_strict_json::parse(invalid.as_bytes()).is_ok() && Caps::parse(&invalid).is_none());
         assert_eq!(old.outside_cores, 0.0);
         assert!(old.temps.is_empty() && old.hot.is_empty(), "an older hub reports no temperatures or alerts");
         let wire = c.to_json();

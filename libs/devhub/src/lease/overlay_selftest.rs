@@ -120,7 +120,7 @@ impl<'a> Rig<'a> {
         let empty = makepad_strict_json::Value::Obj(Vec::new());
         let edits = relaxgit::overlay(work, &lane, lease);
         relaxgit::finish(work, &edits, &pin, &root.join("empty"), &[], &[], &empty)?;
-        let selected = super::loaders::find_overlay(work, &lane, &edits, lease, &pin, None, build).map_err(|e| format!("JIT error selecting the dev JIT: {e}"))?;
+        let selected = super::loaders::find_overlay(work, &lane, &edits, lease, &pin, None, build).map_err(|e| format!("Relax error selecting the dev Relax build: {e}"))?;
         Ok(Self { work: root.join("box"), box_work: work.to_path_buf(), root, repo, binary: selected.binary, base, committed, cores, lease: lease.into(), build, spawn })
     }
 
@@ -261,11 +261,11 @@ pub(super) fn run(work: &Path, scratch: &Path, lease: &str, selected: &str, core
             match result {
                 Ok(Verdict::Equal) => { say(&format!("case {case}: equal")); equal += 1; }
                 Ok(Verdict::Different(diff)) => { say(&format!("case {case}: DIFFERENT {diff}")); different += 1; }
-                Ok(Verdict::JitError(e)) => { say(&format!("case {case}: JIT error {}", e.replace(['\n', '\r'], " | "))); errors += 1; }
+                Ok(Verdict::JitError(e)) => { say(&format!("case {case}: Relax error {}", e.replace(['\n', '\r'], " | "))); errors += 1; }
                 Err(e) => { say(&format!("case {case}: DIFFERENT tree/overlay evidence unavailable: {}", e.replace(['\n', '\r'], " | "))); different += 1; }
             }
         }
-        say(&format!("selftest: {errors} JIT errors"));
+        say(&format!("selftest: {errors} Relax errors"));
         say(&format!("selftest: {equal} equal, {different} different"));
         Ok(i32::from(different != 0 || errors != 0))
     };

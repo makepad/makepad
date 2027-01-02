@@ -963,7 +963,7 @@ impl Driver<'_> {
             let mut cmd = self.child()?;
             cmd.args(&args[..3]);
             if native {
-                cmd.args(["--native", "upstream sync: JIT or platform"]);
+                cmd.args(["--native", "upstream sync: Relax or platform"]);
             }
             let out = cmd.args(&args[3..]).output().map_err(io)?;
             let log = combined(&out);
@@ -982,7 +982,7 @@ impl Driver<'_> {
         let (native, second) = run(true)?;
         ids.extend(lease_ids(&second));
         if code == 3 && jit_error(&log) && verdict(native, &second, guard) {
-            println!("{os} {line}: JIT error confirmed by native pass");
+            println!("{os} {line}: Relax error confirmed by native pass");
             return Ok((ids, None));
         }
         Ok((ids, Some(format!("{first}\nNative rerun exit {native}\n{}", evidence(&second)))))
@@ -1306,7 +1306,7 @@ fn test_args(lane: &str, os: &str, line: &str) -> Result<Vec<String>> {
 }
 
 fn jit_error(log: &str) -> bool {
-    !log.contains("LEASE CANCELLED by user") && log.lines().any(|l| l.contains("JIT error, not your change:"))
+    !log.contains("LEASE CANCELLED by user") && log.lines().any(|l| l.contains("Relax error, not your change:") || l.contains("JIT error, not your change:"))
 }
 
 fn verdict(code: i32, log: &str, guard: bool) -> bool {
@@ -1355,7 +1355,7 @@ fn evidence(log: &str) -> String {
         } else if !l.starts_with(char::is_whitespace) {
             diagnostic = false;
         }
-        if diagnostic || l.contains("devhub test:") || l.starts_with("test result:") || l.contains("panicked at") || l.contains("JIT error")
+        if diagnostic || l.contains("devhub test:") || l.starts_with("test result:") || l.contains("panicked at") || l.contains("Relax error") || l.contains("JIT error")
         {
             lines.push(l);
         }
@@ -1489,8 +1489,8 @@ gates_once=["once"]
             ctx.store
                 .update(|d| {
                     d.lanes.push(LaneRec {
-                        name: run.lane.clone(),
-                        path: lane.display().to_string(),
+                        name: run.lane.as_str().into(),
+                        path: lane.to_string_lossy().into(),
                         branch: "rc-sync-source".into(),
                         state: "live".into(),
                         created_ms: 1,

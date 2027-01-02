@@ -445,8 +445,10 @@ fn make_link(_dst: &Path, _target: &str) -> Result<String, String> {
 
 // ---- job inputs: archives a run reads (a test corpus), kept per box by their hash
 
-/// `--input NAME=<archive>`: a tar archive (any compression `tar -xf` reads) on the client, whose
-/// unpacked folder the run finds at `$NAME`. It goes to a box by its content's hash, once: the box
+/// `--input NAME=<path>`: a folder or a file on the client; the run finds the folder's entries, or
+/// the file under its own name, in the folder `$NAME`. It travels as an LZ4 tree bundle
+/// ([`makepad_tree_bundle`]) packed for the ship; a bundle or a tar archive made before
+/// ([`is_tar`]) goes as it is and is unpacked. It goes to a box by its content's hash, once: the box
 /// keeps it in `<work>/inputs/<hash>` for the next lease that names it, a cache the disk guard
 /// reclaims when no lease uses it. The rustc tests/ui corpus was a folder on one node only, so
 /// every ui job waited for that node while others were free (11-07).
@@ -458,16 +460,103 @@ pub struct Input {
 
 impl Input {
     pub fn parse(spec: &str) -> Result<Input, String> {
-        let (name, path) = spec.split_once('=').ok_or("--input is NAME=<archive>")?;
+        let (name, path) = spec.split_once('=').ok_or("--input is NAME=<folder or file>")?;
         let env_name = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !env_name { return Err(format!("--input {name}=..: NAME is the run's environment variable (letters, digits and _)")); }
         let path = PathBuf::from(path);
-        if !path.is_file() { return Err(format!("--input {name}: {} is not a file", path.display())); }
+        if !path.is_dir() && !path.is_file() { return Err(format!("--input {name}: {} is not a folder or a file", path.display())); }
         Ok(Input { name: name.to_string(), path })
     }
 }
 
-/// The name an input goes by: its archive's sha256, in hex.
+/// Whether the file at `path` is a tar archive, by its first bytes: tar's own magic, or a compressed
+/// file's unless its name says that something else is in it (`log.json.gz`).
+fn is_tar(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)?.take(512).read_to_end(&mut head)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let packed = [&b"\x1f\x8b"[..], b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd"].iter().any(|magic| head.starts_with(magic));
+    let other = [".gz", ".bz2", ".xz", ".zst"].iter().any(|ext| name.strip_suffix(ext).is_some_and(|stem| !stem.ends_with(".tar")));
+    Ok(name.ends_with(".tar") || head.get(257..262) == Some(b"ustar") || (packed && !other))
+}
+
+/// A path of this process's own in the temp folder, whose file or folder goes with it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Scratch(std::env::temp_dir().join(format!("devhub-input-{}-{n}", std::process::id())))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0).or_else(|_| std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// An input as it travels: one file, named by its hash.
+struct Parcel {
+    file: PathBuf,
+    hash: String,
+    /// a tree bundle, not a tar archive
+    bundle: bool,
+    /// its file where the parcel was made for the ship
+    _made: Option<Scratch>,
+}
+
+impl Parcel {
+    fn of(path: &Path) -> Result<Parcel, String> {
+        let io = |e: std::io::Error| format!("{}: {e}", path.display());
+        if path.is_file() {
+            let bundle = makepad_tree_bundle::is_bundle(path).map_err(io)?;
+            if bundle || is_tar(path).map_err(io)? {
+                return Ok(Parcel { file: path.to_path_buf(), hash: input_hash(path)?, bundle, _made: None });
+            }
+        }
+        let made = Scratch::new();
+        let out = std::fs::File::create_new(&made.0).map_err(|e| format!("{}: {e}", made.0.display()))?;
+        makepad_tree_bundle::pack(path, out).map_err(|e| format!("packing {e}"))?;
+        Ok(Parcel { file: made.0.clone(), hash: input_hash(&made.0)?, bundle: true, _made: Some(made) })
+    }
+
+    /// The same tree as a tar archive, for a box that takes no bundles ([`Held::bundles`]).
+    fn as_tar(&self) -> Result<Parcel, String> {
+        let (tree, made) = (Scratch::new(), Scratch::new());
+        std::fs::File::open(&self.file).and_then(|f| makepad_tree_bundle::unpack(f, &tree.0)).map_err(|e| format!("{}: {e}", self.file.display()))?;
+        let out = std::process::Command::new(crate::os::tool("tar")).env("COPYFILE_DISABLE", "1")
+            .arg("-cf").arg(&made.0).arg("-C").arg(&tree.0).arg(".").output().map_err(|e| format!("tar: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("`tar -cf` for an older hub failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(Parcel { file: made.0.clone(), hash: input_hash(&made.0)?, bundle: false, _made: Some(made) })
+    }
+}
+
+/// A box's answer to `input-have`.
+#[derive(Default)]
+struct Held {
+    /// the input's folder there, when the box holds it
+    dir: Option<String>,
+    /// it unpacks tree bundles. A hub from before them says nothing, and a Linux VM's lease never
+    /// does: the agent-init of its image unpacks its inputs, and an image is updated apart from the hub.
+    bundles: bool,
+}
+
+/// What goes to a box for the input at `path`, and where the box holds it already.
+fn parcel_for(path: &Path, have: &mut dyn FnMut(&str) -> Result<Held, String>) -> Result<(Parcel, Option<String>), String> {
+    let parcel = Parcel::of(path)?;
+    let held = have(&parcel.hash)?;
+    if held.dir.is_some() || held.bundles || !parcel.bundle { return Ok((parcel, held.dir)); }
+    let tar = parcel.as_tar()?;
+    let held = have(&tar.hash)?;
+    Ok((tar, held.dir))
+}
+
+/// The name an input goes by: the sha256 of its bundle or archive, in hex.
 pub fn input_hash(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -612,14 +701,20 @@ fn place_input(work: &Path, tmp: &Path, hash: &str, part: &Path) -> Result<PathB
     }
 }
 
-#[cfg(feature = "embedded-archives")]
 fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+    if !makepad_tree_bundle::is_bundle(part).map_err(|e| format!("{}: {e}", part.display()))? { return unpack_tar(part, unpack); }
+    std::fs::File::open(part).and_then(|f| makepad_tree_bundle::unpack(f, unpack)).map_err(|e| format!("unpacking its bundle: {e}"))
+}
+
+#[cfg(feature = "embedded-archives")]
+fn unpack_tar(part: &Path, unpack: &Path) -> Result<(), String> {
     std::fs::File::open(part).and_then(|f| relax_base::tar::unpack_archive(f, unpack))
         .map_err(|e| format!("unpacking tar archive: {e}"))
 }
 
+/// The box's own `tar`: it reads every compression, and links and names relax_base's reader refuses.
 #[cfg(not(feature = "embedded-archives"))]
-fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+fn unpack_tar(part: &Path, unpack: &Path) -> Result<(), String> {
     let out = std::process::Command::new(crate::os::tool("tar")).arg("-xf").arg(part).arg("-C").arg(unpack)
         .output().map_err(|e| format!("tar: {e}"))?;
     if out.status.success() { Ok(()) } else {
@@ -936,8 +1031,17 @@ pub struct Placed {
     pub hash: String,
     /// its folder on the box
     pub dir: String,
-    /// the archive bytes this ship sent (0: the box held it)
+    /// the bytes this ship sent (0: the box held it)
     pub sent: u64,
+}
+
+/// `input-have`'s answer for an input the box does not hold. `bundles`: it unpacks tree bundles.
+pub(super) fn not_held(bundles: bool) -> String {
+    format!("{{\"have\":false{}}}", if bundles { ",\"bundles\":true" } else { "" })
+}
+
+fn takes_bundles(answer: &str) -> bool {
+    makepad_strict_json::parse(answer.as_bytes()).ok().and_then(|v| v.get("bundles").and_then(|b| b.as_bool())) == Some(true)
 }
 
 /// Ships each input lease `id`'s box does not hold yet ([`input_put`]): where each one is there.
@@ -945,20 +1049,27 @@ pub fn send_inputs(c: &Client, node: &str, id: &str, inputs: &[Input]) -> Result
     use std::io::Read;
     let path_of = |lines: &[String]| lines.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok()).and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
     let mut out = Vec::new();
-    for i in inputs {
-        let hash = input_hash(&i.path)?;
-        let mut held = None;
-        let mut look = |_: &str, lines: &[String]| { held = path_of(lines); Ok(()) };
+    let mut have = |hash: &str| {
+        let mut held = Held::default();
+        let mut look = |_: &str, lines: &[String]| {
+            held = Held { dir: path_of(lines), bundles: lines.first().is_some_and(|l| takes_bundles(l)) };
+            Ok(())
+        };
         Pipe::open(c, node, "input-have").and_then(|mut have| {
             have.send(format!("input-have {id} {hash}"), &mut look)?;
             have.drain(&mut look)
         }).map_err(|e| if e.contains("unsupported service") { format!("{e} (its hub is from before job inputs: it takes them once it updates)") } else { e })?;
+        Ok(held)
+    };
+    for i in inputs {
+        let (parcel, held) = parcel_for(&i.path, &mut have)?;
+        let (file, hash) = (&parcel.file, parcel.hash.clone());
         if let Some(dir) = held {
             out.push(Placed { name: i.name.clone(), hash, dir, sent: 0 });
             continue;
         }
-        let mut f = std::fs::File::open(&i.path).map_err(|e| format!("{}: {e}", i.path.display()))?;
-        let size = f.metadata().map_err(|e| format!("{}: {e}", i.path.display()))?.len();
+        let mut f = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let size = f.metadata().map_err(|e| format!("{}: {e}", file.display()))?.len();
         let mut put = Pipe::open(c, node, "input-put")?;
         let mut placed = None;
         let mut done = |_: &str, lines: &[String]| { if let Some(p) = path_of(lines) { placed = Some(p); } Ok(()) };
@@ -967,7 +1078,7 @@ pub fn send_inputs(c: &Client, node: &str, id: &str, inputs: &[Input]) -> Result
         loop {
             let mut n = 0;
             while n < CHUNK {
-                match f.read(&mut buf[n..]).map_err(|e| format!("{}: {e}", i.path.display()))? {
+                match f.read(&mut buf[n..]).map_err(|e| format!("{}: {e}", file.display()))? {
                     0 => break,
                     k => n += k,
                 }
@@ -985,11 +1096,11 @@ pub fn send_inputs(c: &Client, node: &str, id: &str, inputs: &[Input]) -> Result
     Ok(out)
 }
 
-/// Gives lease `id` on `node` an app home of its own seeded with `archive` (a tar archive, any
-/// compression `tar -xf` reads): shipped as an input ([`send_inputs`]: once per box by its hash),
-/// then copied afresh into the lease's [`app_home`]. Its path on the box.
-pub fn send_home(c: &Client, node: &str, id: &str, archive: &Path) -> Result<String, String> {
-    let placed = send_inputs(c, node, id, &[Input { name: "MAKEPAD_TEST_HOME".into(), path: archive.to_path_buf() }])?;
+/// Gives lease `id` on `node` an app home of its own seeded with `seed` (a folder, or anything else
+/// an [`Input`] takes): shipped as an input ([`send_inputs`]: once per box by its hash), then
+/// copied afresh into the lease's [`app_home`]. Its path on the box.
+pub fn send_home(c: &Client, node: &str, id: &str, seed: &Path) -> Result<String, String> {
+    let placed = send_inputs(c, node, id, &[Input { name: "MAKEPAD_TEST_HOME".into(), path: seed.to_path_buf() }])?;
     let hash = &placed.first().ok_or("send_home: no input placed")?.hash;
     let mut home = None;
     let mut got = |_: &str, lines: &[String]| {
@@ -1045,6 +1156,74 @@ mod read_tests {
         assert!(send(0, 3, b"bad").is_err());
         assert_eq!(std::fs::read(tmp.join(BUILD_ARCHIVES).join(hash)).unwrap(), data);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder and a plain file travel as bundles, the same tree under the same name; a bundle or a
+    /// tar archive made before goes as it is.
+    #[test]
+    fn an_input_travels_as_a_bundle_unless_it_is_an_archive_already() {
+        let root = Scratch::new();
+        let dir = |name: &str| root.0.join(name);
+        std::fs::create_dir_all(dir("tree/sub")).unwrap();
+        std::fs::write(dir("tree/sub/case"), b"text").unwrap();
+        std::fs::write(dir("kernel"), b"image").unwrap();
+        let unpacked = |p: &Parcel, to: &str| {
+            std::fs::create_dir(dir(to)).unwrap();
+            unpack_archive(&p.file, &dir(to)).unwrap();
+        };
+        let tree = Parcel::of(&dir("tree")).unwrap();
+        let made = tree.file.clone();
+        assert!(tree.bundle && made.is_file());
+        unpacked(&tree, "a");
+        assert_eq!(std::fs::read(dir("a/sub/case")).unwrap(), b"text", "its entries, no folder around them");
+        assert_eq!(Parcel::of(&dir("tree")).unwrap().hash, tree.hash);
+        std::fs::copy(&tree.file, dir("packed")).unwrap();
+        let packed = Parcel::of(&dir("packed")).unwrap();
+        assert_eq!((&packed.file, &packed.hash), (&dir("packed"), &tree.hash), "never packed again");
+        drop((tree, packed));
+        assert!(!made.exists() && dir("packed").is_file(), "only what the ship made goes with it");
+        unpacked(&Parcel::of(&dir("kernel")).unwrap(), "b");
+        assert_eq!(std::fs::read(dir("b/kernel")).unwrap(), b"image");
+        let mut ustar = vec![0u8; 1024];
+        ustar[257..262].copy_from_slice(b"ustar");
+        for (name, data, tar) in [("x", &ustar[..], true), ("zeros.tar", &[0; 1024], true), ("x.tgz", b"\x1f\x8b", true), ("x.tar.xz", b"\xfd7zXZ\0", true),
+            ("mktemp", b"\x1f\x8b", true), ("log.json.gz", b"\x1f\x8b", false), ("notes.tgz", b"text", false), ("empty", b"", false)] {
+            std::fs::write(dir(name), data).unwrap();
+            assert_eq!(is_tar(&dir(name)).unwrap(), tar, "{name}");
+            assert_eq!(Parcel::of(&dir(name)).unwrap().bundle, !tar, "{name}");
+        }
+    }
+
+    /// A hub from before bundles, or a VM's lease, gets the same tree as a tar archive.
+    #[test]
+    fn a_box_that_takes_no_bundles_gets_a_tar_archive() {
+        let root = Scratch::new();
+        std::fs::create_dir_all(root.0.join("tree/sub")).unwrap();
+        std::fs::write(root.0.join("tree/sub/case"), b"text").unwrap();
+        let tree = root.0.join("tree");
+        let (old, new) = ("{\"have\":false}", not_held(true));
+        assert_eq!(not_held(false), old);
+        assert!(takes_bundles(&new) && !takes_bundles(old) && !takes_bundles("{\"have\":true,\"path\":\"/x\"}"));
+        let asked = |answer: &str, path: &Path| {
+            let mut asked = Vec::new();
+            let (parcel, held) = parcel_for(path, &mut |hash| {
+                asked.push(hash.to_string());
+                Ok(Held { dir: None, bundles: takes_bundles(answer) })
+            }).unwrap();
+            assert_eq!((held, asked.last()), (None, Some(&parcel.hash)));
+            (parcel, asked.len())
+        };
+        let (bundle, asks) = asked(&new, &tree);
+        assert!(bundle.bundle && asks == 1);
+        let (tar, asks) = asked(old, &tree);
+        assert!(!tar.bundle && asks == 2 && !makepad_tree_bundle::is_bundle(&tar.file).unwrap() && is_tar(&tar.file).unwrap());
+        std::fs::create_dir(root.0.join("out")).unwrap();
+        unpack_archive(&tar.file, &root.0.join("out")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("out/sub/case")).unwrap(), b"text");
+        std::fs::copy(&tar.file, root.0.join("given")).unwrap();
+        assert_eq!(asked(old, &root.0.join("given")).1, 1, "a tar archive is one already");
+        let (_, held) = parcel_for(&tree, &mut |_| Ok(Held { dir: Some("/held".into()), bundles: false })).unwrap();
+        assert_eq!(held.as_deref(), Some("/held"));
     }
 
     /// A file saved after the manifest listed it ships with the mtime of the text that goes, not

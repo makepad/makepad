@@ -224,40 +224,40 @@ pub struct Ticker {
 
 impl Ticker {
     pub fn new(pid: u32, cmd: &str) -> Result<Ticker, String> {
-        let client = Client::connect(&pid.to_string()).map_err(|e| format!("JIT {pid}: {e}"))?;
+        let client = Client::connect(&pid.to_string()).map_err(|e| format!("Relax app {pid}: {e}"))?;
         client.set_timeout(Some(Duration::from_secs(5)));
         Ok(Ticker { pid, cmd: cmd.to_string(), client })
     }
 
     pub fn read(&self) -> Result<u64, String> {
         let pid = self.pid;
-        let lines = self.client.cmd(&self.cmd).map_err(|e| format!("JIT {pid}: {e}"))?;
+        let lines = self.client.cmd(&self.cmd).map_err(|e| format!("Relax app {pid}: {e}"))?;
         let mut found = None;
         for l in lines {
-            let l = l.map_err(|e| format!("JIT {pid}: {e}"))?;
+            let l = l.map_err(|e| format!("Relax app {pid}: {e}"))?;
             if l.starts_with("{\"err\":") {
-                return Err(format!("JIT {pid}: {}", crate::proto::clean(&l, 200)));
+                return Err(format!("Relax app {pid}: {}", crate::proto::clean(&l, 200)));
             }
             // a probe's read lists its emits newest last
             if let Some(t) = tick_of(&l) {
                 found = Some(t);
             }
         }
-        found.ok_or_else(|| format!("JIT {pid}: `{}` answered no tick", self.cmd))
+        found.ok_or_else(|| format!("Relax app {pid}: `{}` answered no tick", self.cmd))
     }
 }
 
 /// Asks the JIT `pid` for `session relaunch`: the edits waiting for a restart apply (the app
 /// starts again in place). Its answer, or why not.
 pub fn relaunch(pid: u32) -> Result<String, String> {
-    let client = Client::connect(&pid.to_string()).map_err(|e| format!("JIT {pid}: {e}"))?;
+    let client = Client::connect(&pid.to_string()).map_err(|e| format!("Relax app {pid}: {e}"))?;
     client.set_timeout(Some(Duration::from_secs(5)));
-    let answer = client.cmd("session relaunch").map_err(|e| format!("JIT {pid}: {e}")).and_then(|lines| {
+    let answer = client.cmd("session relaunch").map_err(|e| format!("Relax app {pid}: {e}")).and_then(|lines| {
         let mut said = Vec::new();
         for l in lines {
-            let l = l.map_err(|e| format!("JIT {pid}: {e}"))?;
+            let l = l.map_err(|e| format!("Relax app {pid}: {e}"))?;
             if l.starts_with("{\"err\":") {
-                return Err(format!("JIT {pid}: {}", crate::proto::clean(&l, 200)));
+                return Err(format!("Relax app {pid}: {}", crate::proto::clean(&l, 200)));
             }
             said.push(l);
         }

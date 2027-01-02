@@ -328,7 +328,7 @@ impl DevhubTasks {
         let tx = x + 32.0;
         self.d.label_elided(cx, rect(tx, y + 2.0, w - 32.0 - 90.0, 20.0), true, tok.font.title, p.fg, HAlign::Left, &format!("devhub \u{b7} {}", head.name));
         let n = board.jits.len();
-        let meta = format!("{n} JIT{}  \u{b7}  {}", if n == 1 { "" } else { "s" }, head.lan);
+        let meta = format!("{n} Relax app{}  \u{b7}  {}", if n == 1 { "" } else { "s" }, head.lan);
         let lines = self.d.wrap(cx, false, tok.font.caption, &meta, w - 32.0, 3);
         for (i, l) in lines.iter().enumerate() {
             self.d.label(cx, rect(tx, y + 22.0 + i as f64 * 15.0, w - 32.0, 15.0), false, tok.font.caption, p.secondary, HAlign::Left, l);
@@ -355,11 +355,11 @@ impl DevhubTasks {
         // the JITs
         self.d.separator(cx, rect(x, y, w, 1.0), p.fg, 0.10);
         y += 12.0;
-        self.d.label(cx, rect(x, y, w, 16.0), true, tok.font.caption, p.secondary, HAlign::Left, "RUNNING JITS");
+        self.d.label(cx, rect(x, y, w, 16.0), true, tok.font.caption, p.secondary, HAlign::Left, "RUNNING RELAX APPS");
         self.d.label(cx, rect(x, y, w, 16.0), false, tok.font.caption, p.tertiary, HAlign::Right, "last 60 s");
         y += 24.0;
         if board.jits.is_empty() {
-            self.d.label(cx, rect(x, y, w, 20.0), false, tok.font.body_small, p.secondary, HAlign::Left, "No JITs run here.");
+            self.d.label(cx, rect(x, y, w, 20.0), false, tok.font.body_small, p.secondary, HAlign::Left, "No Relax apps run here.");
             y += 28.0;
         }
         for (i, j) in board.jits.iter().enumerate() {
@@ -391,7 +391,7 @@ impl DevhubTasks {
                 y += 32.0;
             }
             None => {
-                let label = "Clear JIT cache";
+                let label = "Clear Relax cache";
                 let bw = self.d.measure(cx, false, tok.font.caption, label) + 24.0;
                 self.clear = rect(x, y, bw, 24.0);
                 self.d.button(cx, self.clear, &tok, if self.hot_clear == 1 { CtrlState::Hover } else { CtrlState::Normal }, None, label, tok.font.caption, p.fg, true);

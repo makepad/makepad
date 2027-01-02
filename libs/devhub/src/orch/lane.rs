@@ -363,7 +363,7 @@ impl Views {
 /// `releasing`: the lane's idle live sessions the removal releases itself ([`remove_now`]); they
 /// and their leases do not keep it.
 fn removable(ctx: &Ctx, l: &LaneRec, views: &mut Views, cwds: &[(u32, PathBuf)], land: &[String], asked: bool, releasing: &[crate::state::Live]) -> Result<(), String> {
-    let path = Path::new(&l.path);
+    let path = Path::new(l.path.as_str());
     views.makepad.landed_since(&l.branch, path, l.created_ms, land).or_else(|e| views.makepad.nothing_unlanded(&l.branch, path, asked, e))?;
     let nested = path.join("apps/commercial");
     if nested.join(".git").exists() {
@@ -387,7 +387,7 @@ fn removable(ctx: &Ctx, l: &LaneRec, views: &mut Views, cwds: &[(u32, PathBuf)],
             v.landed(&o.branch, &o.tree, false).or_else(|e| v.nothing_unlanded(&o.branch, &o.tree, asked, e)).map_err(|e| format!("{}: {e}", o.name))?;
         }
     }
-    let halves: Vec<(PathBuf, PathBuf, String)> = [(path.to_path_buf(), ctx.repo.clone(), l.branch.clone()), (nested.clone(), ctx.commercial(), l.cbranch.clone())]
+    let halves: Vec<(PathBuf, PathBuf, String)> = [(path.to_path_buf(), ctx.repo.clone(), l.branch.to_string()), (nested.clone(), ctx.commercial(), l.cbranch.to_string())]
         .into_iter().chain(others.iter().map(|o| (o.tree.clone(), o.repo.clone(), o.branch.clone()))).collect();
     // a half git let go of mid-removal has no HEAD: what is left of it is checked against its branch
     for (tree, repo, branch) in &halves {
@@ -433,7 +433,7 @@ fn removable(ctx: &Ctx, l: &LaneRec, views: &mut Views, cwds: &[(u32, PathBuf)],
 fn handed_in(l: &LaneRec, land: &[String]) -> bool {
     land.iter().filter_map(|x| makepad_strict_json::parse(x.as_bytes()).ok()).any(|v| {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        (s("branch") == l.branch || (!l.cbranch.is_empty() && s("cbranch") == l.cbranch)) && s("state") != "landed"
+        (l.branch == s("branch") || (!l.cbranch.is_empty() && l.cbranch == s("cbranch"))) && s("state") != "landed"
     })
 }
 
@@ -483,7 +483,7 @@ fn dirty_refusal(path: &Path) -> Option<(&'static str, String)> {
 /// Why `lane retire` refuses a lane for what runs of it: a process inside (`cwds`), a lease or
 /// job of it open, its hand-in in the land queue (`land`), as (class, the refusal).
 fn run_refusal(ctx: &Ctx, l: &LaneRec, cwds: &[(u32, PathBuf)], land: &[String]) -> Option<(&'static str, String)> {
-    let path = Path::new(&l.path);
+    let path = Path::new(l.path.as_str());
     let live = wt::live_in(cwds, path);
     if !live.is_empty() {
         return Some(("a process runs inside", format!("process(es) {live:?} run inside {}: stop them first", path.display())));
@@ -496,7 +496,7 @@ fn run_refusal(ctx: &Ctx, l: &LaneRec, cwds: &[(u32, PathBuf)], land: &[String])
 
 /// The lane's branches, each once (both halves are usually `rc-<name>`).
 fn branches(l: &LaneRec) -> Vec<String> {
-    let mut b: Vec<String> = [&l.branch, &l.cbranch].into_iter().filter(|b| !b.is_empty()).cloned().collect();
+    let mut b: Vec<String> = [&l.branch, &l.cbranch].into_iter().filter(|b| !b.is_empty()).map(|b| b.to_string()).collect();
     b.dedup();
     b
 }
@@ -537,10 +537,10 @@ fn unpark(ctx: &Ctx, name: &str) -> Result<String, String> {
 fn retire(ctx: &Ctx, name: &str) -> Result<String, String> {
     let l = rec(ctx, name).ok_or_else(|| format!("no live lane {name}"))?;
     super::slot::check_clean(ctx, &l)?;
-    if let Some((_, why)) = dirty_refusal(Path::new(&l.path)).or_else(|| run_refusal(ctx, &l, &wt::live_cwds(), &land_entries(ctx))) {
+    if let Some((_, why)) = dirty_refusal(Path::new(l.path.as_str())).or_else(|| run_refusal(ctx, &l, &wt::live_cwds(), &land_entries(ctx))) {
         return Err(why);
     }
-    let path = Path::new(&l.path);
+    let path = Path::new(l.path.as_str());
     let mac = tree_bytes(path);
     let (files, bytes) = keep_local(&path.join("local"), &ctx.repo.join("local"), name).map_err(|e| format!("its local/ was not kept, nothing removed: {e}"))?;
     let what = remove(ctx, &l, false, false)?;
@@ -656,8 +656,8 @@ impl<'a> LaneRuns<'a> {
         runs
     }
 
-    fn named(&self, name: &str) -> bool { !name.is_empty() && (name == self.lane.name || name == self.lane.branch) }
-    fn tree(&self, tree: &str) -> bool { !self.lane.path.is_empty() && !tree.is_empty() && Path::new(tree).starts_with(&self.lane.path) }
+    fn named(&self, name: &str) -> bool { !name.is_empty() && (self.lane.name == name || self.lane.branch == name) }
+    fn tree(&self, tree: &str) -> bool { !self.lane.path.is_empty() && !tree.is_empty() && Path::new(tree).starts_with(self.lane.path.as_str()) }
     fn lease(&self, id: &str, name: &str, tree: &str) -> bool {
         self.named(name) || self.tree(tree) || (!id.is_empty() && self.lives.iter().any(|x| x.lease == id))
     }
@@ -704,7 +704,7 @@ pub(crate) fn saved_open_run(home: &Path, l: &LaneRec) -> Result<Option<String>,
 /// Its branch and worktree went some other way: only the record is left, and `lane remove` could
 /// only answer "no branch" while `lane quiet` kept listing it.
 fn only_the_record(ctx: &Ctx, l: &LaneRec, views: &Views, releasing: &[crate::state::Live]) -> bool {
-    !Path::new(&l.path).exists() && (l.branch.is_empty() || matches!(views.makepad.tip_of(&l.branch), Ok(None))) && open_run(ctx, l, releasing).is_none()
+    !Path::new(l.path.as_str()).exists() && (l.branch.is_empty() || matches!(views.makepad.tip_of(&l.branch), Ok(None))) && open_run(ctx, l, releasing).is_none()
 }
 
 /// The land queue's entries, from the master's state (the train keeps its queue there): an open
@@ -717,7 +717,7 @@ fn land_entries(ctx: &Ctx) -> Vec<String> {
 fn last_landing(l: &LaneRec, land: &[String]) -> u64 {
     land.iter().filter_map(|x| makepad_strict_json::parse(x.as_bytes()).ok()).filter(|v| {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        s("state") == "landed" && (s("branch") == l.branch || (!l.cbranch.is_empty() && s("cbranch") == l.cbranch))
+        s("state") == "landed" && (l.branch == s("branch") || (!l.cbranch.is_empty() && l.cbranch == s("cbranch")))
     }).filter_map(|v| v.get("changed_ms").and_then(|x| x.as_u64())).max().unwrap_or(0).max(l.landed_ms)
 }
 
@@ -731,7 +731,7 @@ fn cleanup_pass(ctx: &Ctx, cwds: impl FnOnce() -> Vec<(u32, PathBuf)>) {
     // One write for the new activity in either half, including kept lanes (11-15).
     let mut activity = HashMap::new();
     for l in &mut lanes {
-        let active = ctx.monitor.last_event_ms(Path::new(&l.path)).max(ctx.monitor.last_event_ms(&Path::new(&l.path).join("apps/commercial")));
+        let active = ctx.monitor.last_event_ms(Path::new(l.path.as_str())).max(ctx.monitor.last_event_ms(&Path::new(l.path.as_str()).join("apps/commercial")));
         if active > l.active_ms { l.active_ms = active; activity.insert(l.name.clone(), active); }
     }
     if !activity.is_empty() {
@@ -765,7 +765,7 @@ fn cleanup_pass(ctx: &Ctx, cwds: impl FnOnce() -> Vec<(u32, PathBuf)>) {
         match removable(ctx, &l, &mut views, &cwds, &land, false, &[]) {
             Err(why) => {
                 // a lane that landed and is still referenced says why once
-                let landed = views.makepad.landed_since(&l.branch, Path::new(&l.path), l.created_ms, &land).is_ok();
+                let landed = views.makepad.landed_since(&l.branch, Path::new(l.path.as_str()), l.created_ms, &land).is_ok();
                 let note = if landed { format!("landed, kept: {why}") } else { String::new() };
                 if (l.landed_ms != 0 && !landed) || l.note != note {
                     set(ctx, &l.name, |x| {
@@ -841,7 +841,7 @@ fn cleanup_pass(ctx: &Ctx, cwds: impl FnOnce() -> Vec<(u32, PathBuf)>) {
                 // its own files under local/, which the removal would delete unseen: kept, the
                 // lane with them, until they are kept in the main checkout (`lane remove` keeps
                 // them there, as a retire does)
-                let own = own_local(Path::new(&l.path), &ctx.repo.join("local"), &l.name);
+                let own = own_local(Path::new(l.path.as_str()), &ctx.repo.join("local"), &l.name);
                 if !own.is_empty() {
                     let names: Vec<String> = own.iter().take(4).map(|p| p.to_string_lossy().into_owned()).collect();
                     let more = if own.len() > 4 { format!(" and {} more", own.len() - 4) } else { String::new() };
@@ -931,13 +931,13 @@ fn newest_run(ctx: &Ctx, l: &LaneRec) -> u64 {
 /// The agents of the lane since it was made: who handed it in, and who asked for its jobs, live
 /// sessions and the leases the master still holds.
 fn lane_agents(ctx: &Ctx, l: &LaneRec, land: &[String]) -> BTreeSet<String> {
-    let mut agents: BTreeSet<String> = land.iter().filter_map(|x| crate::land::Entry::parse(x)).filter(|e| e.changed_ms >= l.created_ms && ((!l.branch.is_empty() && e.branch == l.branch) || (!l.cbranch.is_empty() && e.cbranch == l.cbranch))).map(|e| e.agent).collect();
+    let mut agents: BTreeSet<String> = land.iter().filter_map(|x| crate::land::Entry::parse(x)).filter(|e| e.changed_ms >= l.created_ms && ((!l.branch.is_empty() && e.branch == *l.branch) || (!l.cbranch.is_empty() && e.cbranch == *l.cbranch))).map(|e| e.agent).collect();
     let leases = ctx.leases.view();
     ctx.store.read(|d| {
         let runs = LaneRuns::new(l, &d.lives);
-        agents.extend(runs.lives.iter().map(|x| x.agent.clone()));
-        agents.extend(d.jobs.iter().filter(|j| runs.named(&j.lane)).map(|j| j.agent.clone()));
-        agents.extend(leases.iter().filter(|x| runs.lease(&x.id, &x.req.lane, x.req.repo_dir.as_deref().unwrap_or(""))).filter_map(|x| x.req.agent.clone()));
+        agents.extend(runs.lives.iter().map(|x| x.agent.to_string()));
+        agents.extend(d.jobs.iter().filter(|j| runs.named(&j.lane)).map(|j| j.agent.to_string()));
+        agents.extend(leases.iter().filter(|x| runs.lease(&x.id, &x.req.lane, x.req.repo_dir.as_deref().unwrap_or(""))).filter_map(|x| x.req.agent.as_ref().map(|a| a.to_string())));
     });
     agents.retain(|a| !a.is_empty());
     agents
@@ -967,8 +967,8 @@ fn slot_note_recipients(ctx: &Ctx, l: &LaneRec, land: &[String]) -> Vec<String> 
             for v in hist {
                 let Some(e) = crate::land::Entry::parse(&v.to_json()) else { continue };
                 let matches = e.changed_ms >= l.created_ms
-                    && ((!l.branch.is_empty() && e.branch == l.branch)
-                        || (!l.cbranch.is_empty() && e.cbranch == l.cbranch));
+                    && ((!l.branch.is_empty() && e.branch == *l.branch)
+                        || (!l.cbranch.is_empty() && e.cbranch == *l.cbranch));
                 if matches && is_lane_owner_agent(&e.agent) {
                     owners.insert(e.agent);
                 }
@@ -1093,13 +1093,13 @@ fn drop_let_go(repo: &Path, tree: &Path, branch: &str) -> Result<(), String> {
 /// checked local/origin branch tips (`branches`; a retired lane keeps them), and cleans the
 /// lane's dirs on every node.
 fn remove(ctx: &Ctx, l: &LaneRec, drop: bool, branches: bool) -> Result<String, String> {
-    let path = PathBuf::from(&l.path);
+    let path = PathBuf::from(l.path.as_str());
     let nested = path.join("apps/commercial");
     let mut done = super::slot::remove(ctx, l, drop)?;
     let force: &[&str] = if drop { &["--force"] } else { &[] };
     let mut checked = Vec::new();
     let others = others(ctx, &path);
-    let halves: Vec<(PathBuf, String, String)> = [(ctx.repo.clone(), l.branch.clone(), "work".to_string()), (ctx.commercial(), l.cbranch.clone(), "main".to_string())]
+    let halves: Vec<(PathBuf, String, String)> = [(ctx.repo.clone(), l.branch.to_string(), "work".to_string()), (ctx.commercial(), l.cbranch.to_string(), "main".to_string())]
         .into_iter().chain(others.iter().map(|o| (o.repo.clone(), o.branch.clone(), o.target.clone()))).collect();
     for (dir, branch, target) in &halves {
         let (dir, branch) = (dir.clone(), branch);
@@ -1115,7 +1115,7 @@ fn remove(ctx: &Ctx, l: &LaneRec, drop: bool, branches: bool) -> Result<String, 
     // delete stopped at that file's dir, and git dropped the worktree with half its tree left
     // (wmcaption, 11-19). A half git let go of so goes once what is left of it is its branch's.
     crate::sync::lanes::lane_write_as(&path, "the lane's removal", || -> Result<(), String> {
-        let nested_halves = std::iter::once((ctx.commercial(), nested.clone(), l.cbranch.clone(), "main".to_string()))
+        let nested_halves = std::iter::once((ctx.commercial(), nested.clone(), l.cbranch.to_string(), "main".to_string()))
             .chain(others.iter().map(|o| (o.repo.clone(), o.tree.clone(), o.branch.clone(), o.target.clone())));
         for (repo, nested, branch, target) in nested_halves {
             if let_go(&repo, &nested) {
@@ -1263,7 +1263,7 @@ fn add(ctx: &Ctx, name: &str, with: &[String]) -> Result<(LaneRec, Vec<(String, 
     if withs.is_empty() {
         return Err("lane add <name> --with <repo>..: which repository's half".into());
     }
-    let path = PathBuf::from(&l.path);
+    let path = PathBuf::from(l.path.as_str());
     for (n, repo, _) in &withs {
         let tree = path.join(crate::nested::dir(n));
         if tree.exists() {
@@ -1317,7 +1317,7 @@ fn create(ctx: &Ctx, name: &str, from: &str, commercial: bool, with: &[String]) 
         let _ = wt::git(Some(&ctx.repo), None, &["branch", "-D", &branch]);
         return Err(e);
     }
-    let l = LaneRec { name: name.into(), path: p, branch: branch.clone(), cbranch: if commercial { branch } else { String::new() }, created_ms: wall_ms(), state: "live".into(), ..Default::default() };
+    let l = LaneRec { name: name.into(), path: p.into(), branch: branch.as_str().into(), cbranch: if commercial { branch.into() } else { Default::default() }, created_ms: wall_ms(), state: "live".into(), ..Default::default() };
     ctx.store.update(|d| d.lanes.push(l.clone()))?;
     crate::ci_merge::install_merge_driver(&path, &path)?;
     for (_, tree, _) in &nested {
@@ -1333,7 +1333,7 @@ fn create(ctx: &Ctx, name: &str, from: &str, commercial: bool, with: &[String]) 
 /// `lane drop`: bundle what is not landed, then remove everything.
 fn drop_lane(ctx: &Ctx, name: &str) -> Result<String, String> {
     let l = rec(ctx, name).ok_or_else(|| format!("no live lane {name} (devhub lanes)"))?;
-    let path = PathBuf::from(&l.path);
+    let path = PathBuf::from(l.path.as_str());
     let live = wt::live_in(&wt::live_cwds(), &path);
     if !live.is_empty() {
         return Err(format!("process(es) {live:?} run inside {}: stop them first", path.display()));
@@ -1344,7 +1344,7 @@ fn drop_lane(ctx: &Ctx, name: &str) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = super::stamp(wall_ms());
     let mut kept = Vec::new();
-    let halves: Vec<(PathBuf, PathBuf, String, String, String)> = [(path.clone(), ctx.repo.clone(), l.branch.clone(), "work".to_string(), "makepad".to_string()), (path.join("apps/commercial"), ctx.commercial(), l.cbranch.clone(), "main".to_string(), "commercial".to_string())]
+    let halves: Vec<(PathBuf, PathBuf, String, String, String)> = [(path.clone(), ctx.repo.clone(), l.branch.to_string(), "work".to_string(), "makepad".to_string()), (path.join("apps/commercial"), ctx.commercial(), l.cbranch.to_string(), "main".to_string(), "commercial".to_string())]
         .into_iter().chain(others(ctx, &path).into_iter().map(|o| (o.tree, o.repo, o.branch, o.target, o.name))).collect();
     for (tree, repo, branch, target, half) in halves {
         let target = target.as_str();
@@ -1576,7 +1576,7 @@ pub fn audit(repo: &Path, json: bool, out: &mut dyn Write) -> Result<(), String>
 fn adopt(ctx: &Ctx) -> Result<String, String> {
     let infos = wt::infos(&ctx.repo)?;
     let work = View::open(&ctx.repo, "work")?;
-    let known: HashSet<String> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.path.clone()).collect());
+    let known: HashSet<String> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.path.to_string()).collect());
     let (mut registered, mut landed) = (Vec::new(), Vec::new());
     for i in infos {
         let p = i.entry.path.to_string_lossy().into_owned();
@@ -1602,7 +1602,7 @@ fn adopt(ctx: &Ctx) -> Result<String, String> {
         }
         let nested = i.entry.path.join("apps/commercial");
         let cbranch = if nested.join(".git").exists() { crate::monitor::read_head(&nested).map(|h| h.1).unwrap_or_default() } else { String::new() };
-        let l = LaneRec { name: i.lane.clone(), path: p.clone(), branch: i.entry.branch.clone().unwrap_or_default(), cbranch, created_ms: wall_ms(), adopted: true, state: "live".into(), ..Default::default() };
+        let l = LaneRec { name: i.lane.as_str().into(), path: p.as_str().into(), branch: i.entry.branch.as_deref().unwrap_or_default().into(), cbranch: cbranch.into(), created_ms: wall_ms(), adopted: true, state: "live".into(), ..Default::default() };
         registered.push(json_str(&l.name));
         ctx.store.update(|d| d.lanes.push(l))?;
     }
@@ -1622,7 +1622,7 @@ fn remove_now(ctx: &Ctx, name: &str) -> Result<String, String> {
             let head = crate::monitor::read_head(&path).ok_or_else(|| format!("no lane {name}"))?;
             let nested = path.join("apps/commercial");
             let cbranch = crate::monitor::read_head(&nested).map(|h| h.1).unwrap_or_default();
-            let l = LaneRec { name: name.into(), path: path.to_string_lossy().into_owned(), branch: head.1, cbranch, created_ms: wall_ms(), adopted: true, state: "live".into(), ..Default::default() };
+            let l = LaneRec { name: name.into(), path: path.to_string_lossy().into(), branch: head.1.into(), cbranch: cbranch.into(), created_ms: wall_ms(), adopted: true, state: "live".into(), ..Default::default() };
             ctx.store.update(|d| d.lanes.push(l.clone()))?;
             l
         }
@@ -1634,7 +1634,7 @@ fn remove_now(ctx: &Ctx, name: &str) -> Result<String, String> {
     }
     // its own local/ goes to the main checkout's first, as a retire's does
     super::slot::check_clean(ctx, &l)?;
-    let (files, bytes) = keep_local(&Path::new(&l.path).join("local"), &ctx.repo.join("local"), name).map_err(|e| format!("its local/ was not kept, nothing removed: {e}"))?;
+    let (files, bytes) = keep_local(&Path::new(l.path.as_str()).join("local"), &ctx.repo.join("local"), name).map_err(|e| format!("its local/ was not kept, nothing removed: {e}"))?;
     let kept = if files == 0 { String::new() } else { format!(", local/: {files} file(s) kept in {} ({} MB)", ctx.repo.join("local").display(), bytes / 1_000_000) };
     let released = super::live::release_idle(ctx, &idle)?;
     let released = if released.is_empty() { String::new() } else { format!("released idle live session(s): {}", released.join(", ")) };
@@ -1651,7 +1651,7 @@ fn remove_now(ctx: &Ctx, name: &str) -> Result<String, String> {
 
 /// One row of `devhub lanes`.
 fn row(ctx: &Ctx, l: &LaneRec, merge: &[String], land: &[String]) -> String {
-    let path = Path::new(&l.path);
+    let path = Path::new(l.path.as_str());
     // what is known: a tree whose baseline is not read yet says so and is read in the background
     let reading = || (crate::monitor::read_head(path).map_or(String::new(), |(h, _)| h), "reading".to_string());
     let (tip, dirty) = match ctx.monitor.dirty_known(path) {
@@ -1963,8 +1963,8 @@ fn free_bytes(p: &Path) -> u64 {
 fn sweep_run(ctx: &Ctx, dir: &Path, dry: bool) -> Result<String, String> {
     let root = std::fs::canonicalize(root(ctx)).map_err(|e| e.to_string())?;
     // the makepad lanes (registered or not) are adopt/remove's; the live ones are never touched
-    let mut live: HashSet<PathBuf> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| PathBuf::from(&l.path)).collect());
-    live.extend(ctx.store.read(|d| d.jobs.iter().filter(|j| !j.done()).map(|j| PathBuf::from(&j.repo_dir)).chain(d.lives.iter().filter(|x| x.active()).map(|x| PathBuf::from(&x.tree))).collect::<Vec<_>>()));
+    let mut live: HashSet<PathBuf> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| PathBuf::from(l.path.as_str())).collect());
+    live.extend(ctx.store.read(|d| d.jobs.iter().filter(|j| !j.done()).map(|j| PathBuf::from(j.repo_dir.as_str())).chain(d.lives.iter().filter(|x| x.active()).map(|x| PathBuf::from(x.tree.as_str()))).collect::<Vec<_>>()));
     let live: HashSet<PathBuf> = live.into_iter().map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
     let cwds = wt::live_cwds();
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
@@ -2230,13 +2230,13 @@ fn quiet(ctx: &Ctx) -> Result<String, String> {
     }
     let stale = ctx.leases.stale_boxes(now);
     if !stale.is_empty() {
-        rows.push("boxes that run older code than their checkout (their WM or JIT apps):".to_string());
+        rows.push("boxes that run older code than their checkout (their WM or Relax apps):".to_string());
         rows.extend(stale);
     }
     let view = ctx.leases.view();
     rows.extend(deep_queues(view.iter().filter(|l| l.state == crate::lease::sched::State::Queued).map(|l| (l.req.lane.as_str(), l.asked_ms)), now));
     let offers = offered(ctx, &lanes, &ended, &busy, now);
-    let waiting: Vec<LaneRec> = lanes.iter().filter(|l| l.parked.is_empty() && !offers.iter().any(|o| o.name == l.name)).cloned().collect();
+    let waiting: Vec<LaneRec> = lanes.iter().filter(|l| l.parked.is_empty() && !offers.iter().any(|o| l.name == o.name)).cloned().collect();
     rows.extend(quiet_lanes(&waiting, &ended, &busy, &landed, now));
     // one row: 344 lanes came up at once, one row each, the first time (11-06)
     if !offers.is_empty() {
@@ -2252,8 +2252,8 @@ fn quiet(ctx: &Ctx) -> Result<String, String> {
 
 /// The lanes with a lease or job in flight, by the lane name or branch they were asked under.
 fn in_flight(ctx: &Ctx) -> HashSet<String> {
-    let mut busy: HashSet<String> = ctx.leases.view().iter().filter(|x| !matches!(x.state, crate::lease::sched::State::Ended(_))).map(|x| x.req.lane.clone()).collect();
-    ctx.store.read(|d| busy.extend(d.jobs.iter().filter(|j| !j.done()).map(|j| j.lane.clone())));
+    let mut busy: HashSet<String> = ctx.leases.view().iter().filter(|x| !matches!(x.state, crate::lease::sched::State::Ended(_))).map(|x| x.req.lane.to_string()).collect();
+    ctx.store.read(|d| busy.extend(d.jobs.iter().filter(|j| !j.done()).map(|j| j.lane.to_string())));
     busy
 }
 
@@ -2268,8 +2268,8 @@ fn offered(ctx: &Ctx, lanes: &[LaneRec], ended: &HashMap<String, Ended>, busy: &
         }
     });
     for l in lanes {
-        let wrote = ctx.monitor.last_event_ms(Path::new(&l.path)).max(ctx.monitor.last_event_ms(&Path::new(&l.path).join("apps/commercial")));
-        let e = active.entry(l.branch.clone()).or_default();
+        let wrote = ctx.monitor.last_event_ms(Path::new(l.path.as_str())).max(ctx.monitor.last_event_ms(&Path::new(l.path.as_str()).join("apps/commercial")));
+        let e = active.entry(l.branch.to_string()).or_default();
         *e = (*e).max(wrote).max(l.active_ms);
     }
     retire_offers(lanes, ended, busy, &active, &|a| ctx.leases.agent_seen_ms(a), now)
@@ -2453,10 +2453,10 @@ fn ended_runs(ctx: &Ctx, lanes: &[LaneRec]) -> HashMap<String, Ended> {
 /// The lines of [`quiet`], the newest first. `ended`: the newest job or lease that ended, by lane
 /// name or branch; `busy`: the lanes with one in flight; `landed`: each hand-in's branches and ask.
 fn quiet_lanes(lanes: &[LaneRec], ended: &HashMap<String, Ended>, busy: &HashSet<String>, landed: &[(String, String, u64)], now: u64) -> Vec<String> {
-    let mut rows: Vec<(u64, String)> = lanes.iter().filter(|l| !busy.contains(&l.name) && !busy.contains(&l.branch)).filter_map(|l| {
-        let Ended { at, what, .. } = [&l.name, &l.branch].into_iter().filter_map(|n| ended.get(n)).max_by_key(|e| e.at)?;
+    let mut rows: Vec<(u64, String)> = lanes.iter().filter(|l| !busy.contains(l.name.as_str()) && !busy.contains(l.branch.as_str())).filter_map(|l| {
+        let Ended { at, what, .. } = [l.name.as_str(), l.branch.as_str()].into_iter().filter_map(|n| ended.get(n)).max_by_key(|e| e.at)?;
         let age = now.saturating_sub(*at);
-        let acted = landed.iter().any(|(b, c, asked)| *asked > *at && (*b == l.branch || (!c.is_empty() && *c == l.cbranch)));
+        let acted = landed.iter().any(|(b, c, asked)| *asked > *at && (*b == *l.branch || (!c.is_empty() && *c == *l.cbranch)));
         (age > QUIET_MS && age < QUIET_LISTED_MS && !acted).then(|| (*at, format!("{}: {what} ended {} min ago", l.name, age / 60_000)))
     }).collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
@@ -2469,9 +2469,9 @@ fn quiet_lanes(lanes: &[LaneRec], ended: &HashMap<String, Ended>, busy: &HashSet
 /// run made no devhub call for [`crate::lease::master::AGENT_SILENT_MS`] (`seen`). The newest
 /// first.
 fn retire_offers(lanes: &[LaneRec], ended: &HashMap<String, Ended>, busy: &HashSet<String>, active: &HashMap<String, u64>, seen: &dyn Fn(&str) -> u64, now: u64) -> Vec<Offer> {
-    let mut rows: Vec<Offer> = lanes.iter().filter(|l| l.state == "live" && !l.keep && l.parked.is_empty() && l.landed_ms == 0 && !busy.contains(&l.name) && !busy.contains(&l.branch)).filter_map(|l| {
-        let run = [&l.name, &l.branch].into_iter().filter_map(|n| ended.get(n)).max_by_key(|e| e.at);
-        let last = [l.created_ms, run.map_or(0, |r| r.at), [&l.branch, &l.cbranch].into_iter().filter_map(|b| active.get(b)).copied().max().unwrap_or(0)].into_iter().max().unwrap_or(0);
+    let mut rows: Vec<Offer> = lanes.iter().filter(|l| l.state == "live" && !l.keep && l.parked.is_empty() && l.landed_ms == 0 && !busy.contains(l.name.as_str()) && !busy.contains(l.branch.as_str())).filter_map(|l| {
+        let run = [l.name.as_str(), l.branch.as_str()].into_iter().filter_map(|n| ended.get(n)).max_by_key(|e| e.at);
+        let last = [l.created_ms, run.map_or(0, |r| r.at), [&l.branch, &l.cbranch].into_iter().filter_map(|b| active.get(b.as_str())).copied().max().unwrap_or(0)].into_iter().max().unwrap_or(0);
         if now.saturating_sub(last) < RETIRE_OFFER_MS {
             return None;
         }
@@ -2482,7 +2482,7 @@ fn retire_offers(lanes: &[LaneRec], ended: &HashMap<String, Ended>, busy: &HashS
         let ran = run.map_or("no job or lease".to_string(), |r| format!("last {}", r.what));
         let who = if agent.is_empty() { "no agent known".to_string() } else { format!("its agent {agent} is silent") };
         let idle_ms = now.saturating_sub(last);
-        Some(Offer { name: l.name.clone(), idle_ms, row: format!("{}: nothing of it for {} h ({ran}), {who}: `devhub lane retire {}` removes its worktree, its branches stay", l.name, idle_ms / 3_600_000, l.name) })
+        Some(Offer { name: l.name.to_string(), idle_ms, row: format!("{}: nothing of it for {} h ({ran}), {who}: `devhub lane retire {}` removes its worktree, its branches stay", l.name, idle_ms / 3_600_000, l.name) })
     }).collect();
     rows.sort_by_key(|o| o.idle_ms);
     rows
@@ -2497,7 +2497,7 @@ fn timeline(ctx: &Ctx, name: &str) -> Result<String, String> {
     let now = wall_ms();
     let (t0, t1) = (l.created_ms, if l.ended_ms > 0 { l.ended_ms } else { now });
     // the lane's landings
-    let entries: Vec<crate::land::Entry> = ctx.store.history("land")?.iter().filter_map(|v| crate::land::Entry::parse(&v.to_json())).filter(|e| (!l.branch.is_empty() && e.branch == l.branch) || (!l.cbranch.is_empty() && e.cbranch == l.cbranch)).collect();
+    let entries: Vec<crate::land::Entry> = ctx.store.history("land")?.iter().filter_map(|v| crate::land::Entry::parse(&v.to_json())).filter(|e| (!l.branch.is_empty() && e.branch == *l.branch) || (!l.cbranch.is_empty() && e.cbranch == *l.cbranch)).collect();
     let gates: Vec<String> = entries.iter().map(|e| format!("landq{}", e.id)).collect();
     // (kind rank, from, to)
     let mut spans: Vec<(usize, u64, u64)> = Vec::new();
@@ -2582,7 +2582,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             let with: Vec<String> = v.get("with").and_then(|x| x.as_arr()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let l = create(ctx, name, from, commercial, &with)?;
             let halves: Vec<String> = commercial.then(|| "apps/commercial from main".to_string()).into_iter()
-                .chain(others(ctx, Path::new(&l.path)).iter().map(|o| format!("{} from {}", crate::nested::dir(&o.name), o.target))).collect();
+                .chain(others(ctx, Path::new(l.path.as_str())).iter().map(|o| format!("{} from {}", crate::nested::dir(&o.name), o.target))).collect();
             let also = if halves.is_empty() { String::new() } else { format!(" (+ {} on the same branch)", halves.join(", ")) };
             event(ctx, Sev::Info, format!("lane new {name}: {} on {} from {from}{also}", l.path, l.branch), Some(&l));
             Ok(format!("{{\"name\":{},\"path\":{},\"branch\":{},\"cbranch\":{},\"with\":[{}]}}", json_str(name), json_str(&l.path), json_str(&l.branch), json_str(&l.cbranch), with.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(",")))
@@ -2632,7 +2632,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
                 }
                 changed
             })?;
-            let first: Vec<String> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live" && l.first).map(|l| l.name.clone()).collect());
+            let first: Vec<String> = ctx.store.read(|d| d.lanes.iter().filter(|l| l.state == "live" && l.first).map(|l| l.name.to_string()).collect());
             if !changed.is_empty() {
                 let now = if first.is_empty() { "no lane goes first now".to_string() } else { format!("first now: {}", first.join(" ")) };
                 event(ctx, Sev::Warn, format!("lane first {}: {} ({now})", if on { "on" } else { "off" }, changed.join(" ")), None);
@@ -2736,7 +2736,7 @@ mod tests {
     #[test]
     fn a_lane_is_quiet_when_its_last_run_ended_and_nothing_came_after() {
         let (min, now) = (60_000u64, 1_800_000_000_000u64);
-        let lane = |name: &str| LaneRec { name: name.into(), branch: format!("rc-{name}"), cbranch: format!("rc-{name}"), ..LaneRec::default() };
+        let lane = |name: &str| LaneRec { name: name.into(), branch: format_args!("rc-{name}").into(), cbranch: format_args!("rc-{name}").into(), ..LaneRec::default() };
         let lanes = [lane("waits"), lane("recent"), lane("running"), lane("landed"), lane("parked"), lane("branch"), lane("never")];
         let ended: HashMap<String, Ended> = [
             ("waits", now - 22 * min, "J7 ok"), ("recent", now - 10 * min, "J8 ok"), ("running", now - 40 * min, "J9 ok"),
@@ -2752,7 +2752,7 @@ mod tests {
     #[test]
     fn a_lane_long_idle_with_its_agent_gone_is_offered_for_retirement() {
         let (h, now) = (3_600_000u64, 1_800_000_000_000u64);
-        let lane = |name: &str| LaneRec { name: name.into(), branch: format!("rc-{name}"), cbranch: format!("rc-{name}"), state: "live".into(), created_ms: now - 48 * h, ..LaneRec::default() };
+        let lane = |name: &str| LaneRec { name: name.into(), branch: format_args!("rc-{name}").into(), cbranch: format_args!("rc-{name}").into(), state: "live".into(), created_ms: now - 48 * h, ..LaneRec::default() };
         let mut lanes = vec![lane("over"), lane("committed"), lane("agent-on"), lane("parked"), lane("kept"), lane("busy"), lane("unused"), lane("recent")];
         lanes[3].parked = "waits for the user".into();
         lanes[4].keep = true;
@@ -2909,13 +2909,13 @@ mod tests {
             assert!(l.state == "live" && lane.exists(), "{why}: {} ({})", l.state, l.note);
             l
         };
-        ctx.store.update(|d| d.lives.push(Live { id: "W1".into(), lane: "other".into(), tree: lane.to_string_lossy().into_owned(), state: "running".into(), ..Default::default() })).unwrap();
+        ctx.store.update(|d| d.lives.push(Live { id: "W1".into(), lane: "other".into(), tree: lane.to_string_lossy().into_owned().into(), state: "running".into(), ..Default::default() })).unwrap();
         let l = kept(&ctx, "an active session keeps its worktree despite a different lane name");
         assert!(l.note.contains("live job W1 runs from this worktree"), "the refusal names the live job: {}", l.note);
         assert_eq!(saved_open_run(&home, &l).unwrap().as_deref(), Some("live job W1 runs from this worktree"), "prune sees the durable active session");
         let mut views = Views::open(&ctx).unwrap();
         assert!(removable(&ctx, &l, &mut views, &[], &[], true, &[]).unwrap_err().contains("live job W1"), "explicit removal keeps the active session too");
-        ctx.store.update(|d| d.lives[0].tree = nested.to_string_lossy().into_owned()).unwrap();
+        ctx.store.update(|d| d.lives[0].tree = nested.to_string_lossy().into_owned().into()).unwrap();
         assert!(kept(&ctx, "a live session inside commercial keeps the outer worktree").note.contains("W1"), "nested session is named");
         ctx.store.update(|d| d.lives.clear()).unwrap();
 
@@ -2929,7 +2929,7 @@ mod tests {
                 std::fs::write(home.join("leases.live"), s.live_lines().join("\n")).unwrap();
             });
             if tree.is_empty() {
-                ctx.store.update(|d| d.lives.push(Live { id: "W1".into(), lane: "x".into(), lease: id.clone(), state: "ended".into(), ended_ms: old, touched_ms: old, ..Default::default() })).unwrap();
+                ctx.store.update(|d| d.lives.push(Live { id: "W1".into(), lane: "x".into(), lease: id.as_str().into(), state: "ended".into(), ended_ms: old, touched_ms: old, ..Default::default() })).unwrap();
             }
             let l = kept(&ctx, "a synthetic open lease keeps the lane by path or session linkage");
             let why = format!("a lease of the lane is open ({id})");
@@ -2953,7 +2953,7 @@ mod tests {
         for (branch, cbranch) in [("rc-x", ""), ("other", "rc-commercial")] {
             set(&ctx, "x", |l| { l.landed_ms = old; l.cbranch = "rc-commercial".into(); });
             let entry = |at| makepad_strict_json::parse(format!(r#"{{"branch":"{branch}","cbranch":"{cbranch}","state":"landed","changed_ms":{at}}}"#).as_bytes()).unwrap();
-            ctx.store.update(|d| d.land = vec![entry(now), entry(old)]).unwrap();
+            ctx.store.update(|d| d.land = vec![entry(now), entry(old)].into()).unwrap();
             assert_eq!(kept(&ctx, "the newest landing of either branch restarts the grace").landed_ms, now, "the later landing advances the saved clock regardless of queue order");
             ctx.store.update(|d| d.land.clear()).unwrap();
             set(&ctx, "x", |l| { l.landed_ms = old; l.cbranch.clear(); });
@@ -2972,13 +2972,13 @@ mod tests {
         let legacy = Doc::parse(r#"{"lanes":[{"name":"x","state":"live"}]}"#).unwrap();
         assert_eq!(legacy.lanes[0].active_ms, 0, "old lane records load without activity");
         let other = format!("{}-other", lane.to_string_lossy());
-        ctx.store.update(|d| d.lives.push(Live { id: "W3".into(), lane: "other".into(), tree: other.clone(), state: "running".into(), ..Default::default() })).unwrap();
+        ctx.store.update(|d| d.lives.push(Live { id: "W3".into(), lane: "other".into(), tree: other.as_str().into(), state: "running".into(), ..Default::default() })).unwrap();
         std::fs::write(home.join("leases.jsonl"), format!("{{\"id\":\"L9\",\"lane\":\"live-w3\",\"ended_ms\":{now},\"req\":{{\"repo_dir\":{}}}}}\n", json_str(&other))).unwrap();
         drop(views);
         // The node dirs go first; the worktree and branches once the lane's agents are idle too (11-16).
         set(&ctx, "x", |l| l.created_ms = old - GRACE_MS);
         let entry = makepad_strict_json::parse(format!(r#"{{"branch":"rc-x","agent":"AGENT-X","state":"landed","changed_ms":{old}}}"#).as_bytes()).unwrap();
-        ctx.store.update(|d| d.land = vec![entry]).unwrap();
+        ctx.store.update(|d| d.land = vec![entry].into()).unwrap();
         let restart = |ctx: &mut Ctx| ctx.leases = Arc::new(LeaseMaster::new("", home.clone(), Arc::new(|_: &str, _: &str, _: &str| Err("no nodes".into())), Arc::new(|_| {}), Arc::new(wall_ms), None, true));
         restart(&mut ctx);
         ctx.leases.agent_heard("AGENT-X");
@@ -2994,7 +2994,7 @@ mod tests {
         // an hour's silence does not take the worktree; 6 h does (fpsplay, 11-23)
         let landed_at = old - RETIRE_OFFER_MS;
         let landing = |at: u64| makepad_strict_json::parse(format!(r#"{{"branch":"rc-x","agent":"AGENT-X","state":"landed","changed_ms":{at}}}"#).as_bytes()).unwrap();
-        ctx.store.update(|d| d.land = vec![landing(landed_at)]).unwrap();
+        ctx.store.update(|d| d.land = vec![landing(landed_at)].into()).unwrap();
         set(&ctx, "x", |l| { l.landed_ms = landed_at; l.agent_ms = old; });
         let l = kept(&ctx, "its agent went on after the landing, silent for an hour");
         assert!(l.note.contains("its agent went on after its landing") && l.note.contains("silent for 6 h"), "said: {}", l.note);
@@ -3122,7 +3122,7 @@ mod tests {
         ctx.store.update(|d| {
             d.jobs.clear();
             d.lives.clear();
-            d.land = vec![landing(1, "rc-x", "AGENT-ARCHIVED")];
+            d.land = vec![landing(1, "rc-x", "AGENT-ARCHIVED")].into();
             d.land.extend((2..=KEEP + 1).map(|id| landing(id, "rc-other", "OTHER")));
         }).unwrap();
         let land = land_entries(&ctx);
@@ -3201,7 +3201,7 @@ mod tests {
         cleanup(&ctx);
         cleanup(&ctx);
         assert_eq!(crate::git_exec::on_this_thread(), spawned);
-        assert_eq!(ctx.store.read(|d| (d.lanes[0].state.clone(), d.lanes[0].landed_ms)), ("live".to_string(), 0));
+        assert_eq!(ctx.store.read(|d| (d.lanes[0].state.clone(), d.lanes[0].landed_ms)), ("live".into(), 0));
         // asked by name, a lane with nothing of its own goes (the cleanup never takes one)
         serve(&ctx, "lane new {\"name\":\"z\",\"commercial\":true}").unwrap();
         assert!(serve(&ctx, "lane remove z").is_ok());
@@ -3236,7 +3236,7 @@ mod tests {
         cleanup(&ctx);
         assert_eq!(ctx.store.read(|d| d.lanes[0].state.clone()), "live");
         // an open hand-in of it keeps it: the queue is read from the master's state, never a link
-        ctx.store.update(|d| d.land = vec![makepad_strict_json::parse(br#"{"id":9,"branch":"rc-x","state":"queued"}"#).unwrap()]).unwrap();
+        ctx.store.update(|d| d.land = vec![makepad_strict_json::parse(br#"{"id":9,"branch":"rc-x","state":"queued"}"#).unwrap()].into()).unwrap();
         let kept = serve(&ctx, "lane remove x").unwrap_err();
         assert!(kept.contains("still in the land queue"), "{kept}");
         ctx.store.update(|d| d.land.clear()).unwrap();
@@ -3262,10 +3262,10 @@ mod tests {
         assert_eq!(landed_ms(), 0, "{:?}", ctx.store.read(|d| d.lanes.last().map(|l| l.note.clone())));
         let made = ctx.store.read(|d| d.lanes.iter().rev().find(|l| l.name == "r").unwrap().created_ms);
         let hand_in = |asked_ms: u64| makepad_strict_json::parse(format!(r#"{{"id":10,"branch":"rc-r","state":"landed","ms":"{own}","asked_ms":{asked_ms}}}"#).as_bytes()).unwrap();
-        ctx.store.update(|d| d.land = vec![hand_in(made - 1)]).unwrap();
+        ctx.store.update(|d| d.land = vec![hand_in(made - 1)].into()).unwrap();
         cleanup(&ctx);
         assert_eq!(landed_ms(), 0);
-        ctx.store.update(|d| d.land = vec![hand_in(made)]).unwrap();
+        ctx.store.update(|d| d.land = vec![hand_in(made)].into()).unwrap();
         cleanup(&ctx);
         assert!(landed_ms() > 0, "{:?}", ctx.store.read(|d| d.lanes.last().map(|l| l.note.clone())));
         set(&ctx, "r", |x| x.landed_ms = 1);
@@ -3556,7 +3556,7 @@ mod tests {
         assert_eq!(g(&mk.join("apps/commercial"), &["branch", "--list", "rc-p"]), "rc-p");
         assert!(ctx.store.read(|d| d.held.is_empty()));
         assert_eq!(ctx.store.read(|d| d.lanes[0].state.clone()), "retired");
-        ctx.store.update(|d| d.lanes.push(LaneRec { name: "offered".into(), path: base.join("offered").to_string_lossy().into_owned(), branch: "rc-offered".into(), cbranch: "rc-offered-commercial".into(), state: "live".into(), created_ms: 1, ..LaneRec::default() })).unwrap();
+        ctx.store.update(|d| d.lanes.push(LaneRec { name: "offered".into(), path: base.join("offered").to_string_lossy().into(), branch: "rc-offered".into(), cbranch: "rc-offered-commercial".into(), state: "live".into(), created_ms: 1, ..LaneRec::default() })).unwrap();
         let offered = || {
             let v = makepad_strict_json::parse(offers(&ctx).as_bytes()).unwrap();
             v.get("lanes").unwrap().as_arr().unwrap()[0].clone()
@@ -3624,7 +3624,7 @@ mod tests {
         let session = |id: &str, lane: &str, tree: &Path| {
             let mut lease = String::new();
             ctx.leases.test_sched(|s| lease = s.request(Req::new(&format!("live-{id}"), Kind::Test), wall_ms()));
-            let x = Live { id: id.into(), lane: lane.into(), tree: tree.to_string_lossy().into_owned(), lease, state: "running".into(), test: true, ..Default::default() };
+            let x = Live { id: id.into(), lane: lane.into(), tree: tree.to_string_lossy().into_owned().into(), lease: lease.into(), state: "running".into(), test: true, ..Default::default() };
             ctx.store.update(|d| d.lives.push(x.clone())).unwrap();
             x
         };
@@ -3657,7 +3657,7 @@ mod tests {
         assert_eq!(releasing.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["WRM-idle"], "the lane's own idle session alone");
         let l = rec(&ctx, "idle").unwrap();
         let mut views = Views::open(&ctx).unwrap();
-        let e = removable(&ctx, &l, &mut views, &[(7, PathBuf::from(&l.path))], &[], true, &releasing).unwrap_err();
+        let e = removable(&ctx, &l, &mut views, &[(7, PathBuf::from(l.path.as_str()))], &[], true, &releasing).unwrap_err();
         assert!(e.contains("process(es) [7] run inside") && active("WRM-idle"), "{e}");
         // and so do uncommitted files, before any session is released
         std::fs::write(tree.join("draft.txt"), "d").unwrap();
@@ -3683,7 +3683,7 @@ mod tests {
         let leases = Arc::new(LeaseMaster::new("test", home.clone(), Arc::new(|_, _, _| Err("no nodes".into())), Arc::new(|_| {}), Arc::new(|| 1), None, true));
         let ctx = Ctx { store: Store::open(&home, "test", Arc::new(|_| 0)).unwrap(), leases, machine: "test".into(), monitor: crate::monitor::Monitor::start(&[]), repo: mk.clone(), home };
         let lane = create(&ctx, "detached", "work", true, &[]).unwrap();
-        let path = PathBuf::from(&lane.path);
+        let path = PathBuf::from(lane.path.as_str());
         let mut heads = Vec::new();
         // Both actual heads diverge from the registered branches before the final remove.
         for tree in [&path, &path.join("apps/commercial")] {

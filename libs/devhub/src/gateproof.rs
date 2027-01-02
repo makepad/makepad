@@ -180,6 +180,35 @@ fn app_unit(dirs: &BTreeMap<String, String>, unit: &str) -> Option<Unit> {
     Some(Unit { dir: dir.clone(), section: "app".into() })
 }
 
+/// The tests bucket's word on ci.toml's test proofs at `pair`: how many no longer hold, as their
+/// crate or one it reads changed after the run each names, and the oldest of them. None when all
+/// hold. A stale proof never passes for one (its digest is compared wherever it is read); said here
+/// so nobody reads its date as a pass of today's source.
+pub fn stale(repo: &Path, pair: &Pair) -> Option<String> {
+    let look = || -> Result<Option<String>, String> {
+        let tree = Tree::at(repo, pair)?;
+        let lock = std::fs::read_to_string(repo.join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}"))?;
+        stale_in(&tree, lock)
+    };
+    look().unwrap_or_else(|e| Some(format!("GATEPROOF stale: not known: {e}")))
+}
+
+fn stale_in(tree: &Tree, lock: String) -> Result<Option<String>, String> {
+    let section = || "tests".to_string();
+    let proofs: Vec<(String, Unit, crate::orch::ci::Proof)> = package_dirs(tree).into_iter().filter_map(|(package, dir)| {
+        let path = if dir.is_empty() { "ci.toml".to_string() } else { format!("{dir}/ci.toml") };
+        let proof = read_proofs(&tree.read(&path)?).ok()?.remove(&(section(), Os::Linux))?;
+        Some((package, Unit { dir, section: section() }, proof))
+    }).collect();
+    let units: Vec<Unit> = proofs.iter().map(|(_, unit, _)| unit.clone()).collect();
+    let digests = Digests::with_lock(tree, &units, lock)?;
+    let mut old: Vec<(&str, &str)> = proofs.iter().filter(|(_, unit, proof)| digests.of(unit, Os::Linux) != proof.digest).map(|(package, _, proof)| (proof.date.as_str(), package.as_str())).collect();
+    if old.is_empty() { return Ok(None); }
+    old.sort_unstable();
+    let named = old.iter().map(|(date, package)| format!("{package} {date}")).collect::<Vec<_>>().join(", ");
+    Ok(Some(format!("GATEPROOF stale {} of {} ci.toml test proofs: their crates or what these read changed since, so CI runs them again; the oldest: {}", old.len(), proofs.len(), crate::bucket::few(&named, 5))))
+}
+
 /// The lock is the checkout's (Cargo.lock is not tracked), as CI's `Digests::at` reads it.
 fn digests(repo: &Path, tree: &Tree, dirs: &BTreeMap<String, String>, units: &[String], ci: bool) -> Result<Digests, String> {
     let mut apps: Vec<Unit> = units.iter().filter_map(|u| app_unit(dirs, u)).collect();
@@ -237,5 +266,22 @@ mod tests {
         assert_ne!(key(&one, true), key(&two, true));
         assert_eq!(key(&one, false), key(&two, false));
         assert_eq!(super::key_digest(&one, "a", "tests a", "d1"), Some(key(&one, true)));
+    }
+
+    /// A ci.toml test proof whose digest is no longer its crate's is said stale, with its date; one
+    /// that holds is not, and with none stale nothing is said.
+    #[test]
+    fn a_ci_proof_older_than_its_crate_is_said_stale() {
+        use super::{Digests, Os, Tree, Unit};
+        let tree = |digest: &str| {
+            let conf = format!("[tests.linux]\ndate = \"2026-11-04\"\ndigest = \"{digest}\"\nmain = \"{}\"\nwork = \"{}\"\n", "a".repeat(40), "b".repeat(40));
+            Tree::mem(vec![("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"), ("a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"), ("a/src/lib.rs", "pub fn a() {}\n"), ("a/ci.toml", conf.as_str())])
+        };
+        let lock = || "[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n".to_string();
+        let unit = Unit { dir: "a".into(), section: "tests".into() };
+        let now = Digests::with_lock(&tree(&"0".repeat(64)), &[unit.clone()], lock()).unwrap().of(&unit, Os::Linux).to_string();
+        assert_eq!(super::stale_in(&tree(&now), lock()), Ok(None), "it holds");
+        let said = super::stale_in(&tree(&"0".repeat(64)), lock()).unwrap().unwrap();
+        assert!(said.starts_with("GATEPROOF stale 1 of 1 ci.toml test proofs") && said.ends_with("the oldest: a 2026-11-04"), "{said}");
     }
 }

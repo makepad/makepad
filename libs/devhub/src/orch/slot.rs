@@ -98,7 +98,7 @@ struct Lane {
 
 impl Lane {
     fn new(repo: &Path, l: &LaneRec) -> Self {
-        Self { name: l.name.clone(), repo: repo.to_path_buf(), tree: PathBuf::from(&l.path), root: wt::root_of(repo), branch: l.branch.clone(), cbranch: l.cbranch.clone() }
+        Self { name: l.name.to_string(), repo: repo.to_path_buf(), tree: PathBuf::from(l.path.as_str()), root: wt::root_of(repo), branch: l.branch.to_string(), cbranch: l.cbranch.to_string() }
     }
 
     fn dir(&self) -> PathBuf { self.root.join(format!("{}.slots", self.name)) }
@@ -626,7 +626,7 @@ pub(crate) fn remove(ctx: &Ctx, l: &LaneRec, force: bool) -> Result<Vec<String>,
 
 pub(crate) fn check_clean(ctx: &Ctx, l: &LaneRec) -> Result<(), String> {
     let _lock = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    for s in Records::load(&ctx.home)?.slots.iter().filter(|s| s.lane == l.name && !gone(s)) { verify(&Lane::new(&ctx.repo, l), s)?; clean(s)?; }
+    for s in Records::load(&ctx.home)?.slots.iter().filter(|s| l.name == s.lane && !gone(s)) { verify(&Lane::new(&ctx.repo, l), s)?; clean(s)?; }
     Ok(())
 }
 
@@ -648,7 +648,7 @@ pub(crate) enum CleanupCheck {
 pub(crate) fn check_for_cleanup(ctx: &Ctx, l: &LaneRec, cwds: &[(u32, PathBuf)]) -> Result<CleanupCheck, String> {
     let _lock = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let records = Records::load(&ctx.home)?;
-    let mut slots: Vec<Slot> = records.slots.into_iter().filter(|s| s.lane == l.name && !gone(s)).collect();
+    let mut slots: Vec<Slot> = records.slots.into_iter().filter(|s| l.name == s.lane && !gone(s)).collect();
     if slots.is_empty() {
         return Ok(CleanupCheck::Clean);
     }
@@ -682,7 +682,7 @@ pub(crate) fn offered(ctx: &Ctx, l: &LaneRec) -> String {
     let _lock = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     match Records::load(&ctx.home) {
         Ok(r) => {
-            let slots: Vec<String> = r.slots.iter().filter(|s| s.lane == l.name).map(Slot::json).collect();
+            let slots: Vec<String> = r.slots.iter().filter(|s| l.name == s.lane).map(Slot::json).collect();
             format!(",\"slots_dir\":{},\"slots\":[{}]", json_str(&Lane::new(&ctx.repo, l).dir().to_string_lossy()), slots.join(","))
         }
         Err(e) => format!(",\"slots_error\":{}", json_str(&e)),
@@ -709,7 +709,7 @@ pub(crate) fn protected(home: &Path) -> Result<Vec<PathBuf>, String> {
     let records = Records::load(home)?;
     if records.slots.is_empty() { return Ok(Vec::new()) }
     let store = crate::state::Store::open_quiet(home, "")?;
-    let live: BTreeSet<String> = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.name.clone()).collect());
+    let live: BTreeSet<String> = store.read(|d| d.lanes.iter().filter(|l| l.state == "live").map(|l| l.name.to_string()).collect());
     Ok(records.slots.into_iter().filter(|s| live.contains(&s.lane)).map(|s| std::fs::canonicalize(&s.path).unwrap_or(s.path)).collect())
 }
 
@@ -812,8 +812,8 @@ mod tests {
             use std::sync::Arc;
             let home = self.dir.join("home");
             let rec = LaneRec {
-                name: self.lane.name.clone(), path: self.lane.tree.to_string_lossy().into_owned(),
-                branch: self.lane.branch.clone(), cbranch: self.lane.cbranch.clone(), state: "live".into(),
+                name: self.lane.name.as_str().into(), path: self.lane.tree.to_string_lossy().into(),
+                branch: self.lane.branch.as_str().into(), cbranch: self.lane.cbranch.as_str().into(), state: "live".into(),
                 ..Default::default()
             };
             let store = crate::state::Store::open_quiet(&home, "").unwrap();

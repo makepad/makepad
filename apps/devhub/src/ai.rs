@@ -81,7 +81,7 @@ pub fn manifest() -> ServiceManifest {
 /// The line the assistant sees beside devhub.
 pub fn context_line(glance: Option<&Glance>, jits: usize) -> String {
     let Some(g) = glance else {
-        return format!("devhub node: {jits} JITs");
+        return format!("devhub node: {jits} Relax apps");
     };
     format!(
         "devhub: {}/{} machines up, {} leases running, {} waiting, landing {}, {} unread problems",

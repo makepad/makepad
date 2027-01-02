@@ -366,12 +366,61 @@ fn site_of(trace: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // this crate's tests run on the counted heap: every test exercises it, and the one below reads it
     #[global_allocator]
-    static TEST_HEAP: Counted = Counted;
+    static TEST_HEAP: ThreadCounted = ThreadCounted;
+
+    thread_local! {
+        /// the allocations of this thread while [`measured`] runs, their live bytes and their peak
+        static USED: Cell<Option<Used>> = const { Cell::new(None) };
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Used {
+        pub(crate) allocs: usize,
+        pub(crate) live: isize,
+        pub(crate) peak: isize,
+    }
+
+    /// What `f` allocates on this thread.
+    pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, Used) {
+        /// Ends the count, `f`'s panic included.
+        struct Counting;
+        impl Drop for Counting { fn drop(&mut self) { USED.set(None); } }
+        USED.set(Some(Used::default()));
+        let _counting = Counting;
+        let out = f();
+        (out, USED.take().unwrap())
+    }
+
+    fn note(allocs: usize, bytes: isize) {
+        // (a thread's last frees come after its locals are gone)
+        let _ = USED.try_with(|used| if let Some(mut u) = used.get() {
+            u.allocs += allocs;
+            u.live += bytes;
+            u.peak = u.peak.max(u.live);
+            used.set(Some(u));
+        });
+    }
+
+    /// [`Counted`], and each thread's own share of it.
+    struct ThreadCounted;
+    // SAFETY: every call goes to `Counted` with its arguments as they came; `note` allocates nothing.
+    unsafe impl GlobalAlloc for ThreadCounted {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 { note(1, l.size() as isize); Counted.alloc(l) }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 { note(1, l.size() as isize); Counted.alloc_zeroed(l) }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 { note(1, size as isize - l.size() as isize); Counted.realloc(p, l, size) }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) { note(0, -(l.size() as isize)); Counted.dealloc(p, l) }
+    }
+
+    #[test]
+    fn a_panic_ends_the_count() {
+        let _ = std::panic::catch_unwind(|| measured(|| std::panic::resume_unwind(Box::new(()))));
+        assert!(USED.get().is_none());
+    }
 
     /// The weight sampled at `p` in `t` (read inside the guard: this thread's allocations must
     /// not take the table's lock while it holds it).

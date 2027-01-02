@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RunLane {
     #[default]
     Process,
@@ -61,6 +61,8 @@ pub struct RunSpec {
     pub cwd: PathBuf,
     pub log: PathBuf,
     pub lane: RunLane,
+    /// The devhub lane its lease was granted to. The executor's word: unlike `env`, no command changes it.
+    pub owner: String,
     /// A shell inherits the same parking policy as the direct command.
     pub unattended: bool,
 }
@@ -105,6 +107,9 @@ pub struct RunId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPoll { Running, Exited(i32) }
 
+/// How a runner's refusal opens when it is one of this moment.
+pub const BUSY: &str = "busy: ";
+
 pub trait Runner: Send + Sync {
     fn lanes(&self) -> &[RunLane];
     /// A granted lease may still be preparing its execution environment.
@@ -133,7 +138,8 @@ pub trait Runner: Send + Sync {
         true
     }
 
-    /// Idempotent across ledger recovery. A lease can have several runs or none.
+    /// Idempotent across ledger recovery. A lease can have several runs or none. An error that
+    /// starts with [`BUSY`] passes: the lease waits for the box or takes another.
     fn lease_start(&self, _lease: &str) -> Result<(), String> { Ok(()) }
     fn lease_end(&self, _lease: &str) {}
 }

@@ -36,7 +36,7 @@ pub fn stats(path: &Path, nodes: &[NodeView], today: bool, now: u64) -> Result<S
             days.entry((day, node.to_string())).or_default().add(n, secs);
         }
     }
-    let mut out = format!("JIT builds {}\n", if today { "today (UTC)" } else { "all days (UTC)" });
+    let mut out = format!("Relax builds {}\n", if today { "today (UTC)" } else { "all days (UTC)" });
     for ((node, arch), t) in &builds { out += &format!("  {node} {arch}: {} builds, {:.0} s\n", t.n, t.secs); }
     if builds.is_empty() { out += "  no jit-build records\n"; }
     if incomplete > 0 { out += &format!("  {incomplete} records missing arch/node/ended_ms\n"); }

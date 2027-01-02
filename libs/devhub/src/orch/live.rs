@@ -28,6 +28,7 @@ use crate::cli::ask;
 use crate::lease::{CostClass, Kind, Priority, Src};
 use crate::proto::{wall_ms, Record, Sev};
 use crate::state::{JobPanic, Live, LivePatch};
+use makepad_compact_str::CompactStr;
 use makepad_remote::json_str;
 use makepad_strict_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -63,7 +64,7 @@ fn kept_by_build(x: &Live, built: Option<(u64, String)>, now: u64) -> Option<Str
 /// `x` kept by its app's builds ([`kept_by_build`]): `live list` says so, and once it is
 /// [`KEPT_SAID_MS`] past its idle end the master's log says it, with what builds.
 fn keep_for_build(ctx: &Ctx, x: &Live, r: &Running, what: &str, now: u64) {
-    let x = set(ctx, &x.id, |s| (s.kept_by, s.kept_ms) = (what.to_string(), now)).unwrap_or_else(|| x.clone());
+    let x = set(ctx, &x.id, |s| (s.kept_by, s.kept_ms) = (what.into(), now)).unwrap_or_else(|| x.clone());
     let past = now.saturating_sub(x.touched_ms.saturating_add(IDLE_MS));
     if past >= KEPT_SAID_MS && !r.kept_said.swap(true, std::sync::atomic::Ordering::SeqCst) {
         event(ctx, Sev::Warn, format!("live {} ({}) of lane {}: builds alone kept it {} past its idle end (no edit or call for {}); its tree builds `{what}` now; `devhub live release {}` ends it", x.id, x.app, x.lane, crate::state::ago(past), crate::state::ago(now.saturating_sub(x.touched_ms)), x.id), Some(&x));
@@ -115,14 +116,14 @@ static PERSON_SEEN: Mutex<Option<HashMap<String, (u64, Option<u64>)>>> = Mutex::
 /// most once every [`ACTIVITY_EVERY_MS`] per session.
 fn person_input_at(x: &Live, now: u64) -> Option<u64> {
     if x.pid == 0 { return None; }
-    if let Some(&(asked, at)) = PERSON_SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&x.id)) {
+    if let Some(&(asked, at)) = PERSON_SEEN.lock().unwrap().as_ref().and_then(|m| m.get(x.id.as_str())) {
         if now.saturating_sub(asked) < ACTIVITY_EVERY_MS { return at; }
     }
     let t = Instant::now();
     let at = inspect_until(&x.node, x.pid, "activity", &|| t.elapsed() > ACTIVITY_LOOK).ok().flatten()
         .and_then(|lines| lines.iter().find_map(|l| num(l, "idle_ms")))
         .map(|idle| now.saturating_sub(idle));
-    PERSON_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.clone(), (now, at));
+    PERSON_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.to_string(), (now, at));
     at
 }
 
@@ -192,7 +193,7 @@ fn note_save(ctx: &Ctx, id: &str, r: &Running) {
 pub fn app_routed(node: &str, spec: &str, service: &str, caller: &str) {
     if !a_lanes_call(service, caller) { return; }
     let Some(ctx) = super::ctx() else { return };
-    let ids: Vec<String> = ctx.store.read(|d| d.lives.iter().filter(|x| x.active() && names_app(x, node, spec)).map(|x| x.id.clone()).collect());
+    let ids: Vec<String> = ctx.store.read(|d| d.lives.iter().filter(|x| x.active() && names_app(x, node, spec)).map(|x| x.id.to_string()).collect());
     for id in ids {
         let _ = try_set(ctx, &id, |s| s.touched_ms = wall_ms());
         acted(ctx, &id, format!("`devhub inspect {node}/{spec}` ({service}, from {caller})"));
@@ -209,7 +210,7 @@ fn a_lanes_call(service: &str, caller: &str) -> bool {
 /// `node`/`spec` names the session's app: its box, and its JIT's pid, its package or the registry
 /// name it was started by.
 fn names_app(x: &Live, node: &str, spec: &str) -> bool {
-    x.node == node && ((x.pid > 0 && x.pid.to_string() == spec) || x.app == spec || makepad_app_registry::find(spec).is_some_and(|e| e.package == x.app))
+    x.node == node && ((x.pid > 0 && x.pid.to_string() == spec) || x.app == spec || makepad_app_registry::find(spec).is_some_and(|e| x.app == e.package))
 }
 
 /// How often live jobs are checked for a lane that is gone (a lease beat).
@@ -281,8 +282,8 @@ impl Drop for Waiting {
 impl Running {
     fn launched(held: Held, tree: PathBuf, x: &Live, first_call: bool) -> Self {
         Self {
-            id: x.id.clone(), node: held.node.clone(), lease: held.id.clone(), held, tree, fresh: true,
-            test: x.test, package: x.app.clone(), closure: Default::default(), pending: Default::default(),
+            id: x.id.to_string(), node: held.node.clone(), lease: held.id.clone(), held, tree, fresh: true,
+            test: x.test, package: x.app.to_string(), closure: Default::default(), pending: Default::default(),
             inflight: AtomicBool::new(true), calls: Default::default(), restart: Default::default(),
             resuming: AtomicBool::new(x.test && !first_call), recover_cut: Default::default(),
             resume_active: Default::default(), supersede: Default::default(), active_wait: Default::default(),
@@ -399,7 +400,7 @@ struct Parked {
 
 impl Parked {
     fn new(x: &Live) -> Arc<Self> {
-        Arc::new(Self { tree: x.tree.as_str().into(), package: x.app.clone(), test: x.test, closure: Mutex::new(None) })
+        Arc::new(Self { tree: x.tree.as_str().into(), package: x.app.to_string(), test: x.test, closure: Mutex::new(None) })
     }
 }
 
@@ -413,7 +414,7 @@ fn restore_parked(ctx: &Ctx) {
     let trees = ctx.store.read(|d| {
         let mut trees = BTreeSet::new();
         for x in d.lives.iter().filter(|x| x.state == "ended" && !x.resume_on_save.is_empty()) {
-            let entry = entries.entry(x.id.clone()).or_insert_with(|| Parked::new(x));
+            let entry = entries.entry(x.id.to_string()).or_insert_with(|| Parked::new(x));
             trees.insert(entry.tree.clone());
         }
         trees
@@ -618,7 +619,7 @@ fn checked(ctx: &Ctx, id: &str, calls: &Mutex<Calls>, caller: &str, refusal: &st
         if let Some(check) = consumed { calls.lock().unwrap().checks.push(check); }
         return Err(e);
     }
-    if let Some(lease) = released { free_lease(ctx, id, lease); }
+    if let Some(lease) = released { free_lease(ctx, id, lease.into()); }
     Ok(format!("{{\"held\":{}}}", json_str(&diagnostic)))
 }
 
@@ -941,7 +942,7 @@ pub fn park(ctx: &Ctx, leases: &[String], note: &str, resume_after: Option<&str>
             first
         };
         if let (true, Some(after)) = (first, resume_after) {
-            set(ctx, &id, |s| s.resume_after = after.to_string());
+            set(ctx, &id, |s| s.resume_after = after.into());
         }
         park_ready(ctx, &id, &r);
     }
@@ -1006,7 +1007,7 @@ fn resume_parked(ctx: &Arc<Ctx>) {
 
 /// Claims the sessions due to start again and publishes their starting state together.
 fn resume_due_claims(ctx: &Ctx) -> Vec<Claim> {
-    let waiting: Vec<String> = ctx.store.read(|d| d.lives.iter().filter(|x| x.state == "ended" && !x.resume_after.is_empty()).map(|x| x.resume_after.clone()).collect());
+    let waiting: Vec<String> = ctx.store.read(|d| d.lives.iter().filter(|x| x.state == "ended" && !x.resume_after.is_empty()).map(|x| x.resume_after.to_string()).collect());
     if waiting.is_empty() { return Vec::new(); }
     let open: std::collections::HashSet<String> = ctx.leases.view().into_iter().filter(|l| !matches!(l.state, crate::lease::sched::State::Ended(_))).map(|l| l.id).collect();
     if waiting.iter().all(|after| open.contains(after)) { return Vec::new(); }
@@ -1019,7 +1020,7 @@ fn resume_due_claims(ctx: &Ctx) -> Vec<Claim> {
         let mut refused = Vec::new();
         for i in 0..d.lives.len() {
             let x = &d.lives[i];
-            if x.state != "ended" || x.resume_after.is_empty() || open.contains(&x.resume_after) { continue; }
+            if x.state != "ended" || x.resume_after.is_empty() || open.contains(x.resume_after.as_str()) { continue; }
             let after = x.resume_after.clone();
             let members = if x.set.is_empty() { vec![i] } else {
                 d.lives.iter().enumerate().filter(|(_, o)| o.set == x.set && o.lane == x.lane && o.resume_after == after).map(|(i, _)| i).collect()
@@ -1350,11 +1351,11 @@ fn resume_on_save(ctx: &Ctx, id: &str, entry: &Arc<Parked>, path: &str) {
         match changed {
             Ok(Some((x, members))) => {
                 let mut entries = PARKED.lock().unwrap();
-                for member in members { entries.remove(&member); }
+                for member in members { entries.remove(member.as_str()); }
                 drop(entries);
                 drop(batch);
                 let after = &x.resume_on_save;
-                let when = if ctx.leases.view().iter().any(|l| l.id == *after && !matches!(l.state, crate::lease::sched::State::Ended(_))) {
+                let when = if ctx.leases.view().iter().any(|l| *after == l.id && !matches!(l.state, crate::lease::sched::State::Ended(_))) {
                     format!("once timed {after} ends")
                 } else { "now".into() };
                 let set = if x.set.is_empty() { String::new() } else { format!(", and its set {} starts again", x.set) };
@@ -1418,7 +1419,7 @@ fn try_set(ctx: &Ctx, id: &str, f: impl FnOnce(&mut Live)) -> Result<Option<Live
 /// for over an hour (W12708, 11-18).
 fn say_in_log(x: &Live, was: &str) {
     if x.state == was || x.state == "running" || x.note.is_empty() || x.log.is_empty() { return; }
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&x.log) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(x.log.as_str()) {
         use std::io::Write;
         let _ = writeln!(f, "[devhub] {} {}: {}", x.id, x.state, x.note);
     }
@@ -1596,7 +1597,7 @@ fn held_app(live: &[String], inputs: &[String]) -> bool {
 /// (W15724, 11-21).
 fn held_relaunch(ctx: &Ctx, id: &str, x: &Live, r: &Running, p: LivePatch, count: usize) {
     if r.relaunch_waits.load(std::sync::atomic::Ordering::SeqCst) { return; }
-    let log_from = std::fs::metadata(&x.log).map_or(0, |m| m.len());
+    let log_from = std::fs::metadata(x.log.as_str()).map_or(0, |m| m.len());
     let said = inspect(&x.node, x.pid, "session relaunch").and_then(|lines| {
         if lines.iter().any(|l| l.contains("\"relaunch\":\"queued\"")) { follow_relaunch(ctx, id, x, p, lines, log_from, None) } else { Err(lines.join(" ")) }
     });
@@ -1785,7 +1786,7 @@ pub fn start(ctx: Arc<Ctx>) {
 /// outlived its release, 11-15.)
 fn restarted_to_launch(ctx: &Ctx) -> Vec<(Live, bool, Claim)> {
     let open: std::collections::HashSet<String> = ctx.leases.view().into_iter().filter(|l| !matches!(l.state, crate::lease::sched::State::Ended(_))).map(|l| l.id).collect();
-    let (active, leaked): (Vec<Live>, Vec<Live>) = ctx.store.read(|d| d.lives.iter().filter(|x| x.active() || open.contains(&x.lease)).cloned().partition(|x| x.active()));
+    let (active, leaked): (Vec<Live>, Vec<Live>) = ctx.store.read(|d| d.lives.iter().filter(|x| x.active() || open.contains(x.lease.as_str())).cloned().partition(|x| x.active()));
     for x in leaked.iter().filter(|x| claimed_by(&x.id).is_none() && !active.iter().any(|a| a.lease == x.lease)) {
         if ctx.leases.release_live(&x.lease) {
             event(ctx, Sev::Warn, format!("live {} ({}): {} ({}), but its lease {} ran on: freed", x.id, x.app, x.state, x.note, x.lease), Some(x));
@@ -1793,9 +1794,9 @@ fn restarted_to_launch(ctx: &Ctx) -> Vec<(Live, bool, Claim)> {
     }
     let mut on = Vec::new();
     let now = wall_ms();
-    let joins: std::collections::HashSet<String> = active.iter().map(|x| x.joins.clone()).collect();
+    let joins: std::collections::HashSet<String> = active.iter().map(|x| x.joins.to_string()).collect();
     for x in active {
-        if open.contains(&x.lease) {
+        if open.contains(x.lease.as_str()) {
             if let Some(claim) = try_claim_or_warn(ctx, &x.id, LaunchPath::Reattach) {
                 on.push((x, true, claim));
             }
@@ -1807,7 +1808,7 @@ fn restarted_to_launch(ctx: &Ctx) -> Vec<(Live, bool, Claim)> {
                 warn_duplicate(ctx, &x.id, LaunchPath::Restarted, owner);
                 continue;
             }
-            if left_long(&x, now) && !joins.contains(&x.id) {
+            if left_long(&x, now) && !joins.contains(x.id.as_str()) {
                 let note = format!("ended {} min after its starter's call went, with no call or save since: the master's restart did not place it again; the lane's next call starts it again", LEFT_MS / 60_000);
                 event(ctx, Sev::Info, format!("live {} ({}) of lane {}: {note}", x.id, x.app, x.lane), Some(&x));
                 let _ = release(ctx, &x.id, &note);
@@ -1877,7 +1878,7 @@ fn release(ctx: &Ctx, id: &str, note: &str) -> Result<String, String> {
         settle_open_patch(s, wall_ms(), progress.as_ref());
     })?;
     PARKED.lock().unwrap().remove(id);
-    Ok(free_lease(ctx, id, x.lease))
+    Ok(free_lease(ctx, id, x.lease.into()))
 }
 
 fn free_lease(ctx: &Ctx, id: &str, lease: String) -> String {
@@ -1948,11 +1949,11 @@ pub(super) fn test_follow(x: &Live, calls: usize) -> impl Drop {
         fn drop(&mut self) { RUNNING.lock().unwrap().as_mut().map(|m| m.remove(&self.0)); }
     }
     // (a held lease of no id: its drop asks no master for anything)
-    let r = Running { lease: x.lease.clone(), ..Running::launched(Held::attach("", ""), x.tree.as_str().into(), x, false) };
+    let r = Running { lease: x.lease.to_string(), ..Running::launched(Held::attach("", ""), x.tree.as_str().into(), x, false) };
     r.inflight.store(false, SeqCst);
     r.calls.lock().unwrap().count = calls;
-    RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.clone(), Arc::new(r));
-    Followed(x.id.clone())
+    RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.to_string(), Arc::new(r));
+    Followed(x.id.to_string())
 }
 
 /// No live job outlives its lane: one whose worktree is gone, or whose pinned commit no longer
@@ -1961,7 +1962,7 @@ fn release_orphans(ctx: &Ctx) {
     let mut pass = crate::gitread::Pass::default();
     let lives: Vec<Live> = ctx.store.read(|d| d.lives.iter().filter(|x| x.active()).cloned().collect());
     for x in lives.into_iter().filter(|x| !x.tree.is_empty()) {
-        let why = if !Path::new(&x.tree).join(".git").exists() {
+        let why = if !Path::new(x.tree.as_str()).join(".git").exists() {
             format!("its worktree {} is gone", x.tree)
         } else if let Some(sha) = crate::lease::Pin::of_rev(&x.rev).map(|p| p.makepad).filter(|sha| crate::gitread::lacks_commit(&ctx.repo, sha)) {
             format!("its commit {} no longer resolves", super::short(&sha))
@@ -2005,7 +2006,7 @@ pub(super) fn lane_landed(ctx: &Ctx, x: &Live, pass: &mut crate::gitread::Pass) 
     if busy(x) || lives.iter().any(busy) || busy_job { return None; }
     let leases: Vec<_> = lives.iter().map(|l| l.lease.as_str()).chain(std::iter::once(x.lease.as_str())).collect();
     if !ctx.leases.lane_quiet(&x.lane, &leases, now, DONE_IDLE_MS) { return None; }
-    let tree = Path::new(&x.tree);
+    let tree = Path::new(x.tree.as_str());
     if recent(ctx.monitor.last_event_ms(tree)) { return None; }
     let head = pass.rev(tree, "HEAD")?;
     let base = crate::lease::Pin::of_rev(&x.rev).map(|p| p.makepad).unwrap_or_default();
@@ -2028,14 +2029,14 @@ const WATCH_S: u64 = 60;
 /// answer).
 fn no_verdict(answer: &Result<Vec<String>, String>, waited: Duration) -> String {
     if waited.as_secs() + 1 >= WATCH_S {
-        return format!("no patch event in {WATCH_S} s, and the JIT did not say where the edit is (its `live` gave no answer)");
+        return format!("no patch event in {WATCH_S} s, and Relax did not say where the edit is (its `live` gave no answer)");
     }
     let said = match answer {
         Err(e) => format!("error: {e}"),
         Ok(l) if l.is_empty() => "no answer (the link closed?)".to_string(),
         Ok(l) => format!("answer: {}", l.join(" | ")),
     };
-    format!("the JIT's watch came back after {} ms with no patch event ({})", waited.as_millis(), crate::proto::clean(&said, 300))
+    format!("Relax's watch came back after {} ms with no patch event ({})", waited.as_millis(), crate::proto::clean(&said, 300))
 }
 
 /// Where the JIT is with an edit whose watch ran out with no verdict ([`edit_state`]).
@@ -2352,7 +2353,7 @@ fn told_verdict(ctx: &Ctx, id: &str, x: &Live, r: &Running, p: &mut LivePatch, f
     p.outcome_ms = wall_ms();
     if told.is_empty() {
         p.outcome = "skipped".into();
-        p.reason = format!("{} read {}, and its JIT did not tell it of the change within {} s (a JIT from before resources, or its watcher holds the save): the app takes it in at its next read", x.app, files.join(", "), TOLD_WAIT.as_secs());
+        p.reason = format!("{} read {}, and its Relax Compiler did not tell it of the change within {} s (a Relax Compiler from before resources, or its watcher holds the save): the app takes it in at its next read", x.app, files.join(", "), TOLD_WAIT.as_secs());
     } else {
         p.outcome = "told".into();
         let mut said = Vec::new();
@@ -2431,7 +2432,7 @@ fn recover(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch, stop: bool) {
         p.outcome = "jit_error".into();
         p.verdict_ms = wall_ms();
         if set_test_patch(ctx, id, x, p).is_none() { return; }
-        set(ctx, id, |s| { s.state = "jit_error".into(); s.note = format!("JIT error, not your change: {}", p.jit_error); });
+        set(ctx, id, |s| { s.state = "jit_error".into(); s.note = format!("Relax error, not your change: {}", p.jit_error); });
     } else {
         p.retried = true;
         return restart_session(ctx, id, x, &r, p, stop);
@@ -2458,7 +2459,7 @@ fn restart_session_in(ctx: &Ctx, id: &str, x: &Live, r: &Running, p: &mut LivePa
         let _calls = r.calls.lock().unwrap();
         r.restart.store(true, SeqCst);
     }
-    event(ctx, Sev::Info, format!("live {id}: restarting its JIT warm on {}: {}", x.node, p.reason), Some(x));
+    event(ctx, Sev::Info, format!("live {id}: restarting its Relax Compiler warm on {}: {}", x.node, p.reason), Some(x));
     let stopped = stop_run_in(ctx, r, x, quit?);
     if let Err(e) = &stopped {
         // no restart comes: the edit's answer is that, and the session ends (its lease's end stops
@@ -2467,10 +2468,10 @@ fn restart_session_in(ctx: &Ctx, id: &str, x: &Live, r: &Running, p: &mut LivePa
         // under it as the restart began (its hung check, a cancel) took the JIT with it: that end
         // is the answer. It read "pid did not stop" for a pid already gone with its lease (W7372).
         let why = if super::leg::lease_held(ctx, &r.lease) {
-            format!("its JIT could not be restarted: pid {} did not stop ({e})", x.pid)
+            format!("its Relax Compiler could not be restarted: pid {} did not stop ({e})", x.pid)
         } else {
             let how = lease_end(ctx, &r.lease).map_or(String::new(), |h| format!(" ({h})"));
-            format!("its lease {} ended{how} as its JIT restarted, and pid {} stopped with it", r.lease, x.pid)
+            format!("its lease {} ended{how} as its Relax Compiler restarted, and pid {} stopped with it", r.lease, x.pid)
         };
         p.outcome = "failed".into();
         p.reason = format!("{why}: the session ends ({})", p.reason);
@@ -2501,7 +2502,7 @@ fn fresh_said(old: &Live, now: &Live, stopped: Stopped) -> Option<String> {
             Stopped::Killed => format!("did not exit within {} s of its quit, so it was stopped (its quit did not finish)", FRESH_QUIT.as_secs()),
             Stopped::Ended => "had ended already".into(),
         };
-        let home = if !now.home_dir.is_empty() { now.home_dir.clone() }
+        let home = if !now.home_dir.is_empty() { now.home_dir.to_string() }
             else if let Some((_, h)) = now.env.iter().find(|(k, _)| k == "MAKEPAD_TEST_HOME") { h.clone() }
             else { format!("{} (the box's own)", if now.box_home.is_empty() { "-" } else { &now.box_home }) };
         format!("live {}: pid {} {how}; pid {} runs on the same home {home}, lease {} kept", now.id, old.pid, now.pid, now.lease)
@@ -2562,7 +2563,7 @@ fn relaunch(ctx: &Ctx, id: &str, resend: bool, anyway: bool, fresh: bool) -> Res
             if let Some(done) = resend.then(|| relaunch_applied(id, x.pid, pending)).flatten() { return Ok(vec![done]); }
             // (an app that postponed a restart earlier in this run says nothing new to this one)
             let earlier = if anyway { None } else { postponed_before(&log_since(&x.log, x.run_log_start)) };
-            let log_from = std::fs::metadata(&x.log).map_or(0, |m| m.len());
+            let log_from = std::fs::metadata(x.log.as_str()).map_or(0, |m| m.len());
             let lines = inspect(&x.node, x.pid, if anyway { "session relaunch anyway=1" } else { "session relaunch" })?;
             // (followed also with no restart pending: the run after it may fail its check, and a
             // relaunch after a refused save answered only "queued", 11-21)
@@ -2579,7 +2580,7 @@ fn relaunch(ctx: &Ctx, id: &str, resend: bool, anyway: bool, fresh: bool) -> Res
             return fresh_up(ctx, id, &x, stopped);
         }
         restarting = true;
-        Ok(vec![format!("live {id}: relaunch queued through devhub; resolving the JIT for the current sources")])
+        Ok(vec![format!("live {id}: relaunch queued through devhub; resolving Relax for the current sources")])
     })();
     // On success the replacement's watcher releases shipping, as it does on the first start.
     if !restarting { finish_call(ctx, id, &r, true); }
@@ -2775,7 +2776,7 @@ fn stop_run_in(ctx: &Ctx, r: &Running, x: &Live, grace: Duration) -> Result<Stop
             }
         }
         let Some(now) = moved else { break };
-        event(ctx, Sev::Info, format!("live {}: its JIT restarted in place as its restart began (pid {pid}, now {now}): the run goes on, so pid {now} stops too", x.id), Some(x));
+        event(ctx, Sev::Info, format!("live {}: its Relax Compiler restarted in place as its restart began (pid {pid}, now {now}): the run goes on, so pid {now} stops too", x.id), Some(x));
         pid = now;
     }
     // The original run is still followed; only its recorded pid is stopped. (A lease that ended
@@ -2821,11 +2822,17 @@ fn restart_offered(log: &str) -> Option<String> {
     log.lines().find_map(|line| line.strip_prefix("relax live: ").and_then(|s| s.split_once(": a restart applies it; offered")).map(|(why, _)| crate::proto::clean(why, 300)))
 }
 
+/// What a run's line says its JIT is (nodes say "the JIT is", either is read).
+fn jit_is(line: &str) -> Option<&str> {
+    line.strip_prefix("devhub: Relax is ").or_else(|| line.strip_prefix("devhub: the JIT is "))
+}
+
 fn run_jit_key(log: &str) -> Option<String> {
     log.lines().find_map(|line| {
-        let key = line.strip_prefix("devhub: the JIT is this box's dev binary ")
-            .or_else(|| line.strip_prefix("devhub: the JIT is this lane's own build "))
-            .or_else(|| line.strip_prefix("devhub: the JIT is this box's binary ").and_then(|s| s.strip_suffix(", no cargo")))?;
+        let said = jit_is(line)?;
+        let key = said.strip_prefix("this box's dev binary ")
+            .or_else(|| said.strip_prefix("this lane's own build "))
+            .or_else(|| said.strip_prefix("this box's binary ").and_then(|s| s.strip_suffix(", no cargo")))?;
         (!key.is_empty() && !key.chars().any(char::is_whitespace)).then(|| key.to_string())
     })
 }
@@ -2849,9 +2856,9 @@ fn jit_restart(log: &str, pending: Option<&(String, String)>) -> JitRestart {
         // (a run that names no key, as a tree lease's "this box's binary built by its lease"
         // line does, is no repeat: only the same key or the offer again is)
         if why.is_some() || selected.as_deref() == Some(old.as_str()) {
-            return JitRestart::Terminal(format!("the current JIT {key} still says: {}: devhub's JIT key misses what changed (a devhub bug)", why.as_ref().unwrap_or(previous)));
+            return JitRestart::Terminal(format!("the current Relax build {key} still says: {}: devhub's Relax key misses what changed (a devhub bug)", why.as_ref().unwrap_or(previous)));
         }
-        let current = selected.map_or_else(|| "the current JIT".to_string(), |k| format!("the current JIT {k}"));
+        let current = selected.map_or_else(|| "the current Relax build".to_string(), |k| format!("the current Relax build {k}"));
         return JitRestart::Verdict(format!("restarted on {current}: {previous}"));
     }
     match why {
@@ -2925,7 +2932,7 @@ fn finish_tests(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch) {
                 return;
             }
             if let Some(t) = &mut p.tests {
-                t.warnings = round_warnings(&log, Path::new(&x.tree));
+                t.warnings = round_warnings(&log, Path::new(x.tree.as_str()));
                 p.output = failure_output(&log, &t.failures);
             }
             else if p.outcome == "refused" && !log.is_empty() { p.output = log; }
@@ -3002,7 +3009,7 @@ fn test_event(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, on: &str) ->
                     let Some(kind) = v.get("event").and_then(Value::as_str) else { continue };
                     if kind == "none" { continue; }
                     p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-                    p.cursor = event_cursor(&v);
+                    p.cursor = event_cursor(&v).into();
                     return Some(v);
                 }
                 if p.outcome != "hot-recovery" {
@@ -3014,7 +3021,7 @@ fn test_event(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, on: &str) ->
                     if watch_superseded(&r) { return None; }
                     let events: Vec<Value> = lines.iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).filter(|v| v.get("seq").is_some()).collect();
                     let reset = events.iter().filter_map(|v| v.get("seq").and_then(Value::as_u64)).max().is_some_and(|seq| seq < p.seq)
-                        || events.iter().any(|v| v.get("seq").and_then(Value::as_u64) == Some(p.seq) && !p.cursor.is_empty() && event_cursor(v) != p.cursor);
+                        || events.iter().any(|v| v.get("seq").and_then(Value::as_u64) == Some(p.seq) && !p.cursor.is_empty() && p.cursor != event_cursor(v));
                     if reset { p.seq = 0; p.cursor.clear(); }
                     // A run held before its watcher exists (its resolve failed: a crate
                     // substitution, a manifest) answers every watch "not a live session", and its
@@ -3023,7 +3030,7 @@ fn test_event(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, on: &str) ->
                     // had given in its first second (W25685, W25686, 11-27).
                     if let Some(v) = refused.then(|| queued_event(&events, on, p.seq)).flatten() {
                         p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-                        p.cursor = event_cursor(v);
+                        p.cursor = event_cursor(v).into();
                         return Some(v.clone());
                     }
                 }
@@ -3042,7 +3049,7 @@ fn test_event(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, on: &str) ->
 fn jit_miss(p: &mut LivePatch, taken: &[String]) -> Option<Vec<String>> {
     let t = p.tests.as_ref()?;
     let missed = untaken(t, taken)?;
-    p.reason = format!("the JIT did not take {}: its tests ran for {}", missed.join(", "), t.edit);
+    p.reason = format!("Relax did not take {}: its tests ran for {}", missed.join(", "), t.edit);
     p.tests = None;
     p.outcome = "jit_error".into();
     p.verdict_ms = wall_ms();
@@ -3130,7 +3137,7 @@ fn hot_event(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch, v: &Value) -> boo
         // recovery and verdict (jit_fault); a live session records it as a JIT error.
         Some("jiterror") if x.test => {
             let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
-            p.reason = format!("{} (JIT record {})", s("reason"), s("record"));
+            p.reason = format!("{} (Relax record {})", s("reason"), s("record"));
             p.outcome = "jit_fault".into();
         }
         Some("jiterror") => {
@@ -3144,7 +3151,7 @@ fn hot_event(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch, v: &Value) -> boo
         _ => return false,
     }
     p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-    p.cursor = event_cursor(v);
+    p.cursor = event_cursor(v).into();
     p.outcome_ms = wall_ms();
     if let Some(r) = running(id) { *r.fault.lock().unwrap() = None; }
     true
@@ -3167,7 +3174,7 @@ fn patch_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch) {
             found = Some(v);
             break;
         }
-        found.map(|v| vec![v.to_json()]).ok_or_else(|| "the test JIT's watch ended".to_string())
+        found.map(|v| vec![v.to_json()]).ok_or_else(|| "the test run's Relax watch ended".to_string())
     } else {
         let watch = format!("watch on=patchverified,patchrefused,patchreverted,patchfailed,patchrestarted,jiterror since={} timeout_s={WATCH_S}", p.seq);
         loop {
@@ -3179,7 +3186,7 @@ fn patch_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch) {
                 Ok(Some(lines)) if !lines.iter().any(|l| verdict_line(l)) => {
                     match edit_state(&inspect(&x.node, x.pid, "live"), p.patches_at_ship) {
                         Some(EditState::On(why)) => {
-                            event(ctx, Sev::Info, format!("live {id}: no verdict yet after {} s: the JIT is still on the edit ({why}); the watch goes on", asked.elapsed().as_secs()), Some(x));
+                            event(ctx, Sev::Info, format!("live {id}: no verdict yet after {} s: Relax is still on the edit ({why}); the watch goes on", asked.elapsed().as_secs()), Some(x));
                             continue;
                         }
                         state => { ran_out = state; break Ok(lines) }
@@ -3207,11 +3214,11 @@ fn patch_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch) {
     // the line that answers (any header line before it is skipped)
     let v = answer.as_ref().ok().and_then(|lines| lines.iter().filter_map(|line| makepad_strict_json::parse(line.as_bytes()).ok()).find(|v| v.get("event").is_some()));
     let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_json())).unwrap_or_default();
-    p.edit = s("edit");
+    p.edit = s("edit").into();
     p.group = v.as_ref().and_then(|v| v.get("group")).and_then(Value::as_u64);
     if let Some(v) = &v {
         p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-        p.cursor = event_cursor(v);
+        p.cursor = event_cursor(v).into();
     }
     p.outcome_ms = wall_ms();
     if !v.as_ref().is_some_and(|v| hot_event(ctx, id, x, p, v)) {
@@ -3246,11 +3253,11 @@ fn patch_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch) {
             _ if installed.is_some() => {
                 let (unverified, why) = installed.unwrap_or_default();
                 p.outcome = "patched".into();
-                p.reason = format!("installed: the JIT's patch count rose after the ship; its check has not reported yet ({unverified} patch group(s) run unverified){}", if why.is_empty() { String::new() } else { format!(": {why}") });
+                p.reason = format!("installed: Relax's patch count rose after the ship; its check has not reported yet ({unverified} patch group(s) run unverified){}", if why.is_empty() { String::new() } else { format!(": {why}") });
             }
             _ if matches!(ran_out, Some(EditState::Unchanged)) => {
                 p.outcome = "unchanged".into();
-                p.reason = "the edit changed nothing the JIT compiles: its watcher is done with it and installed no patch (a comment, or code no build of the app reaches)".into();
+                p.reason = "the edit changed nothing Relax compiles: its watcher is done with it and installed no patch (a comment, or code no build of the app reaches)".into();
             }
             _ => {
                 p.outcome = "none".into();
@@ -3273,7 +3280,7 @@ fn patch_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch) {
                 p.outcome = "patched".into();
                 p.reason.clear(); p.reason_ref = Default::default();
                 p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-                p.cursor = event_cursor(&v);
+                p.cursor = event_cursor(&v).into();
                 p.outcome_ms = wall_ms();
             }
         }
@@ -3388,7 +3395,7 @@ fn collect_test_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, mu
             if p.outcome == "jit_error" {
                 p.tests = None;
                 p.verdict_ms = wall_ms();
-                p.jit_error = ctx.store.event_seq("jit_error", Sev::Err, format!("live {id}: the tests did not compile under the JIT: {}", p.reason.lines().find(|l| jit_fault(l)).unwrap_or("")), None);
+                p.jit_error = ctx.store.event_seq("jit_error", Sev::Err, format!("live {id}: the tests did not compile under Relax: {}", p.reason.lines().find(|l| jit_fault(l)).unwrap_or("")), None);
             }
             return;
         }
@@ -3396,7 +3403,7 @@ fn collect_test_verdict(ctx: &Ctx, id: &str, x: &mut Live, p: &mut LivePatch, mu
         if v.get("reverted").is_some() { continue; }
         // nor is one whose patched code faulted, whatever its tests say (a thread no test waits for)
         if let Some(groups) = v.get("faulted") {
-            p.reason = format!("the patched code faulted (patch groups {}): the JIT undid it; no verdict on the saved source", groups.to_json());
+            p.reason = format!("the patched code faulted (patch groups {}): Relax undid it; no verdict on the saved source", groups.to_json());
             p.outcome = "jit_fault".into();
             return;
         }
@@ -3526,7 +3533,7 @@ fn taken_since(events: &[String], old: &LivePatch) -> bool {
     let events: Vec<Value> = events.iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).filter(|v| v.get("seq").is_some()).collect();
     let seq = |v: &Value| v.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let over = events.iter().map(seq).max().is_some_and(|m| m < old.seq)
-        || events.iter().any(|v| seq(v) == old.seq && !old.cursor.is_empty() && event_cursor(v) != old.cursor);
+        || events.iter().any(|v| seq(v) == old.seq && !old.cursor.is_empty() && old.cursor != event_cursor(v));
     over || events.iter().any(|v| seq(v) > old.seq && matches!(v.get("event").and_then(Value::as_str), Some("patchverified" | "patchrefused" | "patchreverted" | "patchfailed" | "patchrestarted" | "jiterror")))
 }
 
@@ -3712,7 +3719,7 @@ fn ship_edit(ctx: &Ctx, id: &str, r: &Running, files: Vec<String>, edit_ms: u64,
         p.patches_at_ship = live.ok().and_then(|l| l.iter().find_map(|l| num(l, "patches")));
         let cursor = events?.into_iter().filter(|l| num(l, "seq").is_some()).max_by_key(|l| num(l, "seq").unwrap_or(0)).unwrap_or_default();
         p.seq = num(&cursor, "seq").unwrap_or(0);
-        p.cursor = makepad_strict_json::parse(cursor.as_bytes()).ok().map(|v| event_cursor(&v)).unwrap_or_default();
+        p.cursor = makepad_strict_json::parse(cursor.as_bytes()).ok().map(|v| event_cursor(&v)).unwrap_or_default().into();
         steps.lap("cursor");
         p.log_start = if x.test { run_log(r, x.run_n, x.patch.as_ref().map_or(0, |p| p.log_end))?.end } else { 0 };
         set(ctx, id, |s| { s.patch = Some(p.clone()); if *used { s.touched_ms = s.touched_ms.max(wall_ms()); } });
@@ -3831,7 +3838,7 @@ fn ship_edit(ctx: &Ctx, id: &str, r: &Running, files: Vec<String>, edit_ms: u64,
         }).collect();
         // the worst of them is the edit's (one app, as a rule)
         let rank = |o: &str| match o { "patched" | "unchanged" => 0, "superseded" => 1, "restart" => 2, _ => 3 };
-        p.outcome = said.iter().map(|(o, _)| o.clone()).max_by_key(|o| rank(o)).unwrap_or_default();
+        p.outcome = said.iter().map(|(o, _)| o.clone()).max_by_key(|o| rank(o)).unwrap_or_default().into();
         p.reason = format!("{}; {} itself does not read {}", said.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("; "), x.app, p.files[0]);
         p.outcome_ms = wall_ms();
         let Some(current) = set_patch(ctx, id, &p) else { return room };
@@ -3960,7 +3967,7 @@ fn unapplied(ctx: &Ctx, x: &Live, p: &LivePatch) {
     use makepad_remote::hot::{Outcome, Record};
     let load = format!("hot.devhub.{}.{}.{}", x.id, x.run_n, p.edit_ms);
     let r = Record {
-        id: format!("{load}.1"), load, at_ms: wall_ms(), app: x.app.clone(), node: x.node.clone(), pid: x.pid,
+        id: format!("{load}.1"), load, at_ms: wall_ms(), app: x.app.to_string(), node: x.node.to_string(), pid: x.pid,
         outcome: Outcome::Refused, reason: format!("edit not applied: {}", p.reason), failure: String::new(),
         units: Vec::new(), logs: p.files.iter().map(|f| format!("edited: {f}")).collect(),
     };
@@ -4007,7 +4014,12 @@ fn startup_quiet_ms(log_quiet_ms: Option<u64>, started_ms: u64, now_ms: u64) -> 
 }
 
 /// What a session says while its process wrote output and none of it was a startup line.
-const NO_STARTUP_LINE: &str = "no startup line read from the JIT; if the lane's tree is older than the master's, merge the tip (`devhub lanes merge rc-";
+const NO_STARTUP_LINE: &str = "no startup line read from Relax; if the lane's tree is older than the master's, merge the tip (`devhub lanes merge rc-";
+
+/// Whether a session's note is [`NO_STARTUP_LINE`]'s (a note an older hub stored says "the JIT").
+fn says_no_startup(note: &str) -> bool {
+    note.starts_with(NO_STARTUP_LINE) || note.starts_with("no startup line read from the JIT; ")
+}
 
 /// Why a run that wrote output has no pid: the session's reason, when quiet since its start lasts
 /// past `bound_ms` (the previous test's measured time plus [`crate::state::STARTUP_MARGIN_MS`], the
@@ -4023,8 +4035,8 @@ fn no_startup_line(pid: u32, wrote: bool, building: bool, quiet_ms: Option<u64>,
 /// A run's output line as it says cargo starts and ends building its tree's JIT
 /// ([`crate::lease::JIT_BUILD_PENDING`], [`crate::lease::JIT_BUILT`]).
 fn jit_build_line(line: &str, building: &mut bool) {
-    if line.contains(crate::lease::JIT_BUILD_PENDING) { *building = true; }
-    else if line.contains(crate::lease::JIT_BUILT) { *building = false; }
+    if line.contains(crate::lease::JIT_BUILD_PENDING) || line.contains(crate::lease::RELAX_BUILD_PENDING) { *building = true; }
+    else if line.contains(crate::lease::JIT_BUILT) || line.contains(crate::lease::RELAX_BUILT) { *building = false; }
 }
 
 /// A pending test verdict failed for a run's missing startup line ([`no_startup_said`]), keeping
@@ -4039,7 +4051,7 @@ fn no_startup_failed(p: &mut LivePatch, why: String) {
 /// and a retry waits for it (W21875's retry was answered "no startup line" by the stored failure).
 /// Whether it withdrew such a failure.
 fn startup_read(s: &mut Live) -> bool {
-    if s.note.starts_with(NO_STARTUP_LINE) { s.note.clear(); }
+    if says_no_startup(&s.note) { s.note.clear(); }
     let Some(p) = s.patch.as_mut().filter(|p| p.startup_outcome.is_some()) else { return false };
     p.outcome = p.startup_outcome.take().unwrap_or_default();
     (p.tests, p.verdict_ms, p.reason_ref) = (None, 0, Default::default());
@@ -4051,7 +4063,7 @@ fn startup_read(s: &mut Live) -> bool {
 /// session's note (so every call and the client's phase say it), in the inbox, and, for a test
 /// session, as the failed answer of its call, which otherwise waits on a pid that never comes.
 fn no_startup_said(ctx: &Ctx, id: &str, started_ms: u64) {
-    let Some(x) = get(ctx, id).filter(|x| x.state == "running" && !x.note.starts_with(NO_STARTUP_LINE)) else { return };
+    let Some(x) = get(ctx, id).filter(|x| x.state == "running" && !says_no_startup(&x.note)) else { return };
     let bound = x.patch.as_ref().and_then(|p| p.tests.as_ref()).map_or(0, |t| t.ms.max(0.0) as u64).saturating_add(crate::state::STARTUP_MARGIN_MS);
     let now = wall_ms();
     let quiet = startup_quiet_ms(quiet_ms(&x, now), started_ms, now);
@@ -4161,7 +4173,7 @@ fn log_test_verdict(log: &str, p: &LivePatch, allow_group_zero: bool) -> Option<
 fn probe_cut_events(events: &[Value], live_lines: &[String], log_tail: &str, status: AppSaid, p: &LivePatch, allow_group_zero: bool) -> CutProbe {
     let seq = |v: &Value| v.get("seq").and_then(Value::as_u64);
     let reset = events.iter().filter_map(seq).max().is_some_and(|n| n < p.seq)
-        || events.iter().any(|v| seq(v) == Some(p.seq) && !p.cursor.is_empty() && event_cursor(v) != p.cursor);
+        || events.iter().any(|v| seq(v) == Some(p.seq) && !p.cursor.is_empty() && p.cursor != event_cursor(v));
     let since = if reset { 0 } else { p.seq };
     let mut newer: Vec<_> = events.iter().filter(|v| seq(v).is_some_and(|n| n > since)).collect();
     newer.sort_by_key(|v| seq(v));
@@ -4189,7 +4201,7 @@ fn probe_cut_events(events: &[Value], live_lines: &[String], log_tail: &str, sta
     }
     if let Some(verdict) = terminal_event { return CutProbe::Finished { patch, verdict }; }
     if let Some(t) = log_test_verdict(log_tail, p, allow_group_zero) { return CutProbe::FromLog(t); }
-    let no_socket = "the JIT's inspect socket could not be reached and its run log has no verdict";
+    let no_socket = "Relax's inspect socket could not be reached and its run log has no verdict";
     let lost = |why: &str| format!("verdict lost: {why}; {NEXT_CALL_RERUNS}");
     match status {
         // An initial run can answer inspect before it prints the first test round.
@@ -4199,17 +4211,17 @@ fn probe_cut_events(events: &[Value], live_lines: &[String], log_tail: &str, sta
             let reason = match exit.killed("live test run") {
                 Some(cause) => format!("{cause}; {NEXT_CALL_RERUNS}"),
                 None if live_lines.is_empty() => lost(no_socket),
-                None => lost("the JIT is idle with no matching verdict in its event queue or run log"),
+                None => lost("Relax is idle with no matching verdict in its event queue or run log"),
             };
             CutProbe::Lost(reason)
         }
         AppSaid::NoAnswer(why) => CutProbe::Unreachable(if live_lines.is_empty() { lost(no_socket) }
-            else { lost(&format!("the JIT's event queue has no matching verdict and its run status could not be read ({why})")) }),
+            else { lost(&format!("Relax's event queue has no matching verdict and its run status could not be read ({why})")) }),
     }
 }
 
 fn apply_cut_patch(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch, v: &Value) {
-    if let Some(edit) = v.get("edit") { p.edit = edit.as_str().map(str::to_string).unwrap_or_else(|| edit.to_json()); }
+    if let Some(edit) = v.get("edit") { p.edit = edit.as_str().map(str::to_string).unwrap_or_else(|| edit.to_json()).into(); }
     p.group = v.get("group").and_then(Value::as_u64).or(p.group);
     if !hot_event(ctx, id, x, p, v) {
         let (outcome, reason) = verified_outcome(Some(v));
@@ -4218,7 +4230,7 @@ fn apply_cut_patch(ctx: &Ctx, id: &str, x: &Live, p: &mut LivePatch, v: &Value) 
         p.reason_ref = Default::default();
         p.outcome_ms = wall_ms();
         p.seq = v.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-        p.cursor = event_cursor(v);
+        p.cursor = event_cursor(v).into();
     }
 }
 
@@ -4249,7 +4261,7 @@ fn recover_cut_verdict(ctx: &Ctx, id: &str, r: &Running, x: &mut Live, p: &mut L
                 }
             }
             p.seq = verdict.get("seq").and_then(Value::as_u64).unwrap_or(p.seq);
-            p.cursor = event_cursor(&verdict);
+            p.cursor = event_cursor(&verdict).into();
             let mut event = Some(verdict);
             collect_test_verdict(ctx, id, x, p, |_, _| event.take());
             if let Some(t) = &p.tests {
@@ -4332,7 +4344,7 @@ fn reason_text(p: &LivePatch) -> String {
 /// end with it ([`idle_now`]).
 fn take_back(ctx: &Ctx, x: &Live) -> Arc<Running> {
     let held = Held::attach(&x.lease, &x.node);
-    let tree = PathBuf::from(&x.tree);
+    let tree = PathBuf::from(x.tree.as_str());
     // an app's ships wait for its pid, as a started session's do (the run's watcher frees them):
     // one shipped before it found no app and dropped its files
     let r = Arc::new(Running { fresh: false, ..Running::launched(held, tree, x, false) });
@@ -4342,7 +4354,7 @@ fn take_back(ctx: &Ctx, x: &Live) -> Arc<Running> {
 
 fn reattach_claimed(ctx: &Arc<Ctx>, x: &Live, claim: Claim) {
     let r = take_back(ctx, x);
-    let len = std::fs::metadata(&x.log).map_or(0, |m| m.len());
+    let len = std::fs::metadata(x.log.as_str()).map_or(0, |m| m.len());
     // a run asked for and not noted is asked again under its name ([`rejoin`]): the node answers
     // from it, or from its JIT resolution going on, or starts it if it never got the ask
     let rejoined = rejoin(x);
@@ -4395,7 +4407,7 @@ fn reattach_claimed(ctx: &Arc<Ctx>, x: &Live, claim: Claim) {
         }
     }
     // no run of it on the node: the previous master's ask goes on under its name
-    let asked = (follow.is_none() && !x.ask.is_empty()).then(|| x.ask.clone());
+    let asked = (follow.is_none() && !x.ask.is_empty()).then(|| x.ask.to_string());
     let res = run_processes(ctx, &x.id, &r, follow, asked);
     finished(ctx, &x.id, &r, res);
     drop(claim);
@@ -4414,7 +4426,7 @@ fn lost_pid(x: &Live, follow: Option<(u64, u64)>) -> Option<(u32, u32)> {
     if x.pid != 0 && x.run_pid != 0 && x.run_pid != x.pid {
         return None;
     }
-    let mut log = BufReader::new(std::fs::File::open(&x.log).ok()?);
+    let mut log = BufReader::new(std::fs::File::open(x.log.as_str()).ok()?);
     log.seek(SeekFrom::Start(x.run_log_start)).ok()?;
     let mut pids = None;
     let mut line = Vec::new();
@@ -4432,7 +4444,7 @@ fn lost_pid(x: &Live, follow: Option<(u64, u64)>) -> Option<(u32, u32)> {
 fn building_in_log(x: &Live, follow: Option<(u64, u64)>) -> bool {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     if !follow.is_some_and(|(n, off)| n == x.run_n && off > 0) { return false; }
-    let Ok(file) = std::fs::File::open(&x.log) else { return false };
+    let Ok(file) = std::fs::File::open(x.log.as_str()) else { return false };
     let mut log = BufReader::new(file);
     if log.seek(SeekFrom::Start(x.run_log_start)).is_err() { return false; }
     let (mut building, mut line) = (false, Vec::new());
@@ -4502,7 +4514,7 @@ fn process_gone(ctx: &Ctx, id: &str, note: &str) {
 /// not running: a hung run says how long it has been silent ([`render`], the caller's status).
 pub(crate) fn quiet_ms(x: &Live, now: u64) -> Option<u64> {
     if x.state != "running" || x.log.is_empty() { return None; }
-    let at = std::fs::metadata(&x.log).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    let at = std::fs::metadata(x.log.as_str()).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
     Some(now.saturating_sub(at))
 }
 
@@ -4512,7 +4524,7 @@ fn finished(ctx: &Ctx, id: &str, r: &Running, res: Result<RunExit, String>) {
     // (in the master's own scheduler: a release it asks of itself refuses an active session's lease)
     ctx.leases.release_live(&r.lease);
     let jit_verdict = if matches!(&res, Ok(exit) if exit.code == i64::from(makepad_remote::hot::JIT_ERROR_EXIT)) {
-        get(ctx, id).and_then(|s| std::fs::read_to_string(s.log).ok())
+        get(ctx, id).and_then(|s| std::fs::read_to_string(s.log.as_str()).ok())
             .and_then(|text| makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &text)).map(|v| v.line())
     } else { None };
     let progress = end_progress(ctx, id);
@@ -4542,7 +4554,7 @@ fn partner_ask(ctx: &Ctx, joins: &str) -> Result<String, String> {
     let asked = ASKED.lock().unwrap().get(joins).cloned();
     let lease = ctx.store.read(|d| d.lives.iter().find(|j| j.id == joins && j.active()).map(|j| j.lease.clone()))
         .ok_or_else(|| format!("the session it joins ({joins}) ended before it got its box"))?;
-    Ok(asked.unwrap_or(lease))
+    Ok(asked.unwrap_or_else(|| lease.into()))
 }
 
 /// Return ownership to the caller if the OS cannot start the thread. It can then finish
@@ -4593,10 +4605,19 @@ fn try_run(ctx: &Arc<Ctx>, id: &str, first_call: bool, by: LaunchPath) -> bool {
 /// constructing that command, including for a direct `live start --test`.
 pub(super) fn select_live_source(x: &mut Live, pin: &crate::lease::Pin) -> Result<(), String> {
     let checkout = x.test && !crate::lease::sched::needs_checkout(&crate::lease::sched::parse_needs(&x.needs))
-        && crate::jit_misses::TestTrees::new(Path::new(&x.tree), pin).reason(&x.app)?.is_some();
+        && crate::jit_misses::TestTrees::new(Path::new(x.tree.as_str()), pin).reason(&x.app)?.is_some();
     let src = Src::parse(&x.src).unwrap_or(Src::Overlay);
     x.src = src.with_checkout(&mut x.needs, checkout)?.as_str().into();
     Ok(())
+}
+
+/// Why a live session runs in no MakepadOS domain: its sandbox, or its test target's own needs.
+fn process_only(x: &Live, rev: &str) -> Result<Option<String>, String> {
+    if x.offline { return Ok(Some("an offline run needs a sandbox of its own".into())); }
+    if !x.test { return Ok(None); }
+    let pin = crate::lease::Pin::of_rev(rev).ok_or("live: missing pin")?;
+    let package = crate::jit_misses::test_package_at(Path::new(x.tree.as_str()), &pin, &x.app)?;
+    Ok(package.process_only(&crate::jit_misses::selected_targets(&x.test_args)))
 }
 
 /// Places the live job, starts its app, runs until it ends.
@@ -4617,7 +4638,7 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         });
         if failed { event(ctx, Sev::Warn, format!("live {id} ({}) failed: {e}", x.as_ref().map_or("", |x| &x.app)), x.as_ref()); }
     };
-    let tree = PathBuf::from(&x.tree);
+    let tree = PathBuf::from(x.tree.as_str());
     // every file saved in the tree ships to the box: a person's checkout never
     if crate::lease::ship::is_main_checkout(&tree) {
         return fail(format!("{} is a main checkout, not a lane's worktree: live ships every saved file", tree.display()));
@@ -4643,22 +4664,27 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
+    let process = match process_only(&x, &rev) {
+        Ok(why) => why,
+        Err(e) => return fail(e),
+    };
     // A shadow run must inherit the checkout requirement of this pin.
-    set(ctx, id, |s| { s.rev = rev.clone(); s.src = x.src.clone(); s.needs = x.needs.clone(); });
+    set(ctx, id, |s| { s.rev = rev.as_str().into(); s.src = x.src.clone(); s.needs = x.needs.clone(); });
     // Overlays are keyed by lease lane: each target needs its own source state.
     let (kind, needs) = lease_kind(&x);
-    let spec = Spec { since_ms: None, lane: if x.test { format!("live-{id}") } else { x.lane.clone() }, agent: x.agent.clone(), kind, needs: needs.clone(), prio: crate::lease::sched::DEFAULT_PRIO, rev, repo_dir: x.tree.clone(), node: (!x.pin.is_empty()).then(|| x.pin.clone()) };
-    let argv: Vec<String> = ["cargo", "run", "--profile", "host", "-p", "makepad-run", "--bin", "makepad", "--", "run"].iter().map(|s| s.to_string()).chain(std::iter::once(x.app.clone())).collect();
+    let spec = Spec { since_ms: None, lane: if x.test { format!("live-{id}") } else { x.lane.to_string() }, agent: x.agent.to_string(), kind, needs: needs.clone(), prio: crate::lease::sched::DEFAULT_PRIO, rev, repo_dir: x.tree.to_string(), node: (!x.pin.is_empty()).then(|| x.pin.to_string()) };
+    let argv: Vec<String> = ["cargo", "run", "--profile", "host", "-p", "makepad-run", "--bin", "makepad", "--", "run"].iter().map(|s| s.to_string()).chain(std::iter::once(x.app.to_string())).collect();
     let src = Src::for_run(spec.kind, &argv, x.src == "tree", false);
     let configure = |r: &mut crate::lease::sched::Req, joined_lease: Option<String>| {
         r.run_options(src, CostClass::parse(&x.cost), x.est_min, &x.class, &argv);
-        r.set = (!x.set.is_empty()).then(|| x.set.clone());
+        r.live = true;
+        if let Some(why) = &process { r.needs_process(why.clone()); }
+        r.set = (!x.set.is_empty()).then(|| x.set.to_string());
         r.joins = joined_lease;
         r.cores = x.cores;
         r.ram_gb = x.ram_gb;
-        r.live = true;
         // (its lane's cap counts it, not its overlay's own lane's: [`Req::for_lane`])
-        if x.test { r.for_lane = Some(x.lane.clone()); }
+        if x.test { r.for_lane = Some(x.lane.to_string()); }
         r.priority = Priority::parse(&x.priority).unwrap_or(Priority::Interactive);
         r.loader = (!x.loader.is_empty()).then(|| x.loader.clone());
         // its box as a lease's flags place it: `--node` (or the box of the session it joins),
@@ -4725,7 +4751,7 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         let ship_started = wall_ms();
         let shipped = if !snap.is_empty() || src == Src::Overlay { super::job::ship_snap(ctx, &held, &snap).map(drop).map_err(|e| (format!("shipping {snap}"), e)) } else { Ok(()) };
         // its home's files go to the box once (by their hash) and the app gets its own copy
-        let shipped = shipped.and_then(|()| match home_archive(ctx, &x) {
+        let shipped = shipped.and_then(|()| match home_seed(ctx, &x) {
             Ok(None) => Ok(String::new()),
             Ok(Some(a)) => crate::lease::ship::send_home(held.client(), &held.node, &held.id, &a).map_err(|e| (format!("shipping its home {}", a.display()), e)),
             Err(e) => Err(("making its fresh home".to_string(), e)),
@@ -4777,15 +4803,15 @@ fn run_claimed(ctx: &Arc<Ctx>, claim: Claim, first_call: bool) {
         s.state = "running".into();
         // (a placement's "placed again" note says how it waited, not how it runs)
         s.note.clear();
-        s.lease = r.lease.clone();
-        s.node = r.node.clone();
+        s.lease = r.lease.as_str().into();
+        s.node = r.node.as_str().into();
         s.started_ms = wall_ms();
         // Launch use ages from the grant, even if shipping took a while. Preserve a later wait.
         s.touched_ms = s.touched_ms.max(grant.unwrap_or(ship_started));
-        s.log = log.to_string_lossy().into_owned();
+        s.log = log.to_string_lossy().into_owned().into();
         s.sources = sources;
-        s.home_dir = home_dir;
-        (s.work_dir, s.box_home) = (r.held.work.clone(), r.held.home.clone());
+        s.home_dir = home_dir.into();
+        (s.work_dir, s.box_home) = (r.held.work.as_str().into(), r.held.home.as_str().into());
         if s.test {
             s.patch = Some(LivePatch { files: s.sources.keys().cloned().collect(), edit_ms: ship_started, shipped_ms: s.started_ms, outcome: "initial".into(), ..Default::default() });
         }
@@ -4859,13 +4885,13 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
         // hub not yet rolled onto that code had none, and sessions there opened no endpoint).
         if !x.env.iter().any(|(k, _)| k == "MAKEPAD_REMOTE") { argv.push("MAKEPAD_REMOTE=1".into()); }
         argv.extend(hide.iter().chain(live).chain(&["cargo", "run", "--profile", "host", "-p", "makepad-run", "--bin", "makepad", "--"]).map(|s| s.to_string()));
-        argv.extend(if x.test { ["test", "--live", &x.app].into_iter().chain(crate::lease::JIT_TEST_PROFILE).map(String::from).collect() } else { vec!["run".into(), x.app.clone()] });
+        argv.extend(if x.test { ["test", "--live", &x.app].into_iter().chain(crate::lease::JIT_TEST_PROFILE).map(String::from).collect() } else { vec!["run".into(), x.app.to_string()] });
         argv.extend(x.test_args.iter().cloned());
-        let file = std::fs::OpenOptions::new().append(true).create(true).open(&x.log).map_err(|e| e.to_string())?;
+        let file = std::fs::OpenOptions::new().append(true).create(true).open(x.log.as_str()).map_err(|e| e.to_string())?;
         let log_start = file.metadata().map_err(|e| e.to_string())?.len();
         let pids = follow.filter(|_| x.pid > 0).map(|_| (x.pid, if x.run_pid > 0 { x.run_pid } else { x.pid }));
         let building = pids.is_none() && building_in_log(&x, follow);
-        let out = RunOut { file, buf: Vec::new(), pids, app: x.app.clone(), r: r.clone(), scan: Scan::default(), wrote: false, building, started_ms: None };
+        let out = RunOut { file, buf: Vec::new(), pids, app: x.app.to_string(), r: r.clone(), scan: Scan::default(), wrote: false, building, started_ms: None };
         let shared = Arc::new(Mutex::new(out));
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (c2, id2, s2, d2, r2) = (ctx.clone(), id.to_string(), shared.clone(), done.clone(), r.clone());
@@ -4929,7 +4955,7 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
             None => {
                 let ask = asked.take().unwrap_or_else(|| {
                     let ask = crate::proto::request_id();
-                    set(ctx, id, |s| { s.ask = ask.clone(); s.ask_after = s.run_n; });
+                    set(ctx, id, |s| { s.ask = ask.as_str().into(); s.ask_after = s.run_n; });
                     ask
                 });
                 r.held.run_live(&ask, &argv, x.offline, &mut Shared(shared), &mut |n| {
@@ -4980,7 +5006,7 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
                 }
             } else if !terminal(&p) {
                 if let Some(mut tests) = log_test_verdict(log, &p, allow_group_zero(&x, &p)) {
-                    tests.warnings = round_warnings(log, Path::new(&x.tree));
+                    tests.warnings = round_warnings(log, Path::new(x.tree.as_str()));
                     if let Some(w) = window.as_ref() { p.log_end = w.end; }
                     p.output = failure_output(log, &tests.failures);
                     p.tests = Some(tests);
@@ -5020,7 +5046,7 @@ pub fn on_record(ctx: &Ctx, r: &Record) {
         if let Some(r) = running(&x.id) { *r.fault.lock().unwrap() = Some(format!("{}: {}", f("location"), f("message"))); }
         return;
     }
-    let p = JobPanic { id: f("id"), pid: r.pid, message: f("message"), thread: f("thread"), location: f("location"), at_ms: wall_ms() };
+    let p = JobPanic { id: f("id").into(), pid: r.pid, message: f("message"), thread: f("thread").into(), location: f("location").into(), at_ms: wall_ms() };
     let x = set(ctx, &x.id, |s| {
         s.state = "paused".into();
         s.panic = Some(p.clone());
@@ -5327,7 +5353,7 @@ mod announce_tests {
         super::announce("makepad-remote: pid 41 app makepad-fab run 40 socket /t/a", "makepad-fab", &mut old_form);
         assert_eq!(old_form, None, "the old startup line names no pid");
         let why = super::no_startup_line(0, true, false, Some(200_000), 120_000, "fab").expect("quiet past its bound with output and no pid");
-        assert!(why.starts_with("no startup line read from the JIT") && why.contains("devhub lanes merge rc-fab"), "{why}");
+        assert!(why.starts_with("no startup line read from Relax") && why.contains("devhub lanes merge rc-fab"), "{why}");
         for (pid, wrote, quiet, what) in [(7, true, Some(200_000), "a pid was read"), (0, false, Some(200_000), "no output yet"), (0, true, Some(1_000), "still writing: compiling or booting"), (0, true, None, "not running")] {
             assert_eq!(super::no_startup_line(pid, wrote, false, quiet, 120_000, "fab"), None, "{what}");
         }
@@ -5339,20 +5365,25 @@ mod announce_tests {
             super::jit_build_line(line, &mut building);
             assert!(building, "cargo builds the JIT after {line:?}");
         }
-        assert_eq!(super::no_startup_line(0, true, building, Some(165_000), 120_000, "lamgap"), None, "a JIT build that outlasts the margin fails nothing");
+        assert_eq!(super::no_startup_line(0, true, building, Some(165_000), 120_000, "lamgap"), None, "a Relax build that outlasts the margin fails nothing");
         for line in ["    Finished `host` profile [optimized] target(s) in 2m 45s", "devhub: cargo built this tree's JIT in 166 s"] { super::jit_build_line(line, &mut building); }
         assert!(!building, "the build ended");
+        super::jit_build_line(&format!("L1 n1: {}", crate::lease::RELAX_BUILD_PENDING), &mut building);
+        assert!(building, "a node's build in the other word");
+        super::jit_build_line(&format!("{}166 s", crate::lease::RELAX_BUILT), &mut building);
+        assert!(!building, "a node's build in the other word ended");
+        assert!(super::says_no_startup(&why) && super::says_no_startup("no startup line read from the JIT; if the lane's tree") && !super::says_no_startup("paused"));
         assert!(super::no_startup_line(0, true, building, Some(120_000), 120_000, "lamgap").is_some(), "quiet past its bound after the build: said");
         // Before its lease's run starts the session waits for its JIT, whatever that takes and
         // whatever its pending lines say: a dev JIT's store build says itself only once the run
         // starts, and W22551 was failed at 2 min of its 192 s build (11-26)
         let start = Some(5_000);
-        assert_eq!(super::startup_due(None, true, None, false), None, "its run not started: its JIT is still resolved or built");
+        assert_eq!(super::startup_due(None, true, None, false), None, "its run not started: its Relax Compiler is still resolved or built");
         assert_eq!(super::startup_due(None, true, start, false), start, "started, with output and no pid: its silence counts");
-        assert!(super::startup_due(Some((7, 7)), true, start, false).is_none() && super::startup_due(None, false, start, false).is_none() && super::startup_due(None, true, start, true).is_none(), "a pid read, no output yet, or a JIT build in its output");
+        assert!(super::startup_due(Some((7, 7)), true, start, false).is_none() && super::startup_due(None, false, start, false).is_none() && super::startup_due(None, true, start, true).is_none(), "a pid read, no output yet, or a Relax build in its output");
         let now = 400_000;
         for (log_quiet, run_age, said, why) in [
-            (131_000, 0, false, "W29877: the run just started after its dev JIT build"),
+            (131_000, 0, false, "W29877: the run just started after its dev Relax build"),
             (131_000, 125_000, true, "the run itself has been quiet past the bound"),
             (10_000, 300_000, false, "a recent log write resets the quiet"),
         ] {
@@ -5463,7 +5494,7 @@ mod verdict_recovery_tests {
             x.log = self.0.home.join("run.log").to_str().unwrap().into();
             let first = format!("running 3 tests\ntest a::one ... ok\ntest a::two - should panic ... ok <0.012s>\ntest {missing} ... ok\ntest result: ok. 3 passed\ntestverdict group=0 ran=3 passed=3 failed=0 ms={ms}\n");
             x.run_log_start = first.len() as u64;
-            fs::write(&x.log, format!("{first}relax live: restarting (changes)\nrunning 3 tests\ntest a::one ... ok\nrunning 1 test\ntest a::two - should panic ... FAILED <0.123s>\n")).unwrap();
+            fs::write(x.log.as_str(), format!("{first}relax live: restarting (changes)\nrunning 3 tests\ntest a::one ... ok\nrunning 1 test\ntest a::two - should panic ... FAILED <0.123s>\n")).unwrap();
             x
         }
     }
@@ -5496,7 +5527,7 @@ mod verdict_recovery_tests {
     #[test]
     fn warm_restart_blocks_supersede_and_keeps_inflight_until_replacement_starts() {
         let f = Fixture::new("restart-race-a");
-        let x = f.save(Live { lease: "L-vr-ra".into(), tree: f.0.home.to_string_lossy().into_owned(), ..session("WVRRestartA") });
+        let x = f.save(Live { lease: "L-vr-ra".into(), tree: f.0.home.to_string_lossy().into_owned().into(), ..session("WVRRestartA") });
         let r = take_back(&f.0, &x);
         let _remove = RemoveRunning(&x.id);
         let caller = Waiting::on(r.clone());
@@ -5548,7 +5579,7 @@ mod verdict_recovery_tests {
     #[test]
     fn restart_clears_stale_supersede_so_replacement_resume_tests_does_not_abort() {
         let f = Fixture::new("restart-race-b");
-        let x = f.save(Live { lease: "L-vr-rb".into(), tree: f.0.home.to_string_lossy().into_owned(), ..session("WVRRestartB") });
+        let x = f.save(Live { lease: "L-vr-rb".into(), tree: f.0.home.to_string_lossy().into_owned().into(), ..session("WVRRestartB") });
         let r = take_back(&f.0, &x);
         let _remove = RemoveRunning(&x.id);
         assert!(try_supersede_orphan(&r, true, false));
@@ -5776,7 +5807,7 @@ mod verdict_recovery_tests {
             f.0.leases.test_sched(|s| {
                 s.restore(&format!(r#"{{"id":"{lease}","node":"node","granted_ms":1,"req":{}}}"#, req.to_json()), 1);
             });
-            f.save(Live { id: id.into(), lease: lease.into(), node: "node".into(), tree: f.0.home.to_string_lossy().into_owned(),
+            f.save(Live { id: id.into(), lease: lease.into(), node: "node".into(), tree: f.0.home.to_string_lossy().into_owned().into(),
                 state: "running".into(), touched_ms: 1, pid: 7, ..Default::default() })
         };
         let clocks = |x: &Live| {
@@ -5841,7 +5872,7 @@ mod verdict_recovery_tests {
             waiter.join().unwrap();
             (released, superseded, stayed)
         });
-        RUNNING.lock().unwrap().as_mut().unwrap().remove(&x.id);
+        RUNNING.lock().unwrap().as_mut().unwrap().remove(x.id.as_str());
         drop(caller);
         assert!(released, "the disconnected request releases its wait token during warm restart");
         assert!(superseded && stayed && r.inflight.load(SeqCst), "the request owns inflight until the watcher exits");
@@ -5911,8 +5942,8 @@ mod verdict_recovery_tests {
         assert!(matches!(probe_cut_events(&[], &[], "", AppSaid::NoAnswer("box away".into()), &p, true),
             CutProbe::Unreachable(why) if why.contains("inspect socket could not be reached")));
         for inspect in [&live[..], &[][..]] {
-            let plain = if inspect.is_empty() { "verdict lost: the JIT's inspect socket could not be reached and its run log has no verdict" }
-                else { "verdict lost: the JIT is idle with no matching verdict in its event queue or run log" };
+            let plain = if inspect.is_empty() { "verdict lost: Relax's inspect socket could not be reached and its run log has no verdict" }
+                else { "verdict lost: Relax is idle with no matching verdict in its event queue or run log" };
             for (code, output, reason) in [
                 (137, log, "live test run killed by signal 9 (SIGKILL)"),
                 (139, log, "live test run killed by signal 11 (SIGSEGV)"),
@@ -5987,7 +6018,7 @@ mod verdict_recovery_tests {
         x.tree = f.0.home.to_str().unwrap().into();
         let x = f.save(x);
         let r = take_back(&f.0, &x);
-        RUNNING.lock().unwrap().as_mut().unwrap().remove(&x.id);
+        RUNNING.lock().unwrap().as_mut().unwrap().remove(x.id.as_str());
         let caller = Waiting::on(r.clone());
         caller.bind_active();
         assert!(!try_supersede_orphan(&r, false, true) && !watch_superseded(&r), "a connected caller keeps its run");
@@ -6012,7 +6043,7 @@ mod verdict_recovery_tests {
         for end in ["release", "park", "finished"] {
             let mut x = base.clone();
             x.id.push_str(end);
-            x.lease = format!("L-vr-{end}");
+            x.lease = format!("L-vr-{end}").into();
             x.tree = f.0.home.to_str().unwrap().into();
             f.save(x.clone());
             match end {
@@ -6038,7 +6069,7 @@ mod verdict_recovery_tests {
         let mut x = f.rounds("WVRHistory", "a::three", "5000.0");
         x.state = "ended".into();
         x.note = "released".into();
-        x.patch.as_mut().unwrap().log_start = fs::metadata(&x.log).unwrap().len();
+        x.patch.as_mut().unwrap().log_start = fs::metadata(x.log.as_str()).unwrap().len();
         let shown = render(&x);
         assert!(!shown.contains("verdict pending"), "historical ended session: {shown}");
         assert!(shown.contains("verdict ended before its verdict (released; 2/3 finished: 1 passed, 1 failed; still running: a::three)"), "{shown}");
@@ -6068,7 +6099,7 @@ mod verdict_recovery_tests {
         let f = Fixture::new("threads");
         let mut x = session("WVRThreads");
         x.log = f.0.home.join("first.log").to_str().unwrap().into();
-        fs::write(&x.log, "running 4 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n").unwrap();
+        fs::write(x.log.as_str(), "running 4 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n").unwrap();
         let threads = parse_program_threads(&[
             r#"{"role":"jit","name":"worker"}"#.into(), r#"{"role":"program","name":"main"}"#.into(),
             r#"{"role":"program","name":"relax-watcher"}"#.into(),
@@ -6252,7 +6283,7 @@ mod dup_launch_tests {
         let (x, held, restarted) = &to_launch[0];
         assert_eq!(x.id, "WDUP-start");
         assert!(!held);
-        assert_eq!(restarted.id(), x.id);
+        assert_eq!(x.id, restarted.id());
         assert_eq!(claimed_by(restarted.id()), Some(LaunchPath::Restarted));
         let served = launch_rx.try_recv().unwrap();
         assert_eq!(served.id(), "W900201");
@@ -6303,7 +6334,7 @@ mod dup_launch_tests {
         park(ctx, &members.map(|(_, _, lease)| lease.to_string()), &note, None, Some(&timed));
         for (id, _, _) in members {
             let x = get(ctx, id).unwrap();
-            assert_eq!((x.state.as_str(), &x.resume_on_save), ("ended", &timed), "each parked member waits for a save");
+            assert_eq!((x.state.as_str(), x.resume_on_save.as_str()), ("ended", timed.as_str()), "each parked member waits for a save");
             assert_eq!(x.note, format!("{note}; idle: it starts again on its next save in its tree, or with `devhub live again {id}`"));
             RUNNING.lock().unwrap().as_mut().unwrap().remove(id);
         }
@@ -6315,11 +6346,11 @@ mod dup_launch_tests {
         // Rebuild the map exactly as at master startup, including the sessions that went
         // cold before the restart. A delivery captured before release or again must be harmless.
         let single = |id: &str, lane: &str, package: &str| Live { id: id.into(), lane: lane.into(), app: package.into(),
-            tree: tree.to_str().unwrap().into(), state: "ended".into(), resume_on_save: timed.clone(), ..Default::default() };
+            tree: tree.to_str().unwrap().into(), state: "ended".into(), resume_on_save: timed.as_str().into(), ..Default::default() };
         ctx.store.update(|d| d.lives.extend([
             single("WS-released", "walk", "root"), single("WS-again", "again", "root"),
             single("WS-clean", "clean", "root"), single("WS-missing", "walk", "missing"),
-            Live { resume_on_save: String::new(), resume_after: timed.clone(), ..single("WS-clean-due", "clean", "root") },
+            Live { resume_on_save: CompactStr::new(), resume_after: timed.as_str().into(), ..single("WS-clean-due", "clean", "root") },
         ])).unwrap();
         for (id, _, _) in members { PARKED.lock().unwrap().remove(id); }
         restore_parked(ctx);
@@ -6339,7 +6370,7 @@ mod dup_launch_tests {
         save("peer/src/lib.rs");
         for (id, _, _) in members {
             let x = get(ctx, id).unwrap();
-            assert_eq!((x.resume_on_save.as_str(), &x.resume_after, parked(id)), ("", &timed, false), "one peer-only edit queues both members");
+            assert_eq!((x.resume_on_save.as_str(), x.resume_after.as_str(), parked(id)), ("", timed.as_str(), false), "one peer-only edit queues both members");
         }
         let line = format!("live WS-peer (peer) of lane walk: a save of peer/src/lib.rs starts it again, and its set pair/2 starts again once timed {timed} ends");
         assert_eq!(f.events.lock().unwrap().iter().filter(|(sev, msg)| *sev == Sev::Info && *msg == line).count(), 1, "one set conversion notice");
@@ -6360,7 +6391,7 @@ mod dup_launch_tests {
         assert!(resume_due(ctx).is_empty());
 
         let held = Live { state: "running".into(), held: "compile refusal".into(), lease: "LS-held".into(),
-            resume_on_save: String::new(), ..single("WS-held", "walk", "absent") };
+            resume_on_save: CompactStr::new(), ..single("WS-held", "walk", "absent") };
         ctx.store.update(|d| d.lives.push(held.clone())).unwrap();
         let r = take_back(ctx, &held);
         let changed = queue_save(r.clone(), "root/Cargo.toml".into(), wall_ms(), Instant::now()).unwrap();
@@ -6368,7 +6399,7 @@ mod dup_launch_tests {
         let warning = "live WS-held: package absent is not in its tree's manifests: no save counts as its use";
         assert_eq!(f.events.lock().unwrap().iter().filter(|(sev, msg)| *sev == Sev::Warn && msg == warning).count(), 1, "a running session warns once too");
         r.inflight.store(false, SeqCst);
-        park(ctx, &[held.lease.clone()], &note, None, Some(&timed));
+        park(ctx, &[held.lease.to_string()], &note, None, Some(&timed));
         let x = get(ctx, &held.id).unwrap();
         assert_eq!(x.note, note, "a held refusal keeps the cold-start note");
         assert!(x.resume_on_save.is_empty() && !parked(&held.id), "a held session never waits for a save");
@@ -6381,7 +6412,7 @@ mod dup_launch_tests {
         let id = "WDUP-park";
         let timed = f.queue(Kind::Timed);
         f.ctx.leases.test_sched(|s| assert!(s.release(&timed, "released", 2)));
-        let parked = Live { id: id.into(), state: "ended".into(), resume_after: timed, ..Default::default() };
+        let parked = Live { id: id.into(), state: "ended".into(), resume_after: timed.into(), ..Default::default() };
         f.ctx.store.update(|d| d.lives.push(parked.clone())).unwrap();
         let first = Claim::acquire(id, LaunchPath::Serve).unwrap();
         assert!(resume_due_claims(&f.ctx).is_empty());
@@ -6471,7 +6502,7 @@ mod owner_tests {
         let refusal_event = r#"{"event":"patchrefused","seq":8,"reasons":["error: missing item"]}"#;
         let mut old_patch = held.patch.clone().unwrap();
         old_patch.seq = 8;
-        old_patch.cursor = event_cursor(&makepad_strict_json::parse(refusal_event.as_bytes()).unwrap());
+        old_patch.cursor = event_cursor(&makepad_strict_json::parse(refusal_event.as_bytes()).unwrap()).into();
         assert!(!taken_since(&[refusal_event.into()], &old_patch), "unchanged manifest and refusal cursor reuse the held answer");
         let answer = crate::state::live_from(&makepad_strict_json::parse(test_reply(&held, None, "again").as_bytes()).unwrap());
         assert_eq!((answer.test_code(), answer.held.as_str()), (1, "error: missing item"), "the unchanged call answers with the confirmed refusal");
@@ -6510,7 +6541,7 @@ mod owner_tests {
         // JIT fault among its errors a JIT error, a plain compile error a refusal. Nine sessions
         // waited out their box's idle end on a relax ICE and ended "no lease" (11-27).
         for (reason, outcome, code, says) in [
-            ("core.rs:761:5: internal compiler error while checking the borrows of f: MIR bug", "jit_error", 3, "JIT error, not your change: core.rs:761:5: internal compiler error"),
+            ("core.rs:761:5: internal compiler error while checking the borrows of f: MIR bug", "jit_error", 3, "Relax error, not your change: core.rs:761:5: internal compiler error"),
             ("error[E0425]: cannot find value `x`", "refused", 1, "cannot find value `x`"),
         ] {
             let mut watch = set(&ctx, &repaired.id, |s| *s = Live { held: String::new(), ..repaired.clone() }).unwrap();
@@ -6547,7 +6578,7 @@ mod owner_tests {
         assert!(running("WR1").is_none());
         let log = home.join("WR1.log");
         std::fs::write(&log, "app line\n").unwrap();
-        ctx.store.update(|d| d.lives.iter_mut().find(|x| x.id == "WR1").unwrap().log = log.to_string_lossy().into_owned()).unwrap();
+        ctx.store.update(|d| d.lives.iter_mut().find(|x| x.id == "WR1").unwrap().log = log.to_string_lossy().into_owned().into()).unwrap();
         let reply = serve(&ctx, "live release WR1").unwrap();
         assert_eq!(field(&reply, "lease"), "its lease L1 freed", "{reply}");
         assert!(!open("L1"), "the session's release frees the lease its record names");
@@ -6588,21 +6619,21 @@ mod owner_tests {
         assert_eq!(park_note("parked for timed L9 (bench)", Some(&get(&ctx, "WT3").unwrap()), true, at), format!("parked for timed L9 (bench); {RESTARTS_BY_ITSELF}"), "with no act, the line as before");
         assert_eq!(park_note("parked for L9 (test of x): ..", Some(&wt2), false, at), "parked for L9 (test of x): ..", "an idle park says no act");
         ctx.store.update(|d| d.lives.retain(|x| !x.id.starts_with("WT"))).unwrap();
-        // an app session's home: fresh by default (an empty archive), the box's own by name, its
-        // `--home` archive, the harness's own for a test session or an --env test home (a lane's
+        // an app session's home: fresh by default (from an empty folder), the box's own by name, its
+        // `--home` path, the harness's own for a test session or an --env test home (a lane's
         // Town signed a name into a box's own Town home, 11-27)
         let app = Live { id: "WH1".into(), app: "makepad-app-x".into(), ..Default::default() };
-        let fresh = home_archive(&ctx, &app).unwrap().expect("an app session without --home gets a fresh home");
-        assert_eq!(std::fs::read(&fresh).unwrap(), vec![0u8; 10240], "the fresh home's seed is an empty tar archive");
-        assert_eq!(home_archive(&ctx, &app).unwrap(), Some(fresh), "the seed is made once and kept");
+        let fresh = home_seed(&ctx, &app).unwrap().expect("an app session without --home gets a fresh home");
+        assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0, "the fresh home's seed is an empty folder");
+        assert_eq!(home_seed(&ctx, &app).unwrap(), Some(fresh), "the seed is made once and kept");
         for (x, why) in [
             (Live { home: BOX_HOME.into(), ..app.clone() }, "--home box runs on the box's own home"),
             (Live { test: true, ..app.clone() }, "a test session's harness gives each app its own home"),
             (Live { env: vec![("MAKEPAD_TEST_HOME".into(), "/x".into())], ..app.clone() }, "an --env test home is the session's own choice"),
         ] {
-            assert_eq!(home_archive(&ctx, &x).unwrap(), None, "{why}");
+            assert_eq!(home_seed(&ctx, &x).unwrap(), None, "{why}");
         }
-        assert_eq!(home_archive(&ctx, &Live { home: "/a/scan.tar".into(), ..app }).unwrap(), Some(PathBuf::from("/a/scan.tar")), "a --home archive seeds it");
+        assert_eq!(home_seed(&ctx, &Live { home: "/a/scan".into(), ..app }).unwrap(), Some(PathBuf::from("/a/scan")), "a --home path seeds it");
         assert!(serve(&ctx, "live release WR-gone").unwrap_err().contains("no live job WR-gone"), "a release names what is missing");
 
         // a release by a lease's id frees what it names; a running session's lease is refused
@@ -6615,7 +6646,7 @@ mod owner_tests {
         assert!(!open("L3") && open("L2") && open("L5"), "a release ends the one lease it names");
 
         // the master's start: square the sessions with the leases both ways
-        let on: Vec<(String, bool)> = restarted(&ctx).into_iter().map(|(x, held)| (x.id, held)).collect();
+        let on: Vec<(String, bool)> = restarted(&ctx).into_iter().map(|(x, held)| (x.id.to_string(), held)).collect();
         assert_eq!(on, [("WR2".to_string(), true), ("WR5".to_string(), false), ("WR6".to_string(), true)], "held sessions go on, a starting one is placed again");
         assert!(!open("L4") && open("L2") && open("L5"), "the ended session's lease is freed, the running ones' kept");
         let x = get(&ctx, "WR4").unwrap();
@@ -6623,7 +6654,7 @@ mod owner_tests {
         assert!(x.note.contains("its lease L6 had ended") && x.note.contains("devhub live again WR4"), "{}", x.note);
         let lines = |id: &str| said.lock().unwrap().iter().filter(|l| l.contains(&format!("live {id} "))).count();
         assert_eq!((lines("WR3"), lines("WR4")), (1, 1), "one line each: {:?}", said.lock().unwrap());
-        let again: Vec<String> = restarted(&ctx).into_iter().map(|(x, _)| x.id).collect();
+        let again: Vec<String> = restarted(&ctx).into_iter().map(|(x, _)| x.id.to_string()).collect();
         assert_eq!(again, ["WR2", "WR5", "WR6"], "a second start finds them squared");
         assert_eq!((lines("WR3"), lines("WR4")), (1, 1), "and says nothing more");
         let reply = serve(&ctx, "live release WR2").unwrap();
@@ -6646,14 +6677,14 @@ mod owner_tests {
         let manifest = tree.join("idle-app/Cargo.toml");
         let app_manifest = "[package]\nname = 'idle-app'\n[build-dependencies]\nshared = { path = '../shared' }\n[dev-dependencies]\ntest-only = { path = '../test-only' }\n";
         std::fs::write(&manifest, app_manifest).unwrap();
-        let on_box = |id: &str, lease: &str, touched_ms: u64| Live { app: "idle-app".into(), node: "idle-box".into(), tree: tree.to_string_lossy().into_owned(), touched_ms, ..live(id, lease, "running") };
+        let on_box = |id: &str, lease: &str, touched_ms: u64| Live { app: "idle-app".into(), node: "idle-box".into(), tree: tree.to_string_lossy().into_owned().into(), touched_ms, ..live(id, lease, "running") };
         let quiet = on_box("WR11", "L21", now - 30 * min);
         let called = on_box("WR12", "L22", now - 2 * min);
         let saving = Live { test: true, ..on_box("WR13", "L23", now - 30 * min) };
         let watched = Live { visible: true, ..on_box("WR14", "L24", now - 30 * min) };
         let left = Live { app: "idle-app".into(), left_ms: now - 20 * min, touched_ms: now - 30 * min, ..live("WR15", "", "starting") };
         ctx.store.update(|d| d.lives.extend([quiet.clone(), called.clone(), saving.clone(), watched.clone(), left])).unwrap();
-        let ours: Vec<(String, bool)> = restarted(&ctx).into_iter().filter(|(x, _)| x.app == "idle-app").map(|(x, held)| (x.id, held)).collect();
+        let ours: Vec<(String, bool)> = restarted(&ctx).into_iter().filter(|(x, _)| x.app == "idle-app").map(|(x, held)| (x.id.to_string(), held)).collect();
         assert_eq!(ours, [("WR11".to_string(), true), ("WR12".to_string(), true), ("WR13".to_string(), true), ("WR14".to_string(), true)], "the held ones go on");
         let x = get(&ctx, "WR15").unwrap();
         assert!(x.state == "ended" && x.note.contains("starter's call went") && x.note.contains("did not place it again"), "a queued session whose starter left ends, not placed again: {x:?}");
@@ -6715,7 +6746,7 @@ mod owner_tests {
         let wait_touch = touched("WR11");
         drop(ship);
         assert_eq!((touched("WR11"), last_use()), (wait_touch, Some(wait_end)), "the unrelated ship leaves both clocks alone");
-        ctx.leases.test_sched(|s| assert!(s.live_idle.contains(&quiet.lease), "the last operation returned the charge"));
+        ctx.leases.test_sched(|s| assert!(s.live_idle.contains(quiet.lease.as_str()), "the last operation returned the charge"));
         set(&ctx, "WR11", |s| s.touched_ms = quiet.touched_ms);
         let ship = start_ship("shared/src/lib.rs");
         assert!(ship.used, "the app's build dependency is relevant");
@@ -6769,7 +6800,7 @@ mod owner_tests {
         req.src = Src::Overlay;
         req.rev = Some(format!("work@{}", "a".repeat(40)));
         ctx.leases.test_sched(|s| { s.restore(&format!("{{\"id\":\"L31\",\"node\":\"ram-box\",\"req\":{}}}", req.to_json()), 1); });
-        let parked_hold = Live { id: "WR-park".into(), lease: "L31".into(), tree: home.to_string_lossy().into_owned(), src: req.src.as_str().into(), ..held.clone() };
+        let parked_hold = Live { id: "WR-park".into(), lease: "L31".into(), tree: home.to_string_lossy().into_owned().into(), src: req.src.as_str().into(), ..held.clone() };
         ctx.store.update(|d| d.lives.push(parked_hold.clone())).unwrap();
         ctx.leases.live_use(&parked_hold.lease, 1);
         ctx.leases.live_idle(&parked_hold.lease);
@@ -6780,7 +6811,7 @@ mod owner_tests {
             s.add_node("ram-box", "192.0.2.1", None);
             s.set_caps("ram-box", crate::lease::Caps {
                 cores: 16, ram_gb: 16.0, ram_avail_gb: 16.0, disk_free_gb: 100.0, role: Some(crate::lease::Role::Pool),
-                features: crate::lease::FEATURES.iter().map(|f| f.to_string()).collect(), ..Default::default()
+                features: crate::lease::FEATURES.iter().map(|&f| f.into()).collect(), ..Default::default()
             }, after_grace);
             s.beat("L31", after_grace);
             s.set_info("L31", r#"{"running":"makepad","held_mb":8192,"idle_s":30}"#, after_grace);
@@ -6807,7 +6838,7 @@ mod owner_tests {
         let reply = serve_with(&ctx, &request, &|line| notices.borrow_mut().push(line.to_string()), &|ctx, claim, first_call| {
             let id = claim.id();
             assert_eq!(*notices.borrow(), [format!("the held session WR-park was {note} at 01:01Z; this run started cold")], "the caller hears why before the new run starts");
-            assert!(first_call && id != parked.id, "the call starts a fresh session");
+            assert!(first_call && parked.id != id, "the call starts a fresh session");
             set(ctx, id, |s| {
                 s.state = "running".into();
                 s.patch = Some(LivePatch { outcome: "initial".into(), tests: Some(crate::state::LiveTests { ran: 1, passed: 1, ..Default::default() }), ..Default::default() });
@@ -6829,7 +6860,7 @@ mod owner_tests {
             d.lives.extend([Live { resume_on_save: "L-bench".into(), ..waiting("WH-save") }, Live { resume_after: "L-bench".into(), ..waiting("WH-after") }]);
             for i in 0..=crate::state::KEEP {
                 let lane = if i == 1 { "finished" } else { "continuing" };
-                d.lives.push(Live { id: format!("WH{i}"), lane: lane.into(), state: "ended".into(), held: held.held.clone(), ..Default::default() });
+                d.lives.push(Live { id: format!("WH{i}").into(), lane: lane.into(), state: "ended".into(), held: held.held.clone(), ..Default::default() });
             }
             d.lives.push(live("WR-plain", "", "ended"));
         }).unwrap();
@@ -6900,7 +6931,7 @@ mod owner_tests {
         assert!(!fresh.contains(&"res/notes.md".to_string()), "a file outside every package the tests never read keeps the verdict: {fresh:?}");
         assert!(fresh.contains(&"src/data.json".to_string()), "a file in a package that is no source runs them again, read or not: {fresh:?}");
         assert!(!fresh.contains(&"src/lib.rs".to_string()), "a source is patched, not run again: {fresh:?}");
-        assert_eq!(rerun(&[]), ["src/data.json"], "a JIT that names no reads keeps the verdict for every file outside the packages, as before");
+        assert_eq!(rerun(&[]), ["src/data.json"], "a Relax Compiler that names no reads keeps the verdict for every file outside the packages, as before");
     }
 
     /// Saves that wait for a restart are counted from the first; from the third the hint leads
@@ -6930,11 +6961,11 @@ mod owner_tests {
         let call = Live { test: true, pid: 41, patch: Some(LivePatch { edit_ms: t0, outcome: "restart".into(), ..Default::default() }), ..x };
         let quiet = |min: u64| Some(min * 60_000);
         assert_eq!(super::no_progress(&call, quiet(9), t0 + 9 * 60_000), None, "not past 10 min yet");
-        assert_eq!(super::no_progress(&call, quiet(102), t0 + 103 * 60_000).as_deref(), Some("no progress for 102 min through its JIT's restart: the edit saved at 13:49:00Z has no verdict, and its JIT (pid 41) has written nothing since 13:50:00Z"));
+        assert_eq!(super::no_progress(&call, quiet(102), t0 + 103 * 60_000).as_deref(), Some("no progress for 102 min through its Relax restart: the edit saved at 13:49:00Z has no verdict, and its Relax Compiler (pid 41) has written nothing since 13:50:00Z"));
         let verdict = Live { patch: Some(LivePatch { outcome: "refused".into(), ..call.patch.clone().unwrap() }), ..call.clone() };
         let building = Live { pid: 0, ..call.clone() };
         let app = Live { test: false, ..call.clone() };
-        assert!([verdict, building, app].iter().all(|x| super::no_progress(x, quiet(30), t0 + 30 * 60_000).is_none()), "an edit with its verdict, a run not started yet (its JIT builds: its phase says so) and an app session are none");
+        assert!([verdict, building, app].iter().all(|x| super::no_progress(x, quiet(30), t0 + 30 * 60_000).is_none()), "an edit with its verdict, a run not started yet (its Relax builds: its phase says so) and an app session are none");
     }
 
     /// A closed watch's verdict says the app's exit as its waiter kept it, and its log's last
@@ -7037,7 +7068,7 @@ mod owner_tests {
         let now = super::wall_ms();
         let f = std::fs::File::options().write(true).open(&log).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now - 284 * min)).unwrap();
-        let x = crate::state::Live { id: "W1".into(), state: "running".into(), log: log.to_string_lossy().into_owned(), ..Default::default() };
+        let x = crate::state::Live { id: "W1".into(), state: "running".into(), log: log.to_string_lossy().into_owned().into(), ..Default::default() };
         let quiet = super::quiet_ms(&x, now);
         assert!(quiet.is_some_and(|q| q >= 284 * min), "the run's silence is its log's age: {quiet:?}");
         assert!(!super::run_holds(true, 0, quiet), "a run silent 284 min that no call waits for is orphaned: its session ends");
@@ -7183,7 +7214,7 @@ mod owner_tests {
         assert_eq!(edit_state(&live(0, 4, 0), None), None, "no count at the ship: not known");
         assert_eq!(edit_state(&Err("pid 7 did not answer".into()), Some(3)), None, "no answer: its app gone?");
         let older = Ok(vec![r#"{"now_ms":1.0,"frames":40,"patches":3,"frame_patch":3,"restart_pending":0}"#.to_string()]);
-        assert_eq!(edit_state(&older, Some(3)), None, "a JIT that does not say editing");
+        assert_eq!(edit_state(&older, Some(3)), None, "a Relax Compiler that does not say editing");
         let p = LivePatch { outcome: "unchanged".into(), ..Default::default() };
         assert!(terminal(&p), "an edit that changed nothing compiled has its verdict");
     }
@@ -7196,7 +7227,7 @@ mod owner_tests {
         use crate::state::LivePatch;
         let ev = |kind: &str, seq: u64, group: u64| format!(r#"{{"event":"{kind}","seq":{seq},"pid":7,"app":"t","at_ms":1,"verified":true,"group":{group}}}"#);
         let verdict = ev("testverdict", 7, 3);
-        let old = LivePatch { seq: 7, cursor: super::event_cursor(&makepad_strict_json::parse(verdict.as_bytes()).unwrap()), ..Default::default() };
+        let old = LivePatch { seq: 7, cursor: super::event_cursor(&makepad_strict_json::parse(verdict.as_bytes()).unwrap()).into(), ..Default::default() };
         let taken = |events: &[String]| super::taken_since(events, &old);
         assert!(!taken(&[ev("patchverified", 6, 3), verdict.clone()]), "nothing after the verdict: it stands");
         assert!(!taken(&[verdict.clone(), ev("panic", 8, 0)]), "an event that changed no code: it stands");
@@ -7222,7 +7253,7 @@ mod owner_tests {
         assert_eq!(super::jit_miss(&mut p, &[file.clone()]), Some(vec![file.clone()]), "a folder-only verdict for the shipped file: a miss");
         assert!(p.tests.is_none() && p.outcome == "jit_error", "its tests are no verdict on the edit: {}", p.outcome);
         let said = crate::state::jit_error_verdict(&p);
-        assert!(said.starts_with("JIT error, not your change: the JIT did not take apps/x/src/canvas/draw.rs"), "the call's answer: {said}");
+        assert!(said.starts_with("Relax error, not your change: Relax did not take apps/x/src/canvas/draw.rs"), "the call's answer: {said}");
         let keeps = |t: LiveTests, taken: &[String]| {
             let mut p = LivePatch { tests: Some(t), outcome: "patched".into(), ..Default::default() };
             super::jit_miss(&mut p, taken).is_none() && p.tests.is_some() && p.outcome == "patched"
@@ -7230,7 +7261,7 @@ mod owner_tests {
         assert!(keeps(verdict(r#"["/box/dev/src/apps/x/src/canvas/draw.rs"]"#, false), &[file.clone()]), "a round that took the file: its verdict");
         assert!(keeps(verdict(r#"["/box/dev/src/apps/x/src/canvas"]"#, true), &[file.clone()]), "a restarted run loaded every source");
         assert!(keeps(verdict(r#""initial""#, false), &[file.clone()]), "the first run follows no edit");
-        assert!(keeps(folder, &[]), "a ship of nothing the JIT has as a source: not the JIT's to take");
+        assert!(keeps(folder, &[]), "a ship of nothing Relax has as a source: not Relax's to take");
         assert!(!keeps(verdict(r#"["/box/myapps/x/src/canvas/draw.rs"]"#, false), &[file]), "a path that only ends like the file names another file");
     }
 
@@ -7328,11 +7359,11 @@ mod owner_tests {
         let other = |lane: &str, app: &str, test_args: &[String]| super::answers(&x, lane, app, true, false, test_args, "", "", "", "", &[]);
         assert!(!other("lane-y", "pkg-x", &args) && !other("lane-x", "pkg-y", &args) && !other("lane-x", "pkg-x", &["--test".into(), "t".into()]), "another lane, package or target");
         // started with --node box-p, still waiting for it: a call that names none takes it, one that avoids box-p does not
-        let waiting = crate::state::Live { pin: "box-p".into(), node: String::new(), needs: String::new(), ..x.clone() };
+        let waiting = crate::state::Live { pin: "box-p".into(), node: Default::default(), needs: Default::default(), ..x.clone() };
         assert!(super::answers(&waiting, "lane-x", "pkg-x", true, false, &args, "", "", "", "", &[]));
         assert!(super::answers(&waiting, "lane-x", "pkg-x", true, false, &args, "", "box-p", "", "", &[]));
         assert!(!super::answers(&waiting, "lane-x", "pkg-x", true, false, &args, "", "", "box-p", "", &[]));
-        let unplaced = crate::state::Live { node: String::new(), avoid: "box-c".into(), ..x.clone() };
+        let unplaced = crate::state::Live { node: Default::default(), avoid: "box-c".into(), ..x.clone() };
         assert!(super::answers(&unplaced, "lane-x", "pkg-x", true, false, &args, "", "", "box-c", "", &[]), "not placed yet, it avoids the same");
         assert!(!super::answers(&unplaced, "lane-x", "pkg-x", true, false, &args, "", "", "box-d", "", &[]), "not placed yet: it could still land there");
         let app = crate::state::Live { test: false, test_args: Vec::new(), ..x.clone() };
@@ -7369,7 +7400,7 @@ mod owner_tests {
         assert_eq!(said, format!("live W9: replayed after a master restart, the verdict of its run that ended 13:17:01Z: {}", super::verdict(&p).trim_end()), "the replay says so, and when its run ended");
         let jit_error = LivePatch { outcome: "jit_error".into(), tests: None, reason: "the JIT crashed".into(), ..p.clone() };
         let held = Live { patch: Some(jit_error.clone()), ..running.clone() };
-        assert_eq!(super::verdict_said("W9", &held, &jit_error, Sev::Err, "JIT error".into()).0, Sev::Info, "a JIT error said again is a replay too");
+        assert_eq!(super::verdict_said("W9", &held, &jit_error, Sev::Err, "Relax error".into()).0, Sev::Info, "a Relax error said again is a replay too");
         let next = LivePatch { edit_ms: p.edit_ms + 1, verdict_ms: p.verdict_ms + 5_000, ..p.clone() };
         assert_eq!(super::verdict_said("W9", &held, &next, Sev::Warn, line.clone()), (Sev::Warn, line), "a later edit's verdict is new");
     }
@@ -7402,7 +7433,7 @@ mod owner_tests {
         // --anyway: devhub's relaunch too, sent as the JIT's anyway=1; never without it
         assert!(super::devhub_relaunch(&x, "session relaunch --anyway") && super::devhub_relaunch(&x, "session relaunch anyway=1"));
         assert_eq!((super::relaunch_anyway("session relaunch"), super::relaunch_anyway("session relaunch --anyway"), super::relaunch_anyway("session  relaunch anyway=1")), (Some(false), Some(true), Some(true)));
-        assert_eq!(super::relaunch_anyway("session relaunch process=1"), None, "a process=1 relaunch is its JIT's");
+        assert_eq!(super::relaunch_anyway("session relaunch process=1"), None, "a process=1 relaunch is its Relax Compiler's");
         assert_eq!(super::anyway_in_jit_words("session relaunch process=1 --anyway").as_deref(), Some("session relaunch process=1 anyway=1"), "one the JIT answers gets its words");
         assert_eq!(super::anyway_in_jit_words("session relaunch process=1"), None);
         assert_eq!(super::anyway_in_jit_words("ui find q=--anyway"), None, "only a relaunch's");
@@ -7421,7 +7452,7 @@ mod owner_tests {
         assert!(!super::rebuild_tests(&x, x.patch.as_ref().unwrap()), "a session pinned to a JIT keeps it");
         x.test = false;
         assert!(!super::devhub_relaunch(&x, "session relaunch"), "its relaunch goes to its host");
-        (x.test, x.loader) = (true, String::new());
+        (x.test, x.loader) = (true, Default::default());
         x.patch.as_mut().unwrap().reason = "type mismatch".into();
         assert!(!super::rebuild_tests(&x, x.patch.as_ref().unwrap()), "a source error is still a refusal");
         // the tree's proc macros are not those the JIT has built in: a JIT built from the tree runs
@@ -7445,7 +7476,7 @@ mod owner_tests {
         assert_eq!(super::fresh_said(&old, &up, super::Stopped::Quit(1_400)).as_deref(), Some("live W7: pid 41 quit and exited in 1.4 s; pid 57 runs on the same home /w/tmp/L1/app-home, lease L1 kept"), "a new pid on the same home and lease");
         let said = super::fresh_said(&old, &up, super::Stopped::Killed).unwrap();
         assert!(said.contains("pid 41 did not exit within 10 s of its quit, so it was stopped (its quit did not finish)"), "a quit that did not finish is said: {said}");
-        let env_home = crate::state::Live { home_dir: String::new(), env: vec![("MAKEPAD_TEST_HOME".into(), "/w/own".into())], ..up.clone() };
+        let env_home = crate::state::Live { home_dir: Default::default(), env: vec![("MAKEPAD_TEST_HOME".into(), "/w/own".into())], ..up.clone() };
         assert!(super::fresh_said(&old, &env_home, super::Stopped::Ended).unwrap().contains("pid 41 had ended already; pid 57 runs on the same home /w/own,"), "an --env home is the one it keeps");
     }
 
@@ -7471,18 +7502,21 @@ mod owner_tests {
         use crate::state::{Doc, Live, LivePatch};
         let why = "The JIT itself changed (makepad_hal) -- Restart to update";
         let offer = format!("relax live: {why}: a restart applies it; offered (Update ready on the JIT ring)\n");
-        let old = format!("devhub: the JIT is this box's dev binary K-old\n{offer}");
+        let old = format!("devhub: Relax is this box's dev binary K-old\n{offer}");
+        for line in ["this box's dev binary K", "this lane's own build K", "this box's binary K, no cargo"] {
+            assert_eq!((run_jit_key(&format!("devhub: Relax is {line}")), run_jit_key(&format!("devhub: the JIT is {line}"))), (Some("K".into()), Some("K".into())), "either word");
+        }
         let pending = match jit_restart(&old, None) {
             JitRestart::Restart(key, why) => Some((key, why)),
             other => panic!("the outdated JIT must give no verdict and request a restart: {other:?}"),
         };
         assert_eq!(pending, Some(("K-old".into(), why.into())), "the pending restart keeps the selected key and why");
-        let saved = Doc { lives: vec![Live { jit_restart: pending.clone(), ..Default::default() }], ..Default::default() };
+        let saved = Doc { lives: vec![Live { jit_restart: pending.clone(), ..Default::default() }].into(), ..Default::default() };
         let restored = Doc::from_value(&saved.to_value());
         let pending = restored.lives[0].jit_restart.as_ref();
         assert_eq!(pending, saved.lives[0].jit_restart.as_ref(), "a master restart keeps the pending JIT restart");
 
-        let current = "devhub: the JIT is this lane's own build K-new\n{\"group\":0,\"ran\":1,\"passed\":1,\"failed\":0,\"ms\":0}\n";
+        let current = "devhub: Relax is this lane's own build K-new\n{\"group\":0,\"ran\":1,\"passed\":1,\"failed\":0,\"ms\":0}\n";
         let prefix = match jit_restart(current, pending) {
             JitRestart::Verdict(line) => line,
             other => panic!("the replacement JIT must give the first verdict: {other:?}"),
@@ -7490,12 +7524,12 @@ mod owner_tests {
         let tests = current.lines().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).find_map(|v| crate::state::live_tests_from(&v));
         assert!(tests.is_some(), "the current run supplies the passing test result");
         let p = LivePatch { tests, jit_notice: format!("{prefix}\n"), ..Default::default() };
-        let first = format!("restarted on the current JIT K-new: {why}");
+        let first = format!("restarted on the current Relax build K-new: {why}");
         let out = verdict(&p);
         assert_eq!(out.lines().next(), Some(first.as_str()), "the first verdict starts with the current key and original why");
         assert_eq!(out.matches(&first).count(), 1, "the verdict says why it restarted exactly once");
         assert!(out.contains("verdict 1/1 passed, 0 failed"), "the verdict is the replacement's passing result: {out}");
-        let saved = Doc { lives: vec![Live { state: "running".into(), patch: Some(p), ..Default::default() }], ..Default::default() };
+        let saved = Doc { lives: vec![Live { state: "running".into(), patch: Some(p), ..Default::default() }].into(), ..Default::default() };
         let restored = Doc::from_value(&saved.to_value());
         assert_eq!(restored.lives[0].test_result(0.0).lines().next(), Some(first.as_str()), "the caller sees the same prefix after persistence");
         assert_eq!(jit_restart(current, None), JitRestart::Unchanged, "a consumed restart adds no notice to later verdicts");
@@ -7503,14 +7537,14 @@ mod owner_tests {
         for log in [&old, &old.replace("K-old", "K-new"), &current.replace("K-new", "K-old")] {
             let line = match jit_restart(log, pending) {
                 JitRestart::Terminal(line) => line,
-                other => panic!("the same key or a repeated offer must end in a JIT error without another restart: {other:?}"),
+                other => panic!("the same key or a repeated offer must end in a Relax error without another restart: {other:?}"),
             };
             let key = run_jit_key(log).unwrap();
-            assert_eq!(line, format!("the current JIT {key} still says: {why}: devhub's JIT key misses what changed (a devhub bug)"), "the terminal verdict identifies the key bug");
+            assert_eq!(line, format!("the current Relax build {key} still says: {why}: devhub's Relax key misses what changed (a devhub bug)"), "the terminal verdict identifies the key bug");
             let p = LivePatch { outcome: "jit_error".into(), reason: line.clone(), jit_notice: format!("{line}\n"), ..Default::default() };
             assert_eq!(verdict(&p).lines().next(), Some(line.as_str()), "the JIT error formatter exposes the diagnosis");
             let x = Live { state: "running".into(), patch: Some(p), ..Default::default() };
-            assert_eq!(x.test_code(), 3, "the terminal result is a JIT error, never a pass");
+            assert_eq!(x.test_code(), 3, "the terminal result is a Relax error, never a pass");
         }
         let other = "relax live: an include changed: a restart applies it; offered (Update ready on the JIT ring)\n";
         assert_eq!(jit_restart(other, None), JitRestart::Unchanged, "other restart offers keep their existing handling");
@@ -7580,7 +7614,7 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
     if x.pid == 0 {
         // (and why, when it starts again: what its app held is gone)
         let why = if x.note.is_empty() { String::new() } else { format!(": {}", x.note) };
-        return Err(format!("{id}: its JIT is not up yet{why} (live wait {id} frame)"));
+        return Err(format!("{id}: its Relax Compiler is not up yet{why} (live wait {id} frame)"));
     }
     try_set(ctx, id, |s| s.touched_ms = wall_ms())?;
     let t = Instant::now();
@@ -7608,7 +7642,7 @@ fn act(ctx: &Arc<Ctx>, id: &str, arg: &str, held: Option<&Call<'_>>) -> Result<S
             let domain = ctx.leases.reports(&x.node, "domain-runs");
             let mut lines = if domain {
                 let client = makepad_remote::Client::routed(&ctl(), &format!("{}:{pid}", x.node));
-                let dir = ctx.repo.join("local/screencap").join(&x.lane);
+                let dir = ctx.repo.join("local/screencap").join(x.lane.as_str());
                 capture_domain(&client, &dir, id, &words, &mut paths)?
             } else {
                 let mut argv = vec!["cargo", "run", "--profile", "host", "-q", "-p", "makepad-run", "--bin", "makepad", "--", "inspect", &pid];
@@ -7724,7 +7758,7 @@ fn frame_count(dir: &Path, id: &str) -> usize {
 /// Copies the frames a call drew ([`grab_files`]) off the lease's tmp dir into the lane's
 /// `local/screencap/<lane>/`, named as a look's frames are ([`frame_paths`]): their paths here.
 fn fetch_frames(ctx: &Ctx, x: &Live, lease: &str, files: &[(String, Option<(u64, u64)>)]) -> Result<Vec<PathBuf>, String> {
-    let dir = ctx.repo.join("local/screencap").join(&x.lane);
+    let dir = ctx.repo.join("local/screencap").join(x.lane.as_str());
     let had = frame_count(&dir, &x.id);
     let drawn: Vec<Option<(u64, u64)>> = files.iter().map(|(_, d)| *d).collect();
     let mut got = Vec::new();
@@ -7786,7 +7820,7 @@ fn touch_lane(ctx: &Ctx, x: &Live) {
         for o in d.lives.iter_mut().filter(|o| o.id != x.id && o.lane == x.lane && o.active()
             && ((!x.set.is_empty() && o.set == x.set) || o.joins == x.id || x.joins == o.id)) {
             o.touched_ms = o.touched_ms.max(now);
-            (o.last_act, o.last_act_ms) = (format!("its lane's wait on {}", x.id), now);
+            (o.last_act, o.last_act_ms) = (format!("its lane's wait on {}", x.id).into(), now);
         }
     });
 }
@@ -7794,6 +7828,7 @@ fn touch_lane(ctx: &Ctx, x: &Live) {
 /// What a lane did with a session, as its last act and when: what a park for timed work while it
 /// is in use says it interrupted ([`park`]), so a walk's owner sees why its run broke.
 fn acted(ctx: &Ctx, id: &str, what: String) {
+    let what = CompactStr::from(what);
     let now = wall_ms();
     let _ = try_set(ctx, id, |s| if s.active() { (s.last_act, s.last_act_ms) = (what, now); });
 }
@@ -7874,7 +7909,7 @@ fn unbuilt(x: &Live) -> Option<String> {
     let p = x.patch.as_ref().filter(|p| matches!(p.outcome.as_str(), "refused" | "compile_error"))?;
     let reason = if p.reason.is_empty() { p.reason_ref.read().unwrap_or_default() } else { p.reason.clone() };
     let first = |t: &str| t.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
-    let why = first(&reason).or_else(|| first(&p.edit)).unwrap_or_else(|| p.outcome.clone());
+    let why = first(&reason).or_else(|| first(&p.edit)).unwrap_or_else(|| p.outcome.to_string());
     Some(format!("{} draws no frame before its next save: its sources do not build: {}", x.id, crate::proto::clean(&why, 300)))
 }
 
@@ -7952,8 +7987,8 @@ fn joined_box(lives: &[Live], joins: &str, lane: &str, asked: &str, set: &str) -
     if !j.active() { return Err(format!("live: --joins {joins}: it {}{}; join the session that starts it again", j.state, if j.note.is_empty() { String::new() } else { format!(": {}", j.note) })); }
     if j.node.is_empty() && !set.is_empty() { return Ok(asked.into()); }
     if j.node.is_empty() { return Err(format!("live: --joins {joins}: it still waits for its box; join it once it runs there")); }
-    if !asked.is_empty() && asked != j.node { return Err(format!("live: --node {asked} and --joins {joins} name two boxes: {joins} runs on {}", j.node)); }
-    Ok(j.node.clone())
+    if !asked.is_empty() && j.node != asked { return Err(format!("live: --node {asked} and --joins {joins} name two boxes: {joins} runs on {}", j.node)); }
+    Ok(j.node.to_string())
 }
 
 /// Whether an active session joins `id` ([`Live::joins`]): `id` does not end idle meanwhile.
@@ -7974,7 +8009,7 @@ pub(crate) fn lease_kind(x: &Live) -> (Kind, String) {
         if !needs.iter().any(|(k, _)| k == "gui" || k == "display") { needs.push(("gui".to_string(), "1".to_string())); }
         needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
     } else {
-        x.needs.clone()
+        x.needs.to_string()
     };
     (if x.timed { Kind::Timed } else if x.visible { Kind::Screen } else { Kind::Test }, needs)
 }
@@ -8089,7 +8124,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
                 if test { return Err("live: --home box runs an app on its box's own home; a test's app has its harness's own".into()); }
             } else if !home.is_empty() {
                 if test { return Err("live: --home seeds an app's home; a test's app has its harness's own".into()); }
-                if !Path::new(&home).is_absolute() || !Path::new(&home).is_file() { return Err(format!("live: --home {home} is not an archive on this machine")); }
+                if !Path::new(&home).is_absolute() || !Path::new(&home).exists() { return Err(format!("live: --home {home} is not a folder or a file on this machine")); }
                 if env.iter().any(|(k, _)| k == "MAKEPAD_TEST_HOME") { return Err("live: --home is the app's MAKEPAD_TEST_HOME; drop the --env one".into()); }
             }
             // a registry name (`calculator`) runs as its package (`makepad-app-calculator`)
@@ -8161,7 +8196,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
             let ram_gb = v.get("ram_gb").filter(|v| !v.is_null()).map(|v| crate::lease::num(v).filter(|n| n.is_finite() && *n > 0.0).ok_or("ram_gb is a positive number")).transpose()?;
             let (x, cold) = ctx.store.update(|d| {
                 d.lives_next += 1;
-                let x = Live { id: format!("W{}", d.lives_next), priority: priority.as_str().into(), loader: s("loader"), src: src.as_str().into(), cost: cost.as_str().into(), est_min, cores, ram_gb, class: s("class"), app: app.clone(), test, offline, test_args, env, also, home, lane: lane.clone(), agent: s("agent"), tree: tree.clone(), needs: s("needs"), pin: pin.clone(), avoid: avoid.clone(), series: series.clone(), pin_why: pin_why.clone(), joins, set: set_name, visible, timed, state: "starting".into(), touched_ms: wall_ms(), ..Default::default() };
+                let x = Live { id: format!("W{}", d.lives_next).into(), priority: priority.as_str().into(), loader: s("loader").into(), src: src.as_str().into(), cost: cost.as_str().into(), est_min, cores, ram_gb, class: s("class").into(), app: app.as_str().into(), test, offline, test_args, env, also, home: home.into(), lane: lane.as_str().into(), agent: s("agent").into(), tree: tree.as_str().into(), needs: s("needs").into(), pin: pin.as_str().into(), avoid: avoid.as_str().into(), series: series.as_str().into(), pin_why: pin_why.as_str().into(), joins: joins.into(), set: set_name.into(), visible, timed, state: "starting".into(), touched_ms: wall_ms(), ..Default::default() };
                 let cold = if test {
                     d.lives.iter_mut().rev().find(|p| p.test && p.app == app && p.lane == lane && p.set == x.set).and_then(|previous| cold_start(previous, &x))
                 } else { None };
@@ -8212,7 +8247,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
             if x.test { return test_call(ctx, id, "", false)?.ok_or_else(|| format!("{id}: parked; take a new live job")); }
             let held = call(ctx, id)?;
             let r = running(id).ok_or_else(|| format!("{id} has no box yet"))?;
-            let tree = PathBuf::from(&x.tree);
+            let tree = PathBuf::from(x.tree.as_str());
             let mut files = Vec::new();
             let d = ctx.monitor.dirty(&tree)?;
             files.extend(d.changed.into_iter().chain(d.deleted));
@@ -8269,7 +8304,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
             })?;
             {
                 let mut entries = PARKED.lock().unwrap();
-                for id in cancelled { entries.remove(&id); }
+                for id in cancelled { entries.remove(id.as_str()); }
             }
             for id in &ids {
                 event(ctx, Sev::Info, format!("live {id} of lane {rest}: released, the lane was cleaned"), get(ctx, id).as_ref());
@@ -8279,7 +8314,7 @@ fn serve_with(ctx: &Arc<Ctx>, line: &str, say: &dyn Fn(&str), launch: &dyn Fn(&A
         }
         "get" => get(ctx, id).map(|x| { let now = wall_ms(); progress_value(&x, quiet_ms(&x, now), now).to_json() }).ok_or_else(|| format!("no live job {id}")),
         "list" if rest == "held-leases" => Ok(ctx.store.read(|d| Value::Obj(d.lives.iter().filter(|x| x.active() && !x.held.is_empty() && !x.lease.is_empty())
-            .map(|x| (x.lease.clone(), Value::Str(x.held.clone()))).collect()).to_json())),
+            .map(|x| (x.lease.to_string(), Value::Str(x.held.clone()))).collect()).to_json())),
         "list" => {
             let all = rest == "all";
             let (now, lives) = ctx.store.read(|d| (wall_ms(), d.lives.iter().filter(|x| all || x.active()).cloned().collect::<Vec<_>>()));
@@ -8601,7 +8636,7 @@ fn cached_reply(reply: String, before: Option<&LivePatch>, after: Option<&LivePa
 
 /// What makes a session's round that round: its edit, ship, verdict and outcome.
 fn round_key(p: &LivePatch) -> (u64, u64, u64, u64, String) {
-    (p.seq, p.edit_ms, p.shipped_ms, p.verdict_ms, p.outcome.clone())
+    (p.seq, p.edit_ms, p.shipped_ms, p.verdict_ms, p.outcome.to_string())
 }
 
 pub fn verdict(p: &LivePatch) -> String {
@@ -8644,7 +8679,7 @@ fn restart_hint(x: &Live) -> String {
     if x.restart_saves >= LOUD_SAVES {
         return format!("{} saves since {} are not running: relaunch ({relaunch} restarts the app with all of them)", x.restart_saves, hhmm(x.restart_since_ms));
     }
-    format!("restart pending: the app runs the previous code until {relaunch} restarts it with this edit and every save after it (devhub rebuilds a node's JIT first when its own sources changed)")
+    format!("restart pending: the app runs the previous code until {relaunch} restarts it with this edit and every save after it (devhub rebuilds a node's Relax first when its own sources changed)")
 }
 
 /// `HH:MMZ` of a wall time.
@@ -8712,11 +8747,11 @@ fn no_progress(x: &Live, quiet: Option<u64>, now: u64) -> Option<String> {
     let p = awaits_verdict(x)?;
     let quiet = quiet.filter(|q| *q >= crate::lease::sched::QUIET_STALL_MS)?;
     let through = match p.outcome.as_str() {
-        "restart" | "recovering" => " through its JIT's restart",
+        "restart" | "recovering" => " through its Relax restart",
         "initial" => " in its first run",
         _ => "",
     };
-    Some(format!("no progress for {} min{through}: the edit saved at {} has no verdict, and its JIT (pid {}) has written nothing since {}", quiet / 60_000, hhmmss(p.edit_ms), x.pid, hhmmss(now.saturating_sub(quiet))))
+    Some(format!("no progress for {} min{through}: the edit saved at {} has no verdict, and its Relax Compiler (pid {}) has written nothing since {}", quiet / 60_000, hhmmss(p.edit_ms), x.pid, hhmmss(now.saturating_sub(quiet))))
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -8777,7 +8812,7 @@ fn parse_rounds(log: &str) -> Vec<RoundLog> {
     for line in log.lines() {
         let header = line.strip_prefix("running ").and_then(|s| s.split_once(' '))
             .filter(|(_, tail)| matches!(*tail, "test" | "tests")).and_then(|(n, _)| n.parse::<usize>().ok());
-        let boot = line.starts_with("relax live: restarting (") || line.starts_with("relax live: restarting:") || line.starts_with("devhub: the JIT is ");
+        let boot = line.starts_with("relax live: restarting (") || line.starts_with("relax live: restarting:") || jit_is(line).is_some();
         if boot || (cur.finished && (line.starts_with("     Running ") || header.is_some())) {
             if cur.total > 0 || cur.done() > 0 || cur.finished {
                 rounds.push(std::mem::take(&mut cur));
@@ -8864,7 +8899,7 @@ const THREAD_PROBE_WORKERS: usize = 4;
 const LIST_THREADS_WAIT: Duration = Duration::from_millis(250);
 const GET_THREADS_WAIT: Duration = Duration::from_millis(500);
 
-type ThreadKey = (String, u32);
+type ThreadKey = (CompactStr, u32);
 type ThreadProbeFn = Arc<dyn Fn(&str, u32) -> Vec<RunningThread> + Send + Sync>;
 
 #[derive(Default)]
@@ -8923,7 +8958,7 @@ impl ThreadCache {
     }
 
     fn lookup_one(&self, node: &str, pid: u32, wait: Duration, wait_on_stale: bool) -> Vec<RunningThread> {
-        let key = (node.to_string(), pid);
+        let key = (CompactStr::from(node), pid);
         self.lookup_batch(std::slice::from_ref(&key), wait, wait_on_stale)
             .remove(&key)
             .unwrap_or_default()
@@ -9159,14 +9194,14 @@ fn restart_rows(lives: &[Live], now: u64) -> Vec<String> {
 /// `live start --home box`: the session's app runs on its box's own home, the person's app data there.
 pub const BOX_HOME: &str = "box";
 
-/// What a session's app home starts from ([`crate::lease::ship::send_home`]): its `--home` archive;
-/// for an app session without one, an empty archive, so its app finds a fresh home of its own
+/// What a session's app home starts from ([`crate::lease::ship::send_home`]): its `--home` folder or
+/// file; for an app session without one, an empty folder, so its app finds a fresh home of its own
 /// (`MAKEPAD_TEST_HOME`), gone with its lease. None on the box's own home (`--home box`), for a test
 /// session (its harness gives each app its own), or when its `--env` names a test home. A lane's live
 /// Town opened a box's own Town home, a persistent demo copy linked to the person's Mac, and signed
 /// a name into it (11-27). A fresh home is a test home: Town takes the test driver's input to its
 /// call and sharing controls there, never in the box's own.
-fn home_archive(ctx: &Ctx, x: &Live) -> Result<Option<PathBuf>, String> {
+fn home_seed(ctx: &Ctx, x: &Live) -> Result<Option<PathBuf>, String> {
     match x.home.as_str() {
         BOX_HOME => Ok(None),
         "" if x.test || x.env.iter().any(|(k, _)| k == "MAKEPAD_TEST_HOME") => Ok(None),
@@ -9175,14 +9210,10 @@ fn home_archive(ctx: &Ctx, x: &Live) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// An empty tar archive (one record of zero blocks) in devhub's home: a fresh app home's seed,
-/// shipped to a box once by its hash.
-fn empty_home(home: &Path) -> Result<PathBuf, String> {
-    const RECORD: usize = 10240;
-    let p = home.join("empty-home.tar");
-    if std::fs::metadata(&p).is_ok_and(|m| m.len() == RECORD as u64) { return Ok(p); }
-    let tmp = home.join(format!("empty-home.tar.{}", std::process::id()));
-    std::fs::write(&tmp, vec![0u8; RECORD]).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("{}: {e}", p.display()))?;
+/// An empty folder in devhub's home: a fresh app home's seed.
+pub(super) fn empty_home(home: &Path) -> Result<PathBuf, String> {
+    let p = home.join("empty-home");
+    std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(p)
 }
 
@@ -9195,7 +9226,7 @@ fn on_box_line(x: &Live) -> Option<String> {
     let home = if x.home == BOX_HOME {
         format!("{} (the box's own home, from --home box: its real app data)", if x.box_home.is_empty() { "-" } else { &x.box_home })
     } else if x.home_dir.is_empty() {
-        if x.box_home.is_empty() { "-".into() } else { x.box_home.clone() }
+        if x.box_home.is_empty() { "-".into() } else { x.box_home.to_string() }
     } else if x.home.is_empty() {
         format!("{} (MAKEPAD_TEST_HOME, fresh: gone at its release)", x.home_dir)
     } else {
@@ -9331,11 +9362,11 @@ mod fault_tests {
         let panic = "thread '<unnamed>' (2729363) panicked at libs/relax/compiler/src/jit.rs:2200:49:";
         let restart = "relax: JIT thread `lifeline-test-restart` panicked: lifeline test panic (at libs/relax/compiler/src/lifeline.rs:271) -- restarted (1 of 16)";
         for line in [panic, restart] {
-            assert!(super::fault_line("makepad-fab", line, &mut Scan::default()), "an app's run: the JIT's fault: {line}");
+            assert!(super::fault_line("makepad-fab", line, &mut Scan::default()), "an app's run: Relax's fault: {line}");
             assert!(!super::fault_line("relax-compiler", line, &mut Scan::default()), "relax-compiler's tests: its own line: {line}");
         }
         assert!(!super::fault_line("relax-front", "thread 't' panicked at libs/relax/front/src/parse.rs:1:1:", &mut Scan::default()), "relax-front's tests: its own panic");
-        assert!(super::jit_fault(panic), "a refused patch's reasons are the JIT's");
+        assert!(super::jit_fault(panic), "a refused patch's reasons are Relax's");
         let ice = "compile error in x::f: internal compiler error: RELAX_TEST_HOT_BUILD_ERROR: forced for `f` -- a Relax bug, report it";
         let quoted = format!("assertion `left == right` failed: a forced failure is no red: panic: The live update failed in this call: {ice}");
         let report = format!(r#"  report: {{"kind":"panic","message":{},"location":"libs/devhub/src/proto.rs:330:9"}}"#, makepad_remote::json_str(&quoted));
@@ -9359,10 +9390,10 @@ mod fault_tests {
         let mut scan = Scan::default();
         for line in failed.iter().map(|l| l.to_string()).chain(jits.iter().cloned()) {
             let fault = super::fault_line("makepad-devhub", &line, &mut scan);
-            assert_eq!(fault, jits.contains(&line), "after the test's failure, a real internal compiler error is still the JIT's: {line}");
+            assert_eq!(fault, jits.contains(&line), "after the test's failure, a real internal compiler error is still Relax's: {line}");
         }
         assert!(!super::panic_fault("makepad-devhub", "panic", &quoted, "libs/devhub/src/proto.rs:330:9"), "a lane's panic event that quotes one is the lane's");
-        assert!(super::panic_fault("makepad-devhub", "update failed", &format!("The live update failed in this call: {ice}"), ""), "a failed update's is the JIT's");
+        assert!(super::panic_fault("makepad-devhub", "update failed", &format!("The live update failed in this call: {ice}"), ""), "a failed update's is Relax's");
     }
 }
 

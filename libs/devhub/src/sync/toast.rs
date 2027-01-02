@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn a_toast_only_asks_a_person_at_the_box() {
         let by_itself = [Outcome::Live, Outcome::Restarted, Outcome::Rebuilding];
-        let asks = [Outcome::Postponed("unsaved work".into()), Outcome::Offered(String::new()), Outcome::NeedsRestart("a new type".into()), Outcome::NotApplied("a JIT error".into())];
+        let asks = [Outcome::Postponed("unsaved work".into()), Outcome::Offered(String::new()), Outcome::NeedsRestart("a new type".into()), Outcome::NotApplied("a Relax error".into())];
         for o in &by_itself {
             assert!(!o.asks_a_person(), "{o:?}");
             assert_eq!(shown("notes", &news(), o, true), None, "{o:?} on a person's box");

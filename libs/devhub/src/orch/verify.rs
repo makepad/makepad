@@ -328,7 +328,7 @@ impl Verifier {
             None => format!("verify FAIL {}: {unresolved}", pair.short()),
         };
         let failure = Failure { pair: pair.clone(), at_ms: wall_ms(), blame, unresolved, legs };
-        let detail = crate::state::Doc { verify: crate::state::Verify { failures: vec![failure.clone()], ..Default::default() }, ..Default::default() }.section(Some("verify"));
+        let detail = crate::state::Doc { verify: crate::state::Verify { failures: vec![failure.clone()].into(), ..Default::default() }, ..Default::default() }.section(Some("verify"));
         if !dry {
             self.ctx.store.update(|d| {
                 d.verify.failures.push(failure);
@@ -345,7 +345,7 @@ impl Verifier {
         self.ctx.store.read(|d| {
             let Some(f) = d.verify.failing.as_ref() else { return Vec::new() };
             let old = f.old.as_deref().unwrap_or(&[]);
-            f.legs.iter().filter(|l| l.state == "fail" && !old.contains(&l.name)).map(|l| l.name.clone()).collect()
+            f.legs.iter().filter(|l| l.state == "fail" && !old.iter().any(|n| l.name == *n)).map(|l| l.name.to_string()).collect()
         })
     }
 
@@ -362,7 +362,7 @@ impl Verifier {
         if verdict == Verdict::Incomplete {
             return None;
         }
-        let old: Vec<String> = legs.into_iter().filter(|l| l.state == "fail").map(|l| l.name).collect();
+        let old: Vec<String> = legs.into_iter().filter(|l| l.state == "fail").map(|l| l.name.into()).collect();
         self.ctx.store.update(|d| {
             if let Some(f) = d.verify.failing.as_mut() {
                 f.old = Some(old.clone());
@@ -428,7 +428,7 @@ impl Verifier {
         for l in stale.iter().chain(prior.iter()).flat_map(|r| r.legs.iter()).filter(|l| super::leg::lease_held(&self.ctx, &l.lease)) {
             let _ = crate::cli::ask(&makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(crate::proto::control_socket()), "devhub-verify"), None, "release", &l.lease);
         }
-        let id = prior.as_ref().map_or_else(|| stamp(wall_ms()), |r| r.id.clone());
+        let id = prior.as_ref().map_or_else(|| stamp(wall_ms()), |r| r.id.to_string());
         let dir = self.ctx.logs("verify").join(&id);
         let _ = std::fs::create_dir_all(&dir);
         super::prune(&self.ctx.logs("verify"), 60);
@@ -474,9 +474,9 @@ impl Verifier {
         }
         let leg_prio = if only.is_some() { OLD_PAIR_PRIO } else { PRIO };
         let earlier = |name: &str| prior.as_ref().and_then(|r| r.legs.iter().find(|l| l.name == name)).cloned();
-        let legs: Vec<Leg> = defs.iter().map(|d| &d.name).map(|name| earlier(name).unwrap_or_else(|| Leg { name: name.to_string(), state: "wait".into(), log: dir.join(format!("{name}.log")).to_string_lossy().into_owned(), ..Default::default() })).collect();
+        let legs: Vec<Leg> = defs.iter().map(|d| &d.name).map(|name| earlier(name).unwrap_or_else(|| Leg { name: name.into(), state: "wait".into(), log: dir.join(format!("{name}.log")).to_string_lossy().into_owned().into(), ..Default::default() })).collect();
         let tries = prior.as_ref().map_or(0, |r| r.tries);
-        let run = Run { id: id.clone(), pair: pair.clone(), started_ms: prior.as_ref().map_or_else(wall_ms, |r| r.started_ms), diff: if full { "all" } else { "affected" }.into(), dry, purpose: purpose.into(), legs: legs.clone(), asked, tries };
+        let run = Run { id: id.as_str().into(), pair: pair.clone(), started_ms: prior.as_ref().map_or_else(wall_ms, |r| r.started_ms), diff: if full { "all" } else { "affected" }.into(), dry, purpose: purpose.into(), legs: legs.clone(), asked, tries };
         self.ctx.store.update(|d| d.verify.run = Some(run)).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         let word = if prior.is_some() { "goes on" } else { "started" };
         self.ctx.store.event("verify", Sev::Info, format!("verify {purpose} {} {word} (run {id}, diff {}); {}", pair.short(), if full { "all" } else { "affected" }, arm.summary), None);
@@ -554,7 +554,7 @@ impl Verifier {
         }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() }).unwrap_or_default();
         if !arm.required {
             for name in ["arm64", "nocodegen"] {
-                legs.push(Leg { name: name.into(), state: "ok".into(), summary: arm.summary.clone(), log: dir.join("arm64-classification.log").to_string_lossy().into_owned(), ..Default::default() });
+                legs.push(Leg { name: name.into(), state: "ok".into(), summary: arm.summary.clone(), log: dir.join("arm64-classification.log").to_string_lossy().into_owned().into(), ..Default::default() });
             }
         }
         let _ = std::fs::write(dir.join("pair"), format!("{} {} {ok}/{}; {}\n", pair.work, pair.main, defs.len(), arm.summary));
@@ -622,7 +622,7 @@ impl Verifier {
         let (_, side, _, sha) = &sorted[high - 1];
         let (repo_name, dir) = if *side == 0 { ("work", &repo) } else { ("commercial", &com) };
         let subject = git(dir, &["show", "-s", "--format=%s", sha]).unwrap_or_default();
-        Bisected::Blame(Blame { repo: repo_name.into(), sha: sha.clone(), subject, good: pairs[low].clone(), bad: pairs[high].clone() })
+        Bisected::Blame(Blame { repo: repo_name.into(), sha: sha.as_str().into(), subject, good: pairs[low].clone(), bad: pairs[high].clone() })
     }
 }
 
@@ -729,7 +729,7 @@ fn run_leg_with(
             }
         };
         let configure = |r: &mut crate::lease::sched::Req| {
-            r.class = format!("leg:{}", spec.lane);
+            r.class = format!("leg:{}", spec.lane).into();
             r.then_timed = then_timed.map(crate::lease::sched::parse_needs);
             let abs = crate::lease::client::abs_keep_path(&log.with_extension("keep"), &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
             if let Some(s) = abs.to_str().filter(|p| !p.chars().any(char::is_control)) { r.keep_dir = Some(s.to_owned()); }
@@ -920,7 +920,7 @@ mod tests {
             (&["beat: no answer", "L1 ended (denied): denied"][..], &[1][..]),
             (&["L2 ended (cancelled): cancelled"][..], &[][..]),
         ] {
-            let leg = Leg { name: def.name.clone(), ..Leg::default() };
+            let leg = Leg { name: def.name.as_str().into(), ..Leg::default() };
             ctx.store.update(|d| d.verify.run = Some(Run { pair: pair.clone(), legs: vec![leg], ..Run::default() })).unwrap();
             let mut answers = errors.iter();
             let mut waited = Vec::new();

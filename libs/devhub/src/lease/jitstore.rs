@@ -133,12 +133,12 @@ impl Waiters {
     fn active(&mut self) -> Result<(), String> {
         self.leases.retain(|w| w.upgrade().is_some_and(|w| !w.cancelled.load(Ordering::Acquire)));
         self.stopping |= self.leases.is_empty();
-        if self.stopping { Err("dev JIT build cancelled: no lease waits for it".into()) } else { Ok(()) }
+        if self.stopping { Err("dev Relax build cancelled: no lease waits for it".into()) } else { Ok(()) }
     }
 }
 
 pub fn lock(path: &Path) -> Result<File, String> {
-    std::fs::create_dir_all(path.parent().ok_or("JIT lock has no parent")?).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::create_dir_all(path.parent().ok_or("Relax lock has no parent")?).map_err(|e| format!("{}: {e}", path.display()))?;
     let f = OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     f.lock().map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(f)
@@ -148,7 +148,7 @@ pub fn lock(path: &Path) -> Result<File, String> {
 /// `waiting` says what it waits on: when it first waits, then every [`WAIT_LOOK`] (what it
 /// waits behind moves on: another build's step, a build that died).
 pub fn lock_while(path: &Path, shared: bool, active: &dyn Fn() -> Result<(), String>, waiting: &dyn Fn()) -> Result<File, String> {
-    std::fs::create_dir_all(path.parent().ok_or("JIT lock has no parent")?).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::create_dir_all(path.parent().ok_or("Relax lock has no parent")?).map_err(|e| format!("{}: {e}", path.display()))?;
     let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut looked: Option<std::time::Instant> = None;
     loop {
@@ -184,7 +184,7 @@ pub fn lock_tree(store: &Store, path: &Path, id: &str, active: &dyn Fn() -> Resu
             None => "waiting for the build tree".to_string(),
         });
     })?;
-    if let Err(e) = std::fs::write(&holder, id) { eprintln!("devhub: JIT store holder {}: {e}", holder.display()); }
+    if let Err(e) = std::fs::write(&holder, id) { eprintln!("devhub: Relax store holder {}: {e}", holder.display()); }
     Ok(f)
 }
 
@@ -222,7 +222,7 @@ impl Store {
     fn write_note(&self, id: &str, n: &BuildNote) {
         let p = self.note_path(id);
         let tmp = p.with_extension("build-part");
-        if let Err(e) = std::fs::write(&tmp, n.json()).and_then(|_| std::fs::rename(&tmp, &p)) { eprintln!("devhub: JIT store note {}: {e}", p.display()); }
+        if let Err(e) = std::fs::write(&tmp, n.json()).and_then(|_| std::fs::rename(&tmp, &p)) { eprintln!("devhub: Relax store note {}: {e}", p.display()); }
     }
 
     /// What a waiter on `id`'s lock says.
@@ -261,14 +261,14 @@ impl Store {
 
     /// Hold before lookup/ensure; release only after the lease's processes have stopped.
     pub fn hold(&self, id: &str, lease: &str) -> Result<(), String> {
-        if !Self::valid(id) || !super::exec::valid_name(lease) { return Err(format!("invalid JIT key or lease: {id} {lease}")); }
+        if !Self::valid(id) || !super::exec::valid_name(lease) { return Err(format!("invalid Relax key or lease: {id} {lease}")); }
         let _lock = lock(&self.root.join("store.lock"))?;
         let dir = self.root.join("leases").join(lease);
         std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(id), "")).map_err(|e| format!("{}: {e}", dir.join(id).display()))
     }
 
     pub fn release(&self, lease: &str) -> Result<(), String> {
-        if !super::exec::valid_name(lease) { return Err("invalid JIT lease".into()); }
+        if !super::exec::valid_name(lease) { return Err("invalid Relax lease".into()); }
         let _lock = lock(&self.root.join("store.lock"))?;
         let p = self.root.join("leases").join(lease);
         // (a lease that held nothing frees nothing to prune: every tree lease's end asks)
@@ -290,7 +290,7 @@ impl Store {
             self.save(&s)?;
             Ok(hit.then_some(path))
         })();
-        result.unwrap_or_else(|e| { eprintln!("devhub: JIT store: {e}"); None })
+        result.unwrap_or_else(|e| { eprintln!("devhub: Relax store: {e}"); None })
     }
 
     /// Whether the store holds the binary of `id`.
@@ -304,13 +304,13 @@ impl Store {
         self.hold(id, lease)?;
         self.lookup(id).ok_or_else(|| {
             let ids = self.snapshot().ids;
-            format!("JIT {id} is not in this box's store ({})", if ids.is_empty() { "it holds none".to_string() } else { format!("it holds {}", ids.join(" ")) })
+            format!("Relax build {id} is not in this box's store ({})", if ids.is_empty() { "it holds none".to_string() } else { format!("it holds {}", ids.join(" ")) })
         })
     }
 
     /// A binary cargo built for `id` outside the store (a native tree's run).
     pub fn keep(&self, id: &str, binary: &Path) -> Result<(), String> {
-        if !Self::valid(id) { return Err(format!("invalid JIT key {id}")); }
+        if !Self::valid(id) { return Err(format!("invalid Relax key {id}")); }
         let _lock = lock(&self.root.join("store.lock"))?;
         let dst = self.binary(id);
         if !dst.is_file() {
@@ -328,9 +328,9 @@ impl Store {
     /// for a box of the same platform that lacks it ([`Self::put`] there).
     pub fn read(&self, id: &str, off: u64) -> Result<(Vec<u8>, u64), String> {
         use std::io::{Read, Seek, SeekFrom};
-        if !Self::valid(id) { return Err(format!("invalid JIT key {id}")); }
+        if !Self::valid(id) { return Err(format!("invalid Relax key {id}")); }
         let p = self.binary(id);
-        let mut f = File::open(&p).map_err(|e| format!("JIT {id} is not in this box's store ({e})"))?;
+        let mut f = File::open(&p).map_err(|e| format!("Relax build {id} is not in this box's store ({e})"))?;
         let size = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
         let mut buf = Vec::new();
         f.seek(SeekFrom::Start(off)).and_then(|_| f.take(COPY_CHUNK as u64).read_to_end(&mut buf)).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -342,15 +342,15 @@ impl Store {
     /// chunk a store that holds `id` takes nothing (the key names the same binary).
     pub fn put(&self, id: &str, off: u64, size: u64, data: &[u8]) -> Result<Put, String> {
         use std::io::{Seek, SeekFrom, Write};
-        if !Self::valid(id) { return Err(format!("invalid JIT key {id}")); }
+        if !Self::valid(id) { return Err(format!("invalid Relax key {id}")); }
         if off == 0 && self.binary(id).is_file() { return Ok(Put::Held); }
         let end = off + data.len() as u64;
-        if size == 0 || end > size { return Err(format!("JIT {id}: a chunk to {end} of a {size} byte binary")); }
+        if size == 0 || end > size { return Err(format!("Relax build {id}: a chunk to {end} of a {size} byte binary")); }
         let part = self.root.join("copies").join(id);
         // a chunk past what the part holds: a copy whose start this box did not see (its hub
         // restarted under it) is copied again from its start, never kept with a gap
         let held = std::fs::metadata(&part).map_or(0, |m| m.len());
-        if off > 0 && held != off { return Err(format!("JIT {id}: its copy here holds {held} bytes, the chunk starts at {off}: copy it again from its start")); }
+        if off > 0 && held != off { return Err(format!("Relax build {id}: its copy here holds {held} bytes, the chunk starts at {off}: copy it again from its start")); }
         let written = std::fs::create_dir_all(self.root.join("copies"))
             .and_then(|_| OpenOptions::new().write(true).create(true).truncate(off == 0).open(&part))
             .and_then(|mut f| f.seek(SeekFrom::Start(off)).and_then(|_| f.write_all(data)));
@@ -374,7 +374,7 @@ impl Store {
     pub fn clear_copies(&self) {
         let dir = self.root.join("copies");
         if let Err(e) = std::fs::remove_dir_all(&dir) {
-            if e.kind() != std::io::ErrorKind::NotFound { eprintln!("devhub: JIT store {}: {e}", dir.display()); }
+            if e.kind() != std::io::ErrorKind::NotFound { eprintln!("devhub: Relax store {}: {e}", dir.display()); }
         }
     }
 
@@ -384,7 +384,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn ensure(&self, id: &str, lease: &str, say: &dyn Fn(&str), pending: &dyn Fn(&str), warn: &dyn Fn(&str), active: &dyn Fn() -> Result<(), String>, cancelled: &Arc<AtomicBool>, build: impl FnOnce(&Path, &dyn Fn() -> Result<(), String>, &dyn Fn(&str)) -> Result<(), String>) -> Result<PathBuf, String> {
         active()?;
-        if !Self::valid(id) { return Err(format!("invalid JIT key {id}")); }
+        if !Self::valid(id) { return Err(format!("invalid Relax key {id}")); }
         let waiter = Arc::new(Waiter { cancelled: cancelled.clone() });
         let waiters = {
             let mut builds = BUILD_WAITERS.lock().unwrap();
@@ -423,7 +423,7 @@ impl Store {
         };
         if note.is_some() { let _ = std::fs::remove_file(self.note_path(id)); }
         if let Some(line) = &died {
-            warn(&format!("dev JIT {line}; {lease} builds it now"));
+            warn(&format!("dev Relax build {line}; {lease} builds it now"));
         }
         if let Some(p) = self.binary(id).is_file().then(|| self.binary(id)) { return Ok(p); }
         let previous = self.stats(id);
@@ -431,7 +431,7 @@ impl Store {
         pending(&match (&died, joining) {
             (Some(line), _) => format!("{line}; building it now"),
             (None, Some(line)) => line,
-            (None, None) => format!("building the dev JIT {id} (first overlay run on this box)"),
+            (None, None) => format!("building the dev Relax build {id} (first overlay run on this box)"),
         });
         let t = std::time::Instant::now();
         let note = std::cell::RefCell::new(BuildNote { lease: lease.to_string(), hub: std::process::id(), since_ms: crate::proto::wall_ms(), step: "starting".into() });
@@ -446,7 +446,7 @@ impl Store {
         let shared_active = || waiters.lock().unwrap().active();
         let result = build(&self.binary(id), &shared_active, &step).and_then(|()| {
             let p = self.binary(id);
-            if p.is_file() { Ok(p) } else { Err(format!("JIT build {id} did not publish {}", p.display())) }
+            if p.is_file() { Ok(p) } else { Err(format!("Relax build {id} did not publish {}", p.display())) }
         });
         let seconds = t.elapsed().as_secs_f64();
         let now = crate::proto::wall_ms();
@@ -466,10 +466,10 @@ impl Store {
             let _ = std::fs::remove_file(self.note_path(id));
             self.prune();
             if !s.error.is_empty() {
-                warn(&format!("dev JIT {id}: the store's build for {lease} failed after {seconds:.0} s: {}", s.error.lines().find(|l| l.trim_start().starts_with("error")).unwrap_or_else(|| s.error.lines().next().unwrap_or(""))));
+                warn(&format!("dev Relax build {id}: the store's build for {lease} failed after {seconds:.0} s: {}", s.error.lines().find(|l| l.trim_start().starts_with("error")).unwrap_or_else(|| s.error.lines().next().unwrap_or(""))));
             }
         }
-        if result.is_ok() { say(&format!("devhub: built the dev JIT {id} in {seconds:.3} s")); }
+        if result.is_ok() { say(&format!("devhub: built the dev Relax build {id} in {seconds:.3} s")); }
         active()?;
         result
     }
@@ -497,7 +497,7 @@ impl Store {
         let held: std::collections::HashSet<_> = std::fs::read_dir(self.root.join("leases")).into_iter().flatten().flatten()
             .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         for id in self.snapshot().ids.into_iter().skip(KEEP).filter(|id| !held.contains(id)) {
-            if let Err(e) = std::fs::remove_file(self.binary(&id)) { eprintln!("devhub: prune JIT {id}: {e}"); }
+            if let Err(e) = std::fs::remove_file(self.binary(&id)) { eprintln!("devhub: prune Relax build {id}: {e}"); }
         }
     }
 }
@@ -538,11 +538,11 @@ mod tests {
     fn an_asked_jit_is_held_for_its_lease_or_named_missing() {
         let w = work("held");
         let store = Store::new(&w);
-        assert_eq!(store.held(ID, "L1"), Err(format!("JIT {ID} is not in this box's store (it holds none)")));
+        assert_eq!(store.held(ID, "L1"), Err(format!("Relax build {ID} is not in this box's store (it holds none)")));
         let built = w.join("built");
         std::fs::write(&built, b"jit").unwrap();
         store.keep(OTHER, &built).unwrap();
-        assert_eq!(store.held(ID, "L1"), Err(format!("JIT {ID} is not in this box's store (it holds {OTHER})")));
+        assert_eq!(store.held(ID, "L1"), Err(format!("Relax build {ID} is not in this box's store (it holds {OTHER})")));
         let p = store.held(OTHER, "L2").unwrap();
         assert!(p.is_file());
         assert!(store.root.join("leases/L2").join(OTHER).is_file(), "held for its lease");
@@ -562,7 +562,7 @@ mod tests {
         let bytes: Vec<u8> = (0..COPY_CHUNK * 2 + 17).map(|i| (i * 7) as u8).collect();
         std::fs::write(wa.join("built"), &bytes).unwrap();
         from.keep(ID, &wa.join("built")).unwrap();
-        assert!(to.read(ID, 0).unwrap_err().starts_with(&format!("JIT {ID} is not in this box's store")));
+        assert!(to.read(ID, 0).unwrap_err().starts_with(&format!("Relax build {ID} is not in this box's store")));
         let mut off = 0;
         let last = loop {
             let (data, size) = from.read(ID, off).unwrap();
@@ -609,7 +609,7 @@ mod tests {
         });
         assert!(built.is_ok_and(|p| p.is_file()));
         let died = format!("the store's build of {ID} for L273406 (since 01:02:03Z, cargo) died: its hub (pid {dead}) ended, a restart");
-        assert_eq!(*heard.warned.borrow(), vec![format!("dev JIT {died}; L1 builds it now")]);
+        assert_eq!(*heard.warned.borrow(), vec![format!("dev Relax build {died}; L1 builds it now")]);
         assert!(heard.pending.borrow().contains(&format!("{died}; building it now")), "{:?}", heard.pending.borrow());
         assert_eq!(store.note(ID), None, "an outcome clears the note");
         let _ = std::fs::remove_dir_all(&w);
@@ -662,11 +662,11 @@ mod tests {
         let w = work("failed");
         let store = Store::new(&w);
         let heard = Heard { pending: RefCell::new(Vec::new()), warned: RefCell::new(Vec::new()) };
-        let r = ensure(&store, &heard, |_, _, _| Err("dev JIT cargo failed (exit status: 101):\n   Compiling relax-base\nerror[E0425]: cannot find value `x`\n".into()));
+        let r = ensure(&store, &heard, |_, _, _| Err("dev Relax build cargo failed (exit status: 101):\n   Compiling relax-base\nerror[E0425]: cannot find value `x`\n".into()));
         assert!(r.is_err());
         let warned = heard.warned.borrow();
         assert_eq!(warned.len(), 1, "{warned:?}");
-        assert!(warned[0].starts_with(&format!("dev JIT {ID}: the store's build for L1 failed after ")) && warned[0].ends_with(": error[E0425]: cannot find value `x`"), "{warned:?}");
+        assert!(warned[0].starts_with(&format!("dev Relax build {ID}: the store's build for L1 failed after ")) && warned[0].ends_with(": error[E0425]: cannot find value `x`"), "{warned:?}");
         assert_eq!(store.note(ID), None);
         let _ = std::fs::remove_dir_all(&w);
     }

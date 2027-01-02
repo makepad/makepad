@@ -92,6 +92,7 @@ script_mod! {
                 chrome: WindowChrome.None
                 window.title: "devhub"
                 window.dropdown: true
+                window.transparent: true
                 show_bg: false
                 pass +: {clear_color: #x00000000}
                 window.inner_size: vec2(1220, 720)
@@ -107,26 +108,28 @@ script_mod! {
                 chrome: WindowChrome.None
                 window.title: "devhub"
                 window.dropdown: true
+                window.transparent: true
                 show_bg: false
                 pass +: {clear_color: #x00000000}
                 window.inner_size: vec2(560, 640)
                 body +: {
-                    tasks := mod.widgets.DevhubTasks{}
+                    // solid: nothing blurs the desktop behind a tray window
+                    tasks := mod.widgets.DevhubTasks{tokens +: {popups +: {background_alpha: 1.0}}}
                 }
             }
         }
     }
 }
 
-const TRAY: LiveId = live_id!(devhub_tray);
-const QUIT: LiveId = live_id!(quit_devhub);
-const SEEN: LiveId = live_id!(seen_all);
-const DEVSW: LiveId = live_id!(dev_switch);
+const TRAY: LiveId = id!(devhub_tray);
+const QUIT: LiveId = id!(quit_devhub);
+const SEEN: LiveId = id!(seen_all);
+const DEVSW: LiveId = id!(dev_switch);
 /// Open in window: the fleet panel's window
-const PANEL: LiveId = live_id!(open_panel);
-const LOGIN: LiveId = live_id!(open_at_login);
-const PAUSE: LiveId = live_id!(pause_landing);
-const VERIFY: LiveId = live_id!(verify_now);
+const PANEL: LiveId = id!(open_panel);
+const LOGIN: LiveId = id!(open_at_login);
+const PAUSE: LiveId = id!(pause_landing);
+const VERIFY: LiveId = id!(verify_now);
 /// how often the fleet identity is looked for again (a file read and a key parse)
 const FLEET_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// the master's tray menu: node `i`'s dev switch is item `DEV_BASE + i`
@@ -153,7 +156,7 @@ fn trust(name: &str) -> Option<Arc<dyn Trust>> {
     match FleetTrust::load(name) {
         Ok(t) => Some(Arc::new(t)),
         Err(e) => {
-            log_line(&format!("devhub: {e}: this machine's JITs only"));
+            log_line(&format!("devhub: {e}: this machine's Relax apps only"));
             None
         }
     }
@@ -164,8 +167,8 @@ fn lease_row(l: &Lease, now: u64) -> ai::LeaseRow {
     let waiting = l.state == State::Queued;
     ai::LeaseRow {
         node: l.node.clone().or_else(|| l.req.node.clone()).unwrap_or_default(),
-        lane: l.req.lane.clone(),
-        agent: l.req.agent.clone().unwrap_or_default(),
+        lane: l.req.lane.to_string(),
+        agent: l.req.agent.as_deref().unwrap_or_default().to_string(),
         kind: l.req.kind.as_str().to_string(),
         waiting,
         since_s: now.saturating_sub(if waiting { l.asked_ms } else { l.granted_ms.unwrap_or(l.asked_ms) }) / 1000,
@@ -225,14 +228,14 @@ fn jitcache_question(machine: &str, plan: &[String]) -> Result<(String, bool), S
         }
     }
     if caches == 0 {
-        return Err(format!("{machine}: no JIT cache here"));
+        return Err(format!("{machine}: no Relax cache here"));
     }
     if unannounced {
         users.push("a makepad check/test".into());
     }
     let busy = if users.is_empty() { String::new() } else { format!(" Running on it (keeps running): {}.", users.join(", ")) };
     let question = format!(
-        "Clear {machine}'s JIT cache? Frees {}; the next start is cold.{busy} Removes only: {}. Keeps ~/.cargo, every target/ build, downloaded packages and sources.",
+        "Clear {machine}'s Relax cache? Frees {}; the next start is cold.{busy} Removes only: {}. Keeps ~/.cargo, every target/ build, downloaded packages and sources.",
         makepad_devhub::jitcache::human(bytes),
         dirs.iter().map(|d| format!("{d}/{{{}}}", makepad_devhub::jitcache::CLEARED.join(","))).collect::<Vec<_>>().join(", ")
     );
@@ -476,7 +479,7 @@ pub struct App {
 /// pause, a verify, the inbox read, each node's dev switch, Open at login) or a node's own dev
 /// switch (`dev`), then Quit.
 fn tray_menu(status: &str, glance: Option<&Glance>, nodes: &[(String, bool)], login: Option<bool>, dev: Option<bool>) -> Vec<TrayMenuItem> {
-    let mut menu = vec![TrayMenuItem::Item { id: live_id!(status), label: status.to_string(), enabled: false, checked: None }, TrayMenuItem::Line];
+    let mut menu = vec![TrayMenuItem::Item { id: id!(status), label: status.to_string(), enabled: false, checked: None }, TrayMenuItem::Line];
     if let Some(gl) = glance {
         menu.push(TrayMenuItem::item(PANEL, "Open in window"));
         menu.push(TrayMenuItem::check(PAUSE, "Pause landing", gl.land_paused.is_some()));
@@ -527,7 +530,7 @@ impl App {
                 let g = glance.cloned().unwrap_or_default();
                 (g.glyph(), format!("master {} \u{b7} {} \u{b7} {}", m.name, g.word(), g.lines().first().cloned().unwrap_or_default()))
             }
-            Some(Core::Node(n)) => (if n.node.lan.lock().unwrap().is_ok() { glyph::Glyph::Quiet } else { glyph::Glyph::Off }, format!("node {} \u{b7} {} JITs \u{b7} {}", n.node.conf.name, n.jit_count(), n.lan())),
+            Some(Core::Node(n)) => (if n.node.lan.lock().unwrap().is_ok() { glyph::Glyph::Quiet } else { glyph::Glyph::Off }, format!("node {} \u{b7} {} Relax apps \u{b7} {}", n.node.conf.name, n.jit_count(), n.lan())),
             None => (glyph::Glyph::Off, "off".into()),
         }
     }
@@ -1055,8 +1058,8 @@ mod tests {
     /// A node's menu is its status, its own dev switch and Quit (its click is its task view).
     #[test]
     fn a_nodes_menu_is_its_status_its_dev_switch_and_quit() {
-        let menu = tray_menu("node box \u{b7} 2 JITs", None, &[], None, Some(true));
-        assert_eq!(labels(&menu), ["node box \u{b7} 2 JITs", "--", "Dev: this machine takes work from the network", "Quit devhub"]);
+        let menu = tray_menu("node box \u{b7} 2 Relax apps", None, &[], None, Some(true));
+        assert_eq!(labels(&menu), ["node box \u{b7} 2 Relax apps", "--", "Dev: this machine takes work from the network", "Quit devhub"]);
         assert!(!menu.iter().any(|m| matches!(m, TrayMenuItem::Item { id, .. } if *id == PANEL)));
     }
 

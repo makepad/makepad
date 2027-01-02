@@ -1172,7 +1172,7 @@ impl Train {
     fn save(&self, list: &mut Vec<Entry>) -> Result<(), String> {
         let vals: Vec<makepad_strict_json::Value> = list.iter().filter_map(|e| makepad_strict_json::parse_depth(e.to_json().as_bytes(), 16).ok()).collect();
         let next = list.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-        let result = self.store().update(|d| { d.land = vals; d.land_next = d.land_next.max(next); });
+        let result = self.store().update(|d| { d.land = vals.into(); d.land_next = d.land_next.max(next); });
         // Retain exactly the durable live view; older completed entries are in history.jsonl.
         *list = self.store.read(|d| d.land.iter().filter_map(|v| Entry::parse(&v.to_json())).collect());
         if result.is_ok() { self.store.notify("land", "queue"); }
@@ -1363,7 +1363,7 @@ impl Train {
             let what = match p.outcome.as_str() {
                 "compile_error" => "did not compile",
                 "refused" if !errors.is_empty() => "did not compile",
-                "reverted" | "jit_fault" => "was reverted by the JIT",
+                "reverted" | "jit_fault" => "was reverted by Relax",
                 _ => continue,
             };
             let carried: Vec<&str> = p.files.iter().map(String::as_str).filter(|f| x.sources.get(*f).is_some_and(|shipped| carries(&self.repo, pins, f, shipped))).collect();
@@ -1484,7 +1484,7 @@ impl Train {
         // hand-in of the branch lands without them ([`detached_off`])
         let owner = lane.or_else(|| lanes.iter().rev().find(|l| (branch != "-" && l.branch == branch) || (!cb.is_empty() && l.cbranch == cb)));
         if let Some(l) = owner {
-            let tree = Path::new(&l.path);
+            let tree = Path::new(l.path.as_str());
             for (dir, b, repo_name) in [(tree.to_path_buf(), &l.branch, "makepad"), (tree.join("apps/commercial"), &l.cbranch, "commercial")] {
                 if let Some(why) = detached_off(&dir, b) {
                     return Err(format!("lane {}'s {repo_name} worktree {why}", l.name));
@@ -1496,7 +1496,7 @@ impl Train {
             for name in crate::nested::names(&self.repo).into_iter().filter(|n| n != crate::state::PAIRED && !sides.iter().any(|x| x.split_once('=').is_some_and(|(s, _)| s == n))) {
                 let dir = self.repo.join(crate::nested::dir(&name));
                 let target = git(&dir, &["branch", "--show-current"]).1;
-                if l.branch.is_empty() || target.is_empty() || target == l.branch || rev(&dir, &format!("refs/heads/{}", l.branch)).is_none() { continue; }
+                if l.branch.is_empty() || target.is_empty() || target == *l.branch || rev(&dir, &format!("refs/heads/{}", l.branch)).is_none() { continue; }
                 let (ok, count) = git(&dir, &["rev-list", "--count", &format!("refs/heads/{target}..refs/heads/{}", l.branch)]);
                 if !ok || count != "0" {
                     let given: Vec<&str> = positional.iter().chain(sides).copied().collect();
@@ -1507,7 +1507,7 @@ impl Train {
         let lane_cwt;
         if let Some(lane) = lane {
             let commercial = self.repo.join("apps/commercial");
-            let wt = Path::new(&lane.path).join("apps/commercial");
+            let wt = Path::new(lane.path.as_str()).join("apps/commercial");
             lane_cwt = if wt.is_dir() { wt } else { commercial.clone() }.to_string_lossy().into_owned();
             let makepad_only = branch != "-";
             if makepad_only { branch = &lane.branch; }
@@ -2826,7 +2826,7 @@ mod tests {
         assert_eq!(HANDED.lock().unwrap().last().map(String::as_str), Some("rc-no  before after rc-ok"), "with no witness since the off, the last landed entry's goes with it, for the rule to say what was lost");
         // its lane over (dropped, and none live with its branch), its failed entry leaves the list;
         // while a live lane has the branch it stays (a dropped intake lane's refusal stood 27 h, 11-23)
-        let lane = |name: &str, state: &str| crate::state::LaneRec { name: name.into(), path: format!("/nowhere/{name}"), branch: "rc-no".into(), state: state.into(), ..Default::default() };
+        let lane = |name: &str, state: &str| crate::state::LaneRec { name: name.into(), path: format_args!("/nowhere/{name}").into(), branch: "rc-no".into(), state: state.into(), ..Default::default() };
         t.store().update(|d| d.lanes.extend([lane("no-old", "dropped"), lane("no", "live")])).unwrap();
         t.start_ready();
         assert_eq!(st("rc-no").state, St::Failed, "a live lane's failed entry stays");
@@ -2971,7 +2971,7 @@ mod tests {
         let lane = d.join("lane-n");
         g(&r, &["worktree", "add", "-q", &lane.display().to_string(), "rc-n"]);
         g(&x, &["worktree", "add", "-q", &lane.join("apps/extra").display().to_string(), "rc-n"]);
-        t.store().update(|d| d.lanes.push(crate::state::LaneRec { name: "n".into(), path: lane.display().to_string(), branch: "rc-n".into(), state: "live".into(), ..Default::default() })).unwrap();
+        t.store().update(|d| d.lanes.push(crate::state::LaneRec { name: "n".into(), path: lane.to_string_lossy().into(), branch: "rc-n".into(), state: "live".into(), ..Default::default() })).unwrap();
         let alone = ask("add rc-n");
         assert!(alone[0].contains("\"err\"") && alone[0].contains("lane n has commits on rc-n in extra too; land every half: makepad devhub land rc-n extra=rc-n"), "a lane's branch alone never leaves its extra half behind: {alone:?}");
         let halves = super::lane_hand_in(&r, "rc-n").expect("rc-n is the lane worktree's branch").expect("its halves");
@@ -3069,13 +3069,23 @@ mod tests {
             }
         }
 
-        // the modules a crate root declares, but RON's, which writes no frame
+        // the production modules a crate root declares (skipping #[cfg(test)] and RON's, which writes no frame)
         let modules = |text: &str, dir: &str| -> Vec<String> {
-            text.lines()
-                .filter_map(|l| l.trim().strip_prefix("mod ")?.strip_suffix(';'))
-                .filter(|m| !m.ends_with("ron"))
-                .map(|m| format!("{dir}/{m}.rs"))
-                .collect()
+            let mut out = Vec::new();
+            let mut cfg_test = false;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with("//") { continue; }
+                if t == "#[cfg(test)]" { cfg_test = true; continue; }
+                if t.starts_with("#[") { continue; }
+                if let Some(m) = t.strip_prefix("mod ").and_then(|s| s.strip_suffix(';')) {
+                    if !cfg_test && !m.ends_with("ron") {
+                        out.push(format!("{dir}/{m}.rs"));
+                    }
+                }
+                cfg_test = false;
+            }
+            out
         };
         let mut encoding = modules(include_str!("../../micro_serde/src/lib.rs"), "libs/micro_serde/src");
         encoding.extend(modules(include_str!("../../micro_serde/derive_impl/src/lib.rs"), "libs/micro_serde/derive_impl/src"));
@@ -3254,7 +3264,7 @@ mod tests {
         g(&c, &["checkout", "-q", "main"]);
         let t = train(&home, &r, Path::new("/usr/bin/true"), Arc::new(Mutex::new(Vec::new())));
         t.store().update(|d| {
-            d.lanes.push(crate::state::LaneRec { name: "half".into(), path: r.display().to_string(), branch: "rc-half".into(), cbranch: "rc-half-c".into(), state: "live".into(), ..Default::default() });
+            d.lanes.push(crate::state::LaneRec { name: "half".into(), path: r.to_string_lossy().into(), branch: "rc-half".into(), cbranch: "rc-half-c".into(), state: "live".into(), ..Default::default() });
         }).unwrap();
         let ask = |line: &str| {
             let mut out = Vec::new();
@@ -3265,7 +3275,7 @@ mod tests {
         let both = format!("makepad devhub land rc-half {} rc-half-c", c.display());
         let missing = d.join("missing");
         for path in [&r, &missing] {
-            t.store().update(|d| d.lanes[0].path = path.display().to_string()).unwrap();
+            t.store().update(|d| d.lanes[0].path = path.to_string_lossy().into()).unwrap();
             let refused = ask("add rc-half");
             assert!(refused[0].contains("\"err\"") && refused[0].contains("has commits on rc-half-c in commercial too"), "makepad alone must be refused and name its commercial half, with lane path {}: {refused:?}", path.display());
             assert!(refused[0].contains(&both), "the makepad refusal must give the two-half command: {refused:?}");
@@ -3295,7 +3305,7 @@ mod tests {
         assert!(e.cwt.is_empty() && e.cbranch.is_empty() && e.cs.is_empty(), "the omitted commercial half must stay out of the entry");
         // the commercial worktree switched to its branch's commit and committed on there: a
         // hand-in of the branch landed nothing without a word (#6597, 11-18)
-        t.store().update(|d| d.lanes[0].path = r.display().to_string()).unwrap();
+        t.store().update(|d| d.lanes[0].path = r.to_string_lossy().into()).unwrap();
         g(&c, &["checkout", "-q", "--detach", "rc-half-c"]);
         let off = commit(&c, "off", "off\n", "made on a detached HEAD");
         for line in ["add rc-half".to_string(), format!("add rc-half {} rc-half-c", c.display())] {

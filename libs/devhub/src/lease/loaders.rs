@@ -70,7 +70,7 @@ pub(crate) fn compiler() -> String {
 pub(crate) fn rekey(now: &str) {
     let was = COMPILER.lock().unwrap().replace(now.to_string());
     if let Some(was) = was.filter(|w| !w.is_empty() && w != now) {
-        eprintln!("devhub: rustc changed ({was} -> {now}): JIT binaries are keyed by the new compiler");
+        eprintln!("devhub: rustc changed ({was} -> {now}): Relax binaries are keyed by the new compiler");
     }
 }
 
@@ -240,7 +240,7 @@ impl Inputs {
 fn normal(path: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for p in path.split('/') {
-        match p { "" | "." => {}, ".." => { if parts.pop().is_none() { return Err(format!("JIT input outside the repo: {path}")); } }, p => parts.push(p) }
+        match p { "" | "." => {}, ".." => { if parts.pop().is_none() { return Err(format!("Relax input outside the repo: {path}")); } }, p => parts.push(p) }
     }
     Ok(parts.join("/"))
 }
@@ -326,7 +326,7 @@ fn canonical_toml(value: &makepad_toml_parser::Toml, out: &mut String) {
 fn pinned_inputs(work: &Path, pin: &super::Pin, index: &std::collections::BTreeMap<String, String>) -> Result<Inputs, String> {
     let blobs = super::relaxgit::Blobs::open(work, pin)?;
     inputs(index, &|path| {
-        let oid = index.get(path).ok_or_else(|| format!("JIT manifest missing from pin: {path}"))?;
+        let oid = index.get(path).ok_or_else(|| format!("Relax manifest missing from pin: {path}"))?;
         blobs.read(path, oid)
     })
 }
@@ -380,7 +380,7 @@ pub(crate) fn inputs(index: &std::collections::BTreeMap<String, String>, bytes: 
                     let prefix = format!("{p}/");
                     let mut found = false;
                     for (path, _) in index.range(prefix.clone()..).take_while(|(path, _)| path.starts_with(&prefix)) { files.insert(path.clone()); found = true; }
-                    if !found { return Err(format!("JIT input missing from pin: {p}")); }
+                    if !found { return Err(format!("Relax input missing from pin: {p}")); }
                     extra_dirs.insert(p);
                 }
             }
@@ -499,8 +499,8 @@ mod commit_cache {
         }
         let index = gitread::files_at(repo, sha)?;
         let read = gitread::blob_reader(repo).ok_or("cannot open pinned repository")?;
-        let inputs = inputs(&index, &|path| read(index.get(path).ok_or_else(|| format!("JIT manifest missing from pin: {path}"))?))?;
-        let suffix = inputs.text("", &|p| index.get(p).cloned()).ok_or("JIT input missing from pin")?;
+        let inputs = inputs(&index, &|path| read(index.get(path).ok_or_else(|| format!("Relax manifest missing from pin: {path}"))?))?;
+        let suffix = inputs.text("", &|p| index.get(p).cloned()).ok_or("Relax input missing from pin")?;
         Ok(Arc::new(CommitMemo { suffix: Arc::new(suffix), keys: Mutex::default() }))
     }
 
@@ -592,8 +592,8 @@ pub fn tree_id(root: &Path) -> Option<TreeKey> {
 pub fn overlay_id(work: &Path, pin: &super::Pin) -> Result<(String, Vec<String>), String> {
     let index = super::relaxgit::bases(work, pin, &|_| true)?;
     let inputs = pinned_inputs(work, pin, &index)?;
-    if compiler().is_empty() { return Err("dev JIT: rustc did not report its compiler commit".into()); }
-    let id = inputs.key(&compiler(), &|p| index.get(p).cloned()).ok_or("overlay: missing JIT input blob")?;
+    if compiler().is_empty() { return Err("dev Relax build: rustc did not report its compiler commit".into()); }
+    let id = inputs.key(&compiler(), &|p| index.get(p).cloned()).ok_or("overlay: missing Relax input blob")?;
     Ok((id, inputs.files))
 }
 
@@ -635,8 +635,8 @@ pub fn find_overlay(work: &Path, lane: &str, edits: &Path, lease: &str, pin: &su
     let store = super::jitstore::Store::new(work);
     let index = super::relaxgit::bases(work, pin, &|_| true)?;
     let inputs = pinned_inputs(work, pin, &index)?;
-    if compiler().is_empty() { return Err("dev JIT: rustc did not report its compiler commit".into()); }
-    let pinned = inputs.key(&compiler(), &|p| index.get(p).cloned()).ok_or("overlay: missing JIT input blob")?;
+    if compiler().is_empty() { return Err("dev Relax build: rustc did not report its compiler commit".into()); }
+    let pinned = inputs.key(&compiler(), &|p| index.get(p).cloned()).ok_or("overlay: missing Relax input blob")?;
     let edits = lane_edits(edits, &index)?;
     let mut own = None;
     if reaches_inputs(&inputs, &edits.tree, &edits.edited, &edits.deleted) {
@@ -644,9 +644,9 @@ pub fn find_overlay(work: &Path, lane: &str, edits: &Path, lease: &str, pin: &su
         let tree = self::inputs(&edits.tree, &|p| match edits.tree.get(p) {
             Some(_) if edits.edited.contains(p) => edit_bytes(&edits.dir, p),
             Some(oid) => blobs.read(p, oid),
-            None => Err(format!("overlay: JIT input {p} is not in the lane's tree")),
+            None => Err(format!("overlay: Relax input {p} is not in the lane's tree")),
         })?;
-        let id = tree.key(&compiler(), &|p| edits.tree.get(p).cloned()).ok_or("overlay: missing JIT input blob")?;
+        let id = tree.key(&compiler(), &|p| edits.tree.get(p).cloned()).ok_or("overlay: missing Relax input blob")?;
         if id != pinned {
             let changed: Vec<String> = edits.edited.iter().filter(|p| tree.files.binary_search(p).is_ok()).chain(edits.deleted.iter().filter(|p| inputs.files.binary_search(p).is_ok())).cloned().collect();
             // all of the lane's edits, so the workspace cargo resolves is the lane's too
@@ -658,18 +658,18 @@ pub fn find_overlay(work: &Path, lane: &str, edits: &Path, lease: &str, pin: &su
     // (sched's gets_jit)
     let own = own.filter(|_| requested != Some(pinned.as_str()));
     if let Some((_, _, changed, _)) = own.as_ref().filter(|_| build.sandboxed) {
-        return Err(format!("an offline run builds no JIT of its own: its edits change the JIT's inputs ({}{}), and that build runs outside the sandbox; take them into the lane first", changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if changed.len() > 3 { ", ..." } else { "" }));
+        return Err(format!("an offline run builds no Relax Compiler of its own: its edits change Relax's inputs ({}{}), and that build runs outside the sandbox; take them into the lane first", changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if changed.len() > 3 { ", ..." } else { "" }));
     }
     let (id, files, mut changed, apply) = match own { Some((id, files, changed, e)) => (id, files, changed, Some(e)), None => (pinned, inputs.files, Vec::new(), None) };
     changed.sort();
     if !changed.is_empty() {
-        (build.say)(&format!("devhub: the lane's edits change the JIT's inputs ({}{}): its own JIT {id}", changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if changed.len() > 3 { ", ..." } else { "" }));
+        (build.say)(&format!("devhub: the lane's edits change Relax's inputs ({}{}): its own Relax build {id}", changed.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if changed.len() > 3 { ", ..." } else { "" }));
     }
     let base = if apply.is_some() { lane_jit_dir(work, lane) } else { work.join("dev") };
     // the lane's own tree is its lane's: a reclaim deletes it only under the lane's lock, so a
     // build waits behind that, then finds the tree gone and builds it cold ([`super::disk::item_lock`])
     let _lane_tree = match &apply {
-        Some(_) => Some(super::disk::lane_jit_hold(&work.join("dev"), lane, build.active, &|| (build.pending)("waiting for the lane's JIT tree: a disk reclaim removes it"))?),
+        Some(_) => Some(super::disk::lane_jit_hold(&work.join("dev"), lane, build.active, &|| (build.pending)("waiting for the lane's Relax tree: a disk reclaim removes it"))?),
         None => None,
     };
     let selected = requested.unwrap_or(&id);
@@ -678,7 +678,7 @@ pub fn find_overlay(work: &Path, lane: &str, edits: &Path, lease: &str, pin: &su
         store.ensure(&id, lease, build.say, build.pending, build.warn, build.active, build.cancelled, |dst, active, step| build_dev(&store, &base, pin, &files, &id, dst, apply.as_ref().map(|e| (e, &index)), build, active, step))?
     } else {
         store.hold(selected, lease)?;
-        store.lookup(selected).ok_or_else(|| format!("overlay: dev JIT {selected} is not on this box; held keys: {}", store.snapshot().ids.join(", ")))?
+        store.lookup(selected).ok_or_else(|| format!("overlay: dev Relax build {selected} is not on this box; held keys: {}", store.snapshot().ids.join(", ")))?
     };
     (build.active)()?;
     Ok(Overlay { id: selected.into(), binary, changed })
@@ -706,10 +706,10 @@ pub(crate) fn shipped_ids(repo: &Path, sha: &str, compilers: &[String], edits: &
     let index = crate::gitread::files_at(repo, sha)?;
     let read = crate::gitread::blob_reader(repo).ok_or("cannot open pinned repository")?;
     let pinned = |path: &str| -> Result<Vec<u8>, String> {
-        read(index.get(path).ok_or_else(|| format!("JIT input missing from pin: {path}"))?)
+        read(index.get(path).ok_or_else(|| format!("Relax input missing from pin: {path}"))?)
     };
     let keys = |inputs: &Inputs, tree: &BTreeMap<String, String>| -> Result<Vec<String>, String> {
-        compilers.iter().filter(|c| !c.is_empty()).map(|c| inputs.key(c, &|p| tree.get(p).cloned()).ok_or_else(|| "JIT input missing from pin".to_string())).collect()
+        compilers.iter().filter(|c| !c.is_empty()).map(|c| inputs.key(c, &|p| tree.get(p).cloned()).ok_or_else(|| "Relax input missing from pin".to_string())).collect()
     };
     let inputs = inputs(&index, &pinned)?;
     let pin_ids = keys(&inputs, &index)?;
@@ -924,7 +924,7 @@ fn build_dev(jits: &super::jitstore::Store, base: &Path, pin: &super::Pin, input
     // a nested repository the pin does not name leaves the tree
     for name in present.iter().filter(|n| !pin.nested.contains_key(*n)) {
         let (store, dir) = (Store::open(name)?, side(name.as_str()));
-        if store.admin_of(&dir).is_none() { return Err(format!("dev JIT: {name} tree is not owned by the bare store")); }
+        if store.admin_of(&dir).is_none() { return Err(format!("dev Relax build: {name} tree is not owned by the bare store")); }
         let _admin = store.admin();
         run(None, Some(&store.git_dir), &[], &["worktree", "remove", &dir.to_string_lossy()])?;
     }
@@ -934,7 +934,7 @@ fn build_dev(jits: &super::jitstore::Store, base: &Path, pin: &super::Pin, input
             Ok(run(Some(dir), None, &[], &["diff", "--name-only", "HEAD"])?.lines().map(str::trim).find(|p| !p.is_empty() && !kept.contains(format!("{prefix}{p}").as_str())).map(str::to_string))
         };
         if dir.join(".git").exists() {
-            if store.admin_of(&dir).is_none() { return Err(format!("dev JIT: {} is not owned by the bare store", dir.display())); }
+            if store.admin_of(&dir).is_none() { return Err(format!("dev Relax build: {} is not owned by the bare store", dir.display())); }
             let lockfile = dir.join("Cargo.lock");
             if lockfile.exists() && run(Some(&dir), None, &[], &["ls-files", "--", "Cargo.lock"])?.trim().is_empty() { std::fs::remove_file(&lockfile).map_err(|e| format!("{}: {e}", lockfile.display()))?; }
             move_tree(&dir, sha, &dirty, build.say)?;
@@ -946,7 +946,7 @@ fn build_dev(jits: &super::jitstore::Store, base: &Path, pin: &super::Pin, input
             run(None, Some(&store.git_dir), &[], &["worktree", "add", "--detach", &dir.to_string_lossy(), sha])?;
             drop(admin);
         }
-        if let Some(p) = dirty(&dir)? { return Err(format!("dev JIT: {} still differs from {sha} after moving to it ({p})", dir.display())); }
+        if let Some(p) = dirty(&dir)? { return Err(format!("dev Relax build: {} still differs from {sha} after moving to it ({p})", dir.display())); }
     }
     // The lockfile is generated locally when it is not tracked; never carry another pin's resolution.
     if !inputs.iter().any(|p| p == "Cargo.lock") && root.join("Cargo.lock").exists() { std::fs::remove_file(root.join("Cargo.lock")).map_err(|e| format!("{}: {e}", root.join("Cargo.lock").display()))?; }
@@ -977,7 +977,7 @@ fn statics_refusal(id: &str, status: &str, text: &str) -> String {
         Some((kind, path, msg))
     });
     let Some((kind, path, msg)) = first else {
-        return format!("dev JIT {id}: its provided-statics check failed ({status}; {check}):\n{said}");
+        return format!("dev Relax build {id}: its provided-statics check failed ({status}; {check}):\n{said}");
     };
     let mut cause = format!("{kind} {path}: {msg}");
     if let Some(way) = lines.peek().and_then(|line| line.strip_prefix("  reached\t")) {
@@ -988,7 +988,7 @@ fn statics_refusal(id: &str, status: &str, text: &str) -> String {
     if more > 0 {
         cause.push_str(&format!(" (and {more} more failing rows)"));
     }
-    format!("dev JIT {id}: its provided-statics check failed ({status}): {cause}; {check} lists every row\n{said}")
+    format!("dev Relax build {id}: its provided-statics check failed ({status}): {cause}; {check} lists every row\n{said}")
 }
 
 /// Cargo's build of the dev tree as it stands, published to `dst`. An input newer than the binary
@@ -1016,17 +1016,17 @@ fn build_tree(root: &Path, target: &Path, pin: &super::Pin, inputs: &[String], i
         if status.success() { return Ok(()); }
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let tail = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        Err(format!("dev JIT {what} failed ({status}){}:\n{tail}", cargo_cause(&text).map_or(String::new(), |c| format!(": {c}"))))
+        Err(format!("dev Relax build {what} failed ({status}){}:\n{tail}", cargo_cause(&text).map_or(String::new(), |c| format!(": {c}"))))
     };
     let compile = || run("cargo", &["build", "--profile", "host", "-p", "makepad-run", "--bin", "makepad", "-j", &jobs]);
-    (build.say)(&format!("devhub: building the dev JIT {id} at {}", pin.short()));
+    (build.say)(&format!("devhub: building the dev Relax build {id} at {}", pin.short()));
     compile()?;
     let dep_info = target.join("host/makepad.d");
     let dep = std::fs::read_to_string(&dep_info).map_err(|e| format!("{}: {e}", dep_info.display()))?;
     let index = listed(&git(root, &LISTING)?);
     let outside: Vec<_> = inputs_of(&dep, root, &|p| index.contains_key(p)).into_iter().filter(|p| !inputs.contains(p)).collect();
     if !outside.is_empty() {
-        eprintln!("devhub: dev JIT {id} at {}: dep-info names {} file(s) outside its inputs (not an error): {}{}", pin.short(), outside.len(), outside[..outside.len().min(5)].join(", "), if outside.len() > 5 { " ..." } else { "" });
+        eprintln!("devhub: dev Relax build {id} at {}: dep-info names {} file(s) outside its inputs (not an error): {}{}", pin.short(), outside.len(), outside[..outside.len().min(5)].join(", "), if outside.len() > 5 { " ..." } else { "" });
     }
     let binary = built_binary(target);
     let newer = || -> Result<Option<&String>, String> {
@@ -1034,10 +1034,10 @@ fn build_tree(root: &Path, target: &Path, pin: &super::Pin, inputs: &[String], i
         Ok(inputs.iter().find(|p| std::fs::metadata(root.join(p)).and_then(|m| m.modified()).map_or(true, |t| t > built)))
     };
     if let Some(p) = newer()? {
-        (build.say)(&format!("devhub: dev JIT {id}: {p} is newer than the binary cargo left (a file its watches never saw): the loader's package builds again from clean"));
+        (build.say)(&format!("devhub: dev Relax build {id}: {p} is newer than the binary cargo left (a file its watches never saw): the loader's package builds again from clean"));
         run("cargo clean", &["clean", "--profile", "host", "-p", "makepad-run"])?;
         compile()?;
-        if let Some(p) = newer()? { return Err(format!("dev JIT: {p} changed after the build")); }
+        if let Some(p) = newer()? { return Err(format!("dev Relax build: {p} changed after the build")); }
     }
     provided_statics(root, target, &binary, id, build, active)?;
     publish_binary(&binary, dst, &|staged, dst| {
@@ -1256,7 +1256,7 @@ fn write_inputs(target: &Path, key: &str, text: &str) -> Result<(), String> {
 /// `lease` runs the binary `key` of `target` until [`release`].
 pub fn hold(target: &Path, key: &str, lease: &str) -> Result<(), String> {
     if !valid_key(key) || !super::exec::valid_name(lease) {
-        return Err(format!("invalid JIT key or lease: {key} {lease}"));
+        return Err(format!("invalid Relax key or lease: {key} {lease}"));
     }
     let dir = target.join("host").join(HOLDS).join(lease);
     std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(key), "")).map_err(|e| format!("{}: {e}", dir.join(key).display()))
@@ -1529,7 +1529,7 @@ mod tests {
     #[test]
     fn a_statics_refusal_names_the_failing_static_on_its_first_line() {
         let refusal = |text: &str| statics_refusal("fixture", "exit status: 1", text);
-        let prefix = "dev JIT fixture: its provided-statics check failed (exit status: 1";
+        let prefix = "dev Relax build fixture: its provided-statics check failed (exit status: 1";
         let command = "`makepad check --boundary statics relax-provided-all`";
         let message = "reach it through an op of the crate";
         let allow = "allow\tFAIL\topaque_front::SHOWN\tlisted in allow.tsv: drop the row";

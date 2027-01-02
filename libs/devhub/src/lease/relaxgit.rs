@@ -421,8 +421,8 @@ pub fn status(work: &Path, lane: &str) -> Result<Vec<String>, String> {
     let mut out = vec![format!("{lane}: {}", pin.repos().iter().map(|(repo, sha, _)| format!("{repo} {sha}")).collect::<Vec<_>>().join(", "))];
     let held = super::jitstore::Store::new(work).snapshot().ids;
     let (selected, _) = super::loaders::overlay_id(work, &pin)?;
-    out.push(format!("dev JIT keys: {}", if held.is_empty() { "none".into() } else { held.join(", ") }));
-    out.push(format!("pin selects dev JIT {selected} ({})", if held.contains(&selected) { "held" } else { "build on miss" }));
+    out.push(format!("dev Relax keys: {}", if held.is_empty() { "none".into() } else { held.join(", ") }));
+    out.push(format!("pin selects dev Relax build {selected} ({})", if held.contains(&selected) { "held" } else { "build on miss" }));
     for (lease, dir) in lease_overlays(work, lane) {
         out.push(format!("lease {lease}"));
         status_of(&pin, &dir, &mut out)?;

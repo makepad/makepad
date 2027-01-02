@@ -7,6 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use makepad_toml_parser::{parse_toml, Toml};
 
+/// Whether a line is a unit's verdict by its watch, which stopped it: hung, or over its memory
+/// ceiling (land_gate.sh `HUNG: `, `MEMORY: `).
+pub(crate) fn watch_stopped(line: &str) -> bool {
+    line.starts_with("HUNG: ") || line.starts_with("MEMORY: ")
+}
+
 /// The tally of one run's output, fed line by line (a stream) or whole.
 #[derive(Default, Debug, PartialEq)]
 pub struct Tally {

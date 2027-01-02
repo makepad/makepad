@@ -276,7 +276,7 @@ pub fn prune(repo: &Path) -> Result<Vec<Pruned>, String> {
         #[cfg(feature = "checkout")]
         {
             // A synthetic live lease need not carry the lane's name (11-15).
-            let lane = crate::state::LaneRec { name: i.lane.clone(), path: i.entry.path.to_string_lossy().into_owned(), branch: i.entry.branch.clone().unwrap_or_default(), ..Default::default() };
+            let lane = crate::state::LaneRec { name: i.lane.as_str().into(), path: i.entry.path.to_string_lossy().into(), branch: i.entry.branch.as_deref().unwrap_or_default().into(), ..Default::default() };
             if let Some(why) = crate::orch::lane::saved_open_run(&crate::proto::home(), &lane)? {
                 out.push((i.lane, Err(why)));
                 continue;

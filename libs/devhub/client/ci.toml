@@ -1,7 +1,7 @@
 # CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
 
 [tests.linux]
-date = "2026-12-22"
-digest = "45126326d7c42b2ebe962a5283e710cacc55a7ad2fd76a105d608d3aaa5be4b2"
-main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
-work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"
+date = "2027-01-01"
+digest = "6728e8ca85f3b3924e99fc6aed1de214f6c83ad7b6247ee9169c6861a23f53c1"
+main = "7e2ce0273121ab753fcf940f1d867a50c4ce6907"
+work = "b8a5351f7830fac4af0a65a47161a3fc561ae0d3"

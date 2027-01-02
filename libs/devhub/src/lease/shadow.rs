@@ -79,7 +79,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
                 else { counts[1] += 1; entries.push(v.to_json()); }
             }
             let on = ctx.store.read(|d| d.devhub_shadow);
-            let mut text = format!("DEVHUB_SHADOW {}: last 24 h: {} agreed, {} disagreed, {} JIT errors, {} inconclusive (live samples)\n", if on { "on" } else { "off" }, counts[0], counts[1], counts[2], counts[3]);
+            let mut text = format!("DEVHUB_SHADOW {}: last 24 h: {} agreed, {} disagreed, {} Relax errors, {} inconclusive (live samples)\n", if on { "on" } else { "off" }, counts[0], counts[1], counts[2], counts[3]);
             for entry in entries { text.push_str(&entry); text.push('\n'); }
             Ok(format!("{{\"text\":{}}}", json_str(&text)))
         }
@@ -104,10 +104,10 @@ impl Recorder {
         for primary in jobs.iter().filter(|j| j.shadow && j.shadow_job.is_empty() && j.granted_ms > 0) {
             // Class follows the granted box.
             let mut needs = super::sched::parse_needs(&primary.needs);
-            if let Some(node) = nodes.iter().find(|n| n.name == primary.node) {
+            if let Some(node) = nodes.iter().find(|n| primary.node == n.name) {
                 if let Some(caps) = &node.caps {
                     needs.retain(|(k, _)| !matches!(k.as_str(), "arch" | "os" | "role"));
-                    needs.extend([("arch".into(), caps.arch.clone()), ("os".into(), caps.os.clone()), ("role".into(), node.role().as_str().into())]);
+                    needs.extend([("arch".into(), caps.arch.to_string()), ("os".into(), caps.os.to_string()), ("role".into(), node.role().as_str().into())]);
                 }
             }
             if ["arch", "os", "role"].iter().any(|key| !needs.iter().any(|(k, v)| k.as_str() == *key && !v.is_empty())) { continue; }
@@ -116,19 +116,19 @@ impl Recorder {
                 d.jobs_next += 1;
                 let id = format!("J{}", d.jobs_next);
                 let copy = Job {
-                    id: id.clone(), lane: primary.lane.clone(), src: if primary.src == "overlay" { "tree" } else { "overlay" }.into(), priority: "background".into(), prio: crate::orch::leg::BACKGROUND_PRIO,
+                    id: id.as_str().into(), lane: primary.lane.clone(), src: if primary.src == "overlay" { "tree" } else { "overlay" }.into(), priority: "background".into(), prio: crate::orch::leg::BACKGROUND_PRIO,
                     node_pref: primary.node.clone(),
                     agent: "devhub-shadow".into(), kind: "test".into(), cost: primary.cost.clone(), est_min: primary.est_min, cores: primary.cores, ram_gb: primary.ram_gb, whole: primary.whole,
-                    class: format!("shadow:{}", primary.class), loader: primary.loader.clone(), needs: needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(","),
+                    class: format!("shadow:{}", primary.class).into(), loader: primary.loader.clone(), needs: needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",").into(),
                     rev: primary.rev.clone(), repo_dir: primary.repo_dir.clone(), snap: primary.snap.clone(), snap_files: primary.snap_files,
                     cmd: primary.cmd.clone(), cwd: primary.cwd.clone(), shadow_of: primary.id.clone(), state: "queued".into(), submitted_ms: crate::proto::wall_ms(), ..Default::default()
                 };
-                d.jobs.iter_mut().find(|j| j.id == primary.id).unwrap().shadow_job = id;
+                d.jobs.iter_mut().find(|j| j.id == primary.id).unwrap().shadow_job = id.into();
                 d.jobs.push(copy);
             })?;
         }
         for sample in jobs.iter().filter(|j| !j.live_sample.is_empty() && !j.shadow_recorded && j.done()) {
-            if !self.recorded.contains(&sample.id) {
+            if !self.recorded.contains(sample.id.as_str()) {
                 // a sample that never ran (cancelled, lost) says nothing
                 if sample.run_n > 0 {
                     let entry = live_entry(ctx, sample)?;
@@ -136,7 +136,7 @@ impl Recorder {
                     file.lock().map_err(|e| e.to_string())?;
                     file.write_all(format!("{entry}\n").as_bytes()).and_then(|_| file.sync_data()).map_err(|e| e.to_string())?;
                 }
-                self.recorded.insert(sample.id.clone());
+                self.recorded.insert(sample.id.to_string());
             }
             ctx.store.update(|d| { if let Some(j) = d.jobs.iter_mut().find(|j| j.id == sample.id) { j.shadow_recorded = true; } })?;
         }
@@ -147,12 +147,12 @@ impl Recorder {
             }
             let Some(shadow) = jobs.iter().find(|j| j.id == primary.shadow_job && j.done()) else { continue };
             let (tree, overlay) = if primary.src == "overlay" { (shadow, primary) } else { (primary, shadow) };
-            if !self.recorded.contains(&overlay.id) {
+            if !self.recorded.contains(overlay.id.as_str()) {
                 let entry = entry(ctx, tree, overlay)?;
                 let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(ctx.home.join("shadow.jsonl")).map_err(|e| e.to_string())?;
                 file.lock().map_err(|e| e.to_string())?;
                 file.write_all(format!("{entry}\n").as_bytes()).and_then(|_| file.sync_data()).map_err(|e| e.to_string())?;
-                self.recorded.insert(overlay.id.clone());
+                self.recorded.insert(overlay.id.to_string());
             }
             ctx.store.update(|d| { for j in d.jobs.iter_mut().filter(|j| j.id == primary.id || j.id == shadow.id) { j.shadow_recorded = true; } })?;
         }
@@ -179,7 +179,7 @@ fn entry(ctx: &Ctx, tree: &Job, overlay: &Job) -> Result<String, String> {
     let (a, b) = (read(tree)?, read(overlay)?);
     let mut jit_error = String::new();
     for (side, j, text) in [("tree", tree, &a), ("overlay", overlay, &b)] {
-        if let Some(e) = compare::jit_error(text).or_else(|| (!j.jit_error.is_empty()).then(|| j.jit_error.clone())).or_else(|| j.panic.as_ref().map(|p| format!("JIT panic: {}", p.message))) {
+        if let Some(e) = compare::jit_error(text).or_else(|| (!j.jit_error.is_empty()).then(|| j.jit_error.clone())).or_else(|| j.panic.as_ref().map(|p| format!("Relax panic: {}", p.message))) {
             jit_error = format!("{side}: {e}");
             break;
         }
@@ -188,7 +188,7 @@ fn entry(ctx: &Ctx, tree: &Job, overlay: &Job) -> Result<String, String> {
         else if tree.exit.is_none() || overlay.exit.is_none() { Some(format!("missing verdict: tree={:?} {}; overlay={:?} {}", tree.exit, tree.note, overlay.exit, overlay.note)) }
         else if !a.lines().any(|l| l.starts_with("test result:")) || !b.lines().any(|l| l.starts_with("test result:")) { Some("missing test result: tree or overlay did not reach libtest".into()) }
         else { compare::first_diff(&compare::summary(tree.exit.unwrap(), &a), &compare::summary(overlay.exit.unwrap(), &b)) };
-    let args = super::loaders::cargo_run_args(&tree.cmd).ok_or("shadow tree has no JIT command")?;
+    let args = super::loaders::cargo_run_args(&tree.cmd).ok_or("shadow tree has no Relax command")?;
     let pkg = args.get(1).map_or("", String::as_str);
     let target = args.iter().take_while(|s| s.as_str() != "--").enumerate().find_map(|(i, a)| match a.as_str() {
         "--lib" => Some("lib".to_string()), "--tests" => Some("tests".to_string()), "--bin" => Some(format!("bin:{}", args.get(i + 1).map_or("", String::as_str))), "--test" => Some(format!("test:{}", args.get(i + 1).map_or("", String::as_str))), _ => None,

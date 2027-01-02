@@ -251,7 +251,7 @@ impl Run {
                     None => {
                         let why = lines.iter().find_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()?.get("err")?.as_str().map(str::to_string));
                         j.err = Some(match why {
-                            Some(e) if e.contains("unknown") => "this JIT has no `live` answer yet (an older makepad run): restart it".into(),
+                            Some(e) if e.contains("unknown") => "this Relax app has no `live` answer yet (an older makepad run): restart it".into(),
                             Some(e) => e,
                             None => "no answer".into(),
                         });

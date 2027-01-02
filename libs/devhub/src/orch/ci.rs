@@ -102,7 +102,7 @@ pub(crate) fn active_shards_for_stop(store: &Store, live: &dyn Fn(&str) -> Optio
     });
     candidates.into_iter().filter_map(|(id, lease, overdue)| {
         let node = live(&lease)?;
-        Some(crate::bucket::CiActiveShard { id, lease, node, overdue })
+        Some(crate::bucket::CiActiveShard { id: id.into(), lease: lease.into(), node, overdue })
     }).collect()
 }
 
@@ -211,6 +211,14 @@ impl Os {
             "windows" => Os::Windows,
             _ => Os::Any,
         }
+    }
+
+    /// The OS whose shards a box takes: a MakepadOS box runs them in its Linux guest, whose
+    /// toolchain is compared with the Linux boxes'.
+    fn runner(c: &crate::lease::Caps) -> Os {
+        if c.os.eq_ignore_ascii_case("makepados") && crate::lease::sched::linux_vm(c) {
+            Os::Linux
+        } else { Os::of(&c.os) }
     }
 }
 
@@ -341,12 +349,14 @@ pub struct Krate {
 pub struct FuzzTargets {
     pub targets: Vec<String>,
     pub minutes: u32,
+    /// `ram-gb`: what its sanitizer build takes, where that is more than a job's default
+    pub ram_gb: Option<u32>,
     pub arches: Vec<String>,
 }
 
 impl Default for FuzzTargets {
     fn default() -> Self {
-        Self { targets: Vec::new(), minutes: 30, arches: Vec::new() }
+        Self { targets: Vec::new(), minutes: 30, ram_gb: None, arches: Vec::new() }
     }
 }
 
@@ -364,16 +374,19 @@ impl FuzzTargets {
                 .filter_map(Toml::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect()
         };
         let targets = strings("targets");
+        let count = |value: &Toml| {
+            value.as_num().filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n)).map(|n| n as u32)
+        };
         let minutes = match table.get("minutes") {
             None => Self::default().minutes,
-            Some(value) => {
-                let n = value.as_num()?;
-                if n.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&n) { return None; }
-                n as u32
-            }
+            Some(value) => count(value)?,
+        };
+        let ram_gb = match table.get("ram-gb") {
+            None => None,
+            Some(value) => Some(count(value)?),
         };
         if targets.is_empty() { return None; }
-        Some(Self { targets, minutes, arches: strings("arches") })
+        Some(Self { targets, minutes, ram_gb, arches: strings("arches") })
     }
 }
 
@@ -593,13 +606,58 @@ fn workspace_dirs(tree: &Tree) -> Vec<String> {
     out
 }
 
+/// The script that checks one cross target under cargo.
+const XCHECK: &str = "tools/run/fixture/ci_xcheck.sh";
+
 /// The dirs of a crate's path dependencies (every kind, every target) that are crates of the tree.
 pub(crate) fn path_deps(tree: &Tree, dir: &str) -> Vec<String> {
     tree.read(&join(dir, "Cargo.toml")).and_then(|t| parse_toml(&t).ok()).map_or(Vec::new(), |doc| path_deps_of(tree, dir, &doc))
 }
 
+const DEP_KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// What a source file names when its check may differ between 64-bit Linux hosts: its arch, C's
+/// types (`c_char` is signed on x86-64 alone), or source that is no module.
+const HOST_WORDS: [&str; 14] = ["target_arch", "target_feature", "target_pointer_width", "target_has_atomic", "target_abi", "asm!", "arch::",
+    "simd", "c_char", "ffi::", "CStr", "os::raw", "libc", "include!"];
+
+/// Whether the source file `path` names nothing of its host, nor does a file its `#[path]` modules
+/// take from anywhere in the tree (one the tree lacks at that path is a no).
+fn neutral_source(tree: &Tree, path: &str, seen: &mut BTreeSet<String>) -> bool {
+    if !seen.insert(path.to_string()) { return true; }
+    let Some(text) = tree.read(path) else { return false };
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    !HOST_WORDS.iter().any(|w| text.contains(w)) && text.split("#[path").skip(1).all(|rest| {
+        rest.split(']').next().and_then(|attr| attr.split('"').nth(1)).is_some_and(|at| neutral_source(tree, &normalize(&join(dir, at)), seen))
+    })
+}
+
+/// Whether a `cargo check` of `packages` says the same on any 64-bit Linux host. It reads the
+/// packages and every path dependency (dev and build ones too), and a doubt is a no: a build script,
+/// a `[target]` table, a dependency from outside the tree, a file of C or assembly, or a word of
+/// [`HOST_WORDS`], even in a comment.
+pub(crate) fn host_neutral(tree: &Tree, packages: &[String]) -> bool {
+    let dirs = package_dirs(tree);
+    let Some(mut todo) = packages.iter().map(|p| dirs.get(p).filter(|d| !d.is_empty()).cloned()).collect::<Option<Vec<_>>>() else { return false };
+    let (mut seen, mut sources) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(dir.clone()) { continue; }
+        let Some(doc) = tree.read(&join(&dir, "Cargo.toml")).and_then(|t| parse_toml(&t).ok()) else { return false };
+        let named: usize = DEP_KINDS.iter().filter_map(|k| doc.root.get(*k)?.as_table()).map(|t| t.len()).sum();
+        let deps = path_deps_of(tree, &dir, &doc);
+        if doc.root.contains_key("target") || doc.get_path(&["package", "build"]).is_some() || deps.len() != named { return false; }
+        let prefix = format!("{dir}/");
+        for f in tree.files.iter().filter(|f| f.starts_with(&prefix)) {
+            if f[prefix.len()..] == *"build.rs" || [".c", ".h", ".cc", ".cpp", ".s", ".S", ".asm"].iter().any(|e| f.ends_with(e)) { return false; }
+            if f.ends_with(".rs") && !neutral_source(tree, f, &mut sources) { return false; }
+        }
+        todo.extend(deps);
+    }
+    !seen.is_empty()
+}
+
 fn path_deps_of(tree: &Tree, dir: &str, doc: &makepad_toml_parser::TomlDocument) -> Vec<String> {
-    let kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let kinds = DEP_KINDS;
     let mut tables: Vec<&Toml> = kinds.iter().filter_map(|k| doc.root.get(*k)).collect();
     if let Some(targets) = doc.root.get("target").and_then(Toml::as_table) {
         for t in targets.values().filter_map(Toml::as_table) {
@@ -1569,10 +1627,10 @@ fn advance_replay(home: &Path, ci: &Ci, run: &CiRun) -> Result<bool, String> {
     if newer_replay(ci, app, order) { return Ok(false); }
     if let Some(v) = read_replay_json(&path)? {
         let saved = snapshot_order(&v, app)?;
-        if saved.1 == run.id || saved >= order { return Ok(false); }
+        if run.id == saved.1 || saved >= order { return Ok(false); }
     }
-    let rows = read_replay_json(&home.join("ci").join(&run.id).join(format!("replay-window-{app}.json")))?.unwrap_or_else(|| Value::Arr(Vec::new()));
-    let v = obj(vec![("v", Value::Int(1)), ("app", s(app)), ("run", s(&run.id)), ("started_ms", Value::Int(run.started_ms as i64)),
+    let rows = read_replay_json(&home.join("ci").join(run.id.as_str()).join(format!("replay-window-{app}.json")))?.unwrap_or_else(|| Value::Arr(Vec::new()));
+    let v = obj(vec![("v", Value::Int(1)), ("app", s(app)), ("run", s(run.id.as_str())), ("started_ms", Value::Int(run.started_ms as i64)),
         ("pair", obj(vec![("work", s(&run.pair.work)), ("main", s(&run.pair.main))])), ("rows", rows)]);
     crate::state::durable_write(&path, v.to_json().as_bytes())?;
     Ok(true)
@@ -2238,7 +2296,7 @@ pub fn red_smokes(runs: &[crate::state::CiRun]) -> BTreeSet<String> {
     let (mut seen, mut red) = (BTreeSet::new(), BTreeSet::new());
     for run in runs.iter().rev().filter(|r| r.checkout.is_empty() && !r.dry) {
         for sh in run.shards.iter().filter(|s| s.id.starts_with("smoke:") && (s.state == "ok" || s.state == "fail")) {
-            if seen.insert(sh.id.as_str()) && sh.state == "fail" { red.insert(sh.id.clone()); }
+            if seen.insert(sh.id.as_str()) && sh.state == "fail" { red.insert(sh.id.to_string()); }
         }
     }
     red
@@ -2463,7 +2521,7 @@ pub fn sweep_plan(tree: &Tree, timing: &dyn Fn(&str) -> Option<f64>, rotation: u
             Build::Lib => "lib",
             Build::Std => "std",
         };
-        let mut step = argv(&["bash", "tools/run/fixture/ci_xcheck.sh", target, mode]);
+        let mut step = argv(&["bash", XCHECK, target, mode]);
         let read = dirs(&mut pkgs.iter().copied());
         step.extend(pkgs.into_iter().cloned());
         let os = if target.contains("-apple-") { Os::Macos } else { Os::Linux };
@@ -2820,7 +2878,7 @@ fn step_name(step: &[String]) -> String {
     let words: Vec<&str> = step.iter().map(String::as_str).collect();
     match words.iter().position(|w| *w == "--") {
         Some(i) => words[i + 1..].iter().take(4).copied().collect::<Vec<_>>().join(" "),
-        None if words.get(1) == Some(&"tools/run/fixture/ci_xcheck.sh") => format!("xcheck {}", words.get(2).unwrap_or(&"")),
+        None if words.get(1) == Some(&XCHECK) => format!("xcheck {}", words.get(2).unwrap_or(&"")),
         None => words.iter().take(4).copied().collect::<Vec<_>>().join(" "),
     }
 }
@@ -2833,6 +2891,8 @@ pub enum BoxWork {
     All,
     /// Bench boxes reserve their quiet windows for timed work, lending only cross-target checks.
     ChecksOnly,
+    /// A Linux guest checks the web and Android libs from a source snapshot, on either arch.
+    VmChecks,
     /// Hot boxes lend only their OS's smoke and GUI shards.
     DisplayOnly,
 }
@@ -2850,6 +2910,8 @@ pub struct BoxInfo {
     pub ci: bool,
     /// All work, cross-target checks on a bench box, or display shards on a hot box.
     pub work: BoxWork,
+    /// The targets its toolchain holds a std for ([`BoxWork::VmChecks`] takes no other's check).
+    pub rust_targets: Vec<String>,
 }
 
 impl BoxInfo {
@@ -2871,6 +2933,7 @@ impl BoxInfo {
         let lends = match self.work {
             BoxWork::All => true,
             BoxWork::ChecksOnly => s.id.starts_with("check:"),
+            BoxWork::VmChecks => s.id.strip_prefix("check:").is_some_and(|t| self.rust_targets.iter().any(|h| h == t)) && s.kind == Kind::Build && !s.steps.is_empty() && s.steps.iter().all(|step| matches!(step.as_slice(), [_, script, _, mode, ..] if script == XCHECK && mode == "lib")),
             BoxWork::DisplayOnly => Self::needs_gui(s),
         };
         lends && (s.kind != Kind::Ci || self.ci) && (s.os == Os::Any || s.os == self.os) && (!Self::needs_gui(s) || self.gui) && (s.os != Os::Any || self.os != Os::Windows) && (!s.gpu || self.gpu)
@@ -2924,9 +2987,13 @@ fn ci_boxes(ctx: &Ctx, availability: BoxAvailability) -> Vec<BoxInfo> {
             if crate::lease::sched::slots(&c, Kind::Ci) == 0 || c.role().users() {
                 return None;
             }
-            let os = Os::of(&c.os);
+            let os = Os::runner(&c);
+            if os == Os::Any { return None; }
+            let guest = c.os.eq_ignore_ascii_case("makepados");
+            // (a guest that reports no toolchain has none to compare with the fleet's)
+            if guest && (c.role() != crate::lease::Role::Pool || c.rustc.is_empty() || crate::lease::sched::slots(&c, Kind::Build) == 0) { return None; }
             // A box updating its toolchain counts as future capacity, just like a down box.
-            let ready = n.up && !super::fleet_rustc(ctx, &c.os).is_some_and(|f| !c.rustc.is_empty() && c.rustc != f);
+            let ready = n.up && !super::fleet_rustc(ctx, os.as_str()).is_some_and(|f| !c.rustc.is_empty() && c.rustc != f);
             let include = match availability {
                 BoxAvailability::Ready => n.dev && ready,
                 BoxAvailability::Soon => n.dev && !ready,
@@ -2934,6 +3001,9 @@ fn ci_boxes(ctx: &Ctx, availability: BoxAvailability) -> Vec<BoxInfo> {
                 BoxAvailability::Remembered => n.dev,
             };
             if !include { return None; }
+            if guest {
+                return Some(BoxInfo { node: n.name, os, arch: c.arch.to_string(), gui: false, gpu: false, ci: false, work: BoxWork::VmChecks, rust_targets: c.rust_targets });
+            }
             let work = match c.role() {
                 crate::lease::Role::Bench => BoxWork::ChecksOnly,
                 crate::lease::Role::Hot => BoxWork::DisplayOnly,
@@ -2942,7 +3012,7 @@ fn ci_boxes(ctx: &Ctx, availability: BoxAvailability) -> Vec<BoxInfo> {
             // Reject older nodes' generic Wayland capability too: Linux boots belong to the
             // real WM session, even while the fleet is updating its capability probe.
             let gui = c.display.as_deref().is_some_and(|d| os != Os::Linux || d.strip_prefix("wm:makepad-wm-").is_some_and(|n| n.parse::<u32>().is_ok()));
-            (os != Os::Any).then(|| BoxInfo { node: n.name.clone(), os, arch: c.arch.clone(), gui, gpu: !c.gpus.is_empty(), ci: crate::lease::sched::slots(&c, Kind::Ci) > 0, work })
+            Some(BoxInfo { node: n.name, os, arch: c.arch.to_string(), gui, gpu: !c.gpus.is_empty(), ci: true, work, rust_targets: Vec::new() })
         })
         .collect()
 }
@@ -3056,8 +3126,8 @@ impl Pool {
             return false;
         }
         let s = &mut self.state[i];
-        s.failed_on = node.to_string();
-        s.failed_os = os.to_string();
+        s.failed_on = node.into();
+        s.failed_os = os.into();
         if !boxes.iter().any(|b| self.can(b, i)) {
             let s = &mut self.state[i];
             s.failed_on.clear();
@@ -3167,7 +3237,7 @@ fn did_not_run(st: &CiShard, stopped: bool) -> Result<(), String> {
         _ if !st.spans.iter().any(|s| s.granted_ms > 0) => format!("did not run: {}", st.summary),
         _ => format!("did not finish: {}", st.summary),
     };
-    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&st.log).map_err(|e| format!("{}: {e}", st.log))?;
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(st.log.as_str()).map_err(|e| format!("{}: {e}", st.log))?;
     writeln!(f, "{line}").map_err(|e| format!("{}: {e}", st.log))
 }
 
@@ -3176,7 +3246,7 @@ fn close_span(s: &mut CiShard, node: &str) {
     // (a run a state from before these fields left on a box has no times: nothing to count)
     if s.granted_ms > 0 {
         let asked_ms = if s.asked_ms > 0 { s.asked_ms } else { s.granted_ms };
-        s.spans.push(CiSpan { node: node.to_string(), asked_ms, granted_ms: s.granted_ms, ended_ms: wall_ms() });
+        s.spans.push(CiSpan { node: node.into(), asked_ms, granted_ms: s.granted_ms, ended_ms: wall_ms() });
     }
     s.asked_ms = 0;
     s.granted_ms = 0;
@@ -3236,7 +3306,7 @@ fn no_box(shard: &Shard, s: &CiShard, here: &[&BoxInfo], away: &Away, out: &[Str
 /// is set up" on 11-08 to 11-10): `node (it ran this shard last 11-07 01:00Z)`.
 fn last_ran_down(ctx: &Ctx, shard: &str) -> Option<String> {
     let (node, at) = ctx.store.read(|d| d.ci.runs.iter().rev().find_map(|r| r.shards.iter().find(|s| s.id == shard && !s.node.is_empty()).map(|s| (s.node.clone(), r.started_ms))))?;
-    let n = ctx.leases.nodes().into_iter().find(|n| n.name == node)?;
+    let n = ctx.leases.nodes().into_iter().find(|n| node == n.name)?;
     if n.up || !n.dev || n.caps.is_some() || ctx.leases.heard(&node).is_some() { return None; }
     let t = makepad_civil_time::utc((at / 1000) as i64);
     Some(format!("{node} (it ran this shard last {:02}-{:02} {}Z)", t.month, t.day, t.hm()))
@@ -3261,7 +3331,7 @@ fn publish(ci: &mut Ci, pool: &Pool) {
         ci.runs.iter_mut().rev().find(|r| r.id == pool.run_id && r.sweep == pool.sweep)
     };
     if let Some(r) = run {
-        r.shards = pool.state.clone();
+        r.shards = pool.state.clone().into();
     }
 }
 
@@ -3434,7 +3504,7 @@ pub fn start(ctx: &Arc<Ctx>) {
     let mut slots = Vec::new();
     for run in runs {
         let (held, slot) = std::sync::mpsc::channel();
-        let c = if run.checkout.is_empty() { ctx.clone() } else { calling_ctx(ctx, run.checkout.clone().into()) };
+        let c = if run.checkout.is_empty() { ctx.clone() } else { calling_ctx(ctx, run.checkout.as_str().into()) };
         let _ = std::thread::Builder::new().name("devhub-ci".into()).spawn(move || {
             let one = run_slot(run.sweep).lock().unwrap_or_else(|e| e.into_inner());
             // a run stopped before the restart only finishes what runs (nothing new starts)
@@ -3490,7 +3560,7 @@ fn sweep_leg(ctx: &Ctx, own: &Pair, dir: &Path, shard: &Shard, pool: &Mutex<Pool
     let leg = match known {
         Some(leg) => leg,
         None => {
-            let leg = Arc::new(leg_tree(ctx, own, dir, &pair, &ctx.logs("ci").join(run_id).join("Cargo.lock"))?);
+            let leg = Arc::new(leg_tree(ctx, own, dir, &pair, &ctx.logs("ci").join(run_id.as_str()).join("Cargo.lock"))?);
             pool.lock().unwrap().leg = Some(leg.clone());
             leg
         }
@@ -3587,7 +3657,7 @@ pub fn ci(repo: PathBuf) -> crate::bucket::Run {
 /// kept beside the bucket's ([`keep_leg_log`], `GATEKEPT <leg> :: <file>`).
 fn bucket_log(tip: &Pair, verdict: Verdict, legs: &[crate::state::Leg], log: &Path) -> crate::bucket::Outcome {
     let replay_leg = legs.iter().find(|l| l.name == REPLAY && matches!(l.state.as_str(), "ok" | "fail") && !l.log.is_empty());
-    let replay = replay_leg.map(|l| read_replay_reds(&Path::new(&l.log).with_extension("replay.json"))).transpose();
+    let replay = replay_leg.map(|l| read_replay_reds(&Path::new(l.log.as_str()).with_extension("replay.json"))).transpose();
     let trouble = replay.as_ref().err().cloned();
     let replay = replay.ok().flatten().flatten();
     let mut outcome = bucket_outcome(verdict, legs, log, replay.as_ref());
@@ -3601,11 +3671,11 @@ fn bucket_log(tip: &Pair, verdict: Verdict, legs: &[crate::state::Leg], log: &Pa
         let replay = replay.as_ref().filter(|_| leg.name == REPLAY);
         let mut kept_path = None;
         if leg.state == "fail" && !leg.log.is_empty() {
-            match keep_leg_log(log, Path::new(&leg.log)) {
+            match keep_leg_log(log, Path::new(leg.log.as_str())) {
                 Ok(kept) => {
                     kept_path = Some(kept.display().to_string());
                     if replay.is_none_or(|r| r.run_red || r.reds.is_empty()) {
-                        kept_units.insert(leg.name.clone(), kept.display().to_string());
+                        kept_units.insert(leg.name.to_string(), kept.display().to_string());
                         text.push_str(&format!("GATEKEPT {} :: {}\n", leg.name, kept.display()));
                     }
                 }
@@ -3629,7 +3699,7 @@ fn bucket_log(tip: &Pair, verdict: Verdict, legs: &[crate::state::Leg], log: &Pa
             } else {
                 text.push_str(&format!("GATEUNIT ok {REPLAY}\n"));
             }
-            if let Some(dir) = Path::new(&leg.log).parent() {
+            if let Some(dir) = Path::new(leg.log.as_str()).parent() {
                 match read_replay_json(&dir.join(format!("replay-window-{app}.json"))) {
                     Ok(Some(v)) => if let Some(rows) = decode_replay_rows(&v) {
                         for (id, row) in rows {
@@ -3696,7 +3766,7 @@ impl<'a> ReplayTarget<'a> {
     fn result(&self, legs: &[crate::state::Leg]) -> Result<String, String> {
         let leg = legs.iter().find(|l| l.name == REPLAY && matches!(l.state.as_str(), "ok" | "fail" | NO_VERDICT)).ok_or("replay did not complete")?;
         let app = REPLAY_APPS[self.rotation as usize];
-        let dir = Path::new(&leg.log).parent().ok_or("missing replay run directory")?;
+        let dir = Path::new(leg.log.as_str()).parent().ok_or("missing replay run directory")?;
         let rows = read_replay_json(&dir.join(format!("replay-window-{app}.json")))?.and_then(|v| decode_replay_rows(&v))
             .ok_or("no valid window from the probe (absent or old driver)")?;
         self.observed(&rows).map(str::to_string).ok_or_else(|| "original step absent from the probe".into())
@@ -3771,7 +3841,7 @@ pub fn bucket_progress() -> Option<String> {
     let count = |st: &str| run.shards.iter().filter(|s| s.state == st).count();
     let ended = run.shards.len() - count("run") - count("wait");
     Some(format!("its log is written as it ends; {ended} of {} shards ended ({} ok, {} failed, {} no verdict), {} running, {} waiting; their logs in {}",
-        run.shards.len(), count("ok"), count("fail"), count(NO_VERDICT), count("run"), count("wait"), ctx.logs("ci").join(&run.id).display()))
+        run.shards.len(), count("ok"), count("fail"), count(NO_VERDICT), count("run"), count("wait"), ctx.logs("ci").join(run.id.as_str()).display()))
 }
 
 /// The CI bucket's run: [`ci`], then the tests of the crates that changed ([`own_tests_after`]),
@@ -3799,10 +3869,10 @@ fn bucket_outcome(verdict: Verdict, legs: &[crate::state::Leg], log: &Path, repl
     for leg in legs.iter().filter(|l| l.state == "fail") {
         if let Some(r) = replay.filter(|_| leg.name == REPLAY) {
             // "The existing run-level reds stay: a broken build, a failed control, exit 1 when nothing was judged without a tree skip."
-            if r.run_red || r.reds.is_empty() { failing.push(leg.name.clone()); }
+            if r.run_red || r.reds.is_empty() { failing.push(leg.name.to_string()); }
             failing.extend(r.reds.iter().map(|red| red.key(&r.app)));
         } else {
-            failing.push(leg.name.clone());
+            failing.push(leg.name.to_string());
         }
     }
     let no_verdict = (verdict != Verdict::Ok && failing.is_empty()).then(|| match legs.iter().find(|l| l.state != "ok" && l.state != NO_VERDICT)
@@ -3871,7 +3941,7 @@ static OWN_FAILED: LazyLock<Mutex<BTreeMap<Unit, String>>> = LazyLock::new(Defau
 
 /// Keep a matching run in its slot while planning; archive only that slot's superseded run.
 fn resume_run(ci: &mut Ci, pair: &Pair, dry: bool, sweep: bool, own: bool, lock_digest: &str, checkout: &str) -> Option<CiRun> {
-    if let Some(r) = ci.slot(sweep).as_ref().filter(|r| r.lock_digest == lock_digest && r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(&r.checkout) == Path::new(checkout)) {
+    if let Some(r) = ci.slot(sweep).as_ref().filter(|r| r.lock_digest == lock_digest && r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(r.checkout.as_str()) == Path::new(checkout)) {
         return Some(r.clone());
     }
     if let Some(mut r) = ci.slot_mut(sweep).take() {
@@ -3887,7 +3957,7 @@ fn resume_run(ci: &mut Ci, pair: &Pair, dry: bool, sweep: bool, own: bool, lock_
 fn prune_runs(ctx: &Ctx) {
     let old = ctx.store.read(|d| d.ci.runs.iter().rev().skip(40).filter(|r| !r.shards.iter().any(|s| s.state == "fail" && s.summary.contains("overdue:"))).map(|r| r.id.clone()).collect::<Vec<_>>());
     for id in old {
-        let _ = std::fs::remove_dir_all(ctx.logs("ci").join(id));
+        let _ = std::fs::remove_dir_all(ctx.logs("ci").join(id.as_str()));
     }
 }
 
@@ -3969,14 +4039,14 @@ fn recover_going_shard(s: &mut CiShard, p: &CiShard, held: bool, stopped_in_stor
 /// `only`: a leg's probe ([`leg_probe`]): that leg alone, run whatever would keep it.
 fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pair, dry: bool, sweep: bool, calling: bool, own: bool, only: Option<&str>) -> (Verdict, Vec<crate::state::Leg>) {
     let checkout = if calling { ctx.repo.to_string_lossy().into_owned() } else { String::new() };
-    let prior_lock = ctx.store.read(|d| d.ci.slot(sweep).as_ref().filter(|r| r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(&r.checkout) == Path::new(&checkout)).map(|r| ctx.logs("ci").join(&r.id).join("Cargo.lock")));
+    let prior_lock = ctx.store.read(|d| d.ci.slot(sweep).as_ref().filter(|r| r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(r.checkout.as_str()) == Path::new(&checkout)).map(|r| ctx.logs("ci").join(r.id.as_str()).join("Cargo.lock")));
     let lock = prior_lock.and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| std::fs::read_to_string(ctx.repo.join("Cargo.lock")).ok());
     let Some(lock) = lock else {
         ctx.store.event("ci", Sev::Err, "Cargo.lock is missing; no CI proof can be computed".into(), None);
         return (Verdict::Incomplete, Vec::new());
     };
     let lock_digest = hex_digest(lock.as_bytes());
-    let going = ctx.store.read(|d| d.ci.slot(sweep).as_ref().filter(|r| r.lock_digest == lock_digest && r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(&r.checkout) == Path::new(&checkout)).cloned());
+    let going = ctx.store.read(|d| d.ci.slot(sweep).as_ref().filter(|r| r.lock_digest == lock_digest && r.pair == *pair && r.dry == dry && r.sweep == sweep && r.own_tests == own && Path::new(r.checkout.as_str()) == Path::new(&checkout)).cloned());
     if going.is_none() {
         if let Err(e) = ctx.store.update(|d| resume_run(&mut d.ci, pair, dry, sweep, own, &lock_digest, &checkout)) {
             ctx.store.event("ci", Sev::Err, e, None);
@@ -3996,7 +4066,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
             Err(e) => { ctx.store.event("ci", Sev::Err, e, None); return (Verdict::Incomplete, Vec::new()); }
         },
     };
-    let id = going.as_ref().map_or_else(|| format!("{}-{rotation}{}", stamp(wall_ms()), if own { "-own" } else if only.is_some() { PROBE_RUN } else { "" }), |r| r.id.clone());
+    let id = going.as_ref().map_or_else(|| format!("{}-{rotation}{}", stamp(wall_ms()), if own { "-own" } else if only.is_some() { PROBE_RUN } else { "" }), |r| r.id.to_string());
     let dir = ctx.logs("ci").join(&id);
     let _ = std::fs::create_dir_all(&dir);
     prune_runs(ctx);
@@ -4009,7 +4079,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
     };
     // a run that goes on plans with the timings it began with: its batches stay as they were
     // (planned again with newer timings, they changed and what had passed started over)
-    let timings: Vec<(String, f64)> = ctx.store.read(|d| going.as_ref().map(|r| r.plan_timings.clone()).unwrap_or_else(|| d.ci.timings.clone()));
+    let timings = ctx.store.read(|d| going.as_ref().map(|r| r.plan_timings.clone()).unwrap_or_else(|| d.ci.timings.clone()));
     let timing_of = |id: &str| timings.iter().find(|(k, _)| k == id).map(|(_, s)| *s);
     let arm = going.as_ref().and_then(|_| super::arm::Decision::read(&dir.join("arm64.log"))).unwrap_or_else(|| arm_decision(ctx, pair));
     let mut shards = if own { Vec::new() } else if sweep { sweep_plan(&tree, &timing_of, rotation) } else { plan(&tree, &timing_of, rotation) };
@@ -4037,7 +4107,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         if shards.is_empty() {
             let _ = std::fs::remove_dir_all(&dir);
             let why = format!("no plan at {} has it", pair.short());
-            return (Verdict::Incomplete, vec![crate::state::Leg { name: leg.to_string(), state: crate::state::NOT_RUN.into(), summary: why, ..Default::default() }]);
+            return (Verdict::Incomplete, vec![crate::state::Leg { name: leg.into(), state: crate::state::NOT_RUN.into(), summary: why, ..Default::default() }]);
         }
     }
     let units: Vec<Unit> = shards.iter().flat_map(units_of).collect();
@@ -4067,11 +4137,11 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         why_lines.push((if replay_target.is_some() { REPLAY } else { leg }.to_string(), PROBE_WHY.into()));
     } else if !sweep {
         let bs = boxes(ctx);
-        let was: BTreeSet<String> = going.as_ref().map(|r| r.shards.iter().map(|s| s.id.clone()).collect()).unwrap_or_default();
+        let was: BTreeSet<String> = going.as_ref().map(|r| r.shards.iter().map(|s| s.id.to_string()).collect()).unwrap_or_default();
         let (apps, others): (Vec<Shard>, Vec<Shard>) = shards.into_iter().partition(|s| s.id.starts_with("smoke:"));
         let (macs, apps): (Vec<Shard>, Vec<Shard>) = apps.into_iter().partition(|s| arm.full && s.os == Os::Macos);
         let red = ctx.store.read(|d| red_smokes(&d.ci.runs));
-        match select(&ctx.repo, pair, &tree, &digests, apps, &|os| bs.iter().filter(|b| b.os == os).count(), &was, &red) {
+        match select(&ctx.repo, pair, &tree, &digests, apps, &|os| bs.iter().filter(|b| b.ci && b.os == os).count(), &was, &red) {
             Ok((picked, lines, soon)) => { shards = picked; why_lines = lines; urgency = soon; }
             Err(e) => {
                 ctx.store.event("ci", Sev::Err, e, None);
@@ -4138,7 +4208,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
     }
     let state: Vec<CiShard> = shards
         .iter()
-        .map(|s| CiShard { id: s.id.clone(), state: "wait".into(), log: dir.join(format!("{}.log", safe(&s.id))).to_string_lossy().into_owned(), sig: s.sig(), ..Default::default() })
+        .map(|s| CiShard { id: s.id.as_str().into(), state: "wait".into(), log: dir.join(format!("{}.log", safe(&s.id))).to_string_lossy().into_owned().into(), sig: s.sig().into(), ..Default::default() })
         .collect();
     let mut state = state;
     // why each app runs, or where it passed with these inputs (then it does not run)
@@ -4147,12 +4217,12 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
             st.summary = line.clone();
             if line.starts_with("kept:") {
                 st.state = "ok".into();
-                st.kept = line.clone();
+                st.kept = line.as_str().into();
             }
             if line.starts_with("arm64: skipped (") {
                 st.state = "ok".into();
-                st.kept = line.clone(); // classification is not a new platform proof
-                let _ = std::fs::write(&st.log, format!("{line}\n"));
+                st.kept = line.as_str().into(); // classification is not a new platform proof
+                let _ = std::fs::write(st.log.as_str(), format!("{line}\n"));
             }
         }
     }
@@ -4172,7 +4242,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
                 }
             }
         }
-        stray = r.shards.iter().filter(|p| super::leg::lease_held(ctx, &p.lease) && !back.iter().any(|&i| state[i].lease == p.lease)).map(|p| p.lease.clone()).collect();
+        stray = r.shards.iter().filter(|p| super::leg::lease_held(ctx, &p.lease) && !back.iter().any(|&i| state[i].lease == p.lease)).map(|p| p.lease.to_string()).collect();
     }
     let kept = state.iter().filter(|s| !s.kept.is_empty()).count();
     for st in state.iter_mut().filter(|s| s.state == "wait" && s.summary.is_empty()) {
@@ -4180,16 +4250,16 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
     }
     // every shard's log says from the plan on why it runs or is kept (its run's output replaces
     // the line); a run that ends without running it adds why ([`did_not_run`])
-    let unwritten: Vec<String> = state.iter().filter(|st| !Path::new(&st.log).exists()).filter_map(|st| {
-        let line = if st.kept.is_empty() { format!("waits: {}", st.summary) } else { st.kept.clone() };
-        std::fs::write(&st.log, format!("{line}\n")).err().map(|e| format!("{}: {e}", st.log))
+    let unwritten: Vec<String> = state.iter().filter(|st| !Path::new(st.log.as_str()).exists()).filter_map(|st| {
+        let line = if st.kept.is_empty() { format!("waits: {}", st.summary) } else { st.kept.to_string() };
+        std::fs::write(st.log.as_str(), format!("{line}\n")).err().map(|e| format!("{}: {e}", st.log))
     }).collect();
     if let Some(e) = unwritten.first() {
         ctx.store.event("ci", Sev::Warn, format!("ci {}: {} shard logs could not be written ({e})", pair.short(), unwritten.len()), None);
     }
     let n = shards.len();
     let started = going.as_ref().map_or_else(wall_ms, |r| r.started_ms);
-    ctx.store.update(|d| *d.ci.slot_mut(sweep) = Some(CiRun { lock_digest, checkout, id: id.clone(), pair: pair.clone(), dry, started_ms: started, verdict: "running".into(), shards: state.clone(), rotation, plan_timings: timings.iter().cloned().chain(own_marks).collect(), sweep, own_tests: own, stopping: going.as_ref().is_some_and(|r| r.stopping), ..Default::default() })).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+    ctx.store.update(|d| *d.ci.slot_mut(sweep) = Some(CiRun { lock_digest: lock_digest.into(), checkout: checkout.into(), id: id.as_str().into(), pair: pair.clone(), dry, started_ms: started, verdict: "running".into(), shards: state.clone().into(), rotation, plan_timings: timings.iter().cloned().chain(own_marks).collect(), sweep, own_tests: own, stopping: going.as_ref().is_some_and(|r| r.stopping), ..Default::default() })).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     for l in stray {
         let _ = crate::cli::ask(&makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(crate::proto::control_socket()), "devhub-ci"), None, "release", &l);
     }
@@ -4415,7 +4485,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         }
     }
     let slow = slowest(&g.state, 5);
-    let failed: Vec<String> = g.state.iter().filter(|s| s.state == "fail").map(|s| s.id.clone()).collect();
+    let failed: Vec<String> = g.state.iter().filter(|s| s.state == "fail").map(|s| s.id.to_string()).collect();
     let mut state = g.state.clone();
     let unwritten: Vec<String> = state.iter().filter_map(|st| did_not_run(st, g.stopped).err()).collect();
     if let Some(e) = unwritten.first() {
@@ -4461,7 +4531,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
                     *st = done.clone();
                 }
             }
-            r.shards = state;
+            r.shards = state.into();
             r.lock_digest.clear();
             r.verdict = word.into();
             r.ended_ms = ended;
@@ -4557,8 +4627,8 @@ impl PendingFollower {
     fn reserve(g: &mut Pool, i: usize) -> Self {
         let s = &g.state[i];
         // Its leased step may still be running, even while no thread can follow it.
-        g.reserved[i] = Some(s.node.clone());
-        Self { i, id: s.id.clone(), node: s.node.clone(), failures: 0 }
+        g.reserved[i] = Some(s.node.to_string());
+        Self { i, id: s.id.to_string(), node: s.node.to_string(), failures: 0 }
     }
 }
 
@@ -4673,7 +4743,14 @@ fn worker(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, dir: 
         };
         let (whole, cores) = (shard.whole, shard.cores);
         let est_min = declares_est(&shard).then(|| shard.est / 60.0);
-        let held = match Held::acquire_with(&spec, &|r| { r.whole = whole; r.cores = cores; r.est_min = est_min; }, &mut queued, &stop) {
+        // Seal the guest's pinned snapshot together with the run's Cargo.lock.
+        let overlay = b.work == BoxWork::VmChecks;
+        let held = match Held::acquire_with(&spec, &|r| {
+            if overlay { r.src = crate::lease::Src::Overlay; }
+            r.whole = whole;
+            r.cores = cores;
+            r.est_min = est_min;
+        }, &mut queued, &stop) {
             Ok(h) => h,
             Err(e) => {
                 // busy or held: the shard goes back, this box rests a while; a request that only
@@ -4687,7 +4764,7 @@ fn worker(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, dir: 
                 continue;
             }
         };
-        let shipped = ship_lock(&held, &lock_dir, false).map_err(|e| format!("lock shipment failed: {e}")).and_then(|_| {
+        let shipped = ship_lock(&held, &lock_dir, overlay).map_err(|e| format!("lock shipment failed: {e}")).and_then(|_| {
             if shard.id == REPLAY && shard.steps.last().is_some_and(|s| s.iter().any(|w| w == "--landings")) {
                 ship_replay_landings(ctx, &held, &lock_dir, &at).map_err(|e| format!("land records shipment failed: {e}"))?;
             }
@@ -4707,8 +4784,8 @@ fn worker(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, dir: 
             let mut g = p.lock().unwrap();
             let s = &mut g.state[i];
             s.state = "run".into();
-            s.node = held.node.clone();
-            s.lease = held.id.clone();
+            s.node = held.node.as_str().into();
+            s.lease = held.id.as_str().into();
             s.asked_ms = asked_ms;
             s.granted_ms = wall_ms();
             s.at = at;
@@ -4735,7 +4812,7 @@ fn preflight_wanted(g: &Pool, b: &BoxInfo) -> bool {
 }
 
 fn configure_preflight(req: &mut crate::lease::sched::Req, command: &[String]) {
-    req.class = crate::lease::run_class(&req.lane, req.kind, command);
+    req.class = crate::lease::run_class(&req.lane, req.kind, command).into();
 }
 
 /// Builds the JIT the box's shards run through (`cargo run` of makepad-run at the run's pair, kept
@@ -4766,7 +4843,7 @@ fn tool_first(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, d
     let stop = || asked.elapsed() > QUEUE_WAIT || !box_up(ctx, &b.node) || p.lock().map(|g| g.stopped).unwrap_or(true);
     let command = jit(&["--version"]);
     let line = match Held::acquire_with(&spec, &|r| configure_preflight(r, &command), &mut |_| {}, &stop) {
-        Err(e) => format!("its JIT before its shards: no lease ({e}); its first shard builds it"),
+        Err(e) => format!("its Relax Compiler before its shards: no lease ({e}); its first shard builds it"),
         Ok(held) => {
             let started = Instant::now();
             let mut out = Vec::new();
@@ -4778,18 +4855,28 @@ fn tool_first(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, d
                 Ok(code) => format!("failed (exit {code}): its first shard builds it"),
                 Err(e) => format!("failed ({e}): its first shard builds it"),
             };
-            format!("its JIT before its shards: {how} in {:.0} s", started.elapsed().as_secs_f64())
+            format!("its Relax Compiler before its shards: {how} in {:.0} s", started.elapsed().as_secs_f64())
         }
     };
     p.lock().unwrap().tools.push((b.node.clone(), line));
 }
 
+/// A lease's line that it kept the binary it built (nodes say "JIT", either word is read).
+fn jit_kept(line: &str) -> bool {
+    line.starts_with("devhub: kept the Relax binary") || line.starts_with("devhub: kept the JIT binary")
+}
+
+/// Why a lease did not keep the binary it built (nodes say "JIT", either word is read).
+fn jit_not_kept(line: &str) -> Option<&str> {
+    line.strip_prefix("devhub: this Relax binary is not kept: ").or_else(|| line.strip_prefix("devhub: this JIT binary is not kept: "))
+}
+
 /// What a JIT run's log says the lease did for its binary ([`tool_first`]).
 fn tool_how(log: &str) -> String {
-    if log.lines().any(|l| l.starts_with("devhub: kept the JIT binary")) {
+    if log.lines().any(jit_kept) {
         return "built".into();
     }
-    match log.lines().find_map(|l| l.strip_prefix("devhub: this JIT binary is not kept: ")) {
+    match log.lines().find_map(jit_not_kept) {
         Some(why) => format!("built, not kept ({why})"),
         None => "the box had it".into(),
     }
@@ -4800,7 +4887,7 @@ fn slowest(state: &[CiShard], n: usize) -> Vec<String> {
     let held = |s: &CiShard| s.spans.iter().filter(|x| x.granted_ms > 0).map(|x| x.ended_ms.saturating_sub(x.granted_ms)).sum::<u64>() as f64 / 1000.0;
     let mut by: Vec<(f64, &CiShard)> = state.iter().map(|s| (held(s), s)).filter(|(t, _)| *t > 0.0).collect();
     by.sort_by(|a, b| b.0.total_cmp(&a.0));
-    by.into_iter().take(n).map(|(t, s)| format!("{} {t:.0} s on {}: {}", s.id, s.node, time_went(&std::fs::read_to_string(&s.log).unwrap_or_default(), t))).collect()
+    by.into_iter().take(n).map(|(t, s)| format!("{} {t:.0} s on {}: {}", s.id, s.node, time_went(&std::fs::read_to_string(s.log.as_str()).unwrap_or_default(), t))).collect()
 }
 
 /// What a shard's log says its time went to: its steps (ci-leg's `STEP` lines, each test binary's
@@ -4826,8 +4913,8 @@ fn time_went(log: &str, held: f64) -> String {
         }
     }
     let inside: f64 = steps.iter().map(|(_, s)| s).sum();
-    let built = log.lines().any(|l| l.starts_with("devhub: kept the JIT binary") || l.starts_with("devhub: this JIT binary is not kept"));
-    let built = if built { " (it built the JIT)" } else { "" };
+    let built = log.lines().any(|l| jit_kept(l) || jit_not_kept(l).is_some());
+    let built = if built { " (it built Relax)" } else { "" };
     match steps.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
         Some((name, secs)) => format!("{inside:.0} s in {} steps (longest {name} {secs:.1} s), {:.0} s outside them{built}", steps.len(), (held - inside).max(0.0)),
         None => format!("no step times in its log{built}"),
@@ -4934,7 +5021,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         (app, previous)
     });
     let mut took = Vec::new();
-    let (mut state, mut summary) = run_steps(&held, &shard, Path::new(&log_path), &at, &mut |step, run_n, failed, took| {
+    let (mut state, mut summary) = run_steps(&held, &shard, Path::new(log_path.as_str()), &at, &mut |step, run_n, failed, took| {
         let mut g = p.lock().unwrap();
         let s = &mut g.state[i];
         s.step = step as u64;
@@ -4964,7 +5051,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
     // the master does all model work after release, on this box's worker without the pool lock.
     let mut grabs = if state == "ok" && saves_grabs(&shard) {
         let dst = ctx.logs("ci").join(&run_id).join(safe(&shard.id));
-        match copy_deferred(&held, Path::new(&log_path), &dst) {
+        match copy_deferred(&held, Path::new(log_path.as_str()), &dst) {
             Ok(grabs) => grabs,
             Err(e) => {
                 state = "fail";
@@ -5010,7 +5097,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
             cv.notify_all();
         }
         let started = Instant::now();
-        match judge_deferred(&ctx.repo, &grabs, Path::new(&log_path)) {
+        match judge_deferred(&ctx.repo, &grabs, Path::new(log_path.as_str())) {
             Judged::Pass(n) => summary.push_str(&format!("; judged on the master: {n} grabs")),
             Judged::Miss(e) => {
                 state = "fail";
@@ -5025,7 +5112,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
     }
     let judge_fault = summary.starts_with(JUDGE_FAULT);
     if (state == "fail" && summary.starts_with("vision judge on the master:")) || judge_fault {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path.as_str()) {
             let tag = if judge_fault { "CI-NO-VERDICT" } else { "CIERR" };
             for line in summary.lines().filter(|l| !l.trim().is_empty()) {
                 let _ = writeln!(f, "{tag} {line}");
@@ -5043,13 +5130,13 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         return true;
     }
     let mut log = if replay.is_some() {
-        std::fs::read(&log_path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+        std::fs::read(log_path.as_str()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
     } else {
-        std::fs::read_to_string(&log_path).unwrap_or_default()
+        std::fs::read_to_string(log_path.as_str()).unwrap_or_default()
     };
     let mut replay_summary = None;
     if let Some((app, previous)) = &replay {
-        let path = Path::new(&log_path);
+        let path = Path::new(log_path.as_str());
         let warn = |e| ctx.store.event("ci", Sev::Warn, format!("CI replay {run_id} {app}: {e}"), None);
         let text = replay_command_output(&log).filter(|_| post_stop == PostReleaseStop::None);
         let window = text.and_then(|text| parse_replay_window(app, text).unwrap_or_else(|reason| { warn(reason.to_string()); None }));
@@ -5148,12 +5235,12 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
     // a first failure asks a second box of that OS; its log stays beside the next one's
     if state == "fail" && g.second_box(i, &node, &bs, &summary, errors.clone()) {
         if shard.id == REPLAY {
-            let path = Path::new(&log_path);
+            let path = Path::new(log_path.as_str());
             if let Err(e) = std::fs::copy(path.with_extension("replay.json"), path.with_extension("replay-first.json")) {
                 ctx.store.event("ci", Sev::Err, format!("CI replay first attempt {run_id}: {e}"), None);
             }
         }
-        let _ = std::fs::rename(&log_path, format!("{log_path}.{node}"));
+        let _ = std::fs::rename(log_path.as_str(), format!("{log_path}.{node}"));
         let evidence = ctx.logs("ci").join(&run_id).join(safe(&shard.id));
         if evidence.exists() {
             let _ = std::fs::rename(&evidence, evidence.with_file_name(format!("{}.{}", safe(&shard.id), safe(&node))));
@@ -5170,9 +5257,9 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         // an unfit box is not asked again; a lost lease is, once
         let n = if summary.starts_with("unfit:") { LOST_TRIES } else { 1 };
         let s = &mut g.state[i];
-        match s.lost.iter_mut().find(|(b, _)| *b == node) {
+        match s.lost.iter_mut().find(|(b, _)| node == *b) {
             Some((_, k)) => *k += n,
-            None => s.lost.push((node, n)),
+            None => s.lost.push((node.into(), n)),
         }
         g.state[i].state = "wait".into();
         g.state[i].summary = summary;
@@ -5512,7 +5599,7 @@ fn run_steps(held: &Held, shard: &Shard, log: &Path, at: &CiShard, note: &mut dy
         match r {
             Ok(makepad_remote::hot::JIT_ERROR_EXIT) => {
                 let verdict = makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &text)
-                    .map(|v| v.line()).unwrap_or_else(|| "JIT infrastructure error; its verdict record was not received".into());
+                    .map(|v| v.line()).unwrap_or_else(|| "Relax infrastructure error; its verdict record was not received".into());
                 return ("incomplete", verdict);
             }
             // the step says this box cannot do it (ci_xcheck.sh: no std for the target)
@@ -5600,7 +5687,7 @@ fn passed_units(ctx: &Ctx, pair: &Pair, dg: &Digests, legs: &LegDigests, shards:
     let oses: BTreeMap<String, Os> = ctx.leases.nodes().into_iter().filter_map(|n| n.caps.map(|c| (n.name, Os::of(&c.os)))).collect();
     let mut groups: BTreeMap<(Unit, Os), Vec<(&CiShard, bool)>> = BTreeMap::new();
     for (sh, st) in shards.iter().zip(state) {
-        let os = if sh.os == Os::Any { oses.get(&st.node).copied().unwrap_or(Os::Any) } else { sh.os };
+        let os = if sh.os == Os::Any { oses.get(st.node.as_str()).copied().unwrap_or(Os::Any) } else { sh.os };
         if os == Os::Any {
             continue;
         }
@@ -5925,28 +6012,28 @@ pub fn seed(ctx: &Ctx) -> Result<String, String> {
         let old = Tree::at(&ctx.repo, &run.pair)?;
         let timings = |id: &str| run.plan_timings.iter().find(|(k, _)| k == id).map(|(_, t)| *t);
         let planned = sweep_tests(&old, &timings);
-        let mut kept: Vec<(String, String)> = run.shards.iter().filter(|s| !s.kept.is_empty()).map(|s| (s.id.clone(), s.kept.clone())).collect();
+        let mut kept: Vec<(String, String)> = run.shards.iter().filter(|s| !s.kept.is_empty()).map(|s| (s.id.to_string(), s.kept.to_string())).collect();
         let batched = batch_tests(test_shards(&old, &timings), &mut kept, &mut BTreeMap::new(), &timings);
         let packages: BTreeMap<String, String> = workspace_crates(&old).into_iter().map(|k| (k.package, k.dir)).collect();
         let mut rows: BTreeMap<(Unit, Os), Vec<(&CiShard, bool)>> = BTreeMap::new();
         for st in run.shards.iter().filter(|s| s.kept.is_empty()) {
             let (units, os) = if let Some(rest) = st.id.strip_prefix("smoke:") {
-                let (os, dir) = rest.split_once(':').filter(|(os, _)| Os::of(os) != Os::Any).map_or((oses.get(&st.node).copied().unwrap_or(Os::Any), rest), |(os, dir)| (Os::of(os), dir));
+                let (os, dir) = rest.split_once(':').filter(|(os, _)| Os::of(os) != Os::Any).map_or((oses.get(st.node.as_str()).copied().unwrap_or(Os::Any), rest), |(os, dir)| (Os::of(os), dir));
                 (vec![(Unit::app(dir), st.state == "ok")], os)
             } else if st.id.starts_with("test:") || st.id.starts_with("wtest:") {
                 let units = if test_batch(&st.id) {
                     // Kept crates changed the batches; the recorded steps must still match.
-                    let Some(sh) = batched.iter().chain(&planned).find(|sh| sh.id == st.id && sh.sig() == st.sig) else { continue };
+                    let Some(sh) = batched.iter().chain(&planned).find(|sh| st.id == sh.id && st.sig == sh.sig()) else { continue };
                     sh.steps.iter().enumerate().filter_map(|(k, step)| {
                         let dir = packages.get(step.last()?)?;
                         Some((Unit { dir: dir.clone(), section: "tests".into() }, unit_passed(sh, st, k)))
                     }).collect()
                 } else {
-                    planned.iter().find(|s| s.id == st.id).map(units_of).unwrap_or_else(|| {
+                    planned.iter().find(|s| st.id == s.id).map(units_of).unwrap_or_else(|| {
                         st.id.split(':').nth(1).and_then(|p| packages.get(p)).map(|d| vec![Unit { dir: d.clone(), section: "tests".into() }]).unwrap_or_default()
                     }).into_iter().map(|u| (u, st.state == "ok")).collect()
                 };
-                (units, if st.id.starts_with("wtest:") { Os::Windows } else { oses.get(&st.node).copied().unwrap_or(Os::Linux) })
+                (units, if st.id.starts_with("wtest:") { Os::Windows } else { oses.get(st.node.as_str()).copied().unwrap_or(Os::Linux) })
             } else { continue };
             if os == Os::Any { continue; }
             for (unit, ok) in units {
@@ -5955,7 +6042,7 @@ pub fn seed(ctx: &Ctx) -> Result<String, String> {
         }
         let units: Vec<Unit> = rows.keys().filter(|(u, _)| tree.has(&join(&u.dir, "Cargo.toml"))).map(|(u, _)| u.clone()).collect();
         if units.is_empty() { continue; }
-        let before = match std::fs::read_to_string(ctx.logs("ci").join(&run.id).join("Cargo.lock")) {
+        let before = match std::fs::read_to_string(ctx.logs("ci").join(run.id.as_str()).join("Cargo.lock")) {
             Ok(lock) => Digests::with_lock(&old, &units, lock)?,
             Err(_) => Digests::at(&ctx.repo, &old, &units)?,
         };
@@ -6274,20 +6361,22 @@ mod tests {
 name = "demo"
 [package.metadata.makepad.fuzz]
 "test:images" = { targets = ["jpeg", "png"], arches = ["aarch64", "x86_64"] }
-lib = { targets = ["tlv", "route"], minutes = 5 }
+lib = { targets = ["tlv", "route"], minutes = 5, ram-gb = 12 }
 "test:empty" = { minutes = 7 }
 "test:zero" = { targets = ["unused"], minutes = 0 }
+"test:none" = { targets = ["unused"], ram-gb = 0 }
 "test:malformed" = false
 "#;
         let tree = Tree::mem(vec![("Cargo.toml", manifest)]);
         let fuzz = krate(&tree, "Cargo.toml").unwrap().fuzz;
-        assert_eq!(fuzz.len(), 2, "only declarations with targets and valid minutes survive");
+        assert_eq!(fuzz.len(), 2, "only declarations with targets and valid minutes and memory survive");
         let pictures = &fuzz["test:images"];
         assert_eq!(pictures.targets, ["jpeg", "png"]);
         assert_eq!(pictures.arches, ["aarch64", "x86_64"]);
         assert_eq!(pictures.minutes, 30, "omitting minutes selects the default");
         assert_eq!(fuzz["lib"].targets, ["tlv", "route"]);
         assert_eq!(fuzz["lib"].minutes, 5);
+        assert_eq!((pictures.ram_gb, fuzz["lib"].ram_gb), (None, Some(12)));
         assert!(fuzz["lib"].arches.is_empty(), "an unrestricted declaration has no architecture list");
     }
 
@@ -6455,9 +6544,9 @@ lib = { targets = ["tlv", "route"], minutes = 5 }
     fn gate_and_sweep_publish_and_resume_independently() {
         let run = |id: &str, sweep| CiRun {
             id: id.into(), pair: Pair::new(&"a".repeat(40), ""), dry: true, sweep,
-            lock_digest: format!("lock-{id}"), rotation: if sweep { 2 } else { 1 },
-            plan_timings: vec![(id.into(), if sweep { 90.0 } else { 10.0 })],
-            shards: vec![CiShard { id: id.into(), state: "run".into(), lease: format!("lease-{id}"), step: 2, run_n: 3, steps_ok: vec![0], ..Default::default() }],
+            lock_digest: format!("lock-{id}").into(), rotation: if sweep { 2 } else { 1 },
+            plan_timings: vec![(id.into(), if sweep { 90.0 } else { 10.0 })].into(),
+            shards: vec![CiShard { id: id.into(), state: "run".into(), lease: format!("lease-{id}").into(), step: 2, run_n: 3, steps_ok: vec![0], ..Default::default() }].into(),
             ..Default::default()
         };
         let doc = crate::state::Doc { ci: Ci { run: Some(run("gate", false)), sweep_run: Some(run("sweep", true)), ..Default::default() }, ..Default::default() };
@@ -7040,7 +7129,7 @@ tool-cli = { path = "tool/cli" }
         let mut events = Vec::new();
         let mut pass = |nodes: &[&str], a_fails: bool| {
             let bs = nodes.iter().map(|&node| BoxInfo {
-                node: node.into(), os: Os::Linux, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All,
+                node: node.into(), os: Os::Linux, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new(),
             }).collect();
             let mut attempts = Vec::new();
             let failed = launch_box_workers(bs, &mut seen, &mut workers, |b| {
@@ -7067,18 +7156,18 @@ tool-cli = { path = "tool/cli" }
     /// crate whose own files changed goes before longer ones whose dependencies alone changed.
     #[test]
     fn each_box_pulls_its_own_shard_and_changed_crates_go_first() {
-        let bx = |n: &str, os: Os| BoxInfo { node: n.into(), os, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All };
+        let bx = |n: &str, os: Os| BoxInfo { node: n.into(), os, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let (lin, win) = (bx("l", Os::Linux), bx("w", Os::Windows));
         let shard = |id: &str, os: Os, est: f64| Shard { id: id.into(), kind: Kind::Test, os, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Tests, est, dirs: None, whole: false, cores: None };
         let shards = vec![shard("wtest:a", Os::Windows, 60.0), shard("test:deps", Os::Linux, 300.0), shard("test:own", Os::Linux, 20.0), shard("test:new", Os::Linux, 10.0)];
         let n = shards.len();
-        let state = shards.iter().map(|s| CiShard { id: s.id.clone(), state: "wait".into(), ..Default::default() }).collect();
+        let state = shards.iter().map(|s| CiShard { id: s.id.as_str().into(), state: "wait".into(), ..Default::default() }).collect();
         let mut p = Pool { rests: Vec::new(), tools: Vec::new(), proofs_collected: false, shards, state, reserved: vec![None; n], waits_turn: Vec::new(), stopped: false, prio: 0, urgency: vec![Urgency::Deps, Urgency::Deps, Urgency::Own, Urgency::New], overdue: vec![false; n], run_id: "S".into(), sweep: true, leg: None };
         assert!(!p.getting_on(), "nothing runs or asks yet");
         p.shards[0].steps.push(argv(&["cargo", "check"]));
         assert!(!preflight_wanted(&p, &win), "a cargo check needs no JIT preflight");
         p.shards[0].steps.push(jit(&["test", "a"]));
-        assert!(preflight_wanted(&p, &win), "the waiting Windows shard uses the JIT");
+        assert!(preflight_wanted(&p, &win), "the waiting Windows shard uses Relax");
         assert!(!preflight_wanted(&p, &lin), "the only JIT shard needs Windows");
         // the Windows shard is stuck in its box's queue
         assert_eq!(p.next_for(&win, false), Some(0));
@@ -7214,7 +7303,7 @@ tool-cli = { path = "tool/cli" }
         let dir = std::env::temp_dir().join(format!("devhub-ci-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run")).unwrap();
-        let with_log = |name: &str, state: &str| crate::state::Leg { log: dir.join("run").join(format!("{name}.log")).display().to_string(), ..leg(name, state, "exit 1") };
+        let with_log = |name: &str, state: &str| crate::state::Leg { log: dir.join("run").join(format!("{name}.log")).display().to_string().into(), ..leg(name, state, "exit 1") };
         std::fs::write(dir.join("run/smoke_b.log"), "error: two packages named `x`\n== exit 1\n").unwrap();
         let bucket = dir.join("ci-7.log");
         bucket_log(&Pair::new(&"a".repeat(40), ""), Verdict::Fail, &[with_log("t", "ok"), with_log("smoke_b", "fail")], &bucket);
@@ -7229,11 +7318,11 @@ tool-cli = { path = "tool/cli" }
 
     #[test]
     fn a_shard_that_could_not_get_its_box_goes_behind_the_rest() {
-        let lin = BoxInfo { node: "l".into(), os: Os::Linux, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All };
+        let lin = BoxInfo { node: "l".into(), os: Os::Linux, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let shard = |id: &str, est: f64| Shard { id: id.into(), kind: Kind::Test, os: Os::Linux, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Tests, est, dirs: None, whole: false, cores: None };
         let smoke = Shard { kind: Kind::Ci, gui: true, judge: Judge::Exit, ..shard("smoke:linux:apps/a", 10.0) };
         let shards = vec![shard("whole", 300.0), shard("small", 20.0), smoke];
-        let state = shards.iter().map(|s| CiShard { id: s.id.clone(), state: "wait".into(), ..Default::default() }).collect();
+        let state = shards.iter().map(|s| CiShard { id: s.id.as_str().into(), state: "wait".into(), ..Default::default() }).collect();
         let mut p = Pool { rests: Vec::new(), tools: Vec::new(), proofs_collected: false, shards, state, reserved: vec![None; 3], waits_turn: Vec::new(), stopped: false, prio: 0, urgency: vec![Urgency::Deps; 3], overdue: vec![false; 3], run_id: "r".into(), sweep: false, leg: None };
         assert_eq!(p.next_for(&lin, false), Some(0), "the longest first");
         assert_eq!(p.next_for(&lin, true), Some(2), "while lane work holds the box's background asks back, a shard on its own CI slot goes first");
@@ -7326,20 +7415,20 @@ tool-cli = { path = "tool/cli" }
     fn a_shard_the_run_ended_without_says_why_in_its_log() {
         let dir = std::env::temp_dir().join(format!("devhub-ci-did-not-run-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let at = |id: &str, state: &str, summary: &str| CiShard { id: id.into(), state: state.into(), summary: summary.into(), log: dir.join(format!("{id}.log")).to_string_lossy().into_owned(), ..Default::default() };
+        let at = |id: &str, state: &str, summary: &str| CiShard { id: id.into(), state: state.into(), summary: summary.into(), log: dir.join(format!("{id}.log")).to_string_lossy().into_owned().into(), ..Default::default() };
         let (waits, lost, ok) = (at("w", "wait", "runs: no proof"), at("i", "incomplete", "lost twice"), at("o", "ok", "1 step ok"));
-        std::fs::write(&waits.log, "waits: runs: no proof\n").unwrap();
+        std::fs::write(waits.log.as_str(), "waits: runs: no proof\n").unwrap();
         let mut lost = lost;
         lost.spans.push(CiSpan { node: "l".into(), asked_ms: 1, granted_ms: 2, ended_ms: 3 });
         let neutral = at("neutral", NO_VERDICT, "nothing replayable");
-        std::fs::write(&neutral.log, "== exit 0\n").unwrap();
+        std::fs::write(neutral.log.as_str(), "== exit 0\n").unwrap();
         for st in [&waits, &lost, &ok, &neutral] {
             did_not_run(st, true).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&waits.log).unwrap(), "waits: runs: no proof\ndid not run: the run stopped while it waited (runs: no proof)\n");
-        assert_eq!(std::fs::read_to_string(&lost.log).unwrap(), "did not finish: lost twice\n");
-        assert!(!Path::new(&ok.log).exists());
-        assert_eq!(std::fs::read_to_string(&neutral.log).unwrap(), "== exit 0\n");
+        assert_eq!(std::fs::read_to_string(waits.log.as_str()).unwrap(), "waits: runs: no proof\ndid not run: the run stopped while it waited (runs: no proof)\n");
+        assert_eq!(std::fs::read_to_string(lost.log.as_str()).unwrap(), "did not finish: lost twice\n");
+        assert!(!Path::new(ok.log.as_str()).exists());
+        assert_eq!(std::fs::read_to_string(neutral.log.as_str()).unwrap(), "== exit 0\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7405,14 +7494,14 @@ tool-cli = { path = "tool/cli" }
         let desc = "stopped by main: hung smoke";
         let hung = "HUNG: stopped by main: hung smoke; its stacks: devhub job result L7";
         let shard = Shard { id: id.into(), os: Os::Linux, kind: Kind::Test, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Exit, est: 1.0, dirs: None, whole: false, cores: None };
-        let bx = |n: &str| BoxInfo { node: n.into(), os: Os::Linux, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All };
+        let bx = |n: &str| BoxInfo { node: n.into(), os: Os::Linux, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let boxes = [bx("box-a"), bx("box-b")];
         let running = CiShard { id: id.into(), state: "run".into(), lease: "L7".into(), ..Default::default() };
         let late = CiShard { state: "fail".into(), id: "prior".into(), lease: "L8".into(), summary: format!("{OVERDUE}busy"), ..Default::default() };
         store.update(|d| {
             let dead = CiShard { id: "ended".into(), lease: "L9".into(), ..late.clone() };
-            d.ci.run = Some(CiRun { shards: vec![running.clone(), dead.clone()], ..Default::default() });
-            d.ci.runs.push(CiRun { shards: vec![late.clone(), dead, late], ..Default::default() });
+            d.ci.run = Some(CiRun { shards: vec![running.clone(), dead.clone()].into(), ..Default::default() });
+            d.ci.runs.push(CiRun { shards: vec![late.clone(), dead, late].into(), ..Default::default() });
         }).unwrap();
         let active = active_shards_for_stop(&store, &|l| (l == "L7" || l == "L8").then(|| "box-a".into()));
         assert_eq!(active.iter().map(|a| (a.id.as_str(), a.lease.as_str(), a.node.as_str(), a.overdue)).collect::<Vec<_>>(),
@@ -7443,14 +7532,14 @@ tool-cli = { path = "tool/cli" }
         let record = |id: &str| stopped_lease_reason(&home, id);
         let prior = |lease: &str| CiShard { id: "smoke:linux:apps/a".into(), lease: lease.into(), node: "box-a".into(),
             state: "run".into(), granted_ms: 1_000, run_n: 1, ..Default::default() };
-        let mut s = CiShard { log: home.join("shard.log").display().to_string(), ..Default::default() };
+        let mut s = CiShard { log: home.join("shard.log").display().to_string().into(), ..Default::default() };
         let hung = "HUNG: stopped by main: hung smoke; its stacks: devhub job result L7";
-        std::fs::write(&s.log, format!("{hung}\n")).unwrap();
+        std::fs::write(s.log.as_str(), format!("{hung}\n")).unwrap();
         let mut p = prior("L7");
         p.failed = vec!["step0: exit 1".into(), "stopped by main: hung smoke".into()];
         assert_eq!(recover_going_shard(&mut s, &p, false, &|_| Ok(None)), ShardRecovery::Done);
         assert_eq!((s.state.as_str(), s.lease.as_str(), s.spans.len(), s.errors[0].as_str()), ("fail", "L7", 1, hung));
-        assert_eq!(std::fs::read_to_string(&s.log).unwrap().matches(hung).count(), 1);
+        assert_eq!(std::fs::read_to_string(s.log.as_str()).unwrap().matches(hung).count(), 1);
         let bucket = home.join("bucket.log");
         bucket_log(&Pair::default(), Verdict::Fail, &[s.leg()], &bucket);
         let out = std::fs::read_to_string(bucket).unwrap();
@@ -7458,15 +7547,15 @@ tool-cli = { path = "tool/cli" }
 
         write_stopped_lease(&home, "L8", "stopped by user: wedged").unwrap();
         assert!(!home.join("leases.jsonl").exists());
-        std::fs::write(&s.log, "$ ci-leg\n").unwrap();
+        std::fs::write(s.log.as_str(), "$ ci-leg\n").unwrap();
         assert_eq!(recover_going_shard(&mut s, &prior("L8"), false, &record), ShardRecovery::Done);
         assert_eq!((s.state.as_str(), s.lease.as_str(), s.summary.as_str(), s.spans.len()), ("fail", "L8", "stopped by user: wedged", 1));
         let hung = "HUNG: stopped by user: wedged; its stacks: devhub job result L8";
         assert_eq!(s.errors, [hung]);
-        assert!(std::fs::read_to_string(&s.log).unwrap().contains(&format!("== stopped: L8 ended (stopped): stopped by user: wedged\n{hung}\n")));
+        assert!(std::fs::read_to_string(s.log.as_str()).unwrap().contains(&format!("== stopped: L8 ended (stopped): stopped by user: wedged\n{hung}\n")));
 
         std::fs::write(home.join("stopped-leases/L11"), "not-a-stop\n").unwrap();
-        std::fs::write(&s.log, "$ ci-leg\n").unwrap();
+        std::fs::write(s.log.as_str(), "$ ci-leg\n").unwrap();
         let mut p = prior("L11");
         for _ in 0..2 {
             let ShardRecovery::StopRecordError(line) = recover_going_shard(&mut s, &p, false, &record) else { panic!("corrupt record requeued") };
@@ -7474,7 +7563,7 @@ tool-cli = { path = "tool/cli" }
             assert_eq!((s.state.as_str(), s.lease.as_str(), s.spans.len()), ("incomplete", "L11", 1));
             p = s.clone();
         }
-        assert_eq!(std::fs::read_to_string(&s.log).unwrap().matches("== stop record unreadable:").count(), 1);
+        assert_eq!(std::fs::read_to_string(s.log.as_str()).unwrap().matches("== stop record unreadable:").count(), 1);
         write_stopped_lease(&home, "L11", "stopped by main: fixed").unwrap();
         assert_eq!(recover_going_shard(&mut s, &p, false, &record), ShardRecovery::Done);
         assert_eq!(s.state, "fail");
@@ -7492,11 +7581,11 @@ tool-cli = { path = "tool/cli" }
 
     #[test]
     fn a_failure_asks_a_second_box_and_a_box_failing_several_is_out() {
-        let bx = |n: &str, os: Os| BoxInfo { node: n.into(), os, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All };
+        let bx = |n: &str, os: Os| BoxInfo { node: n.into(), os, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let boxes = [bx("a", Os::Linux), bx("b", Os::Linux), bx("m", Os::Macos)];
         let shard = |id: &str| Shard { id: id.into(), kind: Kind::Test, os: Os::Any, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Exit, est: 1.0, dirs: None, whole: false, cores: None };
         let n = BOX_OUT + 1;
-        let mut p = Pool { rests: Vec::new(), tools: Vec::new(), proofs_collected: false, shards: (0..n).map(|i| shard(&format!("s{i}"))).collect(), state: (0..n).map(|i| CiShard { id: format!("s{i}"), state: "wait".into(), ..Default::default() }).collect(), reserved: vec![None; n], waits_turn: Vec::new(), stopped: false, prio: 0, urgency: vec![Urgency::Deps; n], overdue: vec![false; n], run_id: String::new(), sweep: false, leg: None };
+        let mut p = Pool { rests: Vec::new(), tools: Vec::new(), proofs_collected: false, shards: (0..n).map(|i| shard(&format!("s{i}"))).collect(), state: (0..n).map(|i| CiShard { id: format!("s{i}").into(), state: "wait".into(), ..Default::default() }).collect(), reserved: vec![None; n], waits_turn: Vec::new(), stopped: false, prio: 0, urgency: vec![Urgency::Deps; n], overdue: vec![false; n], run_id: String::new(), sweep: false, leg: None };
         // the same OS only, never the box that failed it (an `Any` shard failing on Linux says
         // nothing about a Mac)
         assert!(p.second_box(0, "a", &boxes, "exit 1", vec!["error: x".into()]));
@@ -7591,22 +7680,53 @@ tool-cli = { path = "tool/cli" }
     fn a_shards_log_says_where_its_time_went_and_what_its_jit_did() {
         let smoke = "STEP running apps/x / launch\n  owned x\nSTEP passed apps/x / launch (12.5 s)\nSTEP passed apps/x / comes up (3.0 s)\nSTEP failed apps/x / judge (1.5 s)\n";
         assert_eq!(time_went(smoke, 31.0), "17 s in 3 steps (longest apps/x / launch 12.5 s), 14 s outside them");
-        let tests = "$ cargo run --profile host -q -p makepad-run --bin makepad -- test demo-model --features x\ndevhub: kept the JIT binary k\n     Running unittests src/lib.rs\ntest result: ok. 7 passed; 0 failed; finished in 4.29s\n     Running tests/plates.rs\ntest result: ok. 8 passed; 0 failed; finished in 10.30s\n== exit 0\n";
-        assert_eq!(time_went(tests, 800.0), "15 s in 2 steps (longest demo-model tests/plates.rs 10.3 s), 785 s outside them (it built the JIT)");
+        let tests = "$ cargo run --profile host -q -p makepad-run --bin makepad -- test demo-model --features x\ndevhub: kept the Relax binary k\n     Running unittests src/lib.rs\ntest result: ok. 7 passed; 0 failed; finished in 4.29s\n     Running tests/plates.rs\ntest result: ok. 8 passed; 0 failed; finished in 10.30s\n== exit 0\n";
+        assert_eq!(time_went(tests, 800.0), "15 s in 2 steps (longest demo-model tests/plates.rs 10.3 s), 785 s outside them (it built Relax)");
         assert_eq!(time_went("== exit 0\n", 5.0), "no step times in its log");
-        assert_eq!(tool_how("devhub: the JIT is this box's binary k, no cargo\nmakepad 0.1\n"), "the box had it");
-        assert_eq!(tool_how("devhub: kept the JIT binary k\nmakepad 0.1\n"), "built");
-        assert_eq!(tool_how("devhub: this JIT binary is not kept: makepad.d names only 2 tracked files\n"), "built, not kept (makepad.d names only 2 tracked files)");
+        assert_eq!(tool_how("devhub: Relax is this box's binary k, no cargo\nmakepad 0.1\n"), "the box had it");
+        assert_eq!(tool_how("devhub: kept the Relax binary k\nmakepad 0.1\n"), "built");
+        assert_eq!(tool_how("devhub: this Relax binary is not kept: makepad.d names only 2 tracked files\n"), "built, not kept (makepad.d names only 2 tracked files)");
+        assert_eq!(tool_how("devhub: kept the JIT binary k\n"), "built", "the word nodes say");
+        assert_eq!(tool_how("devhub: this JIT binary is not kept: no cargo\n"), "built, not kept (no cargo)");
         let shard = |id: &str, granted: u64, ended: u64| CiShard { id: id.into(), node: "n".into(), log: "/nonexistent/x.log".into(), spans: vec![CiSpan { granted_ms: granted, ended_ms: ended, ..Default::default() }], ..Default::default() };
         let slow = slowest(&[shard("a", 1000, 2000), shard("b", 1000, 61_000), shard("never", 0, 5000)], 5);
         assert_eq!(slow, vec!["b 60 s on n: no step times in its log".to_string(), "a 1 s on n: no step times in its log".to_string()]);
     }
 
-    /// A test hub's quiet look must report a display CI accepts on Linux (`wm:makepad-wm-<n>`),
-    /// with no WM diagnostic blocking screen leases: `wm:test` made every smoke shard go `not run`
-    /// and hung the master-restart test (11-28).
+    /// A check moves between Linux hosts only while nothing it compiles names one.
     #[test]
-    fn a_quiet_box_counts_as_a_ci_display_box() {
+    fn host_neutral_reads_the_whole_closure_and_doubts() {
+        let neutral = |extra: &[(&str, &str)]| {
+            let mut files = vec![
+                ("Cargo.toml", "[workspace]\nmembers = [\"libs/a\", \"libs/b\"]\n"),
+                ("libs/a/Cargo.toml", "[package]\nname = \"a\"\n[dev-dependencies]\nb = { path = \"../b\" }\n"),
+                ("libs/a/src/lib.rs", "pub fn a() -> u64 { 1 }\n"),
+                ("libs/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+                ("libs/b/src/lib.rs", ""),
+            ];
+            files.retain(|(p, _)| !extra.iter().any(|(e, _)| e == p));
+            files.extend_from_slice(extra);
+            host_neutral(&Tree::mem(files), &["a".to_string()])
+        };
+        assert!(neutral(&[]));
+        let shared = ("libs/a/src/lib.rs", "#[path = \"../../../shared/t.rs\"]\nmod t;\n");
+        assert!(neutral(&[shared, ("shared/t.rs", "")]));
+        assert!(!neutral(&[shared, ("shared/t.rs", "use std::arch::x86_64::*;\n")]) && !neutral(&[shared]));
+        for extra in [
+            ("libs/b/src/lib.rs", "#[cfg(target_arch = \"x86_64\")]\nfn f() {}\n"),
+            ("libs/a/src/lib.rs", "fn f(p: *const std::ffi::c_char) {}\n"),
+            ("libs/b/build.rs", "fn main() {}\n"),
+            ("libs/b/Cargo.toml", "[package]\nname = \"b\"\n[dependencies]\nx = \"1\"\n"),
+            ("libs/b/Cargo.toml", "[package]\nname = \"b\"\n[target.x86_64-unknown-linux-gnu.dependencies]\n"),
+        ] { assert!(!neutral(&[extra]), "{extra:?}"); }
+        let tree = Tree::mem(vec![("Cargo.toml", "[workspace]\n")]);
+        assert!(!host_neutral(&tree, &["gone".to_string()]) && !host_neutral(&tree, &[]));
+    }
+
+    /// Only the desktop has a display CI can use. The guest on a pool node
+    /// can run the web and Android checks even when no Mac work is due.
+    #[test]
+    fn ci_boxes_separate_desktop_displays_from_linux_guest_checks() {
         use crate::lease::{exec::BoxLook, Caps, Role};
         let home = std::env::temp_dir().join(format!("devhub-ci-quiet-display-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -7624,10 +7744,20 @@ tool-cli = { path = "tool/cli" }
             ..Default::default()
         };
         let bogus = Caps { node: "c2".into(), display: Some("wm:test".into()), ..quiet.clone() };
-        let (c1_json, c2_json) = (quiet.to_json(), bogus.to_json());
+        let guest = Caps {
+            node: "c3".into(), os: "makepados".into(), arch: "aarch64".into(), vm: vec!["linux-arm64".into()],
+            features: vec!["vm-linux".into(), "git-blobs".into()], rustc: "1.100.0".into(),
+            rust_targets: vec!["wasm32-unknown-unknown".into(), "aarch64-linux-android".into()], ..quiet.clone()
+        };
+        let unknown = Caps { node: "c5".into(), rustc: "".into(), ..guest.clone() };
+        let bare = Caps { node: "c4".into(), vm: vec![], ..guest.clone() };
+        let (c1_json, c2_json, c3_json, c4_json, c5_json) = (quiet.to_json(), bogus.to_json(), guest.to_json(), bare.to_json(), unknown.to_json());
         let ask: crate::lease::master::Ask = Arc::new(move |node: &str, service: &str, _: &str| match (node, service) {
             ("c1", "caps") => Ok(vec![c1_json.clone()]),
             ("c2", "caps") => Ok(vec![c2_json.clone()]),
+            ("c3", "caps") => Ok(vec![c3_json.clone()]),
+            ("c4", "caps") => Ok(vec![c4_json.clone()]),
+            ("c5", "caps") => Ok(vec![c5_json.clone()]),
             (_, "policy") => Ok(vec!["{}".into()]),
             _ => Err(format!("unexpected {node} {service}")),
         });
@@ -7642,7 +7772,8 @@ tool-cli = { path = "tool/cli" }
             repo: home.clone(),
             home: home.clone(),
         };
-        ctx.leases.refresh(&[("c1".into(), "192.0.2.1:8797".into()), ("c2".into(), "192.0.2.2:8797".into())]);
+        ctx.leases.refresh(&[("c1".into(), "192.0.2.1:8797".into()), ("c2".into(), "192.0.2.2:8797".into()),
+            ("c3".into(), "192.0.2.3:8797".into()), ("c4".into(), "192.0.2.4:8797".into()), ("c5".into(), "192.0.2.5:8797".into())]);
         let bs = boxes(&ctx);
         let c1 = bs.iter().find(|b| b.node == "c1").expect("quiet box in CI boxes");
         let c2 = bs.iter().find(|b| b.node == "c2").expect("control box in CI boxes");
@@ -7668,6 +7799,22 @@ tool-cli = { path = "tool/cli" }
             !c2.gui && !c2.shown(ci_shows(&ctx, "c2")).fits(&smoke),
             "a non-makepad-wm Linux display must not count as gui: {c2:?}",
         );
+        assert!(!bs.iter().any(|b| b.node == "c4" || b.node == "c5"), "no guest, or one of an unknown toolchain");
+        let vm = bs.iter().find(|b| b.node == "c3").expect("Linux guest");
+        assert!(!vm.fits(&smoke) && !vm.gui && !vm.gpu && !vm.ci);
+        let t = tree();
+        let mut shards = sweep_plan(&t, &|_| None, 0);
+        arm_plan(&t, &mut shards, &super::super::arm::Decision { required: false, full: false, summary: String::new() });
+        for id in ["check:wasm32-unknown-unknown", "check:aarch64-linux-android"] {
+            let check = shards.iter().find(|s| s.id == id).unwrap();
+            assert!(vm.fits(check) && c1.fits(check));
+            assert_eq!(vm.needs(check), "os=linux,arch=aarch64");
+            assert!(!BoxInfo { os: Os::Macos, ..c1.clone() }.fits(check), "a Mac's time is for what only it checks");
+        }
+        let taken = |b: &BoxInfo| shards.iter().filter(|s| b.fits(s)).map(|s| s.id.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(taken(vm), ["check:aarch64-linux-android", "check:wasm32-unknown-unknown"].map(String::from).into(), "only the targets its toolchain holds");
+        assert!(taken(&BoxInfo { rust_targets: vec!["x86_64-pc-windows-gnu".into()], ..vm.clone() }).is_empty(), "a std alone makes no lib check of a target's");
+        assert!(taken(&BoxInfo { rust_targets: Vec::new(), ..vm.clone() }).is_empty(), "a guest that names no target");
         drop(ctx);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -7681,7 +7828,7 @@ tool-cli = { path = "tool/cli" }
         let skipped = arm_plan(&Tree::mem(Vec::new()), &mut shards, &super::super::arm::Decision { required: false, full: false, summary: String::new() });
         assert_eq!(skipped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["mjit"]);
         assert_eq!(shards.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["check:aarch64-apple-ios", "test:a:lib"]);
-        let bench = BoxInfo { node: "m".into(), os: Os::Macos, arch: "aarch64".into(), gui: true, gpu: true, ci: true, work: BoxWork::ChecksOnly };
+        let bench = BoxInfo { node: "m".into(), os: Os::Macos, arch: "aarch64".into(), gui: true, gpu: true, ci: true, work: BoxWork::ChecksOnly, rust_targets: Vec::new() };
         let sh = |id: &str, kind: Kind| Shard { id: id.into(), kind, os: Os::Macos, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Cargo, est: 1.0, dirs: None, whole: false, cores: None };
         assert!(bench.fits(&sh("check:aarch64-apple-ios", Kind::Build)));
         for other in ["smoke:macos:apps/x", "test:a:lib", "mjit"] {
@@ -7779,7 +7926,7 @@ tool-cli = { path = "tool/cli" }
         let line = format!("CI-FAILED {red}: pass -> fail (layout) at 0000000000");
         std::fs::write(&log, &line).unwrap();
         std::fs::write(dir.join(format!("replay-window-{app}.json")), replay_rows(&window).to_json()).unwrap();
-        let leg = crate::state::Leg { name: REPLAY.into(), state: "fail".into(), log: log.display().to_string(),
+        let leg = crate::state::Leg { name: REPLAY.into(), state: "fail".into(), log: log.display().to_string().into(),
             errors: vec![line], ..Default::default() };
         for run_red in [false, true] {
             write_replay_reds(&log, app, &tip, run_red, &reds).unwrap();
@@ -7808,7 +7955,7 @@ tool-cli = { path = "tool/cli" }
         let check = |pair: &Pair, outcome: &str, first: &[Regression]| {
             let lines: Vec<_> = first.iter().map(|r| r.line(app)).collect();
             std::fs::write(&kept, format!("{}\n", lines.join("\n"))).unwrap();
-            let mut attempt = CiShard { at: pair.clone(), log: log.display().to_string(), failed_on: "first".into(), errors: lines, granted_ms: 1, ..Default::default() };
+            let mut attempt = CiShard { at: pair.clone(), log: log.display().to_string().into(), failed_on: "first".into(), errors: lines, granted_ms: 1, ..Default::default() };
             let mut window = ReplayWindow::new();
             let mut reds = Vec::new();
             for r in first {
@@ -7850,8 +7997,8 @@ tool-cli = { path = "tool/cli" }
         let app = REPLAY_APPS[0];
         let home = std::env::temp_dir().join(format!("devhub-replay-compare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let run = |n: u64| CiRun { id: format!("run-{n}"), rotation: 0, pair: Pair::new("work", "main"), started_ms: n, ended_ms: n + 1,
-            verdict: "ok".into(), shards: vec![CiShard { id: REPLAY.into(), state: "ok".into(), ..Default::default() }], ..Default::default() };
+        let run = |n: u64| CiRun { id: format!("run-{n}").into(), rotation: 0, pair: Pair::new("work", "main"), started_ms: n, ended_ms: n + 1,
+            verdict: "ok".into(), shards: vec![CiShard { id: REPLAY.into(), state: "ok".into(), ..Default::default() }].into(), ..Default::default() };
         let parse = |rows: &[(usize, &str)]| parse_replay_window(app, &replay_text(rows)).unwrap().unwrap();
         let first = parse(&[(1, "pass"), (2, "skip")]);
         let failed = parse(&[(1, "fail"), (2, "pass")]);
@@ -7958,8 +8105,8 @@ tool-cli = { path = "tool/cli" }
 
     #[test]
     fn boxes_take_what_fits_and_the_critical_path_is_the_last_box() {
-        let lin = BoxInfo { node: "node-a".into(), os: Os::Linux, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All };
-        let win = BoxInfo { node: "node-b".into(), os: Os::Windows, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All };
+        let lin = BoxInfo { node: "node-a".into(), os: Os::Linux, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
+        let win = BoxInfo { node: "node-b".into(), os: Os::Windows, arch: "x86_64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let sh = |os, gui| Shard { id: "s".into(), kind: Kind::Build, os, gui, gpu: false, steps: Vec::new(), judge: Judge::Exit, est: 1.0, dirs: None, whole: false, cores: None };
         assert!(lin.fits(&sh(Os::Linux, false)) && !lin.fits(&sh(Os::Any, true)) && !win.fits(&sh(Os::Any, true)) && win.fits(&sh(Os::Windows, false)));
         let shard = |id: &str, spans: Vec<(&str, u64, u64, u64)>| CiShard { id: id.into(), spans: spans.into_iter().map(|(n, a, g, e)| CiSpan { node: n.into(), asked_ms: a, granted_ms: g, ended_ms: e }).collect(), ..Default::default() };
@@ -7989,8 +8136,8 @@ tool-cli = { path = "tool/cli" }
         ctx.leases.refresh(&[("node-d".to_string(), "192.0.2.4".to_string())]);
         let ran = |id: &str, node: &str| CiShard { id: id.into(), state: "fail".into(), node: node.into(), ..Default::default() };
         ctx.store.update(|d| {
-            d.ci.runs.push(CiRun { id: "A".into(), started_ms: 1_794_013_200_000, shards: vec![ran("smoke:linux:apps/wm", "node-d"), ran("smoke:linux:apps/x", "node-gone")], ..Default::default() });
-            d.ci.runs.push(CiRun { id: "B".into(), started_ms: 1_794_099_600_000, shards: vec![ran("smoke:linux:apps/wm", "")], ..Default::default() });
+            d.ci.runs.push(CiRun { id: "A".into(), started_ms: 1_794_013_200_000, shards: vec![ran("smoke:linux:apps/wm", "node-d"), ran("smoke:linux:apps/x", "node-gone")].into(), ..Default::default() });
+            d.ci.runs.push(CiRun { id: "B".into(), started_ms: 1_794_099_600_000, shards: vec![ran("smoke:linux:apps/wm", "")].into(), ..Default::default() });
         }).unwrap();
         assert_eq!(last_ran_down(&ctx, "smoke:linux:apps/wm").as_deref(), Some("node-d (it ran this shard last 11-07 01:00Z)"), "the newest run that gave it a box");
         assert_eq!(last_ran_down(&ctx, "smoke:linux:apps/x"), None, "a box no longer in the fleet");
@@ -8001,7 +8148,7 @@ tool-cli = { path = "tool/cli" }
     #[test]
     fn a_shard_no_box_can_take_waits_or_says_why() {
         let sh = Shard { id: "s".into(), kind: Kind::Build, os: Os::Macos, gui: false, gpu: false, steps: Vec::new(), judge: Judge::Exit, est: 1.0, dirs: None, whole: false, cores: None };
-        let mac = BoxInfo { node: "node-d".into(), os: Os::Macos, arch: "aarch64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All };
+        let mac = BoxInfo { node: "node-d".into(), os: Os::Macos, arch: "aarch64".into(), gui: true, gpu: true, ci: true, work: BoxWork::All, rust_targets: Vec::new() };
         let wait = CiShard::default();
         const NONE: Away<'static> = Away { down: &[], off: &[], remembered: &[] };
         let down = ["node-d (since 11-07 16:27Z)".to_string()];
@@ -8034,9 +8181,9 @@ tool-cli = { path = "tool/cli" }
         let dir = std::env::temp_dir().join(format!("devhub-ci-box-down-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // only ever asked for there (its asks withdrawn as the box went down): it did not run
-        let asked = CiShard { state: state.into(), summary: why, log: dir.join("s.log").to_string_lossy().into_owned(), spans: vec![CiSpan { node: "node-d".into(), asked_ms: 1, granted_ms: 0, ended_ms: 2 }], ..Default::default() };
+        let asked = CiShard { state: state.into(), summary: why, log: dir.join("s.log").to_string_lossy().into_owned().into(), spans: vec![CiSpan { node: "node-d".into(), asked_ms: 1, granted_ms: 0, ended_ms: 2 }], ..Default::default() };
         did_not_run(&asked, false).unwrap();
-        assert_eq!(std::fs::read_to_string(&asked.log).unwrap(), "did not run: box down: node-d (since 11-07 16:27Z), not back in 15 min\n");
+        assert_eq!(std::fs::read_to_string(asked.log.as_str()).unwrap(), "did not run: box down: node-d (since 11-07 16:27Z), not back in 15 min\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

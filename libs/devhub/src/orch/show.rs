@@ -231,7 +231,7 @@ fn tick(ctx: &Arc<Ctx>, work: &mut String) {
                 let x = if landed && x.device != "quest" && !wm && !x.pinned && x.held.is_empty() {
                     let main = pass.rev(&ctx.commercial(), "refs/heads/main").unwrap_or_default();
                     let x = set(ctx, &x.id, |s| move_to(s, &now_work, &main)).unwrap_or(x);
-                    event(ctx, Sev::Info, format!("show {} on {}: work moved to {}; the JIT patches it live (`devhub show {} --on {} --replace` restarts it)", x.app, x.device, super::short(&now_work), x.app, x.device), Some(&x));
+                    event(ctx, Sev::Info, format!("show {} on {}: work moved to {}; Relax patches it live (`devhub show {} --on {} --replace` restarts it)", x.app, x.device, super::short(&now_work), x.app, x.device), Some(&x));
                     x
                 } else {
                     x
@@ -246,7 +246,7 @@ fn tick(ctx: &Arc<Ctx>, work: &mut String) {
                     watch_log(ctx, &x);
                     mac_watch(ctx, &x);
                 } else {
-                    let row = ps.entry(x.device.clone()).or_insert_with(|| crate::cli::ask(&ctl(), Some(&x.device), "ps", "ps").ok().map(|l| crate::explorer::parse_ps(&x.device, &l)));
+                    let row = ps.entry(x.device.to_string()).or_insert_with(|| crate::cli::ask(&ctl(), Some(&x.device), "ps", "ps").ok().map(|l| crate::explorer::parse_ps(&x.device, &l)));
                     // (its hub's `ps` says what waits in its JIT)
                     if let Some(j) = row.as_ref().filter(|r| r.err.is_none() && x.pid != 0).and_then(|r| r.jits.iter().find(|j| j.pid == x.pid)) {
                         note_restart(ctx, &x, j.restart_pending, &j.restart_first);
@@ -273,10 +273,10 @@ fn mac_pending(x: &Show) -> Option<(u32, String)> {
     {
         let mut looked = RESTART_LOOKED.lock().unwrap_or_else(|e| e.into_inner());
         let looked = looked.get_or_insert_with(HashMap::new);
-        if looked.get(&x.id).is_some_and(|at| at.elapsed() < RESTART_LOOK) {
+        if looked.get(x.id.as_str()).is_some_and(|at| at.elapsed() < RESTART_LOOK) {
             return None;
         }
-        looked.insert(x.id.clone(), std::time::Instant::now());
+        looked.insert(x.id.to_string(), std::time::Instant::now());
     }
     let said = ask_mac_within(x, "session", HOLD_ASK).ok()?;
     let v = said.iter().find_map(|l| makepad_strict_json::parse(l.as_bytes()).ok().filter(|v| v.get("restart_pending").is_some()))?;
@@ -351,7 +351,7 @@ fn user_wm(ctx: &Ctx, node: &str) -> bool {
 /// and why it holds there ([`crate::sync::deploy_held`]), each said once.
 fn follow_deploy(ctx: &Ctx, x: Show) -> Show {
     let hold = crate::sync::deploy_held(&x.device).unwrap_or_default();
-    let deploy = ctx.leases.nodes().into_iter().find(|n| n.name == x.device).and_then(|n| n.caps).map(|c| c.deploy).unwrap_or_default();
+    let deploy = ctx.leases.nodes().into_iter().find(|n| x.device == n.name).and_then(|n| n.caps).map(|c| c.deploy).unwrap_or_default();
     let at = Pair::of_pin_key(&deploy).filter(|p| p.valid() && !x.pinned);
     let moved = at.as_ref().filter(|p| p.work != x.sha || p.main != x.main);
     if hold == x.held && moved.is_none() {
@@ -366,7 +366,7 @@ fn follow_deploy(ctx: &Ctx, x: Show) -> Show {
     if hold != x.held && !hold.is_empty() {
         event(ctx, Sev::Info, format!("show {} on {} {hold}; it takes a tip once the fast bucket proves it", x.app, x.device), shown.as_ref());
     } else if let Some(p) = moved {
-        event(ctx, Sev::Info, format!("show {} on {}: its deployment moved to {}; the JIT patches it live (a change that needs a restart stays offered)", x.app, x.device, super::short(&p.work)), shown.as_ref());
+        event(ctx, Sev::Info, format!("show {} on {}: its deployment moved to {}; Relax patches it live (a change that needs a restart stays offered)", x.app, x.device, super::short(&p.work)), shown.as_ref());
     }
     shown.unwrap_or(x)
 }
@@ -382,7 +382,7 @@ fn reap(active: &[Show]) {
 /// A Mac show's process: its exit decides closed (0) or crashed.
 fn mac_watch(ctx: &Ctx, x: &Show) {
     let mut g = CHILDREN.lock().unwrap();
-    let status = match g.get_or_insert_with(HashMap::new).get_mut(&x.id) {
+    let status = match g.get_or_insert_with(HashMap::new).get_mut(x.id.as_str()) {
         Some(child) => match child.try_wait() {
             Ok(Some(st)) => Some(st.code()),
             Ok(None) => None,
@@ -393,7 +393,7 @@ fn mac_watch(ctx: &Ctx, x: &Show) {
     };
     let Some(code) = status else { return };
     if let Some(m) = g.as_mut() {
-        m.remove(&x.id);
+        m.remove(x.id.as_str());
     }
     drop(g);
     ended(ctx, x, code);
@@ -464,7 +464,7 @@ fn end_of_log(x: &Show) -> String {
 
 /// Where a show's log is (a node's on that node).
 fn log_name(x: &Show) -> String {
-    if x.device == "mac" { x.log.clone() } else { format!("{}:{}", x.device, x.log) }
+    if x.device == "mac" { x.log.to_string() } else { format!("{}:{}", x.device, x.log) }
 }
 
 /// The log of JIT `pid` on node `node` (`jitlog`: the WM's log of the client when the WM started
@@ -546,7 +546,7 @@ fn remote_watch(ctx: &Ctx, x: &Show, row: Option<&crate::explorer::MachineRow>) 
                 s.pid = j.pid;
                 s.state = "running".into();
                 if let Some(log) = &log {
-                    s.log = log.clone();
+                    s.log = log.as_str().into();
                 }
             });
         }
@@ -673,7 +673,7 @@ fn launch(ctx: &Arc<Ctx>, x: &Show) {
                 s.main = main.clone();
                 s.took_red = took_red;
                 s.started_ms = wall_ms();
-                s.log = log;
+                s.log = log.into();
             });
             if x.as_ref().is_some_and(|x| x.device == "mac") {
                 preboot_alongside(ctx, x.clone().unwrap(), sha.clone(), main.clone());
@@ -767,8 +767,8 @@ fn ensure_jit(held: &super::leg::Held, out: &mut std::fs::File) -> Result<(), St
     held.ship_nothing()?;
     match held.run(&JIT_VERSION.map(String::from), out) {
         Ok(0) => Ok(()),
-        Ok(c) => Err(format!("the dev JIT on {} failed (exit {c})", held.node)),
-        Err(e) => Err(format!("the dev JIT on {}: {e}", held.node)),
+        Ok(c) => Err(format!("the dev Relax build on {} failed (exit {c})", held.node)),
+        Err(e) => Err(format!("the dev Relax build on {}: {e}", held.node)),
     }
 }
 
@@ -783,9 +783,9 @@ fn preboot(ctx: &Ctx, x: &Show, work: &str, main: &str) -> Result<(), String> {
     let jit_dirs = super::roll::crate_dirs(&ctx.repo, "tools/run");
     let jit_key = inputs_key(ctx, &jit_dirs, work, main);
     let app_dirs = package_dir(ctx, &x.app, work, main).map(|d| super::roll::crate_dirs(&ctx.repo, &d));
-    let key = app_dirs.as_ref().map(|d| (x.app.clone(), format!("{jit_key} {}", inputs_key(ctx, d, work, main))));
+    let key = app_dirs.as_ref().map(|d| (x.app.to_string(), format!("{jit_key} {}", inputs_key(ctx, d, work, main))));
     if key.as_ref().is_some_and(|k| PREBOOTED.lock().unwrap().contains(k)) {
-        stage("pre-boot reused (the app's and the JIT's sources are unchanged since a pass)".into());
+        stage("pre-boot reused (the app's and Relax's sources are unchanged since a pass)".into());
         return Ok(());
     }
     try_set(ctx, &x.id, |s| s.note = format!("pre-boot at {},{} on a macOS devbox", super::short(work), super::short(main)))?;
@@ -796,7 +796,7 @@ fn preboot(ctx: &Ctx, x: &Show, work: &str, main: &str) -> Result<(), String> {
     // app: ask again (another box, or the same once it is free)
     let mut tries = 0;
     let held = loop {
-        match super::leg::Held::acquire_with(&spec, &|r| { r.src = crate::lease::Src::Overlay; r.class = format!("leg:{}", spec.lane); }, &mut |_| {}, &|| false) {
+        match super::leg::Held::acquire_with(&spec, &|r| { r.src = crate::lease::Src::Overlay; r.class = format!("leg:{}", spec.lane).into(); }, &mut |_| {}, &|| false) {
             Ok(h) => break h,
             Err(e) if e.contains("refused") && tries < 5 => {
                 tries += 1;
@@ -862,7 +862,7 @@ fn preboot(ctx: &Ctx, x: &Show, work: &str, main: &str) -> Result<(), String> {
         }
         if let Some(r) = ended() {
             release();
-            return Err(format!("the pre-boot on {node} ended before its JIT came up ({}); {}", r.map_or_else(|e| e, |c| format!("exit {c}")), log_errors(&text)));
+            return Err(format!("the pre-boot on {node} ended before its Relax Compiler came up ({}); {}", r.map_or_else(|e| e, |c| format!("exit {c}")), log_errors(&text)));
         }
         if t.elapsed() > PREBOOT_UP {
             release();
@@ -954,7 +954,7 @@ fn watch_log(ctx: &Ctx, x: &Show) {
     if x.log.is_empty() {
         return;
     }
-    let Ok(mut f) = std::fs::File::open(&x.log) else { return };
+    let Ok(mut f) = std::fs::File::open(x.log.as_str()) else { return };
     // (a log shorter than what was read is a new one: read from its start)
     let from = if f.metadata().map_or(0, |m| m.len()) < x.log_read { 0 } else { x.log_read };
     let mut bytes = Vec::new();
@@ -1127,14 +1127,14 @@ fn mac_launch(ctx: &Ctx, x: &Show) -> Result<(u32, String), String> {
         cmd.arg("--").args(&x.args);
     }
     // the Mac's own settings for the app (`~/.makepad/apps/<id>.conf`, jit.env), as the dock's launch
-    if let Some(app) = makepad_app_registry::apps().iter().find(|a| a.package == x.app) {
+    if let Some(app) = makepad_app_registry::apps().iter().find(|a| x.app == a.package) {
         cmd.envs(makepad_app_registry::machine::launch_env(app.id, true));
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let child = cmd.spawn().map_err(|e| format!("cargo: {e}"))?;
     let pid = child.id();
-    CHILDREN.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.clone(), child);
+    CHILDREN.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.to_string(), child);
     Ok((pid, path.to_string_lossy().into_owned()))
 }
 
@@ -1159,7 +1159,7 @@ fn quest_launch(ctx: &Ctx, x: &Show) -> Result<(u32, String), String> {
             Err(format!("{what} failed (log {})", path.display()))
         }
     };
-    try_set(ctx, &x.id, |s| s.note = "building the Quest JIT host on the Mac".into())?;
+    try_set(ctx, &x.id, |s| s.note = "building the Quest Relax host on the Mac".into())?;
     let mut build = makepad_remote::group::command(crate::os::tool("nice"));
     build.args(["-n", "10"]).arg(cargo()).args(["run", "--release", "-p", "cargo-makepad", "--", "android", "--abi=aarch64", "build-host", "--app", &x.app, "--devhub-name=quest", "--quest"]).current_dir(&ctx.repo).env("CARGO_INCREMENTAL", "0").env("CARGO_BUILD_JOBS", "4");
     run(&mut build, "the Quest build")?;
@@ -1214,7 +1214,7 @@ fn pin_said(said: &[String]) -> Result<(), String> {
     if said.iter().any(|l| l.contains("\"pinned\"")) {
         Ok(())
     } else {
-        Err(format!("its JIT does not take a pin ({})", crate::proto::clean(&said.join(" "), 160)))
+        Err(format!("its Relax Compiler does not take a pin ({})", crate::proto::clean(&said.join(" "), 160)))
     }
 }
 
@@ -1247,7 +1247,7 @@ fn in_graph(x: &Show, files: &[String]) -> Result<Vec<String>, String> {
     let said = ask_mac_within(x, &req, HOLD_ASK)?;
     let lines: Vec<makepad_strict_json::Value> = said.iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).collect();
     if !lines.iter().any(|v| v.get("count").is_some()) {
-        return Err(format!("its JIT did not say its inputs ({})", crate::proto::clean(&said.join(" "), 160)));
+        return Err(format!("its Relax Compiler did not say its inputs ({})", crate::proto::clean(&said.join(" "), 160)));
     }
     let outside: std::collections::HashSet<&str> = lines.iter().filter_map(|v| v.get("outside")?.as_str()).collect();
     Ok(files.iter().filter(|f| !outside.contains(f.as_str())).cloned().collect())
@@ -1302,7 +1302,7 @@ pub fn before_landing(from: &Pair, to: &Pair) {
 }
 
 /// How a show's note begins when its JIT predates held landings.
-const OLD_JIT: &str = "its JIT predates held landings";
+const OLD_JIT: &str = "its Relax Compiler predates held landings";
 
 /// What happens to a landing a show's JIT did not hold (`e`: why): a pinned show takes none until
 /// the unpin, then what landed meanwhile; a JIT from before `hold` patches each landing in live as
@@ -1312,7 +1312,7 @@ fn unheld_note(e: &str, pinned: bool, to: &Pair) -> String {
     let old = e.contains("unknown command");
     match (pinned, old) {
         (true, true) => format!("{OLD_JIT}; pinned, it takes no landing until the unpin, which then lets in what landed meanwhile, unproven"),
-        (false, true) => format!("{OLD_JIT}: it patches each landing in live as it lands, unproven (a show started on a newer JIT holds them)"),
+        (false, true) => format!("{OLD_JIT}: it patches each landing in live as it lands, unproven (a show started on a newer Relax build holds them)"),
         (true, false) => format!("pinned, it takes no landing until the unpin; tip {} is not held for then: {}", to.short(), crate::proto::clean(e, 200)),
         (false, false) => format!("not held for tip {}: {}: the landing reaches it unproven", to.short(), crate::proto::clean(e, 200)),
     }
@@ -1344,7 +1344,7 @@ fn hold_jit(x: &Show, files: &[(String, String)]) -> Result<usize, String> {
 /// How many files a JIT says it holds back (`{"held":N}`).
 fn hold_said(said: &[String]) -> Result<usize, String> {
     said.iter().find_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()?.get("held")?.as_i64()).map(|n| n.max(0) as usize)
-        .ok_or_else(|| format!("its JIT does not take a held landing ({})", crate::proto::clean(&said.join(" "), 160)))
+        .ok_or_else(|| format!("its Relax Compiler does not take a held landing ({})", crate::proto::clean(&said.join(" "), 160)))
 }
 
 /// The buckets' ledger and logs as they are now (their length, the logs folder's last change).
@@ -1378,7 +1378,7 @@ fn judge_held(ctx: &Ctx, x: &Show) {
     let (len, logs) = buckets_stamp(&ctx.home);
     // (an unpin judges it again at once)
     let stamp = (x.pid, x.pinned, tip.clone(), len, logs);
-    if JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.clone(), stamp.clone()).as_ref() == Some(&stamp) {
+    if JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).insert(x.id.to_string(), stamp.clone()).as_ref() == Some(&stamp) {
         return;
     }
     let at = crate::bucket::tip_state(&ctx.home, &tip);
@@ -1394,9 +1394,9 @@ fn judge_held(ctx: &Ctx, x: &Show) {
             if let Err(e) = released {
                 if to == tip {
                     // judged again at the next tick
-                    JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).remove(&x.id);
+                    JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).remove(x.id.as_str());
                 }
-                set(ctx, &x.id, |s| s.note = format!("{} is proven, its JIT did not take it: {}", to.short(), crate::proto::clean(&e, 200)));
+                set(ctx, &x.id, |s| s.note = format!("{} is proven, its Relax Compiler did not take it: {}", to.short(), crate::proto::clean(&e, 200)));
                 return;
             }
             let why = if took.is_some() { "the fast bucket proved it" } else { "nothing of its app changed" };
@@ -1409,9 +1409,9 @@ fn judge_held(ctx: &Ctx, x: &Show) {
                 }
             });
             let what = if to == tip { "tip" } else { "pair" };
-            event(ctx, Sev::Info, format!("show {} on mac takes {what} {}: {why}; its JIT catches up live (a change that needs a restart stays offered)", x.as_ref().map_or("", |x| &x.app), to.short()), x.as_ref());
+            event(ctx, Sev::Info, format!("show {} on mac takes {what} {}: {why}; its Relax Compiler catches up live (a change that needs a restart stays offered)", x.as_ref().map_or("", |x| &x.app), to.short()), x.as_ref());
             if to != tip {
-                JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).remove(&id);
+                JUDGED.lock().unwrap().get_or_insert_with(HashMap::new).remove(id.as_str());
             }
         }
         Err((why, loud)) => {
@@ -1631,7 +1631,7 @@ pub fn on_record(ctx: &Ctx, r: &Record) {
     }
     let d = makepad_strict_json::parse(r.detail.as_bytes()).ok();
     let f = |k: &str| d.as_ref().and_then(|d| d.get(k)).and_then(|v| v.as_str()).map(|s| crate::proto::clean(s, 300)).unwrap_or_default();
-    let p = JobPanic { id: f("id"), pid: r.pid, message: f("message"), thread: f("thread"), location: f("location"), at_ms: wall_ms() };
+    let p = JobPanic { id: f("id").into(), pid: r.pid, message: f("message"), thread: f("thread").into(), location: f("location").into(), at_ms: wall_ms() };
     let Some(x) = set(ctx, &x.id, |s| {
         s.state = "paused".into();
         s.panic = Some(p.clone());
@@ -1721,7 +1721,7 @@ pub fn serve(ctx: &Arc<Ctx>, line: &str) -> Result<String, String> {
             let red = if cond == Cond::None && dev == "mac" { launch_red(ctx, &app).unwrap_or_default() } else { String::new() };
             let x = ctx.store.update(|d| {
                 d.shows_next += 1;
-                let x = Show { id: format!("V{}", d.shows_next), app: app.clone(), device: dev.clone(), state: if cond == Cond::None && red.is_empty() { "starting" } else { "waiting" }.into(), cond: cond.clone(), added_ms: wall_ms(), by: s("by"), pinned: pin, args: args.clone(), held: red.clone(), ..Default::default() };
+                let x = Show { id: format!("V{}", d.shows_next).into(), app: app.as_str().into(), device: dev.as_str().into(), state: if cond == Cond::None && red.is_empty() { "starting" } else { "waiting" }.into(), cond: cond.clone(), added_ms: wall_ms(), by: s("by").into(), pinned: pin, args: args.clone(), held: red.clone(), ..Default::default() };
                 d.shows.push(x.clone());
                 x
             })?;
@@ -1749,7 +1749,7 @@ pub fn serve(ctx: &Arc<Ctx>, line: &str) -> Result<String, String> {
             }
             let app = package_of(app);
             if ctx.store.read(|d| d.shows.iter().any(|x| x.active() && x.app == app && x.device == dev)) {
-                return Err(format!("{app} is shown on {dev} already, under the JIT, and the WM would only focus it: `devhub show stop {app} --on {dev}` first"));
+                return Err(format!("{app} is shown on {dev} already, under Relax, and the WM would only focus it: `devhub show stop {app} --on {dev}` first"));
             }
             let answer = crate::cli::ask(&ctl(), Some(&dev), "launch", &format!("show {app} native"))?;
             if let Some(why) = answer.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok()).and_then(|v| v.get("err").and_then(|e| e.as_str()).map(str::to_string)) {
@@ -1987,7 +1987,7 @@ mod tests {
         assert!(line.starts_with("restart pending since b518cd2ffb: 2 landed edits not running (first: "), "{line}");
         assert_eq!(since, "b518cd2ffb0123");
         assert_eq!(restart_now(&x, 0, ""), (String::new(), String::new()), "restarted: nothing waits");
-        assert_eq!(restart_now(&x, 1, "").0, "restart pending since b518cd2ffb: 1 landed edit not running", "a JIT that names none");
+        assert_eq!(restart_now(&x, 1, "").0, "restart pending since b518cd2ffb: 1 landed edit not running", "a Relax Compiler that names none");
         // its listing moves before its JIT takes the edits (11-21: a relaunch ran d24ae23a38, the
         // deployment moved to c2a8cd5fdd, whose edit waits): since the sha it ran, and its row says
         // that sha with the listed one pending
@@ -2207,7 +2207,7 @@ mod tests {
         let looked = show(&ctx);
         assert!(pin_show(&ctx, &looked, false, &ask).unwrap().contains("\"pinned\":false"));
         let x = keep_pin(&ctx, looked, true, &ask);
-        assert!(!x.pinned && !*jit.lock().unwrap(), "the unpin holds: the show and its JIT");
+        assert!(!x.pinned && !*jit.lock().unwrap(), "the unpin holds: the show and its Relax Compiler");
         // the re-exec: a new process, with nothing but what the disk holds
         drop(ctx);
         let second = base.join("second");

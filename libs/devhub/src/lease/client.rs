@@ -61,13 +61,15 @@ fn timed_boxes(leases: &[Value]) -> Vec<String> {
 pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--needs k=v,..] [--lane L] [--prio P] [--rev <branch>[@sha][,<name>=<branch>[@sha]]...]
         [--repo-dir D] [--watch-pid P] [--cost small|medium|large] [--est-min N] [--cores N] [--ram-gb N] [--ram-floor-gb N] [--whole]
         [--class name] [--priority interactive|background] [--jit key] [--native <reason>] [--keep <dir>] [--yields]
-        [--untimed] [--input NAME=<archive> ..] [--for <node>] [--exit-to <file>] [--run-since MS] [-- cmd...]
+        [--untimed] [--input NAME=<path> ..] [--for <node>] [--exit-to <file>] [--run-since MS] [-- cmd...]
                                           hold a lease (kinds: build test screen long timed gpu inspect gate ci;
                                           ci: its own tree and target, beside ordinary work, never timed or user boxes;
                                           --needs gui=1: a run that opens windows (a test, a timed GUI measurement),
                                           on its box's WM display, only nodes that take screen leases;
                                           --needs checkout=1 for commands that read .git or repository history.
                                           A MakepadOS domain or Linux VM receives the pinned files and shipped edits only.
+                                          --needs os=linux,arch=any admits any Linux guest architecture for portable work.
+                                          Without an arch, Linux VM jobs require x86_64.
                                           lan=1: the run uses the LAN (any MAKEPAD_LAN=1 run asks it by itself): no Mac, as macOS keeps devhub's children off the Local Network;
                                           gpu=1: a box with a GPU, gpu=<name>: one with that in its name;
                                           gpu on a Mac is a GPU timing, which drains its box: pictures and counters
@@ -80,10 +82,12 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           one's local/agent_state/<lane>/runs/ is the place). --ram-floor-gb N: the least RAM its
                                           unasked need is cut to on a box (a tests shard's largest unit). --run-since MS: a
                                           tests bucket shard's run took its tip then (wall-clock ms): by day a full run's shards
-                                          hold a box only once that is 2 h ago, at night always. --input NAME=<archive> (lease and
-                                          run): a tar archive here (a test corpus) the cmd finds unpacked at $NAME; a
-                                          box gets it once by its sha256 and keeps it for the next lease that names it
-                                          (any box can take the job). --for <node> (lease and run): cargo builds
+                                          hold a box only once that is 2 h ago, at night always. --input NAME=<path> (lease and
+                                          run): a folder or a file here (a test corpus, a kernel). The cmd finds the
+                                          folder's entries, or the file under its own name, in $NAME. Name it as it
+                                          is: devhub packs it (LZ4) for the ship. A box gets it once by its sha256 and
+                                          keeps it for the next lease that names it (any box can take the job). A
+                                          bundle or a tar archive made before is unpacked. --for <node> (lease and run): cargo builds
                                           for that node's CPU (its hub's report, `nodes`), not `native`, in
                                           <target>/for-<cpu>/, on a box of its OS and arch. --exit-to <file> (lease and
                                           run): `<pid> <exit>` written there as the client ends, for a watcher that is
@@ -107,15 +111,15 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           the box: redo a warm-up). Name each round's output by its round. A timed run
                                           without it hands its box over only when it ends, and hears so as it asks.
                                           --cores N: the run sees N cores, as each unit of a land gate's tests bucket does:
-                                          MAKEPAD_CPU_CORES (its pools and JIT workers), RELAX_JOBS, CARGO_BUILD_JOBS and
+                                          MAKEPAD_CPU_CORES (its pools and Relax workers), RELAX_JOBS, CARGO_BUILD_JOBS and
                                           RUST_TEST_THREADS are N, unpinned (`devhub test ... --cores 4` runs as a unit of 4).
                                           Its box is charged what its class's runs used, its N until one is measured.
                                           A run's outputs (sheets, grabs, logs): the cmd writes them to $DEVHUB_KEEP and
                                           --keep <dir> copies them into <dir> before the lease ends; a `get` after the
                                           run can find the lane's tree already handed to another lane.
                                           A lease's end stops an app its run `open`s too: no run (re)starts a user's app.
-                                          JIT commands of kinds test, screen, gpu, long and build use overlays by default;
-                                          --tree uses the work tree. CI, gates, timed and non-JIT commands use trees, but --look runs any command on an overlay, holding no tree: one that touches neither the tree nor build output (`ps`, a log's tail) never waits behind a lane's tree lease. A look asks no cores or RAM until its class measures some, is outside its lane's cap, and passes every hold but exclusive work's.
+                                          Relax commands of kinds test, screen, gpu, long and build use overlays by default;
+                                          --tree uses the work tree. CI, gates, timed and non-Relax commands use trees, but --look runs any command on an overlay, holding no tree: one that touches neither the tree nor build output (`ps`, a log's tail) never waits behind a lane's tree lease. A look asks no cores or RAM until its class measures some, is outside its lane's cap, and passes every hold but exclusive work's.
                                           Main checkout edits need --with-uncommitted. --rev R: those commits
                                           alone (`work@<sha>[,commercial=main@<sha>]`), none of the worktree's files.
                                           --patch <diff>: each diff (`git diff`) applies to the file as the run
@@ -124,10 +128,10 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           at release. Its paths are those of the repository the run starts in
                                           (inside a nested apps/<name> checkout, that one's). A run that edits tracked files itself names them
                                           in DEVHUB_ALSO: undone the same way.
-                                          JIT first: a lane command (or job, or test --native) that cargo-builds a package
-                                          is refused unless it is the JIT's own crate, has an open JIT miss, targets a
-                                          platform no JIT runs on, or says --native <reason> (native-vs-JIT baseline, timed
-                                          perf series); the refusal names the JIT command
+                                          Relax first: a lane command (or job, or test --native) that cargo-builds a package
+                                          is refused unless it is Relax's own crate, has an open Relax miss, targets a
+                                          platform Relax does not run on, or says --native <reason> (native-vs-Relax baseline, timed
+                                          perf series); the refusal names the Relax command
                                           A run (or test) whose every process sat idle 10 min goes on as a job and the
                                           command returns, exit 5, the verdict last: `job wait J..` waits on, `job cancel
                                           J..` ends it, `job result L..` has its stacks. devhub ends nothing.
@@ -135,14 +139,14 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
   overlay why <lane> <path> [--node N]     serving layer and content hash
   overlay selftest [--node N] [--case NAME]
                                           compare real checkouts with overlay runs on a test lease
-  overlay shadow on|off|status           background tree/overlay comparisons of JIT tests; last 24 h of evidence
+  overlay shadow on|off|status           background tree/overlay comparisons of Relax tests; last 24 h of evidence
   test <lane> <pkg> [--lib|--bin B|--test T|--tests] [--features F] [--no-default-features] [--needs k=v,..] [--node N [--series S|--pin-why R]] [--avoid N[,N..]] [--cost small|medium|large] [--est-min N] [--cores N] [--class name] [--priority interactive|background] [--jit key] [--native [<reason>]|--live [--offline] [--env K=V ..]] [--rev R] [--tree] [-- args...]
                                           --features F, --no-default-features: the package built with those features,
                                           as cargo builds it (the land gate's `--lib --no-default-features` run of
                                           makepad-devhub, which Scope's agents and the phone host build so); with
                                           --live, the feature set is part of the session's key: each set its own session.
                                           --offline needs --live: Linux user/network namespaces, only loopback up;
-                                          a namespace failure or JIT miss fails the run, never a networked fallback.
+                                          a namespace failure or Relax miss fails the run, never a networked fallback.
                                           --env K=V (with --live, repeatable): the session's environment, as `live start --env`;
                                           --cores N adds MAKEPAD_CPU_CORES and RELAX_JOBS to it. Other env or --jit: another session.
                                           --pin-why R (with --node): the reason it names its box when no series
@@ -153,7 +157,7 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           `,<name>=<branch>[@sha]` per nested apps/<name> repo, as in `work,commercial=main`;
                                           each nested checkout's HEAD where R names none), none of the worktree's uncommitted files.
                                           --live: THE lane check; no selector or --tests on a package of several harness targets
-                                          is one JIT run of the whole package on one lease (no session per target, no pre-land checks);
+                                          is one Relax run of the whole package on one lease (no session per target, no pre-land checks);
                                           --lib, --bin B or --test T selects one. One warm process per lane, package, target and args,
                                           small cost on a hot box unless --cost/--est-min hint otherwise; overlay by default,
                                           --tree opts out; only affected tests rerun,
@@ -166,13 +170,13 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           Once cargo confirms a compile error is the lane's, the session stays held under its lease
                                           and yields its RAM to queued work. `live list` and `leases` show `held: <first error>`,
                                           and the next `test --live` after the fix reattaches and answers with that run's verdict.
-                                          Without --live: one JIT run, the lane's final check; devhub's measured routing may
+                                          Without --live: one Relax run, the lane's final check; devhub's measured routing may
                                           pick cargo (saying both walls). --native <reason>: cargo test --release (a tree),
-                                          only for native-vs-JIT baselines and timed perf series (or an open JIT miss).
-                                          compile/resolve misses fall back to cargo on a pool box; open misses skip the JIT;
-                                          an open miss is retried once the JIT's inputs changed.
-                                          Other JIT errors: a separate event, exit 3; carry on.
-                                          A JIT run reads the pinned commit alone, at a root only its own process sees:
+                                          only for native-vs-Relax baselines and timed perf series (or an open Relax miss).
+                                          compile/resolve misses fall back to cargo on a pool box; open misses skip Relax;
+                                          an open miss is retried once Relax's inputs changed.
+                                          Other Relax errors: a separate event, exit 3; carry on.
+                                          A Relax run reads the pinned commit alone, at a root only its own process sees:
                                           a package whose tests read the checkout itself (its history, cargo on it) says
                                           `[package.metadata.makepad] test-tree = \"<why>\"` and its runs take the lane's tree
   get <lane> <rel> <local-dir> [--node N] [--lease L]
@@ -186,7 +190,7 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           repo's): the main checkout's local/agent_state/<lane>/runs/ takes kept files.
                                           A native build is for its box's CPU: a get from a target no `--for` built
                                           says so (`target/for-<cpu>/..`: one that did).
-                                          `captures/<file>` (with --node, any lane, no lease): the box's JIT
+                                          `captures/<file>` (with --node, any lane, no lease): the box's Relax
                                           captures, a report or flight recording, in seconds; then
                                           `makepad inspect file=<dir>/<x.mkpf> pf <query>` here
   release <id>                            end a lease (says how its node cleaned up)
@@ -200,19 +204,19 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
   lease <id> why                          what a running lease does now, on that lease (a second lease on its tree
                                           waits for it): processes, threads and kernel waits, gdb's stacks where the
                                           box lets it attach, tests running over a minute, the last lines
-  lease <id> jits                         its JITs, wherever they run (a JIT-run test leads a process group of its
+  lease <id> jits                         its Relax apps, wherever they run (a Relax-run test leads a process group of its
                                           own), as <node>/<pid> <app>: `devhub inspect <node>/<pid> why-hung`
   override <node> [--to <lane>]           take the node now: its leases end; to the user (dev off) or a lane
   evict <lane|agent>                      end every lease of it, clean up, block new ones; unblock <lane|agent>
   blocked                                 the lanes and agents the user blocked
-  jit stats [--day]                      JIT builds per id/arch and box/day (UTC), store hits/misses
+  jit stats [--day]                      Relax builds per id/arch and box/day (UTC), store hits/misses
   jit misses [--all]                     open compile/resolve misses (--all includes closed entries)
-  jit misses close <id>                  close M<n>; the next test tries the JIT again
+  jit misses close <id>                  close M<n>; the next test tries Relax again
   prof [--hour|--day] [--agent] [--lane L] [--kind K]
                                           workflow minutes: agent wait first (how long agents sat blocked on
                                           devhub: run/test/lease from a lane, job wait, live save -> verdict;
                                           not CI, post-land buckets, prebuilds, timed series), then phases,
-                                          blockers, run classes, box idle, and last `jit first`: per lane, native
+                                          blockers, run classes, box idle, and last `Relax first`: per lane, native
                                           builds (by gate verdict, --native reasons) vs saves patched live, OVER
                                           on 2+ refused or --native builds above the live saves; --agent: per lane
   stats queue [--hour]                   the last hour's agent wait, then live counts and average/max queue
@@ -248,7 +252,7 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           (lanes that ended before; their folders stay until a reclaim)
   heap <node>|master [top]                its hub's (or the master's) heap: live, peak and resident
                                           MB, then the call sites holding the most (sampled), top 12
-  desk <node> [on|off]                    the Desk Link endpoint of a JIT host (its own render, app input)
+  desk <node> [on|off]                    the Desk Link endpoint of a Relax host (its own render, app input)
   landed <lane> | clean <lane>            remove a landed lane as `lane remove` does: both halves' worktrees and
                                           branches, its dirs on every node; refused while anything is unlanded,
                                           uncommitted, untracked or running";
@@ -614,7 +618,7 @@ struct Opts {
     patches: Vec<Patch>,
     /// `test --rev`: the run's sources are its pinned commits alone; nothing of the worktree ships
     commits_only: bool,
-    /// `--input NAME=<archive>`: shipped to the box by hash before the run, unpacked at `$NAME`
+    /// `--input NAME=<path>`: shipped to the box by hash before the run, unpacked at `$NAME`
     inputs: Vec<super::ship::Input>,
     /// `--for <node>`: the box the build is for; [`for_cpu`] turns it into the lease's
     /// [`Req::cpu_target`]
@@ -647,7 +651,7 @@ const LOCAL_FLAGS: &[(&str, &str)] = &[
     ("--exit-to", "The client writes its exit status for its watcher."),
     ("--tree", "The client selects how to ship the run's sources."),
     ("--native", "The client checks the reason for a native build."),
-    ("--input", "The client ships and unpacks the input archives."),
+    ("--input", "The client packs and ships the inputs."),
 ];
 
 /// Flags whose request fields need a master or git lookup, with the function that sets them.
@@ -731,21 +735,21 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
             "--cores" => req.cores = Some(val(i)?.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).ok_or("--cores is a positive number")?),
             "--ram-gb" => req.ram_gb = Some(val(i)?.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).ok_or("--ram-gb is a positive number")?),
             "--ram-floor-gb" => req.ram_floor_gb = Some(val(i)?.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).ok_or("--ram-floor-gb is a positive number")?),
-            "--class" => req.class = val(i)?.to_string(),
+            "--class" => req.class = val(i)?.into(),
             "--node" => super::sched::one_node(&mut req.node, val(i)?)?,
-            "--series" => req.series = Some(val(i)?.to_string()),
+            "--series" => req.series = Some(val(i)?.into()),
             "--pin-why" => req.pin_why = Some(val(i)?.to_string()),
             "--run-since" => req.run_ms = Some(val(i)?.parse().map_err(|_| "--run-since takes a wall-clock time in ms")?),
             "--avoid" => super::sched::add_avoid(&mut req.avoid, val(i)?),
             "--needs" => super::sched::add_needs(&mut req.needs, val(i)?)?,
-            "--lane" => req.lane = val(i)?.to_string(),
+            "--lane" => req.lane = val(i)?.into(),
             "--priority" => req.priority = Priority::parse(val(i)?).ok_or("--priority is interactive or background")?,
             "--prio" => req.prio = val(i)?.parse().map_err(|_| "--prio takes a number")?,
             "--rev" => req.rev = Some(val(i)?.to_string()),
             "--repo-dir" => req.repo_dir = Some(val(i)?.to_string()),
             "--watch-pid" => watch = Some(val(i)?.parse().map_err(|_| "--watch-pid takes a pid")?),
             "--keep" => keep = Some(PathBuf::from(val(i)?)),
-            "--jit" => req.loader = Some(val(i)?.to_string()),
+            "--jit" => req.loader = Some(val(i)?.into()),
             "--native" => native = val(i)?.to_string(),
             "--input" => inputs.push(super::ship::Input::parse(val(i)?)?),
             "--for" => for_node = Some(val(i)?.to_string()),
@@ -758,7 +762,7 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
     if let Some(why) = reads_stdin(&cmd) { return Err(why); }
     let root = lane_root().map(|(root, _)| root);
     if req.lane.is_empty() {
-        req.lane = default_lane();
+        req.lane = default_lane().into();
         let named = std::env::var("DEVHUB_LANE").is_ok_and(|l| !l.is_empty());
         let in_lane = root.as_deref().is_some_and(|root| !super::ship::is_main_checkout(root));
         if let Some(why) = laneless(&req.lane, named || in_lane, std::env::var("DEVHUB_AGENT").ok().as_deref()) {
@@ -789,7 +793,7 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
         let dir = req.repo_dir.as_deref().ok_or("--rev needs a git repo (--repo-dir)")?;
         req.rev = Some(pin_lane_rev(Path::new(dir), spec, &req.lane, Some(&master_paired), Some(&master_beside))?);
     }
-    if req.class.is_empty() && !cmd.is_empty() { req.class = super::run_class(&req.lane, kind, &cmd); }
+    if req.class.is_empty() && !cmd.is_empty() { req.class = super::run_class(&req.lane, kind, &cmd).into(); }
     req.command_profile(&cmd);
     // its cargo's `--target`s: only a box holding their std takes it ([`super::argv::rust_targets`])
     req.targets = super::argv::rust_targets(&cmd);
@@ -818,7 +822,7 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
 /// options alone). `devhub run ... -- bash /dev/stdin < script` ran nothing and said nothing
 /// (a tier rig, 11-21).
 fn reads_stdin(cmd: &[String]) -> Option<String> {
-    let fix = "ship the script as a file (in the lane's tree, or `--input NAME=<archive>`) and run it by its path";
+    let fix = "ship the script as a file (in the lane's tree, or `--input NAME=<path>`) and run it by its path";
     if let Some(a) = cmd.iter().find(|a| matches!(a.as_str(), "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")) {
         return Some(format!("the command reads `{a}`, and a lease's run gets no stdin from here: {fix}"));
     }
@@ -847,7 +851,7 @@ fn for_cpu(c: &Client, o: &mut Opts) -> Result<(), String> {
         if !o.req.needs.iter().any(|(n, _)| n == k) { o.req.needs.push((k.to_string(), s(&caps, k))); }
     }
     eprintln!("devhub: building for {node}'s CPU, {target}, into the target dir's for-{target}/");
-    o.req.cpu_target = Some(target);
+    o.req.cpu_target = Some(target.into());
     Ok(())
 }
 
@@ -999,7 +1003,7 @@ fn acquire_within(c: &Client, req: &Req, within: Option<Duration>) -> Result<Hel
     req.holder = Some(std::process::id());
     req.since_ms.get_or_insert_with(crate::proto::wall_ms);
     if req.agent.is_none() {
-        req.agent = std::env::var("DEVHUB_AGENT").ok().filter(|a| makepad_devhub_conf::valid_name(a));
+        req.agent = std::env::var("DEVHUB_AGENT").ok().filter(|a| makepad_devhub_conf::valid_name(a)).map(Into::into);
     }
     let req = &req;
     let wire = req.to_json();
@@ -1244,7 +1248,7 @@ fn hand_over(c: &Client, held: &Held, run: u64, word: &str) -> bool {
 /// fields; None for a run devhub itself waits on (a bucket's `--exit-to`, an agent `devhub-..`).
 fn adopt_body(o: &Opts, cwd: &str) -> Option<String> {
     let j = makepad_remote::json_str;
-    let agent = o.req.agent.clone().or_else(|| std::env::var("DEVHUB_AGENT").ok()).unwrap_or_default();
+    let agent = o.req.agent.clone().or_else(|| std::env::var("DEVHUB_AGENT").ok().map(Into::into)).unwrap_or_default();
     if o.exit_to.is_some() || agent.starts_with("devhub-") || o.cmd.is_empty() { return None; }
     Some(format!("{{\"lane\":{},\"agent\":{},\"kind\":{},\"cmd\":[{}],\"cwd\":{},\"rev\":{},\"repo_dir\":{},\"class\":{},\"priority\":{},\"src\":{}}}",
         j(&o.req.lane), j(&agent), j(o.req.kind.as_str()), o.cmd.iter().map(|a| j(a)).collect::<Vec<_>>().join(","), j(cwd), j(o.req.rev.as_deref().unwrap_or("")), j(o.req.repo_dir.as_deref().unwrap_or("")), j(&o.req.class), j(o.req.priority.as_str()), j(o.req.src.as_str())))
@@ -2180,7 +2184,7 @@ fn shipped_hint(c: &Client, root: &Path, req: &mut Req, snap: &Snap) {
         .collect();
     match super::loaders::shipped_ids(root, &pin.makepad, &compilers, &edits) {
         Ok((hint, own)) => (req.hint, req.own_jit) = (hint, own),
-        Err(e) => eprintln!("devhub: JIT placement hint: {e} (the master's is the pin's)"),
+        Err(e) => eprintln!("devhub: Relax placement hint: {e} (the master's is the pin's)"),
     }
 }
 
@@ -2267,12 +2271,12 @@ fn on_cargo_boxes(req: &mut Req) {
 /// cargo check passed kept only cargo's output, and the JIT's own failing message was gone (11-07).
 fn cargo_test(mut o: Opts, pkg: &str, args: &[String], errors: &[String], known: Option<Value>, inputs: Option<MissInputs>, jit_log: Option<&str>) -> (i32, bool) {
     if let Some(log) = jit_log.filter(|l| !l.trim().is_empty()) {
-        println!("devhub test: the JIT run's output:");
+        println!("devhub test: the Relax run's output:");
         print!("{log}");
         if !log.ends_with('\n') { println!(); }
     }
     if let Some(miss) = &known { println!("{}", crate::jit_misses::notice(miss)); }
-    else { eprintln!("devhub test: JIT compile/resolve failure on {pkg} {}; checking with cargo on a pool box", crate::jit_misses::target(args)); }
+    else { eprintln!("devhub test: Relax compile/resolve failure on {pkg} {}; checking with cargo on a pool box", crate::jit_misses::target(args)); }
     let _ = std::io::stdout().flush();
     // what cargo builds, read as its run ships ([`crate::jit_misses::other_sources`]): a miss is
     // the JIT's only when cargo built what the JIT refused
@@ -2281,7 +2285,7 @@ fn cargo_test(mut o: Opts, pkg: &str, args: &[String], errors: &[String], known:
     o.tree = true;
     on_cargo_boxes(&mut o.req);
     o.req.loader = None;
-    o.req.class = format!("native:{}", o.req.class);
+    o.req.class = format!("native:{}", o.req.class).into();
     o.req.cost = CostClass::Medium;
     o.req.cost_asked = true;
     o.req.est_min = None;
@@ -2292,33 +2296,33 @@ fn cargo_test(mut o: Opts, pkg: &str, args: &[String], errors: &[String], known:
     if code == CANCELLED_EXIT { print!("{output}"); return (code, false); }
     if !completed {
         print!("{output}");
-        eprintln!("devhub test: cargo fallback did not finish; no JIT-miss verdict recorded");
+        eprintln!("devhub test: cargo fallback did not finish; no Relax-miss verdict recorded");
         return (code, false);
     }
     if built == Some(false) {
-        eprintln!("devhub test: {pkg} also fails to compile with cargo; this is the lane's error. JIT diagnostics:");
+        eprintln!("devhub test: {pkg} also fails to compile with cargo; this is the lane's error. Relax diagnostics:");
         for error in errors { eprintln!("{error}"); }
         print!("{output}");
         return (1, true);
     }
     if built != Some(true) {
         print!("{output}");
-        eprintln!("devhub test: cargo did not report a completed build; no JIT-miss verdict recorded");
+        eprintln!("devhub test: cargo did not report a completed build; no Relax-miss verdict recorded");
         return (if code == 0 { 2 } else { code }, false);
     }
     // a lane whose JIT is older than work's: its own code, not the JIT, until it runs on work's
     let repo = o.req.repo_dir.clone().unwrap_or_else(|| ".".into());
     let behind = o.req.rev.as_deref().and_then(super::Pin::of_rev).and_then(|pin| crate::jit_misses::behind_work_jit(Path::new(&repo), &pin.pair()));
     if let (None, Some(base)) = (&known, &behind) {
-        eprintln!("devhub test: not a JIT miss: this lane's JIT is older than work's (work changed the JIT since the lane's base {}), and its code may use what landed since: merge work and run it again (cargo builds it; the JIT said {})", &base[..base.len().min(10)], errors.first().map_or("", String::as_str));
+        eprintln!("devhub test: not a Relax miss: this lane's Relax is older than work's (work changed Relax since the lane's base {}), and its code may use what landed since: merge work and run it again (cargo builds it; Relax said {})", &base[..base.len().min(10)], errors.first().map_or("", String::as_str));
     } else if known.is_none() {
         let inputs = inputs.and_then(|h| h.join().ok().flatten());
         let shipped = shipped.and_then(|h| h.join().ok().flatten());
         if let Some(why) = crate::jit_misses::other_sources(inputs.as_deref(), shipped.as_deref(), unheld.as_ref()) {
-            eprintln!("devhub test: not a JIT miss, none recorded: {why}; run it again (the JIT said {})", errors.first().map_or("", String::as_str));
+            eprintln!("devhub test: not a Relax miss, none recorded: {why}; run it again (Relax said {})", errors.first().map_or("", String::as_str));
         } else { match test_miss(&o, pkg, args, "record", errors, inputs.as_deref()) {
             Ok(miss) => println!("{}", crate::jit_misses::notice(&miss)),
-            Err(e) => eprintln!("devhub test: JIT miss on {pkg} {} (recording failed: {e}): the JIT said {}; cargo builds it", crate::jit_misses::target(args), errors.first().map_or("", String::as_str)),
+            Err(e) => eprintln!("devhub test: Relax miss on {pkg} {} (recording failed: {e}): Relax said {}; cargo builds it", crate::jit_misses::target(args), errors.first().map_or("", String::as_str)),
         } }
     }
     print!("{output}");
@@ -2333,13 +2337,13 @@ const ROUTE_MIN_GAIN: f64 = 0.25;
 /// Compares run-phase medians (the command's own time, its build included; not the dev JIT build).
 /// Switch only when both medians exist and the other side is at least ROUTE_MIN_GAIN faster.
 pub fn test_route(own: bool, jit: Option<u64>, cargo: Option<u64>) -> (bool, String) {
-    let default = if own { "cargo" } else { "the JIT" };
-    let why = if own { "compiled only into the JIT binary; " } else { "" };
+    let default = if own { "cargo" } else { "Relax" };
+    let why = if own { "compiled only into the Relax binary; " } else { "" };
     match (jit, cargo) {
         // a class the JIT never ran has no JIT measure: it runs there once and is measured (the JIT's
         // own crates stayed on cargo for good, and differed from the tests bucket, which runs
         // every package under the JIT: a lane could not reproduce its red, 11-13)
-        (None, _) => (true, format!("the JIT ({why}no JIT measurement yet: this run measures it)")),
+        (None, _) => (true, format!("Relax ({why}no Relax measurement yet: this run measures it)")),
         (_, None) => (!own, format!("{default} ({why}no cargo measurement yet{})", if own { ": this run measures it" } else { "" })),
         (Some(jit), Some(cargo)) => {
             let use_jit = if own { jit as f64 <= cargo as f64 * (1.0 - ROUTE_MIN_GAIN) }
@@ -2347,10 +2351,10 @@ pub fn test_route(own: bool, jit: Option<u64>, cargo: Option<u64>) -> (bool, Str
             let jit = super::sched::dur(jit).replace(' ', "");
             let cargo = super::sched::dur(cargo).replace(' ', "");
             let reason = match (own, use_jit) {
-                (true, true) => format!("the JIT (JIT {jit}, cargo {cargo}: at least {:.0}% faster than cargo)", ROUTE_MIN_GAIN * 100.0),
-                (true, false) => format!("cargo ({why}cargo {cargo}, JIT {jit}: the JIT must be {:.0}% faster)", ROUTE_MIN_GAIN * 100.0),
-                (false, true) => format!("the JIT (JIT {jit}, cargo {cargo})"),
-                (false, false) => format!("cargo (cargo {cargo}, JIT {jit}: cargo is at least {:.0}% faster)", ROUTE_MIN_GAIN * 100.0),
+                (true, true) => format!("Relax (Relax {jit}, cargo {cargo}: at least {:.0}% faster than cargo)", ROUTE_MIN_GAIN * 100.0),
+                (true, false) => format!("cargo ({why}cargo {cargo}, Relax {jit}: Relax must be {:.0}% faster)", ROUTE_MIN_GAIN * 100.0),
+                (false, true) => format!("Relax (Relax {jit}, cargo {cargo})"),
+                (false, false) => format!("cargo (cargo {cargo}, Relax {jit}: cargo is at least {:.0}% faster)", ROUTE_MIN_GAIN * 100.0),
             };
             (use_jit, reason)
         }
@@ -2425,7 +2429,7 @@ fn bucket_said(pkg: &str, select: &[&str]) -> Option<(String, bool)> {
     let (failed, started, secs) = crate::bucket::tests_last(&home, &unit)?;
     let ago = super::sched::dur(crate::proto::wall_ms().saturating_sub(started));
     let took = secs.map_or(String::new(), |s| format!(" in {}", super::sched::dur(s * 1000)));
-    Some((format!("the tests bucket runs `{unit}` under the JIT (`makepad test {}`): {} {ago} ago{took}", &unit[5..], if failed { "red" } else { "passed" }), failed))
+    Some((format!("the tests bucket runs `{unit}` under Relax (`makepad test {}`): {} {ago} ago{took}", &unit[5..], if failed { "red" } else { "passed" }), failed))
 }
 
 /// devhub's own `test` flags that the test binary never takes (libtest's `--test` is its own): one
@@ -2452,7 +2456,7 @@ fn tested_in_full(target: Option<&str>, select: &[&str]) -> bool {
 fn live_tree(lane: &str, lanes: &[crate::state::LaneRec], shell: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let name = makepad_devhub_conf::lane_name(lane);
     let own = lanes.iter().rev().find(|l| l.name == name && l.state == "live" && !matches!(name.as_str(), "main" | "work"))
-        .map(|l| PathBuf::from(&l.path))
+        .map(|l| PathBuf::from(l.path.as_str()))
         .filter(|p| p.join(".git").exists() && !super::ship::is_main_checkout(p));
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let Some(own) = own else {
@@ -2571,7 +2575,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
             let targets = whole.runs.iter().map(|s| s.join(" ")).collect::<Vec<_>>().join(", ");
             if offline { return Err(format!("--offline is one live session's sandbox, and {pkg} has {} harness targets: select one ({targets})", whole.runs.len())); }
             if !o.env.is_empty() { return Err(format!("--env is one live session's environment, and {pkg} has {} harness targets: select one ({targets})", whole.runs.len())); }
-            eprintln!("devhub test: {pkg}: {} harness targets ({targets}): one JIT run of the whole package on one lease, no live session per target (--lib, --bin B or --test T keeps one warm)", whole.runs.len());
+            eprintln!("devhub test: {pkg}: {} harness targets ({targets}): one Relax run of the whole package on one lease, no live session per target (--lib, --bin B or --test T keeps one warm)", whole.runs.len());
             live = false;
         }
         let whole = whole.is_some();
@@ -2581,8 +2585,8 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
         // class's medians, which the gate could not tie to the package: refused, 11-24)
         let pkg_class = test_class(pkg, target.as_deref());
         if default_class {
-            o.req.class = pkg_class.clone();
-            if live { o.req.class = format!("live:{}", o.req.class); }
+            o.req.class = pkg_class.as_str().into();
+            if live { o.req.class = format!("live:{}", o.req.class).into(); }
         }
         let p = if native {
             crate::jit_misses::TestPackage {
@@ -2612,8 +2616,8 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
             } };
             let declared: Vec<String> = crate::jit_misses::native_selected(&p.native, &select).into_iter().map(|(t, why)| format!("{t}: {why}")).collect();
             if !declared.is_empty() {
-                if live { return Err(format!("{pkg} {}: its Cargo.toml runs it under cargo (native-tests), and --live is the JIT's warm run: drop --live", declared.join("; "))); }
-                let rest = if target.is_none() { " (the whole package with it: --lib, --bin B or --test T runs another target under the JIT)" } else { "" };
+                if live { return Err(format!("{pkg} {}: its Cargo.toml runs it under cargo (native-tests), and --live is Relax's warm run: drop --live", declared.join("; "))); }
+                let rest = if target.is_none() { " (the whole package with it: --lib, --bin B or --test T runs another target under Relax)" } else { "" };
                 eprintln!("devhub test: {}: cargo, as its Cargo.toml's native-tests says: {}{rest}", o.req.class, declared.join("; "));
                 native = true;
             }
@@ -2623,6 +2627,8 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
             if p.app_tests && o.req.cores.is_none() && !live {
                 (o.req.cores, o.req.cores_default) = (Some(super::APP_TESTS_CORES), true);
             }
+            // a target that needs a process of its own: any box runs it but in a MakepadOS domain
+            if let Some(why) = p.process_only(&select) { o.req.needs_process(why); }
             // its tests drive the app's windows: only a box that shows them runs it, with the WM
             // session given at its start (`gui=1`), waiting while none can (`opens_windows`);
             // `--needs gui=0` or a display need of its own says otherwise
@@ -2653,7 +2659,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
             let (use_jit, reason) = match bucket_said(pkg, &select) {
                 Some((said, red)) => {
                     eprintln!("devhub test: {said}");
-                    if red && !use_jit { (true, format!("the JIT, as the tests bucket that found it red ran it (else {reason})")) } else { (use_jit, reason) }
+                    if red && !use_jit { (true, format!("Relax, as the tests bucket that found it red ran it (else {reason})")) } else { (use_jit, reason) }
                 }
                 None => (use_jit, reason),
             };
@@ -2662,7 +2668,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
         }
         // a filtered run is measured apart from its whole suite (routing above reads the suite's)
         let filter = super::filter_key(&args);
-        if default_class && !filter.is_empty() { o.req.class = format!("{}?{filter}", o.req.class); }
+        if default_class && !filter.is_empty() { o.req.class = format!("{}?{filter}", o.req.class).into(); }
         if (live || whole) && !flags.contains(&"--priority") { o.req.priority = Priority::Interactive; }
         let mut test_args: Vec<&str> = select.iter().copied().filter(|s| suite.is_none() || *s != "--tests").collect();
         test_args.extend(args.iter().copied());
@@ -2673,7 +2679,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
         cmd.extend(select);
         cmd.extend(args);
         o.cmd = cmd.into_iter().map(str::to_string).collect();
-        if native { o.req.class = format!("native:{}", o.req.class); }
+        if native { o.req.class = format!("native:{}", o.req.class).into(); }
         o.tree |= native;
         let test_args: Vec<String> = test_args.into_iter().map(str::to_string).collect();
         Ok((o, native, live, whole, offline, if live { live_select(test_args) } else { test_args }, suite, full))
@@ -2703,7 +2709,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
         Ok(miss) if !miss.is_null() => {
             let errors = miss.get("error").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
             // The spool's sandbox is the live run, never a cargo fallback (11-15).
-            if offline { return fail(format!("an offline test runs only as a JIT live session; {pkg}'s recorded JIT miss would use cargo: {}", errors.join("; "))); }
+            if offline { return fail(format!("an offline test runs only as a Relax live session; {pkg}'s recorded Relax miss would use cargo: {}", errors.join("; "))); }
             return finish(cargo_test(o, pkg, &test_args, &errors, Some(miss), None, None).0, placed.rev.as_deref().unwrap_or(""));
         }
         Ok(_) => {}
@@ -2730,7 +2736,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
     }
     print!("{log}");
     if let Some(line) = log.lines().map(str::trim).find(|l| crate::jit_misses::usage_error(l)).filter(|_| code != 0) {
-        eprintln!("devhub test: the test binary refused its arguments (`{line}`): a usage error, not a JIT miss");
+        eprintln!("devhub test: the test binary refused its arguments (`{line}`): a usage error, not a Relax miss");
     }
     let (lines, code) = warnings_verdict(&run_warnings(&log), code);
     for l in lines { println!("{l}"); }
@@ -2824,7 +2830,7 @@ fn dedup_lines(lines: Vec<String>) -> Vec<String> {
 fn tests_gate_refusal(named: &str, alone: &str, took: &str, errors: &[String], warnings: &[String]) -> Vec<String> {
     let header = match (errors.len(), warnings.len()) {
         (e, 0) => format!("test targets: rustc's check of {named} fails: {e} error line(s) in {took}; `{alone}` shows it alone"),
-        (0, w) => format!("test targets: rustc's check of {named} fails: {w} new warning line(s) in {took} (native rustc check; catches lints the JIT check doesn't run); `{alone}` shows it alone"),
+        (0, w) => format!("test targets: rustc's check of {named} fails: {w} new warning line(s) in {took} (native rustc check; catches lints the Relax check doesn't run); `{alone}` shows it alone"),
         (e, w) => format!("test targets: rustc's check of {named} fails: {e} error line(s) and {w} new warning line(s) in {took}; `{alone}` shows it alone"),
     };
     let mut refused = vec![header];
@@ -3229,7 +3235,7 @@ fn boundary_gate(app: &str, dir: &str, rev: &str, tips: &str, work: &str, check:
     let rows = boundary_rows(&log);
     if rows.is_empty() {
         return Ok(vec![if code == 0 {
-            format!("boundary: {app} audited at the merge with work {work:.10} in {:.1} s: no JIT-compiled body reaches a provided crate's rustc-laid field or static", t.elapsed().as_secs_f64())
+            format!("boundary: {app} audited at the merge with work {work:.10} in {:.1} s: no Relax-compiled body reaches a provided crate's rustc-laid field or static", t.elapsed().as_secs_f64())
         } else {
             format!("boundary: {app} not audited ({}): the buckets audit it after the landing", no_verdict(code, &log))
         }]);
@@ -3239,7 +3245,7 @@ fn boundary_gate(app: &str, dir: &str, rev: &str, tips: &str, work: &str, check:
     if new.is_empty() {
         return Ok(vec![format!("boundary: {app}: {} failing row(s) already at the tips without the hand-in: not its own, the buckets say them", old.len())]);
     }
-    let mut refused = vec![format!("boundary: {app} fails its audit at the merge with work {work:.10}: {} row(s) where JIT-compiled code reaches a provided crate's rustc-laid field or static, which every start of the app meets", new.len())];
+    let mut refused = vec![format!("boundary: {app} fails its audit at the merge with work {work:.10}: {} row(s) where Relax-compiled code reaches a provided crate's rustc-laid field or static, which every start of the app meets", new.len())];
     refused.extend(new.into_iter().flat_map(|(_, shown)| shown));
     refused.push(format!("GATEREPRO boundary {app} :: {alone}"));
     Err(refused)
@@ -3477,6 +3483,14 @@ fn no_verdict(code: i32, log: &str) -> String {
     }
 }
 
+/// The needs of a hand-in's check that any Linux host answers alike: a `cargo check` whose packages
+/// name nothing of their host ([`crate::jit_misses::host_neutral`]), on the toolchain the gates run
+/// (a guest that reports none never takes it). None: the default platform, as for every other run.
+fn portable_needs(run: &crate::jit_misses::CheckRun, rustc: &str, neutral: impl FnOnce(&[String]) -> bool) -> Option<String> {
+    let check = run.own && matches!(run.cmd.as_slice(), [program, verb, ..] if program == "cargo" && verb == "check");
+    (check && !rustc.is_empty() && neutral(&run.packages)).then(|| format!("os=linux,arch=any,rustc_eq={rustc}"))
+}
+
 /// One run of the pre-land check at `rev` ([`pre_land_checks`]), or of a hand-in's gates
 /// (`hand_in`: [`hand_in_gates`]): its exit and output.
 fn check_run(lane: &str, rev: &str, commits_only: bool, run: &crate::jit_misses::CheckRun, shadow: bool, hand_in: bool, start_within: Option<Duration>, placed: Option<&Req>) -> (i32, String) {
@@ -3490,8 +3504,11 @@ fn check_run(lane: &str, rev: &str, commits_only: bool, run: &crate::jit_misses:
     // "test@<another box>" in its log, as if the arm had left its box (L1351943, 11-18)
     if let Some(r) = placed {
         (o.req.node, o.req.series, o.req.pin_why, o.req.avoid, o.req.needs) = (r.node.clone(), r.series.clone(), r.pin_why.clone(), r.avoid.clone(), r.needs.clone());
+    } else if hand_in {
+        let neutral = |packages: &[String]| lane_root().zip(super::Pin::of_rev(rev)).is_some_and(|((root, _), pin)| crate::jit_misses::host_neutral(&root, &pin, packages));
+        if let Some(needs) = portable_needs(run, &super::caps::rustc_version(), neutral) { o.req.needs = super::sched::parse_needs(&needs); }
     }
-    (o.req.rev, o.commits_only, o.req.class, o.cmd) = (Some(rev.to_string()), commits_only, run.class.clone(), run.cmd.clone());
+    (o.req.rev, o.commits_only, o.req.class, o.cmd) = (Some(rev.to_string()), commits_only, run.class.as_str().into(), run.cmd.clone());
     o.req.hand_in = hand_in;
     o.start_within = start_within;
     let c = match retry_master(master) {
@@ -3530,7 +3547,7 @@ fn shadow_test(c: &Client, o: &mut Opts, pkg: &str, output: &mut Vec<u8>) -> (i3
         let line = format!("job submit {{\"request_id\":\"{request}\",{rev}{}", &body[1..]);
         let v = retry_master(|| one(c, "job", &line))?;
         let id = v.get("jobs").and_then(Value::as_arr).and_then(|a| a.first()).and_then(Value::as_str).ok_or("test: no job")?;
-        let (mut off, mut generation) = (0, (String::new(), 0));
+        let (mut off, mut generation) = (0, Default::default());
         let mut told = String::new();
         let asked = Instant::now();
         loop {
@@ -3564,7 +3581,7 @@ fn shadow_test(c: &Client, o: &mut Opts, pkg: &str, output: &mut Vec<u8>) -> (i3
                 let failed = (!matches!(code, 0 | CANCELLED_EXIT)).then(|| crate::testlog::Tally::of(&String::from_utf8_lossy(&output)).failed_said());
                 let _ = writeln!(output, "devhub test: {pkg} {} in {:.3}s (queue {:.3}s, ship {:.3}s, run {:.3}s) on {}", if code == 0 { "passed" } else if code == CANCELLED_EXIT { "cancelled" } else { "failed" }, seconds(j.submitted_ms, j.ended_ms), seconds(j.submitted_ms, j.granted_ms), seconds(j.granted_ms, j.shipped_ms), seconds(j.shipped_ms, j.ended_ms), j.node);
                 if let Some(said) = failed { let _ = write!(output, "{said}its whole output: `devhub job result {id}`\n"); }
-                o.req.rev = Some(j.rev.clone());
+                o.req.rev = Some(j.rev.to_string());
                 return Ok((code, j.exit.is_some()));
             }
             if bytes.is_empty() { std::thread::sleep(Duration::from_millis(300)); }
@@ -3724,16 +3741,16 @@ fn live_test(o: &Opts, pkg: &str, args: &[String], offline: bool, check: &str, o
                 // (a session whose run has not started for this call waits for its JIT: selected,
                 // built, or another lease's build of it, however long that takes, live.rs startup_due)
                 let jit_wait = x.as_ref().filter(|x| x.state == "running" && x.pid == 0 && x.run_n <= x.ask_after)
-                    .map(|x| format!("waiting for {}'s JIT build on {} ({} s)", x.lane, x.node, started.elapsed().as_secs()));
+                    .map(|x| format!("waiting for {}'s Relax build on {} ({} s)", x.lane, x.node, started.elapsed().as_secs()));
                 let phase = match x.as_ref() {
                     None => "waiting for a live job",
                     Some(x) if x.state != "running" => x.state.as_str(),
                     Some(x) if x.pid == 0 && x.note.starts_with("no startup line read") => x.note.as_str(),
                     Some(_) if jit_wait.is_some() => jit_wait.as_deref().unwrap_or_default(),
-                    Some(x) if x.pid == 0 => "starting JIT",
+                    Some(x) if x.pid == 0 => "starting Relax",
                     Some(x) => match x.patch.as_ref() {
                         Some(p) if p.tests.is_some() => "finishing the current call",
-                        Some(p) if matches!(p.outcome.as_str(), "recovering" | "restart") => "restarting JIT",
+                        Some(p) if matches!(p.outcome.as_str(), "recovering" | "restart") => "restarting Relax",
                         Some(p) if matches!(p.outcome.as_str(), "initial" | "patched") => "tests",
                         Some(p) if p.shipped_ms == 0 => "shipping",
                         _ => "patching",
@@ -3797,9 +3814,9 @@ fn single_live_test(mut o: Opts, pkg: &str, args: &[String], inputs: MissInputs,
         let release = || retry_master(|| master().and_then(|c| one(&c, "live", &format!("live release {}", x.id))));
         if offline {
             if let Err(e) = release() { return fail(e); }
-            return fail(format!("an offline test runs only as a JIT live session; cargo would follow the live session's {}: {}", p.outcome, errors.join("; ")));
+            return fail(format!("an offline test runs only as a Relax live session; cargo would follow the live session's {}: {}", p.outcome, errors.join("; ")));
         }
-        o.req.rev = Some(x.rev.clone());
+        o.req.rev = Some(x.rev.to_string());
         let said = format!("{}\n{}", p.reason, p.output);
         let (code, confirmed) = cargo_test(o, pkg, args, &errors, None, Some(inputs), Some(&said));
         if let Some(refusal) = x.refusal_key() {
@@ -4082,7 +4099,7 @@ pub(crate) fn get(lane: &str, rel: &str, dst: &str, rest: &[&str]) -> i32 {
         i += 2;
     }
     if !makepad_devhub_conf::valid_name(lane) || rel.is_empty() || rel.contains(' ') {
-        eprintln!("makepad devhub get <lane> <rel> <local-dir> [--node N] [--lease L] (rel: a path relative to the lane's dir, or captures/<file>: the box's JIT captures; no spaces)");
+        eprintln!("makepad devhub get <lane> <rel> <local-dir> [--node N] [--lease L] (rel: a path relative to the lane's dir, or captures/<file>: the box's Relax captures; no spaces)");
         return 2;
     }
     let c = match master() {
@@ -4329,7 +4346,7 @@ fn inspect(target: &str, lease: Option<&str>, read_only: bool, cmd: &[&str]) -> 
         None => {
             let mut req = Req::new(&default_lane(), Kind::Inspect);
             req.node = Some(node.to_string());
-            req.jit = Some(jit.to_string());
+            req.jit = Some(jit.into());
             match acquire(&c, &req) {
                 Ok(h) => (h.id, true),
                 Err(code) => return Some(code),
@@ -4574,7 +4591,7 @@ fn lease_jits(id: &str) -> i32 {
     match lane_node(&c, "", Some(id)).and_then(|node| node_one(&c, &node, "lease-jits", &format!("lease-jits {id}")).map(|v| (node, v))) {
         Ok((node, v)) => {
             let jits = v.get("jits").and_then(Value::as_arr).unwrap_or(&[]);
-            if jits.is_empty() { println!("no JIT runs under {id} on {node}"); }
+            if jits.is_empty() { println!("no Relax app runs under {id} on {node}"); }
             for j in jits {
                 println!("{node}/{} {}", j.get("pid").and_then(super::num).unwrap_or(0.0) as u64, j.get("app").and_then(Value::as_str).unwrap_or(""));
             }
@@ -4648,7 +4665,7 @@ pub fn cli(args: &[&str]) -> Option<i32> {
             Err(e) => fail(e),
         },
         ["jit", "misses", "close", id] => match one(&c, "jit", &format!("jit misses close {id}")) {
-            Ok(_) => { println!("JIT miss {id} closed; the next devhub test tries the JIT again"); 0 }
+            Ok(_) => { println!("Relax miss {id} closed; the next devhub test tries Relax again"); 0 }
             Err(e) => fail(e),
         },
         ["jit", "miss", "add", pkg, error, rest @ ..] if rest.is_empty() || matches!(rest, ["--repro", _]) => {
@@ -4656,7 +4673,7 @@ pub fn cli(args: &[&str]) -> Option<i32> {
             // the worktree it is filed from names the lane
             let lane = std::env::current_dir().ok().and_then(|d| d.ancestors().find(|a| a.join(".git").exists()).and_then(|a| a.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
             match one(&c, "jit", &format!("jit misses add {{\"pkg\":{},\"error\":{},\"repro\":{},\"lane\":{}}}", makepad_remote::json_str(pkg), makepad_remote::json_str(error), makepad_remote::json_str(repro), makepad_remote::json_str(&lane))) {
-                Ok(v) => { println!("JIT miss {} recorded for {pkg}: `devhub jit misses` lists it", s(&v, "id")); 0 }
+                Ok(v) => { println!("Relax miss {} recorded for {pkg}: `devhub jit misses` lists it", s(&v, "id")); 0 }
                 Err(e) => fail(e),
             }
         }
@@ -4788,7 +4805,7 @@ fn test_route_takes_the_measured_faster_side() {
     for own in [false, true] {
         for cargo in [None, Some(100_000)] {
             let (chosen, reason) = test_route(own, None, cargo);
-            assert!(chosen && reason.contains("this run measures it"), "no JIT measure: the JIT measures it: own={own}, cargo={cargo:?}, {reason}");
+            assert!(chosen && reason.contains("this run measures it"), "no Relax measure: Relax measures it: own={own}, cargo={cargo:?}, {reason}");
         }
         assert_eq!(test_route(own, Some(70_000), None).0, !own, "no cargo measure: the default: own={own}");
     }
@@ -4800,7 +4817,7 @@ fn test_route_takes_the_measured_faster_side() {
     ] {
         let (chosen, reason) = test_route(own, Some(jit), Some(cargo));
         assert_eq!(chosen, use_jit, "30% gain switches, 20% keeps the default: own={own}, {reason}");
-        assert!(reason.contains(&format!("JIT {jit_dur}")) && reason.contains(&format!("cargo {cargo_dur}")), "measured reason includes both durations: {reason}");
+        assert!(reason.contains(&format!("Relax {jit_dur}")) && reason.contains(&format!("cargo {cargo_dur}")), "measured reason includes both durations: {reason}");
     }
 }
 
@@ -4887,7 +4904,7 @@ mod tests {
             std::fs::create_dir_all(tree).unwrap();
             std::fs::write(tree.join(".git"), "gitdir: /opt/test/git\n").unwrap();
         }
-        let lane = |name: &str, path: &Path, state: &str| LaneRec { name: name.into(), path: path.to_string_lossy().into_owned(), state: state.into(), ..Default::default() };
+        let lane = |name: &str, path: &Path, state: &str| LaneRec { name: name.into(), path: path.to_string_lossy().into(), state: state.into(), ..Default::default() };
         let lanes = [lane("x", &own, "live"), lane("gone", &base.join("lanes/gone"), "live"), lane("over", &elsewhere, "removed"), lane("main", &own, "live"), lane("work", &own, "live"), lane("checkout", &main, "live")];
         for shell in [Some(main.as_path()), Some(elsewhere.as_path()), None] {
             assert_eq!(live_tree("X", &lanes, shell), Ok(Some(own.clone())), "from {shell:?}");
@@ -5664,7 +5681,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--input NAME=<archive>`: an environment variable's name and a file here; the run's
+    /// `--input NAME=<path>`: an environment variable's name and a folder or a file here; the run's
     /// command takes the placed folders as `env` words, before its own.
     #[test]
     fn an_input_is_a_variable_name_and_a_file_and_its_run_reads_it_from_env() {
@@ -5675,6 +5692,7 @@ mod tests {
         let spec = format!("UI_CORPUS={}", file.display());
         let o = parse("test", Some("lanea"), &["--input", &spec, "--", "true"]).unwrap();
         assert_eq!(o.inputs, [super::super::ship::Input { name: "UI_CORPUS".into(), path: file.clone() }]);
+        assert!(parse("test", Some("lanea"), &["--input", &format!("UI={}", dir.display()), "--", "true"]).is_ok(), "a folder");
         for bad in [format!("1UI={}", file.display()), format!("U-I={}", file.display()), "UI".into(), format!("UI={}", dir.join("none.tgz").display())] {
             assert!(parse("test", Some("lanea"), &["--input", &bad, "--", "true"]).is_err(), "{bad}");
         }
@@ -6160,6 +6178,21 @@ mod tests {
         assert!(why.starts_with("estimated 30m") && why.ends_with("a hand-in's check may take before it lands"), "the gate's note says why, as a run that did not run: {why}");
     }
 
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn portable_hand_in_checks_never_move_native_tests_or_unknown_toolchains() {
+        let packages = vec!["makepad-strict-json".into()];
+        let mut run = crate::jit_misses::tests_run(&packages).unwrap();
+        assert_eq!(portable_needs(&run, "1.100.0", |p| p == packages).as_deref(), Some("os=linux,arch=any,rustc_eq=1.100.0"));
+        assert!(portable_needs(&run, "", |_| true).is_none());
+        assert!(portable_needs(&run, "1.100.0", |_| false).is_none());
+        run.cmd[1] = "test".into();
+        assert!(portable_needs(&run, "1.100.0", |_| true).is_none());
+        for run in crate::jit_misses::check_runs(&[("a".into(), true), ("b".into(), false)]) {
+            assert_eq!(portable_needs(&run, "1.100.0", |_| true).is_some(), run.own);
+        }
+    }
+
     /// #5087: the JIT took a test rustc rejects (E0277 under rustc's integer fallback); it landed
     /// green, and the fast bucket's testcheck was the first to say so (11-15). The hand-in checks
     /// the touched packages' test targets by rustc: a new error or warning refuses it.
@@ -6213,7 +6246,7 @@ mod tests {
         }, &none).expect_err("a new warning refuses even when cargo exits successfully");
         assert_eq!(refused.len(), 2, "the duplicate and the cargo summary add no lines");
         assert!(refused[0].starts_with("test targets: rustc's check of relax-compiler fails: 1 new warning line(s) in "), "{refused:?}");
-        assert!(refused[0].contains("(native rustc check; catches lints the JIT check doesn't run)"), "{refused:?}");
+        assert!(refused[0].contains("(native rustc check; catches lints the Relax check doesn't run)"), "{refused:?}");
         assert!(refused[0].ends_with("; `cargo check --release --tests -p relax-compiler` shows it alone"), "{refused:?}");
         assert_eq!(refused[1], format!("  {warning}"));
 

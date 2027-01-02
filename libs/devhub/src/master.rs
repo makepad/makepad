@@ -546,6 +546,15 @@ impl Master {
                 s.emit(&r.to_json());
                 o(&r);
             }), run, |_| None, None);
+            // a Relax domain and a Venus guest on the MakepadOS pool boxes: a wait for a box looks
+            // again each 10 min
+            let run = crate::bucket::makepados(repo.clone(), home.clone());
+            let (s, o) = (sink.clone(), on_record.clone());
+            let timing = crate::bucket::Timing { every: Duration::from_secs(10 * 60), ..crate::bucket::Timing::pipelined() };
+            crate::bucket::spawn(crate::bucket::MAKEPADOS, timing, repo.clone(), home.clone(), Arc::new(move |r: Record| {
+                s.emit(&r.to_json());
+                o(&r);
+            }), run, |_| None, None);
             // the packages checked on Windows, a cargo check there after the landings that reach
             // them: batched as the mac bucket's, the Windows box being shared
             let run = crate::bucket::windows(repo.clone(), home.clone());
@@ -923,7 +932,8 @@ mod tests {
     /// socket whose "ping" names the image that answers. "before" execs into "after" as
     /// `restart_master` does; "after" listens only once the test has dialed, then starts a run
     /// ("child"), which says which listeners it holds. "before"'s "hang" never answers, and a run
-    /// ("holder") it starts meanwhile holds that call's connection; "after"'s answers.
+    /// ("holder") it starts meanwhile holds that call's connection; "after"'s answers. Its exec
+    /// starts, then waits until a second such call ("late") is held as well.
     #[cfg(unix)]
     #[test]
     fn exec_role_master() {
@@ -942,10 +952,16 @@ mod tests {
             }
         };
         if role == "holder" {
-            std::fs::write(base.join("holder up"), "").unwrap();
-            // (until the test is done, or a minute should it fail before it says so)
+            let line = std::env::var("DEVHUB_EXEC_HOLDER").unwrap();
+            std::fs::write(base.join(format!("{line} holder up")), "").unwrap();
+            // until the test is done, or five minutes: a call that waits on this connection then
+            // ends with it, and the test says so
             let t = std::time::Instant::now();
-            while !base.join("done").exists() && t.elapsed() < std::time::Duration::from_secs(60) {
+            while !base.join("done").exists() {
+                if t.elapsed() >= std::time::Duration::from_secs(300) {
+                    let _ = std::fs::write(base.join(format!("{line} holder gave up")), "");
+                    return;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             return;
@@ -956,7 +972,12 @@ mod tests {
         ep.register("ping", 1, makepad_remote::lines::service("ping", Arc::new(move |_, out: &mut Vec<String>| out.push(me.clone()))));
         if role == "before" {
             let (b, s) = (base.clone(), sock.clone());
-            ep.register("hang", 1, makepad_remote::lines::service("hang", Arc::new(move |_, _: &mut Vec<String>| {
+            ep.register("hang", 1, makepad_remote::lines::service("hang", Arc::new(move |line, _: &mut Vec<String>| {
+                // (asked again of this image as it execs: that connection is its own alone, and
+                // ends with it)
+                while b.join(format!("{line} held")).exists() {
+                    std::thread::park();
+                }
                 // a run started while the call is open inherits its connection, as one started
                 // between an accept and its close-on-exec does (macOS sets it once accept has
                 // returned): it holds the connection open past this image's exec
@@ -965,19 +986,18 @@ mod tests {
                     // SAFETY: getpeername on a descriptor number; ManuallyDrop leaves it open
                     std::mem::ManuallyDrop::new(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) }).peer_addr().is_ok()
                 };
-                let accepted: Vec<i32> = sockets_held().into_iter().filter(|(fd, at)| *at == s && connected(*fd)).map(|(fd, _)| fd).collect();
-                for &fd in &accepted {
-                    crate::node::close_on_exec(fd, false).unwrap();
-                }
+                // (a connection's second descriptor, its handshake's, may close meanwhile)
+                let accepted: Vec<i32> = sockets_held().into_iter().filter(|(fd, at)| *at == s && connected(*fd)).map(|(fd, _)| fd).filter(|&fd| crate::node::close_on_exec(fd, false).is_ok()).collect();
+                assert!(!accepted.is_empty(), "the call's own connection is not among this image's sockets");
                 let mut holder = crate::testenv::role("master::tests::exec_role_master", &b);
-                let _ = holder.args(["--nocapture", "--test-threads=1"]).env("DEVHUB_EXEC_ROLE", "holder").spawn().unwrap();
+                let _ = holder.args(["--nocapture", "--test-threads=1"]).env("DEVHUB_EXEC_ROLE", "holder").env("DEVHUB_EXEC_HOLDER", line).spawn().unwrap();
                 for &fd in &accepted {
-                    crate::node::close_on_exec(fd, true).unwrap();
+                    let _ = crate::node::close_on_exec(fd, true);
                 }
-                while !b.join("holder up").exists() {
+                while !b.join(format!("{line} holder up")).exists() {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                std::fs::write(b.join("hanging"), "").unwrap();
+                std::fs::write(b.join(format!("{line} held")), "").unwrap();
                 loop {
                     std::thread::park();
                 }
@@ -1004,6 +1024,19 @@ mod tests {
             let mut cmd = crate::testenv::role("master::tests::exec_role_master", &base);
             cmd.args(["--nocapture", "--test-threads=1"]).env("DEVHUB_EXEC_ROLE", "after");
             crate::node::keep_control_over_exec(&mut cmd);
+            // an exec takes its time before it replaces the image (under the JIT it writes the disk
+            // cache first), and the image serves on meanwhile
+            let b = base.clone();
+            // SAFETY: an exec runs its hooks in this process, not in a forked child
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                    std::fs::write(b.join("in exec"), "")?;
+                    while !b.join("late held").exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Ok(())
+                });
+            }
             panic!("exec: {}", crate::node::exec(&mut cmd));
         }
         wait_for("done");
@@ -1013,7 +1046,8 @@ mod tests {
     /// while that build starts queues and is answered by it, where the closed socket refused it
     /// and every lease holder said "master not reachable: waiting" (11-05). A call in flight
     /// across the exec whose connection a run of the old image holds open is asked again of the
-    /// next build once its ping goes unanswered: it waited for good (W16863, 11-23).
+    /// next build: it waited for good (W16863, 11-23), and so did one that reached the old image
+    /// while its exec was under way (L2485763, 12-22).
     #[cfg(unix)]
     #[test]
     fn a_dial_during_the_masters_exec_waits_for_the_next_build() {
@@ -1052,19 +1086,23 @@ mod tests {
         assert_eq!(before.pid, pid);
         // a call in flight across the exec, its connection held open by a run of the old image (no
         // ping limit: the exec's shutdown alone ends it for this side, 11-23)
-        let (said, heard) = std::sync::mpsc::channel();
-        let cut = {
-            let sock = sock.clone();
-            std::thread::spawn(move || {
+        let in_flight = |line: &'static str| {
+            let (sock, (said, heard)) = (sock.clone(), std::sync::mpsc::channel());
+            let call = std::thread::spawn(move || {
                 let c = Client::new(Target::Unix(sock), "exec-test-call");
-                let _ = said.send(crate::cli::retry_master_wait(|| crate::cli::ask(&c, None, "hang", "hang"), || {
+                let _ = said.send(crate::cli::retry_master_wait(|| crate::cli::ask(&c, None, "hang", line), || {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     true
                 }));
-            })
+            });
+            (line, heard, call)
         };
-        wait_for("hanging");
+        let hang = in_flight("hang");
+        wait_for("hang held");
         std::fs::write(base.join("exec"), "").unwrap();
+        // and one the old image takes once its exec is under way
+        wait_for("in exec");
+        let late = in_flight("late");
         // the next build runs and does not listen yet: it waits for "dialed"
         wait_for("execd");
         let queued = std::os::unix::net::UnixStream::connect(&sock);
@@ -1074,9 +1112,12 @@ mod tests {
         std::fs::write(base.join("dialed"), "").unwrap();
         assert_eq!(answer.join().unwrap().unwrap(), vec!["after".to_string()]);
         // (on the event itself: a 10 s deadline was missed on a loaded box, W17262, 11-23)
-        let asked_again = heard.recv().expect("a call in flight across the exec still waits on the connection a run of the old image holds");
-        assert_eq!(asked_again, Ok(vec!["after".to_string()]), "its connection shut down at the exec, it was asked again of the next build");
-        cut.join().unwrap();
+        for (line, heard, call) in [hang, late] {
+            let asked_again = heard.recv().unwrap_or_else(|_| panic!("the call `{line}` in flight across the exec ended without an answer"));
+            assert_eq!(asked_again, Ok(vec!["after".to_string()]), "`{line}`: its connection shut down at the exec, it was asked again of the next build");
+            assert!(!base.join(format!("{line} holder gave up")).exists(), "`{line}` waited until the run that holds its connection ended: the exec did not shut it down");
+            call.join().unwrap();
+        }
         wait_for("after listens");
         // the same process, a later image: who answers tells them apart
         let after = crate::node::who_serves(&sock).expect("the next image answers who it is");

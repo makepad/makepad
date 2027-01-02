@@ -27,7 +27,7 @@ pub fn start(ctx: Arc<Ctx>) {
         for w in d.after.iter_mut().filter(|w| w.state == "running") {
             w.state = "failed".into();
             w.note = "the master restarted while it ran".into();
-            ids.push(w.id.clone());
+            ids.push(w.id.to_string());
         }
         ids
     }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
@@ -159,7 +159,7 @@ fn act(ctx: &Ctx, w: &Waiter) {
             x.state = state.into();
             x.exit = exit;
             x.note = note.clone();
-            x.log = log.to_string_lossy().into_owned();
+            x.log = log.to_string_lossy().into_owned().into();
         }
     }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     ctx.store.event("after", sev, format!("after {} {state}: {} (exit {}){}", w.id, w.cmd.join(" "), exit.map_or("-".into(), |c| c.to_string()), if note.is_empty() { String::new() } else { format!(": {note}") }), None);
@@ -259,7 +259,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             let cond = parse_cond(ctx, &cond.iter().map(String::as_str).collect::<Vec<_>>())?;
             let w = ctx.store.update(|d| {
                 d.after_next += 1;
-                let w = Waiter { id: format!("A{}", d.after_next), cond, cmd, by, added_ms: wall_ms(), state: "waiting".into(), ..Default::default() };
+                let w = Waiter { id: format!("A{}", d.after_next).into(), cond, cmd, by: by.into(), added_ms: wall_ms(), state: "waiting".into(), ..Default::default() };
                 d.after.push(w.clone());
                 w
             })?;
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(old.rev(&c.repo, "work"), Some(base.clone()), "one pass keeps its ref snapshot");
         assert!(cond_met(&c, &cond, 0).0.is_some(), "next pass sees the moved ref");
         g(&c.repo, &["update-ref", "refs/heads/work-old-test", &own]);
-        let live = crate::state::Live { id: "W-quiet".into(), lane: "quiet".into(), lease: "L700".into(), tree: c.repo.to_string_lossy().into(), rev: format!("rc-query@{base}"), ..Default::default() };
+        let live = crate::state::Live { id: "W-quiet".into(), lane: "quiet".into(), lease: "L700".into(), tree: c.repo.to_string_lossy().into(), rev: format!("rc-query@{base}").into(), ..Default::default() };
         assert!(g(&c.repo, &["status", "--porcelain", "--untracked-files=no"]).is_empty(), "fixture is clean including normalized CRLF text");
         let broken = c.repo.join(".git/refs/heads/work-old-aaa");
         std::fs::write(&broken, format!("{}\n", "ab".repeat(20))).unwrap();

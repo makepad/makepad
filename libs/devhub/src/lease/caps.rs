@@ -57,7 +57,7 @@ impl LeaseConf {
         let mut c = LeaseConf {
             role: Role::Pool,
             slots: Vec::new(),
-            disk_floor_gb: crate::embed::hardware().map_or(25.0, |h| h.disk_floor_gb),
+            disk_floor_gb: crate::embed::disk().map_or(25.0, |d| d.floor_gb),
             timed: !crate::embed::has_hardware_source(),
             timed_spare: false,
             spec: String::new(),
@@ -419,7 +419,7 @@ pub fn measure(node: &str, conf: &LeaseConf, apply: &str) -> Caps {
 fn measure_with(node: &str, conf: &LeaseConf, apply: &str, hardware: Option<crate::embed::Hardware>) -> Caps {
     let embedded = hardware.is_some();
     let mut c = hardware.map_or_else(os::hardware, crate::os::makepados::hardware);
-    c.node = node.to_string();
+    c.node = node.into();
     if !embedded {
         let (free, total) = disk_space(&conf.work).unwrap_or((0, 0));
         c.disk_free_gb = free as f64 / GB;
@@ -433,9 +433,9 @@ fn measure_with(node: &str, conf: &LeaseConf, apply: &str, hardware: Option<crat
         if !c.cpu.is_empty() { parts.push(c.cpu.clone()); }
         if !c.shared_gpu.is_empty() {
             let busy = c.mac_gpu.as_ref().map_or(String::new(), |(pct, _)| format!(" {pct:.0}%"));
-            parts.push(format!("gpu {}{busy}", c.shared_gpu));
+            parts.push(format!("gpu {}{busy}", c.shared_gpu).into());
         }
-        if let Some(display) = &c.display { parts.push(format!("display {display}")); }
+        if let Some(display) = &c.display { parts.push(format!("display {display}").into()); }
         c.spec = parts.join(" · ");
     }
     let native = c.gpus.len() as u32 + u32::from(embedded && !c.shared_gpu.is_empty());
@@ -445,18 +445,18 @@ fn measure_with(node: &str, conf: &LeaseConf, apply: &str, hardware: Option<crat
     c.disk_warn_gb = super::disk::warn_gb(c.disk_total_gb, c.disk_floor_gb);
     c.timed = conf.timed;
     c.timed_spare = conf.timed_spare;
-    c.apply = apply.to_string();
-    if c.hub_rev.is_empty() { c.hub_rev = hub_rev().to_string(); }
+    c.apply = apply.into();
+    if c.hub_rev.is_empty() { c.hub_rev = hub_rev().into(); }
     c.hub_heap_mb = (crate::heap::live() >> 20) as u64;
     // The shim has statvfs, but no processes, desktop services, native toolchain or JIT binaries.
     if embedded { return c; }
     c.exec_limits = crate::os::exec_limits().ok().flatten();
     c.hub_rss_mb = crate::procinfo::proc(std::process::id()).map_or(0, |p| p.rss_bytes >> 20);
     c.sick = sick();
-    c.clocksource = clocksource();
-    c.rustc = rustc_version();
+    c.clocksource = clocksource().into();
+    c.rustc = rustc_version().into();
     c.rust_targets = rust_targets();
-    c.features = super::FEATURES.iter().copied().filter(|f| !f.starts_with("domain-") && !f.starts_with("vm-")).map(str::to_string).collect();
+    c.features = super::FEATURES.iter().copied().filter(|f| !f.starts_with("domain-") && !f.starts_with("vm-")).map(Into::into).collect();
     c.services = services();
     c.hub_building = super::exec::hub_building();
     c.background_qos = crate::os::clamps_background();
@@ -722,7 +722,7 @@ pub fn probe_git() -> (Option<String>, bool) {
 /// `dir`, and two rustc runs on them at once could fail one falsely and take the box out of
 /// rotation (a second waits for the first, seconds).
 pub fn probe_toolchain(dir: &std::path::Path) -> (Option<String>, bool) {
-    if crate::embed::has_hardware_source() { return (Some("no native toolchain on the JIT host".into()), false); }
+    if crate::embed::has_hardware_source() { return (Some("no native toolchain on the Relax host".into()), false); }
     static PROBING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = PROBING.lock().unwrap_or_else(|e| e.into_inner());
     let src = dir.join("toolchain-probe.rs");
@@ -999,7 +999,7 @@ pub fn hwmon_temps(root: &Path) -> Vec<Temp> {
             let label = label.trim();
             let limit = temp_limit(chip, label, degrees(&dir.join(format!("{stem}_max"))), degrees(&dir.join(format!("{stem}_crit"))));
             let sensor = format!("{chip}:{label}").split_whitespace().collect::<Vec<_>>().join("_");
-            temps.push(Temp { sensor, c, limit });
+            temps.push(Temp { sensor: sensor.into(), c, limit });
         }
     }
     temps.sort_by(|a, b| a.sensor.cmp(&b.sensor).then(a.c.total_cmp(&b.c)));
@@ -1009,7 +1009,7 @@ pub fn hwmon_temps(root: &Path) -> Vec<Temp> {
 /// Uses the GPU query caps already made; no second nvidia-smi process per poll.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn nvidia_temps(gpus: &[crate::top::GpuUse]) -> Vec<Temp> {
-    gpus.iter().enumerate().filter(|(_, g)| g.temp_c.is_finite()).map(|(i, g)| Temp { sensor: format!("gpu{i}"), c: g.temp_c, limit: Some(85.0) }).collect()
+    gpus.iter().enumerate().filter(|(_, g)| g.temp_c.is_finite()).map(|(i, g)| Temp { sensor: format!("gpu{i}").into(), c: g.temp_c, limit: Some(85.0) }).collect()
 }
 
 /// Hysteresis lives with the hub, so master polls do not flap at the alert limit.
@@ -1024,11 +1024,11 @@ impl Thermal {
         let previous = std::mem::take(&mut self.hot);
         for t in temps {
             let Some(limit) = t.limit else { continue };
-            let hot = if previous.contains_key(&t.sensor) { t.c >= limit - 5.0 } else { t.c >= limit };
+            let hot = if previous.contains_key(t.sensor.as_str()) { t.c >= limit - 5.0 } else { t.c >= limit };
             if hot {
                 // Identically named chips (several DIMMs) stay hot while any of them is hot.
-                if self.hot.get(&t.sensor).is_none_or(|h| t.c - limit > h.c - h.limit) {
-                    self.hot.insert(t.sensor.clone(), HotTemp { sensor: t.sensor.clone(), c: t.c, limit });
+                if self.hot.get(t.sensor.as_str()).is_none_or(|h| t.c - limit > h.c - h.limit) {
+                    self.hot.insert(t.sensor.to_string(), HotTemp { sensor: t.sensor.clone(), c: t.c, limit });
                 }
             }
         }
@@ -1097,8 +1097,8 @@ pub fn swap_on_disk() -> Option<(u64, u64)> {
 
 /// (free, total) bytes of the volume holding `path` (its nearest existing ancestor).
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    if let Some(h) = crate::embed::hardware() {
-        return (h.disk_total_gb > 0.0).then(|| ((h.disk_free_gb * GB) as u64, (h.disk_total_gb * GB) as u64));
+    if let Some(d) = crate::embed::disk() {
+        return (d.total_gb > 0.0).then(|| ((d.free_gb * GB) as u64, (d.total_gb * GB) as u64));
     }
     let mut p = path.to_path_buf();
     while !p.is_dir() {
@@ -1140,10 +1140,10 @@ mod os {
             cpu_pct,
             cpu_wait,
             gpu_busy: gpu.iter().map(|g| (g.util_pct, g.mem_used_gb)).collect(),
-            arch: std::env::consts::ARCH.to_string(),
-            os: std::env::consts::OS.to_string(),
-            cpu,
-            cpu_target,
+            arch: std::env::consts::ARCH.into(),
+            os: std::env::consts::OS.into(),
+            cpu: cpu.into(),
+            cpu_target: cpu_target.into(),
             cores: cores.max(1),
             load1: parse_loadavg(&read("/proc/loadavg")),
             ram_gb: ram,
@@ -1415,10 +1415,10 @@ mod os {
         };
         Caps {
             cpu_pct,
-            arch: std::env::consts::ARCH.to_string(),
+            arch: std::env::consts::ARCH.into(),
             os: "macos".into(),
-            cpu_target: cpu_target(&sysctl_str("machdep.cpu.brand_string")),
-            cpu: sysctl_str("machdep.cpu.brand_string"),
+            cpu_target: cpu_target(&sysctl_str("machdep.cpu.brand_string")).into(),
+            cpu: sysctl_str("machdep.cpu.brand_string").into(),
             cores: (sysctl_u64("hw.logicalcpu") as u32).max(1),
             load1: m.load1,
             ram_gb: sysctl_u64("hw.memsize") as f64 / GB,
@@ -1426,7 +1426,7 @@ mod os {
             mem_pressure: sysctl_u64("kern.memorystatus_vm_pressure_level") as u32,
             // a Mac shows windows on its own session; its GPU is no lease resource (not in `gpus`),
             // but it has one: Apple silicon's is its chip's, an Intel Mac's its Metal device
-            shared_gpu: if cfg!(target_arch = "aarch64") { sysctl_str("machdep.cpu.brand_string") } else { "Metal".into() },
+            shared_gpu: if cfg!(target_arch = "aarch64") { sysctl_str("machdep.cpu.brand_string").into() } else { "Metal".into() },
             display: Some("macos".into()),
             ..Default::default()
         }
@@ -1491,10 +1491,10 @@ mod os {
         Caps {
             cpu_pct,
             gpu_busy: gpu.iter().map(|g| (g.util_pct, g.mem_used_gb)).collect(),
-            arch: std::env::consts::ARCH.to_string(),
+            arch: std::env::consts::ARCH.into(),
             os: "windows".into(),
-            cpu_target: cpu_target(&crate::os::cpu_name()),
-            cpu: crate::os::cpu_name(),
+            cpu_target: cpu_target(&crate::os::cpu_name()).into(),
+            cpu: crate::os::cpu_name().into(),
             cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1),
             // no load average on Windows: the busy share of the cores stands in
             load1: cpu_pct.map_or(0.0, |p| p / 100.0 * std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0)),
@@ -1518,7 +1518,7 @@ mod os {
     use super::*;
 
     pub fn hardware() -> Caps {
-        Caps { arch: std::env::consts::ARCH.to_string(), os: std::env::consts::OS.to_string(), cores: 1, ..Default::default() }
+        Caps { arch: std::env::consts::ARCH.into(), os: std::env::consts::OS.into(), cores: 1, ..Default::default() }
     }
 
     pub fn load_now() -> Option<(f64, f64)> {
@@ -1558,7 +1558,7 @@ mod tests {
             disk_free_gb: 2.5, disk_total_gb: 6.0, disk_floor_gb: 1.0,
             cpu_temp_c: Some(53.75), shared_gpu: "integrated".into(), gpu_busy_pct: Some(42.0),
             display: Some("800x600".into()), hub_rev: "a".repeat(40), deploy_rev: "b".repeat(40),
-            input_idle_ms: Some(123), watched: true, ..Default::default()
+            input_idle_ms: Some(123), watched: true, rust_targets: vec!["wasm32-unknown-unknown".into()], ..Default::default()
         };
         crate::embed::with_hardware(h, || {
             let conf = LeaseConf::parse("", Path::new("."));
@@ -1569,13 +1569,14 @@ mod tests {
             assert_eq!((c.input_idle_ms, c.watched), (Some(123), true));
             assert_eq!(c.slots(Kind::Gpu), 1);
             assert_eq!(c.cpu_target, "apple-m4");
+            assert_eq!(c.rust_targets, ["wasm32-unknown-unknown"], "its guest's, none probed here");
             assert_eq!(c.display.as_deref(), Some("800x600"));
             assert_eq!(c.spec, "Apple M4 · gpu integrated 42% · display 800x600");
             assert_eq!(c.shared_gpu, "integrated");
             assert!(c.gpus.is_empty());
             assert_eq!(c.mac_gpu, Some((42.0, Vec::new())));
             assert_eq!(c.temps, [Temp { sensor: "cpu:package".into(), c: 53.75, limit: None }]);
-            assert_eq!((c.hub_rev, c.deploy), ("a".repeat(40), "b".repeat(40)));
+            assert_eq!((c.hub_rev, c.deploy), ("a".repeat(40).into(), "b".repeat(40).into()));
             let conf = LeaseConf::parse("slots.gpu = 0\ndisk_floor_gb = 3", Path::new("."));
             let c = measure("host", &conf, "store");
             assert_eq!((c.slots(Kind::Gpu), c.disk_floor_gb), (0, 3.0));

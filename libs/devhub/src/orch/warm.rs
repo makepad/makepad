@@ -531,7 +531,7 @@ fn activity(ctx: &Ctx, since_ms: u64) -> Activity {
         let Some(t) = l.granted_ms.filter(|t| *t >= since_ms) else { continue };
         let Some(node) = l.node else { continue };
         seen.insert(l.id);
-        activity.active.insert(l.req.lane.clone());
+        activity.active.insert(l.req.lane.to_string());
         if l.req.agent.as_deref().is_some_and(|a| a.starts_with("devhub-")) || (l.req.src == Src::Tree && matches!(l.req.kind, Kind::Ci | Kind::Gate | Kind::Inspect)) { continue; }
         activity.see(&l.req.lane, &node, t, l.req.src, l.req.rev.as_deref().unwrap_or(""), l.req.hint, &l.req.class);
     }
@@ -651,7 +651,7 @@ fn plan_nodes(nodes: &[NodeView], by_compiler: &BTreeMap<String, String>, activi
         let packages = if n.role() == Role::Bench { Vec::new() } else { b.map(BoxActivity::packages).unwrap_or_default() };
         let apps = if n.role() == Role::Bench || caps.os == "windows" { Vec::new() } else { apps.get(&n.name).cloned().unwrap_or_default() };
         let apps_progress = (!apps.is_empty()).then(|| Progress { state: "after its prebuild".into(), ..Progress::waiting(id, started_ms) });
-        groups.entry((caps.os.clone(), caps.arch.clone())).or_default().push(Node { name: n.name.clone(), os: caps.os.clone(), activity: b.map_or(0, |b| b.lanes.len()), key: Key { id: id.clone(), rev: rev.to_string(), packages }, progress: Progress::waiting(id, started_ms), apps, apps_progress });
+        groups.entry((caps.os.to_string(), caps.arch.to_string())).or_default().push(Node { name: n.name.clone(), os: caps.os.to_string(), activity: b.map_or(0, |b| b.lanes.len()), key: Key { id: id.clone(), rev: rev.to_string(), packages }, progress: Progress::waiting(id, started_ms), apps, apps_progress });
     }
     let mut out = Vec::new();
     for (_, mut candidates) in groups {
@@ -676,7 +676,7 @@ fn pool_in_group(nodes: &[NodeView], group: &Caps) -> bool {
 }
 
 fn native_room(c: &Caps, activity: &Activity) -> bool {
-    c.native.len() < c.native_trees as usize || c.native.iter().any(|lane| !activity.active.contains(lane))
+    c.native.len() < c.native_trees as usize || c.native.iter().any(|lane| !activity.active.contains(lane.as_str()))
 }
 
 /// Of `free` (boxes the scheduler could start a spare's queued leg on now), those the lane's
@@ -782,7 +782,7 @@ fn spare_tick(ctx: &Arc<Ctx>, nodes: &[NodeView], compilers: &[String], activity
             ctx.store.event("warm", Sev::Info, format!("warm {lane}: its leg waited at {}, which has no room, while {} could start it: it moves", s.node, free.join(" ")), None);
         }
         if let Some(value) = waited.get(&lane) {
-            ctx.store.event("warm", Sev::Info, format!("warm {lane}: its leg waited {} s at {}, past what it saves there (a JIT build there, {} s), and no box it may warm could start it: dropped (the lane's next lease builds anyway)", now.saturating_sub(s.progress.started_ms) / 1000, s.node, value / 1000), None);
+            ctx.store.event("warm", Sev::Info, format!("warm {lane}: its leg waited {} s at {}, past what it saves there (a Relax build there, {} s), and no box it may warm could start it: dropped (the lane's next lease builds anyway)", now.saturating_sub(s.progress.started_ms) / 1000, s.node, value / 1000), None);
         }
         // Serialize this with finish's note_warm: an old completion cannot restore the mark.
         if !s.native { ctx.leases.forget_warm(&lane, &s.node); }
@@ -853,7 +853,7 @@ fn spare_tick(ctx: &Arc<Ctx>, nodes: &[NodeView], compilers: &[String], activity
         s.progress = Progress::waiting(id, now);
         spares.running.insert(lane.clone(), generation);
         spares.last_started.insert(lane.clone(), now);
-        runs.push(Run { generation, lane: Some(lane.clone()), native, apps: false, node, os: caps.os.clone(), key, started_ms: now, since_ms: None, adopt: None });
+        runs.push(Run { generation, lane: Some(lane.clone()), native, apps: false, node, os: caps.os.to_string(), key, started_ms: now, since_ms: None, adopt: None });
     }
     drop(spares);
     for id in release { ctx.leases.release_live(&id); }
@@ -1186,9 +1186,8 @@ fn apps_leg(ctx: &Ctx, run: &Run) -> Result<String, String> {
         match n { Some(n) => n.apps.clone(), None => return Ok(String::new()) }
     };
     let _ = writeln!(log, "warm generation {} apps: {} {}: {}", run.generation, run.key.rev, run.key.id, apps.join(", "));
-    // the app home every app starts in: an empty archive, unpacked afresh for each lease
-    let archive = crate::proto::home().join("warm-apps-home.tar");
-    if !archive.exists() { std::fs::write(&archive, [0u8; 1024]).map_err(|e| format!("{}: {e}", archive.display()))?; }
+    // the app home every app starts in, made afresh for each lease
+    let seed = super::live::empty_home(&crate::proto::home())?;
     let lane = format!("{WARM_LANE_PREFIX}apps-{}", run.node);
     let stale = || !set(run, |_| {});
     let mut ran: Vec<String> = Vec::new();
@@ -1232,7 +1231,7 @@ fn apps_leg(ctx: &Ctx, run: &Run) -> Result<String, String> {
         persist();
         let mut preempted = false;
         let result = (if ship { held.ship_nothing() } else { Ok(()) }).and_then(|_| {
-            let home = crate::lease::ship::send_home(held.client(), &held.node, &held.id, &archive)?;
+            let home = crate::lease::ship::send_home(held.client(), &held.node, &held.id, &seed)?;
             for app in &apps {
                 if ran.contains(app) { continue; }
                 if stale() { break; }
@@ -1454,7 +1453,7 @@ fn judge(ctx: &Ctx, plan: &Plan, superseded: bool) {
     failing.sort();
     failing.dedup();
     let boxes = plan.nodes.iter().filter(|n| !n.progress.listed.is_empty()).count();
-    let summary = format!("{} test listings on {boxes} boxes under JIT {}{}", listed.len(), plan.ids.join(", "), if superseded { "; the next JIT came before the rest" } else { "" });
+    let summary = format!("{} test listings on {boxes} boxes under Relax build {}{}", listed.len(), plan.ids.join(", "), if superseded { "; the next Relax build came before the rest" } else { "" });
     let mut text = format!("prebuild {}: {summary}\n", plan.pair.short());
     for l in &listed {
         text.push_str(&l.text);
@@ -2079,7 +2078,7 @@ mod tests {
         use crate::lease::sched::NodeView;
         let node = |name: &str, os: &str, role: Role, ram: f64| NodeView {
             name: name.into(), up: true, dev: true,
-            caps: Some(crate::lease::Caps { os: os.into(), arch: "x86_64".into(), features: crate::lease::FEATURES.iter().map(|f| f.to_string()).collect(), ram_avail_gb: ram, role: Some(role), ..Default::default() }),
+            caps: Some(crate::lease::Caps { os: os.into(), arch: "x86_64".into(), features: crate::lease::FEATURES.iter().map(|&f| f.into()).collect(), ram_avail_gb: ram, role: Some(role), ..Default::default() }),
             ..Default::default()
         };
         let nodes = [node("full", "linux", Role::Pool, 16.0), node("own", "linux", Role::Pool, 16.0), node("free", "linux", Role::Pool, 16.0), node("bench", "linux", Role::Bench, 16.0), node("short", "linux", Role::Pool, 4.0), node("mac", "macos", Role::Pool, 16.0)];

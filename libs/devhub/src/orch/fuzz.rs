@@ -1,5 +1,5 @@
 //! The fuzz rounds: what each package declares (`[package.metadata.makepad.fuzz]`), a round's
-//! jobs (`tools/fuzz/round.sh`, one per unit), what their logs say, and the round kept under the
+//! jobs (`tools/fuzz/round.sh`, one per unit, and the differential corpus `diff_full.sh`), what their logs say, and the round kept under the
 //! master's home (`fuzz/`), never under the repository. `devhub fuzz round` runs one by hand; the
 //! `fuzz` bucket ([`crate::bucket::fuzz`]) at midnight on a night after a landing. All of it is
 //! pure but [`keep`] and [`finish`] (they write and read files) and [`submit`] and [`wait`] (they
@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// A round's jobs' reason to run natively, for people: the review never sees a round's build
 /// (`round.sh` runs `build.sh`, which runs cargo).
-pub const REASON: &str = "fuzz campaign: sanitizer and coverage instrumentation, not available under the JIT";
+pub const REASON: &str = "fuzz campaign: sanitizer and coverage instrumentation, not available under Relax";
 /// A round's jobs' class.
 pub const CLASS: &str = "fuzz round";
 /// A round's jobs' lane: a name no lane takes ([`super::lane`] refuses it). Under a registered
@@ -23,6 +23,18 @@ pub const CLASS: &str = "fuzz round";
 /// would make a 53-core round land-queue work that a lane's timed or whole-box ask waits behind.
 pub const LANE: &str = "fuzz-round";
 
+/// The Relax-vs-rustc differential corpus and replay, a unit of the nightly round beside the fuzz
+/// targets: too long for a gate (about 10 min and a JIT build), and as they are, background work
+/// that yields its box. Its reds are programs, not inputs.
+const DIFF_FULL: &str = "tools/run/fixture/diff_full.sh";
+const DIFF_PACKAGE: &str = "relax-compiler";
+const DIFF_TARGET: &str = "diff_full";
+const DIFF_REASON: &str = "the differential corpus runs every program under rustc and under Relax";
+/// Its cores, each a program at a time, and its RAM: most programs hold under 0.5 GB and the largest 1.4 GB,
+/// the rest is room for the JIT's own build before them.
+const DIFF_CORES: u32 = 8;
+const DIFF_RAM_GB: u32 = 16;
+
 /// A package's declared Cargo test target on one architecture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
@@ -30,14 +42,20 @@ pub struct Unit {
     pub test: String,
     pub targets: Vec<String>,
     pub minutes: u32,
+    pub ram_gb: Option<u32>,
     pub arch: Option<String>,
     /// Index of the first declared target in the full inventory, before selection.
     pub place: usize,
 }
 
 impl Unit {
+    fn is_diff(&self) -> bool {
+        self.test == DIFF_FULL
+    }
+
     /// Its `round.sh` argument: `<package>:<test or --lib>:<t1,t2,..>`.
     pub fn spec(&self) -> String {
+        if self.is_diff() { return DIFF_FULL.into(); }
         format!("{}:{}:{}", self.package, self.test.strip_prefix("test:").unwrap_or("--lib"), self.targets.join(","))
     }
 }
@@ -65,12 +83,20 @@ pub fn units(tree: &Tree, only: &[String]) -> Vec<Unit> {
                 if !selected.is_empty() {
                     inventory.push(Unit {
                         package: package.clone(), test: test.clone(), targets: selected.clone(),
-                        minutes: decl.minutes, arch, place,
+                        minutes: decl.minutes, ram_gb: decl.ram_gb, arch, place,
                     });
                 }
                 place += decl.targets.len();
             }
         }
+    }
+    // (last, so no fuzz target's seed moves)
+    let label = format!("{DIFF_PACKAGE}.{DIFF_TARGET}");
+    if tree.has(DIFF_FULL) && (only.is_empty() || only.iter().any(|name| name == DIFF_TARGET || *name == label)) {
+        inventory.push(Unit {
+            package: DIFF_PACKAGE.into(), test: DIFF_FULL.into(), targets: vec![DIFF_TARGET.into()],
+            minutes: 10, ram_gb: Some(DIFF_RAM_GB), arch: Some("x86_64".into()), place,
+        });
     }
     inventory
 }
@@ -89,12 +115,18 @@ pub fn day_of(ms: u64) -> u64 {
 }
 
 /// The round as `job submit --batch` lines, one per unit: `minutes` (Some) in place of each unit's
-/// own, `--cores` its target count, `--est-min` its minutes and 20 for the build.
+/// own, `--cores` its target count, `--est-min` its minutes and 20 for the build, `--ram-gb` what it
+/// declares.
 pub fn batch(units: &[Unit], day: u64, minutes: Option<u32>) -> Vec<String> {
     units.iter().map(|u| {
+        if u.is_diff() {
+            // (its programs decide its time, not --minutes)
+            return format!("--native \"{DIFF_REASON}\" --lane {LANE} --class \"{CLASS} {DIFF_TARGET}\" --priority background --est-min {} --cores {DIFF_CORES} --ram-gb {DIFF_RAM_GB} --needs os=linux,arch=x86_64 -- {DIFF_FULL}", u.minutes + 20);
+        }
         let minutes = minutes.unwrap_or(u.minutes);
         let needs = u.arch.as_ref().map_or(String::new(), |a| format!(" --needs arch={a}"));
-        format!("--native \"{REASON}\" --lane {LANE} --class \"{CLASS}\" --priority background --est-min {} --cores {}{needs} -- tools/fuzz/round.sh {} {} {}",
+        let ram = u.ram_gb.map_or(String::new(), |n| format!(" --ram-gb {n}"));
+        format!("--native \"{REASON}\" --lane {LANE} --class \"{CLASS}\" --priority background --est-min {} --cores {}{ram}{needs} -- tools/fuzz/round.sh {} {} {}",
             minutes + 20, u.targets.len(), minutes * 60, first_seed(day, u.place), u.spec())
     }).collect()
 }
@@ -170,6 +202,10 @@ pub fn read_log(unit: &Unit, log: &str) -> Vec<TargetResult> {
         label: format!("{}.{}", unit.package, target), exit: "none".into(),
         execs: None, edges: None, findings: Vec::new(),
     }).collect();
+    if unit.is_diff() {
+        read_diff(&mut results[0], log);
+        return results;
+    }
     let labels: BTreeMap<_, _> = results.iter().enumerate().map(|(i, r)| (r.label.clone(), i)).collect();
     let mut current = None;
     for line in log.lines() {
@@ -200,6 +236,17 @@ pub fn read_log(unit: &Unit, log: &str) -> Vec<TargetResult> {
         }
     }
     results
+}
+
+/// What diff_full.sh said: a finding per program that differs, its exit once its verdict line came.
+fn read_diff(result: &mut TargetResult, log: &str) {
+    for line in log.lines() {
+        if let Some(what) = line.strip_prefix("DIFF-FULL differs ") {
+            result.findings.push(Finding { target: DIFF_TARGET.into(), class: "differs".into(), signature: what.split(' ').next().unwrap_or(what).into(), flaky: false, line: line.into() });
+        } else if line.starts_with("full: corpus ") {
+            result.exit = if result.findings.is_empty() { "0" } else { "3" }.into();
+        }
+    }
 }
 
 pub fn status_line(result: &TargetResult) -> String {
@@ -312,7 +359,7 @@ pub fn finish(home: &Path, day: u64, commit: &str, units: &[Unit], jobs: &[Job])
     let mut text = String::new();
     let mut core_minutes = 0.0;
     for (unit, job) in units.iter().zip(jobs) {
-        let results = ran(job, read_log(unit, &std::fs::read_to_string(&job.log).unwrap_or_default()));
+        let results = ran(job, read_log(unit, &std::fs::read_to_string(job.log.as_str()).unwrap_or_default()));
         let arch = unit.arch.as_deref().map_or(String::new(), |a| format!(" {a}"));
         for r in &results { text += &format!("{}{arch}  {}\n", job.id, status_line(r)); }
         let minutes = if job.started_ms > 0 { job.ended_ms.saturating_sub(job.started_ms) as f64 / 60_000.0 } else { 0.0 };
@@ -320,7 +367,7 @@ pub fn finish(home: &Path, day: u64, commit: &str, units: &[Unit], jobs: &[Job])
         core_minutes += minutes * cores;
         let note = if job.note.is_empty() { String::new() } else { format!(": {}", job.note) };
         text += &format!("{}{arch}  {} on {}: {} after {minutes:.1} min, {cores} core(s){note}\n", job.id, unit.spec(), if job.node.is_empty() { "no box" } else { &job.node }, job.state);
-        round.push((unit.clone(), job.id.clone(), results));
+        round.push((unit.clone(), job.id.to_string(), results));
     }
     text += &format!("the round: {} job(s), {core_minutes:.0} core-minutes\n", jobs.len());
     if let Err(e) = keep(home, day, commit, &round) {
@@ -328,7 +375,7 @@ pub fn finish(home: &Path, day: u64, commit: &str, units: &[Unit], jobs: &[Job])
     }
     let findings = round.iter().flat_map(|(_, _, rs)| rs).map(|r| r.findings.len()).sum();
     let unrun: Vec<&Job> = jobs.iter().filter(|j| j.state == "cancelled" || (j.state != "ok" && j.started_ms == 0)).collect();
-    let why = unrun.first().map_or(String::new(), |j| if j.note.is_empty() { j.state.clone() } else { j.note.clone() });
+    let why = unrun.first().map_or(String::new(), |j| if j.note.is_empty() { j.state.to_string() } else { j.note.clone() });
     Said { text, reds: reds(&round), findings, unrun: unrun.len(), why }
 }
 
@@ -347,7 +394,7 @@ name = "pictures"
         let audio = r#"[package]
 name = "audio"
 [package.metadata.makepad.fuzz]
-lib = { targets = ["first"], minutes = 5 }
+lib = { targets = ["first"], minutes = 5, ram-gb = 12 }
 "#;
         let wire = r#"[package]
 name = "wire"
@@ -363,11 +410,11 @@ lib = { targets = ["last"] }
         let lines = batch(&all, 3, None);
         let reason = format!("--native \"{REASON}\" --lane fuzz-round --class \"fuzz round\" --priority background");
         assert_eq!(lines, [
-            format!("{reason} --est-min 25 --cores 1 -- tools/fuzz/round.sh 300 3000 audio:--lib:first"),
+            format!("{reason} --est-min 25 --cores 1 --ram-gb 12 -- tools/fuzz/round.sh 300 3000 audio:--lib:first"),
             format!("{reason} --est-min 50 --cores 3 --needs arch=aarch64 -- tools/fuzz/round.sh 1800 3001 pictures:frames:first,middle,last"),
             format!("{reason} --est-min 50 --cores 3 --needs arch=x86_64 -- tools/fuzz/round.sh 1800 3004 pictures:frames:first,middle,last"),
             format!("{reason} --est-min 50 --cores 1 -- tools/fuzz/round.sh 1800 3007 wire:--lib:last"),
-        ], "--cores is the targets, --est-min the minutes and 20, the command round.sh's seconds, seed and spec");
+        ], "--cores is the targets, --est-min the minutes and 20, --ram-gb the declared, the command round.sh's seconds, seed and spec");
         let job = makepad_strict_json::parse(super::super::cli::job_req(&super::super::cli::words_of(&lines[1]), &[]).unwrap().as_bytes()).unwrap();
         let field = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         assert_eq!((field("native"), field("class"), field("lane"), field("priority"), field("needs")), (REASON.into(), CLASS.into(), LANE.into(), "background".into(), "arch=aarch64".into()), "a batch line is one job the CLI's parser takes");
@@ -381,10 +428,33 @@ lib = { targets = ["last"] }
     }
 
     #[test]
+    fn a_round_runs_the_differential_corpus_beside_the_fuzz_targets() {
+        let audio = "[package]\nname = \"audio\"\n[package.metadata.makepad.fuzz]\nlib = { targets = [\"first\"] }\n";
+        let tree = Tree::mem(vec![("a/Cargo.toml", audio), (DIFF_FULL, "#!/bin/sh\n")]);
+        let all = units(&tree, &[]);
+        assert_eq!(all.iter().map(|u| u.place).collect::<Vec<_>>(), [0, 1], "it comes last: the fuzz targets keep their seeds");
+        let line = &batch(&all, 3, Some(2))[1];
+        let job = makepad_strict_json::parse(super::super::cli::job_req(&super::super::cli::words_of(line), &[]).unwrap().as_bytes()).unwrap();
+        let field = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        assert_eq!((field("lane"), field("class"), field("priority"), field("needs")), (LANE.into(), "fuzz round diff_full".into(), "background".into(), "os=linux,arch=x86_64".into()));
+        assert!(DIFF_RAM_GB <= 32 && line.contains(" --est-min 30 --cores 8 --ram-gb 16 ") && line.ends_with(" -- tools/run/fixture/diff_full.sh"), "--minutes is the campaigns': {line}");
+        assert_eq!(units(&tree, &["diff_full".into()]).len(), 1, "--targets names it alone");
+        assert_eq!(units(&tree, &["first".into()]).len(), 1, "and leaves it out");
+
+        let unit = &all[1];
+        let red = "DIFF-FULL differs closures base,o3\nDIFF-FULL differs replay\n\nclosures at tier base:\n1c1\nfull: corpus 511/512 equal (7 allowed, 3 skipped), replay DIFFERS\n";
+        let round = |log: &str| reds(&[(unit.clone(), "J1".to_string(), read_log(unit, log))]);
+        assert_eq!(round(red), ["fuzz relax-compiler.diff_full differs closures", "fuzz relax-compiler.diff_full differs replay"]);
+        assert!(round("full: corpus 512/512 equal (7 allowed, 3 skipped), replay equal\n").is_empty());
+        assert_eq!(round("error: could not compile `relax-compiler`\n"), ["fuzz relax-compiler build"], "a run with no verdict is no pass");
+        assert_eq!(status_line(&read_log(unit, red)[0]), "relax-compiler.diff_full  3  execs=-  edges=-  differs closures  differs replay");
+    }
+
+    #[test]
     fn a_round_log_says_what_each_target_did() {
         let unit = |package: &str, targets: &[&str]| Unit {
             package: package.into(), test: "test:fuzz".into(), targets: targets.iter().map(|t| (*t).into()).collect(),
-            minutes: 30, arch: None, place: 0,
+            minutes: 30, ram_gb: None, arch: None, place: 0,
         };
         // The clean summary, with a labelled heartbeat and a final minimisation update added.
         let clean = "\
@@ -469,7 +539,7 @@ round-exit=1";
         let _ = std::fs::remove_dir_all(&home);
         let unit = Unit {
             package: "makepad-script".into(), test: "test:fuzz".into(), targets: vec!["splash_parse".into(), "script_natives".into()],
-            minutes: 30, arch: Some("x86_64".into()), place: 4,
+            minutes: 30, ram_gb: None, arch: Some("x86_64".into()), place: 4,
         };
         let log = "\
 == makepad-script.splash_parse exit=3 dir=/box/native/fuzz/target/fuzz/round/makepad-script.splash_parse

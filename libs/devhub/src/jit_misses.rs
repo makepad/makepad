@@ -204,7 +204,7 @@ pub(crate) fn notice(v: &Value) -> String {
     let error = v.get("error").and_then(Value::as_arr).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("");
     // (the line is the JIT's; cargo's part is that the package builds: "this verdict is cargo's"
     // after the JIT's line read as cargo printing it, 11-07)
-    format!("devhub test: JIT miss on {} {} (recorded {}): the JIT said {error}; cargo builds it", text(v, "pkg"), text(v, "target"), text(v, "id"))
+    format!("devhub test: Relax miss on {} {} (recorded {}): Relax said {error}; cargo builds it", text(v, "pkg"), text(v, "target"), text(v, "id"))
 }
 
 /// The name a compile error's message says its line uses, by the messages that name one from the
@@ -246,10 +246,10 @@ pub(crate) fn unheld_cited(repo: &Path, errors: &[String]) -> Option<(String, us
 /// "cargo builds": the line it named was gone from what cargo built (11-26).
 pub(crate) fn other_sources(jit: Option<&str>, cargo: Option<&str>, unheld: Option<&(String, usize, String)>) -> Option<String> {
     if let Some((rel, n, name)) = unheld {
-        return Some(format!("the JIT's error names `{name}` at {rel}:{n}, and that line of the sources cargo built holds no `{name}`: the JIT compiled an earlier save than cargo"));
+        return Some(format!("Relax's error names `{name}` at {rel}:{n}, and that line of the sources cargo built holds no `{name}`: Relax compiled an earlier save than cargo"));
     }
     match (jit, cargo) {
-        (Some(jit), Some(cargo)) if jit != cargo => Some(format!("the package's sources changed between the JIT's run and cargo's (inputs {jit}, then {cargo}): cargo built other sources than the JIT refused")),
+        (Some(jit), Some(cargo)) if jit != cargo => Some(format!("the package's sources changed between Relax's run and cargo's (inputs {jit}, then {cargo}): cargo built other sources than Relax refused")),
         _ => None,
     }
 }
@@ -275,6 +275,9 @@ pub(crate) struct TestPackage {
     /// the test targets that play to the audio output device, each with why: its
     /// `[package.metadata.makepad.audio-tests]` ([`native_selected`] picks a run's)
     pub audio: std::collections::BTreeMap<String, String>,
+    /// the test targets that need a process of their own, each with why: a MakepadOS domain has
+    /// none to give ([`TestPackage::process_only`])
+    pub process: std::collections::BTreeMap<String, String>,
     /// it depends on makepad-test: its tests run apps side by side, as many as their cores hold
     /// (`devhub test` asks [`crate::lease::APP_TESTS_CORES`] for them by default)
     pub app_tests: bool,
@@ -292,6 +295,11 @@ impl TestPackage {
     pub fn opens_windows(&self, select: &[String]) -> bool {
         self.app_tests && (select.is_empty() || select.iter().any(|s| matches!(s.as_str(), "tests" | "all-targets") || s.starts_with("test:")))
     }
+
+    /// Why a test run selecting `select` (as [`native_selected`] takes it) needs processes.
+    pub fn process_only(&self, select: &[String]) -> Option<String> {
+        native_selected(&self.process, select).first().map(|(target, why)| format!("{target}: {why}"))
+    }
 }
 
 /// The declared native targets (`native`, as its Cargo.toml names them: `lib`, `bin:<name>`,
@@ -304,6 +312,44 @@ pub(crate) fn native_selected<'a>(native: &'a std::collections::BTreeMap<String,
     native.iter().filter(|(target, _)| {
         select.is_empty() || select.iter().any(|s| s == *target || matches!(s.as_str(), "tests" | "all-targets") || (s == "bins" && target.starts_with("bin:")))
     }).map(|(t, why)| (t.as_str(), why.as_str())).collect()
+}
+
+/// A test command's target flags (`--lib`, `--bin B`, `--test T`), as [`native_selected`] takes them.
+#[cfg(feature = "checkout")]
+pub(crate) fn selected_targets(args: &[String]) -> Vec<String> {
+    let mut words = args.iter().take_while(|w| *w != "--");
+    let mut out = Vec::new();
+    while let Some(w) = words.next() {
+        match w.as_str() {
+            "--lib" => out.push("lib".to_string()),
+            "--tests" => out.push("tests".to_string()),
+            "--bin" | "--test" => out.extend(words.next().map(|name| format!("{}:{name}", &w[2..]))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// [`TestPackage::process`]: the targets built without the harness, whose exit is their verdict,
+/// and the integration tests of a package with programs, which cargo names to them to start.
+#[cfg(feature = "checkout")]
+fn process_targets(doc: &makepad_toml_parser::TomlDocument, bins: &[String], tests: &[String]) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if !bins.is_empty() {
+        out.extend(tests.iter().map(|t| (format!("test:{t}"), "cargo gives it the package's programs to start".to_string())));
+    }
+    let plain = |t: &std::collections::BTreeMap<String, Toml>| t.get("harness").and_then(Toml::as_bool) == Some(false) && t.get("test").and_then(Toml::as_bool) != Some(false);
+    let why = || "harness = false".to_string();
+    if doc.root.get("lib").and_then(Toml::as_table).is_some_and(plain) { out.insert("lib".into(), why()); }
+    for (kind, by_default) in [("bin", true), ("test", true), ("example", false)] {
+        for t in doc.root.get(kind).and_then(Toml::as_array_of_tables).unwrap_or(&[]) {
+            let Some(name) = t.get("name").and_then(Toml::as_str).or_else(|| (kind == "bin").then(|| bins.first().map(String::as_str)).flatten()) else { continue };
+            if by_default && plain(t) { out.insert(format!("{kind}:{name}"), why()); }
+            // an example is a test program only when its manifest says so
+            if !by_default && t.get("test").and_then(Toml::as_bool) == Some(true) { out.insert(format!("{kind}:{name}"), "a domain runs no example".into()); }
+        }
+    }
+    out
 }
 
 /// Whether a package is JIT-own, why its tests run in the lane's tree, and which of its targets
@@ -336,6 +382,15 @@ pub(crate) fn test_package_at(repo: &Path, pin: &crate::lease::Pin, pkg: &str) -
     }
 }
 
+/// Whether every Linux host's `cargo check` of `packages` at `pin` says the same
+/// ([`crate::orch::ci::host_neutral`]); false when the tree cannot be read.
+pub(crate) fn host_neutral(repo: &Path, pin: &crate::lease::Pin, packages: &[String]) -> bool {
+    #[cfg(feature = "checkout")]
+    { crate::orch::ci::Tree::at_pin(repo, pin).is_ok_and(|tree| crate::orch::ci::host_neutral(&tree, packages)) }
+    #[cfg(not(feature = "checkout"))]
+    { let _ = (repo, pin, packages); false }
+}
+
 /// The package a JIT `makepad test` command tests: the first word after `test` that is no option,
 /// as makepad test reads it (relax test_pkg.rs: `-p` / `--package` only mark it; an option before
 /// it may take a value).
@@ -360,7 +415,7 @@ fn tested_package(argv: &[String]) -> Option<&str> {
 /// its `env` assignments. Err: not a JIT test, or an option only makepad test has.
 #[cfg(feature = "checkout")]
 pub(crate) fn native_test_argv(argv: &[String]) -> Result<Vec<String>, String> {
-    let args = crate::lease::loaders::cargo_run_args(argv).ok_or("not a JIT command")?;
+    let args = crate::lease::loaders::cargo_run_args(argv).ok_or("not a Relax command")?;
     let Some(("test", rest)) = args.split_first().map(|(f, r)| (f.as_str(), r)) else {
         return Err(format!("`makepad {}` has no cargo form: give the cargo command itself", args.first().map_or("", String::as_str)));
     };
@@ -441,9 +496,11 @@ fn package_of(tree: &crate::orch::ci::Tree, pkg: &str) -> TestPackage {
     let mut dirs = package_dirs(tree);
     let Some(dir) = dirs.remove(pkg) else { return TestPackage::default() };
     let manifest = if dir.is_empty() { "Cargo.toml".to_string() } else { format!("{dir}/Cargo.toml") };
-    let (tree_why, native, audio, platform_gaps) = krate(tree, &manifest).map_or((None, Default::default(), Default::default(), Default::default()), |k| (k.test_tree, k.native_tests, k.audio_tests, k.platform_gaps));
     let app_tests = dirs.get(crate::lease::APP_TESTS_PACKAGE).is_some_and(|test| path_deps(tree, &dir).contains(test));
-    TestPackage { own: jit_own_dirs(tree).contains(&dir), tree: tree_why, native, audio, app_tests, platform_gaps }
+    let own = jit_own_dirs(tree).contains(&dir);
+    let Some(k) = krate(tree, &manifest) else { return TestPackage { own, app_tests, ..Default::default() } };
+    let process = tree.read(&manifest).and_then(|text| parse_toml(&text).ok()).map(|doc| process_targets(&doc, &k.bins, &k.tests)).unwrap_or_default();
+    TestPackage { own, tree: k.test_tree, native: k.native_tests, audio: k.audio_tests, process, app_tests, platform_gaps: k.platform_gaps }
 }
 
 /// The packages the JIT binary is built from.
@@ -812,8 +869,8 @@ fn ci_error(home: &Path, pkg: &str) -> Option<Vec<String>> {
     let compile = compile_errors(&log);
     if compile.is_empty() { return None; }
     // JIT-own tests run under cargo; their compile errors cannot diagnose the JIT.
-    if jit_own(Path::new(&checkout), &pair, pkg).ok()? { return None; }
-    let mut errors = vec![format!("CI marks failing:{pkg}: the JIT could not build its tests")];
+    if jit_own(Path::new(checkout.as_str()), &pair, pkg).ok()? { return None; }
+    let mut errors = vec![format!("CI marks failing:{pkg}: Relax could not build its tests")];
     errors.extend(compile.into_iter().take(4));
     Some(errors)
 }
@@ -915,7 +972,7 @@ pub(crate) fn serve(home: &Path, line: &str, now: u64, event: &dyn Fn(&str, &Val
         for m in &list {
             out.push_str(&format!("{} {} {} {} ({} times, lane {}, pair {}, first {}, last {}): {}{}\n", m.id, if m.closed_ms == 0 { "open" } else { "closed" }, m.pkg, m.target, m.count, m.lane, m.pair.short(), m.first_ms, m.last_ms, m.error[0], if m.repro.is_empty() { String::new() } else { format!(" (repro: {})", m.repro) }));
         }
-        if list.is_empty() { out.push_str("no JIT misses\n"); }
+        if list.is_empty() { out.push_str("no Relax misses\n"); }
         return Ok(obj(vec![("text", s(&out)), ("misses", Value::Arr(list.iter().map(|m| m.value()).collect()))]).to_json());
     }
     let (verb, arg) = rest.split_once(' ').ok_or("jit misses [--all] | close <id>")?;
@@ -936,7 +993,7 @@ pub(crate) fn serve(home: &Path, line: &str, now: u64, event: &dyn Fn(&str, &Val
             (i, "recorded")
         }
         "close" => {
-            let i = entries.iter().position(|m| m.id == arg.trim()).ok_or_else(|| format!("no JIT miss {}", arg.trim()))?;
+            let i = entries.iter().position(|m| m.id == arg.trim()).ok_or_else(|| format!("no Relax miss {}", arg.trim()))?;
             entries[i].closed_ms = now;
             (i, "closed")
         }
@@ -1282,6 +1339,33 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(compile_errors(&format!("{log}{error}\n")), vec![error.to_string()], "a build error beside it still counts");
     }
 
+    /// A MakepadOS domain runs a package's harnesses and starts no process, so a selection says
+    /// which of its targets need one: those without the harness, the integration tests of a
+    /// package with programs, the examples it tests.
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn a_target_that_needs_a_process_is_named_with_its_reason() {
+        let t = crate::orch::ci::Tree::mem(vec![
+            ("Cargo.toml", "[workspace]\nmembers = [\"libs/*\"]\n"),
+            ("libs/plain/Cargo.toml", "[package]\nname = \"plain\"\n"),
+            ("libs/plain/src/lib.rs", ""),
+            ("libs/plain/tests/quick.rs", ""),
+            ("libs/tool/Cargo.toml", "[package]\nname = \"tool\"\n"),
+            ("libs/tool/src/lib.rs", ""),
+            ("libs/tool/src/main.rs", ""),
+            ("libs/tool/tests/cli.rs", ""),
+            ("libs/own/Cargo.toml", "[package]\nname = \"own\"\n[[test]]\nname = \"verdict\"\nharness = false\n[[test]]\nname = \"off\"\nharness = false\ntest = false\n[[example]]\nname = \"shown\"\ntest = true\n[[example]]\nname = \"idle\"\n"),
+            ("libs/own/src/lib.rs", ""),
+        ]);
+        let targets = |pkg: &str| super::package_of(&t, pkg).process.into_keys().collect::<Vec<_>>();
+        assert_eq!((targets("plain"), targets("tool"), targets("own")), (vec![], vec!["test:cli".to_string()], vec!["example:shown".to_string(), "test:verdict".to_string()]));
+        let selected = |line: &str| super::selected_targets(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(selected("--lib --bin tool --test cli --tests filter -- --lib"), ["lib", "bin:tool", "test:cli", "tests"], "what follows -- is the harness's");
+        let tool = super::package_of(&t, "tool");
+        assert_eq!(["", "--tests", "--test cli", "--lib", "--bin tool"].map(|l| tool.process_only(&selected(l)).is_some()), [true, true, true, false, false]);
+        assert_eq!(tool.process_only(&[]).as_deref(), Some("test:cli: cargo gives it the package's programs to start"));
+    }
+
     /// A package says why its tests need the lane's tree; one that says nothing runs in an
     /// overlay. devhub's own tests walk this checkout's history and run cargo tree on it, which
     /// an overlay lacks (11-07). It also names the test targets that run under cargo, and a run
@@ -1342,14 +1426,14 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // touched packages queued 36 leases for each `devhub test` of a lane (11-12)
         let many: Vec<(String, bool)> = (0..36).map(|i| (format!("p{i:02}"), i % 9 == 0)).collect();
         let runs = super::check_runs(&many);
-        assert_eq!(runs.len(), 2, "one JIT run and one cargo check: {runs:?}");
+        assert_eq!(runs.len(), 2, "one Relax run and one cargo check: {runs:?}");
         let (jit, cargo) = (&runs[0], &runs[1]);
         assert_eq!((jit.own, jit.packages.len(), jit.class.as_str()), (false, 32, "check:p01 +31"));
-        assert_eq!(crate::lease::loaders::cargo_run_args(&jit.cmd).map(|a| a.len()), Some(1 + 2 * 32), "the JIT's run of them all, as the box runs a JIT run");
+        assert_eq!(crate::lease::loaders::cargo_run_args(&jit.cmd).map(|a| a.len()), Some(1 + 2 * 32), "Relax's run of them all, as the box runs a Relax run");
         assert!(jit.alone.starts_with("makepad check -p p01 -p p02 "), "{}", jit.alone);
         assert_eq!((cargo.own, cargo.packages.join(" "), cargo.class.as_str()), (true, "p00 p09 p18 p27".to_string(), "native:check:p00 +3"));
         assert_eq!(cargo.cmd.join(" "), "cargo check --release --message-format short -p p00 -p p09 -p p18 -p p27");
-        assert!(crate::lease::native::builds(&cargo.cmd, &|_| None).is_empty(), "a cargo check builds nothing the JIT-first gate refuses");
+        assert!(crate::lease::native::builds(&cargo.cmd, &|_| None).is_empty(), "a cargo check builds nothing the Relax-first gate refuses");
         // one package keeps its own class; none touched, no run
         let one = super::check_runs(&[("a".to_string(), false)]);
         assert_eq!((one.len(), one[0].class.as_str(), one[0].alone.as_str()), (1, "check:a", "makepad check -p a"));
