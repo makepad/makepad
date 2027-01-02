@@ -10,6 +10,9 @@ license = "MIT OR Apache-2.0"
 # should link another of them, or a transport crate, to reach one.
 [dependencies]
 
+[package.metadata.makepad.native-tests]
+"test:reactor_allocations" = "counts heap allocations through its own global allocator, which Relax does not call"
+
 [lints.rust]
 # `cfg(relax)`: set when makepad run (Relax) compiles the crate; `cfg(makepad_profile_runtime)`: an
 # instrumented build (tools/run/host/build.sh gen) whose _exit writes the profile runtime's counts

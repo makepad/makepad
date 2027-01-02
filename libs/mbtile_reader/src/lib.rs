@@ -12,6 +12,8 @@
 //!
 //! Reference: <https://www.sqlite.org/fileformat.html>
 
+#![cfg_attr(relax, relax(hot))]
+
 use std::collections::HashMap;
 use std::path::Path;
 

@@ -35,11 +35,11 @@ pub struct FontFace {
     /// yet; inner `None` = attempted and unavailable (never retried).
     /// Invalidated when `set_variations` is called, since the CTFont carries
     /// the variation coordinates.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     cached_coretext_face: RefCell<Option<Option<super::coretext::CoreTextFace>>>,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod coretext_gate_tests {
     use super::*;
 
@@ -409,7 +409,7 @@ impl Clone for FontFace {
             cached_ttf_face: RefCell::new(None),
             shaper_instance: self.shaper_instance.clone(),
             cached_shape_plans: RefCell::new(Vec::new()),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             cached_coretext_face: RefCell::new(None),
         }
     }
@@ -454,7 +454,7 @@ impl FontFace {
             cached_ttf_face: RefCell::new(None),
             shaper_instance: None,
             cached_shape_plans: RefCell::new(Vec::new()),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             cached_coretext_face: RefCell::new(None),
         }
     }
@@ -487,7 +487,7 @@ impl FontFace {
             face.outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)?;
             builder.finish(units_per_em)
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let outline = outline.or_else(|| self.coretext_glyph_outline(glyph_id, units_per_em));
         outline
     }
@@ -553,7 +553,7 @@ impl FontFace {
         // Plans bake in the feature variations the old instance selected.
         self.cached_shape_plans.borrow_mut().clear();
         // The CoreText fallback carries variation coordinates on its CTFont.
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             *self.cached_coretext_face.borrow_mut() = None;
         }
@@ -562,7 +562,7 @@ impl FontFace {
     /// Whether ttf_parser can never outline this face while CoreText can: no
     /// `glyf`, `CFF` or `CFF2` table, and an `hvgl` table present. A bitmap
     /// face (`sbix` emoji) has none of the four and stays out.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn outlines_live_only_in_hvgl(&self) -> bool {
         self.with_ttf_parser_face(|face| {
             let tables = face.tables();
@@ -582,7 +582,7 @@ impl FontFace {
     /// from the same face bytes, so glyph IDs are consistent with the
     /// ttf_parser/harfrust view of this face; a failed attempt is remembered
     /// and never retried.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn coretext_glyph_outline(
         &self,
         glyph_id: u16,

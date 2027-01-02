@@ -534,6 +534,9 @@ impl AtlasPlane {
 #[derive(Debug)]
 pub struct MultiPlaneAllocator {
     planes: [RectPacker; 4],
+    /// The room free in all four planes. Kept as slots are taken: intersecting the planes' free
+    /// rectangles for each shared slot costs the square of their number.
+    common: RectPacker,
     plane_used_area: [usize; 4],
     round_robin_cursor: usize,
 }
@@ -542,6 +545,7 @@ impl MultiPlaneAllocator {
     pub fn new(size: Size<usize>) -> Self {
         Self {
             planes: std::array::from_fn(|_| RectPacker::new(size)),
+            common: RectPacker::new(size),
             plane_used_area: [0; 4],
             round_robin_cursor: 0,
         }
@@ -549,6 +553,7 @@ impl MultiPlaneAllocator {
 
     pub fn reset(&mut self, size: Size<usize>) {
         self.planes = std::array::from_fn(|_| RectPacker::new(size));
+        self.common = RectPacker::new(size);
         self.plane_used_area = [0; 4];
         self.round_robin_cursor = 0;
     }
@@ -558,8 +563,21 @@ impl MultiPlaneAllocator {
     /// not fit (the allocator then holds what fitted before it).
     pub fn rebuild(&mut self, size: Size<usize>, used: impl IntoIterator<Item = (Rect<usize>, Option<AtlasPlane>)>) -> bool {
         self.reset(size);
+        // Top to bottom, the free rectangles above the row being filled are final: set aside, they
+        // are not looked at again for every rectangle below them.
+        let mut used: Vec<_> = used.into_iter().collect();
+        used.sort_unstable_by_key(|(rect, _)| (rect.origin.y, rect.origin.x));
+        let mut settled: [Vec<Rect<usize>>; 5] = Default::default();
+        let mut row = 0;
         let mut all = true;
         for (rect, plane) in used {
+            if rect.origin.y > row {
+                row = rect.origin.y;
+                for (packer, settled) in self.planes.iter_mut().chain([&mut self.common]).zip(&mut settled) {
+                    packer.settle_above(row, settled);
+                }
+            }
+            self.common.subtract(rect);
             let area = rect.size.width.saturating_mul(rect.size.height);
             match plane {
                 Some(plane) => {
@@ -575,6 +593,9 @@ impl MultiPlaneAllocator {
                 }
             }
         }
+        for (packer, settled) in self.planes.iter_mut().chain([&mut self.common]).zip(&mut settled) {
+            packer.free_rects.append(settled);
+        }
         all
     }
 
@@ -586,6 +607,7 @@ impl MultiPlaneAllocator {
         let (plane, rect) = order.into_iter().find_map(|plane| {
             self.planes[plane].allocate(size).map(|rect| (plane, rect))
         })?;
+        self.common.subtract(rect);
         let area = size.width.saturating_mul(size.height);
         self.plane_used_area[plane] = self.plane_used_area[plane].saturating_add(area);
         self.round_robin_cursor = (plane + 1) & 3;
@@ -596,35 +618,9 @@ impl MultiPlaneAllocator {
     }
 
     pub fn allocate_shared_slot(&mut self, size: Size<usize>) -> Option<Rect<usize>> {
-        if size.width == 0 || size.height == 0 {
-            return None;
-        }
-        let mut candidates = self.planes[0].free_rects().to_vec();
-        for plane in 1..4 {
-            let mut next = Vec::new();
-            for a in candidates.iter().copied() {
-                for b in self.planes[plane].free_rects().iter().copied() {
-                    let Some(common) = rect_intersection(a, b) else {
-                        continue;
-                    };
-                    if common.size.width >= size.width && common.size.height >= size.height {
-                        next.push(common);
-                    }
-                }
-            }
-            prune_contained_rects(&mut next);
-            if next.is_empty() {
-                return None;
-            }
-            candidates = next;
-        }
-
-        let origin = choose_best_fit_origin(&candidates, size)?;
-        let placed = Rect::new(origin, size);
+        let placed = self.common.allocate(size)?;
         for plane in &mut self.planes {
-            if !plane.reserve(placed) {
-                return None;
-            }
+            plane.subtract(placed);
         }
         let area = size.width.saturating_mul(size.height);
         for used in &mut self.plane_used_area {
@@ -646,10 +642,6 @@ impl RectPacker {
             size,
             free_rects: vec![Rect::from(size)],
         }
-    }
-
-    fn free_rects(&self) -> &[Rect<usize>] {
-        &self.free_rects
     }
 
     fn allocate(&mut self, size: Size<usize>) -> Option<Rect<usize>> {
@@ -681,7 +673,17 @@ impl RectPacker {
         true
     }
 
-    /// Remove a rectangle already known to fit.
+    /// Moves the free rectangles that end above `row` to `settled`. Cutting a rectangle at `row` or
+    /// below changes none of them, nor leaves a piece inside one: such a piece reaches `row`.
+    fn settle_above(&mut self, row: usize, settled: &mut Vec<Rect<usize>>) {
+        self.free_rects.retain(|free| {
+            let above = free.max().y < row;
+            if above { settled.push(*free); }
+            !above
+        });
+    }
+
+    /// Removes a rectangle, of which part may be taken already.
     fn subtract(&mut self, used: Rect<usize>) {
         // No free rect is inside another, so none of the ones `used` misses can be inside a piece
         // cut from one it hits: only the pieces need pruning, which keeps a big atlas's rebuild fast.
@@ -755,22 +757,6 @@ fn prune_contained_rects(rects: &mut Vec<Rect<usize>>) {
             i += 1;
         }
     }
-}
-
-fn rect_intersection(a: Rect<usize>, b: Rect<usize>) -> Option<Rect<usize>> {
-    let min_x = a.origin.x.max(b.origin.x);
-    let min_y = a.origin.y.max(b.origin.y);
-    let a_max = a.max();
-    let b_max = b.max();
-    let max_x = a_max.x.min(b_max.x);
-    let max_y = a_max.y.min(b_max.y);
-    if max_x <= min_x || max_y <= min_y {
-        return None;
-    }
-    Some(Rect::new(
-        Point::new(min_x, min_y),
-        Size::new(max_x - min_x, max_y - min_y),
-    ))
 }
 
 fn rects_intersect(a: Rect<usize>, b: Rect<usize>) -> bool {
@@ -879,7 +865,7 @@ mod tests {
             assert!(packer.reserve(used));
             assert!(!packer.reserve(used));
             taken.push(used);
-            let free = packer.free_rects();
+            let free = &packer.free_rects;
             for (i, a) in free.iter().enumerate() {
                 assert!(free.iter().enumerate().all(|(j, b)| i == j || !b.contains_rect(*a)));
             }
@@ -895,6 +881,70 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Shared slots come from exactly the room free in all four planes, however it came about:
+    /// slot by slot, or rebuilt from the slots an eviction left.
+    #[test]
+    fn shared_slots_use_exactly_the_room_all_planes_have() {
+        use super::{AtlasPlane, MultiPlaneAllocator, Rect};
+        fn check_free(atlas: &MultiPlaneAllocator, used: &[(Rect<usize>, Option<AtlasPlane>)], size: Size<usize>) {
+            let sorted = |rects: &[Rect<usize>]| {
+                let mut rects: Vec<_> = rects.iter().map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height)).collect();
+                rects.sort_unstable();
+                rects
+            };
+            let taken = |packer: usize| {
+                let mut cells = vec![false; size.width * size.height];
+                for (r, plane) in used.iter().filter(|(_, p)| packer == 4 || p.is_none_or(|p| p.index() as usize == packer)) {
+                    for y in r.origin.y..r.max().y {
+                        for x in r.origin.x..r.max().x {
+                            assert!(packer == 4 || !cells[y * size.width + x], "{r:?} in {plane:?} overlaps");
+                            cells[y * size.width + x] = true;
+                        }
+                    }
+                }
+                cells
+            };
+            for (i, packer) in atlas.planes.iter().chain([&atlas.common]).enumerate() {
+                let cells = taken(i);
+                let clear = |x0: usize, y0: usize, x1: usize, y1: usize| (y0..y1).all(|y| cells[y * size.width + x0..y * size.width + x1].iter().all(|c| !c));
+                // Every free rectangle that no side can move out of.
+                let mut maximal = Vec::new();
+                for (x0, y0) in (0..size.height).flat_map(|y| (0..size.width).map(move |x| (x, y))) {
+                    for x1 in x0 + 1..=size.width {
+                        if !clear(x0, y0, x1, y0 + 1) { break; }
+                        let y1 = (y0 + 1..=size.height).take_while(|&y1| clear(x0, y1 - 1, x1, y1)).last().unwrap();
+                        if !(x0 > 0 && clear(x0 - 1, y0, x0, y1) || x1 < size.width && clear(x1, y0, x1 + 1, y1) || y0 > 0 && clear(x0, y0 - 1, x1, y0)) {
+                            maximal.push(Rect::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0)));
+                        }
+                    }
+                }
+                assert_eq!(sorted(&packer.free_rects), sorted(&maximal), "packer {i}");
+            }
+        }
+        let size = Size::new(24, 20);
+        let mut atlas = MultiPlaneAllocator::new(size);
+        let mut used = Vec::new();
+        let mut seed = 1u32;
+        let mut upto = |n: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) % n };
+        for round in 0..8 {
+            loop {
+                let want = Size::new(2 + upto(5) as usize, 2 + upto(4) as usize);
+                if upto(4) == 0 {
+                    let Some(rect) = atlas.allocate_shared_slot(want) else { break };
+                    used.push((rect, None));
+                } else {
+                    let Some(slot) = atlas.allocate_sdf_slot(want) else { break };
+                    used.push((slot.rect, Some(slot.plane)));
+                }
+            }
+            assert!(used.len() > 20, "round {round} fills the atlas");
+            check_free(&atlas, &used, size);
+            used.retain(|_| upto(3) != 0);
+            assert!(atlas.rebuild(size, used.iter().rev().copied()));
+            check_free(&atlas, &used, size);
         }
     }
 

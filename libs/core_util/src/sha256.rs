@@ -91,36 +91,24 @@ impl Sha256 {
         out
     }
 
-    /// Dispatch a run of complete blocks to the hardware kernel when
-    /// this process has confirmed (once, at first use — see [`hw::verified`])
-    /// that this CPU both claims the relevant crypto extension AND produces
-    /// byte-identical output to the software path below on a known vector.
-    /// Anything else (feature absent, self-check failed, an architecture
-    /// with no kernel here) runs the software path, which is the permanent
-    /// fallback and the oracle every hardware kernel is checked against.
+    /// Run complete blocks through the fastest kernel this CPU has
+    /// ([`hw::kernel`]): one that this process has checked against the
+    /// software path below, which is the permanent fallback and the oracle.
     fn compress(&mut self, blocks: &[[u8; 64]]) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            if hw::verified() {
-                // SAFETY: `verified()` only returns true after confirming
-                // (this process, this call) that `is_aarch64_feature_detected!("sha2")`
-                // is true, which is exactly what this kernel requires.
-                unsafe { hw::aarch64::compress(&mut self.h, blocks) };
-                return;
+        match hw::kernel() {
+            hw::Kernel::Software => {
+                for chunk in blocks {
+                    Self::compress_sw(&mut self.h, chunk);
+                }
             }
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if hw::verified() {
-                // SAFETY: `verified()` only returns true after confirming
-                // sha, ssse3 and sse4.1 are present, which is exactly
-                // what this kernel requires (sse2 is x86_64 baseline).
-                unsafe { hw::x86_64::compress(&mut self.h, blocks) };
-                return;
-            }
-        }
-        for chunk in blocks {
-            Self::compress_sw(&mut self.h, chunk);
+            // SAFETY: `kernel()` names a kernel only after detecting every
+            // CPU feature that kernel is compiled for.
+            #[cfg(target_arch = "aarch64")]
+            hw::Kernel::Sha2 => unsafe { hw::aarch64::compress(&mut self.h, blocks) },
+            #[cfg(target_arch = "x86_64")]
+            hw::Kernel::ShaNi => unsafe { hw::x86_64::compress(&mut self.h, blocks) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            hw::Kernel::Avx2 => unsafe { hw::avx2::compress(&mut self.h, blocks) },
         }
     }
 
@@ -175,21 +163,74 @@ impl Sha256 {
 }
 
 /// Keep the running hash in registers across blocks. Each kernel must
-/// agree with the portable block compressor and pass a known vector
-/// before it can process any caller data.
+/// agree with the portable block compressor before it can process any
+/// caller data.
 mod hw {
-    /// True once this process has confirmed, for the current CPU, that a
-    /// hardware kernel exists here AND agrees byte-for-byte with the
-    /// software path on a known vector. Computed once and cached: a
-    /// negative result (feature absent, or — belt and braces — a kernel
-    /// that somehow does not match the software oracle) permanently
-    /// disables hardware use for this process; it never turns the
-    /// software fallback into a correctness risk, only a speed one.
-    /// An architecture without a kernel has no caller outside the tests.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
-    pub fn verified() -> bool {
-        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *OK.get_or_init(check)
+    /// The block compressors a process can choose from.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Kernel {
+        Software,
+        #[cfg(target_arch = "aarch64")]
+        Sha2,
+        #[cfg(target_arch = "x86_64")]
+        ShaNi,
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        Avx2,
+    }
+
+    /// The fastest kernel that this CPU supports AND that agrees with the
+    /// software path on known input. Computed once: a kernel that is absent
+    /// or disagrees stays unused for this process, which costs speed, never
+    /// a wrong digest.
+    pub fn kernel() -> Kernel {
+        static KERNEL: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+        *KERNEL.get_or_init(detect)
+    }
+
+    fn detect() -> Kernel {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the kernels run only where their feature was detected.
+        if has_sha2()
+            && agrees(|h, b| unsafe { aarch64::compress(h, b) })
+            && agrees_batch(|h, b| unsafe { aarch64::compress_x2(h, b) })
+        {
+            return Kernel::Sha2;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: as above.
+            if has_sha_ni() && agrees(|h, b| unsafe { x86_64::compress(h, b) }) {
+                return Kernel::ShaNi;
+            }
+            #[cfg(target_feature = "avx2")]
+            // SAFETY: as above.
+            if has_avx2()
+                && agrees(|h, b| unsafe { avx2::compress(h, b) })
+                && agrees_batch(|h, b| unsafe { avx2::compress_x8(h, b) })
+            {
+                return Kernel::Avx2;
+            }
+        }
+        Kernel::Software
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn has_sha2() -> bool {
+        std::arch::is_aarch64_feature_detected!("sha2")
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn has_sha_ni() -> bool {
+        std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("ssse3")
+            && std::is_x86_feature_detected!("sse4.1")
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub fn has_avx2() -> bool {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2")
     }
 
     /// SHA-256("abc") padded into its one 64-byte block, and the FIPS
@@ -211,30 +252,33 @@ mod hw {
         0xf20015ad,
     ];
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
-    fn check() -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("sha2") {
-                let mut h = super::H0;
-                // SAFETY: feature presence just confirmed above.
-                unsafe { aarch64::compress(&mut h, &[ABC_BLOCK]) };
-                return h == ABC_DIGEST;
-            }
+    /// The published vector, then a run long enough to chain blocks.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn agrees(kernel: impl Fn(&mut [u32; 8], &[[u8; 64]])) -> bool {
+        let mut abc = super::H0;
+        kernel(&mut abc, &[ABC_BLOCK]);
+        let run = lane_blocks(0);
+        let (mut got, mut want) = (super::H0, super::H0);
+        kernel(&mut got, &run);
+        run.iter().for_each(|b| super::Sha256::compress_sw(&mut want, b));
+        abc == ABC_DIGEST && got == want
+    }
+
+    /// Every lane gets its own input, so a lane swap shows.
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2")))]
+    fn agrees_batch<const N: usize>(kernel: impl Fn(&mut [[u32; 8]; N], [&[[u8; 64]]; N])) -> bool {
+        let runs: [_; N] = std::array::from_fn(|lane| lane_blocks(lane as u8));
+        let (mut got, mut want) = ([super::H0; N], [super::H0; N]);
+        kernel(&mut got, std::array::from_fn(|lane| &runs[lane][..]));
+        for (h, run) in want.iter_mut().zip(&runs) {
+            run.iter().for_each(|b| super::Sha256::compress_sw(h, b));
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("sha")
-                && std::is_x86_feature_detected!("ssse3")
-                && std::is_x86_feature_detected!("sse4.1")
-            {
-                let mut h = super::H0;
-                // SAFETY: feature presence just confirmed above.
-                unsafe { x86_64::compress(&mut h, &[ABC_BLOCK]) };
-                return h == ABC_DIGEST;
-            }
-        }
-        false
+        got == want
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn lane_blocks(lane: u8) -> [[u8; 64]; 3] {
+        std::array::from_fn(|b| std::array::from_fn(|i| (i as u8 ^ lane).wrapping_mul(167).wrapping_add(b as u8 * 59)))
     }
 
     /// Each pair of SHA2 instructions advances both halves of the state
@@ -275,6 +319,51 @@ mod hw {
             }
             vst1q_u32(h.as_mut_ptr(), abcd);
             vst1q_u32(h.as_mut_ptr().add(4), efgh);
+        }
+
+        /// [`compress`] over two messages at once, up to the shorter one's
+        /// end. A round waits for the one before it, so a second message
+        /// runs in cycles the first leaves idle.
+        #[target_feature(enable = "sha2")]
+        pub unsafe fn compress_x2(h: &mut [[u32; 8]; 2], blocks: [&[[u8; 64]]; 2]) {
+            // SAFETY: as in `compress`, for each of the two states and inputs.
+            let load = |p: *const u32| (vld1q_u32(p), vld1q_u32(p.add(4)));
+            let (mut abcd0, mut efgh0) = load(h[0].as_ptr());
+            let (mut abcd1, mut efgh1) = load(h[1].as_ptr());
+            for (first, second) in blocks[0].iter().zip(blocks[1]) {
+                let read = |ptr| {
+                    let bytes = vld1q_u8(ptr);
+                    #[cfg(target_endian = "little")]
+                    let bytes = vrev32q_u8(bytes);
+                    vreinterpretq_u32_u8(bytes)
+                };
+                let words = |p: *const u8| (read(p), read(p.add(16)), read(p.add(32)), read(p.add(48)));
+                let (mut a0, mut b0, mut c0, mut d0) = words(first.as_ptr());
+                let (mut a1, mut b1, mut c1, mut d1) = words(second.as_ptr());
+                let saved = (abcd0, efgh0, abcd1, efgh1);
+                for i in 0..16 {
+                    let k = vld1q_u32(super::super::K.as_ptr().add(4 * i));
+                    let (wk0, wk1) = (vaddq_u32(a0, k), vaddq_u32(a1, k));
+                    let (prev0, prev1) = (abcd0, abcd1);
+                    abcd0 = vsha256hq_u32(abcd0, efgh0, wk0);
+                    abcd1 = vsha256hq_u32(abcd1, efgh1, wk1);
+                    efgh0 = vsha256h2q_u32(efgh0, prev0, wk0);
+                    efgh1 = vsha256h2q_u32(efgh1, prev1, wk1);
+                    let (next0, next1) = if i < 12 {
+                        (vsha256su1q_u32(vsha256su0q_u32(a0, b0), c0, d0), vsha256su1q_u32(vsha256su0q_u32(a1, b1), c1, d1))
+                    } else { (a0, a1) };
+                    (a0, b0, c0, d0) = (b0, c0, d0, next0);
+                    (a1, b1, c1, d1) = (b1, c1, d1, next1);
+                }
+                abcd0 = vaddq_u32(abcd0, saved.0);
+                efgh0 = vaddq_u32(efgh0, saved.1);
+                abcd1 = vaddq_u32(abcd1, saved.2);
+                efgh1 = vaddq_u32(efgh1, saved.3);
+            }
+            vst1q_u32(h[0].as_mut_ptr(), abcd0);
+            vst1q_u32(h[0].as_mut_ptr().add(4), efgh0);
+            vst1q_u32(h[1].as_mut_ptr(), abcd1);
+            vst1q_u32(h[1].as_mut_ptr().add(4), efgh1);
         }
     }
 
@@ -324,6 +413,198 @@ mod hw {
             _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xF0));
             _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8(dchg, feba, 8));
         }
+    }
+
+    /// For x86-64 CPUs without the SHA instructions. Only in builds that target
+    /// AVX2: MakepadOS's image may hold no AVX instruction at all.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub mod avx2 {
+        use core::arch::x86_64::*;
+
+        /// Expand the message schedules of two consecutive blocks together,
+        /// one per 128-bit half, then run each block's rounds on them.
+        #[target_feature(enable = "avx2,bmi1,bmi2")]
+        pub unsafe fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+            // SAFETY: each block has four complete 128-bit vectors, K has
+            // sixteen, and the schedule buffers hold sixteen each.
+            let swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+            for pair in blocks.chunks(2) {
+                // The last block of an odd run fills both halves.
+                let (p, q) = (pair[0].as_ptr().cast::<__m128i>(), pair[pair.len() - 1].as_ptr().cast::<__m128i>());
+                let read = |i| _mm256_shuffle_epi8(_mm256_loadu2_m128i(q.add(i), p.add(i)), swap);
+                let (mut a, mut b, mut c, mut d) = (read(0), read(1), read(2), read(3));
+                let mut wk = [[0u32; 64]; 2];
+                let [first, second] = &mut wk;
+                for i in 0..16 {
+                    let k = _mm256_broadcastsi128_si256(_mm_loadu_si128(super::super::K.as_ptr().add(4 * i).cast()));
+                    let sum = _mm256_add_epi32(a, k);
+                    _mm256_storeu2_m128i(second.as_mut_ptr().add(4 * i).cast(), first.as_mut_ptr().add(4 * i).cast(), sum);
+                    let next = if i < 12 {
+                        let t15 = _mm256_alignr_epi8(b, a, 4);
+                        let t7 = _mm256_alignr_epi8(d, c, 4);
+                        let base = _mm256_add_epi32(_mm256_add_epi32(a, t7), sigma0(t15));
+                        // σ1 of W[t-2]: the first two new words take it from
+                        // `d`, the last two from the first two.
+                        let half = _mm256_add_epi32(base, sigma1(_mm256_srli_si256::<8>(d)));
+                        _mm256_add_epi32(half, sigma1(_mm256_slli_si256::<8>(half)))
+                    } else { a };
+                    (a, b, c, d) = (b, c, d, next);
+                }
+                for wk in &wk[..pair.len()] {
+                    rounds(h, wk);
+                }
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,bmi1,bmi2")]
+        fn rounds(h: &mut [u32; 8], wk: &[u32; 64]) {
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+            for &wk in wk {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                // The two halves of ch share no set bit, so they add.
+                let t1 = hh.wrapping_add(wk).wrapping_add(s1).wrapping_add(e & f).wrapping_add(!e & g);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                (hh, g, f, e) = (g, f, e, d.wrapping_add(t1));
+                (d, c, b, a) = (c, b, a, t1.wrapping_add(s0).wrapping_add(maj));
+            }
+            for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *x = x.wrapping_add(y);
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn ror<const R: i32, const L: i32>(x: __m256i) -> __m256i {
+            const { assert!(R + L == 32) };
+            _mm256_or_si256(_mm256_srli_epi32::<R>(x), _mm256_slli_epi32::<L>(x))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn xor3(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
+            _mm256_xor_si256(_mm256_xor_si256(a, b), c)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn sigma0(x: __m256i) -> __m256i {
+            xor3(ror::<7, 25>(x), ror::<18, 14>(x), _mm256_srli_epi32::<3>(x))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn sigma1(x: __m256i) -> __m256i {
+            xor3(ror::<17, 15>(x), ror::<19, 13>(x), _mm256_srli_epi32::<10>(x))
+        }
+
+        /// Eight messages at once, up to the shortest one's end: vector `i`
+        /// of the state and of the schedule holds word `i` of every message.
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn compress_x8(h: &mut [[u32; 8]; 8], blocks: [&[[u8; 64]]; 8]) {
+            // SAFETY: each state is one complete vector and each block two.
+            let swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+            let load = |p: *const u32| _mm256_loadu_si256(p.cast());
+            let add = |a, b| _mm256_add_epi32(a, b);
+            let mut state = transpose([
+                load(h[0].as_ptr()), load(h[1].as_ptr()), load(h[2].as_ptr()), load(h[3].as_ptr()),
+                load(h[4].as_ptr()), load(h[5].as_ptr()), load(h[6].as_ptr()), load(h[7].as_ptr()),
+            ]);
+            let count = blocks.iter().map(|b| b.len()).min().unwrap_or(0);
+            for at in 0..count {
+                let read = |lane: usize, half: usize| _mm256_shuffle_epi8(load(blocks[lane][at].as_ptr().add(32 * half).cast()), swap);
+                let words = |half| transpose([
+                    read(0, half), read(1, half), read(2, half), read(3, half),
+                    read(4, half), read(5, half), read(6, half), read(7, half),
+                ]);
+                let mut w = [_mm256_setzero_si256(); 16];
+                w[..8].copy_from_slice(&words(0));
+                w[8..].copy_from_slice(&words(1));
+                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = state;
+                for i in 0..64 {
+                    // The schedule is a ring: W[t] replaces W[t-16].
+                    if i >= 16 {
+                        let near = add(sigma1(w[(i - 2) & 15]), w[(i - 7) & 15]);
+                        w[i & 15] = add(add(w[i & 15], sigma0(w[(i - 15) & 15])), near);
+                    }
+                    let s1 = xor3(ror::<6, 26>(e), ror::<11, 21>(e), ror::<25, 7>(e));
+                    let ch = _mm256_xor_si256(g, _mm256_and_si256(e, _mm256_xor_si256(f, g)));
+                    let wk = add(w[i & 15], _mm256_set1_epi32(super::super::K[i] as i32));
+                    let t1 = add(add(hh, wk), add(s1, ch));
+                    let s0 = xor3(ror::<2, 30>(a), ror::<13, 19>(a), ror::<22, 10>(a));
+                    let maj = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, _mm256_or_si256(a, b)));
+                    (hh, g, f, e) = (g, f, e, add(d, t1));
+                    (d, c, b, a) = (c, b, a, add(t1, add(s0, maj)));
+                }
+                for (x, y) in state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                    *x = add(*x, y);
+                }
+            }
+            for (h, lane) in h.iter_mut().zip(transpose(state)) {
+                _mm256_storeu_si256(h.as_mut_ptr().cast(), lane);
+            }
+        }
+
+        /// Rows to columns, eight by eight words.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn transpose(r: [__m256i; 8]) -> [__m256i; 8] {
+            let quad = |a, b, c, d| {
+                let (ab_lo, ab_hi) = (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+                let (cd_lo, cd_hi) = (_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+                [
+                    _mm256_unpacklo_epi64(ab_lo, cd_lo), _mm256_unpackhi_epi64(ab_lo, cd_lo),
+                    _mm256_unpacklo_epi64(ab_hi, cd_hi), _mm256_unpackhi_epi64(ab_hi, cd_hi),
+                ]
+            };
+            let (x, y) = (quad(r[0], r[1], r[2], r[3]), quad(r[4], r[5], r[6], r[7]));
+            let lo = |i: usize| _mm256_permute2x128_si256::<0x20>(x[i], y[i]);
+            let hi = |i: usize| _mm256_permute2x128_si256::<0x31>(x[i], y[i]);
+            [lo(0), lo(1), lo(2), lo(3), hi(0), hi(1), hi(2), hi(3)]
+        }
+    }
+}
+
+/// The digests of independent messages, in order. The CPUs with a kernel that
+/// hashes several messages side by side gain most when neighbours are of about
+/// equal length, such as the 64 KiB blocks of one file.
+pub fn sha256_batch(messages: &[&[u8]]) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(messages.len());
+    match hw::kernel() {
+        // SAFETY: `kernel()` detected every feature these kernels need.
+        #[cfg(target_arch = "aarch64")]
+        hw::Kernel::Sha2 => {
+            for group in messages.chunks(2) {
+                hash_group(group, 2, |h, b| unsafe { hw::aarch64::compress_x2(h, b) }, &mut out);
+            }
+        }
+        // SAFETY: as above.
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        hw::Kernel::Avx2 => {
+            for group in messages.chunks(8) {
+                hash_group(group, 3, |h, b| unsafe { hw::avx2::compress_x8(h, b) }, &mut out);
+            }
+        }
+        _ => out.extend(messages.iter().map(|m| sha256(m))),
+    }
+    out
+}
+
+/// Hash up to `N` messages: the blocks they all have side by side, and what is
+/// left of each on its own. Idle lanes repeat the first message; a group of
+/// fewer than `worth` is faster one by one.
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2")))]
+fn hash_group<const N: usize>(group: &[&[u8]], worth: usize, kernel: impl Fn(&mut [[u32; 8]; N], [&[[u8; 64]]; N]), out: &mut Vec<[u8; 32]>) {
+    let shared = if group.len() < worth { 0 } else { group.iter().map(|m| m.len() / 64).min().unwrap_or(0) };
+    let mut states = [H0; N];
+    if shared > 0 {
+        kernel(&mut states, std::array::from_fn(|lane| &group.get(lane).unwrap_or(&group[0]).as_chunks::<64>().0[..shared]));
+    }
+    for (message, h) in group.iter().zip(states) {
+        let mut rest = Sha256 { h, total_len: 64 * shared as u64, ..Sha256::new() };
+        rest.update(&message[64 * shared..]);
+        out.push(rest.finalize());
     }
 }
 
@@ -380,7 +661,7 @@ mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         // The bulk kernels must accept unaligned, multi-block input.
         let data = &data[1..];
-        let expected = hash_with(data, Sha256::compress_sw);
+        let expected = hash_with(data, software);
         assert_eq!(sha256(data), expected);
         for split in [1usize, 7, 63, 64, 65, 4096, 99_999] {
             let mut h = Sha256::new();
@@ -391,33 +672,28 @@ mod tests {
         }
     }
 
+    type Compress = fn(&mut [u32; 8], &[[u8; 64]]);
+
+    fn software(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        blocks.iter().for_each(|b| Sha256::compress_sw(h, b));
+    }
+
     /// Hash `data` end to end using ONLY `kernel` as the block compressor —
     /// the same block-splitting and FIPS 180-4 padding [`Sha256::update`] /
-    /// [`Sha256::finalize`] use, just parameterized so this test can force
+    /// [`Sha256::finalize`] use, just parameterized so a test can force
     /// a SPECIFIC kernel (software, or one architecture's hardware one)
     /// regardless of what `Sha256::compress`'s runtime dispatch would pick.
-    fn hash_with(data: &[u8], kernel: fn(&mut [u32; 8], &[u8; 64])) -> [u8; 32] {
+    fn hash_with(data: &[u8], kernel: Compress) -> [u8; 32] {
         let mut h = H0;
-        let mut chunks = data.chunks_exact(64);
-        for chunk in &mut chunks {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            kernel(&mut h, &block);
-        }
-        let rest = chunks.remainder();
+        let (blocks, rest) = data.as_chunks::<64>();
+        kernel(&mut h, blocks);
         let bit_len = (data.len() as u64).wrapping_mul(8);
         let mut tail = [0u8; 128];
         tail[..rest.len()].copy_from_slice(rest);
         tail[rest.len()] = 0x80;
         let tail_len = if rest.len() < 56 { 64 } else { 128 };
         tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-        let mut block = [0u8; 64];
-        block.copy_from_slice(&tail[..64]);
-        kernel(&mut h, &block);
-        if tail_len == 128 {
-            block.copy_from_slice(&tail[64..]);
-            kernel(&mut h, &block);
-        }
+        kernel(&mut h, tail[..tail_len].as_chunks::<64>().0);
         let mut out = [0u8; 32];
         for (i, v) in h.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
@@ -432,74 +708,81 @@ mod tests {
         (i as u32).wrapping_mul(2_654_435_761).wrapping_add(i as u32 >> 3) as u8
     }
 
-    fn check_hardware_kernel_against_software(hw_kernel: fn(&mut [u32; 8], &[u8; 64])) {
-        // Every length 0..=4096 covers every partial-block / padding-
-        // boundary shape a real stream can produce, one byte at a time —
-        // including the 55/56/64/119/120/128-byte edges finalize() special-
-        // cases (one padded block vs two).
-        for len in 0..=4096usize {
-            let data: Vec<u8> = (0..len).map(fuzz_byte).collect();
-            assert_eq!(
-                hash_with(&data, Sha256::compress_sw),
-                hash_with(&data, hw_kernel),
-                "len {len}"
-            );
-        }
-        // Multi-MB buffers: many blocks back to back, not just the boundary
-        // shapes above.
-        for len in [1_000_003usize, 4_194_304, 8_388_611] {
-            let data: Vec<u8> = (0..len).map(fuzz_byte).collect();
-            assert_eq!(
-                hash_with(&data, Sha256::compress_sw),
-                hash_with(&data, hw_kernel),
-                "len {len}"
-            );
-        }
-    }
-
-    /// The hardware kernel for this architecture (if any) must be
-    /// BYTE-IDENTICAL to the software oracle across every block-boundary
-    /// shape and well past it — this is what makes shipping the `unsafe`
-    /// intrinsic kernels in this file safe: [`hw::verified`] runs a version
-    /// of this same check (one fixed vector) before `Sha256::compress` is
-    /// ever allowed to use hardware on real data, so a kernel that fails
-    /// here would also refuse itself at runtime rather than silently
-    /// producing a wrong digest.
-    #[test]
-    fn hardware_matches_software_oracle() {
+    /// Every single-stream kernel this CPU can run, chosen by dispatch or not.
+    fn kernels() -> Vec<(&'static str, Compress)> {
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let all = Vec::new();
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let mut all: Vec<(&'static str, Compress)> = Vec::new();
+        // SAFETY: each kernel is listed only where its features were detected.
         #[cfg(target_arch = "aarch64")]
-        {
-            if !std::arch::is_aarch64_feature_detected!("sha2") {
-                return;
-            }
-            assert!(
-                hw::verified(),
-                "aarch64 sha2 detected but the hardware self-check refused it — \
-                 compress() will never use hardware on this run"
-            );
-            check_hardware_kernel_against_software(|h, c| unsafe { hw::aarch64::compress(h, core::slice::from_ref(c)) });
-            return;
+        if hw::has_sha2() {
+            all.push(("sha2", |h, b| unsafe { hw::aarch64::compress(h, b) }));
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if !(std::is_x86_feature_detected!("sha")
-                && std::is_x86_feature_detected!("ssse3")
-                && std::is_x86_feature_detected!("sse4.1"))
-            {
-                return;
+            if hw::has_sha_ni() {
+                all.push(("sha-ni", |h, b| unsafe { hw::x86_64::compress(h, b) }));
             }
-            assert!(
-                hw::verified(),
-                "x86_64 sha detected but the hardware self-check refused it — \
-                 compress() will never use hardware on this run"
-            );
-            check_hardware_kernel_against_software(|h, c| unsafe { hw::x86_64::compress(h, core::slice::from_ref(c)) });
-            return;
+            #[cfg(target_feature = "avx2")]
+            if hw::has_avx2() {
+                all.push(("avx2", |h, b| unsafe { hw::avx2::compress(h, b) }));
+            }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            // No hardware kernel exists for this architecture; the software
-            // path is the only one and there is nothing to compare it to.
+        all
+    }
+
+    /// Every hardware kernel must be BYTE-IDENTICAL to the software oracle
+    /// across every block-boundary shape and well past it.
+    #[test]
+    fn hardware_matches_software_oracle() {
+        let kernels = kernels();
+        // A kernel that fails its self-check would leave dispatch on software.
+        assert_eq!(hw::kernel() == hw::Kernel::Software, kernels.is_empty());
+        // Every length 0..=4096 covers every partial-block / padding-
+        // boundary shape a real stream can produce, one byte at a time —
+        // including the 55/56/64/119/120/128-byte edges finalize() special-
+        // cases (one padded block vs two). Then many blocks back to back.
+        // The start walks over every alignment of a vector.
+        let data: Vec<u8> = (0..8_388_611 + 32).map(fuzz_byte).collect();
+        for len in (0..=4096usize).chain([65_536, 1_000_003, 4_194_304, 8_388_611]) {
+            let data = &data[len % 32..][..len];
+            let expected = hash_with(data, software);
+            assert_eq!(sha256(data), expected, "len {len}");
+            for (name, kernel) in &kernels {
+                assert_eq!(hash_with(data, *kernel), expected, "{name} len {len}");
+            }
+        }
+    }
+
+    /// Lanes of different content, alignment and length, with idle ones, on
+    /// every multi-message kernel this CPU can run.
+    #[test]
+    fn batches_match_single_messages() {
+        let data: Vec<u8> = (0..200_000).map(fuzz_byte).collect();
+        let mut sets: Vec<Vec<&[u8]>> = Vec::new();
+        for len in (0..=260usize).chain([65_536]) {
+            sets.push((0..9).map(|lane| &data[lane * 131..][..len]).collect());
+        }
+        for count in 0..=17usize {
+            sets.push((0..count).map(|lane| &data[lane * 77..][..1_000 + lane * 61]).collect());
+        }
+        for set in &sets {
+            let expected: Vec<_> = set.iter().map(|m| hash_with(m, software)).collect();
+            assert_eq!(sha256_batch(set), expected);
+            // SAFETY: each kernel runs only where its features were detected.
+            #[cfg(target_arch = "aarch64")]
+            if hw::has_sha2() {
+                let mut got = Vec::new();
+                set.chunks(2).for_each(|g| hash_group(g, 1, |h, b| unsafe { hw::aarch64::compress_x2(h, b) }, &mut got));
+                assert_eq!(got, expected);
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if hw::has_avx2() {
+                let mut got = Vec::new();
+                set.chunks(8).for_each(|g| hash_group(g, 1, |h, b| unsafe { hw::avx2::compress_x8(h, b) }, &mut got));
+                assert_eq!(got, expected);
+            }
         }
     }
 }

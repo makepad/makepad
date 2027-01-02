@@ -113,7 +113,7 @@ pub enum MseParseEvent {
 
 #[derive(Clone, Copy, Debug)]
 enum SampleOffset {
-    /// Offset relative to the start of the `moof` box header (converted via `moof_size + mdat_hdr`).
+    /// Offset relative to the start of the `moof` box header (converted via `span + mdat_hdr`).
     FromMoof(i64),
     /// Offset directly inside the `mdat` payload.
     FromMdatPayload(u64),
@@ -134,7 +134,8 @@ struct PendingSampleMeta {
 
 #[derive(Clone, Debug)]
 struct PendingMoof {
-    moof_size: u64,
+    /// Bytes from the start of the `moof` to the box after it, and past any that is not the `mdat`.
+    span: u64,
     samples: Vec<PendingSampleMeta>,
     end_dts: Vec<(u32, u64)>,
 }
@@ -268,6 +269,7 @@ fn handle_top_box(
             events.push(MseParseEvent::InitSegment(init));
         }
         b"sidx" => {
+            pass_box(pending_moof, total_size)?;
             let (earliest_pts_ns, entries) = parse_sidx(payload)?;
             events.push(MseParseEvent::Sidx {
                 earliest_pts_ns,
@@ -291,7 +293,15 @@ fn handle_top_box(
             }
         }
         // Standard MSE non-sample boxes (`ftyp`, `styp`, `free`, `skip`, `emsg`, `prft`, `uuid`, ...):
-        _ => {}
+        _ => pass_box(pending_moof, total_size)?,
+    }
+    Ok(())
+}
+
+/// A box between a `moof` and its `mdat` counts in the sample offsets.
+fn pass_box(pending_moof: &mut Option<PendingMoof>, total_size: u64) -> Result<(), Mp4Error> {
+    if let Some(pending) = pending_moof {
+        pending.span = pending.span.checked_add(total_size).ok_or(Mp4Error::Malformed("moof+mdat size"))?;
     }
     Ok(())
 }
@@ -719,7 +729,7 @@ fn parse_mse_moof(
     }
 
     Ok(PendingMoof {
-        moof_size,
+        span: moof_size,
         samples,
         end_dts: track_dts.into_iter().collect(),
     })
@@ -732,7 +742,7 @@ fn extract_mdat_samples(
 ) -> Result<Vec<MseSample>, Mp4Error> {
     let moof_plus_mdat_hdr = i64::try_from(
         pending
-            .moof_size
+            .span
             .checked_add(mdat_hdr_len)
             .ok_or(Mp4Error::Malformed("moof+mdat size"))?,
     )

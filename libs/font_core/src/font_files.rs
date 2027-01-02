@@ -4,12 +4,66 @@
 //! from where the app keeps it, never compiled into the binary. makepad-draw hands over every
 //! font file it loads (a web page's package, a packaged app) with [`provide`]; a native source
 //! checkout also maps the widgets' own file in place.
+//!
+//! [`open`] shares the files of this machine by their path: the text layout and a web page's
+//! shaper hold one copy of a font, which counts where a file is mapped by copying it (MakepadOS).
 
 use crate::font_face::FontData;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::SystemTime;
+use makepad_shared_bytes::WeakHostBuf;
 
 static FILES: Mutex<BTreeMap<String, FontData>> = Mutex::new(BTreeMap::new());
+
+/// Whether opening a font file reads all of it, which a UI thread must not wait for: MakepadOS
+/// inflates, checks and copies a file to map it. Elsewhere a file is mapped in place.
+pub const OPENING_READS_THE_FILE: bool = cfg!(makepad_os);
+
+/// The files somebody holds, by path.
+static OPEN: Mutex<BTreeMap<String, Arc<OpenFile>>> = Mutex::new(BTreeMap::new());
+
+struct OpenFile {
+    /// The length and time of the file read: another file at the path is read anew.
+    stamp: (u64, Option<SystemTime>),
+    /// Locked while the file is read, so that it is read once.
+    data: Mutex<Option<WeakHostBuf>>,
+}
+
+impl OpenFile {
+    fn at(path: &str) -> io::Result<Arc<Self>> {
+        let file = std::fs::metadata(path)?;
+        let stamp = (file.len(), file.modified().ok());
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = open.get(path).filter(|known| known.stamp == stamp) { return Ok(known.clone()); }
+        let file = Arc::new(Self { stamp, data: Mutex::default() });
+        open.insert(path.to_string(), file.clone());
+        Ok(file)
+    }
+}
+
+/// The font file at `path` of this machine: the copy already open, else read here. A caller that
+/// comes while another reads it waits for that read.
+pub fn open(path: &str) -> io::Result<FontData> {
+    let file = OpenFile::at(path)?;
+    let mut held = file.data.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(data) = held.as_ref().and_then(WeakHostBuf::upgrade) { return Ok(data); }
+    let data = FontData::from_file_mmap_or_read(path)?;
+    *held = Some(data.downgrade());
+    Ok(data)
+}
+
+/// The font file at `path` if somebody holds it open. Never reads it, nor waits for a read.
+pub fn opened(path: &str) -> Option<FontData> {
+    let file = OpenFile::at(path).ok()?;
+    let held = match file.data.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    held.as_ref()?.upgrade()
+}
 
 /// Supplies the bytes of the font file at `path` for every later [`read`] of it.
 pub fn provide(path: &str, data: FontData) {
@@ -54,6 +108,26 @@ mod tests {
         assert_eq!(read("app/resources/Font.ttf").unwrap().as_slice(), first.as_slice());
         let missing = read("app/resources/Missing.ttf").unwrap_err();
         assert!(missing.contains("Missing.ttf") && missing.contains("provide"), "{missing}");
+    }
+
+    #[test]
+    fn an_open_file_is_shared_until_its_last_holder_or_another_file_takes_its_path() {
+        let path = std::env::temp_dir().join(format!("makepad-font-files-{}", std::process::id()));
+        let name = path.to_str().unwrap();
+        std::fs::write(&path, b"first").unwrap();
+        assert!(opened(name).is_none(), "looking reads nothing");
+        let first = std::thread::scope(|s| {
+            let readers = [(); 4].map(|()| s.spawn(|| open(name).unwrap()));
+            readers.map(|reader| reader.join().unwrap())
+        });
+        assert!(first.iter().all(|data| data.ptr_eq(&first[0])), "read once");
+        assert!(opened(name).unwrap().ptr_eq(&first[0]));
+        std::fs::remove_file(&path).unwrap();
+        assert!(open(name).is_err() && opened(name).is_none());
+        std::fs::write(&path, b"second").unwrap();
+        assert_eq!((open(name).unwrap().as_slice(), first[0].as_slice()), (&b"second"[..], &b"first"[..]));
+        assert!(opened(name).is_none(), "nobody holds it any more");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The crates that draw text away from the layout read their faces here: none compiles a

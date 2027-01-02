@@ -2,7 +2,7 @@
 use relax_api::relax_api;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     ops::{Deref, DerefMut, Index, IndexMut},
     sync::atomic::{AtomicU64, Ordering},
@@ -470,54 +470,60 @@ pub struct LiveIdInterner {
 
 // ----------------------------------------------------------------------------
 
-// Idea taken from the `nohash_hasher` crate.
+/// Odd SplitMix64 multiplier: multiplying by it is a bijection that spreads both low and high bits.
+const HASH_MULTIPLIER: u64 = 0xbf58_476d_1ce4_e5b9;
+
+/// A hasher for keys made of [`LiveId`]s. An id is a hash or a counter already, so it takes one
+/// multiply and high-to-low fold: `HashMap` tells entries apart by the hash's top 7 bits, which are 0 in every id.
 #[relax_api(plain)]
 #[derive(Default)]
 pub struct LiveIdHasher(u64);
 
 impl std::hash::Hasher for LiveIdHasher {
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("Invalid use of IdHasher");
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_ne_bytes(tail));
+        }
     }
 
-    fn write_u8(&mut self, _n: u8) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_u16(&mut self, _n: u16) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_u32(&mut self, _n: u32) {
-        unreachable!("Invalid use of IdHasher");
-    }
+    #[inline(always)]
+    fn write_u8(&mut self, n: u8) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_u16(&mut self, n: u16) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_u32(&mut self, n: u32) { self.write_u64(n as u64); }
 
     #[inline(always)]
     fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-
-    fn write_usize(&mut self, _n: usize) {
-        unreachable!("Invalid use of IdHasher");
-    }
-
-    fn write_i8(&mut self, _n: i8) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_i16(&mut self, _n: i16) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_i32(&mut self, _n: i32) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_i64(&mut self, _n: i64) {
-        unreachable!("Invalid use of IdHasher");
-    }
-    fn write_isize(&mut self, _n: isize) {
-        unreachable!("Invalid use of IdHasher");
+        // One id (after the initial 0) passes as it is; the ids of a tuple fold in order.
+        self.0 = self.0.wrapping_mul(HASH_MULTIPLIER).rotate_left(32) ^ n;
     }
 
     #[inline(always)]
+    fn write_usize(&mut self, n: usize) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_i8(&mut self, n: i8) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_i16(&mut self, n: i16) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_i32(&mut self, n: i32) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_i64(&mut self, n: i64) { self.write_u64(n as u64); }
+    #[inline(always)]
+    fn write_isize(&mut self, n: isize) { self.write_u64(n as u64); }
+
+    #[inline(always)]
     fn finish(&self) -> u64 {
-        self.0
+        let h = self.0.wrapping_mul(HASH_MULTIPLIER);
+        h ^ (h >> 32)
     }
 }
 
@@ -533,6 +539,9 @@ impl std::hash::BuildHasher for LiveIdHasherBuilder {
         LiveIdHasher::default()
     }
 }
+
+/// A set of [`LiveId`]s, hashed as [`LiveIdMap`] hashes its keys.
+pub type LiveIdSet<K = LiveId> = HashSet<K, LiveIdHasherBuilder>;
 
 #[derive(Clone, Debug)]
 pub struct LiveIdMap<K, V> {
@@ -638,6 +647,46 @@ mod tests {
 
     fn name_of(id: LiveId) -> Option<String> {
         id.as_string(|s| s.map(str::to_string))
+    }
+
+    /// `live_id!` is the long form of `id!`, kept for code outside this repository.
+    #[test]
+    fn live_id_is_an_alias_of_id() {
+        assert_eq!(makepad_live_id_macros::live_id!(foo), makepad_live_id_macros::id!(foo));
+    }
+
+    /// `HashMap` compares an entry's key only when its 7-bit tag matches, and starts its search
+    /// at the low bits: ids must spread over both, however they were made.
+    #[test]
+    fn ids_spread_over_the_tag_and_bucket_bits() {
+        use std::hash::BuildHasher;
+        const TAGS: usize = 128;
+        const PER_TAG: usize = 64;
+        let count = TAGS * PER_TAG;
+        let hash = |key: LiveId| LiveIdHasherBuilder {}.hash_one(key);
+        let first = LiveId::unique().0;
+        let named = (0..count).map(|i| hash(LiveId::from_str(&format!("widget_{i}")))).collect::<Vec<_>>();
+        let unique = (0..count as u64).map(|i| hash(LiveId(first + i))).collect::<Vec<_>>();
+        let pairs = (0..count as u64).map(|i| LiveIdHasherBuilder {}.hash_one((LiveId(first + i / 64), LiveId(first + i % 64)))).collect::<Vec<_>>();
+        let grid = (0..count as u32).map(|i| hash(LiveId::from_lo_hi(i % 128 + 1, i / 128 + 1))).collect::<Vec<_>>();
+        for (made, hashes) in [("from_str", named), ("unique", unique), ("pairs", pairs), ("from_lo_hi", grid)] {
+            // a 64-bit `usize` takes the tag from bit 57 up, wasm32 from bit 25 up
+            for (bits, shift) in [("tag", 57), ("wasm32 tag", 25), ("bucket", 0)] {
+                let mut used = [0usize; TAGS];
+                for hash in &hashes {
+                    used[(hash >> shift) as usize % TAGS] += 1;
+                }
+                let (min, max) = (*used.iter().min().unwrap(), *used.iter().max().unwrap());
+                assert!(min >= PER_TAG / 4 && max <= PER_TAG * 2, "{made}: {min}..={max} ids per {bits} value, {PER_TAG} is even");
+            }
+        }
+        let diag_buckets: HashSet<u32> = (1..=64u32).map(|k| hash(LiveId::from_lo_hi(k, k)) as u32 % 128).collect();
+        assert!(diag_buckets.len() >= 32, "from_lo_hi diagonal collapsed to {} buckets", diag_buckets.len());
+        let (a, b) = (LiveId(1), LiveId(2));
+        assert_eq!([(a, b), (b, a), (a, a), (b, b)].into_iter().collect::<LiveIdSet<_>>().len(), 4);
+        assert_ne!(LiveIdHasherBuilder {}.hash_one((a, b)), LiveIdHasherBuilder {}.hash_one((b, a)), "both ids of a pair count, in order");
+        assert_eq!([(a, 1u32), (a, 2u32), (b, 1u32)].into_iter().collect::<LiveIdSet<_>>().len(), 3);
+        assert_eq!([None, Some(a), Some(b)].into_iter().collect::<LiveIdSet<_>>().len(), 3);
     }
 
     /// Names interned from many threads at once, some shared by all of them, each read back as

@@ -27,3 +27,6 @@ unicode-script = { version = "0.5.2", path = "../unicode/unicode-script" }
 # The font scan (system_fonts.rs) of the targets without the OS font service.
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 relax-attr = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }

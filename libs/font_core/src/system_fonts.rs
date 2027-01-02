@@ -16,13 +16,14 @@
 //!   font folder, followed by scanned installed fonts.
 //! - Android: the system font folder's Noto faces for the script, followed
 //!   by scanned installed fonts.
+//! - MakepadOS and the web: none ([`has_system_fonts`]).
 //!
 //! The caller checks a candidate's cmap before using it: a candidate is a
 //! suggestion, never trusted to cover the text.
 
 use std::path::PathBuf;
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", makepad_os)))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[path = "font_scan.rs"]
 mod font_scan;
@@ -131,18 +132,24 @@ pub fn family_cuts(name: &str) -> Vec<SystemCut> {
     imp::family_cuts(name)
 }
 
+/// Whether the operating system has fonts of its own to look among. False on MakepadOS and the
+/// web, where every lookup here answers "none" at once.
+pub const fn has_system_fonts() -> bool {
+    cfg!(not(any(target_arch = "wasm32", makepad_os)))
+}
+
 /// Whether this platform discovers fonts through an index of its font
-/// folders that [`prewarm`] builds (Linux, Windows, Android); CoreText and
-/// the web need none.
+/// folders that [`prewarm`] builds (Linux, Windows, Android); CoreText,
+/// MakepadOS and the web need none.
 pub fn needs_prewarm() -> bool {
-    cfg!(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))
+    cfg!(not(any(target_vendor = "apple", target_arch = "wasm32", makepad_os)))
 }
 
 /// Builds the installed-font index (names, styles and every face's
 /// character coverage) on the calling thread. Called from a background
 /// thread once an OS fallback needs it, so the UI thread never waits for the scan.
 pub fn prewarm() {
-    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    #[cfg(not(any(target_vendor = "apple", target_arch = "wasm32", makepad_os)))]
     font_scan::prewarm();
 }
 
@@ -152,9 +159,9 @@ pub fn prewarm() {
 pub fn index_ready() -> bool {
     // Windows and Android answer from their own per-script table first and
     // add scanned faces only once the index is there.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", makepad_os))))]
     return font_scan::prewarmed();
-    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(any(target_vendor = "apple", target_os = "android", makepad_os)))))]
     return true;
 }
 
@@ -162,9 +169,9 @@ pub fn index_ready() -> bool {
 /// has run where the platform [`needs_prewarm`], also on Windows and Android, whose own tables
 /// answer before that ([`index_ready`]) without the faces the scan adds.
 pub fn full_index_ready() -> bool {
-    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    #[cfg(not(any(target_vendor = "apple", target_arch = "wasm32", makepad_os)))]
     return font_scan::prewarmed();
-    #[cfg(not(all(not(target_vendor = "apple"), not(target_arch = "wasm32"))))]
+    #[cfg(any(target_vendor = "apple", target_arch = "wasm32", makepad_os))]
     return true;
 }
 
@@ -723,7 +730,7 @@ mod imp {
     }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", makepad_os))))]
 mod imp {
     //! Installed fonts first, then optional fontconfig opened at runtime.
     use super::SystemFont;
@@ -1093,7 +1100,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(unix, target_os = "windows")))]
+#[cfg(any(makepad_os, not(any(unix, target_os = "windows"))))]
 mod imp {
     use super::SystemFont;
 

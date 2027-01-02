@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
 };
 
@@ -34,8 +34,22 @@ pub struct HostBuf<T: Scalar = u8> {
     range: Option<Range<usize>>,
 }
 
+/// Finds a [`HostBuf`] again while somebody holds its allocation, and keeps none alive.
+#[derive(Clone)]
+pub struct WeakHostBuf<T: Scalar = u8> {
+    store: Weak<Store<T>>,
+    range: Option<Range<usize>>,
+}
+
+impl<T: Scalar> WeakHostBuf<T> {
+    pub fn upgrade(&self) -> Option<HostBuf<T>> {
+        Some(HostBuf { store: self.store.upgrade()?, range: self.range.clone() })
+    }
+}
+
 enum Store<T: Scalar> {
     Heap(Vec<T>),
+    Shared(Arc<[T]>),
     // Only HostBuf<u8>'s constructors create this variant.
     File(Arc<MappedBytes>),
     Lease {
@@ -66,6 +80,13 @@ impl<T: Scalar> From<Vec<T>> for HostBuf<T> {
             store: Arc::new(Store::Heap(data)),
             range: None,
         }
+    }
+}
+
+/// Shares the slice: nothing is copied.
+impl<T: Scalar> From<Arc<[T]>> for HostBuf<T> {
+    fn from(data: Arc<[T]>) -> Self {
+        Self { store: Arc::new(Store::Shared(data)), range: None }
     }
 }
 
@@ -113,6 +134,7 @@ impl<T: Scalar> HostBuf<T> {
     pub fn as_slice(&self) -> &[T] {
         let data = match self.store.as_ref() {
             Store::Heap(data) => data.as_slice(),
+            Store::Shared(data) => data,
             Store::File(data) => {
                 // SAFETY: File is constructed only for T = u8.
                 unsafe { std::slice::from_raw_parts(data.as_slice().as_ptr().cast(), data.len()) }
@@ -146,6 +168,10 @@ impl<T: Scalar> HostBuf<T> {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
+    }
+
+    pub fn downgrade(&self) -> WeakHostBuf<T> {
+        WeakHostBuf { store: Arc::downgrade(&self.store), range: self.range.clone() }
     }
 
     /// How many handles keep the allocation alive: every clone and slice of it counts once.
@@ -298,6 +324,7 @@ impl<T: Scalar> fmt::Debug for HostBuf<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.store.as_ref() {
             Store::Heap(_) => "HostBuf::Heap",
+            Store::Shared(_) => "HostBuf::Shared",
             Store::File(_) => "HostBuf::File",
             Store::Lease { .. } => "HostBuf::Lease",
         };

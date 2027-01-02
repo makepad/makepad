@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use makepad_live_id::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -385,31 +387,31 @@ pub fn is_html_whitespace(c: char) -> bool {
 /// produce the same single node.
 fn is_void_element(lc: LiveId) -> bool {
     const VOID: &[LiveId] = &[
-        live_id!(area),
-        live_id!(base),
-        live_id!(basefont),
-        live_id!(bgsound),
-        live_id!(br),
-        live_id!(col),
-        live_id!(embed),
-        live_id!(frame),
-        live_id!(hr),
-        live_id!(img),
-        live_id!(input),
-        live_id!(keygen),
-        live_id!(link),
-        live_id!(meta),
-        live_id!(param),
-        live_id!(source),
-        live_id!(track),
-        live_id!(wbr),
+        id!(area),
+        id!(base),
+        id!(basefont),
+        id!(bgsound),
+        id!(br),
+        id!(col),
+        id!(embed),
+        id!(frame),
+        id!(hr),
+        id!(img),
+        id!(input),
+        id!(keygen),
+        id!(link),
+        id!(meta),
+        id!(param),
+        id!(source),
+        id!(track),
+        id!(wbr),
     ];
     VOID.contains(&lc)
 }
 
 /// `<pre>` and `<code>` keep their whitespace verbatim.
 fn preserves_whitespace(lc: LiveId) -> bool {
-    lc == live_id!(pre) || lc == live_id!(code)
+    lc == id!(pre) || lc == id!(code)
 }
 
 /// Accumulates the node list while tracking which elements are open, so that
@@ -543,7 +545,7 @@ impl Builder {
             self.ends[self.tag_start] = self.nodes.len();
         }
         self.skip_leading_lf =
-            lc == live_id!(pre) || lc == live_id!(listing) || lc == live_id!(textarea);
+            lc == id!(pre) || lc == id!(listing) || lc == id!(textarea);
     }
 
     /// Whether the character that follows should be dropped if it is a
@@ -572,7 +574,7 @@ impl Builder {
 
     fn close_tag(&mut self, name: &str, intern: InternLiveId) {
         let lc = LiveId::from_str_lc(name);
-        if lc == live_id!(br) {
+        if lc == id!(br) {
             // The tree builder reads `</br>` as `<br>`: `x</br>y` breaks the
             // line, where a stray close tag would have closed nothing.
             self.begin_tag();
@@ -671,57 +673,57 @@ impl Builder {
     /// `<a href=1>x<a href=2>y</a>` two links, for every consumer alike.
     fn implicitly_close_for(&mut self, lc: LiveId) {
         const CLOSES_P: &[LiveId] = &[
-            live_id!(address), live_id!(article), live_id!(aside), live_id!(blockquote),
-            live_id!(center), live_id!(details), live_id!(dialog), live_id!(dir),
-            live_id!(div), live_id!(dl), live_id!(fieldset), live_id!(figcaption),
-            live_id!(figure), live_id!(footer), live_id!(form), live_id!(header),
-            live_id!(hgroup), live_id!(hr), live_id!(main), live_id!(menu), live_id!(nav),
-            live_id!(ol), live_id!(p), live_id!(pre), live_id!(listing), live_id!(search),
-            live_id!(section), live_id!(summary), live_id!(table), live_id!(ul),
-            live_id!(xmp), live_id!(plaintext), live_id!(li), live_id!(dd), live_id!(dt),
-            live_id!(h1), live_id!(h2), live_id!(h3), live_id!(h4), live_id!(h5), live_id!(h6),
+            id!(address), id!(article), id!(aside), id!(blockquote),
+            id!(center), id!(details), id!(dialog), id!(dir),
+            id!(div), id!(dl), id!(fieldset), id!(figcaption),
+            id!(figure), id!(footer), id!(form), id!(header),
+            id!(hgroup), id!(hr), id!(main), id!(menu), id!(nav),
+            id!(ol), id!(p), id!(pre), id!(listing), id!(search),
+            id!(section), id!(summary), id!(table), id!(ul),
+            id!(xmp), id!(plaintext), id!(li), id!(dd), id!(dt),
+            id!(h1), id!(h2), id!(h3), id!(h4), id!(h5), id!(h6),
         ];
-        const P: &[LiveId] = &[live_id!(p)];
+        const P: &[LiveId] = &[id!(p)];
         // The tree builder's "button scope" and "default scope" boundaries,
         // restricted to elements this parser's consumers use.
-        const BUTTON_SCOPE: &[LiveId] = &[live_id!(table), live_id!(td), live_id!(th), live_id!(button)];
-        const DEFAULT_SCOPE: &[LiveId] = &[live_id!(table), live_id!(td), live_id!(th)];
+        const BUTTON_SCOPE: &[LiveId] = &[id!(table), id!(td), id!(th), id!(button)];
+        const DEFAULT_SCOPE: &[LiveId] = &[id!(table), id!(td), id!(th)];
         const HEADINGS: &[LiveId] = &[
-            live_id!(h1), live_id!(h2), live_id!(h3), live_id!(h4), live_id!(h5), live_id!(h6),
+            id!(h1), id!(h2), id!(h3), id!(h4), id!(h5), id!(h6),
         ];
-        const ITEM: &[LiveId] = &[live_id!(li)];
-        const LIST_ITEM_SCOPE: &[LiveId] = &[live_id!(ul), live_id!(ol), live_id!(table), live_id!(td), live_id!(th)];
-        const DEFINITION: &[LiveId] = &[live_id!(dd), live_id!(dt)];
-        const CELLS: &[LiveId] = &[live_id!(td), live_id!(th)];
-        const ROW_CONTEXT: &[LiveId] = &[live_id!(tr), live_id!(table)];
-        const ROW_AND_CELLS: &[LiveId] = &[live_id!(tr), live_id!(td), live_id!(th)];
-        const SECTIONS: &[LiveId] = &[live_id!(thead), live_id!(tbody), live_id!(tfoot)];
-        const TABLE_BODY_CONTEXT: &[LiveId] = &[live_id!(table), live_id!(thead), live_id!(tbody), live_id!(tfoot)];
+        const ITEM: &[LiveId] = &[id!(li)];
+        const LIST_ITEM_SCOPE: &[LiveId] = &[id!(ul), id!(ol), id!(table), id!(td), id!(th)];
+        const DEFINITION: &[LiveId] = &[id!(dd), id!(dt)];
+        const CELLS: &[LiveId] = &[id!(td), id!(th)];
+        const ROW_CONTEXT: &[LiveId] = &[id!(tr), id!(table)];
+        const ROW_AND_CELLS: &[LiveId] = &[id!(tr), id!(td), id!(th)];
+        const SECTIONS: &[LiveId] = &[id!(thead), id!(tbody), id!(tfoot)];
+        const TABLE_BODY_CONTEXT: &[LiveId] = &[id!(table), id!(thead), id!(tbody), id!(tfoot)];
         const SECTION_ROW_AND_CELLS: &[LiveId] = &[
-            live_id!(thead), live_id!(tbody), live_id!(tfoot), live_id!(tr), live_id!(td), live_id!(th),
+            id!(thead), id!(tbody), id!(tfoot), id!(tr), id!(td), id!(th),
         ];
-        const TABLE_CONTEXT: &[LiveId] = &[live_id!(table)];
-        const ANCHOR: &[LiveId] = &[live_id!(a)];
-        const BUTTON: &[LiveId] = &[live_id!(button)];
+        const TABLE_CONTEXT: &[LiveId] = &[id!(table)];
+        const ANCHOR: &[LiveId] = &[id!(a)];
+        const BUTTON: &[LiveId] = &[id!(button)];
 
         if CLOSES_P.contains(&lc) {
             self.close_in_scope(P, BUTTON_SCOPE, false);
         }
         if HEADINGS.contains(&lc) {
             self.close_in_scope(HEADINGS, &[], true);
-        } else if lc == live_id!(li) {
+        } else if lc == id!(li) {
             self.close_in_scope(ITEM, LIST_ITEM_SCOPE, false);
         } else if DEFINITION.contains(&lc) {
             self.close_in_scope(DEFINITION, DEFAULT_SCOPE, false);
         } else if CELLS.contains(&lc) {
             self.close_in_scope(CELLS, ROW_CONTEXT, false);
-        } else if lc == live_id!(tr) {
+        } else if lc == id!(tr) {
             self.close_in_scope(ROW_AND_CELLS, TABLE_BODY_CONTEXT, false);
         } else if SECTIONS.contains(&lc) {
             self.close_in_scope(SECTION_ROW_AND_CELLS, TABLE_CONTEXT, false);
-        } else if lc == live_id!(a) {
+        } else if lc == id!(a) {
             self.close_in_scope(ANCHOR, DEFAULT_SCOPE, false);
-        } else if lc == live_id!(button) {
+        } else if lc == id!(button) {
             self.close_in_scope(BUTTON, DEFAULT_SCOPE, false);
         }
     }
@@ -3220,7 +3222,7 @@ mod tests {
         while !walker.done() && walker.open_tag_lc().is_none() {
             walker.walk();
         }
-        assert_eq!(walker.find_attr_lc(live_id!(href)), Some("x&y"));
+        assert_eq!(walker.find_attr_lc(id!(href)), Some("x&y"));
         // and there is no length limit: forty digits saturate to U+FFFD
         assert_eq!(text_of("&#1111111111111111111111111111111111111111;"), "\u{fffd}");
         assert_eq!(text_of("&#00000000000000000000000000000038;"), "&");
@@ -3421,7 +3423,7 @@ mod tests {
             while !walker.done() && walker.open_tag_lc().is_none() {
                 walker.walk();
             }
-            walker.find_attr_lc(live_id!(href)).map(str::to_string)
+            walker.find_attr_lc(id!(href)).map(str::to_string)
         }
         assert_eq!(href("<a href=a&amp;b>t</a>").as_deref(), Some("a&b"));
         assert_eq!(href("<a href=&amp;x>t</a>").as_deref(), Some("&x"));
@@ -3442,7 +3444,7 @@ mod tests {
         while !walker.done() && walker.open_tag_lc().is_none() {
             walker.walk();
         }
-        assert_eq!(walker.find_attr_lc(live_id!(href)), Some(""));
+        assert_eq!(walker.find_attr_lc(id!(href)), Some(""));
     }
 
     /// The parser emits a zero-length text node in front of every tag, so
@@ -3452,16 +3454,16 @@ mod tests {
     fn text_lookups_skip_parser_artifacts() {
         let doc = parse_html("<a href='x'><b>label</b></a>", &mut None, InternLiveId::No);
         let mut walker = doc.new_walker();
-        while !walker.done() && walker.open_tag_lc() != Some(live_id!(a)) {
+        while !walker.done() && walker.open_tag_lc() != Some(id!(a)) {
             walker.walk();
         }
         assert_eq!(walker.find_text(), Some("label"));
 
         let doc = parse_html("<p class='x'>Hello</p>", &mut None, InternLiveId::No);
-        assert_eq!(doc.new_walker().find_tag_text(live_id!(p)), Some("Hello"));
+        assert_eq!(doc.new_walker().find_tag_text(id!(p)), Some("Hello"));
         // tag names are case-insensitive
         let doc = parse_html("<P>Hello</P>", &mut None, InternLiveId::No);
-        assert_eq!(doc.new_walker().find_tag_text(live_id!(p)), Some("Hello"));
+        assert_eq!(doc.new_walker().find_tag_text(id!(p)), Some("Hello"));
     }
 
     /// Whitespace introduced by an entity has to leave `all_ws` describing the
@@ -3498,20 +3500,20 @@ mod tests {
             walker.find_attr_lc(key).map(str::to_string)
         }
         assert_eq!(
-            attr("<a href=http://example.com/page>x</a>", live_id!(href)).as_deref(),
+            attr("<a href=http://example.com/page>x</a>", id!(href)).as_deref(),
             Some("http://example.com/page")
         );
         assert_eq!(text_of("<a href=http://example.com/page>x</a> rest"), "x rest");
-        assert_eq!(attr("<img src=/media/pic.png>", live_id!(src)).as_deref(), Some("/media/pic.png"));
-        assert_eq!(attr("<img src=x/>", live_id!(src)).as_deref(), Some("x/"));
+        assert_eq!(attr("<img src=/media/pic.png>", id!(src)).as_deref(), Some("/media/pic.png"));
+        assert_eq!(attr("<img src=x/>", id!(src)).as_deref(), Some("x/"));
         let doc = parse_html("<img src=x/>", &mut None, InternLiveId::No);
         assert!(!doc.nodes.iter().any(|n| matches!(n, HtmlNode::CloseTag { .. })));
-        assert_eq!(attr("<a href=x/ y=2>t</a>", live_id!(href)).as_deref(), Some("x/"));
+        assert_eq!(attr("<a href=x/ y=2>t</a>", id!(href)).as_deref(), Some("x/"));
         // a quoted value followed by `/>` still self-closes a non-void
         // element, which the SVG parser relies on; a void element never has
         // a close tag, so `<img src="x"/>` and `<img src="x">` are one node
         let doc = parse_html("<path d=\"m\"/>", &mut None, InternLiveId::No);
-        assert!(doc.nodes.iter().any(|n| matches!(n, HtmlNode::CloseTag { lc, .. } if *lc == live_id!(path))));
+        assert!(doc.nodes.iter().any(|n| matches!(n, HtmlNode::CloseTag { lc, .. } if *lc == id!(path))));
         let with_slash = parse_html("<img src=\"x\"/>", &mut None, InternLiveId::No);
         let without = parse_html("<img src=\"x\">", &mut None, InternLiveId::No);
         assert!(with_slash.nodes == without.nodes);
@@ -3578,7 +3580,7 @@ mod tests {
         while !walker.done() && walker.open_tag_lc().is_none() {
             walker.walk();
         }
-        assert_eq!(walker.find_attr_lc(live_id!(b)), Some(""));
+        assert_eq!(walker.find_attr_lc(id!(b)), Some(""));
         assert_eq!(text_of("a<br/x>b"), "ab");
         // a tag the input cuts off is dropped whole, as a browser drops it
         let doc = parse_html("<b>text<a href=\"x", &mut None, InternLiveId::No);
@@ -3586,7 +3588,7 @@ mod tests {
             HtmlNode::OpenTag { lc, .. } => Some(*lc),
             _ => None,
         }).collect();
-        assert_eq!(opens, vec![live_id!(b)]);
+        assert_eq!(opens, vec![id!(b)]);
         assert_eq!(text_of("<b>text<a href=\"x"), "text");
     }
 
@@ -3634,7 +3636,7 @@ mod tests {
             out
         }
         let (a, b, br, div, span) =
-            (live_id!(a), live_id!(b), live_id!(br), live_id!(div), live_id!(span));
+            (id!(a), id!(b), id!(br), id!(div), id!(span));
         assert_eq!(closes_of("<div><b>x</b></div>"), vec![(div, Some(div)), (b, Some(b))]);
         // a void element ends with its parent
         assert_eq!(closes_of("<div><br>x</div>"), vec![(div, Some(div)), (br, None)]);
@@ -3646,7 +3648,7 @@ mod tests {
         );
         // an unclosed element ends with its parent, or never
         assert_eq!(closes_of("<div><span>x</div>y"), vec![(div, Some(div)), (span, None)]);
-        assert_eq!(closes_of("<p>unclosed"), vec![(live_id!(p), None)]);
+        assert_eq!(closes_of("<p>unclosed"), vec![(id!(p), None)]);
         // same-name nesting resolves innermost-first
         assert_eq!(closes_of("<b>x<b>y</b>z</b>"), vec![(b, Some(b)), (b, Some(b))]);
         let doc = parse_html("<b>x<b>y</b>z</b>", &mut None, InternLiveId::No);
@@ -3708,40 +3710,40 @@ mod tests {
         }
 
         let body = "<p>hello<b>x</b></p>tail";
-        let (p_close, b_close) = (close_of(body, live_id!(p)), close_of(body, live_id!(b)));
+        let (p_close, b_close) = (close_of(body, id!(p)), close_of(body, id!(b)));
         assert_eq!(ends(body), vec![
-            (live_id!(p), Some(p_close), p_close + 1),
-            (live_id!(b), Some(b_close), b_close + 1),
+            (id!(p), Some(p_close), p_close + 1),
+            (id!(b), Some(b_close), b_close + 1),
         ]);
         // `<li>` implicitly closes an open `<li>`: the first item ends where
         // the second begins, and the second at `</ul>`
         let body = "<ul><li>one<li>two</ul>";
-        let ul_close = close_of(body, live_id!(ul));
-        let second_li = doc_positions(body, live_id!(li))[1];
+        let ul_close = close_of(body, id!(ul));
+        let second_li = doc_positions(body, id!(li))[1];
         assert_eq!(ends(body), vec![
-            (live_id!(ul), Some(ul_close), ul_close + 1),
-            (live_id!(li), None, second_li),
-            (live_id!(li), None, ul_close),
+            (id!(ul), Some(ul_close), ul_close + 1),
+            (id!(li), None, second_li),
+            (id!(li), None, ul_close),
         ]);
         // a void element is whole at its open tag, however it is written
         for body in ["<br>x", "<br/>x"] {
-            let br = open_of(body, live_id!(br));
-            assert_eq!(ends(body), vec![(live_id!(br), None, br + 1)], "{body:?}");
+            let br = open_of(body, id!(br));
+            assert_eq!(ends(body), vec![(id!(br), None, br + 1)], "{body:?}");
         }
         // `</br>` is a second `<br>`, not a close tag
-        let brs = doc_positions("<br></br>x", live_id!(br));
-        assert_eq!(ends("<br></br>x"), vec![(live_id!(br), None, brs[0] + 1), (live_id!(br), None, brs[1] + 1)]);
+        let brs = doc_positions("<br></br>x", id!(br));
+        assert_eq!(ends("<br></br>x"), vec![(id!(br), None, brs[0] + 1), (id!(br), None, brs[1] + 1)]);
         let body = "<img src=x alt=y>t";
-        let img = open_of(body, live_id!(img));
-        assert_eq!(ends(body), vec![(live_id!(img), None, img + 3)]);
+        let img = open_of(body, id!(img));
+        assert_eq!(ends(body), vec![(id!(img), None, img + 3)]);
         // unclosed at end of input
-        assert_eq!(ends("<b>x"), vec![(live_id!(b), None, len_of("<b>x"))]);
+        assert_eq!(ends("<b>x"), vec![(id!(b), None, len_of("<b>x"))]);
         // ended by an ancestor: the link ends at `</td>`
         let body = "<td><a href=u>link</td>";
-        let td_close = close_of(body, live_id!(td));
+        let td_close = close_of(body, id!(td));
         assert_eq!(ends(body), vec![
-            (live_id!(td), Some(td_close), td_close + 1),
-            (live_id!(a), None, td_close),
+            (id!(td), Some(td_close), td_close + 1),
+            (id!(a), None, td_close),
         ]);
     }
 
@@ -3768,21 +3770,21 @@ mod tests {
                 })
                 .collect()
         }
-        let li = live_id!(li);
+        let li = id!(li);
         assert_eq!(content("<ul><li>one<li>two<li>three</ul>", li, 0), "one");
         assert_eq!(content("<ul><li>one<li>two<li>three</ul>", li, 1), "two");
         assert_eq!(content("<ul><li>one<li>two<li>three</ul>", li, 2), "three");
         // an item's nested list keeps its own items separate from the outer one
         assert_eq!(content("<ul><li>a<ul><li>b<li>c</ul>d<li>e</ul>", li, 0), "abcd");
         assert_eq!(content("<ul><li>a<ul><li>b<li>c</ul>d<li>e</ul>", li, 1), "b");
-        let (td, tr) = (live_id!(td), live_id!(tr));
+        let (td, tr) = (id!(td), id!(tr));
         let table = "<table><tr><td>a<td>b<tr><td>c<td>d</table>";
         assert_eq!(content(table, td, 0), "a");
         assert_eq!(content(table, td, 1), "b");
         assert_eq!(content(table, tr, 0), "ab");
         assert_eq!(content(table, tr, 1), "cd");
         assert_eq!(content("<table><tr><td>a<tbody><tr><td>b</table>", tr, 0), "a");
-        let p = live_id!(p);
+        let p = id!(p);
         assert_eq!(content("<p>one<p>two<p>three", p, 0), "one");
         assert_eq!(content("<p>text<ul><li>x</ul>after", p, 0), "text");
         assert_eq!(content("<p>text<div>block</div>", p, 0), "text");
@@ -3790,13 +3792,13 @@ mod tests {
         assert_eq!(content("<p>a<b>bold<p>b", p, 0), "abold");
         // but not by an inline element
         assert_eq!(content("<p>text<b>bold</b>more</p>", p, 0), "textboldmore");
-        assert_eq!(content("<h1>one<h2>two</h2>", live_id!(h1), 0), "one");
-        assert_eq!(content("<h1><b>x<h2>two</h2></b></h1>", live_id!(h1), 0), "xtwo");
-        let a = live_id!(a);
+        assert_eq!(content("<h1>one<h2>two</h2>", id!(h1), 0), "one");
+        assert_eq!(content("<h1><b>x<h2>two</h2></b></h1>", id!(h1), 0), "xtwo");
+        let a = id!(a);
         assert_eq!(content("<a href=1>x<a href=2>y</a>", a, 0), "x");
         assert_eq!(content("<a href=1>x<a href=2>y</a>", a, 1), "y");
-        assert_eq!(content("<dl><dt>t<dd>d<dt>u</dl>", live_id!(dt), 0), "t");
-        assert_eq!(content("<dl><dt>t<dd>d<dt>u</dl>", live_id!(dd), 0), "d");
+        assert_eq!(content("<dl><dt>t<dd>d<dt>u</dl>", id!(dt), 0), "t");
+        assert_eq!(content("<dl><dt>t<dd>d<dt>u</dl>", id!(dd), 0), "d");
         // a `<td>` does not reach across its row's boundary
         assert_eq!(content("<table><tr><td><ul><li>a<li>b</ul><td>c</table>", td, 0), "ab");
         assert_eq!(content("<table><tr><td><ul><li>a<li>b</ul><td>c</table>", li, 0), "a");
@@ -3812,7 +3814,7 @@ mod tests {
             HtmlNode::CloseTag { lc, .. } => Some(("close", *lc)),
             _ => None,
         }).collect();
-        assert_eq!(tags, vec![("open", live_id!(br))]);
+        assert_eq!(tags, vec![("open", id!(br))]);
         assert_eq!(text_of("<pre>\nx</pre>"), "x");
         assert_eq!(text_of("<pre>\n\nx</pre>"), "\nx");
         assert_eq!(text_of("<pre>\r\nx</pre>"), "x");
@@ -3831,7 +3833,7 @@ mod tests {
         while !w.done() && w.open_tag_lc().is_none() {
             w.walk();
         }
-        assert_eq!(w.find_attr_lc(live_id!(b)), Some("x\u{fffd}y"));
+        assert_eq!(w.find_attr_lc(id!(b)), Some("x\u{fffd}y"));
         assert_nodes_consistent("a\0b<c\0 d=\0>\0</c>");
     }
 
@@ -3868,7 +3870,7 @@ mod tests {
         while !w.done() && w.open_tag_lc().is_none() {
             w.walk();
         }
-        assert_eq!(w.find_attr_lc(live_id!(title)), Some("x\ny"));
+        assert_eq!(w.find_attr_lc(id!(title)), Some("x\ny"));
         assert_eq!(text_of("a\r\nb"), "a b");
     }
 
@@ -3882,7 +3884,7 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(attrs, vec![
-            (live_id!(href), "x".into()), (live_id!(b), "1".into()), (live_id!(c), String::new()),
+            (id!(href), "x".into()), (id!(b), "1".into()), (id!(c), String::new()),
         ]);
     }
 
@@ -3901,9 +3903,9 @@ mod tests {
     #[test]
     fn find_tag_text_does_not_fall_through_to_a_later_element() {
         let doc = parse_html("<p><b>x</b>y</p><p>z</p>", &mut None, InternLiveId::No);
-        assert_eq!(doc.new_walker().find_tag_text(live_id!(p)), Some("x"));
+        assert_eq!(doc.new_walker().find_tag_text(id!(p)), Some("x"));
         let doc = parse_html("<p></p><p>z</p>", &mut None, InternLiveId::No);
-        assert_eq!(doc.new_walker().find_tag_text(live_id!(p)), None);
+        assert_eq!(doc.new_walker().find_tag_text(id!(p)), None);
     }
 
     #[test]
@@ -3942,7 +3944,7 @@ mod tests {
                 let _ = walker.text();
                 let _ = walker.open_tag();
                 let _ = walker.close_tag();
-                let _ = walker.find_attr_lc(live_id!(href));
+                let _ = walker.find_attr_lc(id!(href));
                 let _ = walker.find_text();
                 let _ = walker.text_is_all_ws();
                 let before = walker.index();
