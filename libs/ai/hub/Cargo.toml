@@ -14,11 +14,14 @@ server = ["dep:makepad-audio-decode", "dep:makepad-zip-file"]
 # The standalone design listener and its worker.
 design-listener = []
 ai-common = ["dep:makepad-ai-common"]
-# Default for a build of this crate itself: the local LLM and Whisper
-# speech-to-text. Apps depend on the hub with defaults off and name what
+# The hub itself includes the local LLM, speech recognition and duplex
+# voice. Apps depend on the hub with defaults off and name what
 # they use; the standalone service (apps/ai-hub) lists every backend in its
 # own default feature set.
-default = ["server", "localai", "stt", "kernel"]
+default = ["server", "localai", "stt", "kernel", "omni"]
+# Resident MiniCPM-o FcDuplex with Kokoro output and the realtime audio transport.
+omni = ["llm", "speech", "tts", "makepad-ai-speech/whisper"]
+omni-token2wav = ["omni"]
 # The `kernel` domain's node side: Splash compute programs from fleet clients run on this
 # node's CPUs (src/program_serve.rs). CPU only, no model weights.
 kernel = ["server", "program", "dep:makepad-script-compute-sched"]

@@ -2383,7 +2383,8 @@
    "domain": "speech",
    "backend": "omni",
    "host_load": "maps",
-   "available": false,
+   "available": true,
+   "explicit_only": true,
    "gated": false,
    "vram_gb": 24.5,
    "min_vram_gb": 28.0,
@@ -2393,7 +2394,7 @@
     "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
     "restriction": "none"
    },
-   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q4_K_M). Serving requires the omni voice runtime.",
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q4_K_M). Realtime voice requires the omni feature and installed Kokoro weights.",
    "files": [
     {
      "role": "llm-gguf",
@@ -2501,7 +2502,8 @@
    "domain": "speech",
    "backend": "omni",
    "host_load": "maps",
-   "available": false,
+   "available": true,
+   "explicit_only": true,
    "gated": false,
    "vram_gb": 41.0,
    "min_vram_gb": 48.0,
@@ -2511,7 +2513,7 @@
     "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
     "restriction": "none"
    },
-   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q8_0). Serving requires the omni voice runtime.",
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q8_0). Realtime voice requires the omni feature and installed Kokoro weights.",
    "files": [
     {
      "role": "llm-gguf",
@@ -2619,7 +2621,8 @@
    "domain": "speech",
    "backend": "omni",
    "host_load": "maps",
-   "available": false,
+   "available": true,
+   "explicit_only": true,
    "gated": false,
    "vram_gb": 18.3,
    "license": {
@@ -2628,7 +2631,7 @@
     "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
     "restriction": "none"
    },
-   "note": "MiniCPM-o 5.5 full-duplex voice weights (mix_q3gud_im). Serving requires the omni voice runtime.",
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (mix_q3gud_im). Realtime voice requires the omni feature and installed Kokoro weights.",
    "files": [
     {
      "role": "llm-gguf",

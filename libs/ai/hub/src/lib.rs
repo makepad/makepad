@@ -105,6 +105,10 @@ pub mod license;
 pub mod indextts_backend;
 #[cfg(any(feature = "tts", feature = "server"))]
 pub mod kokoro_backend;
+#[cfg(feature = "omni")]
+pub mod omni;
+#[cfg(feature = "omni")]
+pub mod omni_backend;
 #[cfg(feature = "stt")]
 pub mod whisper_backend;
 #[cfg(feature = "speech")]

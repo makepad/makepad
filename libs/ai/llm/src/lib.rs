@@ -30,6 +30,7 @@ pub mod minimax_m3_runtime;
 pub mod model;
 pub mod nemochonk;
 pub mod nemochonk_runtime;
+pub mod omni_audio_embed;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metal_nemochonk;
 pub mod pipeline;

@@ -44,6 +44,7 @@ pub mod kokoro;
 pub mod moonshine;
 /// Where a sound comes from, heard by two microphones.
 pub mod doa;
+pub mod token2wav;
 pub mod tts;
 /// Silero VAD: the 16 kHz speech gate (pure Rust port).
 #[cfg(feature = "vad")]
@@ -54,6 +55,8 @@ pub mod voiceprint;
 /// Whisper speech-to-text (CPU SIMD / Metal / CUDA), formerly `makepad-voice`.
 #[cfg(feature = "whisper")]
 pub mod whisper;
+#[cfg(feature = "whisper")]
+pub mod omni_audio_enc;
 
 #[cfg(test)]
 #[path = "../../../../../platform/src/test_alloc.rs"]

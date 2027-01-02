@@ -10,6 +10,7 @@ use crate::exec::{CompiledHybridDecode, ExecBackendKind, ExecContextBuffers, Exe
 use crate::draft_vocab::DraftVocab;
 use crate::kv_rows::{writes_fit, KvRows};
 use crate::model::LlamaModel;
+use crate::omni_audio_embed::{AudioPrefill, AudioShape};
 use crate::plan::ModelExecutionPlan;
 use crate::sampler::{self, Distribution, RowOut, RowReadout, RowWeights, WeighSpec};
 use crate::slots::{
@@ -168,8 +169,8 @@ pub struct LlamaGeneration {
 enum SessionGraphKind {
     /// The main network, token-id input.
     Main,
-    /// The main network with precomputed embeddings (image spans).
-    MainEmbeddings,
+    /// Precomputed embeddings, optionally publishing the LM-head input.
+    MainEmbeddings { tap: bool },
     /// The main network with per-token recurrent state checkpoints, used for
     /// speculative verification batches.
     MainVerify,
@@ -244,7 +245,7 @@ impl SessionGraphParams {
 
     fn greedy_embeddings(n_tokens: usize, attention_key_count: usize) -> Self {
         let mut params = Self::greedy(n_tokens, attention_key_count);
-        params.kind = SessionGraphKind::MainEmbeddings;
+        params.kind = SessionGraphKind::MainEmbeddings { tap: false };
         params
     }
 
@@ -833,6 +834,7 @@ impl SessionEngine {
 pub struct LlamaSession {
     model: LlamaModel,
     vocab: Arc<LlamaVocab>,
+    pub(crate) audio: Option<Box<AudioPrefill>>,
     engine: SessionEngine,
     /// Main network with per-token recurrent checkpoints (speculative verify).
     spec_verify: Option<HybridDecodeSpec>,
@@ -929,10 +931,16 @@ impl LlamaModel {
                 0
             }
         };
-        plan_from_parts(
+        let mut memory = plan_from_parts(
             config, model_max_context, weights, recurrent_per_row, &spec, spec_mtp.as_ref(),
             head_bytes, ExecBackendKind::resolve_env()?, &plan.full_weights.tensors,
-        )
+        )?;
+        let capacity = prompt_batch_capacity(config.prefill_batch_size, model_max_context as usize);
+        if let Some(shape) = AudioShape::from_model(model, capacity).filter(|_| spec_mtp.is_none()) {
+            memory.state = memory.state.checked_add(shape.bytes()?)
+                .ok_or_else(|| LlamaError::format("audio hidden state size overflows"))?;
+        }
+        Ok(memory)
     }
 }
 
@@ -1383,6 +1391,45 @@ impl LlamaSession {
         let mut rows = split_run_logits(run, 1)?;
         rows.pop()
             .ok_or_else(|| LlamaError::format("prefill chunk produced no logits"))
+    }
+
+    pub(crate) fn prefill_audio_batch(
+        &mut self,
+        kv_base: usize,
+        state_row: usize,
+        start: usize,
+        tokens: &[i32],
+        audio: &mut &[f32],
+        last_hidden: Option<&mut [f32]>,
+    ) -> Result<Vec<f32>> {
+        let batch = tokens.len();
+        let window = prefill_kv_window(
+            kv_base, start, batch, self.max_context, self.attention_arena_rows, GRAPH_KEY_BUCKET,
+        )?;
+        let tap = last_hidden.is_some();
+        let mut params = SessionGraphParams::greedy_embeddings(batch, window.bucketed_key_count);
+        params.kind = SessionGraphKind::MainEmbeddings { tap };
+        params.attention_key_base = window.kv_offset;
+        self.ensure_compiled_graph(params)?;
+        let h = self.engine.hybrid_mut()?;
+        let staged = self.audio.as_mut().ok_or_else(|| LlamaError::format("missing audio prefill spec"))?;
+        staged.stage(&h.weights, &h.spec.input, window, state_row, tokens, audio, tap)?;
+        let input = LogitsProbeInput::EmbeddingsF32 { data: &staged.rows, n_tokens: batch };
+        let run = h.run_graph(params, &staged.layout, |compiled| {
+            compiled.execute_logits_only_with_layout(input, &staged.layout)
+        })?;
+        if let Some(dst) = last_hidden {
+            let carry = h.graphs.hidden_carry.ok_or_else(|| LlamaError::format("missing audio hidden carry"))?;
+            let (offset, len) = state_row_range(&h.weights.ctx, carry, batch - 1, 1)?;
+            let bytes = h.read_state(offset, len, &[])?;
+            if bytes.len() != std::mem::size_of_val(dst) {
+                return Err(LlamaError::format("audio hidden carry row width mismatch"));
+            }
+            for (value, word) in dst.iter_mut().zip(bytes.chunks_exact(4)) {
+                *value = f32::from_le_bytes(word.try_into().unwrap());
+            }
+        }
+        Ok(run.logits)
     }
 
     /// Prefill one slot's region with an image span, from precomputed tower
@@ -2381,7 +2428,7 @@ impl LlamaSession {
             let rt = NemoChonkRuntime::new(&model, NemoChonkBackendKind::native()?, max_context, slots)?;
             progress("load llm ready", 1.0);
             return Ok(Self {
-                model, vocab, engine: SessionEngine::NemoChonk(Box::new(rt)), config,
+                model, vocab, audio: None, engine: SessionEngine::NemoChonk(Box::new(rt)), config,
                 max_context, attention_arena_rows, spec_verify: None, spec_mtp: None,
                 mtp: None, solo_checkpoint_rows: Vec::new(), draft_vocab: None,
                 token_ids: Vec::new(), rope_pos_next: 0, last_run: None,
@@ -2440,7 +2487,7 @@ impl LlamaSession {
             config.recurrent_r_type,
             config.recurrent_s_type,
         )?;
-        // Same graph with precomputed-embedding input for image spans; both
+        // Same graph with precomputed-embedding input for continuous spans; both
         // specs share the cache tensors, so batches can alternate freely.
         let mut spec_embeddings = spec.clone();
         spec_embeddings.input = ProbeInputKind::Embeddings {
@@ -2555,6 +2602,12 @@ impl LlamaSession {
                     .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
             }
         }
+        let capacity = prompt_batch_capacity(config.prefill_batch_size, max_context as usize);
+        let audio = AudioShape::from_model(&model, capacity).filter(|_| spec_mtp.is_none());
+        if let Some(shape) = audio {
+            cache_bytes = cache_bytes.checked_add(shape.bytes()?)
+                .ok_or_else(|| LlamaError::format("audio hidden state size overflows"))?;
+        }
         if cache_bytes as u64 > MAX_CACHE_BYTES {
             return Err(LlamaError::format(format!(
                 "a session of {} x {max_context} tokens needs {cache_bytes} cache bytes, more than {MAX_CACHE_BYTES}",
@@ -2566,16 +2619,18 @@ impl LlamaSession {
             .ok_or_else(|| LlamaError::format("overflow computing session activation bytes"))?;
         let max_context_usize = usize::try_from(max_context)
             .map_err(|_| LlamaError::format("session max_context does not fit in usize"))?;
+        let audio = audio.map(|shape| AudioPrefill::new(shape, &spec_embeddings)).transpose()?;
         let (weights, graphs) = build_runtime_state(
             &model,
             &plan,
             &spec,
             spec_mtp.as_ref(),
+            audio.as_deref(),
             draft_vocab.as_ref(),
             carry_ring,
             config.max_sequences as usize,
             context_extra_bytes,
-            prompt_batch_capacity(config.prefill_batch_size, max_context_usize),
+            capacity,
             native_scratch_bounds(config, model.context_length()?, draft_max)?,
             attention_arena_rows as usize,
             progress,
@@ -2602,6 +2657,7 @@ impl LlamaSession {
         Ok(Self {
             model,
             vocab,
+            audio,
             engine: SessionEngine::Hybrid(Box::new(HybridSession {
                 plan, spec, spec_embeddings, context_extra_bytes, weights, graphs,
             })),
@@ -3075,7 +3131,9 @@ impl LlamaSession {
             }
             let spec = match params.kind {
                 SessionGraphKind::Main => &h.spec,
-                SessionGraphKind::MainEmbeddings => &h.spec_embeddings,
+                SessionGraphKind::MainEmbeddings { tap: false } => &h.spec_embeddings,
+                SessionGraphKind::MainEmbeddings { tap: true } => &self.audio.as_ref()
+                    .ok_or_else(|| LlamaError::format("missing audio prefill spec"))?.tapped,
                 SessionGraphKind::MainVerify => self.spec_verify.as_ref().ok_or_else(|| {
                     LlamaError::format("speculative verify graph requested without an MTP spec")
                 })?,
@@ -3115,6 +3173,7 @@ impl LlamaSession {
                         &h.plan,
                         &h.spec,
                         self.spec_mtp.as_ref(),
+                        self.audio.as_deref(),
                         self.draft_vocab.as_ref(),
                         self.mtp.map(|mtp| mtp.carry_ring).unwrap_or(0),
                         self.config.max_sequences as usize,
@@ -5132,6 +5191,7 @@ fn build_runtime_state(
     plan: &ModelExecutionPlan,
     spec: &HybridDecodeSpec,
     spec_mtp: Option<&HybridDecodeSpec>,
+    audio: Option<&AudioPrefill>,
     draft_vocab: Option<&DraftVocab>,
     carry_ring: usize,
     // Lanes the carry tensor must hold blocks for. 1 for a single-sequence
@@ -5178,7 +5238,7 @@ fn build_runtime_state(
         // The draft head is one more attention layer with its own KV cache,
         // plus the hidden-carry tensor both graphs address by name.
         let mut hidden_carry = None;
-        if let Some(mtp) = spec_mtp {
+        let carry = if let Some(mtp) = spec_mtp {
             let mtp_cache =
                 allocate_session_cache(&mut weights.ctx, &weights.tensor_ids, mtp)?;
             shared_cache.attention.extend(mtp_cache.attention);
@@ -5186,6 +5246,13 @@ fn build_runtime_state(
             let carry_spec = mtp.hidden_carry.as_ref().ok_or_else(|| {
                 LlamaError::format("mtp decode spec is missing its hidden carry")
             })?;
+            Some((carry_spec, carry_rows_total(carry_ring, carry_lanes)?))
+        } else {
+            // The Thinker reads back synchronously, so all lanes share one
+            // batch of rows. These scratch rows never enter a prefix snapshot.
+            audio.and_then(|a| a.tapped.hidden_carry.as_ref().map(|spec| (spec, a.shape.capacity)))
+        };
+        if let Some((carry_spec, rows)) = carry {
             let carry = weights
                 .ctx
                 .new_named_tensor(
@@ -5194,8 +5261,8 @@ fn build_runtime_state(
                     2,
                     &[
                         i64::from(carry_spec.hidden_size),
-                        i64::try_from(carry_rows_total(carry_ring, carry_lanes)?).map_err(
-                            |_| LlamaError::format("mtp carry ring does not fit in i64"),
+                        i64::try_from(rows).map_err(
+                            |_| LlamaError::format("hidden carry rows do not fit in i64"),
                         )?,
                     ],
                     crate::BufferUsage::State,
@@ -5705,7 +5772,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    struct TempGguf(std::path::PathBuf);
+    pub(crate) struct TempGguf(pub std::path::PathBuf);
 
     impl Drop for TempGguf {
         fn drop(&mut self) {
@@ -5714,7 +5781,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn inventory_fixture(architecture: crate::LlamaArchitecture) -> Result<TempGguf> {
+    pub(crate) fn inventory_fixture(architecture: crate::LlamaArchitecture) -> Result<TempGguf> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
 

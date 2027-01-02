@@ -1085,9 +1085,29 @@ pub(crate) use server_only::fetch_on_demand;
 #[cfg(all(feature = "server", feature = "audio"))]
 pub(crate) use server_only::cuda_device_available;
 
+// Admission happens before constructing the resident backend. Use the same
+// audio transport for the POST and the subsequent websocket steps.
+#[cfg(feature = "server")]
+pub fn backend_live_supported(spec: &ModelSpec) -> bool {
+    match spec.backend.as_str() {
+        "omni" => cfg!(feature = "omni"),
+        _ => server_only::backend_live_supported(spec),
+    }
+}
+
+#[cfg(feature = "server")]
+pub fn backend_live_media_kind(spec: &ModelSpec) -> LiveMediaKind {
+    match spec.backend.as_str() {
+        #[cfg(feature = "omni")]
+        "omni" => LiveMediaKind::Audio,
+        _ => server_only::backend_live_media_kind(spec),
+    }
+}
+
 #[cfg(feature = "server")]
 pub fn backend_compiled(name: &str) -> bool {
     match name {
+        "omni" => cfg!(feature = "omni"),
         crate::sr_backend::BACKEND => cfg!(feature = "sr-native"),
         _ => server_only::backend_compiled(name),
     }
@@ -1096,6 +1116,10 @@ pub fn backend_compiled(name: &str) -> bool {
 #[cfg(feature = "server")]
 pub fn backend_provisioned(name: &str) -> bool {
     match name {
+        #[cfg(feature = "omni")]
+        "omni" => matches!(crate::vision_backend::llm_device(), Some(makepad_ai_llm::ExecBackendKind::Metal | makepad_ai_llm::ExecBackendKind::Cuda)),
+        #[cfg(not(feature = "omni"))]
+        "omni" => false,
         crate::sr_backend::BACKEND => crate::sr_backend::provisioned(),
         _ => server_only::backend_provisioned(name),
     }
@@ -1107,13 +1131,19 @@ pub fn model_availability(
     gpu: &crate::gpu::GpuInfo,
     vram_reserve_mb: u64,
 ) -> Result<(), String> {
-    if spec.backend != crate::sr_backend::BACKEND || !spec.available {
+    if !spec.available || !matches!(spec.backend.as_str(), crate::sr_backend::BACKEND | "omni") {
         return server_only::model_availability(spec, gpu, vram_reserve_mb);
     }
     if !backend_compiled(&spec.backend) {
+        if spec.backend == "omni" {
+            return Err("backend omni needs the omni cargo feature".into());
+        }
         return Err("backend kandinsky-sr needs the sr-native cargo feature".into());
     }
     if !backend_provisioned(&spec.backend) {
+        if spec.backend == "omni" {
+            return Err("backend omni needs a Metal or CUDA GPU".into());
+        }
         return Err("backend kandinsky-sr needs a CUDA or Metal GPU and mapped model files".into());
     }
     check_gpu_requirements(&spec.id, spec.min_vram_gb, spec.min_compute_cap, gpu)?;
@@ -1129,6 +1159,12 @@ pub fn model_availability(
 
 #[cfg(feature = "server")]
 pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, AssetAiError> {
+    if spec.backend == "omni" {
+        #[cfg(feature = "omni")]
+        { return Ok(Box::new(crate::omni_backend::OmniBackend::new(&spec.id))); }
+        #[cfg(not(feature = "omni"))]
+        { return Err(AssetAiError::Unavailable(format!("model {} needs the omni cargo feature", spec.id))); }
+    }
     if spec.backend != crate::sr_backend::BACKEND {
         return server_only::create_backend(spec);
     }
