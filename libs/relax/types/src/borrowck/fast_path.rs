@@ -450,6 +450,15 @@ pub(super) fn classify_fn_body(prog: &Program, tcx: &Tcx, typeck: &typeck::Body,
     if simple { CSimple } else { CComplex }
 }
 
+/// `ty: Copy` with no condition left on regions. A type without lifetimes can still have a `Copy`
+/// impl that holds only under one (a higher-ranked where-clause): the full check decides that one.
+fn copy_proven(prog: &Program, tcx: &Tcx, env: TypingEnv, ty: TyId) -> bool {
+    use crate::next_solver::{evaluate_obligation::EvaluationResult, TraitRef};
+    let Some(copy) = tcx.lang_items.get(crate::lang_items::LangItem::Copy) else { return false };
+    let goal = TraitRef::new(&tcx.tys, copy, &[crate::consts::GenericArg::Type(ty)]);
+    tcx.type_implements_trait(prog, env, goal) == EvaluationResult::EvaluatedToOk
+}
+
 /// A closed, sized Copy type with no indirection even inside a nominal field. The
 /// recursion limit is the owner's; invalid recursive or unresolved declarations bail.
 fn copy_shape(tcx: &Tcx, ty: TyId, depth: usize, seen: &mut crate::fxhash::HashMap<TyId, bool>) -> bool {
@@ -509,7 +518,7 @@ struct AstProof<'a> {
 impl AstProof<'_> {
     fn copy(&mut self, ty: TyId) -> bool {
         if self.copy.contains(&ty) { return true; }
-        if !copy_shape(self.tcx, ty, self.env.limit.0, &mut self.shapes) || !self.tcx.is_copy_modulo_regions(self.prog, self.env, ty) { return false; }
+        if !copy_shape(self.tcx, ty, self.env.limit.0, &mut self.shapes) || !copy_proven(self.prog, self.tcx, self.env, ty) { return false; }
         self.copy.insert(ty);
         true
     }
@@ -756,7 +765,7 @@ impl MirProof<'_> {
             Operand::Move(p) => self.place_ty(p),
             Operand::Copy(p) => {
                 let t = self.place_ty(p)?;
-                self.tcx.is_copy_modulo_regions(self.prog, self.env, t).then_some(t)
+                copy_proven(self.prog, self.tcx, self.env, t).then_some(t)
             }
             Operand::Constant(c) if self.body.arena[*c].user_ty.is_none() => match self.body.arena[*c].const_ {
                 mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int(_)), t) if scalar(self.tcx, t) => Some(t),
@@ -1052,6 +1061,27 @@ mod tests {
                 let expected = ["input", "value"].map(|s| (body.file, source.find(&format!("mut {s}")).unwrap() as u32, prog.syms.get(s).unwrap()));
                 assert_eq!(unused_mut_spans, expected);
             }
+        }
+    }
+
+    /// `W: Copy` rests on `&'x u8: Stat` for every `'x`, which only `'static` has: the type check
+    /// leaves that to the borrow check, so neither certificate may take the copy for proven.
+    #[test]
+    fn borrowck_fast_leaves_a_region_conditional_copy_to_the_full_check() {
+        let (prog, tcx, _) = load(r#"
+            trait Stat {}
+            impl<'a> Stat for &'a u8 where 'a: 'static {}
+            #[derive(Clone)]
+            pub struct W(u8);
+            impl Copy for W where for<'x> &'x u8: Stat {}
+            pub fn duplicate(x: W) -> (W, W) { (x, x) }
+        "#, None);
+        let (_, full) = check(&prog, &tcx, "duplicate", Mode::Off);
+        assert!(!full.errors.is_empty(), "the full check refuses the copy");
+        for mode in [Mode::Fast, Mode::Verify] {
+            let (fast, v) = check(&prog, &tcx, "duplicate", mode);
+            assert_eq!(fast.tier, 2);
+            assert_eq!(v.errors.iter().map(|e| e.code).collect::<Vec<_>>(), full.errors.iter().map(|e| e.code).collect::<Vec<_>>());
         }
     }
 
