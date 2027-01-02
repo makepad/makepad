@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode control flow operations
 //!
 //! This module contains handle functions for control flow: if/else statements,
@@ -15,15 +17,17 @@ impl<'a> ScriptVm<'a> {
     // IF handlers
 
     pub(crate) fn handle_if_test(&mut self, opargs: OpcodeArgs) {
-        let test = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        let test = self.bx.heap.cast_to_bool(test);
+        let thread = self.bx.threads.cur();
+        let test = thread.pop_stack_resolved(&self.bx.heap);
+        // Most tests are comparisons, which leave a bool.
+        let test = test.as_bool().unwrap_or_else(|| self.bx.heap.cast_to_bool(test));
         if test {
-            self.bx.threads.cur().trap.goto_next()
+            thread.trap.goto_next()
         } else {
             if opargs.is_need_nil() {
-                self.bx.threads.cur().push_stack_unchecked(NIL);
+                thread.push_stack_unchecked(NIL);
             }
-            self.bx.threads.cur().trap.goto_rel(opargs.to_u32());
+            thread.trap.goto_rel(opargs.to_u32());
         }
     }
 
@@ -322,7 +326,7 @@ impl<'a> ScriptVm<'a> {
 
     // Range handler
 
-    pub(crate) fn handle_range(&mut self) {
+    pub(crate) fn handle_range(&mut self, inclusive: bool) {
         let end = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
         let start = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
         if !start.is_number() {
@@ -347,6 +351,9 @@ impl<'a> ScriptVm<'a> {
             .new_with_proto(self.bx.code.builtins.range.into());
         self.bx.heap.set_value_def(range, id!(start).into(), start);
         self.bx.heap.set_value_def(range, id!(end).into(), end);
+        if inclusive {
+            self.bx.heap.set_value_def(range, id!(inclusive).into(), true.into());
+        }
         self.bx.threads.cur().push_stack_unchecked(range.into());
         self.bx.threads.cur().trap.goto_next();
     }

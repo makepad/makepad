@@ -29,6 +29,7 @@ relax-attr = { workspace = true }
 makepad-shader = { path = "../shader", version = "1.0.0" }
 makepad-error-log = {path = "../../libs/error_log", version = "1.0.0" }
 makepad-math = {path = "../../libs/math", version = "1.0.0" }
+foldhash = { version = "0.2", path = "../../libs/vulkan/foldhash" }
 makepad-live-id = {path = "../../libs/live_id", version = "1.0.0" }
 makepad-script-derive = {path = "./derive", version = "1.0.0" }
 makepad-regex = {path = "../../libs/regex", version = "0.1.0" }
@@ -50,4 +51,4 @@ relax-api = { path = "../../libs/relax_api", features = ["host-shims"] }
 makepad-web-gpu-shader = { path = "../../libs/web/gpu_shader" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_precompiled_shaders)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_precompiled_shaders)", "cfg(relax)"] }

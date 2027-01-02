@@ -311,7 +311,7 @@ pub fn top_use_into(vm: &mut ScriptVm, out: &mut BlockReachOut) {
     // holds each type's proto from its registration on, which is not a use.
     let mut definitions: HashSet<ScriptObject> = HashSet::new();
     for wall in &walls {
-        definitions.extend(heap.object_slots()[*wall].map.iter().filter_map(|(_, v)| v.value.as_object()));
+        definitions.extend(heap.object_slots()[*wall].map.iter().filter_map(|(_, v)| v.as_object()));
     }
     // A block's scope and `me`, and the child scopes made under them (a
     // function's captured scope among them), hold every name the block
@@ -343,7 +343,7 @@ pub fn top_use_into(vm: &mut ScriptVm, out: &mut BlockReachOut) {
         let object = &heap.object_slots()[from];
         values.clear();
         values.push(object.proto);
-        values.extend(object.map.iter().map(|(_, e)| e.value));
+        values.extend(object.map.iter().map(|(_, e)| *e));
         values.extend(object.vec.iter().map(|kv| kv.value));
         let mut i = 0;
         while i < values.len() {
@@ -388,7 +388,7 @@ fn defined_object(heap: &ScriptHeap, scope: ScriptObject, s: &TopStatement) -> O
     let valid = |o: ScriptObject| heap.object_slots().is_valid(o) && heap.object_slots()[o].tag.is_alloced();
     let lookup = |from: ScriptObject, name: &str| -> Option<ScriptValue> {
         let key: ScriptValue = LiveId::from_str(name).into();
-        heap.object_slots()[from].map.iter().find(|(k, _)| **k == key).map(|(_, e)| e.value)
+        heap.object_slots()[from].map.iter().find(|(k, _)| **k == key).map(|(_, e)| *e)
     };
     let value = match s.path.first().map(String::as_str) {
         Some("mod") if s.path.len() >= 3 => s.path[1..].iter().try_fold(heap.modules.into(), |at: ScriptValue, seg| at.as_object().filter(|o| valid(*o)).and_then(|o| lookup(o, seg))),
@@ -403,13 +403,13 @@ fn module_walls(heap: &ScriptHeap) -> HashSet<ScriptObject> {
     let mut walls: HashSet<ScriptObject> = HashSet::new();
     walls.insert(heap.modules);
     for (key, m) in heap.object_slots()[heap.modules].map.iter() {
-        let Some(module) = m.value.as_object() else { continue };
+        let Some(module) = m.as_object() else { continue };
         if heap.object_slots()[module].proto != *key {
             continue;
         }
         walls.insert(module);
         if key.as_id() == Some(id!(prelude)) {
-            walls.extend(heap.object_slots()[module].map.iter().filter_map(|(_, v)| v.value.as_object()));
+            walls.extend(heap.object_slots()[module].map.iter().filter_map(|(_, v)| v.as_object()));
         }
     }
     walls

@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_attr::relax;
 use relax_api::relax_api;
 use crate::array::*;
@@ -17,7 +19,6 @@ use crate::trap::*;
 use crate::value::*;
 use crate::vm::*;
 
-use std::sync::Arc;
 
 /// Tracks heap statistics from the last garbage collection run.
 /// Used to determine when to trigger the next GC cycle.
@@ -128,12 +129,13 @@ struct Marker<'a, const STATIC: bool> {
     objects: &'a GenVec<ScriptObjectData>,
     arrays: &'a GenVec<ScriptArrayData>,
     pod_types: &'a [ScriptPodTypeData],
-    glob_sources: &'a std::collections::HashMap<ScriptObject, Vec<ScriptObject>>,
+    glob_sources: &'a FastHashMap<ScriptObject, Vec<ScriptObject>>,
     strings: &'a mut GenVec<Option<ScriptStringData>>,
     pods: &'a mut GenVec<ScriptPodData>,
     handles: &'a mut GenVec<Option<ScriptHandleData>>,
     regexes: &'a mut GenVec<Option<ScriptRegexData>>,
     object_marks: &'a mut [u64],
+    collectable: &'a [u64],
     array_marks: &'a mut [u64],
     work: &'a mut Vec<u32>,
 }
@@ -151,6 +153,7 @@ macro_rules! marker {
             pod_types: &$heap.pod_types,
             glob_sources: &$heap.glob_sources,
             object_marks: &mut $heap.object_marks,
+            collectable: &$heap.collectable,
             array_marks: &mut $heap.array_marks,
             work: &mut $heap.mark_vec,
         }
@@ -249,7 +252,7 @@ impl<const STATIC: bool> Marker<'_, STATIC> {
         self.mark_value(object.proto);
         for (key, val) in object.map.iter() {
             self.mark_value(*key);
-            self.mark_value(val.value);
+            self.mark_value(*val);
         }
         for kv in &object.vec {
             self.mark_value(kv.key);
@@ -295,6 +298,7 @@ impl ScriptHeap {
             let i = (entry & !ARRAY_SLOT) as usize;
             let marks = if entry & ARRAY_SLOT == 0 {
                 self.objects.get_at_mut(i).tag.set_static();
+                self.collectable[i / 64] &= !(1 << (i % 64));
                 &mut self.object_marks
             } else {
                 self.arrays.get_at_mut(i).tag.set_static();
@@ -362,7 +366,7 @@ impl ScriptHeap {
                 stack.push(object.proto);
                 for (key, entry) in object.map.iter() {
                     stack.push(*key);
-                    stack.push(entry.value);
+                    stack.push(*entry);
                 }
                 for kv in object.vec.iter() {
                     stack.push(kv.key);
@@ -408,7 +412,7 @@ impl ScriptHeap {
                 stack.push(object.proto);
                 for (key, entry) in object.map.iter() {
                     stack.push(*key);
-                    stack.push(entry.value);
+                    stack.push(*entry);
                 }
                 for kv in object.vec.iter() {
                     stack.push(kv.key);
@@ -480,16 +484,14 @@ impl ScriptHeap {
         self.array_marks.fill(0);
         let mut marker = marker!(self, false);
 
-        // Mark type_check protos
-        for i in 0..self.type_check.len() {
-            if let Some(object) = &self.type_check[i].object {
+        // Mark each registered type's proto and default object
+        for check in &self.type_check {
+            if let Some(object) = &check.object {
                 marker.mark_root(object.proto);
             }
-        }
-
-        // Mark type_defaults objects
-        for obj in self.type_defaults.values().copied() {
-            marker.object(obj);
+            if let Some(object) = check.default_object {
+                marker.object(object);
+            }
         }
 
         // Mark the Rust-held refs' roots (roots.rs): slot indices, at their current generation
@@ -610,13 +612,18 @@ impl ScriptHeap {
 
 impl<const STATIC: bool> Marker<'_, STATIC> {
     fn drain_mark_vec(&mut self) {
+        self.trace_work();
+        self.work.clear();
+    }
+
+    /// Mark all the work list reaches, leaving on it every object and array this marked.
+    fn trace_work(&mut self) {
         let mut i = 0;
         while i < self.work.len() {
             let mark = self.work[i];
             self.mark_inner(mark);
             i += 1;
         }
-        self.work.clear();
     }
 
     /// Transient bodies ([`crate::vm::ScriptVm::eval_transient`]) live while
@@ -653,20 +660,23 @@ impl<const STATIC: bool> Marker<'_, STATIC> {
                 }
             }
         }
-        loop {
-            for i in 1..self.objects.len() {
-                let obj = self.objects.get_at(i);
-                if !obj.tag.is_alloced() || !(is_marked(self.object_marks, i) || obj.tag.is_static()) {
-                    continue;
-                }
-                if let Some(ScriptFnPtr::Script(ip)) = obj.tag.as_fn() {
-                    note(ip, live, newly);
-                }
-                note(obj.made_at, live, newly);
+        let objects = self.objects;
+        let note_object = |i: usize, live: &mut Vec<bool>, newly: &mut Vec<usize>| {
+            let obj = objects.get_at(i);
+            if let Some(ScriptFnPtr::Script(ip)) = obj.tag.as_fn() {
+                note(ip, live, newly);
             }
-            if newly.is_empty() {
-                break;
+            note(obj.made_at, live, newly);
+        };
+        // The marked and the static objects. A free slot passes the bits too: its cleared
+        // object names no body.
+        for i in 1..objects.len() {
+            if !is_marked(self.collectable, i) || is_marked(self.object_marks, i) {
+                note_object(i, live, newly);
             }
+        }
+        // Each round after that has only the objects the last one marked to look at.
+        while !newly.is_empty() {
             {
                 let bodies = code.bodies.borrow();
                 for b in newly.drain(..) {
@@ -692,7 +702,11 @@ impl<const STATIC: bool> Marker<'_, STATIC> {
                     }
                 }
             }
-            self.drain_mark_vec();
+            self.trace_work();
+            for &entry in self.work.iter().filter(|&&entry| entry & ARRAY_SLOT == 0) {
+                note_object(entry as usize, live, newly);
+            }
+            self.work.clear();
         }
         let mut bodies = code.bodies.borrow_mut();
         let mut free = code.free_bodies.borrow_mut();
@@ -730,42 +744,24 @@ impl ScriptHeap {
         let start = crate::clock::monotonic_now();
 
         // GC stats: (static, alive, removed)
-        let (mut obj_static, mut obj_alive, mut obj_removed) = (0usize, 0usize, 0usize);
+        let (mut obj_alive, mut obj_removed) = (0usize, 0usize);
         let (mut arr_static, mut arr_alive, mut arr_removed) = (0usize, 0usize, 0usize);
         let (mut str_static, mut str_alive, mut str_removed) = (0usize, 0usize, 0usize);
         let (mut hdl_static, mut hdl_alive, mut hdl_removed) = (0usize, 0usize, 0usize);
         let (mut pod_static, mut pod_alive, mut pod_removed) = (0usize, 0usize, 0usize);
         let (mut rex_static, mut rex_alive, mut rex_removed) = (0usize, 0usize, 0usize);
 
-        for i in 1..self.objects.len() {
-            let obj = &mut self.objects.get_at_mut(i);
-            // Skip static objects - they are permanent
-            if obj.tag.is_static() {
-                obj_static += 1;
-                continue;
-            }
-            if !is_marked(&self.object_marks, i) && obj.tag.is_alloced() {
-                let pod_ty = obj.tag.as_pod_type();
-                let has_globs = obj.tag.has_globs();
-                obj.clear();
-                if has_globs {
-                    self.glob_sources.remove(&ScriptObject::new(i as u32, self.objects.generation(i)));
-                }
-                if let Some(pt) = pod_ty {
-                    self.free_pod_type_of(ScriptObject::new(i as u32, self.objects.generation(i)), pt);
-                }
-                // Increment generation so stale references will be detected
-                self.objects.free_slot(i as u32);
-                // Push ref with NEW generation to free list - ready to reuse
-                let new_gen = self.objects.generation(i);
-                self.objects_free.push(ScriptObject::new(i as u32, new_gen));
-                obj_removed += 1;
-            } else {
-                if obj.tag.is_alloced() {
-                    obj_alive += 1;
-                }
+        for word in 0..self.collectable.len() {
+            let marks = self.object_marks.get(word).copied().unwrap_or(0);
+            let mut garbage = self.collectable[word] & !marks;
+            obj_alive += (self.collectable[word] & marks).count_ones() as usize;
+            obj_removed += garbage.count_ones() as usize;
+            while garbage != 0 {
+                self.free_object((word * 64) as u32 + garbage.trailing_zeros());
+                garbage &= garbage - 1;
             }
         }
+        let obj_static = self.objects.len().saturating_sub(1 + self.objects_free.len() + obj_alive);
         if obj_removed != 0 {
             self.bump_object_reuse_epoch();
         }
@@ -798,15 +794,8 @@ impl ScriptHeap {
                     continue;
                 }
                 if !str.tag.is_marked() {
-                    if let Some((k, _)) = self.string_intern.remove_entry(&str.string) {
+                    if self.string_intern.remove(&str.string).is_some() {
                         self.strings.set_at(i, None);
-                        // Normal string construction may grow the reuse pool. A sweep only
-                        // returns buffers that fit the pool's existing capacity.
-                        if self.strings_reuse.len() < self.strings_reuse.capacity() {
-                            if let Some(s) = Arc::into_inner(k.0) {
-                                self.recycle_string(s);
-                            }
-                        }
                         // Increment generation, then push ref with new generation
                         self.strings.free_slot(i as u32);
                         let new_gen = self.strings.generation(i);
@@ -1102,25 +1091,31 @@ impl ScriptHeap {
         if !self.objects.is_valid(ptr) {
             return;
         }
-        let obj = &mut self.objects[ptr];
+        let obj = &self.objects[ptr];
         // Must check is_alloced to avoid double-freeing
         if obj.tag.is_alloced() && !obj.tag.is_reffed() && !obj.tag.is_static() {
-            let pod_ty = obj.tag.as_pod_type();
-            if obj.tag.has_globs() {
-                self.glob_sources.remove(&ptr);
-            }
-            obj.clear();
-            if let Some(pt) = pod_ty {
-                self.free_pod_type_of(ptr, pt);
-            }
-            // Increment generation so stale references will be detected
-            self.objects.free_slot(ptr.index);
-            // Push ref with NEW generation to free list - ready to reuse
-            let new_gen = self.objects.generation(ptr.index as usize);
-            self.objects_free
-                .push(ScriptObject::new(ptr.index, new_gen));
+            self.free_object(ptr.index);
             self.bump_object_reuse_epoch();
         }
+    }
+
+    /// Clear the object in slot `index` and put the slot on the free list under its next
+    /// generation, so a reference still held to the object is detected.
+    fn free_object(&mut self, index: u32) {
+        let ptr = ScriptObject::new(index, self.objects.generation(index as usize));
+        let obj = self.objects.get_at_mut(index as usize);
+        let pod_ty = obj.tag.as_pod_type();
+        let has_globs = obj.tag.has_globs();
+        obj.clear();
+        self.set_collectable(index, false);
+        if has_globs {
+            self.glob_sources.remove(&ptr);
+        }
+        if let Some(pt) = pod_ty {
+            self.free_pod_type_of(ptr, pt);
+        }
+        self.objects.free_slot(index);
+        self.objects_free.push(ScriptObject::new(index, self.objects.generation(index as usize)));
     }
 
     /// The object `owner`, which carried pod type `pt`, is freed: when it is the type's owner
@@ -1165,6 +1160,47 @@ mod tests {
         assert!(heap.object_alive(child), "the marked parent was retraced after gaining a child");
         assert!(heap.object_alive(element), "the marked array was retraced after gaining an element");
         assert!(!heap.object_alive(removed), "the abandoned mark did not keep the dropped root alive");
+    }
+
+    /// The sweep frees by the `collectable` bits alone, so they must say what the tags say
+    /// after every way an object is made, kept for good, or freed.
+    #[test]
+    fn the_collectable_bits_follow_the_object_tags() {
+        fn check(heap: &ScriptHeap, after: &str) {
+            for i in 0..heap.objects.len() {
+                let tag = heap.objects.get_at(i).tag;
+                assert_eq!(is_marked(&heap.collectable, i), tag.is_alloced() && !tag.is_static(), "slot {i} after {after}");
+            }
+        }
+        let mut heap = ScriptHeap::empty();
+        let (threads, code) = (ScriptThreads::empty(), ScriptCode::default());
+        check(&heap, "a new heap");
+        // Past a word's 64 slots, every third object rooted and every fifth static.
+        let objects: Vec<_> = (0..200).map(|i| {
+            let proto = heap.new_object();
+            if i % 2 == 0 { heap.new_with_proto(proto.into()) } else { proto }
+        }).collect();
+        check(&heap, "allocation");
+        let roots: Vec<_> = objects.iter().step_by(3).map(|o| heap.new_object_ref(*o)).collect();
+        for object in objects.iter().step_by(5) { heap.set_static((*object).into()); }
+        check(&heap, "set_static");
+        heap.free_object_if_unreffed(objects[1]);
+        check(&heap, "a direct free");
+        for round in 0..2 {
+            heap.mark(&threads, &code);
+            heap.sweep(false);
+            check(&heap, "a collection");
+            for (i, object) in objects.iter().enumerate() {
+                assert_eq!(heap.object_alive(*object), i % 3 == 0 || i % 5 == 0, "object {i}, round {round}");
+            }
+        }
+        while !heap.objects_free.is_empty() { heap.new_object(); }
+        check(&heap, "reuse");
+        drop(roots);
+        heap.mark(&threads, &code);
+        heap.sweep(false);
+        check(&heap, "the last collection");
+        assert!(objects.iter().enumerate().all(|(i, o)| heap.object_alive(*o) == (i % 5 == 0)));
     }
 
     /// The mark never traces a static object or array, so nothing may store a collectable

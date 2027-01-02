@@ -72,7 +72,9 @@ hub.set_run_items([
     RunStudioRelease{name: "makepad-example-map"}
     RunStudioRelease{name: "makepad-app-route"}
     RunStudioRelease{name: "makepad-app-clock"}
+    RunStudioRelease{name: "makepad-maths"}
     RunStudioRelease{name: "makepad-app-robot"}
+    RunStudioRelease{name: "makepad-app-duck"}
     RunStudioRelease{name: "makepad-app-aires"}
     RunStudioRelease{name: "makepad-app-desklink"}
     RunStudioRelease{name: "makepad-app-xr-bridge"}

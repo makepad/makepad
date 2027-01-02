@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode arithmetic and comparison operations
 //!
 //! This module contains handle functions for arithmetic operations (+, -, *, /, etc.),
@@ -107,7 +109,50 @@ impl<'a> ScriptVm<'a> {
         }
     }
 
+    /// Exact integer `**`, wrapping. A negative `i64` exponent truncates the
+    /// quotient toward zero as `/` does (0 but for a base of 1 or -1).
+    fn wide_pow(x: u64, y: u64, ty: Wide) -> u64 {
+        if ty == Wide::I64 && (y as i64) < 0 {
+            return match x as i64 {
+                1 => 1,
+                -1 if y & 1 == 0 => 1,
+                -1 => x,
+                _ => 0,
+            };
+        }
+        let (mut base, mut n, mut out) = (x, y, 1u64);
+        while n != 0 {
+            if n & 1 == 1 {
+                out = out.wrapping_mul(base);
+            }
+            base = base.wrapping_mul(base);
+            n >>= 1;
+        }
+        out
+    }
+
     // ARITHMETIC handlers
+
+    /// The operands of a binary operator, whose right one can be a number in the opcode itself.
+    #[inline]
+    fn pop_operands(&mut self, args: OpcodeArgs) -> (ScriptValue, ScriptValue) {
+        let thread = self.bx.threads.cur();
+        let b = if args.is_u32() {
+            ScriptValue::from_f64(args.to_u32() as f64)
+        } else {
+            thread.pop_stack_resolved(&self.bx.heap)
+        };
+        (thread.pop_stack_resolved(&self.bx.heap), b)
+    }
+
+    /// Ends an operator whose result is the number `value`. The operators handle numbers inline
+    /// and everything else in their `_other` half, so numbers do not pay for its frame.
+    #[inline]
+    fn push_number(&mut self, value: f64) {
+        let thread = self.bx.threads.cur();
+        thread.push_stack_unchecked(ScriptValue::from_f64_traced_nan(value, thread.trap.ip));
+        thread.trap.goto_next();
+    }
 
     pub(crate) fn handle_not(&mut self) {
         let value = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
@@ -135,6 +180,11 @@ impl<'a> ScriptVm<'a> {
         if let Some(i) = self.bx.heap.pod_scalar_i64(value) {
             return self.push_wide(i.wrapping_neg() as u64, Wide::I64);
         }
+        if let Some(v) = self.object_op(crate::vm::ScriptBinOp::Neg, value, NIL) {
+            self.bx.threads.cur().push_stack_unchecked(v);
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
         let ip = self.bx.threads.cur_ref().trap.ip;
         let num = NumericValue::from_script_value_heap(&self.bx.heap, value, ip);
         let result = num.zip_f32(NumericValue::F64(-1.0), |a, b| a * b);
@@ -145,12 +195,13 @@ impl<'a> ScriptVm<'a> {
         self.bx.threads.cur().trap.goto_next();
     }
 
-    /// A host's meaning for `a op b` on its objects (see
-    /// `ScriptVmBase::object_op_hook`); `None` when no hook, no object
+    /// A host's meaning for `a op b` (or `-a`, `b` nil) on its objects and on
+    /// arrays (see `ScriptVmBase::object_op_hook`); `None` when no hook, no such
     /// operand, or the host declines.
     fn object_op(&mut self, op: crate::vm::ScriptBinOp, a: ScriptValue, b: ScriptValue) -> Option<ScriptValue> {
         let hook = self.bx.object_op_hook?;
-        if a.as_object().is_none() && b.as_object().is_none() {
+        let is_hosted = |v: ScriptValue| v.as_object().is_some() || v.as_array().is_some();
+        if !is_hosted(a) && !is_hosted(b) {
             return None;
         }
         let ip = self.bx.threads.cur_ref().trap.ip;
@@ -159,25 +210,17 @@ impl<'a> ScriptVm<'a> {
     }
 
     pub(crate) fn handle_add(&mut self, opargs: OpcodeArgs) {
-        let b = if opargs.is_u32() {
-            (opargs.to_u32()).into()
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
-        };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-
+        let (a, b) = self.pop_operands(opargs);
         // number + number is the hot case; string-like and number type tags
         // are disjoint so checking numbers first is order-neutral
         if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
-            let ip = self.bx.threads.cur_ref().trap.ip;
-            self.bx
-                .threads
-                .cur()
-                .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa + fb, ip));
-            self.bx.threads.cur().trap.goto_next();
-            return;
+            return self.push_number(fa + fb);
         }
+        self.add_other(a, b);
+    }
 
+    #[inline(never)]
+    fn add_other(&mut self, a: ScriptValue, b: ScriptValue) {
         if self.wide_arith(a, b, |x, y, _| x.wrapping_add(y)) {
             return;
         }
@@ -397,50 +440,45 @@ impl<'a> ScriptVm<'a> {
     where
         F: FnOnce(f64, f64) -> bool,
     {
-        let ip = self.bx.threads.cur_ref().trap.ip;
-        let b = if args.is_u32() {
-            ScriptValue::from_f64(args.to_u32() as f64)
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
+        let (a, b) = self.pop_operands(args);
+        let result = match (a.as_number(), b.as_number()) {
+            (Some(fa), Some(fb)) => f(fa, fb),
+            _ => self.compare_other(a, b, f),
         };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        let thread = self.bx.threads.cur();
+        thread.push_stack_unchecked(ScriptValue::from_bool(result));
+        thread.trap.goto_next();
+    }
+
+    #[inline(never)]
+    fn compare_other<F>(&mut self, a: ScriptValue, b: ScriptValue, f: F) -> bool
+    where
+        F: FnOnce(f64, f64) -> bool,
+    {
+        let ip = self.bx.threads.cur_ref().trap.ip;
         // A wide pod against a whole number compares exactly: the ordering,
         // as -1, 0 or 1 against 0, decides `<`, `>`, `<=` and `>=` alike.
         if self.wide_pod(a).is_some() || self.wide_pod(b).is_some() {
             if let (Some(x), Some(y)) = (self.exact_int(a), self.exact_int(b)) {
                 let order = x.cmp(&y) as i8 as f64;
-                self.bx.threads.cur().push_stack_unchecked(ScriptValue::from_bool(f(order, 0.0)));
-                self.bx.threads.cur().trap.goto_next();
-                return;
+                return f(order, 0.0);
             }
         }
         let fb = self.bx.heap.cast_to_f64(b, ip);
         let fa = self.bx.heap.cast_to_f64(a, ip);
-        self.bx
-            .threads
-            .cur()
-            .push_stack_unchecked(ScriptValue::from_bool(f(fa, fb)));
-        self.bx.threads.cur().trap.goto_next();
+        f(fa, fb)
     }
 
     pub fn handle_mul(&mut self, args: OpcodeArgs) {
-        let b = if args.is_u32() {
-            ScriptValue::from_f64(args.to_u32() as f64)
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
-        };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-
+        let (a, b) = self.pop_operands(args);
         if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
-            let ip = self.bx.threads.cur_ref().trap.ip;
-            self.bx
-                .threads
-                .cur()
-                .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa * fb, ip));
-            self.bx.threads.cur().trap.goto_next();
-            return;
+            return self.push_number(fa * fb);
         }
+        self.mul_other(a, b);
+    }
 
+    #[inline(never)]
+    fn mul_other(&mut self, a: ScriptValue, b: ScriptValue) {
         if self.wide_arith(a, b, |x, y, _| x.wrapping_mul(y)) {
             return;
         }
@@ -455,6 +493,43 @@ impl<'a> ScriptVm<'a> {
         let na = NumericValue::from_script_value_heap(&self.bx.heap, a, ip);
         let nb = NumericValue::from_script_value_heap(&self.bx.heap, b, ip);
         let result = na.multiply(nb);
+        self.bx
+            .threads
+            .cur()
+            .push_stack_unchecked(result.to_script_value_heap(&mut self.bx.heap, &self.bx.code));
+        self.bx.threads.cur().trap.goto_next();
+    }
+
+    /// `a ** b`, the value of `pow(a, b)`: the same on every platform.
+    pub(crate) fn handle_pow(&mut self, args: OpcodeArgs) {
+        let b = if args.is_u32() {
+            ScriptValue::from_f64(args.to_u32() as f64)
+        } else {
+            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
+        };
+        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        let ip = self.bx.threads.cur_ref().trap.ip;
+
+        if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+            let v = makepad_math::deterministic_f64::pow(fa, fb);
+            self.bx.threads.cur().push_stack_unchecked(ScriptValue::from_f64_traced_nan(v, ip));
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+
+        if self.wide_arith(a, b, Self::wide_pow) {
+            return;
+        }
+
+        if let Some(v) = self.object_op(crate::vm::ScriptBinOp::Pow, a, b) {
+            self.bx.threads.cur().push_stack_unchecked(v);
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+
+        let na = NumericValue::from_script_value_heap(&self.bx.heap, a, ip);
+        let nb = NumericValue::from_script_value_heap(&self.bx.heap, b, ip);
+        let result = na.zip_num(nb, makepad_math::deterministic::pow, makepad_math::deterministic_f64::pow);
         self.bx
             .threads
             .cur()
@@ -542,16 +617,25 @@ impl<'a> ScriptVm<'a> {
     }
 
     pub(crate) fn handle_mod(&mut self, args: OpcodeArgs) {
-        let b = if args.is_u32() {
-            ScriptValue::from_f64(args.to_u32() as f64)
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
-        };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        let (a, b) = self.pop_operands(args);
+        // Two f64s are never typed integers, which divide as such below.
+        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+            return self.push_number(fa % fb);
+        }
+        self.mod_other(a, b);
+    }
+
+    #[inline(never)]
+    fn mod_other(&mut self, a: ScriptValue, b: ScriptValue) {
         if self.wide_arith(a, b, |x, y, ty| Self::wide_div_rem(x, y, ty, true)) {
             return;
         }
         if let Some(v) = self.int_div_rem(a, b, true) {
+            self.bx.threads.cur().push_stack_unchecked(v);
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
+        if let Some(v) = self.object_op(crate::vm::ScriptBinOp::Mod, a, b) {
             self.bx.threads.cur().push_stack_unchecked(v);
             self.bx.threads.cur().trap.goto_next();
             return;
@@ -563,13 +647,16 @@ impl<'a> ScriptVm<'a> {
     }
 
     pub fn handle_div(&mut self, args: OpcodeArgs) {
-        let b = if args.is_u32() {
-            ScriptValue::from_f64(args.to_u32() as f64)
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
-        };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        let (a, b) = self.pop_operands(args);
+        // Two f64s are never typed integers, which divide as such below.
+        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+            return self.push_number(fa / fb);
+        }
+        self.div_other(a, b);
+    }
 
+    #[inline(never)]
+    fn div_other(&mut self, a: ScriptValue, b: ScriptValue) {
         if self.wide_arith(a, b, |x, y, ty| Self::wide_div_rem(x, y, ty, false)) {
             return;
         }
@@ -608,23 +695,15 @@ impl<'a> ScriptVm<'a> {
     }
 
     pub fn handle_sub(&mut self, args: OpcodeArgs) {
-        let b = if args.is_u32() {
-            ScriptValue::from_f64(args.to_u32() as f64)
-        } else {
-            self.bx.threads.cur().pop_stack_resolved(&self.bx.heap)
-        };
-        let a = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-
+        let (a, b) = self.pop_operands(args);
         if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
-            let ip = self.bx.threads.cur_ref().trap.ip;
-            self.bx
-                .threads
-                .cur()
-                .push_stack_unchecked(ScriptValue::from_f64_traced_nan(fa - fb, ip));
-            self.bx.threads.cur().trap.goto_next();
-            return;
+            return self.push_number(fa - fb);
         }
+        self.sub_other(a, b);
+    }
 
+    #[inline(never)]
+    fn sub_other(&mut self, a: ScriptValue, b: ScriptValue) {
         if self.wide_arith(a, b, |x, y, _| x.wrapping_sub(y)) {
             return;
         }

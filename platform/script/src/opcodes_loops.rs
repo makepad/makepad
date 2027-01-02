@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode for loop helper functions
 //!
 //! This module contains the implementation of for loop iteration,
@@ -119,8 +121,23 @@ impl<'a> ScriptVm<'a> {
         self.bx.threads.cur().push_scope(new_scope);
     }
 
+    /// Where a loop over `range` stops, the first value past it, and whether
+    /// the range is `a..=b`: it stops at the number right after `b`, so that
+    /// `b` itself is still visited.
+    fn range_stop(&mut self, range: ScriptObject) -> (f64, bool) {
+        // Use as_number() to handle both f64 and integer types (u40, u32, i32, etc)
+        let end = self
+            .bx
+            .heap
+            .value(range, id!(end).into(), self.bx.threads.cur().trap.pass())
+            .as_number()
+            .unwrap_or(0.0);
+        let inclusive = self.bx.heap.value(range, id!(inclusive).into(), NoTrap).as_bool() == Some(true);
+        (if inclusive { end.next_up() } else { end }, inclusive)
+    }
+
     /// Whether the `for` at the current ip takes its source straight from a
-    /// RANGE the parser marked RANGE_FOR_SOURCE (`for i in a..b`).
+    /// range the parser marked RANGE_FOR_SOURCE (`for i in a..b`).
     fn for_source_is_range_literal(&self) -> bool {
         let ip = self.bx.threads.cur_ref().trap.ip;
         if ip.index == 0 {
@@ -130,7 +147,7 @@ impl<'a> ScriptVm<'a> {
         let Some(body) = bodies.get(ip.body as usize) else { return false };
         matches!(
             body.parser.opcodes.get(ip.index as usize - 1).and_then(|code| code.as_opcode()),
-            Some((Opcode::RANGE, args)) if args == OpcodeArgs::RANGE_FOR_SOURCE
+            Some((Opcode::RANGE | Opcode::RANGE_INCLUSIVE, args)) if args == OpcodeArgs::RANGE_FOR_SOURCE
         )
     }
 
@@ -167,12 +184,7 @@ impl<'a> ScriptVm<'a> {
                     .value(obj, id!(start).into(), self.bx.threads.cur().trap.pass())
                     .as_number()
                     .unwrap_or(0.0);
-                let end = self
-                    .bx
-                    .heap
-                    .value(obj, id!(end).into(), self.bx.threads.cur().trap.pass())
-                    .as_number()
-                    .unwrap_or(0.0);
+                let (end, inclusive) = self.range_stop(obj);
                 // A range literal nothing else references (un-REFFED) cannot
                 // be mutated mid-loop: capture end/step once.
                 let literal = self.for_source_is_range_literal();
@@ -197,7 +209,8 @@ impl<'a> ScriptVm<'a> {
                     source
                 };
                 let v = start.into();
-                if (start - end).abs() >= 1.0 {
+                let runs = if inclusive { start < end } else { (start - end).abs() >= 1.0 };
+                if runs {
                     self.begin_for_loop_inner(
                         jump,
                         source,
@@ -323,13 +336,7 @@ impl<'a> ScriptVm<'a> {
                     let (end, step) = if let Some((end, step)) = cached {
                         (end, step)
                     } else {
-                        // Use as_number() to handle both f64 and integer types
-                        let end = self
-                            .bx
-                            .heap
-                            .value(obj, id!(end).into(), self.bx.threads.cur().trap.pass())
-                            .as_number()
-                            .unwrap_or(0.0);
+                        let (end, _) = self.range_stop(obj);
                         let step = self
                             .bx
                             .heap

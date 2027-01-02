@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode execution for the script virtual machine
 //!
 //! This module contains the main opcode dispatch function and re-exports
@@ -23,6 +25,7 @@ impl<'a> ScriptVm<'a> {
             // ARITHMETIC
             Opcode::NOT => self.handle_not(),
             Opcode::NEG => self.handle_neg(),
+            Opcode::POW => self.handle_pow(opargs),
             Opcode::MUL => self.handle_mul(opargs),
             Opcode::DIV => self.handle_div(opargs),
             Opcode::MOD => self.handle_mod(opargs),
@@ -210,7 +213,8 @@ impl<'a> ScriptVm<'a> {
             Opcode::CONTINUE => self.handle_continue(),
 
             // Range
-            Opcode::RANGE => self.handle_range(),
+            Opcode::RANGE => self.handle_range(false),
+            Opcode::RANGE_INCLUSIVE => self.handle_range(true),
 
             // Is
             Opcode::IS => self.handle_is(),

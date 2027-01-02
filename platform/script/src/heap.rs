@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::array::*;
 use crate::gc::*;
@@ -15,6 +17,9 @@ use crate::value::*;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::mem::size_of;
+
+/// A map on foldhash's fixed seed, for keys the VM or its Rust host makes (types, ids, slots).
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
 
 /// Result of one execution-scoped script allocation budget.
 #[relax_api(plain, run)]
@@ -230,6 +235,9 @@ pub struct ScriptHeap {
     pub(crate) gc_last: ScriptHeapGcLast,
     pub(crate) mark_vec: Vec<u32>,
     pub(crate) object_marks: Vec<u64>,
+    /// A bit for each object slot the sweep may free: allocated and not static. It follows the
+    /// tags (`set_collectable`), so a collection reads no object it keeps or finds free.
+    pub(crate) collectable: Vec<u64>,
     pub(crate) array_marks: Vec<u64>,
     pub(crate) gc_phase: GcPhase,
     pub(crate) transient_bodies: Vec<bool>,
@@ -246,8 +254,6 @@ pub struct ScriptHeap {
     pub(crate) heap_tag: crate::heap_tag::HeapTag,
     /// lazily expanded system modules (lazy_modules.rs): `mod` keys not yet made, by group
     pub(crate) lazy: crate::lazy_modules::LazyModules,
-
-    pub(crate) type_defaults: HashMap<ScriptTypeIndex, ScriptObject>,
 
     // GenVec provides generation-checked access via Index<ScriptObject> etc.
     // Use index[obj] for checked access, index[i as usize] for unchecked iteration
@@ -269,27 +275,27 @@ pub struct ScriptHeap {
     pub(crate) pods_free: Vec<ScriptPod>,
 
     pub(crate) type_check: Vec<ScriptTypeCheck>,
-    pub(crate) type_index: HashMap<ScriptTypeId, ScriptTypeIndex>,
+    pub(crate) type_index: FastHashMap<ScriptTypeId, ScriptTypeIndex>,
     /// The argument types of each derived enum's tuple variants, by enum type and variant
     /// (`script_derive_enum_tuple_args`): what lets `typed_value` build `Size.Fixed(200)` from
     /// data, each argument against its own type, without calling the variant's constructor.
-    pub(crate) tuple_arg_types: HashMap<(ScriptTypeId, LiveId), Box<[ScriptTypeId]>>,
+    pub(crate) tuple_arg_types: FastHashMap<(ScriptTypeId, LiveId), Box<[ScriptTypeId]>>,
     /// The element type recorded when a generic `Vec<T>` builds its prototype.
-    vec_element_types: HashMap<ScriptTypeId, ScriptTypeId>,
+    vec_element_types: FastHashMap<ScriptTypeId, ScriptTypeId>,
     /// The pod type of each Rust type (`ScriptNew::script_pod`). A Rust type's layout is fixed
     /// for the process, so it has one pod type, static (never collected). A module's
     /// `#(T::script_pod(vm))` then gives the same value on every run: a changed `#(..)` value
     /// parses the module again with new content keys for its functions, and a design re-run
     /// compiled every shader of the module again (13 of a large app's on each edit, 11-04).
-    pub(crate) rust_pod_types: HashMap<ScriptTypeId, ScriptPodType>,
+    pub(crate) rust_pod_types: FastHashMap<ScriptTypeId, ScriptPodType>,
     /// Handles their host interned under a key (`intern_handle`): one per key, static.
-    pub(crate) interned_handles: HashMap<u64, ScriptHandle>,
+    pub(crate) interned_handles: FastHashMap<u64, ScriptHandle>,
     /// Whether a name is a module's private key (`__forms`, `__tag`: it starts with `__`), by id.
     /// A name's text never changes, and a glob `use` asks for every key it brings in: the
     /// interner's lookup per key was 7% of a design re-run's main thread (a large app, 11-04).
     pub(crate) private_names: HashMap<LiveId, bool, LiveIdHasherBuilder>,
     /// Each scope's glob `use` sources in use order, kept outside its visible bindings.
-    pub(crate) glob_sources: HashMap<ScriptObject, Vec<ScriptObject>>,
+    pub(crate) glob_sources: FastHashMap<ScriptObject, Vec<ScriptObject>>,
 
     pub(crate) handles: GenVec<Option<ScriptHandleData>>,
     pub(crate) handles_free: Vec<ScriptHandle>,
@@ -443,13 +449,13 @@ impl ScriptHeap {
     let mut seen: std::collections::HashSet<ScriptObject> = std::collections::HashSet::new();
     seen.insert(heap.modules);
     for (key, m) in slots[heap.modules].map.iter() {
-        let Some(module) = m.value.as_object() else { continue };
+        let Some(module) = m.as_object() else { continue };
         if slots[module].proto != *key {
             continue;
         }
         seen.insert(module);
         if key.as_id() == Some(id!(prelude)) {
-            seen.extend(slots[module].map.iter().filter_map(|(_, v)| v.value.as_object()));
+            seen.extend(slots[module].map.iter().filter_map(|(_, v)| v.as_object()));
         }
     }
     // A draw object counts when a field holds it (`draw_bg: {..}` in a
@@ -482,7 +488,7 @@ impl ScriptHeap {
             stack.push((p, false));
         }
         values.clear();
-        values.extend(object.map.iter().map(|(_, e)| e.value));
+        values.extend(object.map.iter().map(|(_, e)| *e));
         values.extend(object.vec.iter().map(|kv| kv.value));
         let mut i = 0;
         while i < values.len() {
@@ -509,6 +515,7 @@ impl ScriptHeap {
         if self.allocation_poison_object == ScriptObject::ZERO {
             let object = self.new_object();
             self.objects[object].tag.set_static();
+            self.set_collectable(object.index, false);
             self.objects[object].tag.set_reffed();
             self.objects[object].tag.freeze();
             self.allocation_poison_object = object;
@@ -622,8 +629,16 @@ impl ScriptHeap {
         const REASON: &str = "out of memory while creating an object";
         let result = reserve_table_slot(&mut self.objects, &mut self.objects_free, REASON)
             .and_then(|()| reserve_trace_slot(&mut self.mark_vec, &mut self.object_marks,
-                self.objects.len(), self.arrays.len(), REASON));
+                self.objects.len(), self.arrays.len(), REASON))
+            .and_then(|()| if size_marks(&mut self.collectable, self.objects.len() + 1) { Ok(()) } else { Err(REASON) });
         self.table_slot_result(result)
+    }
+
+    /// Record that the object in slot `index` became, or stopped being, one the sweep may free.
+    #[inline]
+    pub(crate) fn set_collectable(&mut self, index: u32, collectable: bool) {
+        let (word, bit) = (index as usize / 64, 1u64 << (index % 64));
+        if collectable { self.collectable[word] |= bit; } else { self.collectable[word] &= !bit; }
     }
 
     #[inline]
@@ -949,12 +964,12 @@ impl ScriptHeap {
 
         bytes = bytes.saturating_add(bytes_for::<u32>(self.mark_vec.capacity()));
         bytes = bytes.saturating_add(bytes_for::<u64>(self.object_marks.capacity()));
+        bytes = bytes.saturating_add(bytes_for::<u64>(self.collectable.capacity()));
         bytes = bytes.saturating_add(bytes_for::<u64>(self.array_marks.capacity()));
         bytes = bytes.saturating_add(bytes_for::<bool>(self.transient_bodies.capacity()));
         bytes = bytes.saturating_add(bytes_for::<bool>(self.live_bodies.capacity()));
         bytes = bytes.saturating_add(bytes_for::<usize>(self.newly_live_bodies.capacity()));
         bytes = bytes.saturating_add(self.roots.get().bytes());
-        bytes = bytes.saturating_add(map_bytes(&self.type_defaults));
 
         bytes = bytes.saturating_add(bytes_for::<GenSlot<ScriptObjectData>>(
             self.objects.capacity(),
@@ -974,7 +989,7 @@ impl ScriptHeap {
         ));
         bytes = bytes.saturating_add(bytes_for::<ScriptString>(self.strings_free.capacity()));
         for string in self.strings.iter().flatten() {
-            bytes = bytes.saturating_add(string.string.0.capacity());
+            bytes = bytes.saturating_add(string.string.0.len());
         }
 
         bytes = bytes.saturating_add(bytes_for::<GenSlot<ScriptArrayData>>(
@@ -1054,6 +1069,7 @@ impl ScriptHeap {
         if self.gc_phase == GcPhase::Skipped { return; }
         self.mark_vec.shrink_to(self.objects.len() + self.arrays.len());
         self.object_marks.shrink_to(self.objects.len().div_ceil(64));
+        self.collectable.shrink_to(self.objects.len().div_ceil(64));
         self.array_marks.shrink_to(self.arrays.len().div_ceil(64));
         if self.strings_reuse.len() > Self::MAX_STRINGS_REUSE {
             self.strings_reuse.truncate(Self::MAX_STRINGS_REUSE);
@@ -1171,7 +1187,7 @@ impl ScriptHeap {
                 }
             }
             TYPE_DEFAULT_FOR_ID => {
-                let obj = self.type_index.get(&id).and_then(|ty_index| self.type_defaults.get(ty_index).copied());
+                let obj = self.type_index.get(&id).and_then(|ty_index| self.type_check(*ty_index).default_object);
                 self.census_default_used(obj);
                 if let Some(obj) = obj {
                     r.object = obj;
@@ -1224,7 +1240,7 @@ impl ScriptHeap {
     pub fn register_type(
         &mut self,
         type_id: Option<ScriptTypeId>,
-        ty_check: ScriptTypeCheck,
+        mut ty_check: ScriptTypeCheck,
     ) -> ScriptTypeIndex {
         if let Some(type_id) = type_id {
             if let Some(index) = self.type_index.get(&type_id).copied() {
@@ -1235,7 +1251,9 @@ impl ScriptHeap {
                         crate::traits::script_type_id_collision(type_id, have.name_str, new.name_str);
                     }
                 }
-                self.type_check[index.0 as usize] = ty_check;
+                let slot = &mut self.type_check[index.0 as usize];
+                ty_check.default_object = slot.default_object;
+                *slot = ty_check;
                 return index;
             }
         } else if ty_check.object.is_none() {
@@ -1302,8 +1320,8 @@ impl ScriptHeap {
                         push(ctx, false, proto);
                     }
                 }
-                for object in self.type_defaults.values() {
-                    push(ctx, true, *object);
+                for object in self.type_defaults() {
+                    push(ctx, true, object);
                 }
             }
             HEAP_WALK_ALLOCED => {
@@ -1388,7 +1406,7 @@ impl ScriptHeap {
         match which {
             HEAP_STAT_KEY => self.roots.ptr() as usize as u64,
             HEAP_STAT_TYPE_SLOTS => self.type_check.len() as u64,
-            HEAP_STAT_TYPE_DEFAULTS => self.type_defaults.len() as u64,
+            HEAP_STAT_TYPE_DEFAULTS => self.type_defaults().count() as u64,
             HEAP_STAT_POD_TYPES => (self.pod_types.len() - self.pod_types_free.len()) as u64,
             HEAP_STAT_ROOTED_OBJECTS => self.roots.get().rooted_len(crate::roots::ROOT_OBJECT) as u64,
             HEAP_STAT_ROOTED_ARRAYS => self.roots.get().rooted_len(crate::roots::ROOT_ARRAY) as u64,
@@ -1506,7 +1524,7 @@ impl ScriptHeap {
     }
 
     pub fn type_default(&self, ty_index: ScriptTypeIndex) -> Option<ScriptObject> {
-        let obj = self.type_defaults.get(&ty_index).copied();
+        let obj = self.type_check(ty_index).default_object;
         self.census_default_used(obj);
         obj
     }
@@ -1545,7 +1563,11 @@ impl ScriptHeap {
         self.root_object_ids()
     }
 
-    /// The registered type defaults.
+    pub(crate) fn type_defaults(&self) -> impl Iterator<Item = ScriptObject> + '_ {
+        self.type_check.iter().filter_map(|check| check.default_object)
+    }
+
+    /// The registered type defaults, in the order of their types.
     pub fn type_default_objects(&self) -> Vec<ScriptObject> {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, object: ScriptObject) {
             (&mut *(ctx as *mut Vec<ScriptObject>)).push(object);
@@ -1559,7 +1581,7 @@ impl ScriptHeap {
     /// # Safety
     /// `ctx` must remain valid for `push` throughout this synchronous walk.
     pub unsafe fn type_default_objects_with(&self, ctx: *mut u8, push: unsafe extern "C-unwind" fn(*mut u8, ScriptObject)) {
-        for object in self.type_defaults.values() { push(ctx, *object); }
+        for object in self.type_defaults() { push(ctx, object); }
     }
 
     /// Look up a field's ScriptTypeId from the type-check structure of an object.
@@ -1976,7 +1998,7 @@ impl ScriptHeap {
                     add(&mut len, key_len, cap)?;
                     add(&mut len, 1, cap)?; // :
                     let value_len =
-                        self.to_json_len_bounded(map_value.value, recur, cap - len)?;
+                        self.to_json_len_bounded(*map_value, recur, cap - len)?;
                     add(&mut len, value_len, cap)?;
                     first = false;
                 }
@@ -2467,7 +2489,7 @@ mod tests {
         let [array, attr, text, json] = ["sel.array()", r#"doc.query("a@href")"#, r#"doc.query("a.text")"#, "raw.parse_json()"]
             .map(|body| eval(&mut vm, body, &format!("fn() {{ {body} }}")));
         let refuse_result_array = |vm: &mut ScriptVm, f| {
-            let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+            let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
             while !vm.bx.heap.arrays_free.is_empty() { vm.bx.heap.new_array(); }
             cap_object_growth(&mut vm.bx.heap, 2 * size_of::<ScriptObjectData>() + entry);
             assert!(vm.call(f, &[]).is_err(), "refusing the result array must end the call");
@@ -2532,7 +2554,7 @@ mod tests {
 
         vm.set_injected_global(id!(g1), 1.into());
         vm.set_injected_global(id!(g2), 2.into());
-        let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+        let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
         cap_object_growth(&mut vm.bx.heap, size_of::<ScriptObjectData>() + 2 * entry);
         let added = ScriptMod::new("", "", "added", 1, 0, "42", &[]);
         let mut req = ScriptEvalReq::new(EVAL_ADD, added.view());
@@ -2643,7 +2665,7 @@ mod tests {
         let ty = ScriptTypeId::from_u128(1);
         let child_type = heap.register_type(Some(ty), ScriptTypeCheck::from_props(&mut ScriptTypeProps::default()));
         let child = heap.new_object();
-        heap.type_defaults.insert(child_type, child);
+        heap.type_check[child_type.0 as usize].default_object = Some(child);
         let mut fields = ScriptTypeProps::default();
         fields.insert(id!(child), ty);
         let parent_type = heap.register_type(None, ScriptTypeCheck::from_props(&mut fields));
@@ -2911,7 +2933,7 @@ mod tests {
         heap.clear_object_deep(obj);
         heap.set_object_storage_vec2(obj);
         heap.set_object_pod_type(obj, ScriptPodType::VOID);
-        heap.set_first_applied_and_clean(obj);
+        heap.set_first_applied(obj);
         heap.set_string_keys(obj);
         heap.set_from_eval(obj);
         heap.set_notproto(obj);
@@ -3257,7 +3279,6 @@ mod tests {
 
         // The raw storage path: re-inserting an existing key keeps its slot.
         let mut object = ScriptObjectData::default();
-        assert!(!object.tag.is_tracked());
         object.map_insert(id!(a).into(), ScriptValue::from_f64(1.0));
         object.map_insert(id!(b).into(), ScriptValue::from_f64(2.0));
         object.map_insert(id!(a).into(), ScriptValue::from_f64(3.0));
@@ -3273,14 +3294,37 @@ mod tests {
 
         let mut map = ScriptObjectMap::default();
         for i in 0..32 {
-            map.insert(ScriptValue::from_f64(i as f64), ScriptMapValue::default());
+            map.insert(ScriptValue::from_f64(i as f64), NIL);
         }
         for i in 0..24 { map.remove(&ScriptValue::from_f64(i as f64)); }
         assert!(map.hole_count() > map.len(), "deletes leave holes until an append");
         for i in 0..24 {
-            map.insert_absent(ScriptValue::from_f64(i as f64), ScriptMapValue::default());
+            map.insert_absent(ScriptValue::from_f64(i as f64), NIL);
             assert!(map.hole_count() <= map.len(), "hole budget after insertion {i}");
         }
+    }
+
+    #[test]
+    fn a_type_default_stays_with_its_type_and_out_of_the_sweep() {
+        let mut heap = ScriptHeap::empty();
+        let check = || ScriptTypeCheck::from_props(&mut ScriptTypeProps::default());
+        let types: Vec<_> = (1..=3).map(|n| heap.register_type(Some(ScriptTypeId::from_u128(n)), check())).collect();
+        let defaults: Vec<_> = types[1..].iter().map(|ty| {
+            let object = heap.new_object();
+            assert!(!heap.set_type_default(object), "an object without a type is no default");
+            heap.objects[object].tag.set_type_index(*ty);
+            assert!(heap.set_type_default(object));
+            object
+        }).collect();
+        // A module that runs again registers its types again.
+        assert!(heap.register_type(Some(ScriptTypeId::from_u128(2)), check()) == types[1]);
+        heap.mark(&crate::thread::ScriptThreads::empty(), &crate::vm::ScriptCode::default());
+        heap.sweep(false);
+        assert_eq!(types.iter().map(|ty| heap.type_default(*ty)).collect::<Vec<_>>(), [None, Some(defaults[0]), Some(defaults[1])]);
+        assert_eq!(heap.type_default_for_id(ScriptTypeId::from_u128(3)), Some(defaults[1]));
+        assert_eq!(heap.type_default_objects(), defaults);
+        assert_eq!(heap.heap_stat(HEAP_STAT_TYPE_DEFAULTS), 2);
+        assert!(defaults.iter().all(|object| heap.object_alive(*object)));
     }
 
     #[test]

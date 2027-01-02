@@ -621,8 +621,7 @@ mod tests {
     #[test]
     fn a_guard_charges_only_the_path_run() {
         fn play(src: &str, left: f32, frames: u32) -> (u64, f32) {
-            let tokens = parse::lex(src).unwrap();
-            let items = parse::Parser::new(&tokens).items().unwrap();
+            let items = parse::parse(src).unwrap();
             let mut shader = lower::lower(&items, src.len() + 1).unwrap();
             let word = lower::CTX_PARAMS;
             count_runs(&mut shader.render, word);

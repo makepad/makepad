@@ -45,11 +45,12 @@ fn registered_units_across_tokenizer_syntax_and_vm() {
     assert_eq!(replaced.entries().len(), t.entries().len(), "replacement adds no duplicate");
     assert_eq!(replaced.entry(replaced.lookup("inch").unwrap()).to_base(3.0), 6.0, "replacement updates the ratio");
     let mm = standard.entry(standard.lookup("mm").unwrap());
-    assert_eq!(mm.literal("18") * 1000.0, 18.0, "decimal units divide exactly");
-    assert_eq!((mm.literal("4.2"), mm.literal("42e-1")), (4.2e-3, 4.2e-3), "decimal units shift the exponent of the digits");
+    let scratch = &mut String::new();
+    assert_eq!(mm.literal("18", scratch) * 1000.0, 18.0, "decimal units divide exactly");
+    assert_eq!((mm.literal("4.2", scratch), mm.literal("42e-1", scratch)), (4.2e-3, 4.2e-3), "decimal units shift the exponent of the digits");
     let k = UnitTable::standard().with("kohm", 1000.0, 1.0).with("uF", 1.0, 1e6);
-    assert_eq!(k.entry(k.lookup("kohm").unwrap()).literal("8.06"), 8060.0, "8.06kohm is exactly 8060 (8.06 * 1000 is not)");
-    assert_eq!(k.entry(k.lookup("uF").unwrap()).literal("0.1"), 1e-7, "0.1uF is the double nearest 1e-7");
+    assert_eq!(k.entry(k.lookup("kohm").unwrap()).literal("8.06", scratch), 8060.0, "8.06kohm is exactly 8060 (8.06 * 1000 is not)");
+    assert_eq!(k.entry(k.lookup("uF").unwrap()).literal("0.1", scratch), 1e-7, "0.1uF is the double nearest 1e-7");
     assert!(t.has_suffix_starting_with('i'), "type suffix can begin a registered unit");
     assert!(!standard.has_suffix_starting_with('i'), "standard table preserves immediate type suffixes");
 

@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::makepad_script_derive::*;
 use crate::value::*;

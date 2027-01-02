@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::heap::*;
 use crate::trap::*;

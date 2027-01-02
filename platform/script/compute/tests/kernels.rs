@@ -3,7 +3,7 @@
 
 use makepad_script_compute_sched::kernel::KernelExt;
 use makepad_script_compute::boundary::{LayoutFieldView, LayoutView};
-use makepad_script_compute::kernel::{compile, compile_with, FieldTy};
+use makepad_script_compute::kernel::{compile, compile_with, Engine, FieldTy};
 use makepad_script_compute_sched::kernel::{compact};
 use makepad_script_compute::Backend;
 
@@ -173,4 +173,27 @@ fn a_layout_that_drifted_from_its_registered_table_is_an_error() {
     assert!(compile_with(src, &[good], Backend::Native).is_ok());
     let errors = compile_with(src, &[drifted], Backend::Native).err().expect("the drifted table must not compile");
     assert!(errors.iter().any(|e| e.message.contains("`DriftProbe` is not the registered one")), "{:?}", errors);
+}
+
+/// A caller can tell from outside which engine ran each call, and a call that fell back shows.
+#[test]
+fn a_kernel_reports_the_engines_that_ran_it() {
+    let src = "let o = output(f32)\nfn element(i) { o[i] = float(i) }";
+    let compiled = if cfg!(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64"))) { Engine::Native } else { Engine::Interpreter };
+    for (backend, engine) in [(Backend::Native, compiled), (Backend::Interp, Engine::Interpreter)] {
+        let k = compile_with(src, &[], backend).unwrap();
+        assert_eq!(k.engine_runs().engine(), None, "nothing ran yet");
+        let mut o = vec![0.0f32; 20_001];
+        let mut c = k.call();
+        c.output("o", &mut o).unwrap();
+        c.run_parallel(20_001, 3).unwrap();
+        let ran = k.engine_runs();
+        assert_eq!(ran.engine(), Some(engine), "{backend:?}: {ran:?}");
+        assert!(ran.native + ran.interpreter >= 20_001 / 4096, "counted per slice: {ran:?}");
+        c.run_interp(1).unwrap();
+        let after = k.engine_runs();
+        assert_eq!(after.engine(), Some(Engine::Interpreter), "one interpreted slice shows");
+        assert_eq!((after.since(&ran).interpreter, after.since(&ran).native), (1, 0));
+        assert_eq!((after.wasm_host, after.wasm_worker, after.worker_links, after.worker_refusals), (0, 0, 0, 0));
+    }
 }

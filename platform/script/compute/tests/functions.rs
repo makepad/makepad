@@ -76,8 +76,7 @@ fn compile_time_cancel_escapes_nested_continue() {
             table[1] = 2.0
         }
         fn voice() { table[0] }";
-    let tokens = parse::lex(src).unwrap();
-    let items = parse::Parser::new(&tokens).items().unwrap();
+    let items = parse::parse(src).unwrap();
     let lowered = lower::lower_with_rate(&items, src.len() + 1, &|_| None, lower::RateOverride::default(), lower::CompileTime { word: Some(&AtomicU32::new(0)), ..Default::default() }).unwrap();
     let mut program = lowered.init.unwrap();
     assert!(program.total_cost() > lower::MAX_INIT_COST, "audio init runs past the kernel's admission cost");

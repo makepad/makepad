@@ -6815,7 +6815,7 @@ mod tests {
         let source = "mono() let wave = param(0, {choices: [sine saw]}) let gain = param(1)
             let recording = sample(2) let side = input(2) let tap = output(1)
             fn voice() { undefined_body_value }";
-        let parse = |code: &str| crate::parse::Parser::new(&crate::parse::lex(code).unwrap()).items().unwrap();
+        let parse = |code: &str| crate::parse::parse(code).unwrap();
         let items = parse(source);
         let header = audio_inventory(&items).unwrap();
         assert_eq!(header.kind, Kind::Instrument);

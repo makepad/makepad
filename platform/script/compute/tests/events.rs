@@ -60,8 +60,7 @@ fn init() {
 const WHILE: &str = "while i >= 0 {\n        i = i + 1\n    }";
 
 fn lower_source(source: &str, spec: &EventSpec<'_>) -> Result<EventLowered, ShaderError> {
-    let toks = parse::lex(source)?;
-    let items = parse::Parser::new(&toks).items()?;
+    let items = parse::parse(source)?;
     let own = items.iter().map(|item| item.name().to_string()).collect();
     let all = with_prelude(&items, parse_prelude(PRELUDE, source.len()), &own);
     lower_events(&all, source.len() + 1, spec)

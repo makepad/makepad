@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::heap::*;
 use crate::json::*;
@@ -415,11 +417,8 @@ impl ScriptThread {
     #[inline]
     pub fn pop_stack_resolved(&mut self, heap: &ScriptHeap) -> ScriptValue {
         if let Some(val) = self.stack.pop() {
-            if let Some(id) = val.as_id() {
-                if val.is_escaped_id() {
-                    return val;
-                }
-                return self.scope_value(heap, id);
+            if val.is_id() && !val.is_escaped_id() {
+                return self.resolve_name(heap, val);
             }
             return val;
         } else {
@@ -427,16 +426,21 @@ impl ScriptThread {
         }
     }
 
+    /// The value the plain id `name` reads. The scope walk stays out of line, so popping an
+    /// operand that is a value already costs its caller only the test.
+    #[inline(never)]
+    fn resolve_name(&mut self, heap: &ScriptHeap, name: ScriptValue) -> ScriptValue {
+        self.scope_value(heap, name.as_id().unwrap_or_default())
+    }
+
     #[inline]
     pub fn peek_stack_resolved(&mut self, heap: &ScriptHeap) -> ScriptValue {
         if let Some(val) = self.stack.last() {
-            if let Some(id) = val.as_id() {
-                if val.is_escaped_id() {
-                    return *val;
-                }
-                return self.scope_value(heap, id);
+            let val = *val;
+            if val.is_id() && !val.is_escaped_id() {
+                return self.resolve_name(heap, val);
             }
-            return *val;
+            return val;
         } else {
             script_err_stack!(self.trap, "peek_stack_resolved on empty stack")
         }
@@ -673,6 +677,13 @@ pub struct ScriptThreads {
     cur_ptr: *mut ScriptThread,
 }
 
+/// Out of line: every opcode handler inlines the test, most of them several times.
+#[cold]
+#[inline(never)]
+fn no_current_thread() -> ! {
+    panic!("current ScriptThread index is invalid")
+}
+
 impl ScriptThreads {
     pub fn new() -> Self {
         let mut threads = vec![ScriptThread::new(ScriptThreadId(0))];
@@ -707,10 +718,9 @@ impl ScriptThreads {
     /// SAFETY: The pointer is kept in sync with the current index and thread vector
     #[inline]
     pub fn cur(&mut self) -> &mut ScriptThread {
-        assert!(
-            !self.cur_ptr.is_null(),
-            "current ScriptThread index is invalid"
-        );
+        if self.cur_ptr.is_null() {
+            no_current_thread();
+        }
         unsafe { &mut *self.cur_ptr }
     }
 
@@ -726,10 +736,9 @@ impl ScriptThreads {
     /// SAFETY: The pointer is kept in sync with the current index and thread vector
     #[inline]
     pub fn cur_ref(&self) -> &ScriptThread {
-        assert!(
-            !self.cur_ptr.is_null(),
-            "current ScriptThread index is invalid"
-        );
+        if self.cur_ptr.is_null() {
+            no_current_thread();
+        }
         unsafe { &*self.cur_ptr }
     }
 

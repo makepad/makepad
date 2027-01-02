@@ -6,7 +6,7 @@ use crate::tokenizer::{lex_with, InvalidNumberKind, LexedToken, ScriptTokenTag};
 /// Operators that continue an expression on the same line.
 // The tokenizer recognises `...`, but the VM parser has no binary rule for it.
 pub(super) const BINARY: &[&str] = &[
-    "==", "!=", "===", "!==", "<=", ">=", "&&", "||", "..", "??", "+", "-", "*", "/", "%", "<",
+    "==", "!=", "===", "!==", "<=", ">=", "&&", "||", "..", "..=", "??", "+", "-", "**", "*", "/", "%", "<",
     ">", "&", "|", "^", "<<", ">>", "++", "|?",
 ];
 const ASSIGN: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ":=", "?="];
@@ -35,6 +35,8 @@ struct Parser<'a> {
     tokens: Vec<LexedToken>,
     /// For each opening bracket token, the index of its closing one.
     close: Vec<Option<usize>>,
+    /// Tokens directly inside `( )` or `[ ]`, where a newline ends nothing.
+    bracketed: Vec<bool>,
     at: usize,
 }
 
@@ -73,12 +75,28 @@ pub fn parse_value_with(text: &str, units: &UnitTable) -> Res<Node> {
     Ok(node)
 }
 
+/// The first character of a gap between tokens that is in no comment: the VM's
+/// tokenizer reads past it (`a \ b`).
+fn stray_character(source: &str, gap: Range<usize>) -> Option<SyntaxError> {
+    let mut rest = source.get(gap.clone())?.trim_start();
+    while let Some(comment) = rest.strip_prefix('/') {
+        let end = if comment.starts_with('*') { "*/" } else { "\n" };
+        rest = rest.split_once(end)?.1.trim_start();
+    }
+    rest.chars().next().map(|c| SyntaxError { at: gap.end - rest.len(), message: format!("unexpected character `{c}`") })
+}
+
 impl<'a> Parser<'a> {
     fn new(source: &'a str, units: &UnitTable, stack_origin: usize, stack_budget: usize) -> Res<Self> {
         let tokens = lex_with(source, units);
         let mut close = vec![None; tokens.len()];
         let mut stack: Vec<usize> = Vec::new();
+        let mut bracketed = vec![false; tokens.len()];
+        let (mut diagnostics, mut end) = (Vec::new(), 0);
         for (index, token) in tokens.iter().enumerate() {
+            bracketed[index] = stack.last().is_some_and(|&open| tokens[open].token().kind() != ScriptTokenTag::OpenCurly);
+            diagnostics.extend(stray_character(source, end..token.span().start));
+            end = token.span().end;
             match token.token().kind() {
                 ScriptTokenTag::OpenCurly | ScriptTokenTag::OpenRound | ScriptTokenTag::OpenSquare => stack.push(index),
                 ScriptTokenTag::CloseCurly | ScriptTokenTag::CloseRound | ScriptTokenTag::CloseSquare => {
@@ -99,12 +117,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
+        diagnostics.extend(stray_character(source, end..source.len()));
         if let Some(&open) = stack.first() {
             return Err(SyntaxError { at: tokens[open].span().start, message: format!("this `{}` is never closed", &source[tokens[open].span().clone()]) });
         }
         // Include the file block and an enclosing statement in every path.
-        Ok(Parser { source, tokens, close, at: 0, stack_origin, stack_budget,
-            ancestor_height: 2, height: 0, diagnostics: Vec::new() })
+        Ok(Parser { source, tokens, close, bracketed, at: 0, stack_origin, stack_budget,
+            ancestor_height: 2, height: 0, diagnostics })
     }
 
     // ---- token helpers
@@ -156,7 +175,7 @@ impl<'a> Parser<'a> {
     }
 
     fn glued(&self, i: usize) -> bool {
-        i > 0 && self.tokens[i - 1].span().end == self.tokens[i].span().start
+        i > 0 && self.tokens.get(i).is_some_and(|t| self.tokens[i - 1].span().end == t.span().start)
     }
 
     fn newline_before(&self, i: usize) -> bool {
@@ -253,10 +272,18 @@ impl<'a> Parser<'a> {
             let word = self.text(self.at);
             match word {
                 "let" | "var" => return self.let_statement(),
+                // `const NAME = v`: the compiled programs' word for a `let`.
+                "const" if self.is_word(self.at + 1) => return self.let_statement(),
                 "use" => {
                     let start = self.start_of(self.at);
                     self.at += 1;
-                    let path = self.expr(false)?;
+                    let mut path = self.expr(false)?;
+                    // `use lib("id", "rev").*`: the names of a library.
+                    if self.is_op(self.at, ".") && self.is_op(self.at + 1, "*") && self.glued(self.at) && self.glued(self.at + 1) {
+                        let name_span = self.tokens[self.at + 1].span().clone();
+                        self.at += 2;
+                        path = Node { span: path.span.start..name_span.end, kind: Kind::Member { base: Box::new(path), name: "*".into(), name_span } };
+                    }
                     return Ok(Node { span: start..path.span.end, kind: Kind::Use { path: Box::new(path) } });
                 }
                 "return" | "break" => {
@@ -368,6 +395,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             let op = self.text(self.at);
+            // `-x` against its operand at the start of a line is a new statement
+            // (`w += 1`, then `-v`); `- x` continues the line above.
+            if op == "-" && token.preceded_by_newline() && !self.bracketed[self.at] && self.at + 1 < self.tokens.len() && self.glued(self.at + 1) {
+                break;
+            }
             if BINARY.contains(&op) {
                 let mut op_span = token.span().clone();
                 self.at += 1;
@@ -422,7 +454,7 @@ impl<'a> Parser<'a> {
                     self.at = end;
                     return Ok(Node { span: start..self.end_of(end - 1), kind: Kind::Name(name) });
                 }
-                "-" if self.is_number(index + 1) && self.glued(index + 1) => {
+                "-" if self.is_number(index + 1) && self.glued(index + 1) && !self.is_op(index + 2, "**") => {
                     let value = -self.tokens[index + 1].token().number_f64().unwrap();
                     self.at += 2;
                     let node = Node { span: start..self.end_of(index + 1), kind: Kind::Number(value) };
@@ -431,6 +463,7 @@ impl<'a> Parser<'a> {
                 "-" | "!" | ".." | "~" => {
                     self.at += 1;
                     let inner = self.nested(|p| p.operand(allow_struct))?;
+                    let inner = self.powers(inner, allow_struct)?;
                     return Ok(Node { span: start..inner.span.end, kind: Kind::Unary { op: op.to_string(), operand: Box::new(inner) } });
                 }
                 "." if self.is_word(index + 1) => {
@@ -447,6 +480,21 @@ impl<'a> Parser<'a> {
         }
         let node = self.primary(allow_struct)?;
         self.postfix(node)
+    }
+
+    /// The `** x` sequence after a prefix operator's operand, which binds
+    /// tighter than the prefix: `-x ** 2` is `-(x ** 2)`.
+    fn powers(&mut self, first: Node, allow_struct: bool) -> Res<Node> {
+        let mut rest: Vec<Link> = Vec::new();
+        while self.is_op(self.at, "**") {
+            let op_span = self.tokens[self.at].span().clone();
+            self.at += 1;
+            let operand = self.operand(allow_struct)?;
+            rest.push(Link { op: "**".into(), op_span, operand });
+        }
+        let Some(last) = rest.last() else { return Ok(first) };
+        self.height += 1;
+        Ok(Node { span: first.span.start..last.operand.span.end, kind: Kind::Chain { first: Box::new(first), rest } })
     }
 
     /// `.name`, `(args)`, `[index]` after a value.

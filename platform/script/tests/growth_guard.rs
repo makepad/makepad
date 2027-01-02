@@ -72,7 +72,7 @@ const REVIEWED: &[Entry] = &[
     ("syntax/diff.rs", "diff_pair", "vec!(old.len() + 2)", 1, Source),
     ("syntax/edit.rs", "Syntax::apply", "String::with_capacity(self.source.len())", 1, Source),
     ("syntax/mod.rs", "Syntax::print", "String::with_capacity(self.source.len())", 1, Source),
-    ("syntax/parse.rs", "Parser<'a>::new", "vec!(tokens.len())", 1, Source),
+    ("syntax/parse.rs", "Parser<'a>::new", "vec!(tokens.len())", 2, Source),
     ("syntax/quantity.rs", "evaluate", "String::with_capacity(text.len())", 1, Source),
     ("syntax/write.rs", "ColorStyle::rewrite", "String::with_capacity(text.len())", 1, Source),
     ("syntax/write.rs", "quote", "String::with_capacity(text.len() + 2)", 1, Source),
@@ -86,10 +86,8 @@ const REVIEWED: &[Entry] = &[
     // The argument count is checked against the variant's declared arity first.
     ("typed_value.rs", "ScriptVm<'_>::typed_variant", "Vec::with_capacity(args.len())", 1, Constant),
     ("value_map.rs", "empty_buckets", ".resize(len)", 1, Guarded),
-    // Object splat charges for a merge, then inserts into this map without reserving its spill.
-    ("value_map.rs", "ValueMap<K,V>::reserve", ".reserve(self.entries_for(additional))", 1, Gap("merged-map")),
-    ("value_map.rs", "ValueMap<K,V>::reserve", "vec!(SpillIndex::bucket_count(want))", 1, Gap("merged-map")),
-    ("value_map.rs", "ValueMap<K,V>::insert_absent", ".reserve(1)", 1, Gap("merged-map")),
+    ("value_map.rs", "try_slots", ".resize(capacity)", 1, Guarded),
+    ("value_map.rs", "try_slots", ".resize(len)", 1, Guarded),
     // Host bindings applying an array inherit the length supplied by the document.
     ("vec_prims.rs", "ScriptApply for Vec<T>::script_apply", ".resize_with(len)", 2, Gap("apply-vec")),
     ("vec_prims.rs", "ScriptApply for Vec<u8>::script_apply", ".resize(vm.array_len(arr))", 1, Gap("apply-vec")),

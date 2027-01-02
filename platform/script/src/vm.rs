@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::function::*;
 use crate::heap::*;
@@ -725,13 +727,12 @@ pub struct ScriptLoc {
     pub line: u32,
 }
 
-/// A script fn's tokens with their document places (see
+/// A script fn's text and its tokens' document places (see
 /// [`ScriptCode::fn_tokens_placed`]).
 pub struct ScriptFnTokens {
     pub file: String,
-    /// A closure (`|a| ..`, from its opening `|`), not `fn (..) { .. }`
-    /// (from the parameter list's `(`).
-    pub closure: bool,
+    /// The fn as the VM read it, from its `fn` (or a closure's `|`).
+    pub text: String,
     pub tokens: Vec<ScriptFnToken>,
 }
 
@@ -741,19 +742,16 @@ pub struct ScriptFnTokens {
 #[repr(C)]
 pub struct ScriptFnTokensRaw {
     pub file: [usize; 3],
+    pub text: [usize; 3],
     pub tokens: [usize; 3],
-    pub closure: bool,
 }
 
-/// One token of a script fn: as the VM read it, whether a newline
-/// preceded it, its characters in its body's code (`start` first, `end`
-/// one past the last) and where it is written (1-based line and column).
+/// One token of a script fn: its byte range in the fn's text and where it is
+/// written (1-based line and column).
 #[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ScriptFnToken {
-    pub token: ScriptToken,
-    pub newline: bool,
     pub start: usize,
     pub end: usize,
     pub line: u32,
@@ -1289,40 +1287,44 @@ impl ScriptCode {
         } else { false }
     }
 
-    /// The tokens of a script fn as the VM read them: from the parameter
-    /// list's `(` through the body's closing `}` (`fn name(a) { .. }`,
-    /// `fn(a) { .. }`), or a closure from its opening `|` through its body.
-    /// Each token carries its document place, so a compiler that takes the
-    /// fn as code of its own (the kernel compiler) builds its syntax tree
-    /// from the VM's tokens and reports errors at the document's lines.
+    /// A script fn as the VM read it, `fn name(a) { .. }`, `fn(a) { .. }` or
+    /// a closure from its opening `|`: its text, and its tokens' document
+    /// places, so a compiler that takes the fn as code of its own (the kernel
+    /// compiler) reports errors at the document's lines.
     pub fn fn_tokens_placed(&self, ip: ScriptIp) -> Option<ScriptFnTokens> {
         let bodies = self.bodies.borrow();
         let body = bodies.get(ip.body as usize)?;
         let tokens = &body.tokenizer.tokens;
-        let (_, first, last, closure) = Self::fn_token_range(body, ip)?;
+        let (first, last) = Self::fn_token_range(body, ip)?;
         let (file, line0) = match body.source.written() {
             Some(script_mod) => (body.site_file(script_mod), body.site_line0(script_mod)),
             None => ("generated".to_string(), 0),
         };
+        // The tokenizer counts characters; the text's places are bytes.
+        let origin = tokens[first].start();
+        let (mut text, mut bytes) = (String::new(), vec![0]);
+        for c in body.code_text().chars().skip(origin).take(tokens[last].end().saturating_sub(origin)) {
+            text.push(c);
+            bytes.push(text.len());
+        }
+        let byte = |at: usize| bytes[(at - origin).min(bytes.len() - 1)];
         let mut out = Vec::with_capacity(last + 1 - first);
         for i in first..=last {
             let (row, col) = body.tokenizer.token_start_row_col(i as u32)?;
-            let t = &tokens[i];
-            out.push(ScriptFnToken { token: t.token, newline: t.preceded_by_newline, start: t.start(), end: t.end(), line: row + line0 + 1, col: body.site_col(row, col) + 1 });
+            out.push(ScriptFnToken { start: byte(tokens[i].start()), end: byte(tokens[i].end()), line: row + line0 + 1, col: body.site_col(row, col) + 1 });
         }
-        Some(ScriptFnTokens { file, closure, tokens: out })
+        Some(ScriptFnTokens { file, text, tokens: out })
     }
 
     /// The token range of the script fn whose code holds `ip`: its header
-    /// (the `fn` keyword, or a closure's opening `|`), where its parameters
-    /// start (the `(`, or the `|`), its last token (the body's `}`, or a
-    /// closure's last expression token) and whether it is a closure.
-    fn fn_token_range(body: &ScriptBody, ip: ScriptIp) -> Option<(usize, usize, usize, bool)> {
+    /// (the `fn` keyword, or a closure's opening `|`) and its last token (the
+    /// body's `}`, or a closure's last expression token).
+    fn fn_token_range(body: &ScriptBody, ip: ScriptIp) -> Option<(usize, usize)> {
         let source_map = &body.parser.source_map;
         let tokens = &body.tokenizer.tokens;
         let body_tok = (ip.index as usize).checked_sub(1).and_then(|s| source_map.get(s).copied().flatten()).map(|t| t as usize);
-        if let Some((open, last)) = body_tok.and_then(|t| Self::closure_tokens(body, t)) {
-            return Some((open, open, last, true));
+        if let Some(range) = body_tok.and_then(|t| Self::closure_tokens(body, t)) {
+            return Some(range);
         }
         // The body's `{` (the opcode before `ip`), else the nearest
         // mapped token; back from there to the header's `fn` (a
@@ -1360,7 +1362,7 @@ impl ScriptCode {
             } else if t.is_close_curly() {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((k, open, j, false));
+                    return Some((k, j));
                 }
             }
             j += 1;
@@ -1376,7 +1378,7 @@ impl ScriptCode {
     pub fn fn_image(&self, heap: &ScriptHeap, ip: ScriptIp) -> Option<ScriptFnImage> {
         let bodies = self.bodies.borrow();
         let body = bodies.get(ip.body as usize)?;
-        let (first, _, last, _) = Self::fn_token_range(body, ip)?;
+        let (first, last) = Self::fn_token_range(body, ip)?;
         let tokens = &body.tokenizer.tokens;
         let chars: Vec<char> = body.code_text().chars().collect();
         let start = tokens[first].span().start;
@@ -2093,6 +2095,11 @@ impl<'a> ScriptVm<'a> {
         self.bx.vm_ctl(&mut ScriptCtlReq::with(CTL_SET_RELOAD, is_reload as u64)) != 0
     }
 
+    /// Sets whether uncaught errors bail out of the current run; returns the previous setting.
+    pub fn set_bail_on_uncaught_error(&mut self, bail: bool) -> bool {
+        self.bx.vm_ctl(&mut ScriptCtlReq::with(CTL_SET_BAIL_ON_UNCAUGHT_ERROR, bail as u64)) != 0
+    }
+
     fn script_me_from_value(&mut self, me: ScriptValue) -> Option<ScriptMe> {
         if me.is_nil() {
             return None;
@@ -2683,7 +2690,7 @@ impl<'a> ScriptVm<'a> {
         let entries = if map_len <= 4 {
             inline = [(NIL, NIL); 4];
             for (slot, (k, v)) in inline.iter_mut().zip(self.bx.heap.map_ref(args_obj)) {
-                *slot = (*k, v.value);
+                *slot = (*k, *v);
             }
             &inline[..map_len]
         } else {
@@ -2693,7 +2700,7 @@ impl<'a> ScriptVm<'a> {
             {
                 return self.pending_allocation_bail_value().unwrap_or(NIL);
             }
-            overflow.extend(self.bx.heap.map_ref(args_obj).iter().map(|(k, v)| (*k, v.value)));
+            overflow.extend(self.bx.heap.map_ref(args_obj).iter().map(|(k, v)| (*k, *v)));
             overflow.as_slice()
         };
         for &(k, v) in entries {
@@ -2860,12 +2867,19 @@ impl<'a> ScriptVm<'a> {
         }
     }
 
+    #[inline(always)]
     fn check_run_budget(&mut self) -> Option<ScriptRunBudgetHit> {
         let budget = self.bx.run_budget.as_mut()?;
         budget.instructions_until_sample = budget.instructions_until_sample.saturating_sub(1);
         if budget.instructions_until_sample > 0 {
             return None;
         }
+        self.sample_run_budget()
+    }
+
+    #[inline(never)]
+    fn sample_run_budget(&mut self) -> Option<ScriptRunBudgetHit> {
+        let budget = self.bx.run_budget.as_mut()?;
         budget.instructions_until_sample = budget.sample_interval_instructions;
 
         if let Some((counter, since)) = self.bx.low_memory {
@@ -2917,6 +2931,15 @@ impl<'a> ScriptVm<'a> {
     /// uncatchable Bail that ends this run; None when nothing is pending.
     #[inline(always)]
     fn bail_allocation_error(&mut self, ip: ScriptIp) -> Option<ScriptValue> {
+        if !self.bx.heap.allocation_error_pending {
+            return None;
+        }
+        self.bail_pending_allocation_error(ip)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bail_pending_allocation_error(&mut self, ip: ScriptIp) -> Option<ScriptValue> {
         let error = self.bx.heap.take_allocation_error()?;
         let prev_ip = self.bx.threads.cur_ref().trap.ip;
         if ip != ScriptIp::UNKNOWN {
@@ -3125,6 +3148,20 @@ impl<'a> ScriptVm<'a> {
         self.handle_trap_on()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn trace_opcode(&self, opcode: ScriptValue, body_index: usize, ip_index: usize) {
+        if self.bx.has_entry_policy() && !self.bx.allow_debug_output {
+            return;
+        }
+        let stack_len = self.bx.threads.cur_ref().stack.len();
+        if let Some((op, a)) = opcode.as_opcode() {
+            eprintln!("TRACE b{body_index} ip{ip_index} stack{stack_len} {op:?} {a:?}");
+        } else {
+            eprintln!("TRACE b{body_index} ip{ip_index} stack{stack_len} PUSH {opcode:?}");
+        }
+    }
+
     fn run_core_loop(&mut self) -> ScriptValue {
         // Cached pointer into the active body's opcode buffer, so the loop
         // pays no RefCell borrow per instruction. It is only trusted while
@@ -3256,13 +3293,8 @@ impl<'a> ScriptVm<'a> {
                 crate::inspect_query::line_probe_check(&self.bx, body_index, ip_index);
             }
 
-            if self.bx.debug_trace && (!self.bx.has_entry_policy() || self.bx.allow_debug_output) {
-                let stack_len = self.bx.threads.cur_ref().stack.len();
-                if let Some((op, a)) = opcode.as_opcode() {
-                    eprintln!("TRACE b{body_index} ip{ip_index} stack{stack_len} {op:?} {a:?}");
-                } else {
-                    eprintln!("TRACE b{body_index} ip{ip_index} stack{stack_len} PUSH {opcode:?}");
-                }
+            if self.bx.debug_trace {
+                self.trace_opcode(opcode, body_index, ip_index);
             }
 
             if let Some((opcode, args)) = opcode.as_opcode() {
@@ -3770,6 +3802,54 @@ impl<'a> ScriptVm<'a> {
     pub fn add_method_native(&mut self, module: ScriptObject, method: LiveId, args: &[(LiveId, ScriptValue)], f: NativeFn) {
         let mut req = ScriptRegReq::new(REG_METHOD);
         req.module = module;
+        req.id = method;
+        req.args = args;
+        req.native = f.into_raw();
+        self.bx.vm_register(&req);
+    }
+
+    /// Registers a standalone native function object and returns it.
+    #[inline(always)]
+    pub fn add_fn<F>(&mut self, args: &[(LiveId, ScriptValue)], f: F) -> ScriptObject
+    where
+        F: Fn(&mut ScriptVm, ScriptObject) -> ScriptValue + 'static,
+    {
+        self.add_fn_native(args, NativeFn::new(f))
+    }
+
+    /// [`Self::add_fn`] with the closure already a [`NativeFn`].
+    pub fn add_fn_native(&mut self, args: &[(LiveId, ScriptValue)], f: NativeFn) -> ScriptObject {
+        let mut req = ScriptRegReq::new(REG_FN);
+        req.args = args;
+        req.native = f.into_raw();
+        let raw = self.bx.vm_register(&req);
+        ScriptObject::new(raw as u32, (raw >> 32) as Generation)
+    }
+
+    /// Registers a native method on a value type (`ScriptTypeRedux`).
+    #[inline(always)]
+    pub fn add_type_method<F>(
+        &mut self,
+        type_redux: ScriptTypeRedux,
+        method: LiveId,
+        args: &[(LiveId, ScriptValue)],
+        f: F,
+    ) where
+        F: Fn(&mut ScriptVm, ScriptObject) -> ScriptValue + 'static,
+    {
+        self.add_type_method_native(type_redux, method, args, NativeFn::new(f))
+    }
+
+    /// [`Self::add_type_method`] with the closure already a [`NativeFn`].
+    pub fn add_type_method_native(
+        &mut self,
+        type_redux: ScriptTypeRedux,
+        method: LiveId,
+        args: &[(LiveId, ScriptValue)],
+        f: NativeFn,
+    ) {
+        let mut req = ScriptRegReq::new(REG_TYPE_METHOD);
+        req.type_redux = type_redux;
         req.id = method;
         req.args = args;
         req.native = f.into_raw();
@@ -4533,7 +4613,8 @@ impl<'a> ScriptVm<'a> {
 }
 
 /// The arithmetic operators a host may give meaning to for its own objects
-/// (see [`ScriptVmBase::object_op_hook`]).
+/// (see [`ScriptVmBase::object_op_hook`]). `Neg` is the unary `-a`: its second
+/// operand is nil.
 #[relax_api(plain, run)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptBinOp {
@@ -4541,11 +4622,14 @@ pub enum ScriptBinOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    Pow,
+    Neg,
 }
 
 /// A host's arithmetic on objects it made: `(heap, op, a, b, ip)`, called
-/// for `a op b` when an operand is an object and the VM would otherwise
-/// produce NaN (it has no arithmetic on objects). `Some(value)` is the
+/// for `a op b` and `-a` when an operand is an object or an array and the VM would
+/// otherwise produce NaN (it has no arithmetic on either). `Some(value)` is the
 /// result; `None` keeps the VM's own. `ip` is the operator's place (for the
 /// result's `made_at`).
 pub type ScriptObjectOpHook = fn(&mut ScriptHeap, ScriptBinOp, ScriptValue, ScriptValue, ScriptIp) -> Option<ScriptValue>;
@@ -4578,7 +4662,7 @@ pub struct ScriptVmBase {
     pub code: ScriptCode,
     pub heap: ScriptHeap,
     pub threads: ScriptThreads,
-    pub injected_globals: std::collections::HashMap<LiveId, ScriptValue>,
+    pub injected_globals: FastHashMap<LiveId, ScriptValue>,
     /// heap strings a running string_with keeps alive (string_pin / string_unpin)
     pub(crate) string_pins: Vec<crate::string::ScriptRcString>,
     /// vector parts vec_with took out of their objects (vec_take / vec_restore)
@@ -4817,6 +4901,14 @@ impl ScriptVmBase {
         self.parts().code
     }
 
+    /// The built-in range prototype object.
+    #[inline(always)]
+    pub fn range_proto(&self) -> ScriptObject {
+        let mut req = ScriptCtlReq::new(STAT_RANGE_PROTO);
+        self.vm_stat(&mut req);
+        req.value.as_object().unwrap_or(ScriptObject::ZERO)
+    }
+
     #[relax_api(run)]
     pub fn empty() -> Self {
         Self {
@@ -5004,7 +5096,7 @@ impl ScriptVmBase {
     /// The keyed entries of `object`'s own map and vector part.
     pub(crate) fn object_entries(&self, object: ScriptObject) -> Vec<(ScriptValue, ScriptValue)> {
         let data = &self.heap.objects[object];
-        let mut items: Vec<(ScriptValue, ScriptValue)> = data.map.iter().map(|(k, v)| (*k, v.value)).collect();
+        let mut items: Vec<(ScriptValue, ScriptValue)> = data.map.iter().map(|(k, v)| (*k, *v)).collect();
         items.extend(data.vec.iter().map(|item| (item.key, item.value)));
         items
     }
@@ -5027,7 +5119,7 @@ impl ScriptVmBase {
             for (k, v) in data.map.iter() {
                 if !taken.contains(k) {
                     taken.push(*k);
-                    entries.push((*k, v.value));
+                    entries.push((*k, *v));
                 }
             }
             at = self.heap.proto(scope).as_object();

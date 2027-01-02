@@ -13,9 +13,6 @@
 //! the host keeps in its `program` storage buffer (vec4 texels) from the texel
 //! a parameter names. Its word 13 is the grid's word count; a read is clamped
 //! to it as the CPU clamps a buffer read to the buffer.
-//!
-//! SHADER LAW: unary minus has the lowest precedence in the script shader
-//! parser; write `(0.0 - a) - b`, never `-a - b`.
 use crate::air_shader::{Io, Tr};
 use crate::boundary::KernelRef;
 use crate::ir::{self as air, Op, Region, Ty};

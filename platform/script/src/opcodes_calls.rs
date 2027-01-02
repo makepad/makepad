@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Opcode function and method call operations
 //!
 //! This module contains handle functions for function calls, method calls,

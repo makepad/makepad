@@ -446,6 +446,107 @@ impl IrFnCompiler {
         (ty, e)
     }
 
+    /// `a ** b`. A whole literal exponent multiplies: the backends' `pow` is
+    /// undefined for a negative base, where `x ** 2` is plain `x * x`, and it
+    /// has no integers. Any other exponent is `pow(a, b)` on floats, a scalar
+    /// beside a vector applying to every lane.
+    pub(crate) fn handle_pow(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, opargs: OpcodeArgs) {
+        /// Past this many factors `pow` costs less than the products.
+        const MAX_FACTORS: u64 = 64;
+        let (t2, e2) = if opargs.is_u32() {
+            self.packed_operand(vm, output, opargs)
+        } else {
+            self.pop_resolved(vm, output)
+        };
+        let (t1, e1) = self.pop_resolved(vm, output);
+        if e1 == NO_EXPR || e2 == NO_EXPR {
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
+        let (t1, e1) = self.adapt_lifted(vm, output, t1, e1, &t2);
+        let (t2, e2) = self.adapt_lifted(vm, output, t2, e2, &t1);
+        let number = |l: Option<IrLit>| match l {
+            Some(IrLit::AbstractInt(i)) => Some(i as f64),
+            Some(IrLit::AbstractFloat(f)) => Some(f),
+            _ => None,
+        };
+        let (x, y) = (number(self.lit_of(e1)), number(self.lit_of(e2)));
+        if let (Some(x), Some(y)) = (x, y) {
+            if let (Some(IrLit::AbstractInt(a)), Some(IrLit::AbstractInt(b))) = (self.lit_of(e1), self.lit_of(e2)) {
+                if let Some(v) = u32::try_from(b).ok().and_then(|b| a.checked_pow(b)) {
+                    let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(v)), TY_AINT);
+                    return self.push(ShaderType::AbstractInt, e);
+                }
+            }
+            // In f32, as the GPU computes it (see `fold`).
+            let v = makepad_math::deterministic::pow(x as f32, y as f32);
+            if !v.is_finite() {
+                return self.pow_error(output, "** of these constants is no finite number");
+            }
+            let e = self.expr(ExprKind::Lit(IrLit::AbstractFloat(v as f64)), TY_AFLOAT);
+            return self.push(ShaderType::AbstractFloat, e);
+        }
+        let pods = vm.bx.code.builtins.pod.clone();
+        let float = |t: &ShaderType| match t {
+            ShaderType::AbstractInt | ShaderType::AbstractFloat => true,
+            ShaderType::Pod(t) => is_float_pod(&pods, *t),
+            _ => false,
+        };
+        let factors = y.filter(|y| y.fract() == 0.0 && *y != 0.0 && y.abs() <= MAX_FACTORS as f64);
+        if let Some(y) = factors.filter(|y| float(&t1) || *y > 0.0 && is_int_kind(&t1, &pods)) {
+            let (ty, e) = self.product(vm, output, (t1, e1), y.abs() as u64);
+            if y > 0.0 {
+                return self.push(ty, e);
+            }
+            let one = self.expr(ExprKind::Lit(IrLit::AbstractFloat(1.0)), TY_AFLOAT);
+            let (ty, e) = self.arithmetic(vm, output, BinOp::Div, false, (ShaderType::AbstractFloat, one), (ty, e));
+            return self.push(ty, e);
+        }
+        if !float(&t1) || !float(&t2) {
+            return self.pow_error(output, "** takes floats or float vectors; an integer takes a positive whole literal exponent");
+        }
+        let ty = type_table_float_arithmetic(&literal_adapt(&t1, &t2, &pods), &literal_adapt(&t2, &t1, &pods), self.trap.pass(), &pods);
+        let Some(pod) = ty.make_concrete(&pods) else {
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        };
+        let it = Self::ir_ty(vm, output, pod);
+        let args = [(e1, &t2), (e2, &t1)].map(|(e, other)| {
+            self.settle_operand(vm, output, e, other, BinOp::Mul);
+            if self.f.ty_of(e) == it { e } else { self.expr(ExprKind::Construct(vec![e]), it) }
+        });
+        let e = self.expr(ExprKind::Builtin(Builtin::Pow, args.to_vec()), it);
+        self.push(ty, e);
+    }
+
+    fn pow_error(&mut self, output: &mut ShaderOutput, message: &str) {
+        output.push_error(message.into());
+        script_err_shader!(self.trap, "{}", message);
+        self.push(ShaderType::Error(NIL), NO_EXPR);
+    }
+
+    /// `base` multiplied by itself, `factors` (1 or more) in all, by squaring.
+    fn product(&mut self, vm: &ScriptVm, output: &mut ShaderOutput, base: (ShaderType, ExprId), mut factors: u64) -> (ShaderType, ExprId) {
+        let mut base = base;
+        let mut odd: Option<(ShaderType, ExprId)> = None;
+        while factors > 1 {
+            let (kind, ir_ty) = self.repeatable(base.1, id!(_mp_pow));
+            let ty = base.0;
+            if factors & 1 == 1 {
+                let read = (ty.clone(), self.expr(kind.clone(), ir_ty));
+                odd = Some(match odd {
+                    Some(odd) => self.arithmetic(vm, output, BinOp::Mul, false, odd, read),
+                    None => read,
+                });
+            }
+            let (a, b) = (self.expr(kind.clone(), ir_ty), self.expr(kind, ir_ty));
+            base = self.arithmetic(vm, output, BinOp::Mul, false, (ty.clone(), a), (ty, b));
+            factors >>= 1;
+        }
+        match odd {
+            Some(odd) => self.arithmetic(vm, output, BinOp::Mul, false, odd, base),
+            None => base,
+        }
+    }
+
     /// `place op= value`, checked as `place = place op value`.
     fn compound_assign(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, place: ExprId, target: ScriptPodType, t2: ShaderType, e2: ExprId, op: BinOp, is_int: bool, what: &str) {
         self.check_writable(output, place);

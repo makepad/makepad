@@ -6,7 +6,7 @@
 //! there is compiled in (with what it reaches in turn), a number, colour or
 //! float vector becomes a constant. No host reads or cuts document text,
 //! and none is made: the compiler builds its syntax tree from the
-//! declarations' values and from each fn's tokens as the VM read them.
+//! declarations' values and from each fn as the VM read it.
 //!
 //! ```ignore
 //! // the document:  let R = 3.5
@@ -28,7 +28,7 @@
 //! ([`KernelProgram::locate`]).
 
 use crate::kernel::{self, KernelRef, Layout, MathMode};
-use crate::parse::{Expr, ExprKind, FnDecl, Item, Parser, Span, Stmt, Tk, Token, TypeAnn};
+use crate::parse::{Expr, ExprKind, FnDecl, Item, Span, Stmt, TypeAnn};
 use crate::{Backend, ShaderError};
 use makepad_script::*;
 use std::collections::HashSet;
@@ -128,7 +128,7 @@ pub struct VmKernel {
 
 /// A kernel's program as the compiler reads it: the syntax tree built from
 /// the kernel's values (declarations, the constants and fns its entry
-/// reaches, each fn from the VM's own tokens), and where each fn came from.
+/// reaches, each fn as the VM read it), and where each fn came from.
 /// It holds no VM references, so it can move to a compiler thread.
 pub(crate) struct KernelProgram {
     items: Vec<Item>,
@@ -421,80 +421,6 @@ fn decl_item(d: &Decl) -> Result<Item, ShaderError> {
     })
 }
 
-/// A script fn's tokens as the kernel language's: one per VM token (an
-/// operator the VM reads as one, such as `=-`, is the kernel language's
-/// `=` `-`; `@name` is one name), spans from `base` on, ended by an end
-/// token; and each token's document place.
-fn kernel_tokens(vm: &ScriptVm, f: &ScriptFnTokens, base: usize) -> Result<(Vec<Token>, Vec<(usize, usize, u32, u32)>), ShaderError> {
-    use makepad_script::tokenizer::ScriptToken as St;
-    let origin = f.tokens.first().map_or(0, |t| t.start);
-    let mut out: Vec<Token> = Vec::with_capacity(f.tokens.len() + 1);
-    let mut places = Vec::with_capacity(f.tokens.len());
-    let mut glue_name = false;
-    for t in &f.tokens {
-        let (start, end) = (base + (t.start - origin), base + (t.end.max(t.start + 1) - origin));
-        places.push((start, end, t.line, t.col));
-        let at = |message: String| ShaderError::new(start, end, message);
-        match t.token {
-            St::Identifier(id) => {
-                let name = id.to_string();
-                if glue_name {
-                    // `@name`: the `@` before it, written against it.
-                    let prev = out.pop().expect("the `@` token");
-                    push(&mut out, Tk::Ident(format!("@{name}")), prev.start, end, prev.nl);
-                } else {
-                    push(&mut out, Tk::Ident(name), start, end, t.newline);
-                }
-            }
-            St::Operator(id) | St::Separator(id) => {
-                let text = id.to_string();
-                let mut rest = text.as_str();
-                let mut s = start;
-                let mut nl = t.newline;
-                while !rest.is_empty() {
-                    if rest == "@" {
-                        push(&mut out, Tk::Punct("@"), s, s + 1, nl);
-                        break;
-                    }
-                    let Some(p) = crate::parse::PUNCTS.iter().find(|p| rest.starts_with(**p)) else {
-                        return Err(ShaderError::new(s, s + 1, format!("unexpected character `{}`", rest.chars().next().unwrap_or(' '))));
-                    };
-                    push(&mut out, Tk::Punct(p), s, s + p.len(), nl);
-                    s += p.len();
-                    nl = false;
-                    rest = &rest[p.len()..];
-                }
-            }
-            St::OpenCurly => push(&mut out, Tk::Punct("{"), start, end, t.newline),
-            St::CloseCurly => push(&mut out, Tk::Punct("}"), start, end, t.newline),
-            St::OpenRound => push(&mut out, Tk::Punct("("), start, end, t.newline),
-            St::CloseRound => push(&mut out, Tk::Punct(")"), start, end, t.newline),
-            St::OpenSquare => push(&mut out, Tk::Punct("["), start, end, t.newline),
-            St::CloseSquare => push(&mut out, Tk::Punct("]"), start, end, t.newline),
-            St::U40(v) | St::AbstractU64(v) => push(&mut out, Tk::Num(v as f64, true), start, end, t.newline),
-            St::F64(v) => push(&mut out, Tk::Num(v, false), start, end, t.newline),
-            St::Color(c) => push(&mut out, Tk::Color(c), start, end, t.newline),
-            St::String(v) => {
-                let s = vm.heap().string_with(v, |_, s| s.to_string()).unwrap_or_default();
-                push(&mut out, Tk::Str(s), start, end, t.newline)
-            }
-            St::F32(_) | St::U32(_) | St::I32(_) | St::F16(_) | St::U8(_) | St::I8(_) | St::U16(_) | St::I16(_)
-            | St::U64(_) | St::I64(_) | St::NegMinInt(_) => return Err(at("a typed number literal: kernels read plain numbers".into())),
-            St::InvalidNumber(kind) => return Err(at(kind.message().into())),
-            St::RustValue(_) => return Err(at("a value injected from Rust: kernels read document values".into())),
-            St::StringUnfinished | St::End | St::StreamEnd => return Err(at("unclosed or overlong string".into())),
-        }
-        glue_name = matches!(out.last(), Some(Token { tk: Tk::Punct("@"), end: e, .. }) if *e == end) && matches!(t.token, St::Operator(_));
-    }
-    let end = out.last().map_or(base, |t| t.end);
-    push(&mut out, Tk::Eof, end, end, true);
-    Ok((out, places))
-}
-
-fn push(out: &mut Vec<Token>, tk: Tk, start: usize, end: usize, nl: bool) {
-    out.push(Token { tk, start, end, nl });
-}
-
 /// The names a fn uses that it does not bind itself (a parameter, a `let`
 /// or `var` before the use, a loop variable, a local fn), in first-use
 /// order, each with the place of its first use and whether that use calls
@@ -650,6 +576,7 @@ pub(crate) fn kernel_program(vm: &ScriptVm, k: &VmKernel, whole_values: bool) ->
 /// one program for every value they take.
 pub(crate) fn kernel_program_lifting(vm: &ScriptVm, k: &VmKernel, whole_values: bool, mut lift: Option<(&mut Vec<(String, f32)>, usize)>) -> Result<KernelProgram, ShaderError> {
     let fn_tokens = |f: ScriptObject| vm.heap().fn_script_ip(f).and_then(|ip| vm.fn_tokens_placed(ip));
+    let units = vm.unit_table();
     let mut items = Vec::new();
     match k.math {
         MathMode::Portable => items.push(let_item("math", None, ident("portable"))),
@@ -695,21 +622,19 @@ pub(crate) fn kernel_program_lifting(vm: &ScriptVm, k: &VmKernel, whole_values: 
     let mut base = 1;
     while let Some((f, name, tokens)) = todo.pop() {
         emitted.insert(name.clone());
-        let (toks, place) = kernel_tokens(vm, &tokens, base).map_err(|e| ShaderError::new(e.start, e.end, format!("{name}: {}", e.message)))?;
-        base = toks.last().map_or(base, |t| t.end) + 1;
-        let parsed = if tokens.closure { Parser::new(&toks).closure_value(name.clone()) } else { Parser::new(&toks).fn_value(name.clone()) };
-        let names = match parsed {
+        let names = match crate::parse::parse_fn(&tokens.text, &name, base, &units) {
             Ok(decl) => {
                 let names = free_names(&decl);
                 fns.push(Item::Fn(decl));
                 names
             }
             Err(e) => {
-                error.get_or_insert((e.start, e.end, e.message));
+                error.get_or_insert((base + e.start, base + e.end, e.message));
                 Vec::new()
             }
         };
-        places.push((tokens.file.clone(), place));
+        places.push((tokens.file, tokens.tokens.iter().map(|t| (base + t.start, base + t.end, t.line, t.col)).collect()));
+        base += tokens.text.len() + 1;
         for (id, span, called) in names {
             if !free.contains(&id) {
                 free.push(id.clone());

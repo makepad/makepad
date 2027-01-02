@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::suggest::format_value_type;
 use crate::trap::*;
@@ -78,10 +80,12 @@ fn declared_arg(object: &ScriptObjectData, index: usize) -> Option<&ScriptVecVal
     None
 }
 
+#[relax_api(run)]
 impl ScriptHeap {
     // Functions
 
     #[inline]
+    #[relax_api(run)]
     pub fn set_fn(&mut self, ptr: ScriptObject, fnptr: ScriptFnPtr) {
         if self.is_allocation_poison_object(ptr) { return; }
         let object = &mut self.objects[ptr];

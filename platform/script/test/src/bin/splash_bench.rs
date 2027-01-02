@@ -7,6 +7,7 @@
 //
 // Run: cargo run -p makepad-script-test --bin splash_bench --release
 
+#![cfg_attr(relax, relax(hot))]
 use makepad_script::*;
 use std::time::Instant;
 

@@ -96,7 +96,7 @@ fn rust_map_and_derive_enum_to_value_stop_on_refusal() {
     drain_free_objects(vm);
     drain_free_arrays(vm);
     let obj = size_of::<ScriptObjectData>();
-    let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+    let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
     let maps: [&dyn ScriptApply; 3] = [&hash, &tree, &ids];
     let mut convert = |source: &dyn ScriptApply, budget| {
         value.0.set(0);
@@ -172,7 +172,7 @@ fn typed_value_and_edit_surface_allocation_refusal() {
     });
     let try_edit = vm.value(module, id!(try_edit));
     let object = size_of::<ScriptObjectData>();
-    let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+    let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
     vm.heap_mut().set_max_string_bytes(Some(4));
     let string = edit(vm, target, &[id!(label)], r#""too_long""#);
     let pending = vm.heap().allocation_error_pending();
@@ -211,7 +211,7 @@ fn typed_value_and_edit_surface_allocation_refusal() {
 #[test]
 fn call_with_args_object_refused_receiver_skips_callee() {
     let object = size_of::<ScriptObjectData>();
-    let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+    let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
     let vm = &mut test_vm();
     vm.capture_errors();
     let (f, calls) = call_probe(vm, script_args_def!(x = NIL));
@@ -236,7 +236,7 @@ fn callback_scope_and_native_call_refusal_skip_callee() {
     let script_fn = vm.eval(script("callback", "fn(a = 0) { a }"));
     let args = [1.into(), 2.into()];
     let object = size_of::<ScriptObjectData>();
-    let entry = size_of::<(ScriptValue, ScriptMapValue)>() + 2 * size_of::<usize>();
+    let entry = size_of::<ScriptMapEntry>() + 2 * size_of::<usize>();
     drain_free_objects(vm);
     let (result, report) = vm.with_heap_allocation_limit(0, |vm| vm.call(script_fn, &args[..1]));
     assert_call_limit(vm, result, report, "creating an object with a prototype");

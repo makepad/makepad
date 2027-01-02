@@ -93,6 +93,8 @@ pub mod parse;
 pub mod rand;
 pub mod work;
 mod spmd;
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
+mod thread_links;
 #[cfg(feature = "vm")]
 mod air_shader;
 #[cfg(feature = "vm")]
@@ -192,12 +194,7 @@ pub enum Backend {
 /// its spans placed after `user_len` bytes of user code so an error's span
 /// tells which side it is on.
 pub fn parse_prelude(src: &str, user_len: usize) -> Vec<parse::Item> {
-    let mut toks = parse::lex(src).expect("the prelude lexes");
-    for t in &mut toks {
-        t.start += user_len + 1;
-        t.end += user_len + 1;
-    }
-    parse::Parser::new(&toks).items().expect("the prelude parses")
+    parse::parse_at(src, parse::Place::At(user_len + 1)).expect("the prelude parses")
 }
 
 /// The prelude's items, then the program's own. The program's names shadow

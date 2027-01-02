@@ -655,7 +655,7 @@ impl IrFnCompiler {
         self.emit(Stmt::If(not, vec![Stmt::Break], Vec::new()));
     }
 
-    pub(crate) fn handle_range(&mut self, vm: &mut ScriptVm) {
+    pub(crate) fn handle_range(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, inclusive: bool) {
         let (end_ty, end) = self.pop();
         let (start_ty, start) = self.pop();
         let pods = vm.bx.code.builtins.pod.clone();
@@ -683,6 +683,13 @@ impl IrFnCompiler {
                 script_err_type_mismatch!(self.trap, "range requires numbers");
                 return;
             }
+            // Shader loops count whole numbers: `a..=b` is `a..b + 1`.
+            let end = if inclusive {
+                let one = self.expr(ExprKind::Lit(IrLit::AbstractInt(1)), TY_AINT);
+                self.arithmetic(vm, output, BinOp::Add, false, (end_ty, end), (ShaderType::AbstractInt, one)).1
+            } else {
+                end
+            };
             let e = self.expr(ExprKind::Range(start, end), TY_VOID);
             self.push(ShaderType::Range { start: String::new(), end: String::new(), ty: start_pod }, e);
         } else {

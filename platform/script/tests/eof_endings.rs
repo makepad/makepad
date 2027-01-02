@@ -215,6 +215,12 @@ fn open_endings_and_streamed_prefixes_keep_their_code() {
     for &(source, _, _) in OWED_ENDINGS {
         assert_eq!(parse_streamed(&[source]).opcodes, parse_final(source).opcodes, "{source:?}");
     }
+    // A line's leading `-` is read with what follows it, however the text arrives.
+    for source in ["let a = 1\n-a", "let a = 1\n- a", "let a = 1\n-(a)", "let a = (1\n-a)"] {
+        for at in "let a = 1".len()..source.len() {
+            assert_eq!(parse_streamed(&[&source[..at], &source[at..]]).opcodes, parse_final(source).opcodes, "{source:?} split at {at}");
+        }
+    }
     let appended = parse_streamed(&["let iffy = 7; if", " true { 1 }"]);
     let whole = parse_final("let iffy = 7; if true { 1 }");
     assert!(!whole.had_error && whole.diagnostics().is_empty());

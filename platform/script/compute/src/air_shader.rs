@@ -5,9 +5,6 @@
 //! What the kernel's memory is on the GPU is the route's ([`Io`]): a host's point route
 //! ([`crate::shader_route`]) and compute programs' element route ([`crate::element_route`])
 //! each own theirs, so either one deletes alone.
-//!
-//! SHADER LAW: unary minus has the lowest precedence in the script shader
-//! parser; write `(0.0 - a) - b`, never `-a - b`.
 use crate::ir::{self as air, Bin, Cmp, Op, Region, Ty, Un};
 use makepad_script::shader_ir::*;
 use makepad_script::*;

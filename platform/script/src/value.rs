@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 use relax_api::relax_api;
 use crate::gen_index::GenRef;
 use crate::makepad_live_id::*;
@@ -936,6 +938,20 @@ impl ScriptValue {
         self.0
     }
 
+    /// The key of a deleted slot in a `ValueMap`: a tag between the reported errors and the
+    /// handles, which no value has.
+    pub(crate) const MAP_HOLE: ScriptValue = {
+        let hole = Self(0x4F << 40 | 0xFFFF_0000_0000_0000);
+        let ty = hole.0 & Self::TYPE_MASK;
+        assert!(ty > Self::TYPE_REPORTED_ERR_LAST && ty < Self::TYPE_HANDLE_FIRST);
+        hole
+    };
+
+    #[inline]
+    pub(crate) const fn from_raw(bits: u64) -> Self {
+        Self(bits)
+    }
+
     #[inline]
     pub const fn is_err(&self) -> bool {
         // One range: the tags between ERR_LAST and the reported range are unused, so this costs
@@ -1233,15 +1249,20 @@ impl ScriptValue {
 
     #[inline]
     pub fn from_f64_traced_nan(val: f64, ip: ScriptIp) -> Self {
-        let bits = val.to_bits();
         if val.is_nan() {
-            if bits >= Self::TYPE_NAN && bits <= Self::TYPE_TRACED_NAN_MAX {
-                Self(bits)
-            } else {
-                Self(Self::TYPE_NAN | ip.to_u40())
-            }
+            Self::traced_nan(val.to_bits(), ip)
         } else {
+            Self(val.to_bits())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn traced_nan(bits: u64, ip: ScriptIp) -> Self {
+        if bits >= Self::TYPE_NAN && bits <= Self::TYPE_TRACED_NAN_MAX {
             Self(bits)
+        } else {
+            Self(Self::TYPE_NAN | ip.to_u40())
         }
     }
 

@@ -148,6 +148,7 @@ fn operator_chains_group_as_the_vm_evaluates() {
                     "-" => Value::Number(left - right),
                     "*" => Value::Number(left * right),
                     "/" => Value::Number(left / right),
+                    "**" => Value::Number(left.powf(right)),
                     "%" => Value::Number(left % right),
                     "<" => Value::Bool(left < right),
                     ">" => Value::Bool(left > right),
@@ -172,7 +173,7 @@ fn operator_chains_group_as_the_vm_evaluates() {
     assert_eq!(operator_order("+"), operator_order("-"), "+ versus -");
     assert_eq!(operator_order("and"), operator_order("&&"), "and versus &&");
     assert_eq!(operator_order("or"), operator_order("||"), "or versus ||");
-    for op in ["++", "..", "is"] {
+    for op in ["++", "..", "..=", "is"] {
         assert!(operator_order(op).is_some(), "{op}");
     }
 
@@ -194,6 +195,15 @@ fn operator_chains_group_as_the_vm_evaluates() {
         "true || false && false",
         "false && true || true",
         "-2 * 3 + 1",
+        "2 ** 3 ** 2",
+        "-2 ** 2",
+        "(-2) ** 2",
+        "2 ** -3",
+        "2 ** -1 ** 2 * 4",
+        "-(1 + 1) ** 2 ** 1 + 1",
+        "!2 ** 0 == false",
+        "3 * 2 ** 2 - 1",
+        "5 - -2 ** 2",
         "(1 + 2) * 3",
         "2 - -1",
         "1 << 2 + 1",
@@ -220,6 +230,7 @@ fn operator_chains_group_as_the_vm_evaluates() {
         "false && 1 .. 3",
         "false ?? 1 .. 3",
         "false |? 1 .. 3",
+        "true || 1 ..= 3",
         "42",
         "(1 + 2)",
     ]
@@ -325,4 +336,13 @@ fn operator_chains_group_as_the_vm_evaluates() {
         located.line == 0 && (2..=5).contains(&located.column) && located.message.contains("found `>`"),
         "{code}: the refusal points at the glued `>`: line {} column {}: {}", located.line, located.column, located.message
     );
+}
+
+/// A text that is being typed stops anywhere: an error or a tree, never a panic.
+#[test]
+fn text_may_end_after_any_character() {
+    let code = "use mod.a.*\nlet f = |x, y| x**-2 + y?.z[1]\nfn g(a: f32, b) -> f32 { a..=b }\nm = {k: #f00, v := View{w: 1.5}}\nmatch m { A.B => -1, _ => \"t\" }\nx >>= 2";
+    for end in 0..=code.len() {
+        let _ = syntax::parse(&code[..end]);
+    }
 }

@@ -32,8 +32,7 @@ const SPEC: EventSpec<'static> = EventSpec {
 };
 
 fn lower_source(source: &str) -> Result<EventLowered, ShaderError> {
-    let toks = parse::lex(source)?;
-    let items = parse::Parser::new(&toks).items()?;
+    let items = parse::parse(source)?;
     lower_events(&items, source.len() + 1, &SPEC)
 }
 

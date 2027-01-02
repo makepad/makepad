@@ -1900,8 +1900,7 @@ mod tests {
             "rate(slow()) fn voice() { 0 }",
         ] {
             let src = format!("{helper} {caller}");
-            let tokens = parse::lex(&src).unwrap();
-            let items = parse::Parser::new(&tokens).items().unwrap();
+            let items = parse::parse(&src).unwrap();
             let control = Arc::new(AtomicU32::new(0));
             let worker_control = control.clone();
             let executions = Arc::new(AtomicUsize::new(0));

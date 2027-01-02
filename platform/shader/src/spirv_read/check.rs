@@ -1,6 +1,15 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+/// Expression depth at which the reader puts a value in a local.
+pub(super) const SPLIT_DEPTH: usize = 128;
+/// Deepest expression a consumer may be given. Constants and access chains have
+/// no definition to split at, and one definition may add several levels.
+const MAX_DEPTH: usize = 512;
+/// Deepest path through nested types, or through calls with their blocks and
+/// expressions. Layouts and inlining recurse along these.
+const MAX_RECURSION: usize = 2560;
+
 // Parents before children, including disconnected components. This handles
 // shared expressions without walking every path through the DAG.
 fn order(edges: &[Vec<u32>], cycle: &'static str) -> Result<Vec<usize>, &'static str> {
@@ -54,12 +63,17 @@ pub(super) fn validate(m: &IrModule) -> Result<(), &'static str> {
     for s in &m.structs {
         for field in &s.fields { ty(field.ty)?; }
     }
-    order(&types, "recursive type")?;
+    let mut depths = vec![1usize; types.len()];
+    for k in order(&types, "recursive type")? {
+        require(depths[k] <= MAX_RECURSION, "type nesting")?;
+        for &t in &types[k] { depths[t as usize] = depths[t as usize].max(depths[k] + 1); }
+    }
     for g in &m.globals { ty(g.ty)?; }
     let samplers: HashSet<_> = m.globals.iter().filter_map(|g| match g.kind {
         IrGlobalKind::Sampler(n) => Some(n), _ => None,
     }).collect();
     let mut calls = vec![Vec::new(); m.functions.len()];
+    let mut nesting = vec![0usize; m.functions.len()];
     for (fi, f) in m.functions.iter().enumerate() {
         ty(f.ret)?;
         for p in &f.params { ty(p.ty)?; }
@@ -192,6 +206,8 @@ pub(super) fn validate(m: &IrModule) -> Result<(), &'static str> {
         let mut scopes = vec![None; f.locals.len()];
         let mut stack = vec![(f.body.iter(), false, Vec::new())];
         let mut pos = 0;
+        // Both arms of an if are on the stack, so this counts up to two per level.
+        let mut blocks = 0;
         while let Some((stmts, looping, declared)) = stack.last_mut() {
             pos += 1;
             let Some(s) = stmts.next() else {
@@ -241,10 +257,16 @@ pub(super) fn validate(m: &IrModule) -> Result<(), &'static str> {
                 Stmt::Break | Stmt::Continue => require(*looping, "loop exit outside loop")?,
                 Stmt::Discard => {}
             }
+            blocks = blocks.max(stack.len());
         }
+        let mut depths = vec![1usize; f.exprs.len()];
+        let mut deepest = 0;
         for k in sorted {
             let (lo, hi) = uses[k];
             if hi == 0 { continue }
+            let depth = depths[k];
+            require(depth <= MAX_DEPTH, "expression nesting")?;
+            deepest = deepest.max(depth);
             if let ExprKind::Local(l) = f.exprs[k].kind {
                 require(scopes.get(l as usize).is_some_and(|s| matches!(s, Some((a,b)) if *a <= lo && hi < *b)),
                     "non-dominating local declaration")?;
@@ -253,9 +275,134 @@ pub(super) fn validate(m: &IrModule) -> Result<(), &'static str> {
                 let range = uses.get_mut(child as usize).ok_or("invalid edge")?;
                 range.0 = range.0.min(lo);
                 range.1 = range.1.max(hi);
+                depths[child as usize] = depths[child as usize].max(depth + 1);
             }
         }
+        nesting[fi] = blocks + deepest;
     }
-    order(&calls, "call cycle")?;
+    // Callees first, so each function counts the deepest path below it.
+    for k in order(&calls, "call cycle")?.into_iter().rev() {
+        nesting[k] += calls[k].iter().map(|&c| nesting[c as usize]).max().unwrap_or(0);
+        require(nesting[k] <= MAX_RECURSION, "call nesting")?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader_ir_inline::inline_entry;
+
+    fn depth(f: &IrFunction) -> usize {
+        let mut depths = Vec::new();
+        for (e, live) in f.exprs.iter().zip(live_exprs(f)) {
+            let mut children = Vec::new();
+            expr_children(&e.kind, &mut children);
+            let below = children.iter().filter_map(|&c| depths.get(c as usize)).max().copied().unwrap_or(0);
+            depths.push(if live { below + 1 } else { 0 });
+        }
+        depths.into_iter().max().unwrap_or(0)
+    }
+
+    fn shader(build: impl FnOnce(&mut SpvBuilder, u32) -> u32) -> Read<SpirvModule> {
+        let mut b = SpvBuilder::new();
+        let u = b.type_u32();
+        let void = b.type_void();
+        let signature = b.type_function(void, &[]);
+        let [main, label] = [b.id(), b.id()];
+        b.entry_point(EXEC_MODEL_GL_COMPUTE, main, "main", &[]);
+        b.execution_mode_args(main, EXEC_MODE_LOCAL_SIZE, &[1, 1, 1]);
+        spv_inst(&mut b.functions, OP_FUNCTION, &[void, main, 0, signature]);
+        spv_inst(&mut b.functions, OP_LABEL, &[label]);
+        let value = build(&mut b, u);
+        let ptr = b.type_pointer(SC_PRIVATE, u);
+        let zero = b.const_null(u);
+        let var = b.global_variable(ptr, SC_PRIVATE, zero);
+        spv_inst(&mut b.functions, OP_STORE, &[var, value]);
+        spv_inst(&mut b.functions, OP_RETURN, &[]);
+        spv_inst(&mut b.functions, OP_FUNCTION_END, &[]);
+        spirv_to_ir(&b.finish())
+    }
+
+    #[test]
+    fn long_value_chains_are_split_before_inlining() {
+        let mut r = shader(|b, u| {
+            let mut x = b.const_u32(7);
+            for _ in 0..10_000 {
+                let id = b.id();
+                spv_inst(&mut b.functions, OP_NOT, &[u, id, x]);
+                x = id;
+            }
+            x
+        }).unwrap();
+        let f = &r.ir.functions[0];
+        let nots = f.exprs.iter().zip(live_exprs(f)).filter(|(e, live)| *live && matches!(e.kind, ExprKind::Unary(..)));
+        assert_eq!(nots.count(), 10_000);
+        assert!(depth(f) <= SPLIT_DEPTH + 2, "{}", depth(f));
+        inline_entry(&mut r.ir, 0, 1 << 18).unwrap();
+        assert!(depth(&r.ir.functions[0]) <= SPLIT_DEPTH + 2);
+    }
+
+    #[test]
+    fn many_cases_with_one_target_stay_shallow() {
+        let r = shader(|b, u| {
+            let x = b.const_u32(7);
+            let selector = b.id();
+            spv_inst(&mut b.functions, OP_NOT, &[u, selector, x]);
+            let [arm, merge] = [b.id(), b.id()];
+            spv_inst(&mut b.functions, OP_SELECTION_MERGE, &[merge, 0]);
+            let mut args = vec![selector, merge];
+            for k in 0..5000 { args.extend([k, arm]); }
+            spv_inst(&mut b.functions, OP_SWITCH, &args);
+            spv_inst(&mut b.functions, OP_LABEL, &[arm]);
+            spv_inst(&mut b.functions, OP_BRANCH, &[merge]);
+            spv_inst(&mut b.functions, OP_LABEL, &[merge]);
+            x
+        }).unwrap();
+        assert!(depth(&r.ir.functions[0]) < 20);
+    }
+
+    #[test]
+    fn nests_without_a_place_to_split_are_refused() {
+        // Null members do not nest, so only the composites count.
+        let nested = |levels| shader(|b, u| {
+            let (mut ty, mut value) = (u, b.const_u32(7));
+            for _ in 0..levels {
+                ty = b.intern_type(OP_TYPE_STRUCT, &[ty]);
+                value = b.const_composite(ty, &[value]);
+            }
+            let id = b.id();
+            let mut args = vec![u, id, value];
+            args.resize(3 + levels, 0);
+            spv_inst(&mut b.functions, OP_COMPOSITE_EXTRACT, &args);
+            id
+        });
+        nested(200).unwrap();
+        assert!(matches!(nested(600), Err(SpirvReadError::Malformed { what: "expression nesting", .. })));
+
+        let mut m = IrModule::new();
+        let mut f = IrFunction::new("main".into(), TY_VOID);
+        let mut x = f.expr(ExprKind::Lit(IrLit::U32(1)), TY_U32);
+        for _ in 0..10_000 { x = f.expr(ExprKind::Unary(UnOp::BitNot, x), TY_U32); }
+        f.body.push(Stmt::Expr(x));
+        m.functions.push(f);
+        assert_eq!(ir_check(&m).unwrap_err(), "expression nesting");
+
+        let chain = |count: u32| {
+            let mut m = IrModule::new();
+            for k in 0..count {
+                let mut f = IrFunction::new(format!("f{k}"), TY_VOID);
+                if k + 1 < count {
+                    let call = f.expr(ExprKind::Call(k + 1, vec![]), TY_VOID);
+                    f.body.push(Stmt::Expr(call));
+                }
+                m.functions.push(f);
+            }
+            m
+        };
+        let mut calls = chain(500);
+        ir_check(&calls).unwrap();
+        inline_entry(&mut calls, 0, 1 << 18).unwrap();
+        assert_eq!(ir_check(&chain(10_000)).unwrap_err(), "call nesting");
+    }
 }

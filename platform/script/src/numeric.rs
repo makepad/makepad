@@ -1,3 +1,5 @@
+#![cfg_attr(relax, relax(hot))]
+
 //! Numeric value types for type-preserving arithmetic operations
 //!
 //! This module provides the `NumericValue` enum which can hold f64, Vec2f, Vec3f, Vec4f,

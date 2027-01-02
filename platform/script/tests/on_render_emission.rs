@@ -234,7 +234,7 @@ fn build(){
             })
             .expect("body scope")
     };
-    let fnval = vm.bx.heap.scope_value(scope, live_id!(build), vm.trap());
+    let fnval = vm.bx.heap.scope_value(scope, id!(build), vm.trap());
     let result = vm.call(fnval, &[]);
     let obj = result.as_object().expect("closure should return the literal");
     let v = vm.bx.heap.value(obj, id!(v).into(), vm.trap());

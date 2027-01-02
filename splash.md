@@ -21,6 +21,7 @@ General Makepad Splash DSL patterns that apply to ANY app body.
 ## GPU safety rules
 
 A page or app must never hang the GPU. A frame that runs past about 2 s makes the operating system reset the GPU for every application, and that closes people's other windows. Shaders (`pixel`, `vertex`) run once per pixel or vertex, on drawables at native resolution: 4-7 Mpx on a retina laptop, 15 Mpx on a 5K screen.
+- **`a ** b` is a power**: tighter than `*`, right associative (`2 ** 3 ** 2` is 512), and tighter than a minus on its left (`-x ** 2` is `-(x ** 2)`; write `(-x) ** 2` for the square). `1..=5` is the range that includes its end. Both work in scripts and in shaders.
 - **Shader loops have literal bounds**, like `for i in 0..8`, and stay small. A loop bounded by a uniform or by data is capped by the compiler, but every pixel pays for it. A 100-step loop in a full-screen shader is 1.5 billion steps a frame on 5K.
 - **Full-screen effects do constant work per pixel.** No ray march or blur with a data-dependent step count. Take fewer steps in live previews (`self.realtime()`).
 - **No allocation per frame.** Create textures, render targets and big arrays once and reuse them. Never size a target from an animated value.

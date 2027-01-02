@@ -92,6 +92,18 @@ impl Func<'_, '_> {
             }
         }
 
+        // IR consumers walk expressions recursively. Give a long chain of
+        // definitions a local every so often. Operands precede their users.
+        let mut depths = vec![0usize; uses.len()];
+        for (k, d) in uses.iter().enumerate() {
+            if d.count == 0 { continue }
+            children.clear();
+            expr_children(&self.f.exprs[k].kind, &mut children);
+            let below = children.iter().filter_map(|&c| depths.get(c as usize)).max().copied().unwrap_or(0);
+            if d.definition.is_some() && below >= check::SPLIT_DEPTH { save.insert(k as ExprId); }
+            depths[k] = if save.contains(&(k as ExprId)) { 1 } else { below + 1 };
+        }
+
         let mut blocks = HashMap::new();
         let mut code = Vec::new();
         for event in std::mem::take(&mut self.events) {

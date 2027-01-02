@@ -89,30 +89,11 @@ impl<'a> Resolver<'a, '_> {
             let (line, col) = e.line_col(src);
             ShaderError::new(at.start, at.end.max(at.start + 1), format!("in module `{}` (line {}, column {}): {}", path, line, col, e.message))
         };
-        let mut toks = lex(src).map_err(fail)?;
-        if let Some(site) = site {
-            for t in &mut toks {
-                t.start = site.start;
-                t.end = site.end;
-            }
-            return Parser::new(&toks).items().map_err(|error| {
-                // Recover the line within the module only on a parse failure.
-                match lex(src).and_then(|tokens| Parser::new(&tokens).items()) {
-                    Err(local) => fail(local),
-                    Ok(_) => error,
-                }
-            });
+        let place = site.map_or(Place::At(self.next_base), Place::Site);
+        if site.is_none() {
+            self.next_base += src.len() + 1;
         }
-        let base = self.next_base;
-        for t in &mut toks {
-            t.start += base;
-            t.end += base;
-        }
-        self.next_base += src.len() + 1;
-        Parser::new(&toks).items().map_err(|e| {
-            let e = ShaderError::new(e.start - base.min(e.start), e.end - base.min(e.end), e.message);
-            fail(e)
-        })
+        parse_at(src, place).map_err(fail)
     }
 
     /// Resolves the `use` items of `items`: returns the imported items

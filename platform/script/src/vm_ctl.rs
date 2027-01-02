@@ -83,6 +83,8 @@ pub const STAT_CAN_PAUSE: u32 = 16;
 pub const STAT_NATIVE_CONTINUATIONS: u32 = 17;
 /// Script runs entered under a waiting native with a slice budget, over this VM's lifetime.
 pub const STAT_NESTED_SCRIPT_RUNS: u32 = 18;
+/// The built-in range prototype object, returned in `req.value`.
+pub const STAT_RANGE_PROTO: u32 = 19;
 
 // ---- vm_ctl
 
@@ -134,6 +136,8 @@ pub const CTL_STORE_NATIVE_STRING: u32 = 24;
 pub(crate) const CTL_INTERRUPT_SAMPLING_BEGIN: u32 = 25;
 /// Remove the counter installed by [`CTL_INTERRUPT_SAMPLING_BEGIN`] on thread `a`.
 pub(crate) const CTL_INTERRUPT_SAMPLING_END: u32 = 26;
+/// `a`: whether uncaught errors bail out of the run; the answer: the previous flag.
+pub const CTL_SET_BAIL_ON_UNCAUGHT_ERROR: u32 = 27;
 
 #[relax_api(plain, run)]
 #[repr(C)]
@@ -288,6 +292,10 @@ pub const REG_OBJECT_OP_HOOK: u32 = 10;
 pub const REG_CRATE_MANIFEST: u32 = 11;
 /// `module` (the shader fn), `renames`, `input`: its namespace.
 pub const REG_SHADER_FN_NAMESPACE: u32 = 12;
+/// `args`, `native`: a standalone native function object; the answer: its `(generation << 32) | index`.
+pub const REG_FN: u32 = 13;
+/// `type_redux`, `id`, `args`, `native`: a native method of a value type.
+pub const REG_TYPE_METHOD: u32 = 14;
 
 /// A native as `{data, call, drop}`: what the four native kinds share. Made by
 /// `into_raw`, which gives up the native's ownership; the op rebuilds the kind it registers.
@@ -447,6 +455,10 @@ impl ScriptVmBase {
             STAT_CAN_PAUSE => (self.run_depth == 1 && self.native_invocation != Some(crate::vm::NativeInvocation::Synchronous)) as u64,
             STAT_NESTED_SCRIPT_RUNS => self.nested_script_runs,
             STAT_NATIVE_CONTINUATIONS => self.threads.cur_ref().native_conts.len() as u64,
+            STAT_RANGE_PROTO => {
+                req.value = self.code.builtins.range.into();
+                0
+            }
             op => panic!("vm_stat: unknown op {op}"),
         }
     }
@@ -482,6 +494,7 @@ impl ScriptVmBase {
                 0
             }
             CTL_SET_SILENCE_ERRORS => std::mem::replace(&mut self.silence_errors, req.a != 0) as u64,
+            CTL_SET_BAIL_ON_UNCAUGHT_ERROR => std::mem::replace(&mut self.bail_on_uncaught_error, req.a != 0) as u64,
             CTL_LIMIT_SET => {
                 let (previous, applied) = self.enter_instruction_limit(req.a, true);
                 req.a = applied;
@@ -592,7 +605,7 @@ impl ScriptVmBase {
                 let Some(rc) = self.heap.strings[s].as_ref().map(|s| s.string.clone()) else { return u64::MAX };
                 let depth = self.string_pins.len();
                 // SAFETY: the pinned Rc keeps the text alive until the unpin
-                req.text = unsafe { std::mem::transmute::<&str, &str>(rc.0.as_str()) };
+                req.text = unsafe { std::mem::transmute::<&str, &str>(rc.as_str()) };
                 self.string_pins.push(rc);
                 depth as u64
             }
@@ -827,6 +840,16 @@ impl ScriptVmBase {
                 } else {
                     map.insert(req.module, Rc::new(ShaderFnNamespace { renames: req.renames.iter().map(|r| (r.from, r.to)).collect(), input }));
                 }
+                0
+            }
+            REG_FN => {
+                let f = unsafe { NativeFn::from_raw(req.native) };
+                let obj = self.code.native.borrow_mut().add_fn_boxed(&mut self.heap, req.args, f);
+                ((obj.generation as u64) << 32) | (obj.index as u64)
+            }
+            REG_TYPE_METHOD => {
+                let f = unsafe { NativeFn::from_raw(req.native) };
+                self.code.native.borrow_mut().add_type_method_native(&mut self.heap, req.type_redux, req.id, req.args, f);
                 0
             }
             kind => panic!("vm_register: unknown kind {kind}"),

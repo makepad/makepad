@@ -106,10 +106,10 @@ impl Default for ModuleUse {
 fn module_values(heap: &ScriptHeap) -> HashMap<(ScriptObject, LiveId), ScriptValue> {
     let mut out = HashMap::new();
     for (_, m) in heap.object_slots()[heap.modules].map.iter() {
-        let Some(module) = m.value.as_object() else { continue };
+        let Some(module) = m.as_object() else { continue };
         for (key, entry) in heap.object_slots()[module].map.iter() {
             if let Some(key) = key.as_id() {
-                out.insert((module, key), entry.value);
+                out.insert((module, key), *entry);
             }
         }
     }
@@ -146,7 +146,7 @@ fn reach(
         let object = &heap.object_slots()[from];
         edges.clear();
         edges.push((NIL, object.proto));
-        edges.extend(object.map.iter().map(|(k, e)| (*k, e.value)));
+        edges.extend(object.map.iter().map(|(k, e)| (*k, *e)));
         edges.extend(object.vec.iter().map(|kv| (kv.key, kv.value)));
         let mut i = 0;
         while i < edges.len() {
@@ -317,7 +317,7 @@ pub fn census_used_into(vm: &mut ScriptVm, app_crates: &[&str], out: &mut Module
     let mut walls: HashSet<ScriptObject> = HashSet::new();
     walls.insert(heap.modules);
     for (key, m) in heap.object_slots()[heap.modules].map.iter() {
-        let Some(module) = m.value.as_object() else { continue };
+        let Some(module) = m.as_object() else { continue };
         // A module scope is made with its name as its proto; anything else
         // set at the top (`mod.theme = mod.themes.dark`) is an ordinary
         // value, walked from the start.
@@ -326,7 +326,7 @@ pub fn census_used_into(vm: &mut ScriptVm, app_crates: &[&str], out: &mut Module
         }
         walls.insert(module);
         if key.as_id() == Some(id!(prelude)) {
-            walls.extend(heap.object_slots()[module].map.iter().filter_map(|(_, v)| v.value.as_object()));
+            walls.extend(heap.object_slots()[module].map.iter().filter_map(|(_, v)| v.as_object()));
         }
     }
     // What the modules made, and all their values reach.

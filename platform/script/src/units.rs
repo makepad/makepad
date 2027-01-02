@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use relax_api::relax_api;
 
 /// One registered suffix: a literal `<number><suffix>` evaluates to `number * mul / div`.
@@ -22,15 +23,18 @@ impl UnitEntry {
 
     /// The value of a literal whose number is written `digits` (`8.06`, `1e3`) in this unit, in
     /// the base unit: exact for a power-of-ten ratio (the decimal exponent is shifted), else
-    /// `to_base` of the parsed digits.
-    pub fn literal(&self, digits: &str) -> f64 {
+    /// `to_base` of the parsed digits. `scratch` is overwritten: kept between literals, it makes
+    /// them cost no allocation.
+    pub fn literal(&self, digits: &str, scratch: &mut String) -> f64 {
         if let (Some(a), Some(b)) = (pow10(self.mul), pow10(self.div)) {
             let (mantissa, exp) = match digits.find(|c: char| c == 'e' || c == 'E') {
-                Some(at) => (&digits[..at], digits[at + 1..].parse::<i32>().ok()),
+                Some(at) => (&digits[..at], digits[at + 1..].parse::<i64>().ok()),
                 None => (digits, Some(0)),
             };
             if let Some(exp) = exp {
-                if let Ok(v) = format!("{mantissa}e{}", exp + a - b).parse::<f64>() {
+                scratch.clear();
+                let _ = write!(scratch, "{mantissa}e{}", exp.saturating_add(i64::from(a - b)));
+                if let Ok(v) = scratch.parse::<f64>() {
                     return v;
                 }
             }

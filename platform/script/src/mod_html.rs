@@ -202,12 +202,12 @@ fn element_matches(decoded: &str, nodes: &[HtmlNode], idx: usize, step: &QuerySt
     for j in (idx + 1)..nodes.len() {
         match &nodes[j] {
             HtmlNode::Attribute { lc, start, end, .. } => {
-                if !id_ok && *lc == live_id!(id) {
+                if !id_ok && *lc == id!(id) {
                     if let Some(ref want) = step.id_filter {
                         id_ok = LiveId::from_str_lc(&decoded[*start..*end]) == *want;
                     }
                 }
-                if !class_ok && *lc == live_id!(class) {
+                if !class_ok && *lc == id!(class) {
                     if let Some(ref want) = step.class_filter {
                         let cls = &decoded[*start..*end];
                         class_ok = cls
@@ -781,7 +781,7 @@ fn reconstruct_html_into(
                 // the first one. Otherwise `.html` loses a line each time
                 // it is parsed.
                 let doubles_leading_newline =
-                    *lc == live_id!(pre) || *lc == live_id!(textarea) || *lc == live_id!(listing);
+                    *lc == id!(pre) || *lc == id!(textarea) || *lc == id!(listing);
                 while j < end && j < nodes.len() {
                     if let HtmlNode::Attribute { nc, start, end, .. } = &nodes[j] {
                         out.push(' ');

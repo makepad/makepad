@@ -79,6 +79,103 @@ unsafe impl Sync for Kernel {}
 struct KernelCells {
     speed: AtomicU32,
     simd: AtomicU8,
+    runs: RunCells,
+    /// The code for worker threads, which link it themselves.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    worker_code: Arc<wasm_worker::Code>,
+}
+
+/// The kernel's [`EngineRuns`] as its runs count them.
+#[derive(Default)]
+struct RunCells {
+    native: AtomicU64,
+    wasm_host: AtomicU64,
+    wasm_worker: AtomicU64,
+    interpreter: AtomicU64,
+    #[cfg_attr(not(all(target_arch = "wasm32", target_feature = "atomics")), allow(dead_code))]
+    worker_links: AtomicU64,
+    #[cfg_attr(not(all(target_arch = "wasm32", target_feature = "atomics")), allow(dead_code))]
+    worker_refusals: AtomicU64,
+}
+
+impl RunCells {
+    fn count(&self, engine: Engine) {
+        let cell = match engine {
+            Engine::Native => &self.native,
+            Engine::WasmHost => &self.wasm_host,
+            Engine::WasmWorker => &self.wasm_worker,
+            Engine::Interpreter => &self.interpreter,
+        };
+        cell.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> EngineRuns {
+        let n = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+        EngineRuns {
+            native: n(&self.native),
+            wasm_host: n(&self.wasm_host),
+            wasm_worker: n(&self.wasm_worker),
+            interpreter: n(&self.interpreter),
+            worker_links: n(&self.worker_links),
+            worker_refusals: n(&self.worker_refusals),
+        }
+    }
+}
+
+/// What ran a kernel's elements.
+#[relax_api(plain)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Engine {
+    /// Machine code for the host.
+    Native,
+    /// Generated wasm on the thread the host links kernels on.
+    WasmHost,
+    /// Generated wasm a worker linked into its own function table.
+    WasmWorker,
+    /// The AIR interpreter.
+    Interpreter,
+}
+
+/// How often each engine ran a kernel since it was compiled, on any thread:
+/// counted per slice (at most 4096 elements), not per call. Read it after a
+/// call ([`Kernel::engine_runs`]); the difference of two reads
+/// ([`EngineRuns::since`]) is what ran between them.
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineRuns {
+    pub native: u64,
+    pub wasm_host: u64,
+    pub wasm_worker: u64,
+    pub interpreter: u64,
+    /// Workers that linked the kernel into their function table.
+    pub worker_links: u64,
+    /// Workers whose engine refused its code (they interpret it).
+    pub worker_refusals: u64,
+}
+
+impl EngineRuns {
+    /// What was counted after `earlier` was read.
+    pub fn since(&self, earlier: &EngineRuns) -> EngineRuns {
+        EngineRuns {
+            native: self.native - earlier.native,
+            wasm_host: self.wasm_host - earlier.wasm_host,
+            wasm_worker: self.wasm_worker - earlier.wasm_worker,
+            interpreter: self.interpreter - earlier.interpreter,
+            worker_links: self.worker_links - earlier.worker_links,
+            worker_refusals: self.worker_refusals - earlier.worker_refusals,
+        }
+    }
+
+    /// The slowest engine that ran, so a partial fallback shows (None:
+    /// nothing ran).
+    pub fn engine(&self) -> Option<Engine> {
+        [(self.interpreter, Engine::Interpreter), (self.wasm_worker, Engine::WasmWorker), (self.wasm_host, Engine::WasmHost), (self.native, Engine::Native)]
+            .into_iter()
+            .find(|(runs, _)| *runs != 0)
+            .map(|(_, engine)| engine)
+    }
 }
 
 impl Kernel {
@@ -175,6 +272,13 @@ impl Kernel {
         let mut key = 0;
         kernel_ctl(self, KernelCtl::ProgramKey(&mut key));
         key
+    }
+
+    /// Which engines ran this kernel so far, on every thread.
+    pub fn engine_runs(&self) -> EngineRuns {
+        let mut runs = EngineRuns::default();
+        kernel_ctl(self, KernelCtl::EngineRuns(&mut runs));
+        runs
     }
 
     /// The reduce kind, lanes and identity.
@@ -327,21 +431,20 @@ pub fn compile_live(src: &str, layouts: &[crate::boundary::LayoutView<'_>], back
 }
 
 pub(crate) fn compile_live_impl(src: &str, layouts: &[Layout], backend: Backend, modules: &[crate::module::Module], live: Option<&dyn Fn(usize) -> bool>) -> Result<Arc<KernelBody>, Vec<ShaderError>> {
-    let toks = crate::parse::lex(src).map_err(|e| vec![e])?;
+    let items = crate::parse::parse(src).map_err(|e| vec![e])?;
     let lift = live.map(|live| {
         let mut lift = crate::lower::LiveLift::default();
-        for t in &toks {
-            let colour = matches!(t.tk, crate::parse::Tk::Color(_));
-            if (colour || matches!(t.tk, crate::parse::Tk::Num(..))) && t.start < src.len() && live(t.start) {
-                lift.live.insert(t.start);
+        for t in makepad_script::tokenizer::lex(src) {
+            let colour = t.token().is_color();
+            if (colour || t.token().is_number()) && live(t.start()) {
+                lift.live.insert(t.start());
                 if colour {
-                    lift.colours.insert(t.start);
+                    lift.colours.insert(t.start());
                 }
             }
         }
         lift
     });
-    let items = crate::parse::Parser::new(&toks).items().map_err(|e| vec![e])?;
     compile_items_impl(items, src.len(), src, layouts, backend, modules, lift)
 }
 
@@ -388,8 +491,7 @@ fn initial_shared(lowered: &kl::KernelLowered, ctx_words: usize) -> Result<Vec<u
 
 /// A kernel's text lowered for a host to read (`lower/trace.rs`): nothing is compiled.
 pub(crate) fn trace_source_impl(src: &str) -> Result<crate::lower::trace::KernelTrace, Vec<ShaderError>> {
-    let toks = crate::parse::lex(src).map_err(|e| vec![e])?;
-    let items = crate::parse::Parser::new(&toks).items().map_err(|e| vec![e])?;
+    let items = crate::parse::parse(src).map_err(|e| vec![e])?;
     trace_items_impl(items, src.len())
 }
 
@@ -476,7 +578,18 @@ fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_ar
     {
         simd |= vector.is_some();
     }
-    let cells = Box::new(KernelCells { speed: AtomicU32::new(0), simd: AtomicU8::new(simd as u8) });
+    // A worker links its code at its first run: the calls' mode is chosen before that.
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    {
+        simd |= lowered.parallel_safe && crate::wasm::simd_supported(&lowered.program);
+    }
+    let cells = Box::new(KernelCells {
+        speed: AtomicU32::new(0),
+        simd: AtomicU8::new(simd as u8),
+        runs: RunCells::default(),
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        worker_code: Arc::new(wasm_worker::Code::default()),
+    });
     let kernel = Arc::new_cyclic(|body| {
         let head = Kernel {
             kind: lowered.kind,
@@ -535,10 +648,6 @@ fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_ar
     Ok(kernel)
 }
 
-/// Kernels compiled on wasm32 that wait for their generated code to be
-/// linked by the host (whichever crate compiled them): the host's UI
-/// thread takes them with [`take_unlinked`], builds one module
-/// ([`wasm_module`]), links it and sets each kernel's slots.
 /// The thread whose function table holds the linked kernel code: the host
 /// thread that links (register_precompiled, or [`mark_wasm_link_thread`]
 /// where a host links kernels itself).
@@ -555,6 +664,107 @@ mod wasm_link_thread {
     }
 }
 
+/// Kernels on the worker threads of a threaded build. A worker may compile
+/// and instantiate a module synchronously (the page's thread may not), so it
+/// links a kernel into its own function table when it first runs it.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+mod wasm_worker {
+    use super::KernelBody;
+    use crate::thread_links::ThreadLinks;
+    use crate::wasm::{self, Target};
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::Ordering;
+    use std::sync::OnceLock;
+
+    /// web_worker.js `js_link_kernel`: instantiates the module against the
+    /// program's memory and answers the table slot of its first export (0:
+    /// the engine refused it).
+    type LinkKernel = extern "C" fn(*const u8, usize) -> u32;
+    /// web_worker.js `js_unlink_kernel`: empties a slot for reuse.
+    type UnlinkKernel = extern "C" fn(u32);
+
+    /// A kernel's module, generated by the first worker that runs it (None:
+    /// it has no wasm form).
+    #[derive(Default)]
+    pub struct Code(OnceLock<Option<Vec<u8>>>);
+
+    #[derive(Clone, Copy)]
+    struct Linker {
+        link: LinkKernel,
+        unlink: UnlinkKernel,
+    }
+
+    thread_local! {
+        static LINKER: Cell<Option<Linker>> = const { Cell::new(None) };
+        static RELAXED_FMA: Cell<Option<bool>> = const { Cell::new(None) };
+        static LINKS: RefCell<ThreadLinks<Code>> = RefCell::new(ThreadLinks::default());
+    }
+
+    /// The worker's script hands this thread its linker, before the thread's
+    /// entry runs: two functions it placed in the thread's function table.
+    /// Never called where the table is not exported, on the page's thread or
+    /// on the audio thread. An export and no import: a host page that does
+    /// not know it still instantiates the program.
+    #[export_name = "wasm_set_kernel_linker"]
+    extern "C" fn wasm_set_kernel_linker(link: LinkKernel, unlink: UnlinkKernel) {
+        LINKER.with(|l| l.set(Some(Linker { link, unlink })));
+    }
+
+    /// How a threaded build's memory is imported: shared, 4 GiB at most.
+    fn target(relaxed_fma: bool) -> Target {
+        Target { shared: true, max_pages: Some(65536), relaxed_fma }
+    }
+
+    /// Whether this engine's relaxed multiply-add is the fused one.
+    fn relaxed_fma(linker: Linker) -> bool {
+        RELAXED_FMA.with(|known| {
+            if let Some(fused) = known.get() {
+                return fused;
+            }
+            let probe = wasm::fma_probe(target(false));
+            let slot = (linker.link)(probe.as_ptr(), probe.len());
+            let fused = slot != 0 && {
+                // SAFETY: `slot` holds the probe's export, of this type (the
+                // engine checks it at the call), until it is unlinked below.
+                let fma = unsafe { std::mem::transmute::<usize, extern "C" fn(f32, f32, f32) -> f32>(slot as usize) };
+                let [a, b, c] = wasm::PROBE;
+                let fused = fma(a, b, c) == wasm::PROBE_FUSED;
+                (linker.unlink)(slot);
+                fused
+            };
+            known.set(Some(fused));
+            fused
+        })
+    }
+
+    /// This worker's slot of the kernel's code, linked on first ask (None:
+    /// it has no linker, or its engine refused the code). The slot is the
+    /// kernel's for as long as the caller holds the kernel.
+    pub fn slot(kernel: &KernelBody) -> Option<u32> {
+        let linker = LINKER.with(|l| l.get())?;
+        let code = &kernel.cells.worker_code;
+        let link = || {
+            // Two workers may both generate it: the bytes are the same and
+            // neither waits for the other.
+            if code.0.get().is_none() {
+                let entry = wasm::Entry { program: &kernel.program, simd: kernel.head.simd() };
+                let _ = code.0.set(wasm::module(&[entry], target(relaxed_fma(linker))));
+            }
+            let module = code.0.get().and_then(|m| m.as_ref());
+            let slot = module.map_or(0, |m| (linker.link)(m.as_ptr(), m.len()));
+            let runs = &kernel.cells.runs;
+            if slot != 0 { &runs.worker_links } else { &runs.worker_refusals }.fetch_add(1, Ordering::Relaxed);
+            slot
+        };
+        let slot = LINKS.with(|links| links.borrow_mut().slot(code, link, |slot| (linker.unlink)(slot)));
+        (slot != 0).then_some(slot)
+    }
+}
+
+/// Kernels compiled on wasm32 that wait for their generated code to be
+/// linked by the host (whichever crate compiled them): the host's UI
+/// thread takes them with [`take_unlinked`], builds one module
+/// ([`wasm_module`]), links it and sets each kernel's slots.
 #[cfg(target_arch = "wasm32")]
 mod wasm_queue {
     use super::KernelBody;
@@ -759,17 +969,18 @@ static PRECOMPILED: std::sync::OnceLock<std::collections::HashMap<u64, (u32, u32
 static PRECOMPILED_HITS: AtomicU32 = AtomicU32::new(0);
 static PRECOMPILED_MISSES: AtomicU32 = AtomicU32::new(0);
 
-/// Installs the kernels a host linked ahead of time, once, before any
-/// kernel compiles (a later call is ignored: false). A kernel whose program
-/// is among them runs that code from its compile on; any other is linked
-/// at run time as before ([`take_unlinked`]).
-/// This thread links kernel modules into its function table (wasm32): only
-/// here do kernels run their linked code; other threads interpret.
+/// This thread links kernel modules into its function table for the host
+/// (wasm32): only here do kernels run the slots [`Kernel::set_wasm_slots`]
+/// gives them. A worker links the kernels it runs into its own table.
 #[cfg(target_arch = "wasm32")]
 pub fn mark_wasm_link_thread() {
     wasm_link_thread::mark();
 }
 
+/// Installs the kernels a host linked ahead of time, once, before any
+/// kernel compiles (a later call is ignored: false). A kernel whose program
+/// is among them runs that code from its compile on; any other is linked
+/// at run time as before ([`take_unlinked`]).
 #[relax_api::relax_api(loader = "the loader's precompiled kernels: JIT code has no use for it")]
 pub fn register_precompiled(entries: &[Precompiled]) -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -925,33 +1136,43 @@ impl KernelBody {
     pub fn set_wasm_slots(&self, scalar: u32, simd: u32) {
         self.wasm_slots[1].store(simd, Ordering::Relaxed);
         self.wasm_slots[0].store(scalar, Ordering::Relaxed);
-        #[cfg(target_arch = "wasm32")]
+        // (In a threaded build it says so from its compile on: workers link the kernel themselves.)
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         self.cells.simd.store((simd != 0) as u8, Ordering::Relaxed);
     }
 
-    /// The generated wasm is linked (runs do not use the interpreter).
+    /// The host linked the generated wasm (runs on its thread do not use the
+    /// interpreter; what ran anywhere is [`Kernel::engine_runs`]).
     pub fn wasm_linked(&self) -> bool {
         self.wasm_slots.iter().any(|s| s.load(Ordering::Relaxed) != 0)
     }
 
-    /// Runs `n` elements on linked wasm code (true), or false when none is
-    /// linked. The table becomes the wasm form: (byte address, length) i32
-    /// pairs. A four-wide entry runs all n elements (its last group of
-    /// four masked); a scalar-mode run on it (outputs that may not hold
-    /// every record) calls it once per element, in order.
+    /// This thread's table slots of the kernel's code (scalar, four wide; one
+    /// of them 0) and the engine they are, or None when it has none here. A
+    /// slot names a function in one thread's table only: the host's slots
+    /// serve the thread that links for it, a worker links its own.
     #[cfg(target_arch = "wasm32")]
-    fn run_wasm(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) -> bool {
-        // A table slot names a function in the linking thread's instance
-        // only (wasm tables are per thread); elsewhere (a worker in a
-        // threaded build) the kernel interprets.
-        if !wasm_link_thread::is_here() {
-            return false;
+    fn wasm_entry(&self) -> Option<(u32, u32, Engine)> {
+        if wasm_link_thread::is_here() {
+            let scalar = self.wasm_slots[0].load(Ordering::Relaxed);
+            let simd = self.wasm_slots[1].load(Ordering::Relaxed);
+            return (scalar != 0 || simd != 0).then_some((scalar, simd, Engine::WasmHost));
         }
-        let scalar = self.wasm_slots[0].load(Ordering::Relaxed);
-        let simd = self.wasm_slots[1].load(Ordering::Relaxed);
-        if scalar == 0 && simd == 0 {
-            return false;
-        }
+        #[cfg(target_feature = "atomics")]
+        return wasm_worker::slot(self).map(|slot| if self.head.simd() { (0, slot, Engine::WasmWorker) } else { (slot, 0, Engine::WasmWorker) });
+        #[cfg(not(target_feature = "atomics"))]
+        None
+    }
+
+    /// Runs `n` elements on wasm code linked on this thread and returns its
+    /// engine, or None when there is none. The table becomes the wasm form:
+    /// (byte address, length) i32 pairs. A four-wide entry runs all n
+    /// elements (its last group of four masked); a scalar-mode run on it
+    /// (outputs that may not hold every record) calls it once per element,
+    /// in order.
+    #[cfg(target_arch = "wasm32")]
+    fn run_wasm(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) -> Option<Engine> {
+        let (scalar, simd, engine) = self.wasm_entry()?;
         thread_local! {
             static FRAME: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -973,9 +1194,9 @@ impl KernelBody {
             let sp = state.as_mut_ptr() as u32;
             let args = |n: usize, frame: &mut [u32], ctx: &mut [u32]| (ctx.as_mut_ptr() as u32, sp, self.shared.as_ptr() as u32, t32.as_ptr() as u32, n as u32, frame.as_mut_ptr() as u32);
             let call = |slot: u32, a: (u32, u32, u32, u32, u32, u32)| {
-                // SAFETY: `slot` is a function table index the host linked
-                // for this kernel's entry of type (i32 x 6) -> () (the
-                // engine checks the type at the call); the code clamps
+                // SAFETY: `slot` is a function table index linked on this
+                // thread for this kernel's entry of type (i32 x 6) -> ()
+                // (the engine checks the type at the call); the code clamps
                 // every access into the regions and buffers passed.
                 let f: Entry = unsafe { std::mem::transmute::<usize, Entry>(slot as usize) };
                 f(a.0, a.1, a.2, a.3, a.4, a.5);
@@ -999,7 +1220,7 @@ impl KernelBody {
                 crate::work::write_count(ctx, w, sum);
             }
         });
-        true
+        Some(engine)
     }
 
     /// Runs `n` elements and returns the ops they counted: each element's
@@ -1007,15 +1228,18 @@ impl KernelBody {
     fn run_raw(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) -> u64 {
         let w = kl::K_WORK as usize;
         crate::work::write_count(ctx, w, 0);
-        self.run_once(ctx, table, n, mode);
+        let engine = self.run_once(ctx, table, n, mode);
+        self.cells.runs.count(engine);
         self.element_work.saturating_mul(n as u64).saturating_add(crate::work::read_count(ctx, w))
     }
 
-    /// One run of the generated code (or the interpreter).
-    fn run_once(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) {
+    /// One run of the generated code (or the interpreter), and which it was.
+    fn run_once(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) -> Engine {
         #[cfg(target_arch = "wasm32")]
-        if mode != Mode::Interp && self.run_wasm(ctx, table, n, mode) {
-            return;
+        if mode != Mode::Interp {
+            if let Some(engine) = self.run_wasm(ctx, table, n, mode) {
+                return engine;
+            }
         }
         #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let (Mode::Vector, Some((code, lanes)), Some(_)) = (mode, self.wide.code.get().or(self.vector.as_ref()), &self.native) {
@@ -1039,7 +1263,7 @@ impl KernelBody {
                     let sum = counted.saturating_add(crate::work::read_count(ctx, w));
                     crate::work::write_count(ctx, w, sum);
                 }
-                return;
+                return Engine::Native;
             }
         }
         let interp = mode == Mode::Interp;
@@ -1051,7 +1275,7 @@ impl KernelBody {
                 // and lengths (at least two entries); every access clamps
                 // into them; ctx has ctx_words() words.
                 unsafe { code.run_kernel(ctx.as_mut_ptr(), state.as_mut_ptr(), self.shared.as_ptr() as *mut u32, table.as_ptr(), n as u32) };
-                return;
+                return Engine::Native;
             }
         }
         let _ = interp;
@@ -1076,6 +1300,7 @@ impl KernelBody {
             let mut io = ir::Io::default();
             ir::run(&self.flat, &mut scratch[..need], &mut mem, &mut io, n as u32);
         });
+        Engine::Interpreter
     }
 
 }
@@ -1150,6 +1375,8 @@ pub enum KernelCtl<'a> {
     Cost(&'a mut crate::cost::ElementCost),
     /// The program's identity ([`program_key`]).
     ProgramKey(&'a mut u64),
+    /// Which engines ran it so far.
+    EngineRuns(&'a mut EngineRuns),
 }
 
 /// Answers a [`KernelCtl`].
@@ -1158,6 +1385,7 @@ pub fn kernel_ctl(kernel: &Kernel, ctl: KernelCtl<'_>) {
     match ctl {
         KernelCtl::Cost(out) => *out = kernel.element_cost(),
         KernelCtl::ProgramKey(out) => *out = program_key(&kernel.program),
+        KernelCtl::EngineRuns(out) => *out = kernel.cells.runs.read(),
     }
 }
 
