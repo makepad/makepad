@@ -65,7 +65,7 @@ fn wait_for_sync_pair(left: &mut XrNetNode, right: &mut XrNetNode) {
     wait_for_join_pair(left, right);
 
     let left_barrier =
-        left.send_activity(XrActivityId(makepad_xr::live_id!(sync_barrier_left)), 0.1);
+        left.send_activity(XrActivityId(makepad_xr::id!(sync_barrier_left)), 0.1);
     let received_left_barrier = wait_for_event(right, |event| {
         matches!(
             event,
@@ -80,7 +80,7 @@ fn wait_for_sync_pair(left: &mut XrNetNode, right: &mut XrNetNode) {
     }
 
     let right_barrier =
-        right.send_activity(XrActivityId(makepad_xr::live_id!(sync_barrier_right)), 0.2);
+        right.send_activity(XrActivityId(makepad_xr::id!(sync_barrier_right)), 0.2);
     let received_right_barrier = wait_for_event(left, |event| {
         matches!(
             event,
@@ -96,7 +96,7 @@ fn wait_for_sync_pair(left: &mut XrNetNode, right: &mut XrNetNode) {
 }
 
 fn shooter_activity_id() -> XrActivityId {
-    XrActivityId(makepad_xr::live_id!(ico_shoot_scene))
+    XrActivityId(makepad_xr::id!(ico_shoot_scene))
 }
 
 fn shooter_binding(widget_uid: WidgetUid) -> XrSpawnableObjectBinding {

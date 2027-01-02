@@ -539,7 +539,7 @@ impl TankSceneRuntime {
     }
 
     fn is_tanks_scene_active<H: TankSceneHost>(&self, host: &H, cx: &mut Cx) -> bool {
-        self.current_activity(host, cx) == Some(XrActivityId(live_id!(tanks_scene)))
+        self.current_activity(host, cx) == Some(XrActivityId(id!(tanks_scene)))
     }
 
     fn tank_scene_spawn_basis<H: TankSceneHost>(
@@ -716,7 +716,7 @@ impl TankSceneRuntime {
             .borrow::<XrPeerSync>()
             .is_some_and(|peer_sync| {
                 peer_sync.enabled()
-                    && peer_sync.spawnable_activity() == Some(XrActivityId(live_id!(tanks_scene)))
+                    && peer_sync.spawnable_activity() == Some(XrActivityId(id!(tanks_scene)))
             });
         if !scene_ready || !shared_state_ready || self.tank_spawn_requested {
             return;

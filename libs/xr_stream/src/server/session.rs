@@ -11,6 +11,7 @@ use makepad_desk_link::xr::*;
 use makepad_desk_link::xr_capture::CaptureAssembler;
 use makepad_desk_link::xr_pair::{self, ServerPairing, ViewerProof};
 use makepad_desk_link::{write_all, Inbox};
+use makepad_widgets::makepad_platform::{makepad_error_log::trace_enabled, remote};
 use makepad_widgets::makepad_platform::makepad_hal::{self, xr_remote as hal};
 use makepad_widgets::makepad_platform::makepad_network::fleet::id;
 use makepad_widgets::makepad_platform::makepad_network::tls::{self as net_tls, TlsServer, TlsStream};
@@ -322,7 +323,9 @@ impl Host {
                 port.store(bound, Ordering::Release);
                 let name = me.cred.name.clone();
                 let instance = pairing.lock().unwrap().instance;
-                log(&format!("xr host: {app} listens on port {bound} as {name}, instance {instance:016x}"));
+                if remote::requested() || trace_enabled("xr") {
+                    log(&format!("xr host: {app} listens on port {bound} as {name}, instance {instance:016x}"));
+                }
                 // The probe answer and the TLS certificate use the same server key.
                 let responder = if selftest {
                     None

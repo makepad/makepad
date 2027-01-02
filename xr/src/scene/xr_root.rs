@@ -1335,7 +1335,7 @@ impl ScriptHook for XrRoot {
                             continue;
                         }
                         let child = WidgetRef::script_from_value_scoped(vm, scope, kv.value);
-                        if id == live_id!(xr_permissions)
+                        if id == id!(xr_permissions)
                             || child.borrow::<XrPermissionsFlow>().is_some()
                         {
                             self.permissions_widget = child.clone();
@@ -1380,7 +1380,7 @@ impl Widget for XrRoot {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_depth) || method == live_id!(set_depth_mesh) {
+        if method == id!(set_depth) || method == id!(set_depth_mesh) {
             let mut visible = self.depth_mesh_visible();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1392,17 +1392,17 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(depth_toggle) || method == live_id!(toggle_depth_mesh) {
+        if method == id!(depth_toggle) || method == id!(toggle_depth_mesh) {
             let mut visible = self.depth_mesh_visible();
             vm.with_cx_mut(|cx| {
                 visible = self.toggle_depth_mesh_visible(cx);
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(depth_mesh_visible) {
+        if method == id!(depth_mesh_visible) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(self.depth_mesh_visible()));
         }
-        if method == live_id!(set_depth_mesh_focus_cube) {
+        if method == id!(set_depth_mesh_focus_cube) {
             let mut enabled = self.depth_mesh_focus_cube_enabled();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1414,19 +1414,19 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(enabled));
         }
-        if method == live_id!(toggle_depth_mesh_focus_cube) {
+        if method == id!(toggle_depth_mesh_focus_cube) {
             let mut enabled = self.depth_mesh_focus_cube_enabled();
             vm.with_cx_mut(|cx| {
                 enabled = self.toggle_depth_mesh_focus_cube(cx);
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(enabled));
         }
-        if method == live_id!(depth_mesh_focus_cube_enabled) {
+        if method == id!(depth_mesh_focus_cube_enabled) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(
                 self.depth_mesh_focus_cube_enabled(),
             ));
         }
-        if method == live_id!(set_depth_query_hits) {
+        if method == id!(set_depth_query_hits) {
             let mut visible = self.depth_query_hits_visible();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1438,19 +1438,19 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(toggle_depth_query_hits) {
+        if method == id!(toggle_depth_query_hits) {
             let mut visible = self.depth_query_hits_visible();
             vm.with_cx_mut(|cx| {
                 visible = self.toggle_depth_query_hits_visible(cx);
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(depth_query_hits_visible) {
+        if method == id!(depth_query_hits_visible) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(
                 self.depth_query_hits_visible(),
             ));
         }
-        if method == live_id!(set_depth_voxel_size) || method == live_id!(set_depth_resolution) {
+        if method == id!(set_depth_voxel_size) || method == id!(set_depth_resolution) {
             let mut voxel_size_meters = vm.cx().xr_tsdf().voxel_size_meters();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1463,12 +1463,12 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_f64(voxel_size_meters as f64));
         }
-        if method == live_id!(depth_voxel_size) || method == live_id!(depth_resolution) {
+        if method == id!(depth_voxel_size) || method == id!(depth_resolution) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(
                 vm.cx().xr_tsdf().voxel_size_meters() as f64,
             ));
         }
-        if method == live_id!(set_render_scale) || method == live_id!(set_xr_render_scale) {
+        if method == id!(set_render_scale) || method == id!(set_xr_render_scale) {
             let mut scale = vm.cx().xr_render_scale().unwrap_or(1.4) as f32;
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1481,7 +1481,7 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_f64(scale as f64));
         }
-        if method == live_id!(render_scale) || method == live_id!(xr_render_scale) {
+        if method == id!(render_scale) || method == id!(xr_render_scale) {
             return ScriptAsyncResult::Return(
                 vm.cx()
                     .xr_render_scale()
@@ -1489,19 +1489,19 @@ impl Widget for XrRoot {
                     .unwrap_or(NIL),
             );
         }
-        if method == live_id!(reset_physics) || method == live_id!(reset_scene_physics) {
+        if method == id!(reset_physics) || method == id!(reset_scene_physics) {
             vm.with_cx_mut(|cx| {
                 self.reset_scene_physics_and_emit_action(cx);
             });
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(reset_activity_pose) || method == live_id!(pose_activity) {
+        if method == id!(reset_activity_pose) || method == id!(pose_activity) {
             vm.with_cx_mut(|cx| {
                 self.reset_scene_pose_to_headset_and_emit_action(cx);
             });
             return ScriptAsyncResult::Return(NIL);
         }
-        if method == live_id!(set_physics_time_scale) || method == live_id!(set_sim_time_scale) {
+        if method == id!(set_physics_time_scale) || method == id!(set_sim_time_scale) {
             let mut scale = self.physics_time_scale();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -1514,16 +1514,16 @@ impl Widget for XrRoot {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_f64(scale as f64));
         }
-        if method == live_id!(physics_time_scale) || method == live_id!(sim_time_scale) {
+        if method == id!(physics_time_scale) || method == id!(sim_time_scale) {
             return ScriptAsyncResult::Return(ScriptValue::from_f64(
                 self.physics_time_scale() as f64
             ));
         }
-        if method == live_id!(render_scene) {
+        if method == id!(render_scene) {
             self.env.mark_scene_dirty();
             for i in 0..self.children.len() {
                 let child = self.children[i].1.clone();
-                let _ = child.script_call(vm, live_id!(render), NIL);
+                let _ = child.script_call(vm, id!(render), NIL);
             }
             vm.with_cx_mut(|cx| {
                 self.env.ensure_physics(cx, &self.children);
@@ -1572,7 +1572,7 @@ impl Widget for XrRoot {
                     cx.with_vm(|vm| {
                         for i in 0..self.children.len() {
                             let child = self.children[i].1.clone();
-                            let _ = child.script_call(vm, live_id!(render), NIL);
+                            let _ = child.script_call(vm, id!(render), NIL);
                         }
                     });
                     self.env.ensure_physics(cx, &self.children);

@@ -1203,7 +1203,7 @@ impl XrPairedDevices {
         let Some(mut list) = list.borrow_mut::<FlatList>() else { return };
         self.rows.clear();
         for device in devices {
-            let Some(row) = list.item(cx, LiveId::from_str(&device.point_hex), live_id!(Row)) else { continue };
+            let Some(row) = list.item(cx, LiveId::from_str(&device.point_hex), id!(Row)) else { continue };
             Self::bind_row(cx, &row, device);
             self.rows.push(row);
         }
@@ -1852,7 +1852,7 @@ impl Widget for XrCaptionButton {
         if self.open() {
             self.fit_panel(cx);
         }
-        cx.widget_tree_insert_child(self.uid, live_id!(popover), self.popover.clone());
+        cx.widget_tree_insert_child(self.uid, id!(popover), self.popover.clone());
         self.popover.draw_walk(cx, scope, walk)
     }
 

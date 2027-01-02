@@ -898,7 +898,7 @@ impl Widget for XrView {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
-        if method == live_id!(set_visible) {
+        if method == id!(set_visible) {
             let mut visible = self.node.visible();
             if let Some(args_obj) = args.as_object() {
                 let trap = vm.trap();
@@ -910,21 +910,21 @@ impl Widget for XrView {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(toggle_visible) {
+        if method == id!(toggle_visible) {
             let visible = !self.node.visible();
             vm.with_cx_mut(|cx| {
                 self.node.set_visible(cx, visible);
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(visible) {
+        if method == id!(visible) {
             return ScriptAsyncResult::Return(ScriptValue::from_bool(self.node.visible()));
         }
-        if method == live_id!(move_in_front_of_face) {
+        if method == id!(move_in_front_of_face) {
             let moved = vm.with_cx_mut(|cx| self.move_in_front_of_face_now(cx));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(moved));
         }
-        if method == live_id!(show_in_front_of_face) {
+        if method == id!(show_in_front_of_face) {
             let moved = vm.with_cx_mut(|cx| {
                 let moved = self.move_in_front_of_face_now(cx);
                 self.node.set_visible(cx, true);
@@ -932,11 +932,11 @@ impl Widget for XrView {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(moved));
         }
-        if method == live_id!(move_next_to_wrist) {
+        if method == id!(move_next_to_wrist) {
             let moved = vm.with_cx_mut(|cx| self.move_next_to_wrist_now(cx));
             return ScriptAsyncResult::Return(ScriptValue::from_bool(moved));
         }
-        if method == live_id!(show_next_to_wrist) {
+        if method == id!(show_next_to_wrist) {
             let moved = vm.with_cx_mut(|cx| {
                 let moved = self.move_next_to_wrist_now(cx);
                 self.node.set_visible(cx, true);
@@ -944,7 +944,7 @@ impl Widget for XrView {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(moved));
         }
-        if method == live_id!(toggle_visible_in_front_of_face) {
+        if method == id!(toggle_visible_in_front_of_face) {
             let visible = vm.with_cx_mut(|cx| {
                 let visible = !self.node.visible();
                 if visible {
@@ -955,7 +955,7 @@ impl Widget for XrView {
             });
             return ScriptAsyncResult::Return(ScriptValue::from_bool(visible));
         }
-        if method == live_id!(toggle_visible_next_to_wrist) {
+        if method == id!(toggle_visible_next_to_wrist) {
             let visible = vm.with_cx_mut(|cx| {
                 let visible = !self.node.visible();
                 if visible {

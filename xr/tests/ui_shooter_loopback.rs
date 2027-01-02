@@ -26,7 +26,7 @@ const TEST_PHYSICS_STALL_TURNS: usize = 5000;
 static UI_SHOOTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn shooter_activity_id() -> XrActivityId {
-    XrActivityId(makepad_xr::live_id!(ico_shoot_scene))
+    XrActivityId(makepad_xr::id!(ico_shoot_scene))
 }
 
 /// A node on loopback with no peers: every socket on a port the OS picks, so parallel copies of

@@ -169,27 +169,27 @@ impl DrawIcoSolid {
             vec3(0.0, 1.0, 0.0)
         };
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_has_env_texture), &[self.has_env_texture]);
+            .set_uniform(cx.cx, id!(u_has_env_texture), &[self.has_env_texture]);
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_light_dir),
+            id!(u_light_dir),
             &[light_dir.x, light_dir.y, light_dir.z],
         );
         self.draw_vars.set_uniform(
             cx.cx,
-            live_id!(u_fill_light_dir),
+            id!(u_fill_light_dir),
             &[fill_light_dir.x, fill_light_dir.y, fill_light_dir.z],
         );
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_ambient), &[self.ambient]);
+            .set_uniform(cx.cx, id!(u_ambient), &[self.ambient]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_key_strength), &[self.key_strength]);
+            .set_uniform(cx.cx, id!(u_key_strength), &[self.key_strength]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_fill_strength), &[self.fill_strength]);
+            .set_uniform(cx.cx, id!(u_fill_strength), &[self.fill_strength]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_reflectivity), &[self.reflectivity]);
+            .set_uniform(cx.cx, id!(u_reflectivity), &[self.reflectivity]);
         self.draw_vars
-            .set_uniform(cx.cx, live_id!(u_env_intensity), &[self.env_intensity]);
+            .set_uniform(cx.cx, id!(u_env_intensity), &[self.env_intensity]);
     }
 
     fn draw(&mut self, cx: &mut CxDraw, geometry_id: GeometryId) {

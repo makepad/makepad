@@ -3,7 +3,7 @@ mod tests {
 
     #[test]
     fn remote_allocations_are_scoped_per_peer_within_a_pool_group() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.replace_spawnables(
             activity_id,
@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn local_allocations_use_hashed_shared_object_ids() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn pool_overflow_rebind_evicts_stale_remote_record() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.replace_spawnables(
             activity_id,
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn pooled_local_allocations_reuse_object_id_and_advance_epoch() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn local_spawn_prepares_oldest_pooled_object_before_newer_remote_or_local_slots() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn prune_missing_local_shared_objects_returns_despawns() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn scheduled_takeover_promotes_remote_object_to_local_authority() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn scheduled_handoff_demotes_local_object_to_remote_shadow() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn replacing_spawnables_for_same_activity_preserves_active_shared_objects() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
         registry.replace_spawnables(
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn remote_state_updates_are_rejected_from_the_wrong_authority() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let mut registry = XrSharedObjectRegistry::default();
         registry.replace_spawnables(
             activity_id,
@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn force_local_shared_object_reset_reclaims_remote_object_for_local_resetter() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let widget_uid = WidgetUid(101);
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn releasing_remote_shared_objects_uses_current_authority_not_allocator_peer() {
-        let activity_id = XrActivityId(live_id!(ico_shoot_scene));
+        let activity_id = XrActivityId(id!(ico_shoot_scene));
         let widget_uid = WidgetUid(101);
         let mut registry = XrSharedObjectRegistry::default();
         registry.set_local_peer_id(XrNetPeerId(55));

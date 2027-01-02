@@ -593,16 +593,16 @@ impl XrPack {
                 d.draw_vars.set_texture(0, color);
                 d.draw_vars.set_texture(1, depth);
                 let set = |d: &mut DrawXrFoveate, cx: &mut Cx2d, id: LiveId, v: &[f32]| d.draw_vars.set_uniform(cx.cx, id, v);
-                set(d, cx, live_id!(extent), &[extent.x, extent.y]);
-                set(d, cx, live_id!(column), &column);
-                set(d, cx, live_id!(opaque), &[opaque]);
-                set(d, cx, live_id!(fx), &fx.shape());
-                set(d, cx, live_id!(fy), &fy.shape());
-                set(d, cx, live_id!(fk), &[fx.ramp, fx.edge, fy.ramp, fy.edge]);
-                set(d, cx, live_id!(clip), &clip);
-                set(d, cx, live_id!(depth_clear), &[external.and_then(|f| f.eyes[e].depth.as_ref()).map_or(1.0, |d| d.range[1])]);
-                set(d, cx, live_id!(mode), &[mode]);
-                set(d, cx, live_id!(linear), &[if linear && external.is_none() { 1.0 } else { 0.0 }]);
+                set(d, cx, id!(extent), &[extent.x, extent.y]);
+                set(d, cx, id!(column), &column);
+                set(d, cx, id!(opaque), &[opaque]);
+                set(d, cx, id!(fx), &fx.shape());
+                set(d, cx, id!(fy), &fy.shape());
+                set(d, cx, id!(fk), &[fx.ramp, fx.edge, fy.ramp, fy.edge]);
+                set(d, cx, id!(clip), &clip);
+                set(d, cx, id!(depth_clear), &[external.and_then(|f| f.eyes[e].depth.as_ref()).map_or(1.0, |d| d.range[1])]);
+                set(d, cx, id!(mode), &[mode]);
+                set(d, cx, id!(linear), &[if linear && external.is_none() { 1.0 } else { 0.0 }]);
                 d.new_draw_call(cx);
                 d.draw_abs(cx, Rect { pos: dvec2((e as u32 * ew) as f64, 0.0), size: dvec2(ew as f64, eh as f64) });
             }
