@@ -371,10 +371,24 @@ impl RawInner {
         Ok(())
     }
     /// Frees the allocation (the elements were dropped or moved out).
+    #[inline(never)]
     fn free(&mut self, size: usize, align: usize) {
         if self.bucket_count != 0 {
             let (layout, offset) = allocation_layout(size, align, self.bucket_count);
             unsafe { heap::dealloc(self.ctrl.sub(offset), layout); }
+        }
+    }
+    /// # Safety: size and drop must describe the elements stored in this table.
+    #[relax(hot)]
+    unsafe fn drop_elements(&mut self, size: usize, drop: unsafe fn(*mut u8)) {
+        let mut i = 0;
+        while i < self.bucket_count && self.items != 0 {
+            if self.is_full_at(i) {
+                // Remove ownership before running user code.
+                self.erase_ctrl(i);
+                unsafe { drop(self.bucket(i, size)); }
+            }
+            i += 1;
         }
     }
     #[inline]
@@ -640,18 +654,10 @@ impl<T> RawTable<T> {
         }
         self.inner.items = 0;
     }
-    #[relax(hot)]
     fn drop_elements(&mut self) {
-        if mem::needs_drop::<T>() && self.inner.items != 0 {
-            let mut i = 0;
-            while i < self.inner.bucket_count {
-                if self.is_full_at(i) {
-                    // Remove ownership before running user code.
-                    self.inner.erase_ctrl(i);
-                    unsafe { ptr::drop_in_place(self.bucket_ptr(i)); }
-                }
-                i += 1;
-            }
+        if let Some(drop) = Self::DROP {
+            // SAFETY: both the bucket stride and destructor come from T.
+            unsafe { self.inner.drop_elements(mem::size_of::<T>(), drop); }
         }
     }
     pub(crate) fn retain<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
@@ -716,9 +722,20 @@ impl<T: Clone> RawTable<T> {
         t
     }
 }
+struct TableFreeGuard<'a> { inner: &'a mut RawInner, size: usize, align: usize }
+impl Drop for TableFreeGuard<'_> {
+    fn drop(&mut self) { self.inner.free(self.size, self.align); }
+}
 unsafe impl<#[may_dangle] T> Drop for RawTable<T> {
     fn drop(&mut self) {
-        self.drop_elements();
-        self.inner.free(mem::size_of::<T>(), mem::align_of::<T>());
+        let guard = TableFreeGuard {
+            inner: &mut self.inner,
+            size: mem::size_of::<T>(),
+            align: mem::align_of::<T>(),
+        };
+        if let Some(drop) = Self::DROP {
+            // SAFETY: both the bucket stride and destructor come from T.
+            unsafe { guard.inner.drop_elements(guard.size, drop); }
+        }
     }
 }

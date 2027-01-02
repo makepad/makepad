@@ -1304,7 +1304,11 @@ impl<'a> Layer<'_, 'a> {
         // this layer, in parallel, then move them to the unwind encoder.
         let unwind = parallel_with(input.functions.len(), workers, |i, scratch| {
             if let Code::Body(b) = input.functions[i].code {
-                if self.has_function(i as u32) { return decode(&input.bodies[b as usize], scratch); }
+                if self.has_function(i as u32) {
+                    let mut rows = decode(&input.bodies[b as usize], scratch)?;
+                    for row in &mut rows { row.sort_rows(); }
+                    return Some(rows);
+                }
             }
             Some(Vec::new())
         });
@@ -1344,22 +1348,35 @@ impl<'a> Layer<'_, 'a> {
         Ok(Placed { items, unwind, data, tables, slots, functions, pc_map, patch_dir, islands, stub, code_len, init_array_off, rodata_len, code_off, rodata_off, iat_off })
     }
 
-    /// The rows of the slab's unwind table, a body's from its place in CODE.
-    fn frames(&self, p: &Placed, mut rows: Vec<Option<Vec<aot_unwind::Function>>>) -> Vec<aot_unwind::Function> {
-        let mut out = Vec::with_capacity(p.pc_map.len());
+    /// The slab's unwind table, a body's rows from its place in CODE.
+    fn unwind(&self, p: &Placed, mut rows: Vec<Option<Vec<aot_unwind::Function>>>, workers: usize) -> Result<Vec<u8>, String> {
+        let stub = aot_unwind::Function { fn_start_off: 0, fn_len: if self.env.arch == TargetArch::X64 { 5 } else { 4 }, fp_offset: 0,
+            kind: FrameKind::FramelessLeaf, saved: Vec::new(), staged: Vec::new(), sites: Vec::new() };
+        let mut placed = Vec::with_capacity(p.pc_map.len());
         for &item in &p.items {
             let (Item::Function(f) | Item::Stub(f)) = item else { continue };
             let at = p.functions[f as usize].body;
             match (item, self.plan.input.functions[f as usize].code) {
-                (Item::Function(_), Code::Body(_)) => for mut frame in rows[f as usize].take().into_iter().flatten() {
-                    frame.fn_start_off += at;
-                    out.push(frame);
-                },
-                _ => out.push(aot_unwind::Function { fn_start_off: at, fn_len: if self.env.arch == TargetArch::X64 { 5 } else { 4 }, fp_offset: 0,
-                    kind: FrameKind::FramelessLeaf, saved: Vec::new(), staged: Vec::new(), sites: Vec::new() }),
+                (Item::Function(_), Code::Body(b)) => {
+                    let len = self.plan.input.bodies[b as usize].record.code.len() as u64;
+                    for row in rows[f as usize].iter().flatten() {
+                        let inside = u64::from(row.fn_start_off) + u64::from(row.fn_len) <= len;
+                        let start = at.checked_add(row.fn_start_off).filter(|_| inside)
+                            .ok_or_else(|| format!("slab unwind: a row at {} of {} bytes leaves its body of {len}", row.fn_start_off, row.fn_len))?;
+                        placed.push((start, row));
+                    }
+                }
+                _ => placed.push((at, &stub)),
             }
         }
-        out
+        // (the stubs and the islands are laid among the bodies)
+        if !placed.is_sorted_by_key(|r| r.0) { placed.sort_unstable_by_key(|r| r.0); }
+        let table = aot_unwind::encode_placed(self.plan.contract.unwind, &placed, workers).map_err(|e| format!("slab unwind: {e:?}"));
+        drop(placed);
+        // Each row owns its lists.
+        let per = rows.len().div_ceil(workers.max(1)).max(1);
+        crate::pool::scope(|scope| for part in rows.chunks_mut(per) { scope.spawn(|| part.fill_with(|| None)); });
+        table
     }
 
     /// The slab of what [`Self::place`] placed, with the `gaps` it left.
@@ -1447,7 +1464,7 @@ impl<'a> Layer<'_, 'a> {
             Ok::<_, String>((*part, fixups))
         };
         let (linked, unwind) = crate::pool::scope(|scope| {
-            let unwind = scope.spawn(|| aot_unwind::encode(c.unwind, self.frames(&placed, frames)).map_err(|e| format!("slab unwind: {e:?}")));
+            let unwind = scope.spawn(|| self.unwind(&placed, frames, workers));
             (parallel(pieces.len(), workers, link), done(unwind.join()))
         });
         drop(pieces);
@@ -3504,6 +3521,26 @@ pub(crate) mod tests {
                 };
                 let serial = sums(1);
                 for workers in [1, 2, 3, 16] { assert_eq!(sums(workers), serial, "{workers} workers"); }
+            });
+        }
+    }
+
+    #[test]
+    fn an_unwind_row_outside_its_body_is_an_error() {
+        for &arch in ARCHES {
+            with_app(arch, |plan| {
+                let build = |edit: fn(&mut aot_unwind::Function, u32)| plan().build_with(2, Reuse::Neither, |b, _| {
+                    let mut rows = b.unwind.clone()?;
+                    edit(rows.last_mut()?, b.record.code.len() as u32);
+                    Some(rows)
+                }, Segments::bytes).err();
+                assert_eq!(build(|_, _| ()), None);
+                let outside: [fn(&mut aot_unwind::Function, u32); 4] = [|row, len| row.fn_start_off = len - row.fn_len + 1,
+                    |row, len| row.fn_start_off = len, |row, _| row.fn_start_off = u32::MAX, |row, _| row.fn_len = u32::MAX];
+                for edit in outside {
+                    let error = build(edit).expect("a row outside its body");
+                    assert!(error.contains("leaves its body"), "{error}");
+                }
             });
         }
     }

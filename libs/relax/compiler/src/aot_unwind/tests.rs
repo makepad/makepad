@@ -411,6 +411,39 @@ fn deterministic_paged_indexes_and_wide_shape_ids() {
 }
 
 #[test]
+fn tables_do_not_depend_on_the_workers() {
+    for arch in ARCHES {
+        let x64 = arch == Arch::X64SysV;
+        for count in [0, 1, 15, 16, 17, 33, 257, 1000] {
+            let frames: Vec<_> = (0..count).map(|i| {
+                let mut f = function(i * 80 + i / 7 * 16);
+                let saved = i % if x64 { 6 } else { 11 };
+                f.saved = (0..saved).map(|k| if !x64 { 19 + k } else if k == 0 { 3 } else { 11 + k }).collect();
+                f.fp_offset = 96 + i % 5 * 16;
+                if i % 3 == 0 { f.sites = (0..i % 40).map(|k| CallSite { call_off: k, call_len: 1, action: Action::Cleanup(60 - k / 4 * 4) }).collect(); }
+                if x64 && i % 4 == 0 { f.staged = vec![(12, 16), (40, 32)]; }
+                f
+            }).collect();
+            let serial = encode(arch, frames.clone()).unwrap();
+            let placed: Vec<_> = frames.iter().map(|f| (f.fn_start_off, f)).collect();
+            for workers in [0, 1, 2, 3, 7, 16, 64] {
+                assert_eq!(encode_placed(arch, &placed, workers).unwrap(), serial, "{arch:?} {count} functions, {workers} workers");
+            }
+            // A split check refuses what the whole one does, whichever run meets it.
+            let table = UnwindTable::shaped(&serial).unwrap();
+            let blocks = frames.len().div_ceil(16);
+            for cut in 1..blocks { table.check(0..cut).unwrap(); table.check(cut..blocks).unwrap(); }
+        }
+        let mut frames: Vec<_> = (0..100).map(|i| function(i * 64)).collect();
+        let error = |frames: &[Function], workers| encode_placed(arch, &frames.iter().map(|f| (f.fn_start_off, f)).collect::<Vec<_>>(), workers).unwrap_err();
+        frames[70].fn_start_off -= 4;
+        assert_eq!(error(&frames, 1), UnwindError::Range);
+        frames[40].fp_offset = 8;
+        for workers in [1, 2, 7, 64] { assert_eq!(error(&frames, workers), UnwindError::Shape); }
+    }
+}
+
+#[test]
 fn invalid_ranges_pads_shapes_and_staging_fail_closed() {
     let arch = Arch::X64SysV;
     let unaligned = Function { sites: vec![site(Action::Cleanup(5))], ..function(0) };

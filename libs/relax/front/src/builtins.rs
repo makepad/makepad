@@ -2327,7 +2327,9 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
             continue;
         }
         let first = text(lo);
-        if first == "derive" {
+        // `derive` resolves as any attribute does: an import may bind another macro to it. A parse
+        // ahead of its dependencies notes the question (MacroUse::asks_hold).
+        if first == "derive" && scoped_proc_macro_entry(p, lo, &first, crate::macro_reg::Kind::Attr).is_none() {
             for i in lo + 1..hi {
                 if toks.at(i).kind == T::Ident {
                     derives.push(text(i));

@@ -31,14 +31,108 @@ pub(crate) fn is_marked(u: &Unit, id: u32) -> bool {
     source_level(u, id) >= 2
 }
 
-/// Closures follow their owner and shims their target. Type arguments
-/// never propagate a source mark to generic bodies or glue.
+/// Closures follow their owner and shims their target. Arguments can narrow
+/// a marked core algorithm, but never promote unmarked code or glue.
 fn source_level(u: &Unit, id: u32) -> u8 {
     match *u.fns[id as usize].key() {
-        FnKey::Inst(d, _) => def_level(&u.prog, d),
+        FnKey::Inst(d, ref args) => {
+            let level = def_level(u, d);
+            if !cfg!(feature = "makepados") && level >= 2 && !args.is_empty()
+                && u.prog.def(d).krate == u.core_crate && !core_args_want_full(u, args) {
+                return 0;
+            }
+            level
+        }
         FnKey::Shim(ref shim) => shim_level(u, shim),
         FnKey::Closure(_, _, parent) if parent != id && (parent as usize) < u.fns.len() => source_level(u, parent),
         _ => 0,
+    }
+}
+
+/// A marked argument wins even alongside a cold one. Library wrappers
+/// inherit their contents, including the owner and captures of closures.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Heat { Scalar, Cold, Hot }
+
+const _: () = assert!(std::mem::size_of::<Heat>() == 1 && !std::mem::needs_drop::<Heat>());
+
+fn core_args_want_full(u: &Unit, args: &[TyId]) -> bool {
+    args_heat(u, args, 6) != Heat::Cold
+}
+
+fn args_heat(u: &Unit, args: &[TyId], depth: u8) -> Heat {
+    let mut heat = Heat::Scalar;
+    let mut prev = None;
+    for &arg in args {
+        if prev == Some(arg) { continue; }
+        prev = Some(arg);
+        heat = heat.max(arg_heat(u, arg, depth));
+        if heat == Heat::Hot { break; }
+    }
+    heat
+}
+
+fn origin_heat(u: &Unit, d: DefId) -> Heat {
+    use Heat::*;
+    if d == crate::program::NO_DEF { return Cold; }
+    let p = &u.prog;
+    let def = p.def(d);
+    // An adapter in core inherits the mark of the algorithm itself.
+    // The caller's types and closures determine whether it needs that mark.
+    if def.krate != u.core_crate {
+        if def_level(u, d) >= 2 { return Hot; }
+        let name = p.syms.str(p.crates[def.krate as usize].name);
+        if !matches!(name, "std" | "alloc") {
+            if p.name(d) == "LiveId" && crate::crates::base_crate_name(name) == "makepad_live_id" { return Scalar; }
+            return Cold;
+        }
+    }
+    // Empty enums select algorithms (e.g. the two-way string search
+    // strategy) without contributing any values of their own.
+    if def.kind == DefKind::Enum {
+        let ast = &p.files[def.file as usize].ast;
+        if ast.has_item(def.item) {
+            if let crate::ast::ItemKind::Enum(r) = &ast.item(def.item).kind {
+                if ast.row(*r).variants.len() == 0 { return Scalar; }
+            }
+        }
+    }
+    // A library type such as a file or a channel can have state of its
+    // own. Only scalar wrappers and the default allocator and hasher
+    // inherit their arguments without adding a cold leaf.
+    if !matches!(def.kind, DefKind::Struct | DefKind::Union | DefKind::Enum) { return Scalar; }
+    match p.name(d) {
+        "Option" | "Result" | "Box" | "Vec" | "String" | "Range" | "Iter" | "Global" | "RandomState" | "RawTable" => Scalar,
+        _ => Cold,
+    }
+}
+
+fn arg_heat(u: &Unit, t: TyId, depth: u8) -> Heat {
+    use Heat::*;
+    if depth == 0 { return Cold; }
+    let tys = &u.tcx.tys;
+    let child = |ty| arg_heat(u, ty, depth - 1);
+    let list = |args| args_heat(u, tys.list(args), depth - 1);
+    match *tys.kind(t) {
+        TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_)
+            | TyKind::Never | TyKind::Const(_) => Scalar,
+        TyKind::Ref(_, t, _) | TyKind::Slice(t) => child(t),
+        TyKind::Ptr(_, t) | TyKind::Array(t, _) => Cold.max(child(t)),
+        TyKind::Tuple(args) => list(args),
+        TyKind::Adt(d, args, _) | TyKind::FnDef(d, args, _) => match origin_heat(u, d) {
+            Hot => Hot,
+            heat => heat.max(list(args)),
+        },
+        TyKind::Closure(_, _, args) => child(args.parent_args).max(child(args.tupled_upvars_ty)),
+        TyKind::FnPtr(args, ret, ..) => Cold.max(list(args)).max(child(ret)),
+        TyKind::Alias(_, a) => origin_heat(u, a.kind.def_id()).max(list(a.args)),
+        TyKind::Dyn(d, args, bindings, ..) => {
+            let mut heat = Cold.max(origin_heat(u, d)).max(list(args));
+            for &(_, ty, _) in tys.list(bindings) { heat = heat.max(child(ty)); }
+            heat
+        }
+        TyKind::Foreign(d) => Cold.max(origin_heat(u, d)),
+        _ => Cold,
     }
 }
 
@@ -50,10 +144,53 @@ fn shim_level(u: &Unit, shim: &ShimInstance) -> u8 {
         ShimKind::FnPtr(_, ty) => match *u.tcx.tys.kind(ty) { TyKind::FnDef(d, ..) => d, _ => return 0 },
         kind => kind.def_id(),
     };
-    def_level(&u.prog, called)
+    def_level(u, called)
 }
 
-fn def_level(prog: &Program, d: DefId) -> u8 {
+// Definitions are local to one front. A direct-mapped worker memo stays
+// allocation-free even on the first lookup. Collisions just repeat the walk.
+const LEVEL_SLOTS: usize = 4096;
+const _: () = assert!(LEVEL_SLOTS.is_power_of_two() && LEVEL_SLOTS >= 8);
+
+struct DefLevels {
+    front: usize,
+    epoch: u64,
+    slots: [u32; LEVEL_SLOTS],
+}
+
+impl Default for DefLevels {
+    fn default() -> Self {
+        Self { front: 0, epoch: 0, slots: [0; LEVEL_SLOTS] }
+    }
+}
+
+crate::memo_local! {
+    static LEVELS: std::cell::RefCell<DefLevels>;
+}
+
+fn def_level(u: &Unit, d: DefId) -> u8 {
+    // A live edit can replace an enclosing module's attributes.
+    if crate::reload::program_edits() != 0 { return read_level(&u.prog, d); }
+    LEVELS.with(|levels| {
+        let mut levels = levels.borrow_mut();
+        let epoch = u.tcx.collect_epoch.load(Ordering::Relaxed);
+        if levels.front != u.front.checker_id || levels.epoch != epoch {
+            levels.front = u.front.checker_id;
+            levels.epoch = epoch;
+            levels.slots.fill(0);
+        }
+        // The index holds the low bits of the id. Store the rest above
+        // level + 1, so a zero word means empty even for an unmarked def.
+        let slot = &mut levels.slots[d.0 as usize % LEVEL_SLOTS];
+        let tag = d.0 / LEVEL_SLOTS as u32;
+        if *slot != 0 && *slot >> 3 == tag { return (*slot & 7) as u8 - 1; }
+        let level = read_level(&u.prog, d);
+        *slot = (tag << 3) | (level as u32 + 1);
+        level
+    })
+}
+
+fn read_level(prog: &Program, d: DefId) -> u8 {
     let mut at = d;
     loop {
         let def = prog.def(at);
@@ -71,11 +208,14 @@ fn def_level(prog: &Program, d: DefId) -> u8 {
                     item.max(attr_level(inner, &inner.ast.root_attrs))
                 } else { item }
             }
-            DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait => attr_level(file, file.ast.list(file.ast.item(def.item).attrs)),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait
+            | DefKind::Struct | DefKind::Union | DefKind::Enum if file.ast.has_item(def.item) => {
+                attr_level(file, file.ast.list(file.ast.item(def.item).attrs))
+            }
             _ => Mark::None,
         };
         if here != Mark::None { return here.level(3); }
-        if def.parent == at || def.parent.0 as usize >= prog.defs.len() { return 0; }
+        if def.parent == at || !prog.has_def(def.parent) { return 0; }
         at = def.parent;
     }
 }
@@ -141,10 +281,16 @@ mod tests {
             pub fn identity(x: u32) -> u32 { x }
             pub fn wrapper(x: u32) -> u32 { identity(x) }
             pub fn conditional(x: u32) -> u32 { if x == 0 { 1 } else { x } }
-            #[relax(O3, always)] pub fn forced() {}";
+            #[relax(O3, always)] pub fn forced() {}
+            pub fn generic<T>() {}";
         let (u, ids) = crate::jit::tests::unit_of("hot_lookup", src,
-            &["identity", "wrapper", "conditional", "forced"], false);
+            &["identity", "wrapper", "conditional", "forced", "generic"], false);
         owner::call(Class::Program, || {
+            let FnKey::Inst(d, _) = *u.fns[ids[4] as usize].key() else { unreachable!() };
+            let tys = &u.tcx.tys;
+            let item = tys.intern(TyKind::FnDef(d, tys.mk_list(&[tys.u32_]), crate::types::RegionArgsId::EMPTY));
+            let nested = tys.intern(TyKind::Tuple(tys.mk_list(&[tys.u64_, item])));
+            let instance = u.fn_id(FnKey::Inst(d, vec![nested]));
             thread_local! { static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
             struct Tracked;
             impl Drop for Tracked {
@@ -155,8 +301,79 @@ mod tests {
             let before = COUNT.get();
             drop(std::hint::black_box(vec![1u8]));
             assert_eq!(COUNT.get(), before + 1);
+            assert!(core_args_want_full(&u, &[nested]));
             for &id in &ids { assert!(AotClass::of(&u, id) == AotClass::Full); }
+            assert!(AotClass::of(&u, instance) == AotClass::Full);
             assert_eq!(COUNT.get(), before + 1);
+        });
+    }
+
+    #[test]
+    fn definition_levels_belong_to_one_program() {
+        isolated_test!(definition_levels_belong_to_one_program);
+        let (hot, a) = crate::jit::tests::unit_of("hot_owner", "#![no_std] #[relax(hot)] pub fn f() {}", &["f"], false);
+        let (cold, b) = crate::jit::tests::unit_of("cold_owner", "#![no_std] pub fn f() {}", &["f"], false);
+        owner::call(Class::Program, || {
+            let FnKey::Inst(d, _) = *hot.fns[a[0] as usize].key() else { unreachable!() };
+            assert!(matches!(*cold.fns[b[0] as usize].key(), FnKey::Inst(other, _) if d == other));
+            assert!(is_marked(&hot, a[0]));
+            assert!(!is_marked(&cold, b[0]));
+            assert!(is_marked(&hot, a[0]));
+        });
+    }
+
+    #[test]
+    fn core_algorithms_follow_nested_arguments() {
+        isolated_test!(core_algorithms_follow_nested_arguments);
+        use crate::jit::cache_target::{MakepadOsTarget, TestCrate};
+        use crate::types::{ClosureArgs, RegionArgsId};
+        let dir = std::env::temp_dir().join(format!("relax-core-args-{}", std::process::id()));
+        let lib = "#![no_std] pub struct Iter<T>(T); pub struct File; pub enum Strategy {}
+            #[relax(hot)] pub fn algorithm<T>() {}
+            #[relax(O2)] pub fn bounded<T>() {} pub fn unmarked<T>() {}";
+        let app = "#![no_std] pub struct Cold; pub fn ordinary() {}
+            #[relax(hot)] pub struct Marked;
+            #[relax(hot)] pub mod hot { pub struct Data; pub fn compare() {} }
+            #[relax(hot)] pub fn local<T>() {}";
+        let graph = MakepadOsTarget::X86_64.test_crates(&dir, &[
+            TestCrate { name: "core", text: lib, features: &[], deps: &[] },
+            TestCrate { name: "app", text: app, features: &[], deps: &[0] },
+        ], |_| {});
+        std::fs::remove_dir_all(dir).unwrap();
+        let u = &graph.unit;
+        owner::call(Class::Program, || {
+            let tys = &u.tcx.tys;
+            let def = |name: &str| (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+            let adt = |name, args: &[TyId]| tys.intern(TyKind::Adt(def(name), tys.mk_list(args), RegionArgsId::EMPTY));
+            let item = |name| tys.intern(TyKind::FnDef(def(name), crate::types::List::EMPTY, RegionArgsId::EMPTY));
+            let closure = |name, capture| tys.intern(TyKind::Closure(0, 1, ClosureArgs {
+                parent_args: item(name), closure_kind_ty: tys.unit, closure_sig_as_fn_ptr_ty: tys.unit,
+                tupled_upvars_ty: tys.intern(TyKind::Tuple(tys.mk_list(&[capture]))),
+            }));
+            let class = |name, ty| AotClass::of(u, u.fn_id(FnKey::Inst(def(name), vec![ty])));
+            let cold = adt("Cold", &[]);
+            let hot = adt("Data", &[]);
+            let scalar = adt("Iter", &[tys.intern(TyKind::Slice(tys.u64_))]);
+            let pair = tys.intern(TyKind::Tuple(tys.mk_list(&[tys.usize_, scalar])));
+            assert!(core_args_want_full(u, &[pair]));
+            assert!(core_args_want_full(u, &[adt("Strategy", &[]), pair]));
+            assert!(!core_args_want_full(u, &[adt("File", &[]), pair]));
+            assert!(!core_args_want_full(u, &[tys.mk_array(tys.u32_, tys.const_usize(3))]));
+            assert!(core_args_want_full(u, &[tys.mk_array(hot, tys.const_usize(3))]));
+            assert!(class("algorithm", scalar) == AotClass::Full);
+            assert!(class("bounded", scalar) == AotClass::Bounded);
+            assert!(class("local", cold) == AotClass::Full);
+            assert!(class("unmarked", hot) == AotClass::Streaming);
+            for ty in [cold, item("ordinary"), closure("ordinary", tys.u32_), closure("algorithm", cold)] {
+                let nested = adt("Iter", &[ty]);
+                assert!(!core_args_want_full(u, &[scalar, nested]));
+                assert_eq!(is_marked(u, u.fn_id(FnKey::Inst(def("algorithm"), vec![nested]))), cfg!(feature = "makepados"));
+            }
+            for ty in [hot, adt("Marked", &[]), item("compare"), closure("compare", cold), closure("ordinary", hot)] {
+                let nested = adt("Iter", &[ty]);
+                assert!(core_args_want_full(u, &[cold, nested]));
+                assert!(core_args_want_full(u, &[nested, cold]));
+            }
         });
     }
 

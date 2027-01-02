@@ -2659,7 +2659,7 @@ impl MacroScope {
         // hosted macro with no builtin competitor is imported normally.
         let builtin = match kind {
             crate::macro_reg::Kind::Derive => crate::parser::derive::trait_path(name).is_some(),
-            crate::macro_reg::Kind::Attr => matches!(name, "test" | "bench" | "test_case"),
+            crate::macro_reg::Kind::Attr => matches!(name, "test" | "bench" | "test_case" | "derive"),
             crate::macro_reg::Kind::Bang => false,
         };
         for u in uses.iter().filter(|u| u.bind.is_none()) {

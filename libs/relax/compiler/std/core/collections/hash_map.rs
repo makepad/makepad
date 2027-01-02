@@ -137,7 +137,6 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
 
     #[inline]
-    #[relax(hot)]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = self.hash_of(&key);
         if let Some(i) = self.table.find(hash, |kv: &(K, V)| kv.0 == key) {

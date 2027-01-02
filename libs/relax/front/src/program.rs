@@ -2497,6 +2497,14 @@ impl Program {
         let mut session = crate::Session { options: self.session.options.clone(), runtime: self.session.runtime.clone() };
         session.options.source_eager |= eager_fallback;
         let sess = &std::sync::Arc::new(session);
+        // A file with a glob import and a derive asks whether `derive` is a proc macro. A crate that
+        // loads later may import another name as `derive`, and a file that took the name for no
+        // rename before then is parsed again (MacroUse::asks_hold). Counted as a rename from the start, each
+        // question is recorded with its module instead, and the loader asks that one again.
+        if !self.macros.renames.contains("derive") {
+            let table = std::sync::Arc::make_mut(&mut *self.macros);
+            std::sync::Arc::make_mut(&mut table.renames).insert("derive".to_string());
+        }
         // Retire the old pool even when a failed load left crates waiting to start.
         if let Some(pool) = &self.pool { pool.stop(); }
         self.pool = None;
@@ -9232,6 +9240,67 @@ mod deferred_load_tests {
         assert!(pf.part.get().is_none(), "required method ranges opened the lazy part");
         assert!(prog.fn_body(file, lazy_fn).unwrap().is_some());
         assert!(pf.part.get().is_some(), "demanding a skipped body opens the lazy part");
+    }
+
+    /// A file parsed ahead keeps its parse when a crate it does not import from binds another name
+    /// as `derive`, and is parsed again when its glob import reaches such a binding.
+    #[test]
+    fn a_later_rename_to_derive_ends_only_the_parses_that_see_it() {
+        // (a process of its own: any other test's load replaces the registered proc macros)
+        const CHILD: &str = "RELAX_TEST_DERIVE_RENAME";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "program::deferred_load_tests::a_later_rename_to_derive_ends_only_the_parses_that_see_it", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        use crate::macro_reg::{Entry, Kind, Reg, UnitInfo, REG};
+        use crate::macros::{CrateMods, MacroScope, MacroTable, UseItem, UseVis};
+        let unit = UnitInfo { name: "pm".into(), src_path: "pm.rs".into(), edition: 2021, features: Vec::new(), deps: Vec::new(),
+            proc_macro: true, harness: false, registry: false, cfgs: Vec::new(), env: Vec::new() };
+        let remake = Entry { unit: 0, fname: "remake".into(), kind: Kind::Attr };
+        REG.with(|r| *r.borrow_mut() = Some(Reg { units: vec![unit], macros: vec![("remake".into(), remake)], ..Default::default() }));
+
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let mut prog = Program::new(&sess);
+        prog.preload(Vec::new());
+        // `name`, with its dependency and, if `bind`, `pub use pm::remake as <bind>`.
+        let add = |table: &mut Arc<MacroTable>, name: &str, dep: &str, bind: Option<&str>| {
+            let uses = bind.map(|b| UseItem { module: name.into(), path: vec!["pm".into(), "remake".into()], bind: Some(b.into()), vis: UseVis::Pub });
+            Arc::make_mut(table).add_crate(name.into(), Arc::new(CrateMods {
+                root: name.into(), src: format!("{name}.rs"), mods: [name.to_string()].into_iter().collect(),
+                externs: [(dep.to_string(), dep.to_string())].into_iter().collect(),
+                renames: bind.map(str::to_string).into_iter().collect(),
+                uses: Arc::new([(name.to_string(), uses.into_iter().collect())].into_iter().collect()), ..Default::default()
+            }));
+        };
+        let parse = |src: &str, scope: MacroScope| {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("app", "app.rs", "app", &cfg));
+            let (pf, used) = crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "app", Some(ctx), false).unwrap();
+            (pf.ast.items.iter().any(|it| matches!(it.kind, ItemKind::Struct(..))), used.unwrap())
+        };
+        let mut before = prog.macros.clone();
+        add(&mut before, "app", "dep", None);
+        let glob = "use dep::*; #[derive(Clone)] pub struct A;";
+        let (_, used) = parse(glob, MacroScope::ahead(before.clone()));
+        let holds = |table: &Arc<MacroTable>| used.replays(table, "app", "app.rs") && used.asks_hold(table, "app", "app.rs", &mut Default::default());
+
+        let mut unrelated = before.clone();
+        add(&mut unrelated, "pm", "std", None);
+        add(&mut unrelated, "other", "pm", Some("derive"));
+        add(&mut unrelated, "dep", "pm", Some("rebuild"));
+        assert!(unrelated.renames.contains("derive") && holds(&unrelated));
+
+        let mut seen = unrelated.clone();
+        add(&mut seen, "dep", "pm", Some("derive"));
+        assert!(!holds(&seen), "`use dep::*` now reaches an attribute macro named `derive`");
+
+        // By name it replaces the item (here with the error that no host runs it). Through a glob
+        // rustc calls it ambiguous with the prelude's, and the built-in stays.
+        assert!(!parse("use dep::derive; #[derive(Clone)] pub struct A;", MacroScope::new(seen.clone())).0);
+        assert!(parse(glob, MacroScope::new(seen)).0);
     }
 
     #[test]

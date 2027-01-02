@@ -24,7 +24,7 @@ pub const RUNTIME_ABI_EPOCH: u32 = 1;
 pub const CORRECTNESS_EPOCH_COMMON: u32 = 12;
 pub const CORRECTNESS_EPOCH_X86_64: u32 = 2;
 pub const CORRECTNESS_EPOCH_AARCH64: u32 = 1;
-pub const OPT_EPOCH_COMMON: u32 = 33;
+pub const OPT_EPOCH_COMMON: u32 = 34;
 pub const OPT_EPOCH_X86_64: u32 = 4;
 pub const OPT_EPOCH_AARCH64: u32 = 5;
 pub const FRONT_LAYOUT_EPOCH: u32 = 2;
@@ -287,3 +287,5 @@ mod codegen_id_tests;
 // 2027-01-02  OPT_EPOCH_COMMON 32 -> 33: streamed bodies inline forced wrappers with cleanup edges, forward large
 //             aggregate results, sink checked-branch FP fallbacks, and retain FP registers / share cells in FastEmit;
 //             x64 shortens proven unsigned range checks after narrow loads (canonical on bare metal). Old code stays correct.
+// 2027-01-02  OPT_EPOCH_COMMON 33 -> 34: core marked generics narrow to streaming unless a marked caller or scalar/hot
+//             payload applies; Vec/IntoIter/RawTable/Box share layout-driven drop and release helpers. Old code stays correct.

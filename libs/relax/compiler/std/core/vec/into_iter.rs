@@ -126,16 +126,15 @@ impl<T, A: Allocator + Default> Default for IntoIter<T, A> {
 // the slice's drop), and a guard frees the buffer, on an unwind too; the allocator drops last
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
-        struct DropGuard<'a, T, A: Allocator>(&'a mut IntoIter<T, A>);
-        impl<T, A: Allocator> Drop for DropGuard<'_, T, A> {
-            fn drop(&mut self) {
-                if crate::mem::size_of::<T>() != 0 && self.0.cap != 0 {
-                    unsafe { self.0.alloc.deallocate(self.0.buf.cast::<u8>(), Vec::<T>::current_layout(self.0.cap)) };
-                }
-            }
+        // SAFETY: the iterator keeps the vector's original capacity.
+        let layout = unsafe { super::buffer_layout(self.cap, crate::heap::Layout::new::<T>()) };
+        if !crate::mem::needs_drop::<T>() {
+            // SAFETY: the iterator owns the original buffer and no element needs dropping.
+            unsafe { super::raw_dealloc(self.buf.cast::<u8>(), layout, &self.alloc) };
+            return;
         }
-        let guard = DropGuard(self);
+        let guard = crate::heap::DeallocGuard { ptr: self.buf.cast::<u8>(), layout, alloc: &self.alloc };
         // SAFETY: start..end are the items still owned; nothing reads them after this
-        unsafe { crate::ptr::drop_in_place(crate::ptr::slice_from_raw_parts_mut(im::ptr_add_mut(guard.0.buf.as_ptr(), guard.0.start), guard.0.end - guard.0.start)) };
+        unsafe { super::drop_elements(im::ptr_add_mut(self.buf.as_ptr(), self.start), self.end - self.start, guard) };
     }
 }
