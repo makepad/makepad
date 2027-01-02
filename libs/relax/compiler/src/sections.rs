@@ -199,14 +199,24 @@ fn lay_out(u: &mut Unit, group: &str) -> (u64, u64) {
     if let Some(s) = u.sections.get(group) {
         return (s.start, s.end);
     }
+    // the statics with a section: the boot's defs scanned once (section_statics), then those
+    // added since (a live edit's), preserving definition order
+    let n = u.prog.defs.len();
+    let (boot_n, cached) = section_statics(&u.prog);
+    let scan_from = (*boot_n).min(n);
+    let candidates: Vec<DefId> = cached.iter().copied().filter(|d| (d.0 as usize) < scan_from)
+        .chain((scan_from..n).filter(|&i| has_section(&u.prog.defs[..], &u.prog.files, i)).map(|i| DefId(i as u32)))
+        .collect();
     // the current versions only: a replaced file's defs stay for old frames
-    let current: std::collections::HashSet<u32> = u.prog.mods.iter().map(|m| m.file).collect();
+    let current: std::collections::HashSet<u32> = if candidates.len() > 16 { u.prog.mods.iter().map(|m| m.file).collect() } else { Default::default() };
+    let is_current = |file: u32| if candidates.len() > 16 { current.contains(&file) } else { u.prog.mods.iter().any(|m| m.file == file) };
     // (part, 0, the program's static) or (part, 1, a provided crate's index in u.provided): a
     // provided crate's `#[relax_api]` entries, the loader's, where its link puts the crate's own
     let mut members: Vec<(String, u8, u32)> = Vec::new();
     let mut provided: Vec<(String, usize, DefId)> = Vec::new();
-    for (i, def) in u.prog.defs.iter().enumerate() {
-        if def.kind != DefKind::Static || !current.contains(&def.file) {
+    for &d in &candidates {
+        let def = &u.prog.defs[d.0 as usize];
+        if def.kind != DefKind::Static || !is_current(def.file) {
             continue;
         }
         let Some(s) = item_section(&u.prog.files[def.file as usize], def.item) else { continue };
@@ -214,8 +224,8 @@ fn lay_out(u: &mut Unit, group: &str) -> (u64, u64) {
             continue;
         }
         match u.provided.iter().position(|(k, _)| *k == def.krate) {
-            None => members.push((s, 0, i as u32)),
-            Some(p) => provided.push((s, p, DefId(i as u32))),
+            None => members.push((s, 0, d.0)),
+            Some(p) => provided.push((s, p, d)),
         }
     }
     // per provided crate, its first static that is an entry decides (its layout checked once)
@@ -278,10 +288,29 @@ fn lay_out(u: &mut Unit, group: &str) -> (u64, u64) {
     #[cfg(test)]
     sections_before_insert_hook();
     u.syms.insert_static_spans(laid.iter().map(|&(d, _, off, len)| (base + off, d, len)));
-    for &(d, t, off, len) in &laid {
-        u.init_static(d, t, base + off, len);
+    if u.defer_section_inits {
+        u.pending_section_inits.extend(laid.iter().map(|&(d, t, off, len)| (d, t, base + off, len)));
+    } else {
+        for &(d, t, off, len) in &laid {
+            u.init_static(d, t, base + off, len);
+        }
     }
     (base, base + size)
+}
+
+/// Runs static initializers queued while `place_data` populated `Cache::data_addr`.
+pub(crate) fn drain_pending_inits(u: &mut Unit) {
+    while !u.pending_preplaced_statics.is_empty() || !u.pending_section_inits.is_empty() {
+        let preplaced = std::mem::take(&mut u.pending_preplaced_statics);
+        for (d, data_key, initial, buf, size) in preplaced {
+            u.finish_preplaced_static(d, data_key, initial, buf, size);
+        }
+        let batch = std::mem::take(&mut u.pending_section_inits);
+        for (d, t, addr, len) in batch {
+            let a = u.init_static(d, t, addr, len);
+            u.publish_ready_static(d, a);
+        }
+    }
 }
 
 /// Whether provided crate `u.provided[p]`'s static `d` is one of its `#[relax_api]` entries (a

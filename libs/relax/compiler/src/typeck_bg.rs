@@ -1244,9 +1244,51 @@ fn run(up: *mut Unit, scope: &Scope) {
             let body_crates: Vec<_> = misses.iter().copied().filter(|&k| keys[k as usize].is_some()).collect();
             crate::check::iface_inputs_with_skipped(r.of(&f).0, &misses, &body_crates, &skipped_text)
         };
+        // Snapshot which files already have cached digests so `own_items` never digests files
+        // synchronously on the owner thread (blocking `main` during startup compiles).
+        let mut have_digest: Vec<bool> = crate::owner::call(crate::owner::Class::Publish, || {
+            let u = unsafe { &*(upn as *const Unit) };
+            let Some(c) = u.cache.as_ref() else { return Vec::new() };
+            let cache = unsafe { &*c.get() };
+            cache.digest_presence()
+        });
         let mut next = 0;
+        let mut precomputed: crate::fxhash::HashMap<usize, std::sync::Arc<crate::cache::FileDigest>> = Default::default();
         while next < misses.len() {
+            if stopping() || crate::reload::program_edits() != 0 { break; }
+            precomputed.clear();
+            // Compute missing FileDigests for the next pending item-check crate off the owner.
+            let mut batch_end = next;
+            let mut want_files: Vec<usize> = Vec::new();
+            {
+                let r = jit::front_read("typeck bg digests");
+                let prog = r.of(&f).0;
+                if have_digest.len() < prog.files.len() { have_digest.resize(prog.files.len(), false); }
+                while batch_end < misses.len() {
+                    let k = misses[batch_end];
+                    if items.pending.contains_key(&k) {
+                        for (fi, &krate) in prog.file_crate.iter().enumerate() {
+                            if krate == k && fi < prog.files.len() && !have_digest[fi] {
+                                want_files.push(fi);
+                            }
+                        }
+                    }
+                    batch_end += 1;
+                    if !want_files.is_empty() || batch_end - next >= 8 { break; }
+                }
+                if !want_files.is_empty() {
+                    let built = crate::cache::file_digests_of(prog, &want_files);
+                    for fi in want_files {
+                        if let Some(d) = built.get(fi).and_then(|d| d.as_ref()) {
+                            precomputed.insert(fi, d.clone());
+                            have_digest[fi] = true;
+                        }
+                    }
+                }
+            }
+            if stopping() || crate::reload::program_edits() != 0 { break; }
             let start = next;
+            let limit = batch_end;
             crate::owner::call(crate::owner::Class::Publish, || {
                 // An edit can change the cache's interfaces between owner calls.
                 if crate::reload::program_edits() != 0 { return; }
@@ -1255,12 +1297,12 @@ fn run(up: *mut Unit, scope: &Scope) {
                 let cache = unsafe { &mut *c.get() };
                 if start == 0 { fp_keys = std::mem::replace(&mut keys, vec![None; todo.len()]); }
                 // Yield between crates while preserving the original index into inputs.
-                while next < misses.len() && (next == start || !crate::owner::request_waiting()) {
+                while next < limit && (next == start || !crate::owner::request_waiting()) {
                     let i = next;
                     let k = misses[i];
                     next += 1;
                     if let Some(item) = items.pending.get_mut(&k) {
-                        if item.iface_hit(cache, u, k, &inputs, i) {
+                        if item.iface_hit_with(cache, u, k, &inputs, i, &precomputed) {
                             if let Some(fp) = item.fp { push_verdict_key(fp, StoredVerdict::Clean); }
                             items.pending.remove(&k);
                             items.stored += 1;

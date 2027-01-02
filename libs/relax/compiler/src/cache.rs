@@ -788,10 +788,10 @@ impl PoolBackendMode {
     }
 }
 
-/// A check summary depends on the crate's boot files and on which dependencies
-/// define a track_caller const fn. Include immutable image identities for every file
-/// that the place scan sees, including files loaded after the boot.
-fn check_extras_inputs(prog: &crate::program::Program) -> Option<Vec<u128>> {
+/// Per-crate check summary input keys. Crates with a file lacking an immutable front image
+/// yield `None` individually rather than invalidating the whole table, so partial restores
+/// can reuse all unchanged dependency crates.
+fn check_extras_inputs_partial(prog: &crate::program::Program) -> Option<Vec<Option<u128>>> {
     if prog.has_edit_versions() || prog.files.len() != prog.file_paths.len()
         || prog.files.len() != prog.file_crate.len() { return None; }
     let anchors = crate::dirs::anchors_key();
@@ -800,17 +800,18 @@ fn check_extras_inputs(prog: &crate::program::Program) -> Option<Vec<u128>> {
         h.str("dependency-check-extras-v1");
         h.str(prog.syms.str(c.name));
         h.u128(anchors);
-        h
+        Some(h)
     }).collect();
     for (f, pf) in prog.files.iter().enumerate() {
-        let h = hashes.get_mut(prog.file_crate[f] as usize)?;
-        let image = pf.image.as_ref()?;
+        let slot = hashes.get_mut(prog.file_crate[f] as usize)?;
+        let Some(h) = slot.as_mut() else { continue };
+        let Some(image) = pf.image.as_ref() else { *slot = None; continue; };
         h.str(&image.store);
         h.u128(image.key);
         match pf.part.get() {
             Some(part) => {
-                if part.next.get().is_some() { return None; }
-                let image = part.image.as_ref()?;
+                if part.next.get().is_some() { *slot = None; continue; }
+                let Some(image) = part.image.as_ref() else { *slot = None; continue; };
                 h.u8(1);
                 h.str(&image.store);
                 h.u128(image.key);
@@ -824,20 +825,31 @@ fn check_extras_inputs(prog: &crate::program::Program) -> Option<Vec<u128>> {
         h.u64(pf.line_origins.0.len() as u64);
         for &(at, line, col) in &pf.line_origins.0 { h.u32(at); h.u32(line); h.u32(col); }
     }
-    Some(hashes.into_iter().zip(&prog.crates).map(|(mut h, c)| {
+    Some(hashes.into_iter().zip(&prog.crates).map(|(h, c)| {
+        let mut h = h?;
         h.u64(c.deps.len() as u64);
         for &(_, dep) in &c.deps { h.u32(dep); }
-        h.finish128()
+        Some(h.finish128())
     }).collect())
+}
+
+/// A check summary depends on the crate's boot files and on which dependencies
+/// define a track_caller const fn. Include immutable image identities for every file
+/// that the place scan sees, including files loaded after the boot.
+#[cfg_attr(not(test), allow(dead_code))]
+fn check_extras_inputs(prog: &crate::program::Program) -> Option<Vec<u128>> {
+    check_extras_inputs_partial(prog)?.into_iter().collect()
 }
 
 pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) -> Vec<u128> {
     let n = prog.crates.len();
     if !want.iter().take(n).any(|&v| v) { return vec![0; n]; }
-    let Some(inputs) = check_extras_inputs(prog) else { return items::crate_check_extras(prog, want); };
-    let saved = prog.boot_check_extras.get();
-    let mut dirty: Vec<_> = inputs.iter().enumerate().map(|(c, key)|
-        saved.and_then(|rows| rows.get(c)).is_none_or(|(prior, _)| prior != key)).collect();
+    let Some(inputs) = check_extras_inputs_partial(prog) else { return items::crate_check_extras(prog, want); };
+    let saved = prog.boot_check_extras.get().or_else(|| prog.boot_check_extras_prefix.get());
+    let mut dirty: Vec<_> = inputs.iter().enumerate().map(|(c, key)| {
+        let Some(key) = key else { return true };
+        saved.and_then(|rows| rows.get(c)).is_none_or(|(prior, _)| prior != key)
+    }).collect();
     // A changed dependency can change the caller-location bit of every dependent.
     // The crate list can include back edges, so propagate to a fixed point.
     if saved.is_some() {
@@ -866,8 +878,18 @@ pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) 
         for (c, &needed) in missing.iter().enumerate() {
             if needed { result[c] = fresh[c]; }
         }
-        prog.boot_check_extras.get_or_init(|| inputs.into_iter().enumerate().map(|(c, key)|
-            (key, (want.get(c) == Some(&true)).then_some(result[c]))).collect());
+        if inputs.iter().all(|k| k.is_some()) {
+            prog.boot_check_extras.get_or_init(|| inputs.into_iter().enumerate().map(|(c, key)| {
+                let value = if want.get(c) == Some(&true) {
+                    Some(result[c])
+                } else if !dirty[c] {
+                    saved.and_then(|rows| rows.get(c)).and_then(|row| row.1)
+                } else {
+                    None
+                };
+                (key.unwrap(), value)
+            }).collect());
+        }
     }
     result
 }
@@ -1922,6 +1944,9 @@ pub struct Cache {
     file_idents: Vec<Option<FileIdent>>,
     /// data entry key -> address in this run
     data_addr: FxHashMap<u128, u64>,
+    /// data entry key -> `(addr, size, align)` for objects currently being laid out by `place_data`
+    /// before `data_addr` is populated (cleared immediately after `place_data` finishes).
+    preplacing_data: FxHashMap<u128, (u64, u64, u64)>,
     /// data object key -> its per-domain copy this run (link_symbol tag 10)
     const_copy: FxHashMap<u128, u64>,
     /// Data object index -> its entry key per store (None: cannot be stored). The entry
@@ -2061,6 +2086,10 @@ pub struct Cache {
     /// Generation of the store from which this run loaded the manifest.
     manifest_store_gen: u64,
     manifest_prefetch: Option<ManifestPrefetch>,
+    /// Root code store retained only for reading `KIND_MANIFEST` / `KIND_DEPS` when the root
+    /// crate's own code ledger went stale (e.g. a build-script `rustc-env` timestamp). Its
+    /// `KIND_CODE` entries are never indexed into `self.index`.
+    stale_manifest_store: Option<std::sync::Arc<Store>>,
     front_memo: Option<image::FrontMemo>,
     /// Held from the re-key refresh decision through the write of the manifest and its sources:
     /// paired with `manifest_sources_key(key)` so `spill_take` transfers the lock only with the
@@ -2303,11 +2332,41 @@ pub(crate) fn cache_crate_ident(prog: &crate::program::Program, c: usize) -> u12
     h.finish128()
 }
 
+/// Structural identity of crate `c`: name, anchored root file, `test` flag, and sorted cfgs,
+/// excluding `CrateEnv::node()` so volatile `rustc-env` values (such as build timestamps) do not
+/// churn global cache keys or root item-graph lookup keys.
+pub(crate) fn structural_crate_ident(prog: &crate::program::Program, c: usize) -> u128 {
+    let krate = &prog.crates[c];
+    let path = prog.mods.get(krate.root_mod as usize)
+        .and_then(|m| prog.file_paths.get(m.file as usize))
+        .map_or("", |p| p.as_str());
+    let mut h = Sip128::new();
+    h.str("crate-structural-ident");
+    h.str(prog.syms.str(krate.name));
+    h.str(&crate::dirs::anchored(path));
+    h.u8(krate.cfg.holds("test") as u8);
+    let mut cfgs: Vec<&str> = krate.cfg.set.iter().map(|cfg| &**cfg).collect();
+    cfgs.sort_unstable();
+    h.u32(cfgs.len() as u32);
+    for cfg in cfgs { h.str(cfg); }
+    h.finish128()
+}
+
+/// Global-allocator identity mixed into `Cache::cfg` and `std_clean_key`.
+/// Distinguishes absent vs present allocator, owning crate structural identity, and static path
+/// without hashing `CrateEnv::node()` (whose volatile `rustc-env` values such as build
+/// timestamps would otherwise invalidate every unrelated crate's cache entries). Allocator
+/// shim callers separately encode the static def and type via `code_key_for`.
 pub(crate) fn hash_global_allocator(h: &mut Sip128, prog: &crate::program::Program, allocator: Option<DefId>, ncr: usize) {
     if let Some(d) = allocator {
         h.u8(1);
         let c = prog.def(d).krate as usize;
-        h.u128(if c < ncr { cache_crate_ident(prog, c) } else { 0 });
+        if c < ncr {
+            h.u8(1);
+            h.u128(structural_crate_ident(prog, c));
+        } else {
+            h.u8(0);
+        }
         h.str(&prog.def_path(d));
     } else {
         h.u8(0);
@@ -2728,6 +2787,13 @@ impl Cache {
         Self::open_collected(u, mode, None)
     }
 
+    pub(crate) fn open_with_pending(u: &Unit, mode: Mode, pending: Option<PendingDigests>) -> Result<Cache, String> {
+        let from = OpenFrom::with_collected(u, &u.prog, &u.tcx, None);
+        let mut plan = Self::prepare_open(&from, mode, crate::dirs::relax_dir(), None, None, &from.prog.session.options, pending);
+        let packs = plan.open_stores()?;
+        Ok(plan.finish(from.prog, from.tcx, packs))
+    }
+
     /// `open` under cache root `root` (tests pass their own root; nothing reads it from the
     /// environment afterwards).
     pub fn open_in(u: &Unit, mode: Mode, root: PathBuf) -> Result<Cache, String> {
@@ -2952,6 +3018,7 @@ impl Cache {
             file_hash: Default::default(),
             file_idents: Vec::new(),
             data_addr: Default::default(),
+            preplacing_data: Default::default(),
             const_copy: Default::default(),
             data_key: Default::default(),
             data_crates: Default::default(),
@@ -2970,6 +3037,7 @@ impl Cache {
             image_ids: None,
             prelinked_bits: Vec::new(),
             manifest_prefetch: None,
+            stale_manifest_store: None,
             front_memo: None,
             image_rewrite: true,
             manifest_done: false,
@@ -3302,13 +3370,19 @@ impl StorePlan<'_> {
         for (ci, st) in code_opened.into_iter().enumerate() {
             let Some(st) = st else { continue };
             // a changed include!/env! input: the crate's code is stale (checked and replayed
-            // already on the worker that opened it)
+            // already on the worker that opened it). Retain the root store only for reading its
+            // self-validating KIND_MANIFEST and KIND_DEPS entries (never indexing its stale code).
             match code_checked[ci] {
                 Some(true) => {}
-                Some(false) => { c.code_stale[ci] = true; continue; }
+                Some(false) => {
+                    c.code_stale[ci] = true;
+                    if manifest_root == Some(ci as u32) { c.stale_manifest_store = Some(st); }
+                    continue;
+                }
                 None => {
                     if !ledger_current(&st, present, &mut late) {
                         c.code_stale[ci] = true;
+                        if manifest_root == Some(ci as u32) { c.stale_manifest_store = Some(st); }
                         continue;
                     }
                     replay_store_ledger(&st, present, &late);
@@ -6003,10 +6077,12 @@ impl Cache {
         let valid = deps::Deps::valid(prog, self.cfg, &self.fps);
         let root = self.manifest_root.unwrap_or(ncr.saturating_sub(1) as u32);
         let before = self.deps_before.take();
-        let key = self.deps_key(root).filter(|_| before.is_none());
+        let key = self.deps_key(prog, root).filter(|_| before.is_none());
         let stored = key.and_then(|k| {
-            let (si, _) = self.index_at(k)?;
-            let store = self.stores.get(si as usize)?.clone();
+            let store = match self.index_at(k) {
+                Some((si, _)) => self.stores.get(si as usize)?.clone(),
+                None => self.find_stored_deps(root, k)?,
+            };
             // (a large entry: its checksum verified on several threads)
             let (kind, p) = store.get_mapped_checked_with(k, image::image_workers().min(4))?;
             if kind != KIND_DEPS { return None; }
@@ -6075,14 +6151,60 @@ impl Cache {
 
     /// The key of the stored item graph of the program rooted at crate `root`: one per root and
     /// Relax build (a newer graph replaces it; Deps::valid says what it was built from).
-    fn deps_key(&self, root: u32) -> Option<u128> {
+    /// Keyed on `structural_crate_ident` rather than `crate_ident` so volatile `rustc-env`
+    /// values (e.g. build timestamps) do not defeat incremental item-graph takeover.
+    fn deps_key(&self, prog: &crate::program::Program, root: u32) -> Option<u128> {
+        let r = root as usize;
+        if r >= prog.crates.len() { return None; }
         let mut h = Sip128::new();
-        h.str("deps-graph-v2");
+        h.str("deps-graph-v3");
         // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
         h.u128(crate::dirs::anchors_key());
         h.u128(self.cfg);
-        h.u128(*self.crate_ident.get(root as usize)?);
+        h.u128(structural_crate_ident(prog, r));
         Some(h.finish128())
+    }
+
+    /// Finds a previously recorded `KIND_DEPS` graph for `root` when `self.index` lacks `key`
+    /// (because the root code store went stale from a late input like a build timestamp, or moved
+    /// when `view[root]` changed). `Deps::clean_crates` validates every crate's `iface_plain` and
+    /// file layout independently; none of the store's code entries are indexed.
+    fn find_stored_deps(&self, root: u32, key: u128) -> Option<std::sync::Arc<Store>> {
+        let has_deps = |st: &Store| st.index.binary_search_by_key(&key, |e| e.key).ok()
+            .is_some_and(|i| st.index[i].logical_kind() == KIND_DEPS);
+        if let Some(st) = self.stale_manifest_store.as_ref().filter(|st| has_deps(st)) {
+            return Some(st.clone());
+        }
+        if let Some(path) = self.code_path.get(root as usize) {
+            if let Some(st) = legacy_mapped(Store::open(path)).filter(|st| has_deps(st)) {
+                return Some(std::sync::Arc::new(st));
+            }
+        }
+        let name = self.crate_names.get(root as usize)?;
+        let prefix = format!("{name}-");
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        let mut newest: HashMap<String, (u32, PathBuf)> = HashMap::new();
+        for ent in std::fs::read_dir(&self.dir).ok()?.flatten() {
+            let Ok(fname) = ent.file_name().into_string() else { continue };
+            if !fname.starts_with(&prefix) || !fname.ends_with(".rcs") { continue; }
+            let (base, g) = crate::store::split_gen(&fname);
+            match newest.get_mut(base) {
+                Some((cur_g, cur_p)) if g > *cur_g => { *cur_g = g; *cur_p = ent.path(); }
+                None => { newest.insert(base.to_string(), (g, ent.path())); }
+                _ => {}
+            }
+        }
+        for (_, path) in newest.into_values() {
+            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            candidates.push((mtime, path));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in candidates.into_iter().take(16) {
+            if let Some(st) = legacy_mapped(Store::open(&path)).filter(|st| has_deps(st)) {
+                return Some(std::sync::Arc::new(st));
+            }
+        }
+        None
     }
 
     /// File `f`'s digest (made on the first need).
@@ -7913,6 +8035,15 @@ impl Cache {
         self.has_startup_manifest() && self.manifest_missing == 0
     }
 
+    /// The loaded startup image has at least one live cached slot to prelink even when other
+    /// slots (for example a root crate invalidated by a late env input) are missing.
+    /// `PrelinkSource` and `Linker::prelink` exclude `code_stale` crates and stale slots.
+    pub fn prelinkable_startup_image(&self) -> bool {
+        self.has_startup_image()
+            && self.has_startup_manifest()
+            && self.manifest_missing.saturating_add(self.manifest_uncached) < self.manifest.len()
+    }
+
     /// A start that links cached code checks nothing ahead (slot_ahead's rule: its few misses
     /// check their own bodies). Whether it does is known from its links, not at the open: once
     /// LINKED_START_MISSES lookups missed and more missed than slots linked (from the startup image
@@ -8274,11 +8405,21 @@ impl Cache {
         self.manifest_root.get_or_insert(root);
         let prefetched = self.manifest_prefetch.take();
         let key = self.manifest_key(root)?;
-        let store = self.stores.iter().find(|st| st.path == self.code_path[root as usize])?.clone();
+        let path = self.code_path.get(root as usize)?;
+        let store = self.stores.iter().find(|st| st.path == *path)
+            .or_else(|| self.stale_manifest_store.as_ref().filter(|st| st.path == *path))
+            .cloned()
+            .or_else(|| self.code_stale.get(root as usize).copied().unwrap_or(false)
+                .then(|| legacy_mapped(Store::open(path)).map(std::sync::Arc::new))
+                .flatten())?;
+        let any_code_stale = self.code_stale.iter().any(|&s| s);
         Some(ManifestRead {
             root, key, store, prefetched, index: self.index.clone(), mapped_index: self.mapped_index.clone(), live: self.live.stores.clone(),
             sources: self.manifest_sources_key(key), tail: self.manifest_tail_key(key), fp: self.sources_fp(),
-            crates: self.crate_ident.iter().enumerate().map(|(i, &id)| (id, self.fp_now(i))).collect(),
+            crates: self.crate_ident.iter().enumerate()
+                .map(|(i, &id)| (id, (!self.code_stale.get(i).copied().unwrap_or(false)).then(|| self.fp_now(i)).flatten()))
+                .collect(),
+            any_code_stale,
             verbose: self.verbose, mode: self.mode,
         })
     }
@@ -8297,6 +8438,7 @@ pub(crate) struct ManifestRead {
     tail: u128,
     fp: u128,
     crates: Vec<(u128, Option<u128>)>,
+    any_code_stale: bool,
     verbose: bool,
     mode: Mode,
 }
@@ -8384,7 +8526,7 @@ impl ManifestRead {
                     // recorded from these very sources: its keys are this run's keys; else those
                     // of the slots whose crates its image records with this run's fingerprints
                     let sources = self.sources;
-                    let same = legacy_read(pk.get_mapped(sources)).is_some_and(|(kind, p)| kind == KIND_MANIFEST && D { b: p, p: 0 }.u128() == Some(self.fp));
+                    let same = !self.any_code_stale && legacy_read(pk.get_mapped(sources)).is_some_and(|(kind, p)| kind == KIND_MANIFEST && D { b: p, p: 0 }.u128() == Some(self.fp));
                     let crates = if same { Some(None) } else {
                         image.as_ref().and_then(|im| image::image_crates(im.bytes())).map(|recorded| {
                             let recorded: HashMap<u128, u128> = recorded.into_iter().collect();
@@ -13775,8 +13917,32 @@ fn write_front_graph_checked(job: &FrontGraphWrite) -> Result<(), String> {
     // each input's stat, taken only where the recorded hash is the file's hash right now and the
     // file has been quiet for a while: validation then trusts an equal stat (see begin_load)
     let now_ns = record_now_ns();
+    // Reuse verified stamps from the previous graph certificate (and its base) when the path
+    // and content hash match, the recorded stat is outside the racy window of `now_ns`, and
+    // the on-disk stat still matches verbatim (the same invariant `begin_load` trusts).
+    let prev_graphs: Vec<StoredFrontGraph> = read_front_graph(dir, recipe.identity)
+        .into_iter()
+        .chain(recipe.base.filter(|&b| b != recipe.identity).and_then(|b| read_front_graph(dir, b)))
+        .collect();
+    let mut prev_stamps: FxHashMap<(&str, u128), crate::vfs::FileStat> = FxHashMap::default();
+    for g in &prev_graphs {
+        for ((p, h), st) in g.head.inputs.iter().zip(&g.head.stamps) {
+            if let Some(st) = *st {
+                prev_stamps.entry((p.as_str(), *h)).or_insert(st);
+            }
+        }
+    }
     // read and hashed on the loader's worker count (1600 Calculator inputs: 0.2 s on one)
-    graph.head.stamps = par_map(&graph.head.inputs, |(p, h)| crate::source_context::input_stamp(p, *h, now_ns));
+    graph.head.stamps = par_map(&graph.head.inputs, |(p, h)| {
+        if let Some(&old) = prev_stamps.get(&(p.as_str(), *h)) {
+            if old.mtime_ns.max(old.ctime_ns).saturating_add(crate::vfs::STAT_RACY_NS) < now_ns
+                && crate::vfs::file_stat(p) == Some(old)
+            {
+                return Some(old);
+            }
+        }
+        crate::source_context::input_stamp(p, *h, now_ns)
+    });
     graph.head.probes = probes.into_iter().collect();
     drop(_stamps);
     mark("stamps");
@@ -14266,6 +14432,15 @@ impl FrontImages {
     }
     pub fn open(options: &crate::options::Options) -> Option<Self> {
         Self::try_open(options).ok().flatten()
+    }
+
+    /// Open front images for an auxiliary proc-macro world, which always uses the legacy v1 cache
+    /// even when the main program selected `PoolV2`.
+    pub(crate) fn open_world(options: &crate::options::Options) -> Option<Self> {
+        if mode_from_env(options).is_none() || std::env::var_os("RELAX_BUILD_SCRIPT").is_some() {
+            return None;
+        }
+        Self::try_open_in(&crate::dirs::relax_dir(), ColdFront::enabled(options), None).ok()
     }
 
     /// Report a refused cache separately from one disabled by the caller.
@@ -17924,6 +18099,7 @@ mod data_tests {
             file_hash: Default::default(),
             file_idents: Vec::new(),
             data_addr: Default::default(),
+            preplacing_data: Default::default(),
             const_copy: Default::default(),
             data_key: Default::default(),
             data_crates: Default::default(),
@@ -17942,6 +18118,7 @@ mod data_tests {
             image_ids: None,
             prelinked_bits: Vec::new(),
             manifest_prefetch: None,
+            stale_manifest_store: None,
             front_memo: None,
             image_rewrite: false,
             manifest_done: false,
@@ -21261,19 +21438,25 @@ impl Linker {
     }
 
     // Only non-code records still embed thunk keys. They can share an
-    // owner's binding when the instance has no nested definition or file.
+    // owner's binding when the key carries no body-local or file atoms and no
+    // live edits have invalidated decoded keys (`image_slot_at` already checked
+    // `image_ids` before this fallback).
     fn embedded_instance_end(&mut self, u: &Unit, d: &D) -> Option<usize> {
-        if d.b.get(d.p) != Some(&(KeyKind::Inst as u8)) || self.staged.is_some() || u.staging
-            || u.prog.has_edit_versions() { return None; }
+        let kind = d.b.get(d.p).copied().and_then(KeyKind::of)?;
+        if !matches!(kind, KeyKind::Inst | KeyKind::Glue | KeyKind::Shim | KeyKind::DropPlan)
+            || self.staged.is_some() || u.staging || u.prog.has_edit_versions() {
+            return None;
+        }
         let c = self.cache();
-        if c.image_ids.is_some() || c.keys_moved != 0 || !c.layout_edited.is_empty() { return None; }
+        if c.keys_moved != 0 || !c.layout_edited.is_empty() || !c.no_link_edits() { return None; }
         let mut end = D { b: d.b, p: d.p };
-        let (mut owner, mut plain) = (false, true);
-        image::skip_fnkey(&mut end, 0, &mut |atom| match atom {
-            image::Atom::Def(..) if !owner => owner = true,
-            _ => plain = false,
+        let mut pure_defs = true;
+        image::skip_fnkey(&mut end, 0, &mut |atom| {
+            if !matches!(atom, image::Atom::Def(..)) {
+                pure_defs = false;
+            }
         })?;
-        (owner && plain).then_some(end.p)
+        pure_defs.then_some(end.p)
     }
 
     fn slot_at(&mut self, u: &mut Unit, d: &mut D, end: Option<usize>, thunk: bool, probe: Option<LinkProbe<'_>>) -> Option<u32> {
@@ -22499,9 +22682,10 @@ impl Cache {
     }
 
     /// Value entry `payload`'s data key, when its certificate holds (fast path, or every body it
-    /// names has the code key it had), with the certificate a reader takes in. None: it does
-    /// not hold or does not decode.
-    fn const_entry(&mut self, u: &mut Unit, payload: &[u8]) -> Option<(u128, crate::jit::ConstCert)> {
+    /// names has the code key it had). When `fast` holds and `need_cert` is false, skips
+    /// allocating/hashing the `ConstCert` item set (callers retain the `KIND_CONST` key for
+    /// on-demand decoding via `decode_const_cert` if a later CTFE reads the value).
+    fn const_entry_data(&mut self, u: &mut Unit, payload: &[u8], need_cert: bool) -> Option<(u128, Option<crate::jit::ConstCert>)> {
         let mut d = D { b: payload, p: 0 };
         let complete = d.u8()? == 1;
         let nc = d.u32()? as usize;
@@ -22513,6 +22697,14 @@ impl Cache {
         if !fast && !complete { return None; }
         let n = d.u32()? as usize;
         if n > (payload.len() - d.p) / 20 { return None; }
+        if fast && !need_cert {
+            for _ in 0..n {
+                let _ = d.bytes()?;
+                let _ = d.u128()?;
+            }
+            let data = u128::from_le_bytes(d.b.get(d.p..d.p + 16)?.try_into().ok()?);
+            return (d.p + 16 == payload.len()).then_some((data, None));
+        }
         let mut items = Vec::with_capacity(n);
         for _ in 0..n {
             let b = d.bytes()?;
@@ -22530,13 +22722,43 @@ impl Cache {
             items.push((b.to_vec(), want));
         }
         let data = u128::from_le_bytes(d.b.get(d.p..d.p + 16)?.try_into().ok()?);
-        (d.p + 16 == payload.len()).then(|| (data, crate::jit::ConstCert {
+        (d.p + 16 == payload.len()).then(|| (data, Some(crate::jit::ConstCert {
             keys: Default::default(),
             items: if complete { items.into_iter().collect() } else { Default::default() },
             idents: if complete { idents.into_iter().collect() } else { Default::default() },
             complete,
-        }))
+        })))
     }
+}
+
+/// On-demand decoder for a `ConstCert` whose construction was skipped on a fast-path
+/// `cached_const` hit (when no enclosing CTFE was active).
+pub(crate) fn decode_const_cert(u: &Unit, key: u128) -> Option<crate::jit::ConstCert> {
+    let c = unsafe { &*u.cache.as_ref()?.get() };
+    let (kind, payload) = c.get(key)?;
+    if kind != KIND_CONST { return None; }
+    let mut d = D { b: &payload, p: 0 };
+    let complete = d.u8()? == 1;
+    let nc = d.u32()? as usize;
+    if nc > (payload.len() - d.p) / 16 { return None; }
+    let mut idents = Vec::with_capacity(nc);
+    for _ in 0..nc { idents.push(d.u128()?); }
+    let fps = d.u128()?;
+    if c.cert_fps(&idents) != Some(fps) { return None; }
+    let n = d.u32()? as usize;
+    if n > (payload.len() - d.p) / 20 { return None; }
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        let b = d.bytes()?;
+        let want = d.u128()?;
+        if complete { items.push((b.to_vec(), want)); }
+    }
+    (d.p + 16 == payload.len()).then(|| crate::jit::ConstCert {
+        keys: Default::default(),
+        items: if complete { items.into_iter().collect() } else { Default::default() },
+        idents: if complete { idents.into_iter().collect() } else { Default::default() },
+        complete,
+    })
 }
 
 /// Hydrate a completed immutable value, including relocations, with the cache
@@ -22544,6 +22766,60 @@ impl Cache {
 /// any) takes in its certificate; this run keeps it for later readers.
 pub(crate) unsafe fn const_value(up: *mut Unit, def: DefId, args: &[TyId]) -> Option<u64> {
     cached_const(up, def, args, false).map(|(addr, _)| addr)
+}
+
+/// Matches a non-section static against the current `place_data` block before `data_addr` is
+/// populated, returning `(data_key, initial_addr, size, align)` without computing `tcx.const_ty`
+/// or `layout_of`. The caller defers copying until `place_data` verifies the object survived
+/// relocation filtering (`data_addr.get(&data_key) == Some(&initial_addr)`).
+pub(crate) unsafe fn const_value_preplacing(up: *mut Unit, def: DefId) -> Option<(u128, u64, u64, u64)> {
+    if (*up).cache_target_only || crate::jit::cert_recording() { return None; }
+    let c = (&*up).cache.as_ref()?.get();
+    if (&*c).mode == Mode::Verify || (&*c).preplacing_data.is_empty() { return None; }
+    let (key, _, _) = (&mut *c).const_key(&*up, def, &[])?;
+    let (owned, ptr, len) = {
+        let (kind, payload) = (&*c).get(key)?;
+        if kind != KIND_CONST { return None; }
+        match payload {
+            Payload::Mapped(s) => (None, s.as_ptr(), s.len()),
+            Payload::Owned(v) => {
+                let (p, n) = (v.as_ptr(), v.len());
+                (Some(v), p, n)
+            }
+        }
+    };
+    let payload = match owned.as_deref() {
+        Some(s) => s,
+        None => std::slice::from_raw_parts(ptr, len),
+    };
+    let Some((data, cert)) = (&mut *c).const_entry_data(&mut *up, payload, false) else {
+        (&mut *c).const_stale.insert(key);
+        return None;
+    };
+    drop(owned);
+    let &(addr, size, align) = (&*c).preplacing_data.get(&data)?;
+    (&mut *c).const_live.insert(key);
+    let u = &mut *up;
+    if let Some(cert) = cert {
+        crate::zone_alloc::kept_with(|| {
+            u.const_cert_keys.remove(&(def, Vec::new()));
+            u.const_certs.insert((def, Vec::new()), cert);
+        });
+    } else {
+        crate::zone_alloc::kept_with(|| {
+            u.const_certs.remove(&(def, Vec::new()));
+            u.const_cert_keys.insert((def, Vec::new()), key);
+        });
+    }
+    Some((data, addr, size, align))
+}
+
+/// Checks whether a preplaced `place_data` object survived relocation filtering at `initial`.
+pub(crate) fn preplaced_data_live(u: &Unit, data_key: u128, initial: u64) -> bool {
+    u.cache.as_ref().is_some_and(|c| {
+        let c = unsafe { &*c.get() };
+        c.data_addr.get(&data_key) == Some(&initial)
+    })
 }
 
 /// A snapshot whose relocations have already been applied can supply the static's layout
@@ -22576,7 +22852,8 @@ unsafe fn cached_const(up: *mut Unit, def: DefId, args: &[TyId], preplaced: bool
         Some(s) => s,
         None => std::slice::from_raw_parts(ptr, len),
     };
-    let Some((data, cert)) = (&mut *c).const_entry(&mut *up, payload) else {
+    let need_cert = crate::jit::cert_recording();
+    let Some((data, cert)) = (&mut *c).const_entry_data(&mut *up, payload, need_cert) else {
         (&mut *c).const_stale.insert(key);
         return None;
     };
@@ -22593,9 +22870,19 @@ unsafe fn cached_const(up: *mut Unit, def: DefId, args: &[TyId], preplaced: bool
         return None;
     };
     (&mut *c).const_live.insert(key);
-    crate::jit::cert_take_in(&cert);
     let u = &mut *up;
-    crate::zone_alloc::kept_with(|| u.const_certs.insert((def, args.to_vec()), cert));
+    if let Some(cert) = cert {
+        crate::jit::cert_take_in(&cert);
+        crate::zone_alloc::kept_with(|| {
+            u.const_cert_keys.remove(&(def, args.to_vec()));
+            u.const_certs.insert((def, args.to_vec()), cert);
+        });
+    } else {
+        crate::zone_alloc::kept_with(|| {
+            u.const_certs.remove(&(def, args.to_vec()));
+            u.const_cert_keys.insert((def, args.to_vec()), key);
+        });
+    }
     Some((a, layout))
 }
 
@@ -25783,6 +26070,75 @@ mod body_def_tests {
         crate::store::set_build_for_test(&p, crate::store::this_build() ^ 0x1234_5678);
         assert!(!startup_image_present(&dir, &app_dir));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_global_allocator_ignores_volatile_crate_env_values() {
+        isolated_test!(hash_global_allocator_ignores_volatile_crate_env_values);
+        let dir = snapshot_dir("global_alloc_env", "#![no_std] pub static ALLOC: u64 = 1;");
+        let (mut u, index) = unit_over(&dir, &[("app", &[])]);
+        let app = index["app"];
+        let alloc_def = snapshot_def(&u, app, "ALLOC");
+
+        let env_with = |node: u128, ts: &str| std::sync::Arc::new(crate::crates::CrateEnv::from_recorded(
+            "app", node, node, &[("BUILD_TIMESTAMP_UNIX".to_string(), ts.to_string())],
+        ));
+        u.prog.crates[app as usize].env = Some(env_with(1, "1700000001"));
+        let mut h1 = Sip128::new();
+        hash_global_allocator(&mut h1, &u.prog, Some(alloc_def), u.prog.crates.len());
+        let id1 = cache_crate_ident(&u.prog, app as usize);
+
+        u.prog.crates[app as usize].env = Some(env_with(2, "1700000002"));
+        let mut h2 = Sip128::new();
+        hash_global_allocator(&mut h2, &u.prog, Some(alloc_def), u.prog.crates.len());
+        let id2 = cache_crate_ident(&u.prog, app as usize);
+
+        assert_ne!(id1, id2, "CrateEnv::node changes with BUILD_TIMESTAMP_UNIX");
+        assert_eq!(h1.finish128(), h2.finish128(), "global allocator identity must ignore volatile rustc-env values");
+        drop(u);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_root_store_still_recovers_deps_and_excludes_stale_crates_from_manifest() {
+        isolated_test!(stale_root_store_still_recovers_deps_and_excludes_stale_crates_from_manifest);
+        let dir = snapshot_dir("stale_root_deps", "#![no_std] pub fn f() -> u32 { 7 }");
+        let (u, index) = unit_over(&dir, &[("app", &[])]);
+        let app = index["app"];
+        let cache_dir = dir.join("cache");
+        let mut c = open_test_cache(&u, &cache_dir);
+        c.manifest_root = Some(app);
+        let deps_key = c.deps_key(&u.prog, app).expect("deps_key");
+        let _ = c.deps_graph(&u);
+        assert!(c.flush().unwrap() > 0);
+        let root_path = c.code_path[app as usize].clone();
+        drop(c);
+
+        // Changing a volatile `rustc-env` value on the root crate changes `crate_ident[app]`
+        // (`CrateEnv::node()`), yet `deps_key` must stay stable so incremental item-graph
+        // takeover still hits the previous graph.
+        let mut u_env = u;
+        u_env.prog.crates[app as usize].env = Some(std::sync::Arc::new(crate::crates::CrateEnv::new(
+            "app", 999, 999, &[("BUILD_TIMESTAMP_UNIX".to_string(), "1700000099".to_string())],
+        )));
+        let mut warm = open_test_cache(&u_env, &cache_dir);
+        warm.manifest_root = Some(app);
+        assert_eq!(warm.deps_key(&u_env.prog, app), Some(deps_key), "deps_key must ignore volatile rustc-env values");
+        let root_store = warm.stores.iter().find(|s| s.path == root_path).cloned().expect("root store opened");
+        warm.stores.retain(|s| s.path != root_path);
+        std::sync::Arc::make_mut(&mut warm.index).remove(&deps_key);
+        warm.code_stale[app as usize] = true;
+        warm.stale_manifest_store = Some(root_store);
+
+        assert!(warm.index_at(deps_key).is_none());
+        let recovered = warm.find_stored_deps(app, deps_key).expect("recovered KIND_DEPS from stale root store");
+        assert_eq!(recovered.path, root_path);
+
+        let mr = warm.manifest_read(app).expect("manifest_read opens stale root store");
+        assert!(mr.any_code_stale);
+        assert!(mr.crates[app as usize].1.is_none(), "stale root crate must be marked changed for manifest/prelink");
+        drop((warm, u_env));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

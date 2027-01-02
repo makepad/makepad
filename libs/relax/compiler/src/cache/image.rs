@@ -1149,6 +1149,7 @@ impl Cache {
             }
             crate::run::yield_section("image data symbols");
             let mut i = resume.at;
+            let mut seen_sections: FxHashSet<String> = FxHashSet::default();
             // Each indexed object has either been processed or is still on the queue.
             let mut steps = i + (data.objs.len() - data.queue.len());
             let mut check = || { steps += 1; steps % 8 == 0 && stop() };
@@ -1167,10 +1168,27 @@ impl Cache {
                     data.sym.push((i as u32, o));
                 } else if is_static_sym(b) {
                     // a static or a thread-local's: its cached initial value (const_value's
-                    // object) goes with the data
+                    // object) goes with the data; for a laid-out link section bound/member, also
+                    // preplace its section's members so warm `sections::lay_out` hits `data_addr`
+                    // instead of decoding thousands of member statics and thunks serially
                     let b = b.clone();
-                    if let Some(o) = self.static_value_obj(u, &b, data, pend_const, pend_data) {
-                        data.statics.push((i as u32, o));
+                    if let Some(def) = self.dec_def(u, &mut D { b: &b, p: if b.first() == Some(&11) { 2 } else { 1 } }) {
+                        if let Some(o) = self.static_def_value_obj(u, def, data, pend_const, pend_data) {
+                            data.statics.push((i as u32, o));
+                        }
+                        if b.first() == Some(&3) {
+                            if let Some((group, _)) = u.section_place(def) {
+                                if seen_sections.insert(group.clone()) {
+                                    if let Some(sec) = u.sections.get(&group) {
+                                        for &member in &sec.members {
+                                            if let Some(o) = self.static_def_value_obj(u, member, data, pend_const, pend_data) {
+                                                data.statics.push((i as u32, o));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 i += 1;
@@ -1434,8 +1452,13 @@ impl Cache {
 
     /// The data object of the cached initial value of the static image symbol `b` names (tag 3:
     /// its definition; tag 11: the shape byte, then its definition), if the cache has one.
+    #[cfg(test)]
     fn static_value_obj(&mut self, u: &Unit, b: &[u8], data: &mut ImageData, pend_const: &FxHashMap<u128, usize>, pend_data: &FxHashMap<u128, usize>) -> Option<u32> {
         let def = self.dec_def(u, &mut D { b, p: if b.first() == Some(&11) { 2 } else { 1 } })?;
+        self.static_def_value_obj(u, def, data, pend_const, pend_data)
+    }
+
+    fn static_def_value_obj(&mut self, u: &Unit, def: DefId, data: &mut ImageData, pend_const: &FxHashMap<u128, usize>, pend_data: &FxHashMap<u128, usize>) -> Option<u32> {
         let (key, _, _) = self.const_key(u, def, &[])?;
         // (only a value this run certified: a stored one that no longer holds stays out)
         if !self.const_live.contains(&key) { return None; }
@@ -4648,6 +4671,7 @@ impl Linker {
         if n == 0 {
             return;
         }
+        let pd_t0 = im.timed.then(std::time::Instant::now);
         let mut reach = vec![false; n];
         let mut stack = Vec::new();
         let roots = im.sym_obj.iter().enumerate().filter(|&(_, &o)| o != NO_SLOT).map(|(s, &o)| (s, o)).chain(im.static_obj.iter().map(|&(s, o)| (s as usize, o)));
@@ -4657,21 +4681,29 @@ impl Linker {
                 stack.push(o as usize);
             }
         }
-        // (a static an object points to: the object of its initial value too)
-        let mut static_of = vec![NO_SLOT; im.syms.len()];
-        for &(s, o) in &im.static_obj {
-            static_of[s as usize] = o;
-        }
+        // (a static an object points to: the object(s) of its initial value too; a section bound
+        // symbol can map to all member statics of its section)
+        let mut static_by_sym = im.static_obj.clone();
+        static_by_sym.sort_unstable_by_key(|&(s, _)| s);
         while let Some(o) = stack.pop() {
             if !im.data[o].ok {
                 continue;
             }
             for ri in (im.data[o].rel.0..im.data[o].rel.1).step_by(DREL_SIZE) {
                 let (_, t, x, _) = im.drel_at(ri);
-                let x = if t == DATA_OBJ { x } else { static_of.get(x as usize).copied().unwrap_or(NO_SLOT) };
-                if (x as usize) < n && !reach[x as usize] {
-                    reach[x as usize] = true;
-                    stack.push(x as usize);
+                if t == DATA_OBJ {
+                    if (x as usize) < n && !reach[x as usize] {
+                        reach[x as usize] = true;
+                        stack.push(x as usize);
+                    }
+                } else {
+                    let start = static_by_sym.partition_point(|&(s, _)| s < x);
+                    for &(_, obj) in static_by_sym[start..].iter().take_while(|&&(s, _)| s == x) {
+                        if (obj as usize) < n && !reach[obj as usize] {
+                            reach[obj as usize] = true;
+                            stack.push(obj as usize);
+                        }
+                    }
                 }
             }
         }
@@ -4699,6 +4731,7 @@ impl Linker {
         if layout.is_empty() {
             return;
         }
+        let pd_reach = pd_t0.map(|t| t.elapsed());
         let base = u.data_block(total, max_align);
         for &(o, off) in &layout {
             addr[o] = base + off;
@@ -4718,6 +4751,33 @@ impl Linker {
                 for part in layout.chunks(per) { scope.spawn(move || copy(part)); }
             });
         }
+        let pd_copy = pd_t0.map(|t| t.elapsed());
+        // Defer static initializers while `place_data` resolves pointer words so they run
+        // right after `data_addr` is populated and hit `const_value_preplaced`, and expose the
+        // in-flight layout addresses so non-section statics skip `tcx.const_ty` / `layout_of`.
+        struct DeferSectionInits(*mut Unit, *mut Cache, bool);
+        impl Drop for DeferSectionInits {
+            fn drop(&mut self) {
+                unsafe {
+                    (*self.0).defer_section_inits = self.2;
+                    (*self.1).preplacing_data.clear();
+                }
+            }
+        }
+        {
+            let c = self.cache();
+            c.preplacing_data.clear();
+            c.preplacing_data.reserve(im.static_obj.len());
+            for &(_, obj) in &im.static_obj {
+                let o = obj as usize;
+                if o < n && im.data[o].ok && addr[o] != 0 {
+                    c.preplacing_data.insert(im.data[o].key, (addr[o], im.data[o].bytes.len() as u64, im.data[o].align.max(1)));
+                }
+            }
+        }
+        let prev_defer = u.defer_section_inits;
+        u.defer_section_inits = true;
+        let defer_guard = DeferSectionInits(u as *mut Unit, self.cache() as *mut Cache, prev_defer);
         // pointer words: other objects by address now, symbols resolved
         let mut ok = vec![false; n];
         let mut word_spans = Vec::with_capacity(layout.len());
@@ -4752,6 +4812,7 @@ impl Linker {
             ok[o] = good;
             word_spans.push(start..words.len());
         }
+        let pd_words = pd_t0.map(|t| t.elapsed());
         // (objects linked earlier this run are as good as placed)
         let mut in_block = vec![false; n];
         for &(o, _) in &layout {
@@ -4776,6 +4837,7 @@ impl Linker {
             }
         }
         // registered together; a pointer word to another object of the block names its symbol
+        let pd_filter = pd_t0.map(|t| t.elapsed());
         let placed: Vec<usize> = (0..layout.len()).filter(|&k| ok[layout[k].0]).collect();
         let mut batch_of = vec![u32::MAX; n];
         for (i, &k) in placed.iter().enumerate() {
@@ -4798,6 +4860,7 @@ impl Linker {
         };
         let outside: FxHashMap<usize, relax_backend::rir::Sym> = placed.iter().flat_map(|&k| words[word_spans[k].clone()].iter()).filter(|w| w.1 == DATA_OBJ && batch_of[w.2 as usize] == u32::MAX)
             .filter_map(|w| Some((w.2 as usize, u.syms.data_at(addr[w.2 as usize])?))).collect();
+        let pd_objs = pd_t0.map(|t| t.elapsed());
         let syms = u.syms.add_data_batch_par(objs, |i, syms| {
             let k = placed[i];
             let o = layout[k].0;
@@ -4814,12 +4877,17 @@ impl Linker {
                 Some((off, s))
             }).collect()
         });
+        let pd_batch = pd_t0.map(|t| t.elapsed());
         let c = self.cache();
         c.data_addr.reserve(placed.len());
         for &k in &placed {
             let o = layout[k].0;
             c.data_addr.insert(im.data[o].key, addr[o]);
         }
+        let pd_addr = pd_t0.map(|t| t.elapsed());
+        drop(defer_guard);
+        crate::sections::drain_pending_inits(u);
+        let pd_drain = pd_t0.map(|t| t.elapsed());
         // the symbols that name them
         for s in 0..im.sym_obj.len() {
             let o = im.sym_obj[s];
@@ -4835,6 +4903,20 @@ impl Linker {
             if let Some(sym) = sym {
                 im.sym_sym[s] = Some(Some(relax_backend::rir::Sym { id: sym.id, off }));
             }
+        }
+        if let Some(t0) = pd_t0 {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            let r = pd_reach.unwrap();
+            let cp = pd_copy.unwrap();
+            let w = pd_words.unwrap();
+            let fl = pd_filter.unwrap();
+            let ob = pd_objs.unwrap();
+            let ba = pd_batch.unwrap();
+            let ad = pd_addr.unwrap();
+            let dr = pd_drain.unwrap();
+            let tot = t0.elapsed();
+            eprintln!("boot-trace: place_data ({} placed of {} data objs): reach {:.1}, copy {:.1}, words {:.1}, filter {:.1}, objs {:.1}, batch {:.1}, data_addr {:.1}, drain_inits {:.1}, syms {:.1} ms",
+                placed.len(), n, ms(r), ms(cp - r), ms(w - cp), ms(fl - w), ms(ob - fl), ms(ba - ob), ms(ad - ba), ms(dr - ad), ms(tot - dr));
         }
         self.cache().stats.prelink_data += placed.len() as u64;
     }
@@ -6156,7 +6238,10 @@ pub(crate) struct PrelinkSource {
 impl Cache {
     pub(crate) fn prelink_source(&self) -> Option<PrelinkSource> {
         let image = self.image.as_ref()?;
-        let fps = self.crate_by_ident.iter().filter_map(|(&id, &k)| Some((id, self.fp_now(k as usize)?))).collect();
+        let fps = self.crate_by_ident.iter().filter_map(|(&id, &k)| {
+            if self.code_stale.get(k as usize).copied().unwrap_or(false) { return None; }
+            Some((id, self.fp_now(k as usize)?))
+        }).collect();
         Some(PrelinkSource { image: ManifestImage::pin(&image._store, image.bytes()), fps,
             epoch: (crate::jit::front_epoch(), crate::jit::patch_epoch()) })
     }
@@ -6234,7 +6319,7 @@ impl super::Cache {
         let boot = image_boot(img)?;
         let mut im = {
             let c = &*self;
-            parse_image(img, &boot, store, |ident, fp| c.crate_by_ident.get(&ident).map_or(false, |&k| c.fp_now(k as usize) == Some(fp)))?
+            parse_image(img, &boot, store, |ident, fp| c.crate_by_ident.get(&ident).map_or(false, |&k| !c.code_stale.get(k as usize).copied().unwrap_or(false) && c.fp_now(k as usize) == Some(fp)))?
         };
         let want = self.slot_bytes(u, id)?;
         let rel = im.slots.iter().find(|s| im.keys.key(s.key as usize) == Some(&want[..]))?.rel;
@@ -6256,7 +6341,7 @@ impl super::Cache {
         let boot = image_boot(img)?;
         let im = {
             let c = &*self;
-            parse_image(img, &boot, store, |ident, fp| c.crate_by_ident.get(&ident).map_or(false, |&k| c.fp_now(k as usize) == Some(fp)))?
+            parse_image(img, &boot, store, |ident, fp| c.crate_by_ident.get(&ident).map_or(false, |&k| !c.code_stale.get(k as usize).copied().unwrap_or(false) && c.fp_now(k as usize) == Some(fp)))?
         };
         let want = self.slot_bytes(u, id)?;
         let s = im.slots.iter().find(|s| im.keys.key(s.key as usize) == Some(&want[..]))?;

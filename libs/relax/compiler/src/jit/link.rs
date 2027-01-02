@@ -459,17 +459,23 @@ impl Unit {
 
     pub fn static_addr(&mut self, d: DefId) -> u64 {
         let a = self.static_addr_inner(d);
-        // (FrontShared::consts: lowering ahead reads initialized statics there too)
+        self.publish_ready_static(d, a);
+        a
+    }
+
+    /// Publishes an initialized static's address into `FrontShared::consts` for lowering-ahead
+    /// readers once it is no longer deferred.
+    pub(crate) fn publish_ready_static(&mut self, d: DefId, a: u64) {
         if a != 0 && self.static_ready(d, a) && self.front.consts.get(&(d, Vec::new())) != Some(a) {
             let _k = crate::zone_alloc::kept();
             self.front.consts.insert((d, Vec::new()), a);
         }
-        a
     }
 
-    /// Static `d` is initialized at `a` (not waiting for the post-boot loader to run it again).
+    /// Static `d` is initialized at `a` (not waiting for the post-boot loader to run it again
+    /// and not still queued in `pending_section_inits`).
     pub(super) fn static_ready(&self, d: DefId, a: u64) -> bool {
-        self.statics.get(&d) == Some(&a) && !DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(self.self_ptr.0 as usize, d.0))
+        !self.defer_section_inits && self.statics.get(&d) == Some(&a) && !DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(self.self_ptr.0 as usize, d.0))
     }
 
     pub(super) fn static_error(&mut self, d: DefId, msg: String) {
@@ -533,6 +539,20 @@ impl Unit {
                 }
                 return buf;
             }
+            if self.defer_section_inits {
+                if let Some((data_key, initial, size, align)) = unsafe { crate::cache::const_value_preplacing(self.self_ptr.0, d) } {
+                    let t1 = crate::jit::wall_ns();
+                    let buf = self.rw_data(size.max(1), align.max(8));
+                    crate::zone_alloc::kept_with(|| self.statics.insert(d, buf));
+                    self.syms.insert_static_span(buf, d, size);
+                    self.pending_preplaced_statics.push((d, data_key, initial, buf, size));
+                    if let Some(c) = self.cache.as_ref().map(|c| c.get()) {
+                        let st = unsafe { &mut (*c).stats.static_value_ns };
+                        st[0] += t1 - t0;
+                    }
+                    return buf;
+                }
+            }
         }
         let t = match self.tcx.const_ty(&self.prog, d) {
             Some(t) => t,
@@ -556,16 +576,65 @@ impl Unit {
         let buf = self.rw_data(l.size.max(1) as u64, l.align.max(8) as u64);
         crate::zone_alloc::kept_with(|| self.statics.insert(d, buf));
         self.syms.insert_static_span(buf, d, l.size as u64);
+        if self.defer_section_inits && !provided {
+            self.pending_section_inits.push((d, t, buf, l.size as u64));
+            return buf;
+        }
         self.init_static(d, t, buf, l.size as u64)
     }
 
     /// Runs static `d`'s initializer (type `t`, `size` bytes) into its storage `buf`, its address
     /// already recorded; `buf`, or 0 when it has no value.
+    pub(crate) fn finish_preplaced_static(&mut self, d: DefId, data_key: u128, initial: u64, buf: u64, size: u64) {
+        if crate::cache::preplaced_data_live(self, data_key, initial) {
+            let t1 = crate::jit::wall_ns();
+            crate::zone_alloc::kept_with(|| self.rt_static_initials.insert(d, initial));
+            unsafe { std::ptr::copy_nonoverlapping(initial as *const u8, buf as *mut u8, size as usize); }
+            let sym = self.syms.intern(crate::syms::SymKind::Static(d), buf);
+            crate::domain::capture_static_sized(self, sym, size as usize);
+            crate::domain::materialize(self, sym);
+            self.publish_ready_static(d, buf);
+            if let Some(c) = self.cache.as_ref().map(|c| c.get()) {
+                let st = unsafe { &mut (*c).stats.static_value_ns };
+                st[1] += crate::jit::wall_ns() - t1;
+                st[2] += 1;
+            }
+            return;
+        }
+        if let Some(t) = self.tcx.const_ty(&self.prog, d) {
+            let a = self.init_static(d, t, buf, size);
+            self.publish_ready_static(d, a);
+        } else {
+            self.reject_static(d, buf);
+        }
+    }
+
     pub(crate) fn init_static(&mut self, d: DefId, t: TyId, buf: u64, size: u64) -> u64 {
         // Restore the initial value into this run's writable storage. The cached
         // object is an immutable snapshot taken immediately after pure CTFE,
         // never the static's later (possibly mutated) contents.
         let t_trace = static_trace().then(cpu_ns);
+        let t0 = crate::jit::wall_ns();
+        if let Some((initial, stored_size, _)) = unsafe { crate::cache::const_value_preplaced(self.self_ptr.0, d) } {
+            if stored_size == size {
+                let t1 = crate::jit::wall_ns();
+                crate::zone_alloc::kept_with(|| self.rt_static_initials.insert(d, initial));
+                unsafe { std::ptr::copy_nonoverlapping(initial as *const u8, buf as *mut u8, size as usize); }
+                let sym = self.syms.intern(crate::syms::SymKind::Static(d), buf);
+                crate::domain::capture_static_sized(self, sym, size as usize);
+                crate::domain::materialize(self, sym);
+                if let Some(c) = self.cache.as_ref().map(|c| c.get()) {
+                    let st = unsafe { &mut (*c).stats.static_value_ns };
+                    st[0] += t1 - t0;
+                    st[1] += crate::jit::wall_ns() - t1;
+                    st[2] += 1;
+                }
+                if let Some(t_tr) = t_trace {
+                    eprintln!("static-trace: cached {} {} {:.0} us", self.prog.syms.str(self.prog.crates[self.prog.def(d).krate as usize].name), self.prog.def_path(d), (cpu_ns() - t_tr) as f64 / 1e3);
+                }
+                return buf;
+            }
+        }
         let cached = unsafe { crate::cache::const_value(self.self_ptr.0, d, &[]) };
         let ctfe_code = self.stats.ctfe_code;
         let ran = cached.is_none().then(|| {
@@ -1269,19 +1338,26 @@ pub(crate) fn cert_note_body(key: impl FnOnce() -> FnKey) {
     });
 }
 
+/// Whether a CTFE evaluation is currently recording a `ConstCert` on this thread.
+pub(crate) fn cert_recording() -> bool {
+    CONST_CERTS.with(|c| !c.borrow().is_empty())
+}
+
 /// The evaluations recording read constant/static `d`'s value (`args`): its certificate, if this
 /// run has one, else they are incomplete.
 pub(crate) fn cert_note_value(u: &Unit, d: DefId, args: &[TyId]) {
     let _ = CONST_CERTS.try_with(|c| {
         let mut c = c.borrow_mut();
         let Some(top) = c.last_mut() else { return };
-        match u.const_certs.get(&(d, args.to_vec())) {
-            Some(cert) => crate::zone_alloc::kept_with(|| top.take_in(cert)),
-            None => {
-                top.complete = false;
-                top.items = Default::default();
-                top.idents = Default::default();
-            }
+        let key = (d, args.to_vec());
+        if let Some(cert) = u.const_certs.get(&key) {
+            crate::zone_alloc::kept_with(|| top.take_in(cert));
+        } else if let Some(cert) = u.const_cert_keys.get(&key).copied().and_then(|ck| crate::cache::decode_const_cert(u, ck)) {
+            crate::zone_alloc::kept_with(|| top.take_in(&cert));
+        } else {
+            top.complete = false;
+            top.items = Default::default();
+            top.idents = Default::default();
         }
     });
 }

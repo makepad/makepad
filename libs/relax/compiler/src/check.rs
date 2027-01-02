@@ -690,8 +690,21 @@ impl ItemKeys {
     }
 
     pub(crate) fn iface_hit(&mut self, cache: &mut crate::cache::Cache, u: &Unit, k: u32, inputs: &IfaceInputs, i: usize) -> bool {
+        let empty = crate::fxhash::HashMap::default();
+        self.iface_hit_with(cache, u, k, inputs, i, &empty)
+    }
+
+    pub(crate) fn iface_hit_with(
+        &mut self,
+        cache: &mut crate::cache::Cache,
+        u: &Unit,
+        k: u32,
+        inputs: &IfaceInputs,
+        i: usize,
+        precomputed: &crate::fxhash::HashMap<usize, std::sync::Arc<crate::cache::FileDigest>>,
+    ) -> bool {
         self.files_at_lookup = u.prog.files.len();
-        self.iface = cache.own_items(u, k).and_then(|own| cache.items_check_key(k, own, inputs.skipped[&k], inputs.deps(i)));
+        self.iface = cache.own_items_with(u, k, precomputed).and_then(|own| cache.items_check_key(k, own, inputs.skipped[&k], inputs.deps(i)));
         if self.iface.is_none() { self.fp = None; }
         matches!(self.iface.and_then(|key| cache.borrowck_stored(key)), Some(crate::borrowck::lazy::StoredVerdict::Clean))
     }

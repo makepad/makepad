@@ -770,13 +770,76 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
     // program's parses or the world's own, recorded for the next world. A world built after a
     // collected restore (a live session's first edit that expands) parsed all of std again.
     let replay = REPLAY.with(Cell::get);
-    let images = if replay { None } else { crate::cache::FrontImages::open(&sess.options) };
+    let images = if replay { None } else { crate::cache::FrontImages::open_world(&sess.options) };
     prog.record_front = images.is_some();
     prog.front_sink = images.as_ref().and_then(|i| i.sink());
     let std_pre = world_std_crates(std_dir, &host(&[]));
     graph.register(&mut prog, need, &std_pre).map_err(|e| (None, e))?;
     let mut crates: Vec<(String, String)> = std_pre.iter().map(|c| (c.name.clone(), c.root.clone())).collect();
-    prog.preload_images_eager(std_pre, images.as_ref().map(|i| i as &dyn crate::crate_image::CrateImages));
+    let std_count = std_pre.len();
+    let std_dep_names: Vec<(String, String)> = std_pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
+    // The world's macro crates, dependencies first, each with its exact load identity: the std
+    // crates before it and its needed dependencies. Their crate images (host cfg + macro crate
+    // fingerprints) let a warm world restore them without parsing their sources again.
+    let mut order = Vec::new();
+    let mut ordered = vec![false; units.len()];
+    loop {
+        let before = order.len();
+        for i in 0..units.len() {
+            if !need[i] || ordered[i] || units[i].deps.iter().any(|(d, _)| need[*d] && !ordered[*d]) {
+                continue;
+            }
+            ordered[i] = true;
+            order.push(i);
+        }
+        if order.len() == before {
+            break;
+        }
+    }
+    let mut pre = std_pre;
+    let mut pre_index = vec![usize::MAX; units.len()];
+    for &i in &order {
+        let u = &units[i];
+        // the preload's extern prelude (proc_macro as every world crate gets it, and the
+        // crate's own dependencies), and the exact image dependency list (std's crates, then
+        // those dependencies) the loaded Program records
+        let mut deps = vec![("proc_macro".to_string(), "proc_macro".to_string())];
+        let mut image_dep_names = std_dep_names.clone();
+        let mut image_deps: Vec<usize> = (0..std_count).collect();
+        for (d, alias) in &u.deps {
+            if need[*d] && pre_index[*d] != usize::MAX {
+                let dep = (alias.clone(), units[*d].name.clone());
+                deps.push(dep.clone());
+                image_dep_names.push(dep);
+                image_deps.push(pre_index[*d]);
+            }
+        }
+        pre_index[i] = pre.len();
+        pre.push(crate::preload::PreCrate {
+            is_bin: false, harness: u.harness, name: u.name.clone(), root: u.src_path.clone(), edition: u.edition,
+            cfg: graph.cfgs[i].clone(), deps, proc_macro: u.proc_macro,
+            image_deps, image_dep_names,
+        });
+    }
+    // A macro crate that reaches an earlier stage's proc macros must scan and parse with proc
+    // macros enabled; the pool captures the builder's world state for its scans, so take this
+    // before the preload when any needed crate uses a boot macro.
+    let boot_macros = (0..units.len()).any(|i| need[i] && uses_boot[i]);
+    struct AllowBoot(bool);
+    impl Drop for AllowBoot {
+        fn drop(&mut self) {
+            if self.0 {
+                set_in_world(true);
+            }
+        }
+    }
+    let _boot_macros = if boot_macros {
+        set_in_world(false);
+        AllowBoot(true)
+    } else {
+        AllowBoot(false)
+    };
+    prog.preload_images_eager(pre, images.as_ref().map(|i| i as &dyn crate::crate_image::CrateImages));
     drop(images);
     let (_, pm_root) = crates.pop().expect("proc_macro");
     let mut front = crate::cache::ColdFront::default();
@@ -792,11 +855,7 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
     let pm = prog.load_crate_deferred("proc_macro", &pm_root, 2021, host(&[]), std_deps.clone()).map_err(|e| (None, e))?;
     front.loaded(&prog, pm);
     // (boot trace) of them, the crates loaded from their images (no record to write: cache.rs enqueue)
-    let imaged = (0..prog.crates.len()).filter(|&k| prog.front_ahead.get(k).is_some_and(|a| a.is_empty())).count();
-    // their records and graph go with the boot's deferred ones (cache.rs flush_front_graphs); the
-    // macro crates after them load as before, with no images written
-    front.finish(&mut prog);
-    prog.front_sink = None;
+    let imaged_std = (0..prog.crates.len()).filter(|&k| prog.front_ahead.get(k).is_some_and(|a| a.is_empty())).count();
     let mut deps0 = std_deps.clone();
     deps0.push((prog.syms.intern("proc_macro"), pm));
     // dependencies first
@@ -817,29 +876,26 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
                 }
             }
             let cs = graph.cfgs[i].clone();
-            struct AllowBoot(bool);
-            impl Drop for AllowBoot {
-                fn drop(&mut self) {
-                    if self.0 {
-                        set_in_world(true);
-                    }
-                }
-            }
-            let _allow = if uses_boot[i] {
-                set_in_world(false);
-                AllowBoot(true)
-            } else {
-                AllowBoot(false)
-            };
             let k = prog.load_crate_deferred(&u.name, &u.src_path, u.edition, cs, deps).map_err(|e| (Some(i), format!("macro crate {}: {}", u.name, e)))?;
-            drop(_allow);
+            prog.crates[k as usize].proc_macro = u.proc_macro;
+            prog.crates[k as usize].harness = u.harness;
+            front.loaded(&prog, k);
             crate_of[i] = k;
             done[i] = true;
             progress = true;
         }
     }
+    let imaged_macros = (deps0.len()..prog.crates.len()).filter(|&k| prog.front_ahead.get(k).is_some_and(|a| a.is_empty())).count();
+    let total_macros = prog.crates.len().saturating_sub(deps0.len());
+    // their records and graph go with the boot's deferred ones (cache.rs flush_front_graphs)
+    front.finish(&mut prog);
+    prog.front_sink = None;
+    drop(_boot_macros);
     let t_crates = t0.elapsed().as_secs_f64() * 1e3;
     let m_crates = crate::memstat::live_of(crate::memstat::Tag::PmHost) >> 20;
+    let cache_mode = crate::cache::mode_from_env(&prog.session.options)
+        .filter(|_| !replay && crate::cache::PoolBackendMode::of(&prog) == crate::cache::PoolBackendMode::LegacyV1);
+    let pending_digests = cache_mode.and_then(|_| crate::cache::PendingDigests::start(&prog));
     prog.prelude_crate = Some(core);
     prog.resolve_imports();
     let t_res = t0.elapsed().as_secs_f64() * 1e3;
@@ -870,9 +926,8 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
     let t_unit = t0.elapsed().as_secs_f64() * 1e3;
     // its compiled code in the disk cache like the program's (keyed by the macro crates'
     // fingerprints): a warm start compiles none of it
-    if let Some(mode) = crate::cache::mode_from_env(&u.prog.session.options)
-        .filter(|_| !replay && crate::cache::PoolBackendMode::selected() == crate::cache::PoolBackendMode::LegacyV1) {
-        if let Ok(c) = crate::cache::Cache::open(&u, mode) {
+    if let Some(mode) = cache_mode {
+        if let Ok(c) = crate::cache::Cache::open_with_pending(&u, mode, pending_digests) {
             u.set_cache(c);
         }
     }
@@ -897,7 +952,7 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, graph: &HostGraph<'_>
         Err("no confined proc macro in this world".to_string())
     };
     if crate::preload::trace() {
-        eprintln!("boot-trace: macro world: std {:.1} ms ({} of {} crates from images), + macro crates {:.1}, + resolve {:.1}, + collect {:.1}, + unit {:.1}, + cache {:.1}, + bridge {:.1} ms", t_std, imaged, deps0.len(), t_crates, t_res, t_col, t_unit, t_cache, t0.elapsed().as_secs_f64() * 1e3);
+        eprintln!("boot-trace: macro world: std {:.1} ms ({} of {} from images), + macro crates {:.1} ({} of {} from images), + resolve {:.1}, + collect {:.1}, + unit {:.1}, + cache {:.1}, + bridge {:.1} ms", t_std, imaged_std, deps0.len(), t_crates, imaged_macros, total_macros, t_res, t_col, t_unit, t_cache, t0.elapsed().as_secs_f64() * 1e3);
         eprintln!("boot-trace: macro world heap (RELAX_MEM_REPORT): std {} MB, + macro crates {}, + collect {}, + unit {} MB", m_std, m_crates, m_col, crate::memstat::live_of(crate::memstat::Tag::PmHost) >> 20);
     }
     let ns = t0.elapsed().as_nanos() as u64;

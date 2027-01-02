@@ -1557,7 +1557,7 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
     let source = if enabled {
         owner::load(|| {
             let c = (&*up).cache.as_ref()?;
-            if c.mode == crate::cache::Mode::Verify || !c.startup_manifest_valid() { return None; }
+            if c.mode == crate::cache::Mode::Verify || !c.prelinkable_startup_image() { return None; }
             c.prelink_source()
         })
     } else { None };
@@ -1566,7 +1566,7 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
     let (report, notes) = owner::load(|| {
         let mut n = 0;
         let mut notes = Vec::new();
-        let valid = enabled && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify && c.startup_manifest_valid());
+        let valid = enabled && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify && c.prelinkable_startup_image());
         if valid { PRELINKED_ORDER[0].store((&*up).start_order.len(), Ordering::Relaxed); }
         if let Some(prelink) = prelink.filter(|_| valid) {
             let options = (&*up).prog.session.clone().options.clone();

@@ -137,9 +137,20 @@ pub(crate) fn file_digest(pf: &ParsedFile) -> FileDigest {
 }
 
 impl super::Cache {
-    /// The crate interface plus the bodies that define items outside it. A collected restore
-    /// keeps the interface but makes each file digest on demand, only after the fingerprint miss.
-    pub(crate) fn own_items(&mut self, u: &crate::jit::Unit, c: u32) -> Option<u128> {
+    pub(crate) fn digest_presence(&self) -> Vec<bool> {
+        self.digests.iter().map(Option::is_some).collect()
+    }
+
+    /// The crate interface plus the bodies that define items outside it, reusing caller-supplied
+    /// off-owner `FileDigest`s (such as background typeck) so the owner thread never digests files
+    /// synchronously. A collected restore keeps the interface and makes each missing file digest
+    /// on demand, only after the fingerprint miss.
+    pub(crate) fn own_items_with(
+        &mut self,
+        u: &crate::jit::Unit,
+        c: u32,
+        precomputed: &crate::fxhash::HashMap<usize, Arc<FileDigest>>,
+    ) -> Option<u128> {
         let mut h = Sip128::new();
         h.str("own-items");
         h.u128(*self.iface.get(c as usize)?);
@@ -160,6 +171,12 @@ impl super::Cache {
             // A newly discovered child of a skipped module is in neither startup key.
             if f >= prog.boot_files && !prog.front_macro_fragments.contains(&f) && !self.late_memo.contains_key(&(f as u32)) { return None; }
             let missing = self.digests.get(f).is_none_or(Option::is_none);
+            if missing {
+                if let Some(d) = precomputed.get(&f) {
+                    if self.digests.len() <= f { self.digests.resize(f + 1, None); }
+                    self.digests[f] = Some(d.clone());
+                }
+            }
             let digest = self.digest_of(u, f)?;
             self.stats.item_file_digests += u64::from(missing);
             if digest.nested_in.is_empty() { continue; }
@@ -799,6 +816,9 @@ impl CrateFacts {
 
     fn read_files(parsed: &[Arc<ParsedFile>], files: &[usize], sysroot: bool, const_trait_impl_feature: bool, attributes: bool) -> Self {
         let mut facts = Self { const_trait_impl_feature, ..Self::default() };
+        // The place facts of the sysroot are none: of it only Location::caller gives a
+        // location as a value, which every crate has. Its attribute bits are still read.
+        if sysroot && !attributes { return facts; }
         let mut found = Vec::new();
         for &f in files {
             let pf = &parsed[f];
@@ -807,6 +827,7 @@ impl CrateFacts {
             let ast = &pf.ast;
             // by item, once the file has a tracked const fn: in a trait or a trait impl
             let mut in_trait: Option<Vec<bool>> = None;
+            let mut regions: Option<Vec<(u32, u32, u32)>> = None;
             for (i, it) in ast.items.iter().enumerate() {
                 match &it.kind {
                     ItemKind::Use(r) => {
@@ -837,15 +858,19 @@ impl CrateFacts {
                             None => tf.observes = true,
                             Some(b) => {
                                 let b = ast.block(b);
-                                let spans = spans_with_expansions(&expansion_regions(pf), b.lo, b.hi);
-                                for k in 0..pf.toks.len() {
-                                    let t = pf.toks.at(k);
-                                    let p = t.lo;
-                                    if !spans.iter().any(|&(a, b)| p >= a && p < b) { continue; }
-                                    let Some(name) = ident_name(pf, t) else { continue };
-                                    if name == "caller" && is_fmtmac_panic_caller(pf, k, p) { continue; }
-                                    if name == "caller" || name == "caller_location" { tf.observes = true; break; }
-                                    if !tf.body_idents.iter().any(|x| x.as_ref() == name) { tf.body_idents.push(name.into()); }
+                                let regions = regions.get_or_insert_with(|| expansion_regions(pf));
+                                let spans = spans_with_expansions(regions, b.lo, b.hi);
+                                'spans: for &(a, b) in &spans {
+                                    for k in crate::reload::first_tok_at(&pf.toks, a)..pf.toks.len() {
+                                        let t = pf.toks.at(k);
+                                        if t.kind == T::Interp { continue; }
+                                        let p = t.lo;
+                                        if p >= b { break; }
+                                        let Some(name) = ident_name(pf, t) else { continue };
+                                        if name == "caller" && is_fmtmac_panic_caller(pf, k, p) { continue; }
+                                        if name == "caller" || name == "caller_location" { tf.observes = true; break 'spans; }
+                                        if !tf.body_idents.iter().any(|x| x.as_ref() == name) { tf.body_idents.push(name.into()); }
+                                    }
                                 }
                             }
                         }
@@ -936,10 +961,238 @@ fn resolve_places<'a>(facts: &[CrateFacts], deps: impl Fn(usize) -> Option<&'a [
 }
 
 pub(crate) fn live_places(prog: &crate::program::Program) -> Vec<CratePlaces> {
-    let mut files = crate::check_reuse::files_by_crate(prog);
-    for group in &mut files { group.retain(|&f| prog.is_current_version(f as u32)); }
-    let facts = interface_pass(files.len(), |c| CrateFacts::read(prog, c, &files[c], false));
-    places_crates(prog, &facts)
+    live_places_for(prog, &vec![true; prog.crates.len()])
+}
+
+/// `live_places` for the crates `want` and the crates they depend on: the places of every
+/// other crate are `CratePlaces::default`. The fixpoint of a crate reads only itself and its
+/// dependencies, so the wanted crates' places are the ones `live_places` gives.
+///
+/// The facts read are kept in a one-program cache (per thread): the next call of the same
+/// program, for another set of crates, reads only what it does not have yet. Across a check's
+/// open, two passes ask for places (the interface fold and the check extras) over overlapping
+/// crates.
+/// Per-crate input identity for persisted `CrateFacts` (with `attributes == false`).
+/// Returns `None` for any crate whose current files lack immutable front images so partial
+/// restores can still reuse all unchanged retained crates.
+pub(crate) fn crate_facts_inputs(prog: &crate::program::Program, files: &[Vec<usize>]) -> Option<Vec<Option<u128>>> {
+    if prog.has_edit_versions() || prog.files.len() != prog.file_crate.len() {
+        return None;
+    }
+    let n = prog.crates.len();
+    let mut out = Vec::with_capacity(n);
+    for c in 0..n {
+        let sysroot = sysroot_crate(prog, c);
+        let mut h = Sip128::new();
+        h.str("crate-facts-v1");
+        h.u8(sysroot as u8);
+        if sysroot {
+            out.push(Some(h.finish128()));
+            continue;
+        }
+        h.u8(const_trait_impl(prog, c, false, false) as u8);
+        let group = &files[c];
+        h.u64(group.len() as u64);
+        let mut ok = true;
+        for &f in group {
+            let pf = &prog.files[f];
+            let Some(image) = pf.image.as_ref() else { ok = false; break; };
+            h.str(&image.store);
+            h.u128(image.key);
+            match pf.part.get() {
+                Some(part) => {
+                    if part.next.get().is_some() { ok = false; break; }
+                    let Some(pimg) = part.image.as_ref() else { ok = false; break; };
+                    h.u8(1);
+                    h.str(&pimg.store);
+                    h.u128(pimg.key);
+                }
+                None => h.u8(0),
+            }
+            h.u32(pf.src_len);
+            h.u64(pf.ast.items.len() as u64);
+            h.u64(pf.toks.len() as u64);
+        }
+        out.push(ok.then(|| h.finish128()));
+    }
+    Some(out)
+}
+
+pub(crate) fn live_places_for(prog: &crate::program::Program, want: &[bool]) -> Vec<CratePlaces> {
+    let n = prog.crates.len();
+    let mut needed = vec![false; n];
+    for (c, slot) in needed.iter_mut().enumerate() { *slot = want.get(c).copied().unwrap_or(false); }
+    // A crate's place fixpoint reads only itself and its transitive dependencies.
+    loop {
+        let mut changed = false;
+        for c in 0..n {
+            if !needed[c] { continue; }
+            for &(_, d) in &prog.crates[c].deps {
+                if let Some(slot) = needed.get_mut(d as usize) {
+                    if !*slot {
+                        *slot = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    if !needed.iter().any(|&x| x) { return vec![CratePlaces::default(); n]; }
+    let mut facts: Vec<CrateFacts> = (0..n).map(|_| CrateFacts::default()).collect();
+    let mut have = vec![false; n];
+    let key = FACTS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let hit = cell.as_ref().is_some_and(|c| c.key.matches(prog));
+        if !hit {
+            *cell = Some(FactsCache { key: std::sync::Arc::new(FactsProgramKey::of(prog)), facts: (0..n).map(|_| None).collect() });
+        }
+        let cache = cell.as_mut().unwrap();
+        for c in 0..n {
+            if !needed[c] { continue; }
+            if let Some(f) = cache.facts[c].take() { facts[c] = f; have[c] = true; }
+        }
+        cache.key.clone()
+    });
+    let mut missing: Vec<usize> = (0..n).filter(|&c| needed[c] && !have[c]).collect();
+    if !missing.is_empty() {
+        let mut files = crate::check_reuse::files_by_crate(prog);
+        for group in &mut files { group.retain(|&f| prog.is_current_version(f as u32)); }
+        let fact_inputs = crate_facts_inputs(prog, &files);
+        if let Some(inputs) = &fact_inputs {
+            let saved = prog.boot_crate_facts.lock().unwrap();
+            if !saved.is_empty() {
+                for &c in &missing {
+                    let Some(want_key) = inputs[c] else { continue };
+                    let Some((prior, bytes)) = saved.get(c) else { continue };
+                    if *prior == want_key && !bytes.is_empty() {
+                        if let Some(decoded) = CrateFacts::decode(bytes) {
+                            facts[c] = decoded;
+                            have[c] = true;
+                        }
+                    }
+                }
+            }
+        }
+        missing.retain(|&c| !have[c]);
+        if !missing.is_empty() {
+            let read = interface_pass(missing.len(), |i| CrateFacts::read(prog, missing[i], &files[missing[i]], false));
+            for (&c, f) in missing.iter().zip(read) { facts[c] = f; have[c] = true; }
+        }
+        if let Some(inputs) = &fact_inputs {
+            let mut saved = prog.boot_crate_facts.lock().unwrap();
+            if saved.len() < n { saved.resize(n, (0, Vec::new())); }
+            for c in 0..n {
+                if !have[c] { continue; }
+                let Some(k) = inputs[c] else { continue };
+                if saved[c].0 != k || saved[c].1.is_empty() {
+                    saved[c] = (k, facts[c].encode());
+                }
+            }
+        }
+    }
+    let places = places_crates(prog, &facts);
+    FACTS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some(cache) = cell.as_mut().filter(|c| std::sync::Arc::ptr_eq(&c.key, &key)) {
+            for c in 0..n {
+                if needed[c] && have[c] { cache.facts[c] = Some(std::mem::take(&mut facts[c])); }
+            }
+        }
+    });
+    places
+}
+
+thread_local! {
+    /// The crate facts of one program, by crate: valid for exactly the inputs they were read
+    /// from (`FactsFileKey` holds `Weak<ParsedFile>` so the `ArcInner` control block prevents
+    /// ABA reuse while allowing all `ParsedFile` AST/source allocations to drop with `Program`).
+    static FACTS: std::cell::RefCell<Option<FactsCache>> = std::cell::RefCell::new(None);
+}
+
+struct FactsCache {
+    key: std::sync::Arc<FactsProgramKey>,
+    facts: Vec<Option<CrateFacts>>,
+}
+
+/// Everything `CrateFacts::read` and `places_crates` read of a program, compared without
+/// allocating on cache hit and without pinning `ParsedFile` payloads past `Program` drop.
+struct FactsProgramKey {
+    crates: Vec<FactsCrateKey>,
+    files: Vec<FactsFileKey>,
+    file_crate: Vec<u32>,
+    current: Vec<bool>,
+}
+
+struct FactsCrateKey {
+    name: String,
+    deps: Vec<(String, u32)>,
+    root_file: u32,
+    edition: u16,
+    proc_macro: bool,
+    cfg: Vec<String>,
+}
+
+/// A file by weak `Arc` identity, with the shape of its parse (an item macro expansion appends items).
+struct FactsFileKey {
+    file: std::sync::Weak<ParsedFile>,
+    items: usize,
+    src_len: u32,
+    toks: usize,
+}
+
+impl FactsProgramKey {
+    fn of(prog: &crate::program::Program) -> Self {
+        Self {
+            crates: prog.crates.iter().map(|ci| FactsCrateKey {
+                name: prog.syms.str(ci.name).to_string(),
+                deps: ci.deps.iter().map(|&(a, d)| (prog.syms.str(a).to_string(), d)).collect(),
+                root_file: prog.mods.get(ci.root_mod as usize).map_or(u32::MAX, |m| m.file),
+                edition: ci.edition,
+                proc_macro: ci.proc_macro,
+                cfg: ci.cfg.set.clone(),
+            }).collect(),
+            files: prog.files.iter().map(|pf| FactsFileKey {
+                file: std::sync::Arc::downgrade(pf), items: pf.ast.items.len(), src_len: pf.src_len, toks: pf.toks.len(),
+            }).collect(),
+            file_crate: prog.file_crate.clone(),
+            current: (0..prog.files.len()).map(|f| prog.is_current_version(f as u32)).collect(),
+        }
+    }
+
+    fn matches(&self, prog: &crate::program::Program) -> bool {
+        if self.crates.len() != prog.crates.len()
+            || self.files.len() != prog.files.len()
+            || self.file_crate != prog.file_crate
+        {
+            return false;
+        }
+        for (ck, ci) in self.crates.iter().zip(&prog.crates) {
+            let root_file = prog.mods.get(ci.root_mod as usize).map_or(u32::MAX, |m| m.file);
+            if ck.name != prog.syms.str(ci.name)
+                || ck.root_file != root_file
+                || ck.edition != ci.edition
+                || ck.proc_macro != ci.proc_macro
+                || ck.cfg != ci.cfg.set
+                || ck.deps.len() != ci.deps.len()
+                || !ck.deps.iter().zip(&ci.deps).all(|((n, d), &(a, d2))| *d == d2 && n == prog.syms.str(a))
+            {
+                return false;
+            }
+        }
+        for (f, (fk, pf)) in self.files.iter().zip(&prog.files).enumerate() {
+            if self.current[f] != prog.is_current_version(f as u32)
+                || fk.file.strong_count() == 0
+                || !std::ptr::eq(fk.file.as_ptr(), std::sync::Arc::as_ptr(pf))
+                || fk.items != pf.ast.items.len()
+                || fk.src_len != pf.src_len
+                || fk.toks != pf.toks.len()
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Per crate of `want`: its files' `check_extra` in one hash (0: none), by path: the boot's files,
@@ -947,7 +1200,7 @@ pub(crate) fn live_places(prog: &crate::program::Program) -> Vec<CratePlaces> {
 /// check key holds (`cfg`).
 pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) -> Vec<u128> {
     let n = prog.crates.len();
-    let places = live_places(prog);
+    let places = live_places_for(prog, want);
     let mut files = Vec::new();
     for f in 0..prog.boot_files.min(prog.files.len()) {
         if prog.front_macro_fragments.contains(&f) { continue; }
@@ -1282,7 +1535,10 @@ fn fold_interfaces(prog: &crate::program::Program, fps: &[u128], digests: &[Opti
         let positions = if let Some(mut ready) = prepared {
             files.iter().map(|&(_, _, f, _)| std::mem::take(&mut ready[f])).collect()
         } else {
-            let places = live_places(prog);
+            // Only the crates of `files` (and what they depend on) need places.
+            let mut want = vec![false; nc];
+            for &(_, c, _, _) in &files { want[c] = true; }
+            let places = live_places_for(prog, &want);
             interface_pass(files.len(), |j| {
                 let (_, c, f, d) = files[j];
                 InterfacePositions::new(&prog.files[f], d, &places[c])
@@ -1605,12 +1861,12 @@ fn place_inputs(prog: &crate::program::Program, preview: bool) -> Option<Vec<Pla
     }).collect())
 }
 
-fn scan_positions(inputs: &[PlaceInput], files: &[Arc<ParsedFile>], digests: &[Option<Arc<FileDigest>>], stop: &AtomicBool) -> Vec<InterfacePositions> {
+fn scan_positions(inputs: &[PlaceInput], files: &[Arc<ParsedFile>], digests: &[Option<Arc<FileDigest>>], stop: &AtomicBool) -> (Vec<CrateFacts>, Vec<InterfacePositions>) {
     let facts = interface_pass_until(inputs.len(), stop, |c| {
         let input = &inputs[c];
         CrateFacts::read_files(files, &input.files, input.deps.is_none(), input.const_trait_impl, false)
     });
-    if stop.load(Ordering::Relaxed) { return Vec::new(); }
+    if stop.load(Ordering::Relaxed) { return (Vec::new(), Vec::new()); }
     let places = resolve_places(&facts, |c| inputs[c].deps.as_deref());
     let rows: Vec<_> = inputs.iter().enumerate().flat_map(|(c, input)| input.files.iter().map(move |&f| (f, c))).collect();
     let mut positions: Vec<_> = std::iter::repeat_with(InterfacePositions::default).take(files.len()).collect();
@@ -1618,13 +1874,13 @@ fn scan_positions(inputs: &[PlaceInput], files: &[Arc<ParsedFile>], digests: &[O
         let (f, c) = rows[i];
         InterfacePositions::new(&files[f], digests[f].as_ref().unwrap(), &places[c])
     }, |(i, value)| positions[rows[i].0] = value);
-    positions
+    (facts, positions)
 }
 
 struct ScannedFiles {
     files: Vec<Arc<ParsedFile>>,
     digests: Vec<Option<Arc<FileDigest>>>,
-    positions: Option<(Vec<PlaceInput>, Vec<InterfacePositions>)>,
+    positions: Option<(Vec<PlaceInput>, Vec<CrateFacts>, Vec<InterfacePositions>)>,
 }
 
 /// Digest completed parses beside import resolution and scan their caller
@@ -1647,8 +1903,8 @@ impl PendingDigests {
             let digests = all_digests(&files, &cancelled);
             let scanned = began.elapsed();
             let positions = inputs.filter(|_| !cancelled.load(Ordering::Relaxed)).map(|inputs| {
-                let positions = scan_positions(&inputs, &files, &digests, &cancelled);
-                (inputs, positions)
+                let (facts, positions) = scan_positions(&inputs, &files, &digests, &cancelled);
+                (inputs, facts, positions)
             });
             if crate::preload::trace() {
                 eprintln!("boot-trace: interface digests {} files {:.1} ms, positions {:.1} ms", files.len(),
@@ -1672,8 +1928,23 @@ impl PendingDigests {
         file_digests_of(prog, &want, &mut digests);
         // A single changed input can make another crate's const fn observe
         // its caller. Only the complete, unchanged graph can reuse positions.
-        let positions = positions.and_then(|(inputs, positions)| {
-            (want.is_empty() && files.len() == prog.files.len() && place_inputs(prog, false).as_ref() == Some(&inputs)).then_some(positions)
+        let positions = positions.and_then(|(inputs, facts, positions)| {
+            let reuse = want.is_empty() && files.len() == prog.files.len() && place_inputs(prog, false).as_ref() == Some(&inputs);
+            if reuse && facts.len() == prog.crates.len() {
+                let by_crate = crate::check_reuse::files_by_crate(prog);
+                if let Some(fact_inputs) = crate_facts_inputs(prog, &by_crate) {
+                    let mut saved = prog.boot_crate_facts.lock().unwrap();
+                    if saved.len() < prog.crates.len() { saved.resize(prog.crates.len(), (0, Vec::new())); }
+                    for (c, f) in facts.into_iter().enumerate() {
+                        if let Some(k) = fact_inputs[c] {
+                            if saved[c].0 != k || saved[c].1.is_empty() {
+                                saved[c] = (k, f.encode());
+                            }
+                        }
+                    }
+                }
+            }
+            reuse.then_some(positions)
         });
         if crate::preload::trace() {
             eprintln!("boot-trace: interface digest wait {:.1} ms, {} added or replaced, {:.1} ms exposed, positions reused {}",

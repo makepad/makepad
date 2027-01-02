@@ -904,11 +904,21 @@ pub struct Unit {
     /// constant and arguments, a static with none): an evaluation that reads one takes it in.
     /// A value with none here (made before any was kept, or by code) counts as made by code.
     pub const_certs: crate::fxhash::HashMap<(DefId, Vec<TyId>), ConstCert>,
+    /// Cache keys (`KIND_CONST`) of fast-path cached values whose `ConstCert` decoding was
+    /// deferred until a later CTFE evaluation actually reads them via `cert_note_value`.
+    pub const_cert_keys: crate::fxhash::HashMap<(DefId, Vec<TyId>), u128>,
     /// `#[thread_local]` statics: where each thread's copy lives (thread_local_place)
     pub tls_places: crate::fxhash::HashMap<DefId, TlsPlace>,
     static_tls_layout: os::tls::StaticTlsLayout,
     /// the link sections laid out so far, by output section (sections.rs)
     pub(crate) sections: crate::fxhash::HashMap<String, crate::sections::Section>,
+    /// While `place_data` populates `Cache::data_addr`, section member initializers are deferred
+    /// here and drained immediately afterward so `init_static` hits `const_value_preplaced`.
+    pub(crate) defer_section_inits: bool,
+    pub(crate) pending_section_inits: Vec<(DefId, TyId, u64, u64)>,
+    /// Non-section statics whose preplaced `place_data` object was matched during `words`
+    /// without computing `tcx.const_ty` / `layout_of`: `(def, data_key, initial_addr, buf, size)`.
+    pub(crate) pending_preplaced_statics: Vec<(DefId, u128, u64, u64, u64)>,
     pub sites: std::sync::Arc<relax_session::sync::Mutex<Vec<Site>>>,
     /// one site per (file, position, message): every inlined copy of a panic location is one
     /// site and one symbol, whatever the compile order (one constant pool word)

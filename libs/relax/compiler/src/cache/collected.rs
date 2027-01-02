@@ -292,6 +292,7 @@ pub(super) struct CollectedBoot<'p> {
     files: Vec<(u32, String, u128, u32)>,
     interfaces: Vec<MappedKey>,
     check_extras: Vec<u8>,
+    crate_facts: Vec<u8>,
 }
 
 impl CollectedBoot<'_> {
@@ -300,7 +301,7 @@ impl CollectedBoot<'_> {
     fn into_owned(self, stop: &dyn Fn() -> bool) -> Option<CollectedBoot<'static>> {
         let own = |w: Arc<crate::image::Writer<'_>>| Some(Arc::new(Arc::unwrap_or_clone(w).into_owned(stop)?));
         Some(CollectedBoot { recipe: self.recipe, program: own(self.program)?, types: own(self.types)?,
-            definitions: self.definitions, files: self.files, interfaces: self.interfaces, check_extras: self.check_extras })
+            definitions: self.definitions, files: self.files, interfaces: self.interfaces, check_extras: self.check_extras, crate_facts: self.crate_facts })
     }
 }
 
@@ -673,7 +674,7 @@ impl FrontImages {
         why = "collected image header";
         let image = crate::image::Reader::new(bytes)?;
         why = "collected image sections (format)";
-        if !matches!(image.len(), 7 | 8) { return None; }
+        if !matches!(image.len(), 7 | 8 | 9) { return None; }
         why = "interface count differs from the graph's crates";
         let ifaces: &[MappedKey] = image.slice(5, 5)?;
         if ifaces.len() != graph.crates.len() { return None; }
@@ -883,11 +884,28 @@ impl FrontImages {
             prog.sources = plan.contexts().first()?.sources().clone();
             prog.demand_plan = Some(plan);
         }
-        if kept.is_none() && image.len() == 8 {
+        if image.len() >= 8 {
             let bytes = image.bytes(7, 7)?;
-            let extras: Vec<(u128, Option<u128>)> = crate::crate_image::decode(bytes)?;
-            if extras.len() != prog.crates.len() { return None; }
-            let _ = prog.boot_check_extras.set(extras);
+            if !bytes.is_empty() {
+                let mut extras: Vec<(u128, Option<u128>)> = crate::crate_image::decode(bytes)?;
+                if kept.is_none() {
+                    if extras.len() != prog.crates.len() { return None; }
+                    let _ = prog.boot_check_extras.set(extras);
+                } else if extras.len() >= prog.crates.len() {
+                    extras.truncate(prog.crates.len());
+                    let _ = prog.boot_check_extras_prefix.set(extras);
+                }
+            }
+        }
+        if image.len() >= 9 {
+            let bytes = image.bytes(8, 8)?;
+            if !bytes.is_empty() {
+                let mut facts: Vec<(u128, Vec<u8>)> = crate::crate_image::decode(bytes)?;
+                if facts.len() >= prog.crates.len() {
+                    facts.truncate(prog.crates.len());
+                    *prog.boot_crate_facts.lock().unwrap() = facts;
+                }
+            }
         }
         let mut front_stores = stores;
         if let Some((prefix, _)) = kept { front_stores.truncate(prefix); }
@@ -1259,7 +1277,15 @@ impl Encoder<'_> {
         }).collect::<Option<Vec<_>>>()?;
         let check_extras = prog.boot_check_extras.get().filter(|v| v.len() == prog.crates.len())
             .map(crate::crate_image::encode).unwrap_or_default();
-        Some(CollectedBoot { recipe: recipe.clone(), program, types, definitions, files, interfaces, check_extras })
+        let crate_facts = {
+            let guard = prog.boot_crate_facts.lock().unwrap();
+            if guard.len() == prog.crates.len() && guard.iter().any(|(_, b)| !b.is_empty()) {
+                crate::crate_image::encode(&*guard)
+            } else {
+                Vec::new()
+            }
+        };
+        Some(CollectedBoot { recipe: recipe.clone(), program, types, definitions, files, interfaces, check_extras, crate_facts })
     }
 
     fn definitions(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'static>> {
@@ -1336,7 +1362,12 @@ impl Encoder<'_> {
         // as they are (restore_collected)
         let fps: Vec<MappedKey> = graph.crates.iter().map(|(_, fp)| MappedKey::new(*fp)).collect();
         image.add_owned(6, &fps);
-        if !boot.check_extras.is_empty() { image.add_owned(7, &boot.check_extras); }
+        if !boot.check_extras.is_empty() || !boot.crate_facts.is_empty() {
+            image.add_owned(7, &boot.check_extras);
+        }
+        if !boot.crate_facts.is_empty() {
+            image.add_owned(8, &boot.crate_facts);
+        }
         if stop() { return Err("yielded".into()); }
         let payload = image;
         let dest = path(self.dir, recipe.identity);
@@ -1399,7 +1430,7 @@ impl Cache {
         pin_front(&st);
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
         let image = crate::image::Reader::new(bytes)?;
-        if !matches!(image.len(), 7 | 8) { return None; }
+        if !matches!(image.len(), 7 | 8 | 9) { return None; }
         let (program, types) = (image.bytes(1, 1)?, image.bytes(2, 2)?);
         prog.adopt_collected(program, retired, &mut note)?;
         tcx.adopt_collected(types, retired, &mut note)?;

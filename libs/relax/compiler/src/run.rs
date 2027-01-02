@@ -4636,12 +4636,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 relax_codegen::warm::classify(warm);
                 crate::run_state::emit(crate::run_state::Event::Warm { domain: None, warm });
                 // the startup links cached code (warm, or an edited start of a program that ran
-                // before: its manifest's entries are all in the cache): no speculative body checks
+                // before whose startup image still prelinks unchanged slots): no speculative body checks
                 // ahead of the lazy compiles -- an edited start's slots link stored code but for the
                 // few the edit reaches, and a build checks its own body (an edited app's start
                 // checked 80k bodies ahead, 13 s cpu, for 31 its 8 builds took); until its lookups
                 // show it links little (cache.rs cold_linked_start)
-                u.front.linked_start.store(c.startup_manifest_valid() && c.stats.packs_rejected == 0, Ordering::Relaxed);
+                u.front.linked_start.store(c.prelinkable_startup_image() && c.stats.packs_rejected == 0, Ordering::Relaxed);
                 jit::CODE_CACHE_EMPTY.store(c.opened_empty(), Ordering::Relaxed);
                 if warm {
                     warm_start = Some((c.manifest.len(), c.manifest_present, c.manifest_uncached));
