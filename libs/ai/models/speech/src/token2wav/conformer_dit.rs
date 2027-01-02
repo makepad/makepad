@@ -232,17 +232,17 @@ fn time_table(w: &Weights) -> Result<Vec<f32>> {
 }
 
 impl Model {
-    fn load(dir: &Path) -> Result<(Self, Vec<f32>)> {
-        let c = Weights::open(&dir.join("prompt_cache.gguf"), "t2w_prompt_cache")?;
+    fn load(root: &Path) -> Result<(Self, Vec<f32>)> {
+        let c = Weights::open(&root.join(super::PROMPT), "t2w_prompt_cache")?;
         let att = "prompt_cache.estimator_att_cache";
         let cnn = "prompt_cache.estimator_cnn_cache";
         validate_cache(
             &c.file.require_tensor(att).map_err(|e| e.to_string())?.dimensions,
             &c.file.require_tensor(cnn).map_err(|e| e.to_string())?.dimensions,
         )?;
-        let enc = Weights::open(&dir.join("encoder.gguf"), "upsample_encoder_v2")?;
-        let dit = Weights::open(&dir.join("flow_matching.gguf"), "flow_matching")?;
-        let extra = Weights::open(&dir.join("flow_extra.gguf"), "flow_extra")?;
+        let enc = Weights::open(&root.join(super::ENCODER), "upsample_encoder_v2")?;
+        let dit = Weights::open(&root.join(super::DIT), "flow_matching")?;
+        let extra = Weights::open(&root.join(super::EXTRA), "flow_extra")?;
         let mut pack = Pack(Vec::with_capacity((c.file.file_size + enc.file.file_size
             + dit.file.file_size + extra.file.file_size) as usize / 4));
         let prompt = pack.append(c.f32("prompt_cache.conformer_att_cache", &[128, PROMPT, HEADS, ENCODERS])?);
@@ -663,8 +663,30 @@ pub(super) struct Flow {
 }
 
 impl Flow {
-    pub(super) fn load(dir: &Path, device: &Device) -> Result<Self> {
-        let (model, data) = Model::load(dir)?;
+    // Zero projections and no attention layers leave the seeded noise in
+    // place. Exercise real packet dimensions and the solver without GGUFs.
+    #[cfg(test)]
+    pub(super) fn miniature() -> Self {
+        let linear = |input, output| Linear { weight: 0, bias: 0, input, output };
+        let square = linear(D, D);
+        let norm = Norm { scale: 0, bias: 0 };
+        let model = Model {
+            zero: 0, input: 0, speaker: 0, prompt: 0, voice: 0, tails: 0,
+            embed: [square; 2], norm: [norm; 2], pre: [square; 2], repeat: square,
+            layers: Vec::new(), after: norm, project: linear(D, MEL),
+            in_proj: linear(MEL * 4, D), blocks: Vec::new(), final_mod: 0,
+            final_proj: linear(D, MEL),
+        };
+        let engine = Engine {
+            data: vec![0.; KV - CNN], state: vec![0.; KV],
+            #[cfg(target_os = "macos")]
+            gpu: None,
+        };
+        Self { model, engine, past: 0, seed: SEED }
+    }
+
+    pub(super) fn load(root: &Path, device: &Device) -> Result<Self> {
+        let (model, data) = Model::load(root)?;
         Ok(Self { model, engine: Engine::new(data, device)?, past: 0, seed: SEED })
     }
 

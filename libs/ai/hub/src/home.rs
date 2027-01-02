@@ -13,9 +13,16 @@ fn create_home_subdir(name: &str) -> PathBuf {
     path
 }
 
+/// Resolve the shared weights location without doing filesystem work.
+pub fn weights_path() -> PathBuf {
+    makepad_home().join("weights")
+}
+
 /// The shared model weights directory, created on demand.
 pub fn weights_dir() -> PathBuf {
-    create_home_subdir("weights")
+    let path = weights_path();
+    let _ = fs::create_dir_all(&path);
+    path
 }
 
 /// The private runtime-state directory, created on demand.
@@ -43,7 +50,7 @@ pub fn logs_dir() -> PathBuf {
 pub fn default_weights_dir_with_migration(log: &mut dyn FnMut(&str)) -> PathBuf {
     let home = makepad_home();
     let legacy = home.join("ai_content");
-    let weights = home.join("weights");
+    let weights = weights_path();
 
     if legacy.exists() {
         if weights.exists() {
@@ -126,7 +133,10 @@ mod tests {
         let temp = TempDir::new();
         let _makepad_home = EnvRestore::set("MAKEPAD_HOME", temp.0.join("fresh").as_os_str());
 
+        let path = weights_path();
+        assert!(!path.exists());
         let weights = weights_dir();
+        assert_eq!(path, weights);
         assert_eq!(weights, temp.0.join("fresh/weights"));
         assert!(weights.is_dir());
 

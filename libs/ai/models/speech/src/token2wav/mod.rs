@@ -1,6 +1,6 @@
 //! MiniCPM-o speech synthesis. Own one pipeline on the synthesis worker.
-//! After each text token and after `finish_turn`, drain `read_pcm` until it
-//! returns zero. The same packet buffer can be reused for the entire call.
+//! After each text token, `flush_chunk` or `finish_turn`, drain `read_pcm` until
+//! it returns zero. The same packet buffer can be reused for the entire call.
 
 mod causal_hift;
 mod conformer_dit;
@@ -26,6 +26,14 @@ pub const TEXT_VOCAB: u32 = 248144;
 pub const SAMPLE_RATE: usize = 24000;
 pub const SAMPLES_PER_CODE: usize = SAMPLE_RATE / 25;
 pub const PACKET_SAMPLES: usize = 8 * SAMPLES_PER_CODE;
+
+const TALKER: &str = "tts/MiniCPM-o-5_5-tts-F16.gguf";
+const PROJECTOR: &str = "tts/MiniCPM-o-5_5-projector-F16.gguf";
+const PROMPT: &str = "token2wav-gguf/prompt_cache.gguf";
+const ENCODER: &str = "token2wav-gguf/encoder.gguf";
+const DIT: &str = "token2wav-gguf/flow_matching.gguf";
+const EXTRA: &str = "token2wav-gguf/flow_extra.gguf";
+const HIFT: &str = "token2wav-gguf/causal_hift.gguf";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -202,9 +210,16 @@ pub struct Token2WavPipeline {
     mel: [f32; (FIRST_CODES * 2 + HIFT_LOOKAHEAD) * MEL],
     buffered: usize,
     finishing: bool,
+    flushing_chunk: bool,
 }
 
 impl Token2WavPipeline {
+    /// Check for the complete file set. Loading validates the GGUF contents.
+    pub fn is_installed(root: &Path) -> bool {
+        [TALKER, PROJECTOR, PROMPT, ENCODER, DIT, EXTRA, HIFT]
+            .iter().all(|file| root.join(file).is_file())
+    }
+
     /// Load the seven GGUFs under the model root containing tts/ and token2wav-gguf/.
     /// Metal setup runs a BOS pass and one silence code through the acoustic
     /// stages to make the weights resident. Both histories start empty.
@@ -213,7 +228,6 @@ impl Token2WavPipeline {
     }
 
     fn load_models(root: &Path, backend: Backend) -> Result<Self> {
-        let dir = root.join("token2wav-gguf");
         let device = match backend {
             Backend::Cpu => Device::Cpu,
             #[cfg(target_os = "macos")]
@@ -221,14 +235,10 @@ impl Token2WavPipeline {
             #[cfg(not(target_os = "macos"))]
             Backend::Metal => return Err("Token2Wav Metal requires macOS".into()),
         };
-        let flow = Flow::load(&dir, &device)?;
-        let hift = HiFt::load(&dir, &device)?;
-        let talker = Talker::load(&root.join("tts"), &device)?;
-        let mut pipeline = Self {
-            talker, flow, hift,
-            mel: [0.; (FIRST_CODES * 2 + HIFT_LOOKAHEAD) * MEL],
-            codes: Codes::default(), buffered: 0, finishing: false,
-        };
+        let flow = Flow::load(root, &device)?;
+        let hift = HiFt::load(root, &device)?;
+        let talker = Talker::load(root, &device)?;
+        let mut pipeline = Self::new(talker, flow, hift);
         if backend == Backend::Metal {
             const SILENCE_CODE: u32 = 4218;
             pipeline.codes.push(SILENCE_CODE)?;
@@ -239,6 +249,14 @@ impl Token2WavPipeline {
         Ok(pipeline)
     }
 
+    fn new(talker: Talker, flow: Flow, hift: HiFt) -> Self {
+        Self {
+            talker, flow, hift,
+            mel: [0.; (FIRST_CODES * 2 + HIFT_LOOKAHEAD) * MEL],
+            codes: Codes::default(), buffered: 0, finishing: false, flushing_chunk: false,
+        }
+    }
+
     /// Discard all pending speech, including decoder KV and vocoder tails.
     pub fn reset(&mut self) {
         self.talker.reset();
@@ -247,6 +265,7 @@ impl Token2WavPipeline {
         self.codes = Codes::default();
         self.buffered = 0;
         self.finishing = false;
+        self.flushing_chunk = false;
     }
 
     /// Supply the Thinker's final hidden vector for a spoken text token.
@@ -255,6 +274,12 @@ impl Token2WavPipeline {
             return Err("reset the pipeline before starting a new turn".into());
         }
         self.talker.push(token_id, thinker_hidden_2048)
+    }
+
+    /// Render a short spoken span now, keeping decoder and vocoder history for
+    /// subsequent text in this turn. Drain with `read_pcm` before pushing again.
+    pub fn flush_chunk(&mut self) {
+        self.flushing_chunk = true;
     }
 
     /// Signal the final text token. Drain the last (possibly short) packet with read_pcm.
@@ -279,7 +304,12 @@ impl Token2WavPipeline {
         if self.buffered <= HIFT_LOOKAHEAD {
             let want = FIRST_CODES - self.buffered / 2;
             while !self.codes.ended && self.codes.len < want + LOOKAHEAD {
-                let Some(code) = self.talker.next_code(self.finishing)? else { return Ok(0) };
+                let Some(code) = self.talker.next_code(self.finishing, self.flushing_chunk)? else {
+                    // A short chunk may have fewer codes than the first packet
+                    // needs. Pad missing lookahead without ending the stream.
+                    if self.flushing_chunk { break }
+                    return Ok(0);
+                };
                 self.codes.push(code)?;
             }
             let n = want.min(self.codes.len);
@@ -290,13 +320,14 @@ impl Token2WavPipeline {
                 self.codes.consume(n);
             }
         }
-        let ready = if self.codes.ended && self.codes.len == 0 {
+        let ready = if (self.codes.ended || self.flushing_chunk) && self.codes.len == 0 {
             self.buffered
         } else {
             self.buffered - HIFT_LOOKAHEAD
         };
         let frames = ready.min(2 * capacity);
         if frames == 0 {
+            self.flushing_chunk = false;
             return Ok(0);
         }
         let end = (frames + HIFT_LOOKAHEAD) * MEL;
@@ -305,6 +336,7 @@ impl Token2WavPipeline {
         self.hift.synthesize(&self.mel[..end], &mut pcm[..len])?;
         self.mel.copy_within(frames * MEL..self.buffered * MEL, 0);
         self.buffered -= frames;
+        if self.buffered == 0 { self.flushing_chunk = false; }
         Ok(len)
     }
 }

@@ -38,6 +38,7 @@ const _: () = assert!(std::mem::size_of::<Block>() <= 36 && !std::mem::needs_dro
 
 // All offsets are absolute bytes from the start of the corresponding GGUF.
 // Resolve once at load so neither backend constructs names during decoding.
+#[cfg_attr(test, derive(Default))]
 struct Layout {
     blocks: [Block; LAYERS],
     text: u32,
@@ -160,6 +161,8 @@ enum Decoder {
     Cpu { model: Weights, projector: Weights, kv: Vec<u16> },
     #[cfg(target_os = "macos")]
     Metal(metal::Decoder),
+    #[cfg(test)]
+    SingleCode,
 }
 
 pub(super) struct Talker {
@@ -174,27 +177,16 @@ pub(super) struct Talker {
 }
 
 impl Talker {
-    pub(super) fn load(dir: &Path, device: &Device) -> Result<Self> {
-        let model = Weights::open(&dir.join("MiniCPM-o-5_5-tts-F16.gguf"), "llama")?;
-        let projector = Weights::open(
-            &dir.join("MiniCPM-o-5_5-projector-F16.gguf"), "minicpmo-projector",
-        )?;
+    pub(super) fn load(root: &Path, device: &Device) -> Result<Self> {
+        let model = Weights::open(&root.join(super::TALKER), "llama")?;
+        let projector = Weights::open(&root.join(super::PROJECTOR), "minicpmo-projector")?;
         let layout = Layout::load(&model, &projector)?;
         let decoder = match device {
             #[cfg(target_os = "macos")]
             Device::Metal(rt) => Decoder::Metal(metal::Decoder::new(rt.clone(), model, projector)?),
             Device::Cpu => Decoder::Cpu { model, projector, kv: vec![0; KV] },
         };
-        let talker = Self {
-            decoder,
-            layout,
-            sampler: Sampler::new(),
-            pending: Pending::new(),
-            position: 0,
-            last_code: None,
-            remaining: 0,
-            logits: vec![0.0; CODES],
-        };
+        let talker = Self::new(decoder, layout);
         #[cfg(target_os = "macos")]
         if let Decoder::Metal(gpu) = &talker.decoder {
             let mut probe = [0.; CODES];
@@ -205,6 +197,13 @@ impl Talker {
             }
         }
         Ok(talker)
+    }
+
+    fn new(decoder: Decoder, layout: Layout) -> Self {
+        Self {
+            decoder, layout, sampler: Sampler::new(), pending: Pending::new(),
+            position: 0, last_code: None, remaining: 0, logits: vec![0.0; CODES],
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -222,7 +221,7 @@ impl Talker {
         self.pending.push(self.layout.text, token_id, hidden)
     }
 
-    pub(super) fn next_code(&mut self, finishing: bool) -> Result<Option<u32>> {
+    pub(super) fn next_code(&mut self, finishing: bool, flushing_chunk: bool) -> Result<Option<u32>> {
         let n = if let Some(code) = self.last_code {
             if self.remaining == 0 {
                 return Err("Talker failed to emit acoustic EOS within its text-length budget".into());
@@ -231,10 +230,12 @@ impl Talker {
             1
         } else {
             let words = self.pending.len();
-            if words == 0 {
+            // TURN_END can follow a flushed slot with no new words. The
+            // Talker still needs TEXT_EOS to release its last syllables.
+            if words == 0 && (!finishing || self.position == 0) {
                 return Ok(finishing.then_some(ACOUSTIC_EOS));
             }
-            if words < CHUNK && !finishing {
+            if words < CHUNK && !finishing && !flushing_chunk {
                 return Ok(None);
             }
             // The publisher's per-chunk speech budget prevents a runaway
@@ -259,6 +260,12 @@ impl Talker {
             #[cfg(target_os = "macos")]
             Decoder::Metal(gpu) => {
                 gpu.forward(&self.layout, self.position, rows, hidden, &mut self.logits)?;
+            }
+            #[cfg(test)]
+            Decoder::SingleCode => {
+                let id = if self.last_code.is_none() { 1 } else { ACOUSTIC_EOS };
+                self.logits.fill(-1000.);
+                self.logits[id as usize] = 1000.;
             }
         }
         self.position += n;
@@ -782,7 +789,77 @@ kernel void head(ARGS) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{causal_hift, Flow, Token2WavPipeline, SAMPLES_PER_CODE};
     use crate::test_alloc;
+
+    #[test]
+    fn automatic_prefill_waits_for_a_full_chunk() {
+        let mut talker = Talker::new(Decoder::SingleCode, Layout::default());
+        for i in 1..=CHUNK {
+            talker.push(42, &[0.; THINKER]).unwrap();
+            assert_eq!(talker.next_code(false, false).unwrap(), (i == CHUNK).then_some(1));
+        }
+        assert_eq!(talker.next_code(false, false).unwrap(), None);
+        assert_eq!(talker.position, CHUNK + 2);
+    }
+
+    #[test]
+    fn turn_end_after_a_flushed_slot_releases_the_final_audio_once() {
+        let talker = Talker::new(Decoder::SingleCode, Layout::default());
+        let mut pipe = Token2WavPipeline::new(talker, Flow::miniature(), causal_hift::tests::miniature());
+        let mut pcm = [0.; SAMPLES_PER_CODE];
+        pipe.finish_turn();
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+        pipe.reset();
+        pipe.push_spoken_token(42, &[0.; THINKER]).unwrap();
+        pipe.flush_chunk();
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), SAMPLES_PER_CODE);
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+        pipe.finish_turn();
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), SAMPLES_PER_CODE);
+        assert_eq!(pipe.talker.position, 6);
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+        assert_eq!(pipe.talker.position, 6);
+    }
+
+    #[test]
+    fn flush_chunk_renders_short_audio_and_keeps_turn_history() {
+        let talker = Talker::new(Decoder::SingleCode, Layout::default());
+        let mut pipe = Token2WavPipeline::new(talker, Flow::miniature(), causal_hift::tests::miniature());
+        let mut pcm = [0.; SAMPLES_PER_CODE];
+        let hidden = [0.; THINKER];
+        pipe.flush_chunk();
+        assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+        let count = test_alloc::measured(|| {
+            for chunk in 1..=2 {
+                for id in [42, 0] {
+                    pipe.push_spoken_token(id, &hidden).unwrap();
+                    assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+                }
+                pipe.flush_chunk();
+                assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), SAMPLES_PER_CODE);
+                assert!(pcm.iter().all(|v| v.is_finite()) && pcm.iter().any(|v| v.abs() > 1e-5));
+                assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+                // Two text rows, AUDIO_BOS and one acoustic code, no TEXT_EOS.
+                assert_eq!(pipe.talker.position, chunk * 4);
+                assert_eq!(pipe.talker.pending.rows[2], row(0, AUDIO_BOS));
+                assert_eq!(pipe.talker.sampler.generated, chunk);
+                assert!(!pipe.codes.ended);
+            }
+            pipe.push_spoken_token(31, &hidden).unwrap();
+            pipe.finish_turn();
+            assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), SAMPLES_PER_CODE);
+            assert_eq!(pipe.talker.pending.rows[1], row(0, TEXT_EOS));
+            assert_eq!(pipe.read_pcm(&mut pcm).unwrap(), 0);
+            assert!(pipe.codes.ended);
+        });
+        assert_eq!(count, 0);
+        assert!(pipe.push_spoken_token(32, &hidden).is_err());
+        pipe.reset();
+        assert_eq!(pipe.talker.position, 0);
+        pipe.push_spoken_token(32, &hidden).unwrap();
+    }
 
     #[test]
     fn spoken_text_boundaries_and_chunk_suffix() {

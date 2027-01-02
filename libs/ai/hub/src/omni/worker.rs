@@ -72,8 +72,33 @@ struct Worker {
 }
 
 impl OmniVoiceSession {
+    /// Scratch capacity for a full event mailbox and an out-of-band interruption.
+    pub const POLL_CAPACITY: usize = EVENTS + 1;
+
     pub fn start(config: OmniVoiceConfig) -> Result<Self, String> {
-        Self::with_output(config, |config| Ok(Box::new(KokoroVoiceOutput::load(&config.cache, &config.voice)?)))
+        Self::with_output(config, Self::kokoro)
+    }
+
+    fn kokoro(config: &OmniVoiceConfig) -> Result<Box<dyn OmniVoiceOutput>, String> {
+        Ok(Box::new(KokoroVoiceOutput::load(&config.cache, &config.voice)?))
+    }
+
+    /// Select the installed native voice on Metal, with Kokoro for other
+    /// platforms and partial installations. All file access is on the worker.
+    pub fn preferred(config: OmniVoiceConfig) -> Result<Self, String> {
+        Self::with_output(config, |config| {
+            if !config.thinker.is_file() || !config.encoder.is_file() {
+                return Err("Install the MiniCPM-o 5.5 model and audio encoder to use Omni Voice.".into());
+            }
+            #[cfg(all(feature = "omni-token2wav", target_os = "macos"))]
+            {
+                use makepad_ai_speech::token2wav::{Backend, Token2WavPipeline};
+                if let Some(root) = config.thinker.parent().filter(|root| Token2WavPipeline::is_installed(root)) {
+                    return Ok(Box::new(Token2WavPipeline::load(root, Backend::Metal)?));
+                }
+            }
+            Self::kokoro(config)
+        })
     }
 
     #[cfg(feature = "omni-token2wav")]
@@ -252,7 +277,7 @@ impl OmniVoiceSession {
         Ok(())
     }
 
-    /// Reserve scratch once (64 events drains a full mailbox). A smaller
+    /// Reserve scratch once with [Self::POLL_CAPACITY]. A smaller
     /// scratch drains one batch at a time without allocating or losing events.
     pub fn poll(&mut self, scratch: &mut Vec<OmniEvent>) {
         scratch.clear();
@@ -399,6 +424,14 @@ impl Sink for Playback<'_> {
         self.output.token(id, hidden, text, &mut |samples| w.publish(samples))
     }
 
+    fn flush_chunk(&mut self) -> Result<(), String> {
+        let w = &mut self.worker;
+        if w.speaking && !w.cancelled() {
+            self.output.flush_chunk(&mut |samples| w.publish(samples))?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
         let w = &mut self.worker;
         if w.speaking {
@@ -414,6 +447,7 @@ impl Sink for Playback<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::omni::NativeToken2Wav;
     use std::time::{Duration, Instant};
 
     impl OmniVoiceSession {
@@ -422,6 +456,58 @@ mod tests {
             worker.event(OmniEvent::Error(message.into()));
             session
         }
+    }
+
+    #[test]
+    fn preferred_reports_missing_weights_from_the_voice_worker() {
+        let mut config = OmniVoiceConfig::new(std::path::Path::new(""), Default::default(), Default::default());
+        let (send, receive) = sync_channel(1);
+        config.wake = Some(Arc::new(move || {
+            let _ = send.try_send(thread::current());
+        }));
+        let mut session = OmniVoiceSession::preferred(config).unwrap();
+        let worker = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(worker.name(), Some("omni-voice"));
+        assert_ne!(worker.id(), thread::current().id());
+        let mut events = Vec::with_capacity(1);
+        session.poll(&mut events);
+        assert!(matches!(&events[..], [OmniEvent::Error(message)] if message.contains("Install")));
+    }
+
+    #[test]
+    fn short_slots_publish_pcm_before_finishing_one_utterance() {
+        struct Voice(f32);
+        impl NativeToken2Wav for Voice {
+            fn push_token(&mut self, id: i32, _: &[f32; HIDDEN_WIDTH],
+                _: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+                self.0 = id as f32;
+                Ok(())
+            }
+            fn flush_chunk(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+                pcm(&[self.0]);
+                Ok(())
+            }
+            fn flush(&mut self, _: &mut dyn FnMut(&[f32])) -> Result<(), String> { Ok(()) }
+            fn reset(&mut self) {}
+        }
+        let (mut session, mut worker) = OmniVoiceSession::pair(None, None);
+        let mut voice = Voice(0.);
+        let mut playback = Playback { worker: &mut worker, output: &mut voice };
+        let mut events = Vec::with_capacity(EVENTS);
+        for id in 1..=2 {
+            playback.spoken(id, &[0.; HIDDEN_WIDTH], "").unwrap();
+            playback.flush_chunk().unwrap();
+            let mut pcm = [0.; 1];
+            assert_eq!(session.pop_pcm_tagged(&mut pcm), (1, 1));
+            assert_eq!(pcm, [id as f32]);
+            assert!(session.is_speaking());
+        }
+        session.poll(&mut events);
+        assert_eq!(events, [OmniEvent::SpeechStarted { utterance_id: 1 }]);
+        playback.finish().unwrap();
+        session.poll(&mut events);
+        assert_eq!(events, [OmniEvent::SpeechEnded { utterance_id: 1 }]);
+        assert!(!session.is_speaking());
     }
 
     #[test]

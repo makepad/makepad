@@ -627,8 +627,8 @@ pub(super) struct HiFt {
 }
 
 impl HiFt {
-    pub(super) fn load(dir: &Path, device: &Device) -> Result<Self> {
-        let file = Weights::open(&dir.join("causal_hift.gguf"), "causal_hift")?;
+    pub(super) fn load(root: &Path, device: &Device) -> Result<Self> {
+        let file = Weights::open(&root.join(super::HIFT), "causal_hift")?;
         let limit = file.scalar("causal_hift.audio_limit")?;
         if !(0. < limit && limit <= 1.) { return Err("invalid HiFT audio limit".into()); }
         let mut mix = [0.; BINS];
@@ -683,12 +683,12 @@ impl HiFt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // Narrow deterministic filters exercise the pitch preview, source STFT,
     // strided and dilated histories, reflected upsample and overlap-add.
-    fn miniature() -> HiFt {
+    pub(in super::super) fn miniature() -> HiFt {
         let mut data = vec![0.];
         let mut end = HISTORY;
         let mut layers = Vec::new();

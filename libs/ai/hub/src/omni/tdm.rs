@@ -105,8 +105,8 @@ impl Framer {
         // The last partial pool may not cover enough silence for a decision.
         // Confirm that endpoint once at the minimum unit duration. Resumed
         // speech cancels the confirmation and runs at the normal cadence.
-        if self.adaptive && self.used >= SECOND / 4 && self.used <= SECOND {
-            if self.voiced && self.quiet >= 8 * BLOCK {
+        if self.adaptive && self.used >= 10 * BLOCK && self.used <= SECOND {
+            if self.voiced && self.quiet >= 7 * BLOCK {
                 self.voiced = false;
                 self.confirm_tail = true;
                 return true;
@@ -153,7 +153,7 @@ pub(super) struct Native {
 impl Native {
     pub fn load(config: &OmniVoiceConfig) -> Result<Self> {
         let session = LlamaSession::load(&config.thinker, LlamaSessionConfig {
-            max_context: Some(CONTEXT as u32), ..Default::default()
+            max_context: Some(CONTEXT as u32), prefill_batch_size: 256, ..Default::default()
         }).map_err(|e| e.to_string())?;
         let vocab = session.vocab();
         if vocab.len() != 248168 || vocab.piece(AUDIO) != Some("<|audio|>") ||
@@ -224,14 +224,20 @@ impl Thinker for Native {
     }
 
     fn feed(&mut self, ids: &[i32], audio: bool, hidden: Option<&mut [f32; HIDDEN_WIDTH]>) -> Result<()> {
-        let start = self.position();
-        self.logits = if audio || hidden.is_some() {
+        if audio || hidden.is_some() {
             let rows = if audio { self.audio.as_slice() } else { &[] };
-            self.session.prefill_slot_audio_embeddings(0, 0, 0, start, ids, rows, hidden.map(|h| &mut h[..]))
+            self.logits = self.session.prefill_slot_audio_embeddings(0, 0, 0, self.ids.len(), ids, rows, hidden.map(|h| &mut h[..]))
+                .map_err(|e| e.to_string())?;
+            self.ids.extend_from_slice(ids);
         } else {
-            self.session.prefill_slot_chunk(0, 0, 0, start, ids)
-        }.map_err(|e| e.to_string())?;
-        self.ids.extend_from_slice(ids);
+            // A tool schema can span many batches. Stay within the reserved
+            // graph size so growing a graph cannot discard the slot's KV.
+            for batch in ids.chunks(self.session.config().prefill_batch_size) {
+                self.logits = self.session.prefill_slot_chunk(0, 0, 0, self.ids.len(), batch)
+                    .map_err(|e| e.to_string())?;
+                self.ids.extend_from_slice(batch);
+            }
+        }
         if ids.first() == Some(&TURN_END) { self.decoder = self.session.vocab().text_decoder(); }
         Ok(())
     }
@@ -269,6 +275,7 @@ pub(super) trait Sink {
     fn cancelled(&self) -> bool;
     fn event(&mut self, event: OmniEvent);
     fn spoken(&mut self, id: i32, hidden: &[f32; HIDDEN_WIDTH], text: &str) -> Result<()>;
+    fn flush_chunk(&mut self) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
 }
 
@@ -461,6 +468,7 @@ impl Duplex {
                 self.turn.push(id);
                 sink.spoken(id, &hidden, &piece)?;
             }
+            if self.spoken { sink.flush_chunk()?; }
             suffix[n] = SLOT_END;
         } else {
             suffix[n] = LISTEN;
@@ -631,6 +639,7 @@ mod tests {
     struct Capture {
         events: Vec<OmniEvent>,
         words: Vec<i32>,
+        chunks: Vec<usize>,
         finished: usize,
     }
 
@@ -643,6 +652,7 @@ mod tests {
             self.words.push(id);
             Ok(())
         }
+        fn flush_chunk(&mut self) -> Result<()> { self.chunks.push(self.words.len()); Ok(()) }
         fn finish(&mut self) -> Result<()> { self.finished += 1; Ok(()) }
     }
 
@@ -690,6 +700,7 @@ mod tests {
         state.unit(&mut model, &pcm, &mut sink).unwrap();
         assert!(model.script.is_empty() && model.ids.ends_with(&[BUDGET, ACTION_END, UNIT_END]));
         assert!(sink.events.is_empty() && state.spoken);
+        assert_eq!(sink.chunks, [1]);
         assert_eq!(state.payload.len(), 24);
         model.script.extend([LISTEN, 5, SLOT_END, CALL_END, EOS, LISTEN]);
         state.unit(&mut model, &pcm, &mut sink).unwrap();
@@ -711,6 +722,7 @@ mod tests {
         assert!(model.ids.windows(wire.len()).any(|w| w == wire));
         assert!(model.script.is_empty());
         assert_eq!(sink.words, [4, 5, 6]);
+        assert_eq!(sink.chunks, [1, 2]);
         assert_eq!(sink.finished, 1);
         assert_eq!(sink.events.len(), 1);
         assert!(!state.spoken);
@@ -754,6 +766,7 @@ mod tests {
         model.script.push_back(LISTEN);
         state.unit(&mut model, &pcm, &mut sink).unwrap();
         assert_eq!(sink.words, [7; SPOKEN_LIMIT]);
+        assert_eq!(sink.chunks, [SPOKEN_LIMIT]);
         assert!(model.ids.ends_with(&[7, SLOT_END, SPOKEN_END, ACTION, NONE, ACTION_END, UNIT_END]));
         model.script.extend([LISTEN, PAD, LISTEN]);
         state.unit(&mut model, &pcm, &mut sink).unwrap();
@@ -781,7 +794,7 @@ mod tests {
         let mut sink = Capture::default();
         for _ in 0..20 {
             model.script.extend([LISTEN, NONE, LISTEN]);
-            state.unit(&mut model, &[0.; 13 * BLOCK], &mut sink).unwrap();
+            state.unit(&mut model, &[0.; 10 * BLOCK], &mut sink).unwrap();
         }
         assert!(matches!(sink.events.last(), Some(OmniEvent::SilentWindowEvicted)));
         assert_eq!(model.restores, 1);
@@ -806,13 +819,13 @@ mod tests {
                 frames.input().fill(0.);
                 if frames.advance() { break }
             }
-            assert_eq!(frames.samples().len(), if adaptive { 13 * BLOCK } else { SECOND });
+            assert_eq!(frames.samples().len(), if adaptive { 10 * BLOCK } else { SECOND });
             frames.begin(false);
             loop {
                 frames.input().fill(0.);
                 if frames.advance() { break }
             }
-            assert_eq!(frames.samples().len(), if adaptive { 13 * BLOCK } else { SECOND });
+            assert_eq!(frames.samples().len(), if adaptive { 10 * BLOCK } else { SECOND });
             frames.begin(false);
             loop {
                 frames.input().fill(0.);
@@ -824,7 +837,7 @@ mod tests {
                 frames.input().fill(if i < 20 { 0.1 } else { 0. });
                 if frames.advance() { break }
             }
-            assert_eq!(frames.samples().len(), if adaptive { 28 * BLOCK } else { SECOND });
+            assert_eq!(frames.samples().len(), if adaptive { 27 * BLOCK } else { SECOND });
         }
     }
 

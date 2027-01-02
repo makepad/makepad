@@ -70,6 +70,8 @@ pub enum OmniEvent {
 pub trait OmniVoiceOutput {
     fn token(&mut self, id: i32, hidden: &[f32; HIDDEN_WIDTH], text: &str,
         pcm: &mut dyn FnMut(&[f32])) -> Result<(), String>;
+    /// Render a completed spoken slot without ending the current turn.
+    fn flush_chunk(&mut self, _pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> { Ok(()) }
     fn finish(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String>;
     fn cancel(&mut self);
 }
@@ -79,6 +81,7 @@ pub trait OmniVoiceOutput {
 pub trait NativeToken2Wav {
     fn push_token(&mut self, token_id: i32, hidden_state: &[f32; HIDDEN_WIDTH],
         pcm: &mut dyn FnMut(&[f32])) -> Result<(), String>;
+    fn flush_chunk(&mut self, _pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> { Ok(()) }
     fn flush(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String>;
     fn reset(&mut self);
 }
@@ -87,6 +90,9 @@ impl<T: NativeToken2Wav> OmniVoiceOutput for T {
     fn token(&mut self, id: i32, hidden: &[f32; HIDDEN_WIDTH], _: &str,
         pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
         self.push_token(id, hidden, pcm)
+    }
+    fn flush_chunk(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+        NativeToken2Wav::flush_chunk(self, pcm)
     }
     fn finish(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
         self.flush(pcm)
@@ -114,6 +120,11 @@ mod native {
         fn push_token(&mut self, id: i32, hidden: &[f32; HIDDEN_WIDTH],
             pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
             self.push_spoken_token(id as u32, hidden)?;
+            drain(self, pcm)
+        }
+
+        fn flush_chunk(&mut self, pcm: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+            Token2WavPipeline::flush_chunk(self);
             drain(self, pcm)
         }
 

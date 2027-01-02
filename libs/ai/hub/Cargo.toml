@@ -18,7 +18,7 @@ ai-common = ["dep:makepad-ai-common"]
 # voice. Apps depend on the hub with defaults off and name what
 # they use; the standalone service (apps/ai-hub) lists every backend in its
 # own default feature set.
-default = ["server", "localai", "stt", "kernel", "omni"]
+default = ["server", "localai", "stt", "kernel", "omni-token2wav"]
 # Resident MiniCPM-o FcDuplex with Kokoro output and the realtime audio transport.
 omni = ["llm", "speech", "tts", "makepad-ai-speech/whisper"]
 omni-token2wav = ["omni"]

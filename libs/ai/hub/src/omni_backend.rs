@@ -157,7 +157,7 @@ impl OmniBackend {
     pub(crate) fn new(model: &str) -> Self {
         Self {
             model_id: model.to_owned(), paths: None, session: None, voice: String::new(),
-            prompt: String::new(), input: Capture::default(), events: Vec::with_capacity(64),
+            prompt: String::new(), input: Capture::default(), events: Vec::with_capacity(OmniVoiceSession::POLL_CAPACITY),
         }
     }
 
@@ -176,7 +176,7 @@ impl OmniBackend {
         }
         self.session = None;
         self.voice.clone_from(&config.voice);
-        self.session = Some(OmniVoiceSession::start(config).map_err(AssetAiError::Backend)?);
+        self.session = Some(OmniVoiceSession::preferred(config).map_err(AssetAiError::Backend)?);
         Ok(())
     }
 }
