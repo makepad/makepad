@@ -2309,8 +2309,10 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let units_path = format!("{}/units.json", unit_dir);
     // a script's output is kept per key of its inputs (`script_build_dir`), and `base_dir` holds
     // the claim and what the script declared; a package of a shared workspace (vfs.rs SHARE) keys
-    // its checkout's files by what they hold
-    let shared: Option<SharedContent> = crate::vfs::in_folder(dir).then(Default::default);
+    // its checkout's files by what they hold. Memoize content walks across the repeated `rerun_key`
+    // probes in `place()` (declared vs standing output) for both shared and on-disk checkouts.
+    let is_shared = crate::vfs::in_folder(dir);
+    let content_memo = SharedContent::default();
     let base_dir = root.take(&format!("{}-{:016x}", name, fh));
     let mut out_dir = format!("{}/out", base_dir);
     {
@@ -2416,7 +2418,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         if let Some(e) = std::env::var_os("RELAX_EDITS") {
             cmd.env("RELAX_EDITS", e);
         }
-        if shared.is_some() {
+        if is_shared {
             // a shared workspace's package is a folder of the checkout too: the script's run is
             // told its mount is a checkout's, and starts in that folder, where the script's own
             // children run (they get no mount, progenv.rs; cargo runs a script in its package)
@@ -2466,7 +2468,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
             let marked = |mark: &str| std::path::Path::new(&format!("{}/{}", build_dir, mark)).is_file();
             let keyed = keyed_output(&old, marked(CHECKOUT_MARK), marked(PROGRAM_MARK));
-            let now = rerun_key(&keyed, dir, &env_key, shared.as_ref(), given.as_deref()).unwrap_or_default();
+            let now = rerun_key(&keyed, dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default();
             if now == key { Ok(old) } else { Err(rerun_reason(&key, &now, &std::fs::read_to_string(format!("{}/relax-rerun-env", build_dir)).unwrap_or_default(), &env_key)) }
         }
         _ => Err("no previous output".to_string()),
@@ -2476,7 +2478,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // whether one stands there
     let place = || {
         let (at, standing) = script_build_dir(&base_dir, &std::fs::read_to_string(&declared_path).unwrap_or_default(),
-            &|declared| rerun_key(declared, dir, &env_key, shared.as_ref(), given.as_deref()).unwrap_or_default(), &previous);
+            &|declared| rerun_key(declared, dir, &env_key, Some(&content_memo), given.as_deref()).unwrap_or_default(), &previous);
         let at = root.take(script_dir_leaf(&at));
         // (a prune may have taken it before the root named it)
         let standing = standing.and_then(|old| if std::path::Path::new(&format!("{}/output", at)).is_file() { Ok(old) } else { Err("no previous output".to_string()) });
@@ -2511,7 +2513,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     }, || {
         // A sibling can publish before our first try_lock, for example while
         // we wait for a script slot. Its declarations can change the placement.
-        if let Some(content) = &shared { content.borrow_mut().clear(); }
+        content_memo.borrow_mut().clear();
         (build_dir, standing) = place();
     });
     let why = match standing {
@@ -2566,7 +2568,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                 }
                 return Some((Err(format!("{}: the build script of `{}` ran confined and printed what a confined build script may not:\n  {}", bs.src_path, pname, refused.join("\n  "))), out_dir, origin));
             }
-            let stdout = if shared.is_some() { shared_output(&stdout) } else { stdout };
+            let stdout = if is_shared { shared_output(&stdout) } else { stdout };
             if let Some(given) = &given {
                 say_withheld(pname, &stdout, given);
             }
@@ -2575,7 +2577,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
             }
             // an output that names its checkout stands for that checkout alone (`names_checkout`),
             // one that names the program that ran it for that program alone (`names_program`)
-            let own = shared.is_some() && names_checkout(&stdout, &out_dir);
+            let own = is_shared && names_checkout(&stdout, &out_dir);
             let program = names_program(&stdout, &out_dir, &exe);
             for (named, mark, what) in [(own, CHECKOUT_MARK, crate::vfs::folder_disks().join("\n")), (program, PROGRAM_MARK, exe.to_string_lossy().into_owned())] {
                 let mark = format!("{}/{}", build_dir, mark);
@@ -2585,8 +2587,10 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
                     let _ = std::fs::remove_file(&mark);
                 }
             }
+            // Refresh the content memo after execution in case the script wrote into a watched path.
+            content_memo.borrow_mut().clear();
             let keyed = keyed_output(&stdout, own, program);
-            if let Some(key) = rerun_key(&keyed, dir, &env_key, shared.as_ref(), given.as_deref()) {
+            if let Some(key) = rerun_key(&keyed, dir, &env_key, Some(&content_memo), given.as_deref()) {
                 let _ = std::fs::write(&output_path, &stdout);
                 let _ = std::fs::write(&key_path, key);
                 let _ = std::fs::write(&env_path, &env_key);
@@ -2803,9 +2807,9 @@ fn rerun_key(output: &str, pkg_dir: &str, env_key: &str, shared: Option<&SharedC
     Some(key)
 }
 
-/// What the files of a shared workspace's checkout hold, per (virtual path, package folder), for one
-/// script's rerun keys (`content`).
-type SharedContent = std::cell::RefCell<std::collections::HashMap<(String, bool), u128>>;
+/// Memoized on-disk content hashes for one script probe pass, keyed by
+/// `(normalized path, package folder flag, follow symlinks)`.
+type SharedContent = std::cell::RefCell<std::collections::HashMap<(String, bool, bool), u128>>;
 
 /// What a file holds, or a folder with everything below it (each entry's name and content; 0:
 /// missing). `pkg`: a package's own folder, without its target directories and hidden entries
@@ -2813,7 +2817,7 @@ type SharedContent = std::cell::RefCell<std::collections::HashMap<(String, bool)
 /// them; a folder that is its own ancestor (a link back up) ends there, so a loop ends. Not
 /// `follow`: a link is its target's text (a confined script's, `rerun_key`).
 fn content(p: &std::path::Path, pkg: bool, follow: bool) -> u128 {
-    // (unix: device and inode; elsewhere the canonical path)
+    // (unix: device and inode; elsewhere the canonical path when a link/reparse point is present)
     fn identity(p: &std::path::Path, m: &std::fs::Metadata) -> (u64, u64, String) {
         #[cfg(unix)]
         {
@@ -2827,7 +2831,16 @@ fn content(p: &std::path::Path, pkg: bool, follow: bool) -> u128 {
             (0, 0, std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default())
         }
     }
-    fn walk(p: &std::path::Path, pkg: bool, follow: bool, ancestors: &mut Vec<(u64, u64, String)>) -> u128 {
+    #[cfg(windows)]
+    fn is_reparse_point(p: &std::path::Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        std::fs::symlink_metadata(p).is_ok_and(|sm| sm.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    fn is_reparse_point(_p: &std::path::Path) -> bool { true }
+
+    fn walk(p: &std::path::Path, pkg: bool, follow: bool, depth: u32, ancestors: &mut Vec<(u64, u64, String)>) -> u128 {
         let Ok(m) = (if follow { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) }) else { return 0 };
         let mut h = crate::sip::Sip128::new();
         if m.file_type().is_symlink() {
@@ -2839,36 +2852,71 @@ fn content(p: &std::path::Path, pkg: bool, follow: bool) -> u128 {
             if !m.is_file() { return 0; }
             return crate::vfs::disk_file_identity(p, m.len()).unwrap_or_default();
         }
-        let id = identity(p, &m);
-        h.str("folder");
-        if ancestors.contains(&id) {
-            h.str("ancestor");
-            return h.finish128();
-        }
-        ancestors.push(id);
-        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        names.sort_unstable();
-        for n in names {
-            let name = n.to_string_lossy();
-            if pkg && !script_package_entry(&name) {
-                continue;
+        // On Windows, a normal non-reparse child directory cannot close a symlink/junction cycle,
+        // so skip the expensive `canonicalize` syscall unless this is the root or a reparse point.
+        let track_ancestor = follow && (!cfg!(windows) || depth == 0 || is_reparse_point(p));
+        let pushed = if track_ancestor {
+            let id = identity(p, &m);
+            h.str("folder");
+            if ancestors.contains(&id) {
+                h.str("ancestor");
+                return h.finish128();
             }
-            h.str(&name);
-            h.u128(walk(&p.join(&n), false, follow, ancestors));
+            ancestors.push(id);
+            true
+        } else {
+            h.str("folder");
+            false
+        };
+        let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(p)
+            .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        if pkg {
+            names.retain(|n| script_package_entry(&n.to_string_lossy()));
         }
-        ancestors.pop();
+        let workers = if depth == 0 && names.len() >= 4 { crate::unit_cache::frontend_workers().min(names.len()) } else { 1 };
+        if workers > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<u128>> = (0..names.len()).map(|_| std::sync::Mutex::new(0)).collect();
+            let base_ancestors = ancestors.as_slice();
+            std::thread::scope(|scope| {
+                let (names, next, results) = (&names, &next, &results);
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        let mut local_ancestors = base_ancestors.to_vec();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(n) = names.get(i) else { break };
+                            let v = walk(&p.join(n), false, follow, depth + 1, &mut local_ancestors);
+                            *results[i].lock().unwrap() = v;
+                        }
+                    });
+                }
+            });
+            for (n, cell) in names.iter().zip(results) {
+                h.str(&n.to_string_lossy());
+                h.u128(cell.into_inner().unwrap());
+            }
+        } else {
+            for n in names {
+                h.str(&n.to_string_lossy());
+                h.u128(walk(&p.join(&n), false, follow, depth + 1, ancestors));
+            }
+        }
+        if pushed {
+            ancestors.pop();
+        }
         h.finish128()
     }
-    walk(p, pkg, follow, &mut Vec::new())
+    walk(p, pkg, follow, 0, &mut Vec::new())
 }
 
-/// `path`'s part of a shared workspace's rerun key (vfs.rs SHARE): what the checkout holds there,
-/// not when it was written. The checkouts of one repository have one run dir: a file's time says
-/// which of them was written last. None: no shared workspace, or a path outside its folder mount (a
-/// registry package's, the same folder for every checkout). `follow`: as `content`.
+/// Memoized content lookup for `rerun_key`. Caches both shared-workspace paths and on-disk paths
+/// across the repeated probes within one script check.
 fn shared_content(shared: Option<&SharedContent>, path: &str, pkg: bool, follow: bool) -> Option<u128> {
-    let shared = shared.filter(|_| crate::vfs::in_folder(path))?;
-    let at = (crate::vfs::normalize_path(path), pkg);
+    let shared = shared?;
+    let at = (crate::vfs::normalize_path(path), pkg, follow);
     if let Some(c) = shared.borrow().get(&at) {
         return Some(*c);
     }
@@ -4583,6 +4631,33 @@ mod shared_script_tests {
         // Backslash-separated paths must also parse cleanly on every platform.
         assert_eq!(script_dir_leaf(r"D:\cache\build\s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
         assert_eq!(script_dir_leaf("/tmp/cache/build/s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn parallel_content_walk_detects_edits_and_memoizes() {
+        let base = scratch("par-content");
+        let crates = base.join("crates");
+        for i in 0..8 {
+            let d = crates.join(format!("c{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("lib.rs"), format!("pub fn f{i}() -> u32 {{ {i} }}\n")).unwrap();
+        }
+        let h1 = content(&crates, false, true);
+        let h2 = content(&crates, false, true);
+        assert_eq!(h1, h2, "parallel folder content hash must be deterministic");
+        let memo = SharedContent::default();
+        let out = "cargo:rerun-if-changed=crates\n";
+        let base_str = base.to_string_lossy().into_owned();
+        let k1 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        assert_eq!(memo.borrow().len(), 1, "on-disk rerun_key caches content in memo");
+        let k2 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        assert_eq!(k1, k2);
+        // Same-length byte edit must change the content hash once memo is cleared.
+        std::fs::write(crates.join("c3/lib.rs"), "pub fn f3() -> u32 { 9 }\n").unwrap();
+        memo.borrow_mut().clear();
+        let k3 = rerun_key(out, &base_str, "env", Some(&memo), None).unwrap();
+        assert_ne!(k1, k3, "same-length edit inside parallelized folder must invalidate rerun_key");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
