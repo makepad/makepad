@@ -483,14 +483,15 @@ fn tier_verdict_golden_bytes_and_flags() {
     bad[2] |= 0x20;
     assert_eq!(TierVerdict::decode(&mut WireReader::new(&bad)), Err(WireError::Reserved { field: "tier flags" }));
     let mut bad = b.clone();
-    bad[0] = 5;
-    assert_eq!(TierVerdict::decode(&mut WireReader::new(&bad)), Err(WireError::UnknownTag { field: "tier", tag: 5 }));
+    bad[0] = 6;
+    assert_eq!(TierVerdict::decode(&mut WireReader::new(&bad)), Err(WireError::UnknownTag { field: "tier", tag: 6 }));
     let mut bad = b.clone();
     bad[1] = 4;
     assert_eq!(TierVerdict::decode(&mut WireReader::new(&bad)), Err(WireError::UnknownTag { field: "lowering mode", tag: 4 }));
-    for r in 0..5 {
-        assert_eq!(TierRank::from_u8(r).unwrap() as u8, r);
-    }
+    // stored bytes are for ever: O3Full took the one after O3Pgo's, though it ranks below it
+    assert_eq!(TierRank::ALL.map(TierRank::to_u8), [0, 1, 2, 3, 5, 4]);
+    assert!(TierRank::ALL.iter().all(|&r| TierRank::from_u8(r.to_u8()) == Ok(r)));
+    assert!(TierRank::ALL.is_sorted());
 }
 
 #[test]
@@ -509,16 +510,15 @@ fn tier_verdict_combinations_are_checked() {
     // decode refuses the same combinations
     let mut b = Vec::new();
     verdict(TierRank::O3Pgo, true, false).encode(&mut b).unwrap();
-    b[0] = TierRank::O3Baseline as u8;
+    b[0] = TierRank::O3Baseline.to_u8();
     assert_eq!(TierVerdict::decode(&mut WireReader::new(&b)), Err(WireError::Invalid { field: "tier profile" }));
 }
 
 #[test]
 fn tier_preference_matrix() {
     use TierRank::*;
-    let ranks = [InternalBase, O1, O2, O3Baseline, O3Pgo];
     let mut all = Vec::new();
-    for rank in ranks {
+    for rank in TierRank::ALL {
         for verified in [false, true] {
             for provisional in [false, true] {
                 all.push(verdict(rank, verified, provisional));
@@ -552,6 +552,8 @@ fn tier_preference_matrix() {
     assert!(!verdict(O3Pgo, false, false).better_than(&verdict(O1, true, false)));
     // tier, then completeness: provisional O2 over complete O1, complete O2 over provisional O2
     assert!(verdict(O3Baseline, true, false).better_than(&verdict(O2, true, false)));
+    assert!(verdict(O3Full, true, false).better_than(&verdict(O3Baseline, true, false)));
+    assert!(verdict(O3Pgo, true, false).better_than(&verdict(O3Full, true, false)));
     assert!(verdict(O2, true, true).better_than(&verdict(O1, true, false)));
     assert!(verdict(O2, true, false).better_than(&verdict(O2, true, true)));
     assert!(verdict(InternalBase, true, false).better_than(&verdict(InternalBase, true, true)));
@@ -690,8 +692,11 @@ fn compare_publish_reference_behaviour() {
 mod body_contract {
     use crate::record::tests::{a64_record, d, ro_record, A64_CODE, DIAG};
     use crate::record::*;
-    use crate::{Digest32, NeverCancel, TierRank, TierVerdict, WireError, WireReader};
-    use alloc::vec::Vec;
+    use crate::frame::PackLayout;
+    use crate::lines::FunctionLines;
+    use crate::v3::{LineRow, Lines, Site};
+    use crate::{Digest32, FileId16, FrameLocator, NeverCancel, TierRank, TierVerdict, WireError, WireReader};
+    use alloc::{string::String, vec::Vec};
 
     fn sha(bytes: &[u8]) -> Digest32 {
         crate::index::sha256(bytes, &NeverCancel).unwrap()
@@ -780,84 +785,162 @@ mod body_contract {
         assert!(rec.validate_for(TargetArch::X86_64, ABI_X64_AVX, 7, epoch).is_err());
     }
 
-    const HERE: SourceLocation<'static> = SourceLocation { pc: 0, path: "src/lib.rs", byte: 257, line: 4, column: 8, inline: None };
-    const SITE: InlineSite<'static> = InlineSite { end: 12, name: FnName("lib::leaf") };
+    /// `leaf` inlined twice into the record's function: once directly, once through `mid`.
+    fn lines(shift: u32) -> FunctionLines {
+        let site = |parent, function, line| Site { parent, function, file: 1, line: line + shift, column: 4 };
+        let row = |pc, site, file, line| LineRow { pc, site, file, line: line + shift, column: 8 };
+        FunctionLines { strings: ["src/leaf.rs", "src/lib.rs", "lib::leaf", "lib::mid"].map(Into::into).into(), lines: Lines {
+            sites: alloc::vec![site(0, 2, 10), site(0, 3, 11), site(2, 2, 20)],
+            rows: alloc::vec![row(0, 0, 1, 9), row(4, 1, 0, 3), row(8, 3, 0, 3), row(16, 0, 1, 12)] } }
+    }
 
-    #[test]
-    fn compact_diagnostics_and_installed_proofs_round_trip_and_verify_lazily() {
-        let name = FnName("lib::run::<u8>");
-        let rows = [HERE, SourceLocation { pc: 8, byte: u32::MAX, ..HERE }, SourceLocation { pc: 16, path: "src/run.rs", ..HERE }];
-        let frames = [SourceLocation { inline: Some(SITE), ..HERE },
-            SourceLocation { inline: Some(InlineSite { name, ..SITE }), path: "src/run.rs", ..HERE },
-            SourceLocation { pc: 16, inline: Some(InlineSite { end: 24, ..SITE }), ..HERE }];
-        let proofs = ReloadKind::ALL.map(|kind| ReloadDep { kind, subject: d(4), proof: d(kind as u8) });
-        let (mut n, mut p, mut i, mut r) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        name.encode(&mut n).unwrap();
-        DiagKind::PcSource.encode_sources(&rows, &a64_record(), &mut p).unwrap();
-        DiagKind::InlineFrames.encode_sources(&frames, &a64_record(), &mut i).unwrap();
-        ReloadDeps(Table::new(&proofs)).encode(&mut r).unwrap();
-        let entries = [DiagEntry { kind: DiagKind::FnName, bytes: &n }, DiagEntry { kind: DiagKind::PcSource, bytes: &p },
-            DiagEntry { kind: DiagKind::InlineFrames, bytes: &i }, DiagEntry { kind: DiagKind::ReloadDeps, bytes: &r }];
-        let body = FnRecord { diag: DiagTail::new(&entries), ..a64_record() };
-        let mut rec = StampedFnRecord { body, stamp: stamp() };
-        rec.body.object_id = rec.digest(&sha).unwrap();
-        let mut bytes = Vec::new();
-        rec.encode(&mut bytes).unwrap();
-        let back = StampedFnRecord::decode_verified(&bytes, rec.body.object_id, &sha).unwrap();
-        assert_eq!(back.body.diag_entries().unwrap().collect::<Vec<_>>(), entries);
-        assert_eq!(back.body.reload_deps().unwrap().0.iter().collect::<Vec<_>>(), proofs);
-        assert_eq!(FnName::decode(&n), Ok(name));
-        for (entry, expected) in [(entries[1], rows), (entries[2], frames)] {
-            let mut values = Vec::new();
-            entry.visit_sources(&back.body, |row| values.push(row)).unwrap();
-            assert_eq!(values, expected);
-            let mut again = Vec::new();
-            entry.kind.encode_sources(&values, &back.body, &mut again).unwrap();
-            assert_eq!(again, entry.bytes);
-        }
-        let mut at = bytes.len() - body.diag.wire_len().unwrap() as usize;
-        for entry in entries {
-            let mut bad = bytes.clone();
-            at += DiagEntry::HEAD_LEN;
-            bad[at] ^= 1;
-            let hot = StampedFnRecord::decode_hot(&bad).unwrap();
-            assert!(matches!(hot.body.diag_entries(), Err(WireError::BadChecksum { .. })));
-            assert!(matches!(StampedFnRecord::decode(&bad), Err(WireError::BadChecksum { .. })));
-            assert!(hot.body.reload_deps().is_err());
-            at += entry.bytes.len();
-        }
+    fn with_lines(body: FnRecord<'_>, lines: &FunctionLines) -> StampedFnRecord<'static> {
+        let mut own = Vec::new();
+        FnRecord { diag: DiagTail::EMPTY, ..body }.encode(&mut own).unwrap();
+        let bytes = lines.encode(body.target_arch, body.text_len).unwrap().leak();
+        let body = FnRecord::decode(own.leak()).unwrap();
+        let mut r = StampedFnRecord { body: FnRecord { diag: DiagTail::EMPTY.with_lines(bytes), ..body }, stamp: stamp() };
+        r.body.object_id = r.digest(&sha).unwrap();
+        r
     }
 
     #[test]
-    fn source_entries_refuse_invalid_text_ranges_chains_and_lengths() {
-        let body = a64_record();
-        for bytes in [&[][..], b"a\0b", &[0xff]] {
-            assert!(FnName::decode(bytes).is_err());
-        }
-        let pc = |rows: &[SourceLocation<'_>]| DiagKind::PcSource.encode_sources(rows, &body, &mut Vec::new());
-        assert!(pc(&[HERE, HERE]).is_err());
-        assert!(pc(&[SourceLocation { path: "", ..HERE }]).is_err());
-        assert!(pc(&[SourceLocation { pc: 2, ..HERE }]).is_err());
-        assert!(pc(&[SourceLocation { pc: 24, ..HERE }]).is_err());
-        assert!(pc(&[SourceLocation { line: 0, ..HERE }]).is_err());
-        let row = SourceLocation { inline: Some(SITE), ..HERE };
-        assert!(pc(&[row]).is_err());
-        for next in [HERE, SourceLocation { pc: 8, ..row }, SourceLocation { inline: Some(InlineSite { end: 16, ..SITE }), ..row },
-            SourceLocation { inline: Some(InlineSite { end: 28, ..SITE }), ..row }] {
-            assert!(DiagKind::InlineFrames.encode_sources(&[row, next], &body, &mut Vec::new()).is_err());
-        }
-        for bytes in [&[0][..], &[0x81, 0], &[255, 255, 255, 255, 16], &[1, 0, 0, 1, 1, 1],
-            &[1, 0, 1, 255, 1, 1, 1], &[1, 0, 1, b'x', 1, 1, 1, 0]] {
-            assert!(DiagEntry { kind: DiagKind::PcSource, bytes }.visit_sources(&body, |_| {}).is_err());
-        }
-        for (kind, location) in [(DiagKind::PcSource, HERE), (DiagKind::InlineFrames, row)] {
+    fn a_line_table_travels_with_its_record_and_is_no_part_of_its_identity() {
+        let proofs = ReloadKind::ALL.map(|kind| ReloadDep { kind, subject: d(4), proof: d(kind as u8) });
+        let mut deps = Vec::new();
+        ReloadDeps(Table::new(&proofs)).encode(&mut deps).unwrap();
+        let entries = [DiagEntry { kind: DiagKind::FnName, bytes: b"lib::run::<u8>" }, DiagEntry { kind: DiagKind::ReloadDeps, bytes: &deps }];
+        for entries in [&entries[..], &[]] {
+            let table = lines(0).encode(TargetArch::Aarch64, 24).unwrap();
+            let mut bare = StampedFnRecord { body: FnRecord { diag: DiagTail::new(entries), ..a64_record() }, stamp: stamp() };
+            bare.body.object_id = bare.digest(&sha).unwrap();
+            let rec = StampedFnRecord { body: FnRecord { diag: bare.body.diag.with_lines(&table), ..bare.body }, ..bare };
+            assert_eq!((rec.digest(&sha), rec.body_digest(&sha)), (bare.digest(&sha), bare.body_digest(&sha)));
+            assert_eq!(rec.without_lines(), bare);
             let mut bytes = Vec::new();
-            kind.encode_sources(&[location], &body, &mut bytes).unwrap();
-            for n in 0..bytes.len() {
-                assert!(DiagEntry { kind, bytes: &bytes[..n] }.visit_sources(&body, |_| {}).is_err());
+            rec.encode(&mut bytes).unwrap();
+            assert_eq!(rec.encoded_len(), Ok(bytes.len() as u64));
+            let back = StampedFnRecord::decode_verified(&bytes, bare.body.object_id, &sha).unwrap();
+            assert_eq!((back, back.without_lines()), (rec, bare));
+            assert_eq!(back.body.diag.lines(), table);
+            assert_eq!(back.body.diag_entries().unwrap().count(), entries.len() + 1);
+            assert_eq!(back.body.reload_deps().is_ok(), !entries.is_empty());
+            let mut stored = Vec::new();
+            back.without_lines().encode(&mut stored).unwrap();
+            let mut plain = Vec::new();
+            bare.encode(&mut plain).unwrap();
+            assert_eq!(stored, plain);
+            // The checksum covers the table, the identity everything else.
+            for at in 0..bytes.len() {
+                let mut bad = bytes.clone();
+                bad[at] ^= 1;
+                assert!(StampedFnRecord::decode(&bad).is_err() || StampedFnRecord::decode_verified(&bad, bare.body.object_id, &sha).is_err(), "byte {at}");
             }
-            let entry = [DiagEntry { kind, bytes: &bytes }];
-            assert!(DataRecord { diag: DiagTail::new(&entry), ..ro_record() }.validate().is_err());
+        }
+        let table = lines(0).encode(TargetArch::Aarch64, 24).unwrap();
+        assert!(DataRecord { diag: DiagTail::EMPTY.with_lines(&table), ..ro_record() }.validate().is_err());
+        assert!(FnRecord { diag: DiagTail::new(&[DiagEntry { kind: DiagKind::Lines, bytes: &table }]), ..a64_record() }.validate().is_err());
+    }
+
+    #[test]
+    fn line_tables_have_one_encoding_and_refuse_what_is_not_one() {
+        let table = lines(0);
+        let bytes = table.encode(TargetArch::Aarch64, 24).unwrap();
+        let back = FunctionLines::decode(&bytes, TargetArch::Aarch64, 24).unwrap();
+        assert_eq!(back.encode(TargetArch::Aarch64, 24).unwrap(), bytes);
+        let frames = |t: &FunctionLines, pc| t.resolve(pc).map(|f| (f.function.map(String::from), String::from(f.file), f.line)).collect::<Vec<_>>();
+        for pc in 0..24 { assert_eq!(frames(&back, pc), frames(&table, pc)); }
+        let leaf = |line| (Some("lib::leaf".into()), "src/leaf.rs".into(), line);
+        let lib = |name: Option<&str>, line| (name.map(Into::into), "src/lib.rs".into(), line);
+        assert_eq!(frames(&back, 4), [leaf(3), lib(None, 10)]);
+        assert_eq!(frames(&back, 15), [leaf(3), lib(Some("lib::mid"), 20), lib(None, 11)]);
+        assert_eq!(frames(&back, 16), [lib(None, 12)]);
+        // Unused strings and rows without news leave no trace.
+        let mut padded = table.clone();
+        padded.strings.push("src/unused.rs".into());
+        padded.lines.rows.push(LineRow { pc: 20, ..table.lines.rows[3] });
+        assert_eq!(padded.encode(TargetArch::Aarch64, 24).unwrap(), bytes);
+        assert_eq!(FunctionLines::default().encode(TargetArch::Aarch64, 24).unwrap(), []);
+        assert!(FunctionLines::decode(&[], TargetArch::Aarch64, 24).unwrap().resolve(0).next().is_none());
+        for n in 1..bytes.len() { assert!(FunctionLines::decode(&bytes[..n], TargetArch::Aarch64, 24).is_err()); }
+        for (at, bad) in [(0, LineRow { pc: 2, ..table.lines.rows[0] }), (3, LineRow { pc: 24, ..table.lines.rows[3] }),
+            (0, LineRow { line: 0, ..table.lines.rows[0] }), (0, LineRow { file: 4, ..table.lines.rows[0] }), (1, LineRow { site: 4, ..table.lines.rows[1] })] {
+            let mut t = table.clone();
+            t.lines.rows[at] = bad;
+            assert!(t.encode(TargetArch::Aarch64, 24).is_err());
+        }
+        for name in ["", "a\0b"] {
+            let mut t = table.clone();
+            t.strings[2] = name.into();
+            assert!(t.encode(TargetArch::Aarch64, 24).is_err());
+        }
+    }
+
+    /// Records keep no line table in their frames; each function finds its own in LINES, one that
+    /// shares another's code included.
+    #[test]
+    fn a_pack_keeps_the_line_tables_of_its_functions_and_of_those_that_share_them() {
+        use crate::frame::{check_pack, EncodedFunction, PackBuilder, PackDirectory, PackSection};
+        let own = with_lines(a64_record(), &lines(0));
+        let other = with_lines(FnRecord { frame_size: 64, ..a64_record() }, &lines(100));
+        let bare = with_lines(FnRecord { frame_size: 80, ..a64_record() }, &FunctionLines::default());
+        // Three functions with the code of the first: other lines, the same lines, none.
+        let twins = [lines(7), lines(0), FunctionLines::default()].map(|l| l.encode(TargetArch::Aarch64, 24).unwrap());
+        let mut encoded = Vec::new();
+        other.encode(&mut encoded).unwrap();
+        let data = Record::Data(ro_record());
+        for optimal in [false, true] {
+            let mut b = PackBuilder::new(4096).unwrap();
+            if optimal { b = b.optimal(); }
+            b.push(&data).unwrap();
+            let row = b.push_stamped(&own).unwrap();
+            assert_eq!(row.len, own.without_lines().encoded_len().unwrap());
+            for (i, lines) in twins.iter().enumerate() { b.share_lines(&own.body, d(0xa0 + i as u8), lines).unwrap(); }
+            let encoded = EncodedFunction::decode(&encoded).unwrap();
+            assert_eq!(b.push_encoded(&encoded).unwrap().len, encoded.stored_len().unwrap());
+            b.push_stamped(&bare).unwrap();
+            let file = b.finish(&sha).unwrap();
+            let head = &file[..PackLayout::HEAD_LEN];
+            let layout = PackLayout::parse(head, file.len() as u64).unwrap();
+            let (from, to) = layout.tables_range();
+            let dir = PackDirectory::open(&layout, file[from as usize..to as usize].to_vec(), &sha).unwrap();
+            let f = dir.tables().frame(0).unwrap();
+            let mut raw = alloc::vec![0; f.raw_len as usize];
+            dir.tables().decode_frame(0, &file[f.stored_off as usize..f.stored_end().unwrap() as usize], &sha, &mut raw).unwrap();
+            assert!(!raw.windows(7).any(|w| w == b"src/lib"), "no path in the frames");
+            let section = &file[layout.row(PackSection::Lines).offset as usize..];
+            let packed = layout.lines(section, &sha).unwrap();
+            let read = |record, id| packed.function(record, &id, TargetArch::Aarch64, 24).unwrap().encode(TargetArch::Aarch64, 24).unwrap();
+            assert_eq!(read(1, own.body.object_id), own.body.diag.lines());
+            for (i, lines) in twins.iter().enumerate() { assert_eq!(read(1, d(0xa0 + i as u8)), *lines, "sharer {i}"); }
+            assert_eq!(read(2, other.body.object_id), other.body.diag.lines());
+            assert!(read(0, d(1)).is_empty() && read(3, bare.body.object_id).is_empty() && read(9, d(1)).is_empty());
+            let mut at = 0;
+            for (i, r) in dir.tables().records().enumerate() {
+                let loc = FrameLocator { pack_id: FileId16([1; 16]), frame_id: 0, raw_offset: at, raw_len: r.len };
+                assert_eq!(dir.ordinal(&loc), Ok(i as u64));
+                at += r.len;
+            }
+            // Damage there is seen by who reads it, and by nobody else.
+            let mut bad = file.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(PackLayout::parse(&bad[..PackLayout::HEAD_LEN], bad.len() as u64), Ok(layout));
+            assert!(layout.lines(&bad[layout.row(PackSection::Lines).offset as usize..], &sha).is_err());
+            assert!(PackDirectory::open(&layout, bad[from as usize..to as usize].to_vec(), &sha).is_ok());
+        }
+        // Plain records, whose digest leaves the table out too, check whole.
+        let mut plain = own.body;
+        plain.object_id = plain.digest(&sha).unwrap();
+        assert_eq!(plain.object_id, plain.without_lines().digest(&sha).unwrap());
+        let mut b = PackBuilder::new(97).unwrap();
+        b.push(&Record::Fn(plain)).unwrap();
+        b.push(&data).unwrap();
+        let file = b.finish(&sha).unwrap();
+        check_pack(&file, &sha).unwrap();
+        for at in PackLayout::HEAD_LEN..file.len() {
+            let mut bad = file.clone();
+            bad[at] ^= 4;
+            assert!(check_pack(&bad, &sha).is_err(), "byte {at}");
         }
     }
 

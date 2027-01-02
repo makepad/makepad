@@ -47,7 +47,9 @@ impl TypeFlags {
         | Self::HAS_TY_BOUND.0 | Self::HAS_TY_PLACEHOLDER.0 | Self::HAS_RE_BOUND.0 | Self::HAS_RE_PLACEHOLDER.0
         | Self::HAS_RE_PARAM.0 | Self::HAS_RE_INFER.0 | Self::HAS_RE_ERROR.0 | Self::HAS_RE_ERASED.0 | Self::HAS_FREE_REGIONS.0;
 
+    #[inline]
     pub fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+    #[inline]
     pub fn intersects(self, other: Self) -> bool { self.0 & other.0 != 0 }
     pub fn bits(self) -> u32 { self.0 }
 }
@@ -57,11 +59,17 @@ impl std::ops::BitOr for TypeFlags {
     fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
 }
 
+/// What an interned type's entry records of its kind: one walk over the kind's children.
 #[derive(Default)]
-struct Computation {
-    flags: u32,
+pub(super) struct Computation {
+    pub(super) flags: u32,
     outer: DebruijnIndex,
+    /// The deepest child's nesting depth.
+    depth: u32,
 }
+
+/// The children's low flags a trait object or a closure takes over: not the projections inside.
+const F_OBJECT: u32 = !(F_ASSOC | F_STUCK);
 
 impl Computation {
     fn add(&mut self, flags: u32, outer: DebruijnIndex, binders: u32) {
@@ -69,8 +77,27 @@ impl Computation {
         self.outer = self.outer.max(outer.saturating_sub(binders));
     }
 
-    fn ty(&mut self, tys: &Types, ty: TyId, binders: u32) {
-        self.add(tys.fl(ty) & !0xff, tys.outer_exclusive_binder(ty), binders);
+    /// A child type, of whose flags `keep` count.
+    #[inline]
+    fn ty(&mut self, tys: &Types, ty: TyId, binders: u32, keep: u32) {
+        let m = tys.meta_of(ty);
+        self.depth = self.depth.max((m >> META_DEPTH_SHIFT) & META_DEPTH_MAX);
+        let outer = m >> META_BINDER_SHIFT;
+        let outer = if outer < BINDER_SAT { outer } else { tys.outer_exclusive_binder(ty) };
+        self.add(m & META_FLAGS & keep, outer, binders);
+    }
+
+    fn list(&mut self, tys: &Types, v: TyList, binders: u32, keep: u32) {
+        for &t in tys.list(v) { self.ty(tys, t, binders, keep); }
+    }
+
+    /// The entry's nesting depth: 1 + the deepest child's.
+    fn depth(&self) -> u16 {
+        (self.depth as u16).saturating_add(1)
+    }
+
+    pub(super) fn meta(&self) -> u32 {
+        meta(self.flags, self.depth(), self.outer)
     }
 
     fn region(&mut self, tys: &Types, r: RegionId, binders: u32) {
@@ -100,16 +127,15 @@ impl Computation {
                 self.flags |= F_PROJ | F::HAS_ALIAS.0;
                 for arg in tys.list(alias.args) {
                     match *arg {
-                        GenericArg::Type(t) => { self.flags |= tys.fl(t); self.ty(tys, t, binders); }
+                        GenericArg::Type(t) => self.ty(tys, t, binders, !0),
                         GenericArg::Const(ct) => self.ct(tys, ct, binders),
                         GenericArg::Lifetime(r) => self.region(tys, r, binders),
                     }
                 }
             }
             ConstKind::Value(value) => {
-                self.flags |= tys.fl(value.ty);
-                self.ty(tys, value.ty, binders);
-                if let Some(branches) = value.valtree.try_to_branch() {
+                self.ty(tys, value.ty, binders, !0);
+                if let Some(branches) = value.valtree.try_to_branch(tys) {
                     for &ct in branches { self.ct(tys, ct, binders); }
                 }
             }
@@ -149,7 +175,7 @@ impl Types {
             },
             ConstKind::Value(value) => {
                 depth = self.depth(value.ty) as u16;
-                if let Some(branches) = value.valtree.try_to_branch() {
+                if let Some(branches) = value.valtree.try_to_branch(self) {
                     for &ct in branches { depth = depth.max(self.const_depth(ct)); }
                 }
             }
@@ -158,6 +184,7 @@ impl Types {
         depth.saturating_add(1)
     }
 
+    #[inline]
     pub fn flags(&self, t: TyId) -> TypeFlags { TypeFlags(self.fl(t)) }
     /// rustc_type_ir visit.rs `is_global`: no HAS_FREE_LOCAL_NAMES (type/const params,
     /// inference variables, placeholders, erased regions and free regions other than `'static`:
@@ -184,9 +211,10 @@ impl Types {
 
     /// One past the greatest escaping de Bruijn index, or zero when all bound
     /// variables are captured internally. Even an empty FnPtr/dyn binder counts.
+    #[inline]
     pub fn outer_exclusive_binder(&self, t: TyId) -> DebruijnIndex {
-        let b = self.entry(t).meta >> META_BINDER_SHIFT;
-        if b < BINDER_SAT { b } else { self.binder_flags_of(self.kind(t)).1 }
+        let b = self.meta_of(t) >> META_BINDER_SHIFT;
+        if b < BINDER_SAT { b } else { self.shape_of(self.kind(t)).outer }
     }
 
     pub fn has_vars_bound_at_or_above(&self, t: TyId, depth: DebruijnIndex) -> bool {
@@ -201,39 +229,60 @@ impl Types {
         self.flags(t).intersects(TypeFlags::HAS_PLACEHOLDER)
     }
 
-    pub(super) fn binder_flags_of(&self, k: &TyKind) -> (u32, DebruijnIndex) {
+    /// The flags, escaping binder and depth of a kind, from its children's entries. A flag bit
+    /// is the answer of one predicate's walk (`has_assoc`, `is_concrete`, `subst`'s, ...), each by
+    /// its own rule: they differ on closures and trait objects.
+    pub(super) fn shape_of(&self, k: &TyKind) -> Computation {
         let mut c = Computation::default();
         match k {
-            TyKind::Bound(d, _) => c.add(TypeFlags::HAS_TY_BOUND.0, d.checked_add(1).expect("bound type index overflow"), 0),
-            TyKind::Placeholder(_) => c.flags |= TypeFlags::HAS_TY_PLACEHOLDER.0,
-            TyKind::Tuple(v) => for t in self.list(*v) { c.ty(self, *t, 0); },
+            TyKind::Param(_) => c.flags = F_PARAM | F_NONCONC,
+            TyKind::Error => c.flags = F_ERROR | F_NONCONC,
+            TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) => c.flags = F_INFER | F_NONCONC | TypeFlags::HAS_NON_REGION_INFER.0,
+            TyKind::Bound(d, _) => c.add(TypeFlags::HAS_TY_BOUND.0 | F_NONCONC, d.checked_add(1).expect("bound type index overflow"), 0),
+            TyKind::Placeholder(_) => c.flags = TypeFlags::HAS_TY_PLACEHOLDER.0 | F_NONCONC,
+            TyKind::Tuple(v) => c.list(self, *v, 0, !0),
             TyKind::Array(t, n) => {
-                c.ty(self, *t, 0);
+                c.ty(self, *t, 0, !0);
                 c.ct(self, *n, 0);
+                c.depth = c.depth.max(self.const_depth(*n) as u32);
             }
-            TyKind::Slice(t) | TyKind::Ptr(_, t) => c.ty(self, *t, 0),
-            TyKind::Ref(_, t, r) => { c.ty(self, *t, 0); c.region(self, *r, 0); }
-            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
-                if matches!(k, TyKind::Alias(..)) { c.flags |= TypeFlags::HAS_ALIAS.0; }
-                for t in self.list(*v) { c.ty(self, *t, 0); }
+            TyKind::Slice(t) | TyKind::Ptr(_, t) => c.ty(self, *t, 0, !0),
+            TyKind::Ref(_, t, r) => { c.ty(self, *t, 0, !0); c.region(self, *r, 0); }
+            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) => {
+                c.list(self, *v, 0, !0);
                 c.regions(self, *rs, 0);
             }
+            TyKind::Alias(_, AliasTy { kind, args, regions }) => {
+                c.list(self, *args, 0, !0);
+                c.flags |= TypeFlags::HAS_ALIAS.0 | match kind {
+                    AliasTyKind::Opaque { .. } => F_OPAQUE,
+                    AliasTyKind::Projection { .. } | AliasTyKind::Inherent { .. } | AliasTyKind::Free { .. } =>
+                        F_PROJ | F_ASSOC | if c.flags & F_NONCONC == 0 { F_STUCK } else { 0 },
+                };
+                c.regions(self, *regions, 0);
+            }
             TyKind::FnPtr(ps, r, _, _) => {
-                for t in self.list(*ps) { c.ty(self, *t, 1); }
-                c.ty(self, *r, 1);
+                c.list(self, *ps, 1, !0);
+                c.ty(self, *r, 1, !0);
             }
             TyKind::Dyn(_, v, bs, rs, r, _, _) => {
-                for t in self.list(*v) { c.ty(self, *t, 1); }
-                for (_, t, _) in self.list(*bs) { c.ty(self, *t, 1); }
+                c.list(self, *v, 1, F_OBJECT);
+                for (_, t, _) in self.list(*bs) { c.ty(self, *t, 1, F_OBJECT); }
                 c.regions(self, *rs, 1);
                 c.region(self, *r, 0);
             }
-            TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => for t in [s, u, o, closure_kind_ty] { c.ty(self, *t, 0); },
-            TyKind::Const(ct) => c.ct(self, *ct, 0),
+            TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => {
+                for t in [s, u, closure_kind_ty] { c.ty(self, *t, 0, F_OBJECT); }
+                // of the owner's arguments' own predicates, only `subst` looks
+                c.ty(self, *o, 0, !0xff | F_PARAM);
+            }
+            TyKind::Const(ct) => {
+                c.ct(self, *ct, 0);
+                c.depth = self.const_depth(*ct) as u32;
+            }
             TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) |
-            TyKind::Shape(_) | TyKind::Foreign(_) | TyKind::Never | TyKind::Param(_) | TyKind::Error => {}
-            TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) => c.flags |= TypeFlags::HAS_NON_REGION_INFER.0,
+            TyKind::Shape(_) | TyKind::Foreign(_) | TyKind::Never => {}
         }
-        (c.flags, c.outer)
+        c
     }
 }

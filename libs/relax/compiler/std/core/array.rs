@@ -270,6 +270,7 @@ impl<'a, T, const N: usize> IntoIterator for &'a mut [T; N] {
 impl<T, const N: usize> IntoIterator for [T; N] {
     type Item = T;
     type IntoIter = IntoIter<T, N>;
+    #[inline(always)]
     fn into_iter(self) -> IntoIter<T, N> {
         IntoIter { data: ManuallyDrop::new(self), start: 0, end: N }
     }
@@ -307,6 +308,7 @@ impl<T, const N: usize> IntoIter<T, N> {
 
 impl<T, const N: usize> Iterator for IntoIter<T, N> {
     type Item = T;
+    #[inline(always)]
     fn next(&mut self) -> Option<T> {
         if self.start == self.end {
             None

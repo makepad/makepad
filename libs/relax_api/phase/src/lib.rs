@@ -23,7 +23,8 @@ thread_local! {
 }
 
 /// Set by relax-base's allocator decision: 0 = not read yet, 1 = on, 2 = off.
-/// Until routing is enabled, guards leave the default kept phase alone.
+/// Until routing is enabled, guards leave the default kept phase alone. Stored with release once the
+/// arenas are set up; a guard's acquire load makes them visible to the thread it routes there.
 pub static ROUTING: AtomicU8 = AtomicU8::new(0);
 
 /// Whether this thread's allocations belong to the compiler arena.
@@ -61,7 +62,7 @@ impl Drop for PhaseGuard {
 
 #[inline]
 fn enter(phase: u8) -> PhaseGuard {
-    if ROUTING.load(Ordering::Relaxed) != 1 {
+    if ROUTING.load(Ordering::Acquire) != 1 {
         return PhaseGuard(OFF, PhantomData);
     }
     let prev = PHASE.with(|p| p.replace(phase));

@@ -41,12 +41,12 @@ fn load(f: &mut Func, base: VReg, off: i32) -> Inst {
 fn chain(s: &Shape) -> Func {
     let mut f = Func::new("chain".into(), 0);
     let [a, b0, out] = [(); 3].map(|_| f.vreg(Cls::I));
-    f.params = vec![a, b0, out];
+    f.set_params([a, b0, out]);
     if s.deref.0 > 0 {
-        f.deref.push((a, s.deref.0));
+        f.set_deref(a, s.deref.0);
     }
     if s.deref.1 > 0 {
-        f.deref.push((b0, s.deref.1));
+        f.set_deref(b0, s.deref.1);
     }
     let copy = f.vreg(Cls::I);
     let b = if s.through_copy { copy } else { b0 };
@@ -55,8 +55,7 @@ fn chain(s: &Shape) -> Func {
         f.block();
     }
     let set = |f: &mut Func, k: usize, insts: Vec<Inst>, term: Term| {
-        f.blocks[k].pos = vec![0; insts.len()];
-        f.blocks[k].insts = insts;
+        f.blocks.at_mut(k).set_insts(insts, 0);
         f.blocks[k].term = term;
     };
     let key = |d, base, off| Inst::Load(Mem::Int(8, false), d, base, off);
@@ -75,7 +74,7 @@ fn chain(s: &Shape) -> Func {
     let mut join = vec![Inst::IBinI(IOp::Add, U, d1, out, 8), Inst::IBinI(IOp::Add, U, d2, out, 32)];
     join.extend((s.join)(&mut f, a, b, d1, d2));
     join.push(Inst::Store(Mem::Int(8, false), out, 0, r));
-    set(&mut f, 8, join, Term::Ret(vec![]));
+    set(&mut f, 8, join, Term::Ret0);
     f.verify().unwrap();
     f
 }
@@ -87,7 +86,7 @@ fn branches(f: &Func) -> usize {
 
 /// The offsets the chain's first block loads: more than 0 only when loads moved up into it.
 fn first_loads(f: &Func) -> Vec<i32> {
-    let mut at: Vec<i32> = f.blocks[1].insts.iter().filter_map(|i| if let Inst::Load(_, _, _, o) = i { Some(*o) } else { None }).collect();
+    let mut at: Vec<i32> = f.blocks.insts(1).iter().filter_map(|i| if let Inst::Load(_, _, _, o) = i { Some(*o) } else { None }).collect();
     at.sort();
     at.dedup();
     at
@@ -143,7 +142,7 @@ fn a_key_not_shown_readable_is_not_loaded_early() {
         ("dereferenceable too short", Shape { deref: (24, 16), ..shape() }),
         ("a call after the reads (it may free)", Shape {
             deref: (24, 0),
-            entry: |f, _, b, _| vec![load(f, b, 0), load(f, b, 16), Inst::Call(Callee::Fn(0), vec![], vec![])],
+            entry: |f, _, b, _| vec![load(f, b, 0), load(f, b, 16), f.ops.call(Callee::Fn(0), [], [])],
             ..shape()
         }),
         ("a fence after the reads (another thread may free)", Shape {
@@ -160,7 +159,7 @@ fn a_key_not_shown_readable_is_not_loaded_early() {
         ("read only below", Shape { deref: (24, 0), entry: |f, _, b, _| vec![load(f, b, 0)], ..shape() }),
         ("the join calls before it reads", Shape {
             deref: (24, 0),
-            join: |_, _, b, _, d2| vec![Inst::Call(Callee::Fn(0), vec![], vec![]), Inst::Copy(d2, b, 24)],
+            join: |f, _, b, _, d2| vec![f.ops.call(Callee::Fn(0), [], []), Inst::Copy(d2, b, 24)],
             ..shape()
         }),
         ("the join changes the base before it reads", Shape {
@@ -174,7 +173,7 @@ fn a_key_not_shown_readable_is_not_loaded_early() {
         let f = convert(&s);
         assert!(branches(&f) > 0, "{what}: a branch stays");
         // nothing past the first key of b may be read before its branch
-        let b_early = f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(_, _, base, 16) if *base == f.params[1]));
+        let b_early = f.blocks.insts(1).iter().any(|i| matches!(i, Inst::Load(_, _, base, 16) if *base == f.params[1].vreg));
         assert!(!b_early, "{what}: b's third key is not loaded before the first compare");
     }
 }
@@ -187,13 +186,14 @@ fn only_a_lexicographic_comparison_of_loaded_keys_is_a_chain() {
     for what in ["the first compare with a constant", "the first compare with a parameter", "equalities alone"] {
         let mut f = chain(&readable);
         let a = f.params[0];
-        let Inst::ICmp(c, s, d, x, _) = f.blocks[1].insts[2] else { panic!("the first compare") };
+        let Inst::ICmp(c, s, d, x, _) = f.blocks.insts(1)[2] else { panic!("the first compare") };
         match what {
-            "the first compare with a constant" => f.blocks[1].insts[2] = Inst::ICmpI(c, s, d, x, 7),
-            "the first compare with a parameter" => f.blocks[1].insts[2] = Inst::ICmp(c, s, d, x, a),
+            "the first compare with a constant" => f.blocks.at_mut(1).set(2, Inst::ICmpI(c, s, d, x, 7)),
+            "the first compare with a parameter" => f.blocks.at_mut(1).set(2, Inst::ICmp(c, s, d, x, a.vreg)),
             _ => {
-                for b in &mut f.blocks {
-                    for i in &mut b.insts {
+                for bi in 0..f.blocks.len() {
+                    let mut b = f.blocks.at_mut(bi);
+                    for i in &mut *b.insts_mut() {
                         if let Inst::ICmp(cc, ..) = i {
                             *cc = Cond::Eq;
                         }
@@ -215,16 +215,15 @@ fn a_read_on_one_path_only_proves_nothing() {
     let mut f = chain(&Shape { deref: (24, 0), ..shape() });
     let b = f.params[1];
     let (with, without) = (f.block(), f.block());
-    for (k, insts) in [(with, vec![load(&mut f, b, 0), load(&mut f, b, 16)]), (without, vec![])] {
-        f.blocks[k as usize].pos = vec![0; insts.len()];
-        f.blocks[k as usize].insts = insts;
+    for (k, insts) in [(with, vec![load(&mut f, b.vreg, 0), load(&mut f, b.vreg, 16)]), (without, vec![])] {
+        f.blocks.at_mut(k as usize).set_insts(insts, 0);
         f.blocks[k as usize].term = Term::Jump(1);
     }
-    f.blocks[0].term = Term::Branch(f.params[2], with, without);
+    f.blocks[0].term = Term::Branch(f.params[2].vreg, with, without);
     f.verify().unwrap();
     passes::if_convert(&mut f, true, true);
     f.verify().unwrap();
-    assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(_, _, base, 16) if *base == b)), "b's third key stays behind its branch");
+    assert!(!f.blocks.insts(1).iter().any(|i| matches!(i, Inst::Load(_, _, base, 16) if *base == b.vreg)), "b's third key stays behind its branch");
 }
 
 /// The collapsed code computes the comparison: every order of three small keys, each proof's

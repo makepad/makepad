@@ -539,6 +539,13 @@ fn features_line(name: &str, built: Option<&String>, current: Option<&String>) -
     format!("{name} features: {} -> {}", list(built), list(current))
 }
 
+/// The first feature the loader's build turned on in a program's graph (`Units::unified`) that
+/// changes code the program builds without it: the package, the feature and why.
+pub fn non_additive_unified(unified: &[crate::resolve::Unified]) -> Option<(&crate::resolve::Unified, &str, String)> {
+    unified.iter().flat_map(|u| u.features.iter().map(move |f| (u, f.as_str())))
+        .find_map(|(u, f)| Some((u, f, non_additive_use(&u.dir, f)?)))
+}
+
 /// Whether turning `feature` on in the package at `dir` only adds code: None, or the first use
 /// that changes code which builds without it ("<rel path>:<line>: `<the cfg text>` <why>").
 /// Unreadable or unlexable source is refused too, since its uses cannot be checked.
@@ -974,6 +981,54 @@ fn other_feature() {}
         }
     }
 
+    /// A MakepadOS app that reaches the compiler's crates is built with the image's features.
+    #[test]
+    fn makepados_features_of_the_compilers_crates_are_additive() {
+        for (dir, feature) in [("base", "makepados"), ("lex", "no-avx2")] {
+            let dir = format!("{}/../{dir}", env!("CARGO_MANIFEST_DIR"));
+            assert!(std::path::Path::new(&dir).join("src/lib.rs").is_file());
+            assert_eq!(non_additive_use(&dir, feature), None);
+        }
+    }
+
+    /// AI Hub reaches the compiler's own crates, so its graph gets the most of the resident image's
+    /// features. Both graphs resolve from this checkout as the installer and the system resolve them.
+    #[test]
+    fn the_resident_images_features_only_add_code_to_ai_hub() {
+        use crate::{jit::cache_target::MakepadOsTarget, srchash, unitgraph};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let graph = |sess: &_, dir: &std::path::Path, package: &str, flags: &[&str], unify: &[_]| {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            unitgraph::unit_graph(sess, dir.to_str().unwrap(), package, &flags, false, unify).unwrap_or_else(|e| panic!("{package}: {e}"))
+        };
+        let mut added = 0;
+        for (target, flags) in [
+            (MakepadOsTarget::X86_64, &["--bin", "makepad-relax", "--offline"][..]),
+            (MakepadOsTarget::Arm64Llsc, &["--bin", "makepad-relax", "--offline", "--no-default-features", "--features", "relax,gpu-mali"][..]),
+        ] {
+            let mut session = crate::Session::default();
+            target.configure(&mut session.options);
+            let sess = std::sync::Arc::new(session);
+            let image = unitgraph::load(&graph(&sess, &root.join("os/relax_host"), "makepad-os-relax-host", flags, &[]), false, false).unwrap();
+            let pkgs: Vec<_> = image.crates.iter().zip(&image.pkg).map(|(c, (dir, name, version))| SrcPkg {
+                name: name.clone(), version: version.clone(), dir: dir.clone(), features: c.features.clone(),
+                deps: c.deps.iter().map(|d| d.0).collect(), proc_macro: c.proc_macro,
+            }).collect();
+            // only the features count here: no file is hashed
+            let mut files = pkgs.iter().map(|p| (p.dir.clone(), Vec::new())).collect();
+            // the crates the image provides are the ones it builds the host's shims of
+            let groups: Vec<_> = (0..pkgs.len()).filter(|&i| pkgs[i].name != "relax-api" && pkgs[i].features.iter().any(|f| f == "host-shims"))
+                .map(|i| unify_group(&pkgs[i].name.replace('-', "_"), &srchash::encode_manifest(&srchash::closure_manifest_with(&pkgs, i, &mut files))).unwrap())
+                .collect();
+            let hub = graph(&sess, root, "makepad-app-aihub", &["--bin", "makepad-app-aihub", "--offline"], &groups);
+            assert!(!groups.is_empty(), "{}: the image provides crates", target.tag());
+            added += hub.unified.len();
+            let refused = non_additive_unified(&hub.unified).map(|(u, f, why)| format!("{} `{f}`: {why}", u.name));
+            assert_eq!(refused, None, "{}", target.tag());
+        }
+        assert_ne!(added, 0, "an image turns features on in AI Hub's packages");
+    }
+
     #[test]
     fn a_dependency_only_the_loaders_shims_bring_in_is_no_change() {
         use crate::srchash::closure_manifest;
@@ -1010,28 +1065,31 @@ pub fn unify_groups(only: Option<&str>) -> Vec<crate::resolve::Unify> {
     let groups = GROUPS.get_or_init(|| {
         let reg: Vec<(String, &'static [u8])> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.name.clone(), p.manifest)).collect();
         let _k = crate::zone_alloc::kept();
-        reg.into_iter().filter_map(|(name, manifest)| {
-            // the manifest's (package, path, value) fields (srchash encode_manifest), read in
-            // place: only the packages' feature entries are kept, not every identity file's hash
-            let mut g = crate::resolve::Unify::default();
-            let mut b = manifest;
-            let mut field = || -> Option<&'static str> {
-                let n = usize::try_from(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)).ok()?;
-                let s = std::str::from_utf8(b.get(8..8 + n)?).ok()?;
-                b = &b[8 + n..];
-                Some(s)
-            };
-            while let (Some(package), Some(path), Some(features)) = (field(), field(), field()) {
-                if path != "\0features" || package.starts_with("host:") { continue; }
-                let Some((pname, version)) = package.rsplit_once('@') else { continue };
-                let id = (pname.to_string(), version.to_string());
-                if pname == name { g.root = id.clone(); }
-                g.pkgs.push((id, features.split(", ").filter(|f| !f.is_empty()).map(str::to_string).collect()));
-            }
-            (!g.root.0.is_empty()).then_some(g)
-        }).collect()
+        reg.into_iter().filter_map(|(name, manifest)| unify_group(&name, manifest)).collect()
     });
     groups.iter().filter(|g| only.is_none_or(|o| g.root.0 == o)).cloned().collect()
+}
+
+/// Crate `name`'s closure from its encoded manifest (None: the manifest does not hold the crate).
+fn unify_group(name: &str, manifest: &[u8]) -> Option<crate::resolve::Unify> {
+    // the manifest's (package, path, value) fields (srchash encode_manifest), read in
+    // place: only the packages' feature entries are kept, not every identity file's hash
+    let mut g = crate::resolve::Unify::default();
+    let mut b = manifest;
+    let mut field = || {
+        let n = usize::try_from(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)).ok()?;
+        let s = std::str::from_utf8(b.get(8..8 + n)?).ok()?;
+        b = &b[8 + n..];
+        Some(s)
+    };
+    while let (Some(package), Some(path), Some(features)) = (field(), field(), field()) {
+        if path != "\0features" || package.starts_with("host:") { continue; }
+        let Some((pname, version)) = package.rsplit_once('@') else { continue };
+        let id = (pname.to_string(), version.to_string());
+        if pname == name { g.root = id.clone(); }
+        g.pkgs.push((id, features.split(", ").filter(|f| !f.is_empty()).map(str::to_string).collect()));
+    }
+    (!g.root.0.is_empty()).then_some(g)
 }
 
 type SourceIdentity = (String, u64, &'static [u8]);
@@ -1303,16 +1361,6 @@ fn is_provided(prog: &Program, krate: u32) -> bool {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.name == name)
 }
 
-/// `#[repr(transparent)]` on an ADT (Relax's AdtT records repr(C)/int only; transparent lays
-/// out as its one non-ZST field, which `trusted` checks).
-fn is_transparent(prog: &Program, d: DefId) -> bool {
-    let def = prog.def(d);
-    let f = &prog.files[def.file as usize];
-    f.ast.list(f.ast.item(def.item).attrs).iter().any(|a| {
-        a.toks.hi > a.toks.lo && f.tok_text(a.toks.lo) == "repr" && (a.toks.lo + 1..a.toks.hi).any(|i| f.tok_text(i) == "transparent")
-    })
-}
-
 /// Identity flags follow rustc_middle/src/ty/adt.rs:371; host layout checks remain required.
 /// Is `t` the same bytes on both sides of the boundary (rustc-built crate, Relax-built caller)?
 /// `krate` is the provided crate: pointers to its own types are opaque handles.
@@ -1567,8 +1615,8 @@ fn trusted_options_in(prog: &Program, tcx: &Tcx, krate: u32, t: TyId, depth: u32
                 if adt.variants.iter().all(|v| v.fields.is_empty()) {
                     return true;
                 }
-                // repr(C) / repr(int) data enums: laid out by RFC 2195
-                if adt.repr_c || adt.repr_int.is_some() {
+                // repr(C) / repr(int) data enums: laid out by RFC 2195; repr(transparent): as its field
+                if adt.repr_c || adt.repr_transparent || adt.repr_int.is_some() {
                     return adt.variants.iter().all(fields_ok);
                 }
                 // Option-like over a reference: the null niche (rustc's guaranteed layout)
@@ -1579,7 +1627,6 @@ fn trusted_options_in(prog: &Program, tcx: &Tcx, krate: u32, t: TyId, depth: u32
             }
             // structs, any repr: Relax lays them out as rustc does (layout.rs); each op's entry
             // carries rustc's size/align per slot and a mismatch refuses the binding
-            let _ = is_transparent;
             adt.variants.iter().all(fields_ok)
         }
         _ => false,

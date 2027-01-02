@@ -26,8 +26,8 @@ pub fn report_use_of_moved_or_uninitialized(cx: &DiagCx<'_>, error: &BorrowckErr
     let is_partial_move = moves.iter().any(|site| {
         let move_out = cx.moves.moves[site.moi];
         let moved = &cx.moves.move_paths[move_out.path].place;
-        let is_box_move = cx.body.projs.elems(moved.proj) == [PlaceElem::Deref] && cx.is_box(cx.body.local_decls.ty(moved.local));
-        !is_box_move && used_place != moved && used_place.local == moved.local && cx.body.projs.starts_with(moved.proj, used_place.proj)
+        let is_box_move = cx.body.arena.projs.elems(moved.proj) == [PlaceElem::Deref] && cx.is_box(cx.body.local_decls.ty(moved.local));
+        !is_box_move && used_place != moved && used_place.local == moved.local && cx.body.arena.projs.starts_with(moved.proj, used_place.proj)
     });
     let partial_str = if is_partial_move { "partial " } else { "" };
     let partially_str = if is_partial_move { "partially " } else { "" };
@@ -180,7 +180,7 @@ fn report_use_while_mutably_borrowed(cx: &DiagCx<'_>, location: Location, place:
 /// classify_immutable_section.
 fn classify_immutable_section(cx: &DiagCx<'_>, place: &Place) -> Option<&'static str> {
     let cause = cx.body.basic_blocks.iter().flat_map(|b| &b.statements).filter_map(|s| match &s.kind {
-        StatementKind::FakeRead(cause, p) if p == place => Some(*cause), _ => None,
+        StatementKind::FakeRead(id) if cx.body.arena[*id].place == *place => Some(cx.body.arena[*id].cause), _ => None,
     }).last();
     match cause { Some(FakeReadCause::ForMatchGuard) => Some("match guard"), Some(FakeReadCause::ForIndex) => Some("indexing expression"), _ => None }
 }
@@ -297,9 +297,9 @@ fn describe_place_for_conflicting_borrow(cx: &DiagCx<'_>, first: &Place, second:
     let tys = &cx.tcx.tys;
     // The first union field projection along both places, comparing prefixes.
     let union_field = |place: &Place| -> Option<(usize, Place)> {
-        for (i, elem) in cx.body.projs.elems(place.proj).iter().enumerate() {
+        for (i, elem) in cx.body.arena.projs.elems(place.proj).iter().enumerate() {
             if matches!(elem, PlaceElem::Field(..)) {
-                let base = place.prefix(&cx.body.projs, i);
+                let base = place.prefix(&cx.body.arena.projs, i);
                 if let TyKind::Adt(d, ..) = tys.kind(cx.place_ty(&base)) {
                     if cx.tcx.adts[d].is_union { return Some((i, base)); }
                 }
@@ -308,11 +308,11 @@ fn describe_place_for_conflicting_borrow(cx: &DiagCx<'_>, first: &Place, second:
         None
     };
     if let (Some((i1, b1)), Some((i2, b2))) = (union_field(first), union_field(second)) {
-        if b1 == b2 && cx.body.projs.elems(first.proj).get(i1) != cx.body.projs.elems(second.proj).get(i2) {
+        if b1 == b2 && cx.body.arena.projs.elems(first.proj).get(i1) != cx.body.arena.projs.elems(second.proj).get(i2) {
             let name = |p: &Place, i: usize| {
-                let base = cx.describe_place(&p.prefix(&cx.body.projs, i)).unwrap_or_default();
-                let PlaceElem::Field(f, _) = cx.body.projs.elems(p.proj)[i] else { unreachable!() };
-                let ty = cx.place_ty(&p.prefix(&cx.body.projs, i));
+                let base = cx.describe_place(&p.prefix(&cx.body.arena.projs, i)).unwrap_or_default();
+                let PlaceElem::Field(f, _) = cx.body.arena.projs.elems(p.proj)[i] else { unreachable!() };
+                let ty = cx.place_ty(&p.prefix(&cx.body.arena.projs, i));
                 let fname = cx.tcx.place_field_name(cx.prog, ty, 0, f.0);
                 format!("`{base}.{fname}`")
             };

@@ -4,7 +4,7 @@
 //!
 //! - `open_this_thread(me)` -> a `Handle` for the calling thread (`me` = thread::current()).
 //! - `read(h, pcs, selfs, lo, hi)`: appends the samples taken since the last read whose pcs lie
-//!   in [lo, hi) (pcs: the pc and callers; selfs: the pc only), without allocating.
+//!   in [lo, hi) or in the code that units share (pcs: the pc and callers; selfs: the pc only), without allocating.
 //! - `close(h)`.
 //! - `set_period(h, ms)`: the source's own sampling period (Linux: the kernel's task-clock period;
 //!   the suspending samplers sample when the sampler thread wakes, so it is theirs: no-op).
@@ -22,6 +22,10 @@ pub struct Sample {
     pub pc: u64,
     pub weight: u32,
 }
+
+/// Whether `pc` is in the unit's code, which is [lo, hi), or in what it shares with other units.
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
+fn of_jit(pc: u64, lo: u64, hi: u64) -> bool { pc >= lo && pc < hi || crate::jit::slab_load::in_resident_code(pc) }
 
 #[cfg(target_vendor = "apple")]
 mod imp {
@@ -95,11 +99,11 @@ mod imp {
             }
             thread_resume(h.0);
         }
-        if n > 0 && got[0] >= lo && got[0] < hi && selfs.len() < selfs.capacity() {
+        if n > 0 && super::of_jit(got[0], lo, hi) && selfs.len() < selfs.capacity() {
             selfs.push(super::Sample { pc: got[0], weight });
         }
         for &pc in &got[..n] {
-            if pc >= lo && pc < hi && out.len() < out.capacity() {
+            if super::of_jit(pc, lo, hi) && out.len() < out.capacity() {
                 out.push(super::Sample { pc, weight });
             }
         }
@@ -237,10 +241,10 @@ mod imp {
                     let Some(ns) = exposure(h, rd(tail + 16)) else { tail += sz; continue; };
                     let unit = SAMPLE_MS * 1_000_000;
                     let weight = ((ns + unit / 2) / unit).clamp(1, 500) as u32;
-                    if ip >= lo && ip < hi && out.len() < out.capacity() {
+                    if super::of_jit(ip, lo, hi) && out.len() < out.capacity() {
                         out.push(super::Sample { pc: ip, weight });
                     }
-                    if ip >= lo && ip < hi && selfs.len() < selfs.capacity() {
+                    if super::of_jit(ip, lo, hi) && selfs.len() < selfs.capacity() {
                         selfs.push(super::Sample { pc: ip, weight });
                     }
                     // callchain: nr, then ips (context markers are outside the code region; the
@@ -250,7 +254,7 @@ mod imp {
                         let mut taken = 0;
                         for k in 0..nr {
                             let a = rd(tail + 32 + 8 * k);
-                            if a == ip || a < lo || a >= hi {
+                            if a == ip || !super::of_jit(a, lo, hi) {
                                 continue;
                             }
                             if taken < SAMPLE_CALLERS && out.len() < out.capacity() {
@@ -373,11 +377,11 @@ mod imp {
             }
             ResumeThread(h.0);
         }
-        if n > 0 && got[0] >= lo && got[0] < hi && selfs.len() < selfs.capacity() {
+        if n > 0 && super::of_jit(got[0], lo, hi) && selfs.len() < selfs.capacity() {
             selfs.push(super::Sample { pc: got[0], weight });
         }
         for &pc in &got[..n] {
-            if pc >= lo && pc < hi && out.len() < out.capacity() {
+            if super::of_jit(pc, lo, hi) && out.len() < out.capacity() {
                 out.push(super::Sample { pc, weight });
             }
         }

@@ -5,7 +5,7 @@
 //! unit's tiers.)
 
 use super::*;
-use relax_backend::rir::{Callee, Func, Inst, IpSummary};
+use relax_backend::rir::{Callee, Func, IpSummary};
 use std::path::PathBuf;
 
 /// The test's folder, removed when the test ends, also by a failed assertion.
@@ -60,15 +60,15 @@ fn call_blocks(f: &Func, callee: u32) -> (usize, usize) {
     let n = f.blocks.len();
     let (mut sites, mut looped) = (0, 0);
     for b in 0..n {
-        if !f.blocks[b].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(c), ..) if *c == callee)) {
+        if !f.blocks.insts(b).iter().any(|i| matches!(f.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: Callee::Fn(c), .. }) if c == callee)) {
             continue;
         }
         sites += 1;
         let mut seen = vec![false; n];
-        let mut work: Vec<u32> = f.blocks[b].term.succs().collect();
+        let mut work: Vec<u32> = f.blocks[b].term.succs(&f.ops).collect();
         while let Some(x) = work.pop() {
             if !std::mem::replace(&mut seen[x as usize], true) {
-                work.extend(f.blocks[x as usize].term.succs());
+                work.extend(f.blocks[x as usize].term.succs(&f.ops));
             }
         }
         looped += seen[b] as usize;
@@ -184,8 +184,8 @@ fn hints_case() {
     assert!(!plain.is_pure() && !plain.is_willreturn() && !plain.is_speculatable(), "a loop over unknown calls shows nothing: {plain:?}");
     assert!(hinted.is_pure() && hinted.is_readonly() && hinted.is_willreturn(), "`#[relax_api::pure]` says the loop ends: {hinted:?}");
     let (hinted, plain) = (rir("hinted_ptrs"), rir("plain_ptrs"));
-    assert!(plain.noalias.is_empty() && plain.withheld_noalias.is_empty(), "raw pointers may alias: {:?}", plain.noalias);
-    assert_eq!(hinted.noalias.len() + hinted.withheld_noalias.len(), 2, "`#[relax_api::no_alias]` covers both raw pointers and no integer: {:?} {:?}", hinted.noalias, hinted.withheld_noalias);
+    assert!(!plain.any_marked(relax_backend::rir::NOALIAS) && !plain.has_withheld(), "raw pointers may alias: {:?}", plain.vregs);
+    assert_eq!(hinted.noalias().count() + hinted.withheld_noalias().count(), 2, "`#[relax_api::no_alias]` covers both raw pointers and no integer: {:?} {:?}", hinted.vregs, hinted.params);
     std::mem::forget(loaded);
 }
 
@@ -260,7 +260,7 @@ fn ip_summary_cross_crate_diff_and_relax_hints() {
             assert!(deps.contains(&mix_slot) && deps.contains(&slot_of_slot), "hot_loop's code read both summaries: {deps:?}");
             assert!(!o3.dump().contains("bounds"), "the index is in range by `slot_of`'s summary: no bounds check\n{}", o3.dump());
         } else {
-            assert!(o3.call_summaries.is_empty(), "-ipsummary: no summary reaches the build");
+            assert!(o3.aux().call_summaries.is_empty(), "-ipsummary: no summary reaches the build");
             assert_eq!(mix_looped, 1, "-ipsummary: the call stays in the loop\n{}", o3.dump());
             assert!(deps.is_empty(), "-ipsummary: nothing is recorded: {deps:?}");
         }
@@ -318,7 +318,7 @@ fn ip_summary_hot_reload_invalidates_and_rebuilds_caller() {
             let std_slot = (0..u.fns.len() as u32).find(|&s| matches!(u.fns[s as usize].key(), FnKey::Inst(..)) && !u.patchable(s)).expect("a std fn's slot");
             let mut body = Func::new("std".into(), 0);
             assert!(u.stable_body(std_slot, &body) && !u.stable_body(helper, &body));
-            body.inl_slots.push(helper);
+            body.aux_mut().inl_slots.push(helper);
             assert!(!u.stable_body(std_slot, &body));
         }
         assert_eq!(run("O3 code"), 0);
@@ -385,8 +385,8 @@ fn ip_summary_hot_reload_trait_override_rebuilds_caller() {
         assert_eq!(run("first code"), 0);
         let o3 = unsafe { export_o3_rir(up, caller) }.expect("caller's O3 RIR");
         // (the default method's instance at `Sq`: the one slot `caller` calls)
-        let weight = o3.blocks.iter().flat_map(|b| &b.insts).find_map(|i| match i {
-            Inst::Call(Callee::Fn(c), ..) => Some(*c),
+        let weight = o3.blocks.iter().flat_map(|b| b.insts).find_map(|i| match i {
+            _ if let Some(relax_backend::rir::CallRef { callee: Callee::Fn(c), .. }) = o3.ops.as_call(i) => Some(c),
             _ => None,
         }).expect("caller calls the default `weight`");
         assert!(u.fns[weight as usize].name().contains("weight"), "caller's callee: {}", u.fns[weight as usize].name());

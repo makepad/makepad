@@ -89,6 +89,12 @@ mod native {
     }
 
     #[test]
+    fn folded_functions_run() {
+        isolated_test!(folded_functions_run);
+        Fixture::new("folded", &[]).check(&[], "");
+    }
+
+    #[test]
     fn count() {
         isolated_test!(count);
         let fixture = Fixture::new("count", &[]);

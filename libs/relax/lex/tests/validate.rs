@@ -15,6 +15,15 @@ fn err(src: &str, edition: u16) -> Option<String> {
 }
 
 #[test]
+fn doc_comment_carriage_returns_and_literal_context() {
+    for s in ["/// a\rb\nfn f() {}", "fn f() {} /*! a\rb */"] {
+        assert_eq!(err(s, 2021).as_deref(), Some("bare CR not allowed in doc-comment"));
+    }
+    assert_eq!(err("/// a\r\nfn f() { m!([1bad]); } // a\rb", 2021), None);
+    assert!(err("m!([1bad]); let x = 1bad;", 2021).unwrap().contains("invalid suffix"));
+}
+
+#[test]
 fn valid_literals_pass() {
     for s in [
         r#"let a = "a\n\t\\\"\'\0\x41\u{1F600}\u{00_41}";"#, "let b = b'\\xff'; let c = b\"\\xff\";", "let d = c\"\\xff\";",

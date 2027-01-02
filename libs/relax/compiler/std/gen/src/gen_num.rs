@@ -605,21 +605,22 @@ fn gen_int(o: &mut String, t: &Int) {
     let _ = writeln!(o, "    pub const fn from_be_bytes(bytes: [u8; {bytes}]) -> {n} {{ {n}::from_le_bytes(bytes).swap_bytes() }}");
     let _ = writeln!(o, "    pub const fn from_ne_bytes(bytes: [u8; {bytes}]) -> {n} {{ {n}::from_le_bytes(bytes) }}");
     // parsing
+    let _ = writeln!(o, "    #[relax(hot)]");
     if t.bits == 128 {
         if t.signed {
-            let _ = writeln!(o, "    pub fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ parse::parse_i128(src.as_bytes(), radix) }}");
+            let _ = writeln!(o, "    pub const fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ parse::parse_i128(src.as_bytes(), radix) }}");
         } else {
-            let _ = writeln!(o, "    pub fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ parse::parse_u128(src.as_bytes(), radix) }}");
+            let _ = writeln!(o, "    pub const fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ parse::parse_u128(src.as_bytes(), radix) }}");
         }
     } else if t.signed {
         let _ = writeln!(
             o,
-            "    pub fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ match parse::parse_signed(src.as_bytes(), radix, {n}::MIN as i64, {n}::MAX as i64) {{ Ok(v) => Ok(v as {n}), Err(e) => Err(e) }} }}"
+            "    pub const fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ match parse::parse_signed(src.as_bytes(), radix, {n}::MIN as i64, {n}::MAX as i64) {{ Ok(v) => Ok(v as {n}), Err(e) => Err(e) }} }}"
         );
     } else {
         let _ = writeln!(
             o,
-            "    pub fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ match parse::parse_unsigned(src.as_bytes(), radix, {n}::MAX as u64) {{ Ok(v) => Ok(v as {n}), Err(e) => Err(e) }} }}"
+            "    pub const fn from_str_radix(src: &str, radix: u32) -> Result<{n}, ParseIntError> {{ match parse::parse_unsigned(src.as_bytes(), radix, {n}::MAX as u64) {{ Ok(v) => Ok(v as {n}), Err(e) => Err(e) }} }}"
         );
     }
     o.push_str("}\n\n");
@@ -753,8 +754,36 @@ fn gen_float(o: &mut String, f: &str) {
     let _ = writeln!(o, "    pub const fn mul_add(self, a: {f}, b: {f}) -> {f} {{ unsafe {{ if intrinsics::fma_native() {{ intrinsics::fma_{f}(self, a, b) }} else {{ libm::fma{sfx}(self, a, b) }} }} }}");
     let _ = writeln!(o, "    pub fn div_euclid(self, rhs: {f}) -> {f} {{ let q = (self / rhs).trunc(); if self % rhs < 0.0 {{ return if rhs > 0.0 {{ q - 1.0 }} else {{ q + 1.0 }}; }} q }}");
     let _ = writeln!(o, "    pub fn rem_euclid(self, rhs: {f}) -> {f} {{ let r = self % rhs; if r < 0.0 {{ r + rhs.abs() }} else {{ r }} }}");
-    // Small powers, Windows libm, then exponentiation by squaring with an unsigned magnitude.
-    let _ = writeln!(o, "    pub fn powi(self, n: i32) -> {f} {{ if n == 2 {{ return self * self; }} if n == 3 {{ return self * (self * self); }} if n == -1 {{ return 1.0 / self; }} if n == -2 {{ return 1.0 / (self * self); }} if n == 4 {{ let a = self * self; return a * a; }} if cfg!(windows) {{ return unsafe {{ libm::pow{sfx}(self, n as {f}) }}; }} let recip = n < 0; let mut b: u32 = if n < 0 {{ !(n as u32) + 1 }} else {{ n as u32 }}; let mut a = self; let mut r: {f} = 1.0; loop {{ if (b & 1) != 0 {{ r *= a; }} b >>= 1; if b == 0 {{ break; }} a *= a; }} if recip {{ 1.0 / r }} else {{ r }} }}");
+    // Exponents -2..=4 are plain multiplies: a constant one folds to them, a run-time one pays one
+    // range check. Windows lowers the others to libm. Elsewhere match the compiler builtins'
+    // low-to-high multiplication order and round the reciprocal only once, at the end; a clear bit
+    // multiplies by one, since a branch on it is unpredictable.
+    let _ = writeln!(o, r"    #[inline]
+    pub fn powi(self, n: i32) -> {f} {{
+        if n.wrapping_add(2) as u32 <= 6 {{
+            let sq = self * self;
+            return match n {{
+                -2 => 1.0 / sq,
+                -1 => 1.0 / self,
+                0 => 1.0,
+                1 => self,
+                2 => sq,
+                3 => self * sq,
+                _ => sq * sq,
+            }};
+        }}
+        if cfg!(windows) {{ return unsafe {{ libm::pow{sfx}(self, n as {f}) }}; }}
+        let mut exp = n.abs_diff(0);
+        let mut base = self;
+        let mut result: {f} = 1.0;
+        loop {{
+            result *= if exp & 1 != 0 {{ base }} else {{ 1.0 }};
+            exp >>= 1;
+            if exp == 0 {{ break; }}
+            base *= base;
+        }}
+        if n < 0 {{ 1.0 / result }} else {{ result }}
+    }}");
     for (m, c) in [
         ("powf", "pow"),
     ] {
@@ -788,7 +817,7 @@ fn gen_float(o: &mut String, f: &str) {
     let _ = writeln!(o, "    pub fn sin_cos(self) -> ({f}, {f}) {{ (self.sin(), self.cos()) }}");
     let _ = writeln!(o, "    pub fn asinh(self) -> {f} {{ unsafe {{ libm::asinh{sfx}(self) }} }}");
     let _ = writeln!(o, "    pub fn acosh(self) -> {f} {{ unsafe {{ libm::acosh{sfx}(self) }} }}");
-    let _ = writeln!(o, "    pub fn atanh(self) -> {f} {{ 0.5 * ((2.0 * self) / (1.0 - self)).ln_1p() }}");
+    let _ = writeln!(o, "    pub fn atanh(self) -> {f} {{ let ax = self.abs(); (0.5 * ((2.0 * ax) / (1.0 - ax)).ln_1p()).copysign(self) }}");
     if is64 {
         let _ = writeln!(o, "    pub const fn to_degrees(self) -> f64 {{ self * (180.0f64 / crate::f64::consts::PI) }}");
         let _ = writeln!(o, "    pub const fn to_radians(self) -> f64 {{ self * (crate::f64::consts::PI / 180.0) }}");
@@ -1130,14 +1159,19 @@ fn gen_conversions(o: &mut String) {
                     // the bound is written in the TARGET type (its literal fits there) and cast up: an
                     // unsuffixed literal would be an i32 (rustc rejects `9223372036854775807 as i128`)
                     let lo = if min_of(to) == 0 { "0".to_string() } else { format!("(-{}{} - 1) as {}", max_of(to), to.name, from.name) };
-                    body.push_str(&format!("if v < {lo} {{ return Err(TryFromIntError(IntErrorKind::NegOverflow)); }} "));
+                    body.push_str(&format!("if v < {lo} {{ Err(TryFromIntError(IntErrorKind::NegOverflow)) }} else "));
                 }
                 if max_of(to) < max_of(from) {
-                    body.push_str(&format!("if v > {}{} as {} {{ return Err(TryFromIntError(IntErrorKind::PosOverflow)); }} ", max_of(to), to.name, from.name));
+                    body.push_str(&format!("if v > {}{} as {} {{ Err(TryFromIntError(IntErrorKind::PosOverflow)) }} else ", max_of(to), to.name, from.name));
+                }
+                if body.is_empty() {
+                    let _ = write!(body, "Ok(v as {})", to.name);
+                } else {
+                    let _ = write!(body, "{{ Ok(v as {}) }}", to.name);
                 }
                 let _ = writeln!(
                     o,
-                    "impl TryFrom<{f}> for {t} {{ type Error = TryFromIntError; fn try_from(v: {f}) -> Result<{t}, TryFromIntError> {{ {body}Ok(v as {t}) }} }}",
+                    "impl TryFrom<{f}> for {t} {{ type Error = TryFromIntError; #[inline(always)] fn try_from(v: {f}) -> Result<{t}, TryFromIntError> {{ {body} }} }}",
                     f = from.name,
                     t = to.name
                 );

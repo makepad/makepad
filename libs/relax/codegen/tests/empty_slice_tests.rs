@@ -11,20 +11,19 @@ use relax_codegen::opt;
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(1);
+    f.blocks.at_mut(b as usize).push(i, 1);
 }
 
 /// Integer evaluator over a 4-byte-cell memory.
 fn eval(f: &Func, args: &[u64], mem: &std::collections::HashMap<u64, u64>) -> Vec<u64> {
     let mut r = vec![0u64; f.vregs.len()];
     for (p, a) in f.params.iter().zip(args) {
-        r[p.0 as usize] = *a;
+        r[p.vreg.0 as usize] = *a;
     }
     let rd = |a: u64| mem.get(&a).copied().unwrap_or(0);
     let mut b = 0usize;
     for _ in 0..100_000 {
-        for i in &f.blocks[b].insts {
+        for i in f.blocks.insts(b) {
             match *i {
                 Inst::Iconst(d, k) => r[d.0 as usize] = k as u64,
                 Inst::Mov(d, s) => r[d.0 as usize] = r[s.0 as usize],
@@ -42,7 +41,7 @@ fn eval(f: &Func, args: &[u64], mem: &std::collections::HashMap<u64, u64>) -> Ve
         match f.blocks[b].term {
             Term::Jump(t) => b = t as usize,
             Term::Branch(c, t, e) => b = if r[c.0 as usize] != 0 { t as usize } else { e as usize },
-            Term::Ret(ref v) => return v.iter().map(|x| r[x.0 as usize]).collect(),
+            _ if let Some(v) = f.ops.as_ret(&f.blocks[b].term) => return v.iter().map(|x| r[x.0 as usize]).collect(),
             ref t => panic!("evaluator: {:?}", t),
         }
     }
@@ -57,8 +56,8 @@ fn eval(f: &Func, args: &[u64], mem: &std::collections::HashMap<u64, u64>) -> Ve
 fn cell_sum(wide: bool) -> Func {
     let mut f = Func::new("cell_sum".into(), 0);
     let (at, items, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.extend([at, items, c]);
-    f.rets = vec![Cls::I];
+    f.set_params([at, items, c]);
+    f.set_rets([Cls::I]);
     for _ in 0..4 {
         f.block();
     }
@@ -84,7 +83,7 @@ fn cell_sum(wide: bool) -> Func {
     push(&mut f, 2, Inst::IBin(IOp::Add, U64, acc, acc, x));
     push(&mut f, 2, Inst::ICmp(Cond::Eq, false, eq2, cur, end));
     f.blocks[2].term = Term::Branch(eq2, 3, 2);
-    f.blocks[3].term = Term::Ret(vec![acc]);
+    f.blocks[3].term = Term::Ret1(acc);
     f
 }
 
@@ -116,12 +115,12 @@ fn the_entry_test_compares_the_indices_and_the_pointers_move_onto_the_loop_edge(
     let guard = g.blocks.iter().position(|b| matches!(b.insts[..], [Inst::ICmp(Cond::Eq, false, _, a, b)] if a == e && b == s)).unwrap_or_else(|| panic!("{}", g.dump()));
     // the entry block keeps the loads (and the counter's start), the pointer arithmetic is on
     // the edge into the loop
-    assert!(!g.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(..) | Inst::IBinI(IOp::Shl, ..))), "{}", g.dump());
+    assert!(!g.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(..) | Inst::IBinI(IOp::Shl, ..))), "{}", g.dump());
     let Term::Branch(_, empty, edge) = g.blocks[guard].term else { panic!() };
-    assert!(matches!(g.blocks[empty as usize].term, Term::Ret(_)), "{}", g.dump());
+    assert!(matches!(g.blocks[empty as usize].term, any_ret!()), "{}", g.dump());
     let Term::Jump(body) = g.blocks[edge as usize].term else { panic!("{}", g.dump()) };
-    assert!(g.blocks[body as usize].insts.iter().any(|i| matches!(i, Inst::Load(..))), "{}", g.dump());
-    assert_eq!(g.blocks[edge as usize].insts.iter().filter(|i| matches!(i, Inst::IBin(..) | Inst::IBinI(IOp::Shl, ..))).count(), 5, "{}", g.dump());
+    assert!(g.blocks.insts(body as usize).iter().any(|i| matches!(i, Inst::Load(..))), "{}", g.dump());
+    assert_eq!(g.blocks.insts(edge as usize).iter().filter(|i| matches!(i, Inst::IBin(..) | Inst::IBinI(IOp::Shl, ..))).count(), 5, "{}", g.dump());
     let mem = memory();
     for c in 0..4u64 {
         let want = eval(&f, &[0x1000, 0x2000, c], &mem);
@@ -156,8 +155,8 @@ enum Diff {
 fn pointer_test(diff: Diff) -> Func {
     let mut f = Func::new("pointer_test".into(), 0);
     let (begin, start, end) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params.extend([begin, start, end]);
-    f.rets = vec![Cls::I];
+    f.set_params([begin, start, end]);
+    f.set_rets([Cls::I]);
     for _ in 0..3 {
         f.block();
     }
@@ -180,8 +179,8 @@ fn pointer_test(diff: Diff) -> Func {
     push(&mut f, 0, Inst::ICmp(Cond::Eq, false, eq, begin, end_p));
     f.blocks[0].term = Term::Branch(eq, 1, 2);
     push(&mut f, 1, Inst::Iconst(zero, 0));
-    f.blocks[1].term = Term::Ret(vec![zero]);
-    f.blocks[2].term = Term::Ret(vec![end_p]);
+    f.blocks[1].term = Term::Ret1(zero);
+    f.blocks[2].term = Term::Ret1(end_p);
     f
 }
 
@@ -192,12 +191,12 @@ fn a_narrower_difference_or_a_redefined_index_keeps_the_pointer_test() {
     g.verify().unwrap();
     let (start, end) = (g.params[1], g.params[2]);
     assert!(opt::fold_empty_tests(&on, &mut g), "{}", g.dump());
-    assert!(matches!(g.blocks[0].insts.last(), Some(&Inst::ICmp(Cond::Eq, false, _, a, b)) if a == end && b == start), "{}", g.dump());
+    assert!(matches!(g.blocks.insts(0).last(), Some(&Inst::ICmp(Cond::Eq, false, _, a, b)) if a == end.vreg && b == start.vreg), "{}", g.dump());
     let mut g = pointer_test(Diff::Shl64);
     g.verify().unwrap();
-    let t = g.blocks[0].insts.iter().find_map(|i| if let Inst::Load(_, d, ..) = *i { Some(d) } else { None }).unwrap();
+    let t = g.blocks.insts(0).iter().find_map(|i| if let Inst::Load(_, d, ..) = *i { Some(d) } else { None }).unwrap();
     assert!(opt::fold_empty_tests(&on, &mut g), "{}", g.dump());
-    assert!(matches!(g.blocks[0].insts.last(), Some(&Inst::ICmpI(Cond::Eq, false, _, a, 0)) if a == t), "{}", g.dump());
+    assert!(matches!(g.blocks.insts(0).last(), Some(&Inst::ICmpI(Cond::Eq, false, _, a, 0)) if a == t), "{}", g.dump());
     for diff in [Diff::Sub32, Diff::SubRedefined, Diff::Shl32] {
         let f = pointer_test(diff);
         f.verify().unwrap();

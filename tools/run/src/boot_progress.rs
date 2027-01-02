@@ -104,6 +104,8 @@ pub struct Progress {
     phase: Phase,
     measured: [f64; 6],
     complete: [bool; 6],
+    /// an O3 precompile ran in this boot: its phases are not a start's, and no budget learns them
+    precompiled: bool,
 }
 
 impl Progress {
@@ -116,7 +118,13 @@ impl Progress {
             phase: Phase::Resolve,
             measured: [0.0; 6],
             complete: [false; 6],
+            precompiled: false,
         }
+    }
+    /// What a progress report counts: only an O3 precompile counts bodies, in its
+    /// codegen and its publication (all there is to see of one that reuses every body).
+    pub fn counts(&mut self, phase: Phase, total: Option<u64>) {
+        self.precompiled |= matches!(phase, Phase::Codegen | Phase::Link) && total.is_some();
     }
     pub fn reset(&mut self) {
         *self = Self::new(self.history.clone());
@@ -171,7 +179,9 @@ impl Progress {
     pub fn finish(&mut self, warm: bool) -> (PathBuf, String) {
         self.complete.fill(true);
         self.measured[self.phase as usize] += self.entered.elapsed().as_secs_f64();
-        self.history.record(warm, self.measured);
+        if !self.precompiled {
+            self.history.record(warm, self.measured);
+        }
         (self.history.path.clone(), self.history.contents())
     }
 }
@@ -201,6 +211,27 @@ mod tests {
         p.tick(&mut state);
         assert_eq!(state.completed_weight, state.total_weight);
         assert_eq!(state.phase_weight, 0.0);
+    }
+
+    /// A start that precompiled its O3 cache links warm afterwards: the minute it compiled is no
+    /// warm start's codegen, and the next start's bar never waits for it.
+    #[test]
+    fn a_precompile_teaches_no_budget() {
+        let mut p = Progress::new(History { path: PathBuf::new(), cold: [2.0; 6], warm: [1.0; 6], measured: [false; 2] });
+        for counted in [Phase::Codegen, Phase::Link] {
+            p.phase(counted);
+            p.counts(counted, Some(900));
+            let _ = p.finish(true);
+            assert_eq!((p.history.warm, p.history.measured), ([1.0; 6], [false; 2]), "{counted:?}");
+            p.reset();
+        }
+        // a start's own phases count no bodies, and its load counts crates
+        for (phase, total) in [(Phase::Parse, Some(40)), (Phase::Link, None), (Phase::Codegen, None)] {
+            p.phase(phase);
+            p.counts(phase, total);
+        }
+        let _ = p.finish(true);
+        assert_eq!(p.history.measured, [false, true]);
     }
 
     #[test]

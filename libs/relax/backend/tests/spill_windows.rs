@@ -16,14 +16,14 @@ fn options(off: &[&str]) -> relax_session::Options {
 fn compile(o: &relax_session::Options, f: &Func) -> Vec<u8> {
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile_freq(o, f, &env, None).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    c.code
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(o: &relax_session::Options, f: &Func) -> Vec<u8> {
     let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile_freq(o, f, &env, None).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    c.code
 }
 
 const W: IntTy = IntTy { bits: 64, signed: false };
@@ -31,8 +31,7 @@ const CST: i64 = 0x5555_1234_9876;
 const REPS: usize = 6;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// long values l[k] (L of them), temporaries t[k] (T of them); the latch redefines every
@@ -42,8 +41,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(l_n: usize, t_n: usize, redef: usize, branchy: bool) -> Func {
     let mut f = Func::new("spill_windows".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3, b4, b5) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let l: Vec<VReg> = (0..l_n).map(|_| f.vreg(Cls::I)).collect();
     let (acc, i, cst, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -106,7 +105,7 @@ fn build(l_n: usize, t_n: usize, redef: usize, branchy: bool) -> Func {
         push(&mut f, b3, Inst::IBinI(IOp::Rotl, W, u, acc, 7));
         push(&mut f, b3, Inst::IBin(IOp::Xor, W, acc, u, l[k]));
     }
-    f.blocks[b3 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b3 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
@@ -164,4 +163,108 @@ fn spilled_temporaries_keep_their_values() {
             }
         }
     }
+}
+
+extern "C" fn nothing() {}
+
+/// The operand a vector op reads after it starts building its result, in a window that ends at the
+/// op: f(input, output) makes the operands (constants, so remade in a window), calls (nothing
+/// vector survives in a register), stores each operand twice, then does the op and stores its
+/// result and the vector `v` it built on. Input: v, then HELD f64.
+#[test]
+fn a_window_that_ends_at_a_vector_build_keeps_its_operand() {
+    const HELD: usize = 10;
+    let (a, b, wide) = (5.0f32.to_bits(), 3.0f32.to_bits(), 5.0f64.to_bits());
+    let numbers = [10.0f32, 20.0, 30.0, 40.0].map(f32::to_bits);
+    let mask = [u32::MAX, 0, 0, u32::MAX];
+    let mut wrong = Vec::new();
+    for (op, v_in, want) in [
+        ("insert", numbers, [numbers[0], a, numbers[2], numbers[3]]),
+        ("insert f64", numbers, [numbers[0], numbers[1], wide as u32, (wide >> 32) as u32]),
+        ("select", mask, [a, b, b, a]),
+        ("fma", numbers, [25.0f32, 35.0, 45.0, 55.0].map(f32::to_bits)),
+    ] {
+        let mut f = Func::new("window_into_build".into(), 0);
+        let (src, out, fp) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.set_params([src, out]);
+        let bl = f.block();
+        let (v, d, low) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::I));
+        let held: Vec<VReg> = (0..HELD).map(|_| f.vreg(Cls::F64)).collect();
+        let (cls, mem) = match op {
+            "insert" => (Cls::F32, Some(Mem::F32)),
+            "insert f64" => (Cls::F64, Some(Mem::F64)),
+            _ => (Cls::V128, None),
+        };
+        let (x, y) = (f.vreg(cls), f.vreg(cls));
+        match op {
+            "insert" => push(&mut f, bl, Inst::Fconst(x, a as u64, false)),
+            "insert f64" => push(&mut f, bl, Inst::Fconst(x, wide, true)),
+            _ => {
+                push(&mut f, bl, Inst::VConst(x, a));
+                push(&mut f, bl, Inst::VConst(y, b));
+            }
+        }
+        for (k, &h) in held.iter().enumerate() {
+            push(&mut f, bl, Inst::Load(Mem::F64, h, src, 16 + 8 * k as i32));
+        }
+        push(&mut f, bl, Inst::Iconst(fp, nothing as *const () as usize as i64));
+        let call = f.ops.call(Callee::Indirect(fp), [], []);
+        push(&mut f, bl, call);
+        for at in [0, 32] {
+            if let Some(mem) = mem {
+                push(&mut f, bl, Inst::Store(mem, out, at, x));
+            } else {
+                push(&mut f, bl, Inst::VStore(out, at, x));
+                push(&mut f, bl, Inst::VStore(out, at + 16, y));
+            }
+        }
+        push(&mut f, bl, Inst::VLoad(v, src, 0));
+        match op {
+            "insert" => push(&mut f, bl, Inst::VInsert(d, v, 1, x)),
+            "insert f64" => {
+                push(&mut f, bl, Inst::Conv(Conv::FToBits(true), low, x));
+                push(&mut f, bl, Inst::VX(VX::Insert(VW::D, 1), d, v, low));
+            }
+            "select" => push(&mut f, bl, Inst::VSel(d, v, x, y)),
+            _ => push(&mut f, bl, Inst::VFma(false, false, false, false, d, x, y, v)),
+        }
+        push(&mut f, bl, Inst::VStore(out, 64, d));
+        push(&mut f, bl, Inst::VStore(out, 80, v));
+        // read more often than the operand: they take the registers a call keeps
+        for pass in 0..5 {
+            for (k, &h) in held.iter().enumerate() {
+                push(&mut f, bl, Inst::Store(Mem::F64, out, 96 + 8 * ((k + pass) % HELD) as i32, h));
+            }
+        }
+        f.blocks[bl as usize].term = Term::Ret0;
+        f.verify().unwrap();
+        for no_windows in [false, true] {
+            let mut o = options(&["+checkra"]);
+            o.no_windows = no_windows;
+            #[cfg(target_arch = "x86_64")]
+            {
+                o.cpu = relax_backend::x64::detect_cpu(&o);
+                if op == "fma" && !o.cpu.fma {
+                    continue;
+                }
+                if matches!(op, "insert" | "insert f64")
+                    && !o.cpu.avx
+                    && !std::is_x86_feature_detected!("sse4.1")
+                {
+                    continue;
+                }
+            }
+            let code = Code::new(&compile(&o, &f)).unwrap();
+            // SAFETY: the body reads `input` and writes the first 176 bytes of `got`.
+            let run: extern "C" fn(*const u32, *mut u32) = unsafe { std::mem::transmute(code.ptr()) };
+            let mut input = [0u32; 4 + 2 * HELD];
+            input[..4].copy_from_slice(&v_in);
+            let mut got = [0u32; 24 + 2 * HELD];
+            run(input.as_ptr(), got.as_mut_ptr());
+            if (&got[16..20], &got[20..24]) != (&want[..], &v_in[..]) {
+                wrong.push((op, no_windows, got[16..24].to_vec()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(op, no windows, result and the vector it built on): {wrong:?}");
 }

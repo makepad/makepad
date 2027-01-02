@@ -396,8 +396,13 @@ fn coroutine_closure_view(
     }
 }
 
+/// RELAX_DUMP_CAPTURES is set. Read once: every type-checked body asks.
+fn dump_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELAX_DUMP_CAPTURES").is_some())
+}
 pub(crate) fn dump_captures(prog: &Program, body: &Body) {
-    if std::env::var_os("RELAX_DUMP_CAPTURES").is_some() {
+    if dump_wanted() {
         dump(prog, body);
     }
 }
@@ -424,6 +429,26 @@ fn dump(prog: &Program, b: &Body) {
 mod tests {
     use super::*;
     use crate::types::TyId;
+
+    /// RELAX_DUMP_CAPTURES set to anything asks for the dump. It is read once per process, so each
+    /// environment has one of its own.
+    #[test]
+    fn capture_dump_follows_the_environment() {
+        const WANT: &str = "RELAX_TEST_DUMP_WANTED";
+        if let Ok(want) = std::env::var(WANT) {
+            assert_eq!([dump_wanted(), dump_wanted()], [want == "true"; 2]);
+            return;
+        }
+        for value in [None, Some("1"), Some("0")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "upvar::tests::capture_dump_follows_the_environment"]).env(WANT, value.is_some().to_string());
+            match value { Some(v) => child.env("RELAX_DUMP_CAPTURES", v), None => child.env_remove("RELAX_DUMP_CAPTURES") };
+            let out = crate::test_child::output(&mut child);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{value:?}: {text}{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
     fn capture(t: TyId, ps: Vec<(Projection, TyId)>, kind: CaptureKind, lo: u32) -> Capture {
         let span = Span { lo, hi: lo + 1 };
         Capture { place: Place { root: 0, root_ty: t, projections: ps, expr: lo, span }, info: CaptureInfo { kind, path_span: span, kind_span: span } }

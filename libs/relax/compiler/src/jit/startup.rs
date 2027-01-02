@@ -97,36 +97,15 @@ fn order_install_fast(u: &mut Unit, id: u32, pending: &mut usize) {
     }
 }
 
-/// Slot `id`, armed by the startup image (PRELINKED_AHEAD), has not been called since: its count
-/// record is still as arm_counters left it. Every call reaches a slot through its thunk, which
-/// jumps where the table word points (calls.DESIGN.md; a fn pointer or vtable entry is the thunk
-/// too), and the armed word is the count stub, whose calls spend the record's budget; calls
-/// between image slots included. A slot in another tier state (queued, final, never armed) counts
-/// as called. Atomics only.
-pub(super) unsafe fn not_called_since_armed(u: &Unit, id: u32) -> bool {
-    let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return false };
-    let rec = tier_rec(&u.slots, id);
-    (*rec.add(3)).load(Ordering::Acquire) == T_COUNTING && (*rec.add(9)).load(Ordering::Acquire) == 0 && (*rec).load(Ordering::Relaxed) == tier_refill(threshold, 0)
-}
-
-/// Slot `id` has been called since its counter was armed. (false: not so, or it counts none)
-unsafe fn called_since_armed(u: &Unit, id: u32) -> bool {
-    u.tier1.is_some() && (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) == T_COUNTING && !not_called_since_armed(u, id)
-}
-
-/// The slots the startup image or the seed walk installed ahead that no call has reached (yet), and
-/// those a walk of the whole program did: add_called follows call edges to called slots only.
+/// The slots a walk of the whole program installed that no first call compiled: add_called follows
+/// call edges to called slots only. (Installed code counts no calls: one an image installed
+/// counts as called.)
 pub(crate) fn prelinked_not_called(u: &Unit) -> crate::fxhash::HashSet<u32> {
-    let ids = PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-    let seeded = SEEDED.lock().unwrap_or_else(|e| e.into_inner());
     let walked = WALKED.lock().unwrap_or_else(|e| e.into_inner());
-    // (final code counts no calls, so one that came later is not seen)
-    let installed = |&id: &u32| {
+    walked.iter().copied().filter(|&id| {
         let f = &u.fns[id as usize];
-        f.is_compiled() && !f.is_first_by_call(Ordering::Acquire) && !unsafe { called_since_armed(u, id) }
-    };
-    ids.iter().chain(seeded.iter()).copied().filter(|&id| unsafe { not_called_since_armed(u, id) })
-        .chain(walked.iter().copied().filter(installed)).collect()
+        f.is_compiled() && !f.is_first_by_call(Ordering::Acquire)
+    }).collect()
 }
 
 /// A walk of the whole program is about to install the code of those of the slots `ids` without any.
@@ -136,32 +115,15 @@ pub(crate) fn note_walked(u: &Unit, ids: &[u32]) {
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_present(u: &Unit, prefix: usize, ahead: &[u32], late: &[u32], check: impl FnOnce(Vec<u32>, usize)) {
+pub(crate) fn with_test_present(u: &Unit, prefix: usize, ahead: &[u32], check: impl FnOnce(Vec<u32>, usize)) {
     let first = FIRST_PRESENT.swap(true, Ordering::AcqRel);
     let len = ORDER_PRESENT_LEN.swap(prefix, Ordering::Relaxed);
-    let count = NOT_CALLED_IMAGE.swap(late.len(), Ordering::Relaxed);
     let old_ahead = std::mem::replace(&mut *PRELINKED_AHEAD.lock().unwrap(), ahead.to_vec());
-    let old_late = NOT_CALLED_AT_PRESENT.lock().unwrap().replace(late.to_vec());
     let (order, present) = startup_set_called(u, u.start_order.clone(), prefix);
     check(order, present);
-    *NOT_CALLED_AT_PRESENT.lock().unwrap() = old_late;
     *PRELINKED_AHEAD.lock().unwrap() = old_ahead;
-    NOT_CALLED_IMAGE.store(count, Ordering::Relaxed);
     ORDER_PRESENT_LEN.store(len, Ordering::Relaxed);
     FIRST_PRESENT.store(first, Ordering::Release);
-}
-
-/// Slot `id` was installed by the seed walk from the manifest's startup part (owner thread): the
-/// window's close judges it with the image's slots. One installed as the window closed, after that
-/// judgement, is judged now: just installed, no call has reached it.
-pub(super) unsafe fn note_seeded(u: &Unit, id: u32) {
-    let mut out = NOT_CALLED_AT_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    crate::zone_alloc::kept_with(|| SEEDED.lock().unwrap_or_else(|e| e.into_inner()).push(id));
-    if let Some(v) = out.as_mut() {
-        if not_called_since_armed(u, id) {
-            crate::zone_alloc::kept_with(|| v.push(id));
-        }
-    }
 }
 
 /// The slots the startup image installed ahead this run (PRELINKED_AHEAD): a manifest written
@@ -170,86 +132,25 @@ pub(crate) fn prelinked_ahead() -> Vec<u32> {
     PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// NOT_CALLED_AT_PRESENT, once the startup image's window has closed (run_tick: atomics and the
-/// two locks; a brief pass over the image's slots, once per run).
-pub(super) fn note_startup_calls() {
-    if NOT_CALLED_TAKEN.load(Ordering::Relaxed) || !FIRST_PRESENT.load(Ordering::Acquire) || crate::postframe::image_window_open() {
-        return;
-    }
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    if up.is_null() {
-        return;
-    }
-    take_not_called(unsafe { &*up });
-}
-
-/// How many of the slots the startup image installed ahead no call reached while its window was
-/// open (0 until known; the seeded ones are not the image's): the image is rewritten when they are
-/// more than a few.
-pub(crate) fn not_called_at_present() -> usize {
-    let out = NOT_CALLED_AT_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    if out.is_none() { 0 } else { NOT_CALLED_IMAGE.load(Ordering::Relaxed) }
-}
-
-pub(super) fn take_not_called(u: &Unit) {
-    let mut out = NOT_CALLED_AT_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    if out.is_none() {
-        let ids = PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-        let seeded = SEEDED.lock().unwrap_or_else(|e| e.into_inner());
-        let not_called = |&id: &u32| unsafe { not_called_since_armed(u, id) };
-        let v: Vec<u32> = crate::zone_alloc::kept_with(|| {
-            let mut v: Vec<u32> = ids.iter().copied().filter(not_called).collect();
-            NOT_CALLED_IMAGE.store(v.len(), Ordering::Relaxed);
-            v.extend(seeded.iter().copied().filter(not_called));
-            v
-        });
-        *out = Some(v);
-        NOT_CALLED_TAKEN.store(true, Ordering::Relaxed);
-    }
-}
-
-/// The startup set takes the slots that were called while the startup image's window was open. A
-/// slot the image installed ahead is one of them only when a call reached it by the time the window
-/// closed (not_called_since_armed): every slot of an image, called or not, used to be a startup
-/// slot of the next one, so an image only grew (the callees add_called puts in became startup slots
-/// in turn, and theirs after them) and its prelink before main with it. One called later goes
-/// behind the startup set, as a later first install would; one never called is left out.
-/// An image slot whose calls the window cannot see -- final from its stored verdict (its count
-/// stub is out of the slot) or without a count stub (glue, shims) -- stays only if the loaded
-/// manifest had it in its startup set (Cache::was_startup_slot); the image's callees among them
-/// go behind it (a warm start kept ~18,000 such slots, ~12,000 of them callees no startup code
-/// called, and each next image prelinked them before main). A slot the seed walk installed from the
-/// manifest's startup part (SEEDED) is judged as the image's are, by its count stub at the window's
-/// close (one without a count stub was a startup slot of the loaded manifest: it stays). A slot first
-/// installed after the first present stays only if a call reached it (first_by_call): the window
+/// The startup set takes the slots that were called while the startup image's window was open. The
+/// calls of a slot the image installed ahead are not seen: it stays only if the loaded manifest had
+/// it in its startup set (Cache::was_startup_slot), and goes behind the set otherwise, or the
+/// callees add_called puts in would become startup slots of the next image in turn, and theirs
+/// after them. A slot first installed after the first present stays only if a call reached it (first_by_call): the window
 /// stays open through the burst after the present, and an install ahead in it (seeded, speculative)
 /// is no call.
 pub(super) fn startup_set_called(u: &Unit, order: Vec<u32>, present: usize) -> (Vec<u32>, usize) {
-    take_not_called(u);
-    let late: crate::fxhash::HashSet<u32> = NOT_CALLED_AT_PRESENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Default::default, |v| v.iter().copied().collect());
     let (p0, p1) = (PRELINKED_ORDER[0].load(Ordering::Relaxed), PRELINKED_ORDER[1].load(Ordering::Relaxed));
     let at_present = ORDER_AT_PRESENT.load(Ordering::Relaxed);
-    if late.is_empty() && p0 == p1 && at_present >= present {
+    if p0 == p1 && at_present >= present {
         return (order, present);
     }
-    // (a seeded slot's count stub says whether a call reached it: no first call compiled it)
-    let seeded: crate::fxhash::HashSet<u32> = SEEDED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
     let cache = u.cache.as_ref();
-    let unseen = |i: usize, id: u32| {
-        if i < p0 || i >= p1 {
-            return false;
-        }
-        let st = unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) };
-        (st == 0 || st == T_FINAL) && !cache.is_some_and(|c| c.was_startup_slot(id))
-    };
+    let unseen = |i: usize, id: u32| i >= p0 && i < p1 && !cache.is_some_and(|c| c.was_startup_slot(id));
     let mut out = Vec::with_capacity(order.len());
     let mut later = Vec::new();
     for (i, &id) in order[..present].iter().enumerate() {
-        if late.contains(&id) {
-            if !unsafe { not_called_since_armed(u, id) } {
-                later.push(id);
-            }
-        } else if unseen(i, id) || i >= at_present && !seeded.contains(&id) && !u.fns[id as usize].is_first_by_call(Ordering::Acquire) {
+        if unseen(i, id) || i >= at_present && !u.fns[id as usize].is_first_by_call(Ordering::Acquire) {
             later.push(id);
         } else {
             out.push(id);
@@ -261,181 +162,9 @@ pub(super) fn startup_set_called(u: &Unit, order: Vec<u32>, present: usize) -> (
     (out, n)
 }
 
-pub(super) struct InstallingManifest { pub(super) previous: bool, pub(super) wall: u64, pub(super) cpu: u64 }
-
-impl InstallingManifest {
-    pub(super) fn enter() -> Self {
-        Self { previous: INSTALLING_MANIFEST.with(|f| f.replace(true)), wall: wall_ns(), cpu: cpu_ns() }
-    }
-}
-
-impl Drop for InstallingManifest {
-    fn drop(&mut self) {
-        INSTALL_AHEAD_OWNER_NS.fetch_add(wall_ns().saturating_sub(self.wall), Ordering::Relaxed);
-        INSTALL_AHEAD_CPU_NS.fetch_add(cpu_ns().saturating_sub(self.cpu), Ordering::Relaxed);
-        INSTALLING_MANIFEST.with(|f| f.set(self.previous));
-    }
-}
-
-/// Full-manifest indices are exclusive: how many entries the walk has visited, including the
-/// pre-present prefix. Captured on main before its request, not when the owner eventually serves it.
-pub(super) fn install_ahead_main_request() {
-    if INSTALL_AHEAD_ENABLED.load(Ordering::Relaxed) && FIRST_PRESENT.load(Ordering::Acquire) && INSTALL_AHEAD_FIRST_MAIN.load(Ordering::Relaxed) == u64::MAX {
-        let _ = INSTALL_AHEAD_FIRST_MAIN.compare_exchange(u64::MAX, INSTALL_AHEAD_INDEX.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn install_ahead_line() -> String {
-    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    let first = n(&INSTALL_AHEAD_FIRST_MAIN);
-    // (the seeded slots no call had reached at the window's close: no startup slots of the next image)
-    let seeded_late = NOT_CALLED_AT_PRESENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |v| v.len().saturating_sub(NOT_CALLED_IMAGE.load(Ordering::Relaxed)));
-    format!("[installahead] enabled={} installed={} startup_installed={} startup_not_called={} skipped_ready={} bails={} left_lazy={} batches={} main_yields={} first_main_index={} end_index={} owner_ns={} owner_cpu_ns={}",
-        INSTALL_AHEAD_ENABLED.load(Ordering::Relaxed), n(&INSTALL_AHEAD_INSTALLED), n(&INSTALL_AHEAD_STARTUP), seeded_late, n(&INSTALL_AHEAD_SKIPPED), n(&INSTALL_AHEAD_BAILS), n(&INSTALL_AHEAD_LAZY), n(&INSTALL_AHEAD_BATCHES), n(&INSTALL_AHEAD_MAIN_YIELDS),
-        if first == u64::MAX { "none".to_string() } else { first.to_string() }, n(&INSTALL_AHEAD_INDEX), n(&INSTALL_AHEAD_OWNER_NS), n(&INSTALL_AHEAD_CPU_NS))
-}
-
-/// How long one batch of the manifest's tail holds the owner at most (spec_seed_manifest), as a
-/// record batch's (RECORD_BATCH_NS); its next batch goes on where it stopped.
+/// How long one batch of a background walk holds the owner at most, as a record batch does
+/// (RECORD_BATCH_NS); its next batch goes on where it stopped.
 pub(super) const SEED_BATCH_NS: u64 = 2_000_000;
-
-pub(super) fn manifest_install_stopped() -> bool {
-    SPEC_STOP.load(Ordering::SeqCst) || crate::run_threads::ending() || crate::reload::program_edits() != 0
-}
-
-pub(super) unsafe fn manifest_install_allowed(up: *mut Unit) -> bool {
-    ahead_policy().spec_cached && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify) && !manifest_install_stopped()
-}
-
-/// Installs the manifest's slots ahead of their calls, in manifest order, on a background thread.
-/// A start the image prelinked walks the manifest's startup part first, from the prelink's end and
-/// beside main: the slots the image did not install -- left out of it, or stale (their entries
-/// replaced since it was built) -- each cost main a cache link on its own thread before its first
-/// present (a large app: ~600 a warm start, 1,000-2,000 after an edit). These go through `note_seeded`:
-/// one no call reaches by the window's close is no startup slot of the next image. A test binary's
-/// manifest is walked from its present, as before: its run never presents, so its startup part is
-/// its whole order, made of other tests' bodies (the exit's union), and walked ahead it linked a
-/// median 12,349 slots and 312 ms of owner time a test child for few calls (relax-compiler's lib
-/// tests under the JIT). The tail
-/// follows after the startup image window. Each guarded link is the preemption grain; a batch gives
-/// the owner back as soon as main queues a request, after a link once another thread's request
-/// waits (owner::request_waiting) and SEED_BATCH_NS after it began, as the record batches do
-/// (record_cache_batch). Given back to main only, a warm launch of a large app linked 17-28 k slots
-/// a batch in 0.7-1.0 s each: an app pool thread's lazy call waited for all of it, and every
-/// background publish (the O3 takes, the startup's) with it.
-pub unsafe fn spec_seed_manifest(up: *mut Unit) {
-    // Verify mode compiles what it checks, and an edited program's identities are not the
-    // manifest's: neither installs ahead
-    let (list, image_ids, from, startup) = owner::call(owner::Class::Program, || {
-        if !manifest_install_allowed(up) { return Default::default(); }
-        // (no image prelinked: its startup part stays with the calls, as before the image)
-        let imaged = PRELINKED_ORDER[1].load(Ordering::Relaxed) > PRELINKED_ORDER[0].load(Ordering::Relaxed);
-        // (a test binary: a libtest harness never presents; its root crate holds cfg(test), the
-        // mark preload::crate_key tells a test crate by)
-        let test_binary = (&*up).prog.crates.get(crate::layout::root_crate() as usize).is_some_and(|c| c.cfg.holds("test"));
-        (&*up).cache.as_ref().map(|c| {
-            let present = c.manifest_present.min(c.manifest.len());
-            let from = if imaged && !test_binary { 0 } else { present };
-            (c.manifest.clone(), c.image_ids_arc(), from, present)
-        }).unwrap_or_default()
-    });
-    if from >= list.len() || !pipelined() || test_harness_mode() {
-        return;
-    }
-    INSTALL_AHEAD_INDEX.store(from as u64, Ordering::Relaxed);
-    INSTALL_AHEAD_ENABLED.store(true, Ordering::Relaxed);
-    struct P(*mut Unit);
-    unsafe impl Send for P {}
-    let p = P(up);
-    { let _k = crate::zone_alloc::kept();
-    let _ = crate::run_threads::spawn("run-seed", move || { let _z = crate::zone_alloc::compiler_thread();
-        let p = p;
-        let up = p.0;
-        set_worker(true);
-        makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
-        let mut at = from;
-        seed_walk(up, &list, image_ids.as_deref(), &mut at, startup, true);
-        if !crate::postframe::wait_image_window_closed(&manifest_install_stopped) { return; }
-        seed_walk(up, &list, image_ids.as_deref(), &mut at, list.len(), false);
-    });
-    }
-}
-
-/// spec_seed_manifest's walk of `list[*at..end]`;
-/// `startup`: slots of the manifest's startup part (note_seeded).
-pub(super) unsafe fn seed_walk(up: *mut Unit, list: &crate::cache::ManifestList, ids: Option<&crate::cache::ImageIds>, at: &mut usize, end: usize, startup: bool) {
-    while *at < end && !manifest_install_stopped() {
-        if let Some(ids) = ids {
-            let start = *at;
-            while *at < end && !manifest_install_stopped() {
-                let ready = ids.slot_of(list.get(*at).unwrap()).and_then(|id| slot_ready_fast(&*up, id));
-                if ready.is_none() { break; }
-                *at += 1;
-            }
-            if *at > start {
-                INSTALL_AHEAD_SKIPPED.fetch_add((*at - start) as u64, Ordering::Relaxed);
-                INSTALL_AHEAD_INDEX.store(*at as u64, Ordering::Relaxed);
-            }
-            if *at == end || manifest_install_stopped() { break; }
-        }
-        let _job = compile_job();
-        let result = owner::publish_or_bail(|| {
-            let _install = InstallingManifest::enter();
-            if !manifest_install_allowed(up) { return false; }
-            INSTALL_AHEAD_BATCHES.fetch_add(1, Ordering::Relaxed);
-            let (t0, first) = (wall_ns(), *at);
-            let twinlink = !relax_backend::stats::opt_off(&(&*up).prog.session.options, "-twinlink");
-            while *at < end {
-                if manifest_install_stopped() { return false; }
-                if owner::main_waiting() {
-                    INSTALL_AHEAD_MAIN_YIELDS.fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
-                // (always after one link: a stream of requests does not stop the walk)
-                if ids.is_some() && *at > first && !FIRST_PRESENT.load(Ordering::Acquire) { return true; }
-                if *at > first && (owner::request_waiting() || wall_ns() - t0 >= SEED_BATCH_NS) {
-                    return true;
-                }
-                // Advance before the guarded link: a bail leaves this slot lazy and the
-                // next publish continues with its successor, never retries a front here.
-                let bytes = list.get(*at).unwrap();
-                *at += 1;
-                INSTALL_AHEAD_INDEX.store(*at as u64, Ordering::Relaxed);
-                let Some(id) = crate::cache::slot_for_bytes_unit(up, bytes) else {
-                    INSTALL_AHEAD_LAZY.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                let u = &*up;
-                let f = &u.fns[id as usize];
-                let dead_twin = twinlink && matches!(*f.key(), FnKey::Plain(b) if (b as usize) < u.fns.len() && {
-                    let base = &u.fns[b as usize];
-                    base.is_compiled() && !base.is_borrowed() && base.meta().build_err.is_none() && !matches!(u.verdict_state(b), Verdict::Failed(_))
-                });
-                if f.is_compiled() || dead_twin {
-                    INSTALL_AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                } else if f.is_building() || f.is_inflight(Ordering::Acquire) || skip_initializer_seed(u, id) {
-                    // A build already owns this slot, or it is an initializer: retain
-                    // the seed path's demand boundary instead of racing that build.
-                    INSTALL_AHEAD_LAZY.fetch_add(1, Ordering::Relaxed);
-                } else if ready_code_locked(up, id).is_some() {
-                    INSTALL_AHEAD_INSTALLED.fetch_add(1, Ordering::Relaxed);
-                    if startup {
-                        INSTALL_AHEAD_STARTUP.fetch_add(1, Ordering::Relaxed);
-                        note_seeded(&*up, id);
-                    }
-                } else {
-                    INSTALL_AHEAD_LAZY.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            false
-        });
-        match result {
-            Ok(false) => break,
-            Ok(true) => {} // the owner's next pick serves main before this thread's publish
-            Err(_) => { INSTALL_AHEAD_BAILS.fetch_add(1, Ordering::Relaxed); }
-        }
-    }
-}
 
 pub(super) fn image_code_kind(s: &crate::cache::PrelinkedSlot) -> CodeKind {
     let tier = if s.o3 { tier::O3 } else if s.base { tier::BASELINE } else if s.o2 { tier::O2 } else { tier::O1 };
@@ -454,7 +183,7 @@ unsafe fn publish_prelinked_slot(
         cached_tier1_with_copy(up, s.id, inlined, kept, true, |u, c, host| copies.note_inlined_copy(u, c, host));
     } else {
         // below O3 too (as a disk-cache link registers them): a live patch of a slot this code
-        // took in builds it again (reload), which the copies it inlined unguarded rely on
+        // took in builds it again (reload)
         let u = &mut *up;
         for &c in inlined {
             if c != s.id && (c as usize) < u.fns.len() {
@@ -462,10 +191,10 @@ unsafe fn publish_prelinked_slot(
             }
         }
     }
-    if s.base {
-        note_base(up, s.id);
-    }
     let u = &mut *up;
+    if s.base {
+        u.fns[s.id as usize].set_base_code(true, Ordering::Relaxed);
+    }
     // the startup set of the next manifest (install_compiled's rule: before the first present;
     // startup_set_called keeps it there only if a call reaches it while the image's window is open)
     if u.fns[s.id as usize].patch_gen() == 0 && order_open {
@@ -473,11 +202,7 @@ unsafe fn publish_prelinked_slot(
     }
     {
         let _as = code_as(image_code_kind(&s));
-        copies.note_guard_reads(u, &s.guards);
-        // A slot arm_prelinked gives a count stub gets its word once, there (no caller can run
-        // it before: the prelink holds the owner, ahead of the program's start).
-        let write_word = !u.prelinked_needs_stub(&s);
-        u.publish_prelinked_at_fast(s.id, s.at, s.len, s.pc, now_unix_ns, write_word, flags);
+        u.publish_prelinked_at_fast(s.id, s.at, s.len, s.pc, now_unix_ns, flags);
     }
     // (perf maps and the cache trace name the slot: prelink_startup decoded the identities first)
     if perf {
@@ -512,33 +237,24 @@ pub(super) fn fused_publish_ok(u: &Unit, slots: &[crate::cache::PrelinkedSlot], 
 /// The stage times (wall ns) of `publish_prelinked_fused`.
 pub(super) struct FusedTimes {
     pub serial: u64,
-    /// serial's parts: the per-slot notes, the copies' finish, the O2 and provisional batches
-    pub serial_parts: [u64; 3],
+    /// serial's parts: the per-slot notes, the copies' finish
+    pub serial_parts: [u64; 2],
     pub publish: u64,
     pub twins: u64,
-    pub stubs: u64,
-    pub o2: usize,
-    pub provisional: usize,
     pub twins_n: usize,
     pub armed: usize,
 }
 
-/// publish_prelinked_slot over a whole batch, then arm_prelinked_words, in three steps. (A) on
-/// the owner, in batch order: what each slot's install records beside its code (copy hosts,
-/// baseline and O3 notes, the start order, guard reads, O2 and provisional notes). (B) on the
-/// image workers, each slot once (distinct: `fused_publish_ok`): its tier record armed (reading
-/// entries only), then after a join its entry's code and its word (its code, unless it gets a
-/// count stub), Release. (C) twins followed and
-/// stored on the owner, then the count stubs built and published on workers
-/// (`emit_count_stubs_par`, one full fence after). Nothing runs JIT code meanwhile: the prelink
-/// holds the owner ahead of the program's start.
+/// publish_prelinked_slot over a whole batch, in three steps. (A) on the owner, in batch order:
+/// what each slot's install records beside its code (copy hosts, baseline and O3 notes, the start
+/// order). (B) on the image workers, each slot once (distinct: `fused_publish_ok`): its entry's
+/// code, its tier record and its word, Release. (C) twins followed and stored on the owner.
+/// Nothing runs JIT code meanwhile: the prelink holds the owner ahead of the program's start.
 /// One chunk of a prelinked batch as `publish_prelinked_fused`'s first step reads it (on a worker,
 /// read-only): its id lists in batch order, its O3 slots (positions in the batch), and its copy
 /// edges by callee shard: (callee, host, the host is a copy host too) and (flag, version).
 #[derive(Default)]
 struct PrelinkScatter {
-    o2_ids: Vec<u32>,
-    provisional_ids: Vec<(u32, u8)>,
     hot_twins: Vec<u32>,
     plain_ids: Vec<u32>,
     counted: Vec<u32>,
@@ -546,18 +262,15 @@ struct PrelinkScatter {
     base_ids: Vec<u32>,
     o3: Vec<usize>,
     order_ids: Vec<u32>,
-    inlined: Vec<Vec<(u32, u32, bool)>>,
-    guards: Vec<Vec<(u32, u32)>>,
+    inlined: Vec<Vec<(u32, u32)>>,
 }
 
 /// `publish_prelinked_fused`'s first step: `batch` read on `shards` workers in contiguous chunks
-/// (each chunk's results in batch order). Reads entries only: keys, patch generations and the
-/// callees' files (patchable_with_files), and the symbols' tier slots.
-unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, copies: &PrelinkCopyBatch, gandalf: bool, order_open: bool, shards: usize) -> Vec<PrelinkScatter> {
+/// (each chunk's results in batch order). Reads entries only: keys and patch generations.
+unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, gandalf: bool, order_open: bool, shards: usize) -> Vec<PrelinkScatter> {
     struct Shared<'a>(&'a Unit);
     unsafe impl Sync for Shared<'_> {}
     let me = Shared(u);
-    let (guard_live, own_files) = (copies.guard_live(), copies.own_files());
     let per = batch.slots.len().div_ceil(shards).max(1);
     std::thread::scope(|scope| {
         let me = &me;
@@ -566,14 +279,10 @@ unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, copies
             let u = me.0;
             let mut out = PrelinkScatter {
                 inlined: (0..shards).map(|_| Vec::new()).collect(),
-                guards: (0..shards).map(|_| Vec::new()).collect(),
                 ..Default::default()
             };
-            let (mut flags, mut vers) = (Vec::new(), Vec::new());
             for (j, s) in part.iter().enumerate() {
                 let id = s.id;
-                if s.o2 { out.o2_ids.push(id); }
-                if let Some(level) = s.provisional { out.provisional_ids.push((id, level)); }
                 let plain = matches!(*u.fns[id as usize].key(), FnKey::Plain(_));
                 if s.o3 && plain { out.hot_twins.push(id); }
                 if plain { out.plain_ids.push(id); }
@@ -584,17 +293,7 @@ unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, copies
                 if u.fns[id as usize].patch_gen() == 0 && order_open { out.order_ids.push(id); }
                 for &c in &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize] {
                     if c != id && (c as usize) < u.fns.len() {
-                        let copy = guard_live && u.patchable_with_files(c, own_files);
-                        out.inlined[c as usize % shards].push((c, id, copy));
-                    }
-                }
-                if !s.guards.is_empty() {
-                    collect_guard_reads_into(u, &s.guards, &mut flags, &mut vers);
-                    if vers.is_empty() { continue; }
-                    for &flag in &flags {
-                        // (as the copy edges above: an edge names a slot of this unit, `apply_sharded`'s contract)
-                        if (flag as usize) >= u.fns.len() { continue; }
-                        for &v in &vers { out.guards[flag as usize % shards].push((flag, v)); }
+                        out.inlined[c as usize % shards].push((c, id));
                     }
                 }
             }
@@ -607,8 +306,6 @@ unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, copies
 pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::cache::PrelinkBatch, copy_batch: PrelinkCopyBatch,
     notes: &mut Vec<u32>, gandalf: bool, now_unix_ns: u64, order_open: bool) -> FusedTimes {
     let t0 = wall_ns();
-    let mut o2_ids = Vec::new();
-    let mut provisional_ids = Vec::new();
     let mut hot_twins = Vec::new();
     let mut plain_ids = Vec::new();
     let mut counted = Vec::new();
@@ -619,27 +316,23 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
     let shards = crate::cache::image_workers();
     if batch.slots.len() >= 1024 && shards > 1 {
         // three steps: (1) on workers, over contiguous chunks of the batch, read-only: each chunk's
-        // id lists and its copy edges, scattered by callee (`callee % shards`) with whether the
-        // host is a copy host too (patchable_with_files reads other entries: only here); (2) one
+        // id lists and its copy edges, scattered by callee (`callee % shards`); (2) one
         // worker per shard writes its callees' host lists (PrelinkCopyBatch::apply_sharded);
         // (3) on the owner, in batch order, what stays serial (the install order, the O3 links'
-        // kept users, the profiles).
-        let mut fused = scatter_prelinked(&*up, batch, &copies, gandalf, order_open, shards);
+        // kept users).
+        let mut fused = scatter_prelinked(&*up, batch, gandalf, order_open, shards);
         t_loop = wall_ns();
-        let (inlined, guards): (Vec<_>, Vec<_>) = fused.iter_mut().map(|c| (std::mem::take(&mut c.inlined), std::mem::take(&mut c.guards))).unzip();
-        copies.apply_sharded(&mut *up, &inlined, &guards, shards);
-        crate::run::drop_later(Box::new((inlined, guards)));
+        let inlined: Vec<_> = fused.iter_mut().map(|c| std::mem::take(&mut c.inlined)).collect();
+        copies.apply_sharded(&mut *up, &inlined, shards);
+        crate::run::drop_later(Box::new(inlined));
         t_finish = wall_ns();
         let _slots = crate::zone_alloc::slots();
-        let profiles = !(&*up).frequency_profiles.is_empty();
         for c in fused {
-            o2_ids.extend(c.o2_ids);
-            provisional_ids.extend(c.provisional_ids);
             hot_twins.extend(c.hot_twins);
             plain_ids.extend(c.plain_ids);
             counted.extend(c.counted);
             notes.extend(c.notes);
-            for id in c.base_ids { note_base(up, id); }
+            for id in c.base_ids { (&*up).fns[id as usize].set_base_code(true, Ordering::Relaxed); }
             for &j in &c.o3 {
                 let s = &batch.slots[j];
                 let inlined = &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize];
@@ -650,23 +343,15 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
             let u = &mut *up;
             for id in c.order_ids { order_install_fast(u, id, &mut pending_order); }
         }
-        if profiles {
-            let u = &mut *up;
-            for s in &batch.slots { u.frequency_profiles.remove(&s.id); }
-        }
     } else {
         let _slots = crate::zone_alloc::slots();
-        let profiles = !(&*up).frequency_profiles.is_empty();
         for s in &batch.slots {
             let id = s.id;
-            if s.o2 { o2_ids.push(id); }
-            if let Some(level) = s.provisional { provisional_ids.push((id, level)); }
             let plain = matches!(*(&*up).fns[id as usize].key(), FnKey::Plain(_));
             if s.o3 && plain { hot_twins.push(id); }
             if plain { plain_ids.push(id); }
             if gandalf && s.kind == Some(crate::cache::KeyKind::Inst) { notes.push(id); }
             if s.counted() { counted.push(id); }
-            if profiles { (&mut *up).frequency_profiles.remove(&id); }
             let inlined = &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize];
             let kept = &batch.kept_pool[s.kept.0 as usize..s.kept.1 as usize];
             if s.o3 {
@@ -680,64 +365,33 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
                 }
             }
             if s.base {
-                note_base(up, id);
+                (&*up).fns[id as usize].set_base_code(true, Ordering::Relaxed);
             }
             let u = &mut *up;
             if u.fns[id as usize].patch_gen() == 0 && order_open {
                 order_install_fast(u, id, &mut pending_order);
-            }
-            if !s.guards.is_empty() {
-                let _as = code_as(image_code_kind(s));
-                copies.note_guard_reads(u, &s.guards);
             }
         }
         t_loop = wall_ns();
         copies.finish(&mut *up);
         t_finish = wall_ns();
     }
-    o2_cached_batch(up, &o2_ids);
-    note_linked_provisional_batch(up, &provisional_ids);
     if pending_order != 0 { ORDER_PRESENT_LEN.store(pending_order, Ordering::Relaxed); }
     let t_serial = wall_ns();
-    let (threshold, now, wall) = (&*up).prelink_arm_clock().expect("fused_publish_ok: tier-up on");
     struct PublishUnit<'a>(&'a Unit);
-    // Two steps on the image workers, each over contiguous shares of the batch. (A) arms the
-    // counted slots' tier records: it reads entries only (keys, `rir`, hot hints, closure
-    // parents' keys in any share) and writes only its own slots' records. (B), after the scope's
-    // join, writes its own slots' entries and words and reads no other entry. So no entry is
-    // written while another thread reads it.
+    // Each worker writes its own slots' entries, records and words and reads no other entry.
     unsafe impl Sync for PublishUnit<'_> {}
     let me = PublishUnit(&*up);
     let n = batch.slots.len();
     let per = n.div_ceil(crate::cache::image_workers()).max(1);
-    // per share: each slot's word waits for its count stub (1), the slots that need one, finals
-    let armed: Vec<(Vec<u8>, Vec<(u32, u64)>, u64)> = std::thread::scope(|scope| {
+    let parts: Vec<(u64, u64)> = std::thread::scope(|scope| {
         let me = &me;
-        let handles: Vec<_> = batch.slots.chunks(per).map(|part| scope.spawn(move || {
-            let _thread = crate::zone_alloc::compiler_thread();
-            let u = me.0;
-            let mut memo = crate::fxhash::HashMap::default();
-            let (mut stub, mut need, mut finals) = (vec![0u8; part.len()], Vec::new(), 0u64);
-            for (j, s) in part.iter().enumerate() {
-                if !s.counted() { continue; }
-                match arm_one_prelinked(u, s.id, s.at, s.len, s.verdict, s.base, s.o3, threshold, now, wall, &mut memo) {
-                    PrelinkArm::NeedStub => { need.push((s.id, s.at)); stub[j] = 1; }
-                    PrelinkArm::Final => finals += 1,
-                    PrelinkArm::Skip | PrelinkArm::Armed(_) => {}
-                }
-            }
-            (stub, need, finals)
-        })).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let parts: Vec<(Vec<(u32, u64)>, u64, u64, u64)> = std::thread::scope(|scope| {
-        let me = &me;
-        let handles: Vec<_> = batch.slots.chunks_mut(per).zip(armed).map(|(part, (stub, need, finals))| scope.spawn(move || {
+        let handles: Vec<_> = batch.slots.chunks_mut(per).map(|part| scope.spawn(move || {
             let _thread = crate::zone_alloc::compiler_thread();
             let _slots = crate::zone_alloc::slots();
             let u = me.0;
             let (mut bytes, mut borrows) = (0u64, 0u64);
-            for (j, s) in part.iter_mut().enumerate() {
+            for s in part {
                 let id = s.id;
                 {
                     let f = &mut *u.fns.element_ptr(id as usize);
@@ -750,11 +404,10 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
                 }
                 u.note_first_code_prelink(id, now_unix_ns);
                 bytes += u64::from(s.len);
-                if stub[j] == 0 {
-                    SlotWord::of(&u.slots, id).store(s.at, Ordering::Release);
-                }
+                if s.counted() { mark_running(u, id, s.at, s.len, crate::inspect::tierlog::ARM_IMAGE); }
+                SlotWord::of(&u.slots, id).store(s.at, Ordering::Release);
             }
-            (need, finals, bytes, borrows)
+            (bytes, borrows)
         })).collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -763,11 +416,7 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
     if crate::inspect::patches::has_watchers(u) {
         for s in &batch.slots { crate::inspect::patches::code_installed(u, s.id); }
     }
-    let mut need_stub = Vec::with_capacity(counted.len());
-    let mut finals = 0;
-    for (need, f, bytes, borrows) in parts {
-        need_stub.extend(need);
-        finals += f;
+    for (bytes, borrows) in parts {
         u.stats.code_bytes += bytes;
         if borrows != 0 { SPECV_BORROWS_OWN.fetch_add(borrows, Ordering::Relaxed); }
     }
@@ -778,46 +427,35 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
     let u = &mut *up;
     let armed = counted.len();
     crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).extend(counted));
-    if !need_stub.is_empty() || finals > 0 {
-        FINAL_SLOTS.fetch_add(finals, Ordering::Relaxed);
-        u.prelink_tier_init();
+    if armed != 0 {
+        crate::inspect::tierlog::init();
+        u.register_tier_unit();
     }
-    // (fences after the stubs' words, or alone: every word above was stored with Release)
-    u.emit_count_stubs_par(&need_stub);
-    let end = wall_ns();
-    FusedTimes { serial: t_serial - t0, serial_parts: [t_loop - t0, t_finish - t_loop, t_serial - t_finish], publish: t_publish - t_serial, twins: t_twins - t_publish, stubs: end - t_twins,
-        o2: o2_ids.len(), provisional: provisional_ids.len(), twins_n, armed }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    FusedTimes { serial: t_serial - t0, serial_parts: [t_loop - t0, t_finish - t_loop], publish: t_publish - t_serial, twins: t_twins - t_publish, twins_n, armed }
 }
 
 /// The times (wall ns) and counts of `publish_prelinked_serial`, for the boot trace.
 struct SerialTimes {
-    publish: u64, copies: u64, o2: u64, provisional: u64, twins: u64, arm: u64,
-    o2_n: usize, provisional_n: usize, twins_n: usize, armed: usize,
+    publish: u64, copies: u64, twins: u64, arm: u64,
+    twins_n: usize, armed: usize,
 }
 
 /// A prelinked batch's install on the owner, in batch order, where `publish_prelinked_fused`
 /// does not take it (`fused_publish_ok`): publish_prelinked_slot per slot, the copies' finish,
-/// the O2 and provisional batches, the hot twins, then arm_prelinked_words.
+/// the hot twins, then the tier records.
 unsafe fn publish_prelinked_serial(up: *mut Unit, batch: crate::cache::PrelinkBatch, mut copy_batch: PrelinkCopyBatch,
     notes: &mut Vec<u32>, gandalf: bool, now_unix_ns: u64, order_open: bool, perf: bool, trace: bool, flags: crate::jit::PublishFlags) -> SerialTimes {
     let u = &mut *up;
     let t0 = wall_ns();
-    let mut arm_verdicts = Vec::with_capacity(batch.slots.len());
+    let mut counted = Vec::with_capacity(batch.slots.len());
     let mut hot_twins = Vec::new();
     let mut pending_order = 0;
-    let mut o2_ids = Vec::new();
-    let mut provisional_ids = Vec::new();
     let _slots = crate::zone_alloc::slots();
     for s in batch.slots {
-        if s.o2 { o2_ids.push(s.id); }
-        if let Some(level) = s.provisional { provisional_ids.push((s.id, level)); }
         if s.o3 && matches!(*u.fns[s.id as usize].key(), FnKey::Plain(_)) { hot_twins.push(s.id); }
         if gandalf && s.kind == Some(crate::cache::KeyKind::Inst) { notes.push(s.id); }
-        if s.counted() {
-            arm_verdicts.push((s.id, s.at, s.verdict, s.base, s.o3));
-        } else if !u.frequency_profiles.is_empty() {
-            u.frequency_profiles.remove(&s.id);
-        }
+        if s.counted() { counted.push((s.id, s.at)); }
         let inlined = &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize];
         let kept = &batch.kept_pool[s.kept.0 as usize..s.kept.1 as usize];
         publish_prelinked_slot(u, s, inlined, kept, &mut copy_batch, now_unix_ns, &mut pending_order, order_open, perf, trace, flags);
@@ -826,18 +464,14 @@ unsafe fn publish_prelinked_serial(up: *mut Unit, batch: crate::cache::PrelinkBa
     copy_batch.finish(u);
     drop(_slots);
     let t_copies = wall_ns();
-    o2_cached_batch(u, &o2_ids);
-    let t_o2 = wall_ns();
-    note_linked_provisional_batch(u, &provisional_ids);
-    let t_prov = wall_ns();
     if pending_order != 0 { ORDER_PRESENT_LEN.store(pending_order, Ordering::Relaxed); }
     // A twin's base may come later in the same image.
     let twins = hot_twins.len();
     for t in hot_twins { twin_stored_at_startup(u, t); }
     let t_notes = wall_ns();
-    arm_prelinked_words(u, &arm_verdicts, true);
-    SerialTimes { publish: t_publish - t0, copies: t_copies - t_publish, o2: t_o2 - t_copies, provisional: t_prov - t_o2,
-        twins: t_notes - t_prov, arm: wall_ns() - t_notes, o2_n: o2_ids.len(), provisional_n: provisional_ids.len(), twins_n: twins, armed: arm_verdicts.len() }
+    u.arm_counters(&counted);
+    crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()).extend(counted.iter().map(|a| a.0)));
+    SerialTimes { publish: t_publish - t0, copies: t_copies - t_publish, twins: t_notes - t_copies, arm: wall_ns() - t_notes, twins_n: twins, armed: counted.len() }
 }
 
 /// `twin_stored(up, t, true)` for a hot twin the startup image installed. Until the startup
@@ -858,18 +492,6 @@ pub(crate) unsafe fn twin_stored_at_startup(up: *mut Unit, t: u32) {
         }
     }
     twin_stored(up, t, true);
-}
-
-#[cfg(test)]
-pub(super) fn arm_prelinked(u: &mut Unit, verdicts: &[(u32, u64, crate::cache::TierVerdict, bool, bool)]) {
-    arm_prelinked_words(u, verdicts, false);
-}
-
-/// `words_pending`: publish_prelinked_at_fast left the counted slots' words for this to write.
-pub(crate) fn arm_prelinked_words(u: &mut Unit, verdicts: &[(u32, u64, crate::cache::TierVerdict, bool, bool)], words_pending: bool) {
-    u.arm_counters_inner(verdicts, words_pending);
-    crate::zone_alloc::kept_with(|| PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
-        .extend(verdicts.iter().map(|a| a.0)));
 }
 
 /// The disk cache's startup image (cache.rs prelink): the code of the slots an earlier run of
@@ -1281,23 +903,22 @@ unsafe fn cache_record_batches<R>(up: *mut Unit, mut drain: CacheDrain, finish: 
 
 /// Embedded hosts have no run monitor to reclaim the walk's scratch state. Hand
 /// each batch back off the owner so a UI request waits for at most one step.
+/// False means a reader, new work or a cache clear deferred part of the sweep. Retry when quiet.
 ///
 /// # Safety
 /// `up` is the live, hydrated runtime unit. Call off the owner thread.
-pub unsafe fn reclaim_for_prewarm(up: *mut Unit) {
-    reclaim_compiler(up, false);
+pub unsafe fn reclaim_for_prewarm(up: *mut Unit) -> bool {
+    reclaim_compiler(up, false)
 }
 
 /// Only an offline producer with every worker joined can keep the
 /// collection pinned and reuse its generic checks across waves.
-pub(super) unsafe fn reclaim_compiler(up: *mut Unit, keep_front: bool) {
+pub(super) unsafe fn reclaim_compiler(up: *mut Unit, keep_front: bool) -> bool {
     debug_assert!(!owner::is_owner());
-    // Leave room for the immutable image. Keep the inputs of real jobs
-    // and of live counters, without retaining speculative inline trees.
-    let parked = if TIER_UNIT.load(Ordering::Acquire) == up {
-        COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter()
-            .filter_map(|e| (e.parked && !e.credited).then_some(e.id)).collect()
-    } else { Default::default() };
+    // The sweep drains queued records into the cache.
+    let Some(_cache) = crate::cache::clear_gate().try_work() else { return false };
+    // Leave room for the immutable image. Keep the inputs of real jobs,
+    // without retaining speculative inline trees.
     let Some(mut sweep) = owner::call(owner::Class::Background, || {
         let u = &*up;
         // The tier queue and in-flight pins belong to the primary unit.
@@ -1309,48 +930,65 @@ pub(super) unsafe fn reclaim_compiler(up: *mut Unit, keep_front: bool) {
             return Some(SettleSweep { drops: take_completed_drops(), bodies: u.bodies.keys().copied().collect(),
                 phase: SWEEP_BODIES, ..Default::default() });
         }
-        Some(SettleSweep { parked, counting_rir_cap: Some(0), ..Default::default() })
-    }) else { return };
+        Some(SettleSweep::default())
+    }) else { return true };
     let _active = SettleSweepGuard::enter();
     loop {
         let done = owner::call(owner::Class::Background, || sweep.step(up, SETTLE_STEP));
         sweep.drops.release();
         if done { break; }
     }
-    // Drain only the initial backlog. New installs need the type side until
-    // encoding, so defer memo retirement if they or foreground callers arrived.
-    let mut retired = Vec::new();
+    // Drain only the initial backlog. New installs need the type side until encoding.
     cache_record_batches(up, CacheDrain::Queued(None), |u| {
         if u.cache_target_only {
             if let Some(cache) = &mut u.cache { cache.retire_target_keys(); }
         }
-        if u.pending_cache_records.is_empty() && !owner::main_waiting() && !owner::program_waiting()
-            && !crate::run::capture_running() && !QUIT_SEEN.load(Ordering::Relaxed) {
-            let Some(_front) = front_try_write() else { return };
-            // An unlinked walk joins every worker before retiring a wave.
-            // Release speculative checks so their query values are unpinned.
-            if u.cache_target_only {
-                u.front.retire_memos();
-                u.lay.retire_precompile_closure_history(&u.prog);
-            }
-            if keep_front {
-                debug_assert!(u.cache_target_only);
-                u.tcx.precompile_wave_checkpoint(crate::check::check_solver_cap_bytes());
-                // Keep checked generic bodies across waves. The next
-                // frontier starts with an empty goal cache.
-                retired.push(u.tcx.retire_solver_cache());
-            }
-            // SAFETY: on the owner under an exclusive front. Free the
-            // detached name-resolution tables back on the writer thread.
-            unsafe { u.prog.detach_caches(&mut retired); }
-            if !keep_front {
-                u.tcx.retire_settled();
-                u.tcx.retire_extra_memos();
-            }
+    });
+    let mut retired = Vec::new();
+    let complete = reclaim_front(|| {
+        // The wait can pump publishes. Borrow the unit and check the queue
+        // only after it ends, with the owner and the front both exclusive.
+        let u = &mut *up;
+        if !u.pending_cache_records.is_empty() { return false; }
+        // An unlinked walk joins every worker before retiring a wave.
+        // Release speculative checks so their query values are unpinned.
+        if u.cache_target_only {
+            u.front.retire_memos();
+            u.lay.retire_precompile_closure_history(&u.prog);
         }
+        if keep_front {
+            debug_assert!(u.cache_target_only);
+            u.tcx.precompile_wave_checkpoint(crate::check::check_solver_cap_bytes());
+            // Keep checked generic bodies across waves. The next
+            // frontier starts with an empty goal cache.
+            retired.push(u.tcx.retire_solver_cache());
+        }
+        // SAFETY: on the owner under an exclusive front. Free the
+        // detached name-resolution tables back on the writer thread.
+        unsafe { u.prog.detach_caches(&mut retired); }
+        if !keep_front {
+            u.tcx.retire_settled();
+            u.tcx.retire_extra_memos();
+        }
+        true
     });
     drop(retired);
     if !keep_front { crate::memstat::release_unused_heap_pages(); }
+    complete && !sweep.drops.front_pending
+}
+
+/// Advertise the writer while its request queues so overlapping background
+/// checks yield. The owner pumps readers' questions and yields to UI demand.
+fn reclaim_front(retire: impl FnOnce() -> bool) -> bool {
+    let give_way = || owner::main_waiting() || owner::program_waiting() || crate::run::capture_running()
+        || QUIT_SEEN.load(Ordering::Acquire) || crate::preempt::is_stopped();
+    if give_way() { return false; }
+    let _waiting = crate::preempt::WriterWaiting::new();
+    owner::call_within(owner::Class::Background, 50, || {
+        if give_way() { return false; }
+        let Some(_front) = front_write_unless(50, &give_way) else { return false };
+        !give_way() && retire()
+    }).unwrap_or(false)
 }
 
 // A manifest can yield to a foreground request or to an unindexed spill.
@@ -1528,7 +1166,7 @@ pub unsafe fn startup_tier_upgrades(up: *mut Unit) -> usize {
 
 pub fn tier_queue_busy() -> bool {
     let s = crate::postframe::live_snapshot();
-    s.o2_queued != 0 || s.o2_active != 0 || s.o3_queued != 0 || s.o3_active != 0
+    s.o3_queued != 0 || s.o3_active != 0
 }
 
 /// What unit `up`'s next flush writes of its app's store in the code pool. None: its flushes write
@@ -1571,10 +1209,6 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
         if let Some(prelink) = prelink.filter(|_| valid) {
             let options = (&*up).prog.session.clone().options.clone();
             let gandalf = crate::borrowck::lazy::gandalf_enabled(&options);
-            let guard_live = live_inline_guards(&options);
-            // the program's own files, scanned once for every block (a static's initializer
-            // between the blocks may open more: their flags are added before the next block)
-            let mut own_files = PrelinkCopyBatch::compute_own_files(&*up, guard_live);
             n = prelink(&mut *up, &mut |u, mut batch| {
                 let orig_len = batch.slots.len();
                 batch.slots.retain(|s| !u.fns[s.id as usize].is_compiled());
@@ -1594,25 +1228,20 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
                 let count = batch.slots.len();
                 // The entire block is indexed before any table word can point into it.
                 crate::zone_alloc::kept_with(|| u.start_order.reserve(batch.slots.len()));
-                if guard_live && u.prog.file_paths.len() > own_files.len() {
-                    let from = own_files.len();
-                    own_files.resize(u.prog.file_paths.len(), false);
-                    PrelinkCopyBatch::extend_own_files(u, &mut own_files, from);
-                }
                 let now_unix_ns = Unit::first_code_timestamp();
                 let order_open = !FIRST_PRESENT.load(Ordering::Acquire) || wall_ns() < ORDER_UNTIL_NS.load(Ordering::Relaxed);
                 let perf = perf_map_on();
                 let trace = crate::cache::trace_on();
-                let copy_batch = PrelinkCopyBatch::new_with_files(u, guard_live, &own_files);
+                let copy_batch = PrelinkCopyBatch::new(u);
                 let flags = crate::jit::PublishFlags::of(u);
                 if fused_publish_ok(u, &batch.slots, perf, trace, flags) {
                     let up = u as *mut Unit;
                     let ft = publish_prelinked_fused(up, &mut batch, copy_batch, &mut notes, gandalf, now_unix_ns, order_open);
                     if crate::run::VERBOSE.load(Ordering::Relaxed) && std::env::var_os("RELAX_BOOT_TRACE").is_some() {
                         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
-                        eprintln!("relax cache: prelink install of {} slots (fused): real-time {:.1} ms, code index {:.1} ms, serial notes {:.1} ms (slots {:.1}, copies {:.1}, batches {:.1}; O2 {}, provisional {}), publish+arm {:.1} ms, hot twins {} {:.1} ms, stubs {} armed {:.1} ms",
-                            count, ms(t_start, t_rt), ms(t_rt, t_index), ft.serial as f64 / 1e6, ft.serial_parts[0] as f64 / 1e6, ft.serial_parts[1] as f64 / 1e6, ft.serial_parts[2] as f64 / 1e6, ft.o2, ft.provisional, ft.publish as f64 / 1e6,
-                            ft.twins_n, ft.twins as f64 / 1e6, ft.armed, ft.stubs as f64 / 1e6);
+                        eprintln!("relax cache: prelink install of {} slots (fused): real-time {:.1} ms, code index {:.1} ms, serial notes {:.1} ms (slots {:.1}, copies {:.1}), publish {:.1} ms, hot twins {} {:.1} ms, armed {}",
+                            count, ms(t_start, t_rt), ms(t_rt, t_index), ft.serial as f64 / 1e6, ft.serial_parts[0] as f64 / 1e6, ft.serial_parts[1] as f64 / 1e6, ft.publish as f64 / 1e6,
+                            ft.twins_n, ft.twins as f64 / 1e6, ft.armed);
                     }
                     return;
                 }
@@ -1620,9 +1249,9 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
                 if crate::run::VERBOSE.load(Ordering::Relaxed) && std::env::var_os("RELAX_BOOT_TRACE").is_some() {
                     let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / 1e6;
                     let ns = |d: u64| d as f64 / 1e6;
-                    eprintln!("relax cache: prelink install of {} slots: real-time {:.1} ms, code index {:.1} ms, publish {:.1} ms, copies {:.1} ms, O2 {} {:.1} ms, provisional {} {:.1} ms, hot twins {} {:.1} ms, arm {} {:.1} ms",
-                        count, ms(t_start, t_rt), ms(t_rt, t_index), ns(st.publish), ns(st.copies), st.o2_n, ns(st.o2),
-                        st.provisional_n, ns(st.provisional), st.twins_n, ns(st.twins), st.armed, ns(st.arm));
+                    eprintln!("relax cache: prelink install of {} slots: real-time {:.1} ms, code index {:.1} ms, publish {:.1} ms, copies {:.1} ms, hot twins {} {:.1} ms, arm {} {:.1} ms",
+                        count, ms(t_start, t_rt), ms(t_rt, t_index), ns(st.publish), ns(st.copies),
+                        st.twins_n, ns(st.twins), st.armed, ns(st.arm));
                 }
             });
         }
@@ -1880,68 +1509,6 @@ pub(super) fn cold_start_front(f: &FrontShared) -> bool {
     !up.is_null() && up == SPEC_UNIT.load(Ordering::Acquire)
 }
 
-/// One hop on the ordinary return path. Take the normal edge of an invoke, never
-/// its cleanup. A loop and repeated calls each queue a given slot at most once.
-pub(super) fn startup_calls(u: &mut Unit, id: u32, func: &relax_backend::rir::Func, skip: &[u32]) {
-    use relax_backend::rir::{Callee, Inst, Term};
-    if !cold_start_front(&u.front) || CHECK_FIRST.load(Ordering::Relaxed)
-        || !u.front.ahead_enabled || !ahead_policy().spec_calls
-        || spec_depth_max(&u.session.options) == 0 || !queue::takes_jobs() || manifest_install_stopped()
-        || u.aux || u.staging || u.web_target || u.aot_target || u.session.options.no_codegen
-        || matches!(u.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
-    let mut cold = cold_blocks(u, func);
-    let mut alternates = Vec::new();
-    let mut block = 0usize;
-    let mut jobs = Vec::new();
-    while block < cold.len() {
-        if cold[block] {
-            let Some(other) = alternates.pop() else { break };
-            block = other;
-            continue;
-        }
-        cold[block] = true;
-        let b = &func.blocks[block];
-        for inst in &b.insts {
-            let Inst::Call(Callee::Fn(c), _, _) = inst else { continue };
-            if *c == id || skip.contains(c) { continue; }
-            let f = &u.fns[*c as usize];
-            if f.is_compiled() || f.is_inflight(Ordering::Acquire) || f.is_building()
-                || f.meta().spec_depth <= 1 || f.meta().spec.is_some() || f.meta().build_err.is_some() { continue; }
-            match f.key() {
-                FnKey::Inst(d, _) if matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) => {}
-                FnKey::Closure(file, ce, parent) if u.has_body(*parent, *file) && !u.tcx.coroutines.contains(&(*file, *ce)) => {}
-                _ => continue,
-            }
-            if reserve_startup_spec(*c) { jobs.push(AheadWork::StartupSpec(*c)); }
-        }
-        block = match b.term {
-            Term::Jump(t) | Term::Invoke(t, _) => t as usize,
-            Term::Branch(_, t, f) | Term::BranchCmp(_, t, f) => {
-                if cold[t as usize] { f as usize } else {
-                    if !cold[f as usize] { alternates.push(f as usize); }
-                    t as usize
-                }
-            }
-            _ => if let Some(other) = alternates.pop() { other } else { break },
-        };
-    }
-    if !jobs.is_empty() {
-        STARTUP_SPEC_QUEUED.fetch_add(jobs.len() as u64, Ordering::Relaxed);
-        queue::ahead_found(&u.front, jobs);
-    }
-}
-
-/// A staged caller becomes a root only once demand installed it.
-pub(super) fn startup_taken(u: &mut Unit, id: u32) {
-    let f = &u.fns[id as usize];
-    if cold_start_front(&u.front) && f.meta().spec_state == 2 && f.is_compiled()
-        && f.meta().build_err.is_none() && startup_spec_used(id) {
-        if let Some(rir) = f.meta().rir.clone() {
-            startup_calls(u, id, &rir, &[]);
-        }
-    }
-}
-
 /// A build for a program thread (not a speculative or tier-up worker's) past startup (the first
 /// present, or a headless program's main).
 /// Its lazy compiles are built as the startup's are (baseline code, no inline candidates but Relax
@@ -1956,18 +1523,6 @@ pub(super) fn ahead_foreground() -> bool {
 /// O3 waits for the startup's release: a headless program's never does (startup_main).
 pub(super) fn startup_holds_tier1() -> bool {
     matches!(STARTUP_PHASE.load(Ordering::Acquire), 1 | 2) && !HEADLESS.load(Ordering::Acquire)
-}
-
-pub(super) fn defer_startup_root(up: *mut Unit, id: u32, depth: u8) -> bool {
-    if !startup_phase() {
-        return false;
-    }
-    let mut q = STARTUP_ROOTS.lock().unwrap();
-    if !startup_phase() {
-        return false;
-    }
-    crate::zone_alloc::kept_with(|| q.push((up as usize, id, depth)));
-    true
 }
 
 /// Whether the program has presented its first frame (the boot screen goes away then).
@@ -2012,7 +1567,6 @@ pub extern "C" fn relax_first_present() {
                 exec_check_now("first frame");
             }
             crate::store::note_checks("by the start's end");
-            crate::postframe::wake_image_window();
             // the queue holds O3 until the present
             tier_wake_all();
             for i in 0..8 { AHEAD_AT_PRESENT[i].store(AHEAD_STATS[i].load(Ordering::Relaxed), Ordering::Relaxed); }
@@ -2034,19 +1588,8 @@ pub extern "C" fn relax_first_present() {
             crate::tui::finish(true);
             crate::tui::print_slowest();
             relax_codegen::fncost::mark("first present");
-            // Paired with the fence after mark_ready: if present and attach race,
-            // at least one of them must see the other's publication and drain O2_LATER.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            let up = cur_unit();
-            if up.is_null() || unsafe { (*up).hydrate.is_ready() } {
-                o2_release_later();
-            }
+            queue::wake();
             realtime_resume_urgent();
-            if o2_trace() {
-                let n = |k: usize| O2_STATS[k].load(Ordering::Relaxed);
-                let hit = BASE.lock().map_or(0, |g| g.hit.len());
-                eprintln!("relax O2 at first present: {} installed ({:.1} ms worker cpu), {} dropped; main thread waited {:.2} ms in {} unit-lock waits on the O2 worker; {} baseline slots sampled (queued)", n(0), n(1) as f64 / 1e6, n(2), n(3) as f64 / 1e6, n(4), hit);
-            }
             relax_codegen::warm::first_present();
             // the boot's crate records and front graph (cold front end: queued, not written, at load)
             crate::cache::start_deferred_front("the first present");
@@ -2136,30 +1679,6 @@ pub fn startup_main(presents: bool) {
         // the cache entries of the installs made before the present; nothing of the unit is kept
         // in between
         drain_records_bounded();
-        let roots = std::mem::take(&mut *STARTUP_ROOTS.lock().unwrap());
-        let cached = std::mem::take(&mut *STARTUP_CACHED.lock().unwrap());
-        for (unit, id, depth) in roots {
-            let _job = compile_job();
-            owner::publish(|| {
-                let up = SPEC_UNIT.load(Ordering::Acquire);
-                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit && unsafe { (*up).hydrate.is_ready() } {
-                    unsafe {
-                        spec_enqueue(up, id, depth);
-                    }
-                }
-            });
-        }
-        for (unit, ids, depth) in cached {
-            let _job = compile_job();
-            owner::publish(|| {
-                let up = SPEC_UNIT.load(Ordering::Acquire);
-                if !SPEC_STOP.load(Ordering::SeqCst) && !up.is_null() && up as usize == unit && unsafe { (*up).hydrate.is_ready() } {
-                    unsafe {
-                        spec_enqueue_cached(up, &ids, depth);
-                    }
-                }
-            });
-        }
         {
             let _job = compile_job();
             owner::publish(|| {
@@ -2222,100 +1741,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_spec_stages_until_the_first_call() {
-        isolated_test!(startup_spec_stages_until_the_first_call);
-        crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = crate::jit::tests::unit_of("startup_stage", r#"#![no_std]
-            pub fn parent(x: u32) -> u32 { child(x) }
-            #[inline(never)] pub fn child(x: u32) -> u32 { x ^ 3 }
-        "#, &["parent", "child"], false);
-        let (parent, child) = (ids[0], ids[1]);
-        let up = &mut *u as *mut Unit;
-        // SAFETY: this isolated test owns the only unit and all queued work.
-        unsafe { UNIT = up; }
-        queue::stop_workers(std::time::Duration::from_secs(1));
-        STARTUP_PHASE.store(1, Ordering::Release);
-        CODE_CACHE_EMPTY.store(true, Ordering::Release);
-        PIPELINE.store(true, Ordering::Release);
-        SPEC_UNIT.store(up, Ordering::Release);
-        set_ahead_level(crate::options::AheadLevel::Balanced);
-        assert!(reserve_startup_spec(parent));
-        run_ahead(u.front.clone(), AheadWork::StartupSpec(parent));
-        set_worker(false);
-        assert!(startup_demand(parent));
-        owner::call(owner::Class::Program, || {
-            let f = &u.fns[parent as usize];
-            assert!(!f.is_compiled() && !f.is_inflight(Ordering::Acquire));
-            assert!(f.meta().spec.is_some());
-            assert_eq!(f.meta().spec_state, 1);
-            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX, "no speculative grandchildren");
-            assert!(!STARTUP_ROOTS.lock().unwrap().iter().any(|&(_, slot, _)| slot == parent),
-                "unused speculative code must not seed post-present builds");
-            // SAFETY: the owner performs the ordinary first-use install on the live unit.
-            let code = unsafe { ready_code_locked(up, parent) }.unwrap();
-            assert_ne!(code, 0);
-            assert!(u.fns[parent as usize].is_compiled());
-            assert!(u.fns[parent as usize].meta().spec.is_none());
-            assert_eq!(u.fns[parent as usize].meta().spec_state, 2);
-            startup_taken(&mut u, parent);
-            assert_eq!(STARTUP_SLOTS.lock().unwrap()[child as usize], StartupSlot::Queued, "demand makes the parent a root");
-            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX);
+    fn reclaim_waits_for_a_reader_and_retires_exclusively() {
+        isolated_test!(reclaim_waits_for_a_reader_and_retires_exclusively);
+        owner::start();
+        let reader = front_read("reclaim test");
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| reclaim_front(|| {
+                assert!(owner::is_owner());
+                assert!(FRONT_RW.try_read().is_err());
+                true
+            }));
+            while !crate::preempt::writer_waiting() && !writer.is_finished() { std::thread::yield_now(); }
+            drop(reader);
+            assert!(writer.join().unwrap());
         });
-        queue::retain(|_| false);
-        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
-        // SAFETY: the isolated test has released its queue and completed the install.
-        unsafe { UNIT = std::ptr::null_mut(); }
+        assert!(!crate::preempt::writer_waiting());
     }
 
     #[test]
-    fn startup_spec_follows_one_warm_direct_edge_per_slot() {
-        isolated_test!(startup_spec_follows_one_warm_direct_edge_per_slot);
-        use relax_backend::rir::{Callee, Func, Inst, Term};
-        crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = crate::jit::tests::unit_of("startup_calls", r#"#![no_std]
-            pub fn root() {} pub fn first() {} pub fn normal() {} pub fn cleanup() {}
-            #[cold] pub fn rare() {} pub fn inline() {} pub fn indirect() {}
-        "#, &["root", "first", "normal", "cleanup", "rare", "inline", "indirect"], false);
-        queue::stop_workers(std::time::Duration::from_secs(1));
-        STARTUP_PHASE.store(1, Ordering::Release);
-        CODE_CACHE_EMPTY.store(true, Ordering::Release);
-        PIPELINE.store(true, Ordering::Release);
-        SPEC_UNIT.store(&mut *u, Ordering::Release);
-        set_ahead_level(crate::options::AheadLevel::Balanced);
-        let mut func = Func::new("root".into(), 0);
-        let entry = func.block();
-        let normal = func.block();
-        let cleanup = func.block();
-        let rare = func.block();
-        let call = |id| Inst::Call(Callee::Fn(id), Vec::new(), Vec::new());
-        let addr = func.vreg(relax_backend::rir::Cls::I);
-        func.blocks[entry as usize].insts = vec![call(ids[1]), call(ids[1]), call(ids[5]), Inst::FnAddr(addr, ids[6])];
-        func.blocks[entry as usize].term = Term::Invoke(normal, cleanup);
-        func.blocks[normal as usize].insts = vec![call(ids[2])];
-        func.blocks[normal as usize].term = Term::Branch(addr, rare, entry);
-        func.blocks[cleanup as usize].insts = vec![call(ids[3])];
-        func.blocks[cleanup as usize].term = Term::Jump(entry);
-        func.blocks[rare as usize].insts = vec![call(ids[4])];
-        func.blocks[rare as usize].term = Term::Jump(entry);
-        owner::call(owner::Class::Program, || {
-            u.front.linked_start.store(true, Ordering::Release);
-            startup_calls(&mut u, ids[0], &func, &[]);
-            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 0);
-            u.front.linked_start.store(false, Ordering::Release);
-            CHECK_FIRST.store(true, Ordering::Relaxed);
-            startup_calls(&mut u, ids[0], &func, &[]);
-            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 0);
-            CHECK_FIRST.store(false, Ordering::Relaxed);
-            for _ in 0..2 { startup_calls(&mut u, ids[0], &func, &[ids[5]]); }
-            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 2);
-            let slots = STARTUP_SLOTS.lock().unwrap();
-            for (i, &id) in ids.iter().enumerate() {
-                assert_eq!(slots.get(id as usize) == Some(&StartupSlot::Queued), i == 1 || i == 2);
-                assert_eq!(u.fns[id as usize].meta().spec_depth, u8::MAX, "normal speculation stays eligible");
-            }
-        });
-        queue::retain(|_| false);
-        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    fn reclaim_defers_a_busy_front_and_can_retry() {
+        isolated_test!(reclaim_defers_a_busy_front_and_can_retry);
+        owner::start();
+        let reader = front_read("reader waiting on the requester");
+        assert!(!reclaim_front(|| panic!("retired during a read")));
+        assert!(!crate::preempt::writer_waiting());
+        drop(reader);
+        assert!(!reclaim_front(|| false), "a new install still needs its memos");
+        assert!(reclaim_front(|| true));
+    }
+
+    #[test]
+    fn reclaim_defers_to_a_cache_clear() {
+        isolated_test!(reclaim_defers_to_a_cache_clear);
+        let (mut u, _) = crate::jit::tests::unit_of("reclaim_clear", "#![no_std] pub fn leaf() {}", &["leaf"], false);
+        let up = &mut *u as *mut Unit;
+        let clear = crate::cache::clear_gate().begin_clear().unwrap();
+        // SAFETY: the test owns the live unit and calls off the owner thread.
+        assert!(!unsafe { reclaim_for_prewarm(up) });
+        drop(clear);
+        // SAFETY: as above.
+        assert!(unsafe { reclaim_for_prewarm(up) });
+        assert!(crate::cache::clear_gate().begin_clear().is_some(), "a sweep that ended holds nothing");
     }
 
     #[test]
@@ -2330,8 +1796,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_awaits_present_suppresses_quiet_o2_release_until_first_present() {
-        isolated_test!(startup_awaits_present_suppresses_quiet_o2_release_until_first_present);
+    fn startup_awaits_present_suppresses_quiet_release_until_first_present() {
+        isolated_test!(startup_awaits_present_suppresses_quiet_release_until_first_present);
         use std::time::{Duration, Instant};
         owner::start();
         begin_startup_phase();
@@ -2354,13 +1820,13 @@ mod tests {
     /// shares) installs a batch as the owner's serial path does: 1,100 closures first, then
     /// their 1,100 parents (a third marked `#[relax(O2)]`), so each closure's arming reads a
     /// parent's entry from another worker's share. Entries, slot words, tier records, the
-    /// slots armed ahead (PRELINKED_AHEAD), the finals, the start order, the borrow-check notes
+    /// slots armed ahead (PRELINKED_AHEAD), the start order, the borrow-check notes
     /// and the copy hosts (`inlined_into`) agree, position by position. (Addresses are compared
     /// from each slot's own stub: the two units' slot tables differ.)
     #[test]
     fn publish_prelinked_fused_two_phase_matches_serial_with_closure_parents() {
         isolated_test!(publish_prelinked_fused_two_phase_matches_serial_with_closure_parents);
-        use crate::cache::{KeyKind, PrelinkBatch, PrelinkedSlot, TierVerdict};
+        use crate::cache::{KeyKind, PrelinkBatch, PrelinkedSlot};
         crate::borrowck::lazy::disable_gandalf();
         const N: usize = 1100;
         let mut src = String::from("#![no_std]\n");
@@ -2374,13 +1840,10 @@ mod tests {
         struct Seen {
             // per position: code - stub, code_len, compiled, version, borrowed, copy hosts (positions)
             entries: Vec<(u64, u32, bool, u32, bool, Vec<usize>)>,
-            copy_hosts: Vec<Vec<usize>>,
             kept_users: Vec<Vec<usize>>,
-            copy_versions: Vec<u64>,
-            // per position: the word (0 its code, 1 its count stub), record code - stub, a stub, state, bytes|marks|confirm
-            tiers: Vec<(u8, u64, bool, u64, u64)>,
+            // per position: record code - stub, state, bytes
+            tiers: Vec<(u64, u64, u64)>,
             ahead: Vec<usize>,
-            finals: u64,
             code_bytes: u64,
             order: Vec<usize>,
             notes: Vec<usize>,
@@ -2399,7 +1862,6 @@ mod tests {
                 let mut order: Vec<(u32, bool, usize)> = closures.iter().enumerate().map(|(i, &c)| (c, true, i))
                     .chain(parents.iter().enumerate().map(|(i, &p)| (p, false, i))).collect();
                 order.push((twin, false, 0));
-                (*tier_rec(&u.slots, twin).add((TIER_PATCH / 8) as usize)).store(1, Ordering::Release);
                 for &(id, closure, i) in &order {
                     // a parent took its closure in; every fifth closure a parent 500 further on
                     let from = batch.inlined_pool.len() as u32;
@@ -2409,31 +1871,22 @@ mod tests {
                     let o3 = !closure && id != twin && i % 16 == 0;
                     let kept = batch.kept_pool.len() as u32;
                     if o3 { batch.kept_pool.push(closures[(i + 1) % N]); }
-                    let mut guards = Vec::new();
-                    if i % 13 == 0 {
-                        let flag = loop_counter_sym(&u, twin);
-                        let version = loop_counter_sym(&u, closures[(i + 23) % N]);
-                        guards.push(relax_backend::rir::Sym { id: flag.id, off: PATCH_FLAG_OFF });
-                        guards.push(relax_backend::rir::Sym { id: version.id, off: COPY_VER_OFF });
-                    }
                     batch.slots.push(PrelinkedSlot {
                         id, at: u.slots.stub(id) + 4, len: 16 + (i % 7) as u32, trailer: &[], part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc: PcMap::default(),
                         refs_meta: crate::jit::RefsMeta::EMPTY, inlined: (from, batch.inlined_pool.len() as u32), kept: (kept, batch.kept_pool.len() as u32),
-                        guards, o3, o2: !o3 && i % 5 == 1, base: i % 4 == 2, provisional: (!o3 && i % 7 == 3).then_some(1),
+                        o3, o2: !o3 && i % 5 == 1, base: i % 4 == 2,
                         kind: Some(if closure { KeyKind::Closure } else if id == twin { KeyKind::Twin } else { KeyKind::Inst }),
-                        verdict: if i % 6 == 0 { TierVerdict::Parked } else { TierVerdict::None }, digest: None,
+                        digest: None,
                     });
                 }
                 let pos: crate::fxhash::HashMap<u32, usize> = order.iter().enumerate().map(|(k, o)| (o.0, k)).collect();
                 let up: *mut Unit = &mut *u;
                 let flags = crate::jit::PublishFlags::of(&u);
-                assert!(u.tier1.is_some(), "tier-up on: the fused path arms counters");
+                assert!(u.tier1.is_some(), "tier-up on: the fused path arms tier records");
                 assert_eq!(fused_publish_ok(&u, &batch.slots, false, false, flags), true, "a batch of {} distinct slots takes the fused path", 2 * N);
-                let own = PrelinkCopyBatch::compute_own_files(&u, true);
-                assert!(u.patchable_with_files(twin, &own), "the copied twin is patchable through its parent's file");
-                let copies = PrelinkCopyBatch::new_with_files(&u, true, &own);
+                let copies = PrelinkCopyBatch::new(&u);
                 let ahead0 = std::mem::take(&mut *PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()));
-                let (finals0, bytes0, order0) = (FINAL_SLOTS.load(Ordering::Relaxed), u.stats.code_bytes, u.start_order.len());
+                let (bytes0, order0) = (u.stats.code_bytes, u.start_order.len());
                 let mut notes = Vec::new();
                 let now = Unit::first_code_timestamp();
                 if fused {
@@ -2444,9 +1897,8 @@ mod tests {
                 let ahead = std::mem::replace(&mut *PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner()), ahead0);
                 let u = &*up;
                 let mut seen = Seen {
-                    entries: Vec::new(), tiers: Vec::new(), copy_hosts: Vec::new(), kept_users: Vec::new(), copy_versions: Vec::new(),
+                    entries: Vec::new(), tiers: Vec::new(), kept_users: Vec::new(),
                     ahead: ahead.iter().map(|id| pos[id]).collect(),
-                    finals: FINAL_SLOTS.load(Ordering::Relaxed) - finals0,
                     code_bytes: u.stats.code_bytes - bytes0,
                     order: u.start_order[order0..].iter().map(|id| pos[id]).collect(),
                     notes: notes.iter().map(|id| pos[id]).collect(),
@@ -2455,16 +1907,13 @@ mod tests {
                 for &(id, ..) in &order {
                     let (f, stub0) = (&u.fns[id as usize], u.slots.stub(id));
                     let hosts = u.copies_of(id).iter().map(|h| pos[h]).collect();
-                    seen.copy_hosts.push(u.copy_hosts_of(id).iter().map(|h| pos[h]).collect());
                     seen.kept_users.push(u.kept_users.get(&id).into_iter().flatten().map(|h| pos[h]).collect());
                     seen.entries.push((f.code.wrapping_sub(stub0), f.code_len, f.is_compiled(), f.version, f.is_borrowed(), hosts));
                     let rec = tier_rec(&u.slots, id);
-                    seen.copy_versions.push((*rec.add((TIER_COPY / 8) as usize)).load(Ordering::Acquire));
-                    let (code, stub, state, bits) = ((*rec.add(1)).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire),
+                    let (code, state, bits) = ((*rec.add(1)).load(Ordering::Acquire),
                         (*rec.add(3)).load(Ordering::Acquire), (*rec.add(5)).load(Ordering::Acquire));
-                    let word = slot_word(u, id);
-                    let kind = if word == f.code { 0 } else if stub != 0 && word == stub { 1 } else { panic!("slot {id}: word {word:#x} is neither its code nor its stub") };
-                    seen.tiers.push((kind, if code == 0 { 0 } else { code.wrapping_sub(stub0) }, stub != 0, state, bits));
+                    assert_eq!(slot_word(u, id), f.code, "slot {id}: its word is its code");
+                    seen.tiers.push((if code == 0 { 0 } else { code.wrapping_sub(stub0) }, state, bits));
                 }
                 seen
             })
@@ -2472,108 +1921,29 @@ mod tests {
         let serial = run("fused_vs_serial_a", false);
         let fused = run("fused_vs_serial_b", true);
         assert_eq!(serial.entries.len(), 2 * N + 1, "every parent, closure, and the twin was inspected");
-        assert!(serial.tiers.iter().any(|t| t.0 == 1) && serial.tiers.iter().any(|t| t.0 == 0 && t.3 != 0),
-            "the batch has both count stubs and finals");
+        assert!(serial.tiers.iter().any(|t| t.1 == T_COUNTING), "the batch has tier records that run");
         assert!(serial.entries.iter().any(|e| !e.5.is_empty()), "the batch records copy hosts");
-        assert!(serial.copy_hosts[2 * N].contains(&23) && serial.copy_versions[23] > 0, "a guard-only edge moves the host version for a patched twin");
         assert!(!serial.kept_users[1].is_empty(), "the first O3 parent registers its kept closure");
         for k in 0..serial.entries.len() {
             assert_eq!(serial.entries[k], fused.entries[k], "entry at position {k}");
             assert_eq!(serial.tiers[k], fused.tiers[k], "slot word and tier record at position {k}");
-            assert_eq!(serial.copy_hosts[k], fused.copy_hosts[k], "ordered copy hosts at position {k}");
             assert_eq!(serial.kept_users[k], fused.kept_users[k], "ordered O3 kept users at position {k}");
-            assert_eq!(serial.copy_versions[k], fused.copy_versions[k], "copy version at position {k}");
         }
-        assert_eq!((serial.ahead.len(), serial.finals, serial.code_bytes), (fused.ahead.len(), fused.finals, fused.code_bytes), "counts");
+        assert_eq!((serial.ahead.len(), serial.code_bytes), (fused.ahead.len(), fused.code_bytes), "counts");
         assert_eq!(serial.ahead, fused.ahead, "PRELINKED_AHEAD");
         assert_eq!(serial.order, fused.order, "the start order");
         assert_eq!(serial.notes, fused.notes, "the borrow-check notes");
     }
 
     #[test]
-    fn manifest_list_roundtrip_and_off_owner_seed_skips_prelinked() {
-        isolated_test!(manifest_list_roundtrip_and_off_owner_seed_skips_prelinked);
-        use crate::cache::{tests::open_test_cache, CacheCell, ManifestList};
+    fn manifest_list_roundtrip() {
+        use crate::cache::ManifestList;
         let long = vec![7; 4096];
         let mut flat = ManifestList::default();
         for b in [&[][..], &long, &[]] { flat.push(b); }
         assert_eq!(flat.iter().collect::<Vec<_>>(), [&[][..], &long, &[]]);
         assert_eq!(flat.iter_range(1..2).next(), Some(long.as_slice()));
         assert!(flat.get(3).is_none());
-        crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = crate::jit::tests::unit_of("seed_image", "#![no_std] pub fn a() {} pub fn b() {}", &["a", "b"], false);
-        let root = std::env::temp_dir().join(format!("relax-seed-image-{}", std::process::id()));
-        let up = &mut *u as *mut Unit;
-        set_ahead_level(crate::options::AheadLevel::AotMax);
-        let (manifest, image_ids) = owner::call(owner::Class::Program, || unsafe {
-            let mut c = open_test_cache(&u, &root);
-            for &id in &ids {
-                let (code, pc, relocs, used_features) = compile_fn_with_features(up, id).unwrap();
-                c.record(&u, id, &code, &relocs, &pc, used_features);
-            }
-            assert!(c.record_manifest(&u, 0, &ids, ids.len(), &|| false));
-            c.flush().unwrap();
-            let mut c = open_test_cache(&u, &root);
-            c.load_manifest(0);
-            u.cache = Some(Box::new(CacheCell::new(c)));
-            // Leave b lazy, just as a stale prelink slot would be.
-            crate::cache::prelink_unit(up, &mut |u, batch| {
-                for s in batch.slots {
-                    if s.id == ids[0] {
-                        u.fns[s.id as usize].set_compiled(true);
-                        SlotWord::of(&u.slots, s.id).store(s.at, Ordering::Release);
-                    }
-                }
-            });
-            let c = u.cache.as_ref().unwrap();
-            (c.manifest.clone(), c.image_ids_arc().unwrap())
-        });
-        let (mut at, skipped, batches) = (0, INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed), INSTALL_AHEAD_BATCHES.load(Ordering::Relaxed));
-        unsafe { seed_walk(up, &manifest, Some(&image_ids), &mut at, 1, true); }
-        assert_eq!((at, INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed), INSTALL_AHEAD_BATCHES.load(Ordering::Relaxed)), (1, skipped + 1, batches));
-        unsafe { seed_walk(up, &manifest, Some(&image_ids), &mut at, 2, true); }
-        assert!(u.fns[ids[1] as usize].is_compiled(), "the lazy slot was installed");
-        drop(u);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn seed_walk_skips_dead_twin_when_clean_base_compiled() {
-        isolated_test!(seed_walk_skips_dead_twin_when_clean_base_compiled);
-        use crate::cache::{tests::open_test_cache, CacheCell};
-        crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = crate::jit::tests::unit_of("seed_dead_twin", "#![no_std] pub fn body() {}", &["body"], false);
-        let root = std::env::temp_dir().join(format!("relax-seed-dead-twin-{}", std::process::id()));
-        let up: *mut Unit = &mut *u;
-        let base = ids[0];
-        set_ahead_level(crate::options::AheadLevel::AotMax);
-        let (twin, list) = owner::call(owner::Class::Program, || unsafe {
-            let twin = u.plain_twin(base);
-            let mut c = open_test_cache(&u, &root);
-            let (code, pc, relocs, used_features) = compile_fn_with_features(up, twin).unwrap();
-            c.record(&u, twin, &code, &relocs, &pc, used_features);
-            assert!(c.record_manifest(&u, 0, &[twin], 1, &|| false));
-            c.flush().unwrap();
-            let mut c = open_test_cache(&u, &root);
-            c.load_manifest(0);
-            let list = c.manifest.clone();
-            assert_eq!(list.len(), 1);
-            u.cache = Some(Box::new(CacheCell::new(c)));
-            assert!(u.has_stored_entry(twin));
-            let (code, pc, relocs) = compile_fn(up, base).unwrap();
-            u.install(base, &code, &relocs, pc, 0).unwrap();
-            assert!(u.fns[base as usize].is_compiled() && !u.fns[base as usize].is_borrowed());
-            assert!(manifest_install_allowed(up));
-            (twin, list)
-        });
-        let skipped = INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed);
-        let mut at = 0;
-        unsafe { seed_walk(up, &list, None, &mut at, list.len(), false); }
-        assert_eq!(at, 1);
-        assert_eq!(INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed), skipped + 1);
-        assert!(!u.fns[twin as usize].is_compiled());
-        drop(u);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2596,67 +1966,30 @@ mod tests {
     }
 
     #[test]
-    fn test_harness_mode_skips_manifest_tail_seed_and_teardown_only() {
-        use crate::cache::TierVerdict;
-        isolated_test!(test_harness_mode_skips_manifest_tail_seed_and_teardown_only);
+    fn prelinked_slots_count_calls_with_and_without_a_test_harness() {
+        isolated_test!(prelinked_slots_count_calls_with_and_without_a_test_harness);
         crate::borrowck::lazy::disable_gandalf();
         queue::stop_workers(std::time::Duration::from_secs(1));
         let (mut u, ids) = crate::jit::tests::unit_of("suite_prelink",
-            "#![no_std] pub fn caller(x: u32) -> u32 { callee(x) } #[inline(never)] pub fn callee(x: u32) -> u32 { x + 1 }
-             pub fn harness() {} pub fn control() {} pub fn parked() {}",
-            &["caller", "callee", "harness", "control", "parked"], false);
-        let (caller, callee, parked) = (ids[0], ids[1], ids[4]);
-        let up: *mut Unit = &mut *u;
-        let root = std::env::temp_dir().join(format!("relax-suite-prelink-{}", std::process::id()));
+            "#![no_std] pub fn harness() {} pub fn control() {}", &["harness", "control"], false);
         let _held = MainHeld::new();
         startup_test();
         set_ahead_level(crate::options::AheadLevel::AotMax);
         enable_pipelining(&u.prog.session.options);
         owner::call(owner::Class::Program, || unsafe {
-            let mut cache = crate::cache::Cache::open_in(&u, crate::cache::Mode::On, root.clone()).unwrap();
-            // The one-entry tail must be skipped before any slot identity is decoded.
-            std::sync::Arc::make_mut(&mut cache.manifest).push(&[]);
-            u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
-            assert!(manifest_install_allowed(up) && pipelined() && ahead_policy().teardown);
-            spec_seed_manifest(up);
-            assert!(!INSTALL_AHEAD_ENABLED.load(Ordering::Acquire), "the manifest tail started a seed walk");
-            prepare_teardown(up);
-            assert!(!TEARDOWN_RUNNING.load(Ordering::Acquire), "the teardown worker started");
-
-            build_rir_mode(up, caller, RirMode::Normal).unwrap();
-            spec_enqueue(up, caller, 0);
-            assert_eq!(u.fns[callee as usize].meta().spec_depth, 1, "the caller's callee must be queued for speculation");
-            assert!(queue::counts()[3] > 0);
-
-            for (harness, id) in [(true, ids[2]), (false, ids[3])] {
+            for (harness, id) in [(true, ids[0]), (false, ids[1])] {
                 crate::run::TEST_HARNESS_MODE.store(harness, Ordering::Relaxed);
                 let code = u.slots.stub(id);
                 u.publish_prelinked_at(id, code, 16, PcMap::default(), 0);
-                arm_prelinked(&mut u, &[(id, code, TierVerdict::None, true, false)]);
-                let rec = tier_rec(&u.slots, id);
-                let stub = (*rec.add(2)).load(Ordering::Acquire);
-                assert_ne!(stub, 0, "missing prelink heat stub, harness={harness}");
-                assert_eq!(slot_word(&u, id), stub);
-                assert!(not_called_since_armed(&u, id));
-                STARTUP_PHASE.store(1, Ordering::Release);
-                spec_enqueue(up, caller, 0);
-                assert_eq!(STARTUP_ROOTS.lock().unwrap().pop(), Some((up as usize, caller, 0)));
-                STARTUP_PHASE.store(0, Ordering::Release);
-                assert!(o2_base(up, id), "baseline failed O2 admission, harness={harness}");
-                assert!(queue::cancel_o2(up as usize, id));
+                u.arm_counters(&[(id, code)]);
+                assert_eq!((*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire), T_COUNTING, "harness={harness}");
+                assert_eq!(slot_word(&u, id), code);
             }
-            crate::run::TEST_HARNESS_MODE.store(true, Ordering::Relaxed);
-            let code = u.slots.stub(parked);
-            u.publish_prelinked_at(parked, code, 16, PcMap::default(), 0);
-            arm_prelinked(&mut u, &[(parked, code, TierVerdict::Parked, true, false)]);
-            assert_eq!((*tier_rec(&u.slots, parked).add(3)).load(Ordering::Acquire), T_FINAL);
-            assert_eq!(slot_word(&u, parked), code);
         });
         let stayed = crate::run_threads::end_all(std::time::Duration::from_secs(5));
         assert!(stayed.is_empty(), "run threads stayed alive: {stayed:?}");
         drop(_held);
         drop(u);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

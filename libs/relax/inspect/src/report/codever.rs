@@ -444,7 +444,7 @@ pub(crate) fn cmd_cache(req: &Req, out: &mut Out) {
 /// hosts_of, transitively, with their twins), and code from the disk cache or the startup image
 /// stays valid across sessions only through the inputs its entry recorded (the slots it inlined,
 /// their body deps: the certificate). A copy no edit of its fn rebuilds keeps running the old
-/// text after the edit (unless a patch-flag guard exits it: `guarded`); one the recorded inputs
+/// text after the edit; one the recorded inputs
 /// miss too is taken from the cache again after an edit in a later session. Runs on the owner
 /// (tens of ms for a few thousand slots).
 pub(crate) fn cmd_cache_verify(req: &Req, out: &mut Out) {
@@ -471,26 +471,24 @@ pub(crate) fn cmd_cache_verify(req: &Req, out: &mut Out) {
         let rows = c
             .rows
             .iter()
-            .map(|(x, ds, guarded, recorded)| {
+            .map(|(x, ds, recorded)| {
                 let names: Vec<String> = ds.iter().map(|&d| crate::lower::display_path(&u.prog, d)).collect();
                 format!(
-                    "{{\"host\":{},\"slot\":{},\"code\":{},\"copy_of\":{},\"guarded\":{},\"recorded_input\":{}}}",
+                    "{{\"host\":{},\"slot\":{},\"code\":{},\"copy_of\":{},\"recorded_input\":{}}}",
                     json_str(&short(&crate::display_name(u, *x, 0), 140)),
                     x,
                     json_str(&label(kind_at(u, u.fns[*x as usize].code))),
                     json_str(&short(&names.join(" | "), 200)),
-                    guarded,
                     recorded
                 )
             })
             .collect();
         let by: Vec<String> = c.by_code.iter().map(|(k, v)| format!("{} {}", v, k)).collect();
         let head = format!(
-            "{} untracked inlined copies of {} in {} slots' code ({} unguarded, {} missing from the recorded inputs{}); inline levels left out: {} without a position (generated code), {} in no fn item, {} in fns without a slot{}",
+            "{} untracked inlined copies of {} in {} slots' code ({} missing from the recorded inputs{}); inline levels left out: {} without a position (generated code), {} in no fn item, {} in fns without a slot{}",
             c.untracked,
             c.copies,
             c.checked,
-            c.unguarded,
             c.unrecorded,
             if by.is_empty() { String::new() } else { format!("; by code: {}", by.join(", ")) },
             c.positionless,

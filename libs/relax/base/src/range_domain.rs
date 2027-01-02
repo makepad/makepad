@@ -9,11 +9,11 @@
 //!   - exact equations (`dst = a + b`, `dst = k * a + c`, `dst = a * b`, `dst = a / k`) for the
 //!     lemmas a difference graph cannot see: `k * (len / k)`-style strides, `i * cols + j < rows *
 //!     cols` rectangles, and sums whose equations cancel (`(start + n) - start == n`, `linear_upper`).
-//! Every operation is deterministic (ordered maps), every bound past `±2^120` is infinite, and
+//! Every operation is deterministic (sorted tables), every bound past `±2^120` is infinite, and
 //! a failed proof is `Unknown`: the domain never claims what it cannot show.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -206,8 +206,123 @@ impl Lin {
     }
 }
 
+/// Adds `x` to the sorted `set`; false: it is there already.
+fn add<T: Ord>(set: &mut Vec<T>, x: T) -> bool {
+    match set.binary_search(&x) {
+        Ok(_) => false,
+        Err(at) => { set.insert(at, x); true }
+    }
+}
+
+/// A map in one block sorted by variable: a state is cloned at every join, looked up by a search
+/// and walked in order, and new variables mostly come last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VarMap<V>(Vec<(VarId, V)>);
+
+impl<V> Default for VarMap<V> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<V: Copy> VarMap<V> {
+    fn find(&self, v: VarId) -> Result<usize, usize> { self.0.binary_search_by_key(&v, |e| e.0) }
+    fn get(&self, v: VarId) -> Option<V> { self.find(v).ok().map(|at| self.0[at].1) }
+    /// The value of `v`, `new` if it has none yet.
+    fn slot(&mut self, v: VarId, new: V) -> &mut V {
+        let at = self.find(v).unwrap_or_else(|at| { self.0.insert(at, (v, new)); at });
+        &mut self.0[at].1
+    }
+    fn insert(&mut self, v: VarId, x: V) { *self.slot(v, x) = x; }
+    fn remove(&mut self, v: VarId) { if let Ok(at) = self.find(v) { self.0.remove(at); } }
+    fn iter(&self) -> impl Iterator<Item = (VarId, V)> + '_ { self.0.iter().copied() }
+    /// The variables either map names, in order.
+    fn union(&self, o: &Self) -> Vec<VarId> {
+        let mut vars: Vec<VarId> = self.0.iter().chain(&o.0).map(|e| e.0).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        vars
+    }
+}
+
 /// `sum(k * v) + k`, no coefficient zero.
-struct Linear { terms: BTreeMap<VarId, i128>, k: i128 }
+struct Linear { terms: VarMap<i128>, k: i128 }
+
+/// The edge `u - v <= c` of the difference graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Edge { u: VarId, v: VarId, c: i128 }
+
+/// A variable a shortest-path search reached.
+struct Reached {
+    v: VarId,
+    /// the last hop (from 1) whose frontier took it in
+    hop: usize,
+    /// the shortest path found to it
+    d: i128,
+}
+
+/// The buffers of a shortest-path search, reused by the searches of one query.
+#[derive(Default)]
+struct Paths {
+    reached: Vec<Reached>,
+    /// variable -> its place in `reached` plus one, once more than `SCAN` are
+    index: Vec<u32>,
+    overflow: crate::fxhash::HashMap<VarId, u32>,
+    frontier: Vec<(VarId, i128)>,
+    next: Vec<VarId>,
+}
+
+/// How many reached variables are looked for one by one: most searches reach a few.
+const SCAN: usize = 16;
+const MAX_INDEX: usize = 1 << 18;
+
+impl Paths {
+    fn clear(&mut self) {
+        if self.reached.len() > SCAN {
+            for r in &self.reached {
+                let v = r.v.0 as usize;
+                if v < MAX_INDEX { self.index[v] = 0; }
+            }
+            self.overflow.clear();
+        }
+        self.reached.clear();
+        self.frontier.clear();
+        self.next.clear();
+    }
+
+    fn find(&self, v: VarId) -> Option<usize> {
+        if self.reached.len() <= SCAN { return self.reached.iter().position(|r| r.v == v); }
+        let idx = v.0 as usize;
+        let slot = if idx < MAX_INDEX {
+            self.index.get(idx).copied()
+        } else if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&v).copied()
+        };
+        slot.and_then(|at| at.checked_sub(1)).map(|at| at as usize)
+    }
+
+    /// The shortest path found to `v`.
+    fn best(&self, v: VarId) -> Option<i128> { self.find(v).map(|at| self.reached[at].d) }
+
+    /// Adds `v`, not reached before; its place.
+    fn reach(&mut self, v: VarId, d: i128) -> usize {
+        let at = self.reached.len();
+        self.reached.push(Reached { v, hop: 0, d });
+        if at >= SCAN {
+            for i in if at == SCAN { 0 } else { at }..=at {
+                let rv = self.reached[i].v;
+                let idx = rv.0 as usize;
+                if idx < MAX_INDEX {
+                    if idx >= self.index.len() { self.index.resize(idx + 1, 0); }
+                    self.index[idx] = i as u32 + 1;
+                } else {
+                    self.overflow.insert(rv, i as u32 + 1);
+                }
+            }
+        }
+        at
+    }
+}
 
 /// How many hops the difference graph search follows: the transitive chains contracts state
 /// (`i < len <= total <= buf.len()`) are short, and the bound keeps a query cheap.
@@ -225,13 +340,15 @@ pub struct RangeState {
     bottom: bool,
     /// What a variable's type allows, kept across kills: the widening limit. Every state of a
     /// body shares the one table.
-    types: Arc<BTreeMap<VarId, Interval>>,
-    intervals: BTreeMap<VarId, Interval>,
-    /// `u -> v -> c`: `u - v <= c`.
-    diff: BTreeMap<VarId, BTreeMap<VarId, i128>>,
-    cong: BTreeMap<VarId, Congruence>,
-    nonzero: BTreeSet<VarId>,
-    ops: BTreeSet<ExactOp>,
+    types: Arc<VarMap<Interval>>,
+    intervals: VarMap<Interval>,
+    /// Sorted by `(u, v)`, one edge a pair: the edges out of a variable are one slice (`edges_from`).
+    diff: Vec<Edge>,
+    cong: VarMap<Congruence>,
+    /// Sorted.
+    nonzero: Vec<VarId>,
+    /// Sorted.
+    ops: Vec<ExactOp>,
 }
 
 impl RangeState {
@@ -239,7 +356,7 @@ impl RangeState {
 
     /// How many facts the state holds.
     pub fn facts(&self) -> usize {
-        self.intervals.len() + self.diff.values().map(BTreeMap::len).sum::<usize>() + self.cong.len() + self.nonzero.len() + self.ops.len()
+        self.intervals.0.len() + self.diff.len() + self.cong.0.len() + self.nonzero.len() + self.ops.len()
     }
 
     pub fn is_bottom(&self) -> bool { self.bottom }
@@ -249,21 +366,44 @@ impl RangeState {
         Arc::make_mut(&mut self.types).insert(v, ty);
     }
 
+    fn type_of(&self, v: VarId) -> Interval { self.types.get(v).unwrap_or(Interval::FULL) }
+
+    /// The edges `v - x <= c`, by `x`.
+    fn edges_from(&self, v: VarId) -> &[Edge] {
+        let tail = &self.diff[self.diff.partition_point(|e| e.u < v)..];
+        &tail[..tail.partition_point(|e| e.u == v)]
+    }
+
+    /// The bound of the edge from `u` to `v`.
+    fn edge(&self, u: VarId, v: VarId) -> Option<i128> {
+        self.diff.binary_search_by_key(&(u, v), |e| (e.u, e.v)).ok().map(|at| self.diff[at].c)
+    }
+
+    /// Adds the edge `u - v <= c`, keeping the tighter of two.
+    fn link(&mut self, u: VarId, v: VarId, c: i128) {
+        match self.diff.binary_search_by_key(&(u, v), |e| (e.u, e.v)) {
+            Ok(at) => self.diff[at].c = self.diff[at].c.min(c),
+            Err(at) => self.diff.insert(at, Edge { u, v, c }),
+        }
+    }
+
     pub fn interval(&self, v: VarId) -> Interval {
-        let ty = self.types.get(&v).copied().unwrap_or(Interval::FULL);
-        self.intervals.get(&v).map_or(ty, |i| i.meet(ty))
+        let ty = self.type_of(v);
+        self.intervals.get(v).map_or(ty, |i| i.meet(ty))
     }
 
     pub fn congruence(&self, v: VarId) -> Congruence {
         if let Some(c) = self.interval(v).as_const().and_then(|c| u64::try_from(c).ok()) {
             return Congruence::new(0, c);
         }
-        self.cong.get(&v).copied().unwrap_or(Congruence::TOP)
+        self.cong.get(v).unwrap_or(Congruence::TOP)
     }
+
+    fn knows_nonzero(&self, v: VarId) -> bool { self.nonzero.binary_search(&v).is_ok() }
 
     pub fn is_nonzero(&self, v: VarId) -> bool {
         let i = self.interval(v);
-        self.nonzero.contains(&v) || i.lo > 0 || i.hi < 0
+        self.knows_nonzero(v) || i.lo > 0 || i.hi < 0
     }
 
     /// The equations defining `v`.
@@ -276,13 +416,13 @@ impl RangeState {
     /// product of the two).
     pub fn equated(&self, live: &BTreeSet<VarId>) -> Vec<VarId> {
         let mut out = Vec::new();
-        let mut named = BTreeSet::new();
+        let mut named = Vec::new();
         for op in &self.ops {
             let operands = || op.operands().into_iter().flatten();
             if live.contains(&op.dst()) {
-                named.insert(op.with_dst(VarId(0)));
+                add(&mut named, op.with_dst(VarId(0)));
                 out.extend(operands());
-            } else if operands().all(|v| live.contains(&v)) && named.insert(op.with_dst(VarId(0))) {
+            } else if operands().all(|v| live.contains(&v)) && add(&mut named, op.with_dst(VarId(0))) {
                 out.push(op.dst());
             }
         }
@@ -293,19 +433,24 @@ impl RangeState {
     /// `a - v <= c1` and `v - b <= c2` leave `a - b <= c1 + c2`.
     pub fn kill(&mut self, v: VarId) {
         self.unlink(v);
-        self.intervals.remove(&v);
-        self.cong.remove(&v);
-        self.nonzero.remove(&v);
+        self.intervals.remove(v);
+        self.cong.remove(v);
+        self.forget_nonzero(v);
         self.ops.retain(|o| !o.mentions(v));
+    }
+
+    fn forget_nonzero(&mut self, v: VarId) {
+        if let Ok(at) = self.nonzero.binary_search(&v) { self.nonzero.remove(at); }
     }
 
     /// Forget every variable but the `live` ones, as `kill` does.
     pub fn retain(&mut self, live: impl Fn(VarId) -> bool) {
-        let dead: BTreeSet<VarId> = self.diff.iter().flat_map(|(&u, e)| std::iter::once(u).chain(e.keys().copied()))
-            .filter(|&v| !live(v)).collect();
+        let mut dead: Vec<VarId> = self.diff.iter().flat_map(|e| [e.u, e.v]).filter(|&v| !live(v)).collect();
+        dead.sort_unstable();
+        dead.dedup();
         for v in dead { self.unlink(v); }
-        self.intervals.retain(|&v, _| live(v));
-        self.cong.retain(|&v, _| live(v));
+        self.intervals.0.retain(|e| live(e.0));
+        self.cong.0.retain(|e| live(e.0));
         self.nonzero.retain(|&v| live(v));
         self.ops.retain(|o| live(o.dst()) && o.operands().into_iter().flatten().all(&live));
     }
@@ -313,27 +458,26 @@ impl RangeState {
     /// Whether the edge `u - v <= c` holds with equality. Values a constant apart are linked, not
     /// given each other's edges: `n` of them have `n` links, where a copy of every edge has `n * n`.
     fn exact(&self, u: VarId, v: VarId, c: i128) -> bool {
-        self.diff.get(&v).and_then(|e| e.get(&u)) == Some(&-c)
+        self.edge(v, u) == Some(-c)
     }
 
     /// Take `v` out of the difference graph, the paths through it closed.
     fn unlink(&mut self, v: VarId) {
-        let outs = self.diff.remove(&v).unwrap_or_default();
-        let ins: Vec<(VarId, i128)> = self.diff.iter_mut().filter_map(|(&a, e)| Some((a, e.remove(&v)?))).collect();
-        let mut close = |a: VarId, b: VarId, c: i128| if a != b && c < POS_INF {
-            let e = self.diff.entry(a).or_default().entry(b).or_insert(c);
-            *e = (*e).min(c);
-        };
+        let (mut outs, mut ins) = (VarMap::default(), Vec::new());
+        self.diff.retain(|e| {
+            if e.u == v { outs.0.push((e.v, e.c)); } else if e.v == v { ins.push((e.u, e.c)); }
+            e.u != v && e.v != v
+        });
+        let mut close = |a: VarId, b: VarId, c: i128| if a != b && c < POS_INF { self.link(a, b, c); };
         // a value a constant away takes the edges over
-        if let Some(&(twin, back)) = ins.iter().find(|(a, c)| outs.get(a) == Some(&-c)) {
-            for (&b, &c) in &outs { close(twin, b, add_up(c, back)); }
+        if let Some(&(twin, back)) = ins.iter().find(|&&(a, c)| outs.get(a) == Some(-c)) {
+            for (b, c) in outs.iter() { close(twin, b, add_up(c, back)); }
             for &(a, c) in &ins { close(a, twin, add_up(c, -back)); }
         } else {
             for &(a, c1) in &ins {
-                for (&b, &c2) in &outs { close(a, b, add_up(c1, c2)); }
+                for (b, c2) in outs.iter() { close(a, b, add_up(c1, c2)); }
             }
         }
-        self.diff.retain(|_, e| !e.is_empty());
     }
 
     /// Narrow `v` to `iv`; an empty result makes the point unreachable.
@@ -341,16 +485,16 @@ impl RangeState {
         if self.bottom { return; }
         let now = self.interval(v).meet(iv);
         if now.is_empty() { *self = Self::bottom(); return; }
-        if now != self.types.get(&v).copied().unwrap_or(Interval::FULL) { self.intervals.insert(v, now); }
-        if now.lo > 0 || now.hi < 0 { self.nonzero.insert(v); }
+        if now != self.type_of(v) { self.intervals.insert(v, now); }
+        if now.lo > 0 || now.hi < 0 { add(&mut self.nonzero, v); }
         // a nonzero variable whose interval ends at zero moves its end
-        if self.nonzero.contains(&v) && (now.lo == 0 || now.hi == 0) {
+        if self.knows_nonzero(v) && (now.lo == 0 || now.hi == 0) {
             let tight = Interval { lo: if now.lo == 0 { 1 } else { now.lo }, hi: if now.hi == 0 { -1 } else { now.hi } };
             if tight.is_empty() { *self = Self::bottom(); return; }
             self.intervals.insert(v, tight);
         }
         // the congruence moves the ends to the nearest member
-        if let Some(c) = self.cong.get(&v).copied().filter(|c| c.modulus > 1) {
+        if let Some(c) = self.cong.get(v).filter(|c| c.modulus > 1) {
             let m = c.modulus as i128;
             let iv = self.interval(v);
             let lo = if finite(iv.lo) { iv.lo + (c.rem as i128 - iv.lo).rem_euclid(m) } else { iv.lo };
@@ -362,7 +506,7 @@ impl RangeState {
 
     /// Assume `x != 0`.
     pub fn assume_nonzero(&mut self, v: VarId) {
-        self.nonzero.insert(v);
+        add(&mut self.nonzero, v);
         self.meet_interval(v, Interval::FULL);
     }
 
@@ -390,75 +534,90 @@ impl RangeState {
             return;
         }
         if c >= POS_INF { return; }
-        if add_up(c, self.upper_path(v, u, HOPS, &mut BTreeMap::new())) < 0 { *self = Self::bottom(); return; }
-        let e = self.diff.entry(u).or_default().entry(v).or_insert(c);
-        *e = (*e).min(c);
+        if add_up(c, self.upper_path(v, u, &mut Paths::default())) < 0 { *self = Self::bottom(); return; }
+        self.link(u, v, c);
         // the intervals follow: hi(u) <= hi(v) + c, lo(v) >= lo(u) - c
         let (iu, iv) = (self.interval(u), self.interval(v));
         self.meet_interval(u, Interval { lo: NEG_INF, hi: add_up(iv.hi, c) });
         self.meet_interval(v, Interval { lo: add_lo(iu.lo, neg(c)), hi: POS_INF });
     }
 
-    /// Compute shortest paths of at most `hops` edges from `u` into `best`, returning
-    /// `min_{x in best}(best[x] + hi(x))` so any target `v` can be queried in O(log V).
+    /// Compute shortest paths of at most `HOPS` edges from `u` into `paths`, returning
+    /// `min_{x reached}(best(x) + hi(x))` so any target `v` can be queried at once.
     /// Each hop visits every node at most once, avoiding exponential blowup on diamond graphs, and
     /// takes in the nodes an exact edge links to the ones it reached.
-    fn upper_paths_from(&self, u: VarId, hops: usize, best: &mut BTreeMap<VarId, i128>) -> i128 {
-        best.clear();
-        best.insert(u, 0);
+    fn upper_paths_from(&self, u: VarId, paths: &mut Paths) -> i128 {
+        paths.clear();
+        paths.reach(u, 0);
+        paths.frontier.push((u, 0));
         let mut min_hi = self.interval(u).hi;
-        let mut frontier = vec![(u, 0i128)];
-        let mut next_nodes = BTreeSet::new();
-        for _ in 0..hops {
-            next_nodes.clear();
-            let mut at = 0;
-            let mut linked: BTreeSet<VarId> = frontier.iter().map(|f| f.0).collect();
-            while let Some(&(w, d)) = frontier.get(at) {
-                at += 1;
-                if best.get(&w).is_some_and(|&b| b < d) { continue; }
-                let Some(edges) = self.diff.get(&w) else { continue };
-                for (&x, &c) in edges {
+        for hop in 1..=HOPS {
+            for i in 0..paths.frontier.len() {
+                let at = paths.find(paths.frontier[i].0).expect("a frontier node was reached");
+                paths.reached[at].hop = hop;
+            }
+            let mut i = 0;
+            while let Some(&(w, d)) = paths.frontier.get(i) {
+                i += 1;
+                if paths.best(w).is_some_and(|b| b < d) { continue; }
+                for &Edge { v: x, c, .. } in self.edges_from(w) {
                     let nd = add_up(d, c);
-                    if best.get(&x).is_some_and(|&b| b <= nd) { continue; }
-                    best.insert(x, nd);
+                    let at = match paths.find(x) {
+                        Some(at) if paths.reached[at].d <= nd => continue,
+                        Some(at) => { paths.reached[at].d = nd; at }
+                        None => paths.reach(x, nd),
+                    };
                     min_hi = min_hi.min(add_up(nd, self.interval(x).hi));
-                    if self.exact(w, x, c) && linked.insert(x) { frontier.push((x, nd)); } else { next_nodes.insert(x); }
+                    if paths.reached[at].hop != hop && self.exact(w, x, c) {
+                        paths.reached[at].hop = hop;
+                        paths.frontier.push((x, nd));
+                    } else {
+                        paths.next.push(x);
+                    }
                 }
             }
-            if next_nodes.is_empty() { break; }
-            frontier.clear();
-            frontier.extend(next_nodes.iter().map(|&x| (x, best[&x])));
+            if paths.next.is_empty() { break; }
+            let mut next = std::mem::take(&mut paths.next);
+            next.sort_unstable();
+            next.dedup();
+            paths.frontier.clear();
+            for x in next.drain(..) {
+                let d = paths.best(x).expect("a node of the next hop was reached");
+                paths.frontier.push((x, d));
+            }
+            paths.next = next;
         }
         min_hi
     }
 
-    fn upper_cached(&self, u: VarId, v: VarId, best: &BTreeMap<VarId, i128>, min_hi: i128) -> i128 {
+    fn upper_cached(&self, u: VarId, v: VarId, paths: &Paths, min_hi: i128) -> i128 {
         if u == v { return 0; }
-        let direct = best.get(&v).copied().unwrap_or(POS_INF);
+        let direct = paths.best(v).unwrap_or(POS_INF);
         let via_hi = add_up(min_hi, neg(self.interval(v).lo));
         direct.min(via_hi)
     }
 
-    /// The least upper bound of `u - v` along graph paths of at most `hops` edges, each path ending
+    /// The least upper bound of `u - v` along graph paths of at most `HOPS` edges, each path ending
     /// with the interval bound `hi(w) - lo(v)` when it does not reach `v` itself.
-    fn upper_path(&self, u: VarId, v: VarId, hops: usize, best: &mut BTreeMap<VarId, i128>) -> i128 {
-        let min_hi = self.upper_paths_from(u, hops, best);
-        self.upper_cached(u, v, best, min_hi)
+    fn upper_path(&self, u: VarId, v: VarId, paths: &mut Paths) -> i128 {
+        let min_hi = self.upper_paths_from(u, paths);
+        self.upper_cached(u, v, paths, min_hi)
     }
 
     /// The least upper bound this state shows for `u - v`, the exact-equation lemmas included.
     pub fn upper_diff(&self, u: VarId, v: VarId) -> i128 {
         if u == v { return 0; }
-        let plain = self.upper_path(u, v, HOPS, &mut BTreeMap::new());
-        plain.min(self.lemma_upper(u, v, 2))
+        let paths = &mut Paths::default();
+        let plain = self.upper_path(u, v, paths);
+        plain.min(self.lemma_upper(u, v, 2, paths))
     }
 
     /// Bounds of `u - v` the graph cannot hold: `u` defined by an exact equation, related to a
     /// variable that reaches `v`.
-    fn lemma_upper(&self, u: VarId, v: VarId, depth: u32) -> i128 {
+    fn lemma_upper(&self, u: VarId, v: VarId, depth: u32, paths: &mut Paths) -> i128 {
         if depth == 0 { return POS_INF; }
         let mut out = POS_INF;
-        let reach = |s: &Self, p: VarId, d: u32| if p == v { 0 } else { s.upper_path(p, v, HOPS, &mut BTreeMap::new()).min(s.lemma_upper(p, v, d - 1)) };
+        let reach = |paths: &mut Paths, p: VarId| if p == v { 0 } else { self.upper_path(p, v, paths).min(self.lemma_upper(p, v, depth - 1, paths)) };
         for op in self.ops_of(u) {
             match op {
                 // u = row + b, row = a * n, prod = m * n: a < m and b < n give u <= prod - 1
@@ -467,19 +626,19 @@ impl RangeState {
                         for rop in self.ops_of(row) {
                             let ExactOp::Mul { a: f1, b: f2, .. } = rop else { continue };
                             for (a, n) in [(f1, f2), (f2, f1)] {
-                                if self.interval(a).lo < 0 || self.interval(b).lo < 0 || self.upper_diff_plain(b, n) > -1 { continue; }
+                                if self.interval(a).lo < 0 || self.interval(b).lo < 0 || self.upper_diff_plain(b, n, paths) > -1 { continue; }
                                 for prod in self.ops.iter().copied() {
                                     let ExactOp::Mul { dst: p, a: m1, b: m2 } = prod else { continue };
                                     let m = if m2 == n { m1 } else if m1 == n { m2 } else { continue };
-                                    if p == row || self.upper_diff_plain(a, m) > -1 { continue; }
-                                    out = out.min(add_up(-1, reach(self, p, depth)));
+                                    if p == row || self.upper_diff_plain(a, m, paths) > -1 { continue; }
+                                    out = out.min(add_up(-1, reach(paths, p)));
                                 }
                             }
                         }
                     }
                     // u = a + b with b <= 0 / a <= 0
-                    out = out.min(add_up(self.interval(y).hi, reach(self, x, depth)));
-                    out = out.min(add_up(self.interval(x).hi, reach(self, y, depth)));
+                    out = out.min(add_up(self.interval(y).hi, reach(paths, x)));
+                    out = out.min(add_up(self.interval(x).hi, reach(paths, y)));
                 }
                 // u = k * a + c, a < q, q = len / k: u <= k * q + k * (a - q) + c <= len + k * d + c
                 ExactOp::Affine { a, k, c, .. } => {
@@ -487,22 +646,22 @@ impl RangeState {
                     for dop in self.ops.iter().copied() {
                         let ExactOp::DivConst { dst: q, a: len, k: kq } = dop else { continue };
                         if kq != k { continue; }
-                        let d = self.upper_diff_plain(a, q);
+                        let d = self.upper_diff_plain(a, q, paths);
                         if d >= POS_INF { continue; }
                         let bound = k.checked_mul(d).map_or(POS_INF, |kd| add_up(kd, c));
-                        out = out.min(add_up(bound, reach(self, len, depth)));
+                        out = out.min(add_up(bound, reach(paths, len)));
                     }
                 }
                 ExactOp::Sub { a, b, .. } => {
-                    out = out.min(add_up(neg(self.interval(b).lo), reach(self, a, depth)));
+                    out = out.min(add_up(neg(self.interval(b).lo), reach(paths, a)));
                 }
                 ExactOp::Mul { a, b, .. } => {
                     // Products are recorded only for nonnegative factors.
                     for &prod in &self.ops {
                         let ExactOp::Mul { dst: p, a: m, b: n } = prod else { continue };
-                        if p != u && ((self.upper_diff_plain(a, m) <= 0 && self.upper_diff_plain(b, n) <= 0)
-                            || (self.upper_diff_plain(a, n) <= 0 && self.upper_diff_plain(b, m) <= 0)) {
-                            out = out.min(reach(self, p, depth));
+                        if p != u && ((self.upper_diff_plain(a, m, paths) <= 0 && self.upper_diff_plain(b, n, paths) <= 0)
+                            || (self.upper_diff_plain(a, n, paths) <= 0 && self.upper_diff_plain(b, m, paths) <= 0)) {
+                            out = out.min(reach(paths, p));
                         }
                     }
                 }
@@ -512,8 +671,8 @@ impl RangeState {
         out
     }
 
-    fn upper_diff_plain(&self, u: VarId, v: VarId) -> i128 {
-        if u == v { 0 } else { self.upper_path(u, v, HOPS, &mut BTreeMap::new()) }
+    fn upper_diff_plain(&self, u: VarId, v: VarId, paths: &mut Paths) -> i128 {
+        if u == v { 0 } else { self.upper_path(u, v, paths) }
     }
 
     /// Before narrowing to a machine type, use any exact expression that
@@ -531,17 +690,18 @@ impl RangeState {
     /// The variables a constant away from `v` by the graph's own edges, `v` among them, in order:
     /// `(x, c)` says `v = x + c`.
     fn linked(&self, v: VarId) -> Vec<(VarId, i128)> {
-        let mut class = BTreeMap::from([(v, 0)]);
+        let mut class = VarMap(vec![(v, 0)]);
         let mut todo = vec![(v, 0)];
         while let Some((x, k)) = todo.pop() {
-            for (&y, &c) in self.diff.get(&x).into_iter().flatten() {
-                if finite(k + c) && self.exact(x, y, c) && !class.contains_key(&y) {
-                    class.insert(y, k + c);
+            for &Edge { v: y, c, .. } in self.edges_from(x) {
+                if !finite(k + c) || !self.exact(x, y, c) { continue; }
+                if let Err(at) = class.find(y) {
+                    class.0.insert(at, (y, k + c));
                     todo.push((y, k + c));
                 }
             }
         }
-        class.into_iter().collect()
+        class.0
     }
 
     /// Add `k * v` to `sum`, `v` spelled out through its sums, differences and constant multiples.
@@ -572,16 +732,16 @@ impl RangeState {
         // one name for the whole class, so equal terms cancel
         let (name, off) = class[0];
         sum.k = sum.k.checked_add(k.checked_mul(off)?)?;
-        let at = sum.terms.entry(name).or_insert(0);
+        let at = sum.terms.slot(name, 0);
         *at = at.checked_add(k)?;
-        if *at == 0 { sum.terms.remove(&name); }
+        if *at == 0 { sum.terms.remove(name); }
         Some(())
     }
 
     /// The least upper bound the intervals give `sum`.
     fn sum_upper(&self, sum: &Linear) -> i128 {
         let mut out = sum.k;
-        for (&v, &k) in &sum.terms {
+        for (v, k) in sum.terms.iter() {
             let i = self.interval(v);
             let end = if k > 0 { i.hi } else { i.lo };
             if !finite(end) { return POS_INF; }
@@ -597,7 +757,7 @@ impl RangeState {
     /// `at + n` by `len`, which no path of differences shows.
     pub fn linear_upper(&self, a: Lin, b: Lin) -> i128 {
         let spell = |u: Option<VarId>, v: Option<VarId>, k: i128| {
-            let mut sum = Linear { terms: BTreeMap::new(), k };
+            let mut sum = Linear { terms: VarMap::default(), k };
             if let Some(u) = u { self.expand(u, 1, DEPTH, &mut sum)?; }
             if let Some(v) = v { self.expand(v, -1, DEPTH, &mut sum)?; }
             Some(sum)
@@ -607,20 +767,21 @@ impl RangeState {
         if !finite(a.k) || !finite(b.k) || ![a.var, b.var].into_iter().flatten().any(defined) { return POS_INF; }
         let Some(goal) = spell(a.var, b.var, a.k - b.k) else { return POS_INF };
         let mut out = self.sum_upper(&goal);
-        for (&u, edges) in &self.diff {
+        for edges in self.diff.chunk_by(|a, b| a.u == b.u) {
+            let u = edges[0].u;
             let sum = defined(u);
-            for (&v, &c) in edges {
+            for &Edge { v, c, .. } in edges {
                 // a plain difference is the graph's to follow
                 if !finite(c) || !sum && !defined(v) { continue; }
                 let Some(mut left) = spell(Some(u), Some(v), 0) else { continue };
                 // goal = (u - v) + left
-                for k in left.terms.values_mut() { *k = -*k; }
+                for (_, k) in &mut left.terms.0 { *k = -*k; }
                 left.k = goal.k - left.k;
-                for (&v, &k) in &goal.terms {
-                    let at = left.terms.entry(v).or_insert(0);
+                for (v, k) in goal.terms.iter() {
+                    let at = left.terms.slot(v, 0);
                     *at = at.saturating_add(k);
                 }
-                left.terms.retain(|_, k| *k != 0);
+                left.terms.0.retain(|t| t.1 != 0);
                 out = out.min(add_up(self.sum_upper(&left), c));
             }
         }
@@ -670,9 +831,11 @@ impl RangeState {
         }
     }
 
+    #[cfg(test)]
     pub fn prove_nonzero(&self, a: Lin) -> ProveResult { self.prove_cmp(a, Cmp::Ne, Lin::constant(0)) }
 
     /// Whether `v % k == r` holds at every point of this state.
+    #[cfg(test)]
     pub fn prove_rem(&self, v: VarId, k: u64, r: u64) -> ProveResult {
         if k == 0 || r >= k { return ProveResult::Unknown; }
         // Rust's remainder has the dividend's sign, unlike a Euclidean residue.
@@ -726,7 +889,7 @@ impl RangeState {
             Cmp::Eq => self.meet_interval(v, Interval::constant(c)),
             Cmp::Ne => {
                 let iv = self.interval(v);
-                if c == 0 { self.nonzero.insert(v); }
+                if c == 0 { add(&mut self.nonzero, v); }
                 if iv.lo == c { self.meet_interval(v, Interval { lo: c + 1, hi: POS_INF }); }
                 else if iv.hi == c { self.meet_interval(v, Interval { lo: NEG_INF, hi: c - 1 }); }
                 else { self.meet_interval(v, Interval::FULL); }
@@ -738,12 +901,6 @@ impl RangeState {
     pub fn assign_const(&mut self, dst: VarId, c: i128) {
         self.kill(dst);
         self.meet_interval(dst, Interval::constant(c));
-    }
-
-    /// `dst = iv` (an unknown value in `iv`).
-    pub fn assign_interval(&mut self, dst: VarId, iv: Interval) {
-        self.kill(dst);
-        self.meet_interval(dst, iv);
     }
 
     /// `dst = src`: `dst` takes every fact of `src`.
@@ -761,17 +918,17 @@ impl RangeState {
         let iv = self.interval(src).shift(k);
         let c = self.congruence(src).shifted(k);
         let nz = k == 0 && self.is_nonzero(src);
-        let out: Vec<(VarId, i128)> = self.diff.get(&src).map(|e| e.iter().map(|(&w, &c)| (w, c)).filter(|&(w, c)| !self.exact(src, w, c)).collect()).unwrap_or_default();
-        let into: Vec<(VarId, i128)> = self.diff.iter().filter_map(|(&w, e)| e.get(&src).map(|&c| (w, c))).filter(|&(w, c)| !self.exact(w, src, c)).collect();
+        let out: Vec<(VarId, i128)> = self.edges_from(src).iter().filter(|e| !self.exact(src, e.v, e.c)).map(|e| (e.v, e.c)).collect();
+        let into: Vec<(VarId, i128)> = self.diff.iter().filter(|e| e.v == src && !self.exact(e.u, src, e.c)).map(|e| (e.u, e.c)).collect();
         self.meet_interval(dst, iv);
         if c != Congruence::TOP { self.cong.insert(dst, c); }
-        if nz { self.nonzero.insert(dst); }
+        if nz { add(&mut self.nonzero, dst); }
         for (w, c) in out { if w != dst { self.add_diff(dst, w, add_up(c, k)); } }
         for (w, c) in into { if w != dst { self.add_diff(w, dst, add_up(c, neg(k))); } }
         if k == 0 {
             let ops: Vec<ExactOp> = self.ops_of(src).collect();
             for op in ops {
-                self.ops.insert(op.with_dst(dst));
+                add(&mut self.ops, op.with_dst(dst));
             }
         }
     }
@@ -786,7 +943,7 @@ impl RangeState {
             self.add_diff(dst, other.dst(), 0);
             self.add_diff(other.dst(), dst, 0);
         }
-        self.ops.insert(op);
+        add(&mut self.ops, op);
     }
 
     /// `dst = src + k`, in place when `dst == src` (`i += 1`).
@@ -815,13 +972,11 @@ impl RangeState {
     /// `v` becomes `v + k`: every fact about it shifts, equations about it no longer hold.
     fn shift_in_place(&mut self, v: VarId, k: i128) {
         let iv = self.interval(v).shift(k);
-        self.intervals.remove(&v);
-        if let Some(c) = self.cong.get_mut(&v) { *c = c.shifted(k); }
-        if k != 0 { self.nonzero.remove(&v); }
-        if let Some(e) = self.diff.get_mut(&v) { for c in e.values_mut() { *c = add_up(*c, k); } }
-        for (w, e) in self.diff.iter_mut() {
-            if *w == v { continue; }
-            if let Some(c) = e.get_mut(&v) { *c = add_up(*c, neg(k)); }
+        self.intervals.remove(v);
+        if let Ok(at) = self.cong.find(v) { self.cong.0[at].1 = self.cong.0[at].1.shifted(k); }
+        if k != 0 { self.forget_nonzero(v); }
+        for e in &mut self.diff {
+            if e.u == v { e.c = add_up(e.c, k); } else if e.v == v { e.c = add_up(e.c, neg(k)); }
         }
         self.ops.retain(|o| !o.mentions(v));
         self.meet_interval(v, iv);
@@ -947,37 +1102,35 @@ impl RangeState {
         if o.bottom { return self.clone(); }
         let mut out = Self::default();
         out.types = if self.types == o.types { self.types.clone() } else {
-            Arc::new(self.types.iter().filter_map(|(&v, &ty)| Some((v, ty.join(*o.types.get(&v)?)))).collect())
+            Arc::new(VarMap(self.types.iter().filter_map(|(v, ty)| Some((v, ty.join(o.types.get(v)?)))).collect()))
         };
-        let vars: BTreeSet<VarId> = self.intervals.keys().chain(o.intervals.keys()).copied().collect();
-        for v in vars {
+        for v in self.intervals.union(&o.intervals) {
             let j = self.interval(v).join(o.interval(v));
-            if j != out.types.get(&v).copied().unwrap_or(Interval::FULL) { out.intervals.insert(v, j); }
+            if j != out.type_of(v) { out.intervals.0.push((v, j)); }
         }
-        let mut edges: BTreeMap<(VarId, VarId), i128> = BTreeMap::new();
-        let mut best = BTreeMap::new();
+        let mut paths = Paths::default();
         for (a, b) in [(self, o), (o, self)] {
-            for (&u, e) in &a.diff {
-                let min_hi = b.upper_paths_from(u, HOPS, &mut best);
-                for (&v, &c) in e {
-                    let other = b.upper_cached(u, v, &best, min_hi);
-                    let bound = c.max(other);
-                    if bound < POS_INF {
-                        let slot = edges.entry((u, v)).or_insert(bound);
-                        *slot = (*slot).min(bound);
-                    }
+            for edges in a.diff.chunk_by(|a, b| a.u == b.u) {
+                let u = edges[0].u;
+                let min_hi = b.upper_paths_from(u, &mut paths);
+                for &Edge { v, c, .. } in edges {
+                    let bound = c.max(b.upper_cached(u, v, &paths, min_hi));
+                    if bound < POS_INF { out.diff.push(Edge { u, v, c: bound }); }
                 }
             }
         }
-        for ((u, v), c) in edges { out.diff.entry(u).or_default().insert(v, c); }
-        let cvars: BTreeSet<VarId> = self.cong.keys().chain(o.cong.keys()).copied().collect();
-        for v in cvars {
+        // of an edge both sides gave, the tighter bound comes first and stays
+        out.diff.sort_unstable_by_key(|e| (e.u, e.v, e.c));
+        out.diff.dedup_by_key(|e| (e.u, e.v));
+        for v in self.cong.union(&o.cong) {
             let j = self.congruence(v).join(o.congruence(v));
-            if j.modulus > 1 { out.cong.insert(v, j); }
+            if j.modulus > 1 { out.cong.0.push((v, j)); }
         }
         out.nonzero = self.nonzero.iter().copied().filter(|v| o.is_nonzero(*v))
             .chain(o.nonzero.iter().copied().filter(|v| self.is_nonzero(*v))).collect();
-        out.ops = self.ops.intersection(&o.ops).copied().collect();
+        out.nonzero.sort_unstable();
+        out.nonzero.dedup();
+        out.ops = self.ops.iter().copied().filter(|op| o.ops.binary_search(op).is_ok()).collect();
         out
     }
 
@@ -988,25 +1141,28 @@ impl RangeState {
         if self.bottom { return next.clone(); }
         if next.bottom { return self.clone(); }
         let mut out = next.clone();
-        for (&v, iv) in next.intervals.clone().iter() {
-            let old = self.interval(v);
-            let ty = next.types.get(&v).copied().unwrap_or(Interval::FULL);
-            let lo = if iv.lo < old.lo { ty.lo } else { iv.lo };
-            let hi = if iv.hi > old.hi { ty.hi } else { iv.hi };
-            let w = Interval { lo, hi };
-            if w == ty { out.intervals.remove(&v); } else { out.intervals.insert(v, w); }
-        }
+        out.intervals.0.retain_mut(|(v, iv)| {
+            let old = self.interval(*v);
+            let ty = next.type_of(*v);
+            if iv.lo < old.lo { iv.lo = ty.lo; }
+            if iv.hi > old.hi { iv.hi = ty.hi; }
+            *iv != ty
+        });
         // (an edge is stable when the old state already bounded it as tightly, explicitly or not)
-        let mut best = BTreeMap::new();
-        for (u, e) in out.diff.iter_mut() {
-            let min_hi = self.upper_paths_from(*u, HOPS, &mut best);
-            e.retain(|v, c| *c <= self.upper_cached(*u, *v, &best, min_hi));
-        }
-        out.diff.retain(|_, e| !e.is_empty());
-        for (v, c) in out.cong.iter_mut() {
-            if self.cong.get(v) != Some(c) { *c = c.join(self.congruence(*v)); }
-        }
-        out.cong.retain(|_, c| *c != Congruence::TOP);
+        let mut paths = Paths::default();
+        let mut from = None;
+        out.diff.retain(|&Edge { u, v, c }| {
+            let min_hi = match from {
+                Some((at, min_hi)) if at == u => min_hi,
+                _ => self.upper_paths_from(u, &mut paths),
+            };
+            from = Some((u, min_hi));
+            c <= self.upper_cached(u, v, &paths, min_hi)
+        });
+        out.cong.0.retain_mut(|(v, c)| {
+            if self.cong.get(*v) != Some(*c) { *c = c.join(self.congruence(*v)); }
+            *c != Congruence::TOP
+        });
         out
     }
 }
@@ -1369,10 +1525,27 @@ mod tests {
             }
         }
         let j = a.join(&b);
-        assert_eq!(j.upper_diff_plain(VarId(0), VarId(48)), 19);
-        assert_eq!(j.upper_diff_plain(VarId(0), VarId(60)), u64::MAX as i128);
+        assert_eq!(j.upper_diff_plain(VarId(0), VarId(48), &mut Paths::default()), 19);
+        assert_eq!(j.upper_diff_plain(VarId(0), VarId(60), &mut Paths::default()), u64::MAX as i128);
         let w = a.widen(&j);
-        assert_eq!(w.upper_diff_plain(VarId(0), VarId(12)), u64::MAX as i128);
-        assert_eq!(a.widen(&a.join(&a)).upper_diff_plain(VarId(0), VarId(48)), 15);
+        assert_eq!(w.upper_diff_plain(VarId(0), VarId(12), &mut Paths::default()), u64::MAX as i128);
+        assert_eq!(a.widen(&a.join(&a)).upper_diff_plain(VarId(0), VarId(48), &mut Paths::default()), 15);
+    }
+
+    #[test]
+    fn range_domain_paths_handles_sparse_high_var_ids() {
+        let mut vars: Vec<VarId> = (0..20).map(VarId).collect();
+        let hi = VarId(u32::MAX);
+        vars.push(hi);
+        let mut s = st(&vars);
+        for i in 1..20 {
+            s.add_diff(VarId(0), VarId(i), i as i128);
+        }
+        s.add_diff(VarId(0), hi, 5);
+        s.add_diff(hi, VarId(19), 7);
+        let mut paths = Paths::default();
+        assert_eq!(s.upper_diff_plain(VarId(0), VarId(19), &mut paths), 12);
+        assert_eq!(s.upper_diff_plain(VarId(0), hi, &mut paths), 5);
+        assert!(paths.index.len() <= 20);
     }
 }

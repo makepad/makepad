@@ -10,34 +10,39 @@ struct WritebackCx<'a, 'tcx> {
 }
 impl WritebackCx<'_, '_> {
     fn resolve(&mut self, ty: &mut TyId) {
+        use crate::types::{RegionKind, TypeFlags};
+        let tys = &self.infcx.tcx.tys;
         // writeback.rs:968-992: fulfillment may have unlocked projections.
-        if self.normalize {
+        if self.normalize && tys.flags(*ty).intersects(crate::next_solver::norm_bail_flags()) {
             let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(self.infcx, self.prog);
             *ty = match ocx.deeply_normalize_ty(&self.param_env, *ty) {
                 Ok(ty) => ty,
                 Err(_) => { self.unresolved = true; self.infcx.tcx.tys.error }
             };
-        } else {
+        } else if !self.normalize {
             *ty = self.infcx.deeply_resolve_ignoring_regions(*ty);
         }
         // writeback.rs Resolver::fold_region: the typeck's region variables mean nothing outside it; they are erased, and
         // borrowck takes each erased region of a closure's signature as an external universal region of the closure.
-        let tys = &self.infcx.tcx.tys;
-        *ty = tys.map_regions(*ty, &|r, _| if matches!(tys.region_kind(r), crate::types::RegionKind::ReVar(_)) { tys.intern_region(crate::types::RegionKind::ReErased) } else { r }, 0);
-        if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER) {
+        if tys.flags(*ty).intersects(TypeFlags::HAS_RE_INFER) {
+            *ty = tys.map_regions(*ty, &|r, _| if matches!(tys.region_kind(r), RegionKind::ReVar(_)) { tys.intern_region(RegionKind::ReErased) } else { r }, 0);
+        }
+        if tys.flags(*ty).intersects(TypeFlags::HAS_NON_REGION_INFER) {
             self.unresolved = true;
             *ty = self.infcx.tcx.tys.error;
         }
         debug_assert!(!ty.is_scratch(), "relax: scratch TyId survived writeback");
         // rustc_hir_typeck/src/writeback.rs:868-872: taint final results containing errors.
-        if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_ERROR) { self.infcx.set_tainted_by_errors(); }
+        if tys.flags(*ty).intersects(TypeFlags::HAS_ERROR) { self.infcx.set_tainted_by_errors(); }
     }
     fn resolve_args(&mut self, args: &mut [TyId]) { for ty in args { self.resolve(ty); } }
     fn resolve_list(&mut self, args: &mut crate::types::TyList) {
         if args.is_empty() { return; }
-        let mut v = self.infcx.tcx.tys.list(*args).to_vec();
-        self.resolve_args(&mut v);
-        *args = self.infcx.tcx.tys.mk_list(&v);
+        let tys = &self.infcx.tcx.tys;
+        *args = crate::types::fold::fold_elems(tys.list(*args), |mut ty| {
+            self.resolve(&mut ty);
+            ty
+        }, |v| tys.mk_list(v)).unwrap_or(*args);
     }
     fn resolve_place(&mut self, place: &mut crate::expr_use::Place) {
         self.resolve(&mut place.root_ty);

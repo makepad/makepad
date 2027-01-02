@@ -24,8 +24,8 @@ fn check(f: &Func, inputs: &[u64], expected: impl Fn(&[u64], u64) -> u64) -> usi
             let mut words: [u64; 65] = std::array::from_fn(|i| ((i + 1) as u64 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut want = words;
             want[0] = expected(&words, x);
-            assert_eq!(run(words.as_mut_ptr(), x), want[0], "{} input {x}", f.name);
-            assert_eq!(words, want, "{} input {x}", f.name);
+            assert_eq!(run(words.as_mut_ptr(), x), want[0], "{} input {x}", f.name());
+            assert_eq!(words, want, "{} input {x}", f.name());
         }
     };
     // Keep an explicitly chosen compare chain from being lowered again for speed.
@@ -34,13 +34,13 @@ fn check(f: &Func, inputs: &[u64], expected: impl Fn(&[u64], u64) -> u64) -> usi
     assert!(native.relocs.is_empty());
     let code = Code::new(&native.code).unwrap();
     exercise(code.ptr());
-    if interp::selected(&f.name) && !f.blocks.iter().any(|b| matches!(b.term, Term::Switch(..))) {
+    if interp::selected(f.name()) && !f.blocks.iter().any(|b| matches!(b.term, Term::Switch(..))) {
         let (blob, relocs) = interp::maybe_compile(&options, f, SlotsPtr::NONE, 0, 0, 0, 0).unwrap();
         assert!(relocs.is_empty());
         let thunk = interp::install_linked(&blob, 0, 0, 0).unwrap();
         assert!(interp::is_entry(thunk));
         exercise(thunk as *const u8);
-        eprintln!("{} interpreted {} inputs", f.name, inputs.len());
+        eprintln!("{} interpreted {} inputs", f.name(), inputs.len());
     }
     code.len()
 }
@@ -49,33 +49,32 @@ fn check(f: &Func, inputs: &[u64], expected: impl Fn(&[u64], u64) -> u64) -> usi
 fn shared_tail_stays_shared() {
     let mut f = Func::new("shared_tail".into(), 0);
     let [base, x, bit, flag, y] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![base, x];
-    f.rets.push(Cls::I);
+    f.set_params([base, x]);
+    f.push_ret(Cls::I);
     for _ in 0..7 { f.block(); }
-    f.blocks[0].insts.push(Inst::IBinI(IOp::And, U64, bit, x, 1));
+    f.blocks.at_mut(0).push(Inst::IBinI(IOp::And, U64, bit, x, 1), 0);
     f.blocks[0].term = Term::Branch(bit, 1, 2);
     for i in [1, 2] {
-        f.blocks[i].insts.push(Inst::Iconst(flag, (i == 1) as i64));
+        f.blocks.at_mut(i).push(Inst::Iconst(flag, (i == 1) as i64), 0);
         f.blocks[i].term = Term::Jump(3);
     }
     // Both predecessors know the branch outcome. Threading them duplicates
     // the common calculation even after the dead condition is removed.
-    f.blocks[3].insts = vec![
+    f.blocks.at_mut(3).set_insts(vec![
         Inst::IBinI(IOp::Mul, U64, y, x, 31),
         Inst::IBinI(IOp::Xor, U64, y, y, 170),
         Inst::IBinI(IOp::Mul, U64, y, y, 19),
         Inst::IBinI(IOp::Xor, U64, y, y, 73),
         Inst::IBinI(IOp::Mul, U64, y, y, 13),
         Inst::IBinI(IOp::Xor, U64, y, y, 139),
-    ];
+    ], 0);
     f.blocks[3].term = Term::Branch(flag, 4, 5);
     for i in [4, 5] {
-        f.blocks[i].insts.push(Inst::IBinI(IOp::Add, U64, y, y, i as i64));
+        f.blocks.at_mut(i).push(Inst::IBinI(IOp::Add, U64, y, y, i as i64), 0);
         f.blocks[i].term = Term::Jump(6);
     }
-    f.blocks[6].insts.push(Inst::Store(Mem::Int(8, false), base, 0, y));
-    f.blocks[6].term = Term::Ret(vec![y]);
-    for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+    f.blocks.at_mut(6).push(Inst::Store(Mem::Int(8, false), base, 0, y), 0);
+    f.blocks[6].term = Term::Ret1(y);
     let inputs: Vec<_> = (0..256u64).map(|k| k.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
     let expected = |_: &[u64], x: u64| {
         let y = (x.wrapping_mul(31) ^ 170).wrapping_mul(19) ^ 73;
@@ -105,25 +104,22 @@ fn shared_tail_stays_shared() {
 fn sum_loop() -> Func {
     let mut f = Func::new("sum".into(), 0);
     let [base, n, i, acc, x, enter, more] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![base, n];
-    f.rets = vec![Cls::I];
+    f.set_params([base, n]);
+    f.set_rets([Cls::I]);
     for _ in 0..3 {
         f.block();
     }
-    f.blocks[0].insts = vec![Inst::Iconst(i, 0), Inst::Iconst(acc, 0), Inst::ICmp(Cond::Lt, false, enter, i, n)];
+    f.blocks.at_mut(0).set_insts(vec![Inst::Iconst(i, 0), Inst::Iconst(acc, 0), Inst::ICmp(Cond::Lt, false, enter, i, n)], 0);
     f.blocks[0].term = Term::Branch(enter, 1, 2);
-    f.blocks[1].insts = vec![
+    f.blocks.at_mut(1).set_insts(vec![
         Inst::LoadX(Mem::Int(8, false), x, base, i, 3, 0),
         Inst::IBin(IOp::Add, U64, acc, acc, x),
         Inst::IBinI(IOp::Add, U64, i, i, 1),
         Inst::ICmp(Cond::Lt, false, more, i, n),
-    ];
+    ], 0);
     f.blocks[1].term = Term::Branch(more, 1, 2);
-    f.blocks[2].insts.push(Inst::Store(Mem::Int(8, false), base, 0, acc));
-    f.blocks[2].term = Term::Ret(vec![acc]);
-    for b in &mut f.blocks {
-        b.pos.resize(b.insts.len(), 0);
-    }
+    f.blocks.at_mut(2).push(Inst::Store(Mem::Int(8, false), base, 0, acc), 0);
+    f.blocks[2].term = Term::Ret1(acc);
     f
 }
 
@@ -170,20 +166,19 @@ fn eliminate_only_zero_or_one_trip_without_copying() {
     for (pretest, trips) in [(true, 0), (true, 1), (true, 3), (false, 1), (false, 3)] {
         let mut f = Func::new("counted".into(), 0);
         let [base, x, i, c] = std::array::from_fn(|_| f.vreg(Cls::I));
-        f.params = vec![base, x];
-        f.rets.push(Cls::I);
+        f.set_params([base, x]);
+        f.push_ret(Cls::I);
         for _ in 0..4 { f.block(); }
-        f.blocks[0].insts.push(Inst::Iconst(i, 0));
+        f.blocks.at_mut(0).push(Inst::Iconst(i, 0), 0);
         f.blocks[0].term = Term::Jump(1);
         f.blocks[1].term = Term::Jump(2);
-        f.blocks[2].insts = vec![Inst::IBinI(IOp::Mul, U64, x, x, 3), Inst::IBinI(IOp::Add, U64, i, i, 1)];
+        f.blocks.at_mut(2).set_insts(vec![Inst::IBinI(IOp::Mul, U64, x, x, 3), Inst::IBinI(IOp::Add, U64, i, i, 1)], 0);
         f.blocks[2].term = Term::Jump(1);
         let test = if pretest { 1 } else { 2 };
-        f.blocks[test].insts.push(Inst::ICmpI(Cond::Lt, false, c, i, trips));
+        f.blocks.at_mut(test).push(Inst::ICmpI(Cond::Lt, false, c, i, trips), 0);
         f.blocks[test].term = Term::Branch(c, if pretest { 2 } else { 1 }, 3);
-        f.blocks[3].insts.push(Inst::Store(Mem::Int(8, false), base, 0, x));
-        f.blocks[3].term = Term::Ret(vec![x]);
-        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.blocks.at_mut(3).push(Inst::Store(Mem::Int(8, false), base, 0, x), 0);
+        f.blocks[3].term = Term::Ret1(x);
         let expected = |_: &[u64], x: u64| x.wrapping_mul(3u64.pow(trips as u32));
         check(&f, &inputs, expected);
         let mut legacy = f.clone();
@@ -203,7 +198,7 @@ fn eliminate_only_zero_or_one_trip_without_copying() {
         }
         if pretest && trips == 1 {
             // The final header's comparison can itself be live on exit.
-            f.blocks[3].term = Term::Ret(vec![c]);
+            f.blocks[3].term = Term::Ret1(c);
             assert!(!loops::unroll_const_loops_with_objective(&o, &mut f, OptObjective::SizeRaw));
         }
     }
@@ -213,8 +208,8 @@ fn eliminate_only_zero_or_one_trip_without_copying() {
 fn chain(keys: &[i64], cond: Cond) -> Func {
     let mut f = Func::new("dispatch".into(), 0);
     let [base, x, result] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![base, x];
-    f.rets = vec![Cls::I];
+    f.set_params([base, x]);
+    f.set_rets([Cls::I]);
     for _ in 0..=keys.len() {
         f.block();
     }
@@ -226,21 +221,18 @@ fn chain(keys: &[i64], cond: Cond) -> Func {
             Inst::ICmpI(cond, true, c, x, k)
         } else {
             let reg = f.vreg(Cls::I);
-            f.blocks[i].insts.push(Inst::Iconst(reg, k));
+            f.blocks.at_mut(i).push(Inst::Iconst(reg, k), 0);
             Inst::ICmp(cond, true, c, x, reg)
         };
-        f.blocks[i].insts.push(test);
+        f.blocks.at_mut(i).push(test, 0);
         f.blocks[i].term = Term::Branch(c, arm, i as u32 + 1);
-        f.blocks[arm as usize].insts.push(Inst::Iconst(result, i as i64 + 1));
+        f.blocks.at_mut(arm as usize).push(Inst::Iconst(result, i as i64 + 1), 0);
         f.blocks[arm as usize].term = Term::Jump(exit);
     }
-    f.blocks[keys.len()].insts.push(Inst::Iconst(result, 0));
+    f.blocks.at_mut(keys.len()).push(Inst::Iconst(result, 0), 0);
     f.blocks[keys.len()].term = Term::Jump(exit);
-    f.blocks[exit as usize].insts.push(Inst::Store(Mem::Int(8, false), base, 0, result));
-    f.blocks[exit as usize].term = Term::Ret(vec![result]);
-    for b in &mut f.blocks {
-        b.pos.resize(b.insts.len(), 0);
-    }
+    f.blocks.at_mut(exit as usize).push(Inst::Store(Mem::Int(8, false), base, 0, result), 0);
+    f.blocks[exit as usize].term = Term::Ret1(result);
     f
 }
 

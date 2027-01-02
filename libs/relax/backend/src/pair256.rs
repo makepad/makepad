@@ -114,7 +114,7 @@ struct Shape {
 }
 
 fn shape(f: &Func, i: &Inst, caps: Caps) -> Option<Shape> {
-    let v = |r: VReg| f.vregs[r.0 as usize] == Cls::V128;
+    let v = |r: VReg| f.cls(r) == Cls::V128;
     let z = VReg(0);
     match *i {
         Inst::VLoad(d, b, o) if v(d) && o <= i32::MAX - 16 => Some(Shape { kind: Kind::Load(b), off: o, dest: Some(d), ops: [z; 3], n: 0 }),
@@ -124,7 +124,7 @@ fn shape(f: &Func, i: &Inst, caps: Caps) -> Option<Shape> {
         Inst::VX(op, d, a, b) if (op256(op) || (caps.ints && op256_ints(op))) && v(d) && v(a) && v(b) => Some(Shape { kind: Kind::Vx(op), off: 0, dest: Some(d), ops: [a, b, z], n: 2 }),
         Inst::VSel(d, m, a, b) if caps.ints && v(d) && v(m) && v(a) && v(b) => Some(Shape { kind: Kind::Sel, off: 0, dest: Some(d), ops: [m, a, b], n: 3 }),
         Inst::VConst(d, k) if caps.ints && v(d) => Some(Shape { kind: Kind::Const(k), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
-        Inst::VSplat(d, s) if caps.ints && v(d) && (caps.avx2 || f.vregs[s.0 as usize] == Cls::F32) => Some(Shape { kind: Kind::Splat(s), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
+        Inst::VSplat(d, s) if caps.ints && v(d) && (caps.avx2 || f.cls(s) == Cls::F32) => Some(Shape { kind: Kind::Splat(s), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
         Inst::VFma(np, na, keep, w, d, a, b, c) if caps.fma && v(d) => Some(Shape { kind: Kind::Fma(np, na, keep, w), off: 0, dest: Some(d), ops: [a, b, c], n: 3 }),
         Inst::Mov(d, a) if v(d) && v(a) && d != a => Some(Shape { kind: Kind::Mov, off: 0, dest: Some(d), ops: [a, z, z], n: 1 }),
         _ => None,
@@ -184,7 +184,7 @@ impl Cx {
             if d.len() != 1 {
                 break;
             }
-            match f.blocks[d[0].0 as usize].insts[d[0].1 as usize] {
+            match f.blocks.insts(d[0].0 as usize)[d[0].1 as usize] {
                 Inst::IBinI(IOp::Add, _, _, r, k) => {
                     base = r;
                     off += k;
@@ -203,30 +203,30 @@ impl Cx {
     /// the positions between that define its V128 operands or read its V128 result's old value
     /// (each must be the later half of a pair fused before `p`).
     fn movable(f: &Func, b: u32, p: u32, q: u32) -> Option<Vec<u32>> {
-        let insts = &f.blocks[b as usize].insts;
+        let insts = f.blocks.insts(b as usize);
         let m = &insts[q as usize];
         let (mut mu, mut md) = (Vec::new(), Vec::new());
-        uses_defs(m, &mut mu, &mut md);
+        uses_defs(&f.ops, m, &mut mu, &mut md);
         let load = matches!(m, Inst::VLoad(..) | Inst::VLoadX(..));
         let store = matches!(m, Inst::VStore(..) | Inst::VStoreX(..));
         let (mut u, mut d) = (Vec::new(), Vec::new());
         let mut needs = Vec::new();
         for k in p + 1..q {
             let i = &insts[k as usize];
-            uses_defs(i, &mut u, &mut d);
+            uses_defs(&f.ops, i, &mut u, &mut d);
             if d.iter().any(|x| md.contains(x)) {
                 return None;
             }
             // a read of the old value of its result, or a definition of an operand: fine when
             // that instruction is itself the later half of a pair fused before `p`
             if u.iter().any(|x| md.contains(x)) {
-                if md.iter().any(|x| f.vregs[x.0 as usize] != Cls::V128) {
+                if md.iter().any(|x| f.cls(*x) != Cls::V128) {
                     return None;
                 }
                 needs.push(k);
             }
             for x in d.iter().filter(|x| mu.contains(x)) {
-                if f.vregs[x.0 as usize] != Cls::V128 {
+                if f.cls(*x) != Cls::V128 {
                     return None;
                 }
                 needs.push(k);
@@ -254,10 +254,10 @@ fn pair256_trace() -> bool {
 /// Seeds only propose; every check below still decides (a pair fuses only when every
 /// definition of both halves fuses).
 pub fn pair256(f: &mut Func, caps: Caps) -> bool {
-    if !f.vregs.iter().any(|c| *c == Cls::V128) {
+    if !f.vregs.iter().any(|c| c.cls() == Cls::V128) {
         return false;
     }
-    let seeds = std::mem::take(&mut f.halves);
+    let seeds = f.aux_if().map(|a| std::mem::take(&mut a.halves)).unwrap_or_default();
     // kernel mode (`Caps::ints`, compute's eight-lane kernels): also destination votes, lane
     // extracts of low halves in place, VAny of a pair, one Half per block and definition. Relax's
     // tiers (ints off) keep the pass as it was until these are measured on its workloads.
@@ -272,7 +272,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             let s = shape(f, i, caps);
             any |= matches!(s, Some(Shape { kind: Kind::Load(_) | Kind::Store(_) | Kind::LoadX(..) | Kind::StoreX(..), .. }));
             row.push(s);
-            uses_defs(i, &mut u, &mut d);
+            uses_defs(&f.ops, i, &mut u, &mut d);
             for x in &u {
                 cx.uses[x.0 as usize].push((bi as u32, k as u32));
             }
@@ -280,7 +280,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
                 cx.defs[x.0 as usize].push((bi as u32, k as u32));
             }
         }
-        term_uses(&b.term, &mut u);
+        term_uses(&f.ops, &b.term, &mut u);
         for x in &u {
             cx.uses[x.0 as usize].push((bi as u32, b.insts.len() as u32));
         }
@@ -290,12 +290,12 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
         return false;
     }
     for v in 0..nv {
-        if cx.defs[v].len() != 1 || f.vregs[v] != Cls::V128 {
+        if cx.defs[v].len() != 1 || f.vregs[v].cls() != Cls::V128 {
             continue;
         }
         let (b, k) = cx.defs[v][0];
-        match f.blocks[b as usize].insts[k as usize] {
-            Inst::VSplat(_, s) if cx.defs[s.0 as usize].len() == 1 && (caps.avx2 || f.vregs[s.0 as usize] == Cls::F32) => {
+        match f.blocks.insts(b as usize)[k as usize] {
+            Inst::VSplat(_, s) if cx.defs[s.0 as usize].len() == 1 && (caps.avx2 || f.cls(s) == Cls::F32) => {
                 cx.bcast.insert(v as u32, Odd::Splat(s));
             }
             Inst::VConst(_, k) => {
@@ -312,7 +312,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     // vreg -> its pair (lo, hi)
     let mut vp: HashMap<u32, (VReg, VReg)> = HashMap::default();
     for &(x, y) in &seeds {
-        let ok = |v: VReg| (v.0 as usize) < nv && f.vregs[v.0 as usize] == Cls::V128;
+        let ok = |v: VReg| (v.0 as usize) < nv && f.cls(v) == Cls::V128;
         if x != y && ok(x) && ok(y) && !vp.contains_key(&x.0) && !vp.contains_key(&y.0) {
             vp.insert(x.0, (x, y));
             vp.insert(y.0, (x, y));
@@ -568,9 +568,9 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     let on: Vec<IPair> = pairs.iter().copied().filter(|p| p.on).collect();
     let trace = pair256_trace();
     if trace {
-        eprintln!("pair256 {}: {} candidate pairs, {} kept", f.name, pairs.len(), on.len());
+        eprintln!("pair256 {}: {} candidate pairs, {} kept", f.name(), pairs.len(), on.len());
         for p in pairs.iter().filter(|p| !p.on) {
-            eprintln!("  dropped b{} {} / {}: {:?} / {:?}", p.b, p.lo, p.hi, f.blocks[p.b as usize].insts[p.lo as usize], f.blocks[p.b as usize].insts[p.hi as usize]);
+            eprintln!("  dropped b{} {} / {}: {:?} / {:?}", p.b, p.lo, p.hi, f.blocks.insts(p.b as usize)[p.lo as usize], f.blocks.insts(p.b as usize)[p.hi as usize]);
         }
     }
     if on.is_empty() {
@@ -619,7 +619,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             }
         }
     }
-    let free_read = |b: u32, k: u32, v: u32| km && lo_of(v) && matches!(f.blocks[b as usize].insts.get(k as usize), Some(Inst::VExtract(..)));
+    let free_read = |b: u32, k: u32, v: u32| km && lo_of(v) && matches!(f.blocks.insts(b as usize).get(k as usize), Some(Inst::VExtract(..)));
     let mut halves: Vec<(u32, u32, u32)> = Vec::new();
     for v in 0..nv {
         if fused(&von, VReg(v as u32)).is_none() {
@@ -667,7 +667,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     }
     extra += half_n;
     if trace {
-        eprintln!("pair256 {}: {} fused, {} extra (halves {}, {} reads)", f.name, on.len(), extra, half_n, halves.len());
+        eprintln!("pair256 {}: {} fused, {} extra (halves {}, {} reads)", f.name(), on.len(), extra, half_n, halves.len());
     }
     if on.len() <= extra {
         return false;
@@ -698,8 +698,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     let halves: HashSet<(u32, u32, u32)> = halves.into_iter().collect();
     let entry_same: Vec<u32> = same.iter().copied().filter(|v| cx.defs[*v as usize].is_empty()).collect();
     for bi in 0..f.blocks.len() {
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let old_pos = std::mem::take(&mut f.blocks[bi].pos);
+        let (old, old_pos) = f.blocks.at_mut(bi).take();
         let mut out = Vec::with_capacity(old.len());
         let mut pos = Vec::with_capacity(old.len());
         if bi == 0 {
@@ -788,7 +787,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             let mut i2 = i.clone();
             let mut ren: Vec<(VReg, VReg)> = Vec::new();
             let (mut uu, mut dd) = (Vec::new(), Vec::new());
-            uses_defs(i, &mut uu, &mut dd);
+            uses_defs(&f.ops, i, &mut uu, &mut dd);
             for x in &uu {
                 if km && lo_of(x.0) && matches!(i, Inst::VExtract(..)) && big.contains_key(&x.0) {
                     // the register's low lanes, read as they are
@@ -812,7 +811,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
                 }
             }
             if !ren.is_empty() {
-                rename_uses(&mut i2, &ren);
+                rename_uses(&mut f.ops, &mut i2, &ren);
             }
             out.push(i2);
             pos.push(ps);
@@ -830,7 +829,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
         }
         // the terminator's reads of fused halves
         let mut tu = Vec::new();
-        term_uses(&f.blocks[bi].term, &mut tu);
+        term_uses(&f.ops, &f.blocks[bi].term, &mut tu);
         let n = old.len() as u32;
         let mut ren: Vec<(VReg, VReg)> = Vec::new();
         for x in &tu {
@@ -840,7 +839,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
                     None => {
                         let t = f.vreg(Cls::V128);
                         out.push(Inst::VX(VX::Half(!lo_of(x.0)), t, big[&x.0], big[&x.0]));
-                        pos.push(f.blocks[bi].term_pos);
+                        pos.push(f.blocks.term_pos(bi));
                         t
                     }
                 };
@@ -848,23 +847,22 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             }
         }
         if !ren.is_empty() {
-            if let Term::Ret(vs) = &mut f.blocks[bi].term {
-                for v in vs.iter_mut() {
+            if matches!(f.blocks[bi].term, any_ret!()) {
+                f.blocks[bi].term.vregs_mut(&mut f.ops, |v| {
                     if let Some(r) = ren.iter().find(|r| r.0 == *v) {
                         *v = r.1;
                     }
-                }
+                });
             }
         }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = pos;
+        f.blocks.at_mut(bi).replace(&out, &pos);
     }
     true
 }
 
 /// Renames operands of `i` (none of them is a result: fused vregs have only fused definitions).
-fn rename_uses(i: &mut Inst, ren: &[(VReg, VReg)]) {
-    i.vregs_mut(|r| {
+fn rename_uses(ops: &mut OpPool, i: &mut Inst, ren: &[(VReg, VReg)]) {
+    i.vregs_mut(ops, |r| {
         if let Some(e) = ren.iter().find(|e| e.0 == *r) {
             *r = e.1;
         }

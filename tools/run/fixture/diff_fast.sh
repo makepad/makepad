@@ -2,11 +2,13 @@
 # diff_fast.sh: the Relax-vs-rustc differential net (fast tier, for the landing gate).
 # Each program in tools/run/fixture/diff/*.rs (floats/trig, TLS + jump tables, struct copies, closures and
 # iterators, async, panics/unwinding, integer overflow) is built once natively with `rustc -O --test` (cached by
-# source hash + rustc version) and run under `makepad test` at O1 (RELAX_O1=always: the baseline code and its quick register allocator, no O3), at the default
-# O3=0 tier (O2 pipeline) and at O3
+# source hash + rustc version) and run under `makepad test` at O1 (RELAX_O1=always: the baseline code and its quick register allocator, no O3), as
+# an app starts without O3 (base: O1 code while it starts, O2 code after, calling each other), at O2 alone
+# (RELAX_O1=0: no function has baseline code) and at O3
 # (RELAX_O3=1, call threshold 1, rounds with sleeps so the async O3 code is installed for later rounds).
 # stdout lines `D ...`, the exit status and a checksum of them must equal the native run's.
 # Prints `diff: N/N equal`, or per failing program a minimal diff, and exits 1.
+# tools/run/fixture/known/*.rs run too: programs of known JIT bugs, counted apart until they pass.
 # Usage (workspace root, (the JIT runs through `cargo run --profile host`)): tools/run/fixture/diff_fast.sh
 # Env: the JIT runs through `cargo run --profile host`, DIFF_CACHE (native binaries; default $TMPDIR/diff_fast_cache),
 # DIFF_PROGRAMS ("floats tls": only those), DIFF_SLEEP_MS (O3 round gap, default 250), DIFF_JOBS (default the
@@ -15,7 +17,7 @@
 # Package programs (library-backed, e.g. box3d): every package dir in DIFF_PKG_DIRS (default
 # tools/run/fixture/diffpkg, plus apps/commercial/relax_tests when the commercial checkout is there) is
 # built once with cargo --release (its default bin is named like the package); `<bin> --list` names its
-# programs, each runs natively and as `makepad run --unattended <package> -- <program>` at the same three
+# programs, each runs natively and as `makepad run --unattended <package> -- <program>` at the same
 # tiers (unattended: a panic the program catches unwinds at once instead of parking for a decision), and
 # its D lines and exit status must match. They show as `<package>~<program>`. DIFF_PKG_DIRS=none skips them.
 here=$(cd "$(dirname "$0")" && pwd)
@@ -28,10 +30,9 @@ M=$J
 export RELAX_STD=${RELAX_STD:-$root/libs/relax/compiler/std}
 cache=${DIFF_CACHE:-${TMPDIR:-/tmp}/diff_fast_cache}
 jobs=${DIFF_JOBS:-${RELAX_JOBS:-4}}
-# DIFF_TIERS: the JIT tiers (default "o1 base o3"; `counted`: O3 on at call threshold 1 with every counted
-# build kept installed, RELAX_PGO_HOLD=1 -- the PGO counted code itself; `nocodegen`: RELAX_NO_CODEGEN=1,
+# DIFF_TIERS: the JIT tiers (default "o1 base o2 o3"; `nocodegen`: RELAX_NO_CODEGEN=1,
 # no machine code, every function in the threaded interpreter, arm64 Macs only: nocodegen_leg.sh)
-difftiers=${DIFF_TIERS:-o1 base o3}
+difftiers=${DIFF_TIERS:-o1 base o2 o3}
 sleepms=${DIFF_SLEEP_MS:-250}
 # DIFF_VERIFY (default 1): every tier run verifies the RIR after each pass and after the rewrites
 # past the pipeline (instrument, web32, backend rewrites, split_loops); a broken function is an
@@ -89,7 +90,7 @@ enoent() {
     } > "$1.held" 2>&1
 }
 export M here root cache work sleepms rv verify jitbin
-# one job: native build (cached) + native run, or a tier run. $1 = program, $2 = native|base|o3
+# one job: native build (cached) + native run, or a tier run. $1 = program, $2 = native|o1|base|o2|o3
 job() {
     p=$1; k=$2; src=$here/diff/$p.rs; [ -f "$src" ] || src=$here/known/$p.rs; out=$work/$p.$k
     case $p in *~*) pkgjob "${p%%~*}" "${p#*~}" "$k"; return ;; esac
@@ -111,7 +112,7 @@ job() {
         case $k in
         o1) tier="RELAX_O1=always RELAX_O3=0"; ms=0 ;;
         base) tier="RELAX_O3=0"; ms=0 ;;
-        counted) tier="RELAX_O3=1 RELAX_PGO_HOLD=1"; ms=$sleepms ;;
+        o2) tier="RELAX_O1=0 RELAX_O3=0"; ms=0 ;;
         nocodegen) tier="RELAX_NO_CODEGEN=1"; ms=0 ;;
         *) tier="RELAX_O3=1"; ms=$sleepms ;;
         esac
@@ -124,7 +125,7 @@ job() {
         rm -r "$d" ;;
     esac
 }
-# one package-program job: $1 package, $2 program, $3 native|o1|base|o3 (the native binary is built already)
+# one package-program job: $1 package, $2 program, $3 native|o1|base|o2|o3 (the native binary is built already)
 pkgjob() {
     pkg=$1; prog=$2; k=$3; out=$work/$pkg~$prog.$k
     case $k in
@@ -136,7 +137,7 @@ pkgjob() {
         case $k in
         o1) tier="RELAX_O1=always RELAX_O3=0"; ms=0 ;;
         base) tier="RELAX_O3=0"; ms=0 ;;
-        counted) tier="RELAX_O3=1 RELAX_PGO_HOLD=1"; ms=$sleepms ;;
+        o2) tier="RELAX_O1=0 RELAX_O3=0"; ms=0 ;;
         nocodegen) tier="RELAX_NO_CODEGEN=1"; ms=0 ;;
         *) tier="RELAX_O3=1"; ms=$sleepms ;;
         esac

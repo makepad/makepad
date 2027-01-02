@@ -29,8 +29,7 @@ enum Case {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// `fn(q: *mut u8, c, x, y, z, idx) -> u64` with a 16-byte slot `s`, `p = &s + (idx & 1) * 8`:
@@ -39,8 +38,8 @@ fn build(case: Case) -> Func {
     let mut f = Func::new("diamond".into(), 0);
     let params: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::I)).collect();
     let [q, c, x, y, z, idx] = params[..] else { unreachable!() };
-    f.params = params;
-    f.rets = vec![Cls::I];
+    f.set_params(params);
+    f.set_rets([Cls::I]);
     let sl = f.slot(24, 8);
     for _ in 0..4 {
         f.block();
@@ -54,7 +53,10 @@ fn build(case: Case) -> Func {
     push(&mut f, head, Inst::IBin(IOp::Add, U64, p, s, scaled));
     push(&mut f, head, Inst::IBinI(IOp::Add, U64, p2, p, 4));
     match case {
-        Case::Escapes => push(&mut f, head, Inst::Call(Callee::Fn(7), vec![p], vec![])),
+        Case::Escapes => {
+            let call = f.ops.call(Callee::Fn(7), [p], []);
+            push(&mut f, head, call);
+        }
         Case::Stored => push(&mut f, head, Inst::Store(Mem::Int(8, false), q, 8, p)),
         _ => {}
     }
@@ -77,13 +79,13 @@ fn build(case: Case) -> Func {
     push(&mut f, join, Inst::Load(m, hi, p, 4));
     push(&mut f, join, Inst::IBinI(IOp::Shl, U64, sh, hi, 32));
     push(&mut f, join, Inst::IBin(IOp::Or, U64, r, lo, sh));
-    f.blocks[join as usize].term = Term::Ret(vec![r]);
+    f.blocks[join as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }
 
 fn join_loads(f: &Func) -> usize {
-    f.blocks[3].insts.iter().filter(|i| matches!(i, Inst::Load(..))).count()
+    f.blocks.insts(3).iter().filter(|i| matches!(i, Inst::Load(..))).count()
 }
 
 #[cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
@@ -106,7 +108,7 @@ fn both_fields_come_from_the_stores_and_compute_the_same() {
         let mut s = build(case);
         passes::simplify(&relax_session::Options::default(), &mut s, None, true, true);
         s.verify().unwrap();
-        assert!(!s.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Load(..))), "{case:?}\n{}", s.dump());
+        assert!(!s.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::Load(..))), "{case:?}\n{}", s.dump());
         #[cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
         for f in [f, s] {
             let code = compile(&f);
@@ -134,6 +136,23 @@ fn an_escaped_or_overlapped_field_is_loaded() {
     }
 }
 
+/// A join with more loads to look up than the search allows is not given up: its loads forward.
+#[test]
+fn a_join_of_many_loads_still_forwards() {
+    let mut f = build(Case::Triangle);
+    let q = f.params[0].vreg;
+    let m = Mem::Int(4, false);
+    for k in 0..200 {
+        let d = f.vreg(Cls::I);
+        f.blocks.at_mut(3).insert(0, Inst::Load(m, d, q, 1000 + 4 * k), 0);
+        f.blocks.at_mut(0).insert(0, Inst::Store(m, q, 4 * k, q), 0);
+    }
+    f.verify().unwrap();
+    assert!(passes::forward_diamond_slots(&mut f));
+    assert_eq!(join_loads(&f), 200);
+    f.verify().unwrap();
+}
+
 /// A load of another kind than the store (f32 bits read of a u32, or a wider read) stays; a narrow
 /// signed load of a stored byte is the byte sign-extended, whatever else the register held; the
 /// load's destination keeps its non-null mark and no other vreg gains one.
@@ -142,8 +161,8 @@ fn kinds_extensions_and_marks() {
     for (store, load, forwards) in [(Mem::Int(4, false), Mem::F32, false), (Mem::Int(4, false), Mem::Int(8, false), false), (Mem::F32, Mem::Int(4, false), false), (Mem::Int(1, false), Mem::Int(1, true), true), (Mem::Int(8, false), Mem::Int(8, false), true)] {
         let mut f = Func::new("kinds".into(), 0);
         let (c, x) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![c, x];
-        f.rets = vec![Cls::I];
+        f.set_params([c, x]);
+        f.set_rets([Cls::I]);
         let sl = f.slot(8, 8);
         for _ in 0..3 {
             f.block();
@@ -165,11 +184,11 @@ fn kinds_extensions_and_marks() {
         } else {
             push(&mut f, 2, Inst::Mov(r, d));
         }
-        f.blocks[2].term = Term::Ret(vec![r]);
-        f.nonnull = vec![d];
+        f.blocks[2].term = Term::Ret1(r);
+        f.mark(d, NONNULL);
         f.verify().unwrap();
         assert_eq!(passes::forward_diamond_slots(&mut f), forwards, "{store:?} -> {load:?}\n{}", f.dump());
-        assert_eq!(f.nonnull, vec![d], "{store:?} -> {load:?}");
+        assert_eq!(f.marked(NONNULL).collect::<Vec<_>>(), [d], "{store:?} -> {load:?}");
         f.verify().unwrap();
         #[cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
         if load == Mem::Int(1, true) {

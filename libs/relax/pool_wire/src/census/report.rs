@@ -2,7 +2,7 @@
 //! functions or code bytes. A scope is one app, or all of them together.
 
 use super::names::{bucket, category, crate_of, family, has_tag, tags, template, Category, BUCKETS};
-use super::{tier_label, AppPool, FnSum, Pool, DIAG_KINDS};
+use super::{tier_label, AppPool, FnSum, Pool};
 use crate::image::ImageSection;
 use crate::record::DiagKind;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -229,7 +229,7 @@ fn apps(out: &mut String, cx: &Ctx<'_>) {
     let mut tiers = Vec::new();
     let mut slots = Vec::new();
     let mut sum = [0u64; 10];
-    let mut tier_sum = [(0u64, 0u64); 5];
+    let mut tier_sum = [(0u64, 0u64); 6];
     for a in &p.apps {
         let items: Vec<Item> = a.selected.iter().map(|s| Item { f: s.fn_index, startup: s.startup }).collect();
         let (all, st, cold) = totals(cx, &items);
@@ -243,10 +243,10 @@ fn apps(out: &mut String, cx: &Ctx<'_>) {
         for (s, v) in sum.iter_mut().zip(row) { *s += v; }
         rows.push(alloc::vec![code(&a.app.label), n(all.fns), n(st.fns), mib(st.code), n(cold.fns), mib(cold.code), mib(all.code),
             mib(sp), mib(cp), mib(a.app.page_len), mib(total), ratio(total, all.code)]);
-        let mut t = [(0u64, 0u64); 5];
+        let mut t = [(0u64, 0u64); 6];
         for i in &items {
             let f = cx.f(i);
-            let e = &mut t[usize::from(f.rank.min(4))];
+            let e = &mut t[usize::from(f.rank.min(5))];
             e.0 += 1;
             e.1 += u64::from(f.code);
         }
@@ -268,7 +268,7 @@ fn apps(out: &mut String, cx: &Ctx<'_>) {
     table(out, &["app", "fns", "startup fns", "startup code MiB", "cold fns", "cold code MiB", "code MiB", "startup pack MiB",
         "cold packs MiB", "image MiB", "total MiB", "x code"], &rows);
     let _ = writeln!(out, "Tiers (fns / code MiB):\n");
-    let head = ["app", tier_label(0), tier_label(1), tier_label(2), tier_label(3), tier_label(4)];
+    let head = ["app", tier_label(0), tier_label(1), tier_label(2), tier_label(3), tier_label(4), tier_label(5)];
     table(out, &head, &tiers);
     let _ = writeln!(out, "Image slots: physical slots select a body, shared ones a record stored for another function; aliases forward; unselected compile on demand. Startup rows: what \
         the startup pack's compact bodies hold.\n");
@@ -612,8 +612,7 @@ fn records(out: &mut String, cx: &Ctx<'_>, scopes: &[Scope]) {
     let _ = writeln!(out, "## What a cold function record holds\n");
     let _ = writeln!(out, "Decoded bytes of each scope's distinct cold-pack function records (stamped schema), by part; diagnostic entries \
         include their 10-byte heads. Stored is the records' share of compressed frames.\n");
-    let kinds: [DiagKind; DIAG_KINDS] = [DiagKind::ReloadDeps, DiagKind::FnName, DiagKind::PcSource, DiagKind::InlineFrames, DiagKind::PcMap,
-        DiagKind::Name, DiagKind::Note];
+    let kinds = [DiagKind::ReloadDeps, DiagKind::FnName, DiagKind::Lines, DiagKind::PcMap, DiagKind::Name, DiagKind::Note];
     let shown: Vec<&Scope> = scopes.iter().filter(|s| s.detail).collect();
     let recs: Vec<Vec<Item>> = shown.iter().map(|s| distinct(&s.items)).collect();
     let mut head = alloc::vec!["part"];
@@ -660,11 +659,15 @@ fn files(out: &mut String, cx: &Ctx<'_>) {
         let v: Vec<_> = p.packs.values().filter(|s| s.startup == startup).collect();
         let sum = |g: fn(&super::PackSum) -> u64| v.iter().map(|s| g(s)).sum::<u64>();
         let (file, stored, raw) = (sum(|s| s.file_len), sum(|s| s.stored), sum(|s| s.raw));
-        rows.push(alloc::vec![label.into(), n(v.len() as u64), mib(file), mib(file - stored), mib(stored), mib(raw), ratio(raw, stored),
+        rows.push(alloc::vec![label.into(), n(v.len() as u64), mib(file), mib(file - stored - sum(|s| s.lines_stored)), mib(stored), mib(raw), ratio(raw, stored),
             n(sum(|s| s.records)), n(sum(|s| s.data_records)), mib(sum(|s| s.data_bytes)), mib(sum(|s| s.data_stored))]);
     }
     table(out, &["packs", "files", "file MiB", "head + tables MiB", "frames MiB", "decoded MiB", "decoded / stored", "records",
         "data records", "data decoded MiB", "data stored MiB"], &rows);
+    let sum = |g: fn(&super::PackSum) -> u64| n(p.packs.values().map(g).sum());
+    let _ = writeln!(out, "Line tables of all packs, in bytes, with the frames they are apart from:\n");
+    table(out, &["frames stored", "lines stored", "strings", "records' tables", "sharers' tables"], &[alloc::vec![sum(|s| s.stored),
+        sum(|s| s.lines_stored), sum(|s| s.lines[0]), sum(|s| s.lines[1]), sum(|s| s.lines[2])]]);
     let _ = writeln!(out, "Startup pack against the cold copies of the same startup slots:\n");
     let mut rows = Vec::new();
     for a in &p.apps {

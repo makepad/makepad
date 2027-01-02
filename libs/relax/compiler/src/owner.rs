@@ -563,29 +563,6 @@ pub fn served_during(t0: u64, t1: u64) -> String {
 }
 
 thread_local! {
-    /// rule I-CALL (OWNERARCH.DESIGN.md §3.2): this thread runs the path from a JIT call to existing
-    /// code (rt_hot), where nothing may wait: a request to the owner there is a bug (debug check)
-    static NO_WAIT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Marks the calling thread's I-CALL path (rt_hot) while it lives.
-pub struct NoWait(bool);
-
-impl NoWait {
-    #[inline]
-    pub fn enter() -> NoWait {
-        NoWait(NO_WAIT.try_with(|n| n.replace(true)).unwrap_or(false))
-    }
-}
-
-impl Drop for NoWait {
-    #[inline]
-    fn drop(&mut self) {
-        let _ = NO_WAIT.try_with(|n| n.set(self.0));
-    }
-}
-
-thread_local! {
     static IS_OWNER: Cell<bool> = const { Cell::new(false) };
     /// owner: ns the request being served spent in owner waits so far (SITE_PUMP_NS)
     static PUMPED: Cell<u64> = const { Cell::new(0) };
@@ -979,6 +956,17 @@ pub fn nested() -> bool {
     DEPTH.with(|d| d.get()) + OWN_WORK.with(|w| w.get()) as u32 > 1
 }
 
+/// Marks the owner's own work as nested while other threads share the front beside it: any front
+/// write, deferred load or blocking wait of it cancels (`OwnerBusy`) until they finish.
+pub(crate) fn nested_guard() -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) { DEPTH.with(|d| d.set(d.get() - 1)); }
+    }
+    DEPTH.with(|d| d.set(d.get() + 1));
+    Guard
+}
+
 /// The owner's request depth on this thread, zero off the owner or outside a request.
 pub fn depth() -> u32 {
     DEPTH.try_with(|d| d.get()).unwrap_or(0)
@@ -1235,7 +1223,6 @@ fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadli
 /// run), and the caller asks again.
 fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, kind: Request, probe: bool, run: &mut dyn FnMut()) -> bool {
     forbid_in_publish_at(site, "a request", u32::MAX);
-    debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
     if is_owner() || CHILD.load(Ordering::Relaxed) {
         run();
         return true;

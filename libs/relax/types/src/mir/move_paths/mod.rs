@@ -123,7 +123,7 @@ impl MoveData {
     /// The filter is supplied by the consumer, as in rustc builder.rs:333.
     /// This layer never queries Copy or needs_drop and never diagnoses illegal moves.
     /// New move-path places (normalized field types, expanded subslices) are interned into
-    /// `body.projs`, so `&mut`; nothing else in the body changes.
+    /// `body.arena.projs`, so `&mut`; nothing else in the body changes.
     pub fn gather_moves(body: &mut Body, prog: &Program, tcx: &Tcx, env: crate::tcx::TypingEnv, filter: &dyn Fn(TyId) -> bool) -> Self {
         builder::gather_moves(body, prog, tcx, env, filter)
     }
@@ -177,11 +177,11 @@ impl MoveSubPath {
             PlaceElem::Deref => Self::Deref,
             PlaceElem::Field(field, _) => Self::Field(*field),
             PlaceElem::Downcast(_, variant) => Self::Downcast(*variant),
-            PlaceElem::ConstantIndex { offset, from_end: false, .. } => Self::ConstantIndex(*offset),
+            PlaceElem::ConstantIndex { offset, min_length, from_end: false } => Self::ConstantIndex(offset.get(*min_length)),
             PlaceElem::OpaqueCast(_) | PlaceElem::Subtype(_) => return SubPath::Skip,
             PlaceElem::Index(_) | PlaceElem::ConstantIndex { from_end: true, .. }
             | PlaceElem::Subslice { from_end: true, .. } => return SubPath::Stop,
-            PlaceElem::Subslice { from, to, from_end: false } => return SubPath::Subslice { from: *from, to: *to },
+            PlaceElem::Subslice { from, to, from_end: false } => return SubPath::Subslice { from: from.get(*to), to: *to },
         })
     }
 }
@@ -189,7 +189,7 @@ impl MoveSubPath {
 #[cfg(test)]
 mod incremental_tests {
     use super::*;
-    use crate::mir::transform::fixtures::{assign, block, body, local, Fx};
+    use crate::mir::transform::fixtures::{aggregate, assign, block, body, local, Fx};
     use crate::types::{RegionArgsId, TyKind};
 
     fn moved_to(dest: u32, src: &Place) -> Statement { assign(local(dest), Rvalue::Use(Operand::Move(*src))) }
@@ -203,14 +203,14 @@ mod incremental_tests {
         let pair = fx.tcx.tys.intern(TyKind::Tuple(fx.tcx.tys.mk_list(&[byte, byte])));
         let triple = fx.array(byte, 3);
         let mut projs = ProjTable::new();
-        let sub = projs.place_from_slice(Local(2), &[PlaceElem::Subslice { from: 1, to: 4, from_end: false }]);
+        let sub = projs.place_from_slice(Local(2), &[PlaceElem::subslice(1, 4, false)]);
         let mut b = body(fx.def("nf"), BodyKind::Fn, fx.tcx.tys.unit, &[byte], &[fx.array(byte, 4), byte, pair, triple, fx.fn_ty("take")], vec![
             block(vec![], TerminatorKind::Goto { target: BasicBlock(1) }),
-            block(vec![assign(local(4), Rvalue::Aggregate(Box::new(AggregateKind::Tuple), vec![mv(1), mv(3)])),
+            block(vec![assign(local(4), aggregate(AggregateKind::Tuple, vec![mv(1), mv(3)])),
                 moved_to(5, &sub), moved_to(1, &local(1))], call(mv(6), vec![mv(4), mv(5)], local(0), 2)),
             block(vec![], TerminatorKind::Return),
         ]);
-        b.projs = projs;
+        b.arena.projs = projs;
         let data = MoveData::gather_moves(&mut b, &fx.prog, &fx.tcx, fx.env, &|_| true);
         let points: &[(u32, usize, &[usize], &[usize])] = &[
             (0, 0, &[], &[]), (1, 0, &[0, 1], &[1]), (1, 1, &[2, 3, 4], &[2]),
@@ -246,11 +246,11 @@ mod incremental_tests {
         let mut projs = ProjTable::new();
         let projected = projs.place_from_slice(Local(1), &projected_elems);
         let union_field = projs.place_from_slice(Local(2), &[field(byte)]);
-        let sub = projs.place_from_slice(Local(3), &[PlaceElem::Subslice { from: 1, to: 3, from_end: false }]);
+        let sub = projs.place_from_slice(Local(3), &[PlaceElem::subslice(1, 3, false)]);
         let mut b = body(fx.def("nf"), BodyKind::Fn, tys.unit, &[wrapper, fx.adt("U"), fx.array(byte, 3)], &[byte],
             vec![block(vec![moved_to(4, &projected), moved_to(4, &union_field), moved_to(4, &sub),
                 moved_to(4, &local(4)), moved_to(4, &projected), moved_to(4, &sub)], TerminatorKind::Return)]);
-        b.projs = projs;
+        b.arena.projs = projs;
         let data = MoveData::gather_moves(&mut b, &fx.prog, &fx.tcx, fx.env, &|_| true);
         // The reference tree is specified in insertion order. Skipped casts are retained in the
         // stored spelling of each prefix, but contribute no edge to the reverse lookup.
@@ -261,11 +261,11 @@ mod incremental_tests {
             let mut projection = projected_elems[..len].to_vec();
             if len == 2 { projection[1] = field(choice); }
             edges.insert((parent, key), paths.len());
-            paths.push((b.projs.place_from_slice(Local(1), &projection), Some(parent)));
+            paths.push((b.arena.projs.place_from_slice(Local(1), &projection), Some(parent)));
         }
         for offset in 1..3 {
             edges.insert((3, MoveSubPath::ConstantIndex(offset)), paths.len());
-            paths.push((b.projs.place_from_slice(Local(3), &[PlaceElem::ConstantIndex { offset, min_length: 3, from_end: false }]), Some(3)));
+            paths.push((b.arena.projs.place_from_slice(Local(3), &[PlaceElem::constant_index(offset, 3, false)]), Some(3)));
         }
         assert_eq!(data.rev_lookup.locals, (0..5).map(Some).collect::<Vec<_>>());
         assert_eq!(data.rev_lookup.projections, edges);
@@ -275,7 +275,7 @@ mod incremental_tests {
             assert_eq!((&path.place, path.parent()), (place, *parent));
             assert_eq!(path.first_child(), paths.iter().rposition(|(_, p)| *p == Some(i)));
             assert_eq!(path.next_sibling(), parent.and_then(|_| paths[..i].iter().rposition(|(_, p)| p == parent)));
-            assert_eq!(data.rev_lookup.find(&b.projs, place), LookupResult::Exact(i));
+            assert_eq!(data.rev_lookup.find(&b.arena.projs, place), LookupResult::Exact(i));
         }
         let moves = [(9, 0), (2, 1), (10, 2), (11, 2), (4, 3), (9, 4), (10, 5), (11, 5)];
         assert_eq!(data.moves, moves.map(|(path, i)| MoveOut { path, source: at(i) }));
@@ -300,14 +300,14 @@ mod incremental_tests {
         let mut b = body(fx.def("nf"), BodyKind::Fn, tys.unit, &[outer], &[heap, byte], vec![block(vec![
             assign(local(2), Rvalue::CopyForDeref(root)), moved_to(3, &blocked), moved_to(3, &valid)], TerminatorKind::Return)]);
         b.local_decls.set_local_info(Local(2), LocalInfo::DerefTemp);
-        b.projs = projs;
+        b.arena.projs = projs;
         let data = MoveData::gather_moves(&mut b, &fx.prog, &fx.tcx, fx.env, &|_| true);
         assert_eq!(data.rev_lookup.deref_chains[2], [root]);
-        let valid_elems = b.projs.elems(valid.proj).to_vec();
-        let original = b.projs.extend_place(root, &valid_elems);
-        let LookupResult::Exact(path) = data.rev_lookup.find(&b.projs, &original) else { panic!("missing original move path") };
-        assert_eq!(data.rev_lookup.find(&b.projs, &valid), LookupResult::Exact(path));
+        let valid_elems = b.arena.projs.elems(valid.proj).to_vec();
+        let original = b.arena.projs.extend_place(root, &valid_elems);
+        let LookupResult::Exact(path) = data.rev_lookup.find(&b.arena.projs, &original) else { panic!("missing original move path") };
+        assert_eq!(data.rev_lookup.find(&b.arena.projs, &valid), LookupResult::Exact(path));
         assert_eq!(data.moves, [MoveOut { path, source: at(2) }]);
-        assert!(matches!(data.rev_lookup.find(&b.projs, &blocked), LookupResult::Parent(Some(_))));
+        assert!(matches!(data.rev_lookup.find(&b.arena.projs, &blocked), LookupResult::Parent(Some(_))));
     }
 }

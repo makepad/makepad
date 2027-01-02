@@ -5,6 +5,7 @@
 //! every other stage is checked against; division follows SMT-LIB (`x / 0` is all ones, `x % 0`
 //! is `x`) and a shift by the width or more gives 0 (the sign for `AShr`).
 
+use relax_base::fxhash::HashMap as FxHashMap;
 use std::collections::HashMap;
 
 use crate::rir::Cond;
@@ -162,11 +163,11 @@ pub struct Dag {
     pub(super) nodes: Vec<BvNode>,
     pub(super) widths: Vec<u16>,
     pub(super) known: Vec<KnownBits>,
-    table: HashMap<BvNode, BvId>,
+    table: FxHashMap<BvNode, BvId>,
     mems: Vec<MemNode>,
-    mem_table: HashMap<MemNode, MemId>,
+    mem_table: FxHashMap<MemNode, MemId>,
     regions: Vec<MemRegion>,
-    var_widths: HashMap<u16, u16>,
+    var_widths: FxHashMap<u16, u16>,
     /// `FAdd`/`FMul` may swap operands: only when the target's NaN result does not depend on
     /// operand order (exact IEEE keeps the order, since x86 and AArch64 return different payloads)
     pub fp_nan_host: bool,
@@ -180,17 +181,17 @@ impl Default for Dag {
 
 impl Dag {
     pub fn new() -> Dag {
-        let mut mem_table = HashMap::new();
+        let mut mem_table = FxHashMap::default();
         mem_table.insert(MemNode::Init, MemId::INIT);
         Dag {
             nodes: Vec::new(),
             widths: Vec::new(),
             known: Vec::new(),
-            table: HashMap::new(),
+            table: FxHashMap::default(),
             mems: vec![MemNode::Init],
             mem_table,
             regions: Vec::new(),
-            var_widths: HashMap::new(),
+            var_widths: FxHashMap::default(),
             fp_nan_host: false,
         }
     }

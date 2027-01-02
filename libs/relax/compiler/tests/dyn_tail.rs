@@ -76,3 +76,28 @@ impl Arena for Ob { type Dyn = DynRef; }
 fn projection_tail() {
     assert_eq!(std::mem::size_of::<&RefA<Ob>>(), std::mem::size_of::<&[()]>());
 }
+
+// a `dyn` tail two structs deep: the size, the alignment and the tail's place are the sized value's
+#[test]
+fn nested_tail_size_and_place() {
+    struct In<T: ?Sized> { _a: u16, t: T }
+    struct Out<T: ?Sized> { _a: u8, _b: [u8; 3], i: In<T> }
+    #[repr(align(16))]
+    struct Al<T: ?Sized>(u8, In<T>);
+    #[repr(align(64))]
+    struct Wide(u8);
+    trait At { fn at(&self) -> usize; }
+    impl At for u8 { fn at(&self) -> usize { self as *const u8 as usize } }
+    impl At for u64 { fn at(&self) -> usize { self as *const u64 as usize } }
+    impl At for Wide { fn at(&self) -> usize { &self.0 as *const u8 as usize } }
+    fn check<T: At + 'static>(a: T, b: T) {
+        let o: Box<Out<T>> = Box::new(Out { _a: 1, _b: [2; 3], i: In { _a: 3, t: a } });
+        let l: Box<Al<T>> = Box::new(Al(1, In { _a: 3, t: b }));
+        let sized = [size_of_val(&*o), align_of_val(&*o), o.i.t.at(), size_of_val(&*l), align_of_val(&*l), l.1.t.at()];
+        let (o, l): (Box<Out<dyn At>>, Box<Al<dyn At>>) = (o, l);
+        assert_eq!(sized, [size_of_val(&*o), align_of_val(&*o), o.i.t.at(), size_of_val(&*l), align_of_val(&*l), l.1.t.at()]);
+    }
+    check(1u8, 2);
+    check(1u64, 2);
+    check(Wide(1), Wide(2));
+}

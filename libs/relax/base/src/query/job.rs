@@ -1,16 +1,159 @@
-use super::{Cycle, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId, State};
+use super::{dep_graph, Cycle, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId};
+use crate::fxhash::HashMap;
+use crate::CachePadded;
 use std::sync::Arc;
-use relax_session::sync::{Condvar, Mutex};
+use relax_session::sync::{Condvar, Mutex, MutexGuard};
 
 /// Only live jobs occupy storage; a latch is allocated only on contention.
 /// rustc_middle/src/query/job.rs:17,35 uses the same lazy latch ownership.
-#[derive(Default)]
 pub(super) struct QueryJob {
-    pub active: bool,
     /// the thread running it (WaitHook::me; 0 without a hook)
     pub runner: u64,
-    pub waiting_on: Option<QueryId>,
+    /// The job that runs this one synchronously and so waits for it.
+    pub parent: Option<QueryId>,
     pub latch: Option<Arc<QueryLatch>>,
+}
+
+/// What a caller of a query does about it (`QueryEngine::claim`).
+pub(super) enum Claim {
+    Done,
+    /// The caller is the query's runner now.
+    Run { validate: bool },
+    Wait { latch: Arc<QueryLatch>, runner: u64 },
+}
+
+const JOB_SHARDS: usize = 64;
+
+#[derive(Default)]
+pub(super) struct JobShard {
+    /// The running queries: a job is here from `start` until it is retired.
+    pub jobs: HashMap<QueryId, QueryJob>,
+    /// The revision a query failed in, and how.
+    pub errors: HashMap<QueryId, (u64, QueryError)>,
+}
+
+impl JobShard {
+    pub fn error(&self, query: QueryId, revision: u64) -> Option<&QueryError> {
+        self.errors.get(&query).filter(|(at, _)| *at == revision).map(|(_, error)| error)
+    }
+
+    pub fn wait(&mut self, query: QueryId) -> Option<Claim> {
+        let job = self.jobs.get_mut(&query)?;
+        let latch = Arc::clone(job.latch.get_or_insert_with(|| Arc::new(QueryLatch::new())));
+        Some(Claim::Wait { latch, runner: job.runner })
+    }
+
+    pub fn start(&mut self, query: QueryId, parent: Option<QueryId>) {
+        let previous = self.jobs.insert(query, QueryJob { runner: runner_id(), parent, latch: None });
+        debug_assert!(previous.is_none());
+    }
+}
+
+/// A job blocked on another thread's: `waiter` waits for the run of `target` that `latch` ends.
+struct Blocked {
+    waiter: QueryId,
+    target: QueryId,
+    latch: Arc<QueryLatch>,
+}
+
+/// The running queries, sharded by id: starting and finishing one takes its shard's lock only.
+/// Every thread that blocks on another's query takes `waits` first.
+pub(super) struct Jobs {
+    shards: Box<[CachePadded<Mutex<JobShard>>]>,
+    waits: Mutex<Vec<Blocked>>,
+}
+
+impl Jobs {
+    pub fn new() -> Self {
+        Self {
+            shards: (0..JOB_SHARDS).map(|_| CachePadded::new(Mutex::new(JobShard::default()))).collect(),
+            waits: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn shard(&self, query: QueryId) -> MutexGuard<'_, JobShard> {
+        let shard = (dep_graph::hash(&query) >> 48) as usize % JOB_SHARDS;
+        self.shards[shard].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn error(&self, query: QueryId, revision: u64) -> Option<QueryError> {
+        self.shard(query).error(query, revision).cloned()
+    }
+
+    pub fn has_errors(&mut self) -> bool {
+        self.shards.iter_mut().any(|shard| !shard.get_mut().unwrap_or_else(|e| e.into_inner()).errors.is_empty())
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize { self.waits.lock().unwrap().len() }
+
+    pub fn mem_lines(&self, lines: &mut Vec<(String, u64)>) {
+        let (mut jobs, mut errors) = ((0, 0), (0, 0));
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            jobs = (jobs.0 + shard.jobs.len(), jobs.1 + dep_graph::map_bytes(&shard.jobs));
+            errors = (errors.0 + shard.errors.len(), errors.1 + dep_graph::map_bytes(&shard.errors));
+        }
+        lines.push((format!("query jobs ({} active)", jobs.0), jobs.1 + std::mem::size_of_val(&*self.shards) as u64));
+        lines.push((format!("query graph errors ({})", errors.0), errors.1));
+    }
+
+    /// Records that `waiter` blocks until `latch` ends this run of `target`, or finds the cycle
+    /// that wait would close. The check and the record share the `waits` lock, so of the threads
+    /// closing a cycle the last sees the others' waits. rustc_query_impl/src/job.rs:119,131,159.
+    ///
+    /// The walk goes from `waiter` to the jobs waiting for it: the parent that runs a job, and the
+    /// jobs blocked on it. None of them can finish while it is waited for, so they hold still.
+    pub fn block(&self, waiter: QueryId, target: QueryId, latch: &Arc<QueryLatch>) -> Result<BlockedGuard<'_>, QueryError> {
+        let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        // each job reached, with the job it waits for
+        let mut waits_for: HashMap<QueryId, QueryId> = HashMap::default();
+        waits_for.insert(waiter, target);
+        let mut reached = vec![waiter];
+        while let Some(query) = reached.pop() {
+            let (parent, current) = match self.shard(query).jobs.get(&query) {
+                Some(job) => (job.parent, job.latch.clone()),
+                None => continue,
+            };
+            // A latch names one run: a wait for an earlier run of the same query is over.
+            let same_run = |latch: &Arc<QueryLatch>| current.as_ref().is_some_and(|current| Arc::ptr_eq(current, latch));
+            if query == target && same_run(latch) {
+                let mut stack = vec![waiter];
+                let mut next = target;
+                while next != waiter {
+                    stack.push(next);
+                    next = waits_for[&next];
+                }
+                stack.push(waiter);
+                return Err(QueryError::Cycle(Cycle { stack }));
+            }
+            let blocked = waits.iter().filter(|b| b.target == query && same_run(&b.latch)).map(|b| b.waiter);
+            for next in parent.into_iter().chain(blocked) {
+                waits_for.entry(next).or_insert_with(|| {
+                    reached.push(next);
+                    query
+                });
+            }
+        }
+        waits.push(Blocked { waiter, target, latch: Arc::clone(latch) });
+        Ok(BlockedGuard { jobs: self, waiter, latch: Arc::as_ptr(latch) })
+    }
+}
+
+pub(super) struct BlockedGuard<'a> {
+    jobs: &'a Jobs,
+    waiter: QueryId,
+    latch: *const QueryLatch,
+}
+
+impl Drop for BlockedGuard<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.jobs.waits.lock().unwrap_or_else(|e| e.into_inner());
+        // (a drop during unwinding must not panic)
+        if let Some(i) = waits.iter().position(|b| b.waiter == self.waiter && Arc::as_ptr(&b.latch) == self.latch) {
+            waits.swap_remove(i);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -81,41 +224,6 @@ impl QueryLatch {
     }
 }
 
-/// Both synchronous children and condvar waits are edges, as in
-/// rustc_query_impl/src/job.rs:119,131,159. Insertion and cycle checking share a lock.
-/// Since each running job can await only one other job, the walk is a chain.
-pub(super) fn check_cycle(state: &State, parent: QueryId, target: QueryId) -> Result<(), QueryError> {
-    let mut next = Some(target);
-    while let Some(index) = next {
-        if index == parent {
-            let mut stack = vec![parent];
-            let mut index = target;
-            while index != parent {
-                stack.push(index);
-                index = state.jobs[&index].waiting_on.unwrap();
-            }
-            stack.push(parent);
-            return Err(QueryError::Cycle(Cycle { stack }));
-        }
-        next = state.jobs.get(&index).and_then(|job| job.waiting_on);
-    }
-    Ok(())
-}
-
-pub(super) struct WaitGuard<'a> {
-    pub engine: &'a QueryEngine,
-    pub parent: Option<QueryId>,
-}
-
-impl Drop for WaitGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(parent) = self.parent {
-            // a drop during unwinding must not panic (the job map is sparse now)
-            if let Some(job) = self.engine.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.get_mut(&parent) { job.waiting_on = None; }
-        }
-    }
-}
-
 /// The query a thread runs now. It ends with a result, or cancelled: an unwind (a preemption, any
 /// other cancellation, a panic) is no result. rustc_query_impl/src/execution.rs:154,190,220 poisons
 /// the job on a panic, since an ICE ends its process. Here the process is a running app and the
@@ -129,27 +237,22 @@ pub(super) struct ActiveJob<'a> {
 
 impl ActiveJob<'_> {
     pub fn cancel(self) {
-        let latch = {
-            let mut state = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.jobs.remove(&self.query).unwrap().latch
-        };
+        let latch = self.engine.jobs.shard(self.query).jobs.remove(&self.query).unwrap().latch;
         if let Some(latch) = latch { latch.complete(Completion::Retry); }
     }
 
-    /// Publish the graph update, retire this job and clear its caller's wait
-    /// edge in one critical section. A green node keeps its earlier reads.
-    pub fn finish(&self, waiting: &mut WaitGuard<'_>, result: &Result<Option<Fingerprint>, QueryError>, reads: &[u32]) -> Option<Arc<QueryLatch>> {
-        let mut state = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+    /// Publish the result, then retire the job: whoever finds no job finds the result (`claim`).
+    /// A green node keeps its earlier reads.
+    pub fn finish(&self, result: &Result<Option<Fingerprint>, QueryError>, reads: &[u32]) -> Option<Arc<QueryLatch>> {
+        let engine = self.engine;
+        if let Some(fp) = result.as_ref().ok().copied().flatten().filter(|_| engine.incremental) {
+            engine.state.lock().unwrap_or_else(|e| e.into_inner()).graph.complete(self.index, engine.revision, fp, reads);
+        }
+        let mut shard = engine.jobs.shard(self.query);
         match result {
-            Err(error) => { state.graph.errors.insert(self.query, (self.engine.revision, error.clone())); }
-            Ok(value) => {
-                if let Some(fp) = value.filter(|_| self.engine.incremental) { state.graph.complete(self.index, self.engine.revision, fp, reads); }
-                state.graph.errors.remove(&self.query);
-            }
+            Err(error) => { shard.errors.insert(self.query, (engine.revision, error.clone())); }
+            Ok(_) => { shard.errors.remove(&self.query); }
         }
-        if let Some(parent) = waiting.parent.take() {
-            if let Some(job) = state.jobs.get_mut(&parent) { job.waiting_on = None; }
-        }
-        state.jobs.remove(&self.query).unwrap().latch
+        shard.jobs.remove(&self.query).unwrap().latch
     }
 }

@@ -658,7 +658,7 @@ pub(crate) fn pool_inputs(inputs: &super::Inputs) -> impl Iterator<Item = &str> 
 }
 
 use crate::cache::pool_runtime::desktop::Witness;
-use crate::codedb::probe::StatStamp;
+use crate::codedb::probe::{FileRole, StatStamp};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -740,7 +740,7 @@ impl PoolWatch {
     pub(crate) fn source_edits(files: &[Witness], dirty: &[usize]) -> Result<Vec<(String, Arc<[u8]>)>, String> {
         dirty.iter().map(|&i| {
             let f = &files[i];
-            if !f.source { return Err(format!("build input changed: {}", f.path)); }
+            if f.role == FileRole::Build { return Err(format!("build input changed: {}", f.path)); }
             crate::vfs::read_unheld(&f.path).map(|src| (f.path.clone(), Arc::<[u8]>::from(src)))
                 .map_err(|e| format!("cannot read {}: {e}", f.path))
         }).collect()
@@ -751,7 +751,8 @@ impl PoolWatch {
     pub(crate) fn request_sources(gate: &crate::jit::HydrateGate, files: &[Witness], dirty: &[usize])
         -> Result<bool, String> {
         if super::restart_pending_since().is_some() { return Ok(false); }
-        if let Some(input) = files.iter().find(|f| !f.source && !f.current()) {
+        if let Some(input) = files.iter().find(|f| f.role == FileRole::Build
+            && !f.current() && !super::held_back(&f.path, false)) {
             return Err(format!("build input changed: {}", input.path));
         }
         let edits = Self::source_edits(files, dirty)?;
@@ -800,14 +801,23 @@ impl PoolWatch {
             }
             let mut inputs = super::Inputs::default();
             inputs.paths = paths.iter().zip(stamps).enumerate().map(|(i, (p, st))| {
-                let source = live.as_ref().and_then(|l| l.files.get(i)).is_some_and(|f| f.source);
-                let kind = if source { super::inputs::Kind::Source } else { super::inputs::Kind::Build };
+                let patched = live.as_ref().and_then(|l| l.files.get(i)).is_some_and(|f| matches!(f.role, FileRole::Source | FileRole::Include));
+                let kind = if patched { super::inputs::Kind::Source } else { super::inputs::Kind::Build };
                 (p.clone(), (st, kind))
             }).collect();
+            inputs.read_heads(&inputs.workspace());
+            *super::LOADED_HEADS.lock().unwrap_or_else(|e| e.into_inner()) = inputs.heads.clone();
             super::set_watch_inputs(&inputs, &[]);
-            if let Some(ready) = std::env::var_os("RELAX_LIVE_READY") {
-                let _ = std::fs::write(ready, format!("{}\n", paths.len()));
-            }
+            // Ready: a save from now on is patched. A pool run is once its sources are pinned.
+            let ready = || {
+                if let Some(ready) = std::env::var_os("RELAX_LIVE_READY") {
+                    let _ = std::fs::write(ready, format!("{}\n", paths.len()));
+                }
+                if live.is_some() && crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) { super::note_watching(paths.len()); }
+                super::gate_note(0);
+            };
+            let mut waiting = live.is_some();
+            if !waiting { ready(); }
             let mut offered: Option<String> = None;
             let mut pending = Some(Vec::new());
             // FSEvents can coalesce a save with an operation from before
@@ -847,6 +857,13 @@ impl PoolWatch {
                     reconcile = events.as_ref().and_then(|_| after_quiet());
                     if lost && events.is_none() { eprintln!("relax live: native watch lost, rechecking desktop inputs"); }
                 }
+                if waiting && live.as_ref().is_some_and(|l| !l.gate.sources_pinned()) {
+                    super::gate_note(2);
+                    if named.is_none_or(|ids| !ids.is_empty()) { startup = None; }
+                    deferred = true;
+                    continue;
+                }
+                if std::mem::take(&mut waiting) { ready(); }
                 if super::pinned() || crate::hot_failure::recovering() {
                     startup = None;
                     deferred = true;
@@ -880,7 +897,9 @@ impl PoolWatch {
                 } else {
                     pending = None;
                 }
-                let dirty = changed(registration.as_deref().or(pending.as_deref()));
+                let mut dirty = changed(registration.as_deref().or(pending.as_deref()));
+                // (`hold off` checks every input again)
+                dirty.retain(|&i| !super::held_back(&paths[i], false));
                 if reconcile.is_none() || !dirty.is_empty() { startup = None; }
                 if ending() { break; }
                 if dirty.is_empty() {

@@ -140,7 +140,8 @@ def want(start):
 
 
 def run(jit, pkg, home, start):
-    env = dict(os.environ, RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"), RELAX_TARGET_DIR=os.path.join(home, "target"),
+    # (the legacy store holds what this checks: the startup manifest and image)
+    env = dict(os.environ, RELAX_POOL_BACKEND="v1", RELAX_O3="0", RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"), RELAX_TARGET_DIR=os.path.join(home, "target"),
                MAKEPAD_HIDE_WINDOWS="1", MAKEPAD_MUTE="1", UNION_START=start)
     env.setdefault("RELAX_STD", os.path.join(ROOT, "libs/relax/compiler/std"))
     p = subprocess.run(jit + ["run", "--quiet", "--verbose", "relax-warm-manifest-layout"], cwd=os.path.join(pkg, "app"), env=env,

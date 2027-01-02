@@ -253,6 +253,7 @@ impl String {
         unsafe { crate::str::from_utf8_unchecked_mut(&mut self.vec[..]) }
     }
 
+    #[relax(hot)]
     pub fn push_str(&mut self, string: &str) {
         self.vec.extend_from_slice(string.as_bytes())
     }
@@ -726,10 +727,12 @@ impl fmt::Debug for String {
 }
 
 impl fmt::Write for String {
+    #[relax(hot)]
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.push_str(s);
         Ok(())
     }
+    #[relax(hot)]
     fn write_char(&mut self, c: char) -> fmt::Result {
         self.push(c);
         Ok(())

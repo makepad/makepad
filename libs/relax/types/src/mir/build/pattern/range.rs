@@ -18,8 +18,8 @@ pub(crate) fn scalar_size(tys: &Types, ty: TyId) -> Option<(u8, bool)> {
     })
 }
 
-pub(crate) fn leaf_bits(tree: &ValTree) -> Option<u128> {
-    let leaf = tree.try_to_leaf()?;
+pub(crate) fn leaf_bits(tree: ValTree, tys: &Types) -> Option<u128> {
+    let leaf = tree.try_to_leaf(tys)?;
     Some(leaf.to_bits(leaf.size()))
 }
 
@@ -55,7 +55,7 @@ impl PatRangeBoundary {
     }
     pub fn to_bits(&self, ty: TyId, tys: &Types) -> Option<u128> {
         match self {
-            Self::Finite(value) => leaf_bits(value),
+            Self::Finite(value) => leaf_bits(*value, tys),
             Self::NegInfinity => Some(numeric_min_and_max_as_bits(tys, ty)?.0),
             Self::PosInfinity => Some(numeric_min_and_max_as_bits(tys, ty)?.1),
         }
@@ -98,14 +98,14 @@ impl PatRange {
         };
         let lo_is_min = match &self.lo {
             PatRangeBoundary::NegInfinity => true,
-            PatRangeBoundary::Finite(value) => (leaf_bits(value)? ^ bias) <= min,
+            PatRangeBoundary::Finite(value) => (leaf_bits(*value, tys)? ^ bias) <= min,
             PatRangeBoundary::PosInfinity => false,
         };
         if lo_is_min {
             let hi_is_max = match &self.hi {
                 PatRangeBoundary::NegInfinity => false,
                 PatRangeBoundary::Finite(value) => {
-                    let hi = leaf_bits(value)? ^ bias;
+                    let hi = leaf_bits(*value, tys)? ^ bias;
                     hi > max || hi == max && self.end == RangeEnd::Included
                 }
                 PatRangeBoundary::PosInfinity => true,
@@ -122,7 +122,7 @@ impl PatRange {
         use Ordering::*;
         debug_assert_eq!(value.ty, self.ty);
         let ty = self.ty;
-        let value = PatRangeBoundary::Finite(value.valtree.clone());
+        let value = PatRangeBoundary::Finite(value.valtree);
         Some(
             match self.lo.compare_with(&value, ty, tys)? {
                 Less | Equal => true,

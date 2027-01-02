@@ -148,6 +148,8 @@ enum Op {
     K(u8),
     /// Control register `cr0`..`cr15`.
     Cr(u8),
+    /// Debug register `dr0`..`dr7`.
+    Dr(u8),
     /// Segment register (`es`=0, `cs`=1, `ss`=2, `ds`=3, `fs`=4, `gs`=5).
     Sreg(u8),
 }
@@ -157,6 +159,13 @@ fn parse_cr(s: &str) -> Option<u8> {
     let d = l.strip_prefix("cr")?;
     let n = d.parse::<u8>().ok()?;
     (n < 16 && d == n.to_string()).then_some(n)
+}
+
+fn parse_dr(s: &str) -> Option<u8> {
+    let l = s.to_ascii_lowercase();
+    let d = l.strip_prefix("dr").or_else(|| l.strip_prefix("db"))?;
+    let n = d.parse::<u8>().ok()?;
+    (n < 8 && d == n.to_string()).then_some(n)
 }
 
 fn parse_k(s: &str) -> Option<u8> {
@@ -188,6 +197,13 @@ fn parse_sreg(s: &str) -> Option<u8> {
 fn cr_of(t: &Tok) -> Option<u8> {
     match t {
         Tok::Ident(s) => parse_cr(s),
+        _ => None,
+    }
+}
+
+fn dr_of(t: &Tok) -> Option<u8> {
+    match t {
+        Tok::Ident(s) => parse_dr(s),
         _ => None,
     }
 }
@@ -390,6 +406,9 @@ fn parse_intel(ctx: &Ctx, t: &[Tok]) -> Result<Op, String> {
             if let Some(cr) = cr_of(&rest[0]) {
                 return Ok(Op::Cr(cr));
             }
+            if let Some(dr) = dr_of(&rest[0]) {
+                return Ok(Op::Dr(dr));
+            }
             if let Some(sr) = sreg_of(&rest[0]) {
                 return Ok(Op::Sreg(sr));
             }
@@ -403,6 +422,9 @@ fn parse_intel(ctx: &Ctx, t: &[Tok]) -> Result<Op, String> {
             }
             if let Some(cr) = cr_of(&rest[1]) {
                 return Ok(Op::Cr(cr));
+            }
+            if let Some(dr) = dr_of(&rest[1]) {
+                return Ok(Op::Dr(dr));
             }
             if let Some(sr) = sreg_of(&rest[1]) {
                 return Ok(Op::Sreg(sr));
@@ -469,6 +491,9 @@ fn parse_att(ctx: &Ctx, t: &[Tok], branch: bool) -> Result<Op, String> {
         }
         if let Some(cr) = cr_of(&t[1]) {
             return Ok(Op::Cr(cr));
+        }
+        if let Some(dr) = dr_of(&t[1]) {
+            return Ok(Op::Dr(dr));
         }
         if let Some(sr) = sreg_of(&t[1]) {
             return Ok(Op::Sreg(sr));
@@ -631,7 +656,7 @@ fn rm_xb(rm: &Op) -> Result<(u8, u8), String> {
             let x = m.index.map_or(0, |(i, _)| i.n >> 3);
             Ok((x, b))
         }
-        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => Err("internal: non-r/m operand used as r/m".to_string()),
+        Op::I(_) | Op::Cr(_) | Op::Dr(_) | Op::Sreg(_) => Err("internal: non-r/m operand used as r/m".to_string()),
     }
 }
 
@@ -726,7 +751,7 @@ fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize, n: i128) -> Result<()
                 }
             }
         }
-        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
+        Op::I(_) | Op::Cr(_) | Op::Dr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
     }
     Ok(())
 }
@@ -828,7 +853,7 @@ fn gen_evex(ctx: &mut Ctx, e: &Ev, vl: u8, reg: u8, vvvv: u8, rm: &Op, mask: Mas
         Op::R(r) => ((r.n >> 4) & 1, (r.n >> 3) & 1),
         Op::K(_) => (0, 0),
         Op::M(m) => (m.index.map_or(0, |(i, _)| (i.n >> 3) & 1), m.base.map_or(0, |r| (r.n >> 3) & 1)),
-        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
+        Op::I(_) | Op::Cr(_) | Op::Dr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
     };
     let sp = take_pfx(ctx);
     put_pre(ctx, rm);
@@ -973,6 +998,8 @@ fn mov(ctx: &mut Ctx, mn: &str, ops: &[Op], force_abs: bool) -> Result<(), Strin
     match (&ops[0], &ops[1]) {
         (Op::R(a), Op::Cr(cr)) if !a.vec && a.bits == 64 => gen(ctx, &f0f(0x20), *cr, &ops[0], &[]),
         (Op::Cr(cr), Op::R(b)) if !b.vec && b.bits == 64 => gen(ctx, &f0f(0x22), *cr, &ops[1], &[]),
+        (Op::R(a), Op::Dr(dr)) if !a.vec && a.bits == 64 => gen(ctx, &f0f(0x21), *dr, &ops[0], &[]),
+        (Op::Dr(dr), Op::R(b)) if !b.vec && b.bits == 64 => gen(ctx, &f0f(0x23), *dr, &ops[1], &[]),
         (Op::R(a), Op::Sreg(sr)) if !a.vec && a.bits != 8 => {
             gen(ctx, &F { p66: a.bits == 16 && ctx.att, w: a.bits == 64, op: 0x8C, ..F::default() }, *sr, &ops[0], &[])
         }
@@ -1153,6 +1180,8 @@ fn simple(mn: &str) -> Option<&'static [u8]> {
         "sysret" | "sysretl" => &[0x0F, 0x07],
         "sysretq" => &[0x48, 0x0F, 0x07],
         "sysenter" => &[0x0F, 0x34],
+        "monitor" => &[0x0F, 0x01, 0xC8],
+        "mwait" => &[0x0F, 0x01, 0xC9],
         "swapgs" => &[0x0F, 0x01, 0xF8],
         "lfence" => &[0x0F, 0xAE, 0xE8],
         "mfence" => &[0x0F, 0xAE, 0xF0],
@@ -1199,6 +1228,12 @@ fn simple(mn: &str) -> Option<&'static [u8]> {
         "scasw" => &[0x66, 0xAF],
         "scasd" => &[0xAF],
         "scasq" => &[0x48, 0xAF],
+        "insb" => &[0x6C],
+        "insw" => &[0x66, 0x6D],
+        "insd" => &[0x6D],
+        "outsb" => &[0x6E],
+        "outsw" => &[0x66, 0x6F],
+        "outsd" => &[0x6F],
         "xlatb" => &[0xD7],
         "wait" | "fwait" => &[0x9B],
         "endbr64" => &[0xF3, 0x0F, 0x1E, 0xFA],
@@ -2051,6 +2086,26 @@ fn sse_insn2(ctx: &mut Ctx, mn: &str, nm: &str, vex: bool, ops: &[Op]) -> Result
                 _ => Err(bad(mn)),
             };
         }
+    }
+    // ---- FMA4 (VEX.W picks which of the last two sources is r/m; the other is in imm8[7:4], and
+    // registers alone take W = 1, as LLVM encodes them)
+    if let ("vfmaddss" | "vfmaddsd", [d, s1, s2, s3]) = (mn, ops) {
+        let op = if mn == "vfmaddss" { 0x6A } else { 0x6B };
+        let bits = if mn == "vfmaddss" { 32 } else { 64 };
+        let xmm = |o: &Op| matches!(o, Op::R(R { vec: true, bits: 128, n: 0..=15, .. }));
+        let mem = |o: &Op| matches!(o, Op::M(m) if m.size == 0 || m.size == bits);
+        let (w, rm, reg) = if xmm(s2) && (xmm(s3) || mem(s3)) {
+            (true, s3, s2)
+        } else if mem(s2) && xmm(s3) {
+            (false, s2, s3)
+        } else {
+            return Err(bad(mn));
+        };
+        if !xmm(d) || !xmm(s1) {
+            return Err(bad(mn));
+        }
+        gen_vex(ctx, 1, 3, w, false, op, vn(d), vn(s1), rm, &[vn(reg) << 4])?;
+        return Ok(true);
     }
     // ---- moves
     let movlike = match nm {
@@ -3093,6 +3148,8 @@ fn att_alias(mn: &str) -> Option<&'static str> {
         "lodsl" => "lodsd",
         "scasl" => "scasd",
         "cmpsl" => "cmpsd",
+        "insl" => "insd",
+        "outsl" => "outsd",
         "movslq" => "movsxd",
         "retq" => "ret",
         _ => return None,
@@ -3227,6 +3284,60 @@ impl Encoder for X64 {
 #[cfg(test)]
 mod tests {
     use super::super::{assemble, Format, Kind, Piece, TargetArch};
+
+    #[test]
+    fn kernel_and_fma4_encodings() {
+        let assemble_insn = |insn: &str, att| {
+            assemble(TargetArch::X64, Format::Elf, Kind::Global, &[Piece::Text(insn.into())], &[], att)
+        };
+        // Intel SDM vol. 2 and AMD APM vol. 6 (FMA4). `clang` writes the same bytes.
+        let cases: &[(&str, &str, &[u8])] = &[
+            ("monitor", "monitor", &[0x0F, 0x01, 0xC8]),
+            ("mwait", "mwait", &[0x0F, 0x01, 0xC9]),
+            ("outsb", "outsb", &[0x6E]),
+            ("rep outsb", "rep outsb", &[0xF3, 0x6E]),
+            ("outsw", "outsw", &[0x66, 0x6F]),
+            ("outsd", "outsl", &[0x6F]),
+            ("insb", "insb", &[0x6C]),
+            ("insw", "insw", &[0x66, 0x6D]),
+            ("insd", "insl", &[0x6D]),
+            ("mov rax, dr6", "movq %db6, %rax", &[0x0F, 0x21, 0xF0]),
+            ("mov dr6, rax", "mov %rax, %dr6", &[0x0F, 0x23, 0xF0]),
+            ("mov dr7, r9", "movq %r9, %dr7", &[0x41, 0x0F, 0x23, 0xF9]),
+            ("mov r15, dr0", "mov %dr0, %r15", &[0x41, 0x0F, 0x21, 0xC7]),
+            ("mov dr3, rcx", "mov %rcx, %dr3", &[0x0F, 0x23, 0xD9]),
+            ("rdrand ax", "rdrand %ax", &[0x66, 0x0F, 0xC7, 0xF0]),
+            ("rdrand eax", "rdrand %eax", &[0x0F, 0xC7, 0xF0]),
+            ("rdrand r10", "rdrand %r10", &[0x49, 0x0F, 0xC7, 0xF2]),
+            ("rdseed r9d", "rdseed %r9d", &[0x41, 0x0F, 0xC7, 0xF9]),
+            ("rdseed rax", "rdseed %rax", &[0x48, 0x0F, 0xC7, 0xF8]),
+            ("vfmaddsd xmm0, xmm0, xmm1, xmm2", "vfmaddsd %xmm2, %xmm1, %xmm0, %xmm0", &[0xC4, 0xE3, 0xF9, 0x6B, 0xC2, 0x10]),
+            ("vfmaddss xmm0, xmm0, xmm1, xmm2", "vfmaddss %xmm2, %xmm1, %xmm0, %xmm0", &[0xC4, 0xE3, 0xF9, 0x6A, 0xC2, 0x10]),
+            ("vfmaddsd xmm8, xmm9, xmm10, xmm11", "vfmaddsd %xmm11, %xmm10, %xmm9, %xmm8", &[0xC4, 0x43, 0xB1, 0x6B, 0xC3, 0xA0]),
+            ("vfmaddss xmm15, xmm1, xmm12, xmm3", "vfmaddss %xmm3, %xmm12, %xmm1, %xmm15", &[0xC4, 0x63, 0xF1, 0x6A, 0xFB, 0xC0]),
+            ("vfmaddsd xmm1, xmm2, qword ptr [r12 + 8], xmm3", "vfmaddsd %xmm3, 8(%r12), %xmm2, %xmm1",
+                &[0xC4, 0xC3, 0x69, 0x6B, 0x4C, 0x24, 0x08, 0x30]),
+            ("vfmaddsd xmm1, xmm2, xmm3, qword ptr [r12 + 8]", "vfmaddsd 8(%r12), %xmm3, %xmm2, %xmm1",
+                &[0xC4, 0xC3, 0xE9, 0x6B, 0x4C, 0x24, 0x08, 0x30]),
+            ("vfmaddss xmm1, xmm2, dword ptr [rax], xmm3", "vfmaddss %xmm3, (%rax), %xmm2, %xmm1",
+                &[0xC4, 0xE3, 0x69, 0x6A, 0x08, 0x30]),
+            ("vfmaddss xmm1, xmm2, xmm3, dword ptr [rip + 16]", "vfmaddss 16(%rip), %xmm3, %xmm2, %xmm1",
+                &[0xC4, 0xE3, 0xE9, 0x6A, 0x0D, 0x10, 0, 0, 0, 0x30]),
+        ];
+        for &(intel, att, bytes) in cases {
+            for (source, att_syntax) in [(intel, false), (att, true)] {
+                let out = assemble_insn(source, att_syntax).unwrap_or_else(|e| panic!("{source}: {e}"));
+                assert_eq!(out.sections[0].bytes, bytes, "{source}");
+            }
+        }
+        for source in [
+            "mov dr8, rax", "mov dr6, eax", "mov dr6, [rax]", "mov dr6, dr7", "monitor rax",
+            "vfmaddsd xmm0, xmm1, xmm2", "vfmaddsd xmm0, xmm1, [rax], [rcx]", "vfmaddsd xmm0, xmm1, dword ptr [rax], xmm2",
+            "vfmaddss xmm0, xmm1, xmm16, xmm2", "vfmaddsd ymm0, ymm1, ymm2, ymm3",
+        ] {
+            assert!(assemble_insn(source, false).is_err(), "accepted {source}");
+        }
+    }
 
     #[test]
     fn vmx_and_svm_encodings() {

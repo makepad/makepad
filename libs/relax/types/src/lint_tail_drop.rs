@@ -58,8 +58,8 @@ impl DropsReachable<'_, '_> {
                 dropped_local_here.borrow_mut().insert(dropped);
             }
             DropAtBlock::Unknown => {
-                if let TerminatorKind::Drop { place, .. } = &terminator.kind {
-                    if let LookupResult::Exact(idx) | LookupResult::Parent(Some(idx)) = self.move_data.rev_lookup.find(&self.body.projs, place) {
+                if let TerminatorKind::Drop(id) = terminator.kind {
+                    if let LookupResult::Exact(idx) | LookupResult::Parent(Some(idx)) = self.move_data.rev_lookup.find(&self.body.arena.projs, &self.body.arena[id].place) {
                         // A `drop` terminator at this stage does not mean the drop happens: drop
                         // elaboration decides, so ask whether the place may be initialized here.
                         let maybe = if self.results.is_reachable(block) {
@@ -80,7 +80,7 @@ impl DropsReachable<'_, '_> {
             }
             DropAtBlock::None => {}
         }
-        for succ in crate::mir::transform::simplify::successors(&terminator.kind) {
+        for succ in crate::mir::transform::simplify::successors(&self.body.arena, &terminator.kind) {
             let target = &self.body.basic_blocks[succ.0 as usize];
             if target.is_cleanup {
                 continue;
@@ -100,8 +100,8 @@ impl DropsReachable<'_, '_> {
                     fresh
                 }
             };
-            if let Some(Terminator { kind: TerminatorKind::Drop { place: dropped_place, .. }, source_info }) = &target.terminator {
-                if place_has_common_prefix(&self.body.projs, dropped_place, &self.place) {
+            if let Some(Terminator { kind: TerminatorKind::Drop(id), source_info }) = &target.terminator {
+                if place_has_common_prefix(&self.body.arena.projs, &self.body.arena[*id].place, &self.place) {
                     // the current drop of `place` is reached: check the observed drops in
                     self.collected_drops.union(&dropped_local_there.borrow());
                     if self.drop_span.is_none() {
@@ -132,7 +132,7 @@ fn place_descendent_of_bids(mut idx: usize, move_data: &MoveData, bids: &[Place]
 
 /// The core of the lint (rustc `run_lint`). `owner` is the item the body belongs to, `closure` whether
 /// the body is a closure's.
-/// Move gathering interns its paths' places into `body.projs`, so `&mut`.
+/// Move gathering interns its paths' places into `body.arena.projs`, so `&mut`.
 pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure: bool, body: &mut Body) {
     if !lint::enabled() {
         return;
@@ -250,7 +250,7 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
 fn collect_user_names(body: &Body) -> HashMap<Local, String> {
     let mut names = HashMap::new();
     for info in &body.var_debug_info {
-        if info.place.proj.is_empty() || matches!(body.projs.elems(info.place.proj).first(), Some(PlaceElem::Deref)) {
+        if info.place.proj.is_empty() || matches!(body.arena.projs.elems(info.place.proj).first(), Some(PlaceElem::Deref)) {
             names.entry(info.place.local).or_insert_with(|| info.name.clone());
         }
     }

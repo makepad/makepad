@@ -2,10 +2,11 @@
 //! promotion and CFG simplification. The MIR builder (S3) is not needed: bodies are written block by
 //! block, naming the program's items (consts, const fns, statics, types with and without `Drop`).
 use crate::mir::build::pattern::tests::{named, program};
+use crate::mir::place_table::fixture;
 use crate::mir::*;
 use crate::program::{DefId, Program};
 use crate::tcx::{Tcx, TypingEnv};
-use crate::types::TyKind;
+use crate::types::{List, TyKind};
 
 /// Items every fixture program has.
 pub(crate) const PRELUDE: &str = r#"
@@ -78,21 +79,26 @@ pub(crate) fn mv(i: u32) -> Operand {
     Operand::Move(local(i))
 }
 pub(crate) fn int(ty: TyId, bits: u128) -> Operand {
-    let size = 1;
-    Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), ty) }))
+    konst(Const::Val(ConstValue::Scalar(Scalar::int(bits, 1)), ty))
 }
 pub(crate) fn konst(c: Const) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: c }))
+    fixture::with(|a| a.constant(ConstOperand { span: Span::default(), user_ty: None, const_: c }))
 }
 pub(crate) fn item_const(def: DefId, ty: TyId) -> Operand {
-    konst(Const::Unevaluated { def, args: Vec::new(), promoted: None, ty })
+    konst(Const::Unevaluated { def, args: List::EMPTY, promoted: None, ty })
 }
 pub(crate) fn zst(ty: TyId) -> Operand {
     konst(Const::Val(ConstValue::ZeroSized, ty))
 }
 
+pub(crate) fn assign_kind(place: Place, rvalue: Rvalue) -> StatementKind {
+    fixture::with(|a| a.assign(place, rvalue))
+}
 pub(crate) fn assign(place: Place, rvalue: Rvalue) -> Statement {
-    Statement { source_info: SourceInfo::default(), kind: StatementKind::Assign(place, rvalue) }
+    stmt(assign_kind(place, rvalue))
+}
+pub(crate) fn fake_read(cause: FakeReadCause, place: Place) -> StatementKind {
+    fixture::with(|a| a.fake_read(cause, place))
 }
 pub(crate) fn stmt(kind: StatementKind) -> Statement {
     Statement { source_info: SourceInfo::default(), kind }
@@ -108,13 +114,34 @@ pub(crate) fn cleanup_block(statements: Vec<Statement>, kind: TerminatorKind) ->
 }
 pub(crate) fn call(func: Operand, args: Vec<Operand>, dest: Place, target: u32) -> TerminatorKind {
     let arg_spans = vec![Span::default(); args.len()];
-    TerminatorKind::Call { func, args, destination: dest, target: Some(BasicBlock(target)), unwind: UnwindAction::Continue, call_source: CallSource::Normal, fn_span: Span::default(), arg_spans }
+    call_to(func, args, dest, Some(BasicBlock(target)), UnwindAction::Continue, CallSource::Normal, Span::default(), arg_spans)
+}
+pub(crate) fn call_to(func: Operand, args: Vec<Operand>, destination: Place, target: Option<BasicBlock>, unwind: UnwindAction, call_source: CallSource, fn_span: Span, arg_spans: Vec<Span>) -> TerminatorKind {
+    fixture::with(|a| {
+        let (args, arg_spans) = (a.operands(args), a.spans(arg_spans));
+        a.call(CallTerm { func, args, destination, target, unwind, call_source, fn_span, arg_spans })
+    })
 }
 pub(crate) fn drop_(place: Place, target: u32) -> TerminatorKind {
-    TerminatorKind::Drop { place, target: BasicBlock(target), unwind: UnwindAction::Continue, replace: false }
+    drop_to(place, BasicBlock(target), UnwindAction::Continue, false)
+}
+pub(crate) fn drop_to(place: Place, target: BasicBlock, unwind: UnwindAction, replace: bool) -> TerminatorKind {
+    fixture::with(|a| a.drop_term(DropTerm { place, target, unwind, replace }))
+}
+pub(crate) fn assert_to(term: AssertTerm) -> TerminatorKind {
+    fixture::with(|a| a.assert(term))
+}
+pub(crate) fn yield_to(value: Operand, resume: BasicBlock, resume_arg: Place, drop: Option<BasicBlock>) -> TerminatorKind {
+    fixture::with(|a| a.yield_term(YieldTerm { value, resume, resume_arg, drop }))
+}
+pub(crate) fn switch_to(discr: Operand, values: impl IntoIterator<Item = u128>, targets: impl IntoIterator<Item = BasicBlock>, otherwise: BasicBlock) -> TerminatorKind {
+    fixture::with(|a| a.switch_int(discr, values, targets, otherwise))
+}
+pub(crate) fn aggregate(kind: AggregateKind, ops: Vec<Operand>) -> Rvalue {
+    fixture::with(|a| a.aggregate(kind, ops))
 }
 pub(crate) fn aggregate_adt(fx: &Fx, name: &str, ops: Vec<Operand>) -> Rvalue {
-    Rvalue::Aggregate(Box::new(AggregateKind::Adt(fx.def(name), VariantIdx(0), Vec::new(), None, None)), ops)
+    aggregate(AggregateKind::Adt(fx.def(name), VariantIdx(0), List::EMPTY, None, None), ops)
 }
 pub(crate) fn borrow(kind: BorrowKind, place: Place) -> Rvalue {
     Rvalue::Ref(Region::ERASED, kind, place)
@@ -141,6 +168,6 @@ pub(crate) fn body(owner: DefId, kind: crate::mir::BodyKind, ret: TyId, args: &[
         arg_count: args.len() as u32,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
+        coroutine: None, arena: crate::mir::place_table::fixture::arena(),
     }
 }

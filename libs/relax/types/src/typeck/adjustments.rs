@@ -63,11 +63,76 @@ pub struct Adjustment {
     pub mutbl: bool,
 }
 
+/// The steps of one site, read as a slice. Most sites have none or one, kept in place; a longer
+/// list is on the heap.
+#[derive(Clone, Default)]
+pub enum Steps {
+    #[default]
+    None,
+    One(Adjustment),
+    Many(ThinVec<Adjustment>),
+}
+
+impl Steps {
+    pub fn heap_bytes(&self) -> usize { if let Steps::Many(v) = self { v.heap_bytes() } else { 0 } }
+    fn insert(&mut self, at: usize, step: Adjustment) {
+        match self {
+            Steps::None => { assert!(at == 0, "adjustment insert index"); *self = Steps::One(step); }
+            Steps::One(first) => {
+                let mut v = ThinVec::with_capacity(2);
+                v.push(*first);
+                v.insert(at, step);
+                *self = Steps::Many(v);
+            }
+            Steps::Many(v) => v.insert(at, step),
+        }
+    }
+    fn push(&mut self, step: Adjustment) { self.insert(self.len(), step); }
+    fn clear(&mut self) { *self = Steps::None; }
+    fn truncate(&mut self, n: usize) {
+        match self {
+            Steps::Many(v) if n > 0 => v.truncate(n),
+            _ => if n == 0 { self.clear(); }
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Adjustment) -> bool) {
+        match self {
+            Steps::None => {}
+            Steps::One(a) => if !keep(a) { self.clear(); },
+            Steps::Many(v) => v.retain(|a| keep(a)),
+        }
+    }
+}
+
+impl std::ops::Deref for Steps {
+    type Target = [Adjustment];
+    #[inline]
+    fn deref(&self) -> &[Adjustment] {
+        match self { Steps::None => &[], Steps::One(a) => std::slice::from_ref(a), Steps::Many(v) => v }
+    }
+}
+impl std::ops::DerefMut for Steps {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Adjustment] {
+        match self { Steps::None => &mut [], Steps::One(a) => std::slice::from_mut(a), Steps::Many(v) => v }
+    }
+}
+impl std::fmt::Debug for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Debug::fmt(&**self, f) }
+}
+impl PartialEq for Steps {
+    fn eq(&self, other: &Self) -> bool { **self == **other }
+}
+impl From<Vec<Adjustment>> for Steps {
+    fn from(v: Vec<Adjustment>) -> Self { match v[..] { [] => Steps::None, [a] => Steps::One(a), _ => Steps::Many(v.into()) } }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Adjustments {
-    pub operand: ThinVec<Adjustment>,
-    pub value: ThinVec<Adjustment>,
+    pub operand: Steps,
+    pub value: Steps,
 }
+const _: () = assert!(std::mem::size_of::<Adjustments>() <= 48);
 
 impl Adjustments {
     fn is_empty(&self) -> bool { self.operand.is_empty() && self.value.is_empty() }
@@ -206,11 +271,11 @@ impl Fcx<'_> {
     }
 
     /// The `value` site of `node`, to restore after a coercion attempt fails.
-    pub(super) fn save_value_adjustments(&self, node: u32) -> ThinVec<Adjustment> {
-        self.b.adjustments.get(&node).map_or_else(ThinVec::new, |a| a.value.clone())
+    pub(super) fn save_value_adjustments(&self, node: u32) -> Steps {
+        self.b.adjustments.get(&node).map_or(Steps::None, |a| a.value.clone())
     }
 
-    pub(super) fn restore_value_adjustments(&mut self, node: u32, saved: ThinVec<Adjustment>) {
+    pub(super) fn restore_value_adjustments(&mut self, node: u32, saved: Steps) {
         if saved.is_empty() {
             if let Some(adj) = self.b.adjustments.get_mut(&node) {
                 adj.value.clear();
@@ -268,6 +333,31 @@ mod tests {
         let block = ast.block(body.body.expect("a body"));
         let Some(crate::ast::Stmt::Expr(false, tail)) = ast.list(block.stmts()).last().copied() else { panic!("no tail expression") };
         tail.0
+    }
+
+    #[test]
+    fn steps_are_a_list_whose_first_element_is_in_place() {
+        let step = |i: u32| Adjustment { kind: Adjust::Borrow(i % 2 == 0), target: TyId(i), mutbl: false };
+        // the same edits as on a Vec, at every length and position
+        for n in 0..5u32 {
+            let model: Vec<_> = (0..n).map(step).collect();
+            let of = |v: &[Adjustment]| { let mut s = Steps::None; for &a in v { s.push(a); } s };
+            let s = of(&model);
+            assert_eq!(*s, *model);
+            assert_eq!(s, Steps::from(model.clone()));
+            assert_eq!(s.heap_bytes() == 0, n <= 1);
+            for at in 0..=n as usize {
+                let (mut s, mut m) = (of(&model), model.clone());
+                s.insert(at, step(9)); m.insert(at, step(9));
+                assert_eq!(*s, *m);
+                let (mut s, mut m) = (of(&model), model.clone());
+                s.truncate(at); m.truncate(at);
+                assert_eq!(*s, *m);
+                let (mut s, mut m) = (of(&model), model.clone());
+                s.retain(|a| a.target.0 as usize != at); m.retain(|a| a.target.0 as usize != at);
+                assert_eq!(*s, *m);
+            }
+        }
     }
 
     #[test]

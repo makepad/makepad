@@ -34,6 +34,15 @@ static mut DEPTH: u32 = 0;
 #[cfg(not(relax_panic_immediate_abort))]
 static mut DEPTH_FN: Option<fn(i32) -> u32> = None;
 
+/// Whether a panic may have begun unwinding: what std::sync's poisoning asks at each lock and unlock.
+/// It starts at `UNWINDS_UNKNOWN`. std's `sys::rt` makes it `UNWINDS_NONE` once the runtime reports
+/// its own panics there too. The first panic makes it `UNWINDS_SEEN`, before any frame unwinds, and
+/// it stays that. Only at `UNWINDS_NONE` does a lock skip asking the runtime about its thread.
+pub static UNWINDS: crate::sync::atomic::AtomicU8 = crate::sync::atomic::AtomicU8::new(UNWINDS_UNKNOWN);
+pub const UNWINDS_UNKNOWN: u8 = 0;
+pub const UNWINDS_NONE: u8 = 1;
+pub const UNWINDS_SEEN: u8 = 2;
+
 pub fn set_hook_fn(hook: Option<fn(&PanicInfo<'_>)>) {
     #[cfg(not(relax_panic_immediate_abort))]
     unsafe { HOOK = hook }
@@ -181,6 +190,9 @@ pub const fn panic_at(args: fmt::Arguments<'_>, loc: &Location<'_>) -> ! {
     { immediate_abort() }
     #[cfg(not(relax_panic_immediate_abort))]
     unsafe {
+        // (the unwind's own thread reads it: its order against other threads does not matter)
+        #[cfg(not(any(relax_web, relax_standalone)))]
+        UNWINDS.store(UNWINDS_SEEN, crate::sync::atomic::Ordering::Relaxed);
         let depth = depth_step(1);
         #[cfg(relax_web)]
         if depth > 1 {

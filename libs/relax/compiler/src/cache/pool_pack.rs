@@ -26,13 +26,14 @@
 
 use super::pool_index::{encode_app_page, is_paged, CatalogModel, MergePage, PageModel};
 use super::pool_live::{merge_live, LiveChange};
-use relax_pool_wire::frame::{DictRef, EncodedFunction, FrameSpans, PackBuilder, PackDirectory, PackLayout, PackTables, Sha256, MAX_DICT_LEN, MAX_FRAME_RAW_LEN};
+use relax_pool_wire::frame::{DictRef, EncodedFunction, FrameSpans, PackBuilder, PackDirectory, PackLayout, PackSection, PackTables, Sha256, MAX_DICT_LEN, MAX_FRAME_RAW_LEN};
+use relax_pool_wire::lines::PackLines;
 use relax_pool_wire::page::{index_schema, BlockPack, Catalog, PageKind};
 use relax_pool_wire::index::{encode_index, select_candidate, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity, Index, LiveKind, LiveRow,
     PackEntry, Page, Section, Selection};
 use relax_pool_wire::recipe::{AppKey, AppRecipe, AppSeal, Ordinals};
 use relax_pool_wire::record::{BodyFeatureStamp, DataKind as StorageKind, DataRecord, FnRecord, Record, RecordKind, StampedFnRecord, TargetArch};
-use relax_pool_wire::{checked_range, to_usize, Cancel, Digest32, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolError, PoolFeatureFlags,
+use relax_pool_wire::{checked_range, to_usize, Cancel, Digest32, FileHeader, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolError, PoolFeatureFlags,
     PoolFile, PoolFileKind, PoolLease, PoolPublisher, PoolReader, PoolStager, PublishOutcome, SelectorV2, SourceFence, StageOutcome, WireError, WireReader,
     WireWriter};
 use crate::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
@@ -75,10 +76,29 @@ pub fn digest(bytes: &[u8]) -> Digest32 {
 /// One producer/receiver definition of the epoch. Hash only the used bits
 /// and their common and target epochs. CoreAbi always participates.
 pub fn body_feature_stamp(arch: TargetArch, used: u64) -> Result<BodyFeatureStamp, WireError> {
-    use crate::cache_epoch::{IrFeature, FEATURE_EPOCHS_AARCH64, FEATURE_EPOCHS_COMMON, FEATURE_EPOCHS_X86_64};
+    use crate::cache_epoch::IrFeature;
     const _: () = assert!(IrFeature::CoreAbi.bit() == BodyFeatureStamp::CORE_ABI);
-    let target = match arch { TargetArch::Aarch64 => FEATURE_EPOCHS_AARCH64, TargetArch::X86_64 => FEATURE_EPOCHS_X86_64 };
     let ir_feature_mask = used | IrFeature::CoreAbi.bit();
+    // Epochs are constants of this binary. Most functions use the same few
+    // masks, both when stamped and when their proof is checked.
+    crate::memo_local! {
+        static STAMPS: [std::cell::Cell<Option<(TargetArch, BodyFeatureStamp)>>; 32];
+    }
+    STAMPS.try_with(|stamps| {
+        let index = (ir_feature_mask.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+        let cell = &stamps[index];
+        if let Some((target, stamp)) = cell.get() {
+            if target == arch && stamp.ir_feature_mask == ir_feature_mask { return Ok(stamp); }
+        }
+        let stamp = feature_stamp(arch, ir_feature_mask)?;
+        cell.set(Some((arch, stamp)));
+        Ok(stamp)
+    }).unwrap_or_else(|_| feature_stamp(arch, ir_feature_mask))
+}
+
+fn feature_stamp(arch: TargetArch, ir_feature_mask: u64) -> Result<BodyFeatureStamp, WireError> {
+    use crate::cache_epoch::{IrFeature, FEATURE_EPOCHS_AARCH64, FEATURE_EPOCHS_COMMON, FEATURE_EPOCHS_X86_64};
+    let target = match arch { TargetArch::Aarch64 => FEATURE_EPOCHS_AARCH64, TargetArch::X86_64 => FEATURE_EPOCHS_X86_64 };
     if IrFeature::names(ir_feature_mask).count() != ir_feature_mask.count_ones() as usize {
         return Err(invalid("unknown body feature"));
     }
@@ -318,6 +338,28 @@ pub enum PackRecord<'r> {
     Stamped(StampedFnRecord<'r>),
 }
 
+impl<'r> PackRecord<'r> {
+    /// The record as its function's row selects it, with the line table a pack keeps apart from it.
+    pub fn with_lines(self, lines: &'r [u8]) -> Self {
+        let add = |body: FnRecord<'r>| FnRecord { diag: body.diag.with_lines(lines), ..body };
+        match self {
+            Self::Plain(Record::Fn(body)) => Self::Plain(Record::Fn(add(body))),
+            Self::Stamped(r) => Self::Stamped(StampedFnRecord { body: add(r.body), ..r }),
+            data => data,
+        }
+    }
+
+    fn body(&self) -> Option<&FnRecord<'r>> {
+        match self {
+            Self::Plain(Record::Fn(body)) | Self::Stamped(StampedFnRecord { body, .. }) => Some(body),
+            Self::Plain(Record::Data(_)) => None,
+        }
+    }
+}
+
+/// By the record that holds their code: the functions without one of their own, with their line tables.
+pub(super) type LineSharers = HashMap<Digest32, Vec<(Digest32, Vec<u8>)>>;
+
 impl<'r> From<Record<'r>> for PackRecord<'r> {
     fn from(record: Record<'r>) -> Self { Self::Plain(record) }
 }
@@ -353,10 +395,14 @@ pub struct NewPack {
 impl NewPack {
     /// Only a producer with the original pack can add this proof to a page.
     pub fn block_entry(&self) -> Result<BlockPack, WireError> {
+        if digest(&self.bytes) != self.entry.sha256 { return Err(invalid("pack sha256")); }
+        self.built_head()
+    }
+
+    /// Only for the untouched output of pack_rows, which just hashed the file.
+    pub(super) fn built_head(&self) -> Result<BlockPack, WireError> {
         let head = self.bytes.get(..PackLayout::HEAD_LEN).ok_or(invalid("short pack"))?;
-        if self.entry.file_len != self.bytes.len() as u64 || digest(&self.bytes) != self.entry.sha256 {
-            return Err(invalid("pack sha256"));
-        }
+        if self.entry.file_len != self.bytes.len() as u64 { return Err(invalid("pack length")); }
         Ok(BlockPack { entry: self.entry, head_sha256: digest(head) })
     }
 }
@@ -367,6 +413,28 @@ pub struct DetachedPack {
     file: PoolFile,
     read: super::pool_live::ReadFile,
     directory: PackDirectory,
+    layout: PackLayout,
+}
+
+/// The frames a reader decoded last, newest first. A frame holds many records, and a
+/// reader that asks for them in pack order decodes each frame once.
+#[derive(Default)]
+pub(super) struct Frames(Vec<(FileId16, u64, Vec<u8>)>);
+
+impl Frames {
+    const KEPT: usize = 8;
+
+    fn get(&mut self, pack: FileId16, frame: u64, decode: impl FnOnce() -> Result<Vec<u8>, PoolOpError>) -> Result<&[u8], PoolOpError> {
+        match self.0.iter().position(|f| (f.0, f.1) == (pack, frame)) {
+            Some(i) => self.0[..=i].rotate_right(1),
+            None => {
+                let raw = decode()?;
+                self.0.truncate(Self::KEPT - 1);
+                self.0.insert(0, (pack, frame, raw));
+            }
+        }
+        Ok(&self.0[0].2)
+    }
 }
 
 impl DetachedPack {
@@ -380,28 +448,51 @@ impl DetachedPack {
         let (start, end) = layout.tables_range();
         let bytes = read_whole(end - start, cancel, &mut |off, out| read(file, start + off, out))?;
         let directory = PackDirectory::open(&layout, bytes, &WireSha)?;
-        Ok(Self { file, read, directory })
+        Ok(Self { file, read, directory, layout })
+    }
+
+    pub(crate) fn directory(&self) -> &PackDirectory { &self.directory }
+
+    /// Its line tables, which only fault reports and tools read.
+    pub(crate) fn lines(&self, cancel: &dyn Cancel) -> Result<relax_pool_wire::lines::PackLines, PoolOpError> {
+        let row = self.layout.row(PackSection::Lines);
+        let bytes = read_whole(row.stored_len, cancel, &mut |off, out| (self.read)(self.file, row.offset + off, out))?;
+        Ok(self.layout.lines(&bytes, &WireSha)?)
     }
 
     /// Checks the pack, frames and record extent. The caller must still
-    /// authenticate the selected record with decode_verified_parts.
+    /// authenticate the selected record: a function's with decode_as, for it may be stored
+    /// under the identity of another one that shares it.
     pub(super) fn bytes(&self, loc: &FrameLocator, id: Digest32, kind: RecordKind, cancel: &dyn Cancel) -> Result<Vec<u8>, PoolOpError> {
+        Ok(self.bytes_from(loc, id, kind, cancel, &mut Frames::default())?.into_owned())
+    }
+
+    /// `bytes`, with the frames this reader still holds.
+    pub(super) fn bytes_from<'a>(&self, loc: &FrameLocator, id: Digest32, kind: RecordKind, cancel: &dyn Cancel,
+        frames: &'a mut Frames) -> Result<std::borrow::Cow<'a, [u8]>, PoolOpError> {
         super::pool_io::check_cancel(cancel)?;
         if self.file.id != loc.pack_id { return Err(invalid("locator pack").into()); }
-        let spans = self.directory.record_spans(id, kind, loc)?;
-        let tables = self.directory.tables();
+        let mut spans = if kind == RecordKind::Fn { self.directory.function_spans(id, loc)? } else { self.directory.record_spans(id, kind, loc)? };
+        let first = spans.next().ok_or(invalid("empty record"))?;
+        if first.raw_len == loc.raw_len { return Ok(std::borrow::Cow::Borrowed(self.span(&first, frames, cancel)?)); }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(to_usize(loc.raw_len, "record length")?).map_err(|_| PoolError::NoSpace)?;
-        for span in spans {
-            let f = tables.check_locator(&span)?;
+        for span in std::iter::once(first).chain(spans) { bytes.extend_from_slice(self.span(&span, frames, cancel)?); }
+        if bytes.len() as u64 != loc.raw_len { return Err(invalid("short record").into()); }
+        Ok(std::borrow::Cow::Owned(bytes))
+    }
+
+    fn span<'a>(&self, span: &FrameLocator, frames: &'a mut Frames, cancel: &dyn Cancel) -> Result<&'a [u8], PoolOpError> {
+        let tables = self.directory.tables();
+        let f = tables.check_locator(span)?;
+        let raw = frames.get(self.file.id, span.frame_id, || {
             let stored = read_whole(f.stored_len, cancel, &mut |off, out| (self.read)(self.file, f.stored_off + off, out))?;
             let mut raw = vec![0; to_usize(f.raw_len, "raw frame")?];
             tables.decode_frame(span.frame_id, &stored, &WireSha, &mut raw)?;
-            let end = span.raw_end(f.raw_len)?;
-            bytes.extend_from_slice(&raw[to_usize(span.raw_offset, "frame start")?..to_usize(end, "frame end")?]);
-        }
-        if bytes.len() as u64 != loc.raw_len { return Err(invalid("short record").into()); }
-        Ok(bytes)
+            Ok(raw)
+        })?;
+        let end = span.raw_end(f.raw_len)?;
+        Ok(&raw[to_usize(span.raw_offset, "frame start")?..to_usize(end, "frame end")?])
     }
 
     pub fn record(&self, loc: &FrameLocator, id: Digest32, kind: RecordKind, cancel: &dyn Cancel) -> Result<Vec<u8>, PoolOpError> {
@@ -423,12 +514,141 @@ impl DetachedPack {
 /// its own: one, or several of [`MAX_FRAME_RAW_LEN`]); a pack takes records up to the pack goal.
 /// Returns the packs and each record's locator. Records must be unique by identity.
 pub fn build_packs<'r>(records: &[impl Copy + Into<PackRecord<'r>> + Sync], goals: &PackGoals, ids: &FileIds) -> Result<(Vec<NewPack>, HashMap<Digest32, FrameLocator>), PoolOpError> {
-    pack_in_order(records, |&r| Ok(r.into()), goals, ids, pack_workers())
+    build_shared_packs(records, &LineSharers::new(), goals, ids)
 }
 
+/// Packs, and where they hold each record.
+pub(super) type BuiltPacks = (Vec<NewPack>, HashMap<Digest32, FrameLocator>);
+
+/// A TargetPool still owns editable buffers until submission. Keep one flat
+/// copy of the authenticated bytes through the first installation plan.
+pub(super) struct PreparedData {
+    packs: BuiltPacks,
+    records: Vec<(Digest32, usize, bool)>,
+    bytes: Vec<u8>,
+}
+
+impl PreparedData {
+    pub fn new(data: &[(Vec<u8>, bool)], checked: &[super::pool_data::CheckedData<'_>], digests: Vec<(Digest32, Digest32)>,
+        placed: &super::pool_stream::Placements, goals: &PackGoals) -> Result<Self, PoolOpError> {
+        if checked.len() != data.len() || digests.len() != data.len() { return Err(invalid("prepared initializers").into()); }
+        let mut fresh = Vec::with_capacity(data.len().saturating_sub(placed.data.len()));
+        let mut records = Vec::with_capacity(data.len());
+        let mut end = 0;
+        for (((raw, item), checked), (id, digest)) in data.iter().zip(checked).zip(digests) {
+            let (record, _) = checked.parts();
+            if record.data_id != id { return Err(invalid("prepared initializer").into()); }
+            if !placed.data.contains_key(&id) { fresh.push(Record::Data(*record)); }
+            end += raw.len();
+            records.push((digest, end, *item));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(end).map_err(|_| PoolError::NoSpace)?;
+        let packs = crate::pool::scope(|scope| {
+            let bytes = &mut bytes;
+            let copied = scope.spawn(move || for (raw, _) in data { bytes.extend_from_slice(raw); });
+            let packs = build_packs(&fresh, goals, &FileIds::new())?;
+            copied.join().map_err(|_| invalid("initializer worker"))?;
+            Ok::<_, PoolOpError>(packs)
+        })?;
+        Ok(Self { packs, records, bytes })
+    }
+
+    /// Compare the canonical fields in place. A storage ID alone cannot
+    /// establish that an initializer still has the content we hashed.
+    fn checked_digest(&self, i: usize, c: &DataCandidate<'_>) -> Result<Digest32, WireError> {
+        struct Compare<'a>(&'a [u8]);
+        impl WireWriter for Compare<'_> {
+            fn put(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+                self.0 = self.0.strip_prefix(bytes).ok_or(invalid("prepared initializer"))?;
+                Ok(())
+            }
+        }
+        let (digest, end, item) = self.records[i];
+        let start = if i == 0 { 0 } else { self.records[i - 1].1 };
+        let mut expected = Compare(&self.bytes[start..end]);
+        c.record.encode(&mut expected)?;
+        if !expected.0.is_empty() || item != c.static_item { return Err(invalid("prepared initializer")); }
+        Ok(digest)
+    }
+}
+
+/// The candidates of encoded initializers, in their order.
+pub(super) fn decode_data(rows: &[(Vec<u8>, bool)]) -> Result<Vec<DataCandidate<'_>>, WireError> {
+    map_data(rows, |_, (bytes, item)| Ok(DataCandidate { record: DataRecord::decode(bytes)?, static_item: *item }))
+}
+
+pub(super) fn map_data<'a, T: Sync, R: Send, E: From<WireError> + Send>(rows: &'a [T], f: impl Fn(usize, &'a T) -> Result<R, E> + Sync) -> Result<Vec<R>, E> {
+    let per = rows.len().div_ceil(pack_workers()).max(1024);
+    let mut parts = map_parts(rows, per, |first, part| part.iter().enumerate().map(|(i, row)| f(first + i, row)).collect::<Result<Vec<_>, E>>())?.into_iter();
+    let mut out = parts.next().unwrap_or_default();
+    out.reserve_exact(rows.len() - out.len());
+    for part in parts { out.extend(part); }
+    Ok(out)
+}
+
+/// `f` of a slice of `rows` for each worker, in their order.
+pub(super) fn map_chunks<'a, T: Sync, R: Send, E: From<WireError> + Send>(rows: &'a [T], f: impl Fn(&'a [T]) -> Result<R, E> + Sync) -> Result<Vec<R>, E> {
+    map_parts(rows, rows.len().div_ceil(pack_workers()).max(1024), |_, part| f(part))
+}
+
+fn map_parts<'a, T: Sync, R: Send, E: From<WireError> + Send>(rows: &'a [T], per: usize, f: impl Fn(usize, &'a [T]) -> Result<R, E> + Sync) -> Result<Vec<R>, E> {
+    if rows.len() <= per { return Ok(vec![f(0, rows)?]); }
+    crate::pool::scope(|scope| {
+        let f = &f;
+        let jobs: Vec<_> = rows[per..].chunks(per).enumerate().map(|(i, part)| scope.spawn(move || f((i + 1) * per, part))).collect();
+        let mut out = Vec::with_capacity(jobs.len() + 1);
+        out.push(f(0, &rows[..per])?);
+        for job in jobs { out.push(job.join().map_err(|_| invalid("initializer worker"))??); }
+        Ok(out)
+    })
+}
+
+/// [`build_packs`] of records that serve `sharers` too.
+pub(super) fn build_shared_packs<'r>(records: &[impl Copy + Into<PackRecord<'r>> + Sync], sharers: &LineSharers, goals: &PackGoals, ids: &FileIds)
+    -> Result<(Vec<NewPack>, HashMap<Digest32, FrameLocator>), PoolOpError> {
+    pack_in_order(records, |&r| Ok(r.into()), sharers, goals, ids, pack_workers())
+}
+
+/// [`build_packs`] of encoded functions. A baseline O3 body that an earlier one matches in
+/// everything but its identity and line table is not stored again ([`share_records`]): its locator
+/// names that one's record.
 pub(super) fn pack_stream(records: &[EncodedFunction<'_>], goals: &PackGoals, ids: &FileIds)
     -> Result<(Vec<NewPack>, HashMap<Digest32, FrameLocator>), PoolOpError> {
-    pack_rows(records, |&r| Ok(PackRow::Encoded(r)), goals, ids, pack_workers())
+    let mut first = FxHashMap::default();
+    let mut sharers = LineSharers::new();
+    let mut owners = HashMap::new();
+    let mut own = Vec::with_capacity(records.len());
+    for r in records {
+        let body = &r.record().body;
+        if body.verdict.rank.is_baseline_o3() {
+            // Defer hashing the first body until another has the same code.
+            // From then on the digest table holds the group's first owners.
+            match first.entry(code_hash(body)) {
+                std::collections::hash_map::Entry::Vacant(e) => { e.insert(Some(r)); }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if let Some(prev) = e.get_mut().take() {
+                        owners.insert(prev.body_digest(super::pool_cert::sha)?, prev.record().body.object_id);
+                    }
+                    let owner = *owners.entry(r.body_digest(super::pool_cert::sha)?).or_insert(body.object_id);
+                    // Packing itself reports the same record twice.
+                    if owner != body.object_id {
+                        sharers.entry(owner).or_default().push((body.object_id, body.diag.lines().to_vec()));
+                        continue;
+                    }
+                }
+            }
+        }
+        own.push(r);
+    }
+    let (packs, mut placed) = pack_rows(&own, |&r| Ok(PackRow::Encoded(r)), &sharers, goals, ids, pack_workers())?;
+    for (owner, rows) in &sharers {
+        let at = *placed.get(owner).ok_or(invalid("shared record"))?;
+        for (id, _) in rows {
+            if placed.insert(*id, at).is_some() { return Err(PoolOpError::Conflict { what: "packed record", id: *id }); }
+        }
+    }
+    Ok((packs, placed))
 }
 
 const STARTUP_FRAME: usize = 64 << 10;
@@ -491,8 +711,8 @@ struct StartupPack {
 /// pack. An offline install can retain the compressed frames in its plan.
 fn startup_pack(pack_id: FileId16, count: u32, fetch: &mut StartupFetch<'_>, cancel: &dyn Cancel, mut retain: Option<&mut Vec<u8>>)
     -> Result<StartupPack, PoolError> {
-    use relax_pool_wire::{FileHeader, SectionDirRow, SectionEncoding, MAGIC_PACK,
-        frame::{FrameDirEntry, PackSection, RecordEntry, PACK_KIND, PACK_SCHEMA, PACK_FLAGS}};
+    use relax_pool_wire::{SectionDirRow, SectionEncoding, MAGIC_PACK,
+        frame::{FrameDirEntry, RecordEntry, PACK_KIND, PACK_SCHEMA, PACK_FLAGS}};
     if count == 0 { return Err(invalid("empty startup pack").into()); }
     let mut frames = Vec::new();
     let mut records = Vec::new();
@@ -516,8 +736,9 @@ fn startup_pack(pack_id: FileId16, count: u32, fetch: &mut StartupFetch<'_>, can
     let mut order: Vec<_> = (0..count).collect();
     order.sort_unstable_by_key(|&i| records[i as usize].id);
     let n = frames.len() as u64;
-    let lengths = [n * FrameDirEntry::LEN as u64, 0, u64::from(count) * RecordEntry::LEN as u64, u64::from(count) * 4, stored];
-    let counts = [n, 0, u64::from(count), u64::from(count), n];
+    // Its functions' canonical records have the line tables.
+    let lengths = [n * FrameDirEntry::LEN as u64, 0, u64::from(count) * RecordEntry::LEN as u64, u64::from(count) * 4, stored, 0];
+    let counts = [n, 0, u64::from(count), u64::from(count), n, 0];
     let file_len = lengths.iter().try_fold(PackLayout::HEAD_LEN as u64, |at, len| at.checked_add(*len))
         .ok_or(invalid("startup pack length"))?;
     let mut prefix = Vec::new();
@@ -536,18 +757,22 @@ fn startup_pack(pack_id: FileId16, count: u32, fetch: &mut StartupFetch<'_>, can
     FileHeader { magic: MAGIC_PACK, schema: PACK_SCHEMA, kind: PACK_KIND, flags: PACK_FLAGS, file_len,
         dir_off: FileHeader::LEN as u64, dir_count: PackSection::ALL.len() as u64 }.encode(&mut writer)?;
     let data_hash = Digest32(data.finalize());
-    let mut at = 0;
+    let (mut at, mut offset) = (0, PackLayout::HEAD_LEN as u64);
     for (i, section) in PackSection::ALL.into_iter().enumerate() {
         let len = lengths[i];
-        let offset = (PackLayout::HEAD_LEN + at) as u64;
-        let sha256 = if section == PackSection::FrameData { data_hash } else {
-            let end = at + len as usize;
-            let hash = digest(&tables[at..end]);
-            at = end;
-            hash
+        let sha256 = match section {
+            PackSection::FrameData => data_hash,
+            PackSection::Lines => digest(&[]),
+            _ => {
+                let end = at + len as usize;
+                let hash = digest(&tables[at..end]);
+                at = end;
+                hash
+            }
         };
         SectionDirRow { section: section as u16, encoding: SectionEncoding::Raw as u16, flags: 0, offset,
             stored_len: len, raw_len: len, count: counts[i], sha256 }.encode(&mut writer)?;
+        offset += len;
     }
     writer.finish()?;
     PackTables::parse(&PackLayout::parse(head, file_len)?, tables, &WireSha)?;
@@ -609,15 +834,15 @@ pub(super) fn sort_rows<T: Send>(rows: &mut [T], workers: usize, cmp: impl Fn(&T
 /// Claim names and locators in input order. Workers borrow the same immutable
 /// records by key for validation, encoding and compression. No second table of
 /// projected records or locators is needed.
-fn pack_in_order<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRecord<'r>, PoolOpError> + Sync,
+fn pack_in_order<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRecord<'r>, PoolOpError> + Sync, sharers: &LineSharers,
     goals: &PackGoals, ids: &FileIds, workers: usize)
     -> Result<(Vec<NewPack>, HashMap<Digest32, FrameLocator>), PoolOpError> {
-    pack_rows(order, |key| lookup(key).map(PackRow::Encode), goals, ids, workers)
+    pack_rows(order, |key| lookup(key).map(PackRow::Encode), sharers, goals, ids, workers)
 }
 
 enum PackRow<'r> {
     Encode(PackRecord<'r>),
-    Encoded(EncodedFunction<'r>),
+    Encoded(&'r EncodedFunction<'r>),
 }
 
 impl PackRow<'_> {
@@ -628,9 +853,26 @@ impl PackRow<'_> {
             Self::Encoded(r) => r.record().body.object_id,
         }
     }
+
+    /// The length the pack's stream holds of it.
+    fn stored_len(&self) -> Result<u64, WireError> {
+        match self {
+            Self::Encode(PackRecord::Plain(Record::Fn(r))) => r.without_lines().encoded_len(),
+            Self::Encode(PackRecord::Plain(r)) => r.encoded_len(),
+            Self::Encode(PackRecord::Stamped(r)) => r.without_lines().encoded_len(),
+            Self::Encoded(r) => r.stored_len(),
+        }
+    }
+
+    fn body(&self) -> Option<&FnRecord<'_>> {
+        match self {
+            Self::Encode(r) => r.body(),
+            Self::Encoded(r) => Some(&r.record().body),
+        }
+    }
 }
 
-fn pack_rows<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRow<'r>, PoolOpError> + Sync,
+fn pack_rows<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRow<'r>, PoolOpError> + Sync, sharers: &LineSharers,
     goals: &PackGoals, ids: &FileIds, workers: usize)
     -> Result<(Vec<NewPack>, HashMap<Digest32, FrameLocator>), PoolOpError> {
     goals.check()?;
@@ -643,18 +885,16 @@ fn pack_rows<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRow<'r>
     let width = (budget / goals.pack_raw).clamp(1, workers as u64) as usize;
     let mut batch = Vec::new();
     let mut rest = order;
+    // The rows are measured in slices. Only their places follow one another.
+    let mut measured = map_data(order, |_, key| {
+        let record = lookup(key)?;
+        Ok::<_, PoolOpError>((record.id(), record.stored_len()?))
+    })?.into_iter().peekable();
     while !rest.is_empty() {
         while !rest.is_empty() && batch.len() < width {
             let mut id = None;
             let (mut frame, mut frame_fill, mut pack_fill, mut n) = (0u64, 0u64, 0u64, 0usize);
-            for key in rest {
-                let record = lookup(key)?;
-                let object = record.id();
-                let len = match &record {
-                    PackRow::Encode(PackRecord::Plain(r)) => r.encoded_len()?,
-                    PackRow::Encode(PackRecord::Stamped(r)) => r.encoded_len()?,
-                    PackRow::Encoded(r) => r.encoded_len(),
-                };
+            while let Some(&(object, len)) = measured.peek() {
                 if (n != 0 || !batch.is_empty()) && pack_fill.saturating_add(len) > goals.pack_raw { break; }
                 let pack_id = *id.get_or_insert_with(|| ids.next());
                 if frame_fill > 0 && frame_fill.saturating_add(len) > goals.frame_raw {
@@ -672,6 +912,7 @@ fn pack_rows<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRow<'r>
                 }
                 pack_fill = pack_fill.saturating_add(len);
                 n += 1;
+                measured.next();
             }
             let Some(pack_id) = id else { break };
             batch.push((pack_id, &rest[..n], pack_fill));
@@ -701,6 +942,9 @@ fn pack_rows<'r, T: Sync>(order: &[T], lookup: impl Fn(&T) -> Result<PackRow<'r>
                 };
                 let actual = FrameLocator { pack_id, frame_id: frame, raw_offset: frame_fill, raw_len: row.len };
                 if *loc != actual { return Err(invalid("packed record location").into()); }
+                if let (Some(rows), Some(body)) = (sharers.get(&id), record.body()) {
+                    for (id, lines) in rows { b.share_lines(body, *id, lines)?; }
+                }
                 frame_fill += row.len;
             }
             let bytes = b.finish(&WireSha)?;
@@ -745,33 +989,76 @@ pub struct PackStream<'f> {
     stream: Vec<u8>,
     /// Each frame's start in the stream.
     starts: Vec<u64>,
+    lines: PackLines,
 }
 
 impl<'f> PackStream<'f> {
     /// `file`, the pack `entry` names: its length and whole-file digest, then its tables and the
     /// digest and exact decode of every frame.
     pub fn open(file: &'f [u8], entry: &PackEntry) -> Result<PackStream<'f>, WireError> {
-        if file.len() as u64 != entry.file_len {
-            return Err(invalid("pack length"));
+        let (mut pack, layout) = Self::prepare(file, entry, None)?;
+        let row = layout.row(PackSection::Lines);
+        pack.lines = layout.lines(&file[to_usize(row.offset, "line section")?..to_usize(row.stored_end()?, "line section")?], &WireSha)?;
+        for f in pack.tables.frames() {
+            let at = pack.starts[f.frame_id as usize] as usize;
+            let stored = &file[to_usize(f.stored_off, "frame range")?..to_usize(f.stored_end()?, "frame range")?];
+            pack.tables.decode_frame(f.frame_id, stored, &WireSha, &mut pack.stream[at..at + f.raw_len as usize])?;
         }
-        if digest(file) != entry.sha256 {
-            return Err(invalid("pack sha256"));
-        }
+        Ok(pack)
+    }
+
+    fn prepare(file: &'f [u8], entry: &PackEntry, expected_head: Option<Digest32>) -> Result<(Self, PackLayout), WireError> {
+        if file.len() as u64 != entry.file_len { return Err(invalid("pack length")); }
         let head = file.get(..PackLayout::HEAD_LEN).ok_or(WireError::Truncated { at: 0, need: PackLayout::HEAD_LEN })?;
+        match expected_head {
+            Some(expected) if digest(head) != expected => return Err(invalid("pack head sha256")),
+            None if digest(file) != entry.sha256 => return Err(invalid("pack sha256")),
+            _ => {}
+        }
         let layout = PackLayout::parse(head, file.len() as u64)?;
         let (start, end) = layout.tables_range();
         let tables = PackTables::parse(&layout, &file[to_usize(start, "pack tables")?..to_usize(end, "pack tables")?], &WireSha)?;
         let mut stream = Vec::new();
-        stream.try_reserve_exact(to_usize(tables.raw_len(), "pack raw length")?).map_err(|_| WireError::NoRoom { at: 0, need: 0 })?;
+        let len = to_usize(tables.raw_len(), "pack raw length")?;
+        stream.try_reserve_exact(len).map_err(|_| WireError::NoRoom { at: 0, need: 0 })?;
+        stream.resize(len, 0);
         let mut starts = Vec::with_capacity(tables.frame_count() as usize);
+        let mut at = 0;
         for f in tables.frames() {
-            let at = stream.len();
-            starts.push(at as u64);
-            stream.resize(at + to_usize(f.raw_len, "frame raw length")?, 0);
-            let stored = &file[to_usize(f.stored_off, "frame range")?..to_usize(f.stored_end()?, "frame range")?];
-            tables.decode_frame(f.frame_id, stored, &WireSha, &mut stream[at..])?;
+            starts.push(at);
+            at += f.raw_len;
         }
-        Ok(PackStream { tables, stream, starts })
+        Ok((Self { tables, stream, starts, lines: PackLines::default() }, layout))
+    }
+
+    /// Slabs use no line tables. An authenticated head covers the tables, which in turn
+    /// authenticate every frame. Give each frame its final, disjoint range, even for a
+    /// record that spans several frames of one large pack.
+    pub(super) fn open_code_only(files: &[(&'f [u8], PackEntry, Option<Digest32>)], workers: usize) -> Result<Vec<Self>, WireError> {
+        let mut packs = super::pool_index::parallel(files.len(), workers, |i| {
+            let (bytes, entry, head) = files[i];
+            Self::prepare(bytes, &entry, head).map(|p| p.0)
+        }).into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut frames = Vec::new();
+        for (pack, &(file, _, _)) in packs.iter_mut().zip(files) {
+            let mut rest = pack.stream.as_mut_slice();
+            for f in pack.tables.frames() {
+                let (out, tail) = rest.split_at_mut(f.raw_len as usize);
+                rest = tail;
+                let stored = &file[to_usize(f.stored_off, "frame range")?..to_usize(f.stored_end()?, "frame range")?];
+                frames.push((&pack.tables, f.frame_id, stored, out));
+            }
+        }
+        let per = frames.len().div_ceil(workers.max(1)).max(1);
+        crate::pool::scope(|scope| {
+            let jobs: Vec<_> = frames.chunks_mut(per).map(|part| scope.spawn(move || {
+                for (tables, id, stored, out) in part { tables.decode_frame(*id, stored, &WireSha, out)?; }
+                Ok::<_, WireError>(())
+            })).collect();
+            for job in jobs { job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?; }
+            Ok::<_, WireError>(())
+        })?;
+        Ok(packs)
     }
 
     /// The record `f` selects: its own, or one it shares under another function's identity,
@@ -789,6 +1076,52 @@ impl<'f> PackStream<'f> {
                 Ok(PackRecord::Stamped(record))
             }
         }
+    }
+
+    pub(super) fn data(&self, d: &DataEntry) -> Result<DataRecord<'_>, WireError> {
+        let record = DataRecord::decode(self.bytes(&d.locator)?)?;
+        if record.data_id != d.data_id { return Err(invalid("record identity")); }
+        Ok(record)
+    }
+
+    /// The line table of the function `id`, whose record, its own or a shared one, `loc` names;
+    /// empty if it has none.
+    pub(super) fn lines(&self, loc: &FrameLocator, id: &Digest32) -> Result<Vec<u8>, WireError> {
+        let bytes = self.bytes(loc)?;
+        let body = match StampedFnRecord::decode_hot(bytes) {
+            Err(WireError::BadVersion { .. }) => FnRecord::decode_hot(bytes)?,
+            r => r?.body,
+        };
+        let at = self.starts[to_usize(loc.frame_id, "locator frame")?] + loc.raw_offset;
+        let (mut lo, mut hi) = (0, self.tables.record_count());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.tables.record(mid).ok_or(invalid("record table"))?.stream_off < at { lo = mid + 1; } else { hi = mid; }
+        }
+        self.lines.function(lo, id, body.target_arch, body.text_len)?.encode(body.target_arch, body.text_len)
+    }
+
+    /// The record `loc` names, checked as [`Self::record`] does, with a function's line table back in it.
+    pub(super) fn whole(&self, loc: &FrameLocator, id: Digest32) -> Result<Vec<u8>, WireError> {
+        let bytes = self.record(loc, id)?;
+        let record = super::pool_gc::decode_record(bytes)?;
+        let lines = if record.body().is_some() { self.lines(loc, &id)? } else { Vec::new() };
+        if lines.is_empty() { return Ok(bytes.to_vec()); }
+        Self::with_lines(record, &lines, bytes.len())
+    }
+
+    /// The record of `f`, as [`Self::whole`]. One it shares comes back as its own.
+    pub(super) fn whole_function(&self, f: &FunctionEntry) -> Result<Vec<u8>, WireError> {
+        Self::with_lines(self.function(f)?, &self.lines(&f.locator, &f.object_id)?, to_usize(f.locator.raw_len, "record length")?)
+    }
+
+    fn with_lines(record: PackRecord<'_>, lines: &[u8], len: usize) -> Result<Vec<u8>, WireError> {
+        let mut out = Vec::with_capacity(len + lines.len() + 16);
+        match record.with_lines(lines) {
+            PackRecord::Plain(r) => r.encode(&mut out)?,
+            PackRecord::Stamped(r) => r.encode(&mut out)?,
+        }
+        Ok(out)
     }
 
     /// The bytes of the record `loc` names, checked to decode as the record `id`.
@@ -1003,7 +1336,8 @@ pub struct IndexModel {
     pub data: BTreeMap<Digest32, DataEntry>,
     pub apps: BTreeMap<AppKey, AppModel>,
     /// The function rows whose record is stored under another function's identity, by object id:
-    /// their locators name that one ([`share_records`]). Release images only.
+    /// their locators name that one ([`share_records`]). Release images only: a desktop row
+    /// shares without saying so here.
     pub shared: BTreeSet<Digest32>,
     /// a store page's rows, by key and record
     pub live: BTreeMap<(u128, Digest32), LiveModel>,
@@ -1667,12 +2001,12 @@ pub fn merge_retiring(base: Option<(&SelectorV2, &Index<'_>)>, retiring: bool, b
         Some((_, index)) => MergeBase::decode(index, &batch.apps, retiring)?,
         None => MergeBase::default(),
     };
-    merge_whole(base.map(|(s, _)| *s), prior, batch, prove, goals, ids)
+    merge_whole(base.map(|(s, _)| *s), prior, batch, prove, goals, ids, &mut |_, _| Ok(true))
 }
 
-fn merge_whole(base: Option<SelectorV2>, prior: MergeBase, batch: &MergeBatch<'_>, prove: &mut Prove<'_>, goals: &PackGoals, ids: &FileIds)
-    -> Result<MergePlan, PoolOpError> {
-    let (model, packs, report) = merge_model(prior, batch, &batch.proofs()?, prove, goals, ids, None)?;
+fn merge_whole(base: Option<SelectorV2>, prior: MergeBase, batch: &MergeBatch<'_>, prove: &mut Prove<'_>, goals: &PackGoals, ids: &FileIds,
+    lines: &mut SameLines<'_>) -> Result<MergePlan, PoolOpError> {
+    let (model, packs, report) = merge_model(prior, batch, &batch.proofs()?, prove, goals, ids, lines, None)?;
     Ok(MergePlan { base, model, packs, advertise_previous: true, report })
 }
 
@@ -1689,8 +2023,38 @@ pub enum Share {
     Store,
 }
 
-/// A stored record by its body's digest, and its place.
-type StoredTwin = (Digest32, PackEntry, FrameLocator);
+/// Whether the record at a place has the line table of this new build of it. An edit that only
+/// moves a function leaves its identity as it was, but not its lines.
+type SameLines<'a> = dyn FnMut(&FnRecord<'_>, &FrameLocator) -> Result<bool, PoolOpError> + 'a;
+
+/// The line tables of an incumbent's packs, each read when first asked for. A body in none of
+/// `packs`, the incumbent's, was packed for this very batch, and one without lines has none to compare.
+fn stored_lines<'a, B: PoolReader>(inc: Option<&'a Incumbent<'a, B>>, packs: HashSet<FileId16>, cancel: &'a dyn Cancel) -> impl FnMut(&FnRecord<'_>, &FrameLocator) -> Result<bool, PoolOpError> + 'a {
+    let mut open = HashMap::new();
+    move |body, loc| {
+        let Some(inc) = inc.filter(|_| packs.contains(&loc.pack_id) && !body.diag.lines().is_empty()) else { return Ok(true) };
+        let (directory, lines) = match open.entry(loc.pack_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let file = PoolFile { kind: PoolFileKind::Pack, id: loc.pack_id };
+                let read = |range: std::ops::Range<u64>| read_whole(range.end - range.start, cancel,
+                    &mut |at, out| inc.backend.read_at(inc.lease, file, range.start + at, out));
+                let head = read(0..PackLayout::HEAD_LEN as u64)?;
+                let layout = PackLayout::parse(&head, FileHeader::decode(&mut WireReader::new(&head))?.file_len)?;
+                let (start, end) = layout.tables_range();
+                let directory = PackDirectory::open(&layout, read(start..end)?, &WireSha)?;
+                let row = layout.row(PackSection::Lines);
+                // Damaged tables match no body, so an install stores them again.
+                e.insert((directory, layout.lines(&read(row.offset..row.stored_end()?)?, &WireSha).unwrap_or_default()))
+            }
+        };
+        let stored = lines.function(directory.ordinal(loc)?, &body.object_id, body.target_arch, body.text_len)?;
+        Ok(stored.encode(body.target_arch, body.text_len)? == body.diag.lines())
+    }
+}
+
+/// A stored record by its body's digest, its place and its line table's digest.
+type StoredTwin = (Digest32, PackEntry, FrameLocator, Digest32);
 /// The stored records whose code has one of the given hashes.
 type StoredTwins<'a> = dyn FnMut(&FxHashSet<u64>) -> Result<FxHashMap<u64, Vec<StoredTwin>>, PoolOpError> + 'a;
 
@@ -1712,9 +2076,10 @@ fn code_hash(r: &FnRecord<'_>) -> u64 {
 }
 
 /// Takes out of `order` each new record that a stored one or an earlier new one matches in
-/// everything but its identity, diagnostics included. Each function keeps its own row,
-/// certificate, slot and linked code; only the stored bytes are shared, and a reader
-/// authenticates them under the row's own identity. A startup function keeps its own record, and
+/// everything but its identity and line table. Each function keeps its own row, certificate, slot,
+/// lines and linked code; only the stored bytes are shared, and a reader authenticates them under
+/// the row's own identity. A stored pack takes no further table, so its record serves a function
+/// whose lines are the same. A startup function keeps its own record, and
 /// so does a body below baseline O3, which a promotion would replace alone.
 fn share_records(order: &mut Vec<Digest32>, model: &IndexModel, fresh: &Fresh<'_, '_>, stored: &mut StoredTwins<'_>)
     -> Result<Sharers, PoolOpError> {
@@ -1724,7 +2089,7 @@ fn share_records(order: &mut Vec<Digest32>, model: &IndexModel, fresh: &Fresh<'_
             hot.extend(app.bindings.get(to_usize(slot, "startup slot")?).and_then(|b| b.selected).map(|s| s.object_id));
         }
     }
-    let final_body = |r: &FnRecord<'_>| r.verdict.rank == relax_pool_wire::TierRank::O3Baseline;
+    let final_body = |r: &FnRecord<'_>| r.verdict.rank.is_baseline_o3();
     let mut by_code: FxHashMap<u64, Vec<(Digest32, StampedFnRecord<'_>)>> = FxHashMap::default();
     for id in order.iter() {
         let Some(&(body, Some(&stamp))) = fresh.get(id) else { continue };
@@ -1740,7 +2105,8 @@ fn share_records(order: &mut Vec<Digest32>, model: &IndexModel, fresh: &Fresh<'_
         for (id, record) in records {
             let body = record.body_digest(&WireSha)?;
             if !hot.contains(id) {
-                if let Some(&(_, pack, at)) = twins.iter().find(|t| t.0 == body) {
+                let lines = digest(record.body.diag.lines());
+                if let Some(&(_, pack, at, _)) = twins.iter().find(|t| t.0 == body && t.3 == lines) {
                     sharers.stored.insert(*id, (pack, at));
                     continue;
                 }
@@ -1783,17 +2149,21 @@ fn stored_twins<B: PoolReader>(inc: &Incumbent<'_, B>, catalog: &CatalogModel, k
 
 /// The records of one pack, as `file`, whose code has one of the hashes `codes`.
 fn pack_twins(entry: &PackEntry, file: &[u8], codes: &FxHashSet<u64>) -> Result<Vec<(u64, StoredTwin)>, WireError> {
-    let pack = PackStream::open(file, entry)?;
+    let pack = match PackStream::open(file, entry) {
+        // A pack of another layout has nothing to share.
+        Err(WireError::BadVersion { .. }) => return Ok(Vec::new()),
+        pack => pack?,
+    };
     let mut found = Vec::new();
     for r in pack.tables.records().filter(|r| r.kind == RecordKind::Fn) {
         let frame = pack.starts.partition_point(|&s| s <= r.stream_off) - 1;
         let at = FrameLocator { pack_id: entry.pack_id, frame_id: frame as u64, raw_offset: r.stream_off - pack.starts[frame], raw_len: r.len };
         let bytes = pack.bytes(&at)?;
         let Ok(record) = StampedFnRecord::decode_hot(bytes) else { continue };
-        if record.body.verdict.rank != relax_pool_wire::TierRank::O3Baseline { continue; }
+        if !record.body.verdict.rank.is_baseline_o3() { continue; }
         let code = code_hash(&record.body);
         if codes.contains(&code) {
-            found.push((code, (StampedFnRecord::stored_body_digest(bytes, super::pool_cert::sha)?, *entry, at)));
+            found.push((code, (StampedFnRecord::stored_body_digest(bytes, super::pool_cert::sha)?, *entry, at, digest(&pack.lines(&at, &r.id)?))));
         }
     }
     Ok(found)
@@ -1802,7 +2172,7 @@ fn pack_twins(entry: &PackEntry, file: &[u8], codes: &FxHashSet<u64>) -> Result<
 /// `base` with `batch` applied, the packs of what it adds, and what that did.
 /// With `share`, a new record alike another but for its identity is not stored again ([`share_records`]).
 fn merge_model(base: MergeBase, batch: &MergeBatch<'_>, proofs: &BatchProofs, prove: &mut Prove<'_>, goals: &PackGoals, ids: &FileIds,
-    share: Option<&mut StoredTwins<'_>>)
+    lines: &mut SameLines<'_>, share: Option<&mut StoredTwins<'_>>)
     -> Result<(IndexModel, Vec<NewPack>, MergeReport), PoolOpError> {
     goals.check()?;
     let mut report = MergeReport::default();
@@ -1843,19 +2213,25 @@ fn merge_model(base: MergeBase, batch: &MergeBatch<'_>, proofs: &BatchProofs, pr
             if old.dep_summary_digest != c.dep_summary_digest {
                 return Err(PoolOpError::Conflict { what: "function dependency summary", id: r.object_id });
             }
-            if !fresh.contains_key(&r.object_id) {
+            if fresh.contains_key(&r.object_id) || reused.contains(&r.object_id) { continue; }
+            if lines(&r, &old.locator)? {
                 reused.insert(r.object_id);
+                continue;
             }
-            continue;
         }
         // A baked image contributes only placement. The capture supplies
         // the verified body, stamp and certificate for this exact digest.
-        let locator = if let Some(&loc) = image_locations.get(&r.object_id) {
+        let kept = match image_locations.get(&r.object_id) {
+            Some(&loc) if lines(&r, &loc)? => Some(loc),
+            _ => None,
+        };
+        let locator = if let Some(loc) = kept {
             reused.insert(r.object_id);
             if image_shared.contains(&r.object_id) { model.shared.insert(r.object_id); }
             loc
         } else {
             fresh.insert(r.object_id, (&c.record, stamp));
+            model.shared.remove(&r.object_id);
             FrameLocator::default()
         };
         rows.insert(r.object_id, FunctionEntry {
@@ -2086,6 +2462,10 @@ fn merge_model(base: MergeBase, batch: &MergeBatch<'_>, proofs: &BatchProofs, pr
         Some(stored) => share_records(&mut order, &model, &fresh, stored)?,
         None => Sharers::default(),
     };
+    let mut sharers = LineSharers::new();
+    for (id, owner) in &shared.new {
+        sharers.entry(*owner).or_default().push((*id, fresh[id].0.diag.lines().to_vec()));
+    }
     let (packs, placed) = pack_in_order(&order, |id| {
         if let Some(&(record, stamp)) = fresh.get(id) {
             let body = FnRecord { object_id: *id, ..*record };
@@ -2097,8 +2477,8 @@ fn merge_model(base: MergeBase, batch: &MergeBatch<'_>, proofs: &BatchProofs, pr
             let &(_, r) = new_data.get(id).ok_or(invalid("placed record"))?;
             Ok(PackRecord::Plain(Record::Data(*r)))
         }
-    }, goals, ids, pack_workers())?;
-    drop(order);
+    }, &sharers, goals, ids, pack_workers())?;
+    drop((order, sharers));
     for f in model.functions.values_mut() {
         if fresh.contains_key(&f.object_id) {
             f.locator = match shared.stored.get(&f.object_id) {
@@ -2288,7 +2668,7 @@ fn merge_pages<B: PoolReader>(inc: Option<&Incumbent<'_, B>>, mut catalog: Catal
             _ => Ok(FxHashMap::default()),
         };
         let share: Option<&mut StoredTwins<'_>> = if installs && share != Share::None { Some(&mut stored) } else { None };
-        let (model, new, did) = merge_model(prior, &own, &proofs, prove, goals, ids, share)?;
+        let (model, new, did) = merge_model(prior, &own, &proofs, prove, goals, ids, &mut stored_lines(inc, catalog.packs.keys().copied().collect(), cancel), share)?;
         report.add(did);
         packs.extend(new);
         pages.push(PageEdit { model, store: None, replaces, written: None });
@@ -2501,7 +2881,8 @@ pub fn plan_merge<B: PoolReader + PoolStager>(backend: &B, inc: Option<&Incumben
         let Some(i) = inc else { return Ok(merge_generation(None, batch, prove, goals, ids)?.into()); };
         let mut prior = MergeBase::decode(i.whole()?, &batch.apps, false)?;
         prior.legacy_initializers(&batch.data, inc, &[], cancel)?;
-        return Ok(merge_whole(Some(i.selector), prior, batch, prove, goals, ids)?.into());
+        let mut lines = stored_lines(Some(i), prior.model.packs.keys().copied().collect(), cancel);
+        return Ok(merge_whole(Some(i.selector), prior, batch, prove, goals, ids, &mut lines)?.into());
     }
     Ok(plan_pages(inc, batch, prove, goals, ids, share, cancel)?.into())
 }
@@ -2519,7 +2900,7 @@ fn plan_pages<B: PoolReader>(inc: Option<&Incumbent<'_, B>>, batch: &MergeBatch<
 /// per physical family. Its new packs are claimed and its adopted packs
 /// are generation-pinned. No displaced app-private row can win here.
 pub(super) fn plan_install<B: PoolReader>(inc: Option<&Incumbent<'_, B>>, batch: &MergeBatch<'_>,
-    placed: &super::pool_stream::Placements, projected: bool, goals: &PackGoals, ids: &FileIds, cancel: &dyn Cancel) -> Result<Plan, PoolOpError> {
+    placed: &super::pool_stream::Placements, mut built: Option<PreparedData>, projected: bool, goals: &PackGoals, ids: &FileIds, cancel: &dyn Cancel) -> Result<Plan, PoolOpError> {
     let [AppChange::Install { recipe, bindings }] = batch.apps.as_slice() else { return Err(invalid("streamed install").into()) };
     if !batch.functions.is_empty() || placed.bodies.is_empty() || placed.seal != Some(recipe.seal) {
         return Err(invalid("incomplete pack stream").into());
@@ -2567,45 +2948,54 @@ pub(super) fn plan_install<B: PoolReader>(inc: Option<&Incumbent<'_, B>>, batch:
     super::pool_io::check_cancel(cancel)?;
     let (slots, (functions, functions_ms), (packs, files, data_ms)) = crate::pool::scope(|scope| {
         let data = scope.spawn(|| {
-            let mut files = FxHashSet::default();
-            let mut fresh = Vec::with_capacity(batch.data.len());
-            let mut rows = Vec::with_capacity(batch.data.len());
-            for c in &batch.data {
+            let (packs, locations) = match &mut built {
+                Some(p) if p.records.len() != batch.data.len() => return Err(invalid("prepared initializers").into()),
+                Some(p) => std::mem::take(&mut p.packs),
+                None => {
+                    let fresh: Vec<_> = batch.data.iter().map(|c| c.record).filter(|d| !placed.data.contains_key(&d.data_id)).map(Record::Data).collect();
+                    build_packs(&fresh, goals, ids)?
+                }
+            };
+            let rows = map_data(&batch.data, |i, c| {
                 let d = &c.record;
                 let id = d.data_id;
                 let mut row = DataEntry { data_id: id, locator: FrameLocator::default(), size: d.size,
                     align: u64::from(d.align), kind: index_data_kind(d.kind, c.static_item)? };
-                if let Some(&(old, digest)) = placed.data.get(&id) {
-                    row.locator = old.locator;
-                    if old != row || d.digest(&WireSha)? != digest { return Err(PoolOpError::Conflict { what: "adopted initializer", id }); }
-                    files.insert(row.locator.pack_id);
-                    report.records_reused += 1;
-                } else {
-                    fresh.push(Record::Data(*d));
-                }
-                rows.push((id, row));
+                let prepared = built.as_ref().map(|p| p.checked_digest(i, c)).transpose()?;
+                let Some(&(old, digest)) = placed.data.get(&id) else {
+                    row.locator = *locations.get(&id).ok_or(invalid("missing packed data"))?;
+                    return Ok((row, false));
+                };
+                row.locator = old.locator;
+                let actual = match prepared { Some(actual) => actual, None => d.digest(&WireSha)? };
+                if old != row || actual != digest { return Err(PoolOpError::Conflict { what: "adopted initializer", id }); }
+                Ok((row, true))
+            })?;
+            let mut files = FxHashSet::default();
+            let mut reused = 0;
+            for (row, _) in rows.iter().filter(|(_, adopted)| *adopted) {
+                files.insert(row.locator.pack_id);
+                reused += 1;
             }
-            // Fill the dense rows before bulk-loading the ordered table.
+            report.records_reused += reused;
+            if rows.len() as u64 - reused != locations.len() as u64 { return Err(invalid("unknown packed data").into()); }
             // Most installations arrive already sorted by initializer id.
-            let (packs, mut locations) = build_packs(&fresh, goals, ids)?;
-            for (id, row) in &mut rows {
-                if let Some(loc) = locations.remove(id) { row.locator = loc; }
-            }
-            if !locations.is_empty() { return Err(invalid("unknown packed data").into()); }
-            model.data = rows.into_iter().collect();
+            model.data = rows.into_iter().map(|(row, _)| (row.data_id, row)).collect();
             if model.data.len() != batch.data.len() { return Err(invalid("duplicate staged data").into()); }
-            if recipe.data_ids().any(|id| !model.data.contains_key(&id)) { return Err(invalid("missing staged initializer").into()); }
+            let named: Vec<_> = recipe.data_ids().collect();
+            map_data(&named, |_, id| if model.data.contains_key(id) { Ok(()) } else { Err(invalid("missing staged initializer")) })?;
             Ok::<_, PoolOpError>((packs, files, start.elapsed().as_millis()))
         });
         let functions = scope.spawn(|| {
-            let mut files = FxHashSet::default();
+            let files = map_chunks(&placed.bodies, |part| {
+                Ok::<_, WireError>(part.iter().map(|(_, body)| body.entry.locator.pack_id).collect::<FxHashSet<_>>())
+            })?;
+            for id in files.into_iter().flatten() { keep(id)?; }
             // A projected page carries its function directory in FastColdIndex.
             // Only a retry using the ordinary columns needs the ordered map.
             let mut winners = Vec::with_capacity(if projected { 0 } else { placed.bodies.len() });
-            for (_, body) in &placed.bodies {
+            for (_, body) in placed.bodies.iter().filter(|_| !projected) {
                 let f = &body.entry;
-                if files.insert(f.locator.pack_id) { keep(f.locator.pack_id)?; }
-                if projected { continue; }
                 let prefix = u64::from_be_bytes(f.fn_code_key.0[..8].try_into().unwrap());
                 winners.push((prefix, f));
             }
@@ -2907,6 +3297,36 @@ pub(crate) mod tests {
 
     pub(crate) fn small_goals() -> PackGoals {
         PackGoals { frame_raw: 4096, pack_raw: 64 << 10, dict: None }
+    }
+
+    #[test]
+    fn prepared_initializers_bind_fresh_and_adopted_contents() {
+        use crate::cache::pool_data::{CheckedData, DataMeta, Owner, Provenance};
+        let rows = [1, 2].map(|n| {
+            let mut bytes = Vec::new();
+            data_record(d(n), StorageKind::Data, &[41]).encode(&mut bytes).unwrap();
+            (bytes, true)
+        });
+        let (checked, digests): (Vec<_>, Vec<_>) = rows.iter().enumerate().map(|(i, (bytes, _))| {
+            let data_id = d(i as u32 + 1);
+            let meta = DataMeta { data_id, owner: Owner::Static, name: None, layout: d(3),
+                provenance: Provenance::Bytes, initialized: vec![0..1], vtable: None };
+            let (record, digest) = CheckedData::for_publication(bytes, meta).unwrap();
+            (record, (data_id, digest))
+        }).unzip();
+        let mut placed = crate::cache::pool_stream::Placements::default();
+        let adopted = DataEntry { data_id: d(2), locator: FrameLocator::default(), size: 1, align: 1, kind: DataKind::Static };
+        placed.data.insert(adopted.data_id, (adopted, digests[1].1));
+        let prepared = PreparedData::new(&rows, &checked, digests, &placed, &small_goals()).unwrap();
+        assert_eq!(prepared.packs.1.len(), 1);
+        assert!(prepared.packs.1.contains_key(&d(1)));
+        for (i, c) in decode_data(&rows).unwrap().into_iter().enumerate() {
+            assert_eq!(prepared.checked_digest(i, &c), c.record.digest(&WireSha));
+            let changed = DataCandidate { record: DataRecord { init: &[42], ..c.record }, ..c };
+            assert_eq!(prepared.checked_digest(i, &changed), Err(invalid("prepared initializer")));
+            assert!(prepared.checked_digest(i, &DataCandidate { static_item: false, ..c }).is_err());
+            assert!(prepared.checked_digest(1 - i, &c).is_err());
+        }
     }
 
     pub(crate) fn committed<B: PoolReader + PoolStager>(p: Published<B>) -> (SelectorV2, MergeReport) {
@@ -3490,7 +3910,7 @@ pub(crate) mod tests {
         session.options.tyck_ahead = false;
         let mut linked = pool_link::link(&pool, &PoolLinkRequest { session: &Arc::new(session), seal, source,
             current: Arc::new(std::sync::RwLock::new(source)), dispatch_abi: d(3), routes_allocator: false, host: &PoolHost::default(),
-            facts: &facts, callbacks: &[], workers: 1, cancel: &NeverCancel }).unwrap();
+            facts: &facts, callbacks: &[], workers: 1, cancel: &NeverCancel, slabs: None }).unwrap();
         linked.unit.retired = true;
         let bridge = linked.unit.hydrate.pool_bridge().unwrap();
         assert_eq!(bridge.installed(linked.main).unwrap().object.entry().unwrap().object_id, stamped.body.object_id);
@@ -3811,6 +4231,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn slab_packs_authenticate_the_head_and_every_frame() {
+        let data = [1; 2000];
+        let records = [Record::Data(data_record(d(72), StorageKind::Rodata, &data)),
+            Record::Data(data_record(d(73), StorageKind::Rodata, &data))];
+        let goals = PackGoals { frame_raw: 1024, ..small_goals() };
+        let (packs, _) = build_packs(&records, &goals, &FileIds::seeded(83)).unwrap();
+        let pack = &packs[0];
+        let proof = pack.block_entry().unwrap();
+        let files = [(pack.bytes.as_slice(), pack.entry, Some(proof.head_sha256)), (&pack.bytes, pack.entry, None)];
+        let streams = PackStream::open_code_only(&files, 4).unwrap();
+        let whole = PackStream::open(&pack.bytes, &pack.entry).unwrap();
+        assert!(whole.tables.frame_count() > 1);
+        for stream in streams { assert_eq!(stream.stream, whole.stream); }
+        let fails = |bytes: &[u8], head| PackStream::open_code_only(&[(bytes, pack.entry, head)], 2).is_err();
+        assert!(fails(&pack.bytes, Some(d(11))));
+        assert!(fails(&pack.bytes[1..], Some(proof.head_sha256)));
+        let mut bad = pack.bytes.clone();
+        bad[PackLayout::HEAD_LEN] ^= 1;
+        assert!(fails(&bad, Some(proof.head_sha256)));
+        for f in whole.tables.frames() {
+            let mut bad = pack.bytes.clone();
+            bad[f.stored_off as usize] ^= 1;
+            assert!(fails(&bad, Some(proof.head_sha256)));
+            assert!(fails(&bad, None));
+        }
+    }
+
+    #[test]
     fn detached_records_read_only_the_requested_frame_and_reject_damage() {
         let bytes = code(30, 2000);
         let f = fn_record(&bytes, family(1), shared_cert(1, 1), verdict(TierRank::O1));
@@ -3963,14 +4411,71 @@ pub(crate) mod tests {
         }
     }
 
+    /// Functions of equal baseline O3 bodies keep one stored record. Each reads it back as its own,
+    /// with its own line table, and no other identity passes.
+    #[test]
+    fn streamed_twins_share_one_record_and_keep_their_identities_and_lines() {
+        use relax_pool_wire::{lines::FunctionLines, v3::{LineRow, Lines}};
+        let stamp = body_feature_stamp(TargetArch::X86_64, 0).unwrap();
+        let line_table = |file: &'static str| {
+            let row = LineRow { pc: 0, site: 0, file: 0, line: 7, column: 8 };
+            FunctionLines { strings: vec![file.into()], lines: Lines { sites: Vec::new(), rows: vec![row] } }.encode(TargetArch::X86_64, 512).unwrap()
+        };
+        use relax_pool_wire::record::{DiagEntry, DiagKind};
+        let tail = [DiagEntry { kind: DiagKind::Note, bytes: b"kept" }];
+        let tables = [line_table("a.rs"), line_table("b.rs"), Vec::new()];
+        let codes = [[1u8; 512], [2; 512]];
+        // Two O3 bodies in three functions each, and one O1 body in three.
+        let records: Vec<_> = (0..9u32).map(|i| {
+            let rank = if i < 6 { TierRank::O3Baseline } else { TierRank::O1 };
+            let mut r = StampedFnRecord { body: fn_record(&codes[(i % 2) as usize], family(i), shared_cert(i, 1), verdict(rank)), stamp };
+            if i % 2 == 1 { r.body.diag = DiagTail::new(&tail); }
+            r.body.diag = r.body.diag.with_lines(&tables[(i % 3) as usize]);
+            r.body.object_id = r.digest(&WireSha).unwrap();
+            r
+        }).collect();
+        let bytes: Vec<_> = records.iter().map(|r| { let mut out = Vec::new(); r.encode(&mut out).unwrap(); out }).collect();
+        let encoded: Vec<_> = bytes.iter().map(|b| EncodedFunction::decode(b).unwrap()).collect();
+        let (packs, placed) = pack_stream(&encoded, &PackGoals::store(), &FileIds::seeded(72)).unwrap();
+        let [pack] = &packs[..] else { panic!("{} packs", packs.len()) };
+        assert_eq!((pack.records, placed.len()), (5, 9));
+        let at = |i: usize| placed[&records[i].body.object_id];
+        for i in 0..6 { assert_eq!(at(i), at(i % 2)); }
+        assert_ne!(at(6), at(8));
+        let stream = PackStream::open(&pack.bytes, &pack.entry).unwrap();
+        let file = pack.bytes.clone();
+        let reader = DetachedPack::open(pack.block_entry().unwrap(), Box::new(move |_, off, out| {
+            out.copy_from_slice(&file[off as usize..][..out.len()]);
+            Ok(())
+        }), &NeverCancel).unwrap();
+        for (i, r) in records.iter().enumerate() {
+            let body = &r.body;
+            let entry = FunctionEntry { fn_code_key: body.fn_code_key, cert_digest: body.cert_digest, object_id: body.object_id, locator: at(i),
+                dep_summary_digest: d(1), cert_locator: None, verdict: body.verdict };
+            assert_eq!(encoded[i].body_digest(super::super::pool_cert::sha).unwrap(), r.body_digest(&WireSha).unwrap());
+            assert_eq!(encoded[i].stored_len().unwrap(), r.without_lines().encoded_len().unwrap());
+            assert_eq!(stream.whole_function(&entry).unwrap(), bytes[i], "function {i}");
+            let raw = reader.bytes(&at(i), body.object_id, RecordKind::Fn, &NeverCancel).unwrap();
+            let mut stored = Vec::new();
+            records[if i < 6 { i % 2 } else { i }].without_lines().encode(&mut stored).unwrap();
+            assert_eq!(raw, stored);
+            let read = |id, family, cert| StampedFnRecord::decode_as(&raw, id, family, cert, super::super::pool_cert::sha);
+            assert_eq!(read(body.object_id, body.fn_code_key, body.cert_digest).unwrap(), r.without_lines());
+            let other = &records[(i + 2) % 9].body;
+            assert!(read(other.object_id, body.fn_code_key, body.cert_digest).is_err());
+            assert!(read(body.object_id, other.fn_code_key, body.cert_digest).is_err());
+            assert!(read(body.object_id, body.fn_code_key, other.cert_digest).is_err());
+        }
+    }
+
     #[test]
     fn streamed_records_preserve_packs_and_validate_the_entire_wire_image() {
         use relax_pool_wire::record::{DiagEntry, DiagKind, RecordHeader};
         let tail = [DiagEntry { kind: DiagKind::Name, bytes: b"example" }];
         let stamp = body_feature_stamp(TargetArch::X86_64, 0).unwrap();
-        let code = [3u8; 512];
-        let records = (0..12).map(|i| {
-            let mut r = StampedFnRecord { body: fn_record(&code, family(i), shared_cert(i, 1),
+        let codes: Vec<_> = (0..12u8).map(|i| [i; 512]).collect();
+        let records = codes.iter().zip(0..).map(|(code, i)| {
+            let mut r = StampedFnRecord { body: fn_record(code, family(i), shared_cert(i, 1),
                 verdict(TierRank::O3Baseline)), stamp };
             r.body.diag = DiagTail::new(&tail);
             r.body.object_id = r.digest(&WireSha).unwrap();
@@ -4010,7 +4515,7 @@ pub(crate) mod tests {
         let goals = PackGoals { frame_raw: 2 * len, pack_raw: 3 * len, dict: Some(code(11, 64)) };
         let run = |width| {
             let ids = FileIds::seeded(7);
-            let packed = pack_in_order(&records, |&r| Ok(r.into()), &goals, &ids, width).unwrap();
+            let packed = pack_in_order(&records, |&r| Ok(r.into()), &LineSharers::new(), &goals, &ids, width).unwrap();
             (packed, ids.next())
         };
         let expected = run(1);
@@ -4025,12 +4530,12 @@ pub(crate) mod tests {
         assert_eq!(placed[&records[2].id()].frame_id, 1);
         assert_eq!(placed[&records[11].id()].pack_id, packs[4].entry.pack_id);
         records.push(records[0]);
-        assert_eq!(pack_in_order(&records, |&r| Ok(r.into()), &goals, &ids, 4).unwrap_err(),
+        assert_eq!(pack_in_order(&records, |&r| Ok(r.into()), &LineSharers::new(), &goals, &ids, 4).unwrap_err(),
             PoolOpError::Conflict { what: "packed record", id: records[0].id() });
         // The second pack has valid lengths but fails inside its encoder.
         let Record::Data(bad) = &mut records[3] else { unreachable!() };
         bad.align = 3;
-        assert_eq!(pack_in_order(&records[..6], |&r| Ok(r.into()), &goals, &ids, 2).unwrap_err(),
+        assert_eq!(pack_in_order(&records[..6], |&r| Ok(r.into()), &LineSharers::new(), &goals, &ids, 2).unwrap_err(),
             PoolOpError::Wire(invalid("data align")));
     }
 

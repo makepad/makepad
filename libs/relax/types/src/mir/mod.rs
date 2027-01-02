@@ -1,6 +1,7 @@
 //! Shared body IR, following rustc_middle/src/mir/mod.rs:206 (Body).
 //! M0 defines the representation only; producers and consumers migrate in later steps.
 
+mod arena;
 pub mod dataflow;
 pub(crate) mod dominators;
 pub mod drop_flag_effects;
@@ -14,6 +15,7 @@ pub mod pretty;
 pub mod syntax;
 pub mod validate;
 pub mod visit;
+pub use arena::*;
 pub use syntax::*;
 pub use place_ty::PlaceTy;
 pub use place_table::{OwnedPlace, Place, ProjId, ProjTable, PROJ_HAS_DEREF, PROJ_HAS_INDEX, PROJ_HAS_TY};
@@ -635,7 +637,7 @@ pub enum UserTypeProjectionElem {
     Subtype,
 }
 /// rustc_middle/src/mir/mod.rs:1563. `base` indexes `Body::user_type_annotations`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserTypeProjection {
     pub base: UserTypeAnnotationIndex,
     pub projection: Vec<UserTypeProjectionElem>,
@@ -727,9 +729,10 @@ pub struct Body {
     pub spread_arg: Option<Local>,
     pub promoted: Vec<Body>,
     pub coroutine: Option<CoroutineInfo>,
-    /// The projections of every `Place` in this body (promoted bodies own their own).
-    pub projs: ProjTable,
+    /// The nodes and projections the blocks name by id (promoted bodies own their own).
+    pub arena: MirArena,
 }
+const _: () = assert!(std::mem::size_of::<Body>() <= 504);
 
 /// rustc_middle/src/mir/mod.rs:1319. An unfinished builder block may lack a terminator;
 /// validation requires all blocks to be finished.

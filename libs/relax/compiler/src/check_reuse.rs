@@ -164,6 +164,16 @@ impl Table {
     }
 }
 
+/// What of the file at `path` no name shows (`tag`: which part, `hash`: its content), as a node
+/// every crate that can see the file rests on.
+fn always_node(tag: &str, path: &str, hash: u128) -> CheckNode {
+    let mut h = Sip128::new();
+    h.str(tag);
+    h.str(&crate::dirs::anchored(path));
+    h.u128(hash);
+    CheckNode { piece: h.finish128(), keys: Vec::new(), names: Vec::new(), wide: Vec::new(), named_head: true, trait_def: false, always: true, coarse: false }
+}
+
 /// How a constant of one crate can read its own position (items.rs `places_crates` makes it;
 /// `check_extra` and check_bodies.rs ask it). `line!()` and `column!()` expand to their value's
 /// text, which the interface and the body hashes hold. Beyond them a constant reads its line and
@@ -503,11 +513,12 @@ pub(crate) struct Reuse {
 /// (`RELAX_RUN_OWNER`: a build farm's job or lease, which names it in the build-script claims it
 /// holds), the `check -p` command it is one package's check of (`RELAX_CHECK_GROUP`: that
 /// command's pid, its pass: store.rs), and whether a check server answers it and how long one
-/// waits (serve_rpc.rs: `RELAX_AUTO_SERVE`, `RELAX_NO_SERVE`, `RELAX_SERVE_IDLE_MIN`). So a store
+/// waits (serve_rpc.rs: `RELAX_AUTO_SERVE`, `RELAX_NO_SERVE`, `RELAX_SERVE_IDLE_MIN`), and whether
+/// it says what it cost (`RELAX_CHECK_REMARKS`). So a store
 /// one lease filled, on any number of cores, serves the next, and one `check -p` serves the next.
 /// Only the variables named here leave the keys: any other `RELAX_*` one, one the keys do not know
 /// among them, checks again (a cold check is safe, a stale verdict is not).
-pub(crate) const RUN_RESOURCE_VARS: [&str; 6] = ["RELAX_JOBS", "RELAX_RUN_OWNER", "RELAX_CHECK_GROUP", "RELAX_AUTO_SERVE", "RELAX_NO_SERVE", "RELAX_SERVE_IDLE_MIN"];
+pub(crate) const RUN_RESOURCE_VARS: [&str; 7] = ["RELAX_JOBS", "RELAX_RUN_OWNER", "RELAX_CHECK_GROUP", "RELAX_AUTO_SERVE", "RELAX_NO_SERVE", "RELAX_SERVE_IDLE_MIN", "RELAX_CHECK_REMARKS"];
 
 pub(crate) fn env_key(prog: &Program) -> u128 {
     session_env_key(&prog.session)
@@ -1377,11 +1388,7 @@ impl Reuse {
                     }
                     None => ("check-skipped-file", f.iface),
                 };
-                let mut h = Sip128::new();
-                h.str(tag);
-                h.str(&crate::dirs::anchored(&f.path));
-                h.u128(hash);
-                v.push(CheckNode { piece: h.finish128(), keys: Vec::new(), names: Vec::new(), wide: Vec::new(), named_head: true, trait_def: false, always: true, coarse: false });
+                v.push(always_node(tag, &f.path, hash));
             }
             (c, v)
         }).collect()
@@ -1872,6 +1879,10 @@ struct Dirty {
     /// is checked again
     coarse: Vec<bool>,
     names: crate::fxhash::HashSet<u64>,
+    /// by crate: it owns a dirty node
+    owns: Vec<bool>,
+    /// the traits whose impls for unnamed types are dirty, by name
+    traits: crate::fxhash::HashSet<u64>,
 }
 
 /// The nodes that differ between two tables' sorted nodes: a piece the other lacks, or holds a
@@ -1897,6 +1908,11 @@ fn changed_nodes<'a>(old: &'a [TNode], new: &'a [TNode], mut f: impl FnMut(&'a T
 }
 
 impl Dirty {
+    /// Nothing dirty in a program of `n` crates.
+    fn none(n: usize) -> Dirty {
+        Dirty { unknown: HashSet::new(), coarse: vec![false; n], names: Default::default(), owns: vec![false; n], traits: Default::default() }
+    }
+
     /// Whether a verdict of a crate whose dependency closure is `closure` and whose text writes
     /// `names` rests on anything dirty.
     fn reaches(&self, closure: &[u32], names: &[u64]) -> bool {
@@ -1906,13 +1922,13 @@ impl Dirty {
     /// Node `keys`, `wide` and `named_head` dirty: the names it is found under, and for an impl
     /// that applies to types its self type does not name (a blanket impl, one for a primitive, a
     /// reference or an alias) its trait's name, its items' names, its trait's arguments' names
-    /// and (`traits`: the trait definitions of those trait names are dirty) the trait's items'.
-    fn mark(&mut self, keys: &[u64], wide: &[u64], named_head: bool, aliases: &HashSet<u64>, traits: &mut crate::fxhash::HashSet<u64>) -> bool {
+    /// and (`Dirty::traits`: the trait definitions of those trait names are dirty) the trait's items'.
+    fn mark(&mut self, keys: &[u64], wide: &[u64], named_head: bool, aliases: &HashSet<u64>) -> bool {
         let mut grew = false;
         for &m in keys { grew |= self.names.insert(m); }
         if !wide.is_empty() && (!named_head || keys.iter().any(|k| aliases.contains(k))) {
             for &m in wide { grew |= self.names.insert(m); }
-            grew |= traits.insert(wide[0]);
+            grew |= self.traits.insert(wide[0]);
         }
         grew
     }
@@ -1957,7 +1973,7 @@ impl Dirty {
     fn of(prog: &Program, r: &mut Reuse, store: &crate::store::Store, pairs: &[(u32, u128)], walk: &[u32], trace: bool) -> Dirty {
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
-        let mut d = Dirty { unknown: HashSet::new(), coarse: vec![false; n], names: Default::default() };
+        let mut d = Dirty::none(n);
         let user = crate::cache::user_names(prog);
         let mut pairs = pairs.to_vec();
         pairs.sort_unstable();
@@ -1969,67 +1985,326 @@ impl Dirty {
             r.tables[c as usize] = Some(Table::of(r.heads[c as usize], &v));
             now[c as usize] = Some(v);
         }
-        // the crates owning a dirty node; the traits whose impls for unnamed types are dirty
-        let mut owns = vec![false; n];
-        let mut traits: crate::fxhash::HashSet<u64> = Default::default();
         let mut changed_n = 0usize;
         for &(c, was) in &pairs {
             let old = match store.get_checked(table_key(r.idents[c as usize], was)) { Some((KIND_TABLE, p)) => decode_table(p), _ => None };
             let (Some(old), Some(new)) = (old, r.tables[c as usize].as_ref()) else { d.unknown.insert((c, was)); continue };
-            if old.head != new.head { d.coarse[c as usize] = true; owns[c as usize] = true; continue; }
-            let mut seen: Vec<&TNode> = Vec::new();
-            changed_nodes(&old.nodes, &new.nodes, |x| seen.push(x));
-            changed_n += seen.len();
-            for x in seen {
-                owns[c as usize] = true;
-                if x.flags & NODE_ALWAYS != 0 { d.coarse[c as usize] = true; }
-                d.mark(&x.keys, &x.wide, x.flags & NODE_NAMED_HEAD != 0, &user.aliases, &mut traits);
-            }
+            changed_n += d.seed(c, &old, new, &user.aliases);
         }
         let seeds = d.names.len();
         let mut passes = 0;
-        if owns.iter().any(|o| *o) {
-            // every node of every crate with an interface that names a dirty name is dirty, and so
-            // are the names it is found under: whichever crate's (a check of a crate that sees
-            // both finds an impl of one for a type the other names), to a fixpoint
+        if d.owns.iter().any(|o| *o) {
             let rest: Vec<u32> = (0..n as u32).filter(|&c| (r.ifaces[c as usize] != 0 || walk.contains(&c)) && now[c as usize].is_none()).collect();
             for (c, v) in r.nodes_now(prog, &rest, &user) {
                 if !r.table_stored[c as usize] { r.tables[c as usize] = Some(Table::of(r.heads[c as usize], &v)); }
                 now[c as usize] = Some(v);
             }
-            let mut done: Vec<Vec<bool>> = now.iter().map(|v| vec![false; v.as_ref().map_or(0, Vec::len)]).collect();
-            let mut closures: HashMap<usize, Vec<u32>> = HashMap::new();
-            let mut imported: crate::fxhash::HashSet<u64> = Default::default();
-            loop {
-                passes += 1;
-                let mut grew = false;
-                for c in 0..n {
-                    let Some(v) = &now[c] else { continue };
-                    // (a node invoking a macro it has no expansion of: dirty when a crate it can
-                    // see owns a dirty node)
-                    let mut sees: Option<bool> = None;
-                    for (k, x) in v.iter().enumerate() {
-                        if done[c][k] { continue; }
-                        let hit = x.names.iter().any(|m| d.names.contains(m))
-                            || (x.trait_def && x.keys.iter().any(|m| traits.contains(m)))
-                            || (x.coarse && *sees.get_or_insert_with(|| owns[c] || closures.entry(c).or_insert_with(|| crate::check::dependency_closure(prog, c as u32)).iter().any(|&e| owns[e as usize])));
-                        if !hit { continue; }
-                        done[c][k] = true;
-                        if !owns[c] { owns[c] = true; grew = true; }
-                        if x.always && x.coarse { d.coarse[c] = true; }
-                        grew |= d.mark(&x.keys, &x.wide, x.named_head, &user.aliases, &mut traits);
-                    }
-                }
-                if !grew && !d.trait_imports(prog, &mut imported) { break; }
-            }
+            passes = d.spread(prog, &now, &user.aliases);
         }
         if trace || prog.session.options.verbose {
             let nodes: usize = now.iter().flatten().map(Vec::len).sum();
-            let coarse: Vec<&str> = (0..n).filter(|&c| d.coarse[c]).map(|c| prog.syms.str(prog.crates[c].name)).collect();
-            eprintln!("relax check: changed interfaces: {} ({} unknown), {} changed nodes, {} seed names, {} dirty names after {} passes over {} nodes, coarse {:?}, {:.1} ms",
-                pairs.len(), d.unknown.len(), changed_n, seeds, d.names.len(), passes, nodes, coarse, t0.elapsed().as_secs_f64() * 1e3);
+            d.report(prog, (pairs.len(), changed_n, seeds, passes, nodes), t0);
         }
         d
+    }
+
+    /// Marks what differs between crate `c`'s tables `old` and `new`: how many nodes.
+    fn seed(&mut self, c: u32, old: &Table, new: &Table, aliases: &HashSet<u64>) -> usize {
+        let c = c as usize;
+        if old.head != new.head { self.coarse[c] = true; self.owns[c] = true; return 0; }
+        let mut seen: Vec<&TNode> = Vec::new();
+        changed_nodes(&old.nodes, &new.nodes, |x| seen.push(x));
+        for x in &seen {
+            self.owns[c] = true;
+            if x.flags & NODE_ALWAYS != 0 { self.coarse[c] = true; }
+            self.mark(&x.keys, &x.wide, x.flags & NODE_NAMED_HEAD != 0, aliases);
+        }
+        seen.len()
+    }
+
+    /// Every node of every crate with an interface (`now`, by crate) that names a dirty name is
+    /// dirty, and so are the names it is found under: whichever crate's (a check of a crate that
+    /// sees both finds an impl of one for a type the other names), to a fixpoint. The passes.
+    fn spread<N: AsRef<[CheckNode]>>(&mut self, prog: &Program, now: &[Option<N>], aliases: &HashSet<u64>) -> usize {
+        let mut done: Vec<Vec<bool>> = now.iter().map(|v| vec![false; v.as_ref().map_or(0, |v| v.as_ref().len())]).collect();
+        let mut closures: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut imported: crate::fxhash::HashSet<u64> = Default::default();
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let mut grew = false;
+            for c in 0..now.len() {
+                let Some(v) = &now[c] else { continue };
+                // (a node invoking a macro it has no expansion of: dirty when a crate it can
+                // see owns a dirty node)
+                let mut sees: Option<bool> = None;
+                for (k, x) in v.as_ref().iter().enumerate() {
+                    if done[c][k] { continue; }
+                    let hit = x.names.iter().any(|m| self.names.contains(m))
+                        || (x.trait_def && x.keys.iter().any(|m| self.traits.contains(m)))
+                        || (x.coarse && *sees.get_or_insert_with(|| self.owns[c] || closures.entry(c).or_insert_with(|| crate::check::dependency_closure(prog, c as u32)).iter().any(|&e| self.owns[e as usize])));
+                    if !hit { continue; }
+                    done[c][k] = true;
+                    if !self.owns[c] { self.owns[c] = true; grew = true; }
+                    if x.always && x.coarse { self.coarse[c] = true; }
+                    grew |= self.mark(&x.keys, &x.wide, x.named_head, aliases);
+                }
+            }
+            if !grew && !self.trait_imports(prog, &mut imported) { return passes; }
+        }
+    }
+
+    /// The trace line of a comparison: (interfaces, changed nodes, seed names, passes, nodes).
+    fn report(&self, prog: &Program, (pairs, changed, seeds, passes, nodes): (usize, usize, usize, usize, usize), since: std::time::Instant) {
+        let coarse: Vec<&str> = (0..self.coarse.len()).filter(|&c| self.coarse[c]).map(|c| prog.syms.str(prog.crates[c].name)).collect();
+        eprintln!("relax check: changed interfaces: {} ({} unknown), {} changed nodes, {} seed names, {} dirty names after {} passes over {} nodes, coarse {:?}, {:.1} ms",
+            pairs, self.unknown.len(), changed, seeds, self.names.len(), passes, nodes, coarse, since.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// A resident session's interfaces by node (serve.rs): what an interface edit compares before and
+/// after its crates are collected again, by the rules a stored verdict is compared by (`Dirty`).
+#[derive(Default)]
+pub(crate) struct ResidentIfaces {
+    /// How a constant of each crate can read its place (None: an edit since).
+    places: Option<Vec<CratePlaces>>,
+    /// Each crate's nodes, and the names its text writes, until an edit of it (`forget`).
+    nodes: HashMap<u32, Arc<[CheckNode]>>,
+    names: HashMap<u32, Arc<[u64]>>,
+    /// The macros `nodes` were made under: a quiet macro's name decides which are coarse.
+    macros: HashSet<u64>,
+    /// The item macro fragments a recollection expanded again: no current file's.
+    dead: HashSet<usize>,
+}
+
+/// The interfaces of the crates an edit collects again, as the verdicts kept so far saw them.
+pub(crate) struct IfacesBefore {
+    places: Vec<CratePlaces>,
+    tables: Vec<(u32, Table)>,
+    macros: HashSet<u64>,
+}
+
+/// Whether `d` is an inherent impl.
+pub(crate) fn inherent_impl(prog: &Program, d: DefId) -> bool {
+    if d == crate::program::NO_DEF { return false; }
+    let def = prog.def(d);
+    if def.kind != DefKind::Impl { return false; }
+    let ast = &prog.files[def.file as usize].ast;
+    ast.as_impl(&ast.item(def.item).kind).is_some_and(|i| i.trait_.is_none())
+}
+
+/// What an edit of an item's interface would check again (`ResidentIfaces::widest`).
+pub(crate) struct Radius {
+    pub(crate) def: DefId,
+    /// how many items of the crate have its name (`def`: the first)
+    pub(crate) items: usize,
+    /// the bodies that name it
+    pub(crate) dependents: usize,
+    /// the bodies checked again: those, the ones that name what rests on it, and of the crates
+    /// that write such a name the ones no edit below leaves standing
+    pub(crate) rechecked: usize,
+}
+
+/// The widest items, of how many bodies, and how many of those stand after no interface edit that
+/// a name of their crate's text shows (their macros or initializers read what no name of theirs does).
+pub(crate) struct Widest { pub(crate) rows: Vec<Radius>, pub(crate) bodies: usize, pub(crate) always: usize }
+
+/// What an interface edit left dirty, for the verdicts of a resident session.
+pub(crate) struct ResidentDirty { dirty: Dirty }
+
+impl ResidentDirty {
+    /// Whether no name can show what of the edit crate `c`'s check saw: nothing of it stands.
+    pub(crate) fn coarse(&self, prog: &Program, c: u32) -> bool {
+        self.dirty.coarse[c as usize] || self.dirty.reaches(&crate::check::dependency_closure(prog, c), &[])
+    }
+
+    /// Whether one of `names` is dirty.
+    pub(crate) fn writes(&self, names: &[u64]) -> bool { self.dirty.reaches(&[], names) }
+}
+
+impl ResidentIfaces {
+    /// Crate `c`'s text changed.
+    pub(crate) fn forget(&mut self, c: u32) {
+        self.nodes.remove(&c);
+        self.names.remove(&c);
+        self.places = None;
+    }
+
+    fn files(&self, prog: &Program, c: u32) -> Vec<usize> {
+        (0..prog.files.len()).filter(|&f| prog.file_crate.get(f) == Some(&c) && prog.is_current_version(f as u32) && !self.dead.contains(&f)).collect()
+    }
+
+    /// Makes the nodes of the crates of `which` that are not kept.
+    fn ensure(&mut self, prog: &Program, which: &[u32], places: &[CratePlaces], macros: &HashSet<u64>) {
+        if self.macros != *macros { self.nodes.clear(); self.macros = macros.clone(); }
+        let missing: Vec<(u32, Vec<usize>)> = which.iter().filter(|c| !self.nodes.contains_key(c)).map(|&c| (c, self.files(prog, c))).collect();
+        let want: Vec<usize> = missing.iter().flat_map(|x| x.1.iter().copied()).collect();
+        if missing.is_empty() { return; }
+        let digests = crate::cache::file_digests_of(prog, &want);
+        let mut by_file = crate::cache::check_nodes_of(prog, &want, &digests, macros);
+        let extras: HashMap<usize, u128> = want.iter().copied().zip(relax_types::lint::par_each(&want, |&f| crate::cache::check_extra(&prog.files[f], &places[prog.file_crate[f] as usize]))).collect();
+        for (c, files) in missing {
+            let mut v = Vec::new();
+            for f in files {
+                v.extend(by_file[f].take().unwrap_or_default());
+                if extras[&f] != 0 { v.push(always_node("check-file-extra", &prog.file_paths[f], extras[&f])); }
+            }
+            self.nodes.insert(c, v.into());
+        }
+    }
+
+    /// The interfaces of `crates` before an edit of them is committed.
+    pub(crate) fn before(&mut self, prog: &Program, crates: &[u32]) -> IfacesBefore {
+        let places = self.places.take().unwrap_or_else(|| crate::cache::live_places(prog));
+        let macros = crate::cache::user_names(prog).macros;
+        self.ensure(prog, crates, &places, &macros);
+        // (a crate's head is its place in the load's graph: a resident session's stays)
+        let tables = crates.iter().map(|&c| (c, Table::of(0, &self.nodes[&c]))).collect();
+        IfacesBefore { places, tables, macros }
+    }
+
+    /// `crates` were collected again: their kept nodes and names go, with the fragments their
+    /// item macros had expanded into (`files`: how many files the program had before).
+    pub(crate) fn recollected(&mut self, prog: &Program, crates: &[u32], files: usize) {
+        for &c in crates { self.forget(c); }
+        self.dead.extend(prog.front_macro_fragments.iter().copied().filter(|&f| f < files && crates.contains(&prog.file_crate[f])));
+    }
+
+    /// What the edit since `before` left dirty, once its crates are collected again (`recollected`);
+    /// `own`: the checked crates, `affected`: those that can see the edit. Err: why names do not tell
+    /// (a macro defined or gone, another reading of places, a crate whose interface does not
+    /// stand for it, a file not loaded).
+    pub(crate) fn dirty(&mut self, prog: &Program, before: &IfacesBefore, own: &[u32], affected: &[u32]) -> Result<ResidentDirty, String> {
+        let t0 = std::time::Instant::now();
+        if !prog.skipped_files.is_empty() { return Err("files not loaded".into()); }
+        let n = prog.crates.len();
+        let walked = Self::walked(prog, own);
+        if let Some(c) = Self::hidden(prog, &walked, affected) {
+            return Err(format!("the interface of {} does not stand for it", prog.syms.str(prog.crates[c as usize].name)));
+        }
+        let user = crate::cache::user_names(prog);
+        if user.macros != before.macros { return Err("the macros changed".into()); }
+        let places = crate::cache::live_places(prog);
+        if let Some(c) = (0..n).find(|&c| places.get(c) != before.places.get(c)) {
+            // (the kept nodes read the places as they were)
+            self.nodes.clear();
+            return Err(format!("the places {} reads changed", prog.syms.str(prog.crates[c].name)));
+        }
+        let which: Vec<u32> = (0..n as u32).filter(|&c| walked[c as usize]).collect();
+        self.ensure(prog, &which, &places, &user.macros);
+        self.places = Some(places);
+        let mut dirty = Dirty::none(n);
+        let mut changed = 0;
+        for (c, old) in &before.tables { changed += dirty.seed(*c, old, &Table::of(0, &self.nodes[c]), &user.aliases); }
+        let seeds = dirty.names.len();
+        let now: Vec<Option<&[CheckNode]>> = (0..n as u32).map(|c| if walked[c as usize] { self.nodes.get(&c).map(|v| &v[..]) } else { None }).collect();
+        let passes = if dirty.owns.iter().any(|o| *o) { dirty.spread(prog, &now, &user.aliases) } else { 0 };
+        if std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some() || crate::reload::reload_trace() {
+            dirty.report(prog, (before.tables.len(), changed, seeds, passes, now.iter().flatten().map(|v| v.len()).sum()), t0);
+        }
+        Ok(ResidentDirty { dirty })
+    }
+
+    /// By crate: its nodes carry an edit to the checked crates `own`.
+    fn walked(prog: &Program, own: &[u32]) -> Vec<bool> {
+        let mut walked = vec![false; prog.crates.len()];
+        for &c in own { walked[c as usize] = true; for d in crate::check::dependency_closure(prog, c) { walked[d as usize] = true; } }
+        for c in 0..walked.len() { walked[c] = walked[c] && !prog.crates[c].proc_macro && (own.contains(&(c as u32)) || interface_stands_for(prog, c as u32)); }
+        walked
+    }
+
+    /// The first of `affected` whose interface does not stand for it.
+    fn hidden(prog: &Program, walked: &[bool], affected: &[u32]) -> Option<u32> {
+        affected.iter().copied().find(|&c| !walked[c as usize] || sysroot_crate(prog, c as usize) || BODY_READING_FEATURES.iter().any(|f| prog.crates[c as usize].features(prog).has(f)))
+    }
+
+    /// The `top` items an edit of whose interface checks the most bodies of `own` again: each a
+    /// changed node of its names, taken through the nodes as an edit's is (`Dirty::seed`,
+    /// `Dirty::spread`). `bodies`: the bodies that can stand, by crate, with their names
+    /// (check_bodies.rs `body_names`); `always`: by crate, how many others there are, checked after
+    /// any edit below them. Items of one name in one crate are one row, as they are to the names.
+    /// `whole`: the crates whose kept check can stand as a whole when their text writes none of the
+    /// names, and the crates it points into. The reach is worked out for the items the most bodies name.
+    pub(crate) fn widest(&mut self, prog: &Program, own: &[u32], bodies: &[(u32, Vec<u64>)], always: &HashMap<u32, usize>, whole: &HashMap<u32, HashSet<u32>>, top: usize) -> Result<Widest, String> {
+        if !prog.skipped_files.is_empty() { return Err("files not loaded".into()); }
+        let n = prog.crates.len();
+        let name = |d: &crate::program::Def| crate::cache::name_of(prog.syms.str(d.name).as_bytes());
+        let walked = Self::walked(prog, own);
+        let user = crate::cache::user_names(prog);
+        let places = self.places.take().unwrap_or_else(|| crate::cache::live_places(prog));
+        let which: Vec<u32> = (0..n as u32).filter(|&c| walked[c as usize]).collect();
+        self.ensure(prog, &which, &places, &user.macros);
+        self.places = Some(places);
+        let texts: HashMap<u32, Arc<[u64]>> = own.iter().copied().zip(self.text_names(prog, own)).collect();
+        let now: Vec<Option<&[CheckNode]>> = (0..n as u32).map(|c| if walked[c as usize] { self.nodes.get(&c).map(|v| &v[..]) } else { None }).collect();
+        let closures: Vec<Vec<u32>> = (0..n as u32).map(|c| crate::check::dependency_closure(prog, c)).collect();
+        let sees = |k: u32, c: u32| k == c || closures[k as usize].binary_search(&c).is_ok();
+        // an enum is found under its variants' names too, a trait under its items' (deps.rs `file_nodes`)
+        let mut members: HashMap<DefId, Vec<u64>> = HashMap::new();
+        for (i, def) in prog.defs.iter().enumerate() {
+            if !walked[def.krate as usize] || def.parent == crate::program::NO_DEF || !prog.is_live_def(DefId(i as u32)) { continue; }
+            if matches!(def.kind, DefKind::Variant | DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy)
+                && matches!(prog.def(def.parent).kind, DefKind::Enum | DefKind::Trait)
+            {
+                members.entry(def.parent).or_default().push(name(def));
+            }
+        }
+        // (an item in a body is its owner's text; one of a trait or its impl is that node's)
+        let mut items: HashMap<(u32, Vec<u64>), (DefId, usize)> = HashMap::new();
+        for (i, def) in prog.defs.iter().enumerate() {
+            let d = DefId(i as u32);
+            if !walked[def.krate as usize] || !prog.is_live_def(d) { continue; }
+            let editable = match def.kind {
+                DefKind::Fn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TypeAlias | DefKind::Const | DefKind::Static => true,
+                DefKind::AssocFn | DefKind::AssocConst => inherent_impl(prog, def.parent),
+                _ => false,
+            };
+            if !editable || crate::check_bodies::block_scope(prog, def.scope) || prog.syms.str(def.name).is_empty() { continue; }
+            let mut keys = members.remove(&d).unwrap_or_default();
+            keys.push(name(def));
+            keys.sort_unstable();
+            keys.dedup();
+            items.entry((def.krate, keys)).or_insert((d, 0)).1 += 1;
+        }
+        let mut naming: HashMap<u64, Vec<u32>> = HashMap::new();
+        for (i, (_, names)) in bodies.iter().enumerate() { for &m in names { naming.entry(m).or_default().push(i as u32); } }
+        let mut rows: Vec<(Radius, u32, Vec<u64>)> = items.into_iter().map(|((c, keys), (def, items))| {
+            let mut by: Vec<u32> = keys.iter().filter_map(|m| naming.get(m)).flatten().copied().filter(|&b| sees(bodies[b as usize].0, c)).collect();
+            by.sort_unstable();
+            by.dedup();
+            (Radius { def, items, dependents: by.len(), rechecked: 0 }, c, keys)
+        }).collect();
+        rows.sort_by_key(|(r, ..)| (std::cmp::Reverse(r.dependents), r.def));
+        rows.truncate(top.saturating_mul(4).max(64));
+        let reach = relax_types::lint::par_each(&rows, |(_, c, keys)| {
+            let affected: Vec<u32> = (0..n as u32).filter(|&k| sees(k, *c)).collect();
+            let others = |of: &dyn Fn(u32) -> bool| affected.iter().filter(|&&k| of(k)).filter_map(|k| always.get(k)).sum::<usize>();
+            if Self::hidden(prog, &walked, &affected).is_some() { return others(&|_| true) + bodies.iter().filter(|b| sees(b.0, *c)).count(); }
+            let node = CheckNode { piece: 0, keys: keys.clone(), names: Vec::new(), wide: Vec::new(), named_head: false, trait_def: false, always: false, coarse: false };
+            let mut dirty = Dirty::none(n);
+            dirty.seed(*c, &Table::of(0, &[node]), &Table::of(0, &[]), &user.aliases);
+            dirty.spread(prog, &now, &user.aliases);
+            let coarse: Vec<bool> = (0..n).map(|k| dirty.coarse[k] || dirty.reaches(&closures[k], &[])).collect();
+            // (the crates of the edited one's name are collected with it: serve.rs `recollects`)
+            let again = |k: u32| prog.crates[k as usize].name == prog.crates[*c as usize].name;
+            let stands: Vec<bool> = (0..n as u32).map(|k| !again(k) && !coarse[k as usize]
+                && whole.get(&k).is_some_and(|into| !into.iter().any(|&i| again(i))) && !dirty.reaches(&[], &texts[&k])).collect();
+            others(&|k| !stands[k as usize]) + bodies.iter().filter(|(k, names)| sees(*k, *c) && !stands[*k as usize]
+                && (coarse[*k as usize] || dirty.reaches(&[], names))).count()
+        });
+        let mut rows: Vec<Radius> = rows.into_iter().zip(reach).map(|((r, ..), rechecked)| Radius { rechecked, ..r }).collect();
+        rows.sort_by_key(|r| (std::cmp::Reverse(r.rechecked), std::cmp::Reverse(r.dependents), r.def));
+        rows.truncate(top);
+        let always = always.values().sum::<usize>();
+        Ok(Widest { rows, bodies: bodies.len() + always, always })
+    }
+
+    /// The names the text of each crate of `which` writes, its macro expansions' among them.
+    pub(crate) fn text_names(&mut self, prog: &Program, which: &[u32]) -> Vec<Arc<[u64]>> {
+        let missing: Vec<u32> = which.iter().copied().filter(|c| !self.names.contains_key(c)).collect();
+        let files: Vec<Vec<usize>> = missing.iter().map(|&c| self.files(prog, c)).collect();
+        for (c, v) in missing.into_iter().zip(crate::cache::text_names(prog, &files)) { self.names.insert(c, v.into()); }
+        which.iter().map(|c| self.names[c].clone()).collect()
     }
 }
 

@@ -1,6 +1,7 @@
 //! C-NLL6 acceptance: error code + primary line (and the main label lines) on hand-built MIR
 //! whose spans point into real source text.
 
+use crate::mir::transform::fixtures::{aggregate, assign_kind, konst};
 use super::region_name::{ExternalName, InputInfo, OutputInfo, UniversalNames};
 use super::{render_errors, DiagCx};
 use crate::borrowck::borrow_set::BorrowSet;
@@ -56,9 +57,9 @@ fn st(kind: StatementKind, span: Span) -> Statement { Statement { kind, source_i
 fn blk(stmts: Vec<Statement>, term: TerminatorKind, span: Span) -> BasicBlockData {
     BasicBlockData { statements: stmts, terminator: Some(Terminator { kind: term, source_info: SourceInfo { span, ..SourceInfo::default() } }), is_cleanup: false }
 }
-fn val(ty: TyId) -> Operand { Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) })) }
-fn assign(dst: u32, op: Operand) -> StatementKind { StatementKind::Assign(p(dst), Rvalue::Use(op)) }
-fn borrow(dst: u32, source: Place, region: u32, kind: BorrowKind) -> StatementKind { StatementKind::Assign(p(dst), Rvalue::Ref(Region(region), kind, source)) }
+fn val(ty: TyId) -> Operand { konst(Const::Val(ConstValue::ZeroSized, ty)) }
+fn assign(dst: u32, op: Operand) -> StatementKind { assign_kind(p(dst), Rvalue::Use(op)) }
+fn borrow(dst: u32, source: Place, region: u32, kind: BorrowKind) -> StatementKind { assign_kind(p(dst), Rvalue::Ref(Region(region), kind, source)) }
 fn mutable() -> BorrowKind { BorrowKind::Mut { kind: MutBorrowKind::Default } }
 fn pts(v: &[(u32, usize)]) -> Vec<Location> { v.iter().map(|&(b, s)| at(b, s)).collect() }
 
@@ -73,7 +74,7 @@ fn body(f: &Fx, locals: Vec<(TyId, Option<&str>, Span)>, arg_count: u32, blocks:
     }).collect();
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: f.def("f"), kind: BodyKind::Fn },
         basic_blocks: blocks, local_decls, source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
-        span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info, arg_count, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info, arg_count, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 
 /// Free regions: 0 is 'static; `locals` are the further local free regions (1..); the existential
@@ -129,7 +130,7 @@ fn e0499_two_mutable_borrows() {
     let i = f.tcx.tys.i32_;
     let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (i, Some("x"), f.sp("x")), (f.rf(true, i, 1), Some("a"), f.sp("a")), (f.rf(true, i, 2), Some("b"), f.sp("b"))], 0, vec![
         blk(vec![st(assign(1, val(i)), f.sp("0;")), st(borrow(2, p(1), 1, mutable()), f.sp("&mut x")), st(borrow(3, p(1), 2, mutable()), f.sp_n("&mut x", 1)),
-            st(StatementKind::Assign(deref(2), Rvalue::Use(val(i))), f.sp("*a = 1"))], TerminatorKind::Return, f.sp("}"))]);
+            st(assign_kind(deref(2), Rvalue::Use(val(i))), f.sp("*a = 1"))], TerminatorKind::Return, f.sp("}"))]);
     let (result, out) = run(&f, &b, &Regions { locals: 0, scopes: vec![pts(&[(0, 1), (0, 2), (0, 3)]), vec![]], constraints: vec![] }, &UniversalNames::default());
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
     assert_eq!((out[0].code, out[0].line), ("E0499", 4), "{}", out[0].render());
@@ -226,7 +227,7 @@ fn e0384_assign_twice_and_e0596_e0594() {
     let f = fx("fn f(r: &i32) {\n    *r = 1;\n}\n");
     let i = f.tcx.tys.i32_;
     let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (f.tcx.tys.intern(TyKind::Ref(false, i, RegionId::ERASED)), Some("r"), f.sp("r"))], 1, vec![
-        blk(vec![st(StatementKind::Assign(deref(1), Rvalue::Use(val(i))), f.sp("*r = 1"))], TerminatorKind::Return, f.sp("}"))]);
+        blk(vec![st(assign_kind(deref(1), Rvalue::Use(val(i))), f.sp("*r = 1"))], TerminatorKind::Return, f.sp("}"))]);
     let (_, out) = run(&f, &b, &nr(), &UniversalNames::default());
     assert_eq!((out[0].code, out[0].line), ("E0594", 2), "{}", out[0].render());
     assert_eq!(out[0].message, "cannot assign to `*r`, which is behind a `&` reference");
@@ -315,7 +316,7 @@ fn e0373_closure_may_outlive_the_function() {
     let closure = f.tcx.tys.i32_;
     let mut b = body(&f, vec![(f.rf(false, closure, 0), None, Span::default()), (i, Some("x"), f.sp("x")), (f.rf(false, i, 1), None, Span::default()), (closure, None, Span::default())], 0, vec![
         blk(vec![st(StatementKind::StorageLive(Local(1)), Span::default()), st(assign(1, val(i)), f.sp("5;")), st(borrow(2, p(1), 1, BorrowKind::Shared), f.sp("x)")),
-            st(StatementKind::Assign(p(3), Rvalue::Aggregate(Box::new(AggregateKind::Closure(ClosureId { file: 0, expr: 0 }, vec![])), vec![Operand::Move(p(2))])), f.sp("|| x")),
+            st(assign_kind(p(3), aggregate(AggregateKind::Closure(ClosureId { file: 0, expr: 0 }, crate::types::List::EMPTY), vec![Operand::Move(p(2))])), f.sp("|| x")),
             st(assign(0, Operand::Move(p(3))), f.sp("Box::new(|| x)")), st(StatementKind::StorageDead(Local(1)), f.sp_n("}", 0))], TerminatorKind::Return, f.sp_n("}", 0))]);
     let names = UniversalNames { regions: vec![(0, ExternalName::Static)], def_descr: "function", is_fn_def: true, ..Default::default() };
     let r = Regions { locals: 0, scopes: vec![pts(&[(0, 2), (0, 3), (0, 4), (0, 5)])], constraints: vec![constraint(1, 0, f.sp("Box::new(|| x)"), ConstraintCategory::Return(ReturnConstraint::Normal))] };

@@ -20,31 +20,42 @@ impl Outline {
     /// The outline of a file from its (complete, successful) lex, and its cfg-active tokens
     /// (the file's tokens with cfg'd-out items and attributes removed).
     pub fn of_tokens(src: &[u8], tokens: &[Tok], cfg: &CfgSet) -> Option<(Self, Vec<Tok>)> {
-        // Validate delimiters before the cfg walker, whose inputs normally come
-        // from a successfully lowered file. Collection reports malformed input.
-        pairs(tokens, None)?;
-        let active = crate::preload::configured_tokens(src, tokens, cfg);
-        let mut declarations = Vec::new();
-        surface(src, &active, &matching(&active)?, 0, active.len(), &mut declarations, true);
-        let index = index(src, &declarations)?;
-        verify_elision(src, &active, &index);
+        let active = crate::preload::outline_tokens(src, tokens, cfg)?;
+        let index = expanded_index(src, &active)?;
         Some((Self { index }, active))
     }
 }
 
+/// Eager loads consume the original tokens and have no selection to query the name index.
+/// Keep the outline's delimiter checks, including disabled syntax and cfg_attr output.
+/// The surface elides whole groups, so only raw bodies can still fail token-tree conversion.
+pub(crate) fn check_lexed(src: &[u8], tokens: &[Tok], cfg: &CfgSet) -> Option<()> {
+    let active = crate::preload::outline_tokens(src, tokens, cfg)?;
+    if active.iter().any(|t| t.kind == T::RawBody) {
+        expanded_index(src, &active)?;
+    } else {
+        matching(&active, true)?;
+    }
+    Some(())
+}
+
 pub(crate) fn expanded_index(src: &[u8], tokens: &[Tok]) -> Option<NameIndex> {
     let mut declarations = Vec::new();
-    surface(src, tokens, &matching(tokens)?, 0, tokens.len(), &mut declarations, true);
+    surface(src, tokens, &matching(tokens, true)?, 0, tokens.len(), &mut declarations, true);
     let index = index(src, &declarations)?;
-    verify_elision(src, tokens, &index);
+    check_elided_index(src, tokens, &index);
     Some(index)
 }
 
-/// RELAX_VERIFY_OUTLINE: the index of the elided surface is the index of the whole one.
-fn verify_elision(src: &[u8], tokens: &[Tok], got: &NameIndex) {
+pub(crate) fn verify_elision() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("RELAX_VERIFY_OUTLINE").is_some()) { return; }
-    let Some(ends) = matching(tokens) else { return };
+    *ON.get_or_init(|| std::env::var_os("RELAX_VERIFY_OUTLINE").is_some())
+}
+
+/// RELAX_VERIFY_OUTLINE: the index of the elided surface is the index of the whole one.
+fn check_elided_index(src: &[u8], tokens: &[Tok], got: &NameIndex) {
+    if !verify_elision() { return; }
+    let Some(ends) = matching(tokens, true) else { return };
     let mut full = Vec::new();
     surface(src, tokens, &ends, 0, tokens.len(), &mut full, false);
     let want = index(src, &full).expect("whole surface indexes");
@@ -58,30 +69,28 @@ fn index(src: &[u8], tokens: &[Tok]) -> Option<NameIndex> {
     Some(crate::rs_index::of_tokens(&stream))
 }
 
-/// The closing index of each opening delimiter (u32: a file's token indexes fit), None when the
-/// delimiters do not pair.
-fn matching(tokens: &[Tok]) -> Option<Vec<u32>> {
+/// Openers hold their closing index. The otherwise unused closer slot tells
+/// the cfg walk whether the group contains a possible attribute. Outlines
+/// require matching kinds, while demand's recovery walk counts only depth.
+pub(crate) fn matching(tokens: &[Tok], check_kind: bool) -> Option<Vec<u32>> {
     let mut ends = vec![0u32; tokens.len()];
-    pairs(tokens, Some(&mut ends))?;
-    Some(ends)
-}
-
-/// Whether the delimiters pair; fills `ends` (open index -> close index) when given one.
-fn pairs(tokens: &[Tok], mut ends: Option<&mut Vec<u32>>) -> Option<()> {
     let mut stack = Vec::new();
+    let mut last_pound = 0;
     for (i, t) in tokens.iter().enumerate() {
         match t.kind {
+            T::Pound => last_pound = i,
             T::OpenBrace | T::OpenParen | T::OpenBracket => stack.push((i, t.kind)),
             T::CloseBrace | T::CloseParen | T::CloseBracket => {
                 let (open, kind) = stack.pop()?;
-                if !matches!((kind, t.kind), (T::OpenBrace, T::CloseBrace)
+                if check_kind && !matches!((kind, t.kind), (T::OpenBrace, T::CloseBrace)
                     | (T::OpenParen, T::CloseParen) | (T::OpenBracket, T::CloseBracket)) { return None; }
-                if let Some(ends) = ends.as_deref_mut() { ends[open] = i as u32; }
+                ends[open] = i as u32;
+                ends[i] = u32::from(last_pound > open);
             }
             _ => {}
         }
     }
-    stack.is_empty().then_some(())
+    stack.is_empty().then_some(ends)
 }
 
 // Keep declaration headers, imports, attributes and inline module/foreign
@@ -146,6 +155,25 @@ fn surface(src: &[u8], tokens: &[Tok], ends: &[u32], mut at: usize, hi: usize, o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_validates_disabled_groups_and_keeps_configured_offsets() {
+        let cfg = CfgSet::host(&Default::default(), &[]);
+        let src = b"#[cfg(any())] fn off() { f([1]); } mod m { pub fn on() { g([2]); } }";
+        let mut tokens = Vec::new();
+        crate::lexer::lex(src, 2021, &mut tokens).unwrap();
+        let (_, active) = Outline::of_tokens(src, &tokens, &cfg).unwrap();
+        let expected = crate::preload::configured_tokens(src, &tokens, &cfg);
+        let spans = |ts: &[Tok]| ts.iter().map(|t| (t.kind, t.lo, t.hi)).collect::<Vec<_>>();
+        assert_eq!(spans(&active), spans(&expected));
+        assert!(active.len() < tokens.len());
+        assert!(check_lexed(src, &tokens, &cfg).is_some());
+        let bad = b"#[cfg(any())] fn off() { f([1)]; }";
+        assert!(Outline::build(bad, 2021, &cfg).is_none());
+        tokens.clear();
+        crate::lexer::lex(bad, 2021, &mut tokens).unwrap();
+        assert!(check_lexed(bad, &tokens, &cfg).is_none());
+    }
 
     #[test]
     fn expanded_index_preserves_items_after_interleaved_macros_with_comments() {

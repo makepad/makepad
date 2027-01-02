@@ -1,7 +1,7 @@
 //! Portable O3 inputs from a measured CodeDB recipe. The ordered recipe
 //! and its revisions still authenticate the complete application image.
 
-use super::{codec::Wire, digest, AppRecipe, Error, GraphFacts, Input, InputKind, PreCrate, ScriptDelta, UNTRACKED_CALL};
+use super::{codec::Wire, digest, AppRecipe, Interfaces, Error, GraphFacts, Input, InputKind, PreCrate, ScriptDelta, UNTRACKED_CALL};
 use crate::cache::pool_identity::{CrateLogicalId, DefPathId};
 use crate::tcx::Tcx;
 use crate::unitgraph::{Graph, ScriptInput};
@@ -13,7 +13,26 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 impl GraphFacts {
-    pub(crate) fn build_inputs<'a>(&mut self, sess: &std::sync::Arc<crate::Session>, g: &Graph, crate_of: &[u32],
+    /// What a loaded crate graph adds to its Program: each crate's build outputs
+    /// and environment, the macro producers and every declared build input.
+    /// `crate_of` maps the graph's crates to the program's, u32::MAX for one it lacks.
+    pub fn of_graph<'a>(sess: &std::sync::Arc<crate::Session>, g: &Graph, crate_of: &[u32], root: u32,
+        watched_paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut facts = GraphFacts { root, ..GraphFacts::default() };
+        for (i, &id) in crate_of.iter().enumerate() {
+            if id == u32::MAX { continue; }
+            let delta = facts.scripts.entry(id).or_default();
+            delta.cfgs = g.cfgs[i].clone();
+            delta.env = g.env[i].iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
+        }
+        let script = facts.scripts.entry(root).or_default();
+        script.link_libs = g.link_libs.iter().map(|(n, f, safe)| (n.clone(), (*f, *safe))).collect();
+        script.link_search = g.link_search.clone();
+        facts.input_error = facts.build_inputs(sess, g, crate_of, watched_paths).err();
+        facts
+    }
+
+    fn build_inputs<'a>(&mut self, sess: &std::sync::Arc<crate::Session>, g: &Graph, crate_of: &[u32],
         watched_paths: impl Iterator<Item = &'a str>)
         -> Result<(), Error> {
         let root = self.root;
@@ -205,14 +224,74 @@ impl GraphFacts {
     }
 }
 
+/// One crate and everything it can see.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PoolRevision {
+    /// Every byte of the crate and of its dependencies.
+    pub source: Digest32,
+    /// Without the bodies that only their readers depend on.
+    pub interface: Digest32,
+    /// Whether `interface` leaves out bodies of this crate itself.
+    pub bodies: bool,
+}
+
+/// Under these a caller can read a plain body no signature marks: a hidden type defined
+/// through an alias or an associated type, or the methods of a const trait impl.
+const BODY_READING_FEATURES: [&str; 3] = ["type_alias_impl_trait", "impl_trait_in_assoc_type", "const_trait_impl"];
+
+impl Interfaces {
+    pub(super) fn of_program(prog: &Program, name: impl Fn(&str) -> String) -> Self {
+        // Published crates do not change, and their text is cheaper to state.
+        let crates: BTreeSet<u32> = (0..prog.crates.len() as u32).filter(|&k| {
+            let c = &prog.crates[k as usize];
+            !c.proc_macro && !crate::check::std_crate(prog, k) && !crate::check::published_root(c.root_path())
+                && !BODY_READING_FEATURES.iter().any(|f| c.features(prog).has(f))
+        }).collect();
+        let stands = |f: usize| crates.contains(&prog.file_crate[f]) && !prog.files[f].token_input
+            && prog.is_current_version(f as u32) && !prog.front_macro_fragments.contains(&f);
+        let want: Vec<usize> = (0..prog.files.len()).filter(|&f| stands(f)).collect();
+        let digests = crate::cache::file_digests_of(prog, &want);
+        let places = crate::cache::live_places(prog);
+        let interfaces = super::super::writer::par_map(want.len(), 8, |i| {
+            let f = want[i];
+            let digest = digests[f].as_ref()?;
+            Some(crate::cache::code_interface(&prog.files[f], digest, &places[prog.file_crate[f] as usize]))
+        });
+        let mut found = vec![None; prog.files.len()];
+        for (&f, digest) in want.iter().zip(interfaces) { found[f] = digest; }
+        // One path can be parsed more than once. Any parse that needs its whole
+        // text leaves the raw content in every crate that probed the path.
+        let mut files = BTreeMap::<String, Option<Vec<Digest32>>>::new();
+        for (f, digest) in found.into_iter().enumerate() {
+            let row = files.entry(name(&prog.file_paths[f])).or_insert_with(|| Some(Vec::new()));
+            match digest { Some(d) => { if let Some(row) = row { row.push(d); } } None => *row = None }
+        }
+        let files = files.into_iter().filter_map(|(name, digests)| {
+            let mut digests = digests?;
+            digests.sort_unstable();
+            digests.dedup();
+            let digest = if digests.len() == 1 { digests[0] } else {
+                digest(&digests.iter().flat_map(|d| d.0).collect::<Vec<_>>())
+            };
+            Some((name, digest))
+        }).collect();
+        Self { crates, files }
+    }
+}
+
 impl AppRecipe {
     /// One Merkle root per program crate. A crate's logical id binds its
     /// target, features, effective environment and extern aliases. Replace
     /// the recipe's load indices with the corresponding dependency seals,
     /// in extern order, so even two versions of the same name stay distinct.
-    pub(crate) fn pool_revisions(&self) -> Result<Vec<Digest32>, Error> {
+    pub(crate) fn pool_revisions(&self) -> Result<Vec<PoolRevision>, Error> {
+        self.pool_revisions_with(&Default::default())
+    }
+
+    /// `optional`: the imports each crate declares that the app being recorded can lack.
+    pub(crate) fn pool_revisions_with(&self, optional: &crate::cache::OptionalImports) -> Result<Vec<PoolRevision>, Error> {
         self.validate()?;
-        let mut revisions: Vec<Digest32> = Vec::with_capacity(self.crates.len());
+        let mut revisions: Vec<PoolRevision> = Vec::with_capacity(self.crates.len());
         // The loader binds the first program crate with each matched name.
         // Changes to that choice affect its users, including shared types.
         let mut provided: BTreeSet<_> = self.provided_host.iter().flat_map(|p| &p.entries)
@@ -252,19 +331,54 @@ impl AppRecipe {
             out_dir.put(&mut bytes)?;
             link_libs.put(&mut bytes)?;
             link_search.put(&mut bytes)?;
+            let k = revisions.len() as u32;
+            let optional = optional.get(&k).map(|names| names.iter().cloned().collect::<Vec<_>>());
+            let head = bytes.len();
             probes.put(&mut bytes)?;
             late.put(&mut bytes)?;
-            for &d in image_deps {
-                revisions[d as usize].put(&mut bytes)?;
+            optional.put(&mut bytes)?;
+            for &d in image_deps { revisions[d as usize].source.put(&mut bytes)?; }
+            let source = digest(&bytes);
+            // A macro runs its dependencies' bodies too.
+            if *proc_macro {
+                revisions.push(PoolRevision { source, interface: source, bodies: false });
+                continue;
             }
-            revisions.push(digest(&bytes));
+            let bodies = self.interfaces.crates.contains(&k);
+            bytes.truncate(head);
+            bytes.extend_from_slice(b"relax-crate-interface-v1");
+            bodies.put(&mut bytes)?;
+            if bodies {
+                let mut probes = probes.clone();
+                let mut late = late.clone();
+                for (input, content) in &mut probes {
+                    if !matches!(input.kind, InputKind::Source | InputKind::Module) { continue; }
+                    if let (Some(content), Some(&file)) = (content, self.interfaces.files.get(&input.name)) { *content = file; }
+                }
+                for (key, proof) in &mut late {
+                    if key.input.kind != InputKind::LateSource { continue; }
+                    if let (Some(content), Some(&file)) = (&mut proof.content, self.interfaces.files.get(&key.input.name)) {
+                        *content = file;
+                        proof.ledger_hash = 0;
+                    }
+                }
+                probes.put(&mut bytes)?;
+                late.put(&mut bytes)?;
+            } else {
+                probes.put(&mut bytes)?;
+                late.put(&mut bytes)?;
+            }
+            optional.put(&mut bytes)?;
+            for &d in image_deps { revisions[d as usize].interface.put(&mut bytes)?; }
+            revisions.push(PoolRevision { source, interface: digest(&bytes), bodies });
         }
         Ok(revisions)
     }
 
     /// Global selection can change code even in a crate with no edge to
-    /// the provider. Include the provider's definition and entire closure.
-    pub(crate) fn pool_providers(&self, prog: &Program, tcx: &Tcx, revisions: &[Digest32])
+    /// the provider. Include the provider's definition and everything its
+    /// interface can see. Code that copies a provider's body reads that body.
+    pub(crate) fn pool_providers(&self, prog: &Program, tcx: &Tcx, revisions: &[PoolRevision])
         -> Result<(Digest32, Digest32), Error> {
         if self.crates.len() != prog.crates.len() || revisions.len() != self.crates.len() {
             return Err(Error::Incompatible);
@@ -275,7 +389,7 @@ impl AppRecipe {
             let k = prog.def(d).krate as usize;
             let logical = self.crates.get(k).ok_or(Error::Incompatible)?.id.logical;
             let path = DefPathId::of(prog, CrateLogicalId(logical), d, &anchors).map_err(|_| Error::Incompatible)?;
-            Ok((path.digest(), revisions[k]))
+            Ok((path.digest(), revisions[k].interface))
         };
         let mut alloc = b"relax-global-allocator-v1".to_vec();
         crate::jit::global_allocator_linked_by(prog, self.root).map(provider).transpose()?.put(&mut alloc)?;
@@ -290,16 +404,19 @@ impl AppRecipe {
         let mut alloc_error = None;
         for (i, def) in prog.defs.iter().enumerate() {
             if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { continue; }
-            let d = DefId(i as u32);
-            if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
-            let ast = &prog.files[def.file as usize].ast;
+            let Some(file) = prog.files.get(def.file as usize) else { continue };
+            let ast = &file.ast;
+            if !ast.has_item(def.item) { continue; }
             let attrs = ast.list(ast.item(def.item).attrs);
             if attrs.is_empty() { continue; }
             let has = |name| crate::lang_items::has_attr(prog, def.file, attrs, name);
             let handler = if panic.is_none() && has("panic_handler") { &mut panic }
                 else if alloc_error.is_none() && has("alloc_error_handler") { &mut alloc_error }
                 else { continue };
-            if prog.root_sees(self.root, def.krate) { *handler = Some(d); }
+            let d = DefId(i as u32);
+            if prog.item_defs.get(&(def.file, def.item.0)) == Some(&d) && prog.root_sees(self.root, def.krate) {
+                *handler = Some(d);
+            }
             if panic.is_some() && alloc_error.is_some() { break; }
         }
         panic.map(provider).transpose()?.put(&mut lang)?;
@@ -674,8 +791,9 @@ mod tests {
         assert_ne!(heap.0, default.0);
         assert_eq!(heap.1, default.1);
         assert_ne!(heap.0, providers(allocator, b, true).0);
-        for policy in ["#[panic_handler] fn fail() {}", "#[alloc_error_handler] fn oom() {}",
-            "#[lang = \"owned_box\"] pub struct Heap<T>(*mut T);"] {
+        let handlers = ["#[panic_handler] fn fail() {}", "#[alloc_error_handler] fn oom() {}"];
+        for handler in handlers { assert_eq!(providers(handler, a, false), default); }
+        for policy in handlers.into_iter().chain(["#[lang = \"owned_box\"] pub struct Heap<T>(*mut T);"]) {
             let selected = providers(policy, a, true);
             assert_eq!(selected.0, default.0);
             assert_ne!(selected.1, default.1);

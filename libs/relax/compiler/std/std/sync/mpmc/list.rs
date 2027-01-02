@@ -1,16 +1,18 @@
 //! Port of real std's mpmc list (MIT/Apache-2.0).
 //! Unbounded channel implemented as a linked list.
+//!
+//! One body for every message type: the channel keeps its blocks' layout, and only `send` and
+//! `read` know the type.
 
-use alloc::boxed::Box;
+use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 
 use super::context::Context;
 use super::error::*;
-use super::select::{Operation, Selected, Token};
+use super::select::{Operation, Selected};
 use super::utils::{Backoff, CachePadded};
 use super::waker::SyncWaker;
 use core::cell::UnsafeCell;
-use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{self, MaybeUninit};
 use core::ptr;
 use crate::sync::atomic::{self, AtomicPtr, AtomicUsize, Ordering};
 use crate::time::Instant;
@@ -34,55 +36,44 @@ const SHIFT: usize = 1;
 // * If set in tail, indicates that the channel is disconnected.
 const MARK_BIT: usize = 1;
 
-/// A slot in a block.
+/// A slot in a block. The state comes first: it is read without knowing `T`.
+#[repr(C)]
 struct Slot<T> {
-    /// The message.
-    msg: UnsafeCell<MaybeUninit<T>>,
-
     /// The state of the slot.
     state: AtomicUsize,
+
+    /// The message.
+    msg: UnsafeCell<MaybeUninit<T>>,
 }
 
-impl<T> Slot<T> {
-    /// Waits until a message is written into the slot.
-    fn wait_write(&self) {
-        let backoff = Backoff::new();
-        while self.state.load(Ordering::Acquire) & WRITE == 0 {
-            backoff.spin_heavy();
-        }
+/// Waits until a message is written into the slot of `state`.
+fn wait_write(state: &AtomicUsize) {
+    let backoff = Backoff::new();
+    while state.load(Ordering::Acquire) & WRITE == 0 {
+        backoff.spin_heavy();
     }
 }
 
-/// A block in a linked list.
+/// A block in a linked list, as its messages' type sees it.
 ///
 /// Each block in the list can hold up to `BLOCK_CAP` messages.
-struct Block<T> {
-    /// The next block in the linked list.
-    next: AtomicPtr<Block<T>>,
+#[repr(C)]
+struct TypedBlock<T> {
+    block: Block,
 
     /// Slots for messages.
     slots: [Slot<T>; BLOCK_CAP],
 }
 
-impl<T> Block<T> {
-    /// Creates an empty block.
-    fn new() -> Box<Block<T>> {
-        // SAFETY: This is safe because:
-        //  [1] `Block::next` (Atomic<*mut _>) may be safely zero initialized.
-        //  [2] `Block::slots` (Array) may be safely zero initialized because of [3, 4].
-        //  [3] `Slot::msg` (UnsafeCell) may be safely zero initialized because it
-        //       holds a MaybeUninit.
-        //  [4] `Slot::state` (AtomicUsize) may be safely zero initialized.
-        unsafe {
-            let layout = alloc::alloc::Layout::new::<Block<T>>();
-            let block = alloc::alloc::alloc_zeroed(layout) as *mut Block<T>;
-            if block.is_null() { alloc::alloc::handle_alloc_error(layout); }
-            Box::from_raw(block)
-        }
-    }
+/// The head of every block.
+struct Block {
+    /// The next block in the linked list.
+    next: AtomicPtr<Block>,
+}
 
+impl Block {
     /// Waits until the next pointer is set.
-    fn wait_next(&self) -> *mut Block<T> {
+    fn wait_next(&self) -> *mut Block {
         let backoff = Backoff::new();
         loop {
             let next = self.next.load(Ordering::Acquire);
@@ -92,17 +83,75 @@ impl<T> Block<T> {
             backoff.spin_heavy();
         }
     }
+}
+
+/// What a channel knows of its messages' type: how to make a `TypedBlock`, find its slots and
+/// drop a message.
+struct BlockType {
+    layout: Layout,
+
+    /// The offset of the first slot in a block.
+    slots: usize,
+
+    /// The size of a slot.
+    slot_size: usize,
+
+    /// Drops the message in a slot, for messages that need it.
+    drop_msg: Option<unsafe fn(*mut u8)>,
+}
+
+/// Drops the message in the `Slot<T>` at `slot`.
+unsafe fn drop_msg<T>(slot: *mut u8) {
+    // SAFETY: the caller passes a slot whose message is written and will not be read.
+    unsafe { (*(*(slot as *mut Slot<T>)).msg.get()).assume_init_drop() }
+}
+
+impl BlockType {
+    const fn of<T>() -> BlockType {
+        BlockType {
+            layout: Layout::new::<TypedBlock<T>>(),
+            slots: mem::offset_of!(TypedBlock<T>, slots),
+            slot_size: mem::size_of::<Slot<T>>(),
+            drop_msg: if mem::needs_drop::<T>() { Some(drop_msg::<T>) } else { None },
+        }
+    }
+
+    /// Creates an empty block.
+    fn new_block(&self) -> *mut Block {
+        // SAFETY: a block is never empty, and all zero is an empty one: a null `next`, slots with
+        // no state bit set and uninitialized messages.
+        let block = unsafe { alloc_zeroed(self.layout) };
+        if block.is_null() { handle_alloc_error(self.layout); }
+        block as *mut Block
+    }
+
+    /// # Safety: `block` came from `new_block` and nothing uses it any more.
+    unsafe fn free_block(&self, block: *mut Block) {
+        unsafe { dealloc(block as *mut u8, self.layout) }
+    }
+
+    /// The slot at `offset`, whose first field is its state.
+    ///
+    /// # Safety: `block` came from `new_block` and `offset` is below `BLOCK_CAP`.
+    #[inline]
+    unsafe fn slot(&self, block: *mut Block, offset: usize) -> *mut u8 {
+        unsafe { (block as *mut u8).add(self.slots + offset * self.slot_size) }
+    }
 
     /// Sets the `DESTROY` bit in slots starting from `start` and destroys the block.
-    unsafe fn destroy(this: *mut Block<T>, start: usize) {
+    ///
+    /// # Safety: every message of the block was taken by a reader, and this thread was the last
+    /// one or was asked by `DESTROY` to go on.
+    unsafe fn destroy(&self, block: *mut Block, start: usize) {
         // It is not necessary to set the `DESTROY` bit in the last slot because that slot has
         // begun destruction of the block.
         for i in start..BLOCK_CAP - 1 {
-            let slot = unsafe { (*this).slots.get_unchecked(i) };
+            // SAFETY: the block lives until its last reader is done, which is what this looks for.
+            let state = unsafe { &*(self.slot(block, i) as *const AtomicUsize) };
 
             // Mark the `DESTROY` bit if a thread is still using the slot.
-            if slot.state.load(Ordering::Acquire) & READ == 0
-                && slot.state.fetch_or(DESTROY, Ordering::AcqRel) & READ == 0
+            if state.load(Ordering::Acquire) & READ == 0
+                && state.fetch_or(DESTROY, Ordering::AcqRel) & READ == 0
             {
                 // If a thread is still using the slot, it will continue destruction of the block.
                 return;
@@ -110,25 +159,38 @@ impl<T> Block<T> {
         }
 
         // No thread is using the block, now it is safe to destroy it.
-        drop(unsafe { Box::from_raw(this) });
+        unsafe { self.free_block(block) };
+    }
+}
+
+/// The block a sender may have to install, freed if it is not.
+struct SpareBlock<'a> {
+    ty: &'a BlockType,
+    block: *mut Block,
+}
+
+impl Drop for SpareBlock<'_> {
+    fn drop(&mut self) {
+        if !self.block.is_null() {
+            // SAFETY: a spare was never installed.
+            unsafe { self.ty.free_block(self.block) };
+        }
     }
 }
 
 /// A position in a channel.
-#[derive(Debug)]
-struct Position<T> {
+struct Position {
     /// The index in the channel.
     index: AtomicUsize,
 
     /// The block in the linked list.
-    block: AtomicPtr<Block<T>>,
+    block: AtomicPtr<Block>,
 }
 
 /// The token type for the list flavor.
-#[derive(Debug)]
-pub(crate) struct ListToken {
-    /// The block of slots.
-    block: *const u8,
+struct ListToken {
+    /// The block of slots, or null when the channel is disconnected.
+    block: *mut Block,
 
     /// The offset into the block.
     offset: usize,
@@ -137,7 +199,7 @@ pub(crate) struct ListToken {
 impl Default for ListToken {
     #[inline]
     fn default() -> Self {
-        ListToken { block: ptr::null(), offset: 0 }
+        ListToken { block: ptr::null_mut(), offset: 0 }
     }
 }
 
@@ -148,23 +210,27 @@ impl Default for ListToken {
 ///
 /// Consecutive messages are grouped into blocks in order to put less pressure on the allocator and
 /// improve cache efficiency.
-pub(crate) struct Channel<T> {
+pub(crate) struct Channel {
     /// The head of the channel.
-    head: CachePadded<Position<T>>,
+    head: CachePadded<Position>,
 
     /// The tail of the channel.
-    tail: CachePadded<Position<T>>,
+    tail: CachePadded<Position>,
 
     /// Receivers waiting while the channel is empty and not disconnected.
     receivers: SyncWaker,
 
-    /// Indicates that dropping a `Channel<T>` may drop messages of type `T`.
-    _marker: PhantomData<T>,
+    /// The blocks of the channel's message type.
+    ty: BlockType,
 }
 
-impl<T> Channel<T> {
-    /// Creates a new unbounded channel.
-    pub(crate) fn new() -> Self {
+impl Channel {
+    /// Creates a new unbounded channel for messages of type `T`.
+    pub(crate) fn new<T>() -> Self {
+        Self::with_blocks(BlockType::of::<T>())
+    }
+
+    fn with_blocks(ty: BlockType) -> Self {
         Channel {
             head: CachePadded::new(Position {
                 block: AtomicPtr::new(ptr::null_mut()),
@@ -175,24 +241,25 @@ impl<T> Channel<T> {
                 index: AtomicUsize::new(0),
             }),
             receivers: SyncWaker::new(),
-            _marker: PhantomData,
+            ty,
         }
     }
 
     /// Attempts to reserve a slot for sending a message.
     // Which sender installs the next block changes between runs; the other drops its spare.
     #[relax(keep_reachable)]
-    fn start_send(&self, token: &mut Token) -> bool {
+    #[relax(hot)]
+    fn start_send(&self, token: &mut ListToken) {
         let backoff = Backoff::new();
         let mut tail = self.tail.index.load(Ordering::Acquire);
         let mut block = self.tail.block.load(Ordering::Acquire);
-        let mut next_block = None;
+        let mut spare = SpareBlock { ty: &self.ty, block: ptr::null_mut() };
 
         loop {
             // Check if the channel is disconnected.
             if tail & MARK_BIT != 0 {
-                token.list.block = ptr::null();
-                return true;
+                token.block = ptr::null_mut();
+                return;
             }
 
             // Calculate the offset of the index into the block.
@@ -208,14 +275,14 @@ impl<T> Channel<T> {
 
             // If we're going to have to install the next block, allocate it in advance in order to
             // make the wait for other threads as short as possible.
-            if offset + 1 == BLOCK_CAP && next_block.is_none() {
-                next_block = Some(Block::<T>::new());
+            if offset + 1 == BLOCK_CAP && spare.block.is_null() {
+                spare.block = self.ty.new_block();
             }
 
             // If this is the first message to be sent into the channel, we need to allocate the
             // first block and install it.
             if block.is_null() {
-                let new = Box::into_raw(Block::<T>::new());
+                let new = self.ty.new_block();
 
                 if self
                     .tail
@@ -231,7 +298,8 @@ impl<T> Channel<T> {
                     self.head.block.store(new, Ordering::Release);
                     block = new;
                 } else {
-                    next_block = unsafe { Some(Box::from_raw(new)) };
+                    // An earlier turn's spare is freed as this one takes its place.
+                    spare = SpareBlock { ty: &self.ty, block: new };
                     tail = self.tail.index.load(Ordering::Acquire);
                     block = self.tail.block.load(Ordering::Acquire);
                     continue;
@@ -250,15 +318,15 @@ impl<T> Channel<T> {
                 Ok(_) => unsafe {
                     // If we've reached the end of the block, install the next one.
                     if offset + 1 == BLOCK_CAP {
-                        let next_block = Box::into_raw(next_block.unwrap());
+                        let next_block = mem::replace(&mut spare.block, ptr::null_mut());
                         self.tail.block.store(next_block, Ordering::Release);
                         self.tail.index.fetch_add(1 << SHIFT, Ordering::Release);
                         (*block).next.store(next_block, Ordering::Release);
                     }
 
-                    token.list.block = block as *const u8;
-                    token.list.offset = offset;
-                    return true;
+                    token.block = block;
+                    token.offset = offset;
+                    return;
                 },
                 Err(_) => {
                     backoff.spin_light();
@@ -269,29 +337,9 @@ impl<T> Channel<T> {
         }
     }
 
-    /// Writes a message into the channel.
-    pub(crate) unsafe fn write(&self, token: &mut Token, msg: T) -> Result<(), T> {
-        // If there is no slot, the channel is disconnected.
-        if token.list.block.is_null() {
-            return Err(msg);
-        }
-
-        // Write the message into the slot.
-        let block = token.list.block as *mut Block<T>;
-        let offset = token.list.offset;
-        unsafe {
-            let slot = (*block).slots.get_unchecked(offset);
-            slot.msg.get().write(MaybeUninit::new(msg));
-            slot.state.fetch_or(WRITE, Ordering::Release);
-        }
-
-        // Wake a sleeping receiver.
-        self.receivers.notify();
-        Ok(())
-    }
-
     /// Attempts to reserve a slot for receiving a message.
-    fn start_recv(&self, token: &mut Token) -> bool {
+    #[relax(hot)]
+    fn start_recv(&self, token: &mut ListToken) -> bool {
         let backoff = Backoff::new();
         let mut head = self.head.index.load(Ordering::Acquire);
         let mut block = self.head.block.load(Ordering::Acquire);
@@ -319,7 +367,7 @@ impl<T> Channel<T> {
                     // If the channel is disconnected...
                     if tail & MARK_BIT != 0 {
                         // ...then receive an error.
-                        token.list.block = ptr::null();
+                        token.block = ptr::null_mut();
                         return true;
                     } else {
                         // Otherwise, the receive operation is not ready.
@@ -362,8 +410,8 @@ impl<T> Channel<T> {
                         self.head.index.store(next_index, Ordering::Release);
                     }
 
-                    token.list.block = block as *const u8;
-                    token.list.offset = offset;
+                    token.block = block;
+                    token.offset = offset;
                     return true;
                 },
                 Err(_) => {
@@ -375,71 +423,96 @@ impl<T> Channel<T> {
         }
     }
 
-    /// Reads a message from the channel.
-    pub(crate) unsafe fn read(&self, token: &mut Token) -> Result<T, ()> {
-        if token.list.block.is_null() {
-            // The channel is disconnected.
-            return Err(());
-        }
+    /// Marks the reserved slot of `state` as written and wakes a sleeping receiver.
+    fn finish_send(&self, state: &AtomicUsize) {
+        state.fetch_or(WRITE, Ordering::Release);
+        self.receivers.notify();
+    }
 
-        // Read the message.
-        let block = token.list.block as *mut Block<T>;
-        let offset = token.list.offset;
+    /// Marks the slot of `token` as read.
+    ///
+    /// # Safety: the message was moved out of the slot, which `start_recv` reserved.
+    unsafe fn finish_recv(&self, token: &ListToken) {
+        // Destroy the block if we've reached the end, or if another thread wanted to destroy but
+        // couldn't because we were busy reading from the slot.
+        // SAFETY: a block lives until all its slots are read, and this one was not until now.
         unsafe {
-            let slot = (*block).slots.get_unchecked(offset);
-            slot.wait_write();
-            let msg = slot.msg.get().read().assume_init();
-
-            // Destroy the block if we've reached the end, or if another thread wanted to destroy but
-            // couldn't because we were busy reading from the slot.
-            if offset + 1 == BLOCK_CAP {
-                Block::destroy(block, 0);
-            } else if slot.state.fetch_or(READ, Ordering::AcqRel) & DESTROY != 0 {
-                Block::destroy(block, offset + 1);
+            if token.offset + 1 == BLOCK_CAP {
+                self.ty.destroy(token.block, 0);
+            } else {
+                let state = &*(self.ty.slot(token.block, token.offset) as *const AtomicUsize);
+                if state.fetch_or(READ, Ordering::AcqRel) & DESTROY != 0 {
+                    self.ty.destroy(token.block, token.offset + 1);
+                }
             }
-
-            Ok(msg)
         }
     }
 
-    /// Attempts to send a message into the channel.
-    pub(crate) fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
-        self.send(msg, None).map_err(|err| match err {
-            SendTimeoutError::Disconnected(msg) => TrySendError::Disconnected(msg),
-            SendTimeoutError::Timeout(_) => unreachable!(),
-        })
+    /// Reads the message of the slot `token` holds.
+    ///
+    /// # Safety: `T` is the channel's message type, and `start_recv` reserved the slot.
+    unsafe fn read<T>(&self, token: &ListToken) -> T {
+        // SAFETY: the slot is this thread's until finish_recv, and holds a message once written.
+        unsafe {
+            let slot = (*(token.block as *mut TypedBlock<T>)).slots.get_unchecked(token.offset);
+            wait_write(&slot.state);
+            let msg = slot.msg.get().read().assume_init();
+            self.finish_recv(token);
+            msg
+        }
     }
 
-    /// Sends a message into the channel.
-    pub(crate) fn send(
-        &self,
-        msg: T,
-        _deadline: Option<Instant>,
-    ) -> Result<(), SendTimeoutError<T>> {
-        let token = &mut Token::default();
-        assert!(self.start_send(token));
-        unsafe { self.write(token, msg).map_err(SendTimeoutError::Disconnected) }
+    /// Sends a message into the channel; a disconnected one gives it back.
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn send<T>(&self, msg: T) -> Result<(), T> {
+        let token = &mut ListToken::default();
+        self.start_send(token);
+        if token.block.is_null() {
+            return Err(msg);
+        }
+        // SAFETY: start_send reserved the slot for this thread, in a block of `T` slots.
+        unsafe {
+            let slot = (*(token.block as *mut TypedBlock<T>)).slots.get_unchecked(token.offset);
+            slot.msg.get().write(MaybeUninit::new(msg));
+            self.finish_send(&slot.state);
+        }
+        Ok(())
     }
 
     /// Attempts to receive a message without blocking.
-    pub(crate) fn try_recv(&self) -> Result<T, TryRecvError> {
-        let token = &mut Token::default();
-
-        if self.start_recv(token) {
-            unsafe { self.read(token).map_err(|_| TryRecvError::Disconnected) }
-        } else {
-            Err(TryRecvError::Empty)
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn try_recv<T>(&self) -> Result<T, TryRecvError> {
+        let token = &mut ListToken::default();
+        if !self.start_recv(token) {
+            return Err(TryRecvError::Empty);
         }
+        if token.block.is_null() {
+            return Err(TryRecvError::Disconnected);
+        }
+        // SAFETY: start_recv reserved the slot.
+        Ok(unsafe { self.read(token) })
     }
 
     /// Receives a message from the channel.
-    pub(crate) fn recv(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
-        let token = &mut Token::default();
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn recv<T>(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
+        let token = &mut ListToken::default();
+        self.wait_recv(token, deadline)?;
+        // SAFETY: wait_recv reserved the slot.
+        Ok(unsafe { self.read(token) })
+    }
+
+    /// Blocks until a slot is reserved for receiving a message.
+    fn wait_recv(&self, token: &mut ListToken, deadline: Option<Instant>) -> Result<(), RecvTimeoutError> {
         loop {
             if self.start_recv(token) {
-                unsafe {
-                    return self.read(token).map_err(|_| RecvTimeoutError::Disconnected);
-                }
+                return if token.block.is_null() { Err(RecvTimeoutError::Disconnected) } else { Ok(()) };
             }
 
             if let Some(d) = deadline {
@@ -596,15 +669,14 @@ impl<T> Channel<T> {
 
                 if offset < BLOCK_CAP {
                     // Drop the message in the slot.
-                    let slot = (*block).slots.get_unchecked(offset);
-                    slot.wait_write();
-                    let p = &mut *slot.msg.get();
-                    p.as_mut_ptr().drop_in_place();
+                    let slot = self.ty.slot(block, offset);
+                    wait_write(&*(slot as *const AtomicUsize));
+                    if let Some(drop_msg) = self.ty.drop_msg { drop_msg(slot); }
                 } else {
                     (*block).wait_next();
                     // Deallocate the block and move to the next one.
                     let next = (*block).next.load(Ordering::Acquire);
-                    drop(Box::from_raw(block));
+                    self.ty.free_block(block);
                     block = next;
                 }
 
@@ -613,7 +685,7 @@ impl<T> Channel<T> {
 
             // Deallocate the last remaining block.
             if !block.is_null() {
-                drop(Box::from_raw(block));
+                self.ty.free_block(block);
             }
         }
 
@@ -639,7 +711,7 @@ impl<T> Channel<T> {
     }
 }
 
-impl<T> Drop for Channel<T> {
+impl Drop for Channel {
     fn drop(&mut self) {
         let mut head = self.head.index.load(Ordering::Relaxed);
         let mut tail = self.tail.index.load(Ordering::Relaxed);
@@ -656,13 +728,11 @@ impl<T> Drop for Channel<T> {
 
                 if offset < BLOCK_CAP {
                     // Drop the message in the slot.
-                    let slot = (*block).slots.get_unchecked(offset);
-                    let p = &mut *slot.msg.get();
-                    p.as_mut_ptr().drop_in_place();
+                    if let Some(drop_msg) = self.ty.drop_msg { drop_msg(self.ty.slot(block, offset)); }
                 } else {
                     // Deallocate the block and move to the next one.
                     let next = (*block).next.load(Ordering::Relaxed);
-                    drop(Box::from_raw(block));
+                    self.ty.free_block(block);
                     block = next;
                 }
 
@@ -671,7 +741,7 @@ impl<T> Drop for Channel<T> {
 
             // Deallocate the last remaining block.
             if !block.is_null() {
-                drop(Box::from_raw(block));
+                self.ty.free_block(block);
             }
         }
     }

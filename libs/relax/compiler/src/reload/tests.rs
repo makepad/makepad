@@ -606,6 +606,22 @@ mod split_operator_tests {
         assert!(!same("stringify!(a+b)", "stringify!(a + b)"));
     }
 
+    /// A save settles in the short window only where its text differs inside one fn's body: a
+    /// file cut short, a signature, a const and two fns wait for the tree.
+    #[test]
+    fn a_save_within_one_body_is_told_from_the_rest() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let was = "const N: u32 = 1;\nfn a(x: u32) -> u32 {\n    x + 1\n}\nfn b(x: u32) -> u32 {\n    x + 2\n}\n";
+        let old = crate::parser::parse_owned(&session, was.as_bytes().to_vec(), 2021).unwrap();
+        let one = |new: &str| super::within_one_body(&old, new.as_bytes());
+        assert!(one(&was.replace("x + 1", "let y = x;\n    y * 9")));
+        assert!(one(&was.replace("x + 2", "3")));
+        for new in [was.replace("N: u32 = 1", "N: u32 = 2"), was.replace("a(x: u32)", "a(x: u8)"), was.replace("x + ", "x * "),
+            was.replace("fn b", "fn c() {}\nfn b"), String::new(), was[..30].to_string(), was[..was.len() - 30].to_string()] {
+            assert!(!one(&new), "{new}");
+        }
+    }
+
     #[test]
     fn split_glued_operators_read_as_written() {
         isolated_test!(split_glued_operators_read_as_written);
@@ -651,6 +667,28 @@ mod split_operator_tests {
 #[cfg(test)]
 mod vtable_name_tests {
     use super::{vtable_name_types, vtable_types};
+
+    #[test]
+    fn a_stored_vtable_of_a_closure_holds_what_the_closure_captures() {
+        isolated_test!(a_stored_vtable_of_a_closure_holds_what_the_closure_captures);
+        use crate::{jit::FnKey, program::DefId, syms::{DataKind, SymKind}};
+        let src = "pub struct Value { pub n: u32 } pub struct Other { pub n: u32 }
+            pub fn host() { let v = Value { n: 1 }; let _get = move || { let whole = &v; whole.n }; }";
+        let (u, _, root) = crate::domain::teardown_tests::fixture_of(src, "host");
+        crate::owner::call(crate::owner::Class::Program, || {
+            let named = |name: &str| (0..u.prog.defs.len() as u32).map(DefId).rfind(|&d| u.prog.name(d) == name).unwrap();
+            let (host, value, other) = (named("host"), named("Value"), named("Other"));
+            let expr = crate::program::closure_exprs(&u.prog, host)[0];
+            let get = u.fn_id(FnKey::Closure(u.prog.def(host).file, expr, u.fn_id(FnKey::Inst(host, Vec::new()))));
+            let word = u.syms.intern(SymKind::Thunk(get), u.entry(get));
+            // a closure with nothing to drop: only its body says what the object is
+            let table = u.data(&[0; 32], 8, DataKind::Words(vec![None, None, None, Some(word)]));
+            let holds = |d| super::layouts::stored_vtable_holds(&super::layouts::Handlers::new(&u, &[d]), table);
+            assert!(holds(value));
+            assert!(!holds(other));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// A vtable linked from the disk cache is known by its data name only: the two types it gives
     /// (the checks of a trait's method edit find the trait objects of it by the dyn type).
@@ -1618,7 +1656,7 @@ mod commit_tests {
                 put(".makepad-run-edits", "app/a.rs\tnew\napp/b.rs\tnew\n");
             });
             let mut wait = super::SettleWait::new(String::new());
-            super::settle_save(&mut files, &virt, &mut changed, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait);
+            super::settle_save(&mut files, &virt, &mut changed, &mut events, &mut inputs, &mut repositories, &settled_git, &mut wait, super::LIVE_QUIET);
         });
         assert_eq!(changed, [0, 1], "the ship's second file, in 250 ms after its first, settles with it");
         assert!(super::committed_by_ledger([a.as_str(), b.as_str()].into_iter()), "and the save ends at its ledger");
@@ -1635,5 +1673,50 @@ mod commit_tests {
         crate::vfs::set_edits(None);
         let _ = std::fs::remove_dir_all(&edits);
         let _ = std::fs::remove_file(&disk);
+    }
+}
+
+#[cfg(test)]
+mod enum_return_tests {
+    use super::*;
+    use crate::reload_async_tests::{in_child, live_app};
+
+    const LIB: &str = r#"mod caller;
+pub use caller::*;
+pub enum Msg { A(f64), B }
+#[inline(never)]
+pub fn make(n: u64) -> Msg { if n < 9 { Msg::A(n as f64 + 0.5) } else { Msg::B } }
+"#;
+    const HELD: &str = "pub static mut HELD: Msg = Msg::B;\npub fn hold(out: &mut u64) { unsafe { HELD = make(2); } *out = 1; }\n";
+    const CALLER: &str = r#"use crate::{make, Msg};
+pub fn first(out: &mut u64) {
+    *out = match make(std::hint::black_box(3)) { Msg::A(x) => (x * 2.0) as u64, _ => 0 };
+}
+"#;
+
+    /// An enum returned in registers (lower's ret_parts) gains a variant that keeps its layout and
+    /// changes how it is returned: not in place, where a caller of an untouched file would read
+    /// the old registers. With a running value it restarts, with none its users are rebuilt.
+    #[test]
+    fn an_added_variant_that_changes_the_return_registers_is_not_placed() {
+        in_child("reload::tests::enum_return_tests::an_added_variant_that_changes_the_return_registers_is_not_placed",
+            &["held f64", "held u64", "held [u64; 1]", "held [u32; 2]", "free u64", "free [u64; 1]", "free [u32; 2]"], |case| {
+            let (kind, payload) = case.split_once(' ').unwrap();
+            let held = kind == "held";
+            let lib = if held { format!("{LIB}{HELD}") } else { LIB.to_string() };
+            let names: &[&str] = if held { &["first", "hold"] } else { &["first"] };
+            live_app(&format!("enum-return-{kind}"), &[("lib.rs", &lib), ("caller.rs", CALLER)], names, |call, edit| {
+                assert_eq!(call("first"), 7);
+                if held { assert_eq!(call("hold"), 1); }
+                let outcome = edit("lib.rs", &[("A(f64), B }", &format!("A(f64), B, C({payload}) }}"))]);
+                // (one more f64 is returned as before: in place)
+                let restarts = held && payload != "f64";
+                assert_eq!(outcome.rung, if restarts { Rung::Restart } else { Rung::Patch }, "{case}: {:?}", outcome.lines);
+                // (`[u32; 2]` moves the tag's end too, which is asked first)
+                let otherwise = outcome.lines.iter().any(|l| l.contains("it would be returned otherwise"));
+                assert_eq!(otherwise, restarts && payload != "[u32; 2]", "{case}: {:?}", outcome.lines);
+                assert_eq!(call("first"), 7, "{case}");
+            });
+        });
     }
 }

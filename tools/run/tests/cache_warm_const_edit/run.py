@@ -353,6 +353,8 @@ for k in ("RELAX_CACHE", "RELAX_PRELINK", "WARM_EDIT_ONCE", "WARM_EDIT_LATE"):
     env.pop(k, None)
 # (every run: the image's selection is the boot's)
 env["RELAX_LAZY_DEFER"] = "src/skipped.rs"
+# (what a warm start restores here, its image and manifest, is the legacy store's)
+env.update(RELAX_POOL_BACKEND="v1", RELAX_O3="0")
 # (a panic nobody watches does not park: stale_unwind's edit panics at every late tick)
 env["RELAX_PANIC_PARK"] = "0"
 if cold:

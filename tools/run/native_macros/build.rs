@@ -7,8 +7,13 @@ mod gen;
 mod sha256;
 #[path = "../../../libs/relax/self_stamp.rs"]
 mod self_stamp;
+#[path = "../../../libs/relax/base/src/toml/parser.rs"]
+#[allow(dead_code)]
+mod toml;
 
 use gen::Row;
+use self_stamp::vfs;
+use std::path::PathBuf;
 
 const ROWS: &[Row] = &[
     Row { name: "makepad_script_derive", dir: "../../../platform/script/derive", module: Some("script"), features: &[] },
@@ -20,5 +25,11 @@ const ROWS: &[Row] = &[
 ];
 
 fn main() {
-    gen::generate(ROWS);
+    let dir = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let set = gen::generate(&dir("CARGO_MANIFEST_DIR"), ROWS).unwrap_or_else(|e| panic!("{e}"));
+    for (name, text) in &set.files {
+        std::fs::write(dir("OUT_DIR").join(name), text).expect("write native macro set");
+    }
+    self_stamp::write(&set.stamped);
+    println!("{}", set.lines.join("\n"));
 }

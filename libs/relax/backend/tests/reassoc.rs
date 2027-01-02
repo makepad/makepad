@@ -19,8 +19,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(n, a, c) = sum over i < n of ((a + i) + c) in `it` (accumulated in u64)
@@ -28,8 +27,8 @@ fn build(it: IntTy) -> Func {
     let w = IntTy { bits: 64, signed: false };
     let mut f = Func::new("reassoc".into(), 0);
     let (n, a, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, a, c];
-    f.rets = vec![Cls::I];
+    f.set_params([n, a, c]);
+    f.set_rets([Cls::I]);
     let v: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::I)).collect();
     let (s, i, t1, t2) = (v[0], v[1], v[2], v[3]);
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
@@ -43,7 +42,7 @@ fn build(it: IntTy) -> Func {
     push(&mut f, b[2], Inst::IBin(IOp::Add, w, s, s, t2));
     push(&mut f, b[2], Inst::IBinI(IOp::Add, w, i, i, 1));
     f.blocks[b[2] as usize].term = Term::Jump(b[1]);
-    f.blocks[b[3] as usize].term = Term::Ret(vec![s]);
+    f.blocks[b[3] as usize].term = Term::Ret1(s);
     f.verify().unwrap();
     f
 }
@@ -55,7 +54,7 @@ fn invariant_halves_hoist() {
         assert!(relax_backend::passes::licm(&relax_session::Options::default(), &mut f));
         f.verify().unwrap();
         // the loop body keeps one add of the index: t1 = a + c moved to the preheader
-        let in_pre = f.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Add, _, _, _, _)));
+        let in_pre = f.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(IOp::Add, _, _, _, _)));
         assert!(in_pre, "{}", f.dump());
         let code = Code::new(&compile(&f)).unwrap();
         let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };

@@ -316,6 +316,16 @@ fn check_before_run_decides_before_the_background() {
     let clean = named(&front.prog, "clean");
     assert!(check_before_run(&front.prog, &front.tcx, &src, clean, front.epoch(), None, None).is_empty());
     assert_eq!(verdict(front.identity(), clean, &[], front.epoch()), FnVerdict::Clean);
+    // asked again, its verdict answers without the queue, which the background may be holding
+    std::thread::scope(|s| {
+        let held = QUEUE.lock().unwrap();
+        let (tx, answered) = std::sync::mpsc::channel();
+        let (front, src) = (&front, &src);
+        s.spawn(move || tx.send(check_before_run(&front.prog, &front.tcx, src, clean, front.epoch(), None, None)));
+        let answer = answered.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        assert_eq!(answer.expect("the verdict waits for the queue"), []);
+    });
     // a body the checker cannot certify (type errors) runs: rustc's verdict on it is typeck's
     let fail = named(&front.prog, "typefail");
     assert!(check_before_run(&front.prog, &front.tcx, &src, fail, front.epoch(), None, None).is_empty());

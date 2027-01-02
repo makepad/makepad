@@ -27,6 +27,10 @@ pub(super) struct DisjointOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sym { base: Option<(Local, u32)>, off: i128 }
 
+/// An index: an operand of the body, or the constant of a `ConstantIndex` projection.
+#[derive(Clone, Copy)]
+enum IndexOp { Operand(Operand), Constant(u64) }
+
 /// The straight-line run of blocks the two borrows lie in: each block after the first has the
 /// previous one as its only predecessor (no edge enters the run in its middle).
 struct Run { blocks: Vec<usize> }
@@ -54,12 +58,12 @@ impl<'a> MirBorrowckCtxt<'a> {
         // (index operand, where it is used, span of the borrow / call that indexes) per side
         let (first, second) = if let Some(x) = self.builtin_index_pair(&l1_place, at1, place, at) { x }
             else { self.vec_index_pair(li, place, at)? };
-        let (s1, s2) = (self.sym_at(&first.0, first.1, second.1), self.sym_at(&second.0, second.1, first.1));
+        let (s1, s2) = (self.sym_at(first.0, first.1, second.1), self.sym_at(second.0, second.1, first.1));
         let proven = match (s1, s2) {
             (Some(a), Some(b)) if a == b => return None, // the same element: the conflict stands
             (Some(a), Some(b)) => a.base == b.base && (a.off - b.off).unsigned_abs() < 1 << 31,
             _ => false,
-        } || self.range_distinct(&first.0, first.1, &second.0, second.1) || self.range_distinct(&second.0, second.1, &first.0, first.1);
+        } || self.range_distinct(first.0, first.1, second.0, second.1) || self.range_distinct(second.0, second.1, first.0, first.1);
         // a run-time check is lowered into the body's code; coroutine bodies keep their slots in the
         // coroutine's state, so they get no checks (only proven pairs are accepted there)
         if !proven && self.body.coroutine.is_some() { return None; }
@@ -71,45 +75,45 @@ impl<'a> MirBorrowckCtxt<'a> {
 
     /// `base[i]` (loan) and `base[j]` (access) with the same `base` (builtin indexing of an array or
     /// slice): the first projections where the places differ are both indices.
-    fn builtin_index_pair(&self, p1: &Place, at1: Location, p2: &Place, at2: Location) -> Option<((Operand, Location, Span), (Operand, Location, Span))> {
+    fn builtin_index_pair(&self, p1: &Place, at1: Location, p2: &Place, at2: Location) -> Option<((IndexOp, Location, Span), (IndexOp, Location, Span))> {
         if p1.local != p2.local { return None; }
-        let (e1, e2) = (self.body.projs.elems(p1.proj), self.body.projs.elems(p2.proj));
+        let (e1, e2) = (self.body.arena.projs.elems(p1.proj), self.body.arena.projs.elems(p2.proj));
         let k = e1.iter().zip(e2).position(|(a, b)| a != b)?;
         let index = |e: &PlaceElem| match *e {
-            PlaceElem::Index(l) => Some(Operand::Copy(Place::local(l))),
-            PlaceElem::ConstantIndex { offset, from_end: false, .. } => Some(Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
-                const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits: offset as u128, size: 8 }), self.tcx.tys.usize_) }))),
+            PlaceElem::Index(l) => Some(IndexOp::Operand(Operand::Copy(Place::local(l)))),
+            PlaceElem::ConstantIndex { offset, min_length, from_end: false } => Some(IndexOp::Constant(offset.get(min_length))),
             _ => None,
         };
         let (i1, i2) = (index(&e1[k])?, index(&e2[k])?);
-        let base = p1.prefix(&self.body.projs, k);
+        let base = p1.prefix(&self.body.arena.projs, k);
         if !matches!(self.tcx.tys.kind(self.ty(&base)), TyKind::Array(..) | TyKind::Slice(_)) { return None; }
         Some(((i1, at1, self.span_at(at1)), (i2, at2, self.span_at(at2))))
     }
 
     /// `v[i]` and `v[j]` through std `Vec`'s `IndexMut<usize>` / `Index<usize>`: both borrows of the same
     /// `Vec` place are the receivers of an `index_mut` / `index` call.
-    fn vec_index_pair(&mut self, li: usize, place: &Place, at: Location) -> Option<((Operand, Location, Span), (Operand, Location, Span))> {
+    fn vec_index_pair(&mut self, li: usize, place: &Place, at: Location) -> Option<((IndexOp, Location, Span), (IndexOp, Location, Span))> {
         if self.borrows[li].borrowed_place != *place { return None; }
         let TyKind::Adt(d, ..) = self.tcx.tys.kind(self.ty(place)) else { return None };
         if self.prog.def_path(*d) != "core::vec::Vec" { return None; }
         let l2 = self.borrows.borrows_at_location(&at)?.iter().copied().find(|&i| self.borrows[i].borrowed_place == *place)?;
-        let call = |this: &mut Self, loan: usize| -> Option<(Operand, Location, Span)> {
+        let call = |this: &mut Self, loan: usize| -> Option<(IndexOp, Location, Span)> {
             let assigned = this.borrows[loan].assigned_place.clone();
             if !assigned.proj.is_empty() { return None; }
             if this.d3_feeds.is_none() { this.d3_feeds = Some(find_feeds(this.body)); }
             let Some(Feed::Call(bi, 0)) = this.d3_feeds.as_ref()?.get(&assigned.local).copied() else { return None };
             let block = &this.body.basic_blocks[bi];
             let term = block.terminator.as_ref()?;
-            let TerminatorKind::Call { func: Operand::Constant(c), args, .. } = &term.kind else { return None };
-            let Const::Val(_, fty) = &c.const_ else { return None };
+            let arena = &this.body.arena;
+            let CallTerm { func: Operand::Constant(c), args, .. } = term.kind.as_call(arena)? else { return None };
+            let Const::Val(_, fty) = &arena[*c].const_ else { return None };
             let TyKind::FnDef(m, targs, _) = this.tcx.tys.kind(*fty) else { return None };
             let tr = this.prog.def(*m).parent;
             let lang = |l| this.tcx.lang_items.get(l) == Some(tr);
             if !(lang(crate::lang_items::LangItem::IndexMut) || lang(crate::lang_items::LangItem::Index)) { return None; }
             // the index type: the trait's `Idx` (after `Self`)
             if this.tcx.tys.list(*targs).get(1).copied() != Some(this.tcx.tys.usize_) { return None; }
-            Some((args.get(1)?.clone(), Location { block: BasicBlock(bi as u32), statement_index: block.statements.len() }, term.source_info.span))
+            Some((IndexOp::Operand(*arena[*args].get(1)?), Location { block: BasicBlock(bi as u32), statement_index: block.statements.len() }, term.source_info.span))
         };
         let first = call(self, li)?;
         let second = call(self, l2)?;
@@ -162,22 +166,28 @@ impl<'a> MirBorrowckCtxt<'a> {
     }
 
     /// The symbolic value of `op` at `at`, within the run that also holds `other`.
-    fn sym_at(&mut self, op: &Operand, at: Location, other: Location) -> Option<Sym> {
+    fn sym_at(&mut self, op: IndexOp, at: Location, other: Location) -> Option<Sym> {
         let (a, b) = if self.cfg.location_dominates(at, other) { (at, other) } else { (other, at) };
         let run = self.straight_run(a, b)?;
-        self.sym(&run, op, at, 0)
+        match op {
+            IndexOp::Operand(op) => self.sym(&run, &op, at, 0),
+            IndexOp::Constant(c) => Some(Sym { base: None, off: c as i128 }),
+        }
     }
 
     fn sym(&mut self, run: &Run, op: &Operand, at: Location, depth: u32) -> Option<Sym> {
         if depth > 16 { return None; }
         match op {
-            Operand::Constant(c) => match &c.const_ {
-                Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Some(Sym { base: None, off: *bits as i128 }),
-                _ => None,
-            },
+            Operand::Constant(_) => self.const_bits(op).map(|off| Sym { base: None, off }),
             Operand::Copy(p) | Operand::Move(p) if p.proj.is_empty() => self.sym_local(run, p.local, at, depth),
             _ => None,
         }
+    }
+
+    fn const_bits(&self, op: &Operand) -> Option<i128> {
+        let Operand::Constant(c) = op else { return None };
+        let Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) = &self.body.arena[*c].const_ else { return None };
+        Some(int.bits() as i128)
     }
 
     /// `local` at `at`: its latest assignment in the run before `at`, followed through copies and
@@ -193,7 +203,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             let block = &self.body.basic_blocks[b];
             let end = if k == k_at { s_at } else { block.statements.len() + 1 };
             for (si, st) in block.statements.iter().enumerate().take(end) {
-                if let StatementKind::Assign(dst, rv) = &st.kind {
+                if let Some((dst, rv)) = st.kind.as_assign(&self.body.arena) {
                     if dst.local == local {
                         version += 1;
                         if dst.proj.is_empty() { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv)); redefined_opaque = false; }
@@ -203,20 +213,17 @@ impl<'a> MirBorrowckCtxt<'a> {
             }
             // a call writing the local (its destination) before `at`
             if k < k_at || end > block.statements.len() {
-                if let Some(Terminator { kind: TerminatorKind::Call { destination, .. }, .. }) = &block.terminator {
+                if let Some(CallTerm { destination, .. }) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
                     if destination.local == local { version += 1; latest = None; redefined_opaque = true; }
                 }
             }
         }
         let opaque = Sym { base: Some((local, version)), off: 0 };
         let Some((d, rv)) = latest else { return if redefined_opaque || version == 0 { Some(opaque) } else { None } };
-        let rv = rv.clone();
-        let constant = |op: &Operand| match op {
-            Operand::Constant(c) => match &c.const_ { Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Some(*bits as i128), _ => None },
-            _ => None,
-        };
+        let rv = *rv;
+        let constant = |op: &Operand| self.const_bits(op);
         let r = match &rv {
-            Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if matches!(self.body.projs.elems(src.proj), [PlaceElem::Field(f, _)] if f.0 == 0) => {
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if matches!(self.body.arena.projs.elems(src.proj), [PlaceElem::Field(f, _)] if f.0 == 0) => {
                 // `(_t.0)` of a checked `_t = AddWithOverflow(x, c)`
                 self.sym_checked(run, src.local, d, depth)
             }
@@ -240,17 +247,14 @@ impl<'a> MirBorrowckCtxt<'a> {
             let block = &self.body.basic_blocks[b];
             let end = if k == k_at { s_at } else { block.statements.len() };
             for (si, st) in block.statements.iter().enumerate().take(end) {
-                if let StatementKind::Assign(dst, rv) = &st.kind {
-                    if dst.local == tuple { def = Some((Location { block: BasicBlock(b as u32), statement_index: si }, rv.clone(), dst.proj.is_empty())); }
+                if let Some((dst, rv)) = st.kind.as_assign(&self.body.arena) {
+                    if dst.local == tuple { def = Some((Location { block: BasicBlock(b as u32), statement_index: si }, *rv, dst.proj.is_empty())); }
                 }
             }
         }
         let (d, rv, whole) = def?;
         if !whole { return None; }
-        let constant = |op: &Operand| match op {
-            Operand::Constant(c) => match &c.const_ { Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Some(*bits as i128), _ => None },
-            _ => None,
-        };
+        let constant = |op: &Operand| self.const_bits(op);
         match &rv {
             Rvalue::BinaryOp(BinOp::AddWithOverflow, ops) => match (constant(&ops.0), constant(&ops.1)) {
                 (_, Some(c)) => self.sym(run, &ops.0, d, depth + 1).map(|s| Sym { off: s.off + c, ..s }),
@@ -268,7 +272,7 @@ impl<'a> MirBorrowckCtxt<'a> {
     /// `start`, and the iterator is used by nothing but `next`), `x` keeps the value it had when the
     /// range was made (no assignment of it can reach the loop body without making the range again),
     /// and `x + 1` wraps only for `x == usize::MAX`, which no index below `b` equals.
-    fn range_distinct(&mut self, x_op: &Operand, x_at: Location, j_op: &Operand, j_at: Location) -> bool {
+    fn range_distinct(&mut self, x_op: IndexOp, x_at: Location, j_op: IndexOp, j_at: Location) -> bool {
         (|| -> Option<bool> {
             let (a, b) = if self.cfg.location_dominates(x_at, j_at) { (x_at, j_at) } else { (j_at, x_at) };
             let run = self.straight_run(a, b)?;
@@ -278,7 +282,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             if x.1.is_some() { return None; }
             let (jd, jrv) = j.1?;
             let Rvalue::Use(Operand::Copy(item) | Operand::Move(item)) = jrv else { return None };
-            let [PlaceElem::Downcast(Some(v), _), PlaceElem::Field(f, _)] = self.body.projs.elems(item.proj) else { return None };
+            let [PlaceElem::Downcast(Some(v), _), PlaceElem::Field(f, _)] = self.body.arena.projs.elems(item.proj) else { return None };
             if self.prog.syms.str(*v) != "Some" || f.0 != 0 { return None; }
             // item = Iterator::next(&mut it) on a Range<usize> made once, at `made`, from `start..end`
             let (next_at, next_args) = self.only_call_def(item.local)?;
@@ -294,18 +298,18 @@ impl<'a> MirBorrowckCtxt<'a> {
             // run's entry without passing `made` again
             let entry = Location { block: BasicBlock(run.blocks[0] as u32), statement_index: 0 };
             if !self.defs_cut_by(x.0, made, entry) { return None; }
-            let atom = |this: &mut Self, op: &Operand| this.sym_at(op, made, made);
-            let xs = atom(self, &Operand::Copy(Place::local(x.0)))?;
-            if let Some(s) = atom(self, &start) { if s.base == xs.base && s.base.is_some() && s.off == xs.off + 1 { return Some(true); } }
-            if let Some(e) = atom(self, &end) { if e.base == xs.base && e.base.is_some() && e.off == xs.off { return Some(true); } }
+            let atom = |this: &mut Self, op: Operand| this.sym_at(IndexOp::Operand(op), made, made);
+            let xs = atom(self, Operand::Copy(Place::local(x.0)))?;
+            if let Some(s) = atom(self, start) { if s.base == xs.base && s.base.is_some() && s.off == xs.off + 1 { return Some(true); } }
+            if let Some(e) = atom(self, end) { if e.base == xs.base && e.base.is_some() && e.off == xs.off { return Some(true); } }
             Some(false)
         })().unwrap_or(false)
     }
 
     /// `op` through copies within the run: the local it reads, and that local's latest assignment in the run
     /// before the read (None: its value when the run is entered).
-    fn copy_root(&mut self, run: &Run, op: &Operand, at: Location) -> Option<(Local, Option<(Location, Rvalue)>)> {
-        let (Operand::Copy(p) | Operand::Move(p)) = op else { return None };
+    fn copy_root(&mut self, run: &Run, op: IndexOp, at: Location) -> Option<(Local, Option<(Location, Rvalue)>)> {
+        let IndexOp::Operand(Operand::Copy(p) | Operand::Move(p)) = op else { return None };
         if !p.proj.is_empty() { return None; }
         let (mut local, mut at) = (p.local, at);
         for _ in 0..16 {
@@ -316,12 +320,12 @@ impl<'a> MirBorrowckCtxt<'a> {
                 let block = &self.body.basic_blocks[b];
                 let end = if k == k_at { s_at } else { block.statements.len() };
                 for (si, st) in block.statements.iter().enumerate().take(end) {
-                    if let StatementKind::Assign(dst, rv) = &st.kind {
-                        if dst.local == local { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, dst.proj.is_empty().then(|| rv.clone()))); }
+                    if let Some((dst, rv)) = st.kind.as_assign(&self.body.arena) {
+                        if dst.local == local { latest = Some((Location { block: BasicBlock(b as u32), statement_index: si }, dst.proj.is_empty().then_some(*rv))); }
                     }
                 }
                 if k < k_at {
-                    if let Some(Terminator { kind: TerminatorKind::Call { destination, .. }, .. }) = &block.terminator {
+                    if let Some(CallTerm { destination, .. }) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
                         if destination.local == local { latest = Some((Location { block: BasicBlock(b as u32), statement_index: block.statements.len() }, None)); }
                     }
                 }
@@ -345,7 +349,7 @@ impl<'a> MirBorrowckCtxt<'a> {
                     if dst.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: si }, dst.proj.is_empty())); }
                 }
             }
-            if let Some(Terminator { kind: TerminatorKind::Call { destination, .. }, .. }) = &block.terminator {
+            if let Some(CallTerm { destination, .. }) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
                 if destination.local == local { out.push((Location { block: BasicBlock(b as u32), statement_index: block.statements.len() }, destination.proj.is_empty())); }
             }
         }
@@ -353,18 +357,19 @@ impl<'a> MirBorrowckCtxt<'a> {
     }
 
     /// `local`'s only assignment, when it is a call's whole destination: (the call, its arguments).
-    fn only_call_def(&self, local: Local) -> Option<(Location, Vec<Operand>)> {
+    fn only_call_def(&self, local: Local) -> Option<(Location, &'a [Operand])> {
         let [(at, true)] = self.defs_of(local)[..] else { return None };
         let block = &self.body.basic_blocks[at.block.0 as usize];
         if at.statement_index != block.statements.len() { return None; }
-        let Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) = &block.terminator else { return None };
-        Some((at, args.clone()))
+        let call = block.terminator.as_ref()?.kind.as_call(&self.body.arena)?;
+        Some((at, &self.body.arena[call.args]))
     }
 
     /// Whether the call at `at` is lang item `item` (a trait method) on `Range<usize>`.
     fn lang_call(&self, at: Location, item: crate::lang_items::LangItem) -> Option<bool> {
-        let Some(Terminator { kind: TerminatorKind::Call { func: Operand::Constant(c), .. }, .. }) = &self.body.basic_blocks[at.block.0 as usize].terminator else { return None };
-        let Const::Val(_, fty) = &c.const_ else { return None };
+        let arena = &self.body.arena;
+        let CallTerm { func: Operand::Constant(c), .. } = self.body.basic_blocks[at.block.0 as usize].terminator.as_ref()?.kind.as_call(arena)? else { return None };
+        let Const::Val(_, fty) = &arena[*c].const_ else { return None };
         let TyKind::FnDef(m, targs, _) = self.tcx.tys.kind(*fty) else { return None };
         if self.tcx.lang_items.get(item) != Some(*m) { return Some(false); }
         let self_ty = *self.tcx.tys.list(*targs).first()?;
@@ -385,8 +390,8 @@ impl<'a> MirBorrowckCtxt<'a> {
         for _ in 0..3 {
             let [(at, true)] = self.defs_of(local)[..] else { return None };
             let st = self.body.basic_blocks[at.block.0 as usize].statements.get(at.statement_index)?;
-            let StatementKind::Assign(_, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) = &st.kind else { return None };
-            match self.body.projs.elems(q.proj) {
+            let (_, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) = st.kind.as_assign(&self.body.arena)? else { return None };
+            match self.body.arena.projs.elems(q.proj) {
                 [] => return Some(q.local),
                 [PlaceElem::Deref] => local = q.local,
                 _ => return None,
@@ -408,17 +413,18 @@ impl<'a> MirBorrowckCtxt<'a> {
             if at.statement_index == block.statements.len() {
                 // `into_iter(range)`: identity for an iterator
                 if !self.lang_call(at, crate::lang_items::LangItem::IntoIterIntoIter)? { return None; }
-                let Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) = &block.terminator else { return None };
-                let [Operand::Move(r)] = &args[..] else { return None };
+                let call = block.terminator.as_ref()?.kind.as_call(&self.body.arena)?;
+                let [Operand::Move(r)] = &self.body.arena[call.args] else { return None };
                 if !r.proj.is_empty() { return None; }
                 local = r.local;
                 continue;
             }
-            let StatementKind::Assign(_, rv) = &block.statements[at.statement_index].kind else { return None };
+            let arena = &self.body.arena;
+            let (_, rv) = block.statements[at.statement_index].kind.as_assign(arena)?;
             match rv {
                 Rvalue::Use(Operand::Move(q)) if q.proj.is_empty() => local = q.local,
-                Rvalue::Aggregate(kind, ops) if ops.len() == 2 && matches!(&**kind, AggregateKind::Adt(d, v, ..) if v.0 == 0 && self.tcx.lang_items.get(crate::lang_items::LangItem::Range) == Some(*d)) => {
-                    return Some((at, ops[0].clone(), ops[1].clone()));
+                Rvalue::Aggregate(kind, ops) if ops.len() == 2 && matches!(&arena[*kind], AggregateKind::Adt(d, v, ..) if v.0 == 0 && self.tcx.lang_items.get(crate::lang_items::LangItem::Range) == Some(*d)) => {
+                    return Some((at, arena[*ops][0], arena[*ops][1]));
                 }
                 _ => return None,
             }
@@ -438,7 +444,7 @@ impl<'a> MirBorrowckCtxt<'a> {
         }
         let mut m = Mentions(it, Vec::new());
         for (b, block) in self.body.basic_blocks.iter().enumerate() {
-            m.visit_basic_block_data(&self.body.projs, BasicBlock(b as u32), block);
+            m.visit_basic_block_data(&self.body.arena, BasicBlock(b as u32), block);
         }
         m.1.iter().all(|&(at, cx)| {
             use crate::mir::visit::{NonUseContext as U, PlaceContext as C};
@@ -446,10 +452,11 @@ impl<'a> MirBorrowckCtxt<'a> {
             let block = &self.body.basic_blocks[at.block.0 as usize];
             let Some(st) = block.statements.get(at.statement_index) else { return false };
             match &st.kind {
-                StatementKind::FakeRead(_, q) | StatementKind::PlaceMention(q) => q.local == it,
+                StatementKind::FakeRead(id) => self.body.arena[*id].place.local == it,
+                StatementKind::PlaceMention(q) => q.local == it,
                 // its one assignment (range_made checked it is the only one)
                 StatementKind::Assign(dst, _) if dst.local == it && dst.proj.is_empty() => true,
-                StatementKind::Assign(dst, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) if q.local == it && q.proj.is_empty() => self.feeds_next(dst) == Some(true),
+                StatementKind::Assign(dst, rv) => matches!(self.body.arena[*rv], Rvalue::Ref(_, BorrowKind::Mut { .. }, q) if q == Place::local(it)) && self.feeds_next(dst) == Some(true),
                 _ => false,
             }
         })
@@ -460,11 +467,11 @@ impl<'a> MirBorrowckCtxt<'a> {
         if !temp.proj.is_empty() { return Some(false); }
         for (b, block) in self.body.basic_blocks.iter().enumerate() {
             for st in &block.statements {
-                if let StatementKind::Assign(re, Rvalue::Ref(_, BorrowKind::Mut { .. }, q)) = &st.kind {
-                    if q.local == temp.local && self.body.projs.elems(q.proj) == [PlaceElem::Deref] {
+                if let Some((re, Rvalue::Ref(_, BorrowKind::Mut { .. }, q))) = st.kind.as_assign(&self.body.arena) {
+                    if q.local == temp.local && self.body.arena.projs.elems(q.proj) == [PlaceElem::Deref] {
                         // the reborrow's one use: next(move re)
-                        let user = self.body.basic_blocks.iter().enumerate().find_map(|(bb, blk)| match &blk.terminator {
-                            Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) if args.iter().any(|a| matches!(a, Operand::Move(x) if x == re)) => Some(bb),
+                        let user = self.body.basic_blocks.iter().enumerate().find_map(|(bb, blk)| match blk.terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
+                            Some(call) if self.body.arena[call.args].iter().any(|a| matches!(a, Operand::Move(x) if x == re)) => Some(bb),
                             _ => None,
                         })?;
                         let at = Location { block: BasicBlock(user as u32), statement_index: self.body.basic_blocks[user].statements.len() };
@@ -473,8 +480,8 @@ impl<'a> MirBorrowckCtxt<'a> {
                     }
                 }
             }
-            if let Some(Terminator { kind: TerminatorKind::Call { args, .. }, .. }) = &block.terminator {
-                if args.iter().any(|a| matches!(a, Operand::Move(x) if x == temp)) {
+            if let Some(call) = block.terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
+                if self.body.arena[call.args].iter().any(|a| matches!(a, Operand::Move(x) if x == temp)) {
                     return self.lang_call(Location { block: BasicBlock(b as u32), statement_index: block.statements.len() }, crate::lang_items::LangItem::IteratorNext);
                 }
             }
@@ -497,7 +504,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             impl crate::mir::visit::Visitor for Edges { fn visit_target(&mut self, t: &BasicBlock, _: bool, _: Location) { self.0.push(t.0 as usize); } }
             let mut e = Edges(Vec::new());
             let block = &self.body.basic_blocks[b];
-            e.visit_terminator(&self.body.projs, block.terminator.as_ref().unwrap(), Location { block: BasicBlock(b as u32), statement_index: block.statements.len() });
+            e.visit_terminator(&self.body.arena, block.terminator.as_ref().unwrap(), Location { block: BasicBlock(b as u32), statement_index: block.statements.len() });
             e.0
         };
         // the rest of `from`'s block
@@ -531,8 +538,8 @@ impl<'a> MirBorrowckCtxt<'a> {
             let mut taken = BitSet::new_empty(self.body.local_decls.len());
             for block in &self.body.basic_blocks {
                 for st in &block.statements {
-                    if let StatementKind::Assign(_, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p)) = &st.kind {
-                        if !self.body.projs.elems(p.proj).first().is_some_and(|e| *e == PlaceElem::Deref) { taken.insert(p.local.0 as usize); }
+                    if let Some((_, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p))) = st.kind.as_assign(&self.body.arena) {
+                        if !self.body.arena.projs.elems(p.proj).first().is_some_and(|e| *e == PlaceElem::Deref) { taken.insert(p.local.0 as usize); }
                     }
                 }
             }

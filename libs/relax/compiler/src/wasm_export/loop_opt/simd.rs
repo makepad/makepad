@@ -4,29 +4,23 @@ use super::*;
 // straddles the end of the address space would instead trap. Retain the
 // scalar sequence for that case, also when a pointer has high bits set.
 fn guarded_access(f: &mut Func, bi: usize, region: std::ops::Range<usize>, bases: &[VReg], last: i64, fast: Vec<Inst>) {
-    let source = &mut f.blocks[bi];
-    let pos = source.pos[region.start];
-    let tail = Block {
-        insts: source.insts.split_off(region.end), pos: source.pos.split_off(region.end),
-        term: std::mem::replace(&mut source.term, Term::Unreachable), term_pos: source.term_pos, count: source.count,
-    };
-    let original = source.insts.split_off(region.start);
-    let locations = source.pos.split_off(region.start);
-    let join = f.blocks.len() as u32;
-    f.blocks.push(tail);
-    f.blocks.push(Block { pos: vec![pos; fast.len()], insts: fast, term: Term::Jump(join), term_pos: pos, count: -1. });
-    f.blocks.push(Block { pos: locations, insts: original, term: Term::Jump(join), term_pos: pos, count: -1. });
+    let pos = f.blocks.pos(bi).at(region.start);
+    let join = f.blocks.split_block(bi, region.end) as u32;
+    f.blocks.push(BlockBuf { pos: vec![pos; fast.len()], insts: fast, term: Term::Jump(join), term_pos: pos, count: -1. });
+    let original = f.blocks.split_block(bi, region.start);
+    f.blocks[original].term = Term::Jump(join);
+    f.blocks.set_term_pos(original, pos);
+    f.blocks.set_count(original, -1.);
     let mut bits = bases[0];
     for &p in &bases[1..] {
         let v = f.vreg(Cls::I);
-        f.blocks[bi].insts.push(Inst::IBin(IOp::Or, U64, v, bits, p));
+        f.blocks.at_mut(bi).push(Inst::IBin(IOp::Or, U64, v, bits, p), pos);
         bits = v;
     }
     let test = f.vreg(Cls::I);
-    let b = &mut f.blocks[bi];
-    b.insts.push(Inst::ICmpI(Cond::Le, false, test, bits, i64::from(u32::MAX) - last));
-    b.pos.resize(b.insts.len(), pos);
-    b.term_pos = pos;
+    let mut b = f.blocks.at_mut(bi);
+    b.push(Inst::ICmpI(Cond::Le, false, test, bits, i64::from(u32::MAX) - last), pos);
+    b.set_term_pos(pos);
     b.term = Term::Branch(test, join + 1, join + 2);
 }
 
@@ -34,13 +28,13 @@ fn guarded_access(f: &mut Func, bi: usize, region: std::ops::Range<usize>, bases
 // precede all stores, and the same bytes must already have been read at
 // each destination. This preserves overlap and partial-store trap behavior.
 pub(super) fn pack_transfers(f: &mut Func) {
-    if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Store(Mem::Int(8, _), ..))) { return; }
+    if !f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::Store(Mem::Int(8, _), ..))) { return; }
     let counts = reg_counts(f);
     let mut changed = false;
     for bi in 0..f.blocks.len() {
-        let mut start = f.blocks[bi].insts.len();
+        let mut start = f.blocks.insts(bi).len();
         while start > 0 {
-            let code = &f.blocks[bi].insts;
+            let code = f.blocks.insts(bi);
             if !matches!(code[start - 1], Inst::Store(Mem::Int(..), ..)) { start -= 1; continue; }
             let end = start;
             while start > 0 && matches!(code[start - 1], Inst::Store(Mem::Int(..), ..)) { start -= 1; }
@@ -157,21 +151,21 @@ fn reductions(insts: &[Inst], control: [VReg; 5]) -> Option<Vec<Reduction>> {
 pub(super) fn byte_sums(f: &mut Func) {
     let mut changed = false;
     for h in 1..f.blocks.len() {
-        let block = &f.blocks[h];
+        let block = f.blocks.at(h);
         let Term::Branch(c, again, _) = block.term else { continue };
         if again as usize != h { continue; }
         let [ops @ .., Inst::IBinI(IOp::Add, U64, q, p, 4), Inst::IBinI(IOp::Sub, U64, m, n, 4),
             Inst::Conv(Conv::IntToInt(U32), base, a), Inst::Conv(Conv::IntToInt(U32), len, b),
-            Inst::ICmpI(Cond::Ge, false, test, l, 4)] = block.insts.as_slice() else { continue };
+            Inst::ICmpI(Cond::Ge, false, test, l, 4)] = block.insts else { continue };
         if (p, n, q, m, n, c) != (base, len, a, b, l, *test) { continue; }
         let control = [*p, *n, *q, *m, c];
         if control.iter().enumerate().any(|(i, v)| control[..i].contains(v)) { continue; }
         let Some(plan) = reductions(ops, control) else { continue };
         let (p, n) = (*p, *n);
-        let mut incoming = f.blocks.iter().enumerate().filter(|(k, b)| *k != h && b.term.succs().any(|e| e == again));
+        let mut incoming = f.blocks.iter().enumerate().filter(|(k, b)| *k != h && b.term.succs(&f.ops).any(|e| e == again));
         let Some((pre, b)) = incoming.next() else { continue };
         if incoming.next().is_some() || !matches!(b.term, Term::Jump(_)) { continue; }
-        let pos = b.term_pos;
+        let pos = b.term_pos();
         let [length, start, end, fits, long, ready, more, used, steps] = std::array::from_fn(|_| f.vreg(Cls::I));
         let [sums, prior, data] = std::array::from_fn(|_| f.vreg(Cls::V128));
         // Reserve one scalar iteration to restore all live-out temporaries.
@@ -240,11 +234,10 @@ pub(super) fn byte_sums(f: &mut Func) {
             copies.push(Inst::Mov(reg, sum));
         }
         finish.extend(copies);
-        let block = |insts: Vec<Inst>, term| Block { pos: vec![pos; insts.len()], insts, term, term_pos: pos, count: -1. };
+        let block = |insts: Vec<Inst>, term| BlockBuf { pos: vec![pos; insts.len()], insts, term, term_pos: pos, count: -1. };
         let vector = f.blocks.len() as u32;
-        let b = &mut f.blocks[pre];
-        b.insts.extend(init);
-        b.pos.resize(b.insts.len(), pos);
+        let mut b = f.blocks.at_mut(pre);
+        b.extend(init, pos);
         b.term = Term::Branch(ready, vector, again);
         f.blocks.push(block(code, Term::Branch(more, vector, vector + 1)));
         f.blocks.push(block(finish, Term::Jump(again)));

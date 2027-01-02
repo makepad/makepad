@@ -23,14 +23,14 @@ impl InferCtxt<'_> {
     }
 
     pub fn fresh_args_for_item(&self, prog: &Program, def_id: DefId) -> Vec<GenericArg> {
-        let indices = self.tcx.generic_indices_of(prog, def_id);
+        self.fresh_args_for_indices(self.tcx.generic_indices_of(prog, def_id))
+    }
+
+    pub(crate) fn fresh_args_for_indices(&self, indices: &GenericIndices) -> Vec<GenericArg> {
         let count = indices.lifetimes.len() + indices.types_consts.len();
         let mut args = Vec::with_capacity(count);
         for index in 0..count as u32 {
-            let kind = if indices.lifetimes.contains(&index) { GenericParamDefKind::Lifetime }
-                else if indices.consts.contains(&index) { GenericParamDefKind::Const }
-                else { GenericParamDefKind::Type };
-            args.push(self.var_for_def(GenericParamDef { index, kind }));
+            args.push(self.var_for_def(GenericParamDef { index, kind: indices.param_kind(index) }));
         }
         args
     }
@@ -94,6 +94,20 @@ impl TypeFolder for ArgFolder<'_> {
 }
 
 impl GenericIndices {
+    fn param_kind(&self, index: u32) -> GenericParamDefKind {
+        if self.lifetimes.contains(&index) { GenericParamDefKind::Lifetime }
+        else if self.consts.contains(&index) { GenericParamDefKind::Const }
+        else { GenericParamDefKind::Type }
+    }
+
+    pub(crate) fn matches_args(&self, args: &[GenericArg]) -> bool {
+        args.len() == self.lifetimes.len() + self.types_consts.len()
+            && args.iter().enumerate().all(|(i, arg)| matches!((self.param_kind(i as u32), arg),
+                (GenericParamDefKind::Lifetime, GenericArg::Lifetime(_)) |
+                (GenericParamDefKind::Const, GenericArg::Const(_)) |
+                (GenericParamDefKind::Type, GenericArg::Type(_))))
+    }
+
     pub fn identity_types_consts(&self, tys: &Types) -> Vec<TyId> {
         let mut args = Vec::with_capacity(self.types_consts.len());
         for (index, full) in self.types_consts.iter().enumerate() {

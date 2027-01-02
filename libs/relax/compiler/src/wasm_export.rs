@@ -22,7 +22,7 @@ pub mod static_aot;
 
 use crate::jit::Unit;
 use crate::syms::SymKind;
-use relax_backend::rir::{Func, Inst, Sym};
+use relax_backend::rir::{CallRef, any_ret, Func, Inst, Sym};
 use relax_backend::wasm::{self, Builtin, HostBind, Link, Module};
 use relax_session::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -148,9 +148,12 @@ fn untraced_on() -> bool {
 /// Returns (blocks trapped, coverage effects removed).
 fn shake_blocks(f: &mut Func, hits: &HashMap<(u64, u64), bool>, trap: bool, keep: &dyn Fn(u32) -> bool, mut stub: Option<&mut u32>) -> (usize, usize) {
     use relax_backend::rir::Term;
-    let cov = |i: &Inst| -> Option<bool> {
+    let cov = |ops: &relax_backend::rir::OpPool, i: &Inst| -> Option<bool> {
         match i {
-            Inst::Coverage { word, mask, .. } => hits.get(&(*word, *mask)).copied(),
+            Inst::Coverage(c) => {
+                let c = ops.coverage(*c);
+                hits.get(&(c.word, c.mask)).copied()
+            }
             _ => None,
         }
     };
@@ -159,7 +162,7 @@ fn shake_blocks(f: &mut Func, hits: &HashMap<(u64, u64), bool>, trap: bool, keep
         .blocks
         .iter()
         .map(|b| {
-            let hits: Vec<bool> = b.insts.iter().filter_map(|i| cov(i)).collect();
+            let hits: Vec<bool> = b.insts.iter().filter_map(|i| cov(&f.ops, i)).collect();
             (!hits.is_empty()).then(|| hits.iter().any(|h| *h))
         })
         .collect();
@@ -169,13 +172,13 @@ fn shake_blocks(f: &mut Func, hits: &HashMap<(u64, u64), bool>, trap: bool, keep
     if dead.iter().any(|d| *d) {
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
         for (bi, b) in f.blocks.iter().enumerate() {
-            for t in succs(&b.term) {
+            for t in succs(&f.ops, &b.term) {
                 if (t as usize) < preds.len() {
                     preds[t as usize].push(bi);
                 }
             }
         }
-        let mut work: Vec<usize> = (0..f.blocks.len()).filter(|&bi| dead[bi] && f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(relax_backend::rir::Callee::Fn(t) | relax_backend::rir::Callee::CFn(t, _), _, _) if keep(*t)))).collect();
+        let mut work: Vec<usize> = (0..f.blocks.len()).filter(|&bi| dead[bi] && f.blocks.insts(bi).iter().any(|i| matches!(f.ops.as_call(i), Some(CallRef { callee: relax_backend::rir::Callee::Fn(t) | relax_backend::rir::Callee::CFn(t, _), .. }) if keep(t)))).collect();
         let mut seen = vec![false; f.blocks.len()];
         while let Some(bi) = work.pop() {
             if seen[bi] || state[bi] == Some(true) {
@@ -187,44 +190,31 @@ fn shake_blocks(f: &mut Func, hits: &HashMap<(u64, u64), bool>, trap: bool, keep
         }
     }
     let (mut trapped, mut removed) = (0, 0);
-    let fname = f.name.clone();
-    for (bi, b) in f.blocks.iter_mut().enumerate() {
+    let fname = f.name().to_string();
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
         if state[bi].is_none() {
             continue;
         }
-        let n_cov = b.insts.iter().filter(|i| cov(i).is_some()).count();
+        let n_cov = b.insts().iter().filter(|i| cov(&f.ops, i).is_some()).count();
         removed += n_cov;
         if dead[bi] {
-            b.insts.clear();
-            b.pos.clear();
+            b.clear();
             if let Some(n) = stub.as_deref_mut() {
                 // the replay gate's build: the trap names the block (`env.u(id)` of an id past
                 // every slot)
                 if untraced_on() {
                     eprintln!("  block stub {} = {} b{}", *n, fname, bi);
                 }
-                b.insts.push(Inst::Call(relax_backend::rir::Callee::Fn(*n), Vec::new(), Vec::new()));
-                b.pos.push(0);
+                b.push(f.ops.call(relax_backend::rir::Callee::Fn(*n), [], []), 0);
                 *n += 1;
             }
             b.term = Term::Unreachable;
             trapped += 1;
             continue;
         }
-        let positioned = b.pos.len() == b.insts.len();
-        let keep: Vec<bool> = b.insts.iter().map(|i| cov(i).is_none()).collect();
-        let mut k = 0;
-        b.insts.retain(|_| {
-            k += 1;
-            keep[k - 1]
-        });
-        if positioned {
-            let mut k = 0;
-            b.pos.retain(|_| {
-                k += 1;
-                keep[k - 1]
-            });
-        }
+        let keep: Vec<bool> = b.insts().iter().map(|i| cov(&f.ops, i).is_none()).collect();
+        b.retain(|k, _| keep[k]);
     }
     if removed > 0 {
         relax_backend::passes::dce(f);
@@ -363,13 +353,16 @@ fn splash_file_hashes() -> std::collections::HashSet<u64> {
     out
 }
 
-fn succs(t: &relax_backend::rir::Term) -> Vec<u32> {
+fn succs(ops: &relax_backend::rir::OpPool, t: &relax_backend::rir::Term) -> Vec<u32> {
     use relax_backend::rir::Term;
     match t {
         Term::Jump(a) => vec![*a],
         Term::Branch(_, a, b) | Term::BranchCmp(_, a, b) | Term::Invoke(a, b) => vec![*a, *b],
-        Term::Switch(_, tab) => tab.targets.iter().copied().chain(std::iter::once(tab.default)).collect(),
-        Term::Ret(_) | Term::Unreachable | Term::Resume => Vec::new(),
+        Term::Switch(_, tab) => {
+            let tab = ops.switch(*tab);
+            tab.targets.iter().copied().chain(std::iter::once(tab.default)).collect()
+        }
+        any_ret!() | Term::Unreachable | Term::Resume => Vec::new(),
     }
 }
 
@@ -766,7 +759,7 @@ pub fn finish(u: &Unit) {
     }
     if let Ok(pat) = std::env::var("RELAX_WASM_EXPORT_DUMP") {
         for (id, f) in &funcs {
-            if f.name.contains(pat.as_str()) {
+            if f.name().contains(pat.as_str()) {
                 eprintln!("slot {}: {}", id, f.dump());
             }
         }
@@ -914,7 +907,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     let mut reached = reach(u, funcs, &seeds);
     if !block_profile() && module_inline_on() {
         let mut carried: std::collections::BTreeSet<u32> = reached.iter().copied().collect();
-        for id in &reached { carried.extend(funcs[id].inl_slots.iter().copied()); }
+        for id in &reached { carried.extend(funcs[id].aux().inl_slots.iter().copied()); }
         let lost: Vec<u32> = forced.iter().copied().filter(|id| funcs.contains_key(id) && !carried.contains(id)).collect();
         if !lost.is_empty() {
             if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
@@ -931,11 +924,12 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         // the untraced callees (slot, name), for the stub ids `env.u(id)` reports
         let mut un: std::collections::BTreeSet<u32> = Default::default();
         for id in &reached {
-            for b in &funcs[id].blocks {
-                for i in &b.insts {
-                    if let Inst::Call(relax_backend::rir::Callee::Fn(t) | relax_backend::rir::Callee::CFn(t, _), _, _) = i {
-                        if !funcs.contains_key(t) {
-                            un.insert(*t);
+            let f = &funcs[id];
+            for b in &f.blocks {
+                for i in b.insts {
+                    if let Some(CallRef { callee: relax_backend::rir::Callee::Fn(t) | relax_backend::rir::Callee::CFn(t, _), .. }) = f.ops.as_call(i) {
+                        if !funcs.contains_key(&t) {
+                            un.insert(t);
                         }
                     }
                 }
@@ -1032,7 +1026,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         }
     }
     if let Err(error) = validate(&out, n_unlinked, !block_profile(), u.web_target, |id| {
-        funcs.get(&id).map(|f| f.name.to_string()).unwrap_or_else(|| crate::syms::stable_fn_name(u, id))
+        funcs.get(&id).map(|f| f.name().to_string()).unwrap_or_else(|| crate::syms::stable_fn_name(u, id))
     }) {
         return export_failed(path, &error);
     }
@@ -1046,7 +1040,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         // queries), registered slots, or observed coverage.
         let mut included: std::collections::BTreeSet<u32> = reached.iter().copied().collect();
         if !block_profile() {
-            for id in &reached { included.extend(funcs[id].inl_slots.iter().copied()); }
+            for id in &reached { included.extend(funcs[id].aux().inl_slots.iter().copied()); }
         }
         let keys = included.iter().map(|id| crate::jit::slot_key(u, *id)).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         if let Err(error) = std::fs::write(&manifest, format!("relax-shipped-functions/1\n{}\n", keys.join("\n"))) {
@@ -1080,10 +1074,11 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         use relax_backend::rir::Callee;
         let mut calls_in: HashMap<u32, usize> = HashMap::new();
         for id in &reached {
-            for b in &funcs[id].blocks {
-                for i in &b.insts {
-                    if let Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) = i {
-                        *calls_in.entry(*t).or_insert(0) += 1;
+            let f = &funcs[id];
+            for b in &f.blocks {
+                for i in b.insts {
+                    if let Some(CallRef { callee: Callee::Fn(t) | Callee::CFn(t, _), .. }) = f.ops.as_call(i) {
+                        *calls_in.entry(t).or_insert(0) += 1;
                     }
                 }
             }
@@ -1112,11 +1107,11 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
             let f = &funcs[id];
             for (ctx, bytes) in rows {
                 let (mut c, mut depth, mut root) = (*ctx as usize, 0usize, *id);
-                let inlined = if c == 0 { *id } else { f.inl_slots.get(c - 1).copied().unwrap_or(u32::MAX) };
+                let inlined = if c == 0 { *id } else { f.aux().inl_slots.get(c - 1).copied().unwrap_or(u32::MAX) };
                 while c != 0 && depth < 256 {
-                    let Some(slot) = f.inl_slots.get(c - 1) else { root = u32::MAX; break };
+                    let Some(slot) = f.aux().inl_slots.get(c - 1) else { root = u32::MAX; break };
                     root = *slot;
-                    c = f.inl.get(c - 1).map_or(0, |(call, _)| relax_backend::rir::pos_ctx(*call) as usize);
+                    c = f.aux().inl.get(c - 1).map_or(0, |(call, _)| relax_backend::rir::pos_ctx(*call) as usize);
                     depth += 1;
                 }
                 ctxb.push_str(&format!("{id}\t{ctx}\t{depth}\t{inlined}\t{root}\t{bytes}\n"));
@@ -1191,7 +1186,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
         let s = &out.stats;
         for (id, target) in &s.untraced_calls {
-            eprintln!("wasm export: untraced call {} ({}) -> {} ({})", id, funcs[id].name, target, crate::syms::stable_fn_name(u, *target));
+            eprintln!("wasm export: untraced call {} ({}) -> {} ({})", id, funcs[id].name(), target, crate::syms::stable_fn_name(u, *target));
         }
         eprintln!(
             "wasm export: {} bytes ({} functions captured, {} in module, {} types, {} imports): code {} data {} types {} imports {} funcs {} elems {} other {}; {} data objects, {} pointer words linked, {} symbols unlinked, {} untraced call sites, {} functions failed, {} folded into identical ones",
@@ -1226,7 +1221,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         }
         let mut why: HashMap<String, usize> = HashMap::new();
         for (id, e) in &s.failed {
-            eprintln!("wasm export: failed function {} ({}): {}", id, funcs[id].name, e);
+            eprintln!("wasm export: failed function {} ({}): {}", id, funcs[id].name(), e);
             let k: String = e.chars().take(60).collect();
             *why.entry(k).or_insert(0) += 1;
         }
@@ -1256,12 +1251,12 @@ fn place_symbols<'a>(u: &Unit, m: &mut Module, funcs: impl Iterator<Item = &'a F
     let mut host_syms: Vec<u32> = Vec::new();
     for f in funcs {
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 match i {
                     Inst::Addr(_, s) => addr_syms.push(s.id),
                     Inst::TlsAddr(_, s) => tls_syms.push(s.id),
                     Inst::TlsStatic(_, s) => { static_tls_syms.push(s.id); }
-                    Inst::Call(relax_backend::rir::Callee::Host(s) | relax_backend::rir::Callee::CHost(s, _), _, _) => host_syms.push(s.id),
+                    _ if let Some(CallRef { callee: relax_backend::rir::Callee::Host(s) | relax_backend::rir::Callee::CHost(s, _), .. }) = f.ops.as_call(i) => host_syms.push(s.id),
                     _ => {}
                 }
             }
@@ -1475,7 +1470,7 @@ fn address_edges<'a>(u: &Unit, funcs: impl IntoIterator<Item = &'a Func>, visit:
     let mut dwork: Vec<u32> = Vec::new();
     for f in funcs {
         for b in &f.blocks {
-            for i in &b.insts {
+            for i in b.insts {
                 match i {
                     Inst::FnAddr(_, t) => visit(*t, None),
                     Inst::Addr(_, s) | Inst::TlsAddr(_, s) => match u.syms.kind(s.id) {
@@ -1514,8 +1509,8 @@ fn address_edges<'a>(u: &Unit, funcs: impl IntoIterator<Item = &'a Func>, visit:
 
 fn direct_calls(f: &Func, work: &mut Vec<u32>) {
     use relax_backend::rir::Callee;
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) = i { work.push(*t); }
+    for i in f.blocks.iter().flat_map(|b| b.insts) {
+        if let Some(CallRef { callee: Callee::Fn(t) | Callee::CFn(t, _), .. }) = f.ops.as_call(i) { work.push(t); }
     }
 }
 
@@ -1732,11 +1727,11 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, impl std::borrow::BorrowMut
         if kept.is_none_or(|k| k.contains(&id)) {
             if graph.is_none() { ids.push(id); }
             let exported = exports.is_some_and(|roots| roots.contains(&id));
-            for i in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), ..) = i {
-                    if let Some(n) = refs.get_mut(*c as usize) {
+            for i in f.blocks.iter().flat_map(|b| b.insts) {
+                if let Some(CallRef { callee: Callee::Fn(c) | Callee::CFn(c, _), .. }) = f.ops.as_call(i) {
+                    if let Some(n) = refs.get_mut(c as usize) {
                         *n += 1;
-                        by_export[*c as usize] |= exported;
+                        by_export[c as usize] |= exported;
                     }
                 }
             }
@@ -1753,8 +1748,8 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, impl std::borrow::BorrowMut
     let mut active = vec![false; len];
     let callees = |id: u32| {
         let f = slots[id as usize].as_deref().unwrap();
-        let mut cs: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-            Inst::Call(Callee::Fn(c), ..) if *c != id && slots.get(*c as usize)?.is_some() => Some(*c),
+        let mut cs: Vec<_> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| match i {
+            _ if let Some(CallRef { callee: Callee::Fn(c), .. }) = f.ops.as_call(i) && c != id && slots.get(c as usize)?.is_some() => Some(c),
             _ => None,
         }).collect();
         if graph.is_none() { cs.sort_unstable(); }
@@ -1799,14 +1794,14 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, impl std::borrow::BorrowMut
         let size = relax_codegen::opt::inst_count(f);
         single[i] = size <= single_limit && (exports.is_some() && size <= 120 && !by_export[i] || loop_free(f));
     }
-    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: leaf_limit, leaf_blocks: if leaf_limit > 0 { 2 } else { 0 }, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: if exports.is_some() { single_limit } else { 4000 }, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, bounds: None, cold_tiny: false, lto: exports.is_some(), xcrate: relax_codegen::opt::XCratePolicy::disabled() };
+    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: leaf_limit, leaf_blocks: if leaf_limit > 0 { 2 } else { 0 }, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: if exports.is_some() { single_limit } else { 4000 }, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, bounds: None, cold_tiny: false, lto: exports.is_some() };
     use relax_codegen::{opt, OptObjective};
     let objective = if exports.is_some() { OptObjective::SizeCompressed } else { OptObjective::Speed };
     let workers = if exports.is_some() { wasm::jobs() } else { 1 };
     let attrs = |id: u32| if single[id as usize] { opt::ATTR_ALWAYS } else { 0u8 };
     // Test a shape once per body revision, not once per call site.
     let eligible = |id: u32, f: &Func| !never[id as usize]
-        && opt::inline_rule(f, id, f.params.len(), f.rets.len(), attrs(id), &lim).is_some();
+        && opt::inline_rule(f, id, f.params.len(), f.rets().len(), attrs(id), &lim).is_some();
     let mut candidates: Vec<_> = slots.iter().enumerate()
         .map(|(i, slot)| slot.as_deref().is_some_and(|f| eligible(i as u32, f))).collect();
     let (mut sites, mut bodies) = (0usize, 0usize);
@@ -1817,8 +1812,8 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, impl std::borrow::BorrowMut
         for id in level {
             let slot = &mut slots[id as usize];
             let Some(f) = slot.as_deref() else { continue };
-            if f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i, Inst::Call(Callee::Fn(c), ..) if candidates.get(*c as usize) == Some(&true) && *c != id)
+            if f.blocks.iter().flat_map(|b| b.insts).any(|i| {
+                matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::Fn(c), .. }) if candidates.get(c as usize) == Some(&true) && c != id)
             }) {
                 if graph.is_some() { direct_calls(f, &mut old_calls); }
                 batch.push((id, slot.take().unwrap(), 0));
@@ -1960,7 +1955,8 @@ fn prepare_body(u: &Unit, f: &mut Func, abort: bool, single: bool) {
     let record = |index: usize| {
         if u.wasm_export_id != 0 { POSTOPT_EFFECTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     };
-    for b in &mut f.blocks {
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
         if abort {
             match b.term {
                 Term::Invoke(next, _) => {
@@ -1971,17 +1967,17 @@ fn prepare_body(u: &Unit, f: &mut Func, abort: bool, single: bool) {
                 _ => {}
             }
         }
-        if b.pos.len() == b.insts.len() && !b.insts.iter().any(|i| matches!(i,
-            Inst::Coverage { .. } | Inst::Call(Callee::Host(_) | Callee::CHost(..), ..))) {
+        if b.pos().len() == b.insts().len() && !b.insts().iter().any(|i| matches!(i,
+            Inst::Coverage(_)) || matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::Host(_) | Callee::CHost(..), .. }))) {
             continue;
         }
-        let mut insts = Vec::with_capacity(b.insts.len());
-        let old_pos = std::mem::take(&mut b.pos);
-        for (at, i) in std::mem::take(&mut b.insts).into_iter().enumerate() {
-            if matches!(i, Inst::Coverage { .. }) { continue; }
-            let pos = old_pos.get(at).copied().unwrap_or(b.term_pos);
+        let mut insts = Vec::with_capacity(b.insts().len());
+        let mut kept_pos = Vec::with_capacity(b.insts().len());
+        let (old, old_pos) = b.take();
+        for (i, pos) in old.into_iter().zip(old_pos) {
+            if matches!(i, Inst::Coverage(_)) { continue; }
             let binding = match &i {
-                Inst::Call(Callee::Host(s) | Callee::CHost(s, _), _, _) => match u.syms.kind(s.id) {
+                _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(&i) => match u.syms.kind(s.id) {
                     Some(SymKind::Foreign(n)) if single => single_thread(&n),
                     Some(SymKind::Rt("panicking")) if abort => Some(HostBind::Builtin(Builtin::Nop)),
                     Some(SymKind::Rt("made_late")) => Some(HostBind::Builtin(Builtin::Nop)),
@@ -1991,27 +1987,27 @@ fn prepare_body(u: &Unit, f: &mut Func, abort: bool, single: bool) {
                 _ => None,
             };
             match (&i, binding) {
-                (Inst::Call(_, _, rets), Some(HostBind::Builtin(builtin @ (Builtin::Nop | Builtin::One))))
-                    if rets.iter().all(|r| f.vregs[r.0 as usize] == relax_backend::rir::Cls::I) => {
+                (i, Some(HostBind::Builtin(builtin @ (Builtin::Nop | Builtin::One))))
+                    if f.ops.as_call(i).unwrap().rets.iter().all(|r| f.vregs[r.0 as usize].cls() == relax_backend::rir::Cls::I) => {
                     // The web binding returns a constant integer and has no
                     // effects. Argument computations still execute normally.
                     let one = builtin == Builtin::One;
                     record(1);
-                    insts.extend(rets.iter().map(|r| Inst::Iconst(*r, i64::from(one))));
+                    insts.extend(f.ops.as_call(i).unwrap().rets.iter().map(|r| Inst::Iconst(*r, i64::from(one))));
                 }
                 (_, Some(HostBind::Trap)) => {
                     // A specified host trap cannot return or observe its
                     // arguments. This is a semantic trap, never a cold stub.
                     b.term = Term::Unreachable;
-                    b.term_pos = pos;
+                    b.set_term_pos(pos);
                     record(2);
                     break;
                 }
                 _ => insts.push(i),
             }
-            b.pos.resize(insts.len(), pos);
+            kept_pos.resize(insts.len(), pos);
         }
-        b.insts = insts;
+        b.replace(&insts, &kept_pos);
     }
 }
 
@@ -2025,13 +2021,15 @@ pub(crate) fn shipping_fn_addresses(u: &Unit, f: &mut Func) -> bool {
 
 fn resolve_fn_addresses(reader: relax_backend::passes::RoReader, f: &mut Func) -> bool {
     let mut changed = false;
-    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if let Inst::Addr(d, s) = i {
-            if s.off != 0 { continue; }
-            if let Some(slot) = reader.fn_slot(*s) {
-                *i = Inst::FnAddr(*d, slot);
-                POSTOPT_EFFECTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                changed = true;
+    for bi in 0..f.blocks.len() {
+        for i in &mut *f.blocks.insts_mut(bi) {
+            if let Inst::Addr(d, s) = i {
+                if s.off != 0 { continue; }
+                if let Some(slot) = reader.fn_slot(*s) {
+                    *i = Inst::FnAddr(*d, slot);
+                    POSTOPT_EFFECTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    changed = true;
+                }
             }
         }
     }
@@ -2064,9 +2062,11 @@ fn keep_closure(funcs: &mut BTreeMap<u32, Func>, u: &Unit, whole: bool) -> Resul
     use relax_backend::rir::Callee;
     let callees = |f: &Func, out: &mut Vec<u32>| {
         for b in &f.blocks {
-            for i in &b.insts {
-                if let Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) | Inst::FnAddr(_, t) = i {
+            for i in b.insts {
+                if let Inst::FnAddr(_, t) = i {
                     out.push(*t);
+                } else if let Some(CallRef { callee: Callee::Fn(t) | Callee::CFn(t, _), .. }) = f.ops.as_call(i) {
+                    out.push(t);
                 }
             }
         }
@@ -2215,7 +2215,7 @@ fn keep_closure(funcs: &mut BTreeMap<u32, Func>, u: &Unit, whole: bool) -> Resul
         let mut inline_keys = HashMap::new();
         for (id, f) in funcs.iter() {
             let emitted = crate::jit::slot_key(u, *id);
-            for (index, (slot, (call, _))) in f.inl_slots.iter().zip(&f.inl).enumerate() {
+            for (index, (slot, (call, _))) in f.aux().inl_slots.iter().zip(&f.aux().inl).enumerate() {
                 let key = inline_keys.entry(*slot).or_insert_with(|| crate::jit::slot_key(u, *slot));
                 inline_rows.push_str(&format!("{id}\t{emitted}\t{}\t{}\t{slot}\t{key}\n", index + 1,
                     relax_backend::rir::pos_ctx(*call)));
@@ -2226,7 +2226,7 @@ fn keep_closure(funcs: &mut BTreeMap<u32, Func>, u: &Unit, whole: bool) -> Resul
         // through data. Classify after the entire optimized-body fixpoint.
         let mut code_data = BTreeMap::new();
         for (id, f) in funcs.iter() {
-            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            for i in f.blocks.iter().flat_map(|b| b.insts) {
                 if let Inst::Addr(_, s) | Inst::TlsAddr(_, s) = i { code_data.entry(s.id).or_insert(*id); }
             }
         }

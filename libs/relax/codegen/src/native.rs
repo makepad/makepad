@@ -83,45 +83,46 @@ pub fn outline_whole(name: &str) -> bool {
 /// `compile` with measured block frequencies of `f` (0..=1 of its hottest block, per block), which
 /// the register allocator weighs uses by instead of loop depth.
 pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &target::Env, freq: Option<&[f32]>) -> Result<target::Compiled, String> {
-    if outline_whole(&f.name) {
+    if outline_whole(f.name()) {
         match compile_whole(options, f, env, freq) {
             Ok(mut joined) => {
-                joined.relocs.extend(f.notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
+                joined.relocs.extend(f.aux().notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
                 return Ok(joined);
             }
-            Err(why) => eprintln!("RELAX_OUTLINE_WHOLE: {}: {}", f.name, why),
+            Err(why) => eprintln!("RELAX_OUTLINE_WHOLE: {}: {}", f.name(), why),
         }
     }
     let mut c = compile_freq_inner(options, f, env, freq)?;
-    c.relocs.extend(f.notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
+    c.relocs.extend(f.aux().notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
     // the inline stack goes with the code, in its pc map (rir::inline_pc_entries)
-    if !f.inl.is_empty() && !c.pc_map.is_empty() {
+    if !f.aux().inl.is_empty() && !c.pc_map.is_empty() {
         c.pc_map.extend(relax_backend::rir::inline_pc_entries(f));
     }
     Ok(c)
 }
 
 fn compile_whole(options: &relax_session::Options, f: &Func, env: &target::Env, freq: Option<&[f32]>) -> Result<target::Compiled, String> {
-    use relax_backend::rir::{Callee, Inst, Term};
-    if f.cabi.is_some() { return Err("C ABI".into()); }
-    if f.naked { return Err("naked function".into()); }
-    if f.sret.is_some() { return Err("indirect result".into()); }
+    use relax_backend::rir::Callee;
+    if f.aux().cabi.is_some() { return Err("C ABI".into()); }
+    if f.naked() { return Err("naked function".into()); }
+    if f.sret().is_some() { return Err("indirect result".into()); }
     if crate::web32::applies(env.syms).is_some() { return Err("web32".into()); }
     let mut part = compile_freq_inner(options, f, env, freq)?;
     if crate::interp::blob::is_blob(&part.code) { return Err("interpreter body".into()); }
-    if !f.inl.is_empty() && !part.pc_map.is_empty() {
+    if !f.aux().inl.is_empty() && !part.pc_map.is_empty() {
         part.pc_map.extend(relax_backend::rir::inline_pc_entries(f));
     }
-    let mut h = Func::new(f.name.clone(), f.file);
-    h.params = f.params.iter().map(|v| h.vreg(f.vregs[v.0 as usize])).collect();
-    h.rets = f.rets.clone();
-    let results: Vec<_> = f.rets.iter().map(|&c| h.vreg(c)).collect();
-    let pos = f.blocks[0].pos.first().copied().unwrap_or(f.blocks[0].term_pos);
+    let mut h = Func::new(f.name().to_string(), f.file);
+    let params: Vec<_> = f.params.iter().map(|v| h.vreg(f.cls(v.vreg))).collect();
+    h.set_params(&params);
+    h.set_rets(f.rets());
+    let results: Vec<_> = f.rets().iter().map(|&c| h.vreg(c)).collect();
+    let pos = f.blocks.pos(0).first().unwrap_or(f.blocks.term_pos(0));
     h.block();
-    h.blocks[0].insts.push(Inst::Call(Callee::Part(None), h.params.clone(), results.clone()));
-    h.blocks[0].pos.push(pos);
-    h.blocks[0].term = Term::Ret(results);
-    h.blocks[0].term_pos = pos;
+    let call = h.ops.call(Callee::Part(None), params, results.clone());
+    h.blocks.at_mut(0).push(call, pos);
+    h.blocks[0].term = h.ops.ret(results);
+    h.blocks.set_term_pos(0, pos);
     target::join_part(target::compile_freq(options, &h, env, None)?, part)
 }
 

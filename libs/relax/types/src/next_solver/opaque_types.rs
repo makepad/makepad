@@ -73,7 +73,7 @@ impl EvalCtxt<'_, '_> {
             }
         }
         if matches!(self.delegate.typing_mode.get(), TypingMode::ErasedNotCoherence) {
-            self.opaque_accesses.update(AccessedOpaques { rerun: typing_mode::RerunCondition::AnyOpaqueHasInferAsHidden })?;
+            self.opaque_accesses.update(&tcx.tys, AccessedOpaques { rerun: typing_mode::RerunCondition::AnyOpaqueHasInferAsHidden })?;
         }
         if opaque_types.is_empty() {
             candidates.push(self.forced_ambiguity(MaybeInfo::AMBIGUOUS)?);

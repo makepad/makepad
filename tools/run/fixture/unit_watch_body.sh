@@ -8,6 +8,9 @@
 #   A unit runs unattended, so nobody resumes it; it fails HUNG at the next look with the park's text. An app a
 #   test started parked at a compile error and held its unit 64 min, until its lease ended (11-07). A panic
 #   that parks for less than a look (an unwatched one's brief wait) goes on by itself and is no hang.
+# - or its processes hold more than CEILING_MB together at a look (their RSS summed; 0: no ceiling): a runaway, stopped
+#   before its box runs out and ends the whole lease for it. <out>.hung then says what held it (keep_memory): its
+#   processes, the largest one's mappings, the JIT's own account, its stacks. A build has the ceiling too.
 # - or, while a target's tests run (its `running N tests` to its own `test result:`), it makes no progress
 #   for HUNG_QUIET s: no new test result, and its processes do nothing by the node's own idle look (devhub
 #   lease/exec.rs `busy`: under IDLE_PCT % of a core, past 0.2 s, and under 1 MB of storage I/O since the quiet
@@ -70,13 +73,13 @@
 # The watch records the most `run --unattended` processes seen together in the session in <out>.apps so the next
 # shard can reserve two slots (one app took 80 s to start and another got too little CPU for its test to pass, 11-26).
 # B: the JIT command for the captures (`makepad`); HUNG_QUIET, HUNG_LOOK (s between looks), IDLE_PCT; BUSY_S,
-# BUSY_UNIT (its GATEBUSY and stop name); MEASURE_S; DEVHUB_TOLD (the lease's told lines, read for its stop). What sources this gives it its clock and /proc: `now`, `proc`, `nap`,
+# BUSY_UNIT (its GATEBUSY and stop name); MEASURE_S; CEILING_MB; DEVHUB_TOLD (the lease's told lines, read for its stop). What sources this gives it its clock and /proc: `now`, `proc`, `nap`,
 # wait_s <s>, read_gpu <file> and wall (the epoch s).
 set -u
 watch_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 session=$1 out=$2
 HUNG_QUIET=${HUNG_QUIET:-540} HUNG_LOOK=${HUNG_LOOK:-10} IDLE_PCT=${IDLE_PCT:-5} B=${B:-makepad}
-BUSY_S=${BUSY_S:-0} BUSY_UNIT=${BUSY_UNIT:-} MEASURE_S=${MEASURE_S:-0}
+BUSY_S=${BUSY_S:-0} BUSY_UNIT=${BUSY_UNIT:-} MEASURE_S=${MEASURE_S:-0} CEILING_MB=${CEILING_MB:-0}
 # quiet_now: the quiet that fails it now, into quiet, and what it says of it into past: HUNG_QUIET, or past twice its
 # measure, that measure (at least two looks, at most HUNG_QUIET)
 quiet_now() {
@@ -221,7 +224,7 @@ keep_state() {
   done
   # the busiest thread: a spin the JIT's walk cannot follow (into a driver without unwind tables) still shows here
   top=$(awk '{ for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/ && $i + 0 > best) { best = $i + 0; line = $0 } } END { if (best > 0) print line }' <<< "$th" | sed 's/^ *//')
-  { echo "== $why${cause:+; the JIT says: $cause}${top:+; the busiest thread: $top}; their state"
+  { echo "== $why${cause:+; Relax says: $cause}${top:+; the busiest thread: $top}; their state"
     echo "-- threads (pid/task/tid, name, state, % of a core over 1 s, kernel wait channel)"; echo "$th"
     echo "-- the box's WMs"
     $B inspect list 2>/dev/null | sed -n 's/.*"pid":\([0-9]*\),"app":"\([^"]*wm[^"]*\)".*/\1 \2/p' | while read -r p a; do
@@ -232,6 +235,25 @@ keep_state() {
     elif grep -q '^== answered$' "$gpu"; then grep -v '^== answered$' "$gpu"
     else echo "  (nvidia-smi has not answered by the end of the capture: the driver may be stuck)"; cat "$gpu"; fi
     printf '%s' "$caps"; } > "$file" 2>&1
+}
+# keep_memory <file> <why>: what the unit holds into <file>, the cause first. Its processes are stopped (SIGSTOP) so it
+# grows no further; the largest goes on for its JIT's answers alone, each at most 20 s.
+keep_memory() {
+  local file=$1 why=$2 p i big="" most=0
+  for p in "${ua_pids[@]}"; do kill -STOP "$p" 2>/dev/null; done
+  for i in "${!ua_pids[@]}"; do [ "${ua_prss[i]}" -le "$most" ] || { most=${ua_prss[i]} big=${ua_pids[i]}; }; done
+  { echo "== $why; their state"
+    echo "-- its processes, the largest first"
+    for i in "${!ua_pids[@]}"; do gb "${ua_prss[i]}"; cmd_of "${ua_pids[i]}"; echo "${ua_prss[i]}   $gbv pid ${ua_pids[i]} $cmd"; done | sort -rn | head -12 | cut -d' ' -f2-
+    echo "-- pid $big: its resident memory by mapping (GB, mappings, name)"
+    # (a mapping's header line: <from>-<to> <perms> <offset> <dev> <inode> [<name>])
+    awk '/^[0-9a-f]+-[0-9a-f]+ / { name = $6; for (i = 7; i <= NF; i++) name = name " " $i; if (name == "") name = "anonymous " $2; n[name]++; next }
+      /^Rss:/ { kb[name] += $2 } END { for (m in kb) printf "%d\t  %.2f %d %s\n", kb[m], kb[m] / 1048576, n[m], m }' "$proc/$big/smaps" 2>/dev/null | sort -rn | head -12 | cut -f2-
+    kill -CONT "$big" 2>/dev/null
+    echo "-- Relax's account of pid $big"
+    timeout -k 1 20 $B inspect "$big" memory 2>&1 | head -c 20000 | sed 's/^/  /'
+    echo; echo "-- its stacks"
+    timeout -k 1 20 $B inspect "$big" capture "why=the tests gate: $why" 2>&1 | head -c 600000; } > "$file" 2>&1
 }
 # driver_spin: the unit's threads busy over a second (threads), when each of their processes answers the JIT's
 # why-hung with main idle or waiting on the GPU and each thread of it busy in that probe (its own line's cpu_pct,
@@ -273,7 +295,7 @@ driver_spin() {
   echo "$said"
 }
 # jit_blocked: the first process of the unit whose JIT's why-hung says main is blocked on its JIT's own wait (main
-# waits on the owner's request or on a build in flight) for $quiet s or more, as `pid 7: main blocked on its JIT for
+# waits on the owner's request or on a build in flight) for $quiet s or more, as `pid 7: main blocked on its Relax Compiler for
 # 608.8 s, on build #292211 core::mem::drop, whose recorded holder is run-owner (T37)` (the build and its holder when
 # the JIT's chain names one); else empty (no answer, main at work, or blocked on its own program's waits)
 jit_blocked() {
@@ -296,7 +318,7 @@ jit_blocked() {
           r = substr(w, i + 7); j = index(r, " held by ")
           if (j) { name = substr(r, 1, j - 1); r = substr(r, j + 9); k = index(r, " for "); if (k) b = ", on " name ", whose recorded holder is " substr(r, 1, k - 1) }
         }
-        print "main blocked on its JIT for " s " s" b
+        print "main blocked on its Relax Compiler for " s " s" b
         exit
       }' <<< "$a")
     [ -z "$d" ] || { echo "pid $p: $d"; return 0; }
@@ -348,6 +370,11 @@ while :; do
     echo "its session has no process left, $now s into the unit: the unit ended" > "$out.ended"; stop; exit 0
   fi
   if stop_line; then why=$stop_why; break; fi
+  if [ "$CEILING_MB" -gt 0 ] && [ "$ua_rss" -gt $((CEILING_MB * 1024)) ]; then
+    gb "$ua_rss"; held=$gbv; gb $((CEILING_MB * 1024))
+    why="memory: it held $held, past its ceiling of $gbv ($(head -c 200 "$out.peak.by" | tr '\n' ' ')), $now s into the unit"
+    stop; keep_memory "$out.hung" "$why"; memory_kept=1; break
+  fi
   parked=$(parked_line)
   if [ -n "$parked" ]; then why="a process of it parked, which nobody resumes in a gate: $parked"; break; fi
   out_state; look_line
@@ -374,7 +401,7 @@ while :; do
           --run-pointer "$DEVHUB_KEEP/gate-run.${DEVHUB_LEASE:-local}" "$busy_dir" --kind busy --unit "$BUSY_UNIT" "$busy_file" 4>&- && kept_busy_dir=$busy_dir
       fi
     fi
-    s="${cause:+the JIT says: $cause; }${top:+the busiest thread: $top}"
+    s="${cause:+Relax says: $cause; }${top:+the busiest thread: $top}"
     say "GATEBUSY $BUSY_UNIT :: $(( $(wall) - (now - moved) )) $kept ${s:0:300}"
     busy_said=1
   fi
@@ -390,14 +417,14 @@ while :; do
       spin_at=$((now + 60)); spin=$(driver_spin)
       if [ -n "$spin" ]; then why="its processes did no work of their own (no test result, no I/O; their CPU a spin outside their code: $spin) for $((now - rsince)) s while its tests ran, $now s into the unit$past"; break; fi
       held=$(jit_blocked)
-      if [ -n "$held" ]; then why="its JIT held it (no test result, no I/O; $held) for $((now - rsince)) s while its tests ran, $now s into the unit$past"; break; fi
+      if [ -n "$held" ]; then why="its Relax Compiler held it (no test result, no I/O; $held) for $((now - rsince)) s while its tests ran, $now s into the unit$past"; break; fi
     fi
     continue
   fi
   if [ $((now - since)) -ge "$quiet" ]; then why="its processes did nothing (no test result, under $IDLE_PCT% of a core, no I/O) for $((now - since)) s while its tests ran, $now s into the unit$past"; break; fi
 done
 stop
-keep_state "$out.hung" "$why" "$out"
+[ -n "${memory_kept:-}" ] || keep_state "$out.hung" "$why" "$out"
 # its processes only: the session started for it
 for p in "$proc"/[0-9]*; do
   read -r s 2>/dev/null < "$p/stat" || continue

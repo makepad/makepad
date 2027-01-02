@@ -10,12 +10,11 @@ fn build(from64: bool, it: IntTy, no_avx: bool, opt_regs: bool) -> Code {
     let cls = if from64 { Cls::F64 } else { Cls::F32 };
     let mut f = Func::new("ftoint".into(), 0);
     let (a, d) = (f.vreg(cls), f.vreg(Cls::I));
-    f.params = vec![a];
-    f.rets = vec![Cls::I];
+    f.set_params([a]);
+    f.set_rets([Cls::I]);
     f.block();
-    f.blocks[0].insts.push(Inst::Conv(Conv::FToInt(from64, it), d, a));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks.at_mut(0).push(Inst::Conv(Conv::FToInt(from64, it), d, a), 0);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     let mut options = relax_session::Options::default();
     options.no_avx = no_avx;

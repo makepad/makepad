@@ -8,6 +8,9 @@ publish = false
 # in-repo inputs, run under rustc --release and under `makepad run` (see run.py). Each workload
 # reports steady-state ms per iteration, time-to-steady and a checksum. A member of makepad's
 # workspace (its patches and release profile); OSS crates only.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
 [[bin]]
 name = "relax-rwbench"
 path = "src/main.rs"

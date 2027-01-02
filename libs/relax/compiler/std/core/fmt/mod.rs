@@ -33,6 +33,7 @@ impl Display for Error {
 }
 
 /// A sink for formatted text.
+#[relax(hot)]
 pub trait Write {
     fn write_str(&mut self, s: &str) -> Result;
 
@@ -47,6 +48,7 @@ pub trait Write {
     }
 }
 
+#[relax(hot)]
 impl<'a, W: Write + ?Sized> Write for &'a mut W {
     fn write_str(&mut self, s: &str) -> Result {
         (**self).write_str(s)
@@ -159,6 +161,7 @@ pub mod rt {
         pub const fn from_usize(x: &'a usize) -> Argument<'a> {
             Argument::new(x, <usize as super::Display>::fmt)
         }
+        #[inline(always)]
         pub(crate) fn fmt(&self, f: &mut Formatter<'_>) -> Result {
             (self.formatter)(self.value, f)
         }
@@ -184,6 +187,7 @@ pub struct Arguments<'a> {
 impl !Send for Arguments<'_> {}
 impl !Sync for Arguments<'_> {}
 
+#[relax(hot)]
 impl<'a> Arguments<'a> {
     pub const fn new_const(pieces: &'a [&'static str]) -> Arguments<'a> {
         Arguments { pieces, fmt: None, args: &[] }
@@ -227,6 +231,7 @@ impl<'a> Debug for Arguments<'a> {
     }
 }
 
+#[relax(hot)]
 impl<'a> Display for Arguments<'a> {
     fn fmt(&self, fmt: &mut Formatter<'_>) -> Result {
         write(fmt.buf, *self)
@@ -234,6 +239,7 @@ impl<'a> Display for Arguments<'a> {
 }
 
 /// Writes formatted arguments into `output`.
+#[relax(hot)]
 pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
     let len = match args.fmt {
         Some((specs, _)) => specs.len(),
@@ -259,6 +265,7 @@ pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
     Ok(())
 }
 
+#[relax(hot)]
 fn run(fmt: &mut Formatter<'_>, spec: &rt::Placeholder, args: &[rt::Argument<'_>]) -> Result {
     fmt.fill = spec.fill;
     fmt.align = spec.align;
@@ -268,6 +275,7 @@ fn run(fmt: &mut Formatter<'_>, spec: &rt::Placeholder, args: &[rt::Argument<'_>
     args[spec.position].fmt(fmt)
 }
 
+#[relax(hot)]
 fn getcount(args: &[rt::Argument<'_>], cnt: &rt::Count) -> Option<usize> {
     match *cnt {
         rt::Count::Is(n) => Some(n),
@@ -277,6 +285,7 @@ fn getcount(args: &[rt::Argument<'_>], cnt: &rt::Count) -> Option<usize> {
 }
 
 /// `format!`: formats into a new String.
+#[relax(hot)]
 pub fn format(args: Arguments<'_>) -> crate::string::String {
     match args.as_str() {
         Some(s) => crate::string::String::from(s),
@@ -294,6 +303,7 @@ pub fn format(args: Arguments<'_>) -> crate::string::String {
 /// format!(..)` with `input: &str`) never reaches the block, whose `let` ends the temporaries.
 #[doc(hidden)]
 #[inline(always)]
+#[relax(hot)]
 pub fn __format_block(s: crate::string::String) -> crate::string::String {
     s
 }
@@ -316,6 +326,7 @@ pub(crate) struct Padding {
     padding: usize,
 }
 
+#[relax(hot)]
 impl Padding {
     pub(crate) fn write(self, f: &mut Formatter<'_>) -> Result {
         let mut i = 0;
@@ -327,6 +338,7 @@ impl Padding {
     }
 }
 
+#[relax(hot)]
 impl<'a> Formatter<'a> {
     pub const fn new(buf: &'a mut (dyn Write + 'a)) -> Formatter<'a> {
         Formatter { flags: 0, fill: ' ', align: rt::ALIGN_UNKNOWN, width: None, precision: None, buf }
@@ -531,7 +543,10 @@ impl<'a> Formatter<'a> {
     pub(crate) fn debug_upper_hex(&self) -> bool {
         self.flags & rt::FLAG_DEBUG_UPPER_HEX != 0
     }
+}
 
+// What `Debug` is built from: cold.
+impl<'a> Formatter<'a> {
     pub fn debug_struct<'b>(&'b mut self, name: &str) -> DebugStruct<'b, 'a> {
         builders::debug_struct_new(self, name)
     }
@@ -579,6 +594,7 @@ impl<'a> Formatter<'a> {
     }
 }
 
+#[relax(hot)]
 impl<'a> Write for Formatter<'a> {
     fn write_str(&mut self, s: &str) -> Result {
         self.buf.write_str(s)
@@ -656,6 +672,7 @@ impl<'a, T: crate::marker::PointeeSized + Debug> Debug for &'a mut T {
         Debug::fmt(&**self, f)
     }
 }
+#[relax(hot)]
 impl<'a, T: crate::marker::PointeeSized + Display> Display for &'a T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Display::fmt(&**self, f)
@@ -736,6 +753,7 @@ impl Debug for bool {
         Display::fmt(self, f)
     }
 }
+#[relax(hot)]
 impl Display for bool {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Display::fmt(if *self { "true" } else { "false" }, f)
@@ -749,6 +767,7 @@ impl Debug for str {
         f.write_char('"')
     }
 }
+#[relax(hot)]
 impl Display for str {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.pad(self)
@@ -762,6 +781,7 @@ impl Debug for char {
         f.write_char('\'')
     }
 }
+#[relax(hot)]
 impl Display for char {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         if f.width.is_none() && f.precision.is_none() {

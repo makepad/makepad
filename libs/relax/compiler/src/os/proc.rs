@@ -1417,8 +1417,11 @@ mod imp {
                 for path in missing.into_iter().rev() {
                     let mut name = wide(path).map_err(|e| format!("{}: {}", display.display(), e))?;
                     if CreateDirectoryW(name.as_ptr(), &attributes) == 0 {
-                        // Do not rewrite an existing directory's ACL after a creation race.
-                        return Err(format!("cannot create {}: {}", display.display(), std::io::Error::last_os_error()));
+                        let err = std::io::Error::last_os_error();
+                        // Do not rewrite an existing directory's ACL after a creation race;
+                        // validation below checks target's type, location, owner, and ACL.
+                        if err.kind() == std::io::ErrorKind::AlreadyExists { continue; }
+                        return Err(format!("cannot create {}: {}", display.display(), err));
                     }
                     let status = SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT,
                         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,

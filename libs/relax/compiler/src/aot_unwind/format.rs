@@ -26,7 +26,7 @@ pub enum Arch {
     Arm64SysV = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrameKind {
     StandardFp,
     FramelessLeaf,
@@ -35,13 +35,13 @@ pub enum FrameKind {
 }
 
 impl FrameKind {
-    pub(super) fn frameless(self) -> bool {
+    pub(crate) fn frameless(self) -> bool {
         matches!(self, Self::FramelessLeaf | Self::OutlinedCold { frameless: true })
     }
 }
 
 /// Landing offsets are relative to the owning function, including for cold parts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Cleanup(u32),
     Catch(u32),
@@ -49,7 +49,7 @@ pub enum Action {
     Nounwind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallSite {
     pub call_off: u32,
     pub call_len: u32,
@@ -86,7 +86,7 @@ pub enum UnwindError {
 
 use UnwindError::*;
 
-type Result<T> = std::result::Result<T, UnwindError>;
+type Result<T> = core::result::Result<T, UnwindError>;
 
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (a, b) = input.split_at_checked(n).ok_or(Truncated)?;
@@ -210,7 +210,16 @@ pub struct UnwindTable<'a> {
 }
 
 impl<'a> UnwindTable<'a> {
-    pub fn parse(mut bytes: &'a [u8]) -> Result<Self> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let table = Self::linked(bytes)?;
+        for id in 0..table.shape_ends.len() { table.shape(id)?; }
+        table.find(None)?;
+        Ok(table)
+    }
+
+    /// The table of the running image, which its linker has already parsed in full: reads the
+    /// header alone, so that a panic does not scan every function.
+    pub fn linked(mut bytes: &'a [u8]) -> Result<Self> {
         if take(&mut bytes, MAGIC.len())? != MAGIC || byte(&mut bytes)? != VERSION {
             return Err(Header);
         }
@@ -225,10 +234,7 @@ impl<'a> UnwindTable<'a> {
         if n > count { return Err(Shape); }
         let shape_ends = take(&mut bytes, n.checked_mul(4).ok_or(Overflow)?)?.as_chunks::<4>().0;
         let shapes = take(&mut bytes, shape_ends.last().map_or(0, |v| word(v) as usize))?;
-        let table = Self { arch, shape_ends, shapes, count, functions: bytes };
-        for id in 0..n { table.shape(id)?; }
-        table.find(None)?;
-        Ok(table)
+        Ok(Self { arch, shape_ends, shapes, count, functions: bytes })
     }
 
     pub fn arch(&self) -> Arch { self.arch }

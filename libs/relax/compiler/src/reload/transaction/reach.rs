@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// Why only a restart applies an edit that builds or redirects one of `slots`: it is in the Base
+/// slab, whose code calls it without going through the slot.
+pub(super) fn fixed_in_base(u: &Unit, slots: impl IntoIterator<Item = u32>) -> Option<String> {
+    let id = slots.into_iter().find(|&id| jit::slab_load::in_base(u, id))?;
+    Some(format!("`{}` runs from the shared Base slab, whose calls of it stay as they are -- restart the app", u.display_name(id)))
+}
+
 /// Everything `changes` reach in the running program. Files whose closures or futures must be
 /// made anew join the edit (`edit.versions`); what only a restart applies joins `edit.restart`.
 pub(super) unsafe fn analyze(up: *mut Unit, edit: &mut Edited, base: &IncludeBase, out: &mut Outcome) -> Reached {
@@ -571,7 +578,8 @@ fn reach_to_fixpoint(u: &mut Unit, versions: &mut Vec<(crate::program::FileVersi
                     }
                 }
             }
-            for f in u.fns.iter() {
+            // (no name, as in an edit of bodies alone: no item mentions one)
+            for f in u.fns.iter().take(if names.is_empty() { 0 } else { usize::MAX }) {
                 trace_count("slot_visits", 1);
                 if let FnKey::Inst(d, _) = f.key() {
                     if !visible_crates[u.prog.def(*d).krate as usize] { continue; }
@@ -659,17 +667,37 @@ fn reach_to_fixpoint(u: &mut Unit, versions: &mut Vec<(crate::program::FileVersi
     }
 }
 
+/// The coroutines slot `s` is code of, innermost first: the slots of the bodies making them.
+fn coroutine_makers(u: &Unit, mut s: u32) -> Vec<u32> {
+    let mut makers = Vec::new();
+    loop {
+        match *u.fns[s as usize].key() {
+            FnKey::Plain(b) => s = b,
+            FnKey::Closure(file, ce, parent) if u.tcx.coroutines.contains(&(file, ce)) => {
+                makers.push(parent);
+                s = parent;
+            }
+            _ => return makers,
+        }
+    }
+}
+
 /// The consts whose value depends on a changed one (with the fresh layouts' consts). `None`: one
 /// of them is used in a type, `out` holds the restart.
 pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts: Vec<DefId>, visible_crates: &[bool], late_restart: &[String], t0: Instant, out: &mut Outcome) -> Option<Vec<DefId>> {
     // consts whose value depends on a changed one: the readers' slots (consts compiled as
-    // initializers) and, conservatively, every evaluated const whose initializer names one
+    // initializers), what each value was computed from and, conservatively, every evaluated const
+    // whose initializer names one
     let mut consts_hit: Vec<DefId> = const_defs.to_vec();
     for c in fresh_consts {
         if !consts_hit.contains(&c) {
             consts_hit.push(c);
         }
     }
+    if !consts_hit.is_empty() { jit::settle_warm_values(u); }
+    // a value from the disk cache with no list of what it was computed from: what its text reaches
+    let unknown = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).unknown_values();
+    let through = if unknown.is_empty() || consts_hit.is_empty() { None } else { consts_read_through(&u.prog, &consts_hit) };
     while !consts_hit.is_empty() {
         let mut grew = false;
         let names: Vec<Vec<u8>> = consts_hit.iter().map(|d| def_name(&u.prog, *d).into_bytes()).collect();
@@ -677,9 +705,12 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
         let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut cands: Vec<DefId> = u.consts.keys().map(|(d, _)| *d).collect();
         // A linked reader can name an intermediate const never evaluated here.
-        cands.extend(readers.keys().copied().filter(|&d| matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst)));
+        cands.extend(readers.consts().filter(|&d| matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst)));
+        let mut computed = readers.values_from(&consts_hit);
+        computed.extend(unknown.iter().filter(|d| through.as_ref().is_none_or(|t| t.contains(d))));
+        cands.extend(&computed);
         for d in &consts_hit {
-            for &s in readers.get(d).map(|v| v.as_slice()).unwrap_or(&[]) {
+            for &s in readers.of_const(*d) {
                 if let FnKey::Inst(c, _) = u.fns[s as usize].key() {
                     if matches!(u.prog.def(*c).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static) {
                         cands.push(*c);
@@ -694,8 +725,8 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
             if consts_hit.contains(&c) || u.prog.def(c).kind == DefKind::Static {
                 continue;
             }
-            let via_slot = readers.iter().any(|(d, v)| consts_hit.contains(d) && v.iter().any(|&s| matches!(u.fns[s as usize].key(), FnKey::Inst(x, _) if *x == c)));
-            if via_slot || item_mentions(&u.prog, c, &names) {
+            let via_slot = consts_hit.iter().any(|d| readers.of_const(*d).iter().any(|&s| matches!(u.fns[s as usize].key(), FnKey::Inst(x, _) if *x == c)));
+            if via_slot || computed.contains(&c) || item_mentions(&u.prog, c, &names) {
                 if u.tcx.const_was_evaluated(c) || pool_type_const(u, c) {
                     out.rung = Rung::Restart;
                     out.lines.extend(late_restart.iter().cloned());
@@ -771,12 +802,17 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
         if !consts_hit.is_empty() || !pool_roots.is_empty() {
             selected.extend(slots.iter().chain(&fresh).chain(&flagged).copied());
         }
-        for &s in consts_hit.iter().filter_map(|d| readers.get(d)).flatten().chain(pool_roots) {
+        // A coroutine's poll function goes with the bodies that make it. In place, its suspended
+        // values resume in the new code (stage_build compares the state it saves); one whose owner
+        // takes a new version keeps its code (skip_superseded) and is paired (rebind_suspended).
+        let readers = consts_hit.iter().flat_map(|d| readers.of_const(*d)).chain(pool_roots).copied();
+        for s in readers.flat_map(|s| std::iter::once(s).chain(coroutine_makers(u, s))) {
             if !selected.insert(s) { continue; }
             // a reader only ever inlined (never called) still holds the folded value in its RIR
             if u.fns[s as usize].is_compiled() {
                 slots.push(s);
-            } else if u.fns[s as usize].meta().rir.is_some() {
+            } else if u.fns[s as usize].meta().rir.is_some() || u.coro_rir.get(&s).is_some() {
+                // (or a coroutine made and not polled yet, lowered for its frame)
                 fresh.push(s);
             } else {
                 // A swept reader can still have copies in linked code.
@@ -787,8 +823,7 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
     // Callers that inlined a rebuilt slot (also one only ever inlined, never called),
     // and twins built from that slot's RIR. Expand both dependencies here so every
     // affected RIR/speculation is invalidated before any member of the group rebuilds.
-    // Rebuild callers for their next entry. Mark the changed bodies and their twins as
-    // patched at install so guarded copies can also switch in active frames.
+    // Rebuild callers for their next entry.
     flagged.extend(slots.iter().chain(fresh.iter()).copied());
     let mut inlining_callers: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = flagged.clone();

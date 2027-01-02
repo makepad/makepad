@@ -244,7 +244,8 @@ pub enum Tok {
     /// a name: mnemonics, registers written in the text, labels, directives (`.globl`),
     /// relocation specifiers (`@PAGE` lexes as Punct('@') Ident("PAGE")); `.` is part of a name
     /// (`b.ge`, `.L1`, `v0.4s` is Ident("v0.4s")), so is `$` (x64 AT&T `$1` is Punct('$')
-    /// followed by Int)
+    /// followed by Int). A word of a macro body with `\name`, `\()` or `\@` in it is one Ident,
+    /// escapes and all, until [`expand_word`] replaces them
     Ident(String),
     Int(i128),
     /// a punctuation byte: `, [ ] ( ) + - * / % & | ^ ~ ! # : = < > { }` (and `<<` / `>>` as
@@ -432,6 +433,12 @@ impl Lexer<'_> {
                     cur.push(Tok::Str(s));
                     continue;
                 }
+                let word = i + word_len(&text[i..]);
+                if text[i..word].contains(&b'\\') {
+                    cur.push(Tok::Ident(String::from_utf8_lossy(&text[i..word]).into_owned()));
+                    i = word;
+                    continue;
+                }
                 if c.is_ascii_digit() {
                     let (v, end, radix) = lex_int(text, i)?;
                     i = end;
@@ -449,7 +456,7 @@ impl Lexer<'_> {
                     i += 3;
                     continue;
                 }
-                if is_ident_start(c) || (c == b'\\' && i + 1 < text.len() && is_ident_start(text[i + 1])) {
+                if is_ident_start(c) {
                     let start = i;
                     i += 1;
                     while i < text.len() && is_ident_char(text[i]) {
@@ -475,6 +482,30 @@ fn is_ident_start(c: u8) -> bool {
 }
 fn is_ident_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$'
+}
+
+/// The macro escape at the start of `t`: `\()`, `\@`, or `\` and a parameter name (which takes
+/// every name character that follows, as LLVM reads it). 0 if there is none.
+fn escape_len(t: &[u8]) -> usize {
+    match t {
+        [b'\\', b'(', b')', ..] => 3,
+        [b'\\', b'@', ..] => 2,
+        [b'\\', c, ..] if is_ident_start(*c) => 1 + t[1..].iter().take_while(|c| is_ident_char(**c)).count(),
+        _ => 0,
+    }
+}
+
+/// The name characters and macro escapes at the start of `t`, up to anything else.
+fn word_len(t: &[u8]) -> usize {
+    let mut i = 0;
+    while i < t.len() {
+        i += match escape_len(&t[i..]) {
+            0 if is_ident_char(t[i]) => 1,
+            0 => break,
+            n => n,
+        };
+    }
+    i
 }
 
 /// An integer literal at text[i..]: decimal, 0x / 0b / 0o (and C-style leading-0 octal, as
@@ -747,6 +778,8 @@ pub struct Ctx {
     local_count: HashMap<u32, u32>,
     /// `.set` symbols
     sets: HashMap<String, Value>,
+    /// macro calls so far: what `\@` stands for in the body of the next one
+    macro_calls: u32,
     globals: Vec<String>,
     defs_order: Vec<String>,
     /// inline asm: one text section, no section switching
@@ -767,7 +800,7 @@ pub struct Ctx {
 
 impl Ctx {
     fn new(arch: TargetArch, format: Format, att: bool, inline: bool) -> Ctx {
-        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), layout: None, forward: std::cell::Cell::new(false), local_count: HashMap::new(), sets: HashMap::new(), globals: Vec::new(), defs_order: Vec::new(), inline,
+        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), layout: None, forward: std::cell::Cell::new(false), local_count: HashMap::new(), sets: HashMap::new(), macro_calls: 0, globals: Vec::new(), defs_order: Vec::new(), inline,
             object: false, previous: 0, pushed_sections: Vec::new(), literals: HashMap::new(),
             cfi: cfi::Builder::default(),
             seh: Vec::new(),
@@ -1115,8 +1148,18 @@ pub fn assemble_with_cfi(arch: impl Into<TargetArch>, format: Format, kind: Kind
 
 #[derive(Clone)]
 struct Macro {
-    params: Vec<(String, Option<Vec<Tok>>)>,
+    params: Vec<Param>,
     body: Vec<Stmt>,
+}
+
+#[derive(Clone)]
+struct Param {
+    name: String,
+    default: Vec<Tok>,
+    /// `name:req`: a call must give it
+    required: bool,
+    /// `name:vararg`, the last one: takes the rest of the call's arguments, commas and all
+    vararg: bool,
 }
 
 fn err(line: u32, msg: impl Into<String>) -> AsmError {
@@ -1155,6 +1198,9 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
         si += 1;
         let line = st.line;
         let mut t: &[Tok] = &st.toks;
+        if let Some(word) = t.iter().filter_map(Tok::ident).find(|n| n.contains('\\')) {
+            return Err(err(line, format!("`{}` outside a macro body", word)));
+        }
         // labels: `name:` / `1:` (several may lead one statement)
         loop {
             match (t.first(), t.get(1)) {
@@ -1193,7 +1239,8 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
             continue;
         }
         if let Some(m) = macros.get(&name).cloned() {
-            let body = bind_macro_args(&m, args).and_then(|bind| expand_macro(&m.body, &bind)).map_err(|m| err(line, m))?;
+            let body = bind_macro_args(&m, args).and_then(|bind| expand_macro(ctx, &m.body, &bind)).map_err(|m| err(line, m))?;
+            ctx.macro_calls += 1;
             run(ctx, enc, &body, macros, depth + 1)?;
             continue;
         }
@@ -1242,29 +1289,14 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                 si = end;
                 let key = format!("\\{}", sym);
                 for v in vals {
-                    let b = expand_macro(&body, &HashMap::from([(key.clone(), v.to_vec())])).map_err(|m| err(line, m))?;
+                    let b = expand_macro(ctx, &body, &HashMap::from([(key.clone(), v.to_vec())])).map_err(|m| err(line, m))?;
                     run(ctx, enc, &b, macros, depth + 1)?;
                 }
             }
             ".macro" => {
                 let mut it = args.iter();
                 let Some(Tok::Ident(mname)) = it.next() else { return Err(err(line, ".macro needs a name")) };
-                let rest: Vec<Tok> = it.cloned().collect();
-                let mut params = Vec::new();
-                for p in split_commas(&rest) {
-                    // `name` or `name=default` (space-separated params too)
-                    let mut j = 0;
-                    while j < p.len() {
-                        if let Tok::Ident(pn) = &p[j] {
-                            if p.get(j + 1).is_some_and(|x| x.is(b'=')) {
-                                params.push((pn.clone(), Some(p[j + 2..].to_vec())));
-                                break;
-                            }
-                            params.push((pn.clone(), None));
-                        }
-                        j += 1;
-                    }
-                }
+                let params = macro_params(it.as_slice()).map_err(|m| err(line, m))?;
                 let (body, end) = block_until(stmts, si, ".macro", ".endm").map_err(|m| err(line, m))?;
                 si = end;
                 macros.insert(mname.clone(), Macro { params, body });
@@ -1685,6 +1717,135 @@ fn object_literal_pools_follow_their_section() {
         target: Value::Sym(SymRef::Name("entry".into()), 8) }]);
 }
 
+#[cfg(all(test, any(target_arch = "aarch64", feature = "cross-backends")))]
+#[test]
+fn isr_el1_is_a_read_only_system_register() {
+    let asm = |src: &str| assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &[Piece::Text(src.into())], &[], false);
+    assert_eq!(asm("mrs x0, isr_el1").unwrap().sections[0].bytes, 0xd538_c100u32.to_le_bytes());
+    assert_eq!(asm("mrs x9, ISR_EL1").unwrap().sections[0].bytes, 0xd538_c109u32.to_le_bytes());
+    assert!(asm("msr isr_el1, x0").unwrap_err().msg.contains("read-only"));
+}
+
+/// The user copies of the arm64 kernel (os/kernel/src/arch/arm64/vectors.rs, `MKP_COPY`): each
+/// expands to what the same code written out does.
+#[cfg(all(test, any(target_arch = "aarch64", feature = "cross-backends")))]
+#[test]
+fn macros_paste_names_count_calls_and_pass_instructions() {
+    let asm = |src: &str| assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &[Piece::Text(src.into())], &[], false)
+        .unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let macros = r#"
+    .macro MKP_USER name, insn:vararg
+.Lmkp_user_\@:
+    \insn
+    .pushsection .rodata.\name, "a"
+    .word .Lmkp_user_\@ - \name
+    .popsection
+    .endm
+    .macro MKP_KERNEL name, insn:vararg
+    \insn
+    .endm
+    .macro MKP_COPY name, load, store, user
+    .pushsection .rodata.\name, "a"
+    .balign 4
+    .global \name\()_pcs
+\name\()_pcs:
+    .popsection
+    .balign 16
+    .global \name
+\name:
+    neg x3, \user
+2:  \load \name, ldrb w4, [x1], #1
+    \store \name, strb w4, [x0], #1
+    subs x3, x3, #1
+    b.ne 2b
+4:  \load \name, ldp x4, x5, [x1], #16
+    \store \name, stp x4, x5, [x0], #16
+    ret
+    .global \name\()_fixup_pc
+\name\()_fixup_pc:
+    mov w0, #14
+    ret
+    .pushsection .rodata.\name, "a"
+    .global \name\()_pcs_end
+\name\()_pcs_end:
+    .popsection
+    .endm
+    MKP_COPY copy_from, MKP_USER, MKP_KERNEL, x1
+    MKP_COPY copy_to, MKP_KERNEL, MKP_USER, x0
+"#;
+    // (name, user register, which instruction of each pair is on the user side)
+    let copy = |name: &str, user: &str, at: [usize; 2]| {
+        let mut out = format!(".section .rodata.{name}, \"a\"\n.global {name}_pcs\n{name}_pcs:\n");
+        for at in at {
+            out += &format!(".word {at}\n");
+        }
+        out + &format!(".global {name}_pcs_end\n{name}_pcs_end:\n.text\n.balign 16\n.global {name}\n{name}:\nneg x3, {user}\n\
+            2: ldrb w4, [x1], #1\nstrb w4, [x0], #1\nsubs x3, x3, #1\nb.ne 2b\nldp x4, x5, [x1], #16\nstp x4, x5, [x0], #16\nret\n\
+            .global {name}_fixup_pc\n{name}_fixup_pc:\nmov w0, #14\nret\n")
+    };
+    let got = asm(macros);
+    let want = asm(&(copy("copy_from", "x1", [4, 20]) + &copy("copy_to", "x0", [8, 24])));
+    for want in &want.sections {
+        let got = got.sections.iter().find(|s| s.name == want.name).unwrap_or_else(|| panic!("no {}", want.name));
+        assert_eq!(got.bytes, want.bytes, "{}", want.name);
+    }
+    assert_eq!(got.sections.len(), want.sections.len());
+    assert!(got.fixups.is_empty() && want.fixups.is_empty());
+    let globals = |o: &Output| {
+        let mut defs: Vec<_> = o.defs.iter().filter(|d| d.global)
+            .map(|d| (d.name.clone(), o.sections[d.section as usize].name.clone(), d.offset)).collect();
+        defs.sort();
+        defs
+    };
+    assert_eq!(globals(&got), globals(&want));
+    assert_eq!(globals(&got).len(), 8);
+}
+
+#[cfg(test)]
+#[test]
+fn macro_words_join_as_text() {
+    for &arch in TEST_ARCHES {
+        let asm = |src: &str, args: &[Arg]| {
+            let mut pieces = Vec::new();
+            for (i, part) in src.split("{0}").enumerate() {
+                if i > 0 {
+                    pieces.push(Piece::Op(0, None));
+                }
+                pieces.push(Piece::Text(part.into()));
+            }
+            assemble(arch, Format::Elf, Kind::Global, &pieces, args, false).map(|o| o.sections[1].bytes.clone())
+        };
+        for (src, want) in [
+            // names and numbers next to a parameter, on either side
+            (".set v12, 7\n.macro m a, b\n.byte \\a\\b, \\a\\()2, 0x\\b, 1\\b\\()3\n.endm\nm v1, 2", &[7u8, 7, 2, 123][..]),
+            // `\@`: one number per call, nested calls counted in the order they are made
+            (".macro in\n.byte \\@\n.endm\n.macro out\n.byte \\@\nin\n.byte 1\\@\n.endm\nout\nout", &[0, 1, 10, 2, 3, 12]),
+            // a numeric label reference keeps its direction
+            (".macro m to, n\n.byte \\to - ., \\n\\()b - .\n.endm\n1: .byte 9\nm 1b, 1", &[9, 0xff, 0xfe]),
+            // a vararg takes the commas, its default, or nothing
+            (".macro m n, rest:vararg\n.byte \\n, \\rest\n.endm\nm 1, 2, (3 + 1), 5\nm 6, rest=7, 8", &[1, 2, 4, 5, 6, 7, 8]),
+            (".macro m rest:vararg=3\n.byte \\rest\n.endm\nm\nm 5, 6", &[3, 5, 6]),
+            (".macro m rest:vararg\n.byte 1\n\\rest\n.endm\nm\nm .byte 2, 3", &[1, 1, 2, 3]),
+            (".macro m a:req b=2\n.byte \\a, \\b\n.endm\nm 1\nm 3, 4", &[1, 2, 3, 4]),
+            (".irp n, 1, 2\n.byte \\n\\()0\n.endr", &[10, 20]),
+            (".macro m a\n.byte \\a, 1\\a\n.endm\nm {0}", &[5, 15]),
+        ] {
+            assert_eq!(asm(&format!(".data\n{src}"), &[Arg::Const(5)]).unwrap_or_else(|e| panic!("{e}\n{src}")), want, "{src}");
+        }
+        for (src, why) in [
+            (".macro m a:vararg, b\n.endm", "after the vararg"),
+            (".macro m a:opt\n.endm", "`req` or `vararg`"),
+            (".macro m a:req\n.endm\nm", "required macro parameter `a`"),
+            (".macro m a\n.byte \\ab\n.endm\nm 1", "unknown macro parameter `\\ab`"),
+            (".macro m a\n.endm\nm 1, 2", "too many macro arguments"),
+            ("x\\@: .byte 1", "outside a macro"),
+        ] {
+            let e = asm(&format!(".data\n{src}"), &[]).unwrap_err();
+            assert!(e.msg.contains(why), "{src}: {e}");
+        }
+    }
+}
+
 #[derive(Clone)]
 enum CondKind {
     Expr(Vec<Tok>, fn(i128) -> bool),
@@ -1781,21 +1942,59 @@ fn block_until(stmts: &[Stmt], from: usize, open: &str, close: &str) -> Result<(
     Err(format!("no {} for {}", close, open))
 }
 
+/// The parameters of a `.macro`, separated by commas or spaces: `name`, `name=default`,
+/// `name:req`, `name:vararg` (the qualifier before the default).
+fn macro_params(t: &[Tok]) -> Result<Vec<Param>, String> {
+    let mut params: Vec<Param> = Vec::new();
+    for mut p in split_commas(t) {
+        while let [first, rest @ ..] = p {
+            p = rest;
+            let Tok::Ident(name) = first else { continue };
+            if let Some(last) = params.last().filter(|l| l.vararg) {
+                return Err(format!("macro parameter `{}` after the vararg `{}`", name, last.name));
+            }
+            let mut param = Param { name: name.clone(), default: Vec::new(), required: false, vararg: false };
+            if let [Tok::Punct(b':'), rest @ ..] = p {
+                match rest.first().and_then(Tok::ident) {
+                    Some("req") => param.required = true,
+                    Some("vararg") => param.vararg = true,
+                    _ => return Err(format!("macro parameter `{}` needs `req` or `vararg` after the `:`", name)),
+                }
+                p = &rest[1..];
+            }
+            if let [Tok::Punct(b'='), default @ ..] = p {
+                param.default = default.to_vec();
+                p = &[];
+            }
+            params.push(param);
+        }
+    }
+    Ok(params)
+}
+
 /// Binds a macro call's comma-separated arguments to `\param` keys (GNU as / LLVM macro
 /// semantics): positional arguments first, in order, then `name=value` keyword arguments in any
-/// order; an empty argument or an unbound parameter takes the default.
+/// order; an empty argument or an unbound parameter takes the default. The argument of a vararg
+/// parameter runs to the end of the call.
 fn bind_macro_args(m: &Macro, args: &[Tok]) -> Result<HashMap<String, Vec<Tok>>, String> {
     let mut vals: Vec<Option<&[Tok]>> = vec![None; m.params.len()];
     let mut positional = 0;
     let mut keyword = false;
+    let mut next = 0;
     for arg in split_commas(args) {
+        let rest = &args[next..];
+        next += arg.len() + 1;
         // `name=value`; `name == value` is a comparison
         if let [Tok::Ident(name), Tok::Punct(b'='), value @ ..] = arg {
             if !value.first().is_some_and(|t| t.is(b'=')) {
-                let k = m.params.iter().position(|(p, _)| p == name)
+                let k = m.params.iter().position(|p| p.name == *name)
                     .ok_or_else(|| format!("the macro has no parameter `{}`", name))?;
-                if vals[k].replace(value).is_some() {
+                let vararg = m.params[k].vararg;
+                if vals[k].replace(if vararg { &rest[2..] } else { value }).is_some() {
                     return Err(format!("macro parameter `{}` given twice", name));
+                }
+                if vararg {
+                    break;
                 }
                 keyword = true;
                 continue;
@@ -1805,43 +2004,102 @@ fn bind_macro_args(m: &Macro, args: &[Tok]) -> Result<HashMap<String, Vec<Tok>>,
             return Err("a positional macro argument after a keyword argument".into());
         }
         match vals.get_mut(positional) {
+            Some(v) if m.params[positional].vararg => {
+                *v = Some(rest);
+                break;
+            }
             Some(v) => *v = Some(arg).filter(|a| !a.is_empty()),
             None if arg.is_empty() => {}
             None => return Err(format!("too many macro arguments (the macro takes {})", m.params.len())),
         }
         positional += 1;
     }
-    Ok(m.params.iter().zip(vals).map(|((p, def), v)| {
+    m.params.iter().zip(vals).map(|(p, v)| {
         let v = match v {
-            Some(v) if !v.is_empty() => v.to_vec(),
-            _ => def.clone().unwrap_or_default(),
+            Some(v) if !v.is_empty() => v,
+            _ if p.required && p.default.is_empty() => return Err(format!("no value for the required macro parameter `{}`", p.name)),
+            _ => &p.default,
         };
-        (format!("\\{}", p), v)
-    }).collect())
+        Ok((format!("\\{}", p.name), v.to_vec()))
+    }).collect()
 }
 
-/// A macro or `.irp` body with each `\param` replaced by its bound tokens.
-fn expand_macro(body: &[Stmt], bind: &HashMap<String, Vec<Tok>>) -> Result<Vec<Stmt>, String> {
+/// A macro or `.irp` body with its escapes replaced: `\param` by the bound tokens, `\@` by the
+/// number of macro calls before this one, `\()` by nothing.
+fn expand_macro(ctx: &Ctx, body: &[Stmt], bind: &HashMap<String, Vec<Tok>>) -> Result<Vec<Stmt>, String> {
     let mut out = Vec::new();
     for st in body {
         let mut toks = Vec::new();
         for t in &st.toks {
             match t {
-                Tok::Ident(n) if n.starts_with('\\') => {
-                    // `\name` may be followed by more name characters only through `\()`; LLVM
-                    // also substitutes a `\name` prefix of an identifier (`\target@PAGE` lexes
-                    // as `\target` `@` `PAGE`)
-                    match bind.get(n.as_str()) {
-                        Some(v) => toks.extend(v.iter().cloned()),
-                        None => return Err(format!("unknown macro parameter `{}`", n)),
-                    }
-                }
+                Tok::Ident(n) if n.contains('\\') => expand_word(ctx, n, bind, &mut toks)?,
                 other => toks.push(other.clone()),
             }
         }
         out.push(Stmt { toks, line: st.line });
     }
     Ok(out)
+}
+
+/// Replaces the escapes of one word. What they stand for joins the text next to it, as in LLVM,
+/// where the replacement is textual: `.L\name\()_end` with `copy` is the one name `.Lcopy_end`.
+/// Names and numbers join (a number in decimal, however the argument wrote it); any other token,
+/// such as a register operand, stays its own, as `{0}.4s` does outside a macro.
+fn expand_word(ctx: &Ctx, word: &str, bind: &HashMap<String, Vec<Tok>>, out: &mut Vec<Tok>) -> Result<(), String> {
+    // the text since the last token boundary, and the token it is when nothing joined that one
+    let mut text = String::new();
+    let mut whole: Option<Tok> = None;
+    let flush = |text: &mut String, whole: &mut Option<Tok>, out: &mut Vec<Tok>| -> Result<(), String> {
+        let text = std::mem::take(text);
+        if let Some(t) = whole.take() {
+            out.push(t);
+        } else if !text.is_empty() {
+            let lexer = Lexer { arch: ctx.arch, format: ctx.format, args: &[] };
+            out.extend(lexer.lex(&[Piece::Text(text)])?.into_iter().flat_map(|st| st.toks));
+        }
+        Ok(())
+    };
+    let mut rest = word;
+    while !rest.is_empty() {
+        let n = escape_len(rest.as_bytes());
+        if n == 0 {
+            let (plain, tail) = rest.split_at(rest.find('\\').unwrap_or(rest.len()));
+            text.push_str(plain);
+            whole = None;
+            rest = tail;
+            continue;
+        }
+        let (escape, tail) = rest.split_at(n);
+        rest = tail;
+        match escape {
+            "\\()" => {}
+            "\\@" => {
+                text.push_str(&ctx.macro_calls.to_string());
+                whole = None;
+            }
+            _ => {
+                let value = bind.get(escape).ok_or_else(|| format!("unknown macro parameter `{}`", escape))?;
+                for (i, t) in value.iter().enumerate() {
+                    if i > 0 {
+                        flush(&mut text, &mut whole, out)?;
+                    }
+                    let spelled = match t {
+                        Tok::Ident(s) => s.clone(),
+                        Tok::Int(v) => v.to_string(),
+                        Tok::LocalRef(n, forward) => format!("{}{}", n, if *forward { 'f' } else { 'b' }),
+                        other => {
+                            flush(&mut text, &mut whole, out)?;
+                            out.push(other.clone());
+                            continue;
+                        }
+                    };
+                    whole = text.is_empty().then(|| t.clone());
+                    text.push_str(&spelled);
+                }
+            }
+        }
+    }
+    flush(&mut text, &mut whole, out)
 }
 
 /// Resolves label fixups within a section and returns what is left.

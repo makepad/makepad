@@ -2,7 +2,7 @@
 //! possible owners separate so dropping the highest guard reveals the next one.
 use crate::fxhash::HashMap;
 use crate::mir::dataflow::{self, Analysis, BitSet, CallReturnPlaces, Cfg, TerminatorEdges};
-use crate::mir::{BasicBlock, Body, Location, Operand, Place, Rvalue, Statement, StatementKind, Terminator, TerminatorKind};
+use crate::mir::{BasicBlock, Body, CallTerm, Location, MirArena, Operand, Place, Rvalue, Statement, StatementKind, Terminator, TerminatorKind};
 use crate::tcx::Tcx;
 
 /// Maximum rank possibly held immediately before each terminator. None is
@@ -66,10 +66,10 @@ impl Analysis for Guards<'_> {
             }
             StatementKind::Assign(dest, value) => {
                 let mut owns = false;
-                match value {
+                match &self.body.arena[*value] {
                     Rvalue::Use(op) | Rvalue::Cast(_, op, _) | Rvalue::Repeat(op, _) => owns = take_guard(state, op),
                     Rvalue::Aggregate(_, ops) => {
-                        for op in ops { owns |= take_guard(state, op); }
+                        for op in &self.body.arena[*ops] { owns |= take_guard(state, op); }
                     }
                     _ => {}
                 }
@@ -79,49 +79,49 @@ impl Analysis for Guards<'_> {
         }
     }
 
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, _: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, _: Location) -> TerminatorEdges {
         match &term.kind {
             TerminatorKind::FalseEdge { real_target, .. } | TerminatorKind::FalseUnwind { real_target, .. } => {
                 return TerminatorEdges::Single(*real_target);
             }
-            TerminatorKind::Drop { place, .. } => assign_guard(state, *place, false),
-            TerminatorKind::Call { func, args, .. } => {
+            TerminatorKind::Drop(id) => assign_guard(state, arena[*id].place, false),
+            TerminatorKind::Call(id) => {
+                let CallTerm { func, args, .. } = &arena[*id];
                 let pending = self.body.local_decls.len();
                 state.remove(pending);
                 let mut moved = take_guard(state, func);
-                for arg in args { moved |= take_guard(state, arg); }
+                for arg in &arena[*args] { moved |= take_guard(state, arg); }
                 if moved { state.insert(pending); }
             }
             _ => {}
         }
-        TerminatorEdges::for_terminator(term)
+        TerminatorEdges::for_terminator(arena, term)
     }
 
-    fn apply_call_return_effect(&self, state: &mut BitSet, block: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, block: BasicBlock, places: CallReturnPlaces) {
         let CallReturnPlaces::Call(dest) = places else { return };
         // A non-unit result may carry the consumed guard (e.g. Result::unwrap).
         // A unit-returning call such as mem::drop consumes the argument.
         let moved = state.remove(self.body.local_decls.len());
         let returned = !dest.is_local() || self.body.local_decls.ty(dest.local) != self.tcx.tys.unit;
         let acquired = self.acquisitions.get(&(block.0 as usize)) == Some(&self.rank);
-        assign_guard(state, *dest, returned && (acquired || moved));
+        assign_guard(state, dest, returned && (acquired || moved));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::transform::fixtures::{assign, block, body, call, cleanup_block, drop_, local, mv, stmt, zst};
-    use crate::mir::{BodyKind, Local, SwitchTargets, UnwindAction};
+    use crate::mir::transform::fixtures::{assign, block, body, call, cleanup_block, drop_, local, mv, stmt, switch_to, zst};
+    use crate::mir::{BodyKind, Local, UnwindAction};
     use crate::program::DefId;
 
     #[test]
     fn guard_moves_release_and_unwind() {
         let tcx = Tcx::new();
         let (unit, guard) = (tcx.tys.unit, tcx.tys.u8_);
-        let mut acquire = call(zst(unit), vec![], local(1), 1);
-        if let TerminatorKind::Call { unwind, .. } = &mut acquire { *unwind = UnwindAction::Cleanup(BasicBlock(6)); }
-        let b = body(DefId(0), BodyKind::Fn, unit, &[], &[guard, guard, guard], vec![
+        let acquire = call(zst(unit), vec![], local(1), 1);
+        let mut b = body(DefId(0), BodyKind::Fn, unit, &[], &[guard, guard, guard], vec![
             block(vec![], acquire),
             block(vec![assign(local(2), Rvalue::Use(mv(1))), stmt(StatementKind::StorageDead(Local(1)))],
                 call(zst(unit), vec![], local(3), 2)),
@@ -131,6 +131,8 @@ mod tests {
             block(vec![], TerminatorKind::Return),
             cleanup_block(vec![], TerminatorKind::UnwindResume),
         ]);
+        let TerminatorKind::Call(acquire) = acquire else { panic!() };
+        b.arena[acquire].unwind = UnwindAction::Cleanup(BasicBlock(6));
         let ranks = [(0, 0), (1, 255)].into_iter().collect();
         assert_eq!(held_ranks(&tcx, &b, &ranks), [None, Some(0), Some(255), Some(0), Some(0), None, None]);
     }
@@ -141,9 +143,7 @@ mod tests {
         let unit = tcx.tys.unit;
         let b = body(DefId(0), BodyKind::Fn, unit, &[], &[tcx.tys.u8_], vec![
             block(vec![], TerminatorKind::Goto { target: BasicBlock(1) }),
-            block(vec![], TerminatorKind::SwitchInt {
-                discr: zst(unit), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(2)], otherwise: BasicBlock(3) },
-            }),
+            block(vec![], switch_to(zst(unit), [0], [BasicBlock(2)], BasicBlock(3))),
             block(vec![], call(zst(unit), vec![], local(1), 1)),
             block(vec![stmt(StatementKind::StorageDead(Local(1)))], TerminatorKind::Return),
         ]);

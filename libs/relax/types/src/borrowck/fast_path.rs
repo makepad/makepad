@@ -1,7 +1,7 @@
 //! Positive certificates for ordinary function bodies. An inconclusive proof leaves all
 //! diagnostics, including move errors and lint levels, to the normal borrow-check driver.
 use crate::ast::{self, Ast, BinOp, ExprId, ExprKind, ItemKind, Pat, PatId, Stmt, UnOp};
-use crate::mir::{self, Body, Place, Operand, Rvalue, StatementKind, TerminatorKind};
+use crate::mir::{self, Body, CallTerm, Place, Operand, Rvalue, StatementKind, TerminatorKind};
 use crate::mir::dataflow::{iterate_to_fixpoint, BitSet, EverInitializedPlaces, MaybeUninitializedPlaces};
 use crate::mir::move_paths::MoveData;
 use crate::program::{DefId, Program, Sym};
@@ -22,6 +22,8 @@ pub(super) enum FastPathOutcome {
 pub static FAST_PATH_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub static FAST_PATH_VERIFY_FAILS: AtomicU64 = AtomicU64::new(0);
+/// The elided type-check sites whose full path `RELAX_BORROWCK_ELIDE_GROUND=verify` compared.
+pub(super) static ELIDE_SITES_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static MODE: AtomicU8 = AtomicU8::new(0);
 static STATS_ON: AtomicU8 = AtomicU8::new(0);
 static PHASE_STATS_ON: OnceLock<bool> = OnceLock::new();
@@ -102,6 +104,7 @@ pub(super) fn reset_statics() {
     STATS_ON.store(0, Relaxed);
     FV_EXPORT_OFF.store(0, Relaxed);
     FAST_PATH_VERIFY_FAILS.store(0, Relaxed);
+    ELIDE_SITES_VERIFIED.store(0, Relaxed);
     for stat in &FAST_PATH_STATS { stat.store(0, Relaxed); }
     let tables: [&[AtomicU64]; 6] = [&CLASS_ROOTS, &CLASS_TOTAL_NS, &CLASS_MIR_NS, &CLASS_NLL_NS, &BAIL_ROOTS, &BAIL_NLL_NS];
     for table in tables {
@@ -163,7 +166,8 @@ pub(super) fn verify_fail(msg: String) -> ! {
 pub fn verify_summary() -> String {
     let [tier0, tier1a, full] = FAST_PATH_STATS.each_ref().map(|n| n.load(Relaxed));
     let mismatches = FAST_PATH_VERIFY_FAILS.load(Relaxed);
-    format!("FAST_PATH_VERIFY tier0={tier0} tier1a={tier1a} full={full} mismatches={mismatches}")
+    let sites = ELIDE_SITES_VERIFIED.load(Relaxed);
+    format!("FAST_PATH_VERIFY tier0={tier0} tier1a={tier1a} full={full} elided_sites={sites} mismatches={mismatches}")
 }
 
 pub(super) fn record_stats(class: BodyClass, total_ns: u64, mir_ns: u64, nll_ns: u64, bail: Option<BailReason>, phases: Option<&NllPhaseNs>) {
@@ -326,8 +330,8 @@ pub(super) fn classify_fn_body(prog: &Program, tcx: &Tcx, typeck: &typeck::Body,
     use BodyClass::*;
     let simple = is_simple_sig(prog, tcx, typeck);
     let class_d = if simple { DSimple } else { DComplex };
-    let mut loans = mir.basic_blocks.iter().flat_map(|bb| &bb.statements).filter_map(|s| match &s.kind {
-        StatementKind::Assign(p, Rvalue::Ref(..)) => Some(p),
+    let mut loans = mir.basic_blocks.iter().flat_map(|bb| &bb.statements).filter_map(|s| match s.kind.as_assign(&mir.arena) {
+        Some((p, Rvalue::Ref(..))) => Some(p),
         _ => None,
     }).peekable();
     if loans.peek().is_none() { return if simple { ASimple } else { AComplex }; }
@@ -350,20 +354,20 @@ pub(super) fn classify_fn_body(prog: &Program, tcx: &Tcx, typeck: &typeck::Body,
     };
     for (i, bb) in mir.basic_blocks.iter().enumerate() {
         ForLocals(|i: usize| uses[i].mentions = uses[i].mentions.saturating_add(1))
-            .visit_basic_block_data(&mir.projs, mir::BasicBlock(i as u32), bb);
+            .visit_basic_block_data(&mir.arena, mir::BasicBlock(i as u32), bb);
         for stmt in &bb.statements {
-            let StatementKind::Assign(dest, rhs) = &stmt.kind else { continue };
+            let Some((dest, rhs)) = stmt.kind.as_assign(&mir.arena) else { continue };
             let dest_local = dest.local.0 as usize;
             if !dest.proj.is_empty() || mir.local_decls.flags_at(dest_local).kind() != mir::LocalKind::Temp { continue; }
             let src = match rhs {
-                Rvalue::Ref(_, _, p) if mir.projs.elems(p.proj) == [mir::PlaceElem::Deref] => Some(p.local.0 as usize),
+                Rvalue::Ref(_, _, p) if mir.arena.projs.elems(p.proj) == [mir::PlaceElem::Deref] => Some(p.local.0 as usize),
                 Rvalue::Use(op) | Rvalue::Cast(mir::CastKind::PointerCoercion(mir::PointerCoercion::Unsize, _), op, _) => plain_operand(op),
                 _ => None,
             };
             if let Some(src) = src { uses[src].forward = Some(dest_local); }
         }
-        if let Some(TerminatorKind::Call { args, .. }) = bb.terminator.as_ref().map(|t| &t.kind) {
-            for i in args.iter().filter_map(plain_operand) { uses[i].call_arg = true; }
+        if let Some(call) = bb.terminator.as_ref().and_then(|t| t.kind.as_call(&mir.arena)) {
+            for i in mir.arena[call.args].iter().filter_map(plain_operand) { uses[i].call_arg = true; }
         }
     }
 
@@ -390,8 +394,8 @@ pub(super) fn classify_fn_body(prog: &Program, tcx: &Tcx, typeck: &typeck::Body,
 
     let mut seeds = Vec::new();
     for bb in &mir.basic_blocks {
-        if let Some(TerminatorKind::Call { args, destination, .. }) = bb.terminator.as_ref().map(|t| &t.kind) {
-            if args.iter().filter_map(plain_operand).any(|i| uses[i].loan_terminal) {
+        if let Some(CallTerm { args, destination, .. }) = bb.terminator.as_ref().and_then(|t| t.kind.as_call(&mir.arena)) {
+            if mir.arena[*args].iter().filter_map(plain_operand).any(|i| uses[i].loan_terminal) {
                 let Some(ty) = destination.ty(mir, tcx) else { return class_d };
                 if !free(ty.ty) {
                     let i = destination.local.0 as usize;
@@ -415,20 +419,20 @@ pub(super) fn classify_fn_body(prog: &Program, tcx: &Tcx, typeck: &typeck::Body,
             heads[src] = Some(edges.len() - 1);
         };
         for (index, stmt) in bb.statements.iter().enumerate() {
-            if let StatementKind::Assign(p, rhs) = &stmt.kind {
+            if let Some((p, rhs)) = stmt.kind.as_assign(&mir.arena) {
                 let dest = p.local.0 as usize;
                 if carries[dest] {
-                    ForLocals(|src| edge(src, dest)).visit_rvalue(&mir.projs, rhs, mir::Location { block, statement_index: index });
+                    ForLocals(|src| edge(src, dest)).visit_rvalue(&mir.arena, rhs, mir::Location { block, statement_index: index });
                 }
             }
         }
-        if let Some(TerminatorKind::Call { func, args, destination, .. }) = bb.terminator.as_ref().map(|t| &t.kind) {
+        if let Some(CallTerm { func, args, destination, .. }) = bb.terminator.as_ref().and_then(|t| t.kind.as_call(&mir.arena)) {
             let dest = destination.local.0 as usize;
             if carries[dest] {
                 let at = mir::Location { block, statement_index: bb.statements.len() };
                 let mut inputs = ForLocals(|src| edge(src, dest));
-                inputs.visit_operand(&mir.projs, func, at);
-                for arg in args { inputs.visit_operand(&mir.projs, arg, at); }
+                inputs.visit_operand(&mir.arena, func, at);
+                for arg in &mir.arena[*args] { inputs.visit_operand(&mir.arena, arg, at); }
             }
         }
     }
@@ -735,7 +739,7 @@ struct MirProof<'a> {
 impl MirProof<'_> {
     fn place_ty(&self, p: &Place) -> Option<TyId> {
         let mut ty = self.body.local_decls.get_ty(p.local.0 as usize)?;
-        for elem in self.body.projs.elems(p.proj) {
+        for elem in self.body.arena.projs.elems(p.proj) {
             let mir::PlaceElem::Field(field, next) = *elem else { return None };
             if let TyKind::Adt(d, ..) = self.tcx.tys.kind(ty) {
                 if self.tcx.adt_destructor(*d).is_some() || self.tcx.adts.get(d)?.is_union { return None; }
@@ -754,8 +758,8 @@ impl MirProof<'_> {
                 let t = self.place_ty(p)?;
                 self.tcx.is_copy_modulo_regions(self.prog, self.env, t).then_some(t)
             }
-            Operand::Constant(c) if c.user_ty.is_none() => match c.const_ {
-                mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int { .. }), t) if scalar(self.tcx, t) => Some(t),
+            Operand::Constant(c) if self.body.arena[*c].user_ty.is_none() => match self.body.arena[*c].const_ {
+                mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int(_)), t) if scalar(self.tcx, t) => Some(t),
                 mir::Const::Val(mir::ConstValue::ZeroSized, t) if t == self.tcx.tys.unit => Some(t),
                 _ => None,
             },
@@ -767,16 +771,16 @@ impl MirProof<'_> {
         let ty = self.place_ty(lhs)?;
         match rhs {
             Rvalue::Use(op) => (self.operand_ty(op)? == ty).then_some(()),
-            Rvalue::Aggregate(kind, ops) => match (&**kind, *self.tcx.tys.kind(ty)) {
+            Rvalue::Aggregate(kind, ops) => match (&self.body.arena[*kind], *self.tcx.tys.kind(ty)) {
                 (mir::AggregateKind::Tuple, TyKind::Tuple(ts)) => {
                     let fields = self.tcx.tys.list(ts);
-                    (ops.len() == fields.len() && ops.iter().zip(fields).all(|(op, t)| self.operand_ty(op) == Some(*t))).then_some(())
+                    (ops.len() == fields.len() && self.body.arena[*ops].iter().zip(fields).all(|(op, t)| self.operand_ty(op) == Some(*t))).then_some(())
                 }
                 (mir::AggregateKind::Adt(d, v, args, None, None), TyKind::Adt(def, ts, rs))
                     if *d == def && args.is_empty() && self.tcx.tys.list(ts).is_empty() && self.tcx.tys.region_args(rs).is_empty()
                         && self.tcx.clauses_of(self.prog, def).is_empty() => {
                     let fields = &self.tcx.adts.get(d)?.variants.get(v.0 as usize)?.fields;
-                    (ops.len() == fields.len() && ops.iter().zip(fields).all(|(op, f)| self.operand_ty(op) == Some(f.ty))).then_some(())
+                    (ops.len() == fields.len() && self.body.arena[*ops].iter().zip(fields).all(|(op, f)| self.operand_ty(op) == Some(f.ty))).then_some(())
                 }
                 _ => None,
             },
@@ -802,8 +806,9 @@ impl MirProof<'_> {
         for block in &b.basic_blocks {
             for s in &block.statements {
                 match &s.kind {
-                    StatementKind::Assign(lhs, rhs) => self.assign(lhs, rhs)?,
-                    StatementKind::FakeRead(_, p) | StatementKind::PlaceMention(p) => { self.place_ty(p)?; }
+                    StatementKind::Assign(lhs, rhs) => self.assign(lhs, &b.arena[*rhs])?,
+                    StatementKind::FakeRead(id) => { self.place_ty(&b.arena[*id].place)?; }
+                    StatementKind::PlaceMention(p) => { self.place_ty(p)?; }
                     StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::ConstEvalCounter => {}
                     _ => return None,
                 }
@@ -814,7 +819,7 @@ impl MirProof<'_> {
                 | TerminatorKind::FalseUnwind { .. } => {}
                 TerminatorKind::SwitchInt { discr, .. } if matches!(self.tcx.tys.kind(self.operand_ty(discr)?),
                     TyKind::Bool | TyKind::Int(_) | TyKind::Char) => {}
-                TerminatorKind::Drop { place, .. } if place.proj.is_empty() => {}
+                TerminatorKind::Drop(id) if b.arena[*id].place.proj.is_empty() => {}
                 _ => return None,
             }
         }
@@ -844,13 +849,13 @@ fn check_moves(prog: &Program, tcx: &Tcx, b: &Body, moves: &MoveData) -> Option<
         for (index, s) in data.statements.iter().enumerate() {
             let at = mir::Location { block, statement_index: index };
             reads.seek_before_primary_effect(at);
-            let ready = |p: &Place| initialized(&b.projs, moves, reads.get(), p);
+            let ready = |p: &Place| initialized(&b.arena.projs, moves, reads.get(), p);
             let operand = |op: &Operand| match op { Operand::Move(p) | Operand::Copy(p) => ready(p), _ => true };
             match &s.kind {
                 StatementKind::Assign(lhs, rhs) => {
-                    match rhs {
+                    match &b.arena[*rhs] {
                         Rvalue::Use(op) if operand(op) => {}
-                        Rvalue::Aggregate(_, ops) if ops.iter().all(operand) => {}
+                        Rvalue::Aggregate(_, ops) if b.arena[*ops].iter().all(operand) => {}
                         _ => return None,
                     }
                     // A composite rvalue consumes its operands in order. If a location
@@ -864,14 +869,14 @@ fn check_moves(prog: &Program, tcx: &Tcx, b: &Body, moves: &MoveData) -> Option<
                         used.insert(local);
                     }
                 }
-                StatementKind::FakeRead(_, p) if !ready(p) => return None,
+                StatementKind::FakeRead(id) if !ready(&b.arena[*id].place) => return None,
                 _ => {}
             }
         }
         reads.seek_before_primary_effect(mir::Location { block, statement_index: data.statements.len() });
         match &data.terminator.as_ref()?.kind {
-            TerminatorKind::SwitchInt { discr: Operand::Move(p) | Operand::Copy(p), .. } if !initialized(&b.projs, moves, reads.get(), p) => return None,
-            TerminatorKind::Return if !initialized(&b.projs, moves, reads.get(), &Place::local(mir::Local(0))) => return None,
+            TerminatorKind::SwitchInt { discr: Operand::Move(p) | Operand::Copy(p), .. } if !initialized(&b.arena.projs, moves, reads.get(), p) => return None,
+            TerminatorKind::Return if !initialized(&b.arena.projs, moves, reads.get(), &Place::local(mir::Local(0))) => return None,
             _ => {}
         }
     }
@@ -879,7 +884,7 @@ fn check_moves(prog: &Program, tcx: &Tcx, b: &Body, moves: &MoveData) -> Option<
     Some(used)
 }
 
-/// Move gathering interns its paths' places into `body.projs`, so `&mut`.
+/// Move gathering interns its paths' places into `body.arena.projs`, so `&mut`.
 pub(super) fn try_tier1a_zero_loan(prog: &Program, tcx: &Tcx, env: TypingEnv, body: &mut Body) -> FastPathOutcome {
     let _scratch = tcx.tys.enter_scratch_if_none();
     if (MirProof { prog, tcx, env, body: &*body }).scan().is_none() { return FastPathOutcome::Bail(BailReason::Tier1aUnprovenMir); }

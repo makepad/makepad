@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! header        magic, epoch, architecture, build domain, block size, directory, root hash
-//! STRINGS       items    paths and names, ascending; the position is the string's id
+//! STRINGS       items    paths and names; the position is the string's id
 //! DICT          items    identity nodes: children (earlier nodes) and opaque bytes
 //! STAMPS        raw      receiver features and body feature epochs bodies were built under
 //! FN_KEYS       raw      ascending 16-byte symbol prefixes; the position is the function ordinal
@@ -19,7 +19,7 @@
 //! APPS          items    per app: seal, roots, startup order, boot plan, slot list
 //! FRAMES        stream   per body a 12-byte head, code, unwind and relocations
 //! LINES         stream   per function PC to file, line and inline chain ([`Lines`])
-//! block hashes  SHA-256 of each 64 KiB of the file before them
+//! block hashes  SHA-256 of each 32 KiB of the file before them
 //! ```
 //!
 //! There is one kind of archive. LINES is part of it but nothing a linker reads points into it,
@@ -29,6 +29,10 @@
 //! A reference from code, data, descriptors or edges names the symbol by its first row; each
 //! app's slot list picks the variant ([`Archive::pick`]). Bodies equal in every byte are stored
 //! once and keep their own rows, edges and lines.
+//!
+//! **Startup first.** A launch reads the names, identities, bodies and edges of its startup
+//! functions. Those lead their sections, so it decodes blocks in proportion to the startup set
+//! and not to the archive. Within each part, names and identities ascend by content.
 //!
 //! **Integrity.** The root hash covers the header before it and the block hashes, and those cover
 //! every other byte, so one trusted root (signed, or written by the receiver itself) covers the
@@ -47,6 +51,7 @@ use crate::Digest32;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+mod intake;
 mod lines;
 mod model;
 mod read;
@@ -58,17 +63,19 @@ mod write;
 #[cfg(test)]
 pub(crate) use tests::sample_archive;
 
+pub use intake::{Intake, Received};
 pub use lines::{Lines, LineRow, Site, SourceFrame};
-pub use model::{App, Body, BootItem, Code, Data, Desc, Edge, EdgeFact, Function, Key, Model, Node, Part, Ref, Reloc, Stamp, Subject, Tier, Verdict};
-pub use read::{Archive, Cursor, LinkBody};
+pub use model::{App, Body, BootItem, Code, Data, DataItem, Desc, Edge, EdgeFact, Function, Key, Model, Node, Part, Ref, Reloc, Stamp, Subject, Tier, Verdict};
+pub use read::{Archive, Block, Blocks, Cursor, LinkBody};
 pub use row::{FnPlace, FnRow};
 pub use write::{Lz4Encoder, GREEDY};
 
 pub const MAGIC: [u8; 8] = *b"MKPPOOL3";
 /// The one format this build reads. Another epoch is rebuilt, never converted.
-pub const EPOCH: u32 = 1;
-/// The span one block hash covers, and the decoded length of a stream's blocks.
-pub const BLOCK: u32 = 64 << 10;
+pub const EPOCH: u32 = 3;
+/// The span one block hash covers, and the decoded length of a stream's blocks. A demand checks
+/// and decodes whole blocks: twice the size makes an archive 5% smaller and a demand 70% slower.
+pub const BLOCK: u32 = 32 << 10;
 /// The rows of one FNS block.
 pub const FN_ROWS: u32 = 1024;
 /// The items of one block of STRINGS, DICT, DESCS and DATA.
@@ -82,7 +89,7 @@ const KEY_LEN: usize = 16;
 pub(crate) const RECORD_HEAD: u64 = 12;
 
 /// The archive's sections, in file order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     Strings,
     Dict,
@@ -149,7 +156,7 @@ impl Section {
     }
 
     /// The blocks `count` takes: none for a raw section.
-    fn blocks(self, count: u64) -> u64 {
+    pub fn blocks(self, count: u64) -> u64 {
         match self.shape() {
             Shape::Raw(_) => 0,
             Shape::Items(n) => count.div_ceil(n.into()),
@@ -259,7 +266,7 @@ impl Header {
         checked_range(at, checked_mul(self.block_count()?, Digest32::LEN as u64, "archive length")?, u64::MAX, "archive length")
     }
 
-    /// The file bytes block hash `i` covers: a 64 KiB span of the file, less the header.
+    /// The file bytes block hash `i` covers: a 32 KiB span of the file, less the header.
     fn block(&self, i: u64) -> Result<Range<u64>, WireError> {
         let end = align_up(checked_mul(i, BLOCK.into(), "block index")?.saturating_add(1), BLOCK.into(), "block index")?;
         Ok((end - u64::from(BLOCK)).max(HEAD_LEN as u64)..end.min(self.hashes_at()?))
@@ -277,7 +284,7 @@ fn root_input(head: &[u8], hashes: &[u8]) -> Result<Vec<u8>, WireError> {
 
 // ------------------------------------------------------------ numbers
 
-fn put_uint(w: &mut Vec<u8>, mut v: u64) -> Result<(), WireError> {
+pub(crate) fn put_uint(w: &mut Vec<u8>, mut v: u64) -> Result<(), WireError> {
     while v >= 0x80 {
         w.put_u8(v as u8 | 0x80)?;
         v >>= 7;
@@ -285,7 +292,8 @@ fn put_uint(w: &mut Vec<u8>, mut v: u64) -> Result<(), WireError> {
     w.put_u8(v as u8)
 }
 
-fn uint(r: &mut WireReader<'_>) -> Result<u64, WireError> {
+#[inline]
+pub(crate) fn uint(r: &mut WireReader<'_>) -> Result<u64, WireError> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let b = r.u8()?;
@@ -299,7 +307,7 @@ fn uint(r: &mut WireReader<'_>) -> Result<u64, WireError> {
     Err(WireError::Overflow { field: "number" })
 }
 
-fn uint32(r: &mut WireReader<'_>, field: &'static str) -> Result<u32, WireError> {
+pub(crate) fn uint32(r: &mut WireReader<'_>, field: &'static str) -> Result<u32, WireError> {
     u32::try_from(uint(r)?).map_err(|_| WireError::Overflow { field })
 }
 
@@ -311,7 +319,7 @@ fn int(r: &mut WireReader<'_>) -> Result<i64, WireError> {
 }
 
 /// A count of elements that each take at least one of the bytes left.
-fn count_of(r: &mut WireReader<'_>, field: &'static str) -> Result<usize, WireError> {
+pub(crate) fn count_of(r: &mut WireReader<'_>, field: &'static str) -> Result<usize, WireError> {
     let n = uint(r)?;
     if n > r.remaining() as u64 { return Err(WireError::OutOfBounds { field }); }
     to_usize(n, field)

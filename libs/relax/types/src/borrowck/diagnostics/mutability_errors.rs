@@ -19,7 +19,7 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
 
     let item_msg;
     let reason;
-    let err_elems = cx.body.projs.elems(the_place_err.proj);
+    let err_elems = cx.body.arena.projs.elems(the_place_err.proj);
     match (err_elems, err_elems.last()) {
         ([], _) => {
             item_msg = access_place_desc;
@@ -31,7 +31,7 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
             }
         }
         ([PlaceElem::Deref], _) if cx.body.local_decls.is_ref_to_static(the_place_err.local) => {
-            if cx.body.projs.len(access_place.proj) == 1 {
+            if cx.body.arena.projs.len(access_place.proj) == 1 {
                 item_msg = format!("immutable static item {access_place_desc}");
                 reason = String::new();
             } else {
@@ -45,7 +45,7 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
             reason = ", as it is immutable for the pattern guard".to_string();
         }
         (_, Some(PlaceElem::Deref)) => {
-            let base = the_place_err.prefix(&cx.body.projs, err_elems.len() - 1);
+            let base = the_place_err.prefix(&cx.body.arena.projs, err_elems.len() - 1);
             let pointer_type = match cx.tcx.tys.kind(cx.place_ty(&base)) {
                 TyKind::Ptr(false, _) => "a `*const` pointer".to_string(),
                 TyKind::Ref(false, ..) => "a `&` reference".to_string(),

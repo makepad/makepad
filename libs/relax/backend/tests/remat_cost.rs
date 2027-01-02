@@ -11,8 +11,7 @@ const L: usize = 60;
 const USES: usize = 4;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// acc[l] = seed + l; loop n times: for u in 0..USES { acc[u % L] = (acc[u % L] ^ K) * 3 + acc[(u + 1) % L] };
@@ -20,8 +19,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> Func {
     let mut f = Func::new("remat_cost".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let acc: Vec<VReg> = (0..L).map(|_| f.vreg(Cls::I)).collect();
     let (i, c, k) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -52,7 +51,7 @@ fn build() -> Func {
         push(&mut f, b3, Inst::IBinI(IOp::Rotl, W, t, r, 7));
         push(&mut f, b3, Inst::IBin(IOp::Xor, W, r, t, acc[l]));
     }
-    f.blocks[b3 as usize].term = Term::Ret(vec![r]);
+    f.blocks[b3 as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }
@@ -91,6 +90,6 @@ fn dear_constants_are_not_rebuilt_per_read() {
     // the allocation itself (without loop splitting): the constant has a register or a slot
     let cfg = relax_backend::arm64::reg_config();
     let al = relax_backend::regalloc::allocate_with(&relax_session::Options::default(), &f, &cfg, true, None);
-    let k = f.blocks[0].insts.iter().find_map(|i| if let Inst::Iconst(d, v) = i { (*v == K).then_some(*d) } else { None }).unwrap();
+    let k = f.blocks.insts(0).iter().find_map(|i| if let Inst::Iconst(d, v) = i { (*v == K).then_some(*d) } else { None }).unwrap();
     assert!(!matches!(al.loc[k.0 as usize], relax_backend::regalloc::Loc::None), "the 64-bit constant is rebuilt at its reads");
 }

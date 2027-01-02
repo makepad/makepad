@@ -108,7 +108,6 @@ pub(crate) fn read_table(r: &mut Decode<'_>) -> Option<Vec<String>> {
 pub(crate) trait Pack: Sized {
     fn pack(&self, w: &mut Vec<u8>, strings: &mut Strings);
     fn unpack(r: &mut Decode<'_>, strings: &[String]) -> Option<Self>;
-    fn plain_size(&self) -> usize;
 }
 pub(crate) fn encode<T: Pack>(value: &T) -> Vec<u8> {
     let mut strings = Strings::default();
@@ -125,25 +124,21 @@ pub(crate) fn decode<T: Pack>(bytes: &[u8]) -> Option<T> {
 impl Pack for String {
     fn pack(&self, w: &mut Vec<u8>, strings: &mut Strings) { strings.put(self, w); }
     fn unpack(r: &mut Decode<'_>, strings: &[String]) -> Option<Self> { strings.get(get_len(r)?).cloned() }
-    fn plain_size(&self) -> usize { 4 + self.len() }
 }
 macro_rules! scalar {
     ($($ty:ty),*) => {$(impl Pack for $ty {
         fn pack(&self, w: &mut Vec<u8>, _: &mut Strings) { self.put(w); }
         fn unpack(r: &mut Decode<'_>, _: &[String]) -> Option<Self> { Self::get(r) }
-        fn plain_size(&self) -> usize { std::mem::size_of::<Self>() }
     })*};
 }
 scalar!(bool, u8, u128);
 impl Pack for u32 {
     fn pack(&self, w: &mut Vec<u8>, _: &mut Strings) { put_var(w, u64::from(*self)); }
     fn unpack(r: &mut Decode<'_>, _: &[String]) -> Option<Self> { u32::try_from(get_var(r)?).ok() }
-    fn plain_size(&self) -> usize { 4 }
 }
 impl Pack for usize {
     fn pack(&self, w: &mut Vec<u8>, _: &mut Strings) { put_var(w, *self as u64); }
     fn unpack(r: &mut Decode<'_>, _: &[String]) -> Option<Self> { get_len(r) }
-    fn plain_size(&self) -> usize { 4 }
 }
 impl<T: Pack> Pack for Vec<T> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { put_var(w, self.len() as u64); for value in self { value.pack(w, s); } }
@@ -152,33 +147,27 @@ impl<T: Pack> Pack for Vec<T> {
         if n > r.bytes.len() { return None; }
         (0..n).map(|_| T::unpack(r, s)).collect()
     }
-    fn plain_size(&self) -> usize { 4 + self.iter().map(Pack::plain_size).sum::<usize>() }
 }
 impl<T: Pack> Pack for Option<T> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { self.is_some().put(w); if let Some(value) = self { value.pack(w, s); } }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(if bool::get(r)? { Some(T::unpack(r, s)?) } else { None }) }
-    fn plain_size(&self) -> usize { 1 + self.as_ref().map_or(0, Pack::plain_size) }
 }
 impl<T: Pack> Pack for Arc<T> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { (**self).pack(w, s); }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(Arc::new(T::unpack(r, s)?)) }
-    fn plain_size(&self) -> usize { (**self).plain_size() }
 }
 impl<T: Pack + Ord> Pack for BTreeSet<T> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { put_var(w, self.len() as u64); for value in self { value.pack(w, s); } }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(Vec::<T>::unpack(r, s)?.into_iter().collect()) }
-    fn plain_size(&self) -> usize { 4 + self.iter().map(Pack::plain_size).sum::<usize>() }
 }
 impl<K: Pack + Ord, V: Pack> Pack for BTreeMap<K, V> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { put_var(w, self.len() as u64); for (k, v) in self { k.pack(w, s); v.pack(w, s); } }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(Vec::<(K, V)>::unpack(r, s)?.into_iter().collect()) }
-    fn plain_size(&self) -> usize { 4 + self.iter().map(|(k, v)| k.plain_size() + v.plain_size()).sum::<usize>() }
 }
 macro_rules! tuple {
     ($($ty:ident:$ix:tt),+) => {impl<$($ty: Pack),+> Pack for ($($ty,)+) {
         fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) { $(self.$ix.pack(w, s);)+ }
         fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(($($ty::unpack(r, s)?,)+)) }
-        fn plain_size(&self) -> usize { 0 $(+ self.$ix.plain_size())+ }
     }};
 }
 tuple!(A:0, B:1);
@@ -188,7 +177,6 @@ macro_rules! fields {
     ($ty:ty, $($field:ident),+ $(,)?) => {impl $crate::crate_image::strings::Pack for $ty {
         fn pack(&self, w: &mut Vec<u8>, s: &mut $crate::crate_image::strings::Strings) { $(self.$field.pack(w, s);)+ }
         fn unpack(r: &mut $crate::crate_image::Decode<'_>, s: &[String]) -> Option<Self> { Some(Self { $($field: $crate::crate_image::strings::Pack::unpack(r, s)?,)+ }) }
-        fn plain_size(&self) -> usize { 0 $(+ self.$field.plain_size())+ }
     }};
 }
 pub(crate) use fields;
@@ -199,9 +187,6 @@ impl Pack for crate::macros::UseVis {
     }
     fn unpack(r: &mut Decode<'_>, strings: &[String]) -> Option<Self> {
         Self::from_tag(u8::get(r)?, || Vec::<String>::unpack(r, strings))
-    }
-    fn plain_size(&self) -> usize {
-        1 + match self { Self::In(path) => path.plain_size(), _ => 0 }
     }
 }
 fields!(crate::macros::ExpUse, path, vis);
@@ -216,7 +201,6 @@ impl<K: Pack + Ord + std::hash::Hash, V: Pack> Pack for HashMap<K, V> {
         for (k, v) in entries { k.pack(w, s); v.pack(w, s); }
     }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(Vec::<(K, V)>::unpack(r, s)?.into_iter().collect()) }
-    fn plain_size(&self) -> usize { 4 + self.iter().map(|(k, v)| k.plain_size() + v.plain_size()).sum::<usize>() }
 }
 impl<T: Pack + Ord + std::hash::Hash> Pack for crate::fxhash::HashSet<T> {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) {
@@ -225,7 +209,6 @@ impl<T: Pack + Ord + std::hash::Hash> Pack for crate::fxhash::HashSet<T> {
         for value in entries { value.pack(w, s); }
     }
     fn unpack(r: &mut Decode<'_>, s: &[String]) -> Option<Self> { Some(Vec::<T>::unpack(r, s)?.into_iter().collect()) }
-    fn plain_size(&self) -> usize { 4 + self.iter().map(Pack::plain_size).sum::<usize>() }
 }
 impl Pack for crate::macros::CrateMods {
     fn pack(&self, w: &mut Vec<u8>, s: &mut Strings) {
@@ -237,11 +220,6 @@ impl Pack for crate::macros::CrateMods {
         Some(Self { root: Pack::unpack(r, s)?, src: Pack::unpack(r, s)?, mods: Pack::unpack(r, s)?,
             items: Pack::unpack(r, s)?, inner_macro_use: Pack::unpack(r, s)?,
             uses: Pack::unpack(r, s)?, externs: Pack::unpack(r, s)?, renames: Pack::unpack(r, s)?, ..Self::default() })
-    }
-    fn plain_size(&self) -> usize {
-        self.root.plain_size() + self.src.plain_size() + self.mods.plain_size()
-            + self.items.plain_size() + self.inner_macro_use.plain_size()
-            + self.uses.plain_size() + self.externs.plain_size() + self.renames.plain_size()
     }
 }
 
@@ -282,13 +260,11 @@ mod tests {
         let values = vec![UseVis::Private, UseVis::Pub, UseVis::Crate, UseVis::Super,
             UseVis::In(vec!["crate".into(), "nested".into()])];
         let plain = crate::crate_image::encode(&values);
-        assert_eq!(plain.len(), values.plain_size());
         assert_eq!(crate::crate_image::decode::<Vec<UseVis>>(&plain).unwrap(), values);
         assert_eq!(decode::<Vec<UseVis>>(&encode(&values)).unwrap(), values);
 
         let exps: Vec<_> = values.into_iter().map(|vis| ExpUse { path: vec!["self".into(), "item".into()], vis }).collect();
         let plain = crate::crate_image::encode(&exps);
-        assert_eq!(plain.len(), exps.plain_size());
         assert_eq!(crate::crate_image::decode::<Vec<ExpUse>>(&plain).unwrap(), exps);
         assert_eq!(decode::<Vec<ExpUse>>(&encode(&exps)).unwrap(), exps);
     }

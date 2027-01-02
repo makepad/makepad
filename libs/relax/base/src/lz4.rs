@@ -24,6 +24,24 @@ fn sequence(out: &mut Vec<u8>, literals: &[u8], match_code: usize) {
     out.extend_from_slice(literals);
 }
 
+#[inline(always)]
+fn match_len(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    let mut l = MIN_MATCH;
+    while limit - (a + l) >= 8 {
+        let x = u64::from_le_bytes(src[a + l..a + l + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(src[b + l..b + l + 8].try_into().unwrap());
+        let diff = x ^ y;
+        if diff != 0 {
+            return l + (diff.trailing_zeros() / 8) as usize;
+        }
+        l += 8;
+    }
+    while a + l < limit && src[a + l] == src[b + l] {
+        l += 1;
+    }
+    l
+}
+
 /// Encode a standard independent LZ4 block, including its final literal sequence.
 pub fn compress_block(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -54,24 +72,6 @@ fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
     #[inline(always)]
     fn hash(w: u32) -> usize {
         (w.wrapping_mul(2654435761) >> (32 - BITS)) as usize
-    }
-
-    #[inline(always)]
-    fn match_len(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
-        let mut l = MIN_MATCH;
-        while limit - (a + l) >= 8 {
-            let x = u64::from_le_bytes(src[a + l..a + l + 8].try_into().unwrap());
-            let y = u64::from_le_bytes(src[b + l..b + l + 8].try_into().unwrap());
-            let diff = x ^ y;
-            if diff != 0 {
-                return l + (diff.trailing_zeros() / 8) as usize;
-            }
-            l += 8;
-        }
-        while a + l < limit && src[a + l] == src[b + l] {
-            l += 1;
-        }
-        l
     }
 
     #[inline(always)]
@@ -165,49 +165,67 @@ fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
 }
 
 fn encode(src: &[u8], out: &mut Vec<u8>) {
+    if src.len() <= MATCH_LIMIT {
+        sequence(out, src, 0);
+        return;
+    }
     let mut table = [0u32; 4096];
     let mut anchor = 0;
     let mut at = 1;
     let mut misses = 0;
-    while at <= src.len().saturating_sub(MATCH_LIMIT) {
+    let last = src.len() - MATCH_LIMIT;
+    let bucket = |w: u32| (w.wrapping_mul(2654435761) >> 20) as usize;
+    // The positions wrap after 4 GiB. Always check both the window and the bytes.
+    let hit = |at: usize, distance: usize, w: u32| distance.wrapping_sub(1) < u16::MAX as usize
+        && distance <= at && word(src, at - distance) == w;
+    while at <= last {
         let w = word(src, at);
-        let bucket = (w.wrapping_mul(2654435761) >> 20) as usize;
-        // Only a 64 KiB window is addressable. Even after 4 GiB, a hash hit
-        // is just a candidate in that window, checked against the actual bytes.
-        let distance = (at as u32).wrapping_sub(table[bucket]) as usize;
-        table[bucket] = at as u32;
-        if distance == 0 || distance > u16::MAX as usize || distance > at
-            || word(src, at - distance) != w
-        {
-            at += 1 + (misses >> 6);
-            misses += 1;
-            continue;
+        let slot = &mut table[bucket(w)];
+        let mut distance = (at as u32).wrapping_sub(*slot) as usize;
+        *slot = at as u32;
+        // Look up a second candidate while the first one's bytes are in flight.
+        // Commit it only on a miss to preserve the single-probe match order.
+        let next = at + 1 + (misses >> 6);
+        if next <= last {
+            let there = word(src, next);
+            let slot = &mut table[bucket(there)];
+            let second = (next as u32).wrapping_sub(*slot) as usize;
+            if !hit(at, distance, w) {
+                *slot = next as u32;
+                if !hit(next, second, there) {
+                    at = next + 1 + ((misses + 1) >> 6);
+                    misses += 2;
+                    continue;
+                }
+                (at, distance) = (next, second);
+            }
+        } else if !hit(at, distance, w) {
+            break;
         }
         let mut start = at;
         while start > anchor && start > distance && src[start - 1] == src[start - distance - 1] {
             start -= 1;
         }
-        at += MIN_MATCH;
-        let limit = src.len() - LAST_LITERALS;
-        while limit - at >= 8 {
-            let a = u64::from_le_bytes(src[at..at + 8].try_into().unwrap());
-            let b = u64::from_le_bytes(src[at - distance..at - distance + 8].try_into().unwrap());
-            let diff = a ^ b;
-            if diff != 0 {
-                at += (diff.trailing_zeros() / 8) as usize;
-                break;
-            }
-            at += 8;
-        }
-        while at < limit && src[at] == src[at - distance] {
-            at += 1;
-        }
+        at += match_len(src, at, at - distance, src.len() - LAST_LITERALS);
         let code = at - start - MIN_MATCH;
-        sequence(out, &src[anchor..start], code);
-        out.extend_from_slice(&(distance as u16).to_le_bytes());
-        length(out, code);
+        let literals = start - anchor;
+        if literals < 15 && code < 15 + 255 && src.len() - anchor >= 16 {
+            // Reserve one short sequence, then keep just its used bytes.
+            let n = out.len();
+            out.resize(n + 18, 0);
+            let seq = &mut out[n..];
+            seq[0] = (literals << 4 | code.min(15)) as u8;
+            seq[1..17].copy_from_slice(&src[anchor..anchor + 16]);
+            seq[1 + literals..3 + literals].copy_from_slice(&(distance as u16).to_le_bytes());
+            seq[3 + literals] = code.wrapping_sub(15) as u8;
+            out.truncate(n + 3 + literals + usize::from(code >= 15));
+        } else {
+            sequence(out, &src[anchor..start], code);
+            out.extend_from_slice(&(distance as u16).to_le_bytes());
+            length(out, code);
+        }
         let prev = at - 2;
-        table[(word(src, prev).wrapping_mul(2654435761) >> 20) as usize] = prev as u32;
+        table[bucket(word(src, prev))] = prev as u32;
         anchor = at;
         misses = 0;
     }
@@ -576,6 +594,26 @@ mod tests {
             [i / 4, i & 255, 0, i % 397].into_iter().flat_map(u64::to_le_bytes)
         }).collect();
         roundtrip(&rows);
+    }
+
+    #[test]
+    fn short_sequences_keep_the_literal_and_match_length_boundaries() {
+        for offset in [1, 2, 13, 14, 15] {
+            let prefix = &b"abcdefghijklmno"[..offset];
+            for code in [3, 14, 15, 16, 269, 270] {
+                let mut src: Vec<_> = prefix.iter().copied().cycle().take(offset + 4 + code).collect();
+                src.extend_from_slice(b"12345");
+                let mut expected = vec![((offset << 4) | code.min(15)) as u8];
+                if offset == 15 { expected.push(0); }
+                expected.extend_from_slice(prefix);
+                expected.extend_from_slice(&[offset as u8, 0]);
+                if code == 270 { expected.extend_from_slice(&[255, 0]); }
+                else if code >= 15 { expected.push((code - 15) as u8); }
+                expected.extend_from_slice(b"\x5012345");
+                assert_eq!(compress_block(&src), expected);
+                roundtrip(&src);
+            }
+        }
     }
 
     #[test]

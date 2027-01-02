@@ -95,6 +95,7 @@ pub(crate) fn write_dec(v: usize, w: &mut dyn fmt::Write) -> fmt::Result {
 
 // ---------------------------------------------------------------- conversions
 
+#[relax(hot)]
 pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     match validations::run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked(v) }),
@@ -102,6 +103,7 @@ pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     }
 }
 
+#[relax(hot)]
 pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
     match validations::run_utf8_validation(v) {
         Ok(()) => Ok(unsafe { from_utf8_unchecked_mut(v) }),
@@ -534,6 +536,7 @@ unsafe fn split_at_mut_unchecked(s: &mut str, mid: usize) -> (&mut str, &mut str
 
 // ---------------------------------------------------------------- pattern searches
 
+#[relax(hot)]
 pub fn contains<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> bool {
     pat.is_contained_in(s)
 }
@@ -549,6 +552,7 @@ where
     pat.is_suffix_of(s)
 }
 
+#[relax(hot)]
 pub fn find<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> Option<usize> {
     match pat.into_searcher(s).next_match() {
         Some((i, _)) => Some(i),
@@ -556,6 +560,7 @@ pub fn find<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> Option<usize> {
     }
 }
 
+#[relax(hot)]
 pub fn rfind<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> Option<usize>
 where
     P::Searcher: ReverseSearcher<'a>,
@@ -566,10 +571,12 @@ where
     }
 }
 
+#[relax(hot)]
 pub fn split<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> Split<'a, P> {
     Split(SplitInternal::new(s, pat, true))
 }
 
+#[relax(hot)]
 pub fn rsplit<'a, P: Pattern<'a>>(s: &'a str, pat: P) -> RSplit<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
@@ -603,11 +610,13 @@ where
     RSplitN { iter: SplitInternal::new(s, pat, true), count: n }
 }
 
+#[relax(hot)]
 pub fn split_once<'a, P: Pattern<'a>>(s: &'a str, delimiter: P) -> Option<(&'a str, &'a str)> {
     let (start, end) = delimiter.into_searcher(s).next_match()?;
     Some(unsafe { (sub(s, 0, start), sub(s, end, s.len())) })
 }
 
+#[relax(hot)]
 pub fn rsplit_once<'a, P: Pattern<'a>>(s: &'a str, delimiter: P) -> Option<(&'a str, &'a str)>
 where
     P::Searcher: ReverseSearcher<'a>,
@@ -709,16 +718,8 @@ pub fn trim_end(s: &str) -> &str {
 
 // ---------------------------------------------------------------- ASCII
 
-pub fn is_ascii(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] >= 0x80 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+pub const fn is_ascii(s: &str) -> bool {
+    crate::slice::is_ascii(s.as_bytes())
 }
 
 fn ascii_lower(b: u8) -> u8 {

@@ -34,6 +34,7 @@ CRATES = {
     "makepad_remote_core": "libs/remote_core/src/lib.rs",
     "makepad_font_core": "libs/font_core/src/lib.rs",
     "makepad_cpu_budget": "libs/cpu_budget/src/lib.rs",
+    "makepad_stack_budget": "libs/stack_budget/src/lib.rs",
     "makepad_shared_bytes": "libs/shared_bytes/src/lib.rs",
     "makepad_network_api": "platform/network_api/src/lib.rs",
     "relax_api_phase": "libs/relax_api/phase/src/lib.rs",

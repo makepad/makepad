@@ -7,6 +7,7 @@
 use crate::fxhash::HashMap;
 use crate::next_solver::scratch::{can_keep_buffer, push_pooled, recycle_map, recycle_vec, SearchGraphGuard};
 use super::SolverDelegate;
+use crate::codedb_types::CandidateUniverse;
 use crate::query::DepNodeIndex;
 
 /// rustc_type_ir/src/search_graph/mod.rs:122: forced ambiguity dominates;
@@ -414,10 +415,19 @@ pub(in crate::next_solver) struct GlobalCache {
     // Page growth never copies earlier answers under the shard lock.
     pages: Vec<Option<Box<[CacheEntry]>>>,
     len: usize,
+    // The declarations every answer here was proved from (None: the resident tables alone).
+    universe: Option<CandidateUniverse>,
 }
 
 impl GlobalCache {
     const PAGE: usize = 256;
+
+    /// Drops the answers of any other universe: a new declaration can turn each of them.
+    pub(super) fn enter(&mut self, universe: Option<CandidateUniverse>) {
+        if self.universe != universe {
+            *self = Self { universe, ..Self::default() };
+        }
+    }
 
     fn get(&self, input: u32) -> Option<&CacheEntry> {
         let i = super::local_index(input);
@@ -703,6 +713,10 @@ impl SearchGraph {
     ) -> u32 {
         crate::solver_work::count(crate::solver_work::SEARCH_GOALS);
         crate::preempt::point();
+        // The root answers with the failed read, whatever is still proved here.
+        if delegate.read_error.is_some() && inspect.is_noop() {
+            return delegate.result_id((Err(crate::next_solver::NoSolution), Default::default()));
+        }
         let available_depth = match self.stack.last() {
             None => self.config.recursion_limit,
             Some(parent) if matches!(lower_available_depth, LowerAvailableDepth::No) => parent.available_depth,
@@ -718,11 +732,10 @@ impl SearchGraph {
             Some(parent) => parent.available_depth - 1,
         };
         if let Some(result) = self.lookup_provisional_cache(input, step, available_depth) { crate::solver_work::count(crate::solver_work::PROVISIONAL_HITS); return result; }
-        // The global result key predates declaration epochs. Only the reader's
-        // stamped candidate cache is reusable between metadata-backed goals.
-        let cacheable = delegate.tcx.codedb.is_none() && inspect.is_noop() && !super::super::adt_summary::in_verifier();
+        let cacheable = inspect.is_noop() && !super::super::adt_summary::in_verifier();
+        let universe = delegate.tcx.candidate_universe();
         if cacheable {
-            if let Some(result) = self.lookup_global_cache(delegate, input, step, available_depth) { crate::solver_work::count(crate::solver_work::GLOBAL_HITS); return result; }
+            if let Some(result) = self.lookup_global_cache(delegate, universe, input, step, available_depth) { crate::solver_work::count(crate::solver_work::GLOBAL_HITS); return result; }
         }
         if let Some(result) = self.check_cycle_on_stack(delegate, input, step, available_depth) {
             return result;
@@ -742,11 +755,12 @@ impl SearchGraph {
         );
         let result = evaluation.result;
         if evaluation.heads.0.is_empty() {
-            if cacheable {
+            // A failed read proves nothing, and declarations published meanwhile may have split the proof.
+            if cacheable && delegate.read_error.is_none() && delegate.tcx.candidate_universe() == universe {
             let replay = (!misses.is_empty() || !evaluation.nested_goals.as_ref().is_empty())
                 .then(|| Box::new(Replay { nested_goals: evaluation.nested_goals.compact(), misses: misses.into() }));
             let cached = CachedResult { result: delegate.mk_tracked(result, dep_node), required_depth: evaluation.required_depth, replay };
-            let mut cache = delegate.tcx.queries.solver.global(input);
+            let mut cache = delegate.tcx.queries.solver.global(input, universe);
             let entry = cache.entry(input);
             let previous = if evaluation.encountered_overflow {
                 let o = entry.with_overflow.get_or_insert_with(Default::default);
@@ -879,8 +893,8 @@ impl SearchGraph {
         true
     }
 
-    fn lookup_global_cache(&mut self, delegate: &SolverDelegate<'_>, input: u32, step: PathKind, depth: usize) -> Option<u32> {
-        let cache = delegate.tcx.queries.solver.global(input);
+    fn lookup_global_cache(&mut self, delegate: &SolverDelegate<'_>, universe: Option<CandidateUniverse>, input: u32, step: PathKind, depth: usize) -> Option<u32> {
+        let cache = delegate.tcx.queries.solver.global(input, universe);
         let entry = cache.get(input)?;
         let mut selected = None;
         if let Some(success) = &entry.success {
@@ -1025,7 +1039,7 @@ impl SearchGraph {
             iteration += 1;
             crate::solver_work::count(crate::solver_work::RERUNS);
             if crate::solver_work::enabled() {
-                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = &r.value.external_constraints; let rc: String = format!("{:?}", ec.region_constraints).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types.len(), ec.normalization_nested_goals.len(), delegate.tcx.tys.list(r.var_kinds).len()) } Err(_) => "NoSolution".to_string() };
+                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = delegate.tcx.queries.solver.external_constraints(r.value.external_constraints); let rc: String = format!("{:?}", ec.region_constraints).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types.len(), ec.normalization_nested_goals.len(), delegate.tcx.tys.list(r.var_kinds).len()) } Err(_) => "NoSolution".to_string() };
                 let prev = entry.provisional_result.map_or("initial".to_string(), |p| if p == result { "same".into() } else { "changed".into() });
                 let (_, l) = super::goal_label(delegate.prog, delegate.tcx, &delegate.query_input(input).canonical.value.goal.predicate);
                 super::goal_hist_add(5, String::new(), format!("{} -> {} usages {:?}: {}", prev, kind, usages.0, l), 1);

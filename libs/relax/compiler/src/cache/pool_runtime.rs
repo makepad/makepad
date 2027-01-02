@@ -19,6 +19,19 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Condvar, Mutex, MutexGuard};
 
+/// `len` zeros, which the system has not backed with memory before they are touched if they are
+/// many. None: there is no room.
+pub(super) fn try_zeroed(len: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
+    if len == 0 { return Some(Vec::new()); }
+    // SAFETY: `layout` is not empty.
+    let bytes = unsafe { std::alloc::alloc_zeroed(layout) };
+    if bytes.is_null() { return None; }
+    // SAFETY: the global allocator gave `bytes` for this layout, which is that of a Vec<u8> with
+    // this capacity, and all `len` of them are initialized.
+    Some(unsafe { Vec::from_raw_parts(bytes, len, len) })
+}
+
 /// A runtime entry (`SymKind::Rt`) under a pool ABI.
 pub fn pool_rt_abi(pool_abi: Digest32, entry: &str) -> Digest32 {
     key_of(b"relax-rt-entry-v1", &[&pool_abi.0, entry.as_bytes()])
@@ -174,7 +187,6 @@ pub fn front_ids_for_program(
         defs: (0..prog.defs.len() as u32).map(DefId).collect(),
         files: prog.file_paths.iter().enumerate().filter_map(|(i, f)| pool_file_id(&anchors, f).map(|id| (id, i as u32))).collect(),
         anchors,
-        frames: Default::default(),
     })
 }
 
@@ -772,11 +784,7 @@ impl crate::jit::cache_target::TargetPool {
             })?
         };
         let bodies = start.elapsed();
-        let mut data = Vec::with_capacity(self.data.len());
-        for (bytes, static_item) in &self.data {
-            let record = relax_pool_wire::record::DataRecord::decode(bytes).map_err(|e| e.to_string())?;
-            data.push(pack::DataCandidate { record, static_item: *static_item });
-        }
+        let data = pack::decode_data(&self.data).map_err(|e| e.to_string())?;
         if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!("relax pool: record proofs {} bodies in {:.1} ms, {} initializers in {:.1} ms", n,
                 bodies.as_secs_f64() * 1e3, data.len(), (start.elapsed() - bodies).as_secs_f64() * 1e3);
@@ -817,7 +825,7 @@ impl crate::jit::cache_target::TargetPool {
 pub(crate) mod desktop {
     use super::*;
     use super::super::{pool_identity::{CrateRevId, Launch}, pool_index::seal_id, pool_pack::digest};
-    use crate::{codedb::{self, probe::{ProbeIndex, StatStamp}, AppRecipe, DirectoryStore, GraphFacts, Input, InputKind, SegmentStore}, jit::{self, Unit}};
+    use crate::{codedb::{self, probe::{FileRole, ProbeIndex, StatStamp}, AppRecipe, DirectoryStore, GraphFacts, Input, InputKind, SegmentStore}, jit::{self, Unit}};
     use relax_pool_wire::PoolLease;
     use std::collections::BTreeMap;
     use std::sync::{atomic::AtomicBool, OnceLock, RwLock};
@@ -960,7 +968,7 @@ pub(crate) mod desktop {
 
     pub(crate) struct Witness {
         pub path: String,
-        pub(crate) source: bool,
+        pub(crate) role: FileRole,
         directory: bool,
         confined_depth: u32,
         content: Option<Digest32>,
@@ -971,9 +979,9 @@ pub(crate) mod desktop {
     }
 
     impl Witness {
-        fn from_probe(file: &codedb::probe::ProbeFile, at: (i64, u32), path: String, stamp: Option<StatStamp>, source: bool) -> Self {
+        fn from_probe(file: &codedb::probe::ProbeFile, at: (i64, u32), path: String, stamp: Option<StatStamp>, role: FileRole) -> Self {
             let mature = stamp.is_some_and(|s| s.matches_recorded(file.stamp, at));
-            Self { path, source, directory: file.directory, confined_depth: file.confined_depth, content: file.content, stamp, mature }
+            Self { path, role, directory: file.directory, confined_depth: file.confined_depth, content: file.content, stamp, mature }
         }
 
         pub fn current(&self) -> bool {
@@ -1019,7 +1027,7 @@ pub(crate) mod desktop {
         // stamp (the probe overlapped its maturity boundary) stays unusable.
         let at = (last.0 + 2, last.1);
         let mut file = index.files[0].clone();
-        let observed = |file: &codedb::probe::ProbeFile, at| Witness::from_probe(file, at, path.clone(), Some(stamp), true);
+        let observed = |file: &codedb::probe::ProbeFile, at| Witness::from_probe(file, at, path.clone(), Some(stamp), file.role);
         let mut files = vec![observed(&file, at), observed(&file, last)];
         file.stamp = None;
         files.push(observed(&file, at));
@@ -1038,11 +1046,11 @@ pub(crate) mod desktop {
             std::os::unix::fs::symlink(&original, &disk).unwrap();
             let stamp = StatStamp::from_metadata(&fs::metadata(&path).unwrap());
             file.stamp = Some(stamp);
-            file.source = false;
+            file.role = FileRole::Build;
             file.confined_depth = 2;
             let last = stamp.mtime.max(stamp.ctime);
             let at = (last.0 + 2, last.1);
-            let checked = [Witness::from_probe(&file, at, path.clone(), Some(stamp), false)];
+            let checked = [Witness::from_probe(&file, at, path.clone(), Some(stamp), file.role)];
             assert!(checked[0].mature);
             assert_eq!(Witness::checks_after_arm(&checked, &[]), Some(vec![0]));
             assert!(!checked[0].current());
@@ -1075,17 +1083,21 @@ pub(crate) mod desktop {
     }
 
     /// Check all build inputs even after a save. Only a source recorded in
-    /// CodeDB can be recovered from the running generation's snapshot.
+    /// CodeDB, or a file one includes, has the running generation's snapshot.
     pub(crate) fn check_restore_inputs<'a>(files: &'a [Witness], edits: impl AsRef<[(String, Arc<[u8]>)]>, front: &codedb::DemandFront)
         -> Result<(), RestoreChange<'a>> {
         let mut saved = Vec::new();
         for w in files {
             let current = match edits.as_ref().iter().find(|(path, _)| path == &w.path) {
-                Some((_, bytes)) if w.source => read(&w.path, false).is_ok_and(|v| v.as_deref() == Some(&**bytes)),
+                Some((_, bytes)) if matches!(w.role, FileRole::Source | FileRole::Include) => read(&w.path, false).is_ok_and(|v| v.as_deref() == Some(&**bytes)),
                 _ => w.current(),
             };
             if current { continue; }
-            if !w.source { return Err(RestoreChange::Fatal(format!("{} changed during CodeDB restore, restart required", w.path))); }
+            // The program goes on with what its scripts said, the watcher offers the restart.
+            // An included file's readers replay its pinned text, the watcher patches them after.
+            // Reads of a held landing's file give its text from before the landing.
+            if matches!(w.role, FileRole::Script | FileRole::Include) || crate::reload::held_back(&w.path, false) { continue; }
+            if w.role != FileRole::Source { return Err(RestoreChange::Fatal(format!("{} changed during CodeDB restore, restart required", w.path))); }
             if front.records(&w.path).map_err(RestoreChange::Fatal)? { saved.push(w.path.as_str()); }
         }
         if saved.is_empty() { Ok(()) } else { Err(RestoreChange::Saved(saved)) }
@@ -1102,16 +1114,15 @@ pub(crate) mod desktop {
                 if kind.is_environment() { continue; }
                 if name == crate::pmhost::UNTRACKED_CALL { return Err(codedb::Error::Incompatible); }
                 let path = path(&anchors, name)?;
-                let source = content.is_some() && path.ends_with(".rs")
-                    && matches!(kind, InputKind::Source | InputKind::Module | InputKind::Include | InputKind::LateSource);
-                let entry = files.entry(path).or_insert((kind.is_directory(), content, source, 0u32));
+                let role = FileRole::of(kind, &path, content.is_some());
+                let entry = files.entry(path).or_insert((kind.is_directory(), content, role, 0u32));
                 if (entry.0, entry.1) != (kind.is_directory(), content) { return Err(codedb::Error::Stale); }
-                entry.2 &= source;
+                entry.2 = entry.2.join(role);
                 entry.3 = entry.3.max(kind.confined_depth());
             }
         }
-        Ok(files.into_iter().map(|(path, (directory, content, source, confined_depth))|
-            Witness { path, directory, content, source, confined_depth, stamp: None, mature: false }).collect())
+        Ok(files.into_iter().map(|(path, (directory, content, role, confined_depth))|
+            Witness { path, directory, content, role, confined_depth, stamp: None, mature: false }).collect())
     }
 
     /// What a launch reads of the recipe, which stays in the CodeDB root.
@@ -1202,9 +1213,9 @@ pub(crate) mod desktop {
                 let saved = index.seal;
                 let source = SourceFence { sequence, seal: saved.source_seal };
                 let files = index.files.iter().zip(verified.paths).map(|(file, (path, stamp))| {
-                    let source = file.source && (preflight || session.options.live) && Path::new(&path).starts_with(workspace)
+                    let own = (preflight || session.options.live) && Path::new(&path).starts_with(workspace)
                         && !Path::new(&path).starts_with(&std) && !path.contains("/.cargo/registry/");
-                    Witness::from_probe(file, index.recorded_at, path, stamp, source)
+                    Witness::from_probe(file, index.recorded_at, path, stamp, if own { file.role } else { FileRole::Build })
                 }).collect();
                 let facts = Facts { root: index.root_crate, root_logical: CrateLogicalId(index.root_logical),
                     crate_dirs: index.crate_dirs.clone(), env: index.root_script_env.clone(),
@@ -1292,7 +1303,7 @@ pub(crate) mod desktop {
             use relax_pool_wire::{frame::PackLayout, PoolFileKind, TierRank};
             let pin = &*self.lease;
             let Some(page) = self.fast_page()? else { return Ok(None) };
-            let streamed = page.is_streamed_install();
+            let settled = page.is_settled();
             let launch = page.fast_launch()?;
             if launch.header.total_syms == 0 || launch.header.frontier_slots != launch.header.total_syms
                 || !(2..=3).contains(&launch.roots.len()) { return Ok(None); }
@@ -1317,7 +1328,7 @@ pub(crate) mod desktop {
                         if row.proof_len == 0 || row.raw_len == 0 || row.pack_idx as usize >= packs { return Ok(None); }
                         let verdict = row.verdict()?;
                         if !verdict.eligible() || verdict.provisional { return Ok(None); }
-                        if verdict.rank < TierRank::O3Baseline && !(streamed && super::super::pool_stream::cold_o1(verdict)) {
+                        if verdict.rank < TierRank::O3Baseline && !(settled && super::super::pool_stream::cold_o1(verdict)) {
                             return Ok(None);
                         }
                         count += 1;
@@ -1368,7 +1379,7 @@ pub(crate) mod desktop {
             if !serves { return None; }
             if !session.options.live {
                 // Only a live run patches a source in place.
-                for file in Arc::get_mut(&mut self.files)? { file.source = false; }
+                for file in Arc::get_mut(&mut self.files)? { file.role = FileRole::Build; }
             }
             Some(self)
         }
@@ -1392,11 +1403,12 @@ pub(crate) mod desktop {
             Ok(())
         }
 
-        /// Snapshot the workspace sources of a live run for its first edit, on
-        /// the pool's workers. A file that no longer has the generation's text is
+        /// Snapshot the sources of a live run, and what they include, for its first edit (`under`: those of
+        /// one directory; one pinned already keeps its text), on the pool's workers. A file that no longer has the generation's text is
         /// left out: the edit that needs it is refused, and the run restarts.
-        pub fn pin_sources_parallel(&self) {
-            let sources: Vec<_> = self.files.iter().filter(|w| w.source).collect();
+        pub fn pin_sources(&self, under: Option<&std::path::Path>) {
+            let sources: Vec<_> = self.files.iter().filter(|w| matches!(w.role, FileRole::Source | FileRole::Include)
+                && under.is_none_or(|dir| std::path::Path::new(&w.path).starts_with(dir)) && !self.pinned.has(&w.path)).collect();
             let workers = crate::cache::image_workers().clamp(1, 4);
             let (pinned, dir) = (&self.pinned, &self.dir);
             crate::pool::scope(|scope| {
@@ -1420,18 +1432,18 @@ pub(crate) mod desktop {
 
         #[cfg(test)]
         pub fn launch(&self, session: &Arc<crate::Session>) -> Result<jit::pool_link::PoolLinkOutcome, String> {
-            self.launch_with(session, || Ok(())).map(|(out, ())| out)
+            self.launch_with(session, None, || Ok(())).map(|(out, ())| out)
         }
 
-        pub fn launch_with<T>(&self, session: &Arc<crate::Session>, setup: impl FnOnce() -> Result<T, String>)
+        pub fn launch_with<T>(&self, session: &Arc<crate::Session>, slabs: Option<&jit::SlabOffer>, setup: impl FnOnce() -> Result<T, String>)
             -> Result<(jit::pool_link::PoolLinkOutcome, T), String> {
             let abi = crate::codegen_id::pool_abi().0;
             let abi_flags = host_abi_flags(&session.options);
             let facts = Arc::new(AppFactEnv::new(&self.seal, abi)?);
-            let host = jit::pool_link::PoolHost::for_receiver(&self.seal, abi, abi_flags, &[])?;
+            let host = jit::pool_link::PoolHost::desktop(&self.seal, abi, abi_flags)?;
             let request = jit::pool_link::PoolLinkRequest { session, seal: self.seal, source: self.source, current: self.current.clone(),
                 dispatch_abi: abi, routes_allocator: self.seal.profile_flags & ROUTES_ALLOCATOR != 0, host: &host, facts: &*facts, callbacks: &self.callbacks,
-                workers: crate::cache::image_workers(), cancel: &NeverCancel };
+                workers: crate::cache::image_workers(), cancel: &NeverCancel, slabs };
             let demand = jit::PoolDemandRequest { facts: facts.clone(), abi_flags, reach: Default::default(), cancel: Arc::default() };
             let out = jit::pool_link::launch_paged(&*self.lease, &request, demand, setup).map_err(|e| format!("{e:?}"))?;
             crate::zone_alloc::compiler_trim();
@@ -1585,8 +1597,48 @@ pub(crate) mod desktop {
     }
 
     struct PrecompileReady {
+        /// The inputs are measured, and the writer reads the front no more until `go`.
+        measured: std::sync::mpsc::SyncSender<()>,
+        go: std::sync::mpsc::Receiver<()>,
         send: std::sync::mpsc::SyncSender<(Arc<PoolRecorder>, Vec<u32>)>,
-        settled: Option<u64>,
+        settled: Option<crate::check::Settled>,
+    }
+
+    /// Why a writer stops when its compiler reported errors of its own.
+    const ABANDONED: &str = "abandoned desktop recording";
+
+    /// A writer that measures the program while the compiler may read it too. Dropped before
+    /// `finish`, it waits until the writer has stopped, and nothing was written.
+    #[must_use]
+    pub(crate) struct MeasuringWrite {
+        // Dropped first: a writer waiting for `go` has to end before `pending` waits for it.
+        go: std::sync::mpsc::SyncSender<()>,
+        measured: std::sync::mpsc::Receiver<()>,
+        receive: std::sync::mpsc::Receiver<(Arc<PoolRecorder>, Vec<u32>)>,
+        pending: PendingRecording,
+    }
+
+    impl MeasuringWrite {
+        /// Wait until the writer reads neither the program nor its types. The caller may change
+        /// them until `finish`. A failed measurement is reported there.
+        pub(crate) fn wait(&self) {
+            let _budget = crate::pool::suspend();
+            let _ = self.measured.recv();
+        }
+
+        /// Compilation needs the measured graph. Only checkpoint and launch
+        /// publication need the encoded, certified CodeDB generation.
+        pub(crate) fn finish(self) -> Result<(Arc<PoolRecorder>, Vec<u32>, PendingRecording), String> {
+            let Self { go, measured: _, receive, pending } = self;
+            let _ = go.send(());
+            let budget = crate::pool::suspend();
+            let Ok((recorder, roots)) = receive.recv() else {
+                drop(budget);
+                pending.finish()?;
+                return Err("missing desktop compiler inputs".into());
+            };
+            Ok((recorder, roots, pending))
+        }
     }
 
     #[must_use]
@@ -1613,19 +1665,19 @@ pub(crate) mod desktop {
     }
 
     impl DesktopWrite {
-        /// Compilation needs the measured graph. Only checkpoint and launch
-        /// publication need the encoded, certified CodeDB generation.
-        pub(crate) fn precompile(self, settled: Option<u64>) -> Result<(Arc<PoolRecorder>, Vec<u32>, PendingRecording), String> {
+        /// Start measuring the program. Until `wait` returns, the caller only reads it.
+        pub(crate) fn measure(self, settled: Option<crate::check::Settled>) -> MeasuringWrite {
             let pending = PendingRecording(self.recording.clone());
+            let (measured, inputs) = std::sync::mpsc::sync_channel(1);
+            let (go, proceed) = std::sync::mpsc::sync_channel(1);
             let (send, receive) = std::sync::mpsc::sync_channel(1);
-            self.start_writer(Some(PrecompileReady { send, settled }));
-            let _budget = crate::pool::suspend();
-            let Ok((recorder, roots)) = receive.recv() else {
-                drop(_budget);
-                pending.finish()?;
-                return Err("missing desktop compiler inputs".into());
-            };
-            Ok((recorder, roots, pending))
+            self.start_writer(Some(PrecompileReady { measured, go: proceed, send, settled }));
+            MeasuringWrite { go, measured: inputs, receive, pending }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn precompile(self, settled: Option<crate::check::Settled>) -> Result<(Arc<PoolRecorder>, Vec<u32>, PendingRecording), String> {
+            self.measure(settled).finish()
         }
 
         pub(crate) fn start(self) { self.start_writer(None); }
@@ -1644,7 +1696,7 @@ pub(crate) mod desktop {
                 let _ = worker.image.set(result);
                 drop(capture);
                 crate::run::wake_monitor();
-                if let Some(Err(e)) = worker.image.get() {
+                if let Some(Err(e)) = worker.image.get().filter(|image| !matches!(image, Err(e) if e == ABANDONED)) {
                     eprintln!("relax pool: desktop recording unavailable ({e})");
                 }
                 if crate::preload::trace() {
@@ -1664,28 +1716,47 @@ pub(crate) mod desktop {
     pub(crate) struct PendingDesktop<'a> {
         session: &'a LivePoolSession,
         check: Option<(&'a DesktopImage, Arc<jit::FrontShared>)>,
-        image: FrozenImage,
+        image: Snapshot,
         verbose: bool,
+    }
+
+    enum Snapshot {
+        Frozen(FrozenImage),
+        /// The dictionary is encoded beside the retiring compiler.
+        Encoding(std::sync::mpsc::Receiver<Result<jit::cache_target::TargetPool, String>>),
     }
 
     impl PendingDesktop<'_> {
         pub(crate) fn take_unbuilt(&mut self) -> Vec<u32> {
-            std::mem::take(&mut self.image.unbuilt)
+            match &mut self.image {
+                Snapshot::Frozen(image) => std::mem::take(&mut image.unbuilt),
+                Snapshot::Encoding(_) => Vec::new(),
+            }
         }
 
         // With all workers joined and no running program there can be no
         // new front reads. Certify the snapshot while the front is pinned,
-        // then let the compiler retire before encoding the dictionary.
+        // then encode the dictionary while the compiler retires. The caller
+        // joins the returned work before it finishes the image.
         pub(crate) fn certify_precompile(&mut self) -> Result<impl FnOnce() + Send + 'static, String> {
             let (r, _) = self.check.as_ref().ok_or("missing desktop recording")?;
-            let retire = self.image.take_dictionary(&r.resident.recorder);
+            let Snapshot::Frozen(image) = &mut self.image else { return Err("certified twice".into()) };
+            let retire = image.take_dictionary(&r.resident.recorder);
             Self::verify(self.session, self.check.take(), self.verbose)?;
-            Ok(retire)
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let Snapshot::Frozen(image) = std::mem::replace(&mut self.image, Snapshot::Encoding(receive)) else { unreachable!() };
+            Ok(move || crate::pool::scope(|scope| {
+                scope.spawn(retire);
+                let _ = send.send(image.finish());
+            }))
         }
 
         pub(crate) fn finish(self) -> Result<jit::cache_target::TargetPool, String> {
             if !self.session.desktop_current() { return Err(self.session.note_move(SourceMoved::Clocks("stale desktop snapshot"))); }
-            let image = self.image.finish()?;
+            let image = match self.image {
+                Snapshot::Frozen(image) => image.finish(),
+                Snapshot::Encoding(image) => image.recv().map_err(|_| "pool dictionary worker failed")?,
+            }?;
             Self::verify(self.session, self.check, self.verbose)?;
             Ok(image)
         }
@@ -1730,27 +1801,18 @@ pub(crate) mod desktop {
     /// ledgers. Reuse the watcher's complete dependency walk on live boots.
     pub fn graph_inputs(sess: &Arc<crate::Session>, g: &crate::unitgraph::Graph, crate_of: &[u32], root: u32, workspace: &str,
         inputs: &crate::reload::Inputs, attrs: Vec<(String, bool)>) -> GraphFacts {
-        let mut facts = GraphFacts { root, ..GraphFacts::default() };
-        for (i, &id) in crate_of.iter().enumerate() {
-            if id == u32::MAX { continue; }
-            let delta = facts.scripts.entry(id).or_default();
-            delta.cfgs = g.cfgs[i].clone();
-            delta.env = g.env[i].iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
-        }
+        let mut facts = GraphFacts::of_graph(sess, g, crate_of, root, crate::reload::watch_events::pool_inputs(inputs));
         let script = facts.scripts.entry(root).or_default();
-        script.link_libs = g.link_libs.iter().map(|(n, f, safe)| (n.clone(), (*f, *safe))).collect();
         for (name, fw) in attrs {
             if !script.link_libs.iter().any(|(n, (f, _))| *n == name && *f == fw)
                 && !g.native.as_ref().is_some_and(|lib| lib.statics.contains(&name)) {
                 script.link_libs.push((name, (fw, false)));
             }
         }
-        script.link_search = g.link_search.clone();
-        facts.input_error = facts.build_inputs(sess, g, crate_of, crate::reload::watch_events::pool_inputs(inputs)).err();
         let mut add = |name: String, kind| { facts.inputs.insert((root, Input { name, kind })); };
         if let Some(receipt) = crate::run::native_receipt() {
             add(receipt.into(), InputKind::BuildScript);
-            if let Some(lib) = &g.native { add(lib.path.clone(), InputKind::IncludeBytes); }
+            if let Some(lib) = &g.native { add(lib.path.clone(), InputKind::BuildScript); }
         }
         for dir in Path::new(workspace).ancestors() {
             for file in ["Cargo.toml", "Cargo.lock", ".cargo/config", ".cargo/config.toml"] {
@@ -1894,29 +1956,71 @@ pub(crate) mod desktop {
             // A settle must retain the type side for unkeyed records,
             // including the intervals before main and after the front read.
             let capture = crate::run::CaptureLive::enter();
-            Ok(DesktopWrite { recording, capture, write: Box::new(move |ready| {
+            Ok(DesktopWrite { recording, capture, write: Box::new(move |mut ready| {
+                // The compiler that waits for the recipe reads an earlier image next, if there is one,
+                // and needs the definitions by path for it.
+                let mut earlier = if precompile { PoolRecorder::find_first(session.publisher.clone(), &session.key) } else { None };
+                let mut measure = |prog: &crate::program::Program, tcx: &crate::tcx::Tcx, base: Option<codedb::StdBase>| {
+                    let earlier = earlier.take();
+                    let reads = earlier.is_some();
+                    let (recipe, base, paths, first) = crate::pool::scope(|scope| {
+                        let first = earlier.map(|first| scope.spawn(move || PoolRecorder::open_first(first)));
+                        if !session.desktop_current() { return Err(session.note_move(SourceMoved::Clocks("stale desktop source"))); }
+                        let paths = reads.then(|| scope.spawn(|| PoolRecorder::index_paths(prog)));
+                        let (recipe, base) = snapshot.measure(prog, tcx, &facts, base)
+                            .map_err(|e| format!("CodeDB recipe: {e:?}"))?;
+                        let paths = paths.map(|job| job.join().map_err(|_| "definition path worker failed")).transpose()?.transpose()?;
+                        let first = first.map(|job| job.join().map_err(|_| "earlier image worker failed")).transpose()?;
+                        Ok::<_, String>((recipe, base, paths, first))
+                    })?;
+                    for ((_, input), before) in facts.files().zip(&stamps) {
+                        if crate::vfs::file_stat(&input.name) != *before { return Err(session.note_move(SourceMoved::GraphInput(input.name.clone()))); }
+                    }
+                    let saved = seal(session.key, &recipe, env, abi_flags, &table, profile_flags)?;
+                    if routes_allocator != (saved.profile_flags & ROUTES_ALLOCATOR != 0)
+                        || saved.abi != crate::codegen_id::pool_abi().0 || saved.feature_flags != u64::from(host_abi_flags(&prog.session.options)) {
+                        return Err("incompatible native pool partition".into());
+                    }
+                    let recorder = crate::pool::scope(|scope| {
+                        let witnessed = scope.spawn(|| witnesses(&recipe).map(|_| ()).map_err(|e| format!("desktop inputs: {e:?}")));
+                        let recorder = PoolRecorder::new(prog, None, saved, &slots.exports, &[], Default::default()).and_then(|mut recorder| {
+                            if precompile { recorder.measure(prog, tcx, &recipe)?; }
+                            Ok(recorder)
+                        });
+                        witnessed.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                        recorder
+                    })?;
+                    Ok::<_, String>(((recipe, base, saved, recorder), (paths, first)))
+                };
                 // Only a live front behind this read guard may supply the
                 // snapshot's queries. Never request the owner from this worker.
-                let read = jit::front_read("desktop CodeDB");
+                let mut read = jit::front_read("desktop CodeDB");
                 let (prog, tcx) = read.live(&front).ok_or("retired desktop front")?;
                 if !session.desktop_current() { return Err(session.note_move(SourceMoved::Clocks("stale desktop front"))); }
                 if prog.has_edit_versions() { return Err("stale desktop front".into()); }
-                if ready.as_ref().and_then(|r| r.settled) != Some(tcx.collect_epoch.load(Ordering::SeqCst)) {
-                    codedb::settle_declarations(prog, tcx);
+                let shared = codedb::StdBase::desktop(&partition);
+                let folder = |base: &Option<codedb::StdBase>| base.as_ref().map(|base| base.folder().to_owned());
+                let base = match ready.as_mut().and_then(|r| r.settled.take()) {
+                    Some(s) if s.epoch == tcx.collect_epoch.load(Ordering::SeqCst) && folder(&s.base) == folder(&shared) => s.base,
+                    _ => codedb::settle_app_declarations(prog, tcx, shared),
+                };
+                let (mut inputs, (paths, first)) = measure(prog, tcx, base)?;
+                if let Some(PrecompileReady { measured, go, .. }) = &ready {
+                    // The compiler read the program beside this. It retires what neither needs
+                    // again before it lets the writer go on.
+                    drop(read);
+                    let _ = measured.send(());
+                    go.recv().map_err(|_| ABANDONED)?;
+                    read = jit::front_read("desktop CodeDB");
+                    let (prog, tcx) = read.live(&front).ok_or("retired desktop front")?;
+                    // The recipe can lack an input that was read beside it.
+                    if !inputs.0.has_late_reads(prog).map_err(|e| format!("CodeDB recipe: {e:?}"))? { inputs = measure(prog, tcx, inputs.1)?.0; }
                 }
-                if !session.desktop_current() { return Err(session.note_move(SourceMoved::Clocks("stale desktop source"))); }
-                let recipe = snapshot.recipe(prog, &facts).map_err(|e| format!("CodeDB recipe: {e:?}"))?;
-                for ((_, input), before) in facts.files().zip(stamps) {
-                    if crate::vfs::file_stat(&input.name) != before { return Err(session.note_move(SourceMoved::GraphInput(input.name.clone()))); }
-                }
-                let saved = seal(session.key, &recipe, env, abi_flags, &table, profile_flags)?;
-                if routes_allocator != (saved.profile_flags & ROUTES_ALLOCATOR != 0)
-                    || saved.abi != crate::codegen_id::pool_abi().0 || saved.feature_flags != u64::from(host_abi_flags(&prog.session.options)) {
-                    return Err("incompatible native pool partition".into());
-                }
-                witnesses(&recipe).map_err(|e| format!("desktop inputs: {e:?}"))?;
-                let mut recorder = PoolRecorder::new(prog, None, saved, &slots.exports, &[], Default::default())?;
-                if precompile { recorder.measure(prog, tcx, &recipe)?; }
+                let (prog, tcx) = read.live(&front).ok_or("retired desktop front")?;
+                let (recipe, base, saved, recorder) = inputs;
+                // Opened once, for whichever recorder the measurement ended with.
+                if let Some(paths) = paths { paths(&recorder); }
+                if let Some(first) = first { first(&recorder); }
                 let resident = slots.bind(Arc::new(recorder));
                 if let Some(PrecompileReady { send, .. }) = ready {
                     let ResidentRecording { recorder, roots, callbacks } = &resident;
@@ -1930,7 +2034,7 @@ pub(crate) mod desktop {
                 }
                 let store = codedb::SealedStore::new(DirectoryStore::desktop(&dir, Arc::new(RwLock::new(source)))?, saved, source);
                 let current = || session.desktop_current();
-                let generation = snapshot.encode(&store, prog, tcx, &recipe, false, current)
+                let generation = snapshot.encode(&store, prog, tcx, &recipe, false, base.as_ref(), current)
                     .map_err(|e| format!("CodeDB encode: {e:?}"))?;
                 drop(read);
                 let commit = generation.publish(|| {
@@ -2031,6 +2135,9 @@ pub(crate) mod desktop {
             })
         }
 
+        /// Take it before the scope that publishes: no way out of a precompile leaves the slabs' thread.
+        pub(crate) fn slabs_end(&self) -> crate::cache::pool_publish::SlabsEnd<'_, DesktopPool> { self.publisher.slabs_end() }
+
         pub(crate) fn collect_precompile(&self) -> Result<u64, String> {
             match self.publisher.retire_previous(self.request()) {
                 PublishOutcome::Committed(_) => self.sweep(),
@@ -2058,11 +2165,11 @@ pub(crate) mod desktop {
             let verbose = u.session.options.verbose;
             if !self.desktop_current() { return Err(self.note_move(SourceMoved::Clocks("stale desktop source"))); }
             if let Some(upgrade) = self.upgrade.get() {
-                return Ok(PendingDesktop { session: self, check: None, image: upgrade.freeze(u)?, verbose });
+                return Ok(PendingDesktop { session: self, check: None, image: Snapshot::Frozen(upgrade.freeze(u)?), verbose });
             }
             let r = self.recording.get().ok_or("no desktop recording")?.image()?;
             let image = if self.state().started { r.resident.recorder.desktop_delta(u) } else { r.resident.freeze(u) }?;
-            Ok(PendingDesktop { session: self, check: Some((r, u.front.clone())), image, verbose })
+            Ok(PendingDesktop { session: self, check: Some((r, u.front.clone())), image: Snapshot::Frozen(image), verbose })
         }
 
         pub fn publish_desktop(&self, image: jit::cache_target::TargetPool) -> Result<usize, String> {
@@ -2150,10 +2257,11 @@ pub(crate) fn persisted_outside_allowlist(root: &std::path::Path, keep: &[&str])
     let allowed = |rel: &str| {
         let parts: Vec<&str> = rel.split('/').collect();
         if let Some(at) = parts.iter().position(|&p| p == "codedb") {
-            // App roots pin immutable crate segments by digest.
+            // App roots and std bases pin immutable crate segments by digest.
             if let ["segments", file] = &parts[at + 1..] {
                 return *file == "root.lock" || named(file, 64, ".meta");
             }
+            if let ["base", file] = &parts[at + 1..] { return hex(file, 64); }
             return matches!(&parts[at + 1..], [seal, file] if hex(seal, 64)
                 && (matches!(*file, "root" | "root.lock" | "callbacks" | "probe") || named(file, 64, ".meta")));
         }
@@ -2165,13 +2273,15 @@ pub(crate) fn persisted_outside_allowlist(root: &std::path::Path, keep: &[&str])
             _ => {}
         }
         let Some(at) = parts.iter().position(|&p| p == "code") else { return false };
-        // `code/[<checkout>/[<policy>/]]{selector.bin, selector.lock, indices/<id>.idx, packs/<id>.pack,
-        // leases/<pid>-<n>.lease}`
+        // `code/[<checkout>/[<policy>/]]{selector.bin, selector.old, selector.lock, epoch, indices/<id>.idx, packs/<id>.pack,
+        // leases/<pid>-<n>.lease, slabs/{slabs.lock, launch-<app>, {base,app}-<key>.{slab,side}}}`
         match parts[at + 1..].iter().rev().collect::<Vec<_>>()[..] {
-            [file, ..] if matches!(*file, "selector.bin" | "selector.lock") => true,
+            [file, ..] if matches!(*file, "selector.bin" | "selector.old" | "selector.lock" | "epoch") => true,
             [file, dir, ..] if *dir == "indices" => named(file, 32, ".idx"),
             [file, dir, ..] if *dir == "packs" => named(file, 32, ".pack"),
             [file, dir, ..] if *dir == "leases" => file.ends_with(".lease"),
+            [file, dir, ..] if *dir == "slabs" => *file == "slabs.lock" || file.strip_prefix("launch-").is_some_and(|f| hex(f, 64)) || file.strip_prefix("base-").or(file.strip_prefix("app-"))
+                .is_some_and(|f| named(f, 64, ".slab") || named(f, 64, ".side")),
             _ => false,
         }
     };
@@ -2318,20 +2428,17 @@ mod tests {
 
     fn prepare_launch(checkout: &Checkout, mode: Mode, facts: Option<crate::codedb::GraphFacts>, profile: u64, precompile: bool)
         -> (Run, Option<desktop::DesktopWrite>) {
-        prepare_chain(checkout, mode, facts, profile, precompile, SINGLE_CRATE, &[])
+        prepare_chain(checkout, mode, facts, profile, precompile, SINGLE_CRATE)
     }
 
     /// Each crate depends on its predecessor. The last crate is the launch root.
     fn prepare_chain(checkout: &Checkout, mode: Mode, facts: Option<crate::codedb::GraphFacts>, profile: u64, precompile: bool,
-        crates: &[(&str, &str)], opt: &[&str]) -> (Run, Option<desktop::DesktopWrite>) {
+        crates: &[(&str, &str)]) -> (Run, Option<desktop::DesktopWrite>) {
         let mut session = crate::Session::default();
         if !precompile { session.options.ctfe = crate::options::Ctfe::Off; }
         session.options.tier1 = true;
         session.options.live = true;
-        session.options.opt.extend(opt.iter().map(|&s| s.to_owned()));
         session.options.tyck_ahead = false;
-        // Exercise counted live capture and the default uncounted installer.
-        session.options.pgo = !precompile;
         let session = Arc::new(session);
         let mut prog = Program::new(&session);
         let cfg = crate::cfg::CfgSet::host(&session, &[]);
@@ -2343,7 +2450,8 @@ mod tests {
         let root = root.unwrap();
         if crates.len() > 1 { prog.resolve_imports(); }
         let mut tcx = crate::tcx::Tcx::new();
-        tcx.collect(&prog);
+        // A precompile leaves coherence to its check, which then has the errors.
+        if precompile { tcx.collect_declarations(&prog); } else { tcx.collect(&prog); }
         assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
         let entry = (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.name(d) == "main").unwrap();
         let from = OpenFrom::from_boot(&prog, &tcx, &[], None);
@@ -2744,33 +2852,19 @@ mod tests {
     }
 
     #[test]
-    fn desktop_pool_first_edit_reaches_a_suspended_prepared_wrapper() {
-        isolated_test!(desktop_pool_first_edit_reaches_a_suspended_prepared_wrapper);
-        edit_suspended_wrapper(&["+guard"], true);
-    }
-
-    #[test]
-    fn desktop_pool_first_edit_reaches_a_suspended_nested_copy() {
-        isolated_test!(desktop_pool_first_edit_reaches_a_suspended_nested_copy);
-        edit_suspended_wrapper(&["+guard"], false);
-    }
-
-    #[test]
     fn desktop_pool_first_edit_reaches_a_transitive_inline_on_reentry() {
         isolated_test!(desktop_pool_first_edit_reaches_a_transitive_inline_on_reentry);
-        edit_suspended_wrapper(&[], false);
+        edit_suspended_wrapper();
     }
 
-    fn assert_no_inline_guards(hit: &crate::cache::pool_bind::Installed) {
-        assert!(hit.object.links.guards.is_empty());
-        assert!(!hit.object.proof.reads().iter().any(|r| matches!(r.kind,
-            ReadKind::PatchOffset | ReadKind::GuardProducer | ReadKind::GuardedTarget)));
+    fn assert_no_guarded_targets(hit: &crate::cache::pool_bind::Installed) {
+        assert!(!hit.object.proof.reads().iter().any(|r| r.kind == ReadKind::GuardedTarget));
     }
 
-    /// `prepared`: the loop has enough call sites (`InlineBounds::dense`) to prepare the wrapper
-    /// bottom-up. Otherwise the wrapper is copied first and the leaf into that copy.
-    fn edit_suspended_wrapper(opt: &[&str], prepared: bool) {
-        use crate::cache::pool_cert::{self, Coverage, Fact, ReadKind, Subject};
+    /// Edits the leaf of a wrapper chain `main` inlined while a frame of `main` runs: the frame
+    /// ends in the code it entered, the next call runs the rebuilt one.
+    fn edit_suspended_wrapper() {
+        use crate::cache::pool_cert::{self, Coverage, Fact, ReadKind};
         use crate::reload::{self, watch_events::PoolWatch};
         type Hook = extern "C" fn(usize, u64);
         type Entry = unsafe extern "C" fn(Hook, usize, u64) -> u64;
@@ -2790,8 +2884,7 @@ mod tests {
             }
         }
 
-        // A large loop with three live copies per iteration. Keep the extra
-        // work and call sites on separate arms.
+        // A large loop with three live copies per iteration. The extra work is on its own arm.
         let src = format!(r#"#![no_std]
             #[inline(always)] fn leaf() -> u64 {{ 42 }}
             #[inline(always)] fn wrapper() -> u64 {{ leaf() }}
@@ -2801,7 +2894,6 @@ mod tests {
                 let mut x = 0u64;
                 while i < n {{
                     cb(ctx, i);
-                    if n == 9 {{ {} }}
                     x = (x << 8) | wrapper();
                     x = (x << 8) | wrapper();
                     x = (x << 8) | wrapper();
@@ -2809,9 +2901,8 @@ mod tests {
                 }}
                 x
             }}
-        "#, "cb(ctx, n);".repeat(1001), "x ^= wrapper();".repeat(if prepared { 9 } else { 0 }));
-        let guarded = opt.contains(&"+guard");
-        with_precompiled_desktop_options(&src, opt, |mut out, boot| {
+        "#, "cb(ctx, n);".repeat(1001));
+        with_precompiled_desktop(&src, |mut out, boot| {
             let session = out.unit.session.clone();
             let gate = out.unit.hydrate.clone();
             let bridge = gate.pool_bridge().unwrap();
@@ -2821,37 +2912,12 @@ mod tests {
             let proof = &old.object.proof;
             assert_eq!(proof.coverage(), Coverage::Exact);
             let rows = proof.reads();
-            let slots = if guarded {
-                let slot = |suffix: &str| (0..bridge.slot_count() as u32)
-                    .find(|&s| bridge.slot_binding(s).unwrap().name.ends_with(suffix)).unwrap();
-                let (wrapper, leaf) = (slot("::wrapper"), slot("::leaf"));
-                for (s, off) in [(root, jit::COPY_VER_OFF), (wrapper, jit::PATCH_FLAG_OFF), (leaf, jit::PATCH_FLAG_OFF)] {
-                    let sym = bridge.symbol(s).unwrap();
-                    assert!(rows.iter().any(|r| r.kind == ReadKind::PatchOffset &&
-                        r.subject == Subject::Code(sym) && r.fact == pool_cert::offsets_fact(&[off])));
-                    if s != root {
-                        assert!(rows.iter().any(|r| r.kind == ReadKind::InlineCopy &&
-                            r.subject == Subject::InlineOnly(sym) && (r.context == pool_cert::inline_context(false)
-                                // a frame can wait in the nested guard's slow call
-                                || !prepared && s == wrapper && r.context == pool_cert::inline_context(true))));
-                        let slow = rows.iter().any(|r| r.kind == ReadKind::GuardedTarget && r.subject == Subject::Code(sym));
-                        assert!(slow || s != wrapper);
-                        assert!(!slow || s == wrapper || !prepared, "the prepared wrapper guards its own prefix");
-                    }
-                }
-                let zero = Fact::of(b"relax-copy-version-v1", &[&0u64.to_le_bytes()]);
-                assert!(rows.iter().any(|r| r.kind == ReadKind::GuardProducer &&
-                    r.subject == Subject::Code(bridge.symbol(root).unwrap()) && r.fact == zero));
-                vec![wrapper, leaf]
-            } else {
-                assert_no_inline_guards(old);
-                let copies: HashSet<_> = rows.iter().filter(|r| r.kind == ReadKind::InlineCopy
-                    && [pool_cert::inline_context(false), pool_cert::inline_context(true)].contains(&r.context)
-                    && matches!(r.fact, Fact::Digest(_))).filter_map(|r| r.proof_input()).collect();
-                assert_eq!(copies.len(), 2, "both wrapper and leaf must be copied into main");
-                assert!(copies.iter().all(|&s| bridge.slot(s).is_none()));
-                Vec::new()
-            };
+            assert_no_guarded_targets(old);
+            let copies: HashSet<_> = rows.iter().filter(|r| r.kind == ReadKind::InlineCopy
+                && r.context == pool_cert::inline_context()
+                && matches!(r.fact, Fact::Digest(_))).filter_map(|r| r.proof_input()).collect();
+            assert_eq!(copies.len(), 2, "both wrapper and leaf must be copied into main");
+            assert!(copies.iter().all(|&s| bridge.slot(s).is_none()));
 
             let up = &mut *out.unit as *mut Unit;
             // SAFETY: the entry thunk uses the fixture's C ABI. Each invocation pins
@@ -2865,32 +2931,24 @@ mod tests {
                 answer
             };
             assert_eq!(run(0), 0x2a2a2a_2a2a2a);
-            for &s in &slots { assert!(bridge.installed(s).is_none()); }
             let c = jit::jit_obs().snapshot().counters;
             assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
 
-            boot.pin_sources_parallel();
-            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            boot.pin_sources(None);
+            let index = boot.files.iter().position(|f| f.role == crate::codedb::probe::FileRole::Source && f.path.ends_with("/main.rs")).unwrap();
             let path = boot.files[index].path.clone();
             std::fs::write(&path, src.replace("42", "73")).unwrap();
             gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
             // SAFETY: this test owns the runtime until all checks have finished.
             let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
-            for s in slots {
-                assert!(out.unit.copies_of(s).contains(&root));
-                assert!(out.unit.copy_hosts_of(s).contains(&root));
-            }
-            assert_eq!(jit::copy_ver(&out.unit, root).map(|v| v.1), guarded.then_some(0));
             let file = out.unit.prog.file_paths.iter().position(|p| p == &path).unwrap() as u32;
             let edit = reload::Edit { file, path, src: gate.edits()[0].1.to_vec() };
             let mut p = Pending { up, edit: Some(edit), result: None };
             let answer = run(&mut p as *mut Pending as usize);
             let patch = p.result.expect("callback failed to apply the edit");
             assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
-            if guarded { assert_ne!(jit::copy_ver(&out.unit, root).unwrap().1, 0); }
-            else { assert!(jit::copy_ver(&out.unit, root).is_none()); }
             assert_ne!(out.unit.fns[root as usize].code, old.code);
-            assert_eq!(answer, if guarded { 0x2a2a2a_494949 } else { 0x2a2a2a_2a2a2a });
+            assert_eq!(answer, 0x2a2a2a_2a2a2a, "the running frame keeps its code");
             assert_eq!(out.unit.entry(root), entry);
             assert_eq!(run(0), 0x494949_494949);
             assert!(reload::restart_pending().is_empty());
@@ -2935,7 +2993,7 @@ mod tests {
 
     enum EditLeaf { Native, Rust, Inlined { streamed: bool }, Slotless, Resume, Restart }
 
-    fn precompile_wave(unit: &mut Unit, roots: &[u32], walk: &jit::cache_target::DesktopWalk<'_>, stop_at: Option<u64>)
+    fn precompile_wave(unit: &mut Unit, roots: &[u32], walk: &jit::cache_target::DesktopWalk<'_>, workers: usize, stop_at: Option<u64>)
         -> Result<jit::PrecompileO3Report, String> {
         let done = std::sync::atomic::AtomicU64::new(0);
         let should_pause = || if stop_at.is_some_and(|n| done.load(Ordering::Acquire) >= n) { Err("cancel") } else { Ok(false) };
@@ -2943,7 +3001,7 @@ mod tests {
         // SAFETY: this test pins the unit until all workers join. No program code runs.
         let result = unsafe {
             jit::set_runtime_unit(up);
-            let result = jit::try_precompile_o3_parallel_into(up, roots, 1, &should_pause,
+            let result = jit::try_precompile_o3_parallel_into(up, roots, workers, &should_pause,
                 &|p| done.store(p.done, Ordering::Release), Some(walk));
             jit::clear_runtime_unit_for_test(up);
             result
@@ -2952,15 +3010,15 @@ mod tests {
         result.map(|(built, _)| built)
     }
 
-    fn precompile_for_edit(checkout: &Checkout, streamed: bool, opt: &[&str]) -> (Run, jit::cache_target::TargetPool) {
-        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, SINGLE_CRATE, opt);
+    fn precompile_for_edit(checkout: &Checkout, streamed: bool) -> (Run, jit::cache_target::TargetPool) {
+        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, SINGLE_CRATE);
         let (recorder, mut roots, recording) = writer.unwrap().precompile(None).unwrap();
         recording.finish().unwrap();
         let pool = cold.session.as_ref().unwrap();
         if streamed { pool.begin_precompile(&recorder, &cold.unit, &roots, false).unwrap(); }
         let walk = jit::cache_target::DesktopWalk::new(&cold.unit, &recorder);
         let image = loop {
-            let built = precompile_wave(&mut cold.unit, &roots, &walk, None).unwrap();
+            let built = precompile_wave(&mut cold.unit, &roots, &walk, 1, None).unwrap();
             assert!(built.visited > 0);
             assert_eq!(built.compiled_o3, built.visited);
             let mut pending = call(Class::Program, || pool.prepare_desktop(&cold.unit).unwrap());
@@ -2983,13 +3041,21 @@ mod tests {
     fn stream_install(checkout: &Checkout, crates: &[(&str, &str)], stop_at: Option<u64>, force: bool,
         before_install: impl FnOnce(jit::cache_target::TargetPool) -> jit::cache_target::TargetPool)
         -> (Arc<crate::Session>, Result<jit::PrecompileO3Report, String>) {
-        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, crates, &[]);
+        stream_install_from(checkout, crates, 1, stop_at, force, |_| {}, before_install)
+    }
+
+    fn stream_install_from(checkout: &Checkout, crates: &[(&str, &str)], workers: usize, stop_at: Option<u64>, force: bool,
+        before_walk: impl FnOnce(&crate::cache::pool_record::PoolRecorder),
+        before_install: impl FnOnce(jit::cache_target::TargetPool) -> jit::cache_target::TargetPool)
+        -> (Arc<crate::Session>, Result<jit::PrecompileO3Report, String>) {
+        let (mut cold, writer) = prepare_chain(checkout, Mode::On, Some(Default::default()), 0, true, crates);
         let (recorder, roots, recording) = writer.unwrap().precompile(None).unwrap();
         recording.finish().unwrap();
         let pool = cold.session.as_ref().unwrap();
         pool.begin_precompile(&recorder, &cold.unit, &roots, force).unwrap();
+        before_walk(&recorder);
         let walk = jit::cache_target::DesktopWalk::new(&cold.unit, &recorder);
-        let result = precompile_wave(&mut cold.unit, &roots, &walk, stop_at);
+        let result = precompile_wave(&mut cold.unit, &roots, &walk, workers, stop_at);
         // Unix scratch files are unlinked immediately, while still in use.
         assert!(!recorder.scratch_open());
         let result = result.and_then(|built| {
@@ -3024,7 +3090,7 @@ mod tests {
     }
 
     fn verify_stream(boot: &desktop::Candidate, session: &Arc<crate::Session>, total: u64, expected: u64,
-        previous: &[FunctionEntry], hits: u64) -> Vec<FunctionEntry> {
+        previous: &[FunctionEntry], hits: u64, expected_full: u64) -> Vec<FunctionEntry> {
         use crate::cache::pool_index::{OpenPage, seal_id};
         use relax_pool_wire::{index::Section, TierRank};
         let seal = seal_id(&boot.seal).unwrap();
@@ -3038,10 +3104,16 @@ mod tests {
         let index = opened.index().unwrap();
         assert_eq!(index.count(Section::Functions), total);
         let rows: Vec<_> = (0..total).map(|i| index.function(i).unwrap()).collect();
+        let mut full_rows = 0u64;
         for row in &rows {
-            assert_eq!(row.verdict.rank, TierRank::O3Baseline);
+            match row.verdict.rank {
+                TierRank::O3Baseline => {}
+                TierRank::O3Full => full_rows += 1,
+                other => panic!("unexpected tier rank {other:?}"),
+            }
             assert!(row.verdict.verified && !row.verdict.provisional);
         }
+        assert_eq!(full_rows, expected_full, "O3Full rank count must match #[relax(hot)] functions");
         let retained = rows.iter().filter(|row| previous.iter().any(|old|
             old.object_id == row.object_id && old.locator == row.locator)).count();
         assert_eq!(retained as u64, hits, "reuse must keep the original packed bodies");
@@ -3100,19 +3172,20 @@ mod tests {
             let code = checkpoint.iter().any(|f| p.ends_with(crate::cache::pool_io::file_name(PoolFile {
                 kind: relax_pool_wire::PoolFileKind::Pack, id: f.locator.pack_id,
             })));
-            p.extension().is_some_and(|ext| ext == "pack") && (edit || !code)
+            p.extension().is_some_and(|ext| ext == "pack") && !code
         }).collect();
         assert!(!old_files.is_empty(), "checkpoint should have durable metadata");
         if edit { std::fs::write(&path, source(3)).unwrap(); }
         let (session, completed) = stream_precompile(&checkout, &crates, None, false);
         let built = completed.unwrap();
-        let hits = if edit { 0 } else { TOTAL / 2 };
+        // The edit is in `main`, which the checkpoint holds, and no other body reads that.
+        let hits = TOTAL / 2 - u64::from(edit);
         assert_eq!(built.visited, TOTAL);
         assert_eq!((built.linked_from_cache, built.compiled_o3), (hits, TOTAL - hits));
         assert_eq!((built.already_compiled, built.compiled_fallback), (0, 0));
         let boot = find(&session).unwrap();
         assert_eq!(boot.seal == saved, !edit);
-        verify_stream(&boot, &session, TOTAL, if edit { 40 } else { 42 }, &checkpoint, hits);
+        verify_stream(&boot, &session, TOTAL, if edit { 40 } else { 42 }, &checkpoint, hits, 0);
         assert!(old_files.iter().all(|p| !p.exists()), "obsolete checkpoint packs survived the sweep");
     }
 
@@ -3144,6 +3217,8 @@ mod tests {
             assert_eq!(stopped.unwrap_err(), "cancel");
             assert!(find(&session).is_none());
         }
+        let (_, forced) = stream_precompile(&checkout, &crates, Some(1), true);
+        assert_eq!(forced.unwrap_err(), "cancel");
         // Reusing slow must still discover leaf, its only callee. A forced
         // remake compiles all three but keeps every byte-identical placement.
         let mut original = Vec::new();
@@ -3171,6 +3246,83 @@ mod tests {
                 assert_eq!(warm.unit.pool_verdict(id).unwrap().rank, if slow { TierRank::O1 } else { TierRank::O3Baseline });
             }
             warm.end();
+        }
+    }
+
+    #[test]
+    fn cancellation_retries_failed_periodic_checkpoint_without_new_code() {
+        isolated_test!(cancellation_retries_failed_periodic_checkpoint_without_new_code);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"),
+            "#![no_std] #[inline(never)] fn f() -> u64 { 4 } pub extern \"C\" fn main() -> u64 { f() + 1 }").unwrap();
+        let (mut cold, writer) = prepare_launch(&checkout, Mode::On, Some(Default::default()), 0, true);
+        let (recorder, roots, recording) = writer.unwrap().precompile(None).unwrap();
+        recording.finish().unwrap();
+        cold.session.as_ref().unwrap().begin_precompile(&recorder, &cold.unit, &roots, false).unwrap();
+        recorder.fail_next_checkpoint();
+        let walk = jit::cache_target::DesktopWalk::new(&cold.unit, &recorder);
+        assert_eq!(precompile_wave(&mut cold.unit, &roots, &walk, 1, Some(1)).unwrap_err(), "cancel");
+        drop(walk);
+        drop(recorder);
+        cold.end();
+        let (_, result) = stream_precompile(&checkout, SINGLE_CRATE, None, false);
+        assert_eq!(result.unwrap().linked_from_cache, 1);
+    }
+
+    /// The bodies keep their own rows, and the same pass goes on to publish them.
+    #[test]
+    fn a_torn_checkpoint_spill_does_not_reach_publication() {
+        isolated_test!(a_torn_checkpoint_spill_does_not_reach_publication);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"),
+            "#![no_std] #[inline(never)] fn f() -> u64 { 4 } pub extern \"C\" fn main() -> u64 { f() + 1 }").unwrap();
+        let mut torn = None;
+        let (_, result) = stream_install_from(&checkout, SINGLE_CRATE, 1, None, false, |recorder| torn = Some(recorder.tear_next_checkpoint()), |image| image);
+        assert!(torn.unwrap().load(Ordering::Acquire), "no checkpoint refused the torn spill");
+        assert_eq!(result.unwrap().compiled_o3, 2);
+        let (_, result) = stream_precompile(&checkout, SINGLE_CRATE, None, false);
+        assert_eq!(result.unwrap().linked_from_cache, 2);
+    }
+
+    #[test]
+    fn desktop_precompile_rejects_changed_prepared_environment_and_initializer() {
+        isolated_test!(desktop_precompile_rejects_changed_prepared_environment_and_initializer);
+        use relax_pool_wire::record::DataRecord;
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), r#"#![no_std]
+            static mut VALUE: u64 = 41;
+            pub extern "C" fn main() -> u64 { unsafe { VALUE + 1 } }
+        "#).unwrap();
+        for change_abi in [true, false] {
+            let (session, result) = stream_install(&checkout, &[("app", "main.rs")], None, false, |mut image| {
+                if change_abi {
+                    image.abi.0[0] ^= 1;
+                } else {
+                    let (bytes, _) = image.data.iter_mut().find(|(_, item)| *item).unwrap();
+                    let mut record = DataRecord::decode(bytes).unwrap();
+                    assert!(record.align > 1);
+                    record.align /= 2;
+                    let mut changed = Vec::new();
+                    record.encode(&mut changed).unwrap();
+                    *bytes = changed;
+                }
+                image
+            });
+            let why = result.unwrap_err();
+            assert!(why.contains(if change_abi { "certificate projection" } else { "prepared initializer" }), "{why}");
+            assert!(desktop::Candidate::find(checkout.path(), "app", &[], &session, false, None).unwrap().is_none());
         }
     }
 
@@ -3264,7 +3416,7 @@ mod tests {
             crate::sip::note_late_input("pool_desktop_run", crate::sip::LATE_FILE, checkout.0.join("missing").to_str().unwrap(), None);
             "desktop inputs changed"
         };
-        let why = precompile_wave(&mut cold.unit, &roots, &walk, Some(1)).unwrap_err();
+        let why = precompile_wave(&mut cold.unit, &roots, &walk, 1, Some(1)).unwrap_err();
         assert!(why.contains(expected), "{why}");
         assert_eq!(pool.sources_moved(), None, "a refusal the checkout did not cause repeats in a new pass");
         if let Some(pin) = desktop::Lease::pin(pool.publisher.clone()).unwrap() {
@@ -3281,6 +3433,79 @@ mod tests {
         interrupted_precompile(true);
     }
 
+    /// The compiler reads an input beside the first measurement. The recipe gets it, and the
+    /// recorder of the second one still begins with the earlier image.
+    #[test]
+    fn codedb_measured_again_for_a_late_read_keeps_the_earlier_image() {
+        isolated_test!(codedb_measured_again_for_a_late_read_keeps_the_earlier_image);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"),
+            "#![no_std] #[inline(never)] fn f() -> u64 { 4 } pub extern \"C\" fn main() -> u64 { f() + 1 }").unwrap();
+        stream_precompile(&checkout, SINGLE_CRATE, None, false).1.unwrap();
+        for late in [false, true] {
+            let (cold, writer) = prepare_launch(&checkout, Mode::On, Some(Default::default()), 0, true);
+            let writing = writer.unwrap().measure(None);
+            writing.wait();
+            if late {
+                crate::sip::note_late_input("pool_desktop_run", crate::sip::LATE_FILE, checkout.0.join("missing").to_str().unwrap(), None);
+            }
+            let (recorder, _, recording) = writing.finish().unwrap();
+            assert!(recorder.begins_ahead(), "late read: {late}");
+            // The commit certifies the recipe against every read made so far.
+            recording.finish().unwrap();
+            drop(recorder);
+            cold.end();
+        }
+    }
+
+    /// Nothing but the writer states the alias, which it does beside the coherence check. An
+    /// ordinary run that recorded the same crates before leaves no base that hides the error.
+    #[test]
+    fn coherence_beside_the_writer_reports_an_unused_alias_of_a_dependency() {
+        isolated_test!(coherence_beside_the_writer_reports_an_unused_alias_of_a_dependency);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("app.rs"), "#![no_std]\npub extern \"C\" fn main() -> u64 { base::value() }\n").unwrap();
+        let crates = [("base", "base.rs"), ("app", "app.rs")];
+        let bases = || {
+            let partition = crate::run::desktop_pool_root(checkout.path(), false).unwrap();
+            std::fs::read_dir(crate::codedb::StdBase::desktop(&partition).unwrap().folder()).map_or(0, |dir| dir.count())
+        };
+        for (alias, recorded, fails) in [("u64", false, false), ("Missing", false, true), ("Missing", true, true), ("u64", true, false)] {
+            std::fs::write(checkout.0.join("base.rs"), format!("#![no_std]\npub type Bad = {alias};\npub fn value() -> u64 {{ 1 }}\n")).unwrap();
+            if recorded {
+                let (cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, false, &crates);
+                writer.unwrap().start();
+                let recording = cold.session.as_ref().unwrap().recording.get().unwrap();
+                recording.wait();
+                recording.image().unwrap();
+                assert_eq!(bases(), if fails { 0 } else { crates.len() }, "`{alias}`");
+                cold.end();
+            }
+            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &crates);
+            let writing = writer.unwrap().measure(None);
+            let checked = crate::run::coherence_beside(&mut cold.unit, &writing);
+            assert_eq!(checked.as_ref().is_err_and(|e| e.contains("E0425")), fails, "{checked:?}");
+            assert_eq!(checked.is_err(), fails);
+            if recorded && !fails {
+                let (recorder, _, recording) = writing.finish().unwrap();
+                recording.finish().unwrap();
+                drop(recorder);
+                assert_eq!(bases(), crates.len(), "the precompile names the bases as the run did");
+            } else {
+                drop(writing);
+            }
+            cold.end();
+        }
+    }
+
     /// A land during publication stales the pass. Its walk already saved every body, and the
     /// next pass over the edited sources adopts the unchanged crate from that superseded journal.
     #[test]
@@ -3293,7 +3518,7 @@ mod tests {
         crate::dirs::set_workspace_dir(checkout.path().into());
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         // `base` keeps its BASE bodies; `app` holds main and changes by one byte.
-        const BASE: u64 = 6;
+        const BASE: u64 = 10;
         let mut base = String::from("#![no_std]\n#[inline(never)] fn f0() -> u64 { 40 }\n");
         for i in 1..BASE - 1 { base.push_str(&format!("#[inline(never)] fn f{i}() -> u64 {{ f{}() + 1 }}\n", i - 1)); }
         base.push_str(&format!("#[inline(never)] pub fn value() -> u64 {{ f{}() }}\n", BASE - 2));
@@ -3301,15 +3526,15 @@ mod tests {
         let app = |mask: u64| format!("#![no_std]\npub extern \"C\" fn main() -> u64 {{ base::value() ^ {mask} }}\n");
         std::fs::write(checkout.0.join("app.rs"), app(1)).unwrap();
         let crates = [("base", "base.rs"), ("app", "app.rs")];
-        {
-            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &crates, &[]);
+        let interrupt = |mask: u64| {
+            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &crates);
             let (recorder, roots, recording) = writer.unwrap().precompile(None).unwrap();
             recording.finish().unwrap();
             let pool = cold.session.as_ref().unwrap();
             pool.begin_precompile(&recorder, &cold.unit, &roots, false).unwrap();
             let walk = jit::cache_target::DesktopWalk::new(&cold.unit, &recorder);
-            assert_eq!(precompile_wave(&mut cold.unit, &roots, &walk, None).unwrap().visited, BASE + 1);
-            std::fs::write(checkout.0.join("app.rs"), app(3)).unwrap();
+            assert_eq!(precompile_wave(&mut cold.unit, &roots, &walk, 1, None).unwrap().visited, BASE + 1);
+            std::fs::write(checkout.0.join("app.rs"), app(mask)).unwrap();
             let mut pending = call(Class::Program, || pool.prepare_desktop(&cold.unit).unwrap());
             assert!(pending.take_unbuilt().is_empty());
             let Err(why) = pending.certify_precompile() else { panic!("published over a moved checkout") };
@@ -3319,7 +3544,8 @@ mod tests {
             drop(walk);
             drop(recorder);
             cold.end();
-        }
+        };
+        interrupt(3);
         let (saved, journaled) = {
             let root = files(&checkout.0).into_iter().find(|(path, ..)| path.ends_with("root")).unwrap().0;
             let (saved, _) = crate::codedb::CodeDbRoot::decode_recipe(&std::fs::read(root).unwrap(), 0).unwrap();
@@ -3337,7 +3563,17 @@ mod tests {
         assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (BASE + 1, BASE, 1), "only the edited crate compiles");
         let boot = desktop::Candidate::find(checkout.path(), "app", &[], &session, false, None).unwrap().unwrap();
         assert_ne!(boot.seal, saved);
-        verify_stream(&boot, &session, BASE + 1, (40 + BASE - 2) ^ 3, &journaled, BASE);
+        verify_stream(&boot, &session, BASE + 1, (40 + BASE - 2) ^ 3, &journaled, BASE, 0);
+        // An installed image now holds every body but `main`: a save would protect that one alone.
+        std::fs::write(checkout.0.join("app.rs"), app(5)).unwrap();
+        interrupt(7);
+        let partition = crate::run::desktop_pool_root(checkout.path(), false).unwrap();
+        let pin = desktop::Lease::pin(crate::store::desktop_pool(&partition).unwrap()).unwrap().unwrap();
+        assert!(stream_pages(&pin).iter().all(|p| p.kind == PageKind::Image));
+        drop(pin);
+        let (_, completed) = stream_precompile(&checkout, &crates, None, false);
+        let built = completed.unwrap();
+        assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (BASE + 1, BASE, 1));
     }
 
     #[test]
@@ -3366,7 +3602,7 @@ mod tests {
             let built = completed.unwrap();
             assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (3, hits, 3 - hits));
             let boot = desktop::Candidate::find(checkout.path(), app, &[], &session, false, None).unwrap().unwrap();
-            verify_stream(&boot, &session, 3, expected, previous, hits)
+            verify_stream(&boot, &session, 3, expected, previous, hits, 0)
         };
         let left = compile("left", "left.rs", &[], 0, 42);
         let right = compile("right", "right.rs", &left, 2, 40);
@@ -3378,13 +3614,13 @@ mod tests {
             let built = forced.unwrap();
             assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (3, 0, 3));
             let boot = desktop::Candidate::find(checkout.path(), "right", &[], &session, false, None).unwrap().unwrap();
-            assert_eq!(verify_stream(&boot, &session, 3, 40, &right, 3), right);
+            assert_eq!(verify_stream(&boot, &session, 3, 40, &right, 3, 0), right);
         }
         std::fs::write(checkout.0.join("right.rs"), main(2)).unwrap();
         let edited = compile("right", "right.rs", &right, 2, 41);
-        // Even unchanged files must rebuild when the leaf of their closure changes.
+        // The copy of an edited leaf is rebuilt, and nothing that only calls the function holding it.
         std::fs::write(checkout.0.join("base.rs"), base(42)).unwrap();
-        compile("right", "right.rs", &edited, 0, 40);
+        compile("right", "right.rs", &edited, 2, 40);
     }
 
     #[test]
@@ -3397,7 +3633,7 @@ mod tests {
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(checkout.0.join("widgets.rs"), r#"#![no_std]
             pub trait Value { fn get() -> u64; }
-            #[inline(never)] pub fn foo<T: Value>() -> u64 { T::get() }
+            #[relax(hot)] #[inline(never)] pub fn foo<T: Value>() -> u64 { T::get() }
             #[inline(never)] pub fn shared() -> u64 { 8 }
         "#).unwrap();
         let compile = |value: u64, previous: &[FunctionEntry]| {
@@ -3409,7 +3645,8 @@ mod tests {
             let crates = [("widgets", "widgets.rs"), ("app", "app.rs")];
             let (session, result) = stream_precompile(&checkout, &crates, None, false);
             let built = result.unwrap();
-            let hits = u64::from(!previous.is_empty());
+            // `Bar::get` and the instance that copies or calls it are new, `shared` and `main` are not.
+            let hits = if previous.is_empty() { 0 } else { 2 };
             assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (4, hits, 4 - hits));
             let boot = desktop::Candidate::find(checkout.path(), "app", &[], &session, false, None).unwrap().unwrap();
             if !previous.is_empty() {
@@ -3423,12 +3660,175 @@ mod tests {
                 let first = catalog.pages().position(|p| p.unwrap().file == images[0].file).unwrap();
                 assert_eq!(catalog.page_base(first as u64).unwrap(), Some(images[1].file));
             }
-            let rows = verify_stream(&boot, &session, 4, value ^ 8, previous, hits);
-            assert_eq!(rows.iter().filter(|r| previous.iter().any(|old| r.fn_code_key == old.fn_code_key)).count() as u64, hits);
+            let rows = verify_stream(&boot, &session, 4, value ^ 8, previous, hits, 1);
+            assert_eq!(rows.iter().filter(|r| previous.iter().any(|old| r.fn_code_key == old.fn_code_key)).count(), if previous.is_empty() { 0 } else { 3 }, "the instance keeps its family");
             rows
         };
         let first = compile(35, &[]);
         compile(36, &first);
+    }
+
+    /// An edited program of two crates, `base` below `app`, precompiled over the last one.
+    struct EditedApp { checkout: Checkout, total: u64, full: u64, rows: Vec<FunctionEntry> }
+
+    impl EditedApp {
+        const CRATES: [(&'static str, &'static str); 2] = [("base", "base.rs"), ("app", "app.rs")];
+
+        fn new(base: &str, app: &str, total: u64, full: u64, expected: u64) -> Self {
+            crate::borrowck::lazy::disable_gandalf();
+            PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+            let checkout = Checkout::new();
+            crate::dirs::set_workspace_dir(checkout.path().into());
+            std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+            std::fs::write(checkout.0.join("app.rs"), app).unwrap();
+            let mut run = Self { checkout, total, full, rows: Vec::new() };
+            run.build(base, false, 0, expected);
+            run
+        }
+
+        fn write(&self, file: &str, text: &str) { std::fs::write(self.checkout.0.join(file), text).unwrap(); }
+
+        fn build(&mut self, base: &str, force: bool, kept: u64, expected: u64) {
+            self.write("base.rs", base);
+            let (session, result) = stream_precompile(&self.checkout, &Self::CRATES, None, force);
+            let built = result.unwrap();
+            let hits = if force { 0 } else { kept };
+            assert_eq!((built.visited, built.linked_from_cache, built.compiled_o3), (self.total, hits, self.total - hits), "{base}");
+            let boot = desktop::Candidate::find(self.checkout.path(), "app", &[], &session, false, None).unwrap().unwrap();
+            self.rows = verify_stream(&boot, &session, self.total, expected, &self.rows, kept, self.full);
+        }
+
+        /// Every body the edit kept must be the one a compile of the edited program makes.
+        fn edit(&mut self, base: &str, kept: u64, expected: u64) {
+            self.build(base, false, kept, expected);
+            self.build(base, true, self.total, expected);
+        }
+    }
+
+    #[test]
+    fn precompile_keeps_all_but_the_readers_of_an_edited_private_body() {
+        isolated_test!(precompile_keeps_all_but_the_readers_of_an_edited_private_body);
+        let base = |body: &str, copied: u64, tail: &str| format!("#![no_std]
+            #[inline(never)] pub fn other(v: u64) -> u64 {{ v ^ 8 }}
+            #[inline(always)] fn leaf() -> u64 {{ {copied} }}
+            #[inline(never)] pub fn copies() -> u64 {{ leaf() ^ 0x100 }}
+            #[inline(never)] fn hidden(v: u64) -> u64 {{ {body} }}
+            #[relax(hot)] #[inline(never)] pub fn calls(v: u64) -> u64 {{ hidden(v) ^ 0x200 }}{tail}");
+        let app = "#![no_std]
+            #[inline(never)] fn far(v: u64) -> u64 { base::other(v) ^ 0x1000 }
+            #[inline(never)] fn near() -> u64 { base::copies() ^ 0x2000 }
+            #[inline(never)] fn calling(v: u64) -> u64 { base::calls(v) ^ 0x4000 }
+            pub extern \"C\" fn main() -> u64 { far(1) ^ near() ^ calling(2) }";
+        let value = |hidden: u64, copied: u64| (1 ^ 8 ^ 0x1000) ^ (copied ^ 0x100 ^ 0x2000) ^ (hidden ^ 0x200 ^ 0x4000);
+        // other, copies, hidden, calls, far, near, calling and main.
+        let mut run = EditedApp::new(&base("v ^ 3", 4, ""), app, 8, 1, value(1, 4));
+        // The edited function and its caller.
+        run.edit(&base("v ^ 5", 4, ""), 6, value(7, 4));
+        // The function that holds a copy.
+        run.edit(&base("v ^ 5", 6, ""), 7, value(7, 6));
+        // Neither a comment nor a new item below the code reaches any of it.
+        run.edit(&base("v ^ 5", 6, " // a note\n\n// more\n"), 8, value(7, 6));
+    }
+
+    #[test]
+    fn precompile_rebuilds_the_callers_that_relied_on_an_edited_bodys_effects() {
+        isolated_test!(precompile_rebuilds_the_callers_that_relied_on_an_edited_bodys_effects);
+        // It writes nothing and cannot unwind, then may do either: a caller may have kept a value across it.
+        let base = |body: &str| format!("#![no_std]
+            pub static mut CELL: u64 = 7;
+            static mut HOOK: fn(u64) -> u64 = other;
+            #[inline(never)] pub fn other(v: u64) -> u64 {{ v ^ 8 }}
+            #[inline(never)] fn inner(v: u64, at: *mut u64) -> u64 {{ {body} }}
+            #[relax(hot)] #[inline(never)] fn effect(v: u64, at: *mut u64) -> u64 {{ inner(v, at) }}
+            #[relax(hot)] #[inline(never)] pub fn between(v: u64) -> u64 {{ unsafe {{
+                let at = &raw mut CELL;
+                let before = *at;
+                let own = effect(v, at);
+                before ^ *at ^ own
+            }} }}");
+        let app = "#![no_std] #[relax(hot)] pub extern \"C\" fn main() -> u64 { base::between(2) ^ base::other(0x100) }";
+        // `between` relies on what it knows of `inner` through `effect`, and `main` on what that
+        // makes of `between`. Only `other` stays.
+        let mut run = EditedApp::new(&base("v"), app, 5, 3, 2 ^ 0x108);
+        run.edit(&base("unsafe { HOOK(v) }"), 1, 10 ^ 0x108);
+        run.edit(&base("unsafe { *at ^= 0x40; } v"), 1, 0x40 ^ 2 ^ 0x108);
+    }
+
+    #[test]
+    fn precompile_rebuilds_the_readers_of_edited_values_types_and_templates() {
+        isolated_test!(precompile_rebuilds_the_readers_of_edited_values_types_and_templates);
+        // Each fragment is a body no signature mentions, but whose text its readers take in.
+        let base = |edit: Option<usize>| {
+            let v = |k: usize| if edit == Some(k) { "2" } else { "1" };
+            format!("{}
+            #[inline(never)] pub fn other(v: u64) -> u64 {{ v ^ 8 }}
+            const fn folded() -> u64 {{ 0x{}0 }}
+            pub const VALUE: u64 = folded();
+            pub static INITIAL: u64 = 0x{}00;
+            pub fn local() -> u64 {{ static OWN: u64 = 0x{}000; OWN }}
+            pub fn generic<T>(v: T) -> (T, u64) {{ (v, 0x{}_0000) }}
+            #[inline] pub fn hinted() -> u64 {{ 0x{}0_0000 }}
+            #[macro_export] macro_rules! template {{ () => {{ 0x{}00_0000u64 }} }}
+            #[inline(never)] pub fn apply<F: Fn(u64) -> u64>(f: F) -> u64 {{ f(1) }}
+            pub fn closes() -> u64 {{ apply(|n: u64| n ^ 0x{}000_0001) }}
+            pub fn hides() -> impl Fn(u64) -> u64 {{ |n: u64| n ^ 0x{}_0000_0001 }}
+            pub fn includes() -> u64 {{ include!(\"value.in\") }}",
+            closure_fixture!("").replace("] trait", "] pub trait"), v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7))
+        };
+        let app = "#![no_std] pub extern \"C\" fn main() -> u64 {
+            base::VALUE ^ base::INITIAL ^ base::local() ^ base::generic(0u8).1 ^ base::hinted() ^ base::template!()
+                ^ base::closes() ^ base::apply(base::hides()) ^ base::includes() ^ base::other(0)
+        }";
+        crate::borrowck::lazy::disable_gandalf();
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let write = |file: &str, text: &str| std::fs::write(checkout.0.join(file), text).unwrap();
+        write("Cargo.toml", "[workspace]\n");
+        write("app.rs", app);
+        let build = |force: bool| {
+            let (session, result) = stream_precompile(&checkout, &EditedApp::CRATES, None, force);
+            let built = result.unwrap();
+            let boot = desktop::Candidate::find(checkout.path(), "app", &[], &session, false, None).unwrap().unwrap();
+            let out = boot.launch(&session).unwrap();
+            let mut run = Run { unit: out.unit, main: out.main, session: None };
+            let value = run.call(run.main);
+            run.end();
+            let rows = desktop_rows(&boot);
+            (built, value, rows)
+        };
+        let ones = 0x1_1111_1110u64 ^ 8;
+        let mut wanted = Vec::new();
+        for edit in std::iter::once(None).chain((0..8).map(Some)) { wanted.push((base(edit), "0x1".to_string(), edit.map_or(0, |k| 0x10u64 << (4 * k)))); }
+        wanted.push((base(None), "0x2".into(), 1));
+        for (text, value, nibble) in wanted {
+            write("base.rs", &text);
+            write("value.in", &value);
+            // An edit turns one digit from 1 to 2.
+            let expected = (ones | 1) + nibble;
+            let (_, warm, kept) = build(false);
+            assert_eq!(warm, expected, "{value} {text}");
+            let (_, fresh, all) = build(true);
+            assert_eq!(fresh, expected);
+            assert_eq!(kept, all, "a kept body differs from the one the edited program compiles to");
+        }
+    }
+
+    /// Each function's family and object, in order.
+    fn desktop_rows(boot: &desktop::Candidate) -> Vec<(Digest32, Digest32)> {
+        use crate::cache::pool_index::{OpenPage, seal_id};
+        use relax_pool_wire::index::Section;
+        let seal = seal_id(&boot.seal).unwrap();
+        let pin = &*boot.lease;
+        let image = stream_pages(pin).into_iter().find(|p| p.kind == PageKind::Image && p.seal == seal).unwrap();
+        let opened = OpenPage::read(pin, pin, &image, &NeverCancel).unwrap();
+        let index = opened.index().unwrap();
+        let mut rows: Vec<_> = (0..index.count(Section::Functions)).map(|i| {
+            let row = index.function(i).unwrap();
+            (row.fn_code_key, row.object_id)
+        }).collect();
+        rows.sort_unstable();
+        rows
     }
 
     macro_rules! unsizing_lang_items {
@@ -3524,8 +3924,8 @@ mod tests {
             assert_eq!(run(0), 0x2a2a_2a2a_2a2a);
             let c = jit::jit_obs().snapshot().counters;
             assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
-            boot.pin_sources_parallel();
-            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            boot.pin_sources(None);
+            let index = boot.files.iter().position(|f| f.role == crate::codedb::probe::FileRole::Source && f.path.ends_with("/main.rs")).unwrap();
             let path = boot.files[index].path.clone();
             std::fs::write(&path, src.replace("42", "73")).unwrap();
             gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
@@ -3613,13 +4013,192 @@ mod tests {
             let record = DataRecord::decode_verified_parts(&bytes, digest, pool_cert::sha).unwrap();
             let makers = DataMeta::decode(meta, &record).unwrap().vtable.unwrap().makers;
             assert!(makers.iter().all(|sym| src.arena().unwrap().lookup(sym).is_some()));
-            (verify_stream(&boot, &session, built.visited, 42, previous, built.linked_from_cache), row, makers)
+            (verify_stream(&boot, &session, built.visited, 42, previous, built.linked_from_cache, 0), row, makers)
         };
         let (left, first, both) = compile("left", "left.rs", &[]);
         let (_, second, one) = compile("right", "right.rs", &left);
         assert_eq!(first, second);
         assert_eq!((both.len(), one.len()), (2, 1));
         assert!(both.contains(&one[0]));
+    }
+
+    #[test]
+    fn desktop_precompile_keeps_a_vtable_maker_lowered_after_its_table() {
+        isolated_test!(desktop_precompile_keeps_a_vtable_maker_lowered_after_its_table);
+        two_vtable_makers("direct", "promoted");
+    }
+
+    #[test]
+    fn desktop_precompile_keeps_a_vtable_maker_lowered_before_its_table() {
+        isolated_test!(desktop_precompile_keeps_a_vtable_maker_lowered_before_its_table);
+        two_vtable_makers("promoted", "direct");
+    }
+
+    /// `direct` makes a trait object. `promoted` has it inside a constant, and names no vtable
+    /// itself. Whichever is captured first, an edit finds both.
+    fn two_vtable_makers(first: &str, second: &str) {
+        with_precompiled_desktop(&vtable_makers_source(first, second), |out, boot| {
+            assert_eq!(hydrated_makers(out, boot), ["direct", "promoted"], "{first} first");
+        });
+    }
+
+    fn vtable_makers_source(first: &str, second: &str) -> String {
+        // Each call leads to the next body, so one worker lowers them in this order.
+        concat!("#![no_std]", unsizing_lang_items!(), r#"
+            pub trait Handler { fn answer(&self) -> u64; }
+            pub struct Value(pub u64);
+            impl Handler for Value { fn answer(&self) -> u64 { self.0 } }
+            pub struct Held { pub handler: &'static dyn Handler }
+            #[inline(never)] pub fn read(h: &dyn Handler) -> u64 { h.answer() }
+            #[inline(never)] pub fn held(h: &'static Held) -> u64 { read(h.handler) }
+            #[inline(never)] pub fn direct(v: &Value) -> u64 { read(v) + DIRECT }
+            #[inline(never)] pub fn promoted(v: &Value) -> u64 { held(&Held { handler: &Value(25) }) + PROMOTED }
+            #[inline(never)] pub fn last(v: &Value) -> u64 { 0 }
+            pub extern "C" fn main() -> u64 { FIRST(&Value(17)) }
+        "#).replace("FIRST", first).replace(&first.to_uppercase(), &format!("{second}(v)")).replace(&second.to_uppercase(), "last(v)")
+    }
+
+    /// Runs the image, attaches its front, and names the makers of its one vtable.
+    fn hydrated_makers(out: jit::pool_link::PoolLinkOutcome, boot: &desktop::Candidate) -> Vec<String> {
+        let mut warm = Run { unit: out.unit, main: out.main, session: None };
+        assert_eq!(warm.call(warm.main), 42);
+        boot.pin_sources(None);
+        let (gate, session) = (warm.unit.hydrate.clone(), warm.unit.session.clone());
+        let up = &mut *warm.unit as *mut Unit;
+        // SAFETY: the test pins the running unit until the front is attached.
+        let live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+        let makers = warm.unit.vtable_makers.lock().unwrap().clone();
+        assert_eq!(makers.len(), 1);
+        let mut names: Vec<_> = makers.values().flatten().map(|&slot| warm.unit.fns[slot as usize].name().rsplit("::").next().unwrap().to_string()).collect();
+        names.sort_unstable();
+        drop(live);
+        warm.end();
+        names
+    }
+
+    #[test]
+    fn desktop_resume_keeps_a_promoted_vtable_maker() {
+        isolated_test!(desktop_resume_keeps_a_promoted_vtable_maker);
+        reused_vtable_makers("direct", "promoted");
+    }
+
+    #[test]
+    fn desktop_resume_keeps_a_vtable_maker_after_a_promoted_one() {
+        isolated_test!(desktop_resume_keeps_a_vtable_maker_after_a_promoted_one);
+        reused_vtable_makers("promoted", "direct");
+    }
+
+    /// A body taken from a checkpoint or from an earlier image is not lowered again, and the
+    /// vtable's own list of makers stays behind: each proof must name what its body makes.
+    fn reused_vtable_makers(first: &str, second: &str) {
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), vtable_makers_source(first, second)).unwrap();
+        // main, direct, promoted, read, held, last and answer. The checkpoint has them all.
+        const BODIES: u64 = 7;
+        let (_, stopped) = stream_precompile(&checkout, SINGLE_CRATE, Some(BODIES), false);
+        assert_eq!(stopped.unwrap_err(), "cancel");
+        for from in ["the checkpoint", "the image"] {
+            let (session, result) = stream_precompile(&checkout, SINGLE_CRATE, None, false);
+            let built = result.unwrap();
+            assert_eq!((built.visited, built.linked_from_cache), (BODIES, BODIES));
+            let boot = desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
+            assert_eq!(hydrated_makers(boot.launch(&session).unwrap(), &boot), ["direct", "promoted"], "{first} first, from {from}");
+        }
+    }
+
+    /// One team member or many: the same bodies, proofs, initializers and vtable makers.
+    #[test]
+    fn desktop_precompile_is_the_same_for_any_number_of_workers() {
+        isolated_test!(desktop_precompile_is_the_same_for_any_number_of_workers);
+        use crate::cache::{pool_index::seal_id, pool_source::Source};
+        use jit::cache_target::FOLLOWED;
+        use std::collections::BTreeMap;
+        use std::fmt::Write;
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        const CHAINS: u64 = 24;
+        // Of each chain: `named` has the assembler name a static, and `used` reads it as code does.
+        // Only a constant leads from one to the other, so `used` is lowered after the owner's turn
+        // that captured `named`, and a worker can capture it. The static alone leads to `hooked`.
+        // `direct` and `promoted` make one trait object, the second inside a constant. `own` needs
+        // writable storage and a thread-local.
+        let mut src = String::from(concat!("#![no_std] #![feature(thread_local)]", unsizing_lang_items!(), r#"
+            pub trait Handler { fn answer(&self) -> u64; }
+            pub struct Held { pub handler: &'static dyn Handler, pub next: &'static [&'static [u64; 2]; 2] }
+            static mut COUNT: u64 = 1;
+            #[thread_local] static mut LOCAL: u64 = 2;
+            #[inline(never)] pub fn read(h: &dyn Handler) -> u64 { h.answer() }
+            #[inline(never)] pub fn held(h: &'static Held, v: u64) -> u64 { read(h.handler) ^ h.next[1][0] ^ v }
+            #[inline(never)] pub fn call(f: &'static &'static fn(u64) -> u64, v: u64) -> u64 { (**f)(v) }
+        "#));
+        let load = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) { "adrp {0}, {1}@PAGE\nadd {0}, {0}, {1}@PAGEOFF" }
+            else if cfg!(target_arch = "aarch64") { "adrp {0}, {1}\nadd {0}, {0}, :lo12:{1}" } else { "lea {0}, [rip + {1}]" };
+        for i in 0..CHAINS {
+            writeln!(src, r#"
+                pub struct V{i}(pub u64);
+                impl Handler for V{i} {{ fn answer(&self) -> u64 {{ self.0 }} }}
+                fn hooked{i}(v: u64) -> u64 {{ v ^ {i} }}
+                static HOOK{i}: fn(u64) -> u64 = hooked{i};
+                static OUTER{i}: &fn(u64) -> u64 = &HOOK{i};
+                #[inline(never)] fn named{i}() -> u64 {{
+                    let p: u64;
+                    unsafe {{ asm!("{load}", out(reg) p, sym OUTER{i}, options(nomem, nostack, preserves_flags)); }}
+                    call(&&(used{i} as fn(u64) -> u64), p)
+                }}
+                #[inline(never)] fn used{i}(v: u64) -> u64 {{ call(&OUTER{i}, v) ^ direct{i}(v) }}
+                #[inline(never)] fn direct{i}(v: u64) -> u64 {{ read(&V{i}(v)) ^ promoted{i}(v) }}
+                #[inline(never)] fn promoted{i}(v: u64) -> u64 {{ held(&Held {{ handler: &V{i}({i}), next: &[&[{i}, 1], &[2, {i}]] }}, v) ^ own{i}(v) }}
+                #[inline(never)] fn own{i}(v: u64) -> u64 {{ unsafe {{ COUNT ^= {i}; LOCAL ^= v; COUNT ^ LOCAL }} }}"#).unwrap();
+        }
+        let calls: Vec<_> = (0..CHAINS).map(|i| format!("named{i}()")).collect();
+        writeln!(src, "pub extern \"C\" fn main() -> u64 {{ {} }}", calls.join(" ^ ")).unwrap();
+        std::fs::write(checkout.0.join("main.rs"), src).unwrap();
+        let build = |workers| {
+            for n in &FOLLOWED { n.store(0, Ordering::Relaxed); }
+            let mut bodies = BTreeMap::new();
+            // A forced walk adopts nothing.
+            let (session, result) = stream_install_from(&checkout, SINGLE_CRATE, workers, None, true, |_| {}, |image| {
+                for (_, f) in &image.checked.placed.as_ref().unwrap().bodies {
+                    let row = (f.entry.object_id, f.entry.cert_digest, f.entry.dep_summary_digest, f.shape.certificate.to_vec(), f.refs().collect::<Vec<_>>());
+                    assert!(bodies.insert((*f.owner(), f.entry.fn_code_key), row).is_none());
+                }
+                image
+            });
+            let built = result.unwrap();
+            assert_eq!((built.compiled_o3, built.visited), (built.visited, bodies.len() as u64));
+            let boot = desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
+            let seal = seal_id(&boot.seal).unwrap();
+            let page = stream_pages(&boot.lease).into_iter().find(|p| p.kind == PageKind::Image && p.seal == seal).unwrap();
+            let source = Source::open(&boot.lease, &page, &boot.seal).unwrap().unwrap();
+            let mut data = BTreeMap::new();
+            for id in source.directory().unwrap().descriptors.values().filter_map(|d| d.storage()) {
+                let (_, _, digest, meta) = source.data(id).unwrap().unwrap();
+                data.insert(id, (digest, meta.to_vec()));
+            }
+            let [owner, worker, left] = [0, 1, 2].map(|i| FOLLOWED[i].load(Ordering::Relaxed));
+            assert_eq!((owner + worker) as u64, built.visited);
+            // Every `own` and `named` is the owner's. The workers take most of the others.
+            assert!(owner as u64 >= 2 * CHAINS && worker as u64 >= 2 * CHAINS, "{workers} workers: {owner} by the owner, {worker} by a worker");
+            (bodies, data, left)
+        };
+        let (bodies, data, left) = build(1);
+        // main, read, held, call and seven of each chain.
+        assert_eq!(bodies.len() as u64, 4 + 7 * CHAINS);
+        assert!(left as u64 >= CHAINS, "only {left} statics were a worker's to leave");
+        for workers in [2, 4, 8, 8, 8] {
+            let (other, storage, left) = build(workers);
+            assert!(left > 0, "{workers} workers: none left a static to the owner");
+            assert!(bodies.keys().eq(other.keys()), "{workers} workers reach other bodies");
+            for (key, body) in &bodies { assert!(other[key] == *body, "{workers} workers: another body or proof of {key:?}"); }
+            assert!(data == storage, "{workers} workers: other initializers or vtable makers");
+        }
     }
 
     #[test]
@@ -3635,12 +4214,31 @@ mod tests {
     }
 
     #[test]
+    fn desktop_pool_staged_edit_takes_a_mapped_trait_object_layout_change() {
+        isolated_test!(desktop_pool_staged_edit_takes_a_mapped_trait_object_layout_change);
+        edit_precompiled_data(DataEdit::Staged);
+    }
+
+    #[test]
+    fn desktop_pool_layout_edit_restarts_where_no_thread_can_be_listed() {
+        isolated_test!(desktop_pool_layout_edit_restarts_where_no_thread_can_be_listed);
+        crate::inspect::instrument::UNLISTED.store(true, Ordering::Relaxed);
+        edit_precompiled_data(DataEdit::Unlisted);
+    }
+
+    #[test]
     fn desktop_pool_first_edit_follows_nested_initializers() {
         isolated_test!(desktop_pool_first_edit_follows_nested_initializers);
         edit_precompiled_data(DataEdit::Nested);
     }
 
-    enum DataEdit { Maker, Layout, Nested }
+    #[test]
+    fn desktop_pool_first_edit_rebuilds_the_readers_of_a_const() {
+        isolated_test!(desktop_pool_first_edit_rebuilds_the_readers_of_a_const);
+        edit_precompiled_data(DataEdit::Const);
+    }
+
+    enum DataEdit { Maker, Layout, Unlisted, Staged, Nested, Const }
 
     fn edit_precompiled_data(edit: DataEdit) {
         use crate::reload::{self, watch_events::PoolWatch};
@@ -3653,13 +4251,28 @@ mod tests {
             }"#);
         let (src, before, after) = match edit {
             DataEdit::Maker => (maker_src, "n: 42", "n: 73"),
-            DataEdit::Layout => (maker_src, "n: u32", "n: u64"),
+            DataEdit::Layout | DataEdit::Staged => (maker_src, "n: u32", "n: u64"),
+            DataEdit::Unlisted => (r#"#![no_std]
+                pub struct Value { pub n: u32 }
+                #[inline(never)] pub fn value() -> u64 { let v = Value { n: 42 }; v.n as u64 }
+                pub extern "C" fn main() -> u64 { value() }
+            "#, "n: u32", "n: u64"),
             DataEdit::Nested => (r#"#![no_std]
                 #[inline(never)] pub fn load(p: &'static &'static u64) -> u64 { **p }
                 pub extern "C" fn main() -> u64 { load(&&10) + 32 }
             "#, "+ 32", "+ 63"),
+            // Both are folded: nothing in the mapped code names either.
+            DataEdit::Const => (r#"#![no_std]
+                const BASE: u64 = 10;
+                const SUM: u64 = BASE + 32;
+                pub extern "C" fn main() -> u64 { SUM }
+            "#, "= 10", "= 41"),
         };
-        let layout = matches!(edit, DataEdit::Layout);
+        let layout = matches!(edit, DataEdit::Layout | DataEdit::Unlisted);
+        let held = matches!(edit, DataEdit::Layout);
+        let why = if matches!(edit, DataEdit::Unlisted) { "cannot be read" } else { "trait objects" };
+        // the app a restart is about to launch: nothing of it ran before the edit
+        let staged = matches!(edit, DataEdit::Staged);
         with_precompiled_desktop(src, |out, boot| {
             let root = out.main;
             let mut warm = Run { unit: out.unit, main: root, session: None };
@@ -3672,6 +4285,8 @@ mod tests {
                 assert!(hit.object.proof.reads().iter().any(|r| r.kind == ReadKind::Layout && matches!(r.subject,
                     Subject::Key(k) if images.image(hit.object.domain, k).is_some() && !hit.object.data.ids().any(|v| v == k))));
                 None
+            } else if matches!(edit, DataEdit::Const | DataEdit::Unlisted) {
+                None
             } else {
                 let maker = hit.object.proof.reads().iter().find(|r| r.kind == ReadKind::VtableMaker)
                     .expect("main must construct a trait object");
@@ -3681,12 +4296,12 @@ mod tests {
                 assert!(warm.unit.syms.is_vtable(table));
                 Some(table)
             };
-            assert_eq!(warm.call(root), 42);
+            if !staged { assert_eq!(warm.call(root), 42); }
             let c = jit::jit_obs().snapshot().counters;
             assert_eq!((c.frontend_starts, c.fns_compiled, c.genuine_misses), (0, 0, 0));
 
-            boot.pin_sources_parallel();
-            let index = boot.files.iter().position(|f| f.source && f.path.ends_with("/main.rs")).unwrap();
+            boot.pin_sources(None);
+            let index = boot.files.iter().position(|f| f.role == crate::codedb::probe::FileRole::Source && f.path.ends_with("/main.rs")).unwrap();
             let path = boot.files[index].path.clone();
             std::fs::write(&path, src.replace(before, after)).unwrap();
             gate.request_edit(PoolWatch::source_edits(&boot.files, &[index]).unwrap());
@@ -3697,23 +4312,48 @@ mod tests {
             if let Some(table) = table { assert!(warm.unit.vtable_makers.lock().unwrap()[&table].contains(&root)); }
             let file = warm.unit.prog.file_paths.iter().position(|p| p == &path).unwrap() as u32;
             let edit = reload::Edit { file, path, src: gate.edits()[0].1.to_vec() };
+            // (the app it replaces may be one no edit applies to any more)
+            if staged { reload::mark_unit_suspect(std::ptr::null(), "an internal compiler error"); }
             // SAFETY: this test is the only user of the runtime until the transaction returns.
             let patch = unsafe {
                 jit::set_runtime_unit(up);
-                let patch = reload::apply_update(up, vec![edit]);
+                let patch = if staged { reload::apply_staged(up, vec![edit]) } else { reload::apply_update(up, vec![edit]) };
                 jit::clear_runtime_unit_for_test(up);
                 patch
             };
             assert_eq!(warm.unit.entry(root), entry);
             if layout {
-                assert_eq!(patch.rung, reload::Rung::Restart, "{:?}", patch.lines);
-                assert!(patch.lines.iter().any(|line| line.contains("trait objects")), "{:?}", patch.lines);
+                // A struct the reason names keeps its running text and waits for the restart.
+                assert_eq!(patch.rung, if held { reload::Rung::Patch } else { reload::Rung::Restart }, "{:?}", patch.lines);
+                assert!(patch.lines.iter().any(|line| line.contains(why) && line.starts_with(reload::HELD) == held), "{:?}", patch.lines);
                 assert_eq!(warm.unit.fns[root as usize].code, hit.code);
+                assert_eq!(warm.call(root), 42);
+            } else if staged {
+                assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
+                let made: Vec<u64> = warm.unit.vtables.snapshot().into_values().collect();
+                let [made] = made[..] else { panic!("{made:x?}") };
+                assert_ne!(Some(made), table);
+                // SAFETY: a vtable is [drop, size, align, methods...].
+                assert_eq!(unsafe { *((made + 8) as *const [u64; 2]) }, [8, 8]);
                 assert_eq!(warm.call(root), 42);
             } else {
                 assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
                 assert!(reload::restart_pending().is_empty());
                 assert_ne!(warm.unit.fns[root as usize].code, hit.code);
+                assert_eq!(warm.call(root), 73);
+                // A newly linked app is to replace it: the patched code runs on without a front.
+                // SAFETY: as above.
+                let release = || unsafe { jit::release_pool_front(up, "replaced") };
+                unsafe { jit::set_runtime_unit(up); }
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while let Err(why) = release() {
+                    assert!(std::time::Instant::now() < end, "{why}");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert_eq!(release(), Err("no front is attached"));
+                unsafe { jit::clear_runtime_unit_for_test(up); }
+                assert_eq!((warm.unit.hydrate.state(), warm.unit.hydrate.failure_message()), (jit::HydrateState::Failed, Some("replaced".into())));
+                assert!(warm.unit.prog.files.is_empty() && warm.unit.cache.is_none());
                 assert_eq!(warm.call(root), 73);
             }
         });
@@ -3762,7 +4402,7 @@ mod tests {
                 _ => None,
             }).collect();
             assert_eq!(initializers.len() as u64, 1 + hits);
-            (verify_stream(&boot, &session, 2, expected, previous, hits), initializers)
+            (verify_stream(&boot, &session, 2, expected, previous, hits, 0), initializers)
         };
         let (left, shared) = compile("left", "left.rs", &[], 0, 1);
         let (_, right) = compile("right", "right.rs", &left, 1, 42);
@@ -3856,7 +4496,7 @@ mod tests {
                 _ => None,
             }).collect();
             assert_eq!(declarations.len() as u64, 1 + hits);
-            verify_stream(&boot, &session, 2, expected, previous, hits)
+            verify_stream(&boot, &session, 2, expected, previous, hits, 0)
         };
         let left = compile("left", "left.rs", &[], 0, 42);
         compile("right", "right.rs", &left, 1, 41);
@@ -3880,23 +4520,158 @@ mod tests {
     }
 
     pub(crate) fn with_precompiled_desktop(src: &str, check: impl FnOnce(jit::pool_link::PoolLinkOutcome, &desktop::Candidate)) {
-        with_precompiled_desktop_options(src, &[], check);
-    }
-
-    fn with_precompiled_desktop_options(src: &str, opt: &[&str], check: impl FnOnce(jit::pool_link::PoolLinkOutcome, &desktop::Candidate)) {
         crate::borrowck::lazy::disable_gandalf();
         PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
         let checkout = Checkout::new();
         crate::dirs::set_workspace_dir(checkout.path().into());
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(checkout.0.join("main.rs"), src).unwrap();
-        let (cold, image) = precompile_for_edit(&checkout, true, opt);
+        let (mut cold, image) = precompile_for_edit(&checkout, true);
         let session = cold.unit.session.clone();
         cold.session.as_ref().unwrap().publish_desktop(image).unwrap();
+        // SAFETY: nothing runs in it. The process goes on to the next one.
+        unsafe { jit::retire_unit(&mut *cold.unit); }
         drop(cold);
         jit::jit_obs().reset();
         let boot = desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
         check(boot.launch(&session).unwrap(), &boot);
+    }
+
+    #[test]
+    fn a_failed_precompile_waits_for_its_slabs() {
+        isolated_test!(a_failed_precompile_waits_for_its_slabs);
+        slabs_end_after_a_late_failure(false);
+    }
+
+    #[test]
+    fn a_panicked_precompile_waits_for_its_slabs() {
+        isolated_test!(a_panicked_precompile_waits_for_its_slabs);
+        slabs_end_after_a_late_failure(true);
+    }
+
+    /// The image is published while the compiler's end beside it panics: the precompile returns
+    /// that as its error, or unwinds.
+    fn slabs_end_after_a_late_failure(unwinds: bool) {
+        use relax_base::test_points;
+        if jit::cache_target::slab_tls().is_none() { return; }
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), "#![no_std] pub extern \"C\" fn main() -> u64 { 42 }").unwrap();
+        let (cold, image) = precompile_for_edit(&checkout, true);
+        let pool = cold.session.as_ref().unwrap();
+        test_points::begin();
+        let building = test_points::hold("slab-committed", None);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = released.clone();
+        // The slabs' thread goes on only well after the publication and the failure.
+        let release = std::thread::spawn(move || {
+            building.wait();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            set.store(true, Ordering::Release);
+            building.release();
+        });
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slabs = pool.slabs_end();
+            crate::pool::scope(|scope| {
+                let publish = scope.spawn(|| pool.publish_desktop(image));
+                let retire = scope.spawn(|| -> () { panic!("retiring the compiler") });
+                assert_eq!(publish.join().unwrap(), Ok(1));
+                let Err(panic) = retire.join() else { return Ok(()) };
+                if unwinds { std::panic::resume_unwind(panic); }
+                Err("a retirement panicked")
+            })
+        }));
+        assert!(released.load(Ordering::Acquire), "the slabs' thread outlived the precompile");
+        assert_eq!(ended.ok(), if unwinds { None } else { Some(Err("a retirement panicked")) });
+        release.join().unwrap();
+        cold.end();
+    }
+
+    /// The declarations of the dependencies are settled beside the app's check, and have all asked
+    /// their queries before it starts here. The app's errors are still the check's, each time the
+    /// same: an overlap its item check meets, and a constant that does not evaluate.
+    #[test]
+    fn a_desktop_check_keeps_the_errors_of_the_app() {
+        isolated_test!(a_desktop_check_keeps_the_errors_of_the_app, cores = 4);
+        use relax_base::test_points;
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        test_points::begin();
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("dep.rs"), "#![no_std] pub trait Tr {} pub struct Held<const N: usize>; pub const LEN: usize = 3; impl Tr for Held<LEN> {}").unwrap();
+        let checked = |app: &str, settled_first: bool| {
+            std::fs::write(checkout.0.join("main.rs"), format!("#![no_std] {app} pub extern \"C\" fn main() -> u64 {{ 42 }}")).unwrap();
+            let (mut cold, writer) = prepare_chain(&checkout, Mode::On, Some(Default::default()), 0, true, &[("desktop_dep", "dep.rs"), ("desktop_app", "main.rs")]);
+            let app = cold.unit.prog.crates.len() as u32 - 1;
+            // Whichever goes first, the check has the errors.
+            let (first, then) = if settled_first { ("dependencies-settled", "desktop-check") } else { ("desktop-check", "dependencies-settled") };
+            let seen = test_points::seen(first);
+            let held = test_points::hold(then, None);
+            let (errors, settled) = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    held.wait();
+                    while test_points::seen(first) == seen { std::thread::yield_now(); }
+                    held.release();
+                });
+                // Off the owner, as a run: its workers ask the owner for constants.
+                crate::check::check_desktop(&mut cold.unit, &[app])
+            });
+            assert_eq!(settled.is_some(), errors.is_empty());
+            drop(writer);
+            cold.end();
+            errors
+        };
+        for (app, code) in [
+            ("pub struct S; impl desktop_dep::Tr for S {} impl desktop_dep::Tr for S {}", Some("E0119")),
+            ("pub const BAD: usize = [0usize; 1][desktop_dep::LEN]; pub static USES: [u8; BAD] = [0; BAD];", Some("E0080")),
+            ("pub struct S; impl desktop_dep::Tr for S {}", None),
+        ] {
+            let errors = checked(app, true);
+            match code {
+                Some(code) => assert!(errors.iter().any(|e| e.contains(code)), "{code}: {errors:?}"),
+                None => assert!(errors.is_empty(), "{errors:?}"),
+            }
+            for first in [false, true, false] { assert_eq!(checked(app, first), errors); }
+        }
+    }
+
+    /// The sources change while an image is published and its slabs are being linked: neither is
+    /// kept, and the publication waits for the slabs' thread.
+    #[test]
+    fn a_refused_publication_discards_the_slabs_linked_for_it() {
+        isolated_test!(a_refused_publication_discards_the_slabs_linked_for_it);
+        use relax_base::test_points;
+        if jit::cache_target::slab_tls().is_none() { return; }
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), "#![no_std] pub extern \"C\" fn main() -> u64 { 42 }").unwrap();
+        let (cold, image) = precompile_for_edit(&checkout, true);
+        let pool = cold.session.as_ref().unwrap();
+        test_points::begin();
+        let publishing = test_points::hold("slabs-linking", None);
+        let published = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                publishing.wait();
+                pool.publisher.note_source_mutation();
+                publishing.release();
+            });
+            pool.publish_desktop(image)
+        });
+        assert!(published.is_err(), "{published:?}");
+        assert_eq!(["slabs-thread", "slabs-thread-end", "slab-committed"].map(test_points::seen), [1, 1, 0]);
+        let root = crate::run::desktop_pool_root(&crate::dirs::workspace_dir(), false).unwrap();
+        let left: Vec<_> = std::fs::read_dir(root.join(crate::cache::pool_publish::slab_build::FOLDER)).into_iter().flatten()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".slab") || n.ends_with(".side") || n.starts_with("launch-") || n.starts_with(".tmp-")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        cold.end();
     }
 
     #[test]
@@ -3926,7 +4701,7 @@ mod tests {
             #[inline(never)] pub fn fmt() -> u64 { 2 }
             pub extern "C" fn main() -> u64 { slow() * panic_in_cleanup() + fmt() + fmt_fallback() }
         "#).unwrap();
-        let (cold, image) = precompile_for_edit(&checkout, streamed, &[]);
+        let (cold, image) = precompile_for_edit(&checkout, streamed);
         if streamed {
             assert!(image.functions.is_empty());
             let placed = image.checked.placed.as_ref().unwrap();
@@ -3936,8 +4711,7 @@ mod tests {
             assert_eq!(image.verdicts().filter(|v| v.as_ref().is_ok_and(|v| v.rank == TierRank::O1)).count(), 3);
         }
         cold.session.as_ref().unwrap().publish_desktop(image).unwrap();
-        let mut options = cold.unit.session.options.clone();
-        options.pgo = true;
+        let options = cold.unit.session.options.clone();
         let session = Arc::new(crate::Session { options, ..Default::default() });
         let find = || desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
         let boot = find();
@@ -3971,12 +4745,10 @@ mod tests {
         let (id, sym) = promote.unwrap();
         let up = &mut *warm.unit as *mut Unit;
         gate.request(jit::HydrateDemand::Host);
-        // SAFETY: this test pins the unit through synchronous attach and both builds.
+        // SAFETY: this test pins the unit through the synchronous attach and the build.
         let live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
-        assert!(unsafe { jit::counted_build(up, id, false) });
-        for _ in 0..64 { assert_eq!(warm.call(warm.main), 43); }
         assert!(unsafe { jit::compile_tier1(up, id) });
-        assert_eq!(warm.unit.pool_verdict(id).unwrap().rank, TierRank::O3Pgo);
+        assert_eq!(warm.unit.pool_verdict(id).unwrap().rank, TierRank::O3Baseline);
         assert_eq!(warm.call(warm.main), 43);
         let delta = call(Class::Program, || {
             warm.unit.flush_cache_records();
@@ -3988,7 +4760,77 @@ mod tests {
         let mut again = Run { unit: out.unit, main: out.main, session: None };
         assert_eq!(again.call(again.main), 43);
         let id = again.unit.hydrate.pool_bridge().unwrap().slot(sym).unwrap();
-        assert_eq!(again.unit.pool_verdict(id).unwrap().rank, TierRank::O3Pgo);
+        assert_eq!(again.unit.pool_verdict(id).unwrap().rank, TierRank::O3Baseline);
+    }
+
+    /// The samples of a run have a bounded function built in full; its entry takes the build at
+    /// once, and the next launch starts with it. A run that does not promote keeps the bounded one.
+    /// MakepadOS builds without a bound and never promotes.
+    #[cfg(not(feature = "makepados"))]
+    #[test]
+    fn a_sampled_hot_function_is_built_in_full_for_this_run_and_the_next() {
+        isolated_test!(a_sampled_hot_function_is_built_in_full_for_this_run_and_the_next);
+        use relax_pool_wire::TierRank;
+        crate::borrowck::lazy::disable_gandalf();
+        jit::stop_queue_workers(std::time::Duration::from_secs(1));
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        crate::dirs::set_workspace_dir(checkout.path().into());
+        std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.0.join("main.rs"), r#"#![no_std]
+            #[inline(always)] fn mix(x: u64, k: u64) -> u64 { x * k ^ x >> 7 }
+            pub fn step(x: u64) -> u64 { let y = mix(x, 3); let z = y * 5 ^ y >> 9; let w = z * 7 ^ z >> 11; let v = w * 9 ^ w >> 13; let t = v * 11 ^ v >> 15; t * 13 ^ t >> 17 }
+            #[inline(never)] pub fn hot(x: u64) -> u64 { step(x) ^ step(x + 1) }
+            #[cold] pub fn slow() -> u64 { 20 }
+            pub extern "C" fn main() -> u64 { hot(5) + slow() }
+        "#).unwrap();
+        let (cold, image) = precompile_for_edit(&checkout, true);
+        cold.session.as_ref().unwrap().publish_desktop(image).unwrap();
+        let options = cold.unit.session.options.clone();
+        let session = Arc::new(crate::Session { options, ..Default::default() });
+        let find = || desktop::Candidate::find(checkout.path(), "pool_desktop_run", &[], &session, false, None).unwrap().unwrap();
+        let named = |u: &Unit, name: &str| {
+            let bridge = u.hydrate.clone();
+            let bridge = bridge.pool_bridge().unwrap();
+            (0..bridge.slot_count() as u32).find(|&id| bridge.slot_binding(id).unwrap().name.ends_with(name)).unwrap()
+        };
+        let boot = find();
+        let out = boot.launch(&session).unwrap();
+        let mut warm = Run { unit: out.unit, main: out.main, session: None };
+        let want = warm.call(warm.main);
+        let id = named(&warm.unit, "::hot");
+        assert_eq!(warm.unit.pool_verdict(id).unwrap().rank, TierRank::O3Baseline);
+        assert!(named(&warm.unit, "::step") != id, "the bounded build calls step");
+        let gate = warm.unit.hydrate.clone();
+        let up = &mut *warm.unit as *mut Unit;
+        // SAFETY: this test pins the unit until the run ends.
+        unsafe { jit::set_runtime_unit(up); }
+        let sampled = |pc: u64| std::thread::scope(|s| s.spawn(move || jit::promote_at(pc)).join().unwrap());
+        let before = warm.unit.fns[id as usize].code;
+        sampled(before);
+        assert_eq!(warm.unit.fns[id as usize].code, before, "the front is not there yet");
+        assert!(gate.first_demand().is_some(), "the hot function asks for it");
+        // SAFETY: as above.
+        let live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+        sampled(before);
+        assert_ne!(warm.unit.fns[id as usize].code, before);
+        assert_eq!(warm.unit.pool_verdict(id).unwrap().rank, TierRank::O3Full);
+        assert_eq!(warm.unit.pool_verdict(warm.main).unwrap().rank, TierRank::O3Baseline, "nothing else is promoted");
+        assert_eq!(warm.call(warm.main), want, "main calls the new build through the entry");
+        let delta = call(Class::Program, || {
+            warm.unit.flush_cache_records();
+            live.finish_desktop(&warm.unit).unwrap()
+        });
+        assert_eq!(live.publish_desktop(delta).unwrap(), 1, "one function's build is stored");
+        assert_eq!(find().is_complete_o3().unwrap(), Some(4), "the next launch needs no precompile: slow stays cold on purpose");
+        // SAFETY: the sampling thread is joined.
+        unsafe { jit::clear_runtime_unit_for_test(up); }
+        warm.end();
+        let out = find().launch(&session).unwrap();
+        let mut again = Run { unit: out.unit, main: out.main, session: None };
+        assert_eq!(again.call(again.main), want);
+        let id = named(&again.unit, "::hot");
+        assert_eq!(again.unit.pool_verdict(id).unwrap().rank, TierRank::O3Full);
     }
 
     #[test]
@@ -4006,7 +4848,7 @@ mod tests {
             pub extern "C" fn main() -> u64 { leaf() }
         "#).unwrap();
         for partial in [true, false] {
-            let (cold, mut image) = precompile_for_edit(&checkout, false, &[]);
+            let (cold, mut image) = precompile_for_edit(&checkout, false);
             assert_eq!(image.functions.len(), 3);
             assert_eq!(image.recipe.cold.len(), 1);
             if partial {
@@ -4067,7 +4909,7 @@ mod tests {
         "#);
         std::fs::write(&path, &src).unwrap();
         let (cold, image) = if precompile {
-            precompile_for_edit(&checkout, !matches!(leaf, EditLeaf::Inlined { streamed: false }), &[])
+            precompile_for_edit(&checkout, !matches!(leaf, EditLeaf::Inlined { streamed: false }))
         } else {
             let mut cold = launch_with(&checkout, Mode::On, Some(Default::default()), 0);
             assert_eq!(cold.call(cold.main), 42);
@@ -4122,8 +4964,8 @@ mod tests {
         }
         let copied = if precompile {
             let counters = obs.snapshot().counters;
-            assert_eq!((counters.tier_stubs_emitted, counters.tier_promotions, counters.fns_compiled,
-                counters.frontend_requests, counters.genuine_misses), (0, 0, 0, 0, 0));
+            assert_eq!((counters.tier_promotions, counters.fns_compiled,
+                counters.frontend_requests, counters.genuine_misses), (0, 0, 0, 0));
             for (id, hit) in bridge.bodies() { assert_eq!(jit::slot_word(&warm.unit, id), hit.code); }
             let main = &bridge.installed(warm.main).unwrap().object;
             let (demand, _) = bridge.bodies().find(|&(id, _)| id != warm.main && id != callback).unwrap();
@@ -4139,7 +4981,7 @@ mod tests {
             for id in callers {
                 let hit = bridge.installed(id).unwrap();
                 assert_eq!(hit.object.verdict().rank, relax_pool_wire::TierRank::O3Baseline);
-                assert_no_inline_guards(hit);
+                assert_no_guarded_targets(hit);
                 if let Some(leaf) = leaf {
                     assert!(hit.object.links.inlined.contains(&leaf));
                     assert!(code.inlined_at(hit.code).unwrap().contains(&jit::Callee::from_slot(leaf)));
@@ -4147,14 +4989,18 @@ mod tests {
                     assert!(hit.object.links.inlined.is_empty());
                 }
                 assert!(hit.object.proof.reads().iter().any(|r| r.kind == ReadKind::InlineCopy
-                    && r.subject == Subject::InlineOnly(sym) && r.context == crate::cache::pool_cert::inline_context(false)
+                    && r.subject == Subject::InlineOnly(sym) && r.context == crate::cache::pool_cert::inline_context()
                     && matches!(r.fact, Fact::Digest(_))), "{:?}", hit.object.proof);
             }
             Some((leaf, callers))
         } else { None };
         if pinned {
-            boot.pin_sources_parallel();
-            assert_eq!(boot.pinned_sources(), 1);
+            boot.pin_sources(Some(std::path::Path::new("elsewhere")));
+            assert_eq!(boot.pinned_sources(), 0);
+            for under in [std::path::Path::new(&path).parent(), None] {
+                boot.pin_sources(under);
+                assert_eq!(boot.pinned_sources(), 1);
+            }
         }
         let boot = Arc::new(boot);
         let up = &mut *warm.unit as *mut Unit;
@@ -4183,7 +5029,7 @@ mod tests {
         drop(file);
         if !pinned {
             // The saved text is not the generation's: no snapshot is taken of it.
-            boot.pin_sources_parallel();
+            boot.pin_sources(None);
             assert_eq!(boot.pinned_sources(), 0);
         }
         let dirty: Vec<_> = (0..boot.files.len()).filter(|&i| !boot.files[i].current()).collect();
@@ -4237,7 +5083,6 @@ mod tests {
         if let Some((Some(leaf), callers)) = copied {
             let hosts = warm.unit.copies_of(leaf);
             for id in callers { assert!(hosts.contains(&id), "missing reverse link from {leaf} to {id}"); }
-            assert!(warm.unit.copy_hosts_of(leaf).is_empty());
         }
         let patch = apply(&mut warm);
         assert_eq!(patch.rung, reload::Rung::Patch, "{:?}", patch.lines);
@@ -4330,9 +5175,9 @@ mod tests {
         });
         recorder.publish_desktop(image).unwrap();
         drop(cold);
-        // --ahead and RELAX_AHEAD_O3 change the scheduling of optimized code, not the seal.
+        // --ahead changes the scheduling of optimized code, not the seal.
         let mut runtime = session.runtime.clone();
-        runtime.ahead_o3 = true;
+        runtime.ahead = crate::options::AheadLevel::AotMax;
         let ahead = Arc::new(crate::Session { options: session.options.clone(), runtime });
         let preflight = || crate::run::pool_preflight(&session, checkout.path(), app, &[]);
         let launch = |flags: &[String]| crate::run::boot_candidate(&ahead, checkout.path(), app, flags).unwrap();
@@ -4365,7 +5210,7 @@ mod tests {
         eprint!("{}", obs.snapshot().format("candidate-handoff"));
         assert_eq!(boot.pinned_sources(), 0);
         let stamps = || boot.files.iter().map(|f| (f.path.clone(), f.stamp)).collect::<Vec<_>>();
-        assert!(boot.files.iter().any(|f| f.source && f.stamp.is_some()));
+        assert!(boot.files.iter().any(|f| f.role == crate::codedb::probe::FileRole::Source && f.stamp.is_some()));
         let watch = PoolWatch::arm_with_stamps(stamps()).unwrap();
         boot.recheck().expect("nothing changed since the probe");
         let previous = crate::dirs::set_target_anchors_override(Some(Anchors::of(&[("ws", "/other")], "/std")));
@@ -4454,7 +5299,7 @@ mod tests {
             pub extern "C" fn main() -> u64 { first() ^ second() ^ unsafe { OWN } }
         "#).unwrap();
         let (cold, mut image) = if precompiled {
-            precompile_for_edit(&checkout, false, &[])
+            precompile_for_edit(&checkout, false)
         } else {
             let mut cold = launch_with(&checkout, Mode::On, Some(Default::default()), 0);
             assert_eq!(cold.call(cold.main), 42 ^ 17);
@@ -4478,6 +5323,7 @@ mod tests {
         image.functions.retain(|f| f.sym != missing && !(cycle && f.sym == linked));
         assert_eq!(recorder.publish_desktop(image).unwrap(), if cycle { 1 } else { 2 });
         // G-ALLOWLIST: each phase leaves only PoolV2 and CodeDB files and counts no legacy store use.
+        recorder.publisher.finish_slabs();
         let allowlisted = |phase: &str| {
             let outside = persisted_outside_allowlist(&checkout.0, &["Cargo.toml", "main.rs"]);
             assert!(outside.is_empty(), "{phase}: persisted outside PoolV2 and CodeDB: {outside:?}");
@@ -4578,7 +5424,7 @@ mod tests {
         }
         let save = matches!(case, MissCase::Save);
         let path = checkout.0.join("main.rs");
-        if save { boot.pin_sources_parallel(); }
+        if save { boot.pin_sources(None); }
         let addr = up as usize;
         let writer = Arc::new(std::sync::OnceLock::new());
         let (worker, sink, sess) = (Arc::downgrade(&gate), writer.clone(), session.clone());
@@ -4591,11 +5437,7 @@ mod tests {
             // SAFETY: this test runs the restore synchronously on the demanding
             // thread. The boxed Unit stays pinned throughout the lazy call.
             match unsafe { boot.hydrate(&sess, addr as *mut Unit, &gate) } {
-                Ok(live) => {
-                    assert_eq!(jit::jit_obs().snapshot().counters.tier_stubs_emitted, 0,
-                        "an early restore must leave promotion counters to settle");
-                    assert!(sink.set(live).is_ok());
-                }
+                Ok(live) => assert!(sink.set(live).is_ok()),
                 Err(e) => gate.mark_failed(e),
             }
         }));
@@ -4632,10 +5474,6 @@ mod tests {
         }
         let live = writer.get().unwrap();
         if promote {
-            // Use the real counted and measured builds with deterministic worker admission.
-            // SAFETY: the Unit stays pinned with no background workers in this isolated test.
-            assert!(unsafe { jit::counted_build(up, hit, false) });
-            for _ in 0..64 { assert_eq!(warm.call(hit), other); }
             call(Class::Program, || warm.unit.flush_cache_records());
             let version = warm.unit.fns[hit as usize].version;
             let builds = live.builds.load(Ordering::Acquire);
@@ -4649,9 +5487,9 @@ mod tests {
             assert_eq!(obs.snapshot().counters.tier_promotions, 0);
             assert_eq!(warm.call(hit), other);
             let refused = call(Class::Program, || warm.unit.cache.as_ref().unwrap().stats.unencodable);
-            // SAFETY: the same live Unit owns this measured profile.
+            // SAFETY: the Unit stays pinned with no background workers in this isolated test.
             assert!(unsafe { jit::compile_tier1(up, hit) });
-            assert_eq!(warm.unit.pool_verdict(hit).unwrap().rank, TierRank::O3Pgo);
+            assert_eq!(warm.unit.pool_verdict(hit).unwrap().rank, TierRank::O3Baseline);
             assert_eq!(warm.call(warm.main), 42 ^ 17);
             assert_eq!(obs.snapshot().counters.tier_promotions, 1);
             call(Class::Program, || {
@@ -4671,10 +5509,12 @@ mod tests {
         assert_eq!(upgrade.checked.global, global);
         if precompiled { live.publisher.check_precompile_upgrade(live.request(), &mut upgrade); }
         if promote {
-            assert!(captured.contains(&(linked, bridge.binding(linked).unwrap().family, TierRank::O3Pgo)));
+            assert!(captured.contains(&(linked, bridge.binding(linked).unwrap().family, TierRank::O3Baseline)));
             let body = upgrade.functions.iter().find(|f| f.sym == linked).unwrap();
             let mut record = body.record().unwrap();
-            assert_eq!(record.verdict.profile_gen, 1);
+            assert_eq!(record.verdict.profile_gen, 0);
+            assert!(body.certificate().unwrap().matches_profile(&record));
+            record.verdict.profile_present = true;
             record.verdict.profile_gen += 1;
             assert!(!body.certificate().unwrap().matches_profile(&record));
             let mut stale = AppFactEnv::new(&upgrade.recipe.seal, upgrade.abi).unwrap();
@@ -4704,11 +5544,10 @@ mod tests {
         assert_eq!(latest.precompile_global(None).unwrap(), global);
         let installed = |sym| bridge.installed(bridge.slot(sym).unwrap()).unwrap().object.verdict().rank;
         assert_eq!(installed(missing), TierRank::O1);
-        assert_eq!(installed(linked), if promote { TierRank::O3Pgo } else { initial_rank });
+        assert_eq!(installed(linked), if promote { TierRank::O3Baseline } else { initial_rank });
         if promote {
             let winner = &bridge.installed(bridge.slot(linked).unwrap()).unwrap().object;
-            assert_eq!(winner.verdict().profile_gen, 1);
-            assert!(winner.proof.reads().iter().any(|r| r.kind == ReadKind::Profile && r.subject == Subject::SelfRef));
+            assert_eq!(winner.verdict().profile_gen, 0);
         }
         let rehit = obs.snapshot();
         eprint!("{}", rehit.format("codedb-rehit"));
@@ -5255,11 +6094,13 @@ mod tests {
         assert_eq!(cold.call(cold.main), 42);
         let up = &mut *cold.unit as *mut Unit;
         // SAFETY: the test pins this unit through speculative first-code preparation.
-        assert!(unsafe { jit::ahead_o3_until_held(up) } > 0);
-        let (id, image) = call(Class::Program, || {
+        let id = call(Class::Program, || {
+            let d = crate::cache::tests::snapshot_def(&cold.unit, 0, "alternative");
+            cold.unit.fn_id(FnKey::Inst(d, Vec::new()))
+        });
+        unsafe { jit::stage_first_code(up, id) };
+        let image = call(Class::Program, || {
             let u = &mut cold.unit;
-            let d = crate::cache::tests::snapshot_def(u, 0, "alternative");
-            let id = u.fn_id(FnKey::Inst(d, Vec::new()));
             let held = u.fns[id as usize].meta().spec.as_ref().unwrap().held.as_ref().unwrap().clone();
             let mut work = crate::cache::pool_record::DesktopCalls::default();
             let end = u.start_order.len();
@@ -5276,7 +6117,7 @@ mod tests {
             assert!(Arc::ptr_eq(&held, f.meta().spec.as_ref().unwrap().held.as_ref().unwrap()));
             u.flush_cache_records();
             jit::ORDER_PRESENT_LEN.store(u.start_order.len(), Ordering::Release);
-            (id, producer.finish_desktop(u).unwrap())
+            producer.finish_desktop(u).unwrap()
         });
         assert_eq!(image.recipe.cold.len(), 1);
         let family = image.bindings[image.recipe.cold[0] as usize].fn_code_key;
@@ -5332,17 +6173,19 @@ mod tests {
         assert_eq!(cold.call(cold.main), 42);
         let up = &mut *cold.unit as *mut Unit;
         // SAFETY: the test pins this unit through speculative first-code preparation.
-        assert!(unsafe { jit::ahead_o3_until_held(up) } > 0);
-        let (id, first) = call(Class::Program, || {
+        let id = call(Class::Program, || {
+            let d = crate::cache::tests::snapshot_def(&cold.unit, 0, "cleanup");
+            cold.unit.fn_id(FnKey::Inst(d, Vec::new()))
+        });
+        unsafe { jit::stage_first_code(up, id) };
+        let first = call(Class::Program, || {
             let u = &mut cold.unit;
-            let d = crate::cache::tests::snapshot_def(u, 0, "cleanup");
-            let id = u.fn_id(FnKey::Inst(d, Vec::new()));
             let spec = u.fns[id as usize].meta_mut().spec.as_mut().unwrap();
             // The first speculative build ran with an unresolved input.
             Arc::get_mut(spec.held.as_mut().unwrap()).unwrap().pending.push(cold.main);
             u.flush_cache_records();
             jit::ORDER_PRESENT_LEN.store(u.start_order.len(), Ordering::Release);
-            (id, producer.finish_desktop(u).unwrap())
+            producer.finish_desktop(u).unwrap()
         });
         assert_eq!(producer.publish_desktop(first).unwrap(), 2);
         if invoke {
@@ -5409,7 +6252,7 @@ mod tests {
         }));
         assert_eq!(run.call(enter), 42);
         // SAFETY: the same pinned unit owns the speculative build and its inputs.
-        assert!(unsafe { jit::ahead_o3_until_held(up) } > 0);
+        unsafe { jit::stage_first_code(up, late) };
         call(Class::Program, || {
             let spec = run.unit.fns[late as usize].meta_mut().spec.as_mut().unwrap();
             Arc::get_mut(spec.held.as_mut().unwrap()).unwrap().pending.push(enter);
@@ -5494,11 +6337,11 @@ mod tests {
             unsafe {
                 jit::rebuild_rir_for_inspect(u, helper).unwrap();
                 for (id, dep) in [(helper, leaf), (leaf, value)] {
-                    Arc::make_mut(u.fns[id as usize].meta_mut().rir.as_mut().unwrap()).pending.push(dep);
+                    Arc::make_mut(u.fns[id as usize].meta_mut().rir.as_mut().unwrap()).aux_mut().pending.push(dep);
                 }
                 jit::rebuild_rir_for_inspect(u, root).unwrap();
             }
-            assert!(jit::inline_body(&u.fns[root as usize]).unwrap().pending.contains(&helper));
+            assert!(jit::inline_body(&u.fns[root as usize]).unwrap().aux().pending.contains(&helper));
             ids
         });
         assert_eq!(cold.call(root), 73);
@@ -5516,13 +6359,13 @@ mod tests {
             recorder.recover_calls(u, [root].into_iter(), false, None);
             assert!(!recorder.has_pending(), "an active input cannot be replaced");
             u.fns[leaf as usize].set_building(false);
-            Arc::make_mut(u.fns[leaf as usize].meta_mut().rir.as_mut().unwrap()).pending[0] = helper;
+            Arc::make_mut(u.fns[leaf as usize].meta_mut().rir.as_mut().unwrap()).aux_mut().pending[0] = helper;
             recorder.recover_calls(u, [root].into_iter(), false, None);
             assert!(!recorder.has_pending(), "a pending cycle cannot prove itself");
-            Arc::make_mut(u.fns[leaf as usize].meta_mut().rir.as_mut().unwrap()).pending[0] = value;
+            Arc::make_mut(u.fns[leaf as usize].meta_mut().rir.as_mut().unwrap()).aux_mut().pending[0] = value;
             recorder.recover_calls(u, [root].into_iter(), false, None);
             for id in [root, helper, leaf] {
-                assert!(jit::inline_body(&u.fns[id as usize]).unwrap().pending.is_empty());
+                assert!(jit::inline_body(&u.fns[id as usize]).unwrap().aux().pending.is_empty());
             }
             assert_eq!(dispatch(u), before);
             producer.finish_desktop(u).unwrap()
@@ -5556,8 +6399,9 @@ mod tests {
         let producer = cold.session.clone().unwrap();
         let session = cold.unit.session.clone();
         assert_eq!(cold.call(cold.main), 42);
+        let notify = producer.recording.get().unwrap().image().unwrap().resident.callbacks[0];
         // SAFETY: the test pins this unit through speculative first-code preparation.
-        assert!(unsafe { jit::ahead_o3_until_held(&mut *cold.unit) } > 0);
+        unsafe { jit::stage_first_code(&mut *cold.unit, notify) };
         let image = call(Class::Program, || {
             let u = &mut cold.unit;
             let id = producer.recording.get().unwrap().image().unwrap().resident.callbacks[0];
@@ -5613,10 +6457,7 @@ mod tests {
         assert!(producer.state().recorded.is_some());
         let up = &mut *cold.unit as *mut Unit;
         for id in ids {
-            // SAFETY: this test pins the running Unit for both compiler passes.
-            assert!(unsafe { jit::counted_build(up, id, false) });
-            for _ in 0..64 { assert_eq!(cold.call(cold.main), 42); }
-            // SAFETY: the live Unit above still owns the counters.
+            // SAFETY: this test pins the running Unit through the build.
             assert!(unsafe { jit::compile_tier1(up, id) });
         }
         let guard = cold.snapshot().unwrap();
@@ -5632,10 +6473,7 @@ mod tests {
             let d = crate::cache::tests::snapshot_def(&cold.unit, 0, "other");
             cold.unit.fn_id(FnKey::Inst(d, Vec::new()))
         });
-        // SAFETY: the same pinned Unit still owns the other slot and its counters.
-        assert!(unsafe { jit::counted_build(up, other, false) });
-        for _ in 0..64 { assert_eq!(cold.call(cold.main), 42); }
-        // SAFETY: the executable and counters are live until the cold run drops.
+        // SAFETY: the same pinned Unit still owns the other slot.
         assert!(unsafe { jit::compile_tier1(up, other) });
         let guard = cold.snapshot().unwrap();
         let delta = call(Class::Program, || producer.finish_desktop(&cold.unit)).unwrap();
@@ -5655,7 +6493,7 @@ mod tests {
         assert!(candidate(u32::MAX).is_none());
         for sym in promoted {
             let slot = bridge.slot(sym).unwrap();
-            assert_eq!(warm.unit.pool_verdict(slot).unwrap().rank, TierRank::O3Pgo);
+            assert_eq!(warm.unit.pool_verdict(slot).unwrap().rank, TierRank::O3Baseline);
             let obj = &bridge.installed(slot).unwrap().object;
             let record = obj.proof.record();
             let entry = obj.entry().unwrap();
@@ -5689,10 +6527,7 @@ mod tests {
         let frozen = call(Class::Program, || producer.prepare_desktop(&cold.unit)).unwrap();
         let earlier = call(Class::Program, || producer.finish_desktop(&cold.unit)).unwrap();
         let up = &mut *cold.unit as *mut Unit;
-        // SAFETY: this test pins the boxed Unit through both compiler passes.
-        assert!(unsafe { jit::counted_build(up, cold.main, false) });
-        for _ in 0..64 { assert_eq!(cold.call(cold.main), 42); }
-        // SAFETY: the same Unit owns these counts.
+        // SAFETY: this test pins the boxed Unit through the build.
         assert!(unsafe { jit::compile_tier1(up, cold.main) });
         call(Class::Program, || cold.unit.flush_cache_records());
         assert!(cold.snapshot().is_none());
@@ -5718,7 +6553,7 @@ mod tests {
         });
         assert_eq!(attempts, 2);
         let delta = call(Class::Program, || producer.finish_desktop(&cold.unit)).unwrap();
-        assert_eq!(delta.functions[0].stamped().unwrap().body.verdict.rank, TierRank::O3Pgo);
+        assert_eq!(delta.functions[0].stamped().unwrap().body.verdict.rank, TierRank::O3Baseline);
         let recorder = &producer.recording.get().unwrap().image().unwrap().resident.recorder;
         let refused = delta.functions[0].record().unwrap().object_id;
         assert_ne!(refused, delta.functions[0].object_id);
@@ -5741,9 +6576,9 @@ mod tests {
         let out = boot.launch(&session).unwrap();
         let mut warm = Run { unit: out.unit, main: out.main, session: None };
         assert_eq!(warm.call(warm.main), 42);
-        assert_eq!(warm.unit.pool_verdict(warm.main).unwrap().rank, TierRank::O3Pgo);
+        assert_eq!(warm.unit.pool_verdict(warm.main).unwrap().rank, TierRank::O3Baseline);
         let counts = jit::jit_obs().snapshot().counters;
-        assert_eq!((counts.mapped_o3_pgo, counts.linked_o3_pgo), (1, 1));
+        assert_eq!((counts.mapped_o3_baseline, counts.linked_o3_baseline), (1, 1));
         assert_eq!(counts.fns_compiled, 0);
     }
 
@@ -5800,12 +6635,6 @@ mod tests {
         exercise_late_call(LateCall::Alternate, false);
     }
 
-    #[test]
-    fn embedded_pool_fast_launch_with_a_parked_profile() {
-        isolated_test!(embedded_pool_fast_launch_with_a_parked_profile);
-        exercise_late_call(LateCall::Parked, false);
-    }
-
     // The target image uses the Linux thread-pointer ABI.
     #[cfg(target_os = "linux")]
     #[test]
@@ -5827,16 +6656,25 @@ mod tests {
         exercise_late_call(LateCall::Tls, true);
     }
 
+    /// The late function makes a trait object inside a constant. Its table is the launch image's,
+    /// which names only `main` as a maker.
+    #[test]
+    fn embedded_pool_late_call_joins_the_makers_of_a_baked_vtable() {
+        isolated_test!(embedded_pool_late_call_joins_the_makers_of_a_baked_vtable);
+        exercise_late_call(LateCall::Vtable, true);
+    }
+
     enum LateCall {
         Data,
         Alternate,
-        Parked,
+        Vtable,
         #[cfg(target_os = "linux")]
         Tls,
     }
 
     fn exercise_late_call(case: LateCall, release: bool) {
         let alternate = matches!(case, LateCall::Alternate);
+        let vtable = matches!(case, LateCall::Vtable);
         let late_name = if alternate { "delayed" } else { "later" };
         let tls = match case {
             #[cfg(target_os = "linux")]
@@ -5867,6 +6705,33 @@ mod tests {
                 unsafe { LATE ^ SECOND ^ FIRST ^ (*(TEXT as *const [u8; 3] as *const u8) as u64 + 8) }
             }
             "#
+        } else if vtable {
+            concat!("#![no_std]", unsizing_lang_items!(), r#"
+            static mut TEXT: &[u8; 3] = b"ABC";
+            static mut PRIVATE: &mut &mut u8 = &mut &mut 7;
+            static mut HELD: usize = 0;
+            static mut SEEN: [usize; 2] = [0; 2];
+            pub trait Handler { fn answer(&self) -> u64; }
+            pub struct Value(pub u64);
+            impl Handler for Value { fn answer(&self) -> u64 { self.0 } }
+            pub struct Held { pub handler: &'static dyn Handler }
+            pub extern "C" fn main() -> u64 {
+                unsafe {
+                    let seen: &dyn Handler = &Value(5);
+                    SEEN = *(&seen as *const &dyn Handler as *const [usize; 2]);
+                    HELD = 1;
+                    **PRIVATE = 8;
+                    *(TEXT as *const [u8; 3] as *const u8) as u64 - 23
+                }
+            }
+            pub extern "C" fn early() -> u64 { 17 }
+            pub fn types(_: &Value, _: &'static dyn Handler) {}
+            pub extern "C" fn later() -> u64 {
+                let held: &'static Held = &Held { handler: &Value(25) };
+                unsafe { HELD = held as *const Held as usize; }
+                73
+            }
+            "#)
         } else {
             // No image reaches `strlen`, yet its export keys every family.
             r#"#![no_std]
@@ -5893,13 +6758,18 @@ mod tests {
             }
             "#
         };
-        // A parked profile needs the opt-in counted window.
-        let mut graph = target.test_graph_with(&checkout.0, program, |o| o.pgo = matches!(case, LateCall::Parked));
+        let mut graph = target.test_graph(&checkout.0, program);
         let session = graph.unit.session.clone();
         let keys = TargetKeyOverride::for_prewarm(&session, target, 11, 12).unwrap();
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         if release { seal.key.profile_digest = crate::cache::pool_publish::release_profile(); }
+        // Only a live receiver takes the image's vtables for its own (as `lease_session` makes it).
+        let session = if vtable {
+            let mut live = crate::Session { options: session.options.clone(), runtime: session.runtime.clone() };
+            live.options.live = true;
+            Arc::new(live)
+        } else { session };
         let dispatch_abi = codegen_id::pool_abi().0;
         assert_ne!(seal.abi, dispatch_abi);
         let root = checkout.0.join("code");
@@ -5974,7 +6844,7 @@ mod tests {
             reach: ClosedReach::default(), cancel: Arc::default() };
         let link = |source| PoolLinkRequest { session: &session, seal, source,
             current: Arc::new(RwLock::new(source)), dispatch_abi, routes_allocator: false,
-            host: &host, facts: &*facts, callbacks: &[], workers: 2, cancel: &NeverCancel };
+            host: &host, facts: &*facts, callbacks: &[], workers: 2, cancel: &NeverCancel, slabs: None };
         let prior_launch = |paged| {
             let pin = PoolGenerationLease::pin(prior.clone()).unwrap().unwrap();
             let entries = pin.desktop_pages(seal.key.app_id_digest).unwrap();
@@ -6022,7 +6892,7 @@ mod tests {
                 assert_eq!(verdict.rank, rank);
                 let main = Binding { symbol: row.sym, identity_off: 0, identity_len: 0, fn_code_key: row.family, mode: verdict.mode,
                     selected: Some(Selection { cert_digest: row.cert_digest, object_id: row.object_id }) };
-                let find = |name| (0..page.head.total_syms()).find(|&id| page.name(&page.row(id).unwrap()).unwrap().ends_with(name));
+                let find = |name| (0..page.total_syms()).find(|&id| page.name(&page.row(id).unwrap()).unwrap().ends_with(name));
                 (main, find("early").unwrap(), find(late_name))
             } else {
                 let page = MappedAppPage::open(&pin, &entries[0], &NeverCancel).unwrap();
@@ -6089,7 +6959,7 @@ mod tests {
             }
             let snap = obs.snapshot();
             let counts = snap.counters;
-            assert_eq!((counts.frontend_starts, counts.genuine_misses, counts.fns_compiled, counts.tier_stubs_emitted), (0, 0, 0, 0));
+            assert_eq!((counts.frontend_starts, counts.genuine_misses, counts.fns_compiled), (0, 0, 0));
             assert_eq!(snap.timing_ms(jit::ObsTiming::Hydrate), 0.0);
             eprintln!("generation {generation} linked in {:.3} ms, activated in {:.3} ms",
                 snap.timing_ms(jit::ObsTiming::Link), snap.timing_ms(jit::ObsTiming::Activate));
@@ -6097,23 +6967,53 @@ mod tests {
         };
         let (mut warm, main) = launch(1, TierRank::O1);
         jit::relax_first_present();
-        let gate = warm.unit.hydrate.clone();
-        gate.request(jit::HydrateDemand::Host);
-        let mut prog = Program::new(&session);
-        prog.load_crate("pool_graph", checkout.0.join("graph.rs").to_str().unwrap(), 2021,
-            crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
-        let mut tcx = crate::tcx::Tcx::new();
-        tcx.collect(&prog);
-        let ids = front_ids_for_program(&gate, &prog, Anchors::current(&crate::std_dir())).unwrap();
-        let stage = Unit::stage_pool_front(&gate, prog, tcx, 0, vec![], ids).unwrap();
-        let mut cache = Cache::open_pool_only(&stage).unwrap();
-        let recorder = cache.resume_embedded(&stage, target, &[]).unwrap();
+        let attach = |u: &mut Unit| {
+            let gate = u.hydrate.clone();
+            gate.request(jit::HydrateDemand::Host);
+            let mut prog = Program::new(&session);
+            prog.load_crate("pool_graph", checkout.0.join("graph.rs").to_str().unwrap(), 2021,
+                crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+            let mut tcx = crate::tcx::Tcx::new();
+            tcx.collect(&prog);
+            let ids = front_ids_for_program(&gate, &prog, Anchors::current(&crate::std_dir())).unwrap();
+            let stage = Unit::stage_pool_front(&gate, prog, tcx, 0, vec![], ids).unwrap();
+            let mut cache = Cache::open_pool_only(&stage).unwrap();
+            let recorder = cache.resume_embedded(&stage, target, &[]).unwrap();
+            // SAFETY: one hydrator, with the live unit pinned across all owner turns.
+            unsafe { Unit::attach_pool_front_with_cache(u, stage, Some(cache), |_| {}).unwrap(); }
+            recorder
+        };
+        let recorder = attach(&mut warm.unit);
         let up = &mut *warm.unit as *mut Unit;
-        // SAFETY: one hydrator, with the live unit pinned across all owner turns.
-        unsafe { Unit::attach_pool_front_with_cache(up, stage, Some(cache), |_| {}).unwrap(); }
-        assert_eq!(obs.snapshot().counters.tier_stubs_emitted, 0);
+        // Both makers of the one table, each bound as an edit binds it.
+        let check_makers = |mut run: Run| {
+            if vtable {
+                let _recorder = attach(&mut run.unit);
+                let makers: Vec<_> = run.unit.vtable_makers.lock().unwrap().values().cloned().collect();
+                let [makers] = &makers[..] else { panic!("one table: {makers:?}") };
+                let mut names: Vec<_> = makers.iter().map(|&id| run.unit.fns[id as usize].name().rsplit("::").next().unwrap().to_string()).collect();
+                names.sort_unstable();
+                assert_eq!(names, ["later", "main"]);
+                for &id in makers {
+                    call(Class::Program, || crate::reload::bind_installed(&mut run.unit, id)).unwrap();
+                }
+            }
+            run.end();
+        };
         let late = call(Class::Program, || {
             let d = crate::cache::tests::snapshot_def(&warm.unit, 0, late_name);
+            if vtable {
+                // A lowering makes a table of its own. Have this one name the image's.
+                let u = &warm.unit;
+                let sig = u.tcx.fn_sig(&u.prog, crate::cache::tests::snapshot_def(u, 0, "types")).unwrap();
+                let [src, dy] = [0, 1].map(|i| {
+                    let crate::types::TyKind::Ref(_, t, _) = *u.tcx.tys.kind(sig.params(&u.tcx.tys)[i]) else { panic!("no reference") };
+                    u.tcx.tys.erase_regions(t)
+                });
+                let bridge = u.hydrate.pool_bridge().unwrap();
+                let at = bridge.boot.storage.images.as_ref().unwrap().images().find(|(_, _, image)| u.syms.is_vtable(image.address)).unwrap().2.address;
+                assert_eq!(u.vtables.insert_first((src, dy), at), at);
+            }
             warm.unit.fn_id(FnKey::Inst(d, vec![]))
         });
         // SAFETY: the same resident stays pinned through both calls.
@@ -6187,7 +7087,9 @@ mod tests {
                     assert_eq!(unchanged.selector(), cold_pin.selector());
                     delta.bindings.pop();
                 } else if release {
-                    assert!(delta.data.is_empty());
+                    // (the constant that holds the trait object, and the value behind that)
+                    assert_eq!(delta.data.len(), if vtable { 2 } else { 0 });
+                    assert_eq!(delta.checked.makers.values().map(Vec::len).collect::<Vec<_>>(), if vtable { vec![1] } else { vec![] });
                     assert_eq!(delta.checked.baked.len(), 2);
                 } else {
                     assert_eq!(delta.data.len(), initial.len());
@@ -6221,7 +7123,7 @@ mod tests {
             if expected == 2 {
                 let pages = cold_pin.desktop_pages(seal.key.app_id_digest).unwrap();
                 let page = (!release).then(|| MappedAppPage::open(&cold_pin, &pages[0], &NeverCancel).unwrap());
-                jit::set_o3_baseline_probes(|| false, || 0);
+                jit::set_upgrade_probes(|| false, || 0);
                 if let Some(page) = &page {
                     assert!(matches!(page.open_cold_index(&NeverCancel),
                         Err(crate::cache::pool_pack::PoolOpError::Pool(relax_pool_wire::PoolError::NoSpace))));
@@ -6232,7 +7134,7 @@ mod tests {
                 assert!(recorder.has_pending());
                 let unchanged = PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
                 assert_eq!(unchanged.selector(), cold_pin.selector());
-                jit::set_o3_baseline_probes(|| false, || u64::MAX);
+                jit::set_upgrade_probes(|| false, || u64::MAX);
                 if let Some(page) = page {
                     let index = page.open_cold_index(&NeverCancel).unwrap();
                     assert_eq!(index.recipe(&index.app(seal.key).unwrap()).unwrap().seal, seal);
@@ -6252,36 +7154,19 @@ mod tests {
             assert_eq!(recorder.with_selection(&pin, &seal, |_, app| app.recipe.seal), Some(seal));
         };
         publish(2);
-        launch(2, TierRank::O1).0.end();
-        jit::set_o3_baseline_config(jit::O3BaselineConfig {
-            enabled: true, min_o1_code_len: 1, min_free_ram_bytes: 0, ..Default::default()
-        });
+        check_makers(launch(2, TierRank::O1).0);
+        jit::set_upgrade_limits(jit::UpgradeLimits { min_free_ram_bytes: 0, ..Default::default() });
         // SAFETY: all workers join before this test clears the runtime pointer.
         unsafe {
             jit::set_runtime_unit(up);
             let roots = recorder.prewarm_slots(up, &[main], &|| Ok(false)).unwrap();
             assert_eq!(roots, [warm.main]);
-            let armed = obs.snapshot().counters.tier_stubs_emitted;
-            assert_eq!(armed, 1);
-            Unit::arm_restored_pool_counters(up);
-            assert_eq!(obs.snapshot().counters.tier_stubs_emitted, armed + 1);
-            Unit::arm_restored_pool_counters(up);
-            assert_eq!(obs.snapshot().counters.tier_stubs_emitted, armed + 1);
-            let parked = matches!(case, LateCall::Parked).then(|| {
-                jit::o3_baseline::tests::park_counted(up, warm.main);
-                jit::slot_word(&*up, warm.main)
-            });
             // A full front may compile a first call even when the pinned
             // page already has a body. Its upgrade belongs in the tier turn.
             if alternate { (&*up).fns[warm.main as usize].set_first_by_call(true, Ordering::Release); }
             let report = jit::prewarm_selected_o3(up, roots, 1, &|| Ok(false)).unwrap();
             assert_eq!(report.visited, 1);
             assert_eq!(report.compiled_o3, 1, "{report:?}");
-            if let Some(word) = parked {
-                assert_eq!(jit::slot_word(&*up, warm.main), word);
-                assert!(!(&*up).fns[warm.main as usize].is_o3_baseline(Ordering::Acquire));
-                assert!(jit::tier_parked(jit::wall_ns()).iter().any(|e| e.0 == warm.main));
-            }
             jit::clear_runtime_unit_for_test(up);
         }
         if alternate {
@@ -6303,8 +7188,9 @@ mod tests {
         assert!(recorder.with_selection(&pin, &seal, |_, _| ()).is_none());
         drop(pin);
         warm.end();
-        launch(3, TierRank::O3Baseline).0.end();
+        let last = launch(3, TierRank::O3Baseline).0;
         let counts = obs.snapshot().counters;
+        check_makers(last);
         assert!(counts.mapped_o3_baseline > 0 && counts.linked_o3_baseline > 0);
         codegen_id::set_target_key_override(old);
         PoolBackendMode::select_for_tests(PoolBackendMode::LegacyV1);
@@ -6368,9 +7254,7 @@ mod tests {
         let promote = |key: relax_pool_wire::Digest32, verdict: relax_pool_wire::TierVerdict| key == before.fn_code_key && verdict.rank == TierRank::O3Baseline;
         // SAFETY: the isolated test pins the running Unit throughout each drain.
         assert_eq!(unsafe { recorder.prewarm_ready(up, 1, &promote) }, Ok(0));
-        jit::set_o3_baseline_config(jit::O3BaselineConfig {
-            enabled: true, min_o1_code_len: 1, min_free_ram_bytes: 0, ..Default::default()
-        });
+        jit::set_upgrade_limits(jit::UpgradeLimits { min_free_ram_bytes: 0, ..Default::default() });
         // SAFETY: the walk joins before the test releases the runtime pointer.
         let (report, _) = unsafe { jit::try_precompile_o3_parallel(up, &roots, 1, &|| Ok(false), &|_| {}) }.unwrap();
         assert_eq!(report.compiled_o3, 1, "{report:?}");
@@ -6589,6 +7473,53 @@ mod tests {
             assert_eq!(run.call(seven), 7);
             assert_eq!(run.main(), (3, if linked { vec![] } else { vec!["main".into(), "seven".into()] }));
             assert_eq!(run.store(), (!linked).then_some(2));
+            run.end();
+        }
+        PoolBackendMode::select_for_tests(PoolBackendMode::LegacyV1);
+    }
+
+    /// A trusted module is built as it loads, before its first call, and the next run links that build.
+    #[test]
+    fn a_trusted_module_loads_as_final_code() {
+        isolated_test!(a_trusted_module_loads_as_final_code);
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let checkout = Checkout::new();
+        std::fs::write(checkout.0.join("main.rs"), "#![no_std]\npub fn main() -> u64 { 3 }").unwrap();
+        let added = checkout.0.join("added.rs");
+        std::fs::write(&added, "#![no_std]\n#[inline(never)] fn six() -> u64 { 6 }\npub fn seven() -> u64 { six() + 1 }").unwrap();
+        for linked in [false, true] {
+            let mut run = launch(&checkout, Mode::On);
+            let up = &mut *run.unit as *mut Unit;
+            // SAFETY: the unit is live, and this thread is not its owner.
+            let krate = unsafe {
+                let module = crate::modules::load_trusted_crate(up, "added", added.to_str().unwrap(), &[]).unwrap();
+                crate::cache::register_dynamic_crate(up, module.krate).unwrap();
+                module.krate
+            };
+            let slots = call(Class::Program, || {
+                // SAFETY: the unit is live, and this is its owner's turn.
+                let u = unsafe { &mut *up };
+                let slots = ["six", "seven"].map(|name| {
+                    let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == name).unwrap();
+                    u.fn_id(FnKey::Inst(d, vec![]))
+                });
+                let own = |u: &Unit, id: u32| matches!(u.fns[id as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).krate == krate);
+                unsafe { crate::modules::compile_all(up, vec![slots[1]], &own, &own) }.unwrap();
+                slots
+            });
+            for slot in slots {
+                let f = &run.unit.fns[slot as usize];
+                assert!(f.is_compiled());
+                let kind = run.unit.code.read().unwrap().kind_of(f.code);
+                // (a linked one is final code only where the run keeps unprofiled O3: not in a test)
+                if linked { assert_eq!(kind.origin, jit::origin::CACHE, "{}", f.name()); }
+                else { assert_eq!((kind.tier, kind.origin), (jit::tier::O3, jit::origin::O3_BASELINE), "{}", f.name()); }
+                assert_eq!(run.unit.startup_installs().iter().filter(|&&id| id == slot).count(), 1);
+            }
+            assert_eq!(run.call(slots[1]), 7);
+            assert_eq!(run.main(), (3, if linked { vec![] } else { vec!["main".into(), "seven".into(), "six".into()] }));
+            assert_eq!(run.store(), (!linked).then_some(3));
             run.end();
         }
         PoolBackendMode::select_for_tests(PoolBackendMode::LegacyV1);

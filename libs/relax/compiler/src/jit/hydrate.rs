@@ -99,8 +99,6 @@ pub struct HydrateGate {
     named_slots: AtomicU32,
     /// The start settled: restored bodies below their last tier count without the front.
     counts_restored: AtomicBool,
-    /// A counted body ran hot without the front. Program threads only store it.
-    hot: AtomicBool,
     pub(crate) pool: OnceLock<Arc<crate::cache::pool_bind::Bridge>>,
 }
 
@@ -121,7 +119,6 @@ impl HydrateGate {
             restore: Mutex::new(None),
             named_slots: AtomicU32::new(0),
             counts_restored: AtomicBool::new(false),
-            hot: AtomicBool::new(false),
             pool: OnceLock::new(),
         }
     }
@@ -197,18 +194,6 @@ impl HydrateGate {
 
     /// Restored and later linked bodies arm their counters before the front attaches.
     pub(super) fn counts_restored(&self) -> bool { self.counts_restored.load(Ordering::Relaxed) }
-
-    /// Rule I-CALL: a hot body records its demand and runs on. The monitor asks for the front.
-    pub(super) fn note_hot(&self) {
-        if !self.hot.load(Ordering::Relaxed) { self.hot.store(true, Ordering::Relaxed); }
-    }
-
-    /// The monitor's turn: a hot body's O3 build needs the front. One request per run.
-    pub fn request_if_hot(&self) -> bool {
-        if !self.hot.load(Ordering::Relaxed) || !self.hot.swap(false, Ordering::Relaxed) || self.is_urgent() { return false; }
-        self.request(HydrateDemand::Host);
-        true
-    }
 
     /// The caller holds `mu` and is about to leave Deferred.
     fn begin_restore(&self) {

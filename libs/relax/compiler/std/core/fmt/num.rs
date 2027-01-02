@@ -24,6 +24,8 @@ const DECIMAL_PAIRS: &[u8; 200] = b"\
       8081828384858687888990919293949596979899";
 
 /// Write backwards from `end`. The caller provides enough room for the digits of `n`.
+#[relax(hot)]
+#[inline]
 unsafe fn dec_u64(mut n: u64, out: *mut u8, mut end: usize) -> usize {
     let pairs = DECIMAL_PAIRS.as_ptr();
     // SAFETY: Each step consumes two decimal places. The last step writes one or
@@ -48,6 +50,7 @@ unsafe fn dec_u64(mut n: u64, out: *mut u8, mut end: usize) -> usize {
 }
 
 /// Decimal digits of `n` with the sign decided by `is_nonnegative`.
+#[relax(hot)]
 pub(crate) fn fmt_u64(n: u64, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 20];
     // SAFETY: a u64 has at most 20 decimal digits.
@@ -55,6 +58,7 @@ pub(crate) fn fmt_u64(n: u64, is_nonnegative: bool, f: &mut Formatter<'_>) -> Re
     f.pad_integral(is_nonnegative, "", ascii(&buf[i..]))
 }
 
+#[relax(hot)]
 pub(crate) fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 40];
     let i = unsafe { dec_u128(n, buf.as_mut_ptr(), buf.len()) };
@@ -62,6 +66,7 @@ pub(crate) fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> 
 }
 
 /// The decimals of a u128 below `out + end` (39 bytes there); the first written index.
+#[relax(hot)]
 unsafe fn dec_u128(n: u128, out: *mut u8, end: usize) -> usize {
     const CHUNK: u128 = 10_000_000_000_000_000_000;
     let mut end = end;
@@ -101,6 +106,7 @@ fn digit(d: u8, upper: bool) -> u8 {
 }
 
 /// Radix 2^shift (binary 1, octal 3, hex 4) of the unsigned bits `x`.
+#[relax(hot)]
 pub(crate) fn fmt_radix_u64(x: u64, shift: u32, upper: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 64];
     let mut i = buf.len();
@@ -117,6 +123,7 @@ pub(crate) fn fmt_radix_u64(x: u64, shift: u32, upper: bool, f: &mut Formatter<'
     f.pad_integral(true, prefix(shift), ascii(&buf[i..]))
 }
 
+#[relax(hot)]
 pub(crate) fn fmt_radix_u128(x: u128, shift: u32, upper: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 128];
     let mut i = buf.len();

@@ -982,6 +982,7 @@ fn neon_result_f32(a: f32, b: f32, result: f32) -> f32 {
     }
 }
 
+#[inline]
 fn neon_add_f32(a: f32, b: f32) -> f32 {
     neon_result_f32(a, b, a + b)
 }
@@ -1149,15 +1150,17 @@ pub fn vabsq_f64(a: float64x2_t) -> float64x2_t {
     float64x2_t(r)
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vaddq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    let mut r = [0.0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = neon_result_f64(a.0[i], b.0[i], a.0[i] + b.0[i]);
-        i += 1;
+    if cfg!(target_arch = "aarch64") {
+        // SAFETY: both operands and the result have two f64 lanes.
+        return unsafe { simd::simd_add(a, b) };
     }
-    float64x2_t(r)
+    float64x2_t([
+        neon_result_f64(a.0[0], b.0[0], a.0[0] + b.0[0]),
+        neon_result_f64(a.0[1], b.0[1], a.0[1] + b.0[1]),
+    ])
 }
 
 // Widening add across the vector (stdarch vaddlv_u8 / vaddlvq_u8). The sum of the lanes is at
@@ -1185,9 +1188,11 @@ pub fn vaddlvq_u8(a: uint8x16_t) -> u16 {
     r
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vaddvq_f32(a: float32x4_t) -> f32 {
-    neon_add_f32(neon_add_f32(a.0[0], a.0[1]), neon_add_f32(a.0[2], a.0[3]))
+    let pairs = vpaddq_f32(a, a);
+    neon_add_f32(pairs.0[0], pairs.0[1])
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -1201,15 +1206,10 @@ pub fn vaddvq_s16(a: int16x8_t) -> i16 {
     r
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vaddvq_s32(a: int32x4_t) -> i32 {
-    let mut r = a.0[0];
-    let mut i = 1;
-    while i < 4 {
-        r = r.wrapping_add(a.0[i]);
-        i += 1;
-    }
-    r
+    vaddvq_u32(vreinterpretq_u32_s32(a)) as i32
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -1422,13 +1422,14 @@ pub fn vdivq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
     float64x2_t(r)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(1)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdupq_laneq_f32<const N: i32>(a: float32x4_t) -> float32x4_t {
-    float32x4_t([a.0[N as usize]; 4])
+    vdupq_n_f32(a.0[N as usize])
 }
 
-#[inline]
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdupq_n_f32(value: f32) -> float32x4_t {
     unsafe {
@@ -1436,7 +1437,7 @@ pub fn vdupq_n_f32(value: f32) -> float32x4_t {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdupq_n_f64(value: f64) -> float64x2_t {
     unsafe {
@@ -1444,6 +1445,7 @@ pub fn vdupq_n_f64(value: f64) -> float64x2_t {
     }
 }
 
+#[inline]
 #[rustc_legacy_const_generics(1)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vdups_laneq_f32<const N: i32>(a: float32x4_t) -> f32 {
@@ -1451,7 +1453,7 @@ pub fn vdups_laneq_f32<const N: i32>(a: float32x4_t) -> f32 {
 }
 
 // a + b * c (the indexed forms below multiply b by a lane of c).
-#[inline]
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vfmaq_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
     // FMLA with c as its first multiplicand, as rustc's: a NaN in c takes precedence over one in b
@@ -1460,6 +1462,7 @@ pub fn vfmaq_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t 
     }
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vfmaq_f64(a: float64x2_t, b: float64x2_t, c: float64x2_t) -> float64x2_t {
     let mut r = [0.0; 2];
@@ -1471,6 +1474,7 @@ pub fn vfmaq_f64(a: float64x2_t, b: float64x2_t, c: float64x2_t) -> float64x2_t 
     float64x2_t(r)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(3)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vfmaq_laneq_f32<const LANE: i32>(
@@ -1478,15 +1482,11 @@ pub fn vfmaq_laneq_f32<const LANE: i32>(
     b: float32x4_t,
     c: float32x4_t,
 ) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = neon_fma_f32(a.0[i], b.0[i], c.0[LANE as usize]);
-        i += 1;
-    }
-    float32x4_t(r)
+    // Indexed FMLA uses b as the first multiplicand for NaN selection.
+    vfmaq_f32(a, vdupq_laneq_f32::<LANE>(c), b)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(3)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vfmaq_laneq_f64<const LANE: i32>(
@@ -1538,17 +1538,6 @@ pub fn vget_high_s16(a: int16x8_t) -> int16x4_t {
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vget_high_s32(a: int32x4_t) -> int32x2_t {
-    let mut r = [0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = a.0[i + 2];
-        i += 1;
-    }
-    int32x2_t(r)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vget_high_s8(a: int8x16_t) -> int8x8_t {
     let mut r = [0; 8];
     let mut i = 0;
@@ -1557,17 +1546,6 @@ pub fn vget_high_s8(a: int8x16_t) -> int8x8_t {
         i += 1;
     }
     int8x8_t(r)
-}
-
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vget_low_s32(a: int32x4_t) -> int32x2_t {
-    let mut r = [0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = a.0[i + 0];
-        i += 1;
-    }
-    int32x2_t(r)
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -1581,12 +1559,14 @@ pub fn vget_low_s8(a: int8x16_t) -> int8x8_t {
     int8x8_t(r)
 }
 
+#[inline(always)]
 #[rustc_legacy_const_generics(1)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vgetq_lane_f32<const IMM5: i32>(v: float32x4_t) -> f32 {
     v.0[IMM5 as usize]
 }
 
+#[inline(always)]
 #[rustc_legacy_const_generics(1)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vgetq_lane_f64<const IMM5: i32>(a: float64x2_t) -> f64 {
@@ -1616,14 +1596,16 @@ pub unsafe fn vld1_s8(ptr: *const i8) -> int8x8_t {
     int8x8_t(r)
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vld1q_dup_f32(ptr: *const f32) -> float32x4_t {
-    float32x4_t([crate::ptr::read_unaligned(ptr); 4])
+    vdupq_n_f32(crate::ptr::read_unaligned(ptr))
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub unsafe fn vld1q_dup_f64(ptr: *const f64) -> float64x2_t {
-    float64x2_t([crate::ptr::read_unaligned(ptr); 2])
+    vdupq_n_f64(crate::ptr::read_unaligned(ptr))
 }
 
 #[inline]
@@ -1895,30 +1877,10 @@ pub fn vminvq_u8(a: uint8x16_t) -> u8 {
     r
 }
 
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vmlaq_s32(a: int32x4_t, b: int32x4_t, c: int32x4_t) -> int32x4_t {
-    let mut r = [0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = a.0[i].wrapping_add(b.0[i].wrapping_mul(c.0[i]));
-        i += 1;
-    }
-    int32x4_t(r)
-}
-
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmlsq_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = neon_result_f32(
-            a.0[i],
-            neon_mul_f32(b.0[i], c.0[i]),
-            a.0[i] - neon_mul_f32(b.0[i], c.0[i]),
-        );
-        i += 1;
-    }
-    float32x4_t(r)
+    vsubq_f32(a, vmulq_f32(b, c))
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2009,49 +1971,36 @@ pub fn vmull_u32(a: uint32x2_t, b: uint32x2_t) -> uint64x2_t {
     uint64x2_t(r)
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    let mut r = [0.0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = neon_result_f64(a.0[i], b.0[i], a.0[i] * b.0[i]);
-        i += 1;
+    if cfg!(target_arch = "aarch64") {
+        // SAFETY: both operands and the result have two f64 lanes.
+        return unsafe { simd::simd_mul(a, b) };
     }
-    float64x2_t(r)
+    float64x2_t([
+        neon_result_f64(a.0[0], b.0[0], a.0[0] * b.0[0]),
+        neon_result_f64(a.0[1], b.0[1], a.0[1] * b.0[1]),
+    ])
 }
 
+#[inline]
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_laneq_f32<const LANE: i32>(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = neon_result_f32(a.0[i], b.0[LANE as usize], a.0[i] * b.0[LANE as usize]);
-        i += 1;
-    }
-    float32x4_t(r)
+    vmulq_f32(a, vdupq_laneq_f32::<LANE>(b))
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_n_f32(a: float32x4_t, b: f32) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = neon_result_f32(a.0[i], b, a.0[i] * b);
-        i += 1;
-    }
-    float32x4_t(r)
+    vmulq_f32(a, vdupq_n_f32(b))
 }
 
+#[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_n_f64(a: float64x2_t, b: f64) -> float64x2_t {
-    let mut r = [0.0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = neon_result_f64(a.0[i], b, a.0[i] * b);
-        i += 1;
-    }
-    float64x2_t(r)
+    vmulq_f64(a, vdupq_n_f64(b))
 }
 
 #[rustc_legacy_const_generics(2)]
@@ -2093,34 +2042,34 @@ pub fn vpaddlq_s16(a: int16x8_t) -> int32x4_t {
     int32x4_t(r)
 }
 
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vpaddq_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = if i < 2 {
-            neon_add_f32(a.0[i * 2], a.0[i * 2 + 1])
-        } else {
-            neon_add_f32(b.0[(i - 2) * 2], b.0[(i - 2) * 2 + 1])
-        };
-        i += 1;
-    }
-    float32x4_t(r)
+// Two zip stages gather [a0, a2, b0, b2] and [a1, a3, b1, b3].
+// Keep the even lanes on the left for NEON NaN selection.
+macro_rules! neon_paddq_32 {
+    ($name:ident, $v:ident, $lo:ident, $hi:ident, $add:ident) => {
+        #[inline(always)]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        pub fn $name(a: $v, b: $v) -> $v {
+            let low = $lo(a, b);
+            let high = $hi(a, b);
+            $add($lo(low, high), $hi(low, high))
+        }
+    };
 }
 
+neon_paddq_32!(vpaddq_f32, float32x4_t, vzip1q_f32, vzip2q_f32, vaddq_f32);
+neon_paddq_32!(vpaddq_s32, int32x4_t, vzip1q_s32, vzip2q_s32, vaddq_s32);
+
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vpaddq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    let mut r = [0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = if i < 2 {
-            a.0[i * 2].wrapping_add(a.0[i * 2 + 1])
-        } else {
-            b.0[(i - 2) * 2].wrapping_add(b.0[(i - 2) * 2 + 1])
-        };
-        i += 1;
-    }
-    int32x4_t(r)
+pub fn vpaddq_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+    vaddq_f64(vzip1q_f64(a, b), vzip2q_f64(a, b))
+}
+
+#[inline(always)]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+pub fn vpadd_f32(a: float32x2_t, b: float32x2_t) -> float32x2_t {
+    let ab = vcombine_f32(a, b);
+    vget_low_f32(vpaddq_f32(ab, ab))
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -2407,16 +2356,11 @@ pub fn vtrn2q_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
     uint32x4_t(r)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_laneq_f64<const LANE: i32>(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-    let mut r = [0.0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = neon_result_f64(a.0[i], b.0[LANE as usize], a.0[i] * b.0[LANE as usize]);
-        i += 1;
-    }
-    float64x2_t(r)
+    vmulq_n_f64(a, b.0[LANE as usize])
 }
 
 #[rustc_legacy_const_generics(2)]
@@ -2443,16 +2387,11 @@ pub fn vmul_laneq_f32<const LANE: i32>(a: float32x2_t, b: float32x4_t) -> float3
     float32x2_t(r)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_lane_f32<const LANE: i32>(a: float32x4_t, b: float32x2_t) -> float32x4_t {
-    let mut r = [0.0; 4];
-    let mut i = 0;
-    while i < 4 {
-        r[i] = neon_result_f32(a.0[i], b.0[LANE as usize], a.0[i] * b.0[LANE as usize]);
-        i += 1;
-    }
-    float32x4_t(r)
+    vmulq_n_f32(a, b.0[LANE as usize])
 }
 
 #[rustc_legacy_const_generics(2)]
@@ -2479,16 +2418,11 @@ pub fn vmul_laneq_f64<const LANE: i32>(a: float64x1_t, b: float64x2_t) -> float6
     float64x1_t(r)
 }
 
+#[inline]
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vmulq_lane_f64<const LANE: i32>(a: float64x2_t, b: float64x1_t) -> float64x2_t {
-    let mut r = [0.0; 2];
-    let mut i = 0;
-    while i < 2 {
-        r[i] = neon_result_f64(a.0[i], b.0[LANE as usize], a.0[i] * b.0[LANE as usize]);
-        i += 1;
-    }
-    float64x2_t(r)
+    vmulq_n_f64(a, b.0[LANE as usize])
 }
 
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
@@ -3172,14 +3106,6 @@ pub fn vrndq_f64(a: float64x2_t) -> float64x2_t {
 
 #[rustc_legacy_const_generics(2)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-pub fn vsetq_lane_f32<const LANE: i32>(a: f32, b: float32x4_t) -> float32x4_t {
-    let mut r = b;
-    r.0[LANE as usize] = a;
-    r
-}
-
-#[rustc_legacy_const_generics(2)]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vsetq_lane_u64<const LANE: i32>(a: u64, b: uint64x2_t) -> uint64x2_t {
     let mut r = b;
     r.0[LANE as usize] = a;
@@ -3762,6 +3688,7 @@ pub fn vuzpq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4x2_t {
     )
 }
 
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vzip1q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     unsafe {
@@ -3769,6 +3696,7 @@ pub fn vzip1q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     }
 }
 
+#[inline(always)]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 pub fn vzip2q_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
     unsafe {
@@ -4859,6 +4787,7 @@ macro_rules! neon_crc {
 /// Two-lane vtrn / vuzp: lane `i` of `a`, then lane `i` of `b`.
 macro_rules! neon_lane_pair {
     ($feat:literal: $($name:ident $v:ident $i:literal);* $(;)?) => {$(
+        #[inline]
         #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
         pub fn $name(a: $v, b: $v) -> $v {
             $v([a.0[$i], b.0[$i]])
@@ -4869,6 +4798,7 @@ macro_rules! neon_lane_pair {
 /// Splats written as a lane array.
 macro_rules! neon_array_splat {
     ($feat:literal: $($name:ident $e:ident $v:ident $l:literal);* $(;)?) => {$(
+        #[inline]
         #[cfg_attr(target_arch = "aarch64", target_feature(enable = $feat))]
         pub fn $name(value: $e) -> $v {
             $v([value; $l])
@@ -5335,6 +5265,7 @@ neon_combine! { "neon":
     vcombine_p16 poly16x4_t poly16x8_t; vcombine_p64 poly64x1_t poly64x2_t;
 }
 neon_get_half! { "neon":
+    vget_low_s32 0 int32x2_t int32x4_t; vget_high_s32 1 int32x2_t int32x4_t;
     vget_low_s64 0 int64x1_t int64x2_t; vget_low_u64 0 uint64x1_t uint64x2_t;
     vget_low_f32 0 float32x2_t float32x4_t; vget_low_f64 0 float64x1_t float64x2_t;
     vget_low_p8 0 poly8x8_t poly8x16_t; vget_low_p16 0 poly16x4_t poly16x8_t;
@@ -5357,7 +5288,8 @@ neon_set_lane! { "neon":
     vsetq_lane_s16 i16 int16x8_t; vset_lane_s32 i32 int32x2_t; vsetq_lane_s32 i32 int32x4_t;
     vset_lane_s64 i64 int64x1_t; vsetq_lane_s64 i64 int64x2_t; vset_lane_u8 u8 uint8x8_t;
     vsetq_lane_u8 u8 uint8x16_t; vset_lane_u16 u16 uint16x4_t; vsetq_lane_u16 u16 uint16x8_t;
-    vset_lane_u32 u32 uint32x2_t; vset_lane_u64 u64 uint64x1_t; vset_lane_f32 f32 float32x2_t;
+    vset_lane_u32 u32 uint32x2_t; vset_lane_u64 u64 uint64x1_t;
+    vset_lane_f32 f32 float32x2_t; vsetq_lane_f32 f32 float32x4_t;
     vset_lane_f64 f64 float64x1_t; vsetq_lane_f64 f64 float64x2_t; vset_lane_p8 p8 poly8x8_t;
     vsetq_lane_p8 p8 poly8x16_t; vset_lane_p16 p16 poly16x4_t; vsetq_lane_p16 p16 poly16x8_t;
 }
@@ -5454,8 +5386,9 @@ neon_unary! { "neon", simd_fabs:
 }
 neon_mul_acc! { "neon":
     vmla_s8 simd_add int8x8_t; vmlaq_s8 simd_add int8x16_t; vmla_s16 simd_add int16x4_t;
-    vmlaq_s16 simd_add int16x8_t; vmla_s32 simd_add int32x2_t; vmla_u8 simd_add uint8x8_t;
-    vmlaq_u8 simd_add uint8x16_t; vmla_u16 simd_add uint16x4_t; vmlaq_u16 simd_add uint16x8_t;
+    vmlaq_s16 simd_add int16x8_t; vmla_s32 simd_add int32x2_t;
+    vmlaq_s32 simd_add int32x4_t; vmla_u8 simd_add uint8x8_t; vmlaq_u8 simd_add uint8x16_t;
+    vmla_u16 simd_add uint16x4_t; vmlaq_u16 simd_add uint16x8_t;
     vmla_u32 simd_add uint32x2_t; vmlaq_u32 simd_add uint32x4_t; vmla_f32 simd_add float32x2_t;
     vmlaq_f32 simd_add float32x4_t; vmla_f64 simd_add float64x1_t; vmlaq_f64 simd_add float64x2_t;
     vmls_s8 simd_sub int8x8_t; vmlsq_s8 simd_sub int8x16_t; vmls_s16 simd_sub int16x4_t;

@@ -1,3 +1,4 @@
+use crate::mir::transform::fixtures::{assign_kind, call_to, switch_to};
 use super::borrow_set::{BorrowSet, TwoPhaseActivation};
 use super::dataflow::{Borrowck, Borrows, RegionScope};
 use super::path_utils::is_active;
@@ -26,20 +27,17 @@ fn body(types: &[TyId], basic_blocks: Vec<BasicBlockData>) -> Body {
         }).collect(),
         basic_blocks, source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 0,
-        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: crate::mir::place_table::fixture::projs(),
+        spread_arg: None, promoted: Vec::new(), coroutine: None, arena: crate::mir::place_table::fixture::arena(),
     }
 }
 fn reference(tcx: &Tcx, ty: TyId) -> TyId { tcx.tys.intern(TyKind::Ref(true, ty, RegionId::ERASED)) }
 fn borrow(dest: u32, region: u32, source: Place) -> StatementKind {
-    StatementKind::Assign(local(dest), Rvalue::Ref(Region(region), BorrowKind::Shared, source))
+    assign_kind(local(dest), Rvalue::Ref(Region(region), BorrowKind::Shared, source))
 }
-fn assign(dest: Place, source: Place) -> StatementKind { StatementKind::Assign(dest, Rvalue::Use(Operand::Copy(source))) }
+fn assign(dest: Place, source: Place) -> StatementKind { assign_kind(dest, Rvalue::Use(Operand::Copy(source))) }
 fn goto(target: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(target) } }
 fn switch(a: u32, b: u32) -> TerminatorKind {
-    TerminatorKind::SwitchInt {
-        discr: Operand::Copy(local(1)),
-        targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(a)], otherwise: BasicBlock(b) },
-    }
+    switch_to(Operand::Copy(local(1)), vec![0], vec![BasicBlock(a)], BasicBlock(b))
 }
 fn gather(tcx: &Tcx, body: &mut Body, invalidated: bool) -> (MoveData, BorrowSet) {
     let session = std::sync::Arc::new(crate::Session::default());
@@ -175,7 +173,7 @@ fn runtime_indices_do_not_definitely_conflict_but_constant_indices_do() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let arr = tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(4)));
-    let index = |offset| PlaceElem::ConstantIndex { offset, min_length: 4, from_end: false };
+    let index = |offset| PlaceElem::constant_index(offset, 4, false);
     let mut b = body(&[tcx.tys.unit, arr, reference(&tcx, t), tcx.tys.usize_, t], vec![block(vec![
         borrow(2, 0, place(1, vec![index(1)])),
         assign(place(1, vec![PlaceElem::Index(Local(3))]), local(4)),
@@ -235,7 +233,7 @@ fn two_phase_activation_uses_reservation_bit_and_never_regenerates_dead_loan() {
     let t = tcx.tys.i32_;
     let r = reference(&tcx, t);
     let mut b = body(&[tcx.tys.unit, t, r, r], vec![block(vec![
-        StatementKind::Assign(local(2), Rvalue::Ref(Region(0), BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, local(1))),
+        assign_kind(local(2), Rvalue::Ref(Region(0), BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, local(1))),
         StatementKind::Nop, assign(local(3), local(2)),
     ], TerminatorKind::Return)]);
     let (_, set) = gather(&tcx, &mut b, true);
@@ -262,11 +260,7 @@ fn combined_results_keep_init_history_moves_and_call_edges_separate() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, t);
-    let call = TerminatorKind::Call {
-        func: Operand::Copy(local(0)), args: vec![Operand::Move(local(1))], destination: local(1),
-        target: Some(BasicBlock(1)), unwind: UnwindAction::Cleanup(BasicBlock(2)),
-        call_source: CallSource::Normal, fn_span: Span::default(), arg_spans: vec![Span::default()],
-    };
+    let call = call_to(Operand::Copy(local(0)), vec![Operand::Move(local(1))], local(1), Some(BasicBlock(1)), UnwindAction::Cleanup(BasicBlock(2)), CallSource::Normal, Span::default(), vec![Span::default()]);
     let mut b = body(&[tcx.tys.unit, t, r], vec![
         block(vec![borrow(2, 0, local(1))], call),
         block(vec![StatementKind::StorageDead(Local(1))], TerminatorKind::Return),

@@ -17,7 +17,7 @@ pub const COMMAND: HostCommand = HostCommand {
         Row("file <path.rs|symbol> [--lines START:END] [--outline] [--raw]", "read a whole source file"),
         Row("effects [target]", "effect contracts, witness chains, audits and violations"),
         Row("affected [path...]", "tests that reach the items of changed files"),
-        Row("ir | asm <fn> [--tier o1|o3] [--arch host]", "one function's JIT RIR or disassembly, with counts"),
+        Row("ir | asm <fn> [--tier o1|o3] [--arch host]", "one function's Relax RIR or disassembly, with counts"),
         Row("asm <fn> --live <pid|socket>", "the code a running app holds (--pid is the same)"),
         Row("patch <target> --file <replacement> [--apply]", "replace one item's bytes"),
         Row("rename <target> <new_name> [--apply]", "rename every verified site"),

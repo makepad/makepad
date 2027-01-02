@@ -147,6 +147,7 @@ pub(crate) fn slice_cmp<T: Ord>(a: &[T], b: &[T]) -> Ordering {
 /// resolve to the same index as real std; select_unpredictable as real core (cmov/csel under
 /// rustc) and the probes are in bounds by construction.
 #[inline]
+#[relax(hot)]
 pub fn binary_search_by<'a, T, F: FnMut(&'a T) -> Ordering>(s: &'a [T], f: F) -> Result<usize, usize> {
     let mut f = f;
     let mut size = s.len();
@@ -207,6 +208,7 @@ pub const fn rotate_right<T>(s: &mut [T], k: usize) {
 }
 
 #[track_caller]
+#[relax(hot)]
 pub fn copy_from_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     if dst.len() != src.len() {
         len_mismatch_fail(dst.len(), src.len());
@@ -254,6 +256,7 @@ pub fn copy_within<T: Copy, R: crate::ops::RangeBounds<usize>>(s: &mut [T], src:
     }
 }
 
+#[relax(hot)]
 pub fn fill<T: Clone>(s: &mut [T], value: T) {
     let n = s.len();
     if n == 0 {
@@ -273,12 +276,16 @@ pub fn fill<T: Clone>(s: &mut [T], value: T) {
             return;
         }
     }
+    let p = s as *mut [T] as *mut T;
     let mut i = 0;
-    while i + 1 < n {
-        s[i] = value.clone();
-        i += 1;
+    // SAFETY: i stays below n. Each assignment drops the element it replaces.
+    unsafe {
+        while i < n - 1 {
+            *im::ptr_add_mut(p, i) = value.clone();
+            i += 1;
+        }
+        *im::ptr_add_mut(p, i) = value;
     }
-    s[n - 1] = value;
 }
 
 pub fn contains<T: PartialEq>(s: &[T], x: &T) -> bool {
@@ -485,15 +492,28 @@ pub fn range<R: crate::ops::RangeBounds<usize>>(r: &R, len: usize) -> (usize, us
 
 // ---------------------------------------------------------------- [u8] ascii helpers
 
-pub fn is_ascii(s: &[u8]) -> bool {
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] >= 0x80 {
-            return false;
+pub const fn is_ascii(s: &[u8]) -> bool {
+    ascii_run(s, 0) == s.len()
+}
+
+/// The end of the run of ASCII bytes from `i`, a word at a time.
+#[inline]
+pub(crate) const fn ascii_run(s: &[u8], i: usize) -> usize {
+    let word = crate::mem::size_of::<usize>();
+    let mut i = i;
+    while i < s.len() && s.len() - i >= word {
+        // SAFETY: a word is left from i.
+        let bytes = unsafe { crate::ptr::read_unaligned(s.as_ptr().add(i) as *const usize) };
+        let high = usize::from_le(bytes) & (usize::MAX / 255 * 128);
+        if high != 0 {
+            return i + high.trailing_zeros() as usize / 8;
         }
+        i += word;
+    }
+    while i < s.len() && s[i] < 128 {
         i += 1;
     }
-    true
+    i
 }
 
 pub fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {

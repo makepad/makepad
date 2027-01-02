@@ -164,20 +164,20 @@ mod tests {
         "#;
         with_queries(source, |u, query| {
             let value = query("VALUE").unwrap();
-            let crate::consts::ValTreeKind::Branch(fields) = value.kind() else { panic!("tuple valtree") };
+            let crate::consts::ValTreeKind::Branch(fields) = value.kind(&u.tcx.tys) else { panic!("tuple valtree") };
             assert_eq!(fields.len(), 2);
             let crate::consts::ConstKind::Value(first) = u.tcx.tys.const_kind(fields[0]) else { panic!() };
-            assert_eq!(first.valtree.try_to_leaf().unwrap().to_bits(1), 7);
+            assert_eq!(first.valtree.try_to_leaf(&u.tcx.tys).unwrap().to_bits(1), 7);
             let crate::consts::ConstKind::Value(array) = u.tcx.tys.const_kind(fields[1]) else { panic!() };
             assert!(matches!(u.tcx.tys.kind(array.ty), TyKind::Array(..)));
-            let crate::consts::ValTreeKind::Branch(elems) = array.valtree.kind() else { panic!() };
+            let crate::consts::ValTreeKind::Branch(elems) = array.valtree.kind(&u.tcx.tys) else { panic!() };
             assert_eq!(elems.len(), 2);
             for (i, expected) in [11, 13].into_iter().enumerate() {
                 let crate::consts::ConstKind::Value(value) = u.tcx.tys.const_kind(elems[i]) else { panic!() };
-                assert_eq!(value.valtree.try_to_leaf().unwrap().to_bits(2), expected);
+                assert_eq!(value.valtree.try_to_leaf(&u.tcx.tys).unwrap().to_bits(2), expected);
             }
             assert!(matches!(query("BAD"), Err(ErrorHandled::Reported(_))));
-            assert_eq!(query("AFTER").unwrap().try_to_leaf().unwrap().to_bits(8), 2);
+            assert_eq!(query("AFTER").unwrap().try_to_leaf(&u.tcx.tys).unwrap().to_bits(8), 2);
         });
     }
 
@@ -197,7 +197,7 @@ mod tests {
         let (passed, report) = with_queries(source, |u, query| {
             let tys = &u.tcx.tys;
             let leaves = |tree: &ValTree| -> Option<Vec<ScalarInt>> {
-                tree.try_to_branch()?.iter().map(|field| field.try_to_value(tys)?.valtree.try_to_leaf()).collect()
+                tree.try_to_branch(&u.tcx.tys)?.iter().map(|field| field.try_to_value(tys)?.valtree.try_to_leaf(&u.tcx.tys)).collect()
             };
             let int = |bits, size| ScalarInt::try_from_uint(bits, size).unwrap();
 
@@ -207,13 +207,13 @@ mod tests {
             let bad_ok = matches!(bad, Err(ErrorHandled::Reported(ValTreeCreationError::NonSupportedType(t))) if matches!(tys.kind(t), TyKind::Ptr(..)))
                 && u.tcx.dcx.err_count() == 0;
             let c = query("C");
-            let bytes = c.as_ref().ok().and_then(ValTree::try_to_branch).and_then(|fields| {
+            let bytes = c.as_ref().ok().and_then(|t| t.try_to_branch(tys)).and_then(|fields| {
                 let [slice] = fields else { return None };
                 leaves(&slice.try_to_value(tys)?.valtree)
             });
             let c_ok = bytes.as_deref() == Some(&[int(b'h'.into(), 1), int(b'i'.into(), 1), int(0, 1)]);
             let alias = query("ALIAS");
-            let alias_ok = alias.as_ref().ok().and_then(ValTree::try_to_leaf) == Some(int(7, 4));
+            let alias_ok = alias.as_ref().ok().and_then(|t| t.try_to_leaf(tys)) == Some(int(7, 4));
             let errors = u.tcx.dcx.err_count();
             let report = format!("DELETED={deleted_ok} {deleted:?}\nBAD={bad_ok} {bad:?}\nC={c_ok} {c:?}\nALIAS={alias_ok} {alias:?}\ndiagnostics={errors}");
             (deleted_ok && bad_ok && c_ok && alias_ok && errors == 0, report)

@@ -8,21 +8,25 @@
 //! Source:
 //!   - <http://www.1024cores.net/home/lock-free-algorithms/queues/bounded-mpmc-queue>
 //!   - <https://docs.google.com/document/d/1yIAYmbvL3JxOKOjuCyon7JhW4cSv1wy5hC0ApeGMV9s/pub>
+//!
+//! One body for every message type: the channel keeps its slots' layout, and only `send` and
+//! `read` know the type.
 
-use alloc::boxed::Box;
+use alloc::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
 use super::context::Context;
 use super::error::*;
-use super::select::{Operation, Selected, Token};
+use super::select::{Operation, Selected};
 use super::utils::{Backoff, CachePadded};
 use super::waker::SyncWaker;
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
+use core::mem::{self, MaybeUninit};
 use core::ptr;
 use crate::sync::atomic::{self, AtomicUsize, Ordering};
 use crate::time::Instant;
 
-/// A slot in a channel.
+/// A slot in a channel. The stamp comes first: it is read without knowing `T`.
+#[repr(C)]
 struct Slot<T> {
     /// The current stamp.
     stamp: AtomicUsize,
@@ -32,11 +36,16 @@ struct Slot<T> {
     msg: UnsafeCell<MaybeUninit<T>>,
 }
 
+/// Drops the message in the `Slot<T>` at `slot`.
+unsafe fn drop_msg<T>(slot: *mut u8) {
+    // SAFETY: the caller passes a slot whose message is written and will not be read.
+    unsafe { (*(*(slot as *mut Slot<T>)).msg.get()).assume_init_drop() }
+}
+
 /// The token type for the array flavor.
-#[derive(Debug)]
-pub(crate) struct ArrayToken {
-    /// Slot to read from or write to.
-    slot: *const u8,
+struct ArrayToken {
+    /// Slot to read from or write to, or null when the channel is disconnected.
+    slot: *mut u8,
 
     /// Stamp to store into the slot after reading or writing.
     stamp: usize,
@@ -45,12 +54,12 @@ pub(crate) struct ArrayToken {
 impl Default for ArrayToken {
     #[inline]
     fn default() -> Self {
-        ArrayToken { slot: ptr::null(), stamp: 0 }
+        ArrayToken { slot: ptr::null_mut(), stamp: 0 }
     }
 }
 
 /// Bounded channel based on a preallocated array.
-pub(crate) struct Channel<T> {
+pub(crate) struct Channel {
     /// The head of the channel.
     ///
     /// This value is a "stamp" consisting of an index into the buffer, a mark bit, and a lap, but
@@ -69,8 +78,17 @@ pub(crate) struct Channel<T> {
     /// Messages are pushed into the tail of the channel.
     tail: CachePadded<AtomicUsize>,
 
-    /// The buffer holding slots.
-    buffer: Box<[Slot<T>]>,
+    /// The buffer holding `cap` slots, each headed by its stamp.
+    buffer: *mut u8,
+
+    /// The buffer's allocation.
+    layout: Layout,
+
+    /// The size of a slot.
+    slot_size: usize,
+
+    /// Drops the message in a slot, for messages that need it.
+    drop_msg: Option<unsafe fn(*mut u8)>,
 
     /// The channel capacity.
     cap: usize,
@@ -88,9 +106,14 @@ pub(crate) struct Channel<T> {
     receivers: SyncWaker,
 }
 
-impl<T> Channel<T> {
-    /// Creates a bounded channel of capacity `cap`.
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+impl Channel {
+    /// Creates a bounded channel of capacity `cap` for messages of type `T`.
+    pub(crate) fn with_capacity<T>(cap: usize) -> Self {
+        let drop_msg = if mem::needs_drop::<T>() { Some(drop_msg::<T> as unsafe fn(*mut u8)) } else { None };
+        Self::with_slots(cap, Layout::new::<Slot<T>>(), drop_msg)
+    }
+
+    fn with_slots(cap: usize, slot: Layout, drop_msg: Option<unsafe fn(*mut u8)>) -> Self {
         assert!(cap > 0, "capacity must be positive");
 
         // Compute constants `mark_bit` and `one_lap`.
@@ -104,15 +127,22 @@ impl<T> Channel<T> {
 
         // Allocate a buffer of `cap` slots initialized
         // with stamps.
-        let buffer: Box<[Slot<T>]> = (0..cap)
-            .map(|i| {
-                // Set the stamp to `{ lap: 0, mark: 0, index: i }`.
-                Slot { stamp: AtomicUsize::new(i), msg: UnsafeCell::new(MaybeUninit::uninit()) }
-            })
-            .collect();
+        let layout = slot.size().checked_mul(cap).and_then(|size| Layout::from_size_align(size, slot.align()).ok());
+        let layout = layout.expect("capacity overflow");
+        // SAFETY: a slot has a stamp and `cap` is positive, so the size is not zero.
+        let buffer = unsafe { alloc(layout) };
+        if buffer.is_null() { handle_alloc_error(layout); }
+        for i in 0..cap {
+            // Set the stamp to `{ lap: 0, mark: 0, index: i }`.
+            // SAFETY: slot `i` is in the buffer, and its stamp is at its start.
+            unsafe { (buffer.add(i * slot.size()) as *mut AtomicUsize).write(AtomicUsize::new(i)) };
+        }
 
         Channel {
             buffer,
+            layout,
+            slot_size: slot.size(),
+            drop_msg,
             cap,
             one_lap,
             mark_bit,
@@ -123,16 +153,25 @@ impl<T> Channel<T> {
         }
     }
 
+    /// The slot at `index`, whose first field is its stamp.
+    #[inline]
+    fn slot(&self, index: usize) -> *mut u8 {
+        debug_assert!(index < self.cap);
+        // SAFETY: heads and tails only hold indices below `cap`.
+        unsafe { self.buffer.add(index * self.slot_size) }
+    }
+
     /// Attempts to reserve a slot for sending a message.
-    fn start_send(&self, token: &mut Token) -> bool {
+    #[relax(hot)]
+    fn start_send(&self, token: &mut ArrayToken) -> bool {
         let backoff = Backoff::new();
         let mut tail = self.tail.load(Ordering::Relaxed);
 
         loop {
             // Check if the channel is disconnected.
             if tail & self.mark_bit != 0 {
-                token.array.slot = ptr::null();
-                token.array.stamp = 0;
+                token.slot = ptr::null_mut();
+                token.stamp = 0;
                 return true;
             }
 
@@ -141,9 +180,9 @@ impl<T> Channel<T> {
             let lap = tail & !(self.one_lap - 1);
 
             // Inspect the corresponding slot.
-            debug_assert!(index < self.buffer.len());
-            let slot = unsafe { self.buffer.get_unchecked(index) };
-            let stamp = slot.stamp.load(Ordering::Acquire);
+            let slot = self.slot(index);
+            // SAFETY: a slot starts with its stamp and lives as long as the channel.
+            let stamp = unsafe { &*(slot as *const AtomicUsize) }.load(Ordering::Acquire);
 
             // If the tail and the stamp match, we may attempt to push.
             if tail == stamp {
@@ -166,8 +205,8 @@ impl<T> Channel<T> {
                 ) {
                     Ok(_) => {
                         // Prepare the token for the follow-up call to `write`.
-                        token.array.slot = slot as *const Slot<T> as *const u8;
-                        token.array.stamp = tail + 1;
+                        token.slot = slot;
+                        token.stamp = tail + 1;
                         return true;
                     }
                     Err(_) => {
@@ -195,18 +234,21 @@ impl<T> Channel<T> {
         }
     }
 
-    /// Writes a message into the channel.
-    pub(crate) unsafe fn write(&self, token: &mut Token, msg: T) -> Result<(), T> {
+    /// Writes a message into the slot `token` holds; a disconnected channel gives it back.
+    ///
+    /// # Safety: `T` is the channel's message type, and `start_send` set the token.
+    unsafe fn write<T>(&self, token: &ArrayToken, msg: T) -> Result<(), T> {
         // If there is no slot, the channel is disconnected.
-        if token.array.slot.is_null() {
+        if token.slot.is_null() {
             return Err(msg);
         }
 
         // Write the message into the slot and update the stamp.
+        // SAFETY: start_send reserved the slot for this thread, and it is a `T` slot.
         unsafe {
-            let slot: &Slot<T> = &*(token.array.slot as *const Slot<T>);
+            let slot = &*(token.slot as *const Slot<T>);
             slot.msg.get().write(MaybeUninit::new(msg));
-            slot.stamp.store(token.array.stamp, Ordering::Release);
+            slot.stamp.store(token.stamp, Ordering::Release);
         }
 
         // Wake a sleeping receiver.
@@ -215,7 +257,8 @@ impl<T> Channel<T> {
     }
 
     /// Attempts to reserve a slot for receiving a message.
-    fn start_recv(&self, token: &mut Token) -> bool {
+    #[relax(hot)]
+    fn start_recv(&self, token: &mut ArrayToken) -> bool {
         let backoff = Backoff::new();
         let mut head = self.head.load(Ordering::Relaxed);
 
@@ -225,9 +268,9 @@ impl<T> Channel<T> {
             let lap = head & !(self.one_lap - 1);
 
             // Inspect the corresponding slot.
-            debug_assert!(index < self.buffer.len());
-            let slot = unsafe { self.buffer.get_unchecked(index) };
-            let stamp = slot.stamp.load(Ordering::Acquire);
+            let slot = self.slot(index);
+            // SAFETY: a slot starts with its stamp and lives as long as the channel.
+            let stamp = unsafe { &*(slot as *const AtomicUsize) }.load(Ordering::Acquire);
 
             // If the stamp is ahead of the head by 1, we may attempt to pop.
             if head + 1 == stamp {
@@ -250,8 +293,8 @@ impl<T> Channel<T> {
                 ) {
                     Ok(_) => {
                         // Prepare the token for the follow-up call to `read`.
-                        token.array.slot = slot as *const Slot<T> as *const u8;
-                        token.array.stamp = head.wrapping_add(self.one_lap);
+                        token.slot = slot;
+                        token.stamp = head.wrapping_add(self.one_lap);
                         return true;
                     }
                     Err(_) => {
@@ -268,8 +311,8 @@ impl<T> Channel<T> {
                     // If the channel is disconnected...
                     if tail & self.mark_bit != 0 {
                         // ...then receive an error.
-                        token.array.slot = ptr::null();
-                        token.array.stamp = 0;
+                        token.slot = ptr::null_mut();
+                        token.stamp = 0;
                         return true;
                     } else {
                         // Otherwise, the receive operation is not ready.
@@ -287,55 +330,55 @@ impl<T> Channel<T> {
         }
     }
 
-    /// Reads a message from the channel.
-    pub(crate) unsafe fn read(&self, token: &mut Token) -> Result<T, ()> {
-        if token.array.slot.is_null() {
-            // The channel is disconnected.
-            return Err(());
-        }
-
+    /// Reads the message of the slot `token` holds.
+    ///
+    /// # Safety: `T` is the channel's message type, and `start_recv` reserved the slot.
+    unsafe fn read<T>(&self, token: &ArrayToken) -> T {
         // Read the message from the slot and update the stamp.
+        // SAFETY: the slot is this thread's until the stamp moves on, and holds a message.
         let msg = unsafe {
-            let slot: &Slot<T> = &*(token.array.slot as *const Slot<T>);
-
+            let slot = &*(token.slot as *const Slot<T>);
             let msg = slot.msg.get().read().assume_init();
-            slot.stamp.store(token.array.stamp, Ordering::Release);
+            slot.stamp.store(token.stamp, Ordering::Release);
             msg
         };
 
         // Wake a sleeping sender.
         self.senders.notify();
-        Ok(msg)
+        msg
     }
 
     /// Attempts to send a message into the channel.
-    pub(crate) fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
-        let token = &mut Token::default();
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn try_send<T>(&self, msg: T) -> Result<(), TrySendError<T>> {
+        let token = &mut ArrayToken::default();
         if self.start_send(token) {
-            unsafe { self.write(token, msg).map_err(TrySendError::Disconnected) }
+            // SAFETY: start_send set the token.
+            unsafe { self.write(token, msg) }.map_err(TrySendError::Disconnected)
         } else {
             Err(TrySendError::Full(msg))
         }
     }
 
-    /// Sends a message into the channel.
-    pub(crate) fn send(
-        &self,
-        msg: T,
-        deadline: Option<Instant>,
-    ) -> Result<(), SendTimeoutError<T>> {
-        let token = &mut Token::default();
+    /// Sends a message into the channel; a disconnected one gives it back.
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn send<T>(&self, msg: T) -> Result<(), T> {
+        let token = &mut ArrayToken::default();
+        self.wait_send(token);
+        // SAFETY: wait_send set the token.
+        unsafe { self.write(token, msg) }
+    }
+
+    /// Blocks until a slot is reserved for sending a message, or the channel is disconnected.
+    fn wait_send(&self, token: &mut ArrayToken) {
         loop {
             // Try sending a message.
             if self.start_send(token) {
-                let res = unsafe { self.write(token, msg) };
-                return res.map_err(SendTimeoutError::Disconnected);
-            }
-
-            if let Some(d) = deadline {
-                if Instant::now() >= d {
-                    return Err(SendTimeoutError::Timeout(msg));
-                }
+                return;
             }
 
             Context::with(|cx| {
@@ -350,7 +393,7 @@ impl<T> Channel<T> {
 
                 // Block the current thread.
                 // SAFETY: the context belongs to the current thread.
-                let sel = unsafe { cx.wait_until(deadline) };
+                let sel = unsafe { cx.wait_until(None) };
 
                 match sel {
                     Selected::Waiting => unreachable!(),
@@ -364,24 +407,38 @@ impl<T> Channel<T> {
     }
 
     /// Attempts to receive a message without blocking.
-    pub(crate) fn try_recv(&self) -> Result<T, TryRecvError> {
-        let token = &mut Token::default();
-
-        if self.start_recv(token) {
-            unsafe { self.read(token).map_err(|_| TryRecvError::Disconnected) }
-        } else {
-            Err(TryRecvError::Empty)
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn try_recv<T>(&self) -> Result<T, TryRecvError> {
+        let token = &mut ArrayToken::default();
+        if !self.start_recv(token) {
+            return Err(TryRecvError::Empty);
         }
+        if token.slot.is_null() {
+            return Err(TryRecvError::Disconnected);
+        }
+        // SAFETY: start_recv reserved the slot.
+        Ok(unsafe { self.read(token) })
     }
 
     /// Receives a message from the channel.
-    pub(crate) fn recv(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
-        let token = &mut Token::default();
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn recv<T>(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
+        let token = &mut ArrayToken::default();
+        self.wait_recv(token, deadline)?;
+        // SAFETY: wait_recv reserved the slot.
+        Ok(unsafe { self.read(token) })
+    }
+
+    /// Blocks until a slot is reserved for receiving a message.
+    fn wait_recv(&self, token: &mut ArrayToken, deadline: Option<Instant>) -> Result<(), RecvTimeoutError> {
         loop {
             // Try receiving a message.
             if self.start_recv(token) {
-                let res = unsafe { self.read(token) };
-                return res.map_err(|_| RecvTimeoutError::Disconnected);
+                return if token.slot.is_null() { Err(RecvTimeoutError::Disconnected) } else { Ok(()) };
             }
 
             if let Some(d) = deadline {
@@ -511,9 +568,9 @@ impl<T> Channel<T> {
             let lap = head & !(self.one_lap - 1);
 
             // Inspect the corresponding slot.
-            debug_assert!(index < self.buffer.len());
-            let slot = unsafe { self.buffer.get_unchecked(index) };
-            let stamp = slot.stamp.load(Ordering::Acquire);
+            let slot = self.slot(index);
+            // SAFETY: a slot starts with its stamp and lives as long as the channel.
+            let stamp = unsafe { &*(slot as *const AtomicUsize) }.load(Ordering::Acquire);
 
             // If the stamp is ahead of the head by 1, we may drop the message.
             if head + 1 == stamp {
@@ -527,8 +584,9 @@ impl<T> Channel<T> {
                     lap.wrapping_add(self.one_lap)
                 };
 
-                unsafe {
-                    (*slot.msg.get()).assume_init_drop();
+                if let Some(drop_msg) = self.drop_msg {
+                    // SAFETY: the stamp says the slot holds a message, and no receiver is left.
+                    unsafe { drop_msg(slot) };
                 }
             // If the tail equals the head, that means the channel is empty.
             } else if tail == head {
@@ -568,5 +626,13 @@ impl<T> Channel<T> {
         // Note: If the tail changes just before we load the head, that means there was a moment
         // when the channel was not full, so it is safe to just return `false`.
         head.wrapping_add(self.one_lap) == tail & !self.mark_bit
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        // SAFETY: the buffer came from `alloc` with this layout; its messages went with the last
+        // receiver.
+        unsafe { dealloc(self.buffer, self.layout) };
     }
 }

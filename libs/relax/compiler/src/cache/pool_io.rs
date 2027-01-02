@@ -5,6 +5,9 @@
 //! ```text
 //! <root>/selector.bin              the selector (192 bytes, MKPJIT02), only ever replaced by a rename
 //! <root>/selector.tmp              the next selector, written by the publisher holding the lock
+//! <root>/selector.old              the selector the current one replaced
+//! <root>/epoch                     the boot and mount in which all of the above was last checked, and a
+//!                                  number of that check alone
 //! <root>/selector.lock             held shared to register a lease or stage, exclusive to publish or collect
 //! <root>/packs/<id>.pack           immutable files, named by their FileId16 in 32 hex digits
 //! <root>/indices/<id>.idx
@@ -51,6 +54,14 @@ impl PoolLayout {
 
     pub fn selector_tmp(&self) -> PathBuf {
         self.root.join("selector.tmp")
+    }
+
+    pub fn selector_old(&self) -> PathBuf {
+        self.root.join("selector.old")
+    }
+
+    pub fn epoch(&self) -> PathBuf {
+        self.root.join("epoch")
     }
 
     pub fn selector_lock(&self) -> PathBuf {
@@ -152,44 +163,63 @@ pub fn check_cancel(cancel: &dyn Cancel) -> Result<(), PoolError> {
     Ok(())
 }
 
+/// The epoch of the pool at `root` now: a hash of the machine's boot and of the one mount that holds
+/// the root and all of its folders. While both last, every read returns what was written, so no pool
+/// write waits on the disk. A power loss may take any of them, and the next epoch checks what the
+/// pool names before it is used (DesktopPool::settle). None, where the boot or the mount cannot be
+/// told from another (store::mount_instance), where a folder is on another mount, and with
+/// RELAX_STORE_FRESH_EPOCH: every use checks, and no slab is used.
+pub fn epoch(root: &Path) -> Option<u64> {
+    // (a unit test's pool is in a known epoch wherever the tests run, unless the test says otherwise)
+    #[cfg(test)]
+    return EPOCHS.lock().unwrap().get(root).copied().unwrap_or(Some(1));
+    #[cfg(not(test))]
+    epoch_now(root)
+}
+
+fn epoch_now(root: &Path) -> Option<u64> {
+    if cfg!(all(feature = "makepados", makepad_os)) || std::env::var_os("RELAX_STORE_FRESH_EPOCH").is_some() { return None; }
+    let mount = crate::store::mount_instance(root)?;
+    let layout = PoolLayout::new(root);
+    let elsewhere = |dir: &PathBuf| crate::store::mount_instance(dir).as_ref() != Some(&mount) && !dir.try_exists().is_ok_and(|there| !there);
+    if layout.dirs()[1..].iter().chain([&root.join(super::pool_publish::slab_build::FOLDER)]).any(elsewhere) { return None; }
+    Some(crate::store::sum64(&[crate::store::boot()?, &[0], &mount].concat()))
+}
+
+/// The `mark` of the pool at `root`, if the pool was checked in the epoch now.
+pub fn settled_epoch(root: &Path) -> Option<u64> {
+    epoch(root).and_then(|now| mark(&PoolLayout::new(root), now))
+}
+
+#[cfg(test)]
+static EPOCHS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<u64>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// From here on the pool at `root` is in `epoch` (None: one that is not known), on every thread.
+#[cfg(test)]
+pub(crate) fn set_epoch(root: &Path, epoch: Option<u64>) {
+    EPOCHS.lock().unwrap().insert(root.to_path_buf(), epoch);
+}
+
+/// Whether the pool was checked in the epoch `now`.
+pub fn checked_in(layout: &PoolLayout, now: u64) -> bool { mark(layout, now).is_some() }
+
+/// The number of the check that marked the pool in the epoch `now`. An epoch that ended and came back
+/// was checked again, under another number. A mark a power loss tore is no epoch's.
+pub fn mark(layout: &PoolLayout, now: u64) -> Option<u64> {
+    let mark: [u8; 16] = std::fs::read(layout.epoch()).ok()?.try_into().ok()?;
+    let mark = u128::from_le_bytes(mark);
+    (mark as u64 == now).then_some((mark >> 64) as u64)
+}
+
+/// The bytes of a new mark of the epoch `now`.
+pub(super) fn new_mark(now: u64) -> [u8; 16] { (u128::from(crate::pack::nonce()) << 64 | u128::from(now)).to_le_bytes() }
+
 /// Makes the names created, linked or renamed in `dir` durable. Windows: NTFS journals folder
 /// changes, and a folder opens no handle to flush.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-/// Hands `f`'s content, or a folder's names, to the disk ahead of all the pool writes after it. The
-/// order is what a pool needs: a power loss may take its newest generations, and never leaves a
-/// selector that names what the disk lacks. (On a Mac `sync_all` waits until the disk's own cache
-/// is empty, several times as long.)
-pub fn order(f: &File) -> io::Result<()> {
-    #[cfg(target_vendor = "apple")]
-    {
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        }
-        const F_BARRIERFSYNC: i32 = 85;
-        // SAFETY: the descriptor is open while `f` is borrowed, and the command takes no argument.
-        if unsafe { fcntl(f.as_raw_fd(), F_BARRIERFSYNC) } == 0 { return Ok(()); }
-    }
-    // (a file system without barriers)
-    f.sync_all()
-}
-
-/// `order` for the names created, linked or renamed in `dir` (see `sync_dir`).
-pub fn order_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        order(&File::open(dir)?)
     }
     #[cfg(not(unix))]
     {
@@ -221,7 +251,7 @@ pub struct SelectorLock {
 impl SelectorLock {
     /// Held by a reader registering its lease and a writer registering its stage.
     pub fn shared(layout: &PoolLayout) -> Result<SelectorLock, PoolError> {
-        let file = open_lock(layout)?;
+        let file = open_lock(&layout.selector_lock())?;
         file.lock_shared().map_err(pool_error)?;
         Ok(SelectorLock { _file: file })
     }
@@ -240,24 +270,29 @@ impl SelectorLock {
 
     /// Held by a publisher across its compare and replace, and by a collector across its scan and sweep.
     pub fn exclusive(layout: &PoolLayout) -> Result<SelectorLock, PoolError> {
-        let file = open_lock(layout)?;
+        let file = open_lock(&layout.selector_lock())?;
         file.lock().map_err(pool_error)?;
         Ok(SelectorLock { _file: file })
     }
 }
 
-fn open_lock(layout: &PoolLayout) -> Result<File, PoolError> {
+/// The lock file `path`, made if it is not there. The caller locks it.
+pub(crate) fn open_lock(path: &Path) -> Result<File, PoolError> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(layout.selector_lock()).map_err(pool_error)
+    o.open(path).map_err(pool_error)
 }
 
 /// The pool's selector: None when there is none (a cold store), an error when its bytes do not
 /// decode, which is never a cold store. Reads at most one byte past a selector's length.
 pub fn read_selector(layout: &PoolLayout) -> Result<Option<SelectorV2>, PoolError> {
-    let f = match File::open(layout.selector()) {
+    read_selector_at(&layout.selector())
+}
+
+pub fn read_selector_at(path: &Path) -> Result<Option<SelectorV2>, PoolError> {
+    let f = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(pool_error(e)),
@@ -335,18 +370,15 @@ pub(super) fn staged_len() -> PoolError {
     WireError::Invalid { field: "staged file length" }.into()
 }
 
-/// A write, flush, link or rename of staging or publication. A test cuts the sequence after one
+/// A write, link or rename of staging or publication. A test cuts the sequence after one
 /// (`cut_after`): the step done on disk, then an error returned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Step {
     StageWrite,
-    StageSync,
     StageLink,
-    StageDirSync,
     SelectorWrite,
-    SelectorSync,
     SelectorRename,
-    SelectorDirSync,
+    EpochWrite,
 }
 
 #[cfg(test)]
@@ -401,6 +433,32 @@ mod tests {
         assert_eq!(check_cancel(&cancel), Ok(()));
         cancel.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(check_cancel(&cancel), Err(PoolError::Cancelled));
+    }
+
+    /// A pool of which any folder is on another mount has no epoch: that mount can go and come back
+    /// while the root's stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_mount_leaves_a_pool_without_an_epoch() {
+        let root = std::env::temp_dir().join(format!("relax-pool-mounts-{}-{}", std::process::id(), crate::pack::nonce()));
+        std::fs::create_dir(&root).unwrap();
+        let bare = epoch_now(&root);
+        let layout = PoolLayout::new(&root);
+        for dir in layout.dirs()[1..].iter().chain([&root.join(super::super::pool_publish::slab_build::FOLDER)]) {
+            std::os::unix::fs::symlink("/dev", dir).unwrap();
+            assert_eq!(epoch_now(&root), None, "{}", dir.display());
+            std::fs::remove_file(dir).unwrap();
+            std::fs::create_dir(dir).unwrap();
+            assert_eq!(epoch_now(&root), bare, "{}", dir.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Where no mount can be told from another, no pool has an epoch.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_pool_has_no_epoch_here() {
+        assert_eq!(epoch_now(&std::env::temp_dir()), None);
     }
 
     /// Many threads reading one handle at their own offsets each get their own bytes; a read past

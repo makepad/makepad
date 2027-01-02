@@ -281,14 +281,131 @@ pub(crate) fn prepare_entry(u: &mut Unit, krate: u32, live: bool) -> Result<Box<
     Ok(Box::new(Prepared { main, tests, run }))
 }
 
+/// The harness's own code, built before its call. Not the tests: only its `main` knows which of
+/// them its filters select, and it has those built itself (std::relax::test::run).
+fn precompile_main(u: &mut Unit, up: *mut Unit) {
+    let id = crate::owner::call(crate::owner::Class::Program, || find_fn(u, "std::relax::test::main").map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))));
+    let Some(id) = id else { return };
+    // SAFETY: `up` is the run's live unit. The constants its workers' builds need are evaluated in
+    // the runtime's unit, which the harness's call would name only later. Where a constructor ran,
+    // its call named `up` already, and nothing is written under the threads it started.
+    unsafe {
+        jit::set_runtime_unit(up);
+        jit::precompile_all(up, &[id]);
+    }
+}
+
 /// The program's exit status and whether its filters ran no test (`Tests::unmatched`).
 fn run_crate(u: &mut Unit, up: *mut Unit, krate: u32) -> Result<(i32, bool), String> {
     let mut prepared = prepare_entry(u, krate, live::enabled())?;
+    precompile_main(u, up);
     let (main_entry, tests) = prepared.entry();
     let _program = crate::os::program_thread();
     match unsafe { jit::call_jit(up, main_entry, tests) } {
         Ok(_) => Ok(prepared.result()),
         Err(p) => Err(format!("the test harness {}: {}", p.kind, p.message)),
+    }
+}
+
+/// What one served run does with a test of the table.
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Row {
+    /// the filters leave it out (counted as filtered out)
+    Out,
+    /// no edit since its last pass reached it
+    Unaffected,
+    Run,
+    /// reported as ignored
+    Ignored,
+}
+
+/// A served harness's argv skips the tests renamed to this, which no path can be: std reads its
+/// argv once in a process, and the requests' filters differ (test_serve.rs).
+#[cfg(unix)]
+pub(crate) const LEFT_OUT: &str = "<left out>";
+
+/// The tests of a warm test server's crate: one table, run again for each request.
+#[cfg(unix)]
+pub(crate) struct Served {
+    up: *mut Unit,
+    prepared: Box<Prepared>,
+    /// per test: it has not passed since the last edit that may reach it
+    need: Vec<bool>,
+    /// what each test reached when it last ran, and what no test's capture holds (None: a run came since)
+    reach: Option<reach::Reach>,
+}
+
+/// Ends the harness's `main` after one run of the table.
+#[cfg(unix)]
+extern "C" fn one_run(_: *mut Tests, _: f64) -> u32 { 0 }
+
+#[cfg(unix)]
+impl Served {
+    pub(crate) fn new(u: &mut Unit, up: *mut Unit, krate: u32) -> Result<Self, String> {
+        let mut prepared = prepare_entry(u, krate, true)?;
+        prepared.tests.next = one_run as *const () as usize;
+        live::serve_begin();
+        precompile_main(u, up);
+        let need = vec![true; prepared.run.found.len()];
+        Ok(Self { up, prepared, need, reach: None })
+    }
+
+    /// Each test's name and whether it is `#[ignore]`d.
+    pub(crate) fn tests(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.prepared.run.found.iter().map(|f| (f.name.as_str(), f.ignore))
+    }
+
+    /// The recorded reach: taken now, so the next request need not wait for it.
+    pub(crate) fn read_reach(&mut self) {
+        if self.reach.is_none() {
+            self.reach = Some(crate::owner::call(crate::owner::Class::Program, || reach::snapshot(unsafe { &*self.up })));
+        }
+    }
+
+    /// Every test may see what changed.
+    pub(crate) fn all_changed(&mut self) { self.need.fill(true); }
+
+    /// A patch changed the bodies of `defs`: every test where one of them ran outside the captures.
+    pub(crate) fn changed(&mut self, defs: &[DefId]) {
+        self.read_reach();
+        let runs = self.reach.as_ref().unwrap().of(defs);
+        if runs.unattributed { self.need.fill(true); return; }
+        for (need, reached) in self.need.iter_mut().zip(runs.tests) { *need |= reached; }
+    }
+
+    /// The tests `--affected` runs. One whose capture did not complete, or that started a process
+    /// (what that runs is in no capture here), always is.
+    pub(crate) fn affected(&mut self) -> Vec<bool> {
+        self.read_reach();
+        self.need.iter().zip(&self.reach.as_ref().unwrap().open).map(|(need, open)| *need || *open).collect()
+    }
+
+    /// Runs the table once with `rows`: the harness's exit status (not 0 with no test run when it
+    /// refused its arguments or environment), and per test, Some(whether it passed) where it ran.
+    pub(crate) fn run(&mut self, rows: &[Row]) -> Result<(i32, Vec<Option<bool>>), String> {
+        self.reach = None;
+        let run = &mut self.prepared.run;
+        for (i, ((test, found), row)) in run.table.iter_mut().zip(&run.found).zip(rows).enumerate() {
+            let name = if *row == Row::Out { LEFT_OUT } else { found.name.as_str() };
+            (test.name, test.name_len) = (name.as_ptr(), name.len());
+            (test.result, test.eligible) = (0, 0);
+            test.selected = (*row != Row::Unaffected) as u32;
+            test.ignore = (*row == Row::Ignored) as u32;
+            if *row == Row::Run { reach::pending(i); }
+        }
+        let (main, tests) = self.prepared.entry();
+        let ended = {
+            let _program = crate::os::program_thread();
+            unsafe { jit::call_jit(self.up, main, tests) }
+        };
+        live::serve_ran();
+        if let Err(p) = ended { return Err(format!("the test harness {}: {}", p.kind, p.message)); }
+        let results: Vec<_> = self.prepared.run.table.iter().zip(rows).map(|(t, row)| (*row == Row::Run).then_some(t.result == 1)).collect();
+        for (need, passed) in self.need.iter_mut().zip(&results) {
+            if let Some(passed) = passed { *need = !passed; }
+        }
+        Ok((self.prepared.result().0, results))
     }
 }
 
@@ -337,13 +454,15 @@ extern "C" fn next_run(t: *mut Tests, ms: f64) -> u32 {
                     // or is reached only through data such as Splash script): when unsure, run.
                     // A test whose reach is unknown (it never finished a recorded run) or that
                     // started a process (an app it drives) reruns itself, the rest by reach
-                    let (reach, unattributed) = reach::snapshot(u);
-                    let why = changed.iter().find(|d| unattributed.contains(*d)).map(|d| format!("unattributed: {}", u.prog.def_path(*d)))
-                        .or_else(|| changed.iter().find(|d| !reach.iter().any(|r| r.reaches(**d))).map(|d| format!("reached by no test here: {}", u.prog.def_path(*d))));
+                    let reach = reach::snapshot(u);
+                    let runs: Vec<_> = changed.iter().map(|d| reach.of(&[*d])).collect();
+                    let first = |is: &dyn Fn(&reach::Runs) -> bool| changed.iter().zip(&runs).find(|(_, r)| is(r)).map(|(d, _)| u.prog.def_path(*d));
+                    let why = first(&|r| r.unattributed).map(|d| format!("unattributed: {d}"))
+                        .or_else(|| first(&|r| !r.tests.contains(&true)).map(|d| format!("reached by no test here: {d}")));
                     for (i, test) in run.table.iter_mut().enumerate() {
-                        let unknown = reach.get(i).is_none_or(|r| r.unknown || r.spawned);
+                        let unknown = reach.open.get(i).is_none_or(|open| *open);
                         test.selected = (test.eligible != 0 && (why.is_some() || unknown ||
-                            test.result != 3 && reach[i].affected(changed))) as u32;
+                            test.result != 3 && runs.iter().any(|r| r.tests[i]))) as u32;
                     }
                     why
                 }
@@ -385,8 +504,8 @@ mod tests {
     use super::*;
 
     // The first test asks the loader to build the second test and its return value's adapter
-    // (their addresses come in as argv[0]): with `--precompile` the harness built them, with all
-    // they call, before the first test started, so nothing is left to build.
+    // (their addresses come in as argv[0]): the harness built them, with all they call, before
+    // the first test started, so nothing is left to build.
     const SOURCE: &str = r#"
 use std::sync::atomic::{AtomicU32, Ordering};
 static RAN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -510,7 +629,7 @@ pub fn later_into(out: *mut u32) {
             let second = slot(&mut u, "harness_fixture::chosen_second");
             format!("{},{}", u.entry(second), u.entry(adapter))
         });
-        jit::set_program_args(vec![roots.into_bytes(), b"chosen".to_vec(), b"--precompile".to_vec(), b"--test-threads=1".to_vec()]);
+        jit::set_program_args(vec![roots.into_bytes(), b"chosen".to_vec(), b"--test-threads=1".to_vec()]);
         assert_eq!(run(&mut u, up, &[("fixture".into(), krate)]), 0, "the selected tests pass");
         let (unbuilt, ran) = crate::owner::call(crate::owner::Class::Program, || {
             let unbuilt: Vec<bool> = ["harness_fixture::chosen_ignored", "harness_fixture::other"]
@@ -582,6 +701,188 @@ pub fn later_into(out: *mut u32) {
         // the harness's threads may still be retiring: the unit outlives them, as the CLI's does
         Box::leak(u);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // `chosen_broken` fails to compile: its siblings still get their code.
+    const SELECTED: &str = r#"
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+static RAN: AtomicU32 = AtomicU32::new(0);
+#[inline(never)] fn mixed(x: u32) -> u32 { x.rotate_left(3) ^ 5 }
+fn leaf_a(x: u32) -> u32 { x + 1 }
+fn leaf_b(x: u32) -> u32 { x + 2 }
+#[inline(never)] fn through_b(x: u32) -> u32 { leaf_b(x) * 2 }
+#[test] fn chosen_a() { assert_eq!(leaf_a(std::hint::black_box(1)), 2); RAN.fetch_add(1, SeqCst); }
+#[test] fn chosen_b() -> Result<(), String> { assert_eq!(through_b(std::hint::black_box(1)), 6); RAN.fetch_add(10, SeqCst); Ok(()) }
+#[test] fn chosen_c() { assert_eq!(mixed(std::hint::black_box(1)), 13); RAN.fetch_add(100, SeqCst); }
+#[test] #[ignore] fn chosen_ignored() { panic!("an ignored test ran"); }
+#[test] fn other() { panic!("a filtered-out test ran"); }
+#[test] fn chosen_broken() { let x: u32 = "no number"; RAN.fetch_add(x, SeqCst); }
+pub fn ran(out: *mut u32) { unsafe { *out = RAN.load(SeqCst) }; }
+"#;
+
+    /// SELECTED's unit, with an O3 backend or without, for a harness run with `args`, and its crate.
+    fn selected_unit(tag: &str, tier1: bool, args: &[&str]) -> (Box<Unit>, u32) {
+        crate::borrowck::lazy::disable_gandalf();
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        let dir = std::env::temp_dir().join(format!("relax-harness-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lib.rs");
+        std::fs::write(&path, SELECTED).unwrap();
+        let mut session = crate::Session::default();
+        session.options.tier1 = tier1;
+        session.options.tyck_ahead = false;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "selected", true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::layout::set_root_crate(krate);
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        unsafe { jit::UNIT = &mut *u };
+        jit::set_program_args(std::iter::once("selected").chain(args.iter().copied()).map(|a| a.as_bytes().to_vec()).collect());
+        (u, krate)
+    }
+
+    fn selected_slot(u: &mut Unit, name: &str) -> u32 {
+        crate::owner::call(crate::owner::Class::Program, || {
+            let d = find_fn(u, &format!("selected::{name}")).unwrap_or_else(|| panic!("no {name}"));
+            u.fn_id(FnKey::Inst(d, Vec::new()))
+        })
+    }
+
+    /// What SELECTED's tests that ran to their end added up.
+    fn selected_ran(u: &mut Unit, up: *mut Unit) -> u32 {
+        let ran = selected_slot(u, "ran");
+        let entry = crate::owner::call(crate::owner::Class::Program, || u.entry(ran));
+        let mut count = 0u32;
+        unsafe { jit::call_jit(up, entry, &mut count as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        count
+    }
+
+    /// Every build of `mixed` panics the compiler: `chosen_c`, which calls it, fails, and its
+    /// siblings had their code before the first test started, and pass.
+    fn a_panicking_build_fails_only_its_test(tag: &str, tier1: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        std::env::set_var("RELAX_TEST_COMPILE_PANIC", "selected::mixed");
+        let (mut u, krate) = selected_unit(tag, tier1, &["chosen", "--skip", "broken", "--test-threads=1"]);
+        let up = &mut *u as *mut Unit;
+        assert_eq!(u.tier1.is_some(), tier1);
+        // as in a real run: a lazy compile splits off its back end, whose panic leaves `compile_slot`
+        // (the unsplit path turns one into the fn's compile error)
+        jit::enable_pipelining(&u.session.options);
+        assert_eq!(run(&mut u, up, &[("selected".into(), krate)]), 101, "chosen_c fails");
+        assert_eq!(selected_ran(&mut u, up), 11, "chosen_a and chosen_b pass");
+        let built: Vec<u32> = ["chosen_a", "chosen_b", "chosen_c", "through_b"].map(|name| selected_slot(&mut u, name)).into();
+        for &id in &built {
+            let f = &u.fns[id as usize];
+            assert!(f.is_compiled() && !f.is_first_by_call(Relaxed), "{} was built ahead", f.name());
+        }
+        let mixed = selected_slot(&mut u, "mixed");
+        assert!(!u.fns[mixed as usize].is_compiled(), "mixed never got code");
+        // SAFETY: the run's live unit, and no unit.
+        unsafe {
+            assert_eq!(jit::precompile_all(up, &[built[0], built[1]]), 0, "all they reach has code");
+            let other = selected_slot(&mut u, "other");
+            assert!(jit::precompile_all(up, &[mixed, other]) > 0, "what was built beside a panic counts");
+            assert_eq!(jit::precompile_all(std::ptr::null_mut(), &built), 0);
+        }
+        Box::leak(u);
+    }
+
+    #[test]
+    fn a_panicking_o3_build_fails_only_its_test() {
+        isolated_test!(a_panicking_o3_build_fails_only_its_test, cores = 4);
+        a_panicking_build_fails_only_its_test("panic-o3", true);
+    }
+
+    /// As in a leased test domain, whose unit has no O3 backend.
+    #[test]
+    fn a_panicking_build_without_o3_fails_only_its_test() {
+        isolated_test!(a_panicking_build_without_o3_fails_only_its_test, cores = 4);
+        a_panicking_build_fails_only_its_test("panic-lazy", false);
+    }
+
+    /// Without any flag the selected tests have their O3 code before the first starts: no call of
+    /// the run finds a fn of the crate or of the harness unbuilt. The ignored and the filtered-out
+    /// test get no code, and a test that does not compile fails alone.
+    #[test]
+    fn selected_tests_get_o3_code_before_the_first_starts() {
+        isolated_test!(selected_tests_get_o3_code_before_the_first_starts, cores = 4);
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut u, krate) = selected_unit("selected", true, &["chosen", "--test-threads=1"]);
+        let up = &mut *u as *mut Unit;
+        assert_eq!(run(&mut u, up, &[("selected".into(), krate)]), 101, "chosen_broken fails");
+        for name in ["chosen_a", "chosen_b", "chosen_c", "mixed"] {
+            let id = selected_slot(&mut u, name);
+            assert!(u.fns[id as usize].is_compiled() && u.fns[id as usize].is_o3(Relaxed), "{name} runs O3 code");
+        }
+        for name in ["chosen_ignored", "other"] {
+            let id = selected_slot(&mut u, name);
+            assert!(!u.fns[id as usize].is_compiled(), "{name} stays unbuilt");
+        }
+        let lazy: Vec<String> = crate::owner::call(crate::owner::Class::Program, || {
+            u.fns.iter().filter(|f| f.is_first_by_call(Relaxed)).map(|f| f.name().to_string()).collect()
+        });
+        eprintln!("built at their first call: {lazy:?}");
+        assert!(!lazy.iter().any(|n| n.contains("selected::") || n.contains("relax::test::")), "{lazy:?}");
+        assert_eq!(selected_ran(&mut u, up), 111, "each test that compiles ran once");
+        Box::leak(u);
+    }
+
+    /// `--list` names the tests and builds none.
+    #[test]
+    fn a_list_builds_no_test() {
+        isolated_test!(a_list_builds_no_test, cores = 4);
+        let (mut u, krate) = selected_unit("list", true, &["--list"]);
+        let up = &mut *u as *mut Unit;
+        assert_eq!(run(&mut u, up, &[("selected".into(), krate)]), 0);
+        for name in ["chosen_a", "chosen_b", "chosen_c", "chosen_ignored", "other", "chosen_broken", "mixed", "through_b"] {
+            let id = selected_slot(&mut u, name);
+            assert!(!u.fns[id as usize].is_compiled(), "{name} stays unbuilt");
+        }
+        Box::leak(u);
+    }
+
+    /// Code built at O3 ahead keeps `--affected` exact: every slot is entered through its marking
+    /// thunk, and a fn that O3 took into its callers still counts as reached by their tests.
+    #[cfg(unix)]
+    #[test]
+    fn affected_tests_stay_exact_with_o3_code_built_ahead() {
+        isolated_test!(affected_tests_stay_exact_with_o3_code_built_ahead, cores = 4);
+        use std::sync::atomic::Ordering::Relaxed;
+        live::start(None).unwrap();
+        let (mut u, krate) = selected_unit("affected", true, &["--skip", LEFT_OUT, "--test-threads=1"]);
+        let up = &mut *u as *mut Unit;
+        let mut served = Served::new(&mut u, up, krate).unwrap();
+        let names: Vec<String> = served.tests().map(|(name, _)| name.to_string()).collect();
+        let is_run = |n: &str| ["chosen_a", "chosen_b", "chosen_c"].contains(&n);
+        let rows: Vec<Row> = names.iter().map(|n| if is_run(n) { Row::Run } else { Row::Out }).collect();
+        let (code, results) = served.run(&rows).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(results.iter().filter(|r| **r == Some(true)).count(), 3, "{results:?}");
+        for name in ["chosen_a", "chosen_b", "chosen_c", "through_b", "mixed"] {
+            let id = selected_slot(&mut u, name);
+            assert!(u.fns[id as usize].is_o3(Relaxed), "{name} runs O3 code");
+            // SAFETY: the call table's word of a live slot.
+            let word = unsafe { *(u.slots.table(id) as *const u64) };
+            assert!(u.entry_thunk_at(word).is_some_and(|(slot, _, marked)| slot == id && marked), "calls of {name} pass its entry mark");
+        }
+        let chosen = |served: &mut Served| -> Vec<String> {
+            served.affected().into_iter().zip(&names).filter(|(hit, n)| *hit && is_run(n)).map(|(_, n)| n.clone()).collect()
+        };
+        assert!(chosen(&mut served).is_empty(), "nothing changed since they passed");
+        for (leaf, test) in [("leaf_a", "chosen_a"), ("leaf_b", "chosen_b"), ("mixed", "chosen_c")] {
+            let def = find_fn(&u, &format!("selected::{leaf}")).unwrap();
+            served.changed(&[def]);
+            assert_eq!(chosen(&mut served), [test], "only {test} reaches {leaf}");
+            // it passes again, so the next edit starts from no affected test
+            let rows: Vec<Row> = names.iter().map(|n| if n == test { Row::Run } else if is_run(n) { Row::Unaffected } else { Row::Out }).collect();
+            assert_eq!(served.run(&rows).unwrap().0, 0);
+            assert!(chosen(&mut served).is_empty());
+        }
+        Box::leak(u);
     }
 
     const POOLED: &str = r#"
@@ -809,8 +1110,6 @@ pub fn total_into(io: *mut [u64; 3]) {
             std::fs::write(&path, source).unwrap();
             let mut session = crate::Session::default();
             session.options.tyck_ahead = false;
-            // (the counted tier is opt-in: RELAX_PGO=1)
-            session.options.pgo = true;
             let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "devirt_fixture", false).unwrap();
             crate::layout::set_root_crate(krate);
             let mut tcx = crate::tcx::Tcx::new();
@@ -854,11 +1153,14 @@ pub fn total_into(io: *mut [u64; 3]) {
             io
         }
 
-        /// `root`'s counted build, the calls it records, its O3 build.
+        /// `root`'s recording O3 build, the calls it records, its O3 build with their targets.
         fn tier(&mut self, root: &str, entry: &str, io: [u64; 3], calls: usize) -> u32 {
             let id = self.slot(root);
             let up = self.up();
-            assert!(unsafe { jit::counted_build(up, id, false) }, "{root} gets its counted build");
+            jit::DEVIRT_RECORDS.store(id, std::sync::atomic::Ordering::Relaxed);
+            let recording = unsafe { jit::compile_tier1(up, id) };
+            jit::DEVIRT_RECORDS.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            assert!(recording, "{root} gets its recording build");
             for _ in 0..calls {
                 self.call(entry, io);
             }
@@ -887,8 +1189,6 @@ pub fn total_into(io: *mut [u64; 3]) {
 
     const TYPES: [&str; 4] = ["Sq", "Rect", "Tri", "Late"];
 
-    // ---- run-ahead O3 (jit.rs ahead_o3_item)
-
     /// `go_into(io)` runs `heavy` only for io[0] != 0; `heavy` calls `inner`.
     const AHEAD: &str = r#"
 pub fn inner(x: u64) -> u64 { x.rotate_left(7) ^ 0x9e37 }
@@ -908,162 +1208,12 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             f.is_compiled() && crate::inspect::codever::kind_at(&self.u, f.code).tier_name() == "O3"
         }
 
-        /// Code lookups the unit's disk cache has answered.
-        fn cache_hits(&mut self) -> u64 {
-            let up = self.up();
-            crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).cache.as_ref().map_or(0, |c| (*c.get()).stats.hits as u64) })
-        }
-
-        fn run_ahead(&mut self) {
-            unsafe { jit::ahead_o3_drain(self.up()) };
-        }
-
-        fn standin(&mut self, id: u32) -> Option<u64> {
-            let up = self.up();
-            unsafe { jit::ahead_o3_standin(up, id) }
-        }
-
-        /// Asserts that slot `id` is as one nobody has called, its first code and stand-in ready.
-        fn ready_uncalled(&mut self, id: u32, what: &str) {
-            let stats = jit::ahead_o3_stats();
-            assert!(self.standin(id).is_some(), "{what}: a stand-in: {stats:?}");
-            let f = &self.u.fns[id as usize];
-            assert!(!f.is_compiled() && f.meta().spec.is_some() && !f.is_o3(std::sync::atomic::Ordering::Relaxed), "{what}: first code waits, not installed and not O3");
-            let up = self.up();
-            assert!(!unsafe { jit::registered_for_rebuild(up, id) }, "{what}: nothing is built again for it, nor it for another");
-        }
-    }
-
-    #[test]
-    fn ahead_o3_stands_in_for_the_first_call_and_leaves_tiering_as_it_was() {
-        isolated_test!(ahead_o3_stands_in_for_the_first_call_and_leaves_tiering_as_it_was);
-        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-{}", std::process::id()));
-        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
-        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
-        let (root, heavy) = (x.slot("root"), x.slot("heavy"));
-        assert!(!x.u.fns[heavy as usize].is_compiled(), "nothing has called `heavy`");
-        let ran = x.u.fns[root as usize].code;
-        x.run_ahead();
-        x.ready_uncalled(heavy, "`heavy`");
-        assert_eq!(x.u.fns[root as usize].code, ran, "`root` ran: the tiering owns it");
-        assert!(x.standin(root).is_none());
-        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0), "as rustc");
-        assert_eq!(jit::ahead_o3_stats()[5], 1, "the first call ran the stand-in: {:?}", jit::ahead_o3_stats());
-        assert!(x.standin(heavy).is_none(), "once");
-        assert!(x.u.fns[heavy as usize].is_compiled() && !x.o3(heavy), "the slot has its first code");
-        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-        assert_eq!(jit::ahead_o3_stats()[5], 1);
-        // and it reaches its O3 build as any hot slot does
-        x.tier("heavy", "go_into", [500, 0, 0], 1);
-        assert!(x.o3(heavy));
-        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-        x.end();
-    }
-
-    #[test]
-    fn ahead_o3_respects_live_hot_patch_invalidation() {
-        isolated_test!(ahead_o3_respects_live_hot_patch_invalidation);
-        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-patch-{}", std::process::id()));
-        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
-        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
-        x.run_ahead();
-        let (heavy, inner) = (x.slot("heavy"), x.slot("inner"));
-        assert!(x.standin(heavy).is_some(), "built ahead");
-        // `inner`'s body is inside `heavy`'s stand-in; neither has run
-        assert!(x.u.copies_of(inner).contains(&heavy), "{:?}", x.inlined_into(heavy));
-        let edited = AHEAD.replace("x.rotate_left(7) ^ 0x9e37", "(x.rotate_left(7) ^ 0x9e37).wrapping_add(5)");
-        let path = x.dir.join("lib.rs");
-        std::fs::write(&path, &edited).unwrap();
-        let outcome = unsafe { crate::reload::apply(x.up(), vec![crate::reload::Edit { file: x.file, path: path.to_string_lossy().into_owned(), src: edited.into_bytes() }]) };
-        assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
-        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 5), "the first call after the edit runs the edit");
-        assert_eq!(jit::ahead_o3_stats()[5], 0, "no stand-in from before the edit ran");
-        x.end();
-    }
-
-    #[test]
-    fn ahead_o3_leaves_profiled_cache_entries_and_a_second_run_links_them() {
-        const PHASE: &str = "RELAX_AHEAD_CACHE_PHASE";
-        const DIR: &str = "RELAX_AHEAD_CACHE_DIR_TEST";
-        let Ok(phase) = std::env::var(PHASE) else {
-            let dir = std::env::temp_dir().join(format!("relax-harness-ahead-cache-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            for phase in ["cold", "warm"] {
-                let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "harness::tests::ahead_o3_leaves_profiled_cache_entries_and_a_second_run_links_them", "--nocapture", "--test-threads=1"])
-                    .env(PHASE, phase).env(DIR, &dir).env("RELAX_SPEC", "0"));
-                assert!(output.status.success(), "{phase}: {}
-{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            }
-            std::fs::remove_dir_all(dir).unwrap();
-            return;
-        };
-        let dir = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
-        std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
-        let mut x = Fixture::open(dir.join("src"), AHEAD, &["go_into"], false);
-        let up = x.up();
-        crate::owner::call(crate::owner::Class::Program, || unsafe { jit::test_open_cache(up) });
-        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
-        x.run_ahead();
-        let heavy = x.slot("heavy");
-        let stats = jit::ahead_o3_stats();
-        if phase == "cold" {
-            x.ready_uncalled(heavy, "cold");
-            assert_eq!(stats[2], 0, "nothing in an empty cache: {stats:?}");
-            // its record is held back until a call installs the code: code nobody ran gets no
-            // cache entry (a later launch would take the slot for one that ran)
-            assert!(x.u.fns[heavy as usize].meta().spec.as_ref().is_some_and(|s| s.held.is_some()), "the record waits for a call");
-            assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-            x.tier("heavy", "go_into", [500, 0, 0], 1);
-            let up = x.up();
-            assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { jit::test_write_cache(up) }) > 0, "the run's builds are cache entries");
-        } else {
-            // the cold run's O3 build from counts, not the stand-in built before it
-            // linked ahead, and nothing more: the slot is one nobody has called
-            assert!(stats[2] >= 1 && x.standin(heavy).is_none(), "linked from the cache: {stats:?}");
-            let f = &x.u.fns[heavy as usize];
-            assert!(f.meta().spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())), "the cold run's O3 build from counts waits");
-            assert!(!f.is_compiled() && !f.is_o3(std::sync::atomic::Ordering::Relaxed) && f.meta().rir.is_none(), "not installed, not O3, never lowered");
-            let up = x.up();
-            assert!(!unsafe { jit::registered_for_rebuild(up, heavy) }, "nothing is built again for it, nor it for another");
-            let (hits, linked) = (x.cache_hits(), x.u.stats.tier1_cached);
-            assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-            assert!(x.o3(heavy), "the first call runs it");
-            assert!(x.u.fns[heavy as usize].meta().spec.is_none() && x.u.fns[heavy as usize].meta().rir.is_none(), "installed as linked, nothing compiled");
-            assert_eq!(x.cache_hits(), hits, "without another lookup");
-            assert!(x.u.stats.tier1_cached > linked, "and it takes its part as linked O3 code then");
-        }
-        std::mem::forget(x.u);
-    }
-
-    #[test]
-    fn ahead_o3_preserves_sp1_devirt_retier_on_indirect_sites() {
-        isolated_test!(ahead_o3_preserves_sp1_devirt_retier_on_indirect_sites);
-        let source = format!("{SHAPES}{}", r#"
-pub fn some_into(io: *mut [u64; 3]) { if unsafe { (*io)[0] } != 0 { total_into(io) } }
-"#);
-        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-devirt-{}", std::process::id()));
-        let mut x = Fixture::open(dir, &source, &["some_into"], false);
-        x.call("some_into", [0, 0, 0]);
-        x.run_ahead();
-        let total = x.slot("total");
-        x.ready_uncalled(total, "`total`");
-        assert_eq!(jit::devirt_stats(), [0; 5], "with nothing to guard by yet");
-        assert_eq!(x.call("some_into", [3, 0, 0])[1], shapes_total(3));
-        // hot: its counted build records what it calls, its O3 build guards that
-        x.tier("total", "some_into", [3, 0, 0], 2);
-        let stats = jit::devirt_stats();
-        assert_eq!((stats[1], stats[2]), (2, 6), "both calls guarded, three types each: {stats:?}");
-        assert_eq!(x.took(total, &TYPES, "area"), 3, "{:?}", x.inlined_into(total));
-        assert_eq!(x.call("some_into", [3, 0, 0])[1], shapes_total(3));
-        assert_eq!(x.call("some_into", [4, 0, 0])[1], shapes_total(4));
-        x.end();
     }
 
     // ---- O3-only (optimize.rs o3_always)
 
-    /// O3-only: every fn's first call builds its O3 code (no O1 install first), and a live edit's
-    /// rebuilds run their O3 builds before the edit is said applied.
+    /// O3-only: every fn's first call builds its O3 code (no O1 install first), and a live edit
+    /// installs each slot once, with its O3 build. Taking the edit back brings the O3 code before it.
     #[test]
     fn o3_only_first_calls_and_live_edits_install_o3() {
         isolated_test!(o3_only_first_calls_and_live_edits_install_o3);
@@ -1081,32 +1231,24 @@ pub fn some_into(io: *mut [u64; 3]) { if unsafe { (*io)[0] } != 0 { total_into(i
         assert_ne!(edited, AHEAD);
         let path = x.dir.join("lib.rs");
         std::fs::write(&path, &edited).unwrap();
+        let before: Vec<u32> = x.u.fns.iter().map(|f| f.version).collect();
         let outcome = unsafe { crate::reload::apply(x.up(), vec![crate::reload::Edit { file: x.file, path: path.to_string_lossy().into_owned(), src: edited.into_bytes() }]) };
         assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
-        let rebuilt: Vec<u32> = x.u.patch_log.iter().filter(|&&(_, g)| g == outcome.group).map(|&(id, _)| id).collect();
+        let mut rebuilt: Vec<u32> = x.u.patch_log.iter().filter(|&&(_, g)| g == outcome.group).map(|&(id, _)| id).collect();
+        rebuilt.dedup();
         assert!(rebuilt.contains(&heavy), "the edit rebuilt `heavy` ({:?})", outcome.names);
-        for id in rebuilt {
+        for &id in rebuilt.iter().filter(|&&id| (id as usize) < before.len()) {
+            assert_eq!(x.u.fns[id as usize].version, before[id as usize] + 1, "`{}` is installed once", x.u.fns[id as usize].name());
+        }
+        for &id in &rebuilt {
             assert!(x.o3(id), "`{}` runs its O3 build of the edit", x.u.fns[id as usize].name());
         }
         assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 5), "the first call after the edit runs the edit");
-        x.end();
-    }
-
-    #[test]
-    fn ahead_o3_off_by_default_zero_change_mode1() {
-        isolated_test!(ahead_o3_off_by_default_zero_change_mode1);
-        assert!(!crate::Session::default().runtime.ahead_o3, "a session asks for it");
-        let dir = std::env::temp_dir().join(format!("relax-harness-ahead-off-{}", std::process::id()));
-        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
-        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
-        assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
-        let heavy = x.slot("heavy");
-        // (long enough for the first worker's polls, which would start it)
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        assert_eq!(jit::ahead_o3_stats(), [0; 6], "nothing queued, built or waited for");
-        assert!(!x.u.fns[heavy as usize].is_compiled() && x.standin(heavy).is_none(), "what never ran has no code");
+        let up = x.up();
+        let back = crate::owner::call(crate::owner::Class::Program, || unsafe { (&mut *up).rollback_gen(outcome.group) });
+        assert!(back.contains(&heavy));
+        assert!(x.o3(heavy) && x.u.fns[heavy as usize].is_o3(std::sync::atomic::Ordering::Relaxed), "the O3 code before the edit is back");
         assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-        assert!(!x.o3(heavy), "one call does not make it hot");
         x.end();
     }
 
@@ -1350,7 +1492,7 @@ pub fn plain_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = plain(one) } }
 pub fn hinted_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = hinted(one) } }
 "#, &["plain_into", "hinted_into"]);
         assert_eq!((x.call("plain_into", [0, 0, 0])[1], x.call("hinted_into", [0, 0, 0])[1]), (10, 110));
-        // one counted run: ten calls a site, under the 32 an unmarked fn needs, over the hint's 8
+        // one recorded run: ten calls a site, under the 32 an unmarked fn needs, over the hint's 8
         x.tier("plain", "plain_into", [0, 0, 0], 1);
         assert_eq!(jit::devirt_stats(), [1, 0, 0, 0, 0], "ten calls say nothing about an unmarked fn");
         // (the attribute reaches Func::hints with relax-api as a dependency: lower.rs item_hint_tests;
@@ -1359,7 +1501,7 @@ pub fn hinted_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = hinted(one) } }
         let up = x.up();
         unsafe { jit::build_normal(up, hinted) }.unwrap();
         crate::owner::call(crate::owner::Class::Program, || unsafe {
-            std::sync::Arc::make_mut((&mut *up).fns[hinted as usize].meta_mut().rir.as_mut().expect("hinted's RIR")).hints = crate::hints::RelaxHints::DEVIRT;
+            std::sync::Arc::make_mut((&mut *up).fns[hinted as usize].meta_mut().rir.as_mut().expect("hinted's RIR")).aux_mut().hints = crate::hints::RelaxHints::DEVIRT;
         });
         x.tier("hinted", "hinted_into", [0, 0, 0], 1);
         assert_eq!(jit::devirt_stats(), [2, 1, 1, 0, 0], "the hint takes them");

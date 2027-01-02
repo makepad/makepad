@@ -10,8 +10,8 @@ use super::thir::ExprId;
 use super::{BuildResult, UnsupportedReason};
 use crate::fxhash::HashMap;
 use crate::mir::{
-    BackwardIncompatibleDropReason, BasicBlock, Local, Place, Rvalue, SourceInfo, SourceScope, Span, Statement, StatementKind,
-    TerminatorKind, UnwindAction, UnwindTerminateReason, AssertKind, Operand,
+    AssertTerm, BackwardIncompatibleDropReason, BasicBlock, DropTerm, Local, Place, Rvalue, SourceInfo, SourceScope, Span, Statement, StatementKind,
+    Terminator, TerminatorKind, UnwindAction, UnwindTerminateReason, AssertKind, Operand,
 };
 use crate::region_scope::{ScopeData, ScopeId};
 
@@ -240,13 +240,13 @@ impl DropTree {
             let Some(block) = blocks[drop_idx] else { continue };
             match drop_node.data.kind {
                 DropKind::Value => {
-                    let terminator = TerminatorKind::Drop {
+                    let terminator = cfg.arena.drop_term(DropTerm {
                         target: blocks[drop_node.next].unwrap(),
                         // The caller will handle this if needed.
                         unwind: UnwindAction::Terminate(UnwindTerminateReason::InCleanup),
                         place: Place::local(drop_node.data.local),
                         replace: false,
-                    };
+                    });
                     cfg.terminate(block, drop_node.data.source_info, terminator);
                 }
                 DropKind::ForLint => {
@@ -791,17 +791,15 @@ impl Builder<'_> {
 
         // create the new block for the assignment
         let assign = self.cfg.start_new_block();
-        self.cfg.push_assign(assign, source_info, place.clone(), value.clone());
+        let unwind_value = self.cfg.arena.duplicate_rvalue(value);
+        self.cfg.push_assign(assign, source_info, place.clone(), value);
 
         // create the new block for the assignment in the case of unwinding
         let assign_unwind = self.cfg.start_new_cleanup_block();
-        self.cfg.push_assign(assign_unwind, source_info, place.clone(), value);
+        self.cfg.push_assign(assign_unwind, source_info, place.clone(), unwind_value);
 
-        self.cfg.terminate(
-            block,
-            source_info,
-            TerminatorKind::Drop { place, target: assign, unwind: UnwindAction::Cleanup(assign_unwind), replace: true },
-        );
+        let kind = self.cfg.arena.drop_term(DropTerm { place, target: assign, unwind: UnwindAction::Cleanup(assign_unwind), replace: true });
+        self.cfg.terminate(block, source_info, kind);
         self.diverge_from(block)?;
 
         Ok(assign.unit())
@@ -813,7 +811,8 @@ impl Builder<'_> {
         let source_info = self.source_info(span);
         let success_block = self.cfg.start_new_block();
 
-        self.cfg.terminate(block, source_info, TerminatorKind::Assert { cond, expected, msg, target: success_block, unwind: UnwindAction::Continue });
+        let kind = self.cfg.arena.assert(AssertTerm { cond, expected, msg, target: success_block, unwind: UnwindAction::Continue });
+        self.cfg.terminate(block, source_info, kind);
         self.diverge_from(block)?;
 
         Ok(success_block)
@@ -1021,11 +1020,8 @@ fn build_scope_drops(
 
                 unwind_drops.add_entry_point(block, unwind_to);
                 let next = cfg.start_new_block();
-                cfg.terminate(
-                    block,
-                    source_info,
-                    TerminatorKind::Drop { place: Place::local(local), target: next, unwind: UnwindAction::Continue, replace: false },
-                );
+                let kind = cfg.arena.drop_term(DropTerm { place: Place::local(local), target: next, unwind: UnwindAction::Continue, replace: false });
+                cfg.terminate(block, source_info, kind);
                 block = next;
             }
             DropKind::ForLint => {
@@ -1100,9 +1096,8 @@ impl DropTreeBuilder for CoroutineDrop {
         cfg.start_new_block()
     }
     fn link_entry_point(cfg: &mut Cfg, from: BasicBlock, to: BasicBlock) -> Result<(), &'static str> {
-        let term = cfg.terminator_mut(from);
-        if let TerminatorKind::Yield { ref mut drop, .. } = term.kind {
-            *drop = Some(to);
+        if let TerminatorKind::Yield(id) = cfg.terminator(from).kind {
+            cfg.arena[id].drop = Some(to);
             Ok(())
         } else {
             Err("cannot enter coroutine drop tree from this terminator")
@@ -1118,22 +1113,22 @@ impl DropTreeBuilder for Unwind {
         cfg.start_new_cleanup_block()
     }
     fn link_entry_point(cfg: &mut Cfg, from: BasicBlock, to: BasicBlock) -> Result<(), &'static str> {
-        let term = cfg.terminator_mut(from);
-        match &mut term.kind {
-            TerminatorKind::Drop { unwind, .. } => {
-                if let UnwindAction::Cleanup(unwind) = *unwind {
-                    let source_info = term.source_info;
+        let Terminator { source_info, kind } = *cfg.terminator(from);
+        match kind {
+            TerminatorKind::Drop(id) => {
+                if let UnwindAction::Cleanup(unwind) = cfg.arena[id].unwind {
                     cfg.terminate(unwind, source_info, TerminatorKind::Goto { target: to });
                 } else {
-                    *unwind = UnwindAction::Cleanup(to);
+                    cfg.arena[id].unwind = UnwindAction::Cleanup(to);
                 }
-                Ok(())
             }
-            TerminatorKind::FalseUnwind { unwind, .. } | TerminatorKind::Call { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
-                *unwind = UnwindAction::Cleanup(to);
-                Ok(())
+            TerminatorKind::FalseUnwind { real_target, .. } => {
+                cfg.terminator_mut(from).kind = TerminatorKind::FalseUnwind { real_target, unwind: UnwindAction::Cleanup(to) };
             }
-            _ => Err("cannot unwind from this terminator"),
+            TerminatorKind::Call(id) => cfg.arena[id].unwind = UnwindAction::Cleanup(to),
+            TerminatorKind::Assert(id) => cfg.arena[id].unwind = UnwindAction::Cleanup(to),
+            _ => return Err("cannot unwind from this terminator"),
         }
+        Ok(())
     }
 }

@@ -252,6 +252,16 @@ pub(crate) fn stderr_is_terminal() -> bool {
     std::io::stderr().is_terminal()
 }
 
+/// A startup diagnostic: on stderr when it is a log or the run is `--verbose`, else (a person's
+/// terminal, a `--silent` run) in the session log alone.
+pub(crate) fn startup_line(line: std::fmt::Arguments) {
+    if !crate::run::silent() && (crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) || !stderr_is_terminal()) {
+        eprintln!("{line}");
+    } else {
+        log_only(&line.to_string());
+    }
+}
+
 #[cfg(unix)]
 pub use unix::{finish, start};
 #[cfg(unix)]

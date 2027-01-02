@@ -12,7 +12,7 @@ const N: usize = 6;
 fn build() -> Func {
     let mut f = Func::new("sroa_lanes".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let sl = f.slot(16 * N as u32, 16);
     let a = f.vreg(Cls::I);
@@ -34,9 +34,8 @@ fn build() -> Func {
         insts.push(Inst::Load(Mem::Int(4, false), l1, a, 16 * i as i32 + 4));
         insts.push(Inst::Store(Mem::Int(4, false), pd, (20 * N + 4 * i) as i32, l1));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -100,7 +99,7 @@ fn vinsert_from_memory_builds_the_lanes() {
     o.cpu = relax_backend::x64::detect_cpu(&o);
     let mut f = Func::new("vinsert_mem".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let mut vs = Vec::new();
@@ -121,9 +120,8 @@ fn vinsert_from_memory_builds_the_lanes() {
     for (i, v) in vs.iter().enumerate() {
         insts.push(Inst::VStore(pd, 16 * i as i32, *v));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&o, &f, &env).unwrap();
@@ -145,7 +143,7 @@ fn vinsert_from_memory_builds_the_lanes() {
 fn lane_chain_func() -> Func {
     let mut f = Func::new("lane_chain".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     for i in 0..=N {
@@ -171,9 +169,8 @@ fn lane_chain_func() -> Func {
         }
         insts.push(Inst::VStore(pd, 16 * i as i32, v));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -227,7 +224,7 @@ fn combined_lane_loads_compute_the_same_bits() {
 fn word_copy_func() -> Func {
     let mut f = Func::new("word_copy".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     for v in 0..2 {
@@ -245,9 +242,8 @@ fn word_copy_func() -> Func {
         insts.push(Inst::Load(Mem::F32, x, ps, 24 + 4 * j));
         insts.push(Inst::Store(Mem::F32, pd, 24 + 4 * j, x));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }

@@ -5,6 +5,7 @@
 
 mod bignum;
 mod dragon;
+#[relax(hot)]
 mod grisu;
 mod grisu_table;
 
@@ -28,6 +29,7 @@ pub(crate) enum FullDecoded {
 }
 
 /// (negative, decoded) from the IEEE fields of an f64/f32.
+#[relax(hot)]
 fn decode_parts(negative: bool, exp_field: u32, frac: u64, frac_bits: u32, bias_plus_bits: i16, exp_max: u32) -> (bool, FullDecoded) {
     if exp_field == exp_max {
         return (negative, if frac == 0 { FullDecoded::Infinite } else { FullDecoded::Nan });
@@ -53,6 +55,7 @@ fn decode_parts(negative: bool, exp_field: u32, frac: u64, frac_bits: u32, bias_
     (negative, FullDecoded::Finite(d))
 }
 
+#[relax(hot)]
 pub(crate) fn decode_f64(v: f64) -> (bool, FullDecoded) {
     let bits = v.to_bits();
     decode_parts(
@@ -65,6 +68,7 @@ pub(crate) fn decode_f64(v: f64) -> (bool, FullDecoded) {
     )
 }
 
+#[relax(hot)]
 pub(crate) fn decode_f32(v: f32) -> (bool, FullDecoded) {
     let bits = v.to_bits();
     decode_parts((bits >> 31) != 0, (bits >> 23) & 0xff, (bits & 0x7f_ffff) as u64, 23, 127 + 23, 0xff)
@@ -104,6 +108,7 @@ impl<'a> Part<'a> {
         }
     }
 
+    #[relax(hot)]
     fn write(&self, f: &mut Formatter<'_>) -> Result {
         match *self {
             Part::Zero(n) => {
@@ -145,9 +150,11 @@ pub(super) struct Formatted<'a> {
 }
 
 impl<'a> Formatted<'a> {
+    #[relax(hot)]
     pub(super) fn new(sign: &'static str) -> Formatted<'a> {
         Formatted { sign, parts: [Part::Zero(0); 6], n: 0 }
     }
+    #[relax(hot)]
     pub(super) fn push(&mut self, p: Part<'a>) {
         self.parts[self.n] = p;
         self.n += 1;
@@ -161,6 +168,7 @@ impl<'a> Formatted<'a> {
         }
         len
     }
+    #[relax(hot)]
     fn write_parts(&self, f: &mut Formatter<'_>) -> Result {
         let mut i = 0;
         while i < self.n {
@@ -172,6 +180,7 @@ impl<'a> Formatted<'a> {
 }
 
 /// Pads like core's Formatter::pad_formatted_parts (zero padding goes after the sign).
+#[relax(hot)]
 pub(super) fn pad_formatted_parts(f: &mut Formatter<'_>, formatted: &Formatted<'_>) -> Result {
     let width = match f.width {
         Some(w) => w,
@@ -214,6 +223,7 @@ pub(super) fn pad_formatted_parts(f: &mut Formatter<'_>, formatted: &Formatted<'
     ret
 }
 
+#[relax(hot)]
 fn determine_sign(plus: bool, full: &FullDecoded, negative: bool) -> &'static str {
     match full {
         FullDecoded::Nan => "",
@@ -229,6 +239,7 @@ fn determine_sign(plus: bool, full: &FullDecoded, negative: bool) -> &'static st
     }
 }
 
+#[relax(hot)]
 fn digits_to_dec_str<'a>(out: &mut Formatted<'a>, buf: &'a [u8], exp: i16, frac_digits: usize) {
     if exp <= 0 {
         let minus_exp = (-(exp as i32)) as usize;
@@ -280,6 +291,7 @@ fn digits_to_exp_str<'a>(out: &mut Formatted<'a>, buf: &'a [u8], exp: i16, min_n
 /// Exact digits buffer: large enough for the exact expansion of any f64.
 const EXACT_BUF: usize = 1024;
 
+#[relax(hot)]
 fn fmt_decimal_exact(f: &mut Formatter<'_>, negative: bool, full: FullDecoded, frac_digits: usize) -> Result {
     let sign = determine_sign(f.sign_plus(), &full, negative);
     let mut buf = [0u8; EXACT_BUF];
@@ -314,6 +326,7 @@ fn fmt_decimal_exact(f: &mut Formatter<'_>, negative: bool, full: FullDecoded, f
     pad_formatted_parts(f, &out)
 }
 
+#[relax(hot)]
 fn fmt_decimal_shortest(f: &mut Formatter<'_>, negative: bool, full: FullDecoded, frac_digits: usize) -> Result {
     let sign = determine_sign(f.sign_plus(), &full, negative);
     let mut buf = [0u8; dragon::MAX_SIG_DIGITS];
@@ -379,6 +392,7 @@ fn fmt_exp_shortest(f: &mut Formatter<'_>, negative: bool, full: FullDecoded, up
     pad_formatted_parts(f, &out)
 }
 
+#[relax(hot)]
 fn fmt_display(f: &mut Formatter<'_>, negative: bool, full: FullDecoded) -> Result {
     match f.precision {
         Some(p) => fmt_decimal_exact(f, negative, full, p),
@@ -408,6 +422,7 @@ fn fmt_exp(f: &mut Formatter<'_>, negative: bool, full: FullDecoded, upper: bool
     }
 }
 
+#[relax(hot)]
 impl Display for f64 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let (neg, full) = decode_f64(*self);
@@ -438,6 +453,7 @@ impl UpperExp for f64 {
     }
 }
 
+#[relax(hot)]
 impl Display for f32 {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let (neg, full) = decode_f32(*self);

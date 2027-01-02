@@ -124,6 +124,7 @@ impl NodeLayout {
         ptr::copy(self.key(src), self.key(dst), count * self.key_size);
         ptr::copy(self.val(src), self.val(dst), count * self.val_size);
     }
+    #[relax(hot)]
     unsafe fn insert_fit(&self, at: Cursor, key: *const u8, val: *const u8, right: *mut Node) {
         let n = at.node;
         self.move_kv(at, Cursor { node: n, idx: at.idx + 1 }, (*n).len - at.idx);
@@ -221,6 +222,7 @@ impl Tree {
     }
     /// Comparison has finished before entry here; the incoming bytes remain owned
     /// by the caller until this infallible (allocation failure aborts) move finishes.
+    #[relax(hot)]
     pub unsafe fn insert(&mut self, at: Cursor, key: *const u8, val: *const u8, l: &NodeLayout) -> Cursor {
         let mut at = at;
         if self.root.is_none() {
@@ -230,6 +232,7 @@ impl Tree {
         }
         self.insert_rec(at, key, val, ptr::null_mut(), l)
     }
+    #[relax(hot)]
     unsafe fn insert_rec(&mut self, at: Cursor, key: *const u8, val: *const u8, right: *mut Node, l: &NodeLayout) -> Cursor {
         let n = at.node;
         if (*n).len < CAPACITY {

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{aot_kernel, FnKey, Linker, SymKind, Target, Unit};
-use relax_backend::{passes, rir::{Callee, Func, Inst}};
+use relax_backend::{passes, rir::{CallRef, Callee, Func, Inst}};
 use relax_codegen::opt;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -21,12 +21,11 @@ impl Bodies {
             if self.lowered.contains_key(&id) || Linker::abort_only(u, id) { continue; }
             let body = Linker::lower(u, id);
             if let Ok((f, _)) = &body {
-                for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                for inst in f.blocks.iter().flat_map(|b| b.insts) {
                     let (target, calls) = match inst {
-                        Inst::Call(Callee::Fn(id), ..) => (*id, 1),
+                        _ if let Some(CallRef { callee: Callee::Fn(id), .. }) = f.ops.as_call(inst) => (id, 1),
                         // An address-taken or C ABI function needs a separate body.
-                        Inst::FnAddr(_, id) | Inst::Call(Callee::CFn(id, _), ..) => (*id, 2),
-                        _ => continue,
+                        _ => match f.ops.fn_slot(inst) { Some(id) => (id, 2), None => continue },
                     };
                     *self.calls.entry(target).or_default() += calls;
                     queue.push_back(target);
@@ -133,20 +132,22 @@ impl Inputs {
     }
 
     fn references(&mut self, u: &Unit, id: u32, f: &Func, queue: &mut VecDeque<Target>) {
-        if f.naked || f.cabi.is_some() { self.keep.insert(id); }
+        if f.naked() || f.aux().cabi.is_some() { self.keep.insert(id); }
         let reach = relax_backend::regalloc::reachable(f);
         for (block, live) in f.blocks.iter().zip(reach) {
             if !live { continue; }
-            for inst in &block.insts {
+            for inst in block.insts {
                 match inst {
-                    Inst::Call(Callee::Fn(slot), ..) => queue.push_back(Target::Function(*slot)),
-                    Inst::FnAddr(_, slot) | Inst::Call(Callee::CFn(slot, _), ..) => {
-                        self.keep.insert(*slot);
-                        queue.push_back(Target::Function(*slot));
+                    _ if let Some(CallRef { callee: Callee::Fn(slot), .. }) = f.ops.as_call(inst) => queue.push_back(Target::Function(slot)),
+                    _ if let Some(slot) = f.ops.fn_slot(inst) => {
+                        self.keep.insert(slot);
+                        queue.push_back(Target::Function(slot));
                     }
-                    Inst::Addr(_, s) | Inst::Call(Callee::Host(s) | Callee::CHost(s, _), ..) =>
+                    Inst::Addr(_, s) => self.reference(u, s.id, queue),
+                    _ if let Some(CallRef { callee: Callee::Host(s) | Callee::CHost(s, _), .. }) = f.ops.as_call(inst) =>
                         self.reference(u, s.id, queue),
-                    Inst::Call(Callee::Asm(asm), ..) => {
+                    _ if let Some(CallRef { callee: Callee::Asm(asm), .. }) = f.ops.as_call(inst) => {
+                        let asm = f.ops.asm(asm);
                         // Opaque instructions can observe their own PC.
                         if !asm.code.is_empty() { self.keep.insert(id); }
                         for &(_, _, s) in &asm.fixups { self.reference(u, s.id, queue); }

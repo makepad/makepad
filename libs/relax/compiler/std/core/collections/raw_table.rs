@@ -271,6 +271,7 @@ fn try_allocation_layout(size: usize, align: usize, buckets: usize) -> Result<(L
 // or need an equality comparison that the training lookup never made.
 #[relax(keep_reachable)]
 #[inline]
+#[relax(hot)]
 fn probe_find<F: FnMut(usize) -> bool>(ctrl: *const u8, buckets: usize, hash: u64, mut eq: F) -> Option<usize> {
     if buckets == 0 { return None; }
     let mask = buckets - 1;
@@ -290,6 +291,7 @@ fn probe_find<F: FnMut(usize) -> bool>(ctrl: *const u8, buckets: usize, hash: u6
     }
 }
 
+#[relax(hot)]
 fn probe_insert_slot(ctrl: *const u8, mask: usize, hash: u64) -> usize {
     let mut probe = ProbeSeq::new(hash, mask);
     loop {
@@ -308,6 +310,7 @@ fn probe_insert_slot(ctrl: *const u8, mask: usize, hash: u64) -> usize {
 }
 
 /// Next full bucket, scanning complete groups without reading past the slice.
+#[relax(hot)]
 pub(crate) fn next_full(ctrl: &[u8], from: usize) -> usize {
     let mut i = from;
     while i + Group::WIDTH <= ctrl.len() {
@@ -321,7 +324,7 @@ pub(crate) fn next_full(ctrl: &[u8], from: usize) -> usize {
 
 // hashbrown's RawTableInner: the element-independent table. Growth and rehashing are one body
 // for every element type, the bucket's size and alignment passed as values and the hasher as a
-// `&dyn Fn` of (table, bucket) -- a game's wasm had 355 copies each of reserve, resize_to and
+// `BucketHasher` -- a game's wasm had 355 copies each of reserve, resize_to and
 // rehash_in_place (0.47 MB). `RawTable<T>` keeps the typed accessors and the fast paths.
 struct RawInner {
     ctrl: *mut u8,
@@ -330,8 +333,22 @@ struct RawInner {
     growth_left: usize,
 }
 
-/// The hash of bucket `i` of a table (an element-independent hasher).
-type BucketHasher<'a> = &'a dyn Fn(&RawInner, usize) -> u64;
+/// An element-independent hasher: a fn pointer and the state it reads, no closure per call site.
+#[derive(Clone, Copy)]
+pub(crate) struct BucketHasher<'a> {
+    state: *const (),
+    hash: unsafe fn(*const (), *const u8) -> u64,
+    marker: PhantomData<&'a ()>,
+}
+
+impl<'a> BucketHasher<'a> {
+    /// # Safety: `hash` takes `state` and the address of any live element of the tables this is
+    /// used on.
+    #[inline]
+    pub(crate) unsafe fn new<S>(state: &'a S, hash: unsafe fn(*const (), *const u8) -> u64) -> BucketHasher<'a> {
+        BucketHasher { state: state as *const S as *const (), hash, marker: PhantomData }
+    }
+}
 
 impl RawInner {
     const fn new() -> RawInner {
@@ -372,6 +389,12 @@ impl RawInner {
     fn bucket(&self, i: usize, size: usize) -> *mut u8 {
         unsafe { self.ctrl.sub((i + 1) * size) }
     }
+    /// The hash of the element in bucket `i`, which is full.
+    #[inline]
+    fn hash_at(&self, i: usize, size: usize, hasher: BucketHasher) -> u64 {
+        // SAFETY: BucketHasher::new's contract, for a live element.
+        unsafe { (hasher.hash)(hasher.state, self.bucket(i, size)) }
+    }
     fn find_insert_slot(&self, hash: u64) -> usize {
         probe_insert_slot(self.ctrl, self.bucket_count - 1, hash)
     }
@@ -387,6 +410,15 @@ impl RawInner {
         };
         self.set_ctrl(i, c);
         self.items -= 1;
+    }
+
+    /// try_reserve_rehash that aborts on an error.
+    #[relax(keep_reachable)]
+    #[inline(never)]
+    fn reserve_rehash(&mut self, additional: usize, size: usize, align: usize, hasher: BucketHasher, drop: Option<unsafe fn(*mut u8)>) {
+        if let Err(e) = self.try_reserve_rehash(additional, size, align, hasher, drop) {
+            handle_reserve_error(e);
+        }
     }
 
     /// Room for `additional` more (the growth_left fast path failed): rehash in place when
@@ -410,14 +442,19 @@ impl RawInner {
 
     #[relax(keep_reachable)]
     #[inline(never)]
-    fn resize_to(&mut self, buckets: usize, size: usize, align: usize, hasher: BucketHasher) {
-        if let Err(e) = self.try_resize_to(buckets, size, align, hasher) {
-            handle_reserve_error(e);
+    fn shrink_to(&mut self, min_capacity: usize, size: usize, align: usize, hasher: BucketHasher) {
+        let min = if min_capacity > self.items { min_capacity } else { self.items };
+        let buckets = capacity_to_buckets(min);
+        if buckets < self.bucket_count {
+            if let Err(e) = self.try_resize_to(buckets, size, align, hasher) {
+                handle_reserve_error(e);
+            }
         }
     }
 
     #[relax(keep_reachable)]
     #[inline(never)]
+    #[relax(hot)]
     fn try_resize_to(&mut self, buckets: usize, size: usize, align: usize, hasher: BucketHasher) -> Result<(), TryReserveError> {
         // a hasher that panics leaves self as it was; the guard frees the new allocation
         let mut new = AllocGuard { t: RawInner::new(), size, align };
@@ -425,7 +462,7 @@ impl RawInner {
         let mut i = 0;
         while i < self.bucket_count {
             if self.is_full_at(i) {
-                let hash = hasher(self, i);
+                let hash = self.hash_at(i, size, hasher);
                 let slot = new.t.find_insert_slot(hash);
                 // ownership stays with self until every hash succeeded
                 unsafe { ptr::copy_nonoverlapping(self.bucket(i, size), new.t.bucket(slot, size), size); }
@@ -443,6 +480,7 @@ impl RawInner {
 
     #[relax(keep_reachable)]
     #[inline(never)]
+    #[relax(hot)]
     fn rehash_in_place(&mut self, size: usize, hasher: BucketHasher, drop: Option<unsafe fn(*mut u8)>) {
         let mut i = 0;
         while i < self.bucket_count {
@@ -462,7 +500,7 @@ impl RawInner {
         i = 0;
         while i < guard.table.bucket_count {
             while unsafe { *guard.table.ctrl.add(i) == DELETED } {
-                let hash = hasher(guard.table, i);
+                let hash = guard.table.hash_at(i, size, hasher);
                 let new_i = guard.table.find_insert_slot(hash);
                 let start = (hash as usize) & mask;
                 if ((i.wrapping_sub(start) & mask) / Group::WIDTH) == ((new_i.wrapping_sub(start) & mask) / Group::WIDTH) {
@@ -525,6 +563,9 @@ unsafe impl<T: Send> Send for RawTable<T> {}
 unsafe impl<T: Sync> Sync for RawTable<T> {}
 
 impl<T> RawTable<T> {
+    /// The drop of a bucket, for elements that need one.
+    const DROP: Option<unsafe fn(*mut u8)> = if mem::needs_drop::<T>() { Some(drop_bucket::<T>) } else { None };
+
     pub(crate) const fn new() -> RawTable<T> {
         RawTable { inner: RawInner::new(), marker: PhantomData }
     }
@@ -558,25 +599,19 @@ impl<T> RawTable<T> {
     }
 
     #[relax(keep_reachable)]
-    pub(crate) fn reserve(&mut self, additional: usize, hasher: &dyn Fn(&T) -> u64) {
-        if let Err(e) = self.try_reserve(additional, hasher) {
-            handle_reserve_error(e);
-        }
+    pub(crate) fn reserve(&mut self, additional: usize, hasher: BucketHasher) {
+        if additional <= self.inner.growth_left { return; }
+        self.inner.reserve_rehash(additional, mem::size_of::<T>(), mem::align_of::<T>(), hasher, Self::DROP);
     }
 
     #[relax(keep_reachable)]
-    pub(crate) fn try_reserve(&mut self, additional: usize, hasher: &dyn Fn(&T) -> u64) -> Result<(), TryReserveError> {
+    pub(crate) fn try_reserve(&mut self, additional: usize, hasher: BucketHasher) -> Result<(), TryReserveError> {
         if additional <= self.inner.growth_left { return Ok(()); }
-        let drop: Option<unsafe fn(*mut u8)> = if mem::needs_drop::<T>() { Some(drop_bucket::<T>) } else { None };
-        self.inner.try_reserve_rehash(additional, mem::size_of::<T>(), mem::align_of::<T>(), &|t: &RawInner, i: usize| hasher(unsafe { &*(t.bucket(i, mem::size_of::<T>()) as *const T) }), drop)
+        self.inner.try_reserve_rehash(additional, mem::size_of::<T>(), mem::align_of::<T>(), hasher, Self::DROP)
     }
 
-    pub(crate) fn shrink_to(&mut self, min_capacity: usize, hasher: &dyn Fn(&T) -> u64) {
-        let min = if min_capacity > self.inner.items { min_capacity } else { self.inner.items };
-        let buckets = capacity_to_buckets(min);
-        if buckets < self.inner.bucket_count {
-            self.inner.resize_to(buckets, mem::size_of::<T>(), mem::align_of::<T>(), &|t: &RawInner, i: usize| hasher(unsafe { &*(t.bucket(i, mem::size_of::<T>()) as *const T) }));
-        }
+    pub(crate) fn shrink_to(&mut self, min_capacity: usize, hasher: BucketHasher) {
+        self.inner.shrink_to(min_capacity, mem::size_of::<T>(), mem::align_of::<T>(), hasher);
     }
     pub(crate) fn find_insert_slot(&self, hash: u64) -> usize {
         self.inner.find_insert_slot(hash)
@@ -588,7 +623,7 @@ impl<T> RawTable<T> {
         self.inner.items += 1;
         slot
     }
-    pub(crate) fn insert(&mut self, hash: u64, value: T, hasher: &dyn Fn(&T) -> u64) -> usize {
+    pub(crate) fn insert(&mut self, hash: u64, value: T, hasher: BucketHasher) -> usize {
         self.reserve(1, hasher);
         let slot = self.find_insert_slot(hash);
         self.insert_at(slot, hash, value)
@@ -605,6 +640,7 @@ impl<T> RawTable<T> {
         }
         self.inner.items = 0;
     }
+    #[relax(hot)]
     fn drop_elements(&mut self) {
         if mem::needs_drop::<T>() && self.inner.items != 0 {
             let mut i = 0;

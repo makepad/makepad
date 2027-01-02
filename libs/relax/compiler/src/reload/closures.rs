@@ -12,7 +12,7 @@ use super::*;
 /// field offsets fold to). Ok(true): one of them is in `changed`. Err: the set is not exactly
 /// computable (an indirect call, a trait's associated constant, a RIR build failure).
 pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed: &[DefId], layout_defs: &[DefId]) -> Result<bool, String> {
-    use relax_backend::rir::{Callee, Inst};
+    use relax_backend::rir::{CallRef, Callee, Inst};
     let mut todo = vec![root];
     let mut seen: Vec<u32> = Vec::new();
     // the slot each one was reached from: an unknown dependency names the way it was reached
@@ -62,11 +62,11 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
             todo.push(c);
         }
         for &c in &u.fns[s as usize].meta().calls { reach(&mut from, &mut todo, s, c); }
-        for i in rir.blocks.iter().flat_map(|b| &b.insts) {
+        for i in rir.blocks.iter().flat_map(|b| b.insts) {
             match i {
                 // (SlotAddr is a frame slot of this code, not a fn slot)
-                Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), _, _) | Inst::FnAddr(_, c) => reach(&mut from, &mut todo, s, *c),
-                Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _) => return Err(format!("an indirect call in `{}`, reached as {}", u.fns[s as usize].name(), path(&from, s))),
+                _ if let Some(c) = rir.ops.fn_slot(i) => reach(&mut from, &mut todo, s, c),
+                _ if let Some(CallRef { callee: Callee::Indirect(_) | Callee::CIndirect(..), .. }) = rir.ops.as_call(i) => return Err(format!("an indirect call in `{}`, reached as {}", u.fns[s as usize].name(), path(&from, s))),
                 Inst::Addr(_, sym) => match u.syms.kind(sym.id) {
                     Some(crate::syms::SymKind::Thunk(c)) => reach(&mut from, &mut todo, s, c),
                     Some(crate::syms::SymKind::Static(d)) if changed.contains(&d) => return Ok(true),
@@ -75,7 +75,7 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
                 _ => {}
             }
         }
-        let read: Vec<DefId> = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, v)| v.contains(&s)).map(|(c, _)| *c).collect();
+        let read: Vec<DefId> = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).of_slot(s).to_vec();
         for c in read {
             if changed.contains(&c) { return Ok(true); }
             if u.prog.def(c).kind == DefKind::AssocConst && u.prog.def(u.prog.def(c).parent).kind == DefKind::Trait {
@@ -96,6 +96,19 @@ pub(super) fn referenced_slots(relocs: &[relax_backend::rir::RelocAt], out: &mut
             _ => {}
         }
     }
+}
+
+/// The slots code reaches through the data it refers to: vtables, and initializers holding fns.
+pub(super) fn data_slots(u: &Unit, relocs: &[relax_backend::rir::RelocAt], seen: &mut crate::fxhash::HashSet<u32>, out: &mut Vec<u32>) {
+    let mut syms = Vec::new();
+    for r in relocs {
+        let relax_backend::rir::Reloc::Sym(s) = r.target else { continue };
+        match u.syms.tier_slot(s.id) {
+            Some(slot) => out.push(slot),
+            None => syms.push(s),
+        }
+    }
+    crate::syms::initial_thunks_seen(u, syms, true, out, seen);
 }
 
 pub(super) type Code = jit::StagedCode;
@@ -455,22 +468,22 @@ pub(super) unsafe fn compile_guarded(up: *mut Unit, id: u32) -> Result<Code, Str
 /// `own`: the module's functions (its twins and wrappers, or a trusted module's own code), whose
 /// callees are followed.
 pub(crate) unsafe fn compile_reachable(up: *mut Unit, roots: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, own: &dyn Fn(&Unit, u32) -> bool) -> Result<Vec<(u32, Result<Code, String>)>, Vec<String>> {
-    compile_reachable_in(up, roots, Vec::new(), mine, PRECOMPILE_MAX * 4, Some(own), None)
+    compile_reachable_in(up, roots, Vec::new(), mine, PRECOMPILE_MAX * 4, Some(own), None, &mut jit::PatchFronts::new())
 }
 
-pub(crate) unsafe fn compile_reachable_from(up: *mut Unit, roots: Vec<u32>, seeds: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, cap: usize, n0: usize) -> Result<Vec<(u32, Result<Code, String>)>, Vec<String>> {
-    compile_reachable_in(up, roots, seeds, mine, cap, None, Some(n0))
+pub(crate) unsafe fn compile_reachable_from(up: *mut Unit, roots: Vec<u32>, seeds: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, cap: usize, n0: usize, fronts: &mut jit::PatchFronts) -> Result<Vec<(u32, Result<Code, String>)>, Vec<String>> {
+    compile_reachable_in(up, roots, seeds, mine, cap, None, Some(n0), fronts)
 }
 
 /// As compile_reachable, also following the relocations of code built already (`seeds`), and
 /// compiling at most `cap` functions. Works in waves: each wave's host functions build off the unit
-/// for their back ends (jit::compile_batch_off_lock); twins build on it.
-/// Reload supplies `n0` to follow only newly created slots; module loads have no such limit.
-pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, cap: usize, module: Option<&dyn Fn(&Unit, u32) -> bool>, n0: Option<usize>) -> Result<Vec<(u32, Result<Code, String>)>, Vec<String>> {
+/// for their back ends (jit::compile_batch_direct_o3); twins build on it. `fronts`: the edit's or the
+/// load's, for all its batches. Reload supplies `n0` to follow only newly created slots; module loads have no such limit.
+pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, cap: usize, module: Option<&dyn Fn(&Unit, u32) -> bool>, n0: Option<usize>, fronts: &mut jit::PatchFronts) -> Result<Vec<(u32, Result<Code, String>)>, Vec<String>> {
     let mut out: Vec<(u32, Result<Code, String>)> = Vec::new();
     let mut seen: std::collections::HashSet<u32> = seeds.into_iter().collect();
     let mut frontier: Vec<u32> = roots;
-    let mut scanned = (&*up).fns.len();
+    let mut data = crate::fxhash::HashSet::default();
     let mut errs = Vec::new();
     let threads = crate::unit_cache::frontend_workers();
     loop {
@@ -486,20 +499,16 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
             wave.push(id);
         }
         if wave.is_empty() {
-            if module.is_some() {
-                break;
-            }
-            // slots created by the builds so far (closures, instances, vtable entries)
-            let n = (&*up).fns.len();
-            if scanned >= n {
-                break;
-            }
-            frontier.extend((scanned..n).map(|k| k as u32));
-            scanned = n;
-            continue;
+            break;
         }
         if out.len() + wave.len() > cap {
-            wave.truncate(cap.saturating_sub(out.len()));
+            // (the edit's own new code is built whatever the bound: none of it waits for a call)
+            let mut room = cap.saturating_sub(out.len());
+            wave.retain(|&id| {
+                let fits = room > 0;
+                room = room.saturating_sub(1);
+                fits || module.is_none() && mine(&*up, id)
+            });
             if wave.is_empty() {
                 break;
             }
@@ -517,6 +526,16 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 let u = &*up;
                 unedited_inst(u, u.fns[id as usize].key())
             };
+            if let (true, Some(own)) = (cacheable, module) {
+                // (as its first call would link it: with its tier and what it inlined)
+                if let Some(refs) = jit::ready_first(up, id) {
+                    jit::count_cache_ahead();
+                    if own(&*up, id) { frontier.extend(refs); }
+                } else {
+                    to_compile.push(id);
+                }
+                continue;
+            }
             match if cacheable { jit::cache_lookup(up, id) } else { None } {
                 Some(c) => {
                     jit::count_cache_ahead();
@@ -525,7 +544,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 None => to_compile.push(id),
             }
         }
-        built.extend(jit::compile_batch_off_lock(up, &to_compile, threads));
+        built.extend(jit::compile_batch_direct_o3(up, &to_compile, threads, fronts));
         for id in twins {
             // a module load's twin of code no edit touched comes from the disk cache when it
             // has it (an earlier run's build under this domain's policy), installed as its first
@@ -538,7 +557,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 }
             };
             if cached {
-                if let Some(refs) = jit::ready_twin(up, id) {
+                if let Some(refs) = jit::ready_first(up, id) {
                     jit::count_cache_ahead();
                     frontier.extend(refs);
                     continue;
@@ -558,14 +577,17 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
             // a module's load stops at the program functions its code calls
             let follow = module.map_or(true, |own| own(&*up, id));
             match &r {
-                Ok(c) if follow => referenced_slots(&c.2, &mut frontier),
+                Ok(c) if follow => {
+                    referenced_slots(&c.2, &mut frontier);
+                    if module.is_none() { data_slots(&*up, &c.2, &mut data, &mut frontier); }
+                }
                 Ok(_) => {}
                 Err(e) if mine(&*up, id) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name(), e)),
                 Err(_) => {}
             }
             out.push((id, r));
         }
-        if !errs.is_empty() || out.len() >= cap {
+        if !errs.is_empty() || module.is_some() && out.len() >= cap {
             break;
         }
     }

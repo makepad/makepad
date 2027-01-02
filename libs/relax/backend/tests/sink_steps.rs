@@ -33,8 +33,7 @@ fn sink_increments(o: &relax_session::Options, f: &Func) -> Option<Func> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(n) = sum of 3 * i + (i < 1000 ? 0 : the side exit) for i in 0..n, `Range::next` style:
@@ -45,8 +44,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(side_reads_i: bool) -> Func {
     let mut f = Func::new("steps".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params = vec![n];
-    f.rets = vec![Cls::I];
+    f.set_params([n]);
+    f.set_rets([Cls::I]);
     for _ in 0..6 {
         f.block();
     }
@@ -64,15 +63,15 @@ fn build(side_reads_i: bool) -> Func {
     push(&mut f, 2, Inst::Mov(s, s2));
     push(&mut f, 2, Inst::ICmpI(Cond::Lt, false, c2, old, 1000));
     f.blocks[2].term = Term::Branch(c2, 5, 3);
-    f.blocks[3].term = if side_reads_i { Term::Ret(vec![i]) } else { Term::Unreachable };
-    f.blocks[4].term = Term::Ret(vec![s]);
+    f.blocks[3].term = if side_reads_i { Term::Ret1(i) } else { Term::Unreachable };
+    f.blocks[4].term = Term::Ret1(s);
     f.blocks[5].term = Term::Jump(1);
     f.verify().unwrap();
     f
 }
 
 fn step_block(f: &Func) -> usize {
-    (0..f.blocks.len()).find(|&b| f.blocks[b].insts.iter().any(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, _, 1)))).unwrap()
+    (0..f.blocks.len()).find(|&b| f.blocks.insts(b).iter().any(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, _, 1)))).unwrap()
 }
 
 #[test]
@@ -83,7 +82,7 @@ fn step_moves_past_dead_side_exits_to_the_latch() {
     g.verify().unwrap();
     assert_eq!(step_block(&g), 5, "the step lands in the latch");
     // the copy `old = i` stays where it was (the allocator joins it)
-    assert!(matches!(g.blocks[2].insts[0], Inst::Mov(..)));
+    assert!(matches!(g.blocks.insts(2)[0], Inst::Mov(..)));
 }
 
 #[test]
@@ -113,8 +112,8 @@ fn branch_compare_moves_into_the_branch() {
     let o = relax_session::Options::default();
     let mut f = Func::new("brc".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     for _ in 0..3 {
         f.block();
     }
@@ -124,13 +123,13 @@ fn branch_compare_moves_into_the_branch() {
     push(&mut f, 0, Inst::Iconst(k, 7));
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, b, k));
     f.blocks[0].term = Term::Branch(c, 1, 2);
-    f.blocks[1].term = Term::Ret(vec![r]);
-    f.blocks[2].term = Term::Ret(vec![a]);
+    f.blocks[1].term = Term::Ret1(r);
+    f.blocks[2].term = Term::Ret1(a);
     f.verify().unwrap();
     let g = regalloc::compares_into_readers(&o, &f, |_, _| true).expect("moved");
     g.verify().unwrap();
-    let ins = &g.blocks[0].insts;
-    assert!(matches!(g.blocks[0].term, Term::BranchCmp(Cmp::K(Cond::Eq, false, t, 0), 1, 2) if t == m), "{:?}", g.blocks[0].term);
+    let ins = g.blocks.insts(0);
+    assert!(matches!(g.blocks[0].term, Term::BranchCmp(c, 1, 2) if g.ops.cmp(c) == Cmp::K(Cond::Eq, false, m, 0)), "{:?}", g.blocks[0].term);
     assert!(!ins.iter().any(|i| matches!(i, Inst::ICmpI(..))), "the compare is the branch's: {:?}", ins);
     assert!(matches!(ins[ins.len() - 1], Inst::IBinI(IOp::And, ..)), "{:?}", ins);
     type Entry = extern "C" fn(u64, u64) -> u64;
@@ -147,8 +146,8 @@ fn two_steps_before_a_common_reader_terminate() {
     let o = relax_session::Options::default();
     let mut f = Func::new("two".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     f.block();
     let (x, y, k, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, 0, Inst::Mov(x, a));
@@ -159,9 +158,9 @@ fn two_steps_before_a_common_reader_terminate() {
     push(&mut f, 0, Inst::IBinI(IOp::Add, U64, y, y, 2));
     push(&mut f, 0, Inst::Iconst(k, 5));
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, x, y));
-    f.blocks[0].term = Term::Ret(vec![r]);
+    f.blocks[0].term = Term::Ret1(r);
     f.verify().unwrap();
     let g = sink_increments(&o, &f).expect("both move past the constant");
-    let ins = &g.blocks[0].insts;
+    let ins = g.blocks.insts(0);
     assert!(matches!(ins[4], Inst::Iconst(..)), "{:?}", ins);
 }

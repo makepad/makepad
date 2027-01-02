@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const CRATE_MAGIC: &[u8; 8] = b"MKPCDBCM";
 // Root schema v5 records the path components a build-script input must
 // traverse without following links. Older recipes lack that observation.
-pub(super) const ROOT_MAGIC: &[u8; 8] = b"MKPCDBR5";
+// Root v7 selects segments of version 4 only, so that no root of an older
+// writer boots over segments this reader refuses.
+pub(super) const ROOT_MAGIC: &[u8; 8] = b"MKPCDBR7";
 
 record! {
     CrateMeta {
@@ -89,7 +91,7 @@ impl CrateMeta {
 
     /// Number the trait or receiver of each impl this segment can bind itself.
     fn add_impl_subjects(&self, all: &mut BTreeMap<u32, DefPath>) {
-        let subjects: BTreeSet<&DefPath> = self.impls.values().filter_map(|h| match (&h.trait_ref, &h.receiver) {
+        let subjects: HashSet<&DefPath> = self.impls.values().filter_map(|h| match (&h.trait_ref, &h.receiver) {
             (Some(tr), _) => Some(&tr.definition),
             (None, Receiver::Adt { def } | Receiver::Dyn { principal: def }) => Some(def),
             _ => None,
@@ -120,7 +122,7 @@ record! {
 }
 
 impl Segment {
-    fn of(bytes: &[u8]) -> Self {
+    pub(super) fn of(bytes: &[u8]) -> Self {
         Self { digest: Digest32(sha256(bytes)), len: bytes.len() as u64 }
     }
 }
@@ -242,18 +244,33 @@ pub trait Publisher {
     }
 }
 
-/// One crate's segment and the root rows its metadata yields, built apart from
-/// every other crate. The metadata is dropped once it is encoded.
+record! {
+    /// The root rows one crate's metadata yields.
+    CrateRows {
+        definitions: OwnerIndex,
+        files: OwnerIndex,
+        modules: OwnerIndex,
+        slots: OwnerIndex,
+        impls: Vec<(u64, ImplKey)>,
+        subjects: BTreeMap<u32, DefPath>,
+    }
+}
+
+impl CrateRows {
+    /// Whether every run names crate `ordinal` as its owner.
+    pub(super) fn owned_by(&self, ordinal: u32) -> bool {
+        [&self.definitions, &self.files, &self.modules, &self.slots].iter().all(|index| index.runs.values().all(|&(_, owner)| owner == ordinal))
+    }
+}
+
+/// One crate's segment and root rows, built apart from every other crate. The
+/// metadata is dropped once it is encoded.
 pub(super) struct StagedCrate {
-    definitions: OwnerIndex,
-    files: OwnerIndex,
-    modules: OwnerIndex,
-    slots: OwnerIndex,
-    impls: Vec<(u64, ImplKey)>,
-    subjects: BTreeMap<u32, DefPath>,
-    /// An encoding failure counts only after the rows merged, where a
-    /// crate-by-crate publication reached it.
-    encoded: Result<(Segment, Vec<u8>), Error>,
+    pub rows: CrateRows,
+    /// No bytes for a segment that is already stored and verified. An encoding
+    /// failure counts only after the rows merged, where a crate-by-crate
+    /// publication reached it.
+    encoded: Result<(Segment, Option<Vec<u8>>), Error>,
 }
 
 impl StagedCrate {
@@ -263,13 +280,17 @@ impl StagedCrate {
         meta.check_owner(id)?;
         let mut subjects = BTreeMap::new();
         meta.add_impl_subjects(&mut subjects);
-        Ok(Self {
+        let rows = CrateRows {
             definitions: OwnerIndex::of(index, &meta.definitions), files: OwnerIndex::of(index, &meta.files),
             modules: OwnerIndex::of(index, &meta.modules), slots: OwnerIndex::of(index, &meta.slots),
             impls: meta.impls.iter().map(|(&order, header)| (order, header.key())).collect(), subjects,
-            encoded: meta.encode().map(|bytes| (Segment::of(&bytes), bytes)),
-        })
+        };
+        Ok(Self { rows, encoded: meta.encode().map(|bytes| (Segment::of(&bytes), Some(bytes))) })
     }
+
+    pub(super) fn stored(segment: Segment, rows: CrateRows) -> Self { Self { rows, encoded: Ok((segment, None)) } }
+
+    pub(super) fn segment(&self) -> Option<Segment> { self.encoded.as_ref().ok().map(|&(segment, _)| segment) }
 }
 
 pub(super) fn check_seal(seal: &AppSeal, fence: SourceFence) -> Result<(), Error> {
@@ -410,6 +431,7 @@ impl CodeDbRoot {
         let generation = previous.map_or(0, |p| p.generation).checked_add(1).ok_or(Error::Overflow)?;
         let macro_hosts = recipe.macro_hosts()?;
         let mut staged = stage(&recipe.crates).into_iter();
+        let mut directory = Vec::with_capacity(recipe.crates.len());
         let mut segments = Vec::with_capacity(recipe.crates.len());
         let mut definitions = OwnerIndex::default();
         let mut files = OwnerIndex::default();
@@ -421,7 +443,7 @@ impl CodeDbRoot {
         let merged = (|| {
             for i in 0..recipe.crates.len() {
                 let index = u32::try_from(i).map_err(|_| Error::Overflow)?;
-                let crate_rows = staged.next().ok_or(Error::Corrupt("staged crate"))??;
+                let StagedCrate { rows: crate_rows, encoded } = staged.next().ok_or(Error::Corrupt("staged crate"))??;
                 definitions.merge(crate_rows.definitions)?;
                 files.merge(crate_rows.files)?;
                 modules.merge(crate_rows.modules)?;
@@ -431,14 +453,15 @@ impl CodeDbRoot {
                     impl_crates.entry(key).or_default().insert(index);
                 }
                 impl_subjects.extend(crate_rows.subjects);
-                segments.push(crate_rows.encoded?);
+                let (segment, bytes) = encoded?;
+                directory.push(segment);
+                if let Some(bytes) = bytes { segments.push((segment, bytes)); }
             }
             Ok(())
         })();
         // The crates before a failure are staged, as a crate-by-crate publication left them.
         store.stage_batch(&segments)?;
         merged?;
-        let directory = segments.iter().map(|&(segment, _)| segment).collect();
         drop(segments);
         let root = Self { generation, source_sequence: fence.sequence, seal, directory, recipe, environments, selections,
             definitions, files, modules, slots, impl_crates, impl_subjects, macro_hosts };
@@ -508,7 +531,7 @@ pub(crate) fn test_root(path: &str, bytes: &[u8]) -> CodeDbRoot {
         generation: 1, source_sequence: 4, seal: crate::cache::pool_pack::tests::seal(1),
         directory: vec![Segment { digest: hash, len: 256 }],
         recipe: AppRecipe { root: 0, crates: vec![krate], order: FrontOrder { set: 0, identity: 1, common: 0 },
-            provided_host: Some(ProvidedHost { key: hash, entries: vec![] }) },
+            provided_host: Some(ProvidedHost { key: hash, entries: vec![] }), interfaces: Default::default() },
         environments: vec![None], selections: vec![1], definitions: OwnerIndex::default(), files: OwnerIndex::default(),
         modules: OwnerIndex::default(), slots: OwnerIndex::default(), impl_crates: BTreeMap::new(), impl_subjects: BTreeMap::new(), macro_hosts: Vec::new(),
     }

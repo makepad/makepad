@@ -7,7 +7,7 @@ use super::*;
 pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &[DefId], keys: &ConstKeys, tables: &Tables, rebuild: &Rebuild, retarget: &[(u32, u32)], found: &mut Findings) -> Staged {
     let u = &mut *up;
     let Reached { body_defs, .. } = reached;
-    let Tables { news, ctfe_relevant, .. } = tables;
+    let Tables { news, added_defs, ctfe_relevant, .. } = tables;
     let ctfe_relevant = *ctfe_relevant;
     let linked_process = keys.linked_process;
     let Rebuild { slots, fresh, n0, .. } = rebuild;
@@ -15,7 +15,6 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
     let Findings { errs, real, as_restart, .. } = found;
     let mut staged: Vec<(u32, Code)> = Vec::new();
     let mut pre: Vec<(u32, Result<Code, String>)> = Vec::new();
-    let mut pending_ahead: Vec<u32> = Vec::new();
     let mut pre_n = 0usize;
     // (what an earlier patch built and did not install is not this one's)
     crate::zone_alloc::kept_with(|| u.built_digests.clear());
@@ -27,10 +26,19 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
     let mut copies_before: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut aliases_before: Vec<(u32, u32)> = Vec::new();
     let mut evicted_exemplars: Vec<u32> = Vec::new();
+    let mut coro_before: Vec<CoroBefore> = Vec::new();
+    let mut fronts = jit::PatchFronts::new();
+    let replaced = slots.iter().chain(fresh.iter()).chain(retarget.iter().map(|(id, _)| id)).copied();
+    if let Some(why) = reach::fixed_in_base(u, replaced.flat_map(|id| [Some(id), u.plain_twin_of(id).filter(|&t| u.fns[t as usize].is_compiled())]).flatten()) {
+        errs.push(why);
+        *as_restart = true;
+    }
     if errs.is_empty() {
+        coro_before = forget_coroutines(u, slots.iter().chain(fresh.iter()).copied());
         // the callee summaries made from the old text go before any build of this batch reads
         // one: a summary may stand, through other summaries, on a body that changes here
         u.ip_summaries.clear_all();
+        forget_initializers(u, consts_hit);
         // SPCS: a rebuilt alias keeps running its exemplar's code until its own installs (its
         // frames run that code: pause_for_layout); a rebuilt exemplar lends its old code to no
         // new alias from here on
@@ -43,9 +51,9 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
             }
         }
         for &id in slots.iter().chain(fresh.iter()) {
-            // SPEC-V: the edited bodies have no verdict for their new text yet: flagged before any
-            // caller of this batch looks at them (unverified code is not inlined)
-            let unverified = !u.verdict_clean(id);
+            // SPEC-V: the edited bodies are checked before any caller of this batch looks at them; one
+            // without a clean verdict is flagged (unverified code is not inlined)
+            let unverified = !u.certify(id);
             if unverified { crate::jit::note_unverified(u, id); }
             let copies = u.take_copies(id);
             if !copies.is_empty() { copies_before.push((id, copies)); }
@@ -79,7 +87,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
         // running and compiling); twins under the lock (their transform places sandbox data)
         let (twins, host): (Vec<u32>, Vec<u32>) = targets.into_iter().partition(|id| under_lock(&*up, *id));
         let threads = jit::patch_workers(&u.session);
-        for (id, r) in jit::compile_batch_off_lock(up, &host, threads) {
+        for (id, r) in jit::compile_batch_direct_o3(up, &host, threads, &mut fronts) {
             match r {
                 Ok(c) => staged.push((id, c)),
                 Err(e) => {
@@ -101,6 +109,19 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
             }
         }
     }
+    for c in &coro_before {
+        let u = &*up;
+        let Some((ty, state)) = c.state else { continue };
+        match u.tcx.coro_shapes.get(&ty) {
+            // (not lowered here: its next lowering is checked by the frame alone)
+            None => u.tcx.coro_shapes.insert(ty, state),
+            Some(new) if !crate::lower::same_coro_state(&new, &state) => {
+                errs.push(format!("suspended `{}` values {}", u.fns[c.slot as usize].name(), crate::lower::ANOTHER_STATE));
+                *as_restart = true;
+            }
+            Some(_) => {}
+        }
+    }
     // Linked code's type-level uses show here, as its readers lower: an evaluation of the new text
     // (publish_reload dropped the evaluations of the old; a const no constant context names is not
     // read by one). The types of the code around them changed: none of it installs.
@@ -116,54 +137,62 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
         // inlined callers and invalidated Drop glue are already rebuilt in staged; their
         // installed code is kept until replacement, so none needs an exception here.
         let mut roots: Vec<u32> = Vec::new();
+        let mut data = crate::fxhash::HashSet::default();
         for (_, c) in &staged {
             referenced_slots(&c.2, &mut roots);
+            data_slots(&*up, &c.2, &mut data, &mut roots);
         }
         for &(id, _) in &staged {
             if matches!(*(&*up).fns[id as usize].key(), FnKey::Sandbox(_)) {
                 roots.extend(crate::sandbox::extra_refs(&*up, id));
             }
         }
-        let u = &*up;
-        roots.extend((n0..u.fns.len()).map(|k| k as u32));
         let seeds: Vec<u32> = staged.iter().map(|s| s.0).collect();
         // an error in code the edit made (a new closure of a changed fn) refuses the edit; one
         // in code it merely reaches is reported as its first call would
         let mine = |u: &Unit, id: u32| match u.fns[id as usize].key() {
             FnKey::Closure(file, _, _) => news.iter().any(|(_, n)| n == file),
-            FnKey::Inst(d, _) => body_defs.contains(d) || consts_hit.contains(d),
+            FnKey::Inst(d, _) => body_defs.contains(d) || consts_hit.contains(d) || added_defs.contains(d),
             _ => false,
         };
         // a bounded part before the install (a new derive can reach thousands of std fns: a
-        // second of compiling would stall the edit); the rest is queued to the background
-        // compilers after the install (pending_ahead) and compiles on first call if not yet built
-        pending_ahead.extend_from_slice(&roots);
-        match compile_reachable_from(up, roots, seeds, &mine, PRECOMPILE_SYNC, n0) {
+        // second of compiling would stall the edit); the rest compiles on its first call
+        match compile_reachable_from(up, roots, seeds, &mine, PRECOMPILE_SYNC, n0, &mut fronts) {
             Ok(b) => {
                 pre_n = b.len();
-                // Include every skipped root and callee, not just relocations of the last
-                // wave: old cold slots are deferred even when the sync cap was not reached.
-                let u = &*up;
-                for (id, r) in &b {
-                    if let Ok(c) = r {
-                        referenced_slots(&c.2, &mut pending_ahead);
-                    }
-                    if matches!(*u.fns[*id as usize].key(), FnKey::Sandbox(_)) {
-                        pending_ahead.extend(crate::sandbox::extra_refs(u, *id));
-                        pending_ahead.extend(crate::sandbox::extra_refs(u, u32::MAX));
-                    }
-                }
-                pending_ahead.extend((n0..u.fns.len()).map(|k| k as u32));
-                let built: std::collections::HashSet<u32> = b.iter().map(|x| x.0).chain(staged.iter().map(|x| x.0)).collect();
-                pending_ahead.retain(|&id| (id as usize) < u.fns.len() && !u.fns[id as usize].is_compiled() && !built.contains(&id));
-                pending_ahead.sort_unstable();
-                pending_ahead.dedup();
                 pre = b;
             }
             Err(e) => errs.extend(e),
         }
     }
-    Staged { staged, pre, pending_ahead, pre_n, copies_before, rebind: Vec::new(), kept_closures: Vec::new(), retarget: Vec::new(), homes: Vec::new(), rebuilt_hosts: Vec::new(), aliases_before, evicted_exemplars }
+    // (a coroutine whose running code the disk pool holds has its frame from there: its lowering
+    // compares the two, lower.rs finish)
+    *as_restart |= errs.iter().any(|e| e.contains(crate::lower::ANOTHER_STATE));
+    Staged { staged, pre, pre_n, copies_before, rebind: Vec::new(), kept_closures: Vec::new(), retarget: Vec::new(), homes: Vec::new(), rebuilt_hosts: Vec::new(), coro_before, aliases_before, evicted_exemplars, fronts }
+}
+
+/// The poll functions among `slots` (a twin's: its base's) are lowered again from their text: the
+/// lowering their frame was found by read the old one.
+unsafe fn forget_coroutines(u: &mut Unit, slots: impl Iterator<Item = u32>) -> Vec<CoroBefore> {
+    let mut before: Vec<CoroBefore> = Vec::new();
+    for s in slots {
+        let slot = if let FnKey::Plain(b) = *u.fns[s as usize].key() { b } else { s };
+        if !matches!(*u.fns[slot as usize].key(), FnKey::Closure(file, ce, _) if u.tcx.coroutines.contains(&(file, ce))) || before.iter().any(|c| c.slot == slot) { continue; }
+        let state = u.tcx.coro_slot_ty.get(&slot).and_then(|t| Some((t, u.tcx.coro_shapes.get(&t)?)));
+        before.push(CoroBefore { slot, rir: u.coro_rir.get(&slot), state });
+    }
+    if !before.is_empty() {
+        let _fw = jit::front_write();
+        u.coro_rir.retain_exclusive(|id, _| !before.iter().any(|c| c.slot == *id));
+        u.tcx.coro_shapes.retain_exclusive(|t, _| !before.iter().any(|c| c.state.is_some_and(|s| s.0 == *t)));
+    }
+    before
+}
+
+/// One new version a stored value is paired with, built as the patch's other slots are.
+unsafe fn compile_one(up: *mut Unit, id: u32, fronts: &mut jit::PatchFronts) -> Result<Code, String> {
+    if under_lock(&*up, id) { return compile_guarded(up, id); }
+    jit::compile_batch_direct_o3(up, &[id], 1, fronts).pop().map_or_else(|| Err("no build".into()), |(_, r)| r)
 }
 
 /// closures stored by the running version (handlers, callbacks): an old closure whose parent
@@ -179,7 +208,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
 pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Tables, rebuild: &Rebuild, staged: &mut Staged, out: &mut Outcome) {
     let Tables { removed_defs, .. } = tables;
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { staged, pre, rebind, kept_closures, .. } = staged;
+    let Staged { staged, pre, rebind, kept_closures, fronts, .. } = staged;
     let u = &*up;
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
     let mut olds_c: Vec<u32> = Vec::new();
@@ -329,7 +358,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
         }
         let built = pre.iter().any(|(id, r)| *id == n && r.is_ok()) || staged.iter().any(|(id, _)| *id == n) || codeless.contains(&o);
         if !built {
-            match compile_guarded(up, n) {
+            match compile_one(up, n, fronts) {
                 Ok(c) => pre.push((n, Ok(c))),
                 Err(_) => {
                     out.lines.push(kept_closure_line(&*up, o, "its new code did not build"));
@@ -353,7 +382,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
 pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &Rebuild, staged: &mut Staged, out: &mut Outcome) {
     let Tables { news, added_defs, removed_defs, .. } = tables;
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { staged, pre, rebind, kept_closures, .. } = staged;
+    let Staged { staged, pre, rebind, kept_closures, fronts, .. } = staged;
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
     let new_files: Vec<u32> = news.iter().map(|x| x.1).collect();
     // A stored fn item can keep calling the removed constructor. Rebuilding
@@ -387,7 +416,7 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
     for (d, args) in replacements {
         let id = (&*up).fn_id(FnKey::Inst(d, args));
         if !pre.iter().any(|(s, r)| *s == id && r.is_ok()) && !staged.iter().any(|(s, _)| *s == id) {
-            if let Ok(code) = compile_guarded(up, id) { pre.push((id, Ok(code))); }
+            if let Ok(code) = compile_one(up, id, fronts) { pre.push((id, Ok(code))); }
         }
     }
     // (the polls of a rebuilt parent's old bodies: kept unless rebound, below)
@@ -446,7 +475,7 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
         // the new poll code: built now if the edit's precompile did not reach it
         let built = pre.iter().any(|(id, r)| *id == n && r.is_ok()) || staged.iter().any(|(id, _)| *id == n);
         if !built {
-            match compile_guarded(up, n) {
+            match compile_one(up, n, fronts) {
                 Ok(c) => pre.push((n, Ok(c))),
                 Err(_) => {
                     why.push((o, "its new poll code did not build"));
@@ -473,7 +502,7 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
             Some(toks_norm(pf, blk.lo, last, &[]))
         };
         match (shape(o), shape(n), prefix(o), prefix(n)) {
-            (Some(a), Some(b), Some(pa), Some(pb)) if a == b && pa == pb && interface(o).is_some() && interface(o) == interface(n) => {
+            (Some(a), Some(b), Some(pa), Some(pb)) if crate::lower::same_coro_state(&a, &b) && pa == pb && interface(o).is_some() && interface(o) == interface(n) => {
                 rebind.push((o, n));
                 out.lines.push(format!("suspended `{}` values resume in the new code (same state up to the last await)", u.fns[o as usize].name()));
             }
@@ -493,13 +522,12 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
 /// Builds again the code holding a copy of a version this patch rebinds.
 pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild, staged: &mut Staged, found: &mut Findings) {
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { staged, pre, pending_ahead, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
+    let Staged { staged, pre, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, fronts, .. } = staged;
     let errs = &mut found.errs;
     // Compiling an old generic host can give an inline-only closure its
     // first slot. Once paired, that slot publishes only its forwarder.
     let forwarding: crate::fxhash::HashSet<_> = rebind.iter().map(|x| x.0).collect();
     pre.retain(|(id, _)| !forwarding.contains(id));
-    pending_ahead.retain(|id| !forwarding.contains(id));
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
     let hosts = rebound_hosts(&mut *up, &rebind, &rebuilt);
     trace_count("rebound_hosts", hosts.len());
@@ -514,7 +542,7 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
     for &id in &hosts {
         if let Some(p) = u.fns[id as usize].alias_of() { aliases_before.push((id, p)); }
         if u.shape_pool.evict_phys(id) { evicted_exemplars.push(id); }
-        let unverified = !u.verdict_clean(id);
+        let unverified = !u.certify(id);
         if unverified { crate::jit::note_unverified(u, id); }
         let copies = u.take_copies(id);
         if !copies.is_empty() { copies_before.push((id, copies)); }
@@ -533,9 +561,10 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
         }
     }
     staged.retain(|(id, _)| !forwarding.contains(id) && !targets.contains(id));
+    crate::zone_alloc::kept_with(|| u.built_digests.retain(|id, _| !forwarding.contains(id) && !targets.contains(id)));
     let (twins, host): (Vec<u32>, Vec<u32>) = targets.iter().copied().partition(|id| under_lock(&*up, *id));
     let threads = jit::patch_workers(&u.session);
-    for (id, r) in jit::compile_batch_off_lock(up, &host, threads) {
+    for (id, r) in jit::compile_batch_direct_o3(up, &host, threads, fronts) {
         match r {
             Ok(c) => staged.push((id, c)),
             Err(e) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name(), e)),
@@ -576,8 +605,14 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
     let LayoutReach { fresh_structs, .. } = &reached.layout;
     let Tables { saved_adts, .. } = tables;
     let Rebuild { slots, .. } = rebuild;
-    let Staged { rebind, kept_closures, aliases_before, .. } = staged;
+    let Staged { rebind, retarget, kept_closures, aliases_before, .. } = staged;
     let Findings { errs, as_restart, .. } = found;
+    // (all that the install gives code or a forwarder)
+    let installed = staged.staged.iter().map(|x| x.0).chain(staged.pre.iter().map(|x| x.0)).chain(rebind.iter().chain(retarget).map(|x| x.0));
+    if let Some(why) = reach::fixed_in_base(u, installed.chain(staged.rebuilt_hosts.iter().copied())) {
+        errs.push(why);
+        *as_restart = true;
+    }
     let staged_gen = u.patch_gen + 1;
     let staged_keeps: Vec<u32> = {
         let entered: Vec<(u32, &'static str, (u32, u32))> = kept_closures.iter().filter(|x| !rebind.iter().any(|r| r.0 == x.0) && kept_retired(u, x.0)).filter_map(|&(o, why)| match *u.fns[o as usize].key() {
@@ -598,7 +633,7 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
     let mut pre_paused = false;
     // Keep the frame's reason for the report after hold_back has made its existing decision.
     let mut frame_restart = None;
-    if !breaking.is_empty() && errs.is_empty() {
+    if !breaking.is_empty() && errs.is_empty() && !u.unentered {
         let pos = layout_pos.iter().find(|x| x.0 == breaking[0]).map_or("", |x| x.1.as_str());
         let enums = saved_adts.iter().any(|(d, old)| old.is_enum && breaking.contains(d));
         let (what, holds) = if enums { ("enum", "was built for its old variants") } else { ("struct", "may hold values of it in the old layout") };
@@ -613,8 +648,10 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
         }
         // (the closures this patch rebinds or keeps are code it stops vouching for, as the slots
         // it rebuilds are: I2; and a rebuilt alias's frame is in its exemplar's code -- SPCS: the
-        // exemplar's frames are counted with it, for the code tables name no alias)
-        let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().copied().chain(rebind.iter().map(|x| x.0)).chain(kept_closures.iter().map(|x| x.0)).chain(aliases_before.iter().map(|x| x.1)).collect();
+        // exemplar's frames are counted with it, for the code tables name an alias only where a slab
+        // has a copy of its own for it, and that copy goes with either of the two)
+        let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().copied().chain(rebind.iter().map(|x| x.0)).chain(kept_closures.iter().map(|x| x.0))
+            .chain(aliases_before.iter().flat_map(|x| [x.0, x.1])).chain(slots.iter().filter_map(|s| u.aliased_by.get(s)).flatten().copied()).collect();
         let why = if let Some(stored) = stored {
             Some(format!("{pos}{what} `{}` changed its layout, and {stored}: what that text holds is not known -- restart the app", names.join("`, `")))
         } else { match crate::invalid::frame_in(u, &rebuilt) {

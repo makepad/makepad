@@ -3,13 +3,20 @@
 use super::{CodeDbBridges, CodeDbObs, CodeDbReader, CodeDbStore, CrateMeta, DefPath,
     FileLoader, ImplKey, InputKind, PreCrate, Projection, Receiver, RootId};
 use crate::cache::{pool_identity::{CrateLogicalId, DefPathId}, pool_pack::digest};
-use crate::{dirs::Anchors, jit::jit_obs, lexer::{self, T}, preload, source::{SourceFile, SourceRegistry}, zone_alloc};
+use crate::{dirs::Anchors, fxhash::{HashMap, HashSet}, jit::jit_obs, lexer::{self, T}, pmhost::{ReplayLoad, ReplayScope}, preload, source::{SourceFile, SourceRegistry}, zone_alloc};
 use relax_front::codedb_front::{scoped_file, FileRevision, LoadScope, ReadError};
 use relax_front::program::{DefId, DefKind, Program};
 use relax_pool_wire::Digest32;
 use relax_types::tcx::Tcx;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, atomic::AtomicBool};
+
+/// The files a collection has before the parse workers pay for their start.
+const POOLED_LOAD: usize = if cfg!(test) { 2 } else { 16 };
+
+/// The crates a file's closure sees before all of them are read ahead: a small program's selection
+/// opens only those it reaches.
+const POOLED_CRATES: usize = 32;
 
 fn diagnostic(e: impl std::fmt::Debug) -> String { format!("CodeDB demand: {e:?}") }
 
@@ -101,6 +108,15 @@ impl SourcePinWriter<'_> {
 }
 
 impl PinnedSources {
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).contains_key(path)
+    }
+
+    fn text(&self, path: &str) -> Result<Option<Arc<[u8]>>, String> {
+        let source = self.0.read().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+        source.map(|s| zone_alloc::kept_with(|| s.read()).map(Into::into)).transpose()
+    }
+
     pub(crate) fn writer(&self, dir: &std::path::Path) -> SourcePinWriter<'_> {
         #[cfg(unix)]
         let next = {
@@ -250,7 +266,8 @@ impl DemandFront {
     }
 
     pub(crate) fn with_pinned(self, pinned: Arc<PinnedSources>) -> Result<Self, String> {
-        self.inputs.pinned.set(pinned).map_err(|_| "duplicate source pin")?;
+        self.inputs.pinned.set(pinned.clone()).map_err(|_| "duplicate source pin")?;
+        if !self.inputs.sources.pin(move |path| pinned.text(path)) { return Err("duplicate source pin".into()); }
         Ok(self)
     }
 
@@ -281,8 +298,9 @@ impl DemandFront {
         }
         let _missing = Missing::save();
         let replay = crate::pmhost::ReplayScope::enter();
+        let _included = self.inputs.sources.replay();
         let name = self.program.syms.try_str(def.name).ok_or("missing CodeDB owner name")?;
-        let Collected { mut program, crates, files } = self.inputs.collect(&scope, def.file, Some(name), edit, argument_files)?;
+        let Collected { mut program, crates, files } = self.inputs.collect(&replay, &scope, def.file, Some(name), edit, argument_files)?;
         // A run's startup collection (Tcx::collect_declarations): coherence over a sparse
         // selection decides nothing, and its overlap check would evaluate every selected
         // impl header's constants before any executable provider exists.
@@ -324,7 +342,7 @@ impl DemandFront {
         let bound = projection.map(|p| p.install(&mut program, &mut types));
         crate::typeck::check_demand_owner(&program, &types, local, body, &self.settled_misses(&program, &crates))?;
         zone_alloc::with_transient_job("CodeDB inputs", program.session.runtime.burst_arena, || {
-            self.reader().root().recipe.check_demand_inputs(&program, &crates)
+            self.inputs.check_reads(&mut program, &crates)
         }).map_err(diagnostic)?;
         replay.validate()?;
         scope.check().map_err(diagnostic)?;
@@ -526,9 +544,10 @@ impl DemandRuntime {
         };
         let _missing = Missing::save();
         let replay = crate::pmhost::ReplayScope::enter();
+        let _included = inputs.sources.replay();
         let start = program.defs.len();
         let (files, failures) = crate::macro_reg::capture_derive_failures(|| {
-            zone_alloc::compiler_with(|| selection.append(inputs, &scope, None, program, &mut crates))
+            zone_alloc::compiler_with(|| selection.append(inputs, None, &scope, None, program, &mut crates))
         });
         if let Some(failure) = failures.first() { return Err(failure.msg.clone()); }
         let files = files?;
@@ -629,14 +648,20 @@ impl DemandFront {
         let scope = LoadScope::new(inputs.reader.id().digest.0, cancel);
         let _missing = Missing::save();
         let replay = crate::pmhost::ReplayScope::enter();
-        let Collected { mut program, crates, files } = inputs.collect(&scope, revision, name.as_deref(), None, &argument_files)?;
+        let _included = inputs.sources.replay();
+        let Collected { mut program, crates, files } = inputs.collect(&replay, &scope, revision, name.as_deref(), None, &argument_files)?;
         let mut types = Tcx::new();
-        types.collect_declarations(&program);
+        // The projection reads the collected program alone and hands out no number.
+        let projection = crate::pool::scope(|scope| {
+            let projection = scope.spawn(|| zone_alloc::compiler_with(|| Projection::new(inputs.reader.clone(), &program, &crates, &files)));
+            types.collect_declarations(&program);
+            projection.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        });
         if !types.errors.is_empty() { return Err(diagnostic(&types.errors)); }
-        let projection = Projection::new(inputs.reader.clone(), &program, &crates, &files)?;
+        let projection = projection?;
         if let Some(id) = owner { projection.local(id).ok_or("missing demanded item")?; }
         let bound = projection.install(&mut program, &mut types);
-        inputs.reader.root().recipe.check_demand_inputs(&program, &crates).map_err(diagnostic)?;
+        inputs.check_reads(&mut program, &crates).map_err(diagnostic)?;
         replay.validate()?;
         scope.check().map_err(diagnostic)?;
         let selected = std::sync::RwLock::new(Selected { crates, files: files.into_iter().collect(), types: bound, unfinished: false });
@@ -695,14 +720,31 @@ impl Inputs {
     fn restore_source(&self, path: &str) -> Result<(), String> {
         let Some(pinned) = self.pinned.get() else { return Ok(()) };
         if self.restored.lock().unwrap_or_else(|e| e.into_inner()).contains(path) { return Ok(()); }
-        let source = pinned.0.read().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
-        let Some(source) = source else { return Ok(()) };
-        let bytes = zone_alloc::kept_with(|| source.read())?;
+        let Some(bytes) = pinned.text(path)? else { return Ok(()) };
         zone_alloc::compiler_with(|| {
-            self.sources.register(path, bytes.into())?;
+            self.sources.register(path, bytes)?;
             self.restored.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into());
             Ok(())
         })
+    }
+
+    /// The recipe's check of what the program read. A pinned file saved since is measured as
+    /// the includes replayed it, through an overlay the program has only for the check.
+    fn check_reads(&self, program: &mut Program, crates: &[u32]) -> Result<(), super::Error> {
+        let recipe = &self.reader.root().recipe;
+        let checked = recipe.check_demand_inputs(program, crates);
+        let Some(pinned) = self.pinned.get().filter(|_| checked == Err(super::Error::Stale)) else { return checked };
+        let included: BTreeSet<_> = super::LateLedger::of(program, &super::LateLedger::node_reads()).reads.into_iter().flatten()
+            .filter(|(kind, ..)| crate::sip::late_base(*kind) == crate::sip::LATE_FILE)
+            .map(|(_, path, _)| crate::vfs::normalize_path(&path)).collect();
+        let own = program.sources.clone();
+        zone_alloc::compiler_with(|| for path in included {
+            let Ok(Some(bytes)) = pinned.text(&path) else { continue };
+            program.sources = Arc::new(program.sources.overlay(&path, bytes));
+        });
+        let checked = recipe.check_demand_inputs(program, crates);
+        program.sources = own;
+        checked
     }
 
     fn path(&self, name: &str) -> Result<String, String> {
@@ -739,6 +781,48 @@ impl Inputs {
         Ok((source, scan))
     }
 
+    fn declarations<'a>(&self, source: &SourceFile, scan: &'a SourceScan, edition: u16, aliases: &BTreeSet<String>) -> Result<&'a Declarations, String> {
+        if let Some(decl) = scan.declarations.get() { return Ok(decl); }
+        #[cfg(test)]
+        self.skeletons.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let decl = Declarations::new(&source.src, edition, aliases)?;
+        Ok(scan.declarations.get_or_init(|| decl))
+    }
+
+    /// Reads, checks and lexes the files of a selection's next round on the pool, and indexes the
+    /// crates in `views` whose impls they reach. The walk opens every one of them and meets there
+    /// what fails here.
+    fn scan_ahead(&self, round: &[u32], views: &BTreeSet<u32>) {
+        let files: Vec<_> = round.iter().copied().filter(|f| !self.scans.contains_key(f)).collect();
+        if files.len() < 2 { return; }
+        let root = self.reader.root();
+        let mut crates: Vec<_> = files.iter().filter_map(|&f| root.files.owner(f)).collect();
+        crates.sort_unstable();
+        crates.dedup();
+        crate::lint::par_each(&crates, |&k| { let _ = self.files(k); });
+        crate::lint::par_each(&files, |&f| -> Result<(), String> {
+            let k = root.files.owner(f).ok_or("unknown CodeDB file")?;
+            let meta = self.reader.crate_meta(k).map_err(diagnostic)?;
+            let file = meta.files.get(&f).ok_or("missing CodeDB file")?;
+            let (source, scan) = self.scan(&self.sources, f, &self.path(&file.path)?, file.source, false)?;
+            self.declarations(&source, &scan, root.recipe.crates[k as usize].edition, &self.files(k)?.aliases).map(|_| ())
+        });
+        let unread = |k: &u32| self.indexes[*k as usize].get().is_none();
+        let (mut impls, mut named) = (BTreeSet::new(), BTreeSet::new());
+        for &f in &files {
+            let Some((k, index)) = root.files.owner(f).and_then(|k| Some((k, self.files(k).ok()?))) else { continue };
+            for key in index.subjects.get(&f).into_iter().flatten() {
+                impls.extend(root.impl_crates.get(key).into_iter().flatten().filter(|k| unread(k)));
+            }
+            let scan = self.scans.get(&f);
+            let Some(decl) = scan.as_ref().and_then(|s| s.declarations.get()) else { continue };
+            named.extend(root.recipe.crates[k as usize].deps.iter().filter(|(alias, _)| decl.dependencies.contains_key(alias.as_str()))
+                .filter_map(|(_, name)| dependency(k, name, &root.recipe.crates).ok()).filter(unread));
+        }
+        named.extend(impls.into_iter().filter(|&k| views.iter().any(|&v| self.reader.sees(v, k) == Some(true))));
+        crate::lint::par_each(&named.into_iter().collect::<Vec<_>>(), |&k| { let _ = self.files(k); });
+    }
+
     fn loader(self: &Arc<Self>) -> FileLoader {
         let inputs = self.clone();
         Arc::new(move |revision, file| {
@@ -754,9 +838,10 @@ impl Inputs {
             }, move |scope, _| {
                 let _missing = Missing::save();
                 let replay = crate::pmhost::ReplayScope::enter();
+                let _included = load.sources.replay();
                 let parse = |message| ReadError::Parse { offset: 0, message };
-                let mut local = load.collect(scope, revision, None, None, &[]).map_err(parse)?;
-                load.reader.root().recipe.check_demand_inputs(&local.program, &local.crates).map_err(|e| parse(diagnostic(e)))?;
+                let mut local = load.collect(&replay, scope, revision, None, None, &[]).map_err(parse)?;
+                load.check_reads(&mut local.program, &local.crates).map_err(|e| parse(diagnostic(e)))?;
                 replay.validate().map_err(parse)?;
                 let at = local.files.iter().position(|&i| i == revision.instance).ok_or(ReadError::InvalidMetadata)?;
                 let parsed = local.program.files.swap_remove(at);
@@ -766,15 +851,17 @@ impl Inputs {
         })
     }
 
-    fn collect(&self, scope: &LoadScope<'_>, revision: FileRevision, name: Option<&str>, edit: Option<&SourceEdit>,
+    fn collect(&self, replay: &ReplayScope, scope: &LoadScope<'_>, revision: FileRevision, name: Option<&str>, edit: Option<&SourceEdit>,
         argument_files: &[u32]) -> Result<Collected, String> {
         self.check_producers()?;
+        let load = replay.load(&self.session);
         let (result, failures) = crate::macro_reg::capture_derive_failures(|| {
             zone_alloc::with_transient_job("CodeDB selection", self.session.runtime.burst_arena, || {
                 let selection = Selection::build(self, scope, revision, name, edit, argument_files, None)?;
                 // The Program retains its source context, files and interner.
                 // Keep the walk and token lists entirely inside this job.
-                zone_alloc::compiler_with(|| selection.collect(self, scope, edit))
+                let load = Some(load).filter(|_| selection.instances.len() >= POOLED_LOAD);
+                zone_alloc::compiler_with(|| selection.collect(self, load.as_ref(), scope, edit))
             })
         });
         if let Some(failure) = failures.first() { return Err(failure.msg.clone()); }
@@ -807,7 +894,15 @@ struct CrateFiles {
     value_files: BTreeMap<u32, Vec<String>>,
     modules: BTreeMap<u32, Vec<u32>>,
     subjects: BTreeMap<u32, Vec<ImplKey>>,
-    impls: BTreeMap<ImplKey, Vec<u64>>,
+    impls: BTreeMap<ImplKey, Vec<SelectImpl>>,
+}
+
+/// An impl's definitions by number: every selection asks them again.
+struct SelectImpl {
+    /// None: the crate does not define it.
+    file: Option<u32>,
+    /// The members of an inherent impl, which their names select. None: a trait's.
+    items: Option<Box<[Option<u32>]>>,
 }
 
 impl CrateFiles {
@@ -828,8 +923,11 @@ impl CrateFiles {
         }
         let mut files = Self { root: first, root_module, aliases, local: BTreeMap::new(), modules: BTreeMap::new(),
             subjects: BTreeMap::new(), impls: BTreeMap::new(), value_files: BTreeMap::new() };
-        for (&ordinal, header) in &meta.impls {
-            files.impls.entry(header.key()).or_default().push(ordinal);
+        for header in meta.impls.values() {
+            let define = |path| reader.resolve_from(k, path).ok().filter(|id| meta.definitions.contains_key(id));
+            let items = header.trait_ref.is_none().then(|| header.items.iter().map(|item| define(&item.definition)).collect());
+            let file = define(&header.definition).map(|id| meta.definitions[&id].file);
+            files.impls.entry(header.key()).or_default().push(SelectImpl { file, items });
         }
         for (&f, file) in &meta.files {
             let module = reader.resolve_from(k, &file.module).map_err(diagnostic)?;
@@ -895,7 +993,7 @@ impl CrateFiles {
     /// An implicit scope is not a use of every re-export in core. Check all
     /// recorded editions and their globs, keeping incomplete scopes eager.
     fn uses_prelude(reader: &CodeDbReader, k: u32, meta: &CrateMeta, root: u32,
-        names: &BTreeSet<String>) -> Result<bool, String> {
+        names: &HashSet<String>) -> Result<bool, String> {
         let mut todo = vec![root];
         let mut seen = BTreeSet::new();
         while let Some(id) = todo.pop() {
@@ -921,7 +1019,7 @@ impl CrateFiles {
     /// module. Follow recorded edges, including renames and globs, without
     /// pulling in every similarly named module in other branches of the tree.
     fn follow(inputs: &Inputs, mut work: Vec<(u32, &str)>,
-        local: Option<u32>, visited: &mut BTreeSet<(u32, String, bool)>, values: &mut Names, todo: &mut Vec<u32>) -> Result<(), String> {
+        local: Option<u32>, visited: &mut HashSet<(u32, String, bool)>, values: &mut Names, todo: &mut Vec<u32>) -> Result<(), String> {
         let reader = &inputs.reader;
         while let Some((id, path)) = work.pop() {
             // Primitives have no owning segment and cannot contain modules.
@@ -966,8 +1064,8 @@ impl CrateFiles {
 /// by name (including through autoderef), without guessing receiver types.
 #[derive(Default)]
 struct Names {
-    names: BTreeSet<String>,
-    pending: BTreeMap<String, Vec<u32>>,
+    names: HashSet<String>,
+    pending: HashMap<String, Vec<u32>>,
     opaque: bool,
 }
 
@@ -1002,26 +1100,22 @@ impl Names {
             if !visible(krate) { continue; }
             let index = inputs.files(krate)?;
             let meta = reader.crate_meta(krate).map_err(diagnostic)?;
-            for ordinal in index.impls.get(key).ok_or("missing CodeDB impl directory")? {
-                self.select(reader, krate, &meta, &meta.impls[ordinal], todo)?;
-            }
+            for imp in index.impls.get(key).ok_or("missing CodeDB impl directory")? { self.select(&meta, imp, todo)?; }
         }
         Ok(())
     }
 
-    fn select(&mut self, reader: &CodeDbReader, k: u32, meta: &CrateMeta, imp: &super::ImplHeader,
-        todo: &mut Vec<u32>) -> Result<(), String> {
-        let row = |path| meta.definitions.get(&reader.resolve_from(k, path).map_err(diagnostic)?)
-            .ok_or_else(|| "missing CodeDB impl definition".to_owned());
-        let file = row(&imp.definition)?.file;
+    fn select(&mut self, meta: &CrateMeta, imp: &SelectImpl, todo: &mut Vec<u32>) -> Result<(), String> {
+        let file = imp.file.ok_or("missing CodeDB impl definition")?;
         // A reached trait needs all its candidates, including negative and
         // blanket impls. Imports can make methods visible without naming them.
-        if self.opaque || imp.trait_ref.is_some() {
+        let Some(items) = imp.items.as_ref().filter(|_| !self.opaque) else {
             todo.push(file);
-        } else {
-            for item in &imp.items {
-                if self.demand(&row(&item.definition)?.name, file, todo) { break; }
-            }
+            return Ok(());
+        };
+        for item in items {
+            let row = item.and_then(|id| meta.definitions.get(&id)).ok_or("missing CodeDB impl definition")?;
+            if self.demand(&row.name, file, todo) { break; }
         }
         Ok(())
     }
@@ -1041,14 +1135,29 @@ impl Selection {
             own_views = todo.iter().map(|&f| root.files.owner(f).ok_or("unknown file instance")).collect::<Result<BTreeSet<_>, _>>()?;
             &own_views
         };
-        let mut visited = BTreeSet::new();
+        let mut visited = HashSet::default();
         let mut members = Names { opaque: name.is_none() || edit.is_some(), ..Names::default() };
         let mut values = Names { opaque: members.opaque, ..Names::default() };
         let mut implicit_core = None;
         let mut needs_lang_items = !argument_files.is_empty();
+        // The files a round reaches are the next one's: what is selected does not depend on the
+        // order in a round, and its files can be read and lexed together.
+        let mut round = Vec::new();
+        // A whole file's closure reaches nearly every crate it sees. Read them together.
+        if members.opaque && edit.is_none() {
+            let seen: Vec<_> = (0..root.recipe.crates.len() as u32).filter(|&k| views.iter().any(|&v| reader.sees(v, k) == Some(true))).collect();
+            if seen.len() >= POOLED_CRATES { crate::lint::par_each(&seen, |&k| { let _ = inputs.files(k); }); }
+        }
         loop {
-            let implicit = todo.is_empty();
-            let Some(instance) = todo.pop().or_else(|| implicit_core.take()) else { break; };
+            if round.is_empty() {
+                round = std::mem::take(&mut todo);
+                round.sort_unstable();
+                round.dedup();
+                round.retain(|f| !selected.instances.contains(f));
+                if edit.is_none() { inputs.scan_ahead(&round, views); }
+            }
+            let implicit = round.is_empty();
+            let Some(instance) = round.pop().or_else(|| implicit_core.take()) else { break; };
             if !selected.instances.insert(instance) { continue; }
             scope.check().map_err(diagnostic)?;
             let k = root.files.owner(instance).ok_or("unknown CodeDB file")?;
@@ -1076,12 +1185,7 @@ impl Selection {
             if implicit && !needs_lang_items && !members.opaque && members.names.is_empty()
                 && !CrateFiles::uses_prelude(reader, k, &meta, module, &values.names)? { continue; }
             let files = inputs.files(k)?;
-            let decl = if let Some(decl) = scan.declarations.get() { decl } else {
-                #[cfg(test)]
-                inputs.skeletons.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let decl = Declarations::new(&source.src, c.edition, &files.aliases)?;
-                scan.declarations.get_or_init(|| decl)
-            };
+            let decl = inputs.declarations(&source, &scan, c.edition, &files.aliases)?;
             let body = match name.filter(|_| instance == revision.instance) {
                 Some(owner) => decl.body(&source.src, c.edition, owner, &files.aliases)?,
                 None => SourcePaths::default(),
@@ -1128,16 +1232,18 @@ impl Selection {
         Ok(selected)
     }
 
-    fn collect(self, inputs: &Inputs, scope: &LoadScope<'_>, edit: Option<&SourceEdit>) -> Result<Collected, String> {
+    fn collect(self, inputs: &Inputs, load: Option<&ReplayLoad<'_>>, scope: &LoadScope<'_>, edit: Option<&SourceEdit>) -> Result<Collected, String> {
         let mut program = Program::new(&inputs.session);
         let mut crates = Vec::new();
-        let files = self.append(inputs, scope, edit, &mut program, &mut crates)?;
+        let files = self.append(inputs, load, scope, edit, &mut program, &mut crates)?;
         Ok(Collected { program, crates, files })
     }
 
-    fn append(self, inputs: &Inputs, scope: &LoadScope<'_>, edit: Option<&SourceEdit>,
+    /// With `load`, its parse workers take the files.
+    fn append(self, inputs: &Inputs, load: Option<&ReplayLoad<'_>>, scope: &LoadScope<'_>, edit: Option<&SourceEdit>,
         program: &mut Program, crates: &mut Vec<u32>) -> Result<Vec<u32>, String> {
         let recipe = &inputs.reader.root().recipe;
+        let session = load.map_or(&inputs.session, ReplayLoad::session);
         let old_files = program.files.len();
         let first = crates.len();
         let mut local_ids: BTreeMap<_, _> = crates.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
@@ -1159,7 +1265,7 @@ impl Selection {
                 }
             }
             edges.push(local);
-            let cfg = crate::cfg::CfgSet { session: inputs.session.clone(), set: c.cfg.iter().cloned().collect() };
+            let cfg = crate::cfg::CfgSet { session: session.clone(), set: c.cfg.iter().cloned().collect() };
             for input in c.probes.keys().filter(|p| p.kind == InputKind::Source) {
                 let path = inputs.path(&input.name)?;
                 if self.reached.contains(&(k, path.clone())) { plan.reached.insert((i, path.clone())); }
@@ -1210,7 +1316,7 @@ impl Selection {
                 plan.reached.extend(self.reached.iter().map(|(k, p)| (local_ids[k] as usize, p.clone())));
                 preload::DemandPlan::carried(&all, ctx, Arc::new(plan))
             };
-            program.preload_images_bounded(pre.clone(), None, true, Some(Arc::new(plan)));
+            program.preload_images_bounded(pre.clone(), None, load.is_none(), Some(Arc::new(plan)));
         }
         // A newly resident dependency is visible to every existing caller,
         // including crates outside the current body's selection.
@@ -1257,6 +1363,7 @@ impl Selection {
         if program.files.len() == old_files { return Ok(Vec::new()); }
         let mut files = Vec::new();
         let mut occurrences = BTreeMap::new();
+        let mut replays = Vec::new();
         for (f, row) in crate::front::file_manifest(program).into_iter().enumerate().skip(old_files) {
             let k = crates[program.file_crate[f] as usize];
             let meta = &self.crates[&k];
@@ -1276,9 +1383,13 @@ impl Selection {
                 if row.source != relax_base::sha256::sha256(&edit.bytes) { return Err("edit revision changed".into()); }
             } else {
                 if row.source != file.source.0 { return Err("source changed during CodeDB collection".into()); }
-                jit_obs().inc_expansions_replayed(meta.verify_replay(instance, &program.files[f]).map_err(diagnostic)?);
+                replays.push((meta, instance, &program.files[f]));
             }
             files.push(instance);
+        }
+        // Each file's text and expansions are hashed again, apart from every other's.
+        for expansions in crate::lint::par_each(&replays, |(meta, instance, file)| meta.verify_replay(*instance, file)) {
+            jit_obs().inc_expansions_replayed(expansions.map_err(diagnostic)?);
         }
         Ok(files)
     }
@@ -1489,5 +1600,99 @@ mod pin_tests {
             assert!(matches!(pins[path].block, SourceBlock::Memory(_)));
             assert_eq!(pins[path].read().unwrap(), original);
         }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use crate::codedb::{settle_declarations, write_generation, AppRecipe, GraphFacts, MemoryStore, SealedStore};
+    use relax_pool_wire::{recipe::{AppKey, AppSeal}, SourceFence};
+    use std::fmt::Write;
+
+    /// A resumed front must repeat every number the retired one handed out: the workers of a load
+    /// may finish its files in any order.
+    #[test]
+    fn a_load_numbers_alike_on_one_worker_and_on_many() {
+        isolated_test!(a_load_numbers_alike_on_one_worker_and_on_many, cores = 4);
+        const MODULES: usize = 24;
+        crate::codedb::macro_replay::register_serde();
+        let dir = std::env::temp_dir().join(format!("relax-codedb-load-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let mut root = String::from("#![no_std] pub struct Vec<T>(pub T);
+            pub trait SerBin { fn ser_bin(&self, s: &mut Vec<u8>); }
+            pub trait Read<T> { type Out; fn read(&self, t: T) -> Self::Out; }\n");
+        let mut args = String::new();
+        for i in 0..MODULES {
+            writeln!(root, "pub mod m{i};").unwrap();
+            write!(args, "a{i}: crate::m{i}::Cell{i}, ").unwrap();
+            // The first files are the longest, so a later one is parsed before them.
+            let filler: String = (0..(MODULES - i) * 8).map(|k| format!("pub fn filler{i}_{k}(x: [u8; {}]) -> u32 {{ {k} }}\n", k + 1)).collect();
+            write(&format!("m{i}.rs"), &format!("
+                use crate::{{SerBin, Vec}};
+                macro_rules! made {{ ($name:ident) => {{ pub struct $name(pub [u16; {i}]); }} }}
+                made!(Made{i});
+                #[derive(SerBin)] pub struct Record{i} {{}}
+                pub struct Cell{i}(pub Made{i});
+                impl crate::Read<[u32; {i}]> for Cell{i} {{ type Out = (Made{i}, u{}); fn read(&self, t: [u32; {i}]) -> Self::Out {{ loop {{}} }} }}
+                {filler}", [8, 16, 32, 64][i % 4]));
+        }
+        writeln!(root, "pub fn run({args}) -> u32 {{ 7 }}").unwrap();
+        let mut options = crate::Session::default();
+        options.options.ctfe = crate::options::Ctfe::Off;
+        let mut p = Program::new(&Arc::new(options));
+        let host = write("host.rs", "");
+        let cfg = crate::cfg::CfgSet::host(&p.session, &[]);
+        let derive = p.load_crate("makepad_micro_serde_derive", &host, 2021, cfg.clone(), Vec::new()).unwrap();
+        let deps = vec![(p.crates[derive as usize].name, derive)];
+        p.load_crate("example", &write("example.rs", &root), 2021, cfg, deps).unwrap();
+        p.resolve_imports();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut t = Tcx::new();
+        t.collect(&p);
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        p.crates[derive as usize].proc_macro = true;
+
+        let hash = |byte| Digest32([byte; 32]);
+        let seal = AppSeal {
+            key: AppKey { app_id_digest: hash(1), target_triple_digest: hash(2), profile_digest: hash(3) },
+            source_seal: hash(4), std_digest: hash(5), abi: hash(6), codegen_id: hash(7), host_provided_abi: hash(8),
+            feature_flags: 0, profile_flags: 0, build_env_digest: hash(9),
+        };
+        let fence = SourceFence { sequence: 1, seal: seal.source_seal };
+        let store = Arc::new(SealedStore::new(MemoryStore::new(Arc::new(std::sync::RwLock::new(fence))), seal, fence));
+        settle_declarations(&p, &t);
+        let recipe = AppRecipe::of_program(&p, &GraphFacts { root: p.crates.len() as u32 - 1, ..GraphFacts::default() }).unwrap();
+        write_generation(&*store, &p, &t, recipe).unwrap();
+        let run = (0..p.defs.len() as u32).map(DefId).find(|&d| p.syms.str(p.def(d).name) == "run").unwrap();
+        let load = |single| {
+            let front = DemandFront::open_embedded(store.clone(), &p.session, dir.to_str().unwrap(), "example").unwrap();
+            let _single = crate::pmhost::SingleLoad::when(single);
+            assert_eq!(crate::preload::jobs() == 1, single);
+            jit_obs().reset();
+            let roots = PoolRoots { owner: Some(run), ..Default::default() };
+            let (program, types, _) = front.prepare_pool(None, roots, &AtomicBool::new(false)).unwrap();
+            assert!(jit_obs().snapshot().counters.expansions_replayed >= MODULES as u64);
+            (program, types, front.scan_counts())
+        };
+        let (program, types, scans) = load(true);
+        assert!(program.files.len() > MODULES);
+        let names = |p: &Program| p.syms.names().chain(p.syms.late_names()).map(|s| s.to_string()).collect::<Vec<_>>();
+        let defs = |p: &Program| p.defs.iter().map(|d| (d.name, d.kind, d.file, d.krate, d.parent)).collect::<Vec<_>>();
+        for _ in 0..3 {
+            let (other, other_types, other_scans) = load(false);
+            assert_eq!(names(&other), names(&program));
+            assert!(defs(&other) == defs(&program));
+            assert_eq!(other.file_paths, program.file_paths);
+            assert_eq!(other.file_crate, program.file_crate);
+            assert!(other_types.tys.is_prefix_of(&types.tys) && types.tys.is_prefix_of(&other_types.tys));
+            assert_eq!(other_scans, scans);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

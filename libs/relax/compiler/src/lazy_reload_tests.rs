@@ -404,6 +404,8 @@ fn specv_patch_before_verdict() {
         b"pub fn value(out: &mut u32) { *out = 23; }\n"
     };
     let old_file = u.prog.def(def).file;
+    // (a clean edit's check would end before its build: held, the patch goes in ahead of it)
+    if case == "clean" { crate::jit::SPECV_HOLD.store(1, Ordering::Relaxed); }
     let outcome = unsafe { crate::reload::apply(up, vec![crate::reload::Edit { file: old_file, path: app.clone(), src: text.to_vec() }]) };
     assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
     // the patch applied at once, before any verdict: baseline code, no noalias, flagged unverified
@@ -417,7 +419,7 @@ fn specv_patch_before_verdict() {
     unsafe { crate::jit::build_rir(up, id) }.unwrap();
     {
         let r = u.fns[id as usize].meta().rir.as_ref().expect("RIR");
-        assert!(r.baseline && r.noalias.is_empty() && !r.withheld_noalias.is_empty(), "unverified: baseline, noalias dropped (baseline {}, noalias {})", r.baseline, r.noalias.len());
+        assert!(r.baseline() && !r.any_marked(relax_backend::rir::NOALIAS) && r.has_withheld(), "unverified: baseline, noalias dropped (baseline {}, noalias {})", r.baseline(), r.noalias().count());
     }
     if case == "bad" {
         assert!(!unsafe { crate::jit::compile_tier1(up, id) }, "no O3 build of a body without a clean verdict");
@@ -469,7 +471,7 @@ fn specv_patch_before_verdict() {
         // promotion: the normal RIR O3 starts from keeps the `&mut` parameter's noalias
         unsafe { crate::jit::build_normal(up, id) }.unwrap();
         let r = u.fns[id as usize].meta().rir.as_ref().expect("RIR");
-        assert!(!r.baseline && !r.noalias.is_empty(), "verified: promoted with its noalias facts (baseline {}, noalias {})", r.baseline, r.noalias.len());
+        assert!(!r.baseline() && r.any_marked(relax_backend::rir::NOALIAS), "verified: promoted with its noalias facts (baseline {}, noalias {})", r.baseline(), r.noalias().count());
     }
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
@@ -548,7 +550,7 @@ fn specv_aliased_call_from_unverified_body() {
     // `early` runs before its verdict: unverified code, its aliasing call goes to the twin (2)
     run("value", value_entry, 11);
     run("early", early_entry, 2);
-    assert!(u.fns[early as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls), "the unverified lowering calls the twin");
+    assert!(u.fns[early as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls()), "the unverified lowering calls the twin");
     let t0 = std::time::Instant::now();
     loop {
         crate::borrowck::settle().recv().unwrap();
@@ -560,9 +562,9 @@ fn specv_aliased_call_from_unverified_body() {
     unsafe { crate::jit::build_normal(up, early) }.unwrap();
     {
         let r = u.fns[early as usize].meta().rir.as_ref().expect("RIR");
-        assert!(!r.plain_calls && !r.baseline, "verified: lowered again without twin calls");
+        assert!(!r.plain_calls() && !r.baseline(), "verified: lowered again without twin calls");
         let twin = u.plain_twin_of(callee).expect("the twin of callee");
-        assert!(!r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(t), _, _) if *t == twin))));
+        assert!(!r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(r.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Fn(t), .. }) if t == twin))));
     }
     // verified code: `callee` is compiled with noalias, and a call that aliases (through raw pointers, so
     // the checker accepts it) gets the answer the noalias code computes
@@ -672,7 +674,7 @@ fn specv_verified_rebuild_runs_twin_code_not_lazy_compiles() {
     };
     // held verdicts: `root` runs as unverified code, its call goes to mid's twin (and that one's to leaf's)
     run("unverified");
-    assert!(u.fns[root as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls), "the unverified lowering calls the twin");
+    assert!(u.fns[root as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls()), "the unverified lowering calls the twin");
     let twin = u.plain_twin_of(mid).expect("mid's twin");
     assert!(u.fns[twin as usize].is_compiled() && !u.fns[mid as usize].is_compiled(), "the twin ran, the base never did");
     // the release: one verdict change for every body
@@ -688,8 +690,8 @@ fn specv_verified_rebuild_runs_twin_code_not_lazy_compiles() {
     assert!(unsafe { crate::jit::compile_tier1(up, root) }, "root gets verified O3 code");
     {
         let r = u.fns[root as usize].meta().rir.as_ref().expect("RIR");
-        assert!(!r.plain_calls, "verified: lowered again without twin calls");
-        assert!(r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(t), _, _) if *t == mid))), "it calls mid itself");
+        assert!(!r.plain_calls(), "verified: lowered again without twin calls");
+        assert!(r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(r.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Fn(t), .. }) if t == mid))), "it calls mid itself");
     }
     let lazy0 = crate::jit::LAZY_FRONTS.load(Ordering::Relaxed);
     run("verified");
@@ -928,100 +930,6 @@ fn specv_twin_calls_reach_bases_only_from_code_that_needs_no_check() {
         crate::jit::TWIN_RETARGETS.load(Ordering::Relaxed) - before
     });
     assert_eq!(retargets, 1, "the image sends pair_locals' call to mid; pair_call's and twin mid's calls stay twin calls");
-    std::mem::forget(u);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// SPEC-V (lane JITLIVEO3): a twin runs in its base's place until the base's verdict is clean, so
-/// the base's own record and counters saw none of that run. The twin gets a counted build (its
-/// unverified baseline code is its code for good), and the base's O3 build takes the twin's counts,
-/// mapped onto its own blocks by source position. Before, a base reached O3 with static
-/// frequencies (the twin's heat thrown away) or waited for counts of its own.
-#[test]
-fn specv_base_o3_takes_its_twins_counts() {
-    const CHILD: &str = "RELAX_SPECV_TWIN_PGO_TEST";
-    let Ok(case) = std::env::var(CHILD) else {
-        for case in ["twinpgo"] {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "lazy_reload_tests::specv_base_o3_takes_its_twins_counts", "--nocapture", "--test-threads=1", "--format=terse"])
-                .env(CHILD, case).env("RELAX_GANDALF_ALL", "0");
-            let output = crate::test_child::output(&mut cmd);
-            assert!(output.status.success(), "{case}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        }
-        return;
-    };
-    use std::sync::atomic::Ordering;
-    crate::jit::CHECK_FIRST.store(false, Ordering::Relaxed);
-    crate::jit::set_ahead_level(crate::options::AheadLevel::AotMax);
-    crate::jit::SPECV_HOLD.store(1, Ordering::Relaxed);
-    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
-    let dir = std::env::temp_dir().join(format!("relax-specv-twinpgo-{}-{}", case, std::process::id()));
-    std::fs::create_dir_all(dir.join("app/src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
-    std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-    // mid's loop runs 12 times a call, its `leaf` arm 4 of them
-    let src = "#[inline(never)] pub fn leaf(a: &mut u32, b: &u32) -> u32 { *a += *b; *a }\n\
-        #[inline(never)] pub fn mid(a: &mut u32, b: &u32) -> u32 { let mut s = 0u32; let mut i = 0u32; while i < 12 { if i % 3 == 0 { s = s.wrapping_add(leaf(a, b)); } else { s = s.wrapping_add(i); } i += 1; } s }\n\
-        pub fn root(out: &mut u32) { let mut x = 1u32; let y = 2u32; *out = mid(&mut x, &y); }\n";
-    std::fs::write(dir.join("app/src/lib.rs"), src).unwrap();
-    let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
-    let mut session = crate::Session::default();
-    // (the counted tier is opt-in: RELAX_PGO=1)
-    session.options.pgo = true;
-    let session = Arc::new(session);
-    let (prog, core, app_crate) = crate::load_with_std(&session, &app, "specv_twinpgo", false).unwrap();
-    let graph = format!(r#"{{"units":[{{"pkg_id":"path+file://{}/app#app@0.1.0","target":{{"name":"app","src_path":{}}}}}]}}"#, dir.display().to_string().replace('\\', "\\\\"), crate::diag::quote(&app));
-    let roots = crate::reload::gandalf_app_roots(&crate::unitgraph::Units::from_json(graph.as_bytes()).unwrap(), dir.join("app").to_str().unwrap());
-    let find = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
-        let id = crate::program::DefId(i as u32);
-        (d.krate == app_crate && prog.name(id) == name).then_some(id)
-    }).unwrap();
-    let (leaf_def, mid_def, root_def) = (find("leaf"), find("mid"), find("root"));
-    let mut tcx = crate::tcx::Tcx::new();
-    tcx.collect(&prog);
-    crate::borrowck::event::set_app_scope(roots);
-    let mut u = crate::jit::Unit::new(prog, tcx, core);
-    let up = &mut *u as *mut crate::jit::Unit;
-    crate::syms::set_unit(up);
-    let (leaf, mid, root, root_entry) = crate::owner::call(crate::owner::Class::Program, || {
-        let l = u.fn_id(crate::jit::FnKey::Inst(leaf_def, vec![]));
-        let m = u.fn_id(crate::jit::FnKey::Inst(mid_def, vec![]));
-        let r = u.fn_id(crate::jit::FnKey::Inst(root_def, vec![]));
-        (l, m, r, u.entry(r))
-    });
-    // x = 1 + 2k at the k-th leaf call: s = 3 + 5 + 7 + 9 + (1 + 2 + 4 + 5 + 7 + 8 + 10 + 11)
-    let run = || {
-        let mut result = 0u32;
-        unsafe { crate::jit::call_jit(up, root_entry, &mut result as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
-        assert_eq!(result, 72);
-    };
-    // held verdicts: root's call runs mid's twin
-    run();
-    let twin = u.plain_twin_of(mid).expect("mid's twin");
-    assert!(u.fns[twin as usize].is_compiled() && !u.fns[mid as usize].is_compiled(), "the twin ran, the base never did");
-    // the twin's counted build: its unverified code is the twin's code for good
-    assert!(unsafe { crate::jit::counted_build(up, twin, false) }, "the twin gets a counted build");
-    const RUNS: u32 = 5;
-    for _ in 0..RUNS {
-        run();
-    }
-    // the release: mid's verdict is clean, its own (verified) RIR differs from the twin's
-    crate::jit::specv_release();
-    let t0 = std::time::Instant::now();
-    loop {
-        crate::borrowck::settle().recv().unwrap();
-        if [leaf, mid, root].iter().all(|&i| u.verdict_clean(i)) { break; }
-        assert!(t0.elapsed().as_secs() < 20, "no clean verdicts");
-    }
-    assert!(u.refresh_verified(mid));
-    unsafe { crate::jit::build_normal(up, mid) }.unwrap();
-    let r = u.fns[mid as usize].meta().rir.clone().expect("mid's RIR");
-    assert!(!r.baseline, "verified: mid's own RIR");
-    // its O3 input gets the twin's counts: the loop's blocks ran 12 per call, the leaf arm 4
-    let counts = u.pgo_counts_for(mid, &r).expect("the base's O3 build takes its twin's counts");
-    let top = counts.iter().copied().fold(0.0f32, f32::max);
-    assert!(top >= (12 * RUNS) as f32, "the loop's counts reach the base: {counts:?}\n{}", r.dump());
-    assert!(counts.iter().any(|&c| c >= (4 * RUNS) as f32 && c < (12 * RUNS) as f32), "the leaf arm ran a third of the loop: {counts:?}\n{}", r.dump());
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1863,9 +1771,9 @@ fn realtime_strict_ready_counts_the_reach_builds_off_the_owner() {
 /// its reach build (realtime_split); its inline candidates stay in its flight until that back end
 /// ends. Nobody waits for such a back end while no reach build has taken it: whoever waits for that
 /// flight runs it -- the owner's front that needs a candidate of it (another given-back slot's,
-/// here), and an O2 job polling for one of its slots. (11-19: the owner of a large app's run waited 2,300 s on a
+/// here). (11-19: the owner of a large app's run waited 2,300 s on a
 /// candidate its own split had put in flight, the reach build that would end it held back by the
-/// pool, main waiting on the owner; a job sleeping so holds its worker the same way.)
+/// pool, main waiting on the owner.)
 #[test]
 fn realtime_split_back_end_runs_on_its_waiter() {
     const CHILD: &str = "RELAX_RT_SPLIT_WAIT_TEST";
@@ -1883,7 +1791,7 @@ fn realtime_split_back_end_runs_on_its_waiter() {
     std::fs::create_dir_all(dir.join("app/src")).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
     std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-    std::fs::write(dir.join("app/src/lib.rs"), "#[inline]\npub fn gain(x: u32) -> u32 { x * 3 + 1 }\npub fn first(out: &mut u32) { *out = gain(*out); }\npub fn second(out: &mut u32) { *out = gain(*out) + 2; }\n#[inline]\npub fn trim(x: u32) -> u32 { x + 5 }\npub fn third(out: &mut u32) { *out = trim(*out) * 2; }\n").unwrap();
+    std::fs::write(dir.join("app/src/lib.rs"), "#[inline]\npub fn gain(x: u32) -> u32 { x * 3 + 1 }\npub fn first(out: &mut u32) { *out = gain(*out); }\npub fn second(out: &mut u32) { *out = gain(*out) + 2; }\n").unwrap();
     let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
     let session = Arc::new(crate::Session::default());
     let (prog, core, app_crate) = crate::load_with_std(&session, &app, "rt_split_wait_app", false).unwrap();
@@ -1891,7 +1799,7 @@ fn realtime_split_back_end_runs_on_its_waiter() {
         let id = crate::program::DefId(i as u32);
         (d.krate == app_crate && prog.name(id) == name).then_some(id)
     }).unwrap();
-    let (gain, first, second, trim, third) = (def("gain"), def("first"), def("second"), def("trim"), def("third"));
+    let (gain, first, second) = (def("gain"), def("first"), def("second"));
     let mut tcx = crate::tcx::Tcx::new();
     tcx.collect(&prog);
     let mut u = crate::jit::Unit::new(prog, tcx, core);
@@ -1903,11 +1811,6 @@ fn realtime_split_back_end_runs_on_its_waiter() {
         let a = u.fn_id(crate::jit::FnKey::Inst(first, vec![]));
         let b = u.fn_id(crate::jit::FnKey::Inst(second, vec![]));
         (cand, a, b, u.entry(a), u.entry(b))
-    });
-    let (cand2, c, c_entry) = crate::owner::call(crate::owner::Class::Program, || {
-        let cand2 = u.fn_id(crate::jit::FnKey::Inst(trim, vec![]));
-        let c = u.fn_id(crate::jit::FnKey::Inst(third, vec![]));
-        (cand2, c, u.entry(c))
     });
     // the reach builds stay queued, as the pool's reserve held them
     crate::jit::hold_reach_builds(true);
@@ -1927,31 +1830,18 @@ fn realtime_split_back_end_runs_on_its_waiter() {
     }
     assert!(split.join().unwrap(), "second's fronts were not split from its back end");
     assert_eq!(crate::jit::realtime_split_counts(), [2, 0, 1], "split, back ends run by reach builds, run by a wait");
-    // an O2 job polling for a slot of such a flight runs the back end too, not sleeping on its worker
-    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_split_now(upn as *mut crate::jit::Unit, c) }), "third's fronts were not split from its back end");
-    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).fns[cand2 as usize].is_inflight(std::sync::atomic::Ordering::Acquire) }), "the inline candidate is not in third's flight");
-    let o2 = std::thread::spawn(move || crate::jit::run_o2_now(upn, cand2));
-    while !o2.is_finished() {
-        if crate::jit::FLIGHT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-            std::mem::forget(u);
-            panic!("the O2 job sleeps for the candidate's flight, whose back end only the held reach build runs");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    o2.join().unwrap();
-    assert_eq!(crate::jit::realtime_split_counts(), [3, 0, 2], "split, back ends run by reach builds, run by a wait");
     // the reach builds run: the ones whose back end a waiter ran walk the installed code
     crate::jit::hold_reach_builds(false);
-    while crate::jit::realtime_out(a) || crate::jit::realtime_out(b) || crate::jit::realtime_out(c) {
+    while crate::jit::realtime_out(a) || crate::jit::realtime_out(b) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(crate::jit::realtime_split_counts(), [3, 1, 2]);
+    assert_eq!(crate::jit::realtime_split_counts(), [2, 1, 1]);
     let run = |entry| {
         let mut out = 5u32;
         unsafe { crate::jit::call_jit(up, entry, &mut out as *mut u32 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
         out
     };
-    assert_eq!((run(a_entry), run(b_entry), run(c_entry)), (16, 18, 20));
+    assert_eq!((run(a_entry), run(b_entry)), (16, 18));
     assert_eq!(crate::jit::__relax_realtime_holes(), 0, "the real-time set had holes (said on stderr)");
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
@@ -2440,9 +2330,9 @@ fn realtime_reach_covers_float_formatting_and_container_drops() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A tier-up of real-time code whose new code calls fns that never had code (an O2 build, then an
-/// O3 build, each calling a fn nothing called before, which calls another such fn): those are
-/// compiled before the new code is installed, the old code running meanwhile, so the real-time
+/// A tier-up of real-time code whose new code calls fns that never had code (an O3 build
+/// calling a fn nothing called before, which calls another such fn): those are compiled
+/// before the new code is installed, the old code running meanwhile, so the real-time
 /// thread meets no lazy compile. An install whose references were not walked before it is a hole
 /// the install says and counts (realtime_holes), so a pass never rests on the walk after it
 /// winning the race against the real-time thread. (An app's arm lab met such compiles of thread-local
@@ -2458,7 +2348,7 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
         assert!(output.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
         return;
     }
-    use relax_backend::rir::{Callee, Func, Inst};
+    use relax_backend::rir::{Callee, Func};
     use std::sync::atomic::Ordering;
     crate::jit::CHECK_FIRST.store(false, Ordering::Relaxed);
     std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
@@ -2466,10 +2356,8 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
     std::fs::create_dir_all(dir.join("app/src")).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
     std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-    std::fs::write(dir.join("app/src/lib.rs"), "#[inline(never)] pub fn twenty() -> u32 { 20 }\n\
-        #[inline(never)] pub fn three_hundred() -> u32 { 300 }\n\
+    std::fs::write(dir.join("app/src/lib.rs"), "#[inline(never)] pub fn three_hundred() -> u32 { 300 }\n\
         #[inline(never)] pub fn first(out: &mut u32) { *out += 1; }\n\
-        #[inline(never)] pub fn second(out: &mut u32) { *out += twenty(); }\n\
         #[inline(never)] pub fn third(out: &mut u32) { *out += three_hundred(); }\n\
         pub fn value(out: &mut u32) { *out = 0; first(out); }\n").unwrap();
     let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
@@ -2479,7 +2367,7 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
         let id = crate::program::DefId(i as u32);
         (d.krate == app_crate && prog.name(id) == name).then_some(id)
     }).unwrap();
-    let defs: Vec<_> = ["value", "first", "second", "third", "twenty", "three_hundred"].iter().map(|n| def(n)).collect();
+    let defs: Vec<_> = ["value", "first", "third", "three_hundred"].iter().map(|n| def(n)).collect();
     let mut tcx = crate::tcx::Tcx::new();
     tcx.collect(&prog);
     let mut u = crate::jit::Unit::new(prog, tcx, core);
@@ -2490,7 +2378,9 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
         let e = u.entry(s[0]);
         (s, e)
     });
-    let [root, first, second, third, twenty, three_hundred] = slots[..] else { unreachable!() };
+    let [root, first, third, three_hundred] = slots[..] else { unreachable!() };
+    // (the O3 build below is the root's first: the reach queues none of its own)
+    let tier1 = u.tier1.take();
     let ticket = crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_mark_slots(up, vec![root]) });
     wait_realtime_compiled(ticket);
     let mut cell = [0u32];
@@ -2503,41 +2393,30 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
         (unsafe { *(cp as *const u32) }, crate::jit::__relax_realtime_misses() - before)
     }).join().unwrap();
     assert_eq!(rt_call(), (1, 0), "the marked code met lazy compiles");
-    for (s, name) in [(second, "second"), (third, "third"), (twenty, "twenty"), (three_hundred, "three_hundred")] {
+    for (s, name) in [(third, "third"), (three_hundred, "three_hundred")] {
         assert!(!u.fns[s as usize].is_compiled(), "`{name}` has code before any code calls it");
     }
     // the new code's call goes to `to` where the code it replaces called `from`
     let redirect = |f: &mut Func, from: u32, to: u32| {
         let mut n = 0;
-        for b in &mut f.blocks {
-            for i in &mut b.insts {
-                if let Inst::Call(Callee::Fn(t), _, _) = i {
-                    if *t == from {
-                        *t = to;
-                        n += 1;
-                    }
+        for bi in 0..f.blocks.len() {
+            let mut b = f.blocks.at_mut(bi);
+            for i in &mut *b.insts_mut() {
+                if matches!(f.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: Callee::Fn(t), .. }) if t == from) {
+                    f.ops.set_callee(i, Callee::Fn(to));
+                    n += 1;
                 }
             }
         }
         n
     };
-    // O2 (full, as after the first present): its build starts from the slot's RIR, which now calls `second`
+    // O3 (inspect's edit hook), as after the first present: its code calls `third`
+    u.tier1 = tier1;
     crate::jit::FIRST_PRESENT.store(true, Ordering::Release);
-    let n = crate::owner::call(crate::owner::Class::Program, || {
-        let mut f = (**u.fns[root as usize].meta().rir.as_ref().expect("the reach keeps the root's RIR")).clone();
-        let n = redirect(&mut f, first, second);
-        u.fns[root as usize].meta_mut().rir = Some(Arc::new(f));
-        n
-    });
-    assert_eq!(n, 1, "the root's RIR calls `first` once");
-    assert!(unsafe { crate::jit::o2_build_now(up, root) }, "the O2 build was dropped at its front");
-    assert_eq!(rt_call(), (20, 0), "O2: the new code (it calls `second`, which calls `twenty`) runs without lazy compiles");
-    assert_eq!(crate::jit::__relax_realtime_holes(), 0, "O2: the new code was installed before its references were walked");
-    // O3 (inspect's edit hook): its code calls `third`
     let mut n = 0;
-    let mut edit = |f: &mut Func, _: &crate::jit::Unit| n += redirect(f, second, third);
+    let mut edit = |f: &mut Func, _: &crate::jit::Unit| n += redirect(f, first, third);
     assert!(unsafe { crate::jit::compile_tier1_inspect(up, root, Some(&mut edit)) }, "the O3 build was not installed");
-    assert_eq!(n, 1, "the O2 code's RIR calls `second` once");
+    assert_eq!(n, 1, "the root's RIR calls `first` once");
     assert_eq!(rt_call(), (300, 0), "O3: the new code (it calls `third`, which calls `three_hundred`) runs without lazy compiles");
     assert_eq!(crate::jit::__relax_realtime_holes(), 0, "O3: the new code was installed before its references were walked");
     std::mem::forget(u);
@@ -2545,7 +2424,7 @@ fn realtime_tier_up_compiles_new_callees_before_its_install() {
 }
 
 /// The reach reads the references of the code a real-time slot runs, not those of another version
-/// of it. An earlier run stored `run`'s O2 code (the generic `twice` inlined, `more` called); this
+/// of it. An earlier run stored `run`'s O3 code (the generic `twice` inlined, `more` called); this
 /// run installs baseline code for it, which calls `twice` (code built before its key's entry was
 /// there, or placed from a startup image older than the entry). The walk must follow the installed
 /// code's calls: an app's arm lab's loop met lazy compiles of closures that only the code it ran
@@ -2600,20 +2479,20 @@ fn realtime_reach_reads_the_installed_code() {
     });
     let names = |u: &crate::jit::Unit, ids: &[u32]| ids.iter().map(|&s| u.fns[s as usize].name().to_string()).collect::<Vec<_>>();
     if phase == "earlier" {
-        // the earlier run: `run`'s O2 code, `twice` and the closure inlined, is its stored entry
+        // the earlier run: `run`'s O3 code, `twice` and the closure inlined, is its stored entry
         crate::owner::call(crate::owner::Class::Program, || {
             let (code, map, relocs) = unsafe { crate::jit::compile_fn(up, run) }.unwrap();
             u.install(run, &code, &relocs, map, 0).unwrap();
         });
         crate::jit::FIRST_PRESENT.store(true, Ordering::Release);
-        assert!(unsafe { crate::jit::o2_build_now(up, run) }, "the O2 build was dropped at its front");
+        assert!(unsafe { crate::jit::compile_tier1(up, run) }, "the O3 build was not installed");
         let spill = crate::owner::call(crate::owner::Class::Program, || {
             let inlined = names(&u, u.body_deps.get(&run).map_or(&[][..], |v| &v[..]));
-            assert!(inlined.iter().any(|n| n.contains("twice")), "the O2 build inlines `twice` (else this fixture proves nothing): it took in {inlined:?}");
+            assert!(inlined.iter().any(|n| n.contains("twice")), "the O3 build inlines `twice` (else this fixture proves nothing): it took in {inlined:?}");
             u.flush_cache_records();
             u.cache.as_mut().unwrap().spill_take().unwrap()
         });
-        assert!(spill.write().unwrap() > 0, "the O2 entry was not written");
+        assert!(spill.write().unwrap() > 0, "the O3 entry was not written");
         std::mem::forget(u);
         return;
     }
@@ -2641,10 +2520,14 @@ fn realtime_reach_reads_the_installed_code() {
     assert!(called.iter().any(|n| n.contains("twice")), "the installed code calls `twice` (else this fixture proves nothing): it calls {called:?}");
     // the earlier run's entry is what a lookup of `run` links now, and it does not call `twice`
     let stored = crate::owner::call(crate::owner::Class::Program, || {
-        let linked = unsafe { crate::jit::cache_lookup(up, run) }.is_some();
-        (linked, names(&u, &u.cache.as_ref().unwrap().last_callees))
+        let linked = unsafe { crate::jit::cache_lookup(up, run) };
+        let called: Vec<u32> = linked.iter().flat_map(|(_, _, relocs)| relocs).filter_map(|r| match r.target {
+            relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) | relax_backend::rir::Reloc::Slot(c) => Some(c),
+            _ => None,
+        }).collect();
+        (linked.is_some(), names(&u, &called))
     });
-    assert!(stored.0 && stored.1.iter().any(|n| n.contains("more")) && !stored.1.iter().any(|n| n.contains("twice")), "the disk cache holds `run`'s O2 entry, which calls `more` and not `twice` (else this fixture proves nothing): linked {}, it calls {:?}", stored.0, stored.1);
+    assert!(stored.0 && stored.1.iter().any(|n| n.contains("more")) && !stored.1.iter().any(|n| n.contains("twice")), "the disk cache holds `run`'s O3 entry, which calls `more` and not `twice` (else this fixture proves nothing): linked {}, it calls {:?}", stored.0, stored.1);
     let ticket = crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_mark_slots(up, vec![run]) });
     wait_realtime_compiled(ticket);
     let missed: Vec<String> = callees.iter().filter(|&&c| !crate::jit::realtime_reached(c)).map(|&c| u.fns[c as usize].name().to_string()).collect();
@@ -3185,45 +3068,38 @@ pub fn value(out: &mut u32) {{
     let mut undo = None;
     for i in 2..=6u32 {
         let before = u.forwards.len();
-        // the once shims (`FnOnce::call_once` through a box's vtable) holding a copy of the version
-        // this edit replaces, and their code before it
+        // the shims (`FnOnce::call_once` through a box's vtable, its once shim copied in) holding a
+        // copy of the version this edit replaces, and their code before it
         let replaced = *versions(&u).last().unwrap();
         let shims: Vec<(u32, u64)> = u.copies_of(replaced).iter()
-            .filter(|&&h| u.fns[h as usize].name().contains(" - once shim(")).map(|&h| (h, u.fns[h as usize].code)).collect();
-        let vtable_shims: Vec<(u32, u64)> = shims.iter()
-            .flat_map(|&(h, _)| u.copies_of(h).into_owned())
-            .filter(|&v| u.fns[v as usize].name().contains(" - vtable shim"))
-            .map(|v| (v, u.fns[v as usize].code)).collect();
+            .filter(|&&h| u.fns[h as usize].name().contains(" shim")).map(|&h| (h, u.fns[h as usize].code)).collect();
         let shim_names = |u: &Unit| shims.iter().map(|&(h, _)| format!("{}#{h}", u.fns[h as usize].name())).collect::<Vec<_>>();
         // the code holding a copy of make (value's closure, while it inlines make)
         let make_holders: Vec<u32> = u.copies_of(make_slot).into_owned();
         let o = unsafe { apply(up, vec![Edit { file: *files.last().unwrap(), path: app.clone(), src: src(i).into_bytes() }]) };
         assert_eq!(o.rung, Rung::Patch, "edit {i}: {:?}", o.lines);
         // exactly make and the code holding a copy of it (value's closure, while it inlines make),
-        // and from the third edit on the once shim holding a copy of the replaced version and its vtable shim
+        // and from the third edit on the vtable shim holding a copy of the replaced version
         let mut want: Vec<String> = std::iter::once(make_slot).chain(make_holders.iter().copied()).map(|s| u.fns[s as usize].name().to_string()).collect();
         if i == 2 {
             assert!(!make_holders.is_empty(), "edit 2: value's closure inlines make");
             // the first version's shims were never built: no code to build again
-            assert!(shims.is_empty(), "edit 2: once shims hold a copy of the first version: {:?}", shim_names(&u));
+            assert!(shims.is_empty(), "edit 2: shims hold a copy of the first version: {:?}", shim_names(&u));
         } else {
-            // the previous edit built the replaced version's once shim with its body inline; this
+            // the previous edit built the replaced version's vtable shim with its body inline; this
             // edit builds it again, calling that version (its forwarder runs the new one)
-            assert_eq!(shims.len(), 1, "edit {i}: the once shims holding a copy of the replaced version: {:?}", shim_names(&u));
-            assert_eq!(vtable_shims.len(), 1, "edit {i}: exactly one vtable shim holds a copy of the once shim");
+            assert_eq!(shims.len(), 1, "edit {i}: the shims holding a copy of the replaced version: {:?}", shim_names(&u));
             let (shim, code) = shims[0];
-            let (vtable, vtable_code) = vtable_shims[0];
+            assert!(u.fns[shim as usize].name().ends_with(" - vtable shim"));
             want.push(u.fns[shim as usize].name().to_string());
-            want.push(u.fns[vtable as usize].name().to_string());
-            assert_ne!(u.fns[shim as usize].code, code, "edit {i}: the replaced version's once shim was not built again");
-            assert_ne!(u.fns[vtable as usize].code, vtable_code, "edit {i}: the once shim's vtable shim was not built again");
+            assert_ne!(u.fns[shim as usize].code, code, "edit {i}: the replaced version's shim was not built again");
             assert_eq!(u.has_copies(replaced), !u.copies_of(replaced).is_empty());
             assert!(!u.copies_of(replaced).contains(&shim), "edit {i}: the shim built again still holds a copy of the replaced version");
         }
         let mut got = o.names.clone();
         want.sort();
         got.sort();
-        assert_eq!(got, want, "edit {i}: installs exactly make, its copy holders and, from edit 3, the once shim and its vtable shim");
+        assert_eq!(got, want, "edit {i}: installs exactly make, its copy holders and, from edit 3, the vtable shim");
         files.push(o.files[0]);
         assert_eq!(run(), 15 + i, "edit {i}: the box stored at the first run runs the edited closure");
         assert_eq!(u.forwards.len() - before, if i == 2 { 1 } else { 2 }, "edit {i}: forwarders installed (the cell, the previous version)");
@@ -3779,6 +3655,35 @@ impl Drop for KeptRig {
     }
 }
 
+/// Readers built with an edit take the new value of a const whose initializer runs as code (the
+/// evaluator takes no labelled loop), again after the next edit, and the old one after a rollback.
+#[test]
+fn readers_take_an_edited_const_whose_initializer_runs() {
+    isolated_test!(readers_take_an_edited_const_whose_initializer_runs);
+    use crate::reload::Rung;
+    let lib = "const RAN: u64 = 'a: loop { break 'a 4 };
+const NAMES: u64 = 'a: loop { break 'a RAN + 1 };
+#[inline(never)] fn ran() -> u64 { RAN }
+#[inline(never)] fn names() -> u64 { NAMES }
+pub fn read(p: *mut u64) { unsafe { *p = ran(); *p.add(1) = names(); } }
+";
+    let mut rig = KeptRig::new("constcode", &[("lib.rs", lib)], &["read"]);
+    let read = |rig: &KeptRig| { rig.call("read"); [rig.flag(0), rig.flag(1)] };
+    assert_eq!(read(&rig), [4, 5]);
+    assert!(rig.unit.stats.ctfe_code >= 2, "the initializers ran");
+    let o = rig.edit("lib.rs", &[("break 'a 4", "break 'a 7")]);
+    assert_eq!((o.rung, read(&rig)), (Rung::Patch, [7, 8]), "{:?}", o.lines);
+    let o = rig.edit("lib.rs", &[("break 'a 7", "break 'a 2")]);
+    assert_eq!((o.rung, read(&rig)), (Rung::Patch, [2, 3]), "{:?}", o.lines);
+    // SAFETY: the undo is of the rig's latest patch, on its own thread.
+    unsafe { crate::reload::rollback(rig.up, o.undo.unwrap(), "test") }.unwrap();
+    assert_eq!(read(&rig), [7, 8]);
+    let o = rig.set("lib.rs", &lib.replace("break 'a 4", "break 'a false"));
+    assert_eq!((o.rung, read(&rig)), (Rung::Refuse, [7, 8]), "{:?}", o.lines);
+    let o = rig.set("lib.rs", &lib.replace("break 'a 4", "break 'a 9"));
+    assert_eq!((o.rung, read(&rig)), (Rung::Patch, [9, 10]), "{:?}", o.lines);
+}
+
 #[test]
 fn drop_impl_edits_reach_swept_glue_and_once_shims() {
     isolated_test!(drop_impl_edits_reach_swept_glue_and_once_shims);
@@ -3835,7 +3740,7 @@ pub fn via_once(p: *mut u64) {
         let old = watched.map(|s| rig.unit.fns[s].code);
         let patch = rig.set("model.rs", text);
         assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
-        assert!(rig.unit.fns[glue as usize].is_patched(std::sync::atomic::Ordering::Relaxed), "old inline glue copies must take the patched path");
+        assert!(rig.unit.fns[glue as usize].is_patched(std::sync::atomic::Ordering::Relaxed), "the replaced glue is no inline candidate");
         for (s, before) in watched.into_iter().zip(old) {
             assert_ne!(rig.unit.fns[s].code, before, "{} must rebuild", rig.unit.fns[s].name());
         }
@@ -4650,8 +4555,8 @@ pub fn begin(p: *mut u64) {
     let o = rig.edit("lib.rs", &[("n * 0 + 5", "n * 0 + 6")]);
     let gen = rig.unit.patch_log.iter().filter(|(s, _)| *s == slot).map(|(_, g)| *g).max();
     let old = gen.map(|g| crate::reload::running_old_code(&rig.unit, g));
-    assert!(crate::reload::needs_landing_check(&rig.unit, field.group), "layout edits still check old frames");
-    assert!(!crate::reload::needs_landing_check(&rig.unit, o.group), "an active body is allowed to finish before reentry");
+    assert!(crate::reload::needs_landing_check(field.group), "layout edits still check old frames");
+    assert!(!crate::reload::needs_landing_check(o.group), "an active body is allowed to finish before reentry");
     let after = rig.edit("lib.rs", &[("pub struct S { pub m: u64, pub n: u64 }", "pub struct S { pub l: u64, pub m: u64, pub n: u64 }"), ("S { m: 0, n: 7 }", "S { l: 0, m: 0, n: 7 }"), ("S { m: 0, n: 5 }", "S { l: 0, m: 0, n: 5 }")]);
     let refused = refused_with(&after, &["struct `S` changed its layout", &name, "runs code from before an earlier edit"]);
     let got = rig.release();
@@ -4910,6 +4815,584 @@ pub fn keep() {
     unsafe { crate::KEPT = Some(c); }
 }
 "#;
+
+/// A constant only the file of `other` names is edited while a future made by `job` is suspended,
+/// the file of `job` never edited: the future goes on in code with the new value (it read the old one
+/// before its await), and one made after the edit has the new value throughout.
+fn a_const_edit_in_another_file_reaches(tag: &str, job: &str) {
+    let mut rig = job_rig(tag, job);
+    rig.call("start");
+    // (a refused edit first: nothing of it stays)
+    let refused = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = false")]);
+    assert_eq!(refused.rung, crate::reload::Rung::Refuse, "{:?}", refused.lines);
+    let o = rig.edit("other.rs", &[("K2: u64 = false", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 13, "the suspended future: {:?}", o.lines);
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 14, "a future made after the edit: {:?}", o.lines);
+    rig.call("hold");
+    let mut o = rig.edit("other.rs", &[("K2: u64 = 2", "K2: u64 = 3")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 16, "a future made before the edit and not polled yet: {:?}", o.lines);
+    unsafe { crate::reload::rollback(rig.up, o.undo.take().unwrap(), "test") }.unwrap();
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 14, "a future made after the rollback");
+}
+
+/// `KEPT_SPARE` with `job` for its async fn, and `hold`, which stores a future it does not poll.
+fn job_rig(tag: &str, job: &str) -> KeptRig { job_rig_over(tag, job, KEPT_OTHER, false) }
+
+/// `job_rig` with the text of `other.rs`, in a live session (`live`: the digest has its types) or not
+/// (the digest is what a pool records).
+fn job_rig_over(tag: &str, job: &str, other: &str, live: bool) -> KeptRig {
+    let spare = KEPT_SPARE.replacen(JOB, job, 1);
+    assert!(spare.contains(job));
+    let lib = format!("mod other;\n{KEPT_FLAGS}{spare}pub fn hold(_p: *mut u64) {{ let f: Pin<Box<dyn Future<Output = u64>>> = Box::pin(job()); unsafe {{ HELD = Some(f); }} }}\n");
+    KeptRig::with(tag, &[("lib.rs", &lib), ("other.rs", other)], &["start", "resume", "hold"], |o| { o.inline_src = Some(0); o.live = live; })
+}
+
+const JOB: &str = "pub async fn job() -> u64 {
+    let k = other::K2;
+    Yield(false).await;
+    k + other::K2 + 10
+}
+";
+
+#[test]
+fn a_const_edit_in_another_file_reaches_a_suspended_async_fn() {
+    isolated_test!(a_const_edit_in_another_file_reaches_a_suspended_async_fn);
+    a_const_edit_in_another_file_reaches("async-fn", JOB);
+}
+
+#[test]
+fn a_const_edit_in_another_file_reaches_a_suspended_async_block() {
+    isolated_test!(a_const_edit_in_another_file_reaches_a_suspended_async_block);
+    a_const_edit_in_another_file_reaches("async-block", "pub fn job() -> Pin<Box<dyn Future<Output = u64>>> {
+    Box::pin(async { let k = other::K2; Yield(false).await; k + other::K2 + 10 })
+}
+");
+}
+
+#[test]
+fn a_const_edit_in_another_file_reaches_a_suspended_opaque_async_block() {
+    isolated_test!(a_const_edit_in_another_file_reaches_a_suspended_opaque_async_block);
+    a_const_edit_in_another_file_reaches("async-opaque", "pub fn job() -> impl Future<Output = u64> {
+    async { let k = other::K2; Yield(false).await; k + other::K2 + 10 }
+}
+");
+}
+
+/// The edited constant decides what the future saves at its await: a suspended one cannot go on in
+/// the new code, so the edit asks for a restart and the running code stays whole.
+#[test]
+fn a_const_edit_that_changes_a_suspended_state_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_changes_a_suspended_state_asks_for_a_restart);
+    let mut rig = job_rig("async-state", "pub async fn job() -> u64 {
+    let k = other::K2;
+    if other::K2 == 2 {
+        let more = [k; 9];
+        Yield(false).await;
+        return more[k as usize];
+    }
+    Yield(false).await;
+    k + other::K2 + 10
+}
+");
+    rig.call("start");
+    let o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Restart, "{:?}", o.lines);
+    assert!(o.lines.iter().any(|l| l.contains("hold the state their code saved")), "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 12, "the suspended future");
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 12, "a future made after the edit");
+    // the running code's state is the one the next edit is compared with
+    rig.call("start");
+    let o = rig.edit("other.rs", &[("K2: u64 = 2", "K2: u64 = 3")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 14, "a future suspended over the refused edit");
+}
+
+/// An edit of `K2` from 1 to 2 that the suspended future of `job` cannot follow: a restart, and the future
+/// and a new one both give `old`, by the running code.
+fn restarts_over_a_suspended_future(rig: &mut KeptRig, old: [u64; 2]) {
+    rig.call("start");
+    let o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Restart, "{:?}", o.lines);
+    assert!(o.lines.iter().any(|l| l.contains("hold the state their code saved")), "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), old[0], "the suspended future");
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), old[1], "a future made after the edit");
+}
+
+/// Both arms save the same at their one await: a future suspended in the first must not go on in the
+/// second.
+const TWO_AWAITS: &str = "pub async fn job() -> u64 {
+    if other::K2 != 2 { Yield(false).await; 100 } else { Yield(false).await; 200 }
+}
+";
+
+#[test]
+fn a_const_edit_that_moves_a_suspended_await_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_moves_a_suspended_await_asks_for_a_restart);
+    let mut rig = job_rig("async-await", TWO_AWAITS);
+    restarts_over_a_suspended_future(&mut rig, [100, 100]);
+}
+
+/// The value is dropped before the await in the running code and after it in the new: one its first
+/// code dropped must not be dropped again.
+#[test]
+fn a_const_edit_that_moves_a_drop_over_an_await_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_moves_a_drop_over_an_await_asks_for_a_restart);
+    let mut rig = job_rig("async-drop", "static DROPS: AtomicU64 = AtomicU64::new(0);
+pub struct Owned(Box<u64>);
+impl Drop for Owned { fn drop(&mut self) { DROPS.fetch_add(*self.0, Ordering::SeqCst); } }
+#[inline(never)]
+pub fn see(v: &Owned) { std::hint::black_box(v); }
+pub async fn job() -> u64 {
+    let v = Owned(Box::new(7));
+    see(&v);
+    if other::K2 == 1 { drop(v); }
+    Yield(false).await;
+    DROPS.load(Ordering::SeqCst)
+}
+");
+    restarts_over_a_suspended_future(&mut rig, [7, 14]);
+}
+
+/// Each operand of the call is a saved address in one text and a known `None` in the other, in the
+/// same places: the integer saved for the first must not be read as the second's `&str`.
+#[test]
+fn a_const_edit_that_swaps_two_saved_operands_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_swaps_two_saved_operands_asks_for_a_restart);
+    let other = format!("{KEPT_OTHER}pub const X: Option<&u64> = if K2 == 1 {{ Some(&5) }} else {{ None }};
+pub const Y: Option<&&str> = if K2 == 1 {{ None }} else {{ Some(&\"s\") }};
+");
+    for live in [false, true] {
+        let mut rig = job_rig_over(&format!("async-operands-{live}"), "#[inline(never)]
+pub fn h(x: Option<&u64>, y: Option<&&str>, _: ()) -> u64 { x.map_or(0, |x| *x) + y.map_or(0, |y| 100 + y.len() as u64) }
+pub async fn job() -> u64 { h(other::X, other::Y, Yield(false).await) }
+", &other, live);
+        restarts_over_a_suspended_future(&mut rig, [5, 5]);
+    }
+}
+
+/// Two temporaries without a drop flag, each in a slot: in one text the first is dropped and the
+/// second borrowed at the await, in the other it is the reverse.
+#[test]
+fn a_const_edit_that_swaps_two_saved_temporaries_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_swaps_two_saved_temporaries_asks_for_a_restart);
+    for live in [false, true] {
+        let mut rig = job_rig_over(&format!("async-temps-{live}"), "static DROPS: AtomicU64 = AtomicU64::new(0);
+pub struct Owned(Box<u64>);
+impl Drop for Owned { fn drop(&mut self) { DROPS.fetch_add(*self.0, Ordering::SeqCst); } }
+#[inline(never)]
+pub fn mk(k: u64) -> Owned { Owned(Box::new(k)) }
+#[inline(never)]
+pub fn see(n: usize, v: &Owned) { std::hint::black_box((n, v)); }
+#[inline(never)]
+pub fn g(n: usize, v: &Owned, _: ()) -> u64 { n as u64 * 1000 + *v.0 * 100 + DROPS.load(Ordering::SeqCst) }
+pub async fn job() -> u64 {
+    let n = std::hint::black_box(1usize);
+    if other::K2 == 1 { see(n, &mk(1)); }
+    g(n, &mk(2), { if other::K2 == 2 { see(n, &mk(1)); } Yield(false).await })
+}
+", KEPT_OTHER, live);
+        // (the first future drops 1 before its await and 2 after its value is read)
+        restarts_over_a_suspended_future(&mut rig, [1201, 1204]);
+    }
+}
+
+/// Each text first moves one field out early, so the move flag first made at `..t` is the other field's
+/// in the other text: at one place and turn, set in both. (With each field given back in its own arm, a
+/// temporary there is saved too; with one `drop` and `t` given back whole, the flag is all that differs.)
+#[test]
+fn a_const_edit_that_swaps_two_moved_fields_asks_for_a_restart() {
+    isolated_test!(a_const_edit_that_swaps_two_moved_fields_asks_for_a_restart);
+    let early = [
+        ("parts", "if other::K2 == 1 { drop(t.a); t.a = mk(3); } else { drop(t.b); t.b = mk(4); }", [1, 11]),
+        ("whole", "drop(if other::K2 == 1 { t.a } else { t.b }); t = T { a: mk(3), b: mk(4), pad: [0; 8] };", [3, 15]),
+    ];
+    for ((how, early, [before, all]), (tag, live, adopt)) in early.into_iter().flat_map(|e| [("session", true, false), ("stable", false, false), ("pool", true, true)].map(|m| (e, m))) {
+        let job = "static DROPS: AtomicU64 = AtomicU64::new(0);
+pub struct Owned(Box<u64>);
+impl Drop for Owned { fn drop(&mut self) { DROPS.fetch_add(*self.0, Ordering::SeqCst); } }
+#[inline(never)]
+pub fn mk(k: u64) -> Owned { Owned(Box::new(k)) }
+pub struct T { a: Owned, b: Owned, pad: [u64; 8] }
+pub async fn job() -> u64 {
+    let mut t = T { a: mk(1), b: mk(2), pad: [0; 8] };
+    EARLY
+    let u = T { pad: [0; 8], ..t };
+    if other::K2 == 1 { t.a = mk(5); } else { t.b = mk(6); }
+    Yield(false).await;
+    u.pad[0] + DROPS.load(Ordering::SeqCst)
+}
+".replace("EARLY", early);
+        let mut rig = job_rig_over(&format!("async-moved-{how}-{tag}"), &job, KEPT_OTHER, live);
+        // (a future drops `before` by its await and `all` in the end)
+        let mut old = [before, all + before];
+        if adopt {
+            rig.call("start");
+            rig.call("resume");
+            adopt_coroutines(&mut rig);
+            old = old.map(|x| x + all);
+        }
+        restarts_over_a_suspended_future(&mut rig, old);
+        assert!(rig.unit.tcx.coro_shapes.snapshot().iter().all(|(_, s)| *s != crate::lower::UNNAMED_STATE), "{how} {tag}");
+    }
+}
+
+/// Values of every kind held across an await, none with a name: an edit that leaves them alone patches,
+/// so each of them is named the same in both lowerings.
+#[test]
+fn a_const_edit_leaves_unnamed_saved_values_alone() {
+    isolated_test!(a_const_edit_leaves_unnamed_saved_values_alone);
+    for live in [false, true] {
+        let mut rig = job_rig_over(&format!("async-unnamed-{live}"), "pub struct P { pub v: Vec<u64>, pub s: String }
+#[inline(never)]
+pub fn p(k: u64) -> Box<P> { Box::new(P { v: vec![k, k + 1], s: \"abc\".to_string() }) }
+macro_rules! sum { ($a:expr, $b:expr) => { $a + $b } }
+#[inline(never)]
+pub fn all(v: &[u64], s: &str, f: &dyn Fn(u64) -> u64, t: (u8, f64, u128), _: ()) -> u64 { f(v[1]) + s.len() as u64 + t.0 as u64 + t.1 as u64 + t.2 as u64 }
+pub async fn job() -> u64 {
+    let n = std::hint::black_box(1u64);
+    let mut out = 0;
+    for (i, x) in p(n).v.iter().enumerate() {
+        out += sum!(*x + i as u64, { Yield(false).await; n });
+    }
+    out += all(&p(n).v, &p(n).s[..2], &|x| x + n, (n as u8, n as f64, n as u128), Yield(false).await);
+    out * 10 + other::K2
+}
+", KEPT_OTHER, live);
+        for (was, now) in [(1, 2), (2, 3)] {
+            rig.call("start");
+            let o = rig.edit("other.rs", &[(&format!("K2: u64 = {was}"), &format!("K2: u64 = {now}"))]);
+            assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+            rig.call("resume");
+            // (1 + 0 + 1) + (2 + 1 + 1), then 3 + 2 + 1 + 1 + 1
+            assert_eq!(rig.flag(1), 140 + now, "live {live}");
+        }
+        assert!(rig.unit.tcx.coro_shapes.snapshot().iter().all(|(_, s)| *s != crate::lower::UNNAMED_STATE));
+    }
+}
+
+/// A constant read in a loop around the await is not part of what the future holds there: no restart.
+#[test]
+fn a_const_edit_reaches_a_future_suspended_in_a_loop() {
+    isolated_test!(a_const_edit_reaches_a_future_suspended_in_a_loop);
+    let mut rig = job_rig("async-loop", "#[inline(never)]
+pub fn add(v: &mut Vec<u64>, k: u64) { v.push(k); }
+pub async fn job() -> u64 {
+    let mut v = Vec::new();
+    for _ in 0..2 {
+        add(&mut v, other::K2);
+        if other::K2 == 2 { add(&mut v, 10); }
+        Yield(false).await;
+    }
+    v.iter().sum()
+}
+");
+    rig.call("start");
+    let o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 13, "1 before the edit, 2 and 10 after it");
+}
+
+/// What the program knows of its coroutines: lowerings, frames, states and types, by slot or type.
+fn coroutines_known(u: &crate::jit::Unit) -> [Vec<u32>; 4] {
+    let sorted = |mut v: Vec<u32>| { v.sort_unstable(); v };
+    [sorted(u.coro_rir.keys().into_iter().collect()), sorted(u.tcx.coro_slot_ty.keys().into_iter().collect()),
+        sorted(u.tcx.coro_frames.keys().into_iter().map(|t| t.0).collect()), sorted(u.tcx.coro_shapes.keys().into_iter().map(|t| t.0).collect())]
+}
+
+/// A coroutine only the refused text makes leaves nothing behind: the next edit lowers it with
+/// another frame.
+#[test]
+fn a_coroutine_first_lowered_by_a_refused_edit_is_forgotten() {
+    isolated_test!(a_coroutine_first_lowered_by_a_refused_edit_is_forgotten);
+    let mut rig = job_rig("async-first", "pub async fn job() -> u64 {
+    if other::K2 == 2 { Yield(false).await; return finish(Box::pin(job2())); }
+    Yield(false).await;
+    if other::K2 == 3 { return finish(Box::pin(job2())); }
+    1
+}
+fn finish(mut f: Pin<Box<dyn Future<Output = u64>>>) -> u64 {
+    let waker = unsafe { Waker::from_raw(noop_raw()) };
+    loop { if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { return v; } }
+}
+pub async fn job2() -> u64 {
+    if other::K2 == 2 { let a = [5u64; 9]; Yield(false).await; return a[std::hint::black_box(3)]; }
+    Yield(false).await;
+    30
+}
+");
+    rig.call("start");
+    let before = coroutines_known(&rig.unit);
+    let o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Restart, "{:?}", o.lines);
+    assert_eq!(coroutines_known(&rig.unit), before);
+    let o = rig.edit("other.rs", &[("K2: u64 = 2", "K2: u64 = 3")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    assert!(coroutines_known(&rig.unit)[1].len() > before[1].len(), "the edit is the first to lower job2");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 30);
+}
+
+/// A coroutine an edit first made may be suspended when the edit is rolled back: the lowering goes,
+/// and a later text has to save the state that code saved.
+#[test]
+fn a_coroutine_first_lowered_by_a_rolled_back_edit_keeps_its_state() {
+    isolated_test!(a_coroutine_first_lowered_by_a_rolled_back_edit_keeps_its_state);
+    let mut rig = job_rig("async-undo", "pub fn job() -> Pin<Box<dyn Future<Output = u64>>> {
+    if other::K2 == 1 { Box::pin(async { Yield(false).await; 1 }) } else { Box::pin(job2()) }
+}
+pub async fn job2() -> u64 {
+    if other::K2 == 3 { Yield(false).await; 30 } else { Yield(false).await; 20 + other::K2 }
+}
+");
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 1);
+    let before = coroutines_known(&rig.unit);
+    let mut o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("start");
+    unsafe { crate::reload::rollback(rig.up, o.undo.take().unwrap(), "test") }.unwrap();
+    let new: Vec<u32> = coroutines_known(&rig.unit)[1].iter().copied().filter(|s| !before[1].contains(s)).collect();
+    assert!(!new.is_empty() && new.iter().all(|s| rig.unit.coro_rir.get(s).is_none()), "no lowering of the text rolled back stays");
+    // (it ends in code that fits its state)
+    rig.call("resume");
+    let o = rig.edit("other.rs", &[("K2: u64 = 2", "K2: u64 = 3")]);
+    assert_eq!(o.rung, crate::reload::Rung::Restart, "{:?}", o.lines);
+    let o = rig.edit("other.rs", &[("K2: u64 = 3", "K2: u64 = 4")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("start");
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 24);
+}
+
+/// A program thread compiled something while the edit was staged: a future of a coroutine the edit
+/// first lowered may be in that code, so its frame stays and every later lowering has to give it.
+#[test]
+fn a_refused_edit_keeps_a_new_coroutine_that_running_code_uses() {
+    isolated_test!(a_refused_edit_keeps_a_new_coroutine_that_running_code_uses);
+    for (tag, which) in [("none", 0), ("maker", 1), ("twin", 2), ("caller", 3)] {
+        let rig = job_rig(&format!("async-meanwhile-{tag}"), &format!("{JOB}pub async fn job2() -> u64 {{ Yield(false).await; 30 }}
+pub fn caller() -> usize {{ let f = job2(); std::mem::size_of_val(&f) }}
+"));
+        rig.call("start");
+        let up = rig.up;
+        let slot = |name: &str| {
+            let u = &*rig.unit;
+            let d = (0..u.prog.defs.len() as u32).map(crate::program::DefId).find(|&d| u.prog.def(d).krate == rig.app && u.prog.name(d) == name).unwrap();
+            u.fn_id(crate::jit::FnKey::Inst(d, vec![]))
+        };
+        let (maker, caller) = (slot("job2"), slot("caller"));
+        let before = coroutines_known(&rig.unit);
+        // SAFETY: nothing else runs in this unit.
+        unsafe {
+            crate::reload::refuse_over(up, || match which {
+                // (lowered by the edit alone)
+                0 => { crate::owner::call(crate::owner::Class::Program, || crate::jit::compile_fn(up, caller)).unwrap(); }
+                1 => { crate::jit::compile_slot(up, maker); }
+                2 => { crate::jit::compile_slot(up, (*up).plain_twin(maker)); }
+                _ => { crate::jit::compile_slot(up, caller); }
+            });
+        }
+        let after = coroutines_known(&rig.unit);
+        assert!(after[0] == before[0], "{tag}: its lowering goes");
+        let new: Vec<u32> = after[1].iter().copied().filter(|s| !before[1].contains(s)).collect();
+        assert_eq!(new.len(), (which != 0) as usize, "{tag}");
+        for s in new {
+            let t = rig.unit.tcx.coro_slot_ty.get(&s).unwrap();
+            let f = rig.unit.pool_frames.get(&s).expect("pinned");
+            assert_eq!(Some((f.size, f.align)), rig.unit.tcx.coro_frames.get(&t), "{tag}");
+            assert_eq!(Some(f.shape.0), rig.unit.tcx.coro_shapes.get(&t), "{tag}");
+        }
+        if which == 0 { assert_eq!(after, before); }
+    }
+}
+
+/// Makes the states of the coroutines lowered since `before` ones without a name: their poll functions.
+fn unname_new_coroutines(u: &crate::jit::Unit, before: &[Vec<u32>; 4]) -> Vec<u32> {
+    let new: Vec<(u32, crate::types::TyId)> = u.tcx.coro_slot_ty.snapshot().into_iter().filter(|(s, _)| !before[1].contains(s)).collect();
+    for &(_, t) in &new { u.tcx.coro_shapes.insert(t, crate::lower::UNNAMED_STATE); }
+    new.into_iter().map(|(s, _)| s).collect()
+}
+
+/// A kept coroutine whose state has no name still lowers from the unchanged text: from the lowering its
+/// code came from, or from the text when it has no code.
+#[test]
+fn a_refused_edit_leaves_a_new_coroutine_without_a_named_state_lowerable() {
+    isolated_test!(a_refused_edit_leaves_a_new_coroutine_without_a_named_state_lowerable);
+    for ran in [false, true] {
+        let rig = job_rig(&format!("async-unnamed-kept-{ran}"), &format!("{JOB}pub async fn job2() -> u64 {{ Yield(false).await; 30 }}
+pub fn caller() -> usize {{ let f = job2(); std::mem::size_of_val(&f) }}
+"));
+        rig.call("start");
+        let up = rig.up;
+        let caller = {
+            let u = &*rig.unit;
+            let d = (0..u.prog.defs.len() as u32).map(crate::program::DefId).find(|&d| u.prog.def(d).krate == rig.app && u.prog.name(d) == "caller").unwrap();
+            u.fn_id(crate::jit::FnKey::Inst(d, vec![]))
+        };
+        let before = coroutines_known(&rig.unit);
+        let mut polls = Vec::new();
+        // SAFETY: nothing else runs in this unit.
+        unsafe {
+            crate::reload::refuse_over(up, || {
+                crate::jit::compile_slot(up, caller);
+                polls = unname_new_coroutines(&*up, &before);
+                if ran { for &s in &polls { crate::jit::compile_slot(up, s); } }
+            });
+        }
+        assert_eq!(polls.len(), 1);
+        let poll = polls[0];
+        assert!(rig.unit.pool_frames.get(&poll).is_none(), "no later lowering could give it");
+        assert_eq!(rig.unit.fns[poll as usize].is_compiled(), ran);
+        assert_eq!(rig.unit.coro_rir.get(&poll).is_some(), ran);
+        unsafe {
+            let twin = (*up).plain_twin(poll);
+            for s in [poll, twin] { crate::owner::call(crate::owner::Class::Program, || crate::jit::compile_fn(up, s)).unwrap(); }
+        }
+    }
+}
+
+/// What the group's code suspended cannot be checked against the restored text: a restart, and the
+/// group's code goes on.
+#[test]
+fn a_rollback_over_a_coroutine_without_a_named_state_asks_for_a_restart() {
+    isolated_test!(a_rollback_over_a_coroutine_without_a_named_state_asks_for_a_restart);
+    let mut rig = job_rig("async-unnamed-undo", "pub fn job() -> Pin<Box<dyn Future<Output = u64>>> {
+    if other::K2 == 1 { Box::pin(async { Yield(false).await; 1 }) } else { Box::pin(job2()) }
+}
+pub async fn job2() -> u64 { Yield(false).await; 20 + other::K2 }
+");
+    rig.call("start");
+    rig.call("resume");
+    let before = coroutines_known(&rig.unit);
+    let mut o = rig.edit("other.rs", &[("K2: u64 = 1", "K2: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("start");
+    assert!(!unname_new_coroutines(&rig.unit, &before).is_empty());
+    let Err(r) = (unsafe { crate::reload::rollback(rig.up, o.undo.take().unwrap(), "test") }) else { panic!("rolled back") };
+    assert!(r.why.contains("restart the app"), "{}", r.why);
+    rig.call("resume");
+    assert_eq!(rig.flag(1), 22);
+}
+
+/// The rig's coroutines as a launch from the disk pool has them: each one's frame is known by its slot
+/// alone, and nothing of it was lowered here.
+fn adopt_coroutines(rig: &mut KeptRig) {
+    let u = &mut *rig.unit;
+    for s in u.tcx.coro_slot_ty.keys() { u.keep_coro_frame(s); }
+    assert!(!u.pool_frames.is_empty());
+    let _fw = crate::jit::front_write();
+    // SAFETY: nothing else runs in this unit.
+    unsafe {
+        u.coro_rir.retain_exclusive(|_, _| false);
+        u.tcx.coro_slot_ty.retain_exclusive(|_, _| false);
+        u.tcx.coro_shapes.retain_exclusive(|_, _| false);
+    }
+}
+
+/// An edit changes what a coroutine of the disk pool's code saves, or only which await it waits
+/// at: a restart, and the refusal leaves nothing that the next edit trips over.
+#[test]
+fn a_const_edit_over_an_adopted_coroutine_asks_for_a_restart() {
+    isolated_test!(a_const_edit_over_an_adopted_coroutine_asks_for_a_restart);
+    for (tag, job) in [("pool-await", TWO_AWAITS), ("pool-frame", "pub async fn job() -> u64 {
+    if other::K2 == 2 {
+        let more = [other::K2; 9];
+        Yield(false).await;
+        return more[std::hint::black_box(3)];
+    }
+    Yield(false).await;
+    100
+}
+")] {
+        let mut rig = job_rig(tag, job);
+        rig.call("start");
+        rig.call("resume");
+        adopt_coroutines(&mut rig);
+        let before = coroutines_known(&rig.unit);
+        restarts_over_a_suspended_future(&mut rig, [100, 100]);
+        assert_eq!(coroutines_known(&rig.unit), before);
+        rig.call("start");
+        let o = rig.edit("other.rs", &[("K2: u64 = 2", "K2: u64 = 3")]);
+        assert_eq!(o.rung, crate::reload::Rung::Patch, "{tag}: {:?}", o.lines);
+        rig.call("resume");
+        assert_eq!(rig.flag(1), 100, "{tag}");
+    }
+}
+
+/// A const's value comes back with what it was computed from, after a refusal and after a rollback:
+/// code compiled later that reads it is reached by an edit of its input.
+#[test]
+fn a_restored_const_value_keeps_its_inputs() {
+    isolated_test!(a_restored_const_value_keeps_its_inputs);
+    let spare = KEPT_SPARE.replacen(JOB, "pub async fn job() -> u64 {
+    if other::MID == 7 { Yield(false).await; 100 } else { Yield(false).await; 200 }
+}
+", 1);
+    let lib = format!("mod other;\n{KEPT_FLAGS}{spare}{}", ["mid", "late", "later_still"].map(|n| format!("pub fn {n}(p: *mut u64) {{ unsafe {{ *p.add(1) = other::MID }} }}\n")).concat());
+    let other = format!("{KEPT_OTHER}pub const BASE: u64 = 1;\npub const fn via() -> u64 {{ BASE }}\npub const MID: u64 = via();\n");
+    let mut rig = KeptRig::new("origin", &[("lib.rs", &lib), ("other.rs", &other)], &["start", "resume", "mid", "late", "later_still"]);
+    fn gives(rig: &KeptRig, name: &str, want: u64) {
+        rig.call(name);
+        assert_eq!(rig.flag(1), want, "{name}");
+    }
+    gives(&rig, "mid", 1);
+    rig.call("start");
+    // (evaluated, then refused: the suspended future's await is another)
+    let o = rig.edit("other.rs", &[("MID: u64 = via()", "MID: u64 = 7")]);
+    assert_eq!(o.rung, crate::reload::Rung::Restart, "{:?}", o.lines);
+    gives(&rig, "late", 1);
+    let o = rig.edit("other.rs", &[("MID: u64 = 7", "MID: u64 = via()"), ("BASE: u64 = 1", "BASE: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    gives(&rig, "mid", 2);
+    gives(&rig, "late", 2);
+    let mut o = rig.edit("other.rs", &[("MID: u64 = via()", "MID: u64 = 8")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    gives(&rig, "mid", 8);
+    unsafe { crate::reload::rollback(rig.up, o.undo.take().unwrap(), "test") }.unwrap();
+    gives(&rig, "later_still", 2);
+    let o = rig.edit("other.rs", &[("MID: u64 = 8", "MID: u64 = via()"), ("BASE: u64 = 2", "BASE: u64 = 3")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    for n in ["mid", "late", "later_still"] { gives(&rig, n, 3); }
+}
+
+/// A stored closure is the only code that reads the constant: an edit of it rebuilds the closure.
+#[test]
+fn a_const_only_a_closure_reads_reaches_its_stored_values() {
+    isolated_test!(a_const_only_a_closure_reads_reaches_its_stored_values);
+    let lib = format!("mod other;\n{KEPT_FLAGS}{}", r#"
+pub static mut STORED: Option<Box<dyn Fn() -> u64>> = None;
+pub fn start(p: *mut u64) { let a = p as u64 & 0; unsafe { STORED = Some(Box::new(move || a + other::K)); } }
+pub fn later(p: *mut u64) {
+    let a = unsafe { &*(p as *const [AtomicU64; 4]) };
+    a[2].store(unsafe { (*std::ptr::addr_of!(STORED)).as_ref().unwrap()() }, Ordering::SeqCst);
+}
+"#);
+    let mut rig = KeptRig::new("only", &[("lib.rs", &lib), ("other.rs", "pub const BASE: u64 = 1;\npub const K: u64 = BASE;\n")], &["start", "later"]);
+    rig.call("start");
+    rig.call("later");
+    assert_eq!(rig.flag(2), 1);
+    let o = rig.edit("other.rs", &[("BASE: u64 = 1", "BASE: u64 = 2")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    rig.call("later");
+    assert_eq!(rig.flag(2), 2, "the stored closure reads the new value");
+}
 
 /// T3c T6: no refusal where no superseded code can run. Stored values of three closures, none
 /// of them in a frame: one of a fn whose constant read changes (its text the same), one of a fn
@@ -5776,7 +6259,7 @@ fn an_undone_edit_has_the_items_the_key_graph_was_made_from() {
 #[test]
 fn live_alias_loaded_slot_word_survives_exemplar_non_layout_patch() {
     isolated_test!(live_alias_loaded_slot_word_survives_exemplar_non_layout_patch);
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     if crate::os::mem::no_codegen() || crate::options::Options::from_env().no_codegen { return; }
     let mut rig = watched_rig("alias-loaded", PROBE_APP, &["go", "call_loaded", "tags"]);
     assert_eq!(rig.run("go"), (32, 32));
@@ -5788,17 +6271,12 @@ fn live_alias_loaded_slot_word_survives_exemplar_non_layout_patch() {
     crate::owner::call(crate::owner::Class::Program, || unsafe {
         let u = &mut *up;
         u.tier1 = crate::jit::Tier1Cfg::from_options(&u.prog.session.options);
-        u.check_counting_alias(l, p, false);
-        u.check_counting_alias(tl, tp, true);
     });
     let target = rig.word(l);
     assert_eq!(target, rig.unit.fns[p as usize].code);
-    assert_ne!(target, rig.word(p), "the caller never loads the counting stub");
+    assert_eq!(target, rig.word(p));
     assert_ne!(target, rig.unit.slots.thunk(p));
-    let count = unsafe { &*(rig.unit.slots.tier(tp) as *const AtomicU64) };
-    let budget = count.load(Ordering::Acquire);
     assert_eq!(rig.run("tags"), (32, 32));
-    assert_eq!(count.load(Ordering::Acquire), budget);
     let old = rig.word(tl);
     let new = crate::owner::call(crate::owner::Class::Program, || unsafe {
         let (code, map, relocs) = crate::jit::compile_fn(up, tp).unwrap();
@@ -5822,7 +6300,6 @@ fn live_alias_direct_shape_layout_and_summary_edits() {
     isolated_test!(live_alias_direct_shape_layout_and_summary_edits);
     use crate::jit::FnKey;
     use crate::types::TyKind;
-    std::env::set_var("RELAX_SHAPE_VERIFY", "1");
     let src = r#"
 use std::collections::VecDeque;
 pub struct WatchedA { pub x: u64 }
@@ -5976,7 +6453,6 @@ fn live_alias_shape_verify_large_array_wrappers() {
     isolated_test!(live_alias_shape_verify_large_array_wrappers);
     use crate::jit::{FnKey, GLUE_DROP};
     use crate::lower::shape::{callee_equiv, CalleeEquiv};
-    std::env::set_var("RELAX_SHAPE_VERIFY", "1");
     let src = r#"
 pub struct WatchedArrA(pub [String; 40]);
 pub struct WatchedArrB(pub [String; 40]);
@@ -6114,7 +6590,7 @@ fn w22c_warm_nonstd_inst_alias_disk_cached_and_invalidated_on_callee_edit() {
         ALIAS_APP.to_string()
     };
     let rig = KeptRig::alias_cached(&dir, &text);
-    let cached = !crate::lower::shape::verify_on();
+    let cached = crate::lower::shape::takes_stored_aliases();
     if phase == "spec" && cached {
         use crate::{jit, program::DefId, types::{TyKind, RegionArgsId}};
         crate::owner::call(crate::owner::Class::Program, || unsafe {
@@ -6123,8 +6599,9 @@ fn w22c_warm_nonstd_inst_alias_disk_cached_and_invalidated_on_callee_edit() {
                 .find(|&d| u.prog.def(d).krate == rig.app && u.prog.name(d) == name).unwrap();
             let ty = u.tcx.tys.intern(TyKind::Adt(def("WatchedB"), u.tcx.tys.mk_list(&[]), RegionArgsId::EMPTY));
             let [tag, outer] = ["tag", "outer"].map(|name| u.fn_id(jit::FnKey::Inst(def(name), vec![ty])));
-            assert!(matches!(jit::split_begin(rig.up, tag, true), jit::Begin::Done(jit::Split::Spec)), "the alias needs no speculative backend");
-            assert_eq!(jit::link_cached_ahead_on_owner(rig.up, outer), jit::LinkCached::AlreadyDone, "run-ahead attached the cached alias");
+            for id in [tag, outer] {
+                assert!(matches!(jit::split_begin(rig.up, id, true), jit::Begin::Done(jit::Split::Spec)), "the alias needs no speculative backend");
+            }
             for (id, name) in [(tag, "tag"), (outer, "outer")] {
                 let f = &(&*rig.up).fns[id as usize];
                 assert_eq!(f.alias_of(), Some(rig.inst(name, "WatchedA")), "{name} attached before its first call");
@@ -6166,7 +6643,7 @@ fn w22c_warm_nonstd_inst_alias_disk_cached_and_invalidated_on_callee_edit() {
 fn w22c_warm_watched_glue_and_plan_shape_alias_prelinked() {
     let Some((phase, dir)) = w22c_phases("w22c_warm_watched_glue_and_plan_shape_alias_prelinked", &["cold", "warm"]) else { return };
     let rig = KeptRig::alias_cached(&dir, ALIAS_APP);
-    let cached = !crate::lower::shape::verify_on();
+    let cached = crate::lower::shape::takes_stored_aliases();
     if phase == "cold" {
         assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
         assert_eq!(rig.run("later").1, 33 + 34);
@@ -6229,7 +6706,7 @@ fn w22c_prelinked_alias_live_reload_detaches_on_edit() {
     let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
     // (RELAX_SHAPE_VERIFY: nothing is attached from the disk cache, and the warm run's pool
     // starts without the linked exemplars: WatchedB's instances build their own code)
-    if !crate::lower::shape::verify_on() {
+    if crate::lower::shape::takes_stored_aliases() {
         assert_eq!((rig.alias_of(pb), rig.alias_of(tb)), (Some(pa), Some(ta)), "WatchedB's instances run WatchedA's");
     }
     let plan = rig.alias_of(ga);
@@ -6259,7 +6736,7 @@ fn w22c_prelinked_alias_live_reload_detaches_on_edit() {
 fn w22c_stale_exemplar_in_image_falls_back_to_kind_alias() {
     let Some((phase, dir)) = w22c_phases("w22c_stale_exemplar_in_image_falls_back_to_kind_alias", &["cold", "o3", "warm"]) else { return };
     let mut rig = KeptRig::alias_cached(&dir, ALIAS_APP);
-    let cached = !crate::lower::shape::verify_on();
+    let cached = crate::lower::shape::takes_stored_aliases();
     match phase.as_str() {
         "cold" => {
             assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
@@ -6325,10 +6802,9 @@ mod pool_reload {
     fn reads(kind: ReadKind, subject: Subject) -> CertBuilder {
         let mut b = CertBuilder::new();
         b.read(ReadKind::OwnLowering, Subject::SelfRef, Digest32::ZERO, Fact::legacy(1));
-        let ctx = if kind == ReadKind::InlineCopy { inline_context(true) } else { Digest32::ZERO };
+        let ctx = if kind == ReadKind::InlineCopy { inline_context() } else { Digest32::ZERO };
         let fact = match kind {
             ReadKind::Nounwind => Fact::Bool(true),
-            ReadKind::PatchOffset => crate::cache::pool_cert::offsets_fact(&[jit::PATCH_FLAG_OFF]),
             _ => Fact::legacy(2),
         };
         b.read(kind, subject, ctx, fact);
@@ -6406,7 +6882,7 @@ mod pool_reload {
                 old.push((s, at, version, e.selection()));
             }
         });
-        assert_eq!(u.const_readers.lock().unwrap()[&n], [hot, cold]);
+        assert_eq!(u.const_readers.lock().unwrap().of_const(n), [hot, cold]);
         let epoch = jit::patch_epoch();
         let bad = edit(&mut u, &src.replacen("= 11", "= false", 1));
         assert_eq!(bad.rung, Rung::Refuse, "{:?}", bad.lines);
@@ -6434,6 +6910,28 @@ mod pool_reload {
             assert_eq!(u.pool_selection(s), Some(selection));
             assert!(!u.pool_write_current(s, version, epoch, selection));
         }
+    }
+
+    #[test]
+    fn a_const_edit_rebuilds_every_slot_that_reuses_a_value_made_from_it() {
+        isolated_test!(a_const_edit_rebuilds_every_slot_that_reuses_a_value_made_from_it);
+        let src = "#![no_std]\nconst BASE: u64 = 11; const MID: u64 = BASE; pub fn leaf() {} pub fn first(out: &mut u64) { let v: &'static (u64,) = &(MID,); *out = v.0 } pub fn second(out: &mut u64) { *out = MID }";
+        let (mut u, slots) = unit("reused_values", src, &["leaf", "first", "second"]);
+        let twin = call(Class::Program, || u.fn_id(jit::FnKey::Plain(slots[1])));
+        let users = [slots[1], slots[2], twin];
+        fn run(u: &mut Unit, slot: u32) -> u64 {
+            let addr = call(Class::Program, || u.entry(slot));
+            let mut value = 0u64;
+            // SAFETY: each user writes to this live, exclusive u64.
+            unsafe { jit::call_jit(u, addr, &mut value as *mut u64 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            value
+        }
+        assert_eq!(users.map(|s| run(&mut u, s)), [11; 3]);
+        let base = named(&u, "BASE");
+        for s in users { assert!(u.const_readers.lock().unwrap().of_const(base).contains(&s), "{}", u.fns[s as usize].name()); }
+        let out = edit(&mut u, &src.replacen("= 11", "= 23", 1));
+        assert_eq!(out.rung, Rung::Patch, "{:?}", out.lines);
+        assert_eq!(users.map(|s| run(&mut u, s)), [23; 3]);
     }
 
     #[test]
@@ -6495,7 +6993,7 @@ mod pool_reload {
     fn hosts_tiers_and_borrowed_twin() {
         isolated_test!(hosts_tiers_and_borrowed_twin);
         use ReadKind::*;
-        let names = ["leaf", "unwind", "capture", "summary", "copy", "escape", "guard", "producer", "offset", "kept", "borrower", "other"];
+        let names = ["leaf", "unwind", "capture", "summary", "copy", "escape", "guard", "kept", "borrower", "other"];
         let mut src = String::from("#![no_std]\n");
         for name in names { src.push_str(&format!("pub fn {name}() -> u64 {{ 11 }}\n")); }
         let (mut u, slots) = unit("pool_hosts", &src, &names);
@@ -6503,29 +7001,24 @@ mod pool_reload {
         let mut a = SymArena::new();
         let syms: Vec<_> = names.iter().map(|name| symbol(&mut a, name)).collect();
         let twin = call(Class::Program, || {
-            let kinds = [Nounwind, Nocapture, IpSummary, InlineCopy, AddressTaken, GuardedTarget, GuardProducer, PatchOffset, KeptCall];
+            let kinds = [Nounwind, Nocapture, IpSummary, InlineCopy, AddressTaken, GuardedTarget, KeptCall];
             for (i, k) in kinds.into_iter().enumerate() {
                 let s = slots[i + 1];
                 let owner = syms[i + 1];
                 let rank = [TierRank::O2, TierRank::O3Baseline, TierRank::O3Pgo][i % 3];
                 let tier = if rank == TierRank::O2 { jit::tier::O2 } else { jit::tier::O3 };
                 let at = install(&mut u, leaf, s, jit::origin::CACHE, tier);
-                let target = a.sym(syms[if k == GuardProducer { 6 } else { 0 }]);
+                let target = a.sym(syms[0]);
                 let subject = if k == InlineCopy { Subject::InlineOnly(target) } else { Subject::Code(target) };
-                let mut cert = reads(k, subject);
-                if k == PatchOffset {
-                    cert.read(k, Subject::SelfRef, Digest32::ZERO, crate::cache::pool_cert::offsets_fact(&[jit::COPY_VER_OFF]));
-                }
-                let cert = cert.seal(None).unwrap();
+                let cert = reads(k, subject).seal(None).unwrap();
                 let e = entry(&cert, rank, LoweringMode::Normal);
                 u.pool_reload(s, at, e.selection()).unwrap().bind(&e, &cert, &Answers(&cert, a.sym(owner)), &a, owner, |r| slots.get(r.index()).copied()).unwrap();
             }
             assert_eq!(u.copies_of(leaf).as_ref(), &[slots[4]]);
-            assert!(u.copy_hosts_of(leaf).contains(&slots[8]));
             assert!(u.code.read().unwrap().taken_slots().contains(&leaf));
-            let base = slots[10];
+            let base = slots[8];
             let twin = u.plain_twin(base);
-            let owner = a.intern(crate_a(), Node::Plain { base: syms[10] }).unwrap();
+            let owner = a.intern(crate_a(), Node::Plain { base: syms[8] }).unwrap();
             let at = install(&mut u, leaf, twin, jit::origin::IMAGE, jit::tier::O3);
             assert!(u.borrow_twin(base).is_some());
             let cert = reads(InlineCopy, Subject::InlineOnly(a.sym(syms[4]))).seal(None).unwrap();
@@ -6538,10 +7031,10 @@ mod pool_reload {
         let before: Vec<_> = u.fns.iter().map(|f| f.version).collect();
         let out = edit(&mut u, &src.replacen("11", "25", 1));
         assert_eq!(out.rung, Rung::Patch, "{:?}", out.lines);
-        for &s in slots[1..10].iter().chain([&twin]) {
+        for &s in slots[1..8].iter().chain([&twin]) {
             assert!(u.fns[s as usize].version > before[s as usize], "missed {}", u.fns[s as usize].name());
         }
-        assert_eq!(u.fns[slots[11] as usize].version, before[slots[11] as usize]);
+        assert_eq!(u.fns[slots[9] as usize].version, before[slots[9] as usize]);
         // SAFETY: this test owns the only live patch group.
         unsafe { reload::rollback(&mut *u, out.undo.unwrap(), "test") }.unwrap();
         let copy = slots[4] as usize;
@@ -6552,7 +7045,7 @@ mod pool_reload {
     }
 
     #[derive(PartialEq, Eq)]
-    enum Save { Body, Watch, Atomic, Blanket, Graph, Stale, LinkFailure, Excluded, WatchExcluded }
+    enum Save { Body, Watch, Include, Atomic, Blanket, Graph, Stale, LinkFailure, Excluded, WatchExcluded }
 
     fn sparse_save(save: Save) {
         use crate::cache::{pool_bind as bind, pool_identity as ident, pool_symbols::DefBytes};
@@ -6585,7 +7078,7 @@ mod pool_reload {
         // still records it as a source input of the root crate.
         let web = dir.0.join("web.rs").to_str().unwrap().to_owned();
         let excluded = matches!(save, Save::Excluded | Save::WatchExcluded);
-        let watched = matches!(save, Save::Watch | Save::Atomic | Save::WatchExcluded);
+        let watched = matches!(save, Save::Watch | Save::Include | Save::Atomic | Save::WatchExcluded);
         let src = r#"#![no_std]
             #[repr(C)] pub struct Cell { pub v: u64, pub low: u64, pub high: u64 }
             pub trait Flag {}
@@ -6602,7 +7095,18 @@ mod pool_reload {
                     out.high = intrinsics_mem::type_id_hi::<Cell>();
                 }
             }"#;
-        let src = if excluded { format!("{src}\n#[cfg(any())] mod web;") } else { src.to_owned() };
+        // The value comes from a file the body includes, and only that file is saved.
+        let include = save == Save::Include;
+        let note = dir.0.join("note.bin").to_str().unwrap().to_owned();
+        if include { std::fs::write(&note, [11]).unwrap(); }
+        // The first demand is then the app's root, so shapes is not crate 0, whose intrinsics are core's.
+        let src = if include {
+            r#"#![no_std]
+                #[repr(C)] pub struct Cell { pub v: u64, pub low: u64, pub high: u64 }
+                pub trait Flag {}
+                pub fn leaf(out: &mut Cell) { out.v = include_bytes!("note.bin")[0] as u64; }"#.to_owned()
+        } else { src.to_owned() };
+        let src = if excluded { format!("{src}\n#[cfg(any())] mod web;") } else { src };
         let caller = "#![no_std] pub fn host(out: &mut u64) { *out = 17 } pub fn spare() {}";
         std::fs::write(&path, &src).unwrap();
         std::fs::write(&app, caller).unwrap();
@@ -6610,7 +7114,7 @@ mod pool_reload {
         // G-ALLOWLIST: a live edit and its rollback persist nothing beside PoolV2 and CodeDB.
         let allowlisted = |phase: &str| {
             // `devhub/`: the hot-reload outbox a live save notifies, no JIT state
-            let outside = crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &["app.rs", "live.jsonl", shapes, "web.rs", "devhub/"]);
+            let outside = crate::cache::pool_runtime::persisted_outside_allowlist(&dir.0, &["app.rs", "live.jsonl", shapes, "web.rs", "note.bin", "devhub/"]);
             assert!(outside.is_empty(), "{phase}: persisted outside PoolV2 and CodeDB: {outside:?}");
             let c = crate::jit::jit_obs().snapshot().counters;
             assert_eq!((c.legacy_reads, c.legacy_mappings, c.legacy_writes), (0, 0, 0), "{phase}");
@@ -6648,11 +7152,11 @@ mod pool_reload {
             let directory = files.remove(i);
             files.push(directory);
         }
-        assert_eq!(files.iter().any(|f| f.path == web && f.source), excluded);
+        assert_eq!(files.iter().any(|f| f.path == web && f.role == crate::codedb::probe::FileRole::Source), excluded);
         let mut pinned = PinnedSources::default();
         for f in &files {
             assert!(f.current());
-            if f.source { pinned.pin(&f.path, &std::fs::read(&f.path).unwrap()); }
+            if matches!(f.role, crate::codedb::probe::FileRole::Source | crate::codedb::probe::FileRole::Include) { pinned.pin(&f.path, &std::fs::read(&f.path).unwrap()); }
         }
         let root = ident::CrateLogicalId(recipe.crates[1].id.logical);
         let revision = ident::CrateRevId(recipe.crates[1].id.revision);
@@ -6742,7 +7246,7 @@ mod pool_reload {
             // SAFETY: leaf receives one exclusive repr(C) Cell. The host
             // fixture only accesses the first word of the same buffer.
             unsafe { jit::call_jit(u, addr, value.as_mut_ptr() as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
-            if !blanket { assert_eq!(u128::from(value[1]) | (u128::from(value[2]) << 64), expected); }
+            if !blanket && !include { assert_eq!(u128::from(value[1]) | (u128::from(value[2]) << 64), expected); }
             value[0]
         };
         assert_eq!(execute(&mut u), if blanket { 17 } else { 11 });
@@ -6767,6 +7271,7 @@ mod pool_reload {
             gate.set_on_urgent(Box::new(move || urgent.send(()).unwrap()));
             let (sent, received) = std::sync::mpsc::channel();
             reload::watch_events::SAVED.set(sent).unwrap();
+            gate.set_sources_pinned();
             let running = Watching;
             // SAFETY: Watching joins the run thread before the pinned unit can drop.
             unsafe { watch.start_live(files.clone(), gate.clone(), (&mut *u as *mut Unit) as usize) }.unwrap();
@@ -6774,7 +7279,7 @@ mod pool_reload {
                 let tmp = sources.join("save.tmp");
                 std::fs::write(&tmp, &next).unwrap();
                 std::fs::rename(tmp, &path).unwrap();
-            } else if excluded { std::fs::write(&web, web_next).unwrap(); } else { std::fs::write(&path, &next).unwrap(); }
+            } else if excluded { std::fs::write(&web, web_next).unwrap(); } else if include { std::fs::write(&note, [23]).unwrap(); } else { std::fs::write(&path, &next).unwrap(); }
             request.recv_timeout(timeout).expect("first save did not request hydration");
             Some((running, received))
         } else {
@@ -6785,7 +7290,7 @@ mod pool_reload {
             gate.request_edit(PoolWatch::source_edits(&files, &dirty).unwrap());
             None
         };
-        let first = if save == Save::WatchExcluded { web_next.as_bytes() } else { next.as_bytes() };
+        let first = match save { Save::WatchExcluded => web_next.as_bytes(), Save::Include => &[23][..], _ => next.as_bytes() };
         assert_eq!(gate.edits()[0].1.as_ref(), first);
         assert_eq!(gate.edits().iter().any(|(p, _)| *p == web), excluded);
         let front = DemandFront::open(store, &session, Arc::default()).unwrap().with_pinned(Arc::new(pinned)).unwrap();
@@ -6793,7 +7298,9 @@ mod pool_reload {
         let stage = gate.stage_codedb_demand(&front, &AtomicBool::new(false)).unwrap();
         assert!(gate.failure_message().is_none());
         assert!(!stage.program().file_paths.contains(&web));
-        if save != Save::WatchExcluded {
+        // The includer is not in the first demand: its running text comes with the patch.
+        if include { assert!(!stage.program().file_paths.contains(&path)); }
+        if !include && save != Save::WatchExcluded {
             assert_eq!(stage.program().crates.len(), 1);
             assert_eq!(stage.program().crates[0].node(), Some(node));
         }
@@ -6849,7 +7356,7 @@ mod pool_reload {
                 allowlisted("excluded-watch");
                 return;
             }
-            std::fs::write(&path, next.replace("23", "122")).unwrap();
+            if include { std::fs::write(&note, [122]).unwrap(); } else { std::fs::write(&path, next.replace("23", "122")).unwrap(); }
             let (rung, lines) = received.recv_timeout(timeout).expect("second save lost during handoff");
             assert_eq!(rung, Rung::Patch, "{lines:?}");
             drop(running);
@@ -6944,6 +7451,13 @@ mod pool_reload {
     fn sparse_pool_watch_first_and_second_save() {
         isolated_test!(sparse_pool_watch_first_and_second_save);
         sparse_save(Save::Watch);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn sparse_pool_watch_patches_a_saved_include() {
+        isolated_test!(sparse_pool_watch_patches_a_saved_include);
+        sparse_save(Save::Include);
     }
 
     #[test]
@@ -7058,7 +7572,7 @@ mod pool_reload {
             f.version += 1;
             jit::SlotWord::of(&u.slots, id).store(f.code, std::sync::atomic::Ordering::Release);
         })));
-        let ids = bind::FrontIds { launch, crates: vec![root], defs, anchors, files: Default::default(), frames: Default::default() };
+        let ids = bind::FrontIds { launch, crates: vec![root], defs, anchors, files: Default::default() };
         let stage = Unit::stage_pool_front(&u.hydrate, prog, tcx, 0, vec![], ids).unwrap();
         // SAFETY: this test pins the running unit and exclusively owns its front.
         unsafe {

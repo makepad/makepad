@@ -582,12 +582,8 @@ pub fn identity_files(dir: &std::path::Path) -> Vec<(String, u64)> {
     identity_files_checked(dir, |_| {}).0
 }
 
-/// Report each normalized input path, including missing targets that could appear on a later run.
-pub fn identity_files_visiting(dir: &std::path::Path, visit: impl FnMut(&std::path::Path)) -> Vec<(String, u64)> {
-    identity_files_checked(dir, visit).0
-}
-
-/// Like `identity_files_visiting`, also reporting whether every `include*!` / `#[path]` target
+/// `identity_files`, reporting to `visit` each normalized input path (missing targets that could
+/// appear on a later run included), and whether every `include*!` / `#[path]` target
 /// in the package could be established statically (`complete == false` when any computed target
 /// could not be resolved).
 pub fn identity_files_checked(dir: &std::path::Path, visit: impl FnMut(&std::path::Path)) -> (Vec<(String, u64)>, bool) {
@@ -731,6 +727,7 @@ pub fn diff_entries<'a>(built: &'a Manifest, current: &'a Manifest) -> impl Iter
 }
 
 /// Bound diagnostic output, not the work or the identity: every input still counts.
+#[cfg(test)]
 pub fn diff_message(name: &str, built: &Manifest, current: &Manifest, tool: &str) -> String {
     let mut files = Vec::new();
     let mut metadata = Vec::new();

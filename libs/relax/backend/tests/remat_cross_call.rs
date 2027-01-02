@@ -10,8 +10,7 @@ const ERR4: i64 = 0x0000_0004_0000_0001u64 as i64;
 const LIVE_REGS: usize = 12;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// `f(n, seed, fp)`: initializes `ERR4` and `LIVE_REGS` loop-carried accumulators in b0;
@@ -20,8 +19,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build() -> (Func, VReg) {
     let mut f = Func::new("remat_cross_call".into(), 0);
     let (n, seed, fp) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed, fp];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed, fp]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
 
     let err4 = f.vreg(Cls::I);
@@ -39,7 +38,8 @@ fn build() -> (Func, VReg) {
 
     let (arg, res) = (f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b2, Inst::IBin(IOp::Xor, U64, arg, acc[0], i));
-    push(&mut f, b2, Inst::Call(Callee::Indirect(fp), vec![arg], vec![res]));
+    let call = f.ops.call(Callee::Indirect(fp), [arg], [res]);
+    push(&mut f, b2, call);
     for l in 0..LIVE_REGS {
         push(&mut f, b2, Inst::IBin(IOp::Add, U64, acc[l], acc[l], res));
         push(&mut f, b2, Inst::IBinI(IOp::Xor, U64, acc[l], acc[l], (l as i64) * 17 + 3));
@@ -53,7 +53,7 @@ fn build() -> (Func, VReg) {
         push(&mut f, b3, Inst::IBin(IOp::Xor, U64, next, out, acc[l]));
         out = next;
     }
-    f.blocks[b3 as usize].term = Term::Ret(vec![out]);
+    f.blocks[b3 as usize].term = Term::Ret1(out);
     f.verify().unwrap();
     (f, err4)
 }
@@ -97,7 +97,7 @@ fn regalloc_arm64_remats_2insn_const_across_loop_call_instead_of_reload() {
             al.loc[err4.0 as usize]
         );
         assert!(
-            !al.saves.values().any(|s| s.iter().any(|&(v, _)| v == err4)),
+            !al.saves.values_flat().iter().any(|&(v, _)| v == err4),
             "rematerialized constant must have zero call saves/reloads"
         );
 

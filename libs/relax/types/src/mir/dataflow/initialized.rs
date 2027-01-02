@@ -13,8 +13,9 @@ impl SwitchData {
     fn new(prog: &Program, tcx: &Tcx, body: &Body, block: BasicBlock, targets: &SwitchTargets, discr: &Operand) -> Option<Self> {
         let (Operand::Copy(discr) | Operand::Move(discr)) = discr else { return None; };
         let stmt = body.basic_blocks[block.0 as usize].statements.last()?;
-        let StatementKind::Assign(lhs, Rvalue::Discriminant(enum_place)) = &stmt.kind else { return None; };
-        if lhs != discr { return None; }
+        let StatementKind::Assign(lhs, rvalue) = stmt.kind else { return None; };
+        let Rvalue::Discriminant(enum_place) = body.arena[rvalue] else { return None; };
+        if lhs != *discr { return None; }
         let enum_ty = enum_place.ty(body, tcx).expect("invalid enum place").ty;
         // Relax represents coroutine state in the closure type; it has no ADT variants.
         let TyKind::Adt(def, _, _) = tcx.tys.kind(enum_ty) else {
@@ -26,11 +27,11 @@ impl SwitchData {
         let discriminants = adt.discriminants(tcx, prog);
         let mut variants = Vec::new();
         let mut index = 0;
-        for &value in &targets.values {
+        for &value in &body.arena[targets.values] {
             while discriminants[index].1.val != value { index += 1; }
             variants.push(VariantIdx(index as u32));
         }
-        Some(Self { enum_place: enum_place.clone(), variants })
+        Some(Self { enum_place, variants })
     }
     fn inactive(&self, index: SwitchTargetIndex, otherwise: bool) -> Option<InactiveVariants<'_>> {
         match index {
@@ -55,7 +56,7 @@ impl<'a> MaybeInitializedPlaces<'a> {
     pub fn exclude_inactive_in_otherwise(mut self) -> Self { self.exclude_inactive_in_otherwise = true; self }
     pub fn skipping_unreachable_unwind(mut self) -> Self { self.skip_unreachable_unwind = true; self }
     pub fn is_unwind_dead(&self, place: &Place, state: &BitSet) -> bool {
-        let LookupResult::Exact(path) = self.move_data.rev_lookup.find(&self.body.projs, place) else { return false; };
+        let LookupResult::Exact(path) = self.move_data.rev_lookup.find(&self.body.arena.projs, place) else { return false; };
         let mut live = false;
         on_all_children_bits(self.move_data, path, &mut |child| live |= state.contains(child));
         !live
@@ -75,24 +76,26 @@ impl Analysis for MaybeInitializedPlaces<'_> {
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, loc: Location) {
         self.effects(state, loc);
         if self.precise_enum_drop_elaboration {
-            if let StatementKind::Assign(_, Rvalue::Ref(_, BorrowKind::Mut { .. }, place) | Rvalue::RawPtr(_, place)) = &stmt.kind {
-                on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.insert(path); });
+            let StatementKind::Assign(_, rvalue) = stmt.kind else { return; };
+            if let Rvalue::Ref(_, BorrowKind::Mut { .. }, place) | Rvalue::RawPtr(_, place) = &self.body.arena[rvalue] {
+                on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.arena.projs, place), &mut |path| { state.insert(path); });
             }
         }
     }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, loc: Location) -> TerminatorEdges<'a> {
-        let mut edges = TerminatorEdges::for_terminator(term);
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, loc: Location) -> TerminatorEdges {
+        let mut edges = TerminatorEdges::for_terminator(arena, term);
         if self.skip_unreachable_unwind {
-            if let TerminatorKind::Drop { place, target, unwind: UnwindAction::Cleanup(_), .. } = &term.kind {
-                if self.is_unwind_dead(place, state) { edges = TerminatorEdges::Single(*target); }
+            if let TerminatorKind::Drop(id) = term.kind {
+                let DropTerm { place, target, unwind, .. } = arena[id];
+                if matches!(unwind, UnwindAction::Cleanup(_)) && self.is_unwind_dead(&place, state) { edges = TerminatorEdges::Single(target); }
             }
         }
         self.effects(state, loc);
         edges
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces) {
         let (CallReturnPlaces::Call(place) | CallReturnPlaces::Yield(place)) = places;
-        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.insert(path); });
+        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.arena.projs, &place), &mut |path| { state.insert(path); });
     }
     fn has_switch_int_edge_effect(&self, block: BasicBlock, targets: &SwitchTargets, discr: &Operand) -> bool {
         self.precise_enum_drop_elaboration && SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).is_some()
@@ -100,7 +103,7 @@ impl Analysis for MaybeInitializedPlaces<'_> {
     fn apply_switch_int_edge_effect(&self, state: &mut BitSet, block: BasicBlock, targets: &SwitchTargets, discr: &Operand, index: SwitchTargetIndex) {
         let data = SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).unwrap();
         if let Some(inactive) = data.inactive(index, self.exclude_inactive_in_otherwise) {
-            on_all_inactive_variants(&self.body.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.remove(path); });
+            on_all_inactive_variants(&self.body.arena.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.remove(path); });
         }
     }
 }
@@ -136,16 +139,17 @@ impl Analysis for MaybeUninitializedPlaces<'_> {
         drop_flag_effects_for_function_entry(self.body, self.move_data, &mut |path, _| { state.remove(path); });
     }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, _: &Statement, loc: Location) { self.effects(state, loc); }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, loc: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, loc: Location) -> TerminatorEdges {
         self.effects(state, loc);
         if self.skip_unreachable_unwind.contains(loc.block.0 as usize) {
-            let TerminatorKind::Drop { target, unwind: UnwindAction::Cleanup(_), .. } = &term.kind else { panic!("dead unwind must be a cleanup Drop"); };
-            TerminatorEdges::Single(*target)
-        } else { TerminatorEdges::for_terminator(term) }
+            let TerminatorKind::Drop(id) = term.kind else { panic!("dead unwind must be a cleanup Drop"); };
+            assert!(matches!(arena[id].unwind, UnwindAction::Cleanup(_)), "dead unwind must be a cleanup Drop");
+            TerminatorEdges::Single(arena[id].target)
+        } else { TerminatorEdges::for_terminator(arena, term) }
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces) {
         let (CallReturnPlaces::Call(place) | CallReturnPlaces::Yield(place)) = places;
-        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.projs, place), &mut |path| { state.remove(path); });
+        on_lookup_result_bits(self.move_data, self.move_data.rev_lookup.find(&self.body.arena.projs, &place), &mut |path| { state.remove(path); });
     }
     fn has_switch_int_edge_effect(&self, block: BasicBlock, targets: &SwitchTargets, discr: &Operand) -> bool {
         self.precise_enum_drop_elaboration && self.mark_inactive_variants_as_uninit
@@ -154,7 +158,7 @@ impl Analysis for MaybeUninitializedPlaces<'_> {
     fn apply_switch_int_edge_effect(&self, state: &mut BitSet, block: BasicBlock, targets: &SwitchTargets, discr: &Operand, index: SwitchTargetIndex) {
         let data = SwitchData::new(self.prog, self.tcx, self.body, block, targets, discr).unwrap();
         if let Some(inactive) = data.inactive(index, self.include_inactive_in_otherwise) {
-            on_all_inactive_variants(&self.body.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.insert(path); });
+            on_all_inactive_variants(&self.body.arena.projs, self.move_data, &data.enum_place, inactive, &mut |path| { state.insert(path); });
         }
     }
 }
@@ -174,18 +178,18 @@ impl<'a> EverInitializedPlaces<'a> {
             InitLocation::Statement(init_loc) => init_loc,
         };
         let start = |block: BasicBlock| Location { block, statement_index: 0 };
-        let successors = |data: &BasicBlockData| super::super::transform::simplify::successors(&data.terminator.as_ref().expect("unfinished MIR block").kind);
+        let successors = |data: &BasicBlockData| super::super::transform::simplify::successors(&body.arena, &data.terminator.as_ref().expect("unfinished MIR block").kind);
         let mut queue = Vec::new();
         let init_block_data = &body.basic_blocks[init_loc.block.0 as usize];
         if init_loc.statement_index < init_block_data.statements.len() {
             queue.push(Location { block: init_loc.block, statement_index: init_loc.statement_index + 1 });
         } else if init.kind == InitKind::NonPanicPathOnly {
-            let TerminatorEdges::AssignOnReturn { return_, .. } = TerminatorEdges::for_terminator(init_block_data.terminator.as_ref().unwrap()) else {
+            let TerminatorEdges::AssignOnReturn { return_, .. } = TerminatorEdges::for_terminator(&body.arena, init_block_data.terminator.as_ref().unwrap()) else {
                 panic!("`NonPanicPathOnly` should only be seen on terminators with return edges");
             };
             queue.extend(return_.map(start));
         } else {
-            queue.extend(successors(init_block_data).into_iter().map(start));
+            queue.extend(successors(init_block_data).map(start));
         }
         let mut visited = crate::fxhash::HashSet::default();
         'outer: while let Some(loc) = queue.pop() {
@@ -197,7 +201,7 @@ impl<'a> EverInitializedPlaces<'a> {
                     if *dead == local { continue 'outer; }
                 }
             }
-            queue.extend(successors(block_data).into_iter().map(start));
+            queue.extend(successors(block_data).map(start));
         }
         false
     }
@@ -219,14 +223,14 @@ impl Analysis for EverInitializedPlaces<'_> {
         }
         if let StatementKind::StorageDead(local) = stmt.kind { state.remove(local.0 as usize); }
     }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, loc: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, loc: Location) -> TerminatorEdges {
         for &init in &self.move_data.init_loc_map[loc] {
             if self.move_data.inits[init].kind == InitKind::NonPanicPathOnly { continue; }
             if let Some(local) = self.local_of(init) { state.insert(local); }
         }
-        TerminatorEdges::for_terminator(term)
+        TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, block: BasicBlock, _: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, block: BasicBlock, _: CallReturnPlaces) {
         let loc = Location { block, statement_index: self.body.basic_blocks[block.0 as usize].statements.len() };
         for &init in &self.move_data.init_loc_map[loc] {
             if self.move_data.inits[init].kind != InitKind::NonPanicPathOnly { continue; }

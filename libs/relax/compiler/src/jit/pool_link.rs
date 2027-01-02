@@ -10,7 +10,7 @@
 //! callee or storage. Optional startup bodies are prelinked in the recipe's
 //! order; any other prepared slot keeps its thunk for a direct cold demand.
 use super::*;
-use crate::cache::{pool_bind as bind, pool_cert as cert, pool_data as data, pool_index::{open_app, IndexBytes}, pool_pack as pack, pool_runtime};
+use crate::cache::{pool_app::ReleaseArchive, pool_bind as bind, pool_cert as cert, pool_data as data, pool_index::{open_app, IndexBytes}, pool_pack as pack, pool_runtime};
 use crate::cache::pool_identity::{CrateLogicalId, CrateRevId};
 use crate::cache::pool_reloc::{Key, Local};
 use crate::cache::pool_symbols::{DefBytes, Node, SharingTable, SymArena};
@@ -20,9 +20,9 @@ use data::{CheckedData, DataGraph, DataMeta, DataReceiver, DomainRehomer, KeySha
 use pool_layout::{Bind, LayoutError};
 use relax_backend::{asm::TargetArch, rir::{self, SlotTable, Sym}};
 use relax_pool_wire::{
-    Cancel, Digest32 as Id, FileId16, FrameLocator, LoweringMode, NeverCancel, PoolError,
+    Cancel, Digest32 as Id, FileId16, FrameLocator, LoweringMode, PoolError,
     PoolFile, PoolFileKind, PoolLease, PoolReader, RelocRole, SourceFence, WireError, WireReloc,
-    frame::{PackLayout, PackTables}, index::{self, FunctionEntry, Index, PackEntry, Section},
+    frame::{PackLayout, PackTables}, image::FastDataMap, index::{self, FunctionEntry, Index, PackEntry, Section},
     recipe::AppSeal, record::{self, DataRecord, DiagKind, FnRecord, RecordKind, StampedFnRecord, SELF_SYM},
 };
 use std::collections::{BTreeMap, HashSet};
@@ -71,6 +71,9 @@ pub(crate) struct Receiver {
     pool_abi: Id,
     host_provided_abi: Id,
     environment: Id,
+    /// What names an import's declaration: the pool ABI in an embedded image,
+    /// the app's environment in a desktop launch dictionary.
+    import_abi: Id,
     /// the functions a launch may lack
     optional: HashSet<String>,
 }
@@ -98,9 +101,16 @@ impl PoolHost {
         Ok(Self {
             tls_slow_abi: Some(pool_runtime::pool_rt_abi(pool_abi, "tls_slow")), abi_flags,
             receiver: Some(Receiver { pool_abi, host_provided_abi: seal.host_provided_abi, environment: facts.environment,
-                optional: optional.iter().map(|n| n.to_string()).collect() }),
+                import_abi: pool_abi, optional: optional.iter().map(|n| n.to_string()).collect() }),
             ..Self::default()
         })
+    }
+
+    /// The host of a desktop launch, whose dictionary attests each import under its own seal.
+    pub(crate) fn desktop(seal: &AppSeal, pool_abi: Id, abi_flags: u32) -> std::result::Result<Self, String> {
+        let mut host = Self::for_receiver(seal, pool_abi, abi_flags, &[])?;
+        if let Some(r) = &mut host.receiver { r.import_abi = r.environment; }
+        Ok(host)
     }
 
     fn import(&self, i: &data::Import) -> Option<data::ImportLookup> {
@@ -110,7 +120,7 @@ impl PoolHost {
         }
         let r = self.receiver.as_ref()?;
         let function = i.kind == data::ImportKind::Function;
-        let abi = pool_runtime::pool_import_abi(r.environment, i.def, &i.name, function);
+        let abi = pool_runtime::pool_import_abi(r.import_abi, i.def, &i.name, function);
         let address = super::snapshot_foreign_addr(&i.name);
         let optional = address.is_none() && function && r.optional.contains(&i.name);
         Some(data::ImportLookup { kind: i.kind, abi, address,
@@ -151,6 +161,8 @@ pub struct PoolLinkRequest<'a> {
     pub callbacks: &'a [Id],
     pub workers: usize,
     pub cancel: &'a (dyn Cancel + Sync),
+    /// The app's slabs, for a launch from its image to run instead of linking. They open beside it.
+    pub slabs: Option<&'a slab_load::Offer>,
 }
 
 /// Runtime slots in domain entry order. The caller enters through the normal
@@ -187,6 +199,8 @@ pub enum PoolLinkError {
     Unsupported(&'static str),
     Bridge(String),
     Publish(PoolPublishError),
+    /// The slabs offered for an archive's app cannot run it. The archive may: `by_slabs`.
+    Slabs(String),
 }
 
 impl std::fmt::Display for PoolLinkError {
@@ -194,6 +208,32 @@ impl std::fmt::Display for PoolLinkError {
 }
 
 impl std::error::Error for PoolLinkError {}
+
+impl PoolLinkError {
+    /// What a launch fails with that has places in the Unit for its image's slabs. Any step from
+    /// there on works with what the slabs say, so all but these errors may be theirs.
+    fn beside_slabs(self) -> Self {
+        match self {
+            e @ (Self::Cancelled | Self::AppSealMismatch | Self::MissingImport(_) | Self::Read(_) | Self::Slabs(_)) => e,
+            Self::Backend(why) => Self::Slabs(why),
+            e => Self::Slabs(format!("{e:?}")),
+        }
+    }
+}
+
+/// Launches from an archive or a pool, by the app's slabs where `request` offers them. An offer serves one
+/// launch, so when the slabs fail that one, and nobody stopped it, a second links the image's code instead. The
+/// first one's Unit is gone by then, with all it had. `failed` hears why.
+pub fn by_slabs<T>(request: &PoolLinkRequest<'_>, launch: impl Fn() -> Result<T>, failed: impl FnOnce(&str)) -> Result<T> {
+    match launch() {
+        Err(Error::Slabs(_)) if request.cancel.cancelled() => Err(Error::Cancelled),
+        Err(Error::Slabs(why)) => {
+            failed(&why);
+            launch()
+        }
+        done => done,
+    }
+}
 
 use PoolLinkError as Error;
 type Result<T> = std::result::Result<T, Error>;
@@ -373,6 +413,7 @@ impl LazyPack {
 pub(super) struct MappedPack {
     pub(super) map: Arc<dyn relax_pool_wire::MappedBytes>,
     pub(super) directory: relax_pool_wire::frame::PackDirectory,
+    layout: PackLayout,
 }
 
 impl MappedPack {
@@ -389,7 +430,14 @@ impl MappedPack {
         let directory = PackDirectory::mapped(&layout, map.clone(), &pack::WireSha)?;
         jit_obs().inc_dir_reads(1);
         jit_obs().inc_mappings(1);
-        Ok(Self { map: map.clone(), directory })
+        Ok(Self { map: map.clone(), directory, layout })
+    }
+
+    /// Its line tables, which only fault reports and tools read.
+    pub(super) fn lines(&self) -> std::result::Result<relax_pool_wire::lines::PackLines, WireError> {
+        let row = self.layout.row(relax_pool_wire::frame::PackSection::Lines);
+        let end = row.offset as usize + row.stored_len as usize;
+        self.layout.lines(self.map.as_ref().as_ref().get(row.offset as usize..end).ok_or(invalid("line section"))?, &pack::WireSha)
     }
 
     fn decode(&self, n: u64) -> Result<Vec<u8>> {
@@ -503,12 +551,19 @@ fn dictionary_blocks(dict: &[u8], offset: usize) -> std::ops::Range<usize> {
 }
 
 impl cert::ProofMap {
+    /// Every identity of the page's app, for a front.
+    pub(crate) fn arena(&self) -> Result<SymArena> {
+        if let Some(app) = self.image().and_then(|image| image.archive()) { return Ok(app.arena()?); }
+        SymArena::decode_dict(self.checked_dictionary()?).map_err(|_| invalid("pool dictionary").into())
+    }
+
     /// Full readers must authenticate the groups omitted by FastPage::open.
     pub(crate) fn checked_dictionary(&self) -> Result<&[u8]> {
         use relax_pool_wire::fast::{BindingBlocks, BLOCK_SIZE, verify_block};
         if let Some(image) = self.image() {
             self.check_startup_proofs()?;
-            return Ok(image.dict.range(0..image.dict.stored_len(), &pack::WireSha)?);
+            let dict = &image.columns()?.dict;
+            return Ok(dict.range(0..dict.stored_len(), &pack::WireSha)?);
         }
         let parts = BindingBlocks::decode(&self.map.as_ref().as_ref()[self.index.clone()], self.count, self.tables()?.cold_hydration()?)?;
         let dict = self.dictionary();
@@ -567,7 +622,7 @@ impl FastPage {
                 }
                 #[cfg(test)]
                 assert_eq!(image.touched(), 0, "opening a page read a lazy section");
-                let count = image.head.total_syms().checked_add(image.boot.symbol_count).ok_or(invalid("image symbol count"))?;
+                let count = image.total_syms().checked_add(image.boot.symbol_count).ok_or(invalid("image symbol count"))?;
                 image.linking_roots(true);
                 let page = Arc::new(cert::ProofMap { page: cert::ProjectionPage::Image(image), inputs, map, index: 0..0, proofs: 0..0,
                     cold: 0..0, dictionary: 0..0, pack_ids: ids, stamps, count, direct_slots: OnceLock::new() });
@@ -664,10 +719,23 @@ impl FastPage {
         Ok(Some((Self { page, packs: Arc::new(packs), prefetch: None, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, offset)))
     }
 
+    /// The app of a release archive that `seal` names, its objects laid out for this receiver.
+    fn open_archive(archive: &Arc<ReleaseArchive>, seal: &AppSeal, inputs: Id, workers: usize) -> Result<(Self, Id, usize)> {
+        let image = crate::cache::pool_index::MappedImage::from_archive(archive, seal, inputs, workers)?.ok_or(Error::AppSealMismatch)?;
+        let stamps = image.archive().ok_or(Error::CorruptFrame)?.stamps()?;
+        if stamps.iter().any(|&stamp| stamp.0 != ARCH || !cert::features_current(stamp)) { return Err(Error::AppSealMismatch); }
+        let root = image.launch()?.head.root_crate;
+        let count = image.total_syms().checked_add(image.boot.symbol_count).ok_or(invalid("image symbol count"))?;
+        let identity = pack::digest(&[&crate::cache::pool_index::seal_id(seal)?.0[..], &archive.root().0].concat());
+        let page = Arc::new(cert::ProofMap { page: cert::ProjectionPage::Image(image), inputs, map: archive.map(), index: 0..0, proofs: 0..0,
+            cold: 0..0, dictionary: 0..0, pack_ids: vec![archive_file(&archive.root())], stamps, count, direct_slots: OnceLock::new() });
+        Ok((Self { page, packs: Arc::default(), prefetch: None, image_makers: HashMap::new(), frames: FrameCache::new(), identity }, root, 0))
+    }
+
     /// One reader walks each section in consumption order. It owns only the pinned
     /// mappings, never the FastPage that joins it on an abandoned launch.
     fn start_prefetch(&mut self, workers: usize, cancel: Arc<AtomicBool>) -> Result<()> {
-        let Some(image) = self.page.image().filter(|image| !image.startup.is_empty()) else { return Ok(()) };
+        let Some(image) = self.page.image().filter(|image| !image.startup.is_empty() && image.archive().is_none()) else { return Ok(()) };
         image.begin_prefetch(workers, cancel.clone());
         let read = move |page: &cert::ProofMap, packs: &HashMap<FileId16, LazyPack>, cancel: &AtomicBool| -> Result<()> {
             let _kept = crate::zone_alloc::kept();
@@ -1198,6 +1266,34 @@ type BindingResult<T> = std::result::Result<T, WireError>;
 /// them as well as the default one, at a fraction of the cost per lookup.
 pub(super) type Locals = crate::fxhash::HashMap<Id, Sym>;
 
+/// Where a launch from slabs has the objects of its image.
+struct SlabObjects {
+    /// By data row.
+    at: Vec<u64>,
+    /// The rows that no slab has, and the offset of each in room of its own.
+    rest: Vec<(u32, u64)>,
+    /// The bytes of that room, constants and statics.
+    extents: [u64; 2],
+}
+
+/// Makes the constants of a private Unit read-only.
+fn protect_data(at: u64, len: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" { fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32; }
+        // SAFETY: whole, exclusively owned pages, which no thread writes any more.
+        if unsafe { mprotect(at as *mut u8, len as usize, 1) } != 0 { return Err(Error::DataOutOfRange); }
+    }
+    #[cfg(not(unix))]
+    let _ = (at, len);
+    Ok(())
+}
+
+/// The layout of the block every thread has.
+fn shared_tls(host: &PoolHost) -> os::tls::TlsArena<'_> {
+    os::tls::TlsArena::new(&TLS_NEXT, &host.returned_tls, TLS_FIRST_FREE, TLS_CAP as u32).with_high_water(&TLS_USED)
+}
+
 struct Placement<'a, 'r> {
     u: &'a mut Unit,
     slots: &'a PreparedSlots,
@@ -1208,6 +1304,8 @@ struct Placement<'a, 'r> {
     graph: &'a DataGraph<'a>,
     objects: Vec<Option<Sym>>,
     image_objects: HashMap<Id, Sym>,
+    /// The slabs the launch may run, whose code has places for the statics and thread-locals.
+    slab: Option<slab_load::Places<'a>>,
     bound: Locals,
     files: HashMap<Id, u32>,
     defs: &'a HashMap<Id, DefBytes>,
@@ -1238,8 +1336,13 @@ impl Placement<'_, '_> {
         let size = r.size.checked_add(1).ok_or(invalid("data extent"))?;
         if private && u.rw_next.load(Ordering::Relaxed).checked_next_multiple_of(align)
             .and_then(|at| at.checked_add(size)).is_none_or(|n| n > u.rw_end) { return Err(invalid("data window")); }
-        let (at, s) = if matches!(meta.owner, data::Owner::Static | data::Owner::ThreadLocal) {
-            let at = u.rw_data(size, align);
+        let owned = matches!(meta.owner, data::Owner::Static | data::Owner::ThreadLocal);
+        let placed = match &mut self.slab {
+            Some(s) if owned || private => s.static_at(&r.data_id, size, align).map_err(invalid)?.map(|off| u.syms.dom0() + u64::from(off)),
+            _ => None,
+        };
+        let (at, s) = if owned {
+            let at = placed.unwrap_or_else(|| u.rw_data(size, align));
             let s = u.syms.snapshot_static(at, r.size, align);
             if meta.owner == data::Owner::Static {
                 let def = self.def(r.data_id)?;
@@ -1248,7 +1351,10 @@ impl Placement<'_, '_> {
             }
             (at, s)
         } else if private {
-            let s = u.rw_sym(r.size.max(1), align, None);
+            let s = match placed {
+                Some(at) => u.rw_sym_in(at, r.size.max(1), align, None),
+                None => u.rw_sym(r.size.max(1), align, None),
+            };
             (u.syms.addr(s), s)
         } else {
             // Small literals and vtables share pages. Prefaulting each
@@ -1271,9 +1377,7 @@ impl Placement<'_, '_> {
                 u.syms.intern(SymKind::Thunk(id), u.slots.callable(id))
             }
             Desc::Made(v) => u.syms.made_sym(self.object(v)?),
-            Desc::TierRec { slot, field } => loop_counter_sym(u, self.slot(*slot)?).plus(match field {
-                data::TierField::Loop => 0, data::TierField::Patch => PATCH_FLAG_OFF, data::TierField::CopyVersion => COPY_VER_OFF,
-            }),
+            Desc::TierRec { slot, field: data::TierField::Loop } => loop_counter_sym(u, self.slot(*slot)?),
             Desc::Site { file, pos, line, col, msg } => {
                 let next = u32::try_from(self.files.len()).map_err(|_| invalid("site file"))?;
                 let id = *self.files.entry(*file).or_insert(next);
@@ -1291,27 +1395,104 @@ impl Placement<'_, '_> {
     }
 
     fn image_object<'a>(&mut self, layout: &'a DomainRehomer, id: Id, private: Option<bool>) -> Result<(Sym, &'a data::Image)> {
-        let obj = layout.image(0, id).ok_or(invalid("image data object"))?;
-        let writable = obj.address >= self.u.data_end;
+        let (writable, obj) = layout.placed(0, id).ok_or(invalid("image data object"))?;
         if private.is_some_and(|p| p != writable) { return Err(invalid("image data slab").into()); }
         if let Some(&s) = self.image_objects.get(&id) { return Ok((s, obj)); }
         let align = u64::from(obj.align);
-        let s = if writable {
-            self.u.syms.snapshot_static(obj.address, obj.size, align)
-        } else {
-            self.storage.ro_addrs.push(obj.address);
-            self.u.syms.add_data(obj.address, obj.size, align, syms::DataKind::Relocs(Vec::new()), false)
-        };
+        // `place_read_only` registered what the image declares on the other slab.
+        if !writable { return Err(invalid("undeclared image data").into()); }
+        let s = self.u.syms.snapshot_static(obj.address, obj.size, align);
         self.image_objects.insert(id, s);
         Ok((s, obj))
     }
 
-    fn place_image(&mut self, page: &Arc<cert::ProofMap>, symbols: &BTreeMap<Id, Desc>, workers: usize,
+    /// Registers the image's vtables and the read-only objects `symbols` name, all at once and by
+    /// address. In the order of their identities each of them would land in the middle of the
+    /// address index and move its tail.
+    fn place_read_only(&mut self, layout: &DomainRehomer, vtables: &[(Id, String, Vec<u32>)], symbols: &BTreeMap<Id, Desc>) -> Result<()> {
+        if vtables.iter().any(|(_, name, _)| !name.starts_with(syms::VTABLE_NAME))
+            || !vtables.is_empty() && RT_NOTES.load(Ordering::Acquire) { return Err(invalid("image vtable").into()); }
+        let named = vtables.iter().map(|(id, name, _)| (*id, Some(name)));
+        let plain = symbols.values().filter_map(|desc| match desc {
+            Desc::Data(id) | Desc::Static(id) | Desc::StaticAddr(id) | Desc::Rw(id) => Some((*id, None)),
+            _ => None,
+        });
+        let mut seen = HashSet::with_capacity(vtables.len());
+        let mut objects = Vec::with_capacity(vtables.len());
+        for (id, name) in named.chain(plain) {
+            if !seen.insert(id) { continue; }
+            let (writable, obj) = layout.placed(0, id).ok_or(invalid("image data object"))?;
+            if !writable { objects.push((id, obj, name)); }
+            else if name.is_some() { return Err(invalid("image data slab").into()); }
+        }
+        objects.sort_by_key(|(_, obj, _)| obj.address);
+        let batch = objects.iter().map(|(_, obj, name)| (obj.address, obj.size, u64::from(obj.align), name.cloned())).collect();
+        let placed = self.u.syms.add_data_batch(batch, |_, _| Vec::new());
+        self.storage.ro_addrs.extend(objects.iter().map(|(_, obj, _)| obj.address));
+        self.image_objects.extend(objects.iter().map(|&(id, ..)| id).zip(placed));
+        Ok(())
+    }
+
+    /// Reads where the slabs have each object of the image, whose data rows are `rows`, once they can
+    /// give every slot its body: the runtime's entries are in `bound` and every import has an address.
+    fn slab_objects(&self, f: &mut slab_load::Files, head: &relax_pool_wire::image::DataHead, rows: &[FastDataMap]) -> std::result::Result<SlabObjects, String> {
+        let u = &*self.u;
+        f.bind(u, self.slots.len(), &|key| self.bound.get(key).map(|s| u.syms.value(*s)))?;
+        if f.objects() != rows.len() { return Err("the launch has other data".into()); }
+        let _kept = crate::zone_alloc::kept();
+        let mut out = SlabObjects { at: Vec::with_capacity(rows.len()), rest: Vec::new(), extents: [0; 2] };
+        let mut taken = slab_load::Taken::default();
+        for (row, i) in rows.iter().zip(0..) {
+            row.validate(head).map_err(|e| e.to_string())?;
+            let at = f.object_at(u, i as usize, row, &mut taken)?;
+            if at.is_none() {
+                let end = &mut out.extents[row.slab as usize];
+                let align = u64::from(row.align);
+                if align == 0 || !align.is_power_of_two() { return Err("unmatched object has invalid align".into()); }
+                let place = end.checked_next_multiple_of(align).ok_or("unmatched object extent overflow")?;
+                let span = row.size.max(1).checked_add(1).ok_or("unmatched object size overflow")?;
+                *end = place.checked_add(span).ok_or("unmatched object extent overflow")?;
+                out.rest.push((i, place));
+            }
+            out.at.push(at.unwrap_or(0));
+        }
+        Ok(out)
+    }
+
+    /// Takes room for the image's data that no slab has, and writes all of it. The slabs have the
+    /// constants, and hold the statics' initial images.
+    fn place_slab_data(&mut self, f: &slab_load::Files, image: &crate::cache::pool_index::MappedImage, rows: &[FastDataMap], objects: &mut SlabObjects, imports: &[u64]) -> Result<()> {
+        let u = &*self.u;
+        let page = os::mem::page_size();
+        let [ro_len, rw_len] = objects.extents;
+        let extent = ro_len.checked_next_multiple_of(page).ok_or(Error::DataOutOfRange)?;
+        let align = u64::from(image.data_head()?.align);
+        let mut bases = [0; 2];
+        if ro_len != 0 { bases[0] = code_mem::try_bump(&u.data_next, extent, align.max(page), u.data_end).ok_or(Error::DataOutOfRange)?; }
+        if rw_len != 0 { bases[1] = code_mem::try_bump(&u.rw_next, rw_len, align, u.rw_end).ok_or(Error::DataOutOfRange)?; }
+        for &(row, off) in &objects.rest {
+            let r = &rows[row as usize];
+            let limit = objects.extents[r.slab as usize];
+            if off.checked_add(r.size).is_none_or(|end| end > limit) { return Err(Error::DataOutOfRange); }
+            objects.at[row as usize] = bases[r.slab as usize].checked_add(off).ok_or(Error::DataOutOfRange)?;
+        }
+        f.fill_statics(u).map_err(Error::Backend)?;
+        let rest: Vec<u32> = objects.rest.iter().map(|r| r.0).collect();
+        image.fill_rows(&rest, |row| objects.at.get(row as usize).copied(), |slot| u.slots.callable(slot), imports, |row, bytes| {
+            assert!(bytes.len() as u64 <= rows[row as usize].size, "unmatched object initializer exceeds row size");
+            // SAFETY: `off + row.size <= extent` was verified above inside `try_bump`'s reservation.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), objects.at[row as usize] as *mut u8, bytes.len()) }
+        })?;
+        if ro_len != 0 { protect_data(bases[0], extent)?; }
+        Ok(())
+    }
+
+    /// `slab`: the image's slabs, whose places in the Unit are taken. Its data is theirs.
+    fn place_image(&mut self, page: &Arc<cert::ProofMap>, symbols: &BTreeMap<Id, Desc>, mut slab: Option<&mut slab_load::Files>, workers: usize,
         cancel: &dyn Cancel) -> Result<Locals> {
         let image = page.image().ok_or(invalid("image placement"))?;
         let boot = &image.boot;
-        let launch = image.launch()?;
-        let mut slabs = data::DataSlabs::open(&image.data, &launch.head, image.data_map.stored_len())?;
+        let mut slabs = data::DataSlabs::of(image)?;
         if (boot.symbol_count as usize).saturating_add(slabs.head.data_map_count as usize).saturating_add(self.u.syms.len()) > syms::SYM_CAP {
             return Err(Error::RelayoutRequired);
         }
@@ -1321,6 +1502,8 @@ impl Placement<'_, '_> {
         self.statics.reserve(boot.statics.len());
         self.image_objects.reserve(boot.statics.len() + boot.vtables.len());
         for file in image.site_files() {
+            // (slab code numbers its own first)
+            if self.files.contains_key(&file) { continue; }
             let id = u32::try_from(self.files.len()).map_err(|_| invalid("image file count"))?;
             self.files.insert(file, id);
             self.storage.site_files.insert(id, file);
@@ -1341,63 +1524,83 @@ impl Placement<'_, '_> {
             self.bound.insert(key, s);
             imports.push(addr);
         }
+        let page_size = os::mem::page_size();
+        let mut from_slabs = None;
+        if let Some(f) = slab.as_deref_mut() {
+            for (&key, desc) in symbols {
+                if !matches!(desc, Desc::Rt { .. } | Desc::Provided { .. }) { continue; }
+                let s = self.external(desc)?;
+                self.bound.insert(key, s);
+            }
+            let rows = image.data_rows(workers)?;
+            from_slabs = Some((self.slab_objects(f, &slabs.head, rows).map_err(Error::Slabs)?, rows));
+        }
+        let (h, extent, ro, rw) = if from_slabs.is_some() { (slabs.head, 0, 0, 0) } else {
         let h = slabs.head;
         let align = u64::from(h.align);
-        let page_size = os::mem::page_size();
         let extent = h.ro_len.checked_next_multiple_of(page_size).ok_or(Error::DataOutOfRange)?;
         if extent.max(h.rw_total_len) > isize::MAX as u64 { return Err(Error::DataOutOfRange); }
         let u = &*self.u;
         let ro = code_mem::try_bump(&u.data_next, extent.max(1), align.max(page_size), u.data_end).ok_or(Error::DataOutOfRange)?;
         let rw = code_mem::try_bump(&u.rw_next, h.rw_total_len.max(1), align, u.rw_end).ok_or(Error::DataOutOfRange)?;
+        (h, extent, ro, rw)
+        };
+        if let (Some((objects, rows)), Some(f)) = (&mut from_slabs, slab.as_deref()) { self.place_slab_data(f, image, rows, objects, &imports)?; }
+        let u = &*self.u;
         let table = &*u.slots;
-        image.prefault_data();
+        let placed = from_slabs.is_some();
         let mut materialize = || -> Result<()> {
+            if placed { return Ok(()); }
             // SAFETY: try_bump reserved two disjoint committed spans in the private
             // Unit. Their checked lengths fit isize and no references escape the join.
             unsafe {
-                slabs.materialize(&image.data, std::slice::from_raw_parts_mut(ro as *mut u8, h.ro_len as usize),
+                slabs.fill(image, std::slice::from_raw_parts_mut(ro as *mut u8, h.ro_len as usize),
                     std::slice::from_raw_parts_mut(rw as *mut u8, h.rw_total_len as usize),
-                    image.head.total_syms(), |id| table.callable(id), &imports, workers)?;
+                    |id| table.callable(id), &imports, workers)?;
             }
             Ok(())
         };
         // At 4096 slots freeze fills AppendVec in parallel. Reserve its
         // fresh chunks alongside the slab writers, before any FnEntry exists.
-        let n = image.head.total_syms() as usize;
-        if workers > 1 && n >= 4096 && !image.startup.is_empty() {
+        let n = image.total_syms() as usize;
+        if workers > 1 && n >= 4096 && image.sealed() {
             let fns = &u.fns;
             crate::pool::scope(|scope| -> Result<()> {
+                // One stream reads the images in the order of the file, ahead of the writers.
+                if !placed { scope.spawn(|| image.prefault_data()); }
                 let fresh = scope.spawn(move || {
                     let _slots = crate::zone_alloc::slots();
                     fns.reserve(n, |p, len| {
-                        // MakepadOS backs a page on its first store.
-                        for off in (0..len).step_by(page_size as usize) {
-                            // SAFETY: fresh grants exclusive access to len
-                            // uninitialized bytes before publishing the chunk.
-                            unsafe { p.add(off).write(0); }
-                        }
+                        // MakepadOS backs a page on its first store, and one worker's stores wait
+                        // for their pages one by one.
+                        let page = page_size as usize;
+                        let p = &std::sync::atomic::AtomicPtr::new(p);
+                        let per = len.div_ceil(workers).next_multiple_of(page).max(page);
+                        crate::pool::scope(|scope| for part in (0..len).step_by(per) {
+                            let end = len.min(part + per);
+                            scope.spawn(move || for off in (part..end).step_by(page) {
+                                // SAFETY: fresh grants exclusive access to len uninitialized
+                                // bytes before publishing the chunk, and the parts are disjoint.
+                                unsafe { p.load(Ordering::Relaxed).add(off).write(0); }
+                            });
+                        });
                     });
                 });
                 materialize()?;
                 fresh.join().map_err(|_| Error::Publish(PoolPublishError::Worker))
             })?;
-        } else {
+        } else if !placed {
+            image.prefault_data();
             materialize()?;
         }
-        #[cfg(unix)]
-        if extent != 0 {
-            unsafe extern "C" { fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32; }
-            // SAFETY: whole, exclusively owned pages, all writers joined above.
-            if unsafe { mprotect(ro as *mut u8, extent as usize, 1) } != 0 { return Err(Error::DataOutOfRange); }
-        }
+        if extent != 0 { protect_data(ro, extent)?; }
         check(cancel)?;
         let pin = page.clone();
-        let mut layout = slabs.into_layout(move |i| {
-            let image = pin.image().ok_or(invalid("image map"))?;
-            if let Some(rows) = image.data_rows.get() {
-                rows.get(i).copied().ok_or(invalid("image data index"))
-            } else { data::data_map_row(&image.data_map, i) }
-        }, self.u.syms.dom0())?;
+        let row = move |i| pin.image().ok_or(invalid("image map"))?.data_row(i);
+        let mut layout = match from_slabs {
+            Some((objects, _)) => slabs.into_layout_at(objects.at.into(), row, self.u.syms.dom0())?,
+            None => slabs.into_layout(row, self.u.syms.dom0())?,
+        };
         for (&(key, _), addr) in boot.imports.iter().zip(imports) { layout.external(key, Local::Symbol(addr))?; }
         for &id in &boot.statics {
             let def = self.def(id)?;
@@ -1405,13 +1608,7 @@ impl Placement<'_, '_> {
             if !self.statics.insert(def.clone()) { return Err(invalid("duplicate image static").into()); }
             self.storage.statics.push(bind::Static { def, unbound: s.id, address: obj.address, size: obj.size, initial: None });
         }
-        for &(id, ref name, _) in &boot.vtables {
-            if !name.starts_with(syms::VTABLE_NAME) || RT_NOTES.load(Ordering::Acquire) {
-                return Err(invalid("image vtable").into());
-            }
-            let (s, _) = self.image_object(&layout, id, Some(false))?;
-            self.u.syms.set_data_name(self.u.syms.addr(s), name.to_owned());
-        }
+        self.place_read_only(&layout, &boot.vtables, symbols)?;
         let mut tls = data::TlsBindings::default();
         for (&key, desc) in symbols {
             check(cancel)?;
@@ -1584,10 +1781,20 @@ impl DataReceiver for Placement<'_, '_> {
 
     fn reserve_tls(&mut self, t: &data::Tls) -> BindingResult<(TlsForm, u32)> {
         let size = t.size.checked_add(u32::from(t.first_use.is_some())).ok_or(invalid("TLS extent"))?;
+        let placed = match &self.slab {
+            Some(s) => s.tls_at(&t.def, t.form == TlsForm::FixedTp, size, t.align).map_err(invalid)?,
+            None => None,
+        };
         let off = match t.form {
-            TlsForm::FixedTp => self.tls.place_fixed(size, t.align).map_err(|_| invalid("fixed TLS"))? as u32,
+            TlsForm::FixedTp => match placed {
+                Some(off) => off,
+                None => self.tls.place_fixed(size, t.align).map_err(|_| invalid("fixed TLS"))? as u32,
+            },
             TlsForm::Block => {
-                let off = self.tls.place_block(size, t.align).map_err(|_| invalid("dynamic TLS"))?;
+                let off = match placed {
+                    Some(off) => off,
+                    None => self.tls.place_block(size, t.align).map_err(|_| invalid("dynamic TLS"))?,
+                };
                 self.u.tls_next = self.u.tls_next.max(off + size);
                 off
             }
@@ -1619,14 +1826,8 @@ impl DataReceiver for Placement<'_, '_> {
 }
 
 /// A runtime entry's symbol: those that lowering names on first use are not in a new unit yet.
-/// The loop counters' trampoline is this unit's own. The process keeps the first one that
-/// loop_hot_sym makes, and this unit goes again if its link fails.
 fn runtime_sym(u: &mut Unit, entry: &str) -> Option<Sym> {
     if let Some(known) = u.syms.find_rt(entry) { return Some(known); }
-    if entry == "loop_hot" {
-        let at = u.emit_code(&super::heat::loop_tramp(super::heat::rt_loop_hot as *const () as usize as u64), "relax::loop_hot");
-        return Some(u.syms.intern(SymKind::Rt("loop_hot"), at));
-    }
     crate::lower::intern_lazy_rt(u, entry)
 }
 
@@ -1776,10 +1977,9 @@ impl FunctionUse {
 impl FastDemand {
     /// Resolve the sealed operands back to the same structural keys used
     /// by the ordinary root linker. The root certificate remains mandatory.
-    fn sealed_root(&self, slot: u32, entry: &FunctionEntry, proof: &cert::Cert, closure: &Closure, bridge: &Bridge)
+    fn sealed_root(&self, slot: u32, entry: &FunctionEntry, proof: &cert::Cert, closure: &Closure)
         -> Result<(record::startup::Body, Vec<Id>)> {
-        use record::startup::{Body, Target};
-        use relax_pool_wire::image::FastDataReloc;
+        use record::startup::Body;
         let page = &self.page.page;
         let image = page.image().ok_or(Error::CorruptFrame)?;
         let item = image.startup_rows(image.startup.len() as u32)?.get(slot as usize)?;
@@ -1788,7 +1988,7 @@ impl FastDemand {
         }
         let loc = page.locator(0, item.frame_id, item.raw_off, item.raw_len)?;
         let bytes = self.page.record(loc, item.object_id, RecordKind::Fn, &*self.request.cancel)?;
-        let body = Body::decode(&bytes, slot, item.object_id, page.inputs, ARCH, image.head.total_syms())?;
+        let body = Body::decode(&bytes, slot, item.object_id, page.inputs, ARCH, image.total_syms())?;
         let mut expected = image.row(slot)?;
         expected.dep_summary_digest = entry.dep_summary_digest;
         if body.row != expected || body.abi & !(self.request.abi_flags & ARCH.abi_flags()) != 0
@@ -1797,7 +1997,33 @@ impl FastDemand {
             || (item.code_len, item.unwind_len, item.verdict_packed) != (expected.code_len, expected.unwind_len, expected.verdict_packed) {
             return Err(Error::CorruptFrame);
         }
-        let symbol = |i| image.root_symbol(i).ok_or(Error::CorruptFrame);
+        let keys = Self::operand_keys(image, &body.targets, closure)?;
+        Ok((body, keys))
+    }
+
+    /// What a compulsory body of an archive is linked from. The archive's root covers the body with
+    /// its edges as slots, so its proof needs no read of an identity.
+    fn archived_root(&self, slot: u32, sym: &Id, entry: &FunctionEntry, closure: &Closure) -> Result<(record::startup::Body, Vec<Id>, cert::Cert, Links)> {
+        let page = &self.page.page;
+        let image = page.image().ok_or(Error::CorruptFrame)?;
+        let app = image.archive().ok_or(Error::CorruptFrame)?;
+        if !app.is_sym(slot, sym)? || self.request.facts.sealed_inputs() != Some(page.inputs) { return Err(invalid("archive owner").into()); }
+        let mut body = app.body(slot, &mut app.reader())?.ok_or(Error::CorruptFrame)?;
+        if page.function(&body.row)? != *entry || body.abi & !(self.request.abi_flags & ARCH.abi_flags()) != 0 { return Err(Error::CorruptFrame); }
+        let keys = Self::operand_keys(image, &body.targets, closure)?;
+        let [inlined, kept, nounwind, nocapture, taken] = std::mem::take(&mut body.edges);
+        let mut links = Links { taken, ..Default::default() };
+        links.inlined.extend(inlined);
+        links.kept.extend(kept);
+        links.nounwind.extend(nounwind);
+        links.nocapture.extend(nocapture);
+        let proof = page.pin_archived(slot, body.stamp)?;
+        Ok((body, keys, proof, links))
+    }
+
+    /// The identities of a body's operands, each of which the launch has prepared.
+    fn operand_keys(image: &crate::cache::pool_index::MappedImage, targets: &[record::startup::Target], closure: &Closure) -> Result<Vec<Id>> {
+        use record::startup::Target;
         let external = |n: u32, tls: bool| {
             let key = image.boot.declarations.iter().filter(|(tag, ..)| *tag == dictionary::SYMBOL)
                 .nth(n as usize).ok_or(Error::CorruptFrame)?.1;
@@ -1807,38 +2033,58 @@ impl FastDemand {
                 _ => Err(Error::CorruptFrame),
             }
         };
-        let data = |n: u32, slab| image.data_rows.get().and_then(|rows| rows.get(n as usize))
-            .filter(|r| r.slab == slab).map(|r| r.data_id).ok_or(Error::CorruptFrame);
-        let mut keys = Vec::with_capacity(body.targets.len());
-        for target in &body.targets {
-            let desc = match *target {
-                Target::SelfOff => { keys.push(SELF_SYM); continue; }
-                Target::Slot(i) => { keys.push(symbol(i)?); continue; }
-                Target::Callable(i) => Desc::Thunk(symbol(i)?),
-                Target::TierRec(i, field) => Desc::TierRec { slot: symbol(i)?, field: match field {
-                    1 => data::TierField::Loop, 2 => data::TierField::Patch, 3 => data::TierField::CopyVersion,
-                    _ => return Err(Error::CorruptFrame),
-                }},
-                Target::Import(n) => { keys.push(image.boot.imports.get(n as usize).ok_or(Error::CorruptFrame)?.0); continue; }
-                Target::Runtime(n) => { keys.push(external(n.into(), false)?); continue; }
-                Target::Tls(n) => { keys.push(external(n, true)?); continue; }
-                Target::DataRo(n) => Desc::Data(data(n, FastDataReloc::RO)?),
-                Target::DataRw(n) => {
-                    let id = data(n, FastDataReloc::RW)?;
-                    let key = crate::cache::pool_capture::sym_desc_id(&Desc::Static(id))?;
-                    if closure.symbols.contains_key(&key) { Desc::Static(id) } else { Desc::Rw(id) }
+        let mut keys = Vec::with_capacity(targets.len());
+        for target in targets {
+            let key = match *target {
+                Target::SelfOff => SELF_SYM,
+                Target::Slot(i) => Self::operand_symbol(image, i)?,
+                Target::Import(n) => image.boot.imports.get(n as usize).ok_or(Error::CorruptFrame)?.0,
+                Target::Runtime(n) => external(n.into(), false)?,
+                Target::Tls(n) => external(n, true)?,
+                _ => {
+                    let mut desc = Self::operand_desc(image, target)?.ok_or(Error::CorruptFrame)?;
+                    if let Desc::Rw(id) = desc {
+                        if closure.symbols.contains_key(&crate::cache::pool_capture::sym_desc_id(&Desc::Static(id))?) { desc = Desc::Static(id); }
+                    }
+                    let key = crate::cache::pool_capture::sym_desc_id(&desc)?;
+                    if closure.symbols.get(&key) != Some(&desc) { return Err(Error::CorruptFrame); }
+                    key
                 }
-                Target::StaticAddr(n) => Desc::StaticAddr(data(n, FastDataReloc::RW)?),
-                Target::Made(n) => Desc::Made(data(n, FastDataReloc::RO)?),
-                Target::Note(ref note) => Desc::Note(note.clone()),
-                Target::Site { file, pos, line, col, ref msg, .. } => Desc::Site {
-                    file: *bridge.boot.storage.site_files.get(&file).ok_or(Error::CorruptFrame)?, pos, line, col, msg: msg.clone() },
             };
-            let key = crate::cache::pool_capture::sym_desc_id(&desc)?;
-            if closure.symbols.get(&key) != Some(&desc) { return Err(Error::CorruptFrame); }
             keys.push(key);
         }
-        Ok((body, keys))
+        Ok(keys)
+    }
+
+    /// What the launch calls function `slot`, which a compulsory body names.
+    fn operand_symbol(image: &crate::cache::pool_index::MappedImage, slot: u32) -> Result<Id> {
+        if let Some(app) = image.archive() { return Ok(app.launch_sym(slot)?); }
+        image.root_symbol(slot)?.ok_or(Error::CorruptFrame)
+    }
+
+    /// The descriptor an operand stands for. None: the body itself, a function, or an entry of the
+    /// boot plan.
+    fn operand_desc(image: &crate::cache::pool_index::MappedImage, target: &record::startup::Target) -> Result<Option<Desc>> {
+        use record::startup::Target;
+        use relax_pool_wire::image::FastDataReloc;
+        let symbol = |i| Self::operand_symbol(image, i);
+        let data = |n: u32, slab| image.prepared_data_rows().and_then(|rows| rows.get(n as usize))
+            .filter(|r| r.slab == slab).map(|r| r.data_id).ok_or(Error::CorruptFrame);
+        Ok(Some(match *target {
+            Target::SelfOff | Target::Slot(_) | Target::Import(_) | Target::Runtime(_) | Target::Tls(_) => return Ok(None),
+            Target::Callable(i) => Desc::Thunk(symbol(i)?),
+            Target::TierRec(i, field) => Desc::TierRec { slot: symbol(i)?, field: match field {
+                1 => data::TierField::Loop,
+                _ => return Err(Error::CorruptFrame),
+            }},
+            Target::DataRo(n) => Desc::Data(data(n, FastDataReloc::RO)?),
+            Target::DataRw(n) => Desc::Rw(data(n, FastDataReloc::RW)?),
+            Target::StaticAddr(n) => Desc::StaticAddr(data(n, FastDataReloc::RW)?),
+            Target::Made(n) => Desc::Made(data(n, FastDataReloc::RO)?),
+            Target::Note(ref note) => Desc::Note(note.clone()),
+            Target::Site { file, pos, line, col, ref msg, .. } => Desc::Site {
+                file: image.site_files().nth(file as usize).ok_or(Error::CorruptFrame)?, pos, line, col, msg: msg.clone() },
+        }))
     }
 }
 
@@ -1846,17 +2092,28 @@ impl Body {
     fn prepare(sym: Id, entry: FunctionEntry, item: u32, fetch: &Fetch, closure: &Closure, bridge: &Bridge, symbols: &Locals,
         slots: &SlotTable, certs: &HashMap<Id, cert::Cert>, fast: Option<&FastDemand>) -> Result<Self> {
         let slot = bridge.slot(sym).ok_or(Error::MissingCompulsoryObject(sym))?;
-        let (proof, links) = if let Some(fast) = fast {
+        let archived = match fast {
+            Some(fast) if fast.page.page.image().is_some_and(|image| image.archive().is_some()) => Some(fast.archived_root(slot, &sym, &entry, closure)?),
+            _ => None,
+        };
+        let (mut archived, proof, links) = if let Some((body, keys, proof, links)) = archived {
+            (Some((body, keys)), proof, links)
+        } else if let Some(fast) = fast {
             let proof = fast.page.page.verify(slot, sym, fast.request.facts.as_ref())?;
             let links = proof_links(bridge, proof.reads())?;
-            (proof, links)
+            (None, proof, links)
         } else {
             let proof = &certs[&entry.cert_digest];
-            (proof.clone(), proof_links(bridge, proof.reads())?)
+            (None, proof.clone(), proof_links(bridge, proof.reads())?)
         };
+        // An archive's edges are the reads that prove a pointer.
+        let taken = archived.is_some().then(|| links.taken.clone());
         let keys;
         let (code, len, frame, part, align, abi, syms, relocs) = if fetch.sealed_roots {
-            let (body, ids) = fast.ok_or(Error::CorruptFrame)?.sealed_root(slot, &entry, &proof, closure, bridge)?;
+            let (body, ids) = match archived.take() {
+                Some(body) => body,
+                None => fast.ok_or(Error::CorruptFrame)?.sealed_root(slot, &entry, &proof, closure)?,
+            };
             keys = ids;
             (body.code, body.row.code_len, body.frame, (body.part != 0).then_some(u64::from(body.part)),
                 body.row.code_align, body.abi, record::Table::new(&keys), body.relocs)
@@ -1890,14 +2147,16 @@ impl Body {
             if matches!(desc, None | Some(Desc::Thunk(_))) {
                 let target = match desc { Some(Desc::Thunk(s)) => *s, _ => key };
                 let id = bridge.slot(target).ok_or(Error::MissingCompulsoryObject(target))?;
-                binds.push(uses[i].bind(&mut object, key, target, id, slots, slots.callable(id))?);
+                binds.push(match &taken {
+                    Some(taken) => uses[i].resolved(&mut object, id, slots, slots.callable(id), key != target && taken.contains(&id))?,
+                    None => uses[i].bind(&mut object, key, target, id, slots, slots.callable(id))?,
+                });
                 continue;
             }
             let s = *symbols.get(&key).ok_or(invalid("missing prepared symbol"))?;
             match desc.unwrap() {
                 Desc::TierRec { slot, .. } => {
                     object.references.push(bridge.slot(*slot).ok_or(Error::MissingCompulsoryObject(*slot))?);
-                    if s.off != 0 { object.links.guards.push(s); }
                 }
                 Desc::Static(d) | Desc::StaticAddr(d) | Desc::Rw(d) | Desc::Data(d) => {
                     object.data.bind(Some(images), object.domain, *d)?;
@@ -1936,7 +2195,7 @@ impl Body {
 pub(super) fn linked_tier(f: &FnEntry, rank: relax_pool_wire::TierRank, aux: bool) {
     use relax_pool_wire::TierRank;
     match rank {
-        TierRank::O3Baseline => {
+        TierRank::O3Baseline | TierRank::O3Full => {
             if o3_baseline::enabled() && !aux { o3_baseline::note_linked(f); }
             else { f.set_o3_baseline(true, Ordering::Relaxed); }
             jit_obs().inc_linked_o3_baseline(1);
@@ -1978,6 +2237,7 @@ fn install(u: &mut Unit, bodies: Vec<Body>, batch: &PublishedPoolBatch, req: &Po
     // namespace is private. The recipe supplies its own observed prefix.
     let aux = u.aux;
     u.aux = true;
+    let mut heads = Vec::with_capacity(releases.len());
     for (sym, expected, at, len, object) in releases {
         check(req.cancel)?;
         let mut committed = false;
@@ -1991,11 +2251,14 @@ fn install(u: &mut Unit, bodies: Vec<Body>, batch: &PublishedPoolBatch, req: &Po
             let word = SlotWord::of(&u.slots, id);
             // SAFETY: all code and metadata are resident. There are no other
             // writers to these fresh slots until the Unit is handed off.
-            committed = unsafe { word.commit_install(expected, at, &[], &NeverCancel, || {}) }.is_ok();
+            let turned = unsafe { word.commit_install_deferred_head(expected, at) };
+            committed = turned.is_ok();
+            if turned == Ok(true) { heads.push(id); }
         });
         if !ok || !committed { return Err(Error::Bridge("pool release refused".into())); }
         u.first_code.fetch_add(u64::from(len), Ordering::Relaxed);
     }
+    SlotWord::flush_heads(&u.slots, &mut heads);
     u.aux = aux;
     Ok(())
 }
@@ -2034,11 +2297,12 @@ impl PendingLaunch<'_> {
         Ok(())
     }
 
-    /// A child domain's startup before entry: its sealed startup pack, then the startup cohort
-    /// its last launch kept under `cohort_root` (`pool_demand::prelink_pending_child`). Every
-    /// other body links on the child's demand: each unit's lazy entry names that unit, so a
-    /// callback or TLS destructor entering outside the child's stack still links in the child.
-    pub(crate) fn prelink_child(&mut self, cohort_root: Option<&std::path::Path>, cancel: &(dyn Cancel + Sync)) -> Result<()> {
+    /// A child domain's startup before entry: its sealed startup pack
+    /// (`pool_demand::prelink_pending_child`). Every other body links beside its `main`
+    /// (`pool_demand::ChildSettle`) or on the child's demand: each unit's lazy entry names that
+    /// unit, so a callback or TLS destructor entering outside the child's stack still links in
+    /// the child.
+    pub(crate) fn prelink_child(&mut self, cancel: &(dyn Cancel + Sync)) -> Result<()> {
         use relax_pool_wire::TierRank;
         let selections = &mut self.selections;
         if selections.child.is_some() { return Err(Error::Unsupported("duplicate child prelink")); }
@@ -2046,7 +2310,7 @@ impl PendingLaunch<'_> {
         u.aux = true;
         // SAFETY: the pending launch pins this private Unit until the last
         // prelink worker has joined. No child thread has been created.
-        unsafe { pool_demand::prelink_pending_child(u, cohort_root, &mut selections.bodies, cancel) };
+        if !slab_load::runs_slabs(u) { unsafe { pool_demand::prelink_pending_child(u, &mut selections.bodies, cancel) }; }
         check(cancel)?;
         if u.pool_stopped() { return Err(Error::Cancelled); }
         // The child's slots are private. Set ranks before taking the
@@ -2055,7 +2319,7 @@ impl PendingLaunch<'_> {
         for &(id, rank) in &selections.bodies {
             let f = &u.fns[id as usize];
             match rank {
-                TierRank::O3Baseline => {
+                TierRank::O3Baseline | TierRank::O3Full => {
                     f.set_o3_baseline(true, Ordering::Relaxed);
                     ranked[0] += 1;
                 }
@@ -2265,7 +2529,7 @@ impl FastSlots {
                 if row.raw_len != 0 {
                     match row.verdict()?.rank {
                         relax_pool_wire::TierRank::O1 => { mapped[0] += 1; }
-                        relax_pool_wire::TierRank::O3Baseline => { mapped[1] += 1; }
+                        relax_pool_wire::TierRank::O3Baseline | relax_pool_wire::TierRank::O3Full => { mapped[1] += 1; }
                         relax_pool_wire::TierRank::O3Pgo => { mapped[2] += 1; }
                         _ => {}
                     }
@@ -2302,7 +2566,45 @@ pub fn launch_paged_if<R, T>(pin: &pool_runtime::PoolGenerationLease<R>, req: &P
 where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
     let _kept = crate::zone_alloc::kept();
     let stop = demand.cancel.clone();
-    let (pending, ready) = stage_paged(pin, req, demand, setup)?;
+    commit_staged(stage_paged(pin, req, demand, setup)?, &stop, req, current_source)
+}
+
+/// Launch an app of a release archive while the host prepares its imports. The receiver's seal
+/// picks the app: an archive without it, or with one built from other inputs, launches nothing.
+pub fn launch_archive<T>(archive: &Arc<ReleaseArchive>, req: &PoolLinkRequest<'_>, demand: PoolDemandRequest,
+    setup: impl FnOnce() -> std::result::Result<T, String>, current_source: impl FnOnce() -> bool) -> Result<(PoolLinkOutcome, T)> {
+    let _kept = crate::zone_alloc::kept();
+    let stop = demand.cancel.clone();
+    commit_staged(stage_archive(archive, req, demand, setup)?, &stop, req, current_source)
+}
+
+/// As [`stage_paged`], from a release archive.
+pub(crate) fn stage_archive<'r, T>(archive: &Arc<ReleaseArchive>, req: &PoolLinkRequest<'r>, demand: PoolDemandRequest,
+    setup: impl FnOnce() -> std::result::Result<T, String>) -> Result<(PendingLaunch<'r>, T)> {
+    let lease = Arc::new(ArchiveLease(relax_pool_wire::SelectorV2::new(archive_tuple(archive), None)?));
+    let (seal, workers) = (&req.seal, req.workers);
+    stage_fast(lease, req, demand, setup, |inputs| FastPage::open_archive(archive, seal, inputs, workers).map(Some),
+        |_| Err(Error::AppSealMismatch))
+}
+
+/// The generation a launch from `archive` names.
+pub(crate) fn archive_tuple(archive: &ReleaseArchive) -> relax_pool_wire::GenTuple {
+    let root = archive.root();
+    relax_pool_wire::GenTuple { generation: 1, index_id: archive_file(&root), root_len: archive.len(), root_sha256: root }
+}
+
+/// What a bridge keeps to name the archive it links from. The page pins the bytes.
+struct ArchiveLease(relax_pool_wire::SelectorV2);
+
+impl PoolLease for ArchiveLease {
+    fn selector(&self) -> &relax_pool_wire::SelectorV2 { &self.0 }
+}
+
+/// An archive is one file: its bodies' locators all name it.
+fn archive_file(root: &Id) -> FileId16 { FileId16(std::array::from_fn(|i| root.0[i])) }
+
+fn commit_staged<T>((pending, ready): (PendingLaunch<'_>, T), stop: &AtomicBool, req: &PoolLinkRequest<'_>, current_source: impl FnOnce() -> bool)
+    -> Result<(PoolLinkOutcome, T)> {
     let current = req.current.try_read().map_err(|_| Error::AppSealMismatch)?;
     if *current != req.source || !current_source() { return Err(Error::AppSealMismatch); }
     check(req.cancel)?;
@@ -2318,6 +2620,15 @@ pub(crate) fn stage_paged<'r, R, T>(pin: &pool_runtime::PoolGenerationLease<R>, 
     demand: PoolDemandRequest, setup: impl FnOnce() -> std::result::Result<T, String>)
     -> Result<(PendingLaunch<'r>, T)>
 where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
+    let (seal, workers, cancel) = (&req.seal, req.workers, req.cancel);
+    stage_fast(Arc::new(pin.clone()), req, demand, setup, |inputs| FastPage::open(pin, seal, inputs, workers, cancel),
+        |demand| super::startup::stage_pool_launch(pin, req, demand))
+}
+
+/// `open` finds the app's page under the receiver's measured inputs. Without one, `canonical` links.
+fn stage_fast<'r, T>(lease: Arc<dyn PoolLease + Send + Sync>, req: &PoolLinkRequest<'r>, demand: PoolDemandRequest,
+    setup: impl FnOnce() -> std::result::Result<T, String>, open: impl FnOnce(Id) -> Result<Option<(FastPage, Id, usize)>> + Send,
+    canonical: impl FnOnce(PoolDemandRequest) -> Result<PendingLaunch<'r>>) -> Result<(PendingLaunch<'r>, T)> {
     let _kept = crate::zone_alloc::kept();
     let start = std::time::Instant::now();
     let (seal, workers, cancel) = (&req.seal, req.workers, req.cancel);
@@ -2339,7 +2650,7 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
         let map = scope.spawn(move || {
             let _kept = crate::zone_alloc::kept();
             let mut lap = start;
-            let fast = FastPage::open(pin, seal, inputs, workers, cancel)?;
+            let fast = open(inputs)?;
             checkpoint(&mut lap, ObsTiming::MapImage);
             let Some((mut fast, root, offset)) = fast else { return Ok(None) };
             fast.start_prefetch(workers, stop)?;
@@ -2351,8 +2662,7 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
                 check(cancel)?;
                 let mut start = std::time::Instant::now();
                 let dict = if page.row(0)?.flags == 0 {
-                    let arena = SymArena::decode_dict(page.checked_dictionary()?).map_err(|_| invalid("fast dictionary"))?;
-                    bind::Dictionary::Owned(arena)
+                    bind::Dictionary::Owned(page.arena()?)
                 } else {
                     let heads = SymArena::projected_heads(page.dictionary(), root).map_err(|_| invalid("fast dictionary"))?;
                     bind::Dictionary::Projected(page, heads)
@@ -2376,7 +2686,7 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
                 check(cancel)?;
                 Ok((arena, bind::BindingRows::Checked(plan.map_err(Error::Bridge)?)))
             });
-            let (prepared, bindings) = fast.plan(&plan, Arc::new(pin.clone()), &mut lap, offset, fetch, bind)?;
+            let (prepared, bindings) = fast.plan(&plan, lease, &mut lap, offset, fetch, bind)?;
             let graph = scope.spawn(move || prepared.validate_data());
             Ok::<_, Error>(Some((fast, bindings, graph)))
         });
@@ -2392,7 +2702,7 @@ where R: PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
                 || graph.join().map_err(|_| Error::Publish(PoolPublishError::Worker))?,
                 || bindings.join())?
         } else {
-            super::startup::stage_pool_launch(pin, req, demand)?
+            canonical(demand)?
         };
         pending.validate()?;
         Ok((pending, ready))
@@ -2405,7 +2715,7 @@ pub(crate) fn image_desc(image: &crate::cache::pool_index::MappedImage, key: Id,
     let desc = if let Some(bytes) = projected.filter(|_| launching) {
         Desc::decode(bytes)?
     } else {
-        let Some(t) = image.descriptors.descriptor(&key, &pack::WireSha)? else {
+        let Some(t) = image.columns()?.descriptors.descriptor(&key, &pack::WireSha)? else {
             if projected.is_some() { return Err(invalid("missing projected descriptor").into()); }
             return Ok(None);
         };
@@ -2417,7 +2727,7 @@ pub(crate) fn image_desc(image: &crate::cache::pool_index::MappedImage, key: Id,
         let desc = match t.tag {
             FastTag::Slot if t.flags == 1 && t.aux == 0 && t.b == 0 => Desc::Thunk(slot(t.a)?),
             FastTag::TierRec if t.flags == 0 && t.b == 0 => Desc::TierRec { slot: slot(t.a)?, field: match t.aux {
-                1 => data::TierField::Loop, 2 => data::TierField::Patch, 3 => data::TierField::CopyVersion,
+                1 => data::TierField::Loop,
                 _ => return Err(invalid("image tier field").into()),
             }},
             _ => {
@@ -2450,7 +2760,7 @@ pub(crate) fn image_path(image: &crate::cache::pool_index::MappedImage, file: Id
         if bytes.is_empty() { return Ok(String::new()); }
         std::borrow::Cow::Borrowed(bytes)
     } else {
-        let Some(t) = image.descriptors.descriptor(&file, &pack::WireSha)? else {
+        let Some(t) = image.columns()?.descriptors.descriptor(&file, &pack::WireSha)? else {
             if projected.is_some_and(|p| !p.is_empty()) { return Err(invalid("missing projected path").into()); }
             return Ok(String::new());
         };
@@ -2495,7 +2805,7 @@ impl FastPage {
         -> Result<(Prepared<'a>, T)> {
         let header = image.launch()?;
         let boot = &image.boot;
-        let count = image.head.total_syms();
+        let count = image.total_syms();
         if count == 0 || !(2..=3).contains(&header.roots.len()) { return Err(invalid("image roots").into()); }
         let sym = |id| image.digest(id).map(|d| d.sym);
         let entry = sym(header.roots.get(0)?)?;
@@ -2529,14 +2839,18 @@ impl FastPage {
         // A sealed root keeps its canonical locator for edits. Bind from
         // the authenticated root declaration while the reader approaches
         // Pack 0, and take its executable record only after freeze.
-        let sealed = !image.startup.is_empty() && need.iter().all(|&id|
+        // An archive's body is bound from operands wherever it is.
+        let archive = image.archive();
+        let sealed = archive.is_some() || !image.startup.is_empty() && need.iter().all(|&id|
             (id as usize) < image.startup.len() && image.has_root(id));
         let mut reads = Vec::with_capacity(need.len());
+        let mut seen = HashSet::with_capacity(need.len());
         for id in need {
             check(req.cancel)?;
-            let key = sym(id)?;
-            if closure.bodies.contains_key(&key) { continue; }
+            if !seen.insert(id) { continue; }
+            // An archive's row has the name its launch links the function under.
             let row = self.page.row(id)?;
+            let key = row.sym;
             if row.raw_len == 0 || row.alias_target != u32::MAX { return Err(Error::MissingCompulsoryObject(key)); }
             let f = self.page.function(&row)?;
             if !sealed { reads.push((f.object_id, f.locator, RecordKind::Fn)); }
@@ -2594,7 +2908,20 @@ impl FastPage {
             symbols.insert(key, desc);
             Ok(())
         };
-        if sealed {
+        if let Some(app) = archive {
+            let mut reader = app.reader();
+            for key in closure.bodies.keys() {
+                check(req.cancel)?;
+                let id = image.slot(key)?.ok_or(Error::MissingCompulsoryObject(*key))?;
+                for target in &app.body(id, &mut reader)?.ok_or(Error::MissingCompulsoryObject(*key))?.targets {
+                    let Some(desc) = FastDemand::operand_desc(image, target)? else { continue };
+                    if let Desc::Site { file, .. } = &desc {
+                        if !files.contains_key(file) { files.insert(*file, image_path(image, *file, true)?); }
+                    }
+                    closure.symbols.insert(crate::cache::pool_capture::sym_desc_id(&desc)?, desc);
+                }
+            }
+        } else if sealed {
             for key in image.root_descriptors() { add_desc(key, &mut closure.symbols)?; }
         } else {
             for (&owner, f) in &closure.bodies {
@@ -2610,9 +2937,10 @@ impl FastPage {
                 }
             }
         }
-        if closure.symbols.len() > boot.symbol_count as usize { return Err(invalid("image symbol count").into()); }
+        // An archive counts its stored descriptors: slots, data and sites are operands of their own.
+        if archive.is_none() && closure.symbols.len() > boot.symbol_count as usize { return Err(invalid("image symbol count").into()); }
         let mut remaining = boot.order.clone();
-        let hot = if image.startup.is_empty() {
+        let hot = if !image.sealed() {
             let selected: HashSet<_> = boot.startup.iter().copied().collect();
             remaining.retain(|n| !selected.contains(n));
             boot.startup.clone()
@@ -2936,11 +3264,26 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
     prepare: impl FnOnce() -> Result<(Prepared<'a>, DataGraph<'a>)>,
     dictionary: impl FnOnce() -> Result<(bind::Dictionary, bind::BindingRows)>)
     -> Result<PendingLaunch<'r>> {
+    let mut staged = false;
+    assemble_by(req, fast, prepare, dictionary, &mut staged).map_err(|e| if staged { e.beside_slabs() } else { e })
+}
+
+/// `staged`: whether the slabs of a mapped image got places in the Unit, which then runs by them or
+/// not at all.
+fn assemble_by<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
+    prepare: impl FnOnce() -> Result<(Prepared<'a>, DataGraph<'a>)>,
+    dictionary: impl FnOnce() -> Result<(bind::Dictionary, bind::BindingRows)>, staged: &mut bool)
+    -> Result<PendingLaunch<'r>> {
     let mut u = Unit::new_code_only(req.session, req.routes_allocator);
     // Drop releases the private mappings on every exit until commit.
     u.retired = true;
     let (prepared, graph) = prepare()?;
     let Prepared { fetch, records: _, lease, launch, entry, hot, order, remaining, slots, certs, defs, files, mut closure, mapped } = prepared;
+    // The slabs opened beside the link, if they are this image's.
+    let mut slab = fast.as_ref().and_then(|f| {
+        let archive = f.page.page.image().and_then(|image| image.archive());
+        req.slabs?.take(&launch.seal, archive.map_or(f.page.identity, |app| app.root()))
+    }).and_then(|files| files.inspect_err(|e| slab_load::declined(e)).ok());
     if fast.is_some() {
         for desc in graph.symbols().values() {
             if let Desc::Foreign(i) | Desc::Missing(i) = desc {
@@ -2956,9 +3299,11 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
     let callbacks = req.callbacks.iter().map(slot).collect::<Result<Vec<_>>>()?;
     check(req.cancel)?;
     let mut lap = std::time::Instant::now();
-    let (tls, storage, symbols) = owner::call(owner::Class::Program, || -> Result<_> {
-        // The owner normally allocates in the compiler generation. Neither the
-        // live code-only Unit nor its transient linker scratch belongs to it.
+    // The Unit is private until commit: this thread places its data and fills its slots, which
+    // take seconds on a slow board, while the owner serves the running programs. The places in the
+    // process's thread-local block come from its atomic arena.
+    crate::domain::link_phase("place data");
+    let (tls, storage, symbols) = (|| -> Result<_> {
         let _kept = crate::zone_alloc::kept();
         check(req.cancel)?;
         if !req.current.try_read().is_ok_and(|f| *f == req.source) { return Err(Error::AppSealMismatch); }
@@ -2967,18 +3312,45 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
         if graph.symbols().len().saturating_add(records.len()).saturating_add(u.syms.len()) > syms::SYM_CAP {
             return Err(Error::RelayoutRequired);
         }
-        let block = os::tls::TlsArena::new(&TLS_NEXT, &req.host.returned_tls, TLS_FIRST_FREE, TLS_CAP as u32)
-            .with_high_water(&TLS_USED);
+        let block = shared_tls(req.host);
         let fixed = if u.static_tls_ok() { os::tls::static_tls_arena() } else { None };
         let mut placement = Placement { u: &mut u, slots: &slots, host: req.host, defs: &defs, paths: &files,
-            tls: os::tls::TlsReservation::new(fixed, block), graph: &graph, objects: vec![None; records.len()], image_objects: HashMap::new(), files: HashMap::new(),
+            tls: os::tls::TlsReservation::new(fixed, block), graph: &graph, objects: vec![None; records.len()], image_objects: HashMap::new(), slab: None, files: HashMap::new(),
             bound: Locals::with_capacity_and_hasher(graph.symbols().len(), Default::default()), statics: HashSet::new(), storage: Storage::default() };
-        if let PreparedSlots::Mapped(page, _) = &slots {
-            if page.image().is_some() {
-                let symbols = placement.place_image(page, &closure.symbols, req.workers, req.cancel)?;
-                checkpoint(&mut lap, ObsTiming::Place);
-                return Ok((placement.tls, placement.storage, symbols));
+        let mapped = if let PreparedSlots::Mapped(page, _) = &slots { page.image().map(|image| (page, image)) } else { None };
+        // (the slabs that a pool keeps for itself do not say where they have each object of its page)
+        if let (Some((_, image)), Some(f)) = (mapped, &slab) {
+            if image.archive().is_none() && f.objects() != image.data_head()?.data_map_count as usize {
+                slab = None;
+                slab_load::declined("the launch maps its image");
             }
+        }
+        if let Some(mut f) = slab.take() {
+            *staged = mapped.is_some();
+            let key = tls_key_of(placement.u).1;
+            match f.reserve(placement.u, &mut placement.tls, TLS_FIRST_FREE, key, req.workers) {
+                Ok(()) => {
+                    // The call sites keep the numbers slab code has them by, so they come before
+                    // any other. An edit may meet one that this launch does not name.
+                    f.place_sites(placement.u);
+                    placement.storage.site_files = f.site_files().collect();
+                    placement.files = f.site_files().map(|(n, file)| (file, n)).collect();
+                    placement.slab = Some(slab.insert(f).places());
+                }
+                Err(e) if *staged => return Err(Error::Slabs(e)),
+                Err(e) => {
+                    slab_load::declined(&e);
+                    // What it took of the thread-local storage goes back.
+                    let block = placement.u.tls_layout.as_ref().map_or(block, |l| l.arena());
+                    placement.tls.restart(block);
+                }
+            }
+        }
+        if let Some((page, _)) = mapped {
+            let symbols = placement.place_image(page, &closure.symbols, slab.as_mut(), req.workers, req.cancel)?;
+            let Placement { tls, storage, .. } = placement;
+            checkpoint(&mut lap, ObsTiming::Place);
+            return Ok((tls, storage, symbols));
         }
         // Made cells are resolved before DataReceiver::reserve, so assign
         // their vtable identities first.
@@ -2993,19 +3365,33 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
         check(req.cancel)?;
         checkpoint(&mut lap, ObsTiming::Place);
         Ok((tls, storage, symbols))
-    })?;
+    })()?;
     drop((defs, files));
     // The edit dictionary is independent of receiver-owned data placement.
-    // Wait outside the owner, with the Unit and TLS reservation still private.
     let (arena, rows) = dictionary()?;
     if fast.is_some() { checkpoint(&mut lap, ObsTiming::Fetch); }
-    let (selections, extent, runtime) = owner::call(owner::Class::Program, || -> Result<_> {
+    crate::domain::link_phase("prepare functions");
+    let bridge = {
         let _kept = crate::zone_alloc::kept();
         check(req.cancel)?;
         let boot = Boot { launch, lease, current: req.current.clone(), arena,
             bindings: rows, sharing: SharingTable::default(), storage };
-        let bridge = Bridge::freeze_linked(&mut u, boot, req.cancel).map_err(|e| if req.cancel.cancelled() { Error::Cancelled } else { Error::Bridge(e) })?;
-        checkpoint(&mut lap, ObsTiming::Freeze);
+        let app = fast.as_ref().filter(|_| req.workers > 1).and_then(|f| f.page.page.image()).and_then(|image| image.archive());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        crate::pool::scope(|scope| {
+            // The startup bodies arrive while the slots' code is written, and never hold it up.
+            if let Some(app) = app { scope.spawn(|| app.prefault_startup(pool_demand::pre_entry_slots(app.startup()) as usize, &stop)); }
+            let bridge = Bridge::freeze_linked(&mut u, boot, req.cancel);
+            stop.store(true, Ordering::Release);
+            bridge
+        }).map_err(|e| if req.cancel.cancelled() { Error::Cancelled } else { Error::Bridge(e) })?
+    };
+    checkpoint(&mut lap, ObsTiming::Freeze);
+    let (selections, extent, runtime) = owner::call(owner::Class::Program, || -> Result<_> {
+        // The owner normally allocates in the compiler generation. The live
+        // code-only Unit does not belong to it.
+        let _kept = crate::zone_alloc::kept();
+        check(req.cancel)?;
         let mut runtime = pool_demand::RuntimeSlots::fresh(&u)?;
         let todo: Vec<_> = if fast.is_some() {
             closure.bodies.iter().map(|(&sym, &f)| (sym, f)).collect()
@@ -3052,6 +3438,16 @@ fn assemble<'r, 'a>(req: &PoolLinkRequest<'r>, fast: Option<FastDemand>,
         let stale = closure.stale.iter().filter_map(|s| slots.get(s)).collect();
         Ok((LaunchSelections { bodies, aliases, stale, child: None }, (published.base, published.len), runtime))
     })?;
+    if let Some(slab) = slab {
+        let binding = slab_load::Binding { workers: req.workers, value: &|key| symbols.get(key).map(|s| u.syms.value(*s)) };
+        match slab.load(&u, &binding) {
+            Ok(done) => if req.session.options.verbose { eprintln!("relax slab: {done}"); },
+            Err(e) if *staged => return Err(Error::Slabs(e)),
+            Err(e) => slab_load::declined(&e),
+        }
+    }
+    // The Unit's gate alone holds it from here: `enable_fast` completes it in place.
+    drop(bridge);
     let frames = fetch.frames.len();
     if let Some(mut fast) = fast {
         // Every entry has been synchronized, and the Unit is still private.
@@ -3372,7 +3768,7 @@ mod tests {
             let req = PoolLinkRequest { session: &self.session, seal: seal(app), source,
                 current: Arc::new(RwLock::new(source)),
                 dispatch_abi: d(3), routes_allocator: false, host: &self.host, facts: &facts,
-                callbacks: &[self.alias], workers, cancel: &facts.stop };
+                callbacks: &[self.alias], workers, cancel: &facts.stop, slabs: None };
             assert!(pool_startup(PoolBackendMode::LegacyV1, &self.reader, &req)?.is_none());
             pool_startup(PoolBackendMode::PoolV2, &self.reader, &req).map(Option::unwrap)
         }
@@ -3388,7 +3784,7 @@ mod tests {
             let source = SourceFence { sequence: 1, seal: seal(app).source_seal };
             let req = PoolLinkRequest { session: &self.session, seal: seal(app), source,
                 current: Arc::new(RwLock::new(source)), dispatch_abi: d(3), routes_allocator: false, host: &self.host,
-                facts: &*facts, callbacks: &[], workers: 2, cancel: &facts.stop };
+                facts: &*facts, callbacks: &[], workers: 2, cancel: &facts.stop, slabs: None };
             pool_launch(lease, &req, PoolDemandRequest { facts: facts.clone(), abi_flags: 0,
                 reach: pool_demand::ClosedReach::default(), cancel: Arc::default() })
         }
@@ -3751,6 +4147,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_mapped_image_registers_its_read_only_data_by_address() {
+        isolated_test!(a_mapped_image_registers_its_read_only_data_by_address);
+        // This unit has no core: what unsizing to a trait object asks of it.
+        let src = r#"#![no_std]
+            #[lang = "sized"] trait Sized: MetaSized {}
+            #[lang = "meta_sized"] trait MetaSized: PointeeSized {}
+            #[lang = "pointee_sized"] trait PointeeSized {}
+            #[lang = "unsize"] trait Unsize<T: PointeeSized>: PointeeSized {}
+            #[lang = "dispatch_from_dyn"] trait DispatchFromDyn<T>: Sized {}
+            impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> DispatchFromDyn<&'a U> for &'a T {}
+            #[lang = "coerce_unsized"] trait CoerceUnsized<T: PointeeSized> {}
+            impl<'a, 'b: 'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'b T {}
+            pub trait Shape { fn area(&self) -> u64; }
+            pub struct Square(u64);
+            pub struct Strip(u64);
+            impl Shape for Square { fn area(&self) -> u64 { self.0 * self.0 } }
+            impl Shape for Strip { fn area(&self) -> u64 { self.0 } }
+            #[inline(never)] pub fn area(shape: &dyn Shape) -> u64 { shape.area() }
+            pub extern "C" fn main() -> u64 { area(&Strip(3)) + area(&Square(4)) }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |out, _| {
+            let (u, bridge) = (&out.unit, out.unit.hydrate.pool_bridge().unwrap());
+            let placed = &bridge.boot.storage.ro_addrs;
+            assert!(placed.len() >= 2, "both vtables: {placed:x?}");
+            assert!(placed.windows(2).all(|w| w[0] < w[1]), "{placed:x?}");
+            for &at in placed {
+                assert_eq!(u.syms.object_of(at).map(|o| (o.0, o.3)), Some((at, false)));
+                assert_eq!(u.syms.data_at(at).map(|s| u.syms.addr(s)), Some(at));
+            }
+        });
+    }
+
+    #[test]
     fn literal_before_preallocated_vtable_keeps_both_relocation_tables() {
         isolated_test!(literal_before_preallocated_vtable_keeps_both_relocation_tables);
         let mut fx = Fixture::new(false);
@@ -3975,7 +4405,7 @@ mod image_tests {
     use crate::codegen_id::{self, TargetKeyOverride};
     use crate::jit::cache_target::{MakepadOsTarget, TargetFacts};
     use crate::jit::pool_demand::{prepare_prelink, PrelinkOrder};
-    use relax_pool_wire::image::{check_image, SliceSource};
+    use relax_pool_wire::{image::{check_image, SliceSource}, NeverCancel};
 
     fn hydrate_graph(u: &mut Unit, dir: &std::path::Path) {
         let gate = u.hydrate.clone();
@@ -4010,7 +4440,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let seal = target.test_seal();
         assert_ne!(seal.key.profile_digest, pool_publish::release_profile());
-        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let mut pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let names = pool.startup_names().unwrap();
         let draw = names.iter().find(|(name, _)| name.ends_with("draw")).unwrap().1;
@@ -4056,7 +4486,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let mut pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let names = pool.startup_names().unwrap();
         let named = |suffix| names.iter().find(|(name, _)| name.ends_with(suffix)).unwrap().1;
@@ -4098,7 +4528,7 @@ mod image_tests {
         assert_eq!(Arc::strong_count(&pinned), 1, "cancelled reader still pins the mapping");
         let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
         let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
-            dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+            dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel, slabs: None };
         let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
             reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
         let directories = jit_obs().snapshot().counters.dir_reads;
@@ -4136,7 +4566,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let publisher = crate::store::desktop_pool(&dir.join(target.tag())).unwrap();
         let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
@@ -4144,7 +4574,7 @@ mod image_tests {
         pool.publish(&publisher, write).unwrap();
         // The same install again keeps the placement, shared records included.
         let mut graph = target.test_graph(&dir, text);
-        let again = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let again = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let rows = |seal: &AppSeal| {
             let pin = &pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
@@ -4152,13 +4582,13 @@ mod image_tests {
             let map = pin.map_file(pin, PoolFile { kind: PoolFileKind::Index, id: page.file }).unwrap().unwrap();
             let report = check_image(map.as_ref().as_ref(), Some(&page), &mut SliceSource(map.as_ref().as_ref()), &pack::WireSha, &NeverCancel).unwrap();
             let image = MappedImage::open(&map, &page).unwrap();
-            let rows: Vec<_> = (0..image.head.total_syms()).map(|i| {
+            let rows: Vec<_> = (0..image.total_syms()).map(|i| {
                 let m = image.meta(i).unwrap();
                 (image.row(i).unwrap(), m, image.packs.get(m.pack_idx as usize).map(|p| p.entry.pack_id))
             }).collect();
             assert_eq!(report.shared as usize, rows.iter().filter(|r| r.1.shared_len != 0).count());
             assert_eq!(report.physical, image.launch().unwrap().head.mapped_o3_baseline, "tier counts leave shared slots out");
-            assert_ne!(image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE, 0);
+            assert!(image.complete_o3());
             (page, rows)
         };
         let (_, first) = rows(&seal);
@@ -4182,7 +4612,7 @@ mod image_tests {
             let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
             let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
             let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
-                dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+                dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel, slabs: None };
             let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
                 reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
             let (mut out, ()) = launch_paged(&pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap(), &req, demand, || Ok(())).unwrap();
@@ -4218,12 +4648,12 @@ mod image_tests {
         }
         check(seal, true);
 
-        // A second app of the store has its own identities and certificates over the records the
-        // first one stored, and still links when that one is gone.
+        // A second app of the store has the identities, certificates and records of the first
+        // one, and still links when that one is gone.
         let mut other = seal;
         other.key.app_id_digest = pack::digest(b"a second app");
         let mut graph = target.test_graph(&dir, text);
-        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), other, &Default::default(), &[]).unwrap();
+        let pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), other, &Default::default(), &[]).unwrap();
         drop(graph);
         let main = pool.startup_names().unwrap().iter().find(|(name, _)| name.ends_with("main")).unwrap().1;
         pool.publish(&publisher, write).unwrap();
@@ -4232,11 +4662,150 @@ mod image_tests {
         let own: Vec<_> = theirs.iter().filter(|r| r.1.shared_len == 0).map(|r| r.0.sym).collect();
         assert_eq!(own, [main], "only a startup function is stored again");
         for (row, m, pack) in theirs.iter().filter(|r| r.1.shared_len != 0) {
-            let own = third.iter().find(|r| place(&r.1, r.2) == place(m, *pack)).unwrap();
-            assert!(own.0.object_id != row.object_id && own.0.cert_digest != row.cert_digest);
+            assert!(third.iter().any(|r| place(&r.1, r.2) == place(m, *pack)));
+            let own = third.iter().find(|r| r.0.sym == row.sym).unwrap();
+            assert_eq!((own.0.object_id, own.0.family, own.0.cert_digest), (row.object_id, row.family, row.cert_digest));
         }
         assert!(matches!(publisher.retire_app(write, seal.key), pool_publish::PublishOutcome::Committed(_)));
         check(other, false);
+        codegen_id::set_target_key_override(old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two functions with one stored body, each with an inlined call in an inlined call.
+    #[test]
+    fn a_pc_in_pooled_code_names_its_own_line_and_inline_chain() {
+        isolated_test!(a_pc_in_pooled_code_names_its_own_line_and_inline_chain);
+        use crate::inspect::codever;
+        use relax_pool_wire::frame::PackSection;
+        struct Held(Vec<u8>);
+        impl AsRef<[u8]> for Held { fn as_ref(&self) -> &[u8] { &self.0 } }
+        impl relax_pool_wire::MappedBytes for Held {}
+        crate::borrowck::lazy::disable_gandalf();
+        let dir = std::env::temp_dir().join(format!("relax-pool-lines-{}", std::process::id()));
+        let target = if cfg!(target_arch = "x86_64") { MakepadOsTarget::X86_64 } else { MakepadOsTarget::Arm64Llsc };
+        let text = "#![no_std]\n\
+            #[inline(always)] fn inner(x: u32) -> u32 {\n    x ^ 0x9e37\n}\n\
+            #[inline(always)] fn middle(x: u32) -> u32 {\n    inner(x) & 5\n}\n\
+            #[inline(never)] fn left(x: u32) -> u32 {\n    middle(x)\n}\n\
+            #[inline(never)] fn right(x: u32) -> u32 {\n\n\n    middle(x)\n}\n\
+            pub fn main() { let _ = left(right(3)); }\n";
+        let session = target.test_graph(&dir, text).unit.session.clone();
+        let keys = TargetKeyOverride::for_prewarm(&session, target, 11, 12).unwrap();
+        let old = codegen_id::set_target_key_override(Some(keys));
+        let mut seal = target.test_seal();
+        seal.key.profile_digest = pool_publish::release_profile();
+        let store = dir.join(target.tag());
+        let publisher = crate::store::desktop_pool(&store).unwrap();
+        let source = SourceFence { sequence: publisher.source_sequence(), seal: seal.source_seal };
+        let write = pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel };
+        let install = |seal: AppSeal, text: &str, rows: &str| {
+            let mut graph = target.test_graph(&dir, text);
+            target.prepare_target_pool(&mut graph, &Default::default(), dir.join(rows), seal, &Default::default(), &[]).unwrap().publish(&publisher, write).unwrap();
+        };
+        let first = seal.key;
+        // The lines of inner's xor, middle's call, and each function's call, all moved by `down`;
+        // None: no line is known.
+        let check = |seal: AppSeal, down: Option<u32>, archive: Option<&Arc<ReleaseArchive>>| {
+            let pin = pool_runtime::PoolGenerationLease::pin(publisher.clone()).unwrap().unwrap();
+            let page = pin.desktop_pages(seal.key.app_id_digest).unwrap()[0];
+            let map = pin.map_file(&pin, PoolFile { kind: PoolFileKind::Index, id: page.file }).unwrap().unwrap();
+            let image = crate::cache::pool_index::MappedImage::open(&map, &page).unwrap();
+            let place = |name: &str| (0..image.total_syms()).map(|i| (image.row(i).unwrap(), image.meta(i).unwrap()))
+                .find(|(row, _)| image.name(row).unwrap().rsplit("::").next() == Some(name)).map(|(_, m)| (m.pack_idx, m.frame_id, m.raw_off, m.record_len())).unwrap();
+            // (another app takes a stored body only with the lines it has there)
+            if seal.key == first { assert_eq!(place("left"), place("right"), "one body for both"); }
+            let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
+            let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
+            let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
+                dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 1, cancel: &NeverCancel, slabs: None };
+            let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
+                reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
+            let derived = || archive.map_or(0, |a| a.derived.load(Ordering::Relaxed));
+            let before = derived();
+            let (mut out, ()) = match archive {
+                Some(archive) => launch_archive(archive, &req, demand, || Ok(()), || true).unwrap(),
+                None => launch_paged(&pin, &req, demand, || Ok(())).unwrap(),
+            };
+            assert_eq!(derived() - before, archive.map_or(0, |_| 3), "the launch hashes main and the two cold functions it calls");
+            out.unit.retired = true;
+            let gate = out.unit.hydrate.clone();
+            let b = gate.pool_bridge().unwrap();
+            for (name, call) in [("left", 9), ("right", 14)] {
+                let id = (0..b.slot_count() as u32).find(|&i| b.slot_name(i).is_some_and(|n| n.rsplit("::").next() == Some(name))).unwrap();
+                // SAFETY: the isolated test owns the quiescent unit.
+                unsafe { pool_demand::demand(&mut *out.unit, id) }.unwrap();
+                if name == "left" { assert!(archive.is_none_or(|a| a.line_reads.load(Ordering::Relaxed) == 0), "linking read the line tables"); }
+                let u = &*out.unit;
+                let f = &u.fns[id as usize];
+                let mut resolver = codever::Resolver::new();
+                let file = dir.join("graph.rs");
+                let path = file.to_str().unwrap().to_string();
+                let mut deepest = None;
+                for pc in f.code..f.code + u64::from(f.code_len) {
+                    let c = codever::describe_pc(u, &mut resolver, pc).unwrap();
+                    let Some(i) = c.inlined.filter(|i| i.stack.len() == 3) else { continue };
+                    deepest = Some((pc, c.at, i));
+                    break;
+                }
+                let Some(down) = down else {
+                    assert!(deepest.is_none());
+                    assert!(!u.pc_to_src(f.code).unwrap().1.ends_with(|c: char| c.is_ascii_digit()), "no line is made up");
+                    continue;
+                };
+                let (pc, at, inlined) = deepest.expect("an instruction of the inner call");
+                let lines: Vec<_> = inlined.stack.iter().map(|(name, _, at)| {
+                    let mut at = at.rsplitn(3, ':');
+                    let (_, line, file) = (at.next().unwrap(), at.next().unwrap(), at.next().unwrap());
+                    assert!(file == path || file.ends_with("graph.rs"), "{file}");
+                    (name.rsplit("::").next().unwrap().to_string(), line.parse::<u32>().unwrap())
+                }).collect();
+                assert_eq!(lines, [("inner".to_string(), 3 + down), ("middle".into(), 6 + down), (name.into(), call + down)]);
+                assert_eq!(at, inlined.stack[0].2);
+                // The report of a fault there says the same.
+                assert_eq!(u.pc_to_src(pc), Some((id, at.clone())));
+                let fault = PanicInfo { kind: "fault".into(), message: String::new(), site: u64::MAX, frames: vec![pc], fault_addr: 0, location: String::new() };
+                let report = u.report(&fault);
+                let levels: Vec<_> = inlined.stack.iter().map(|(_, _, at)| at.as_str()).collect();
+                let mut rest = report.split_once("\"inline_stack\":[").expect("an inline chain").1;
+                for at in levels { rest = rest.split_once(&format!("\"at\":{at:?}")).expect("the chain in order").1; }
+                assert!(report.contains(&format!("\"at\":{at:?},\"off\":")), "{report}");
+            }
+        };
+        install(seal, text, "rows");
+        let archive = || crate::cache::pool_archive::release_archive(&*publisher, &NeverCancel).unwrap();
+        let open = |bytes: Vec<u8>| ReleaseArchive::open(Arc::new(Held(bytes)), None).unwrap();
+        check(seal, Some(0), None);
+        let file = open(archive());
+        check(seal, Some(0), Some(&file));
+        assert!(file.line_reads.load(Ordering::Relaxed) > 0);
+        // The same code further down its file: only its lines are new.
+        let moved = text.replacen('\n', "\n\n\n", 1);
+        install(seal, &moved, "moved");
+        check(seal, Some(2), None);
+        check(seal, Some(2), Some(&open(archive())));
+        // A second app keeps its lines when the first one is gone.
+        let mut other = seal;
+        other.key.app_id_digest = pack::digest(b"a second app");
+        install(other, &moved, "other");
+        assert!(matches!(publisher.retire_app(write, seal.key), pool_publish::PublishOutcome::Committed(_)));
+        check(other, Some(2), None);
+        check(other, Some(2), Some(&open(archive())));
+        // Damaged tables cost the lines and nothing else.
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(store.join("packs")).unwrap() {
+            let path = entry.unwrap().path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            let layout = PackLayout::parse(&bytes[..PackLayout::HEAD_LEN], bytes.len() as u64).unwrap();
+            let row = layout.row(PackSection::Lines);
+            if row.stored_len == 0 { continue; }
+            bytes[row.offset as usize] ^= 1;
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            damaged += 1;
+        }
+        assert!(damaged > 0);
+        check(other, None, None);
         codegen_id::set_target_key_override(old);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4256,7 +4825,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let mut pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let names = pool.startup_names().unwrap();
         let later = names.iter().find(|(name, _)| name.ends_with("read")).unwrap().1;
@@ -4277,7 +4846,7 @@ mod image_tests {
         let facts = Arc::new(TargetFacts::new(&seal, codegen_id::pool_abi().0).unwrap());
         let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
         let req = PoolLinkRequest { session: &session, seal, source, current: Arc::new(RwLock::new(source)),
-            dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+            dispatch_abi: facts.abi, routes_allocator: false, host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel, slabs: None };
         let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
             reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
         let directories = jit_obs().snapshot().counters.dir_reads;
@@ -4290,7 +4859,7 @@ mod image_tests {
             assert_eq!(image.startup.len(), n as usize);
             assert_eq!(image.packs[0].entry.pack_flags, PackEntry::STARTUP);
             assert!(image.packs.len() > 1 && image.packs[1..].iter().all(|p| p.entry.pack_flags == 0));
-            assert_ne!(image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE, 0);
+            assert!(image.complete_o3());
             for row in image.startup_rows(n).unwrap().iter() {
                 let row = row.unwrap();
                 assert_eq!(row.pack_idx, 0);
@@ -4389,7 +4958,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let root = dir.join(target.tag());
         let publisher = crate::store::desktop_pool(&root).unwrap();
@@ -4399,7 +4968,7 @@ mod image_tests {
         // A cold capture replaces the release image before the next
         // launch observes and repacks its startup cohort.
         let mut graph = target.test_graph(&dir, src);
-        let capture = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let capture = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         let captured = capture.publish(&publisher, write).unwrap();
         assert_eq!(captured.selector.previous, Some(installed.selector.current));
@@ -4410,7 +4979,7 @@ mod image_tests {
         let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
         let req = PoolLinkRequest { session: &session, seal, source,
             current: Arc::new(RwLock::new(source)), dispatch_abi: facts.abi, routes_allocator: false,
-            host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+            host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel, slabs: None };
         let boot = || {
             let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
                 reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
@@ -4437,12 +5006,12 @@ mod image_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(cohort::load(&path, &identity, slots), order);
-            let proof_len = pool_demand::with_image(bridge, |image| image.head.row(ImageSection::FastProofs).stored_len);
+            let proof_len = pool_demand::with_image(bridge, |image| image.columns().unwrap().head.row(ImageSection::FastProofs).stored_len);
             (order.iter().map(|&id| bridge.symbol(id).unwrap()).collect::<Vec<_>>(), page.file_len, proof_len)
         };
-        // The new selector is durable but has not replaced the old one.
+        // The new selector is written but has not replaced the old one.
         use crate::cache::pool_io::{cut_after, Step};
-        cut_after(Some(Step::SelectorSync));
+        cut_after(Some(Step::SelectorWrite));
         let interrupted = publisher.pool_repack_startup_cohort(write, &seal, &dir);
         cut_after(None);
         assert!(matches!(interrupted, PublishOutcome::Failed { error: pack::PoolOpError::Pool(PoolError::Io), .. }), "{interrupted:?}");
@@ -4644,7 +5213,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let mut pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let mut pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         drop(graph);
         // An absolute reference shares the same definition and storage as a domain reference.
         let id = pool.recipe.statics[0];
@@ -4662,7 +5231,7 @@ mod image_tests {
         host.absolute_statics.insert(id);
         let req = PoolLinkRequest { session: &session, seal, source,
             current: Arc::new(RwLock::new(source)), dispatch_abi: facts.abi, routes_allocator: false,
-            host: &host, facts: &*facts, callbacks: &[], workers: 1, cancel: &NeverCancel };
+            host: &host, facts: &*facts, callbacks: &[], workers: 1, cancel: &NeverCancel, slabs: None };
         let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
             reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
         let (mut out, ()) = launch_paged(&pin, &req, demand, || Ok(())).unwrap();
@@ -4711,7 +5280,7 @@ mod image_tests {
         let old = codegen_id::set_target_key_override(Some(keys));
         let mut seal = target.test_seal();
         seal.key.profile_digest = pool_publish::release_profile();
-        let pool = target.prepare_target_pool(&mut graph, dir.join("rows"), seal, &Default::default(), &[]).unwrap();
+        let pool = target.prepare_target_pool(&mut graph, &Default::default(), dir.join("rows"), seal, &Default::default(), &[]).unwrap();
         assert!(!pool.data.is_empty() && pool.recipe.startup.is_empty());
         let winners = pool.functions.len() as u64;
         drop(graph);
@@ -4724,7 +5293,7 @@ mod image_tests {
             let host = PoolHost::for_receiver(&seal, facts.abi, target.pool_features(), &[]).unwrap();
             let req = PoolLinkRequest { session: &session, seal, source,
                 current: Arc::new(RwLock::new(source)), dispatch_abi: facts.abi, routes_allocator: false,
-                host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel };
+                host: &host, facts: &*facts, callbacks: &[], workers: 3, cancel: &NeverCancel, slabs: None };
             let demand = PoolDemandRequest { facts: facts.clone(), abi_flags: target.pool_features(),
                 reach: pool_demand::ClosedReach::default(), cancel: Arc::default() };
             let (mut out, ()) = launch_paged(&pin, &req, demand, || Ok(())).unwrap();

@@ -12,8 +12,8 @@ impl DropElaborator for DropShimElaborator {
         match mode { DropFlagMode::Shallow => DropStyle::Static, DropFlagMode::Deep => DropStyle::Open }
     }
     fn drop_flag(&self, _: usize) -> Option<Local> { None }
-    fn clear_drop_flag(&self, _: &mut MirPatch, _: Location, _: usize, _: DropFlagMode) {}
-    fn subpath(&self, _: usize, elem: &PlaceElem) -> Option<usize> {
+    fn clear_drop_flag(&self, _: &mut MirPatch, _: &mut MirArena, _: Location, _: usize, _: DropFlagMode) {}
+    fn subpath(&self, _: &ProjTable, _: usize, elem: &PlaceElem) -> Option<usize> {
         if matches!(elem, PlaceElem::Downcast(..)) { Some(0) } else { None }
     }
 }
@@ -34,7 +34,7 @@ pub fn build_drop_shim(provider: &dyn DropProvider, def: DefId, ty: TyId) -> Res
         basic_blocks: Vec::new(), local_decls: LocalDecls::with_capacity(2),
         source_scopes: vec![SourceScopeData { span: source.span, parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 1,
-        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: ProjTable::new(),
+        spread_arg: None, promoted: Vec::new(), coroutine: None, arena: MirArena::default(),
     };
     for (ty, kind) in [(tcx.tys.unit, LocalKind::Return), (ptr_ty, LocalKind::Arg)] {
         body.local_decls.push(LocalDecl { ty, kind, source_info: source, mutability: Mutability::Mut,
@@ -51,16 +51,18 @@ pub fn build_drop_shim(provider: &dyn DropProvider, def: DefId, ty: TyId) -> Res
         let slice = tcx.tys.intern(TyKind::Slice(*elem));
         let slice_ref = tcx.tys.intern(TyKind::Ref(true, slice, crate::types::RegionId::ERASED));
         let erased = Place::local(patch.temp(slice_ref, source));
-        patch.statement(Location::default(), StatementKind::Assign(erased.clone(), Rvalue::Cast(
-            CastKind::PointerCoercion(PointerCoercion::Unsize, CoercionSource::Implicit), Operand::Move(Place::local(Local(1))), slice_ref)));
-        patch.terminator(BasicBlock(0), TerminatorKind::Call { func: function(provider, def, vec![slice], source.span),
-            args: vec![Operand::Move(erased)], destination: Place::local(Local(0)), target: Some(BasicBlock(1)),
-            unwind: UnwindAction::Continue, call_source: CallSource::Misc, fn_span: source.span, arg_spans: vec![source.span] });
+        patch.assign(&mut body.arena, Location::default(), erased, Rvalue::Cast(
+            CastKind::PointerCoercion(PointerCoercion::Unsize, CoercionSource::Implicit), Operand::Move(Place::local(Local(1))), slice_ref));
+        let term = CallTerm { func: function(&mut body.arena, provider, def, &[slice], source.span),
+            args: body.arena.operands([Operand::Move(erased)]), destination: Place::local(Local(0)), target: Some(BasicBlock(1)),
+            unwind: UnwindAction::Continue, call_source: CallSource::Misc, fn_span: source.span, arg_spans: body.arena.spans([source.span]) };
+        let kind = body.arena.call(term);
+        patch.terminator(BasicBlock(0), kind);
     } else {
         let resume = patch.exit(UnwindAction::Continue, source);
-        let site = DropSite { place: patch.projs.project_place(Place::local(Local(1)), PlaceElem::Deref), path: 0,
+        let site = DropSite { place: body.arena.projs.project_place(Place::local(Local(1)), PlaceElem::Deref), path: 0,
             succ: BasicBlock(1), unwind: Unwind::To(resume), source };
-        DropCtxt { body: &body, provider, elaborator: &DropShimElaborator, patch: &mut patch }.elaborate(&site, BasicBlock(0))?;
+        DropCtxt { decls: &body.local_decls, arena: &mut body.arena, provider, elaborator: &DropShimElaborator, patch: &mut patch }.elaborate(&site, BasicBlock(0))?;
     }
     patch.apply(&mut body);
     Ok(body)

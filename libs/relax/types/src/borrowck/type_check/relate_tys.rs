@@ -262,7 +262,7 @@ impl<'r, 'a> NllTypeRelating<'r, 'a> {
             (ConstKind::Error, _) | (_, ConstKind::Error) => { self.type_checker.tainted_by_errors = true; Ok(()) }
             (ConstKind::Param(a), ConstKind::Param(b)) if a.index == b.index => Ok(()),
             (ConstKind::Placeholder(a), ConstKind::Placeholder(b)) if a == b => Ok(()),
-            (ConstKind::Value(a), ConstKind::Value(b)) => match (a.valtree.kind(), b.valtree.kind()) {
+            (ConstKind::Value(a), ConstKind::Value(b)) => match (a.valtree.kind(tys), b.valtree.kind(tys)) {
                 (ValTreeKind::Leaf(a), ValTreeKind::Leaf(b)) if a == b => Ok(()),
                 (ValTreeKind::Branch(a), ValTreeKind::Branch(b)) if a.len() == b.len() => {
                     for (&a, &b) in a.iter().zip(b.iter()) { self.consts(a, b)?; }

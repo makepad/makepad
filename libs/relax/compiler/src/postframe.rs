@@ -290,9 +290,6 @@ pub struct Activity {
     pub o3: u64,
     pub o3_running: u64,
     pub o3_slot: Option<u32>,
-    /// O2 builds and verified O1 rebuilds queued; builds running now
-    pub o2: u64,
-    pub o2_running: u64,
     /// functions queued or building ahead now, and of them building
     pub ahead: u64,
     pub ahead_running: u64,
@@ -303,11 +300,9 @@ pub struct Activity {
     pub ui_wait_ns: u64,
     /// the settle rebuild runs
     pub settling: bool,
-    /// finished so far: first compiles (lazy and ahead; of them built ahead), O2 / verified O1
-    /// builds, O3 builds (installed, dropped or failed), warm-cache links
+    /// finished so far: first compiles (lazy and ahead; of them built ahead), O3 builds (installed, dropped or failed), warm-cache links
     pub compiled: u64,
     pub ahead_done: u64,
-    pub o2_done: u64,
     pub o3_done: u64,
     pub linked: u64,
 }
@@ -315,22 +310,22 @@ pub struct Activity {
 impl Activity {
     /// Work finished so far, all kinds (one unit: a function's build or link).
     pub fn finished(&self) -> u64 {
-        self.compiled + self.o2_done + self.o3_done + self.linked
+        self.compiled + self.o3_done + self.linked
     }
 
     /// Something is being built right now.
     pub fn running(&self) -> bool {
-        self.o3_running > 0 || self.o2_running > 0 || self.ahead_running > 0 || self.ui_waiting || self.settling
+        self.o3_running > 0 || self.ahead_running > 0 || self.ui_waiting || self.settling
     }
 
     /// Builds waiting or running, all queues.
     pub fn pending(&self) -> u64 {
-        self.ahead + self.o2 + self.o2_running + self.o3 + self.o3_running
+        self.ahead + self.o3 + self.o3_running
     }
 
-    /// Builds finished out of the queues (ahead, O2, O3): with `pending`, the queues' progress.
+    /// Builds finished out of the queues (ahead, O3): with `pending`, the queues' progress.
     pub fn queue_done(&self) -> u64 {
-        self.ahead_done + self.o2_done + self.o3_done
+        self.ahead_done + self.o3_done
     }
 
     /// First compiles a program thread asked for (lazy stubs hit), finished so far.
@@ -338,7 +333,7 @@ impl Activity {
         self.compiled.saturating_sub(self.ahead_done)
     }
 
-    /// Only background work (O2 / O3 / verified O1, the settle rebuild): nothing the program waits for.
+    /// Only background work (O3, the settle rebuild): nothing the program waits for.
     pub fn background(&self) -> bool {
         self.ahead == 0 && !self.ui_waiting
     }
@@ -356,8 +351,6 @@ impl Activity {
             }
         } else if self.ahead_running > 0 {
             "building ahead".into()
-        } else if self.o2_running > 0 {
-            format!("{} O2 builds", self.o2_running)
         } else {
             String::new()
         }
@@ -376,11 +369,7 @@ pub struct LiveJitSnapshot {
     pub o3_done: u32,
     pub o3_queued: u32,
     pub o3_active: u32,
-    pub o2_done: u32,
-    pub o2_queued: u32,
-    pub o2_active: u32,
     pub o3b_done: u32,
-    pub o3b_eligible: u32,
     pub o3b_active: u8,
     pub settle_active: bool,
     pub label: [u8; 40],
@@ -399,11 +388,7 @@ impl Default for LiveJitSnapshot {
             o3_done: 0,
             o3_queued: 0,
             o3_active: 0,
-            o2_done: 0,
-            o2_queued: 0,
-            o2_active: 0,
             o3b_done: 0,
-            o3b_eligible: 0,
             o3b_active: 0,
             settle_active: false,
             label: [0; 40],
@@ -518,7 +503,7 @@ impl Drop for ActiveLabelGuard {
 pub fn live_snapshot() -> LiveJitSnapshot {
     use std::sync::atomic::Ordering::Acquire;
     let (queued, active) = crate::jit::live_tier_queues();
-    let (o3b_done, o3b_eligible, o3b_active) = crate::jit::o3_baseline_counts();
+    let (o3b_done, o3b_active) = crate::jit::o3_baseline_counts();
     let mut snap = LiveJitSnapshot {
         ui_waiting: UI_WAITING.load(Relaxed) != 0,
         ui_wait_ns: ui_wait_ns(),
@@ -527,10 +512,8 @@ pub fn live_snapshot() -> LiveJitSnapshot {
         installed_fns: crate::boot_stats::installs(),
         demand_compiles: crate::jit::DEMAND_TOTAL.load(Relaxed),
         o3_done: crate::jit::TIER1_INSTALLS.load(Relaxed) as u32,
-        o3_queued: queued[1] as u32, o3_active: active[1] as u32,
-        o2_done: crate::jit::O2_STATS[0].load(Relaxed) as u32,
-        o2_queued: queued[0] as u32, o2_active: active[0] as u32,
-        o3b_done, o3b_eligible, o3b_active,
+        o3_queued: queued as u32, o3_active: active as u32,
+        o3b_done, o3b_active,
         settle_active: crate::jit::settle_rebuild::running() || crate::jit::SETTLE_SWEEP_ACTIVE.load(Relaxed) > 0,
         label: [0; 40], label_len: 0,
     };
@@ -748,7 +731,6 @@ mod tests {
         super::UI_WAIT_SUM.store(123_456, Ordering::Relaxed);
         crate::jit::DEMAND_TOTAL.store(7, Ordering::Relaxed);
         crate::jit::TIER1_INSTALLS.store(11, Ordering::Relaxed);
-        crate::jit::O2_STATS[0].store(5, Ordering::Relaxed);
         {
             let _settle = crate::jit::SettleSweepGuard::enter();
             let s = live_snapshot();
@@ -756,7 +738,6 @@ mod tests {
             assert_eq!(s.ui_wait_ns, 123_456);
             assert_eq!(s.demand_compiles, 7);
             assert_eq!(s.o3_done, 11);
-            assert_eq!(s.o2_done, 5);
             assert!(s.settle_active);
         }
         assert!(!live_snapshot().settle_active);
@@ -836,14 +817,11 @@ pub fn activity() -> Activity {
     let ui_waiting = UI_WAITING.load(Relaxed) > 0;
     let ui_wait_ns = ui_wait_ns();
     let (o3, o3_running, o3_slot) = crate::jit::o3_counts();
-    let (o2, o2_running, o2_done) = crate::jit::o2_counts();
     let ahead_running = crate::jit::ahead_running();
     Activity {
         o3,
         o3_running,
         o3_slot,
-        o2,
-        o2_running,
         ahead: ahead_progress().1,
         ahead_running,
         ui_waiting,
@@ -851,7 +829,6 @@ pub fn activity() -> Activity {
         settling: crate::jit::settle_rebuild::running(),
         compiled: crate::jit::COMPILED_FNS.load(Relaxed),
         ahead_done: AHEAD_DONE.load(Relaxed),
-        o2_done,
         o3_done: crate::jit::o3_finished(),
         linked: crate::cache::warm_count::get(crate::cache::warm_count::HIT),
     }
@@ -958,7 +935,7 @@ pub(crate) fn main_compile(name: &str, r: &MainCompile) {
             c => format!("{} for `{}` from {}", crate::owner::CLASS_NAMES[(c - 1) as usize], crate::os::thread::name(r.behind_from), r.behind_site.map_or("?".to_string(), |l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()))),
         };
         eprintln!(
-            "relax main stall: `{}` {:.1} ms at +{:.2} s after the first present (owner queue {:.1} ms, longest behind {} {:.1} ms; typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; at its start {} compile jobs ran, queued: speculative {}, O2 {}, O3 {})",
+            "relax main stall: `{}` {:.1} ms at +{:.2} s after the first present (owner queue {:.1} ms, longest behind {} {:.1} ms; typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; at its start {} compile jobs ran, queued: speculative {}, O3 {})",
             name,
             ms(dt),
             (r.start - fp) as f64 / 1e9,
@@ -972,8 +949,7 @@ pub(crate) fn main_compile(name: &str, r: &MainCompile) {
             ms(r.ns[5]),
             r.jobs,
             r.queued[0],
-            r.queued[1],
-            r.queued[2]
+            r.queued[1]
         );
     }
     summary_due(r.end);
@@ -994,8 +970,8 @@ pub(crate) fn before_present_line(main_ns: u64) -> String {
     ) + &{
         let a = |i: usize| crate::jit::AHEAD_STATS[i].load(Relaxed);
         let w = |i: usize| crate::jit::MAIN_AHEAD_WAIT[i].load(Relaxed);
-        format!("; checks ahead: {} bodies ({} taken), cpu callers {:.0} ms, helpers {:.0} ms, main waited for a helper's check {}x {:.0} ms, main waited for a helper's lowering {}x {:.0} ms, main's cpu in them {:.0} ms of which lowering its slots {:.0} ms; lowered ahead {} ({} taken) {:.0} ms; looked ahead {} bodies",
-            a(0), a(1), a(3) as f64 / 1e6, a(4) as f64 / 1e6, w(0), w(1) as f64 / 1e6, w(4), w(5) as f64 / 1e6, w(3) as f64 / 1e6, w(2) as f64 / 1e6, a(5), a(6), a(7) as f64 / 1e6, crate::jit::LOOK_QUEUED.load(Relaxed))
+        format!("; checks ahead: {} bodies ({} taken), cpu callers {:.0} ms, helpers {:.0} ms, main waited for a helper's check {}x {:.0} ms, main waited for a helper's lowering {}x {:.0} ms, main's cpu in them {:.0} ms of which lowering its slots {:.0} ms; lowered ahead {} ({} taken) {:.0} ms",
+            a(0), a(1), a(3) as f64 / 1e6, a(4) as f64 / 1e6, w(0), w(1) as f64 / 1e6, w(4), w(5) as f64 / 1e6, w(3) as f64 / 1e6, w(2) as f64 / 1e6, a(5), a(6), a(7) as f64 / 1e6)
     } + &{
         let o = |r: usize, i: usize| crate::jit::OWNER_LOWERS[r][i].load(Relaxed);
         format!("; owner's own lowerings: of bodies checked ahead {} ({:.0} ms), by const eval {} ({:.0} ms), checked on the owner {} ({:.0} ms), closures {} ({:.0} ms), requests' own slots checked ahead {} ({:.0} ms); main's lowerings ahead of its slots by result: {}",
@@ -1064,31 +1040,6 @@ static MAIN_COMPILES_AT_FRAME: AtomicU64 = AtomicU64::new(0);
 /// How long after the first present the startup image's window stays open at most (an app that
 /// reaches new code on main in every frame: past it the slots stay lazy, or the manifest's tail)
 pub(crate) const IMAGE_WINDOW_NS: u64 = 1_000_000_000;
-/// Only the manifest seed thread waits here. An unpark's permit covers a close racing its park;
-/// the frame/present hooks take no lock and never wait for the installer.
-static IMAGE_WINDOW_WAITER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-
-pub(crate) fn wake_image_window() {
-    if let Some(t) = IMAGE_WINDOW_WAITER.get() { t.unpark(); }
-}
-
-/// Wait off the owner until the image window closes, or background work stops. The only timed
-/// wait is to the window's actual deadline, not a polling interval (a quiet app may draw no more).
-pub(crate) fn wait_image_window_closed(stop: &dyn Fn() -> bool) -> bool {
-    let _ = IMAGE_WINDOW_WAITER.set(std::thread::current());
-    crate::run_threads::on_end(wake_image_window);
-    loop {
-        if stop() || crate::run_threads::ending() { return false; }
-        if !image_window_open() { return true; }
-        let fp = present_ns();
-        if fp == 0 {
-            std::thread::park();
-        } else {
-            let left = (fp + IMAGE_WINDOW_NS).saturating_sub(wall_ns());
-            if left != 0 { std::thread::park_timeout(std::time::Duration::from_nanos(left)); }
-        }
-    }
-}
 
 /// The UI thread's first frames after the first present are on: the present is less than a second
 /// old, or the UI thread is still in the burst of JIT waits that began with them (jit::ui_burst).
@@ -1142,7 +1093,6 @@ pub extern "C" fn relax_frame_done() {
     // code in a whole frame (its bound closes it too: image_window_open)
     let bound = now >= fp + IMAGE_WINDOW_NS;
     if fp != 0 && last >= fp && (lazy == lazy_before || bound) && !IMAGE_WINDOW_CLOSED.swap(true, Relaxed) {
-        wake_image_window();
         if crate::run::VERBOSE.load(Relaxed) {
             eprintln!("relax startup image window closed at +{:.0} ms after the first present ({} startup slots; {}, {} main-thread lazy compiles after the present)",
                 ms(now - fp), crate::jit::ORDER_PRESENT_LEN.load(Relaxed), if bound { "its bound" } else { "a frame without one" }, lazy);
@@ -1285,7 +1235,6 @@ pub(crate) unsafe fn reset_statics() {
     reset(&IMAGE_WINDOW_CLOSED, AtomicBool::new(false));
     reset(&MAIN_COMPILES, AtomicU64::new(0));
     reset(&MAIN_COMPILES_AT_FRAME, AtomicU64::new(0));
-    reset(&IMAGE_WINDOW_WAITER, std::sync::OnceLock::new());
     reset(&FRAME_PATCH, AtomicU64::new(0));
     reset(&COMPILED_AT_LAST, AtomicU64::new(0));
     reset(&LAST, AtomicU64::new(u64::MAX));

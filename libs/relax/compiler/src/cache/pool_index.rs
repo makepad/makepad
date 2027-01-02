@@ -4,16 +4,18 @@
 //! checkout's other apps do. A one-file root of schema 1 that a desktop store still names holds
 //! nothing this build reads: the next publication starts afresh and drops it.
 
+use super::pool_symbols::SymArena;
 use super::pool_pack::{digest, read_root, read_whole, AppModel, IndexModel, PoolOpError, WireSha};
-use relax_pool_wire::fast::{self, FastBindings, FastColdRow, FastDataItem, FastHeader, FastLaunch, FastRows, FastStartupFn, FastTarget, BLOCK_SIZE};
+use relax_pool_wire::fast::{self, FastBindings, FastColdRow, FastDataItem, FastExterns, FastHeader, FastLaunch, FastRows, FastStartupFn, FastTarget, BLOCK_SIZE};
 use relax_pool_wire::{MappedBytes, SectionDirRow};
 use std::sync::{Arc, OnceLock, RwLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
-use relax_pool_wire::index::{Index, PackEntry, Section};
+use relax_pool_wire::index::{Binding, FunctionEntry, Identity, Index, PackEntry, Section, Selection};
 use relax_pool_wire::page::{encode_blocks, encode_catalog, encode_page, index_schema, page_head_len, read_blocks, seal_digest, BlockFile, BlockPack, BlockTable,
     Catalog, PageBlock, PageEntry, PageKind, PageTables, StoredBlock, StoredSection, PAGED_SCHEMA};
+use relax_pool_wire::proofs::ProofColumn;
 use relax_pool_wire::recipe::{AppKey, AppSeal};
-use relax_pool_wire::{checked_mul, checked_range, frame, to_usize, Cancel, Digest32, FileHeader, FileId16, FrameLocator, GenTuple, PoolError, PoolFile, PoolFileKind,
-    PoolReader, SectionEncoding, WireError};
+use relax_pool_wire::{checked_mul, checked_range, frame, to_usize, Cancel, Digest32, FileHeader, FileId16, FrameLocator, GenTuple, LoweringMode, PoolError, PoolFile, PoolFileKind,
+    PoolReader, SectionEncoding, WireError, WireReader};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn invalid(field: &'static str) -> WireError { WireError::Invalid { field } }
@@ -193,14 +195,14 @@ impl PageSource {
     }
 }
 
-enum SectionView {
+pub(super) enum SectionView {
     Mapped(Arc<dyn MappedBytes>, std::ops::Range<usize>),
     Owned(Box<[u8]>),
 }
 
 impl SectionView {
     #[inline]
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         match self {
             Self::Mapped(map, range) => &map.as_ref().as_ref()[range.clone()],
             Self::Owned(bytes) => bytes,
@@ -238,10 +240,185 @@ impl Expanded {
         index.with_projection(&self.functions, &self.bindings, &self.identities)
     }
 
-    fn read<'a>(mut section: impl FnMut(Section) -> Result<&'a [u8], PoolOpError>, cancel: &dyn Cancel)
+    fn read<'a>(section: impl FnMut(Section) -> Result<&'a [u8], PoolOpError>, workers: usize, cancel: &dyn Cancel)
         -> Result<Self, PoolOpError> {
-        use crate::jit::pool_link::{dictionary, FAST_FORMAT};
-        use relax_pool_wire::{fast::FastExterns, index::{Binding, FunctionEntry, Identity}, FrameLocator, LoweringMode, WireReader};
+        use crate::jit::pool_link::dictionary;
+        let p = ProjectedPage::open(section)?;
+        let arena = p.arena(workers)?;
+        super::pool_io::check_cancel(cancel)?;
+        let (rows, launch) = (p.rows, p.launch);
+        let mut order = vec![u32::MAX; p.winners];
+        for (i, row) in rows.iter().enumerate() {
+            let (at, alias) = (p.ordinals.get(i)? as usize, row?.alias_target);
+            if alias == u32::MAX {
+                let slot = order.get_mut(at).ok_or(invalid("projection proof index"))?;
+                if *slot != u32::MAX { return Err(invalid("duplicate projection proof").into()); }
+                *slot = i as u32;
+            } else if at != p.ordinals.get(alias as usize)? as usize {
+                return Err(invalid("projection alias proof").into());
+            }
+        }
+        let mut out = Expansion::new(p.identities);
+        out.identities.try_reserve_exact(p.identities).map_err(|_| PoolError::NoSpace)?;
+        let bytes = p.symbols.checked_mul(Binding::LEN).ok_or(invalid("projection bindings"))?;
+        out.bindings.try_reserve_exact(bytes).map_err(|_| PoolError::NoSpace)?;
+        out.fill(rows.len(), workers, cancel, |out, slots| {
+            let mut scratch = Vec::new();
+            for i in slots {
+                let ProjectedFn { symbol: r, alias, entry } = p.function(&arena, i)?;
+                let mode = arena.mode(r);
+                out.push(arena.identity(arena.krate(r), r, &mut scratch), entry.fn_code_key, mode, Some(entry.selection()))?;
+                if alias.is_none() { out.winners.push(entry); }
+            }
+            Ok(())
+        })?;
+        let other = |out: &mut Expansion, id: Identity<'_>| out.push(id, Digest32::ZERO, LoweringMode::Normal, None);
+        out.fill(rows.len(), workers, cancel, |out, slots| {
+            for i in slots {
+                let row = rows.get(i)?;
+                other(out, Identity { namespace: row.sym, tag: dictionary::NAME, payload: p.names.bytes(row.name_off, row.name_len)? })?;
+            }
+            Ok(())
+        })?;
+        out.fill(order.len(), workers, cancel, |out, proofs| {
+            for &slot in &order[proofs] {
+                let row = rows.get(slot as usize)?;
+                let proof = super::pool_cert::expand_proof(&p.proofs, &row, launch.feature_stamps, &mut |slot| rows.sym(slot as usize))?.bytes;
+                other(out, Identity { namespace: row.cert_digest, tag: dictionary::CERT, payload: &proof })?;
+            }
+            Ok(())
+        })?;
+        let rest = p.others(cancel)?;
+        out.fill(rest.len(), workers, cancel, |out, ids| Ok(rest[ids].iter().try_for_each(|id| other(out, *id))?))?;
+        let Expansion { identities, bindings, winners, .. } = out;
+        if identities.len() != p.identities || bindings.len() != bytes { return Err(invalid("projection length").into()); }
+        let mut sorted: Vec<_> = winners.iter().zip(0usize..).map(|(f, i)| (f.fn_code_key, f.cert_digest, i)).collect();
+        sorted.sort_unstable();
+        let mut functions = Vec::new();
+        functions.try_reserve_exact(winners.len().checked_mul(FunctionEntry::LEN).ok_or(invalid("projection functions"))?)
+            .map_err(|_| PoolError::NoSpace)?;
+        for (_, _, i) in sorted { winners[i].encode(&mut functions)?; }
+        Ok(Self { functions, bindings, identities })
+    }
+}
+
+/// The identities and bindings of some rows, each identity from the start of this part's.
+struct Expansion {
+    /// The most bytes the identities may take.
+    limit: usize,
+    identities: Vec<u8>,
+    bindings: Vec<u8>,
+    winners: Vec<FunctionEntry>,
+}
+
+impl Expansion {
+    fn new(limit: usize) -> Self { Self { limit, identities: Vec::new(), bindings: Vec::new(), winners: Vec::new() } }
+
+    fn push(&mut self, id: Identity<'_>, family: Digest32, mode: LoweringMode, selected: Option<Selection>) -> Result<(), WireError> {
+        let start = self.identities.len();
+        if id.encoded_len() > self.limit - start { return Err(invalid("projection identity length")); }
+        id.encode(&mut self.identities)?;
+        Binding { symbol: digest(&self.identities[start..]), identity_off: start as u64, identity_len: id.encoded_len() as u64,
+            fn_code_key: family, mode, selected }.encode(&mut self.bindings)
+    }
+
+    /// Appends the rows `f` gives for `0..n`, in their order.
+    fn fill(&mut self, n: usize, workers: usize, cancel: &dyn Cancel, f: impl Fn(&mut Self, std::ops::Range<usize>) -> Result<(), PoolOpError> + Sync)
+        -> Result<(), PoolOpError> {
+        const STEP: usize = 512;
+        let part = |i: usize| i * STEP..n.min((i + 1) * STEP);
+        let parts = n.div_ceil(STEP);
+        if workers <= 1 {
+            for i in 0..parts {
+                super::pool_io::check_cancel(cancel)?;
+                f(self, part(i))?;
+            }
+            return Ok(());
+        }
+        let done = parallel(parts, workers, |i| {
+            let mut out = Self::new(self.limit);
+            f(&mut out, part(i)).map(|()| out)
+        });
+        for part in done {
+            super::pool_io::check_cancel(cancel)?;
+            let part = part?;
+            if part.identities.len() > self.limit - self.identities.len() { return Err(invalid("projection identity length").into()); }
+            let start = self.identities.len() as u64;
+            self.identities.extend_from_slice(&part.identities);
+            for b in part.bindings.chunks_exact(Binding::LEN) {
+                let b = Binding::decode(&mut WireReader::new(b))?;
+                Binding { identity_off: start + b.identity_off, ..b }.encode(&mut self.bindings)?;
+            }
+            self.winners.extend(part.winners);
+        }
+        Ok(())
+    }
+}
+
+/// `f` of every number below `n`, in order.
+pub(crate) fn parallel<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    parallel_with(n, workers, |i, _: &mut ()| f(i))
+}
+
+/// As `parallel`, with one scratch value per worker, retained across chunks.
+pub(super) fn parallel_with<T: Send, S: Default>(n: usize, workers: usize, f: impl Fn(usize, &mut S) -> T + Sync) -> Vec<T> {
+    let step = n.div_ceil(workers.max(1) * 8).max(1);
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let _kept = crate::zone_alloc::kept();
+        let mut done = Vec::new();
+        let mut scratch = S::default();
+        loop {
+            let at = next.fetch_add(step, Ordering::Relaxed);
+            if at >= n { return done; }
+            done.push((at, (at..n.min(at + step)).map(|i| f(i, &mut scratch)).collect::<Vec<_>>()));
+        }
+    };
+    let mut parts = crate::pool::scope(|scope| {
+        let jobs: Vec<_> = (1..workers.min(n.div_ceil(step))).map(|_| scope.spawn(run)).collect();
+        let mut parts = run();
+        // (a worker's panic is this one's)
+        for job in jobs { parts.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))); }
+        parts
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().flat_map(|p| p.1).collect()
+}
+
+/// A projected page's rows as its launch tables hold them, which [`Expanded`] makes the ordinary
+/// columns of. The app's bindings are its slots, a name for each, a certificate for each winner,
+/// and [`Self::others`].
+pub struct ProjectedPage<'a> {
+    dictionary: &'a [u8],
+    launch: FastLaunch<'a>,
+    rows: FastRows<'a, FastColdRow>,
+    names: FastExterns<'a>,
+    packs: Vec<FileId16>,
+    plan: FastExterns<'a>,
+    descriptors: WireReader<'a>,
+    proofs: ProofColumn<'a>,
+    data: &'a [u8],
+    /// The place of each slot's certificate, and how many there are.
+    ordinals: FastRows<'a, u32>,
+    winners: usize,
+    /// What follows the ordinals: the order of the other identities.
+    metadata: WireReader<'a>,
+    /// The length of the expanded identities.
+    identities: usize,
+    /// How many bindings the app has.
+    symbols: usize,
+}
+
+/// A slot of a projected page: its symbol, the slot it is another name of, and what runs for it.
+pub struct ProjectedFn {
+    pub symbol: super::pool_symbols::SymRef,
+    pub alias: Option<u32>,
+    pub entry: FunctionEntry,
+}
+
+impl<'a> ProjectedPage<'a> {
+    fn open(mut section: impl FnMut(Section) -> Result<&'a [u8], PoolOpError>) -> Result<Self, PoolOpError> {
+        use crate::jit::pool_link::FAST_FORMAT;
         let launch = FastLaunch::decode(section(Section::FastLaunch)?)?;
         launch.check()?;
         let rows = FastRows::<FastColdRow>::decode(section(Section::FastColdIndex)?)?;
@@ -250,125 +427,118 @@ impl Expanded {
         if hydration.take(FAST_FORMAT.len())? != FAST_FORMAT { return Err(invalid("projection format").into()); }
         let external = to_usize(hydration.u64()?, "projection plan")?;
         let plan = FastBindings::decode(section(Section::FastBindings)?, launch.header.bindings)?.externs.0;
-        let proofs = FastExterns(plan.get(external..).ok_or(invalid("projection plan"))?);
+        let proofs = ProofColumn::decode(plan.get(external..).ok_or(invalid("projection plan"))?)?;
         let plan = FastExterns(&plan[..external]);
-        let (dictionary, mut desc) = super::pool_source::plan_descriptors(plan.0, launch.header.total_syms)?;
-        let arena = super::pool_symbols::SymArena::decode_dict(dictionary).map_err(|_| invalid("projection dictionary"))?;
+        let (dictionary, descriptors) = super::pool_source::plan_descriptors(plan.0, launch.header.total_syms)?;
         let mut metadata = WireReader::new(section(Section::FastMetadata)?);
-        let size = to_usize(metadata.u64()?, "identity bytes")?;
-        let count = metadata.u32()? as usize;
+        let identities = to_usize(metadata.u64()?, "identity bytes")?;
+        let winners = metadata.u32()? as usize;
         let symbols = section(Section::Symbols)?.len() / 8;
-        if rows.len() != launch.header.total_syms as usize || count == 0 || count > rows.len() {
+        if rows.len() != launch.header.total_syms as usize || winners == 0 || winners > rows.len() {
             return Err(invalid("projection counts").into());
         }
         let ordinals = FastRows::<u32>::decode(metadata.take(rows.len() * 4)?)?;
         let packs = section(Section::Packs)?.chunks_exact(PackEntry::LEN).map(|p| {
             Ok(PackEntry::decode(&mut WireReader::new(p))?.pack_id)
         }).collect::<Result<Vec<_>, WireError>>()?;
-        let mut winners = Vec::with_capacity(count);
-        let mut order = vec![u32::MAX; count];
-        let mut identities = Vec::new();
-        identities.try_reserve_exact(size).map_err(|_| PoolError::NoSpace)?;
-        let mut bindings = Vec::new();
-        let bytes = symbols.checked_mul(Binding::LEN).ok_or(invalid("projection bindings"))?;
-        bindings.try_reserve_exact(bytes).map_err(|_| PoolError::NoSpace)?;
-        let mut append = |id: Identity<'_>, family, mode, selected| -> Result<(), WireError> {
-            let start = identities.len();
-            if id.encoded_len() > size - start { return Err(invalid("projection identity length")); }
-            id.encode(&mut identities)?;
-            Binding { symbol: digest(&identities[start..]), identity_off: start as u64, identity_len: id.encoded_len() as u64,
-                fn_code_key: family, mode, selected }.encode(&mut bindings)
-        };
-        let mut scratch = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            super::pool_io::check_cancel(cancel)?;
-            let row = row?;
-            let r = arena.lookup(&row.sym).ok_or(invalid("projection symbol"))?;
-            let physical = if row.alias_target == u32::MAX { row } else { rows.get(row.alias_target as usize)? };
-            let target = arena.resolve(r);
-            if physical.alias_target != u32::MAX || physical.family != row.family
-                || !arena.node(target).has_code() || arena.sym(target) != physical.sym || row.flags as usize != r.index() + 1 {
-                return Err(invalid("projection alias").into());
-            }
-            if row.family.is_zero() || physical.object_id.is_zero() || physical.raw_len == 0 || physical.proof_len == 0 || row.name_len == 0 {
-                return Err(invalid("missing projection field").into());
-            }
-            let pack_id = *packs.get(physical.pack_idx as usize).ok_or(invalid("projection pack"))?;
-            let f = FunctionEntry { fn_code_key: row.family, cert_digest: physical.cert_digest, object_id: physical.object_id,
-                dep_summary_digest: physical.dep_summary_digest, cert_locator: None, verdict: physical.verdict()?,
-                locator: FrameLocator { pack_id, frame_id: physical.frame_id.into(), raw_offset: physical.raw_off.into(), raw_len: physical.raw_len } };
-            if !f.eligible(row.family, arena.mode(r)) { return Err(invalid("projection verdict").into()); }
-            let at = ordinals.get(i)? as usize;
-            if row.alias_target == u32::MAX {
-                let slot = order.get_mut(at).ok_or(invalid("projection proof index"))?;
-                if *slot != u32::MAX { return Err(invalid("duplicate projection proof").into()); }
-                *slot = i as u32;
-                winners.push(f);
-            } else if at != ordinals.get(row.alias_target as usize)? as usize {
-                return Err(invalid("projection alias proof").into());
-            }
-            append(arena.identity(arena.krate(r), r, &mut scratch), row.family, arena.mode(r), Some(f.selection()))?;
+        let data = if launch.header.data_items == 0 { &[] } else { section(Section::FastDataPlan)? };
+        Ok(Self { dictionary, launch, rows, names, packs, plan, descriptors, proofs, data, ordinals, winners, metadata, identities, symbols })
+    }
+
+    /// How many slots the app has: its first bindings.
+    pub fn slots(&self) -> usize { self.rows.len() }
+
+    /// The symbols of the page: what [`Self::function`] needs.
+    pub fn arena(&self, workers: usize) -> Result<SymArena, PoolOpError> {
+        Ok(SymArena::decode_with_workers(self.dictionary, workers).map_err(|_| invalid("projection dictionary"))?)
+    }
+
+    /// The code of a slot. None: it runs another slot's.
+    pub fn code(&self, slot: usize) -> Result<Option<FunctionEntry>, WireError> {
+        let row = self.rows.get(slot)?;
+        if row.alias_target != u32::MAX { return Ok(None); }
+        self.entry(&row).map(Some)
+    }
+
+    fn entry(&self, physical: &FastColdRow) -> Result<FunctionEntry, WireError> {
+        if physical.object_id.is_zero() || physical.raw_len == 0 || physical.proof_len == 0 { return Err(invalid("missing projection field")); }
+        let pack_id = *self.packs.get(physical.pack_idx as usize).ok_or(invalid("projection pack"))?;
+        Ok(FunctionEntry { fn_code_key: physical.family, cert_digest: physical.cert_digest, object_id: physical.object_id,
+            dep_summary_digest: physical.dep_summary_digest, cert_locator: None, verdict: physical.verdict()?,
+            locator: FrameLocator { pack_id, frame_id: physical.frame_id.into(), raw_offset: physical.raw_off.into(), raw_len: physical.raw_len } })
+    }
+
+    pub fn function(&self, arena: &SymArena, slot: usize) -> Result<ProjectedFn, WireError> {
+        self.function_in(arena, slot, None)
+    }
+
+    /// The publishing arena is in discovery order. Its dictionary permutation
+    /// must agree with the stored ordinal as well as the full symbol.
+    pub(super) fn function_in(&self, arena: &SymArena, slot: usize, ordinals: Option<&[u32]>) -> Result<ProjectedFn, WireError> {
+        let row = self.rows.get(slot)?;
+        let index = row.flags.checked_sub(1).ok_or(invalid("projection symbol"))?;
+        let r = match ordinals {
+            Some(order) => arena.lookup(&row.sym).filter(|r| order.get(r.index()) == Some(&index)),
+            None => arena.at(index, &row.sym),
+        }.ok_or(invalid("projection symbol"))?;
+        let alias = (row.alias_target != u32::MAX).then_some(row.alias_target);
+        let physical = match alias { None => row, Some(to) => self.rows.get(to as usize)? };
+        let target = arena.resolve(r);
+        if physical.alias_target != u32::MAX || physical.family != row.family
+            || !arena.has_code(target) || arena.sym(target) != physical.sym {
+            return Err(invalid("projection alias"));
         }
-        let mut other = |id| append(id, Digest32::ZERO, LoweringMode::Normal, None);
-        for row in rows.iter() {
-            super::pool_io::check_cancel(cancel)?;
-            let row = row?;
-            other(Identity { namespace: row.sym, tag: dictionary::NAME, payload: names.bytes(row.name_off, row.name_len)? })?;
-        }
-        for slot in order {
-            super::pool_io::check_cancel(cancel)?;
-            let row = rows.get(slot as usize)?;
-            other(Identity { namespace: row.cert_digest, tag: dictionary::CERT, payload: proofs.bytes(row.proof_off, row.proof_len)? })?;
-        }
+        if row.family.is_zero() || row.name_len == 0 { return Err(invalid("missing projection field")); }
+        // (one family, checked above)
+        let entry = self.entry(&physical)?;
+        if !entry.eligible(row.family, arena.mode(r)) { return Err(invalid("projection verdict")); }
+        Ok(ProjectedFn { symbol: r, alias, entry })
+    }
+
+    /// The identities after the slots', their names and the certificates: of symbols, data and
+    /// definitions, in the order of the app's bindings.
+    pub fn others(&self, cancel: &dyn Cancel) -> Result<Vec<Identity<'a>>, PoolOpError> {
+        use crate::jit::pool_link::dictionary;
+        let (mut desc, mut metadata) = (self.descriptors.clone(), self.metadata.clone());
         // Invert the launch plan's physical pack sort to recover the
         // recipe's data order, then replay the original interleaving.
-        let mut data = Vec::new();
-        if launch.header.data_items != 0 {
-            let items = FastRows::<FastDataItem>::decode(section(Section::FastDataPlan)?)?;
-            if items.len() != launch.header.data_items as usize { return Err(invalid("projection data count").into()); }
-            for item in items.iter() {
-                let item = item?;
-                data.push((item.static_def_off, item.static_def_len));
-            }
-            data.sort_unstable();
-        }
+        let items = FastRows::<FastDataItem>::decode(self.data)?;
+        if items.len() != self.launch.header.data_items as usize { return Err(invalid("projection data count").into()); }
+        let mut data = items.iter().map(|item| item.map(|i| (i.static_def_off, i.static_def_len))).collect::<Result<Vec<_>, _>>()?;
+        data.sort_unstable();
         let mut descriptors = (0..desc.u32()?).map(|_| super::pool_source::descriptor(&mut desc)).peekable();
         let mut used = vec![false; data.len()];
+        let mut out = Vec::new();
         while metadata.remaining() != 0 {
             super::pool_io::check_cancel(cancel)?;
-            match metadata.u32()? {
+            out.push(match metadata.u32()? {
                 0 => {
                     let id = descriptors.next().ok_or(invalid("projection descriptor count"))??;
                     if id.tag != dictionary::SYMBOL { return Err(invalid("projection descriptor order").into()); }
-                    other(id)?;
+                    id
                 }
                 1 => {
                     let id = Identity::read(&mut metadata)?;
                     // The plan retains only the paths needed to resolve
                     // storage and source sites, in original binding order.
                     if matches!(descriptors.peek(), Some(Ok(next)) if *next == id) { descriptors.next(); }
-                    other(id)?;
+                    id
                 }
                 n => {
                     let i = (n - 2) as usize;
                     let &(offset, len) = data.get(i).ok_or(invalid("projection initializer"))?;
                     if std::mem::replace(&mut used[i], true) { return Err(invalid("duplicate projection initializer").into()); }
-                    let mut r = WireReader::new(plan.bytes(offset, len)?);
+                    let mut r = WireReader::new(self.plan.bytes(offset, len)?);
                     let namespace = Digest32(r.array()?);
                     r.take(8 + 8 + 1)?; // size, alignment and data kind
-                    other(Identity { tag: dictionary::DATA, namespace, payload: r.take(r.remaining())? })?;
+                    Identity { tag: dictionary::DATA, namespace, payload: r.take(r.remaining())? }
                 }
-            }
+            });
         }
-        if descriptors.next().is_some() || used.contains(&false) || identities.len() != size || bindings.len() != bytes {
+        if descriptors.next().is_some() || used.contains(&false) || 2 * self.rows.len() + self.winners + out.len() != self.symbols {
             return Err(invalid("projection length").into());
         }
-        winners.sort_unstable_by_key(|f| (f.fn_code_key, f.cert_digest));
-        let mut functions = Vec::new();
-        functions.try_reserve_exact(count.checked_mul(FunctionEntry::LEN).ok_or(invalid("projection functions"))?)
-            .map_err(|_| PoolError::NoSpace)?;
-        for f in winners { f.encode(&mut functions)?; }
-        Ok(Self { functions, bindings, identities })
+        Ok(out)
     }
 }
 
@@ -572,10 +742,10 @@ impl MappedAppPage {
 
     pub fn fast_link(&self) -> bool { self.tables.features().contains(relax_pool_wire::PoolFeatureFlags::FAST_LINK) }
 
-    /// Only a streamed install projects its canonical rows from FastMetadata.
-    /// A live delta or an unavailable mapping cannot establish cold O1 provenance.
-    pub(super) fn is_streamed_install(&self) -> bool {
-        self.mapped_tables().is_some_and(|(_, tables)| tables.features().contains(relax_pool_wire::PoolFeatureFlags::PROJECTED))
+    /// Each O1 body is a cold decision of the precompile's walk: a streamed install
+    /// states it, and a live delta keeps it while it adds no body below O3.
+    pub(super) fn is_settled(&self) -> bool {
+        self.tables.features().contains(relax_pool_wire::PoolFeatureFlags::SETTLED)
     }
 
     /// A fast launch uses ranges of the already pinned and authenticated page.
@@ -675,8 +845,13 @@ impl MappedAppPage {
         if sym_idx >= self.header()?.total_syms { return Err(invalid("cold symbol").into()); }
         let per_block = BLOCK_SIZE / FastColdRow::LEN;
         let row = self.fast_cold_block(sym_idx as usize / per_block)?.get(sym_idx as usize % per_block)?;
-        checked_range(row.name_off, u64::from(row.name_len), self.tables.row(Section::FastNames).map_or(0, |r| r.raw_len), "fast name")?;
+        self.check_cold_name(&row)?;
         Ok(row)
+    }
+
+    pub(super) fn check_cold_name(&self, row: &FastColdRow) -> Result<(), PoolOpError> {
+        checked_range(row.name_off, u64::from(row.name_len), self.tables.row(Section::FastNames).map_or(0, |r| r.raw_len), "fast name")?;
+        Ok(())
     }
 
     pub fn fast_name(&self, sym_idx: u32) -> Result<std::borrow::Cow<'_, str>, PoolOpError> {
@@ -736,7 +911,7 @@ impl MappedAppPage {
         let index = self.tables.cold_index(|section| self.cold_section(section, cancel))?;
         if self.tables.row(Section::FastMetadata).is_none() { return Ok(index); }
         if self.expanded.get().is_none() {
-            let expanded = Expanded::read(|s| self.cold_section(s, cancel), cancel)?;
+            let expanded = Expanded::read(|s| self.cold_section(s, cancel), 1, cancel)?;
             let _ = self.expanded.set(expanded);
         }
         Ok(self.expanded.get().ok_or(invalid("missing projection"))?.attach(index)?)
@@ -832,7 +1007,7 @@ impl MergePage {
         }
         check_cancel(cancel)?;
         let expanded = if projected {
-            let expanded = Expanded::read(|s| Ok(sections[s as usize].as_ref().map_or(&[][..], SectionView::bytes)), cancel)?;
+            let expanded = Expanded::read(|s| Ok(sections[s as usize].as_ref().map_or(&[][..], SectionView::bytes)), 1, cancel)?;
             for row in tables.projection_rows() { sections[row.section as usize] = None; }
             Some(expanded)
         } else { None };
@@ -866,6 +1041,25 @@ impl MergePage {
     }
 }
 
+/// Whether the page file of `entry` holds every byte its digests name, decoding none of it.
+pub(super) fn check_page<R: PoolReader>(reader: &R, lease: &R::Lease, entry: &PageEntry) -> Result<(), PoolOpError> {
+    let cancel = &relax_pool_wire::NeverCancel;
+    let file = page_file(reader, lease, entry, cancel)?;
+    let mut head = [0; relax_pool_wire::page::MAX_PAGE_HEAD];
+    let head = read_page_head(reader, lease, file, entry, cancel, &mut head)?;
+    if image::is_image(head) {
+        let head = ImageHead::open(head, entry, &WireSha)?;
+        for gap in head.gaps() {
+            let mut zeros = vec![0; to_usize(gap.end - gap.start, "image gap")?];
+            reader.read_at(lease, file, gap.start, &mut zeros)?;
+            if zeros.iter().any(|&b| b != 0) { return Err(invalid("image gap").into()); }
+        }
+        return MergePage::authenticate(reader, lease, file, head.rows().map(|(_, r)| r), cancel);
+    }
+    let tables = PageTables::open_head(head, entry, &WireSha)?;
+    MergePage::authenticate(reader, lease, file, tables.index_rows().chain(tables.projection_rows()).copied(), cancel)
+}
+
 impl MergeTables {
     pub(super) fn index(&self) -> Result<Index<'_>, WireError> {
         let index = self.tables.cold_index(|s| self.sections[s as usize].as_ref().map(SectionView::bytes).ok_or(invalid("missing index section")))?;
@@ -875,7 +1069,7 @@ impl MergeTables {
 
 /// One app's page, read and checked.
 pub struct OpenPage {
-    file: Vec<u8>,
+    file: SectionView,
     decoded: Vec<u8>,
     tables: PageTables,
     expanded: Option<Expanded>,
@@ -883,26 +1077,86 @@ pub struct OpenPage {
 
 impl OpenPage {
     pub fn read<R: PoolReader>(reader: &R, lease: &R::Lease, entry: &PageEntry, cancel: &dyn Cancel) -> Result<OpenPage, PoolOpError> {
-        let file = PoolFile { kind: PoolFileKind::Index, id: entry.file };
-        if reader.file_len(lease, file)? != entry.file_len { return Err(invalid("page length").into()); }
-        OpenPage::open(read_whole(entry.file_len, cancel, &mut |off, out| reader.read_at(lease, file, off, out))?, entry, cancel)
+        OpenPage::read_parallel(reader, lease, entry, 1, cancel)
+    }
+
+    /// `read`, checking and decoding on `workers` threads.
+    pub fn read_parallel<R: PoolReader>(reader: &R, lease: &R::Lease, entry: &PageEntry, workers: usize, cancel: &dyn Cancel) -> Result<OpenPage, PoolOpError> {
+        let file = page_file(reader, lease, entry, cancel)?;
+        let bytes = read_whole(entry.file_len, cancel, &mut |off, out| reader.read_at(lease, file, off, out))?;
+        OpenPage::load(SectionView::Owned(bytes.into()), entry, workers, cancel)?.expand(workers, cancel)
     }
 
     pub fn open(file: Vec<u8>, entry: &PageEntry, cancel: &dyn Cancel) -> Result<OpenPage, PoolOpError> {
-        let tables = PageTables::open(&file, entry, &WireSha)?;
+        OpenPage::load(SectionView::Owned(file.into()), entry, 1, cancel)?.expand(1, cancel)
+    }
+
+    /// The page as it is stored, for a reader that takes a projected one's rows from
+    /// [`Self::projection`]. A mapped file is checked and used in place, as [`MappedAppPage`] does.
+    pub fn read_tables<R: PoolReader + Sync>(reader: &R, lease: &R::Lease, entry: &PageEntry, workers: usize, cancel: &dyn Cancel)
+        -> Result<OpenPage, PoolOpError> where R::Lease: Sync {
+        let file = page_file(reader, lease, entry, cancel)?;
+        let file = match reader.map_file(lease, file)? {
+            Some(map) => {
+                let len = map.as_ref().as_ref().len();
+                if len as u64 != entry.file_len { return Err(invalid("page length").into()); }
+                SectionView::Mapped(map, 0..len)
+            }
+            None => SectionView::Owned(read_whole_parallel(reader, lease, file, entry.file_len, workers)?.into()),
+        };
+        OpenPage::load(file, entry, workers, cancel)
+    }
+
+    fn load(file: SectionView, entry: &PageEntry, workers: usize, cancel: &dyn Cancel) -> Result<OpenPage, PoolOpError> {
+        let tables = PageTables::open(file.bytes(), entry, &WireSha)?;
         let mut decoded = vec![0; tables.decoded_len()?];
-        tables.load(&file, &mut decoded, &WireSha, cancel)?;
-        let expanded = if tables.row(Section::FastMetadata).is_some() {
-            let index = tables.index(&file, &decoded)?;
-            Some(Expanded::read(|s| Ok(index.bytes(s)), cancel)?)
-        } else { None };
-        Ok(OpenPage { file, decoded, tables, expanded })
+        if workers <= 1 {
+            tables.load(file.bytes(), &mut decoded, &WireSha, cancel)?;
+        } else {
+            super::pool_io::check_cancel(cancel)?;
+            // The longest first: one section alone is most of a page.
+            let mut parts: Vec<_> = tables.stored(file.bytes(), &mut decoded)?.into_iter().flatten().collect();
+            parts.sort_by_key(|p| std::cmp::Reverse(p.stored_len()));
+            let parts: Vec<_> = parts.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
+            let load = |i: usize| parts[i].lock().unwrap_or_else(|e| e.into_inner()).take().map_or(Ok(()), |p| p.load(&WireSha));
+            parallel(parts.len(), workers, load).into_iter().collect::<Result<(), _>>()?;
+        }
+        Ok(OpenPage { file, decoded, tables, expanded: None })
+    }
+
+    fn expand(mut self, workers: usize, cancel: &dyn Cancel) -> Result<OpenPage, PoolOpError> {
+        if self.tables.row(Section::FastMetadata).is_some() {
+            let index = self.tables.index(self.file.bytes(), &self.decoded)?;
+            self.expanded = Some(Expanded::read(|s| Ok(index.bytes(s)), workers, cancel)?);
+        }
+        Ok(self)
+    }
+
+    /// The rows of a projected page. None: the page holds the ordinary columns.
+    pub fn projection(&self) -> Result<Option<ProjectedPage<'_>>, PoolOpError> {
+        if self.tables.row(Section::FastMetadata).is_none() { return Ok(None); }
+        let index = self.tables.index(self.file.bytes(), &self.decoded)?;
+        ProjectedPage::open(|s| Ok(index.bytes(s))).map(Some)
     }
 
     pub fn index(&self) -> Result<Index<'_>, WireError> {
-        let index = self.tables.index(&self.file, &self.decoded)?;
+        let index = self.tables.index(self.file.bytes(), &self.decoded)?;
         match &self.expanded { Some(x) => x.attach(index), None => Ok(index) }
     }
+}
+
+/// The whole of `file` (`len` bytes), read on `workers` threads.
+fn read_whole_parallel<R: PoolReader + Sync>(reader: &R, lease: &R::Lease, file: PoolFile, len: u64, workers: usize)
+    -> Result<Vec<u8>, PoolOpError> where R::Lease: Sync {
+    const CHUNK: usize = 1 << 20;
+    // (zeroed by the system, a page at a time, where a thread first writes)
+    let mut out = vec![0; to_usize(len, "file length")?];
+    let chunks: Vec<_> = out.chunks_mut(CHUNK).map(std::sync::Mutex::new).collect();
+    parallel(chunks.len(), workers, |i| {
+        reader.read_at(lease, file, (i * CHUNK) as u64, &mut chunks[i].lock().unwrap_or_else(|e| e.into_inner()))
+    }).into_iter().collect::<Result<(), _>>()?;
+    drop(chunks);
+    Ok(out)
 }
 
 /// The bytes [`open_app`]'s index borrows.
@@ -911,6 +1165,13 @@ pub struct IndexBytes {
     root: Vec<u8>,
     page: Option<OpenPage>,
     mapped: Option<Box<MappedAppPage>>,
+}
+
+/// Where a generation holds an app: its page, or the generation's one file, and the packs its
+/// records are in.
+pub struct AppAt {
+    pub(super) page: Option<PageEntry>,
+    pub packs: Vec<PackEntry>,
 }
 
 /// A checked selection. Schema 4 carries the tier counts in its launch manifest.
@@ -934,7 +1195,7 @@ impl ImageElection {
         let file = page_file(reader, lease, &self.entry, cancel)?;
         let map = reader.map_file(lease, file)?.ok_or(invalid("image mapping"))?;
         let image = MappedImage::open(&map, &self.entry)?;
-        for id in 0..image.head.total_syms() {
+        for id in 0..image.total_syms() {
             if id % image::META_ROWS == 0 { super::pool_io::check_cancel(cancel)?; }
             let row = image.row(id)?;
             if row.raw_len != 0 { visit(row)?; }
@@ -952,6 +1213,32 @@ impl IndexBytes {
             if page.seal == wanted { return Ok(Some(page)); }
         }
         Ok(None)
+    }
+
+    /// Where the generation `tuple` holds the newest image, only if it matches `seal`.
+    pub fn locate<R: PoolReader>(&mut self, reader: &R, lease: &R::Lease, tuple: GenTuple, seal: &AppSeal, cancel: &dyn Cancel)
+        -> Result<Option<AppAt>, PoolOpError> {
+        self.root = read_root(reader, lease, tuple, cancel)?;
+        if !is_paged(&self.root) {
+            let index = Index::decode_with(&self.root, tuple, &WireSha, cancel)?;
+            let Ok(app) = index.app(seal.key) else { return Ok(None) };
+            if index.recipe(&app)?.seal != *seal { return Ok(None); }
+            let packs = (0..index.count(Section::Packs)).map(|i| index.pack(i)).collect::<Result<_, _>>()?;
+            return Ok(Some(AppAt { page: None, packs }));
+        }
+        let catalog = Catalog::decode(&self.root, tuple, &WireSha)?;
+        let Some(page) = newest_page(&catalog, seal)? else { return Ok(None) };
+        let packs = catalog.page_packs(&page).collect::<Result<_, _>>()?;
+        Ok(Some(AppAt { page: Some(page), packs }))
+    }
+
+    /// The index of what [`Self::locate`] found, read on `workers` threads. That of a projected
+    /// page has only the columns the page stores: its rows are those of [`OpenPage::projection`].
+    pub fn open_tables<R: PoolReader + Sync>(&mut self, reader: &R, lease: &R::Lease, tuple: GenTuple, at: &AppAt, workers: usize, cancel: &dyn Cancel)
+        -> Result<(Index<'_>, Option<&OpenPage>), PoolOpError> where R::Lease: Sync {
+        let Some(page) = &at.page else { return Ok((Index::decode_with(&self.root, tuple, &WireSha, cancel)?, None)) };
+        let page = &*self.page.insert(OpenPage::read_tables(reader, lease, page, workers, cancel)?);
+        Ok((page.index()?, Some(page)))
     }
 
     /// A caller requiring the editable tables cannot use a schema-4 image.
@@ -1001,6 +1288,24 @@ pub fn open_app<'a, R: PoolReader>(reader: &R, lease: &R::Lease, tuple: GenTuple
     }
     let Some(page) = bytes.find(tuple, seal)? else { return Ok(None) };
     Ok(Some(bytes.page.insert(OpenPage::read(reader, lease, &page, cancel)?).index()?))
+}
+
+/// The file of the image the app of `seal` starts from in the generation `tuple` names: its
+/// newest. None if that is of another seal.
+pub fn newest_image<R: PoolReader>(reader: &R, lease: &R::Lease, tuple: GenTuple, seal: &AppSeal, cancel: &dyn Cancel) -> Result<Option<FileId16>, PoolOpError> {
+    let root = read_root(reader, lease, tuple, cancel)?;
+    if !is_paged(&root) {
+        let index = Index::decode_with(&root, tuple, &WireSha, cancel)?;
+        let Ok(app) = index.app(seal.key) else { return Ok(None) };
+        return Ok((index.recipe(&app)?.seal == *seal).then_some(tuple.index_id));
+    }
+    Ok(newest_page(&Catalog::decode(&root, tuple, &WireSha)?, seal)?.map(|p| p.file))
+}
+
+fn newest_page(catalog: &Catalog<'_>, seal: &AppSeal) -> Result<Option<PageEntry>, PoolOpError> {
+    let wanted = seal_id(seal)?;
+    let newest = catalog.pages_of(seal.key, PageKind::Image)?.next().transpose()?;
+    Ok(newest.filter(|p| p.seal == wanted))
 }
 
 /// A page of a [`CatalogModel`].
@@ -1329,7 +1634,6 @@ mod tests {
             let pin = &*boot.lease;
             let entry = pin.desktop_pages(boot.seal.key.app_id_digest).unwrap()[0];
             let mapped = MappedAppPage::scan(pin, &entry).unwrap();
-            let metadata = mapped.tables.row(Section::FastMetadata).unwrap();
             assert!(mapped.expanded.get().is_none());
             assert!(mapped.tables.features().contains(relax_pool_wire::PoolFeatureFlags::PROJECTED));
             for s in [Section::Functions, Section::Bindings, Section::Identities] {
@@ -1338,18 +1642,46 @@ mod tests {
             let mut bad = mapped.section(Section::FastMetadata).unwrap().to_vec();
             bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(Expanded::read(|s| if s == Section::FastMetadata { Ok(bad.as_slice()) }
-                else { mapped.section(s) }, &NeverCancel).is_err());
+                else { mapped.section(s) }, 1, &NeverCancel).is_err());
             let index = mapped.open_cold_index(&NeverCancel).unwrap();
             index.check(&WireSha, &NeverCancel).unwrap();
             let expected = IndexModel::decode(&index).unwrap().tables().unwrap();
             let MergePage::Tables(merged) = MergePage::read(pin, pin, &entry, &NeverCancel).unwrap() else { panic!() };
             let opened = OpenPage::read(pin, pin, &entry, &NeverCancel).unwrap();
-            for view in [index, merged.index().unwrap(), opened.index().unwrap()] {
+            let threads = OpenPage::read_parallel(pin, pin, &entry, 4, &NeverCancel).unwrap();
+            for view in [index, merged.index().unwrap(), opened.index().unwrap(), threads.index().unwrap()] {
                 for (s, bytes) in &expected { assert_eq!(view.bytes(*s), bytes, "{s:?}"); }
             }
-            let mut file = opened.file;
-            file[metadata.offset as usize] ^= 1;
-            assert!(OpenPage::open(file, &entry, &NeverCancel).is_err());
+
+            // The launch rows give the code the ordinary columns do.
+            let stored = OpenPage::read_tables(pin, pin, &entry, 4, &NeverCancel).unwrap();
+            let (p, columns) = (stored.projection().unwrap().unwrap(), opened.index().unwrap());
+            let mut codes: Vec<_> = (0..p.slots()).filter_map(|i| p.code(i).unwrap()).collect();
+            codes.sort_unstable_by_key(|f| (f.fn_code_key, f.cert_digest));
+            let mut bytes = Vec::new();
+            for f in &codes { f.encode(&mut bytes).unwrap(); }
+            assert_eq!(bytes, columns.bytes(Section::Functions));
+            let (arena, app) = (p.arena(4).unwrap(), columns.app(entry.key).unwrap());
+            let mut name = Vec::new();
+            for i in 0..p.slots() {
+                let (f, b) = (p.function(&arena, i).unwrap(), columns.binding(&app, i as u64).unwrap());
+                assert_eq!(arena.identity(arena.krate(f.symbol), f.symbol, &mut name), columns.identity(&b).unwrap());
+                assert_eq!(Some(f.entry.selection()), b.selected);
+            }
+            let first = app.binding_count - p.others(&NeverCancel).unwrap().len() as u64;
+            for (id, i) in p.others(&NeverCancel).unwrap().into_iter().zip(first..) {
+                assert_eq!(id, columns.identity(&columns.binding(&app, i).unwrap()).unwrap());
+            }
+
+            // No thread takes a byte its section's digest does not cover.
+            for s in [Section::Apps, Section::Packs, Section::FastLaunch, Section::FastBindings, Section::FastColdIndex, Section::FastNames, Section::FastMetadata] {
+                let row = opened.tables.row(s).unwrap();
+                let mut file = opened.file.bytes().to_vec();
+                file[row.offset as usize] ^= 1;
+                for workers in [1, 4] {
+                    assert!(OpenPage::load(SectionView::Owned(file.clone().into()), &entry, workers, &NeverCancel).is_err());
+                }
+            }
         });
     }
 
@@ -1459,7 +1791,7 @@ mod tests {
         let launch = LaunchHead { seal: seal(1), sealed_inputs: d(2), root_crate: d(3), ro_len: 0, rw_len: 0, exec_len: 0,
             mapped_o1: 1, mapped_o3_baseline: 1, mapped_o3_pgo: 0, startup_slot_count: 0 };
         let input = ImageInput { generation: 1, launch, roots: &[0, 0], ctors: &[1, 1], callbacks: &[],
-            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], startup: &[], slots: &[Slot::default(); 2],
+            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], cert_scopes: &[], startup: &[], slots: &[Slot::default(); 2],
             descriptors: &[], desc_pool: &[], data: Default::default(), import_count: 0, plan: &[], dict: &[], proofs: &[], names: &[] };
         assert!(input.encode_with_options(OPT_BASELINE_O3_COMPLETE | 2, &WireSha).is_err());
         for optional in [0, OPT_BASELINE_O3_COMPLETE] {
@@ -1484,6 +1816,61 @@ mod tests {
             bytes[end as usize - 1] ^= 1;
             assert!(open_stored_seal(&pin(bytes), &entry, &NeverCancel).is_err());
         }
+    }
+
+    /// A generation of one page: its catalog, and the page as a reader gives it out.
+    #[derive(Clone)]
+    struct OnePage { root: Arc<Vec<u8>>, page: Ranges }
+
+    impl PoolLease for OnePage {
+        fn selector(&self) -> &SelectorV2 { &self.page.selector }
+    }
+
+    impl PoolReader for OnePage {
+        type Lease = Self;
+        fn pin_generation(&self) -> Result<Option<Self>, PoolError> { Ok(Some(self.clone())) }
+        fn file_len(&self, _: &Self, file: PoolFile) -> Result<u64, PoolError> {
+            Ok(if file.id == self.page.selector.current.index_id { self.root.len() } else { self.page.bytes.len() } as u64)
+        }
+        fn read_at(&self, lease: &Self, file: PoolFile, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
+            if file.id != self.page.selector.current.index_id { return self.page.read_at(&lease.page, file, offset, out); }
+            out.copy_from_slice(&self.root[offset as usize..][..out.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn desktop_image_reads_the_seal_of_a_large_page_and_no_proof() {
+        use crate::cache::pool_live::PoolGenerationLease;
+        let (bytes, entry, model) = fast_fixture(8 << 20);
+        let mut catalog = CatalogModel { packs: model.packs.clone(), ..CatalogModel::default() };
+        catalog.apps.insert(entry.key, vec![PageModel { kind: entry.kind, seal: entry.seal, written: entry.written, file: entry.file,
+            file_len: entry.file_len, head_sha256: entry.head_sha256, packs: model.packs.keys().copied().collect() }]);
+        let root = Arc::new(catalog.encode(1).unwrap());
+        let tuple = GenTuple { generation: 1, index_id: FileId16([9; 16]), root_len: root.len() as u64, root_sha256: digest(&root) };
+        let pin = |bytes: Vec<u8>| PoolGenerationLease::pin(Arc::new(OnePage { root: root.clone(),
+            page: Ranges { selector: SelectorV2::new(tuple, None).unwrap(), bytes, reads: Arc::default() } })).unwrap().unwrap();
+        let app = entry.key.app_id_digest;
+
+        let row = MappedAppPage::open(&pin(bytes.clone()), &entry, &NeverCancel).unwrap().tables.row(Section::Recipes).unwrap();
+        let (at, len) = (row.offset as usize, row.stored_len as usize);
+        let head = page_head_len(&bytes).unwrap();
+
+        // (each look at a page reads its head as an image's, then as an index's)
+        // Everything but the head and the recipe can be damaged: nothing else is read, let alone expanded.
+        let mut only = vec![0xff; bytes.len()];
+        for part in [0..head, at..at + len] { only[part.clone()].copy_from_slice(&bytes[part]); }
+        let lease = pin(only.clone());
+        assert_eq!(lease.desktop_image(app, Some).unwrap(), Some(seal(1)));
+        assert_eq!(lease.desktop_image(app, |_| None::<()>).unwrap(), None);
+        let read = lease.backend().0.page.reads.lock().unwrap().iter().map(|r| r.1).sum::<usize>();
+        assert!(read <= 2 * (2 * head + len) && read < bytes.len() / 100, "{read} of {} bytes", bytes.len());
+
+        only[at + len / 2] ^= 1;
+        assert!(pin(only).desktop_image(app, Some).is_err(), "a damaged seal was taken");
+        let mut other = bytes;
+        other[head - 1] ^= 1;
+        assert!(pin(other).desktop_image(app, Some).is_err(), "a damaged head was taken");
     }
 
     #[test]
@@ -1901,6 +2288,11 @@ mod tests {
             s.pool.lock().paged = true;
             let old = s.pool.lock().selector.unwrap().current;
             assert_eq!(s.launch(9, 0), None);
+            if !damaged {
+                let lease = s.pool.pin_generation().unwrap().unwrap();
+                let newest = [(1, 0), (1, 1), (9, 0)].map(|(app, edit)| newest_image(&s.pool, &lease, old, &edited(app, edit), &NeverCancel).unwrap());
+                assert_eq!(newest, [Some(old.index_id), None, None]);
+            }
             if damaged {
                 let root = PoolFile { kind: PoolFileKind::Index, id: old.index_id };
                 let mut st = s.pool.lock();
@@ -2317,16 +2709,14 @@ struct ImagePrefetch {
     map_ready: OnceLock<Result<(), PoolOpError>>,
 }
 
-pub(crate) struct MappedImage {
+/// A published page's columns, each block checked on its first read.
+pub(crate) struct Columns {
     map: Arc<dyn MappedBytes>,
-    linking_roots: std::sync::atomic::AtomicBool,
     pub head: ImageHead,
-    launch: Box<[u8]>,
-    pub boot: ImageBoot,
-    pub packs: Vec<BlockPack>,
     pub dict: VerifiedBlocks<'static>,
     pub data: VerifiedBlocks<'static>,
     pub data_map: ImageBlocks,
+    data_rows: OnceLock<Box<[image::FastDataMap]>>,
     pub descriptors: ImageBlocks,
     desc_pool: ImageStream,
     digests: ImageBlocks,
@@ -2336,6 +2726,22 @@ pub(crate) struct MappedImage {
     names: ImageStream,
     proofs: ImageStream,
     common: [Digest32; 5],
+}
+
+/// Where an app's functions, data and names are.
+enum Store {
+    Columns(Box<Columns>),
+    Archive(Box<super::pool_app::ArchiveApp>),
+}
+
+/// One app of a generation or of a release archive, opened for a launch.
+pub(crate) struct MappedImage {
+    store: Store,
+    linking_roots: std::sync::atomic::AtomicBool,
+    launch: Box<[u8]>,
+    pub boot: ImageBoot,
+    pub packs: Vec<BlockPack>,
+    complete_o3: bool,
     pub(crate) startup: Box<[OnceLock<StartupWinner>]>,
     prefetch: OnceLock<ImagePrefetch>,
     data_prefaulted: OnceLock<()>,
@@ -2344,10 +2750,54 @@ pub(crate) struct MappedImage {
     certs: Box<[OnceLock<super::pool_cert::ProofGroup>]>,
     #[cfg(test)]
     pub(crate) certificate_reads: std::sync::atomic::AtomicUsize,
-    pub(crate) data_rows: OnceLock<Box<[image::FastDataMap]>>,
+}
+
+impl Columns {
+    fn prefault(&self, section: ImageSection) {
+        let r = self.head.range(section);
+        MappedImage::prefault_range(&self.map.as_ref().as_ref()[r.start as usize..r.end as usize]);
+    }
 }
 
 impl MappedImage {
+    /// The columns of a page. A release archive has none.
+    pub(crate) fn columns(&self) -> Result<&Columns, WireError> {
+        if let Store::Columns(c) = &self.store { Ok(c) } else { Err(invalid("columns of a release archive")) }
+    }
+
+    pub(crate) fn archive(&self) -> Option<&super::pool_app::ArchiveApp> {
+        if let Store::Archive(app) = &self.store { Some(app) } else { None }
+    }
+
+    pub(crate) fn total_syms(&self) -> u32 {
+        match &self.store { Store::Columns(c) => c.head.total_syms(), Store::Archive(app) => app.count() }
+    }
+
+    /// Whether each body below O3 is its walk's deliberate cold decision.
+    pub(crate) fn complete_o3(&self) -> bool { self.complete_o3 }
+
+    /// Whether the startup bodies are the first slots, linked from operands instead of symbols.
+    pub(crate) fn sealed(&self) -> bool { !self.startup.is_empty() || self.archive().is_some() }
+
+    /// The app of `file` that `seal` names, None if it holds no such app. Its objects are laid out
+    /// and its boot plan is decoded: every later read is of one function.
+    pub(crate) fn from_archive(file: &Arc<super::pool_app::ReleaseArchive>, seal: &AppSeal, inputs: Digest32, workers: usize)
+        -> Result<Option<Self>, PoolOpError> {
+        let Some((app, plan)) = super::pool_app::ArchiveApp::open(file, seal, inputs, workers)? else { return Ok(None) };
+        let boot = ImageBoot { roots: RootPlan { files: plan.files.into_iter().collect(), ..RootPlan::default() }, resident: BTreeMap::new(),
+            aliases: plan.aliases.into(), symbol_count: plan.symbol_count, traits: plan.traits.into(), startup: Vec::new(), order: plan.order,
+            statics: plan.statics.into(), declarations: plan.declarations, imports: plan.imports, vtables: plan.vtables };
+        let image = Self { launch: plan.launch, boot, packs: Vec::new(), complete_o3: plan.complete_o3, linking_roots: Default::default(),
+            startup: (0..app.startup()).map(|_| OnceLock::new()).collect(), prefetch: OnceLock::new(), data_prefaulted: OnceLock::new(), startup_hash: OnceLock::new(), startup_symbols: OnceLock::new(),
+            certs: Box::default(),
+            #[cfg(test)]
+            certificate_reads: Default::default(),
+            store: Store::Archive(Box::new(app)) };
+        #[cfg(test)]
+        assert!(std::ptr::eq(image.prepared_data_rows().unwrap(), image.archive().unwrap().data_rows()));
+        Ok(Some(image))
+    }
+
     /// Keep a single forward readahead stream before workers split a mapped section.
     pub(crate) fn prefault_range(bytes: &[u8]) {
         if bytes.is_empty() { return; }
@@ -2370,14 +2820,13 @@ impl MappedImage {
     /// Only the slab writers need the whole first section. Import setup
     /// and sparse placement lookups never wait on the full data map.
     pub(crate) fn prefault_data(&self) {
-        if !self.startup.is_empty() {
-            self.data_prefaulted.get_or_init(|| self.prefault_section(ImageSection::FastDataImage));
+        if let Some(app) = self.archive() {
+            self.data_prefaulted.get_or_init(|| app.prefault_data());
+            return;
         }
-    }
-
-    fn prefault_section(&self, section: ImageSection) {
-        let r = self.head.range(section);
-        Self::prefault_range(&self.map.as_ref().as_ref()[r.start as usize..r.end as usize]);
+        if !self.startup.is_empty() {
+            if let Ok(c) = self.columns() { self.data_prefaulted.get_or_init(|| c.prefault(ImageSection::FastDataImage)); }
+        }
     }
 
     pub(crate) fn open(map: &Arc<dyn MappedBytes>, entry: &PageEntry) -> Result<Self, WireError> {
@@ -2466,15 +2915,17 @@ impl MappedImage {
         };
         let n = head.total_syms().div_ceil(image::META_ROWS);
         if l.meta_hashes.len() != n as usize + 1 { return Err(invalid("meta blocks")); }
-        Ok(Self { map: map.clone(), linking_roots: Default::default(), head, launch: launch.into(), boot, packs, dict: lazy(FastDict)?, data: lazy(FastDataImage)?,
-            data_map: cold(FastDataMap)?, descriptors: cold(FastDescLookup)?, desc_pool: stream(FastDescPool)?,
+        let complete_o3 = head.optional & image::OPT_BASELINE_O3_COMPLETE != 0;
+        let columns = Columns { map: map.clone(), head, dict: lazy(FastDict)?, data: lazy(FastDataImage)?,
+            data_map: cold(FastDataMap)?, data_rows: OnceLock::new(), descriptors: cold(FastDescLookup)?, desc_pool: stream(FastDescPool)?,
             digests: cold(FastColdDigests)?, lookup: cold(FastSlotLookup)?, meta: cold(FastColdMeta)?,
             rows: (0..n).map(|_| OnceLock::new()).collect(), names: stream(FastNames)?, proofs: stream(FastProofs)?,
+            common: proofs::common_contexts(&WireSha) };
+        Ok(Self { store: Store::Columns(Box::new(columns)), linking_roots: Default::default(), launch: launch.into(), boot, packs, complete_o3,
             startup, prefetch: OnceLock::new(), data_prefaulted: OnceLock::new(), startup_symbols: OnceLock::new(),
-            certs: (0..n).map(|_| OnceLock::new()).collect(), data_rows: OnceLock::new(), startup_hash: OnceLock::new(),
+            certs: (0..n).map(|_| OnceLock::new()).collect(), startup_hash: OnceLock::new(),
             #[cfg(test)]
-            certificate_reads: Default::default(),
-            common: proofs::common_contexts(&WireSha) })
+            certificate_reads: Default::default() })
     }
 
     pub(crate) fn launch(&self) -> Result<ImageLaunch<'_>, WireError> { ImageLaunch::decode(&self.launch) }
@@ -2483,18 +2934,81 @@ impl MappedImage {
         self.linking_roots.store(active, Ordering::Release);
     }
 
+    /// Archive placement already owns these rows. A page publishes them after prefetch.
+    pub(crate) fn prepared_data_rows(&self) -> Option<&[image::FastDataMap]> {
+        match &self.store {
+            Store::Columns(c) => c.data_rows.get().map(Box::as_ref),
+            Store::Archive(app) => Some(app.data_rows()),
+        }
+    }
+
+    /// Where the image has every object, for a launch that places them itself. Only the launch of a
+    /// sealed page has read a page's rows ahead: any other reads them here.
+    pub(crate) fn data_rows(&self, workers: usize) -> Result<&[image::FastDataMap], PoolOpError> {
+        if self.archive().is_none() {
+            self.begin_prefetch(workers, Arc::default());
+            self.prepare_data_map()?;
+        }
+        self.prepared_data_rows().ok_or(invalid("image data rows").into())
+    }
+
+    pub(crate) fn data_head(&self) -> Result<image::DataHead, WireError> { Ok(super::pool_data::DataSlabs::of(self)?.head) }
+
+    /// Hands `put` the final bytes of the objects `rows`, for a launch whose slabs hold the others.
+    /// `at` is where that launch has an object. One that starts as zeros has no bytes.
+    pub(crate) fn fill_rows(&self, rows: &[u32], at: impl Fn(u32) -> Option<u64>, callable: impl Fn(u32) -> u64, imports: &[u64],
+        mut put: impl FnMut(u32, &[u8])) -> Result<(), WireError> {
+        use image::FastDataReloc;
+        if let Store::Archive(app) = &self.store { return app.fill_rows(rows, at, callable, imports, put); }
+        if rows.is_empty() { return Ok(()); }
+        // (its blocks are checked as they are read)
+        let objects = super::pool_data::ImageObjects::read(self)?;
+        let mut bytes = Vec::new();
+        for &row in rows {
+            let m = objects.rows.get(row as usize).ok_or(invalid("object row"))?;
+            let Some(init) = objects.init(m)? else { continue };
+            bytes.clear();
+            bytes.extend_from_slice(init);
+            for p in objects.patches(m) {
+                let to = match p.target_kind {
+                    FastDataReloc::RO | FastDataReloc::RW => {
+                        let to = objects.at(p.target_kind, p.target_idx)?;
+                        let i = objects.rows.binary_search_by_key(&to.data_id, |m| m.data_id).map_err(|_| invalid("image data order"))?;
+                        at(i as u32).filter(|&v| v != 0).and_then(|v| v.checked_add(u64::from(p.target_idx - to.offset)))
+                    }
+                    FastDataReloc::SLOT if p.target_idx < self.total_syms() => Some(callable(p.target_idx)),
+                    FastDataReloc::IMPORT => imports.get(p.target_idx as usize).copied(),
+                    _ => None,
+                }.filter(|&v| v != 0).ok_or(invalid("data address"))?;
+                let off = (p.dst_off - m.offset) as usize;
+                bytes.get_mut(off..off + 8).ok_or(invalid("data pointer extent"))?.copy_from_slice(&to.to_le_bytes());
+            }
+            put(row, &bytes);
+        }
+        Ok(())
+    }
+
+    /// Row `i` of the app's objects, which are ascending by identity.
+    pub(crate) fn data_row(&self, i: usize) -> Result<image::FastDataMap, WireError> {
+        match self.prepared_data_rows() {
+            Some(rows) => rows.get(i).copied().ok_or(invalid("image data index")),
+            None => super::pool_data::data_map_row(&self.columns()?.data_map, i),
+        }
+    }
+
     fn resident(&self, sym: &Digest32) -> Option<&RootRow> {
         self.boot.roots.rows.get(self.boot.resident.get(sym)?)
     }
 
     pub(crate) fn digest(&self, slot: u32) -> Result<ColdDigest, WireError> {
-        if slot >= self.head.total_syms() { return Err(invalid("image slot")); }
+        let c = match &self.store { Store::Columns(c) => c, Store::Archive(app) => return app.digest(slot) };
+        if slot >= c.head.total_syms() { return Err(invalid("image slot")); }
         let root = self.boot.roots.rows.get(&slot);
         if self.linking_roots.load(Ordering::Acquire) {
             if let Some(root) = root { return Ok(root.slot.digest); }
         }
         let at = slot as usize * ColdDigest::LEN;
-        let d = ColdDigest::decode(self.digests.range(at..at + ColdDigest::LEN, &WireSha)?)?;
+        let d = ColdDigest::decode(c.digests.range(at..at + ColdDigest::LEN, &WireSha)?)?;
         if root.is_some_and(|r| r.slot.digest != d) || self.boot.roots.symbols.get(&slot).is_some_and(|s| *s != d.sym)
             || self.boot.resident.get(&d.sym).is_some_and(|&id| id != slot) {
             return Err(invalid("root digest mismatch"));
@@ -2503,12 +3017,13 @@ impl MappedImage {
     }
 
     pub(crate) fn slot(&self, sym: &Digest32) -> Result<Option<u32>, WireError> {
+        let c = match &self.store { Store::Columns(c) => c, Store::Archive(app) => return app.slot(sym) };
         // The authenticated boot declaration also includes the referenced
         // slots of root functions. Cold lookups still check the index.
         if self.linking_roots.load(Ordering::Acquire) {
             if let Some(&slot) = self.boot.resident.get(sym) { return Ok(Some(slot)); }
         }
-        self.lookup.slot(sym, self.head.total_syms(), &WireSha, |i| {
+        c.lookup.slot(sym, c.head.total_syms(), &WireSha, |i| {
             if self.linking_roots.load(Ordering::Acquire) {
                 if let Some(&s) = self.boot.roots.symbols.get(&i) { return Ok(s); }
             }
@@ -2516,24 +3031,41 @@ impl MappedImage {
         })
     }
 
+    /// The slots of an app's kept startup cohort are named beside it: an archive takes the names
+    /// that fit its keys instead of deriving them. False: `sym` is not the symbol of `slot`.
+    pub(crate) fn learn(&self, slot: u32, sym: &Digest32) -> bool {
+        self.archive().is_none_or(|app| app.learn(slot, sym).unwrap_or(false))
+    }
+
+    /// `slot` for a kept cohort's symbol (`learn`).
+    pub(crate) fn slot_learned(&self, sym: &Digest32) -> Option<u32> {
+        match self.archive() { Some(app) => app.slot_learned(sym), None => self.slot(sym) }.ok()?
+    }
+
     /// The slot's row. A shared record's length is in `raw_len` as its own would be: readers take
     /// either through `PackDirectory::function_spans` and `StampedFnRecord::decode_as`.
     pub(crate) fn row(&self, slot: u32) -> Result<FastColdRow, WireError> {
+        if let Store::Archive(app) = &self.store {
+            let row = app.row(slot)?;
+            self.check_tier(slot, (row.raw_len != 0).then(|| row.verdict()).transpose()?)?;
+            return Ok(row);
+        }
         self.checked_row(slot, self.digest(slot)?, self.meta(slot)?)
     }
 
     /// The slot's stored placement, which tells a shared record from its own.
     pub(crate) fn meta(&self, slot: u32) -> Result<ColdMeta, WireError> {
+        let c = self.columns()?;
         let root = self.boot.roots.rows.get(&slot);
         if self.linking_roots.load(Ordering::Acquire) {
             if let Some(root) = root { return Ok(root.slot.meta); }
         }
         let i = (slot / image::META_ROWS) as usize;
-        let rows = self.rows[i].get_or_init(|| {
-            let h = self.meta.table(&WireSha)?.head;
-            if h.raw_len != u64::from(self.head.total_syms()) * ColdMeta::LEN as u64 { return Err(invalid("meta length")); }
+        let rows = c.rows[i].get_or_init(|| {
+            let h = c.meta.table(&WireSha)?.head;
+            if h.raw_len != u64::from(c.head.total_syms()) * ColdMeta::LEN as u64 { return Err(invalid("meta length")); }
             let mut bytes = vec![0; h.raw_of(i as u32)? as usize];
-            self.meta.decode(i, &mut bytes, &WireSha)?;
+            c.meta.decode(i, &mut bytes, &WireSha)?;
             Ok(image::MetaBlock::new(&bytes)?.rows().collect())
         }).as_ref().map_err(|e| *e)?;
         let m = rows[(slot % image::META_ROWS) as usize];
@@ -2553,7 +3085,7 @@ impl MappedImage {
     fn checked_row(&self, slot: u32, d: ColdDigest, m: ColdMeta) -> Result<FastColdRow, WireError> {
         let generation = self.launch()?.profile_gen(slot)?;
         // Variable payload bounds are checked by span when the field is requested.
-        let limits = image::SlotLimits { total_syms: self.head.total_syms(), packs: self.head.pack_count(),
+        let limits = image::SlotLimits { total_syms: self.total_syms(), packs: self.packs.len() as u64,
             names_len: u64::MAX, proofs_len: u64::MAX };
         let class = m.class(slot, &d, generation, &limits)?;
         let tier = if matches!(class, image::SlotClass::Physical | image::SlotClass::Shared) { Some(m.tier(generation)?) } else { None };
@@ -2567,11 +3099,12 @@ impl MappedImage {
     }
 
     pub(crate) fn name(&self, row: &FastColdRow) -> Result<std::borrow::Cow<'_, str>, WireError> {
+        let c = match &self.store { Store::Columns(c) => c, Store::Archive(app) => return app.name(row, &mut app.reader()).map(std::borrow::Cow::Owned) };
         let root = self.resident(&row.sym);
         if let Some(r) = root.filter(|_| self.linking_roots.load(Ordering::Acquire)) {
             return Ok(std::borrow::Cow::Borrowed(std::str::from_utf8(&r.name).map_err(|_| invalid("root name"))?));
         }
-        let names = self.names.view();
+        let names = c.names.view();
         let bytes = names.span(row.name_off, row.name_len)?;
         if root.is_some_and(|r| r.name.as_slice() != bytes.as_ref()) { return Err(invalid("root name mismatch")); }
         let s = std::str::from_utf8(&bytes).map_err(|_| invalid("image name"))?;
@@ -2590,36 +3123,38 @@ impl MappedImage {
             let _kept = crate::zone_alloc::kept();
             self.prefault_data();
             if p.cancel.cancelled() { return Err(PoolError::Cancelled.into()); }
-            self.prefault_section(ImageSection::FastDataMap);
-            let rows = decode_data_map(&self.data_map, p.workers, &*p.cancel)?;
-            self.data_rows.set(rows).map_err(|_| invalid("duplicate data placement"))?;
+            let c = self.columns()?;
+            c.prefault(ImageSection::FastDataMap);
+            let rows = decode_data_map(&c.data_map, p.workers, &*p.cancel)?;
+            c.data_rows.set(rows).map_err(|_| invalid("duplicate data placement"))?;
             Ok(())
         })
     }
 
-    fn startup_bytes(&self) -> &[u8] {
-        let range = self.head.range(ImageSection::FastStartupFns);
-        &self.map.as_ref().as_ref()[range.start as usize..range.end as usize]
+    fn startup_bytes(&self) -> Result<&[u8], WireError> {
+        let c = self.columns()?;
+        let range = c.head.range(ImageSection::FastStartupFns);
+        Ok(&c.map.as_ref().as_ref()[range.start as usize..range.end as usize])
     }
 
     /// The mapping pins these exact bytes for the life of this generation.
     /// Starting the read early does not admit a row or change the fallback.
     pub(crate) fn startup_hash(&self) -> Result<Digest32, PoolOpError> {
         self.prepare_data_map()?;
+        let bytes = self.startup_bytes()?;
         Ok(*self.startup_hash.get_or_init(|| {
-            let bytes = self.startup_bytes();
             Self::prefault_range(bytes);
             digest(bytes)
         }))
     }
 
     pub(crate) fn startup_rows(&self, n: u32) -> Result<FastRows<'_, FastStartupFn>, WireError> {
-        if n == 0 || n > self.head.total_syms() { return Err(invalid("startup prefix")); }
+        if n == 0 || n > self.total_syms() { return Err(invalid("startup prefix")); }
         let hash = self.startup_hash().map_err(|e| match e {
             PoolOpError::Wire(e) => e, _ => invalid("startup data map"),
         })?;
-        if hash != self.head.row(ImageSection::FastStartupFns).sha256 { return Err(WireError::CorruptBlock); }
-        let rows = FastRows::<FastStartupFn>::decode(self.startup_bytes())?;
+        if hash != self.columns()?.head.row(ImageSection::FastStartupFns).sha256 { return Err(WireError::CorruptBlock); }
+        let rows = FastRows::<FastStartupFn>::decode(self.startup_bytes()?)?;
         if rows.len() != n as usize { return Err(invalid("startup rows")); }
         Ok(rows)
     }
@@ -2681,22 +3216,45 @@ impl MappedImage {
         Ok(group.get_or_init(|| super::pool_cert::ProofGroup::new(image::META_ROWS)))
     }
 
+    /// Before a pass over the whole image: keep what it decodes until `release_decoded`. The
+    /// columns keep theirs anyway.
+    pub(crate) fn retain_decoded(&self) {
+        if let Store::Archive(app) = &self.store { app.retain(); }
+    }
+
     /// Drop everything a pass over the whole image decoded and the mapping can decode again.
     pub(crate) fn release_decoded(&self) {
-        for stream in [&self.names, &self.proofs, &self.desc_pool] { stream.release(); }
+        match &self.store {
+            Store::Columns(c) => for stream in [&c.names, &c.proofs, &c.desc_pool] { stream.release(); },
+            Store::Archive(app) => app.release(),
+        }
         for group in self.certs.iter().filter_map(OnceLock::get) { group.release(); }
     }
 
-    /// Bytes of decoded names, proofs and descriptors in memory.
+    /// The launch is over: what it decoded of an archive goes. A page's columns are its launch's
+    /// and its links' alike.
+    pub(crate) fn release_launch(&self) {
+        if let Store::Archive(app) = &self.store { app.release(); }
+    }
+
+    /// Before the whole image links: that pass then decodes little again (`ArchiveApp::settle`).
+    pub(crate) fn settle(&self, cancel: &dyn Cancel) -> Result<(), WireError> {
+        if let Store::Archive(app) = &self.store { app.settle(cancel)?; }
+        Ok(())
+    }
+
+    /// Bytes of decoded names, proofs and descriptors in memory, or of an archive's blocks.
     #[cfg(test)]
     pub(crate) fn decoded_bytes(&self) -> usize {
-        [&self.names, &self.proofs, &self.desc_pool].map(ImageStream::decoded_bytes).iter().sum()
+        if let Store::Archive(app) = &self.store { return app.decoded_bytes(); }
+        self.columns().map_or(0, |c| [&c.names, &c.proofs, &c.desc_pool].map(ImageStream::decoded_bytes).iter().sum())
     }
 
     pub(crate) fn startup_prefix(&self, rows: FastRows<'_, FastStartupFn>) -> Result<(), WireError> {
         let n = rows.len() as u32;
         let limit = self.launch()?.head.exec_len;
-        self.digests.range(0..n as usize * ColdDigest::LEN, &WireSha)?;
+        let c = self.columns()?;
+        c.digests.range(0..n as usize * ColdDigest::LEN, &WireSha)?;
         let (mut end, mut code_end) = (0, 0);
         for slot in 0..n {
             let r = self.row(slot)?;
@@ -2711,8 +3269,8 @@ impl MappedImage {
                 .filter(|&v| v <= limit).ok_or(invalid("startup placement"))?;
             end = end.max(r.proof_off.checked_add(u64::from(r.proof_len)).ok_or(invalid("proof extent"))?);
         }
-        let table = self.proofs.blocks.table(&WireSha)?;
-        let proofs = self.proofs.view();
+        let table = c.proofs.blocks.table(&WireSha)?;
+        let proofs = c.proofs.view();
         for block in table.blocks_of(0, end)? { proofs.block(block)?; }
         Ok(())
     }
@@ -2720,11 +3278,13 @@ impl MappedImage {
     pub(crate) fn certificate(&self, row: &FastColdRow) -> Result<Vec<u8>, WireError> {
         #[cfg(test)]
         self.certificate_reads.fetch_add(1, Ordering::Relaxed);
+        let c = self.columns()?;
         let launch = self.launch()?;
         let root = self.resident(&row.sym);
         if let Some(r) = root.filter(|_| self.linking_roots.load(Ordering::Acquire)) { return Ok(r.proof.clone()); }
-        let env = proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs, common: self.common };
-        let proofs = self.proofs.view();
+        let env = proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs,
+            cert_scopes: launch.cert_scopes, common: c.common };
+        let proofs = c.proofs.view();
         let word = |i: u64| -> Result<u32, WireError> {
             let bytes = proofs.span(i * 4, 4)?;
             Ok(u32::from_le_bytes(bytes.as_ref().try_into().unwrap()))
@@ -2760,9 +3320,11 @@ impl MappedImage {
         self.boot.roots.descriptors.keys().copied()
     }
 
-    pub(crate) fn root_symbol(&self, slot: u32) -> Option<Digest32> {
-        self.boot.roots.rows.get(&slot).map(|r| r.slot.digest.sym)
-            .or_else(|| self.boot.roots.symbols.get(&slot).copied())
+    /// The symbol of a compulsory root or of a slot one names.
+    pub(crate) fn root_symbol(&self, slot: u32) -> Result<Option<Digest32>, WireError> {
+        if let Some(app) = self.archive() { return app.sym(slot).map(Some); }
+        Ok(self.boot.roots.rows.get(&slot).map(|r| r.slot.digest.sym)
+            .or_else(|| self.boot.roots.symbols.get(&slot).copied()))
     }
 
     pub(crate) fn root_descriptor(&self, key: &Digest32) -> Option<&[u8]> {
@@ -2779,23 +3341,26 @@ impl MappedImage {
 
     #[cfg(test)]
     pub(crate) fn cold_accesses(&self) -> [usize; 8] {
-        [&self.descriptors, &self.desc_pool.blocks, &self.digests, &self.meta, &self.proofs.blocks,
-            &self.names.blocks, &self.lookup, &self.data_map].map(|b| b.1.load(Ordering::Relaxed))
+        let c = self.columns().unwrap();
+        [&c.descriptors, &c.desc_pool.blocks, &c.digests, &c.meta, &c.proofs.blocks,
+            &c.names.blocks, &c.lookup, &c.data_map].map(|b| b.1.load(Ordering::Relaxed))
     }
 
     #[cfg(test)]
     pub(crate) fn cold_blocks(&self) -> [usize; 6] {
-        [&self.descriptors, &self.desc_pool.blocks, &self.digests, &self.meta, &self.proofs.blocks, &self.names.blocks]
+        let c = self.columns().unwrap();
+        [&c.descriptors, &c.desc_pool.blocks, &c.digests, &c.meta, &c.proofs.blocks, &c.names.blocks]
             .map(|b| b.verified_count())
     }
 
     pub(crate) fn payload(&self, t: FastTarget) -> Result<Vec<u8>, WireError> {
-        Ok(self.desc_pool.view().span(t.b, t.a)?.into_owned())
+        Ok(self.columns()?.desc_pool.view().span(t.b, t.a)?.into_owned())
     }
 
     #[cfg(test)]
     pub(crate) fn touched(&self) -> usize {
-        [&self.dict, &self.data, &self.data_map, &self.descriptors, &self.desc_pool.blocks, &self.digests, &self.lookup, &self.meta,
-            &self.names.blocks, &self.proofs.blocks].into_iter().map(VerifiedBlocks::verified_count).sum()
+        let c = self.columns().unwrap();
+        [&c.dict, &c.data, &c.data_map, &c.descriptors, &c.desc_pool.blocks, &c.digests, &c.lookup, &c.meta,
+            &c.names.blocks, &c.proofs.blocks].into_iter().map(VerifiedBlocks::verified_count).sum()
     }
 }

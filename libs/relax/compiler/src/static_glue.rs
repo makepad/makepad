@@ -11,7 +11,7 @@
 // only use x16/x17, the registers AAPCS64 leaves to veneers, as the generated ones do. (16-byte
 // entries with the slot as immediates were 8 MB of the iOS binary's text; these are 4 MB.)
 
-use super::{rt_compile_global, rt_hot, rt_panic_bounds, rt_panic_impl, rt_panic_site, rt_resume_unwind};
+use super::{rt_compile_global, rt_panic_bounds, rt_panic_impl, rt_panic_site, rt_resume_unwind};
 
 /// Slots the pools cover (segment 0 of the slot table).
 pub(super) const SLOTS: usize = 1 << 18;
@@ -77,38 +77,6 @@ std::arch::global_asm!(
     "  str x8, [sp, #192]",
     "  mov x0, x16",
     "  bl {rt_compile}",
-    "  mov x16, x0",
-    "  ldp x0, x1, [sp, #0]",
-    "  ldp x2, x3, [sp, #16]",
-    "  ldp x4, x5, [sp, #32]",
-    "  ldp x6, x7, [sp, #48]",
-    "  ldp q0, q1, [sp, #64]",
-    "  ldp q2, q3, [sp, #96]",
-    "  ldp q4, q5, [sp, #128]",
-    "  ldp q6, q7, [sp, #160]",
-    "  ldr x8, [sp, #192]",
-    "  mov sp, x29",
-    "  ldp x29, x30, [sp], #16",
-    "  br x16",
-    // ---- hot entry: the same with rt_hot (generated count stubs' path; the interpreter's count
-    // stubs call rt_hot themselves: interp::count_entry)
-    ".p2align 2",
-    ".globl _relax_sg_hot_entry",
-    "_relax_sg_hot_entry:",
-    "  stp x29, x30, [sp, #-16]!",
-    "  mov x29, sp",
-    "  sub sp, sp, #208",
-    "  stp x0, x1, [sp, #0]",
-    "  stp x2, x3, [sp, #16]",
-    "  stp x4, x5, [sp, #32]",
-    "  stp x6, x7, [sp, #48]",
-    "  stp q0, q1, [sp, #64]",
-    "  stp q2, q3, [sp, #96]",
-    "  stp q4, q5, [sp, #128]",
-    "  stp q6, q7, [sp, #160]",
-    "  str x8, [sp, #192]",
-    "  mov x0, x16",
-    "  bl {rt_hot}",
     "  mov x16, x0",
     "  ldp x0, x1, [sp, #0]",
     "  ldp x2, x3, [sp, #16]",
@@ -218,7 +186,6 @@ std::arch::global_asm!(
     "  br x3",
     table = sym RELAX_SG_TABLE,
     rt_compile = sym rt_compile_global,
-    rt_hot = sym rt_hot,
     panic_site = sym rt_panic_site,
     panic_bounds = sym rt_panic_bounds,
     panic_impl = sym rt_panic_impl,
@@ -229,7 +196,6 @@ extern "C" {
     static relax_sg_thunks: u8;
     static relax_sg_stubs: u8;
     static relax_sg_lazy_entry: u8;
-    static relax_sg_hot_entry: u8;
     static relax_sg_enter: u8;
     static relax_sg_leave: u8;
     static relax_sg_panic_site: u8;
@@ -245,7 +211,6 @@ pub(super) struct Glue {
     pub stubs: u64,
     pub table: u64,
     pub lazy_entry: u64,
-    pub hot_entry: u64,
     pub enter: u64,
     pub leave: u64,
     pub panic_site: u64,
@@ -265,7 +230,6 @@ pub(super) fn glue() -> Glue {
             stubs: a(&relax_sg_stubs),
             table: std::ptr::addr_of!(RELAX_SG_TABLE) as u64,
             lazy_entry: a(&relax_sg_lazy_entry),
-            hot_entry: a(&relax_sg_hot_entry),
             enter: a(&relax_sg_enter),
             leave: a(&relax_sg_leave),
             panic_site: a(&relax_sg_panic_site),

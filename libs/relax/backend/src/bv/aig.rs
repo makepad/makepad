@@ -5,6 +5,7 @@
 //! over-approximates the real semantics, so an unsatisfiable miter stays a proof and a
 //! satisfiable one is only a candidate until [`super::dag::Dag::eval`] confirms it.
 
+use relax_base::fxhash::HashMap as FxHashMap;
 use std::collections::HashMap;
 
 use super::dag::{BvId, BvNode, Dag, FpOpKind, MemId, MemNode};
@@ -69,7 +70,7 @@ pub enum AigNode {
 
 pub struct Aig {
     nodes: Vec<AigNode>,
-    strash: HashMap<(Lit, Lit), Lit>,
+    strash: FxHashMap<(Lit, Lit), Lit>,
     inputs: u32,
     max_nodes: usize,
     over: bool,
@@ -77,7 +78,7 @@ pub struct Aig {
 
 impl Aig {
     pub fn new(max_nodes: usize) -> Aig {
-        Aig { nodes: vec![AigNode::Const], strash: HashMap::new(), inputs: 0, max_nodes, over: false }
+        Aig { nodes: vec![AigNode::Const], strash: FxHashMap::default(), inputs: 0, max_nodes, over: false }
     }
 
     pub fn len(&self) -> usize {
@@ -231,7 +232,7 @@ impl Blasted {
 
 /// Bit-blasts the cone of `roots`
 pub fn blast(dag: &Dag, roots: &[BvId], max_nodes: usize) -> Result<Blasted, BlastError> {
-    let mut b = Blaster { dag, aig: Aig::new(max_nodes), bits: HashMap::new(), vars: HashMap::new(), ufs: Vec::new() };
+    let mut b = Blaster { dag, aig: Aig::new(max_nodes), bits: FxHashMap::default(), vars: FxHashMap::default(), ufs: Vec::new() };
     for id in dag.cone(roots) {
         let v = b.node_bits(id)?;
         if b.aig.over_budget() {
@@ -252,8 +253,8 @@ pub fn blast(dag: &Dag, roots: &[BvId], max_nodes: usize) -> Result<Blasted, Bla
 struct Blaster<'a> {
     dag: &'a Dag,
     aig: Aig,
-    bits: HashMap<BvId, Vec<Lit>>,
-    vars: HashMap<u16, Vec<Lit>>,
+    bits: FxHashMap<BvId, Vec<Lit>>,
+    vars: FxHashMap<u16, Vec<Lit>>,
     ufs: Vec<UfApp>,
 }
 

@@ -169,6 +169,8 @@ impl<'a> DefIndex<'a> {
     fn entry(&self, d: DefId, memo: &mut Memo) -> Option<DefEntry> {
         if d.is_body_local() {
             let owner = d.body_owner();
+            // (an edit gave the owner another body: the ordinal is the replaced one's)
+            if !self.prog.fn_is_lazy(owner) { return None; }
             let mut e = self.entry(owner, memo)?;
             e.kind |= BODY_LOCAL_ENTRY_BIT | ((d.body_ord() as u32) << 8);
             return Some(e);
@@ -190,7 +192,7 @@ impl<'a> DefIndex<'a> {
         if e.kind & BODY_LOCAL_ENTRY_BIT != 0 {
             let ord = (e.kind & !BODY_LOCAL_ENTRY_BIT) >> 8;
             let owner = (*self.bucket(krate, name, e.kind & 0xFF, memo)?.1.only.get(&e.key)?)?;
-            return crate::cache::body_local_def(owner, ord);
+            return crate::cache::body_local_def(self.prog, owner, ord);
         }
         *self.bucket(krate, name, e.kind, memo)?.1.only.get(&e.key)?
     }
@@ -719,7 +721,7 @@ impl ItemPhase {
 }
 
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
-pub(crate) const BLOB_VERSION: u32 = 10;
+pub(crate) const BLOB_VERSION: u32 = 11;
 
 /// In a stored definition entry's kind (def_kind_code is under 256): a body-local definition,
 /// its ordinal in bits 8.., named by its owner's crate, name, kind and key (DefIndex::entry).
@@ -760,7 +762,7 @@ impl Blob {
 }
 
 /// Whether module `m` is a block's: it has no definition of its own to name it by.
-fn block_scope(prog: &Program, m: u32) -> bool {
+pub(crate) fn block_scope(prog: &Program, m: u32) -> bool {
     prog.mods.get(m as usize).is_some_and(|m| m.lexical_parent.is_some())
 }
 
@@ -1260,6 +1262,100 @@ fn dep_names(prog: &Program, d: DefId, facts: &BodyFacts, binds: &HashMap<u32, V
     names
 }
 
+/// `dep_names` of `bodies` (each of a crate of `crates`), on the pool, in their order: a resident
+/// session asks before it commits an interface edit, as a check's store does when it ends.
+pub(crate) fn body_names(prog: &Program, crates: &[u32], bodies: &[(DefId, &BodyFacts)]) -> Vec<Vec<u64>> {
+    if bodies.is_empty() { return Vec::new(); }
+    let binds = trait_binds(prog, crates);
+    let tasks: Vec<_> = slices(bodies).collect();
+    par_each(&tasks, |task| task.iter().map(|&(d, f)| dep_names(prog, d, f, &binds)).collect::<Vec<_>>()).into_iter().flatten().collect()
+}
+
+/// The live definitions of the crates a resident session collects again, by stable identity
+/// (`def_key_in`) while they are collected: the same item is another DefId after.
+pub(crate) struct CrateKeys {
+    keys: Vec<((u32, u128), DefId)>,
+    /// The modules with a definition of their own: (module, its definition).
+    modules: Vec<(u32, DefId)>,
+}
+
+impl CrateKeys {
+    pub(crate) fn of(prog: &Program, tcx: &Tcx, crates: &[u32]) -> CrateKeys {
+        let idents: Vec<u128> = (0..prog.crates.len() as u32).map(|c| crate::check_reuse::ident(prog, c)).collect();
+        let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| crates.contains(&prog.def(d).krate) && prog.is_live_def(d)).collect();
+        let tasks: Vec<_> = slices(&defs).collect();
+        let keys = par_each(&tasks, |task| {
+            let mut memo = Memo::default();
+            task.iter().map(|&d| ((def_kind_code(&prog.def(d).kind), def_key_in(prog, tcx, &idents, &mut memo.keys, &mut memo.files, d)), d)).collect::<Vec<_>>()
+        }).into_iter().flatten().collect();
+        let modules = prog.mods.iter().enumerate().filter(|(m, x)| crates.contains(&x.krate) && x.def != crate::program::NO_DEF
+            && { let def = prog.def(x.def); def.kind == DefKind::Mod && def.sub == *m as u32 }).map(|(m, x)| (m as u32, x.def)).collect();
+        CrateKeys { keys, modules }
+    }
+}
+
+/// Where the definitions of the crates collected again went (`CrateKeys` before and after).
+/// Facts cross the recollection through it (`moved`); a definition of any other crate is itself.
+pub(crate) struct Moved<'a> {
+    prog: &'a Program,
+    crates: &'a [u32],
+    defs: HashMap<DefId, DefId>,
+    modules: HashMap<u32, u32>,
+}
+
+impl<'a> Moved<'a> {
+    pub(crate) fn new(prog: &'a Program, crates: &'a [u32], before: &CrateKeys, after: &CrateKeys) -> Moved<'a> {
+        // (two definitions of one identity: neither stands for the other)
+        let only = |keys: &CrateKeys| {
+            let mut only: HashMap<(u32, u128), Option<DefId>> = HashMap::with_capacity(keys.keys.len());
+            for &(k, d) in &keys.keys { only.entry(k).and_modify(|x| *x = None).or_insert(Some(d)); }
+            only
+        };
+        let (old, new) = (only(before), only(after));
+        let defs: HashMap<DefId, DefId> = old.iter().filter_map(|(k, d)| Some(((*d)?, (*new.get(k)?)?))).collect();
+        let at: HashMap<DefId, u32> = after.modules.iter().map(|&(m, d)| (d, m)).collect();
+        let modules = before.modules.iter().filter_map(|&(m, d)| Some((m, *at.get(defs.get(&d)?)?))).collect();
+        Moved { prog, crates, defs, modules }
+    }
+
+    /// The definition `d` is now.
+    pub(crate) fn of(&self, d: DefId) -> Option<DefId> {
+        if d.is_body_local() {
+            let owner = d.body_owner();
+            let now = self.of(owner)?;
+            return if now == owner { Some(d) } else { crate::cache::body_local_def(self.prog, now, d.body_ord() as u32) };
+        }
+        // (a definition collected again is a module of its crate now: `recollect_check_crate`)
+        if self.crates.contains(&self.prog.defs.get(d.0 as usize)?.krate) { self.defs.get(&d).copied() } else { Some(d) }
+    }
+
+    /// `facts` with every definition and module where it is now; None: one is gone.
+    pub(crate) fn moved(&self, facts: &BodyFacts) -> Option<BodyFacts> {
+        let mut bytes = Vec::new();
+        if !facts.encode(&mut Here, &mut bytes) { return None; }
+        BodyFacts::decode(&bytes, &mut &*self)
+    }
+}
+
+/// Facts written for this process alone: every value is its own index.
+struct Here;
+
+impl FactCodec for Here {
+    fn def(&mut self, d: DefId) -> Option<u32> { Some(d.0) }
+    fn module(&mut self, m: u32) -> Option<u32> { Some(m) }
+    fn krate(&mut self, k: u32) -> Option<u32> { Some(k) }
+    fn sym(&mut self, s: Sym) -> Option<u32> { Some(s) }
+}
+
+impl FactDecodec for &Moved<'_> {
+    fn def(&mut self, i: u32) -> Option<DefId> { self.of(DefId(i)) }
+    fn module(&mut self, m: u32) -> Option<u32> {
+        if self.crates.contains(&self.prog.mods.get(m as usize)?.krate) { self.modules.get(&m).copied() } else { Some(m) }
+    }
+    fn krate(&mut self, k: u32) -> Option<u32> { Some(k) }
+    fn sym(&mut self, s: u32) -> Option<Sym> { Some(s) }
+}
+
 /// A stored entry: its names (`dep_names`), then its facts.
 fn with_names(names: &[u64], facts: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 8 * names.len() + facts.len());
@@ -1625,6 +1721,20 @@ mod tests {
         assert!(edited.err.contains("main -> checked -> leaf -> unproven loop") && edited.err.contains("reuse child exit 1"), "{}", edited.err);
         assert!(edited.err.contains("lib.rs:2:"), "the replayed call moved to the second line: {}", edited.err);
         assert!(edited.err.contains(": E9001:") && !edited.err.contains("internal:"), "{}", edited.err);
+    }
+
+    #[test]
+    fn effects_replay_sees_a_new_rank_in_an_unchanged_caller() {
+        let lib = |low: &str, high: &str| format!("pub struct Guard;\nimpl Drop for Guard {{ fn drop(&mut self) {{}} }}\npub struct Table;\nimpl Table {{\n\
+            {low} pub fn low(&self) -> Guard {{ Guard }}\n{high} pub fn high(&self) -> Guard {{ Guard }}\n}}\n#[relax::no_alloc] pub fn leaf() {{}}\n");
+        let bin = "fn inner(t: &pkg::Table) { let _g = t.low(); }\nfn main() { let t = pkg::Table; let _g = t.high(); inner(&t); }\n";
+        let dir = package("effects_rank", &[("lib.rs", &lib("", "")), ("bin.rs", bin)]);
+        let first = check(&dir, true, &[]);
+        assert!(first.err.contains("reuse child exit 0"), "{}", first.err);
+        std::fs::write(dir.join("lib.rs"), lib("#[relax::lock_rank(1)]", "#[relax::lock_rank(8)]")).unwrap();
+        let edited = check(&dir, true, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(edited.err.contains("E9002") && edited.err.contains("reuse child exit 1"), "{}", edited.err);
     }
 
     #[test]

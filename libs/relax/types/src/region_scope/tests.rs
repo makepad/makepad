@@ -168,7 +168,7 @@ fn region_scope_closure_body_is_separate() {
 /// Compare the actual builder's StorageDead events, not a second copy of its scope rules.
 /// Call destinations identify the temporary independently of local allocation order.
 fn cross_check(source: &str, edition: u16, extended: bool, tail: bool) -> bool {
-    use crate::mir::{StatementKind, TerminatorKind};
+    use crate::mir::StatementKind;
     let (p, tcx, b) = collect(source, edition);
     let tree = region_scope_tree(&p, &b).unwrap();
     let state = EvalState::new();
@@ -180,9 +180,9 @@ fn cross_check(source: &str, edition: u16, extended: bool, tail: bool) -> bool {
     let mut temp = None;
     for bb in &mir.basic_blocks {
         if let Some(term) = &bb.terminator {
-            if let TerminatorKind::Call { func: crate::mir::Operand::Constant(c), destination, .. } = &term.kind {
-                if let crate::mir::Const::Val(_, ty) = &c.const_ {
-                    if let crate::types::TyKind::FnDef(d, ..) = tcx.tys.kind(*ty) { if p.name(*d) == "f" { temp = Some(destination.local); } }
+            if let Some(crate::mir::CallTerm { func: crate::mir::Operand::Constant(c), destination, .. }) = term.kind.as_call(&mir.arena) {
+                if let crate::mir::Const::Val(_, ty) = mir.arena[*c].const_ {
+                    if let crate::types::TyKind::FnDef(d, ..) = tcx.tys.kind(ty) { if p.name(*d) == "f" { temp = Some(destination.local); } }
                 }
             }
         }

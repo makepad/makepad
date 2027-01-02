@@ -25,6 +25,8 @@ pub mod libm;
 pub(crate) mod web_allocator;
 #[cfg(relax_web)]
 pub mod web_runtime;
+#[cfg(relax_web)]
+mod wide_float;
 
 // ---- language support
 pub mod any;

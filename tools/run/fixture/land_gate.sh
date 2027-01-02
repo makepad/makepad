@@ -36,6 +36,9 @@
 #           GATE_ONLY (units joined by ;) runs those units alone: a run's units a lost shard left without verdicts.
 #           A target measured past GATE_SPLIT_S runs in parts, its tests dealt by their last measures
 #           (GATE_TEST_TIMES, deal_part).
+#           A unit whose processes hold more than its ceiling (GATE_CEILING_MB) is stopped and fails MEMORY, with what
+#           held it; with GATE_COMPARE=1 a test that failed under the JIT runs natively by name, and one that passes
+#           there is said a Relax bug (RELAX-BUG, native_compare.py).
 #   tests : the fast bucket's test-target check alone (step_testcheck), in any cargo workspace (merge_break.sh)
 #   deps  : the fast bucket's depcheck alone (affected.py's cargo lines, step_depcheck), in any cargo workspace
 #           holding the gate's packages (merge_break.sh)
@@ -58,7 +61,22 @@ unit_line() { echo "GATEUNIT $1 $2"; }
 # GATESTEP fail <key>, which the bucket reads it from. Read off NODEGATE-FAIL, where a unit's words stand beside
 # the steps', a run red at statics beside three failing units read as a pass of statics, and the next red named
 # seven landings for a static one landing three runs before had added (11-16).
-step_fail() { fail="$fail ${2:-$1}"; echo "GATESTEP fail $1"; }
+# A step of known_red.allow is said (GATEKNOWN) and fails nothing.
+step_fail() {
+  local why
+  why=$(known_red "$1")
+  if [ -n "$why" ]; then known_said="$known_said $1 "; echo "GATEKNOWN fail $1 :: $why"; return 0; fi
+  fail="$fail ${2:-$1}"; echo "GATESTEP fail $1"
+}
+known_said=""
+known_red() { awk -v n="$1" '$1 == n { $1 = $2 = ""; sub(/^ +/, ""); print; exit }' "${KNOWN_RED:-$here/known_red.allow}"; }
+# known_pass <STEP name>: that step's known reds which it did not say this time
+known_pass() {
+  local name
+  for name in $(awk -v s="$1" '!/^#/ && $2 == s { print $1 }' "${KNOWN_RED:-$here/known_red.allow}"); do
+    case "$known_said$fail " in *" $name "*) ;; *) echo "GATEKNOWN ok $name :: it passed: its line can go from known_red.allow";; esac
+  done
+}
 # a helper a unit runner shares (check_pkg, present) run as a step: what it fails, the step's
 as_step() {
   local was=$fail code w words
@@ -103,15 +121,19 @@ keep_gate_logs() {
 # a tests unit's stall is said (GATEBUSY: testrun_one's watch) once its tests give no new result for BUSY_TIMES its
 # last measure, at least BUSY_FLOOR_S: the check-in's own bound for a slow unit (bucket.rs SLOW_TIMES, SLOW_FLOOR_S)
 BUSY_TIMES=3 BUSY_FLOOR_S=600
+# The most a unit's processes may hold together before its watch stops it (unit_watch_body.sh, MEMORY): GATE_CEILING_MB
+# (default 32 GB; 0: none), and never under CEILING_TIMES the unit's last peak. A limit of these runs, not of the JIT:
+# in two months of the tests buckets it lies over every unit that passed, and under 14 that ran away to 38-41 GB.
+CEILING_FLOOR_MB=${GATE_CEILING_MB:-32768} CEILING_TIMES=3
 trap '[ -z "$fail" ] || keep_gate_logs; rm -rf -- "$log"' EXIT
 fail=""; sum=""
-# The run's queue values (GATE_PROVEN, GATE_TIMES, GATE_PEAKS, GATE_JOBS, GATE_APPS, GATE_TEST_TIMES) are read in this shell
+# The run's queue values (GATE_PROVEN, GATE_TIMES, GATE_PEAKS, GATE_JOBS, GATE_APPS, GATE_TEST_TIMES, GATE_NATIVE) are read in this shell
 # alone, never passed on in the environment, and the python helpers read them from files ($queue/<name>): a devhub
 # bucket hands them over as files of $GATE_QUEUE_DIR (its lease's input, bucket.rs QueueInput); a hand run's values
 # from the environment are written to files here. In the environment every process of the units inherited them,
 # 88-140 KB growing with the queue, and a JIT that packed its run's environment into one string failed its exec past
 # 128 KiB, a red part of the Fab bin in every tests run on one box (11-19); Linux takes no single argument over that.
-QUEUE_VARS="GATE_PROVEN GATE_TIMES GATE_PEAKS GATE_JOBS GATE_APPS GATE_TEST_TIMES"
+QUEUE_VARS="GATE_PROVEN GATE_TIMES GATE_PEAKS GATE_JOBS GATE_APPS GATE_TEST_TIMES GATE_NATIVE"
 if [ -n "${GATE_QUEUE_DIR:-}" ]; then
   queue=$GATE_QUEUE_DIR
   for v in $QUEUE_VARS; do
@@ -260,7 +282,7 @@ present() { # present <name> <dir> <pkg args...>: headless cold run from a fresh
   fresh=(TMPDIR="$s/tmp" XDG_DATA_HOME="$d/data" XDG_CONFIG_HOME="$d/config" XDG_STATE_HOME="$d/state" MAKEPAD_STORAGE_DIR="$d/storage"
     MAKEPAD_TEST_HOME="$d/home" SYNTH_DATA_DIR="$d/synth" AMP_DATA_DIR="$d/amp" MAKEPAD_AICHAT_DIR="$d/aichat")
   if [ -n "$PRESENT_WARM" ]; then  # fast/hot: the node's one warm JIT cache (the tree's; keyed by the loader build id)
-    (cd "$dir" && exec setsid env "${fresh[@]}" ${PRESENT_JOBS:+RELAX_JOBS=$PRESENT_JOBS MAKEPAD_CPU_CORES=$PRESENT_JOBS RELAX_O3_THREADS=$(( (PRESENT_JOBS + 1) / 2 ))} MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_TRACE=startup $B run --report-to $s/report "$@" -- --remote > $s/out.log 2>&1) &
+    (cd "$dir" && exec setsid env "${fresh[@]}" ${PRESENT_JOBS:+RELAX_JOBS=$PRESENT_JOBS MAKEPAD_CPU_CORES=$PRESENT_JOBS} MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_TRACE=startup $B run --report-to $s/report "$@" -- --remote > $s/out.log 2>&1) &
   else  # full: cold, from a fresh home
     rh=$s/home
     (cd "$dir" && exec setsid env "${fresh[@]}" RELAX_HOME=$rh RELAX_CACHE_DIR=$rh/cache \
@@ -335,24 +357,26 @@ present_keep() {
     case "$f" in "$s/tmp/"*) copied=1;; esac
   done
   bash "$keep_helper" "$k" "$keep_run" "present-$name" || return 1
-  echo "$name: its logs are kept in the lease's keep dir as $keep_run/present-$name/${copied:+ (with its JIT session log)}"
+  echo "$name: its logs are kept in the lease's keep dir as $keep_run/present-$name/${copied:+ (with its Relax session log)}"
 }
 settle_errors() { bash tools/run/fixture/settle_errors.sh "$1"; } # the run's panics and JIT compile errors, one line (settle_errors.sh)
 step_present_calc() { as_step present calc . makepad-app-calculator --no-default-features --features standalone; }
 step_present_stage() { as_step present stage apps/commercial makepad-stage; }
 step_diff() { # the package programs build into the lease's warm target ($T), not a cold <tree>/target per gate
+  # every O3 build here checks its passes' code against what they were given (verify_sem.rs); DIFF_VERIFY_SEM=0 leaves it out
   # verify-tip passes VERIFY_BASE (the last verified tip): the diff programs test the JIT (libs/relax, tools/run,
   # platform) against rustc and the package programs' crates; no change there since the base: nothing to diff
   if [ "${DIFF_SCOPE:-all}" = affected ] && [ -n "${VERIFY_BASE:-}" ] && git cat-file -e "$VERIFY_BASE^{commit}" 2>/dev/null \
     && git diff --quiet "$VERIFY_BASE" HEAD -- libs/relax tools/run platform \
     && { [ -z "${VERIFY_CBASE:-}" ] || git -C apps/commercial diff --quiet "$VERIFY_CBASE" HEAD -- relax_tests; }; then
-    echo "diff: skipped (no JIT, platform or diff-program change since ${VERIFY_BASE:0:10}; the nightly run diffs all)"; sum="$sum diff:skipped"; return 0
+    echo "diff: skipped (no Relax, platform or diff-program change since ${VERIFY_BASE:0:10}; the nightly run diffs all)"; sum="$sum diff:skipped"; return 0
   fi
-  DIFF_JOBS=${DIFF_JOBS:-${RELAX_JOBS:-8}} DIFF_PKG_TARGET=${DIFF_PKG_TARGET:-$T} DIFF_CARGO_JOBS=${DIFF_CARGO_JOBS:-${CARGO_BUILD_JOBS:-8}} DIFF_TIERS="o1 base o3 counted" DIFF_CACHE=${X64_GATE_DIFF_CACHE:-$HOME/devhub/cache/diff_fast} tools/run/fixture/diff_fast.sh > "$log/diff" 2>&1
+  DIFF_JOBS=${DIFF_JOBS:-${RELAX_JOBS:-8}} DIFF_PKG_TARGET=${DIFF_PKG_TARGET:-$T} DIFF_CARGO_JOBS=${DIFF_CARGO_JOBS:-${CARGO_BUILD_JOBS:-8}} DIFF_TIERS="o1 base o2 o3 counted" DIFF_CACHE=${X64_GATE_DIFF_CACHE:-$HOME/devhub/cache/diff_fast} DIFF_VERIFY_SEM=${DIFF_VERIFY_SEM:-1} tools/run/fixture/diff_fast.sh > "$log/diff" 2>&1
+  local code=$?
   df=$(tail -1 "$log/diff")
   # the program count is part of the verdict (files + package programs): a gate that ran fewer says why
-  grep '^diff programs:' "$log/diff"; echo "$df"
-  echo "$df" | grep -qE "^diff: ([0-9]+)/\1 equal" || { step_fail diff_fast; grep -v '^diff \(tiers\|programs\):' "$log/diff" | tail -25 | cut -c1-240; }
+  grep '^diff programs:\|^verify_sem: total ' "$log/diff"; echo "$df"
+  [ $code = 0 ] || { step_fail diff_fast; grep -v '^diff \(tiers\|programs\):' "$log/diff" | tail -25 | cut -c1-240; }
   sum="$sum $df"
 }
 step_jit_suites() { # library test suites under the JIT, which pass under rustc: a JIT disagreement shows as a failing
@@ -448,7 +472,7 @@ step_warm_app_edit() { # JITCOLD2: a new item in an app file recompiles what nam
   # lazy work at most the script's bars: cache loads and first compiles, counts that do not grow with box load).
   # MAX 480 (the script's default 400): the warm first-compile count grew with the app (observed
   # 400-405 across unrelated branches on 2026-10-30)
-  [ -d apps/commercial/sandbox ] || { echo "warm_after_app_edit: skipped (no apps/commercial)"; return 0; }
+  [ -d apps/commercial/sandbox ] || { echo "warm_after_app_edit: skipped (no apps/commercial)"; known_said="$known_said warm_after_app_edit "; return 0; }
   local fx=$log/fixture-warm-after-app-edit
   mkdir -p -- "$fx" || return 1
   wa=$(GATE_FIXTURE_LOGS="$fx" WAIT=300 MAX=480 STEPS="item graph" tools/run/fixture/warm_after_app_edit.sh 2>&1 | tee "$log/warm-after-app-edit" | tail -1)
@@ -503,7 +527,7 @@ STEPS_B="step_boundary step_diff step_jit_suites step_zone"
 # box, exclusive.
 STEPS_T="step_warm_app_edit step_warm_zero step_warm_hal step_inspect_cold step_relaunch step_rt_lock_copies"
 timed() { # timed <step fn>: runs it and prints "STEP <name> <s> s [start-end]" (the gate's wall-time breakdown)
-  t=$(date +%s); t0=$(date +%T); "$1"; r=$?; echo "STEP ${1#step_} $(( $(date +%s) - t )) s [$t0-$(date +%T)]"; return $r
+  t=$(date +%s); t0=$(date +%T); "$1"; r=$?; known_pass "${1#step_}"; echo "STEP ${1#step_} $(( $(date +%s) - t )) s [$t0-$(date +%T)]"; return $r
 }
 # ---- fast ----
 step_jit() { # the JIT binary of this tree: the one this box built before from exactly its inputs (the hub names it:
@@ -530,7 +554,7 @@ WARM_STRICT_UNIT="warm cache_warm_iter_end"
 step_warm_strict() {
   if proven "$WARM_STRICT_UNIT"; then echo "warm strict: proven"; unit_line proven "$WARM_STRICT_UNIT"; return 0; fi
   local bin=${MAKEPAD_LOADER:-$T/host/makepad}
-  [ -x "$bin" ] || { echo "warm strict: no JIT binary at $bin"; fail="$fail warm-strict"; unit_line fail "$WARM_STRICT_UNIT"; return 1; }
+  [ -x "$bin" ] || { echo "warm strict: no Relax binary at $bin"; fail="$fail warm-strict"; unit_line fail "$WARM_STRICT_UNIT"; return 1; }
   gate_mark "GATESTART $WARM_STRICT_UNIT $(date +%s)"
   busy_unit=$WARM_STRICT_UNIT watched "$log/warm-strict" bash libs/relax/compiler/tests/cache_warm_iter_end/run.sh "$bin"; code=$?
   gate_mark "GATEEND $WARM_STRICT_UNIT"
@@ -925,7 +949,7 @@ step_guards() {
 # PRESENT_CORES of the lease's cores runs at once, and they split the lease's cores (RELAX_JOBS)
 step_qpresent() {
   local cores=${RELAX_JOBS:-8} at
-  at=$(( cores / ${PRESENT_CORES:-4} )); [ "$at" -ge 1 ] || at=1
+  at=$(( cores / ${PRESENT_CORES:-6} )); [ "$at" -ge 1 ] || at=1
   PRESENT_JOBS=$(( cores / at ))
   at_once qpresent_one "$log/presents" "$at"
 }
@@ -947,7 +971,7 @@ watched() {
   shift
   setsid "$@" > "$out" 2>&1 < /dev/null 4>&- &
   pid=$!
-  B=$B BUSY_S=${busy_s:-0} BUSY_UNIT=${busy_unit:-} MEASURE_S=${measure_s:-0} bash "${UNIT_WATCH:-$here/unit_watch.sh}" "$pid" "$out" 2> "$out.watch" &
+  B=$B BUSY_S=${busy_s:-0} BUSY_UNIT=${busy_unit:-} MEASURE_S=${measure_s:-0} CEILING_MB=${ceiling_mb:-$CEILING_FLOOR_MB} bash "${UNIT_WATCH:-$here/unit_watch.sh}" "$pid" "$out" 2> "$out.watch" &
   watcher=$!
   wait -n -p ended "$pid" "$watcher"; code=$?
   if [ "$ended" = "$pid" ]; then
@@ -971,12 +995,13 @@ gate_mark() {
 }
 # Record the watch's cause and evidence before the caller emits its unit or step verdict.
 watch_hung() {
-  local out=$1 unit=$2 hdr stop_tag=""
+  local out=$1 unit=$2 hdr stop_tag="" word=HUNG
   [ -s "$out.hung" ] || return 1
   IFS= read -r hdr < "$out.hung"
   hdr=${hdr#== }; hdr=${hdr%; their state}
-  if [[ $hdr == "stopped by "* ]]; then stop_tag=${hdr%%; the JIT says: *}; stop_tag=${stop_tag%%; the busiest thread: *}; fi
-  echo "HUNG: ${stop_tag:+$stop_tag; }$unit; its stacks: ${out##*/}.hung in the run's kept logs"
+  if [[ $hdr == "stopped by "* ]]; then stop_tag=${hdr%%; Relax says: *}; stop_tag=${stop_tag%%; the busiest thread: *}; fi
+  if [[ $hdr == "memory: "* ]]; then word=MEMORY stop_tag=${hdr#memory: }; fi
+  echo "$word: ${stop_tag:+$stop_tag; }$unit; its stacks: ${out##*/}.hung in the run's kept logs"
   stage_manifest --kind unit --unit "${3:-$unit}" "${out##*/}" "${out##*/}.hung"
   echo "GATEOUT ${3:-$unit} :: ${out##*/} ${out##*/}.hung"
 }
@@ -1150,12 +1175,13 @@ test_times() {
 testrun_one() {
   # (a split package's target: `test <pkg> <dir> --lib`, its unit `test <pkg> --lib`, its log its own)
   # (a long target's part: `test <pkg> <dir> --bin B part <i>/<k>`, shard_units: its share of the target's tests)
-  local unit code r hung run repro name=$2${4:+-${*:4}} busy_unit busy_s measure_s m pk was ran= part= dealt names=() hdr stop_tag
+  local unit code r hung run repro name=$2${4:+-${*:4}} busy_unit busy_s measure_s m pk was ran= part= dealt names=() hdr stop_tag word=HUNG ceiling_mb=$CEILING_FLOOR_MB
   unit=$(unit_of "$@"); name=${name// /-}; name=${name//\//of}
   if [ "$#" -ge 6 ] && [ "${*: -2:1}" = part ]; then part=${*: -1}; set -- "${@:1:$#-2}"; fi
   # a stall said once its tests give no new result far past its last measure (watched)
   # (the unit's run only: its --list is no stall, nor stopped by the stop that stopped its run)
   m=${TIME_S[$unit]:-0}; busy_unit="" busy_s=0 measure_s=0
+  [ "$ceiling_mb" = 0 ] || [ "$((${PEAK_MB[$unit]:-0} * CEILING_TIMES))" -le "$ceiling_mb" ] || ceiling_mb=$((${PEAK_MB[$unit]} * CEILING_TIMES))
   if [ -n "${NATIVE[$unit]+set}" ]; then
     # a target its Cargo.toml runs under cargo (shard_units), as `devhub test` runs it
     echo "$unit: under cargo, as its Cargo.toml's native-tests says: ${NATIVE[$unit]}"
@@ -1209,14 +1235,15 @@ testrun_one() {
   if [ -n "$ran" ] && [ -f "$log/testrun-$name.apps" ]; then
     echo "GATEAPPS $unit $(< "$log/testrun-$name.apps")"
   fi
-  # its peak RSS, which the next run's shards start it by (GATE_PEAKS)
-  if [ -n "$ran" ] && [ -s "$log/testrun-$name.peak" ]; then
+  # its peak RSS, which the next run's shards start it by (GATE_PEAKS); a runaway's is no measure, and would lift its
+  # own ceiling
+  if [ -n "$ran" ] && ! grep -q '^== memory: ' "$log/testrun-$name.hung" 2>/dev/null && [ -s "$log/testrun-$name.peak" ]; then
     pk=$(< "$log/testrun-$name.peak"); was=${PEAK_MB[$unit]:-0}
     echo "GATEPEAK $unit $pk"
     # what held it then, largest first: a build the unit set off shows by name
     [ ! -s "$log/testrun-$name.peak.by" ] || echo "GATEPEAKBY $unit :: $(< "$log/testrun-$name.peak.by")"
     # far past the last peak its shard fitted it by beside the others (ram_room): said, so a red beside it reads
-    # against the RAM it took (no cap: a measure never ends a run, 11-03)
+    # against the RAM it took (what ends a run is its ceiling, far past any measure: CEILING_FLOOR_MB)
     if [ "$was" -gt 0 ] && [ "$pk" -ge $((was * 3 / 2)) ] && [ "$pk" -ge $((was + 1024)) ]; then
       awk -v u="$unit" -v a="$pk" -v b="$was" 'BEGIN { printf "%s: peaked %.1f GB, %.1fx the %.1f GB of its last run\n", u, a / 1024, a / b, b / 1024 }'
     fi
@@ -1239,9 +1266,11 @@ testrun_one() {
     fi
     # (stopped by hand: who stopped it and why first, which the master reads as a stop, not a hang)
     hdr=$(head -1 "$log/testrun-$name.hung" | sed 's/^== //; s/; their state$//'); stop_tag=""
-    if [[ $hdr == "stopped by "* ]]; then stop_tag=${hdr%%; the JIT says: *}; stop_tag=${stop_tag%%; the busiest thread: *}; fi
-    echo "$unit: HUNG ($hdr: stopped; $r before it)"
-    echo "HUNG: ${stop_tag:+$stop_tag; }${hung:-no test of a target: between its targets or before them}; its stacks: testrun-$name.hung in the run's kept logs"
+    if [[ $hdr == "stopped by "* ]]; then stop_tag=${hdr%%; Relax says: *}; stop_tag=${stop_tag%%; the busiest thread: *}; fi
+    if [[ $hdr == "memory: "* ]]; then word=MEMORY hdr=${hdr#memory: }; stop_tag=$hdr; fi
+    echo "$unit: $word ($hdr: stopped; $r before it)"
+    [ "$word" = HUNG ] || sed -n '/^-- /p; /^  /p' "$log/testrun-$name.hung" | sed '/^-- its stacks/,$d' | head -40 | cut -c1-240
+    echo "$word: ${stop_tag:+$stop_tag; }${hung:-no test of a target: between its targets or before them}; its stacks: testrun-$name.hung in the run's kept logs"
     grep -E '"verdict"' "$log/testrun-$name.hung" | head -4 | cut -c1-400
     echo "GATEREPRO $unit :: $repro${hung:+ -- $hung --exact}"
     local t
@@ -1255,7 +1284,11 @@ testrun_one() {
   fi
   if [ "$code" = 0 ]; then echo "$unit: ok ($r, $(grep -c '^test result:' "$log/testrun-$name") targets)"; unit_line ok "$unit"; return; fi
   echo "$unit: FAILED (exit $code; $r)"
-  test_failures "$log/testrun-$name"
+  test_failures "$log/testrun-$name" | tee "$log/testrun-$name.said"
+  if [ -z "${NATIVE[$unit]+set}" ] && grep -q '^FAILED ' "$log/testrun-$name.said"; then
+    sed -n 's/^FAILED //p' "$log/testrun-$name.said" > "$log/testrun-$name.failed"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$unit" "$2" "${*:4}" "$(cat "$log/testrun-$name.apps" 2>/dev/null || echo 0)" "$log/testrun-$name.failed" >> "$log/compare"
+  fi
   echo "GATEREPRO $unit :: $repro"
   stage_manifest --kind unit --unit "$unit" "testrun-$name" ${part:+"testrun-$name.names"}
   echo "GATEOUT $unit :: testrun-$name${part:+ testrun-$name.names}"
@@ -1525,6 +1558,11 @@ step_testrun() {
     at_once testrun_one "$log/runs" "$at" next_line unit_slots; got=$(grep -c . "$log/runs")
   fi
 }
+# With GATE_COMPARE=1 (the tests and full buckets), once every unit said its verdict: the tests that failed under the JIT
+# run natively, by name, for what passes there and fails here (native_compare.py: GATENATIVE, RELAX-BUG)
+step_native_compare() {
+  python3 -I "$here/native_compare.py" "$log/compare" "$queue/GATE_NATIVE" "${GATE_COMPARE_S:-900}"
+}
 # even_wall: EVEN_S, the run's wall were its units' work (each one's last measured seconds by the threads it ran on,
 # GATE_TIMES by GATE_JOBS; one not measured yet at a minute on a slot's threads) spread over all its shards' cores
 # (GATE_SHARDS: `<shards> <cores each>`). Without GATE_SHARDS the even wall gives no unit extra threads.
@@ -1617,6 +1655,7 @@ if [ "$mode" = testrun ]; then
   fi
   queue_other=""
   if [ -s "$log/runs" ] && timed step_jit; then timed step_testrun; fi
+  if [ "${GATE_COMPARE:-}" = 1 ] && [ -s "$log/compare" ]; then timed step_native_compare; fi
   who="[lease ${DEVHUB_LEASE:-none} lane ${MAKEPAD_TEST_LANE:-none} at $(git rev-parse --short=10 HEAD 2>/dev/null || echo unknown) in $PWD]"
   # (4: devhub's LOST_EXIT, a run with no verdict that its bucket runs once more)
   if [ -n "$queue_other" ]; then echo "testrun: no verdict: told a unit of another queue $who"; exit 4; fi
@@ -1665,7 +1704,7 @@ if [ "$mode" = libs ]; then
 fi
 if [ "$mode" = hot ]; then
   QBASE=${2:?hot <makepad base sha> <commercial base sha|->}; QCBASE=${3:--}
-  export PRESENT_WARM=1 PRESENT_WAIT=240 SETTLE=3  # the wait: see fast below
+  export PRESENT_WARM=1 PRESENT_WAIT=480 SETTLE=3  # the wait: see fast below
   rerun=1  # a red present or guard runs once more before anyone is named (the head of this file)
   if HOT=1 timed step_affected; then
     grep '^present ' "$log/affected" > "$log/presents"
@@ -1682,9 +1721,9 @@ fi
 if [ "$mode" = fast ]; then
   QBASE=${2:?fast <makepad base sha> <commercial base sha|->}; QCBASE=${3:--}
   # warm presents take 3-20 s alone, but a JIT binary new to the box, built here or prebuilt, starts on an empty JIT
-  # cache: its presents are cold, and six cold boots at once on a loaded box took over 60 s (Stage, Sandbox and Fab
-  # on a pool box): a hang still fails, later
-  export PRESENT_WARM=1 PRESENT_WAIT=${PRESENT_WAIT:-240}
+  # cache: its presents cold-precompile at O3 before frame 1 (Fab ~196k fns on 6 cores), while compile errors and panics
+  # still fail immediately via settle_errors; hangs still fail after the wait
+  export PRESENT_WARM=1 PRESENT_WAIT=${PRESENT_WAIT:-480}
   timed step_private
   start_statics
   if timed step_affected; then

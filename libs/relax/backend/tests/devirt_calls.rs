@@ -23,21 +23,21 @@ fn read(_ctx: usize, s: Sym, n: u32) -> RoRead {
 fn caller(off: i32) -> Func {
     let mut f = Func::new("caller".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
-    f.rets = vec![Cls::I];
+    f.set_params([p]);
+    f.set_rets([Cls::I]);
     let (a, w, x, y, s) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let b = f.block();
+    let call = f.ops.call(Callee::Indirect(p), [], [y]);
     let insts = vec![
         Inst::Addr(a, Sym { id: 1, off: 0 }),
         Inst::Load(Mem::Int(8, false), w, a, off),
-        Inst::Call(Callee::Indirect(w), vec![], vec![x]),
-        Inst::Call(Callee::Indirect(p), vec![], vec![y]),
+        f.ops.call(Callee::Indirect(w), [], [x]),
+        call,
         Inst::IBin(IOp::Add, I64, s, x, y),
     ];
-    let blk = &mut f.blocks[b as usize];
-    blk.pos = vec![0; insts.len()];
-    blk.insts = insts;
-    blk.term = Term::Ret(vec![s]);
+    let mut blk = f.blocks.at_mut(b as usize);
+    blk.set_insts(insts, 0);
+    blk.term = Term::Ret1(s);
     f.verify().unwrap();
     f
 }
@@ -46,9 +46,9 @@ fn caller(off: i32) -> Func {
 fn callees(options: &relax_session::Options, off: i32) -> Vec<Option<u32>> {
     let mut f = caller(off);
     simplify(options, &mut f, Some(RoReader::new(read, 0)), true, true);
-    f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-        Inst::Call(Callee::Fn(id), ..) => Some(Some(*id)),
-        Inst::Call(Callee::Indirect(_), ..) => Some(None),
+    f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| match i {
+        _ if let Some(CallRef { callee: Callee::Fn(id), .. }) = f.ops.as_call(i) => Some(Some(id)),
+        _ if let Some(CallRef { callee: Callee::Indirect(_), .. }) = f.ops.as_call(i) => Some(None),
         _ => None,
     }).collect()
 }

@@ -1,3 +1,4 @@
+use crate::mir::transform::fixtures::{assign_kind, call_to, drop_to, konst};
 use super::borrow_set::{BorrowData, BorrowSet, LocalsStateAtExit, TwoPhaseActivation};
 use super::def_use::{categorize, DefUse};
 use super::path_utils::{borrow_of_local_data, each_borrow_involving_path, is_active};
@@ -51,14 +52,14 @@ fn body(types: &[TyId], basic_blocks: Vec<BasicBlockData>) -> Body {
         arg_count: 0,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
+        coroutine: None, arena: crate::mir::place_table::fixture::arena(),
     }
 }
 fn empty_body(types: &[TyId]) -> Body {
     body(types, vec![block(vec![], TerminatorKind::Return)])
 }
 fn borrow(dest: u32, source: Place, kind: BorrowKind) -> StatementKind {
-    StatementKind::Assign(local(dest), Rvalue::Ref(Region(7), kind, source))
+    assign_kind(local(dest), Rvalue::Ref(Region(7), kind, source))
 }
 fn gather(tcx: &Tcx, b: &mut Body, invalidated: bool) -> BorrowSet {
     let session = std::sync::Arc::new(crate::Session::default());
@@ -143,7 +144,7 @@ fn two_phase_preorder_activation_and_nonuses() {
         &[tcx.tys.unit, t, r, r],
         vec![
             block(vec![], TerminatorKind::Goto { target: BasicBlock(2) }),
-            block(vec![StatementKind::Assign(local(3), Rvalue::Use(Operand::Move(local(2))))], TerminatorKind::Return),
+            block(vec![assign_kind(local(3), Rvalue::Use(Operand::Move(local(2))))], TerminatorKind::Return),
             block(
                 vec![borrow(2, local(1), TWO_PHASE), StatementKind::StorageLive(Local(2)), StatementKind::StorageDead(Local(2))],
                 TerminatorKind::Goto { target: BasicBlock(1) },
@@ -167,20 +168,7 @@ fn two_phase_call_activates_multiple_borrows() {
         &[tcx.tys.unit, t, t, r, r],
         vec![block(
             vec![borrow(3, local(1), TWO_PHASE), borrow(4, local(2), TWO_PHASE)],
-            TerminatorKind::Call {
-                func: Operand::Constant(Box::new(ConstOperand {
-                    span: Span::default(),
-                    user_ty: None,
-                    const_: Const::Val(ConstValue::ZeroSized, tcx.tys.intern(TyKind::FnDef(DefId(0), tcx.tys.mk_list(&[]), RegionArgsId::EMPTY))),
-                })),
-                args: vec![Operand::Move(local(3)), Operand::Move(local(4))],
-                destination: local(0),
-                target: None,
-                unwind: UnwindAction::Continue,
-                call_source: CallSource::Normal,
-                fn_span: Span::default(),
-                arg_spans: vec![],
-            },
+            call_to(konst(Const::Val(ConstValue::ZeroSized, tcx.tys.intern(TyKind::FnDef(DefId(0), tcx.tys.mk_list(&[]), RegionArgsId::EMPTY)))), vec![Operand::Move(local(3)), Operand::Move(local(4))], local(0), None, UnwindAction::Continue, CallSource::Normal, Span::default(), vec![]),
         )],
     );
     let set = gather(&tcx, &mut b, true);
@@ -253,7 +241,7 @@ fn immutable_exit_state_storage_dead_move_and_promoted_isolation() {
                 borrow(5, local(2), BorrowKind::Shared),
                 borrow(5, local(3), BorrowKind::Shared),
                 StatementKind::StorageDead(Local(2)),
-                StatementKind::Assign(local(4), Rvalue::Use(Operand::Move(local(3)))),
+                assign_kind(local(4), Rvalue::Use(Operand::Move(local(3)))),
             ],
             TerminatorKind::Return,
         )],
@@ -370,7 +358,7 @@ fn fake_borrow_and_artificial_fields() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let b = empty_body(&[tcx.tys.unit, tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(4)))]);
-    let p = place(1, vec![PlaceElem::ConstantIndex { offset: 1, min_length: 4, from_end: false }]);
+    let p = place(1, vec![PlaceElem::constant_index(1, 4, false)]);
     for field in [ArtificialField::ArrayLength, ArtificialField::FakeBorrow] {
         assert!(!depth(&tcx, &b, &p, &local(1), AccessDepth::Shallow(Some(field))));
         assert!(depth(&tcx, &b, &local(1), &local(1), AccessDepth::Shallow(Some(field))));
@@ -393,10 +381,10 @@ fn fake_borrow_and_artificial_fields() {
 }
 
 fn index(offset: u64, min_length: u64, from_end: bool) -> PlaceElem {
-    PlaceElem::ConstantIndex { offset, min_length, from_end }
+    PlaceElem::constant_index(offset, min_length, from_end)
 }
 fn slice(from: u64, to: u64, from_end: bool) -> PlaceElem {
-    PlaceElem::Subslice { from, to, from_end }
+    PlaceElem::subslice(from, to, from_end)
 }
 
 #[test]
@@ -469,7 +457,7 @@ fn prefixes_skip_indices_casts_and_downcasts_stop_at_deref() {
         ],
     );
     let field = place(1, vec![PlaceElem::Field(FieldIdx(0), t)]);
-    let projs = crate::mir::place_table::fixture::projs();
+    let projs = crate::mir::place_table::fixture::arena().projs;
     let all: Vec<_> = prefixes(&projs, p, PrefixSet::All).collect();
     assert_eq!(all.iter().map(|p| projs.len(p.proj)).collect::<Vec<_>>(), vec![8, 2, 1, 0]);
     assert!(all.iter().all(|p| p.local == Local(1)));
@@ -556,15 +544,15 @@ fn def_use_through_mir_visitor() {
             block(
                 vec![
                     StatementKind::StorageLive(Local(2)),
-                    StatementKind::Assign(local(2), Rvalue::Use(Operand::Copy(local(1)))),
+                    assign_kind(local(2), Rvalue::Use(Operand::Copy(local(1)))),
                     StatementKind::PlaceMention(local(1)),
                     StatementKind::AscribeUserType(
                         local(1),
-                        UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] },
+                        crate::mir::place_table::fixture::with(|a| a.alloc(UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] })),
                         Variance::Invariant,
                     ),
                 ],
-                TerminatorKind::Drop { place: local(2), target: BasicBlock(1), unwind: UnwindAction::Continue, replace: false },
+                drop_to(local(2), BasicBlock(1), UnwindAction::Continue, false),
             ),
             block(vec![], TerminatorKind::Return),
         ],
@@ -576,7 +564,7 @@ fn def_use_through_mir_visitor() {
         }
     }
     let mut uses = Uses(Vec::new());
-    uses.visit_basic_block_data(&b.projs, BasicBlock(0), &b.basic_blocks[0]);
+    uses.visit_basic_block_data(&b.arena, BasicBlock(0), &b.basic_blocks[0]);
     assert_eq!(
         uses.0,
         vec![
@@ -617,7 +605,7 @@ fn two_phase_destination_must_be_a_local() {
     let mut b = body(
         &[tcx.tys.unit, t, tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[r])))],
         vec![block(
-            vec![StatementKind::Assign(place(2, vec![PlaceElem::Field(FieldIdx(0), r)]), Rvalue::Ref(Region(7), TWO_PHASE, local(1)))],
+            vec![assign_kind(place(2, vec![PlaceElem::Field(FieldIdx(0), r)]), Rvalue::Ref(Region(7), TWO_PHASE, local(1)))],
             TerminatorKind::Return,
         )],
     );
@@ -647,12 +635,7 @@ fn preorder_visits_loop_once_and_includes_unwind() {
         vec![
             block(
                 vec![borrow(2, local(1), MUT)],
-                TerminatorKind::Drop {
-                    place: local(1),
-                    target: BasicBlock(0),
-                    unwind: UnwindAction::Cleanup(BasicBlock(1)),
-                    replace: false,
-                },
+                drop_to(local(1), BasicBlock(0), UnwindAction::Cleanup(BasicBlock(1)), false),
             ),
             block(vec![borrow(2, local(1), BorrowKind::Shared)], TerminatorKind::UnwindResume),
         ],

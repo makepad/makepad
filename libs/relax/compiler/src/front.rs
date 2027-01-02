@@ -328,9 +328,25 @@ static PRECOMPILE_FILES: relax_session::sync::Mutex<Vec<crate::pack::Bytes>> = r
 /// Keep the installer's immutable arrays pageable. No path is reopened after
 /// parsing, even if a diagnostic needs expansion text after a concurrent edit.
 pub(crate) fn spill_precompile_files(prog: &mut crate::program::Program, dir: &std::path::Path) -> std::io::Result<()> {
-    let per = prog.files.len().div_ceil(crate::cache::pass_threads(prog.files.len())).max(1);
+    // A few generated sources are as long as hundreds of others: share out their bytes, not the files.
+    let size = |pf: &std::sync::Arc<ParsedFile>| if spills(pf) && std::sync::Arc::strong_count(pf) == 1 { pf.src.len() + 4 * pf.toks.words().len() } else { 0 };
+    let per = prog.files.iter().map(size).sum::<usize>().div_ceil(crate::cache::pass_threads(prog.files.len())).max(1);
     let result = crate::pool::scope(|scope| {
-        let jobs: Vec<_> = prog.files.chunks_mut(per).map(|chunk| scope.spawn(move || spill_files(chunk, dir))).collect();
+        // Precompile has joined its parse workers and keeps no live test world.
+        // Retire alongside the spill, joined before the loader starts run-trim.
+        // A busy world stays for the loader's normal flush and free.
+        if crate::cache::PoolBackendMode::selected() == crate::cache::PoolBackendMode::PoolV2 && crate::pmhost::world_alive() {
+            scope.spawn(crate::pmhost::free_world);
+        }
+        let mut jobs = Vec::new();
+        let mut rest = &mut prog.files[..];
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest.iter().take_while(|pf| { let more = bytes < per; bytes += size(pf); more }).count();
+            let (chunk, after) = rest.split_at_mut(n);
+            rest = after;
+            jobs.push(scope.spawn(move || spill_files(chunk, dir)));
+        }
         let mut result = Ok(());
         for job in jobs {
             result = result.and(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
@@ -345,23 +361,27 @@ pub(crate) fn spill_precompile_files(prog: &mut crate::program::Program, dir: &s
     result
 }
 
+fn spills(pf: &ParsedFile) -> bool { !pf.src.is_mapped() && !pf.toks.is_mapped() }
+
 fn spill_files(chunk: &mut [std::sync::Arc<ParsedFile>], dir: &std::path::Path) -> std::io::Result<()> {
     use crate::ast::*;
     let mut files: Vec<_> = chunk.iter_mut().filter_map(std::sync::Arc::get_mut)
-        .filter(|pf| !pf.src.is_mapped() && !pf.toks.is_mapped()).map(|pf| (pf, 0..0)).collect();
+        .filter(|pf| spills(pf)).map(|pf| (pf, 0..0)).collect();
     if files.is_empty() { return Ok(()); }
     let mut end = 0;
     let backing = crate::pack::Scratch::default().append(dir, |out| {
+        // (a parse is many short arrays, and each write that outgrows the buffer is a system call)
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
         for (pf, range) in &mut files {
             let mut w = Writer::default();
             w.add(S_SRC, &pf.src);
             w.add(S_TOKS, pf.toks.words());
             write_ast(&mut w, &pf.ast);
-            w.write_to(out)?;
+            w.write_to(&mut out)?;
             *range = end..end + w.len();
             end = range.end;
         }
-        Ok(())
+        std::io::Write::flush(&mut out)
     })?;
     // SAFETY: Scratch owns an immutable, unlinked file. Pin the mapping
     // through run_end, which resets it only after every reader has retired.

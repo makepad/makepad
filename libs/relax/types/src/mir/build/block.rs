@@ -2,7 +2,7 @@
 use super::builder::{BlockFrame, Builder, ForGuard};
 use super::cfg::{BlockAnd, BlockAndExtension};
 use super::matches::{DeclareLetBindings, ScheduleDrops};
-use super::thir::{BlockId, ExprId, PatKind, Stmt, StmtId, StmtKind};
+use super::thir::{BlockId, ExprId, LetStmt, PatKind, StmtId, StmtKind};
 use super::{BuildResult, UnsupportedReason};
 use crate::mir::{BasicBlock, BlockTailInfo, Place, SourceInfo, Span, TerminatorKind};
 use crate::region_scope::ScopeId;
@@ -13,7 +13,7 @@ impl Builder<'_> {
         let thir = self.thir;
         let b = &thir.thir[ast_block];
         let (region_scope, span, targeted_by_break, expr) = (b.region_scope, b.span, b.targeted_by_break, b.expr);
-        let stmts = &b.stmts;
+        let stmts = thir.thir.list(b.stmts);
         self.in_scope((region_scope, source_info), move |this| {
             if targeted_by_break {
                 this.in_breakable_scope(None, destination.clone(), span, |this| Ok(Some(this.ast_block_stmts(destination, block, span, stmts, expr, region_scope)?)))
@@ -54,46 +54,49 @@ impl Builder<'_> {
         let mut last_remainder_scope = region_scope;
 
         let source_info = self.source_info(span);
-        for stmt in stmts {
-            let Stmt { kind } = &thir.thir[*stmt];
-            match kind {
+        for &stmt in stmts {
+            let row = match thir.thir[stmt].kind {
                 StmtKind::Expr { scope, expr } => {
                     self.block_context.push(BlockFrame::Statement { ignores_expr_result: true });
-                    let si = (*scope, source_info);
-                    let (scope, expr) = (*scope, *expr);
-                    block = self.in_scope(si, |this| this.stmt_expr(block, expr, Some(scope)))?.into_block();
+                    block = self.in_scope((scope, source_info), |this| this.stmt_expr(block, expr, Some(scope)))?.into_block();
+                    let popped = self.block_context.pop();
+                    debug_assert!(matches!(popped, Some(BlockFrame::Statement { .. })));
+                    continue;
                 }
-                StmtKind::Let { remainder_scope, init_scope, pattern, initializer: Some(initializer), else_block: Some(else_block), .. } => {
+                StmtKind::Let(row) => thir.thir[row],
+            };
+            match row {
+                LetStmt { remainder_scope, init_scope, pattern, initializer: Some(initializer), else_block: Some(else_block), .. } => {
                     // When lowering the statement `let <pat> = <expr> else { <else> };`, the `<else>` block is nested
                     // in the parent scope enclosing this statement. That scope is usually either the enclosing block
                     // scope, or the remainder scope of the last statement.
                     //
                     // We also introduce the (hidden) scope for the else block's pattern bindings. For let-else, the
                     // parent of `else` is the remainder scope of the *previous* statement.
-                    let ignores_expr_result = matches!(pattern.kind, PatKind::Wild);
+                    let ignores_expr_result = matches!(thir.thir[pattern].kind, PatKind::Wild);
                     self.block_context.push(BlockFrame::Statement { ignores_expr_result });
 
                     // Lower the `else` block first because its parent scope is actually enclosing the rest of the `let`
                     // statement.
-                    let else_block_span = thir.thir[*else_block].span;
+                    let else_block_span = thir.thir[else_block].span;
                     let never = self.root.cx.tcx.tys.never;
                     let dummy_place = self.temp(never, else_block_span);
                     let failure_entry = self.cfg.start_new_block();
                     let si = self.source_info(else_block_span);
-                    let failure_block = self.ast_block(dummy_place, failure_entry, *else_block, si)?.into_block();
+                    let failure_block = self.ast_block(dummy_place, failure_entry, else_block, si)?.into_block();
                     let si = self.source_info(else_block_span);
                     self.cfg.terminate(failure_block, si, TerminatorKind::Unreachable);
 
                     // Declare the bindings, which may create a source scope.
-                    let remainder_span = self.region_scope_span(*remainder_scope);
-                    self.push_scope((*remainder_scope, source_info));
+                    let remainder_span = self.region_scope_span(remainder_scope);
+                    self.push_scope((remainder_scope, source_info));
                     let_scope_stack.push(remainder_scope);
 
                     let visibility_scope = Some(self.new_source_scope(remainder_span, None));
 
-                    let initializer_span = thir.thir[*initializer].span;
-                    let scope = (*init_scope, source_info);
-                    let (pattern, initializer, destination2) = (&**pattern, *initializer, destination.clone());
+                    let initializer_span = thir.thir[initializer].span;
+                    let scope = (init_scope, source_info);
+                    let destination2 = destination.clone();
                     let failure_and_block = self.in_scope(scope, |this| {
                         this.declare_bindings(visibility_scope, remainder_span, pattern, None, Some((Some(&destination2), initializer_span)))?;
                         let (matching, failure) = this.in_if_then_scope(last_remainder_scope, else_block_span, |this| {
@@ -107,34 +110,33 @@ impl Builder<'_> {
                     if let Some(source_scope) = visibility_scope {
                         self.source_scope = source_scope;
                     }
-                    last_remainder_scope = *remainder_scope;
+                    last_remainder_scope = remainder_scope;
                 }
-                StmtKind::Let { init_scope, initializer: None, else_block: Some(_), .. } => {
-                    return Err(self.error(self.region_scope_span(*init_scope), UnsupportedReason::Internal("initializer is missing, but else block is present in this let binding")));
+                LetStmt { init_scope, initializer: None, else_block: Some(_), .. } => {
+                    return Err(self.error(self.region_scope_span(init_scope), UnsupportedReason::Internal("initializer is missing, but else block is present in this let binding")));
                 }
-                StmtKind::Let { remainder_scope, init_scope, pattern, initializer, else_block: None, super_, .. } => {
+                LetStmt { remainder_scope, init_scope, pattern, initializer, else_block: None, super_, .. } => {
                     // Enter the remainder scope, i.e., the bindings' destruction scope.
-                    let ignores_expr_result = matches!(pattern.kind, PatKind::Wild);
+                    let ignores_expr_result = matches!(thir.thir[pattern].kind, PatKind::Wild);
                     self.block_context.push(BlockFrame::Statement { ignores_expr_result });
 
                     // Enter the remainder scope, i.e., the bindings' destruction scope.
-                    self.push_scope((*remainder_scope, source_info));
+                    self.push_scope((remainder_scope, source_info));
                     let_scope_stack.push(remainder_scope);
 
                     // Declare the bindings, which may create a source scope.
-                    let remainder_span = self.region_scope_span(*remainder_scope);
+                    let remainder_span = self.region_scope_span(remainder_scope);
 
                     let visibility_scope = Some(self.new_source_scope(remainder_span, None));
 
                     // Evaluate the initializer, if present.
-                    let pattern = &**pattern;
-                    if let Some(init) = *initializer {
+                    if let Some(init) = initializer {
                         let initializer_span = thir.thir[init].span;
-                        let scope = (*init_scope, source_info);
+                        let scope = (init_scope, source_info);
 
                         block = self
                             .in_scope(scope, |this| {
-                                this.desugaring_let = *super_;
+                                this.desugaring_let = super_;
                                 let declared = this.declare_bindings(visibility_scope, remainder_span, pattern, None, Some((None, initializer_span)));
                                 this.desugaring_let = false;
                                 declared?;
@@ -142,7 +144,7 @@ impl Builder<'_> {
                             })?
                             .into_block();
                     } else {
-                        let scope = (*init_scope, source_info);
+                        let scope = (init_scope, source_info);
                         let _: BlockAnd<()> = self.in_scope(scope, |this| {
                             this.declare_bindings(visibility_scope, remainder_span, pattern, None, None)?;
                             Ok(block.unit())
@@ -158,7 +160,7 @@ impl Builder<'_> {
                     if let Some(source_scope) = visibility_scope {
                         self.source_scope = source_scope;
                     }
-                    last_remainder_scope = *remainder_scope;
+                    last_remainder_scope = remainder_scope;
                 }
             }
 
@@ -191,7 +193,7 @@ impl Builder<'_> {
         }
         // Finally, we pop all the let scopes before exiting out from the scope of block itself.
         for scope in let_scope_stack.into_iter().rev() {
-            block = self.pop_scope((*scope, source_info), block)?.into_block();
+            block = self.pop_scope((scope, source_info), block)?.into_block();
         }
         // Restore the original source scope.
         self.source_scope = outer_source_scope;

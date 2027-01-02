@@ -1,8 +1,10 @@
+use crate::mir::transform::fixtures::{assert_to, assign_kind, call_to, drop_to, fake_read, konst, switch_to, yield_to};
 use super::visit::{MutVisitor, NonMutatingUseContext as R, PlaceContext, Visitor};
 use super::*;
 use crate::program::Program;
 use crate::tcx::Tcx;
-use crate::types::TyKind;
+use super::place_table::fixture;
+use crate::types::{List, TyKind};
 
 fn local(i: u32) -> Place {
     Place::local(Local(i))
@@ -11,10 +13,10 @@ fn copy(i: u32) -> Operand {
     Operand::Copy(local(i))
 }
 fn val(ty: TyId, value: ConstValue) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(value, ty) }))
+    konst(Const::Val(value, ty))
 }
 fn integer(ty: TyId) -> Operand {
-    val(ty, ConstValue::Scalar(Scalar::Int { bits: 1, size: 4 }))
+    val(ty, ConstValue::Scalar(Scalar::int(1, 4)))
 }
 fn stmt(kind: StatementKind) -> Statement {
     Statement { source_info: SourceInfo::default(), kind }
@@ -52,31 +54,22 @@ fn body(tcx: &Tcx) -> Body {
         arg_count: 1,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
+        coroutine: None, arena: fixture::arena(),
     }
 }
 fn term(body: &mut Body, kind: TerminatorKind) {
     body.basic_blocks[0].terminator.as_mut().unwrap().kind = kind;
 }
 fn good(body: &Body, tcx: &Tcx) {
-    assert_eq!(validate::validate(body, tcx), Vec::new());
+    assert_eq!(validate::validate(&fixture::refreshed(body), tcx), Vec::new());
 }
 fn bad(body: &Body, tcx: &Tcx, expected: &str) {
-    let errors = validate::validate(body, tcx);
+    let errors = validate::validate(&fixture::refreshed(body), tcx);
     assert!(errors.iter().any(|e| e.message.contains(expected)), "expected {expected}, got {errors:?}");
 }
 fn call(tcx: &Tcx, unwind: UnwindAction) -> TerminatorKind {
     let ty = tcx.tys.intern(TyKind::FnDef(DefId(0), crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
-    TerminatorKind::Call {
-        func: val(ty, ConstValue::ZeroSized),
-        args: vec![copy(1)],
-        destination: local(0),
-        target: Some(BasicBlock(1)),
-        unwind,
-        call_source: CallSource::Normal,
-        fn_span: Span::default(),
-        arg_spans: vec![Span::default()],
-    }
+    call_to(val(ty, ConstValue::ZeroSized), vec![copy(1)], local(0), Some(BasicBlock(1)), unwind, CallSource::Normal, Span::default(), vec![Span::default()])
 }
 fn cleanup_body(tcx: &Tcx) -> Body {
     let mut b = body(tcx);
@@ -93,7 +86,7 @@ fn cfg_cleanup_call_and_drop() {
     let mut b = cleanup_body(&tcx);
     good(&b, &tcx);
     b.basic_blocks[1].terminator.as_mut().unwrap().kind =
-        TerminatorKind::Drop { place: local(2), target: BasicBlock(3), unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: true };
+        drop_to(local(2), BasicBlock(3), UnwindAction::Cleanup(BasicBlock(2)), true);
     b.basic_blocks.push(block(TerminatorKind::Return, false));
     good(&b, &tcx);
     for phase in [RuntimePhase::Initial, RuntimePhase::PostCleanup, RuntimePhase::Optimized] {
@@ -140,12 +133,12 @@ fn cleanup_unwind_actions() {
         UnwindAction::Terminate(UnwindTerminateReason::Abi),
     ] {
         b.basic_blocks[2].terminator.as_mut().unwrap().kind =
-            TerminatorKind::Drop { place: local(2), target: BasicBlock(2), unwind, replace: false };
+            drop_to(local(2), BasicBlock(2), unwind, false);
         good(&b, &tcx);
     }
     for (unwind, message) in [(UnwindAction::Continue, "unwind continue"), (UnwindAction::Cleanup(BasicBlock(2)), "cleanup invariants")] {
         b.basic_blocks[2].terminator.as_mut().unwrap().kind =
-            TerminatorKind::Drop { place: local(2), target: BasicBlock(2), unwind, replace: false };
+            drop_to(local(2), BasicBlock(2), unwind, false);
         bad(&b, &tcx, message);
     }
     let mut b = cleanup_body(&tcx);
@@ -175,18 +168,16 @@ fn cleanup_terminal_rules() {
 fn match_switch_unique_values_and_edges() {
     let tcx = Tcx::new();
     let mut b = body(&tcx);
-    let mut targets = SwitchTargets { values: vec![0, 1], targets: vec![BasicBlock(1), BasicBlock(1)], otherwise: BasicBlock(1) };
-    term(&mut b, TerminatorKind::SwitchInt { discr: copy(1), targets: targets.clone() });
+    let switch = |values: &[u128]| switch_to(copy(1), values.iter().copied(), [BasicBlock(1); 2], BasicBlock(1));
+    term(&mut b, switch(&[0, 1]));
     good(&b, &tcx);
-    targets.values[1] = 0;
-    term(&mut b, TerminatorKind::SwitchInt { discr: copy(1), targets: targets.clone() });
+    term(&mut b, switch(&[0, 0]));
     bad(&b, &tcx, "duplicate switch");
-    targets.values.pop();
-    term(&mut b, TerminatorKind::SwitchInt { discr: copy(1), targets });
+    term(&mut b, switch(&[0]));
     bad(&b, &tcx, "count mismatch");
     term(
         &mut b,
-        TerminatorKind::SwitchInt { discr: copy(1), targets: SwitchTargets { values: vec![], targets: vec![], otherwise: BasicBlock(4) } },
+        switch_to(copy(1), vec![], vec![], BasicBlock(4)),
     );
     bad(&b, &tcx, "target block");
 }
@@ -197,13 +188,13 @@ fn local_range_in_operands_and_projection_indices() {
     let mut b = body(&tcx);
     *b.local_decls.ty_mut(Local(1)) = tcx.tys.usize_;
     *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
-    let p = b.projs.project_place(local(2), PlaceElem::Index(Local(1)));
+    let p = fixture::project(local(2), PlaceElem::Index(Local(1)));
     b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p)));
     good(&b, &tcx);
-    let p = b.projs.project_place(local(2), PlaceElem::Index(Local(10)));
+    let p = fixture::project(local(2), PlaceElem::Index(Local(10)));
     b.basic_blocks[0].statements[0] = stmt(StatementKind::PlaceMention(p));
     bad(&b, &tcx, "local is out of range");
-    b.basic_blocks[0].statements[0] = stmt(StatementKind::Assign(local(2), Rvalue::Use(copy(10))));
+    b.basic_blocks[0].statements[0] = stmt(assign_kind(local(2), Rvalue::Use(copy(10))));
     bad(&b, &tcx, "local is out of range");
 }
 
@@ -231,10 +222,10 @@ fn storage_live_dead_only_non_arguments() {
 fn analysis_statements_rejected_in_all_runtime_phases() {
     let tcx = Tcx::new();
     for kind in [
-        StatementKind::FakeRead(FakeReadCause::ForMatchGuard, local(1)),
+        fake_read(FakeReadCause::ForMatchGuard, local(1)),
         StatementKind::AscribeUserType(
             local(1),
-            UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] },
+            fixture::with(|a| a.alloc(UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] })),
             Variance::Covariant,
         ),
     ] {
@@ -258,10 +249,10 @@ fn place_mention_validated_in_all_runtime_phases() {
         b.phase = MirPhase::Runtime(phase);
         *b.local_decls.ty_mut(Local(1)) = tcx.tys.usize_;
         *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Array(tcx.tys.i32_, tcx.tys.const_usize(4)));
-        let p = b.projs.project_place(local(2), PlaceElem::Index(Local(1)));
+        let p = fixture::project(local(2), PlaceElem::Index(Local(1)));
         b.basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(p)));
         good(&b, &tcx);
-        let p = b.projs.project_place(local(2), PlaceElem::Index(Local(10)));
+        let p = fixture::project(local(2), PlaceElem::Index(Local(10)));
         b.basic_blocks[0].statements[0] = stmt(StatementKind::PlaceMention(p));
         bad(&b, &tcx, "local is out of range");
     }
@@ -297,7 +288,7 @@ fn two_phase_and_fake_borrows() {
     ] {
         *b.local_decls.ty_mut(Local(2)) = tcx.tys.intern(TyKind::Ref(matches!(kind, BorrowKind::Mut { .. }), tcx.tys.i32_, crate::types::RegionId::ERASED));
         b.phase = MirPhase::Built;
-        b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Ref(Region(0), kind, local(1))))];
+        b.basic_blocks[0].statements = vec![stmt(assign_kind(local(2), Rvalue::Ref(Region(0), kind, local(1))))];
         good(&b, &tcx);
         b.phase = MirPhase::Runtime(RuntimePhase::Initial);
         if matches!(kind, BorrowKind::Fake(_)) {
@@ -312,7 +303,7 @@ fn two_phase_and_fake_borrows() {
 fn yield_and_coroutine_drop_phase_rules() {
     let tcx = Tcx::new();
     for kind in [
-        TerminatorKind::Yield { value: copy(1), resume: BasicBlock(1), resume_arg: local(2), drop: Some(BasicBlock(1)) },
+        yield_to(copy(1), BasicBlock(1), local(2), Some(BasicBlock(1))),
         TerminatorKind::CoroutineDrop,
     ] {
         let mut b = body(&tcx);
@@ -334,18 +325,18 @@ fn primitive_assignment_types() {
     for ty in [tcx.tys.i32_, tcx.tys.bool_, tcx.tys.char_, tcx.tys.f64_] {
         *b.local_decls.ty_mut(Local(2)) = ty;
         *b.local_decls.ty_mut(Local(1)) = ty;
-        b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Use(copy(1))))];
+        b.basic_blocks[0].statements = vec![stmt(assign_kind(local(2), Rvalue::Use(copy(1))))];
         good(&b, &tcx);
         *b.local_decls.ty_mut(Local(2)) = if ty == tcx.tys.i32_ { tcx.tys.bool_ } else { tcx.tys.i32_ };
         bad(&b, &tcx, "incompatible primitive");
     }
     *b.local_decls.ty_mut(Local(1)) = tcx.tys.i32_;
     *b.local_decls.ty_mut(Local(2)) = tcx.tys.bool_;
-    b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::BinaryOp(BinOp::Eq, Box::new((copy(1), copy(1))))))];
+    b.basic_blocks[0].statements = vec![stmt(assign_kind(local(2), Rvalue::BinaryOp(BinOp::Eq, (copy(1), copy(1)))))];
     good(&b, &tcx);
     *b.local_decls.ty_mut(Local(2)) = tcx.tys.i32_;
     bad(&b, &tcx, "incompatible primitive");
-    b.basic_blocks[0].statements = vec![stmt(StatementKind::Assign(local(2), Rvalue::Cast(CastKind::IntToInt, copy(1), tcx.tys.i32_)))];
+    b.basic_blocks[0].statements = vec![stmt(assign_kind(local(2), Rvalue::Cast(CastKind::IntToInt, copy(1), tcx.tys.i32_)))];
     good(&b, &tcx);
 }
 
@@ -363,7 +354,7 @@ fn constants_and_allocation_provenance() {
     let slice_ref = tcx.tys.intern(TyKind::Ref(false, slice, crate::types::RegionId::ERASED));
     let wide = tcx.tys.prim(crate::program::Prim::U128);
     let values = [
-        (ConstValue::Scalar(Scalar::Int { bits: u128::MAX, size: 16 }), wide),
+        (ConstValue::Scalar(Scalar::int(u128::MAX, 16)), wide),
         (ConstValue::Scalar(Scalar::Ptr { provenance: CtfeProvenance::new(id), offset: 8 }), ptr),
         (ConstValue::ZeroSized, tcx.tys.unit),
         (ConstValue::Slice { alloc: id, meta: 16 }, slice_ref),
@@ -376,10 +367,10 @@ fn constants_and_allocation_provenance() {
         let mut decl = b.local_decls.clone_decl(Local(2));
         decl.ty = ty;
         b.local_decls.push(decl);
-        b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(Place::local(target), Rvalue::Use(val(ty, value)))));
+        b.basic_blocks[0].statements.push(stmt(assign_kind(Place::local(target), Rvalue::Use(val(ty, value)))));
     }
     good(&b, &tcx);
-    let dump = pretty::print_body(&Program::new(sess), &tcx, "constants", &b);
+    let dump = pretty::print_body(&Program::new(sess), &tcx, "constants", &fixture::refreshed(&b));
     for text in ["0xffffffffffffffffffffffffffffffff:16B", "alloc0+8", "zst", "slice(alloc0, 16)", "indirect(alloc0+4)"] {
         assert!(dump.contains(text), "{dump}");
     }
@@ -395,20 +386,20 @@ fn promoted_body_has_independent_indices() {
     promoted.arg_count = 0;
     promoted.local_decls.truncate(1);
     b.promoted.push(promoted);
-    b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(
+    b.basic_blocks[0].statements.push(stmt(assign_kind(
         local(2),
-        Rvalue::Use(Operand::Constant(Box::new(ConstOperand {
+        Rvalue::Use(fixture::with(|a| a.constant(ConstOperand {
             span: Span::default(),
             user_ty: Some(UserTypeAnnotationIndex(0)),
-            const_: Const::Unevaluated { def: DefId(0), args: vec![crate::consts::GenericArg::Type(tcx.tys.i32_)], promoted: Some(PromotedId(0)), ty: tcx.tys.i32_ },
+            const_: Const::Unevaluated { def: DefId(0), args: tcx.tys.mk_list(&[crate::consts::GenericArg::Type(tcx.tys.i32_)]), promoted: Some(PromotedId(0)), ty: tcx.tys.i32_ },
         }))),
     )));
     good(&b, &tcx);
-    let dump = pretty::print_body(&Program::new(sess), &tcx, "promotions", &b);
+    let dump = pretty::print_body(&Program::new(sess), &tcx, "promotions", &fixture::refreshed(&b));
     assert!(dump.contains("const def#0::<i32>::promoted[0]"));
     assert!(dump.contains("fn promotions::promoted[0]() -> i32"));
     b.promoted[0].basic_blocks[0].statements.push(stmt(StatementKind::PlaceMention(local(1))));
-    let errors = validate::validate(&b, &tcx);
+    let errors = validate::validate(&fixture::refreshed(&b), &tcx);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].promoted, vec![PromotedId(0)]);
     assert_eq!(errors[0].bb, Some(BasicBlock(0)));
@@ -466,12 +457,19 @@ fn body_metadata_rules() {
 #[test]
 fn call_spans_and_unsupported_asm() {
     let tcx = Tcx::new();
-    let mut b = cleanup_body(&tcx);
+    let b = cleanup_body(&tcx);
     good(&b, &tcx);
-    if let TerminatorKind::Call { arg_spans, .. } = &mut b.basic_blocks[0].terminator.as_mut().unwrap().kind {
-        arg_spans.push(Span::default());
-    }
+    let TerminatorKind::Call(id) = b.basic_blocks[0].terminator.as_ref().unwrap().kind else { unreachable!() };
+    fixture::with(|a| a[id].arg_spans = a.spans([Span::default(); 2]));
     bad(&b, &tcx, "argument span count");
+    let mut b = cleanup_body(&tcx);
+    let TerminatorKind::Call(id) = b.basic_blocks[0].terminator.as_ref().unwrap().kind else { unreachable!() };
+    let second = call(&tcx, UnwindAction::Cleanup(BasicBlock(2)));
+    b.basic_blocks[1].terminator.as_mut().unwrap().kind = second;
+    good(&b, &tcx);
+    let TerminatorKind::Call(second) = second else { unreachable!() };
+    fixture::with(|a| a[second].arg_spans = a[id].arg_spans);
+    bad(&b, &tcx, "MIR run has two owners");
     term(&mut b, TerminatorKind::InlineAsm(InlineAsmUnsupported));
     bad(&b, &tcx, "assembly is unsupported");
 }
@@ -486,13 +484,13 @@ fn printer_golden() {
     b.user_type_annotations.clear();
     b.basic_blocks[0].statements = vec![
         stmt(StatementKind::StorageLive(Local(2))),
-        stmt(StatementKind::Assign(local(2), Rvalue::BinaryOp(BinOp::Add, Box::new((copy(1), integer(tcx.tys.i32_)))))),
-        stmt(StatementKind::Assign(local(0), Rvalue::Use(Operand::Move(local(2))))),
+        stmt(assign_kind(local(2), Rvalue::BinaryOp(BinOp::Add, (copy(1), integer(tcx.tys.i32_))))),
+        stmt(assign_kind(local(0), Rvalue::Use(Operand::Move(local(2))))),
     ];
     let expected = "fn add_one(_1: i32) -> i32 {\n    let mut _0: i32;\n    let mut _2: i32;\n\n    bb0: {\n        StorageLive(_2);\n        _2 = Add(copy _1, const 0x1:4B: i32);\n        _0 = move _2;\n        return;\n    }\n}\n";
     let prog = Program::new(sess);
-    assert_eq!(pretty::print_body(&prog, &tcx, "add_one", &b), expected);
-    assert_eq!(pretty::print_body(&prog, &tcx, "add_one", &b), expected);
+    assert_eq!(pretty::print_body(&prog, &tcx, "add_one", &fixture::refreshed(&b)), expected);
+    assert_eq!(pretty::print_body(&prog, &tcx, "add_one", &fixture::refreshed(&b)), expected);
 }
 
 #[test]
@@ -536,15 +534,16 @@ fn visitors_preserve_place_contexts_and_rewrite_nested_data() {
     }
     let tcx = Tcx::new();
     let mut b = cleanup_body(&tcx);
-    let place = b.projs.place_from_slice(Local(1), &[PlaceElem::Index(Local(2)), PlaceElem::Field(FieldIdx(0), tcx.tys.i32_)]);
-    b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(
+    let place = fixture::place(Local(1), &[PlaceElem::Index(Local(2)), PlaceElem::Field(FieldIdx(0), tcx.tys.i32_)]);
+    b.basic_blocks[0].statements.push(stmt(assign_kind(
         local(2),
         Rvalue::Ref(Region(0), BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, place.clone()),
     )));
     b.basic_blocks[0]
         .statements
-        .push(stmt(StatementKind::Assign(local(2), Rvalue::Use(val(tcx.tys.i32_, ConstValue::Slice { alloc: AllocId(0), meta: 4 })))));
+        .push(stmt(assign_kind(local(2), Rvalue::Use(val(tcx.tys.i32_, ConstValue::Slice { alloc: AllocId(0), meta: 4 })))));
     b.var_debug_info.push(VarDebugInfo { name: "x".into(), source_info: SourceInfo::default(), place });
+    let mut b = fixture::refreshed(&b);
     let mut reader = ReadVisitor { locals: vec![], tys: 0, regions: 0, allocs: 0 };
     reader.visit_body(&b);
     assert!(reader.locals.contains(&(Local(2), PlaceContext::NonMutatingUse(R::Copy))));
@@ -557,17 +556,13 @@ fn visitors_preserve_place_contexts_and_rewrite_nested_data() {
     let mut reader = ReadVisitor { locals: vec![], tys: 0, regions: 0, allocs: 0 };
     reader.visit_body(&b);
     assert!(reader.locals.iter().all(|(local, _)| local.0 == 0 || local.0 >= 10));
-    match &b.basic_blocks[0].statements[0].kind {
-        StatementKind::Assign(_, Rvalue::Ref(region, _, _)) => assert_eq!(*region, Region(1)),
+    match b.basic_blocks[0].statements[0].kind.as_assign(&b.arena) {
+        Some((_, Rvalue::Ref(region, _, _))) => assert_eq!(*region, Region(1)),
         _ => panic!(),
     }
-    match &b.basic_blocks[0].terminator.as_ref().unwrap().kind {
-        TerminatorKind::Call { target, unwind, .. } => {
-            assert_eq!(*target, Some(BasicBlock(6)));
-            assert_eq!(*unwind, UnwindAction::Cleanup(BasicBlock(7)));
-        }
-        _ => panic!(),
-    }
+    let call = b.basic_blocks[0].terminator.as_ref().unwrap().kind.as_call(&b.arena).unwrap();
+    assert_eq!(call.target, Some(BasicBlock(6)));
+    assert_eq!(call.unwind, UnwindAction::Cleanup(BasicBlock(7)));
 }
 
 #[test]
@@ -576,19 +571,19 @@ fn visitor_finds_assert_payload_and_repeat_constant() {
     let mut b = body(&tcx);
     term(
         &mut b,
-        TerminatorKind::Assert {
-            cond: val(tcx.tys.bool_, ConstValue::Scalar(Scalar::Int { bits: 1, size: 1 })),
+        assert_to(AssertTerm {
+            cond: val(tcx.tys.bool_, ConstValue::Scalar(Scalar::int(1, 1))),
             expected: true,
             msg: AssertKind::BoundsCheck { len: copy(1), index: copy(8) },
             target: BasicBlock(1),
             unwind: UnwindAction::Continue,
-        },
+        }),
     );
     bad(&b, &tcx, "local is out of range");
     term(&mut b, TerminatorKind::Return);
-    b.basic_blocks[0].statements.push(stmt(StatementKind::Assign(
+    b.basic_blocks[0].statements.push(stmt(assign_kind(
         local(2),
-        Rvalue::Repeat(copy(1), Const::Unevaluated { def: DefId(1), args: vec![crate::consts::GenericArg::Type(TyId(u32::MAX))], promoted: None, ty: tcx.tys.usize_ }),
+        fixture::with(|a| a.repeat(copy(1), Const::Unevaluated { def: DefId(1), args: tcx.tys.mk_list(&[crate::consts::GenericArg::Type(TyId(u32::MAX >> 1))]), promoted: None, ty: tcx.tys.usize_ })),
     )));
     bad(&b, &tcx, "type is out of range");
 }
@@ -721,7 +716,7 @@ fn contract_extensions_validate_and_visit() {
     // The hint is a lint-only statement and visits its place as a non-use.
     b.basic_blocks[0].statements = vec![stmt(StatementKind::BackwardIncompatibleDropHint { place: local(2), reason: BackwardIncompatibleDropReason::Edition2024 })];
     good(&b, &tcx);
-    let dump = pretty::print_body(&Program::new(sess), &tcx, "f", &b);
+    let dump = pretty::print_body(&Program::new(sess), &tcx, "f", &fixture::refreshed(&b));
     assert!(dump.contains("BackwardIncompatibleDropHint(_2, Edition2024)"), "{dump}");
     struct Contexts(Vec<PlaceContext>);
     impl visit::Visitor for Contexts {
@@ -740,10 +735,10 @@ fn contract_extensions_validate_and_visit() {
     bad(&b, &tcx, "upvars outside a closure body");
     b.source.kind = BodyKind::Closure(0);
     good(&b, &tcx);
-    let dump = pretty::print_body(&Program::new(sess), &tcx, "f", &b);
+    let dump = pretty::print_body(&Program::new(sess), &tcx, "f", &fixture::refreshed(&b));
     assert!(dump.contains("upvar#0: x ByRef(Mutable)"), "{dump}");
     // Unevaluated constants carry their type; a type-system constant takes the valtree's own.
-    let unevaluated = Const::Unevaluated { def: DefId(1), args: Vec::new(), promoted: None, ty: tcx.tys.bool_ };
+    let unevaluated = Const::Unevaluated { def: DefId(1), args: List::EMPTY, promoted: None, ty: tcx.tys.bool_ };
     assert_eq!(unevaluated.ty(&tcx.tys), tcx.tys.bool_);
     assert_eq!(Const::Ty(tcx.tys.u8_, tcx.tys.const_usize(3)).ty(&tcx.tys), tcx.tys.usize_);
 }
@@ -759,4 +754,69 @@ fn canonical_user_type_identity() {
     let swapped = canon(UserTypeKind::TypeOf(DefId(1), UserArgs { args: vec![crate::consts::GenericArg::Type(bound(1)), crate::consts::GenericArg::Type(bound(0))], user_self_ty: None }));
     assert!(!swapped.is_identity(&tcx.tys));
     assert!(!canon(UserTypeKind::Ty(tcx.tys.i32_)).is_identity(&tcx.tys));
+}
+
+#[test]
+fn pattern_positions_are_exact_for_any_array_length() {
+    const HALF: u64 = 1 << 31;
+    for (pos, end) in [(0, 0), (3, 4), (HALF - 1, u64::MAX), (u64::MAX - 1, u64::MAX), (u64::MAX, u64::MAX), (u64::MAX - HALF + 1, u64::MAX), (HALF, HALF)] {
+        assert_eq!(ElemPos::new(pos, end).unwrap().get(end), pos, "{pos} of {end}");
+    }
+    // No pattern reaches the middle of such an array: refused, never truncated.
+    for (pos, end) in [(HALF, u64::MAX), (u64::MAX - HALF, u64::MAX), (HALF + 1, HALF)] {
+        assert_eq!(ElemPos::new(pos, end), None, "{pos} of {end}");
+        assert_eq!(PlaceElem::try_constant_index(pos, end, false), None);
+        assert_eq!(PlaceElem::try_subslice(pos, end, false), None);
+    }
+}
+
+#[test]
+fn shared_constants_are_rewritten_once_per_use() {
+    struct Shift;
+    impl MutVisitor for Shift {
+        fn visit_alloc_id(&mut self, a: &mut AllocId) {
+            a.0 += 1;
+        }
+    }
+    let tcx = Tcx::new();
+    let shared = val(tcx.tys.i32_, ConstValue::Slice { alloc: AllocId(0), meta: 4 });
+    let mut b = body(&tcx);
+    b.arena = fixture::arena();
+    for _ in 0..2 {
+        let kind = b.arena.assign(local(2), Rvalue::Use(shared));
+        b.basic_blocks[0].statements.push(stmt(kind));
+    }
+    Shift.visit_body(&mut b);
+    let alloc = |b: &Body, op: Operand| match op {
+        Operand::Constant(id) => match b.arena[id].const_ {
+            Const::Val(ConstValue::Slice { alloc, .. }, _) => alloc,
+            _ => panic!(),
+        },
+        _ => panic!(),
+    };
+    for s in &b.basic_blocks[0].statements {
+        let Some((_, &Rvalue::Use(op))) = s.kind.as_assign(&b.arena) else { panic!() };
+        assert_eq!(alloc(&b, op), AllocId(1));
+    }
+    assert_eq!(alloc(&b, shared), AllocId(0), "a holder of the old constant still sees it");
+}
+
+#[test]
+fn edited_nodes_have_one_owner_and_duplicates_their_own() {
+    let tcx = Tcx::new();
+    let mut b = body(&tcx);
+    let pair = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tcx.tys.i32_, tcx.tys.i32_])));
+    *b.local_decls.ty_mut(Local(2)) = pair;
+    let rvalue = fixture::with(|a| a.aggregate(AggregateKind::Tuple, [copy(1), copy(3)]));
+    let first = assign_kind(local(2), rvalue);
+    b.basic_blocks[0].statements = vec![stmt(first), stmt(first)];
+    bad(&b, &tcx, "MIR node has two owners");
+    b.basic_blocks[0].statements[1] = stmt(assign_kind(local(2), rvalue));
+    bad(&b, &tcx, "MIR run has two owners");
+    let duplicate = fixture::with(|a| a.duplicate_rvalue(rvalue));
+    b.basic_blocks[0].statements[1] = stmt(assign_kind(local(2), duplicate));
+    good(&b, &tcx);
+    let (Rvalue::Aggregate(_, ops), Rvalue::Aggregate(_, copies)) = (rvalue, duplicate) else { panic!() };
+    let arena = fixture::arena();
+    assert_eq!(format!("{:?}", &arena[ops]), format!("{:?}", &arena[copies]));
 }

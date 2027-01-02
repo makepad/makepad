@@ -5,7 +5,8 @@ use crate::types::{AliasTy};
 use super::*;
 use super::elaborate_drops::elaborate_drops;
 use super::elaborate_drop::integer;
-use crate::mir::place_table::fixture::project;
+use super::fixtures::{assign_kind, call_to, drop_to, switch_to};
+use crate::mir::place_table::fixture::{self, project};
 use crate::mir::shim::build_drop_shim;
 use crate::types::{TyKind};
 use std::collections::{HashMap, HashSet};
@@ -95,14 +96,14 @@ fn valid(p: &Provider, b: &Body) {
 }
 fn local(n: u32) -> Place { Place::local(Local(n)) }
 fn field(place: &Place, i: u32, ty: TyId) -> Place { project(*place, PlaceElem::Field(FieldIdx(i), ty)) }
-fn stmt(lhs: Place, value: Rvalue) -> Statement { Statement { source_info: SourceInfo::default(), kind: StatementKind::Assign(lhs, value) } }
+fn stmt(lhs: Place, value: Rvalue) -> Statement { Statement { source_info: SourceInfo::default(), kind: assign_kind(lhs, value) } }
 fn block(statements: Vec<Statement>, kind: TerminatorKind) -> BasicBlockData {
     BasicBlockData { statements, is_cleanup: false, terminator: Some(Terminator { source_info: SourceInfo::default(), kind }) }
 }
 fn body(p: &Provider, types: &[TyId], args: u32, blocks: Vec<BasicBlockData>) -> Body {
     let mut b = p.shim(p.tcx.tys.unit);
     b.phase = MirPhase::Built; b.source.kind = BodyKind::Fn; b.local_decls.clear(); b.arg_count = args; b.basic_blocks = blocks;
-    b.projs = crate::mir::place_table::fixture::projs();
+    b.arena = fixture::arena();
     for (i, &ty) in types.iter().enumerate() {
         b.local_decls.push(LocalDecl { ty, source_info: SourceInfo::default(), mutability: Mutability::Mut,
             user_ty: Vec::new(), local_info: LocalInfo::Boring,
@@ -111,11 +112,11 @@ fn body(p: &Provider, types: &[TyId], args: u32, blocks: Vec<BasicBlockData>) ->
     b
 }
 fn drop(place: Place, target: u32) -> TerminatorKind {
-    TerminatorKind::Drop { place, target: BasicBlock(target), unwind: UnwindAction::Continue, replace: false }
+    drop_to(place, BasicBlock(target), UnwindAction::Continue, false)
 }
 fn go(target: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(target) } }
 fn branch(discr: Operand, no: u32, yes: u32) -> TerminatorKind {
-    TerminatorKind::SwitchInt { discr, targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(no)], otherwise: BasicBlock(yes) } }
+    switch_to(discr, vec![0], vec![BasicBlock(no)], BasicBlock(yes))
 }
 fn elaborate(p: &Provider, b: &mut Body) { elaborate_drops(b, p).unwrap(); valid(p, b); }
 
@@ -165,10 +166,10 @@ impl<'a> Walker<'a> {
                     let Value::Int(n) = locals[l.0 as usize] else { panic!("index not int"); };
                     addr.name.push_str(&format!("[{}]", addr.start + n as u64)); addr.start = 0;
                 }
-                PlaceElem::ConstantIndex { offset, from_end: false, .. } => {
-                    addr.name.push_str(&format!("[{}]", addr.start + offset)); addr.start = 0;
+                PlaceElem::ConstantIndex { offset, min_length, from_end: false } => {
+                    addr.name.push_str(&format!("[{}]", addr.start + offset.get(*min_length))); addr.start = 0;
                 }
-                PlaceElem::Subslice { from, to, from_end: false } => { addr.start += from; addr.meta = to - from; }
+                PlaceElem::Subslice { from, to, from_end: false } => { let from = from.get(*to); addr.start += from; addr.meta = to - from; }
                 PlaceElem::OpaqueCast(_) | PlaceElem::Subtype(_) => (),
                 _ => panic!("unsupported walker projection {elem:?}"),
             }
@@ -176,13 +177,13 @@ impl<'a> Walker<'a> {
         addr
     }
     fn read(&self, addr: &Address) -> Value { self.memory.get(&addr.name).cloned().unwrap_or(Value::Object(addr.clone())) }
-    fn op(&self, projs: &ProjTable, op: &Operand, locals: &[Value], frame: usize) -> Value {
+    fn op(&self, arena: &MirArena, op: &Operand, locals: &[Value], frame: usize) -> Value {
         match op {
             Operand::Copy(p) | Operand::Move(p) => {
-                if p.proj.is_empty() { locals[p.local.0 as usize].clone() } else { self.read(&self.address(projs, p, locals, frame)) }
+                if p.proj.is_empty() { locals[p.local.0 as usize].clone() } else { self.read(&self.address(&arena.projs, p, locals, frame)) }
             }
-            Operand::Constant(c) => match &c.const_ {
-                Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => Value::Int(*bits),
+            Operand::Constant(c) => match arena[*c].const_ {
+                Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) => Value::Int(int.bits()),
                 Const::Val(ConstValue::ZeroSized, _) => Value::Int(0),
                 _ => panic!("unsupported walker constant"),
             },
@@ -199,12 +200,12 @@ impl<'a> Walker<'a> {
             self.steps += 1; assert!(self.steps < 20000, "walker loop");
             let block = &b.basic_blocks[bb.0 as usize];
             for s in &block.statements {
-                let StatementKind::Assign(dest, rv) = &s.kind else { continue; };
+                let Some((dest, rv)) = s.kind.as_assign(&b.arena) else { continue; };
                 let value = match rv {
-                    Rvalue::Use(op) => self.op(&b.projs, op, &locals, frame),
-                    Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => Value::Ptr(self.address(&b.projs, p, &locals, frame)),
+                    Rvalue::Use(op) => self.op(&b.arena, op, &locals, frame),
+                    Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) => Value::Ptr(self.address(&b.arena.projs, p, &locals, frame)),
                     Rvalue::Cast(kind, op, _) => {
-                        let mut val = self.op(&b.projs, op, &locals, frame);
+                        let mut val = self.op(&b.arena, op, &locals, frame);
                         if matches!(kind, CastKind::PointerCoercion(PointerCoercion::Unsize, _)) {
                             let (Operand::Move(p) | Operand::Copy(p)) = op else { panic!() };
                             let t = p.ty(b, &self.p.tcx).unwrap().ty;
@@ -215,40 +216,43 @@ impl<'a> Walker<'a> {
                         val
                     }
                     Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
-                        let Value::Ptr(a) = self.op(&b.projs, op, &locals, frame) else { panic!() }; Value::Int(a.meta as u128)
+                        let Value::Ptr(a) = self.op(&b.arena, op, &locals, frame) else { panic!() }; Value::Int(a.meta as u128)
                     }
                     Rvalue::BinaryOp(op, operands) => {
-                        let Value::Int(a) = self.op(&b.projs, &operands.0, &locals, frame) else { panic!() };
-                        let Value::Int(c) = self.op(&b.projs, &operands.1, &locals, frame) else { panic!() };
+                        let Value::Int(a) = self.op(&b.arena, &operands.0, &locals, frame) else { panic!() };
+                        let Value::Int(c) = self.op(&b.arena, &operands.1, &locals, frame) else { panic!() };
                         Value::Int(match op { BinOp::Add => a + c, BinOp::Eq => (a == c) as u128, _ => panic!() })
                     }
                     Rvalue::Discriminant(p) => {
-                        let mut a = self.address(&b.projs, p, &locals, frame); a.name.push_str(".disc"); self.read(&a)
+                        let mut a = self.address(&b.arena.projs, p, &locals, frame); a.name.push_str(".disc"); self.read(&a)
                     }
                     _ => panic!("unsupported walker rvalue {rv:?}"),
                 };
                 if dest.proj.is_empty() { locals[dest.local.0 as usize] = value; }
-                else { self.memory.insert(self.address(&b.projs, dest, &locals, frame).name, value); }
+                else { self.memory.insert(self.address(&b.arena.projs, dest, &locals, frame).name, value); }
             }
             let (result, target, unwind) = match &block.terminator.as_ref().unwrap().kind {
                 TerminatorKind::Goto { target } => { bb = *target; continue; }
                 TerminatorKind::SwitchInt { discr, targets } => {
-                    let Value::Int(n) = self.op(&b.projs, discr, &locals, frame) else { panic!("uninitialized flag") };
-                    bb = targets.otherwise;
-                    for (i, &v) in targets.values.iter().enumerate() { if v == n { bb = targets.targets[i]; break; } }
+                    let Value::Int(n) = self.op(&b.arena, discr, &locals, frame) else { panic!("uninitialized flag") };
+                    let targets = &b.arena[*targets];
+                    let case = b.arena[targets.values].iter().position(|&v| v == n);
+                    bb = case.map_or(targets.otherwise, |i| b.arena[targets.targets][i]);
                     continue;
                 }
                 TerminatorKind::Return => return Exit::Return,
                 TerminatorKind::UnwindResume => return Exit::Panic,
                 TerminatorKind::UnwindTerminate(_) => return Exit::Abort,
-                TerminatorKind::Drop { place, target, unwind, .. } => {
+                TerminatorKind::Drop(id) => {
+                    let DropTerm { place, target, unwind, .. } = &b.arena[*id];
                     let ty = place.ty(b, &self.p.tcx).unwrap().ty;
-                    let addr = self.address(&b.projs, place, &locals, frame);
+                    let addr = self.address(&b.arena.projs, place, &locals, frame);
                     (self.drop_value(ty, addr), Some(*target), *unwind)
                 }
-                TerminatorKind::Call { func, args, target, unwind, destination, .. } => {
+                TerminatorKind::Call(id) => {
+                    let CallTerm { func, args, target, unwind, destination, .. } = &b.arena[*id];
                     let Operand::Constant(c) = func else { panic!() };
-                    let Const::Val(_, ty) = c.const_ else { panic!() };
+                    let Const::Val(_, ty) = b.arena[*c].const_ else { panic!() };
                     let TyKind::FnDef(def, tys, _) = self.p.tcx.tys.kind(ty) else { panic!() };
                     let tys = self.p.tcx.tys.list(*tys);
                     let result = if *def == self.p.def("produce") {
@@ -256,7 +260,7 @@ impl<'a> Walker<'a> {
                             locals[destination.local.0 as usize] = Value::Object(Address::new("produced", 0)); Exit::Return
                         }
                     } else {
-                        let Value::Ptr(addr) = self.op(&b.projs, &args[0], &locals, frame) else { panic!() };
+                        let Value::Ptr(addr) = self.op(&b.arena, &b.arena[*args][0], &locals, frame) else { panic!() };
                         if *def == self.p.def("glue") { self.drop_value(tys[0], addr) }
                         else {
                             // A Drop trait call, resolved by Self rather than impl parameter order.
@@ -493,18 +497,16 @@ fn conditional_whole_move_and_reinitialization_update_one_flag() {
 #[test]
 fn call_return_flag_is_only_set_on_success_and_not_on_a_shared_edge() {
     let p = Provider::new();
-    let func = super::elaborate_drop::function(&p, p.def("produce"), vec![], Span::default());
-    let mut cleanup_drop = block(vec![], TerminatorKind::Drop { place: local(2), target: BasicBlock(5),
-        unwind: UnwindAction::Terminate(UnwindTerminateReason::InCleanup), replace: false }); cleanup_drop.is_cleanup = true;
+    let func = fixture::with(|a| super::elaborate_drop::function(a, &p, p.def("produce"), &[], Span::default()));
+    let mut cleanup_drop = block(vec![], drop_to(local(2), BasicBlock(5), UnwindAction::Terminate(UnwindTerminateReason::InCleanup), false)); cleanup_drop.is_cleanup = true;
     let mut resume = block(vec![], TerminatorKind::UnwindResume); resume.is_cleanup = true;
     let mut b = body(&p, &[p.tcx.tys.unit, p.tcx.tys.bool_, p.d()], 1, vec![
         block(vec![], branch(Operand::Copy(local(1)), 2, 1)),
-        block(vec![], TerminatorKind::Call { func, args: vec![], destination: local(2), target: Some(BasicBlock(2)),
-            unwind: UnwindAction::Cleanup(BasicBlock(4)), call_source: CallSource::Normal, fn_span: Span::default(), arg_spans: vec![] }),
+        block(vec![], call_to(func, vec![], local(2), Some(BasicBlock(2)), UnwindAction::Cleanup(BasicBlock(4)), CallSource::Normal, Span::default(), vec![])),
         block(vec![], drop(local(2), 3)), block(vec![], TerminatorKind::Return), cleanup_drop, resume,
     ]);
     elaborate(&p, &mut b);
-    let TerminatorKind::Call { target: Some(target), .. } = b.basic_blocks[1].terminator.as_ref().unwrap().kind else { panic!() };
+    let target = b.basic_blocks[1].terminator.as_ref().unwrap().kind.as_call(&b.arena).unwrap().target.unwrap();
     assert_ne!(target, BasicBlock(2), "critical return edge must be split");
     for called in [0, 1] {
         for panic in [false, true] {
@@ -513,6 +515,17 @@ fn call_return_flag_is_only_set_on_success_and_not_on_a_shared_edge() {
             assert_eq!(w.names(), if called == 1 && !panic { vec!["produced"] } else { vec![] });
         }
     }
+    // The edge is split in a body without drops too, and nothing else changes.
+    let mut resume = block(vec![], TerminatorKind::UnwindResume); resume.is_cleanup = true;
+    let mut b = body(&p, &[p.tcx.tys.unit, p.tcx.tys.bool_, p.d()], 1, vec![
+        block(vec![], branch(Operand::Copy(local(1)), 2, 1)),
+        block(vec![], call_to(func, vec![], local(2), Some(BasicBlock(2)), UnwindAction::Cleanup(BasicBlock(3)), CallSource::Normal, Span::default(), vec![])),
+        block(vec![], TerminatorKind::Return), resume,
+    ]);
+    elaborate(&p, &mut b);
+    assert_eq!(b.basic_blocks[1].terminator.as_ref().unwrap().kind.as_call(&b.arena).unwrap().target, Some(BasicBlock(4)));
+    assert_eq!((b.basic_blocks.len(), b.local_decls.len()), (5, 3));
+    assert!(matches!(b.basic_blocks[4].terminator.as_ref().unwrap().kind, TerminatorKind::Goto { target: BasicBlock(2) }));
 }
 
 #[test]
@@ -520,7 +533,7 @@ fn untracked_index_replacement_is_unconditional() {
     let p = Provider::new(); let array = p.tcx.tys.intern(TyKind::Array(p.d(), p.tcx.tys.const_usize(3)));
     let place = project(local(1), PlaceElem::Index(Local(2)));
     let mut b = body(&p, &[p.tcx.tys.unit, array, p.tcx.tys.usize_], 2, vec![
-        block(vec![], TerminatorKind::Drop { place, target: BasicBlock(1), unwind: UnwindAction::Continue, replace: true }),
+        block(vec![], drop_to(place, BasicBlock(1), UnwindAction::Continue, true)),
         block(vec![], TerminatorKind::Return),
     ]);
     elaborate(&p, &mut b); assert_eq!(b.local_decls.len(), 3);
@@ -532,7 +545,7 @@ fn untracked_index_replacement_is_unconditional() {
 #[test]
 fn partially_moved_array_uses_reference_partition_order_and_cleanup() {
     let p = Provider::new(); let array = p.tcx.tys.intern(TyKind::Array(p.d(), p.tcx.tys.const_usize(5)));
-    let moved = project(local(1), PlaceElem::ConstantIndex { offset: 2, min_length: 5, from_end: false });
+    let moved = project(local(1), PlaceElem::constant_index(2, 5, false));
     let mut b = body(&p, &[p.tcx.tys.unit, array, p.d()], 1, vec![
         block(vec![stmt(local(2), Rvalue::Use(Operand::Move(moved)))], drop(local(1), 1)),
         block(vec![], TerminatorKind::Return),
@@ -552,8 +565,7 @@ fn enum_body_partial_move_and_untracked_variant_fallback() {
     let p = Provider::new(); let ty = p.adt("Choice", vec![]);
     let variant = project(local(1), PlaceElem::Downcast(None, VariantIdx(0)));
     let mut b = body(&p, &[p.tcx.tys.unit, ty, p.tcx.tys.u8_, p.d()], 1, vec![
-        block(vec![stmt(local(2), Rvalue::Discriminant(local(1)))], TerminatorKind::SwitchInt {
-            discr: Operand::Copy(local(2)), targets: SwitchTargets { values: vec![253], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+        block(vec![stmt(local(2), Rvalue::Discriminant(local(1)))], switch_to(Operand::Copy(local(2)), vec![253], vec![BasicBlock(1)], BasicBlock(2))),
         block(vec![stmt(local(3), Rvalue::Use(Operand::Move(field(&variant, 0, p.d()))))], go(2)),
         block(vec![], drop(local(1), 3)), block(vec![], TerminatorKind::Return),
     ]);
@@ -568,10 +580,9 @@ fn enum_body_partial_move_and_untracked_variant_fallback() {
 fn dead_drop_and_unreachable_cleanup_are_pruned_without_flags() {
     let p = Provider::new();
     let mut resume = block(vec![], TerminatorKind::UnwindResume); resume.is_cleanup = true;
-    let mut cleanup = block(vec![], TerminatorKind::Drop { place: local(1), target: BasicBlock(3),
-        unwind: UnwindAction::Terminate(UnwindTerminateReason::InCleanup), replace: false }); cleanup.is_cleanup = true;
+    let mut cleanup = block(vec![], drop_to(local(1), BasicBlock(3), UnwindAction::Terminate(UnwindTerminateReason::InCleanup), false)); cleanup.is_cleanup = true;
     let mut b = body(&p, &[p.tcx.tys.unit, p.d()], 0, vec![
-        block(vec![], TerminatorKind::Drop { place: local(1), target: BasicBlock(1), unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: false }),
+        block(vec![], drop_to(local(1), BasicBlock(1), UnwindAction::Cleanup(BasicBlock(2)), false)),
         block(vec![], TerminatorKind::Return), cleanup, resume,
     ]);
     elaborate(&p, &mut b); assert_eq!(b.local_decls.len(), 2);
@@ -586,15 +597,17 @@ fn mir_patch_insertions_share_original_locations_and_source_info() {
     b.basic_blocks[0].terminator.as_mut().unwrap().source_info = source;
     let mut patch = super::patch::MirPatch::new(&b);
     let temp = patch.temp(p.tcx.tys.bool_, source);
-    for bits in [0, 1, 0] { patch.statement(Location::default(), StatementKind::Assign(Place::local(temp),
-        Rvalue::Use(integer(p.tcx.tys.bool_, bits, 1, source.span)))); }
+    for bits in [0, 1, 0] {
+        let value = Rvalue::Use(integer(&mut b.arena, p.tcx.tys.bool_, bits, 1, source.span));
+        patch.assign(&mut b.arena, Location::default(), Place::local(temp), value);
+    }
     let resume = patch.exit(UnwindAction::Continue, source); assert_eq!(patch.exit(UnwindAction::Continue, source), resume);
     patch.apply(&mut b); valid(&p, &b);
     let mut values = Vec::new();
     for s in &b.basic_blocks[0].statements {
         assert_eq!(s.source_info, source);
-        let StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) = &s.kind else { panic!() };
-        let Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) = c.const_ else { panic!() }; values.push(bits);
+        let Some((_, Rvalue::Use(Operand::Constant(c)))) = s.kind.as_assign(&b.arena) else { panic!() };
+        let Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) = b.arena[*c].const_ else { panic!() }; values.push(int.bits());
     }
     assert_eq!(values, [0, 1, 0]);
 }
@@ -626,11 +639,12 @@ fn body_unwind_actions_preserve_cleanup_policy() {
     let p = Provider::new();
     for unwind in [UnwindAction::Continue, UnwindAction::Unreachable, UnwindAction::Terminate(UnwindTerminateReason::Abi)] {
         let mut b = body(&p, &[p.tcx.tys.unit, p.d()], 1, vec![
-            block(vec![], TerminatorKind::Drop { place: local(1), target: BasicBlock(1), unwind, replace: false }),
+            block(vec![], drop_to(local(1), BasicBlock(1), unwind, false)),
             block(vec![], TerminatorKind::Return),
         ]);
         elaborate(&p, &mut b);
-        let TerminatorKind::Drop { unwind: UnwindAction::Cleanup(exit), .. } = b.basic_blocks[0].terminator.as_ref().unwrap().kind else { panic!() };
+        let TerminatorKind::Drop(id) = b.basic_blocks[0].terminator.as_ref().unwrap().kind else { panic!() };
+        let UnwindAction::Cleanup(exit) = b.arena[id].unwind else { panic!() };
         match (unwind, &b.basic_blocks[exit.0 as usize].terminator.as_ref().unwrap().kind) {
             (UnwindAction::Continue, TerminatorKind::UnwindResume) |
             (UnwindAction::Unreachable, TerminatorKind::Unreachable) |
@@ -647,13 +661,12 @@ fn body_unwind_actions_preserve_cleanup_policy() {
 
 mod ctfe_shaping {
     use crate::mir::*;
+    use crate::mir::place_table::fixture;
     use crate::mir::transform::{self, fixtures::*};
 
     fn go(target: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(target) } }
     fn branch(discr: Operand, yes: u32, no: u32) -> TerminatorKind {
-        TerminatorKind::SwitchInt { discr, targets: SwitchTargets {
-            values: vec![1], targets: vec![BasicBlock(yes)], otherwise: BasicBlock(no),
-        } }
+        switch_to(discr, vec![1], vec![BasicBlock(yes)], BasicBlock(no))
     }
     fn counters(block: &BasicBlockData) -> usize {
         block.statements.iter().filter(|s| matches!(s.kind, StatementKind::ConstEvalCounter)).count()
@@ -663,20 +676,18 @@ mod ctfe_shaping {
     fn ctfe_limit_calls_back_edges_reachability_and_source_info() {
         let fx = Fx::new("");
         let f = zst(fx.fn_ty("cf"));
-        let mut unwind_call = call(f.clone(), vec![], local(2), 9);
-        if let TerminatorKind::Call { unwind, .. } = &mut unwind_call { *unwind = UnwindAction::Cleanup(BasicBlock(12)); }
+        let unwind_call = call_to(f, vec![], local(2), Some(BasicBlock(9)), UnwindAction::Cleanup(BasicBlock(12)), CallSource::Normal, Span::default(), vec![]);
+        let tail_call = fixture::with(|a| a.tail_call(TailCallTerm { func: f, args: Run::EMPTY, fn_span: Span::default(), arg_spans: Run::EMPTY }));
         let mut b = body(fx.def("cf"), BodyKind::Fn, fx.u8(), &[fx.u8()], &[fx.u8()], vec![
-            block(vec![], TerminatorKind::SwitchInt { discr: copy(1), targets: SwitchTargets {
-                values: vec![0, 1, 2], targets: vec![BasicBlock(1), BasicBlock(4), BasicBlock(6)], otherwise: BasicBlock(9),
-            } }),
+            block(vec![], switch_to(copy(1), vec![0, 1, 2], vec![BasicBlock(1), BasicBlock(4), BasicBlock(6)], BasicBlock(9))),
             block(vec![], branch(copy(1), 2, 3)),
             block(vec![], go(1)),                         // loop latch
             block(vec![], unwind_call),                  // call without back edge
             block(vec![], branch(copy(1), 5, 9)),
-            block(vec![], call(f.clone(), vec![], local(2), 4)), // call AND back edge
+            block(vec![], call(f, vec![], local(2), 4)), // call AND back edge
             block(vec![], go(7)),                        // do-while body
             block(vec![], branch(copy(1), 6, 8)),         // do-while condition/latch
-            block(vec![], TerminatorKind::TailCall { func: f.clone(), args: vec![], fn_span: Span::default(), arg_spans: vec![] }),
+            block(vec![], tail_call),
             block(vec![], TerminatorKind::Return),
             block(vec![], go(10)),                       // unreachable loop
             block(vec![], call(f, vec![], local(2), 9)),  // unreachable call
@@ -714,7 +725,7 @@ mod ctfe_shaping {
         let ptr = fx.tcx.tys.intern(crate::types::TyKind::Ptr(false, fx.u8()));
         let mut b = body(fx.def("cf"), BodyKind::Fn, fx.u8(), &[ptr], &[ptr], vec![
             block(vec![
-                stmt(StatementKind::FakeRead(FakeReadCause::ForLet(None), local(1))),
+                stmt(fake_read(FakeReadCause::ForLet(None), local(1))),
                 assign(local(2), borrow(BorrowKind::Fake(FakeBorrowKind::Shallow), local(1))),
                 stmt(StatementKind::BackwardIncompatibleDropHint { place: local(1), reason: BackwardIncompatibleDropReason::Edition2024 }),
                 assign(local(2), Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::MutToConstPointer,
@@ -735,7 +746,7 @@ mod ctfe_shaping {
         assert!(b.basic_blocks[0].statements[..3].iter().all(|s| matches!(s.kind, StatementKind::Nop)),
             "fake read, fake borrow and incompatible-drop hint must become Nop");
         for i in [3, 4] {
-            assert!(matches!(b.basic_blocks[0].statements[i].kind, StatementKind::Assign(_, Rvalue::Cast(CastKind::PtrToPtr, ..))),
+            assert!(matches!(b.basic_blocks[0].statements[i].kind.as_assign(&b.arena), Some((_, Rvalue::Cast(CastKind::PtrToPtr, ..)))),
                 "pointer coercion {i} must become an ordinary pointer cast");
         }
         assert!(matches!(b.basic_blocks[0].statements[5].kind, StatementKind::PlaceMention(_)),
@@ -765,8 +776,8 @@ mod ctfe_shaping {
         transform::lower_intrinsics::lower_intrinsics(&fx.prog, &fx.tcx, &mut b);
         assert!(matches!(b.basic_blocks[0].statements[0].kind,
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(_))), "assume must lower to an intrinsic statement");
-        assert!(matches!(b.basic_blocks[1].statements[0].kind,
-            StatementKind::Assign(_, Rvalue::BinaryOp(BinOp::Add, _))), "wrapping_add must lower to BinaryOp::Add");
+        assert!(matches!(b.basic_blocks[1].statements[0].kind.as_assign(&b.arena),
+            Some((_, Rvalue::BinaryOp(BinOp::Add, _)))), "wrapping_add must lower to BinaryOp::Add");
         for (i, target) in [(0, BasicBlock(1)), (1, BasicBlock(2))] {
             assert!(matches!(b.basic_blocks[i].terminator.as_ref().unwrap().kind, TerminatorKind::Goto { target: t } if t == target),
                 "intrinsic {i} must keep the normal target as Goto");
@@ -775,13 +786,13 @@ mod ctfe_shaping {
         assert!(matches!(b.basic_blocks[2].terminator.as_ref().unwrap().kind, TerminatorKind::Call { .. }),
             "ordinary function must remain a call");
 
-        let mut divergent = call(zst(fx.fn_ty("transmute")), vec![int(fx.u8(), 1)], local(0), 0);
-        if let TerminatorKind::Call { target, .. } = &mut divergent { *target = None; }
+        let divergent = call_to(zst(fx.fn_ty("transmute")), vec![int(fx.u8(), 1)], local(0), None, UnwindAction::Continue, CallSource::Normal, Span::default(), vec![Span::default()]);
         b.basic_blocks = vec![block(vec![], divergent)];
+        b.arena = fixture::arena();
         transform::lower_intrinsics::lower_intrinsics(&fx.prog, &fx.tcx, &mut b);
         assert!(matches!(b.basic_blocks[0].terminator.as_ref().unwrap().kind, TerminatorKind::Unreachable),
             "transmute without a return target must become Unreachable");
-        assert!(matches!(b.basic_blocks[0].statements[0].kind, StatementKind::Assign(_, Rvalue::Cast(CastKind::Transmute, ..))),
+        assert!(matches!(b.basic_blocks[0].statements[0].kind.as_assign(&b.arena), Some((_, Rvalue::Cast(CastKind::Transmute, ..)))),
             "diverging transmute must retain its cast for CTFE diagnostics");
     }
 

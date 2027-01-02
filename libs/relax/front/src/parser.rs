@@ -84,23 +84,30 @@ const MAX_RETAIN_VEC_BYTES: usize = 256 * 1024;
 const INIT_MAP_CAP: usize = 64;
 const MAX_RETAIN_MAP_CAP: usize = 4096;
 
+/// A `$t:ty` substitution of expansion text (not a trait where a bound is expected).
+pub(super) const TY_START: u8 = 1;
+/// A `$p:path` substitution (type-mode arguments even in expressions/patterns).
+pub(super) const PATH_START: u8 = 2;
+/// A `$b:block` substitution (check only).
+pub(super) const BLOCK_START: u8 = 4;
+/// An opaque statement fragment; its complete extent is in frag_groups.
+pub(super) const STMT_START: u8 = 8;
+
 #[derive(Default)]
 struct ScratchMapCaps {
     frag_groups: usize,
     empty_vis: usize,
-    ty_frags: usize,
-    path_frags: usize,
+    frags: usize,
     meta_frags: usize,
-    block_frags: usize,
-    stmt_frags: usize,
     synth_parens: usize,
-    fwd_starts: usize,
 }
 
 /// Temporary parser buffers. A lease holds these for exactly one active parse.
 #[derive(Default)]
 pub struct ParserBuffers {
     item_start: Vec<[u32; 2]>,
+    /// Staged until the segment arguments (which can contain paths) are complete.
+    path_buf: Vec<PathSeg>,
     /// compound tokens split by the grammar, with their old value
     pub tok_undo: Vec<(u32, Tok)>,
     /// rustc legacy (textual) macro_rules scopes: ids of the blocks and inline modules around the cursor
@@ -133,21 +140,14 @@ pub struct ParserBuffers {
     /// they stand before -> how many): rustc forwards each as an empty invisible group, which
     /// `$v:vis` takes where it is matched again
     pub(crate) empty_vis: HashMap<u32, u32>,
-    /// starts of the `$t:ty` substitutions of expansion text (not a trait where a bound is expected)
-    pub(crate) ty_frags: HashSet<u32>,
-    /// starts of the `$p:path` substitutions (type-mode arguments even in expressions/patterns)
-    pub(crate) path_frags: HashSet<u32>,
+    /// Every start of a forwarded fragment (never removed: one lookup that rules out a written token
+    /// before `forwarded_kind` looks at each kind, in the macro matcher's inner loop) -> the
+    /// substitutions that start there now (`TY_START` ..).
+    pub(super) frags: HashMap<u32, u8>,
     /// starts of the `$e:expr` / `$l:literal` substitutions of expansion text (check only): the kind
     pub(crate) meta_frags: HashMap<u32, &'static str>,
-    /// starts of the `$b:block` substitutions of expansion text (check only)
-    pub(crate) block_frags: HashSet<u32>,
-    /// Starts of opaque statement fragments; their complete extent is in frag_groups.
-    pub(crate) stmt_frags: HashSet<u32>,
     /// Offsets of the parens a transcription added around multi-token `$e:expr` fragments.
     pub(super) synth_parens: HashSet<u32>,
-    /// Every start the sets above ever held (never removed): one lookup that rules out a written
-    /// token before `forwarded_kind` looks at each kind, in the macro matcher's inner loop.
-    pub(super) fwd_starts: HashSet<u32>,
     caps: ScratchMapCaps,
 }
 
@@ -242,10 +242,10 @@ impl ParserBuffers {
     fn new_kept() -> Self {
         crate::zone_alloc::kept_with(|| {
             let frag_groups = HashMap::with_capacity_and_hasher(INIT_MAP_CAP, Default::default());
-            let fwd_starts = HashSet::with_capacity_and_hasher(INIT_MAP_CAP, Default::default());
+            let frags = HashMap::with_capacity_and_hasher(INIT_MAP_CAP, Default::default());
             Self {
-                caps: ScratchMapCaps { frag_groups: frag_groups.capacity(), fwd_starts: fwd_starts.capacity(), ..Default::default() },
-                frag_groups, fwd_starts,
+                caps: ScratchMapCaps { frag_groups: frag_groups.capacity(), frags: frags.capacity(), ..Default::default() },
+                frag_groups, frags,
                 item_start: Vec::with_capacity(64),
                 scope_stack: Vec::with_capacity(32),
                 extra_items: Vec::with_capacity(16),
@@ -256,14 +256,19 @@ impl ParserBuffers {
 
     fn recycle(&mut self) {
         macro_rules! vectors { ($($f:ident),*) => { $(recycle_vec(&mut self.$f);)* }; }
-        vectors!(item_start, tok_undo, scope_stack, rule_scopes, foreign_rules, extra_items,
+        vectors!(item_start, path_buf, tok_undo, scope_stack, rule_scopes, foreign_rules, extra_items,
             extra_assoc_items, pending_inner, lit_errs, pending_shape);
         recycle_vec(self.cfg_select_rest.get_mut());
         recycle_vec(self.cfg_select_ends.get_mut());
         macro_rules! maps { ($($f:ident => $probe:expr),*) => { $(recycle_map(&mut self.$f, &mut self.caps.$f, $probe);)* }; }
-        maps!(frag_groups => 0, empty_vis => 0, meta_frags => "");
-        macro_rules! sets { ($($f:ident),*) => { $(recycle_set(&mut self.$f, &mut self.caps.$f);)* }; }
-        sets!(ty_frags, path_frags, block_frags, stmt_frags, synth_parens, fwd_starts);
+        maps!(frag_groups => 0, empty_vis => 0, frags => 0, meta_frags => "");
+        recycle_set(&mut self.synth_parens, &mut self.caps.synth_parens);
+    }
+
+    /// The substitutions that start at `lo` (`TY_START` ..).
+    #[inline]
+    pub(super) fn frags_at(&self, lo: u32) -> u8 {
+        if self.frags.is_empty() { 0 } else { self.frags.get(&lo).copied().unwrap_or(0) }
     }
 }
 
@@ -563,6 +568,7 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    #[cold]
     fn err<X>(&self, msg: &str) -> PResult<X> {
         let t = self.tok();
         let text = String::from_utf8_lossy(self.tok_text(t)).into_owned();
@@ -607,6 +613,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Ident { lo: t.lo, hi: t.hi })
     }
+    #[inline]
     fn expect(&mut self, k: T) -> PResult<Tok> {
         if self.kind() == k {
             if k == T::CloseBrace && self.doc_before() {
@@ -864,7 +871,7 @@ impl<'a> Parser<'a> {
         let kind_at = |i: usize| match kinds { Some(k) => k[i], None => self.toks.kind_at(i) };
         let n = self.toks.len();
         // Most bodies come from no macro fragment: then no token needs its position looked up.
-        let has_frags = !(self.ty_frags.is_empty() && self.path_frags.is_empty() && self.stmt_frags.is_empty()
+        let has_frags = !(self.frags.is_empty()
             && self.meta_frags.is_empty() && self.synth_parens.is_empty());
         let mut i = self.pos + 1;
         while i < n {
@@ -875,7 +882,7 @@ impl<'a> Parser<'a> {
                 // Nor a one-token expression or literal fragment (meta_frags), which is one invisible
                 // group as well (builtins.rs group_fragments).
                 let lo = self.toks.lo_at(i);
-                if self.ty_frags.contains(&lo) || self.path_frags.contains(&lo) || self.stmt_frags.contains(&lo)
+                if self.frags_at(lo) & (TY_START | PATH_START | STMT_START) != 0
                     || self.meta_frags.contains_key(&lo) {
                     return BodyOutline::Eager(5);
                 }
@@ -888,6 +895,8 @@ impl<'a> Parser<'a> {
                 }
             }
             match k {
+                // a `fn(..)` type names no item (the skeleton lex defers its body too)
+                T::KwFn if i + 1 < n && kind_at(i + 1) == T::OpenParen => {}
                 T::OpenParen | T::OpenBracket | T::OpenBrace => stack.push(k),
                 T::CloseParen | T::CloseBracket | T::CloseBrace => {
                     if !matches!((stack.pop(), k),
@@ -909,6 +918,9 @@ impl<'a> Parser<'a> {
                 T::KwPub | T::KwFn | T::KwImpl | T::KwStruct | T::KwEnum | T::KwTrait | T::KwMod | T::KwUse | T::KwStatic | T::KwExtern | T::KwType | T::Interp | T::Pound if k != T::Pound || (i + 1 < n && kind_at(i + 1) == T::Not) => return BodyOutline::Eager(if k == T::Interp { 5 } else { 2 }),
                 T::KwConst if i + 2 < n && matches!(kind_at(i + 1), T::Ident | T::RawIdent) && kind_at(i + 2) == T::Colon => return BodyOutline::Eager(2),
                 T::Ident if i + 1 < n && matches!(kind_at(i + 1), T::Ident | T::RawIdent) && { let s = self.toks.span_at(i); matches!(self.bytes(s.lo, s.hi), b"union" | b"macro") } => return BodyOutline::Eager(2),
+                // a macro of the body's own: its calls need the definition, and its rules' text
+                // (`$name:ident!()`) reads as calls of macros nothing defines
+                T::Not if i > 0 && kind_at(i - 1) == T::Ident && { let s = self.toks.span_at(i - 1); self.bytes(s.lo, s.hi) == b"macro_rules" } => return BodyOutline::Eager(3),
                 T::Not if i > 0 && matches!(kind_at(i - 1), T::Ident | T::RawIdent) && i + 1 < n && matches!(kind_at(i + 1), T::OpenParen | T::OpenBracket | T::OpenBrace) => {
                     let t = self.toks.at(i - 1);
                     let name = std::str::from_utf8(self.bytes(t.lo, t.hi)).unwrap_or("").trim_start_matches("r#");
@@ -1873,7 +1885,7 @@ impl<'a> Parser<'a> {
             }
         }
         if s.binds.contains(name) { return true; }
-        if s.globs.is_empty() { return false; }
+        if s.globs.is_empty() || !self.macros.as_ref().is_some_and(|m| m.names_proc_macro(name, kind)) { return false; }
         let key = (module.to_string(), name.to_string(), kind as u8);
         if let Some(&hit) = s.glob_hits.get(&key) { return hit; }
         let hit = self.macros.as_ref().is_some_and(|m| {
@@ -1912,7 +1924,7 @@ impl<'a> Parser<'a> {
             || !STD_PRELUDE_MACROS.contains(&name) || self.name_imported(name, self.pos) {
             return false;
         }
-        !m.table.defs.get(name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && x.builtin == 0 && !matches!(x.krate.as_str(), "std" | "core" | "alloc"))
+        !m.has_program_macro(name)
     }
 
     /// A call of one of std's expression-only macros (`todo!`, `format!`, `assert!` ..) by its plain name
@@ -2432,7 +2444,9 @@ impl<'a> Parser<'a> {
         let call_hi = self.toks.at(toks.hi as usize).hi;
         let toks = if def.builtin < crate::builtins::HOSTED && matches!(crate::builtins::from_id(def.builtin), B::Concat | B::Env | B::OptionEnv | B::Include | B::IncludeStr | B::IncludeBytes) {
             self.exp_depth += 1;
-            let args = self.eager_builtin_args(toks, call_lo);
+            let args = if matches!(crate::builtins::from_id(def.builtin), B::Include | B::IncludeStr | B::IncludeBytes) {
+                crate::builtins::naming_a_file(|| self.eager_builtin_args(toks, call_lo))
+            } else { self.eager_builtin_args(toks, call_lo) };
             self.exp_depth -= 1;
             args?
         } else { toks };
@@ -2499,7 +2513,7 @@ impl<'a> Parser<'a> {
             let offs = crate::macros::uses::synth_take();
             for &off in &offs {
                 self.synth_parens.insert(base + off);
-                self.fwd_starts.insert(base + off);
+                self.frags.entry(base + off).or_insert(0);
             }
             crate::macros::uses::synth_flush(self.bctx.as_ref().map_or("", |c| c.path.as_str()), base, offs);
         }
@@ -2513,23 +2527,14 @@ impl<'a> Parser<'a> {
             }
             const FORWARDED: u32 = crate::macros::TY_FRAG | crate::macros::PATH_FRAG | crate::macros::BLOCK_FRAG | crate::macros::STMT_FRAG | crate::macros::WRAP_PAREN;
             if b & FORWARDED != 0 {
-                self.fwd_starts.insert(base + a);
+                let kinds = self.frags.entry(base + a).or_insert(0);
+                // Nested groups with the same start are emitted inner first; keep the outer kind.
+                if b & crate::macros::TY_FRAG != 0 { *kinds = *kinds & !PATH_START | TY_START; }
+                if b & crate::macros::PATH_FRAG != 0 { *kinds = *kinds & !TY_START | PATH_START; }
+                if b & crate::macros::BLOCK_FRAG != 0 { *kinds |= BLOCK_START; }
+                if b & crate::macros::STMT_FRAG == crate::macros::STMT_FRAG { *kinds |= STMT_START; }
             }
-            // Nested groups with the same start are emitted inner first; keep the outer kind.
-            if b & crate::macros::TY_FRAG != 0 {
-                self.ty_frags.insert(base + a);
-                self.path_frags.remove(&(base + a));
-            }
-            if b & crate::macros::PATH_FRAG != 0 {
-                self.path_frags.insert(base + a);
-                self.ty_frags.remove(&(base + a));
-            }
-            if b & crate::macros::BLOCK_FRAG != 0 {
-                self.block_frags.insert(base + a);
-            }
-            if b & crate::macros::STMT_FRAG == crate::macros::STMT_FRAG {
-                self.stmt_frags.insert(base + a);
-            } else if b & (crate::macros::EXPR_FRAG | crate::macros::LIT_FRAG) != 0 {
+            if b & crate::macros::STMT_FRAG != crate::macros::STMT_FRAG && b & (crate::macros::EXPR_FRAG | crate::macros::LIT_FRAG) != 0 {
                 self.meta_frags.insert(base + a, if b & crate::macros::EXPR_FRAG != 0 { "expr" } else { "literal" });
             }
             if b & crate::macros::WRAP_PAREN != 0 {
@@ -2737,15 +2742,14 @@ impl<'a> Parser<'a> {
             builtin_exp,
         } = self;
         let ParserBuffers {
-            item_start, tok_undo, scope_stack, rule_scopes, foreign_rules, extra_items,
+            item_start, path_buf: _, tok_undo, scope_stack, rule_scopes, foreign_rules, extra_items,
             extra_assoc_items, pending_inner, cfg_select_rest, cfg_select_ends, lit_errs, pending_shape,
-            frag_groups, empty_vis, ty_frags, path_frags, meta_frags, block_frags, stmt_frags,
-            synth_parens, fwd_starts, caps: _,
+            frag_groups, empty_vis, frags, meta_frags, synth_parens, caps: _,
         } = &scratch.0;
         fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> { v.sort(); v }
         let toks: Vec<Tok> = (0..toks.len()).map(|i| toks.at(i)).collect();
-        let frags = (sorted(frag_groups.iter().collect::<Vec<_>>()), sorted(ty_frags.iter().collect::<Vec<_>>()), sorted(path_frags.iter().collect::<Vec<_>>()),
-            sorted(meta_frags.iter().collect::<Vec<_>>()), sorted(block_frags.iter().collect::<Vec<_>>()), sorted(stmt_frags.iter().collect::<Vec<_>>()), sorted(synth_parens.iter().collect::<Vec<_>>()), sorted(fwd_starts.iter().collect::<Vec<_>>()), sorted(empty_vis.iter().collect::<Vec<_>>()));
+        let frags = (sorted(frag_groups.iter().collect::<Vec<_>>()), sorted(frags.iter().collect::<Vec<_>>()),
+            sorted(meta_frags.iter().collect::<Vec<_>>()), sorted(synth_parens.iter().collect::<Vec<_>>()), sorted(empty_vis.iter().collect::<Vec<_>>()));
         let interp = sorted(interp.0.map.iter().map(|(k, e)| (*k, e.0)).collect::<Vec<_>>());
         let tables = (ext.len(), exp_map.len(), tok_origin.len(), token_origins.len(), rules_exp.len(), body_origin.len(), meta_origin.len(), pm_editions.len(), foreign_rules.len());
         let shapes: Vec<_> = pending_shape.iter().map(|(r, e)| (*r, e.as_ref().map(|e| (e.pos, e.msg.clone())))).collect();
@@ -2788,11 +2792,11 @@ impl<'a> Parser<'a> {
         if end >= self.toks.len() { return self.err("incomplete statement fragment"); }
         let next = self.toks.at(end);
         self.toks.edit(end, |t| *t = Tok { kind: T::Eof, lo: hi, hi });
-        self.stmt_frags.remove(&lo);
+        if let Some(kinds) = self.frags.get_mut(&lo) { *kinds &= !STMT_START; }
         let result = self.block_stmts_inner(stmts, true);
         let complete = self.pos == end;
         self.toks.edit(end, |t| *t = next);
-        self.stmt_frags.insert(lo);
+        *self.frags.entry(lo).or_insert(0) |= STMT_START;
         result?;
         if !complete { return self.err("unexpected token in statement fragment"); }
         // A written `;` after NtStmt is a separate empty statement, not permission to
@@ -2818,12 +2822,15 @@ impl<'a> Parser<'a> {
             if self.mac_ahead() {
                 let at = self.pos;
                 let path = self.path(true)?;
-                if self.rules_macro(&path).is_some() {
-                    if !self.cfg_active(&attrs) {
+                // (a removed call makes no lookup: MacroUse::failed_lookups)
+                let active = self.cfg_active(&attrs);
+                if !active || self.rules_macro(&path).is_some() {
+                    if !active {
                         self.expect(T::Not)?;
                         let (delim, _) = self.delim_tt()?;
                         if (delim == b'{' && !matches!(self.kind(), T::Dot | T::Question)) || matches!(self.kind(), T::Semi | T::CloseBrace | T::Eof) {
                             self.eat(T::Semi);
+                            self.lift_lit_errs(self.toks.lo_at(save));
                             self.pending_shape.truncate(pend0);
                             return Ok(());
                         }
@@ -2986,7 +2993,7 @@ impl<'a> Parser<'a> {
             self.extra_items.clear();
             return Ok(());
         }
-        if self.path_frags.contains(&{ self.tok().lo }) && self.mac_ahead() {
+        if self.frags_at(self.tok().lo) & PATH_START != 0 && self.mac_ahead() {
             let lo = self.lo();
             let path = self.path(true)?;
             self.expect(T::Not)?;
@@ -3538,7 +3545,7 @@ impl<'a> Parser<'a> {
                     let _ = self.vis()?;
                     let vname = self.ident_tok()?;
                     // a `$t:ty` fragment cannot start the fields of a variant (rustc: a `ty` metavariable)
-                    if !self.ty_frags.is_empty() && self.ty_frags.contains(&{ self.tok().lo }) && self.cfg_out == 0 {
+                    if self.frags_at(self.tok().lo) & TY_START != 0 && self.cfg_out == 0 {
                         return self.err("expected one of `(`, `,`, `=`, `{`, or `}`, found `ty` metavariable");
                     }
                     let data = match self.kind() {
@@ -4556,7 +4563,7 @@ impl<'a> Parser<'a> {
             let _ = self.hrtb()?;
             return self.err("`for<...>` binder should be placed before trait bound modifiers");
         }
-        if !self.ty_frags.is_empty() && self.ty_frags.contains(&{ self.tok().lo }) {
+        if self.frags_at(self.tok().lo) & TY_START != 0 {
             return self.err("expected a trait, found type");
         }
         let path = self.path(false)?;
@@ -4598,7 +4605,6 @@ impl<'a> Parser<'a> {
         let lo = self.lo();
         let mut qself = QSelfId::NONE;
         let mut global = self.at_dollar_crate();
-        let mut segs = Vec::new();
         if self.kind() == T::Lt || self.kind() == T::Shl {
             self.eat_lt();
             let ty = self.ty()?;
@@ -4612,6 +4618,7 @@ impl<'a> Parser<'a> {
         } else if self.eat(T::PathSep) {
             global = true;
         }
+        let mut segs = std::mem::take(&mut self.path_buf);
         loop {
             let mut seg = self.path_seg_name()?;
             // generic args
@@ -4653,25 +4660,28 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        let segs = self.mk_segs_q(segs, global, qself);
-        Ok(Path { segs, lo })
+        let path = Path { segs: self.mk_segs_q(&segs, global, qself), lo };
+        segs.clear();
+        self.path_buf = segs;
+        Ok(path)
     }
 
     /// Stores a path's segments in the tree's segment array.
-    pub fn mk_segs(&mut self, v: Vec<PathSeg>, global: bool) -> SegList {
+    pub fn mk_segs(&mut self, v: impl AsRef<[PathSeg]>, global: bool) -> SegList {
         self.mk_segs_q(v, global, QSelfId::NONE)
     }
 
     /// Stores a path's segments; a qualified path's QSelf id goes in a placeholder segment
     /// just before them (Ast::qself).
-    pub fn mk_segs_q(&mut self, v: Vec<PathSeg>, global: bool, qself: QSelfId) -> SegList {
+    pub fn mk_segs_q(&mut self, v: impl AsRef<[PathSeg]>, global: bool, qself: QSelfId) -> SegList {
         if qself.is_some() {
             let seg = self.ast.mk_path_seg(SegKind::Ident, Ident::default(), GenericArgsId(qself.0));
             self.ast.path_segs.push(seg);
         }
         let lo = self.ast.base_of(5) + self.ast.path_segs.len() as u32;
+        let v = v.as_ref();
         let len = v.len() as u32;
-        self.ast.path_segs.extend(v);
+        self.ast.path_segs.extend_from_slice(v);
         let segs = SegList::new(lo, len, global);
         if qself.is_some() { segs.with_qself() } else { segs }
     }
@@ -4866,8 +4876,9 @@ impl<'a> Parser<'a> {
 
     /// The cursor is at the start of a `$s:stmt` fragment (rustc's `MetaVarKind::Stmt` invisible
     /// group): only a statement parses there.
+    #[inline]
     fn at_stmt_frag(&self) -> bool {
-        !self.stmt_frags.is_empty() && self.stmt_frags.contains(&self.lo())
+        self.frags_at(self.lo()) & STMT_START != 0
     }
 
     /// rustc's error for a `stmt` fragment where `what` is expected (token_descr names the
@@ -4877,20 +4888,21 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn ty_fragment_end(&self, lo: u32) -> Option<u32> {
-        if self.ty_frags.contains(&lo) { self.frag_groups.get(&lo).copied() } else { None }
+        if self.frags_at(lo) & TY_START != 0 { self.frag_groups.get(&lo).copied() } else { None }
     }
 
     fn path_fragment_end(&self, lo: u32) -> Option<u32> {
-        if self.path_frags.contains(&lo) { self.frag_groups.get(&lo).copied() } else { None }
+        if self.frags_at(lo) & PATH_START != 0 { self.frag_groups.get(&lo).copied() } else { None }
     }
 
     pub(super) fn fragment_group(&self, lo: u32) -> Option<(u32, u32)> {
         let end = *self.frag_groups.get(&lo)?;
+        let kinds = self.frags_at(lo);
         let mut flags = 0;
-        if self.ty_frags.contains(&lo) { flags |= crate::macros::TY_FRAG; }
-        if self.path_frags.contains(&lo) { flags |= crate::macros::PATH_FRAG; }
-        if self.block_frags.contains(&lo) { flags |= crate::macros::BLOCK_FRAG; }
-        if self.stmt_frags.contains(&lo) { flags |= crate::macros::STMT_FRAG; }
+        if kinds & TY_START != 0 { flags |= crate::macros::TY_FRAG; }
+        if kinds & PATH_START != 0 { flags |= crate::macros::PATH_FRAG; }
+        if kinds & BLOCK_START != 0 { flags |= crate::macros::BLOCK_FRAG; }
+        if kinds & STMT_START != 0 { flags |= crate::macros::STMT_FRAG; }
         match self.meta_frags.get(&lo) {
             Some(&"expr") => flags |= crate::macros::EXPR_FRAG,
             Some(&"literal") => flags |= crate::macros::LIT_FRAG,
@@ -5300,7 +5312,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let lo = self.lo();
                     // rustc_parse parser/pat.rs: can_be_ident_pat excludes path metavariables.
-                    let simple = !self.path_frags.contains(&{ self.tok().lo })
+                    let simple = self.frags_at(self.tok().lo) & PATH_START == 0
                         && matches!(self.kind(), T::Ident | T::RawIdent) && !matches!(self.nth(1), T::PathSep | T::OpenParen | T::OpenBrace);
                     if simple && !matches!(self.nth(1), T::DotDot | T::DotDotEq | T::DotDotDot) {
                         let name = self.ident_tok()?;
@@ -5529,7 +5541,7 @@ impl<'a> Parser<'a> {
         // (rustc_parse stmt.rs: parse_stmt_without_recovery parses StmtKind::MacCall before
         // parse_expr_bottom, where MetaVarKind::Path does not extend to `!`).
         if self.mac_ahead() {
-            let path_frag = self.path_frags.contains(&{ self.tok().lo });
+            let path_frag = self.frags_at(self.tok().lo) & PATH_START != 0;
             let save = self.pos;
             let path = self.path(true)?;
             self.expect(T::Not)?;
@@ -5830,7 +5842,7 @@ impl<'a> Parser<'a> {
         let lo = self.lo();
         // rustc_parse parser/mod.rs: maybe_recover_from_interpolated_ty_qpath
         // diagnoses `$t::f`; a type fragment needs `<$t>::f` in an expression.
-        if self.ty_frags.contains(&{ self.tok().lo }) {
+        if self.frags_at(self.tok().lo) & TY_START != 0 {
             return self.err("expected expression, found type metavariable");
         }
         match self.kind() {
@@ -6116,7 +6128,7 @@ impl<'a> Parser<'a> {
     /// rustc_parse parse_expr_block: a labeled or unsafe block, or a closure body after its return
     /// type, is written out, not a `$b:block` fragment.
     fn no_block_frag(&self) -> PResult<()> {
-        if self.kind() == T::OpenBrace && !self.block_frags.is_empty() && self.block_frags.contains(&{ self.tok().lo }) {
+        if self.kind() == T::OpenBrace && self.frags_at(self.tok().lo) & BLOCK_START != 0 {
             return Err(PErr { pos: self.tok().lo, msg: "cannot use a `block` macro fragment here".to_string() });
         }
         Ok(())
@@ -6135,7 +6147,7 @@ impl<'a> Parser<'a> {
     /// (`T::Interp`, e.g. an `assert_eq!` operand) keeps its authored span, which can be such a
     /// start, but it is parsed already: it is no path syntax.
     fn at_path_frag(&self) -> bool {
-        self.kind() != T::Interp && self.path_frags.contains(&{ self.tok().lo })
+        self.kind() != T::Interp && self.frags_at(self.tok().lo) & PATH_START != 0
     }
 
     fn primary(&mut self, r: u8) -> PResult<ExprId> {
@@ -6457,7 +6469,7 @@ impl<'a> Parser<'a> {
             } else {
                 if !active { self.pending_shape.truncate(pend0); }
                 let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
-                let segs = self.mk_segs(vec![seg], false);
+                let segs = self.mk_segs([seg], false);
                 let p = Path { segs, lo: t.lo };
                 let e = self.mk_expr(ExprKind::Path(p), t.lo);
                 fields.push(FieldExpr::new(attrs, name, e, true));
@@ -6514,7 +6526,7 @@ impl<'a> Parser<'a> {
                 Some(t) => {
                     let pat = self.mk_pat(Pat::Ident { by_ref: false, mutbl: false, name, sub: OptPatId::NONE });
                     let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
-                    let segs = self.mk_segs(vec![seg], false);
+                    let segs = self.mk_segs([seg], false);
                     let path = Path { segs, lo: blo };
                     let tail = self.mk_expr(ExprKind::Path(path), blo);
                     let r = self.ast.push_row(LetStmt::new(List::EMPTY, pat, OptTyId::from(Some(t)), OptExprId::from(Some(body)), OptBlockId::NONE, false));
@@ -7757,6 +7769,12 @@ impl ParsedFile {
         pos
     }
 
+    /// The expansion text that holds `pos`: its start and its call site (None: the file's own text).
+    pub fn expansion_at(&self, pos: u32) -> Option<(u32, u32)> {
+        let (_, r) = OSegRef::from(self.tables(pos).1).floor(pos)?;
+        (pos <= r.1).then_some((r.0, r.2))
+    }
+
     /// Whether a position is in `lo..hi` or comes from a macro call written there.
     pub fn expands_within(&self, mut pos: u32, lo: u32, hi: u32) -> bool {
         for _ in 0..4096 {
@@ -8361,8 +8379,8 @@ fn verify_skeleton_against_full(path: &str, skel: &ParsedFile, full: Result<Pars
 /// RELAX_SKELETON_VERIFY: a skeleton-lexed file's parse (`skel`) against its full lex's (`full`):
 /// the same items at the same places, every fn body at the same bytes, and every body parsed
 /// alike, those both parses deferred parsed by parse_part (the same answer or error, the same
-/// expressions and patterns at the same places), with the same gated syntax. A body the full
-/// lex's parse did eagerly (a `fn(..)` type in it) is compared by its place and its success.
+/// expressions and patterns at the same places), with the same gated syntax. A body only the full
+/// lex's parse did eagerly is compared by its place and its success.
 pub fn verify_lazy_parse(path: &str, skel: &ParsedFile, full: &ParsedFile, cfg: &crate::cfg::CfgSet) {
     let (a, b) = (&skel.ast, &full.ast);
     assert_eq!(a.items.len(), b.items.len(), "RELAX_SKELETON_VERIFY {path}: item count");
@@ -8817,7 +8835,7 @@ mod diagnostic_tests {
                     // fragment starts (as a macro expansion's metadata marks them): every 13th token
                     for i in (0..lex.len()).step_by(13) {
                         for p in [&mut col, &mut row] {
-                            p.stmt_frags.insert(lex.spans[i].lo);
+                            *p.frags.entry(lex.spans[i].lo).or_insert(0) |= STMT_START;
                             p.synth_parens.insert(lex.spans[i].lo);
                         }
                     }
@@ -8844,6 +8862,20 @@ mod diagnostic_tests {
             let (a, b) = (deferred(lex.clone().into()), deferred((&lex).into()));
             assert_eq!(a, b, "lazy parse");
         }
+    }
+
+    #[test]
+    fn nested_path_arguments_precede_their_enclosing_segments() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let src = b"outer::Mid<inner::Arg<Leaf>>::End";
+        let mut toks = crate::lexer::LexToks::default();
+        crate::lexer::lex_soa(src, 2021, &mut toks).unwrap();
+        let mut p = Parser::new(&session, src, toks, 2021);
+        let path = p.path(false).map_err(|e| e.msg).unwrap();
+        assert_eq!(p.kind(), T::Eof);
+        let names = |segs: &[PathSeg]| segs.iter().map(|s| p.seg_text(s)).collect::<Vec<_>>();
+        assert_eq!(names(&p.ast.path_segs), ["Leaf", "inner", "Arg", "outer", "Mid", "End"]);
+        assert_eq!(names(p.ast.segs(path.segs)), ["outer", "Mid", "End"]);
     }
 
     #[test]
@@ -8874,7 +8906,7 @@ mod diagnostic_tests {
             inner.item_start = Vec::new();
             inner.item_start.resize(256, [0; 2]);
             inner.frag_groups.extend((0..5000).map(|k| (k, k)));
-            inner.fwd_starts.extend(0..5000);
+            inner.frags.extend((0..5000).map(|k| (k, 0)));
             inner.rule_scopes = zone::slots_with(|| vec![(3, 4)]);
             if zone::compiler_arena_enabled() {
                 assert!(zone::burst_owns(inner.item_start.as_ptr().cast()));
@@ -8898,7 +8930,7 @@ mod diagnostic_tests {
                     assert!(v.capacity() == 0 || !arena_owns(v.as_ptr().cast()));
                 }
                 macro_rules! vectors { ($($f:ident),*) => { $(vector(&s.$f);)* }; }
-                vectors!(item_start, tok_undo, scope_stack, rule_scopes, foreign_rules,
+                vectors!(item_start, path_buf, tok_undo, scope_stack, rule_scopes, foreign_rules,
                     extra_items, extra_assoc_items, pending_inner, lit_errs, pending_shape);
                 vector(row.modules.as_ref().unwrap());
                 let interp = row.interp.as_ref().unwrap();
@@ -8910,13 +8942,11 @@ mod diagnostic_tests {
                     assert!(s.$f.is_empty() && s.$f.capacity() <= MAX_RETAIN_MAP_CAP);
                     assert_eq!(s.$f.capacity(), s.caps.$f, "{}", stringify!($f));
                 )* }; }
-                tables!(frag_groups, empty_vis, ty_frags, path_frags, meta_frags, block_frags,
-                    stmt_frags, synth_parens, fwd_starts);
+                tables!(frag_groups, empty_vis, frags, meta_frags, synth_parens);
                 assert!(!arena_owns(std::ptr::from_ref(s.frag_groups.entry(0).or_insert(0)).cast()));
                 s.frag_groups.clear();
-                s.fwd_starts.insert(0);
-                assert!(!arena_owns(std::ptr::from_ref(s.fwd_starts.get(&0).unwrap()).cast()));
-                s.fwd_starts.clear();
+                assert!(!arena_owns(std::ptr::from_ref(s.frags.entry(0).or_insert(0)).cast()));
+                s.frags.clear();
             }
         });
         let next = parse_source(&session, b"", 2021).unwrap();
@@ -9044,6 +9074,28 @@ mod diagnostic_tests {
         let live = "fn main() {\n    #[cfg(all())]\n    {\n        #[cfg(version(\"1.76\"))]\n        let unused = 1;\n    }\n}\n";
         let msg = parse(live).expect_err("a predicate in configured-in code is still checked");
         assert!(msg.contains("invalid predicate"), "{msg}");
+    }
+
+    #[test]
+    fn a_removed_statement_call_makes_no_macro_lookup() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let failed = |src: &[u8]| {
+            let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/removed_call.rs", "test", &crate::cfg::CfgSet::host(sess, &[])));
+            let (_, used) = parse_owned_ctx(sess, src.to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map_err(|(_, m)| m).unwrap();
+            used.unwrap().failed_lookups(|_| false)
+        };
+        for removed in [
+            "#[cfg(any())] dep::check!(1);",
+            "#[cfg(any())] check! { 1 }",
+            "#[cfg(any())] check!(1); let _a = 1;",
+            r#"#[cfg(any())] println!("a "b" c");"#,
+            r#"#[cfg(any())] #[doc = "a"b] check!(1);"#,
+        ] {
+            let found = failed(format!("const _: () = {{ {removed} }};").as_bytes());
+            assert!(found.is_empty(), "{removed}: {found:?}");
+        }
+        assert_eq!(failed(b"const _: () = { #[cfg(all())] check!(1); };").len(), 1);
     }
 
     /// relax issue 112: an attribute's value in configured-out code is not expanded (no macro
@@ -9193,7 +9245,7 @@ mod diagnostic_tests {
         let mut toks = Vec::new();
         assert!(crate::lexer::lex(&src, 2021, &mut toks).is_ok());
         let mut p = Parser::new(sess, &src, toks, 2021);
-        p.look_ahead(|p| { p.ty_frags.insert(7); });
+        p.look_ahead(|p| { p.frags.insert(7, TY_START); });
     }
 }
 
@@ -9299,6 +9351,62 @@ mod skeleton_tests {
             let (skel, full) = (skel.unwrap(), full.unwrap());
             assert_eq!(deferred(&full), [false, true], "body_outline defers a `{call}` body");
             assert_eq!(deferred(&skel), [false, true], "`{call}` skeleton");
+        }
+    }
+
+    /// A body that defines a macro parses at load, and its rules' text is no call: a lookup that
+    /// finds no definition sends the loader to the outline of the whole crate graph.
+    #[test]
+    fn a_body_with_a_macro_of_its_own_parses_at_load_and_looks_up_no_rule_text() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        for body in ["macro_rules! m { ($a:expr $(, $r:ident!())?) => { $a } } m!(1)", "macro_rules! vec { ($a:expr) => { $a } } vec![1]"] {
+            let src = format!("fn f() -> u32 {{ {body} }}\nfn g() {{ let a = 1 + 2; }}\n");
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("own", "own.rs", "own", &cfg));
+            let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+            let (full, used) = parse_owned_ctx(sess, src.into_bytes(), None, 2021, Some(scope), "own", Some(ctx), true).unwrap();
+            assert_eq!(deferred(&full), [false, true], "{body}");
+            assert!(used.unwrap().failed_lookups(|_| false).is_empty(), "{body}");
+        }
+    }
+
+    /// A `fn(..)` type in a body names no item: both lexes defer the body and parse it alike later.
+    /// A nested fn is an item, and an `extern` fn type may be one's start: those parse at load.
+    #[test]
+    fn a_fn_pointer_type_defers_its_body_and_a_nested_fn_does_not() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        for body in ["let g: fn(u32) -> u32 = h; g(1)", "h as fn (u32) -> u32 as usize as u32",
+            "let g: for<'a> fn(&'a u32, fn()) -> &'a u32 = k; *g(&1, || {})", "let g: Option<unsafe fn()> = None; size_of::<[fn(); 2]>() as u32"] {
+            let src = format!("fn f() -> u32 {{ {body} }}\n");
+            let (skel, full) = parse_both(sess, &cfg, src.as_bytes());
+            let (skel, full) = (skel.unwrap(), full.unwrap());
+            assert_eq!((deferred(&skel), deferred(&full)), (vec![true], vec![true]), "{body}");
+            verify_lazy_parse("fn_type.rs", &skel, &full, &cfg);
+            // the deferred body is the one the parse at load makes
+            let mut lex = crate::lexer::LexToks::default();
+            crate::lexer::lex_soa(src.as_bytes(), 2021, &mut lex).unwrap();
+            let eager = parse_owned_ctx(sess, src.clone().into_bytes(), Some(lex), 2021, None, "test", None, false).unwrap().0;
+            let (part, ast) = parse_part(&full, &cfg);
+            let (block, _) = part.bodies.get(0).unwrap().unwrap();
+            let ItemKind::Fn(_, at_load, _) = &eager.ast.items[0].kind else { panic!("{body}") };
+            let at_load = at_load.get().expect("no lazy bodies asked for");
+            assert_eq!((ast.block(block).lo, ast.block(block).hi), (eager.ast.block(at_load).lo, eager.ast.block(at_load).hi), "{body}");
+        }
+        for body in ["fn inner(g: fn(u32)) {} let g: fn(u32) = inner; g(1)", "fn inner() {} inner()", "let g: extern \"C\" fn(u32) = h; g(1)",
+            "extern \"C\" fn inner() {} inner()", "let g: fn() -> [u8; { const N: usize = 2; N }] = h;", "let g: fn(u32) = h; struct S; g(1)",
+            "struct S; impl S { fn inner(&self) {} } S.inner()", "macro_rules! m { () => { 1 } } let _ = m!();", "#[no_mangle] pub extern \"C\" fn inner() {}",
+            "#[export_name = \"x\"] fn inner() {}", "extern \"C\" { fn inner(); }", "use std::mem; mem::drop(1)", "mod m { pub struct S; }", "static S: u8 = 0; let _ = S;"] {
+            let src = format!("fn f() {{ {body} }}\nfn plain() {{ let a = 1; }}\n");
+            let (skel, full) = parse_both(sess, &cfg, src.as_bytes());
+            let (skel, full) = (skel.unwrap(), full.unwrap());
+            for pf in [&skel, &full] {
+                // (its nested items come first)
+                let names = pf.ast.items.iter().filter(|it| matches!(it.kind, ItemKind::Fn(..))).map(|it| &src[it.name.lo as usize..it.name.hi as usize]);
+                let deferred: Vec<_> = names.zip(deferred(pf)).filter(|x| x.0 != "inner").collect();
+                assert_eq!(deferred, [("f", false), ("plain", true)], "{body}");
+            }
+            verify_lazy_parse("nested_item.rs", &skel, &full, &cfg);
         }
     }
 

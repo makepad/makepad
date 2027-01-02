@@ -6,6 +6,10 @@ impl<'a> Lcx<'a> {
     /// Loads a value of type `t` from memory into leaves if it fits in registers.
     pub(super) fn load_val(&mut self, base: VReg, off: i32, t: TyId) -> Val {
         let l = self.layout(t);
+        self.load_val_with_layout(base, off, t, l)
+    }
+
+    fn load_val_with_layout(&mut self, base: VReg, off: i32, t: TyId, l: &Layout) -> Val {
         match &l.leaves {
             Some(leaves) => {
                 let pb = self.pb();
@@ -21,11 +25,11 @@ impl<'a> Lcx<'a> {
                     // pointer next to its capacity's niche): codegen folds its null tests
                     // (Func::nonnull)
                     if matches!(lf.mem, relax_backend::rir::Mem::Int(n, _) if n as u32 == pb) && self.nonnull_at(t, lf.off, 0) {
-                        self.f.nonnull.push(d);
+                        self.f.mark(d, NONNULL);
                     }
                     if let (Some(n), relax_backend::rir::Mem::Int(b, false)) = (rg, lf.mem) {
                         if n.off == lf.off && n.bytes == b as u32 {
-                            self.f.ranged.push((d, b, n.start as u64, n.end as u64));
+                            self.f.add_range(d, b, n.start as u64, n.end as u64);
                         }
                     }
                     v.push(d);
@@ -37,9 +41,9 @@ impl<'a> Lcx<'a> {
     }
 
     fn last_def_in_block(&self, r: VReg) -> Option<&Inst> {
-        self.f.blocks[self.cur as usize].insts.iter().rev().find(|inst| {
+        self.f.blocks.insts(self.cur as usize).iter().rev().find(|inst| {
             let mut defines = false;
-            inst.for_defs(|d| defines |= d == r);
+            inst.for_defs(&self.f.ops, |d| defines |= d == r);
             defines
         })
     }
@@ -110,14 +114,18 @@ impl<'a> Lcx<'a> {
     /// (only after an error, or a lowering bug) is padded so lowering never indexes past it;
     /// a shape bug without an earlier error is reported as one.
     pub(super) fn to_leaves(&mut self, v: Val, t: TyId) -> SmallVRegs {
+        let l = self.layout(t);
+        self.to_leaves_with_layout(v, t, l)
+    }
+
+    pub(super) fn to_leaves_with_layout(&mut self, v: Val, t: TyId, l: &Layout) -> SmallVRegs {
         let mut r = match v {
             Val::L(r) => r,
-            Val::M(b, o) => match self.load_val(b, o, t) {
+            Val::M(b, o) => match self.load_val_with_layout(b, o, t, l) {
                 Val::L(r) => r,
                 Val::M(..) => SmallVRegs::default(),
             },
         };
-        let l = self.layout(t);
         if let Some(leaves) = &l.leaves {
             if r.len() < leaves.len() {
                 // unreachable code after a diverging expression legitimately has no value
@@ -143,7 +151,7 @@ impl<'a> Lcx<'a> {
             Place::Regs(r) => {
                 let mut v = SmallVRegs::default();
                 for x in r {
-                    let c = self.f.vregs[x.0 as usize];
+                    let c = self.f.cls(*x);
                     let d = self.f.vreg(c);
                     self.emit(Inst::Mov(d, *x));
                     v.push(d);
@@ -151,10 +159,10 @@ impl<'a> Lcx<'a> {
                 Val::L(v)
             }
             Place::Mem(b, o) => {
-                let v = self.load_val(*b, *o, t);
+                let l = self.layout(t);
+                let v = self.load_val_with_layout(*b, *o, t, l);
                 if let Val::M(..) = v {
                     // aggregate: copy so later writes to the place do not alias the value
-                    let l = self.layout(t);
                     let tmp = self.new_slot_for(t);
                     let src = self.addr_add(*b, *o);
                     if l.size > 0 {
@@ -186,7 +194,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn const_param_value(&mut self, i: u32) -> Option<(Val, TyId)> {
         let TyKind::Const(v) = self.b.args.get(i as usize).map(|a| self.kind(*a))? else { return None };
         let value = v.try_to_value(&self.u.tcx.tys).expect("normalized const argument");
-        let scalar = value.valtree.try_to_leaf().expect("scalar const argument");
+        let scalar = value.valtree.try_to_leaf(&self.u.tcx.tys).expect("scalar const argument");
         let bits = scalar.to_bits(scalar.size());
         let val = if self.is_wide(value.ty) {
             Val::L(SmallVRegs::pair(self.iconst(bits as u64 as i64), self.iconst((bits >> 64) as u64 as i64)))
@@ -210,7 +218,7 @@ impl<'a> Lcx<'a> {
         match p {
             Place::Mem(b, o) if *o != 0 => {
                 let d = self.addr_add(*b, *o);
-                self.f.nonnull.push(d);
+                self.f.mark(d, NONNULL);
                 d
             }
             _ => self.place_addr(p, t),
@@ -364,33 +372,10 @@ impl<'a> Lcx<'a> {
                         TyKind::Adt(d, _, _) => self.u.tcx.adts.get(&d).map_or(0, |a| a.repr_packed),
                         _ => 0,
                     };
-                    let pa = self.sized_prefix_align(fty);
-                    let pa = if packed > 0 { pa.min(packed) } else { pa };
-                    let x = crate::layout::round_up(unaligned, pa);
-                    let va0 = self.f.vreg(Cls::I);
-                    let pm = self.pmem();
-                    self.emit(Inst::Load(pm, va0, r[1], (VT_ALIGN * self.pb()) as i32));
-                    let va = if packed > 0 {
-                        let pn = self.iconst(packed as i64);
-                        let c0 = self.f.vreg(Cls::I);
-                        self.emit(Inst::ICmp(Cond::Lt, false, c0, va0, pn));
-                        let v = self.f.vreg(Cls::I);
-                        self.emit(Inst::Sel(v, c0, va0, pn));
-                        v
-                    } else {
-                        va0
-                    };
-                    let one = self.iconst(1);
-                    let am1 = self.f.vreg(Cls::I);
-                    self.emit(Inst::IBin(IOp::Sub, U64, am1, va, one));
-                    let xc = self.iconst(x as i64);
-                    let sum = self.f.vreg(Cls::I);
-                    self.emit(Inst::IBin(IOp::Add, U64, sum, xc, am1));
-                    let zero = self.iconst(0);
-                    let neg = self.f.vreg(Cls::I);
-                    self.emit(Inst::IBin(IOp::Sub, U64, neg, zero, va));
-                    let o = self.f.vreg(Cls::I);
-                    self.emit(Inst::IBin(IOp::And, U64, o, sum, neg));
+                    let tail_align = self.dyn_align(fty, r[1]);
+                    let tail_align = self.cap_align(tail_align, packed);
+                    let end = self.iconst(unaligned as i64);
+                    let o = self.align_up(end, tail_align);
                     let d = self.f.vreg(Cls::I);
                     self.emit(Inst::IBin(IOp::Add, U64, d, r[0], o));
                     d
@@ -452,14 +437,32 @@ impl<'a> Lcx<'a> {
         }
     }
 
-    /// Marks locals whose address is taken (they live in memory).
-    pub(super) fn scan_addr_taken(&mut self) {
-        let ast = self.ast();
+    /// Mark addressed locals for memory and flag possible literal borrows.
+    /// With no local roots, leave the latter to the precompile front's walk.
+    pub(super) fn scan_addr_taken(&mut self) -> bool {
         let b = self.b;
+        if b.locals.is_empty() { return true; }
+        // Captures can name locals without a path in the surrounding expression.
+        if !b.closures.is_empty() {
+            let storage = &self.rare.as_ref().expect("closure storage").closure_storage;
+            for ce in &b.closures {
+                let caps = &storage[ce];
+                for (i, &li) in caps.roots.iter().enumerate() {
+                    if !caps.by_value.get(i).copied().unwrap_or(false) { self.scratch.addr_taken[li as usize] = true; }
+                }
+            }
+        }
+        if b.res.is_empty() { return true; }
+        let ast = self.ast();
+        let mut literal = false;
+        let candidate = |x| matches!(ast.expr(x).kind(), ExprKind::Lit(_) | ExprKind::Array(_) | ExprKind::Tuple(_));
         for (k, m) in &b.methods {
             if m.autoref != 0 {
                 match &ast.expr(ExprId(*k)).kind() {
-                    ExprKind::MethodCall(recv, _) => self.mark_root(*recv),
+                    ExprKind::MethodCall(recv, _) => {
+                        self.mark_root(*recv);
+                        literal |= m.autoref == 1 && candidate(*recv);
+                    }
                     ExprKind::Mac(row) => {
                         let mac = ast.row(*row);
                         if mac.args != NO_MAC_ARGS {
@@ -473,29 +476,46 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        let mut blocks: std::collections::HashSet<u32> = b.body.into_iter().map(|bl| bl.0).collect();
+        // A block belongs to the body, a block-bearing expression or a let-else.
+        // Scan its statements at that owner. Only let-else needs a worklist.
+        let mut pending = Vec::new();
+        if let Some(bl) = b.body {
+            self.scan_let_refs(bl, &mut pending);
+        }
+        let adjusted = !b.adjustments.is_empty();
         for i in 0..b.expr_ty.len() {
             let e = b.expr_at(i);
             let kind = &ast.expr(e).kind();
             match kind {
-                ExprKind::AddrOf(_, _, x) => self.mark_root(*x),
+                ExprKind::AddrOf(raw, m, x) => {
+                    self.mark_root(*x);
+                    literal |= !*raw && !*m && candidate(*x);
+                }
                 // `a op= b` through an op-assign trait takes `&mut a`
                 ExprKind::AssignOp(_, x, _) if b.binops.contains_key(&e.0) => self.mark_root(*x),
                 // calling a closure passes its state by reference (`c()` on an FnMut closure
                 // mutates the state in place: a register copy would lose the change and drop
                 // the old captures twice)
-                ExprKind::Call(f, _) if matches!(self.kind_ref(b.ty(*f)), TyKind::Closure(..)) => self.mark_root(*f),
+                ExprKind::Call(f, _) => {
+                    if let Some(li) = self.address_root(*f) {
+                        if matches!(self.kind_ref(b.ty(*f)), TyKind::Closure(..)) { self.scratch.addr_taken[li] = true; }
+                    }
+                }
                 // overloaded index / deref take `&self` / `&mut self` of the base
-                ExprKind::Index(x, _) if b.ov_index.contains_key(&e.0) || b.ov_deref(e.0, 0).is_some() => self.mark_root(*x),
-                ExprKind::Unary(UnOp::Deref, x) if b.ov_deref(e.0, 0).is_some() => self.mark_root(*x),
+                ExprKind::Index(x, _) if b.ov_index.contains_key(&e.0) || adjusted && b.ov_deref(e.0, 0).is_some() => self.mark_root(*x),
                 // a field reached through an overloaded deref of the base (`w.close = true` with
                 // `W: DerefMut`): the deref takes the base's address, and a register copy of it
                 // would take the write
-                ExprKind::Field(x, _) | ExprKind::TupleField(x, _) if b.ov_deref(e.0, 0).is_some() => self.mark_root(*x),
+                ExprKind::Unary(UnOp::Deref, x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _)
+                    if adjusted && b.ov_deref(e.0, 0).is_some() => self.mark_root(*x),
                 // patterns that bind by reference (`ref`, `ref mut`, match ergonomics) take the
                 // scrutinee place's address in place
                 ExprKind::Let(p, x) if self.pat_binds_by_ref(*p) => self.mark_root(*x),
-                ExprKind::Match(x, arms) if ast.list(*arms).iter().any(|a| self.pat_binds_by_ref(a.pat)) => self.mark_root(*x),
+                ExprKind::Match(x, arms) => {
+                    if let Some(li) = self.address_root(*x) {
+                        if ast.list(*arms).iter().any(|a| self.pat_binds_by_ref(a.pat)) { self.scratch.addr_taken[li] = true; }
+                    }
+                }
                 ExprKind::Mac(row) => {
                     let mac = ast.row(*row);
                     if mac.args != NO_MAC_ARGS {
@@ -514,62 +534,51 @@ impl<'a> Lcx<'a> {
                         }
                     }
                 }
-                _ => {}
-            }
-            match kind {
                 ExprKind::Block(bl, _) | ExprKind::Unsafe(bl) | ExprKind::TryBlock(bl) | ExprKind::Async(_, bl)
-                | ExprKind::ConstBlock(bl) | ExprKind::Loop(bl, _) | ExprKind::If(_, bl, _) => {
-                    blocks.insert(bl.0);
-                }
-                ExprKind::While(row) => {
-                    blocks.insert(ast.row(*row).body.0);
-                }
-                ExprKind::For(row) => {
-                    blocks.insert(ast.row(*row).body.0);
-                }
+                | ExprKind::ConstBlock(bl) | ExprKind::Loop(bl, _) | ExprKind::If(_, bl, _) => self.scan_let_refs(*bl, &mut pending),
+                ExprKind::While(row) => self.scan_let_refs(ast.row(*row).body, &mut pending),
+                ExprKind::For(row) => self.scan_let_refs(ast.row(*row).body, &mut pending),
                 _ => {}
             }
         }
-        let mut pending: Vec<BlockId> = blocks.iter().map(|&bl| BlockId(bl)).collect();
         while let Some(bl) = pending.pop() {
-            for stmt in ast.stmts(bl) {
-                if let Stmt::Let(row) = *stmt {
-                    let decl = ast.row(row);
-                    if let Some(init) = decl.init.get() {
-                        if self.pat_binds_by_ref(decl.pat) {
-                            self.mark_root(init);
-                        }
-                    }
-                    if let Some(els) = decl.else_.get() {
-                        if blocks.insert(els.0) {
-                            pending.push(els);
-                        }
-                    }
+            self.scan_let_refs(bl, &mut pending);
+        }
+        literal
+    }
+
+    fn scan_let_refs(&mut self, bl: BlockId, pending: &mut Vec<BlockId>) {
+        let ast = self.ast();
+        for stmt in ast.stmts(bl) {
+            let Stmt::Let(row) = *stmt else { continue };
+            let decl = ast.row(row);
+            if let Some(init) = decl.init.get() {
+                if self.pat_binds_by_ref(decl.pat) {
+                    self.mark_root(init);
                 }
             }
-        }
-        // locals captured by reference live in memory
-        for ce in &b.closures {
-            let caps = self.storage_for_closure(*ce).roots.clone();
-            for (i, li) in caps.iter().enumerate() {
-                if !self.capture_by_value(*ce, i, *li) {
-                    self.scratch.addr_taken[*li as usize] = true;
-                }
+            if let Some(els) = decl.else_.get() {
+                pending.push(els);
             }
         }
     }
 
-    pub(super) fn mark_root(&mut self, e: ExprId) {
+    fn mark_root(&mut self, e: ExprId) {
+        if let Some(li) = self.address_root(e) { self.scratch.addr_taken[li] = true; }
+    }
+
+    /// Indexing can borrow the local's storage. A dereference borrows the pointee's.
+    fn address_root(&self, mut e: ExprId) -> Option<usize> {
         let ast = self.ast();
-        match &ast.expr(e).kind() {
-            ExprKind::Path(_) => {
-                if let Some(Res::Local(li)) = self.b.res.get(&e.0) {
-                    self.scratch.addr_taken[*li as usize] = true;
+        loop {
+            match ast.expr(e).kind() {
+                ExprKind::Path(_) => {
+                    let Res::Local(li) = self.b.res.get(&e.0)? else { return None };
+                    return Some(*li as usize);
                 }
+                ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Paren(x) | ExprKind::Index(x, _) => e = x,
+                _ => return None,
             }
-            ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Paren(x) => self.mark_root(*x),
-            ExprKind::Index(x, _) => self.mark_root(*x),
-            _ => {}
         }
     }
 
@@ -584,7 +593,7 @@ impl<'a> Lcx<'a> {
         if self.coro.is_some() || !relax_backend::dbgloc::on() {
             return;
         }
-        let slot_of = slot_addrs(&self.f);
+        let mut slot_of = None;
         for (li, st) in self.scratch.locals.iter().enumerate() {
             let Some(st) = st else { continue };
             let n = self.u.prog.syms.str(self.b.locals[li].name);
@@ -595,76 +604,178 @@ impl<'a> Lcx<'a> {
                 // (a value of no bytes has nothing to show)
                 LocalSt::Regs(r) if r.is_empty() => continue,
                 LocalSt::Regs(r) => DbgLoc::Regs(r.to_vec()),
-                LocalSt::Slot(a) => match slot_of.get(&a.0) {
-                    Some(&(s, o)) => DbgLoc::Slot(s, o),
+                LocalSt::Slot(a) => match slot_of.get_or_insert_with(|| slot_addrs(&self.f))[a.0 as usize] {
+                    Some((s, o)) => DbgLoc::Slot(s, o),
                     None => DbgLoc::Mem(*a, 0),
                 },
             };
-            self.f.dbg.push(DbgVar { ctx: 0, local: li as u32, loc, k: Vec::new() });
+            self.f.aux_mut().dbg.push(DbgVar { ctx: 0, local: li as u32, loc, k: Vec::new() });
         }
     }
 
-    /// A coroutine body's locals and awaited futures by where they live: the types held in each
-    /// slot, and in each register. M5 (reload.rs) resumes a suspended state in new poll code only when what it
-    /// saved has the same types, not just the same places and sizes: a future of another
-    /// coroutine (an async fn a live edit replaced) or a closure of another version has the
-    /// size of the old one and other code.
-    pub(super) fn coro_local_tys(&self, c: &Coro) -> (HashMap<u32, Vec<TyId>>, HashMap<u32, TyId>) {
+    /// A coroutine body's expression is lowered from here on: what is made meanwhile is its own (CoroOrigin).
+    pub(super) fn enter_expr(&mut self, e: ExprId) -> u32 {
+        let Some(c) = self.coro.as_mut() else { return 0 };
+        let (lo, hi) = self.u.prog.files[self.b.file as usize].ast.expr_span(e);
+        c.origin.enter(lo, hi, self.f.vregs.len(), self.f.slots.len())
+    }
+
+    /// The end of enter_expr: the expression gave `v: t`, and `outer` goes on.
+    pub(super) fn leave_expr(&mut self, outer: u32, v: &Val, t: TyId) {
+        if let Some(c) = self.coro.as_mut() { c.origin.leave(outer, v, t, self.f.vregs.len(), self.f.slots.len()); }
+    }
+
+    /// Where the source makes what this coroutine body's states hold (CoroSource): counted in
+    /// tokens from the body's start, so an edit elsewhere in the file or of a comment moves
+    /// nothing, and the same in a precompile as here.
+    fn coro_source<'c>(&self, c: &Coro, ty: &'c dyn Fn(TyId, bool) -> Option<u128>) -> CoroSource<'c> {
+        let TyKind::Closure(file, ce, _) = self.kind(c.ct) else { return CoroSource::default() };
+        if c.suspends.is_empty() { return CoroSource::default(); }
+        let pf = &self.u.prog.files[file as usize];
+        let block = if ce & crate::tcx::ASYNC_FN_BODY != 0 { BlockId(ce & !crate::tcx::ASYNC_FN_BODY) } else {
+            let ExprKind::Async(_, b) = pf.ast.expr(ExprId(ce)).kind() else { return CoroSource::default() };
+            b
+        };
+        let (lo, hi) = (pf.ast.block(block).lo, pf.ast.block(block).hi);
+        let text = pf.bytes(lo, hi);
+        let mut toks: Vec<u32> = Vec::new();
+        // (the end of the last `await`: a suspended state resumes in a text that differs only after it)
+        let mut last = lo;
+        let lexed = crate::lexer::semantic_tokens(text, pf.edition, |t| {
+            toks.push(lo + t.lo);
+            if &text[t.lo as usize..t.hi as usize] == b"await" { last = lo + t.hi; }
+        });
+        if lexed.is_err() || toks.is_empty() { return CoroSource::default(); }
+        let token = |pos: u32| toks.partition_point(|&t| t < pos) as u32;
+        // the same place made twice (two flags of one pattern, `x.await.await`): told by its turn
+        let mut turns: HashMap<u128, u32> = HashMap::default();
+        let mut place = |kind: u8, mut pos: u32, end: u32| -> Option<u128> {
+            let mut h = crate::sip::Sip128::new();
+            h.u8(kind);
+            if !(lo..hi).contains(&pos) { h.u32(end.wrapping_sub(pos)); } else if end <= last { h.u32(token(end)); }
+            h.u8(0xff);
+            // (in a macro's text: its place there, then the call's)
+            for _ in 0..4096 {
+                if (lo..hi).contains(&pos) { break; }
+                let (start, call) = pf.expansion_at(pos).filter(|&(_, call)| call != pos)?;
+                h.u32(pos - start);
+                pos = call;
+            }
+            if !(lo..hi).contains(&pos) { return None; }
+            h.u8(0xff);
+            h.u32(token(pos));
+            let turn = turns.entry(h.finish128()).or_default();
+            h.u32(*turn);
+            *turn += 1;
+            Some(h.finish128())
+        };
+        let flags_at: Vec<Option<u128>> = c.flags.iter().map(|f| place(2, f.pos, f.pos)).collect();
+        let mut out = CoroSource {
+            awaits: c.await_at.iter().map(|&p| place(1, p, p)).collect(),
+            ty: Some(ty),
+            ..Default::default()
+        };
+        // the body is the first; the others as each ended, an inner one before the one around it
+        out.exprs = vec![None; c.origin.exprs.len()];
+        for &e in std::iter::once(&0).chain(&c.origin.done) {
+            let (lo, hi) = c.origin.exprs[e as usize];
+            out.exprs[e as usize] = if e == 0 { Some(0) } else { place(3, lo, hi) };
+        }
+        out.own(&c.origin, self.f.vregs.len(), self.f.slots.len());
+        // a local by its name, and its turn among those of that name
         let slot_of = slot_addrs(&self.f);
-        let mut slots: HashMap<u32, Vec<TyId>> = HashMap::default();
-        let mut regs: HashMap<u32, TyId> = HashMap::default();
+        let mut named: HashMap<u32, u32> = HashMap::default();
+        let mut local_ids = Vec::with_capacity(self.scratch.locals.len());
         for (li, st) in self.scratch.locals.iter().enumerate() {
+            let name = self.b.locals[li].name;
+            let turn = named.entry(name).or_default();
+            *turn += 1;
+            let mut h = crate::sip::Sip128::new();
+            h.write(self.u.prog.syms.str(name).as_bytes());
+            h.u32(*turn);
+            local_ids.push(h.finish128());
             let Some(st) = st else { continue };
             let t = self.u.tcx.tys.erase_regions(self.monomorphize(self.b.locals[li].ty));
             match st {
-                LocalSt::Slot(a) => if let Some(&(s, _)) = slot_of.get(&a.0) { slots.entry(s).or_default().push(t); },
-                LocalSt::Regs(r) => for v in r { regs.insert(v.0, t); },
+                LocalSt::Slot(a) if self.scratch.foreign[li] => {
+                    out.captures.push(*a);
+                    out.regs.insert(a.0, (h.finish128(), t));
+                }
+                LocalSt::Slot(a) => if let Some((s, _)) = slot_of[a.0 as usize] { out.slots.entry(s).or_default().push((h.finish128(), t)); },
+                LocalSt::Regs(r) => for v in r {
+                    h.u8(1);
+                    out.regs.insert(v.0, (h.finish128(), t));
+                },
             }
         }
-        // the awaited futures (each in a slot of its own: rustc's `__awaitee`)
-        for &(a, t) in &c.await_tys {
-            if let Some(&(s, _)) = slot_of.get(&a.0) { slots.entry(s).or_default().push(t); }
+        // a drop flag by what it says of which value: two made at one place need not be the same one's
+        for (flag, at) in c.flags.iter().zip(flags_at) {
+            let local = |li: u32| (local_ids[li as usize], self.monomorphize(self.b.locals[li as usize].ty));
+            let temp = || out.exprs.get(flag.expr as usize).copied().flatten();
+            let (role, owner, path, ty, from): (u8, _, &[(u32, u32)], _, _) = match &flag.of {
+                FlagOf::Local(li) => { let (id, t) = local(*li); (1, Some(id), &[], Some(t), None) }
+                FlagOf::LocalPart(li, path) => { let (id, t) = local(*li); (2, Some(id), path, Some(t), None) }
+                FlagOf::Temp(a, t) => (3, temp(), &[], Some(*t), Some(*a)),
+                FlagOf::Guard(a, t) => (4, temp(), &[], Some(*t), Some(*a)),
+                FlagOf::TempPart(f, path) => (5, Some(0), path, None, Some(*f)),
+            };
+            let id = at.zip(owner).map(|(at, owner)| {
+                let mut h = crate::sip::Sip128::new();
+                h.u8(role);
+                h.u128(at);
+                h.u128(owner);
+                h.u32(path.len() as u32);
+                for &(variant, field) in path { h.u32(variant); h.u32(field); }
+                h.finish128()
+            });
+            out.flags.insert(flag.v.0, FlagSource { id, ty, from });
         }
-        (slots, regs)
+        out
     }
 
     pub fn finish(&mut self) {
         self.verify_erased_calls();
         self.record_dbg();
-        let inits = std::mem::take(&mut self.entry_inits);
-        let flags: Vec<VReg> = if self.coro.is_none() { inits.iter().filter_map(|i| if let Inst::Iconst(f, 0) = i { Some(*f) } else { None }).collect() } else { Vec::new() };
+        let inits = &self.scratch.entry_inits;
         if !inits.is_empty() {
-            let b = &mut self.f.blocks[0];
             let n = inits.len();
-            let mut insts = inits;
-            insts.extend(b.insts.drain(..));
-            b.insts = insts;
-            let mut pos = vec![0u64; n];
-            pos.extend(b.pos.drain(..));
-            b.pos = pos;
+            self.f.blocks.at_mut(0).splice(..0, inits.iter().copied(), 0);
             if let Some(c) = self.coro.as_mut() {
                 for sp in &mut c.await_slots {
                     if sp.init_blk == 0 { sp.init_inst += n; }
                     if sp.dead_blk == 0 { sp.dead_inst += n; }
                 }
+            } else {
+                elaborate_drop_flags(&mut self.f, inits);
             }
+            self.scratch.entry_inits.clear();
         }
-        elaborate_drop_flags(&mut self.f, &flags);
         if let Some(c) = self.coro.take() {
-            // A live edit compares local types in the running session. An
-            // offline frame digest must never contain session-local TyIds.
-            let tys = if self.u.prog.session.options.live && !self.u.cache_target_only {
-                self.coro_local_tys(&c)
-            } else { Default::default() };
             // the transform moves the body's slots around the suspension points
             for s in self.f.slots.iter_mut() {
-                s.born = false;
+                s.set_born(false);
             }
             let ptr_bytes = self.pb();
-            match coroutine_transform(&mut self.f, &c, ptr_bytes, &tys, &self.partial_slots) {
+            // A live edit compares types in the running session. What a pool records, and what is
+            // compared with it, must never contain session-local TyIds.
+            let live = self.u.prog.session.options.live && !self.u.cache_target_only;
+            let u = self.u;
+            let pooled = u.pool_frame(c.ct);
+            let keys = std::cell::RefCell::new(HashMap::<TyId, Option<u128>>::default());
+            let ty = |t: TyId, stored: bool| {
+                let t = u.tcx.tys.erase_regions(t);
+                if live && !stored && !t.is_scratch() { return (!u.tcx.tys.has_error(t)).then_some(t.0 as u128); }
+                if let Some(&k) = keys.borrow().get(&t) { return k; }
+                let k = state_ty_key(u, t);
+                keys.borrow_mut().insert(t, k);
+                k
+            };
+            let mut source = self.coro_source(&c, &ty);
+            source.stored = live && pooled.is_some();
+            match coroutine_transform(&mut self.f, &c, ptr_bytes, &source, self.rare.as_ref().map_or(&Default::default(), |r| &r.partial_slots)) {
                 Ok((sz, al, shape, mut deps)) => {
                     let area = (sz, al);
-                    for t in std::mem::take(&mut self.partial_upvars) {
+                    for t in self.rare.as_mut().map(|r| std::mem::take(&mut r.partial_upvars)).unwrap_or_default() {
                         if !deps.contains(&t) { deps.push(t); }
                     }
                     if self.errors.is_empty() {
@@ -679,15 +790,27 @@ impl<'a> Lcx<'a> {
                                 self.err(self.pos, "recursion in an async fn or block requires boxing: the future would contain itself (E0733)".to_string());
                             }
                         } else {
+                            // the running code's suspended states are of the frame its pool recorded
+                            if let (Some(f), None) = (pooled, self.u.tcx.coro_frames.get(&c.ct)) {
+                                self.u.tcx.coro_frames.insert(c.ct, (f.size, f.align));
+                            }
                             match self.u.tcx.coro_frames.get(&c.ct) {
                                 // a frame is published only from complete layouts, so every lowering
                                 // gives the same one
+                                // (an edit's asks for a restart: stage_build)
+                                Some(prev) if pooled.is_some_and(|f| prev != area || !same_coro_state(&f.shape.0, &shape.stored) && !same_coro_state(&f.shape.0, &shape.live)) => {
+                                    self.err(self.pos, format!("suspended `{}` values {ANOTHER_STATE}", self.u.fns[self.cur_fn as usize].name()));
+                                }
                                 Some(prev) if prev != area => {
+                                    // (an edit's: the reload compares the states and says so)
+                                    if self.u.tcx.coro_shapes.get(&c.ct).is_none() { self.u.tcx.coro_shapes.insert(c.ct, shape.live); }
                                     self.err(self.pos, format!("internal: coroutine saved locals {:?} lowered again as {:?}", prev, area));
                                 }
-                                Some(_) => {}
+                                Some(_) => if self.u.tcx.coro_shapes.get(&c.ct).is_none() {
+                                    self.u.tcx.coro_shapes.insert(c.ct, shape.live);
+                                },
                                 None => {
-                                    self.u.tcx.coro_shapes.insert(c.ct, shape);
+                                    self.u.tcx.coro_shapes.insert(c.ct, shape.live);
                                     self.u.tcx.coro_frames.insert(c.ct, area);
                                 }
                             }
@@ -749,7 +872,7 @@ impl<'a> Lcx<'a> {
                 None => u.tcx.tys.error,
             }
         };
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), def, &args);
+        let instance = self.resolve_instance(def, &args);
 
         // `&self`: the fat pointer when the place is unsized (`W<dyn Trait>`, `W<[T]>`)
         let selfv = self.ref_to_place(&pl, pt);
@@ -774,7 +897,7 @@ impl<'a> Lcx<'a> {
         self.emit(Inst::IBinI(IOp::Mul, self.ptr_ty(), offset, index, stride as i64));
         let addr = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Add, self.ptr_ty(), addr, base, offset));
-        self.f.nonnull.push(addr);
+        self.f.mark(addr, NONNULL);
         addr
     }
 
@@ -794,7 +917,7 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), def, &args);
+        let instance = self.resolve_instance(def, &args);
 
         let saved = self.want_mut;
         self.want_mut = false;
@@ -1021,18 +1144,17 @@ impl<'a> Lcx<'a> {
             return pl;
         }
         let a = self.place_addr(&pl, t);
-        if let Some(&d) = self.extend_ops.get(&e.0) {
+        if let Some(&d) = self.rare.as_ref().and_then(|r| r.extend_ops.get(&e.0)) {
             // The extending let may be outside this block or branch. Untaken
             // branches must not drop a temporary that was never initialized.
-            let flag = if d + 1 < self.scope_marks.len() {
-                let flag = self.f.vreg(Cls::I);
-                self.entry_inits.push(Inst::Iconst(flag, 0));
+            let flag = if d + 1 < self.scratch.scope_marks.len() {
+                let flag = self.new_drop_flag(|| FlagOf::Temp(a, t));
                 self.emit(Inst::Iconst(flag, 1));
                 Some(flag)
             } else { None };
             self.push_scope_temp(d, (a, t, flag));
         } else {
-            self.stmt_temps.push((a, t, None));
+            self.scratch.stmt_temps.push((a, t, None));
         }
         Place::Mem(a, 0)
     }
@@ -1061,7 +1183,7 @@ impl<'a> Lcx<'a> {
         let file = self.b.file;
         let at = |s: &relax_types::mir::Span| s.file == file && s.lo == lo && s.hi == hi;
         let slot_of = |this: &mut Self, s: &relax_types::mir::Span| -> u32 {
-            *this.d3_slots.entry((s.file, s.lo, s.hi)).or_insert_with(|| this.f.slot(8, 8))
+            *this.rare.get_or_insert_default().d3_slots.entry((s.file, s.lo, s.hi)).or_insert_with(|| this.f.slot(8, 8))
         };
         for (first, second) in checks.iter() {
             if at(second) {
@@ -1079,7 +1201,8 @@ impl<'a> Lcx<'a> {
                 let site = self.u.site_sym(self.b.file, lo, "called `Result::unwrap()` on an `Err` value: OverlappingIndices");
                 let sv = self.sym_val(site);
                 let rt = self.u.rs.panic_site;
-                self.emit(Inst::Call(Callee::Host(rt), vec![sv], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [sv], []);
+                self.emit(call);
                 self.term(Term::Unreachable);
                 self.switch(ok);
             }
@@ -1111,7 +1234,8 @@ impl<'a> Lcx<'a> {
             let site = self.u.site_sym(self.b.file, self.pos, "index out of bounds");
             let s = self.sym_val(site);
             let rt = self.u.rs.panic_bounds;
-            self.emit(Inst::Call(Callee::Host(rt), vec![idx, len, s], Vec::new()));
+            let call = self.f.ops.call(Callee::Host(rt), [idx, len, s], []);
+            self.emit(call);
             self.term(Term::Unreachable);
         }
         self.switch(ok);
@@ -1241,7 +1365,7 @@ impl<'a> Lcx<'a> {
         self.emit(Inst::IBin(IOp::Mul, U64, off, lo, es));
         let p = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Add, U64, p, base, off));
-        self.f.nonnull.push(p);
+        self.f.mark(p, NONNULL);
         let n = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Sub, U64, n, hi, lo));
         let _ = t;

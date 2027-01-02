@@ -10,7 +10,8 @@
 //!   and waits for a decision: `restart` (the process starts again) or `stop` (the process ends by
 //!   the fault's signal). With nobody who could decide (no Run panel, no inspect
 //!   watcher or agent; a test run's or an unattended run's is its own: events::can_decide;
-//!   RELAX_STALE_PARK=1 forces the park) the report is followed by `stop`.
+//!   RELAX_STALE_PARK=1 forces the park) the report is followed by `stop`; an app in a unit of its
+//!   own crashes alone then, and its host ends it.
 //!   A quit (a signal, the app's own quit) ends the wait as its domain's stop does: the program
 //!   goes on so its quit runs to the end (inspect::events::quit_releases).
 //!
@@ -116,6 +117,24 @@ pub fn register(lo: u64, hi: u64, kind: &'static str, name: String, version: u64
 pub fn register_run_end(lo: u64, hi: u64, name: String) {
     add(lo, hi, "ended run", name, 0, "the run ended".to_string(), true);
     RUN_ENDS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The ended run's unit at `lo` is about to give its unused code addresses back: only the code up
+/// to `hi` stays the ended run's.
+pub fn trim_run_end(lo: u64, hi: u64) {
+    let _kept = crate::zone_alloc::kept();
+    // (the order `reset_statics` takes them in)
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _adding = ADDING.lock().unwrap_or_else(|e| e.into_inner());
+    for e in (0..N.load(Ordering::Acquire)).filter_map(entry) {
+        let p = e.load(Ordering::Acquire);
+        // SAFETY: a range in the table is freed only a whole run's end after it leaves it.
+        let Some(r) = (unsafe { p.as_ref() }) else { continue };
+        if !r.run_end || r.lo != lo || r.hi <= hi { continue; }
+        let r = Range { lo, hi, kind: r.kind, name: r.name.clone(), version: r.version, reason: r.reason.clone(), retired_ns: r.retired_ns, run_end: true };
+        e.store(Box::into_raw(Box::new(r)), Ordering::Release);
+        gone.push(GoneRange(p));
+    }
 }
 
 /// Whether the code at `addr` belongs to a run that ended (signal-safe: atomic loads only).
@@ -461,7 +480,10 @@ fn handle(rec: &Rec) {
     let frames = crate::jit::stale_frames(pc, &raw);
     // decided once: what the lines say is what happens
     let parks = decidable();
-    let fate = if parks { "the thread is parked, nothing unwound" } else { "the process ends, nothing unwound" };
+    let domain = crate::domain::id_of_base(rec.domain_base.load(Ordering::Relaxed));
+    let alone = domain.filter(|&id| !parks && crate::domain::runs_alone(id));
+    let ends = if alone.is_some() { "its app ends" } else { "the process ends" };
+    let fate = format!("{}, nothing unwound", if parks { "the thread is parked" } else { ends });
     let message = match &how {
         Some(_) => format!("stale access into the {} `{}` at {:#x}: code that never runs again (it was invalidated: {}); {fate}", r.kind, r.name, addr, r.reason),
         None => format!("stale access into the {} `{}` at {:#x}: its memory is never reused (a stale pointer); {fate}", r.kind, r.name, addr),
@@ -469,7 +491,6 @@ fn handle(rec: &Rec) {
     let report = crate::jit::stale_report(&message, &frames, addr);
     eprintln!("relax: {}\n  report: {}", message, report);
     crate::inspect::flightrec::fault_dump(&format!("stale.access {} {} at {:#x} pc {:#x}", r.kind, r.name, addr, pc));
-    let domain = crate::domain::id_of_base(rec.domain_base.load(Ordering::Relaxed));
     let os_id = rec.os_id.load(Ordering::Relaxed);
     // the thread leaves at its run's end only: a stop (a quit) does not wait for it
     crate::domain::held_for_good(os_id);
@@ -477,7 +498,7 @@ fn handle(rec: &Rec) {
     let into = where_in(r, addr);
     let age_ms = crate::clock::wall_ns().saturating_sub(r.retired_ns) / 1_000_000;
     let site = site_of(&frames);
-    let then = if parks { "its thread is parked, the app paused" } else { "the process ends" };
+    let then = if parks { "its thread is parked, the app paused" } else { ends };
     let verdict = match &how {
         Some(how) => format!(
             "stale access: thread `{}` (tid {}) ran code at {:#x} = {} `{}` v{} + {:#x} ({}) in {site}, invalidated {} ms before ({}; flightrec stale.retire at {} ns). HOW: {}; {then}",
@@ -496,8 +517,12 @@ fn handle(rec: &Rec) {
         // (nobody asks `stale` or `stacks` after this: the module, its version, what was touched
         // and the access site are all on this line)
         eprintln!("relax: {verdict}");
-        eprintln!("relax: nobody can decide on the stale access (no Run panel, inspect watcher or agent, or a test or unattended run; RELAX_STALE_PARK=1 parks): the process ends");
-        crate::os::fault::die_by(sig);
+        eprintln!("relax: nobody can decide on the stale access (no Run panel, inspect watcher or agent, or a test or unattended run; RELAX_STALE_PARK=1 parks): {ends}");
+        match alone {
+            // (its thread stays parked until the host ends the app)
+            Some(id) => return crate::domain::crash(id, &message),
+            None => crate::os::fault::die_by(sig),
+        }
     }
     // (a paused process must answer: `makepad test` and hosted runs may not have started inspect)
     crate::inspect::start("stale-access");

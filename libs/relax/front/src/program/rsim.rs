@@ -139,7 +139,6 @@ struct Sim<'a> {
     local_mods: Vec<u32>,
     local_imports: Vec<usize>,
     macro_rules_by_file: Option<crate::fxhash::HashMap<(u32, Sym), Vec<DefId>>>,
-    prim_syms: [Option<Sym>; PRIMS.len()],
     order: crate::fxhash::HashMap<u32, Vec<(Sym, usize)>>,
     imps: Vec<SImp>,
     /// every glob import of a module (resolved or not), in order
@@ -390,7 +389,6 @@ impl<'a> Sim<'a> {
         local_imports.sort_unstable();
         let mut s = Sim {
             p, own, local_mods, local_imports, macro_rules_by_file: None, resolutions: Vec::new(),
-            prim_syms: PRIMS.map(|(name, _)| p.syms.get(name)),
             decls: Vec::new(),
             res: Default::default(), order: Default::default(), imps: Vec::new(),
             all_globs: Default::default(), glob_importers: Default::default(), propagating: Default::default(),
@@ -1351,11 +1349,9 @@ impl<'a> Sim<'a> {
                 Err(Ctl::Continue(Determined))
             }
             Scope::Builtin => {
-                for i in 0..PRIMS.len() {
-                    if self.prim_syms[i] == Some(name) {
-                        let d = self.alloc(Decl { def: Some(self.p.prim_defs[i]), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp: 0 });
-                        return Ok(d);
-                    }
+                if let Some((def, _)) = self.p.primitive(name) {
+                    let d = self.alloc(Decl { def: Some(def), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp: 0 });
+                    return Ok(d);
                 }
                 Err(Ctl::Continue(Determined))
             }
@@ -2324,6 +2320,114 @@ mod tests {
             assert_eq!(p.def_path(*m.values.get(&name).unwrap()), "rsim_test::facade::entry");
             assert!(p.imports.iter().all(|i| i.bound & BOUND_SETTLED == 0));
         }
+    }
+
+    #[test]
+    fn repeated_glob_search_keeps_late_bindings_and_enum_variants() {
+        let src = "
+            mod facade {
+                pub use crate::middle::*;
+                pub use crate::Kind::*;
+                pub fn first() {}
+                pub fn second() {}
+                pub fn entry() {}
+            }
+            use facade::{first, second, entry, Variant};
+            mod middle { pub use crate::source::entry; }
+            mod source { pub type entry = u32; }
+            pub enum Kind { Variant }
+            fn main() {}
+        ";
+        let (p, root, d) = replayed(src, 2018);
+        assert!(d.is_empty(), "{d:?}");
+        let m = &p.mods[root as usize];
+        let name = p.syms.get("entry").unwrap();
+        assert_eq!(p.def_path(*m.types.get(&name).unwrap()), "rsim_test::source::entry");
+        assert_eq!(p.def_path(*m.values.get(&name).unwrap()), "rsim_test::facade::entry");
+        let variant = p.syms.get("Variant").unwrap();
+        assert_eq!(m.types.get(&variant), m.values.get(&variant));
+        assert!(m.values.contains_key(&variant));
+        assert!(p.imports.iter().all(|i| i.bound & BOUND_SETTLED == 0));
+    }
+
+    #[test]
+    fn a_glob_cycle_answers_alike_in_every_import_order() {
+        // `hub` and `ring` glob each other; `late` waits for an import, `both` has a namespace on each side
+        let parts = [
+            "mod hub { pub use crate::ring::*; pub use crate::leaf::*; pub fn both() {} }",
+            "mod ring { pub use crate::hub::*; pub use crate::alias::late; pub type both = u32; }",
+            "mod alias { pub use crate::leaf::deep as late; }",
+            "mod leaf { pub fn deep() {} pub struct Leaf; }",
+            "mod a { use crate::hub::{late, both, Leaf, deep}; }",
+            "mod b { use crate::ring::{late, both, Leaf, deep}; }",
+        ];
+        for turn in 0..parts.len() {
+            let mut order = parts;
+            order.rotate_left(turn);
+            for src in [order.join("\n"), order.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+                let (p, root, d) = replayed(&format!("{src}\nfn main() {{}}"), 2021);
+                assert!(!d.iter().any(|(m, _)| !m.starts_with("lint ")), "{src}: {d:?}");
+                for user in ["a", "b"] {
+                    let user = p.mods[root as usize].types[&p.syms.get(user).unwrap()];
+                    let m = &p.mods[p.def(user).sub as usize];
+                    let path = |types: bool, name: &str| p.def_path(*(if types { &m.types } else { &m.values }).get(&p.syms.get(name).unwrap()).unwrap());
+                    assert_eq!(path(false, "late"), "rsim_test::leaf::deep");
+                    assert_eq!(path(false, "deep"), "rsim_test::leaf::deep");
+                    assert_eq!(path(true, "Leaf"), "rsim_test::leaf::Leaf");
+                    assert_eq!(path(true, "both"), "rsim_test::ring::both");
+                    assert_eq!(path(false, "both"), "rsim_test::hub::both");
+                }
+                assert!(p.imports.iter().all(|i| i.done && i.bound & BOUND_SETTLED == 0), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_visibility_a_pending_import_may_narrow_is_not_final() {
+        // `probe` looks `f` up while `use outer;` is open and `pub(in outer)` reads crate-wide;
+        // once it names `outer`, the globs of `hub` give `alt::f`, directly and through `far`
+        let src = concat!(
+            "mod hub { pub use outer::m::*; pub use alt::*; }\nmod far { pub use hub::*; }\n",
+            "mod probe { use hub::f as _; use far::f as _; }\n",
+            "mod outer { pub mod m { use outer; pub(in outer) fn f() {} } }\nmod alt { pub fn f() {} }\n",
+            "mod a { use hub::f; }\nmod b { use far::f; }\nfn main() {}\n");
+        let (p, root, _) = replayed(src, 2015);
+        let f = p.syms.get("f").unwrap();
+        for user in ["a", "b"] {
+            let user = p.mods[root as usize].types[&p.syms.get(user).unwrap()];
+            assert_eq!(p.def_path(p.mods[p.def(user).sub as usize].values[&f]), "rsim_test::alt::f");
+        }
+    }
+
+    #[test]
+    fn modules_that_only_re_export_one_glob_share_its_name_table() {
+        let src = concat!("mod leaf { pub fn f() {} }\nmod w0 { pub use crate::leaf::*; }\nmod w1 { pub use crate::leaf::*; }\n",
+            "mod w2 { pub use crate::w1::*; }\nmod own { pub use crate::w2::*; pub fn g() {} }\n",
+            "mod x { pub use crate::y::*; }\nmod y { pub use crate::x::*; }\nfn main() {}\n");
+        let (p, root, _) = replayed(src, 2021);
+        let sub = |n: &str| p.def(p.mods[root as usize].types[&p.syms.get(n).unwrap()]).sub;
+        let (f, g) = (p.syms.get("f").unwrap(), p.syms.get("g").unwrap());
+        let mut t = RunTables::default();
+        for (m, tables) in [("w0", 1), ("w2", 1), ("w1", 1), ("own", 2), ("x", 3), ("y", 3)] {
+            let m = sub(m);
+            assert!(t.glob_names.contains_key(&m) || t.index_settled(&p, m));
+            assert_eq!(t.name_tables.len(), tables);
+        }
+        for m in ["w0", "w1", "w2"] {
+            assert!(matches!(t.glob_name(sub(m), f, false), Some(GlobName::Final)));
+            assert!(matches!(t.glob_name(sub(m), g, false), Some(GlobName::Absent)));
+        }
+        assert!(matches!(t.glob_name(sub("own"), g, false), Some(GlobName::Final)));
+        assert!(matches!(t.glob_name(sub("y"), f, false), Some(GlobName::Absent)));
+    }
+
+    #[test]
+    fn macro_import_names_follow_aliases_without_binding_the_source() {
+        let (p, _, _) = replayed("use self::first as second; use self::stringify as first; fn main() {}", 2018);
+        let bound = p.macro_import_binds();
+        assert!(bound.contains(&p.syms.get("first").unwrap()));
+        assert!(bound.contains(&p.syms.get("second").unwrap()));
+        assert!(!bound.contains(&p.syms.get("stringify").unwrap()));
     }
 
     #[test]

@@ -7,13 +7,40 @@ use crate::lexer::{Tok, T};
 use crate::parser::{PResult, Parser};
 use crate::fxhash::HashMap;
 
-/// A token of a macro definition (owned text: the definition may live in another file).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MTok {
+/// A token of a definition's source, before the definition is stored.
+#[derive(Clone)]
+pub struct SrcTok<'a> {
     pub kind: T,
-    pub text: String,
+    pub text: std::borrow::Cow<'a, str>,
     /// position of the token where the macro is defined (its file; hygiene: a body token's
     /// own context), u32::MAX when unknown
+    pub pos: u32,
+}
+
+/// A piece of a `RuleSet`'s text. An offset means nothing outside its own set, so neither this nor
+/// the types holding one can be compared or printed: `RuleSet` does that by content.
+#[derive(Clone, Copy)]
+pub struct TextSpan {
+    lo: u32,
+    len: u32,
+}
+
+/// Sibling nodes: a range of the matcher nodes or of the body nodes of a `RuleSet`.
+#[derive(Clone, Copy)]
+pub struct Nodes {
+    lo: u32,
+    len: u32,
+}
+
+impl Nodes {
+    fn range(self) -> std::ops::Range<usize> { self.lo as usize..self.lo as usize + self.len as usize }
+}
+
+/// A token of a macro definition; `pos` as in `SrcTok`.
+#[derive(Clone, Copy)]
+pub struct MTok {
+    pub kind: T,
+    pub text: TextSpan,
     pub pos: u32,
 }
 
@@ -38,24 +65,196 @@ pub enum Frag {
     Expr2021,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// A matcher node. Tokens are indices for `RuleSet::tok`.
+#[derive(Clone, Copy)]
 pub enum MNode {
-    Tok(MTok),
-    Var(String, Frag),
+    Tok(u32),
+    Var(TextSpan, Frag),
     /// `$( .. ) sep op` (op: b'*', b'+', b'?')
-    Rep(Vec<MNode>, Option<MTok>, u8),
-    Group(MTok, MTok, Vec<MNode>),
+    Rep { nodes: Nodes, sep: Option<u32>, op: u8 },
+    Group { open: u32, close: u32, nodes: Nodes },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// A body node. Tokens are indices for `RuleSet::tok`.
+#[derive(Clone, Copy)]
 pub enum TNode {
-    Tok(MTok),
+    Tok(u32),
     /// `$name`, and the position of its `$` where the macro is defined (u32::MAX when unknown):
-    /// where rustc reports a parse or match error on the fragment substituted for it
-    Var(String, u32),
-    Rep(Vec<TNode>, Option<MTok>, u8),
-    Group(MTok, MTok, Vec<TNode>),
+    /// where rustc reports a parse or match error on the fragment substituted for it. `slot`
+    /// numbers the arm's metavariables in declaration order (`compute_locs`); `NO_SLOT`: the
+    /// matcher declares no such name
+    Var { name: TextSpan, pos: u32, slot: u32 },
+    Rep { nodes: Nodes, sep: Option<u32>, op: u8 },
+    Group { open: u32, close: u32, nodes: Nodes },
     Crate,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+const _: () = {
+    const fn copy<X: Copy>() {}
+    copy::<MTok>();
+    copy::<MNode>();
+    copy::<TNode>();
+    assert!(size_of::<MTok>() <= 16);
+    assert!(size_of::<MNode>() <= 24);
+    assert!(size_of::<TNode>() <= 24);
+};
+
+/// One rule: `(matcher) => {body}`.
+#[derive(Clone, Copy)]
+pub struct Arm {
+    pub matcher: Nodes,
+    pub body: Nodes,
+}
+
+/// The rules of a macro in flat arrays: the text of all tokens, the tokens, and the nodes, where
+/// siblings are adjacent. A definition parsed from source keeps its input tokens first, in order.
+#[derive(Clone, Default)]
+pub struct RuleSet {
+    text: Box<str>,
+    toks: Box<[MTok]>,
+    mnodes: Box<[MNode]>,
+    tnodes: Box<[TNode]>,
+    arms: Box<[Arm]>,
+}
+
+impl RuleSet {
+    pub fn arms(&self) -> &[Arm] { &self.arms }
+    pub fn matcher(&self, nodes: Nodes) -> &[MNode] { &self.mnodes[nodes.range()] }
+    pub fn body(&self, nodes: Nodes) -> &[TNode] { &self.tnodes[nodes.range()] }
+    pub fn tok(&self, i: u32) -> MTok { self.toks[i as usize] }
+    pub fn text(&self, t: TextSpan) -> &str { &self.text[t.lo as usize..t.lo as usize + t.len as usize] }
+    pub fn tok_text(&self, i: u32) -> &str { self.text(self.tok(i).text) }
+
+    /// Whether every matcher fragment satisfies `ok`.
+    pub(crate) fn all_frags(&self, ok: impl Fn(Frag) -> bool) -> bool {
+        self.mnodes.iter().all(|n| !matches!(n, MNode::Var(_, f) if !ok(*f)))
+    }
+
+    /// The same rules by kinds and texts, and by token positions when `positions`.
+    fn same(&self, other: &RuleSet, positions: bool) -> bool {
+        self.arms.len() == other.arms.len()
+            && self.arms.iter().zip(&other.arms).all(|(a, b)| self.same_matcher(a.matcher, other, b.matcher, positions) && self.same_body(a.body, other, b.body, positions))
+    }
+
+    fn same_tok(&self, a: u32, other: &RuleSet, b: u32, positions: bool) -> bool {
+        let (x, y) = (self.tok(a), other.tok(b));
+        x.kind == y.kind && (!positions || x.pos == y.pos) && self.text(x.text) == other.text(y.text)
+    }
+
+    fn same_sep(&self, a: Option<u32>, other: &RuleSet, b: Option<u32>, positions: bool) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => self.same_tok(a, other, b, positions),
+            _ => false,
+        }
+    }
+
+    fn same_matcher(&self, a: Nodes, other: &RuleSet, b: Nodes, positions: bool) -> bool {
+        a.len == b.len
+            && self.matcher(a).iter().zip(other.matcher(b)).all(|(x, y)| match (*x, *y) {
+                (MNode::Tok(p), MNode::Tok(q)) => self.same_tok(p, other, q, positions),
+                (MNode::Var(n1, f1), MNode::Var(n2, f2)) => f1 == f2 && self.text(n1) == other.text(n2),
+                (MNode::Rep { nodes: v1, sep: s1, op: o1 }, MNode::Rep { nodes: v2, sep: s2, op: o2 }) => o1 == o2 && self.same_sep(s1, other, s2, positions) && self.same_matcher(v1, other, v2, positions),
+                (MNode::Group { open: o1, close: c1, nodes: v1 }, MNode::Group { open: o2, close: c2, nodes: v2 }) => self.same_tok(o1, other, o2, positions) && self.same_tok(c1, other, c2, positions) && self.same_matcher(v1, other, v2, positions),
+                _ => false,
+            })
+    }
+
+    fn same_body(&self, a: Nodes, other: &RuleSet, b: Nodes, positions: bool) -> bool {
+        a.len == b.len
+            && self.body(a).iter().zip(other.body(b)).all(|(x, y)| match (*x, *y) {
+                (TNode::Tok(p), TNode::Tok(q)) => self.same_tok(p, other, q, positions),
+                (TNode::Var { name: n1, pos: p1, .. }, TNode::Var { name: n2, pos: p2, .. }) => (!positions || p1 == p2) && self.text(n1) == other.text(n2),
+                (TNode::Rep { nodes: v1, sep: s1, op: o1 }, TNode::Rep { nodes: v2, sep: s2, op: o2 }) => o1 == o2 && self.same_sep(s1, other, s2, positions) && self.same_body(v1, other, v2, positions),
+                (TNode::Group { open: o1, close: c1, nodes: v1 }, TNode::Group { open: o2, close: c2, nodes: v2 }) => self.same_tok(o1, other, o2, positions) && self.same_tok(c1, other, c2, positions) && self.same_body(v1, other, v2, positions),
+                (TNode::Crate, TNode::Crate) => true,
+                _ => false,
+            })
+    }
+}
+
+impl PartialEq for RuleSet {
+    fn eq(&self, other: &RuleSet) -> bool { self.same(other, true) }
+}
+
+/// The tokens of a definition, their text in one buffer.
+#[derive(Clone, Default)]
+pub struct RuleTokens {
+    text: String,
+    toks: Vec<MTok>,
+}
+
+impl RuleTokens {
+    fn add_text(&mut self, text: &str) -> TextSpan {
+        let lo = self.text.len();
+        self.text.push_str(text);
+        u32::try_from(self.text.len()).expect("a macro definition's text fits 32 bits");
+        TextSpan { lo: lo as u32, len: text.len() as u32 }
+    }
+    fn push(&mut self, kind: T, text: &str, pos: u32) -> u32 {
+        let text = self.add_text(text);
+        self.toks.push(MTok { kind, text, pos });
+        self.toks.len() as u32 - 1
+    }
+    fn text(&self, t: TextSpan) -> &str { &self.text[t.lo as usize..t.lo as usize + t.len as usize] }
+}
+
+/// Builds a `RuleSet`. Nodes wait on a stack until their sequence is complete, which then moves to
+/// the arena as one range.
+#[derive(Default)]
+pub(crate) struct RuleBuilder {
+    tokens: RuleTokens,
+    mnodes: Vec<MNode>,
+    tnodes: Vec<TNode>,
+    arms: Vec<Arm>,
+    mstack: Vec<MNode>,
+    tstack: Vec<TNode>,
+    /// the body nodes of the finished arms
+    resolved: usize,
+}
+
+impl RuleBuilder {
+    pub fn tok(&mut self, kind: T, text: &str, pos: u32) -> u32 { self.tokens.push(kind, text, pos) }
+    pub fn text(&mut self, text: &str) -> TextSpan { self.tokens.add_text(text) }
+
+    /// Starts a sequence of matcher nodes; `end_matcher` takes the answer.
+    pub fn begin_matcher(&self) -> usize { self.mstack.len() }
+    pub fn matcher_node(&mut self, n: MNode) { self.mstack.push(n); }
+    pub fn end_matcher(&mut self, begin: usize) -> Nodes {
+        let lo = self.mnodes.len();
+        self.mnodes.extend(self.mstack.drain(begin..));
+        Nodes { lo: lo as u32, len: (self.mnodes.len() - lo) as u32 }
+    }
+
+    /// Starts a sequence of body nodes; `end_body` takes the answer.
+    pub fn begin_body(&self) -> usize { self.tstack.len() }
+    pub fn body_node(&mut self, n: TNode) { self.tstack.push(n); }
+    pub fn body_var(&mut self, name: TextSpan, pos: u32) { self.tstack.push(TNode::Var { name, pos, slot: NO_SLOT }); }
+    pub fn end_body(&mut self, begin: usize) -> Nodes {
+        let lo = self.tnodes.len();
+        self.tnodes.extend(self.tstack.drain(begin..));
+        Nodes { lo: lo as u32, len: (self.tnodes.len() - lo) as u32 }
+    }
+
+    /// Adds the arm whose sequences were the last to end, and gives its body's variables their
+    /// slots; of two metavariables with one name the later is meant.
+    pub fn arm(&mut self, matcher: Nodes, body: Nodes) {
+        let mut names = Vec::new();
+        vars_of(&self.mnodes, matcher, &mut names);
+        for n in &mut self.tnodes[self.resolved..] {
+            if let TNode::Var { name, slot, .. } = n {
+                *slot = names.iter().rposition(|v| self.tokens.text(*v) == self.tokens.text(*name)).map_or(NO_SLOT, |i| i as u32);
+            }
+        }
+        self.resolved = self.tnodes.len();
+        self.arms.push(Arm { matcher, body });
+    }
+
+    pub fn finish(self) -> RuleSet {
+        RuleSet { text: self.tokens.text.into(), toks: self.tokens.toks.into(), mnodes: self.mnodes.into(), tnodes: self.tnodes.into(), arms: self.arms.into() }
+    }
 }
 
 #[derive(Clone)]
@@ -65,7 +264,7 @@ pub struct MacroDef {
     pub krate: String,
     /// `#[macro_export]`: visible to other crates
     pub exported: bool,
-    pub arms: Vec<(Vec<MNode>, Vec<TNode>)>,
+    pub rules: RuleSet,
     /// a Relax built-in (builtins.rs `Builtin` as u8; 0: a `macro_rules!` macro)
     pub builtin: u16,
     /// where a `macro_rules!` is defined: (file path, source position) -- its expansions'
@@ -84,19 +283,26 @@ pub struct MacroDef {
     pub edition: u16,
     /// Exact definition input, for prescan/outline/parser reuse. Images already
     /// contain parsed arms and need not persist this cold-parse acceleration.
-    pub(crate) input: Option<std::sync::Arc<RuleInput>>,
+    pub(crate) input: Option<RuleInput>,
 }
 
-#[derive(Clone)]
+/// What a definition was parsed from: the first `tokens` tokens of its rules.
+#[derive(Clone, Copy)]
 pub(crate) struct RuleInput {
-    tokens: Vec<MTok>,
+    tokens: u32,
     local_inner: bool,
 }
 
 impl MacroDef {
     /// The tokens of the definition's body (`(matcher) => {transcriber};*`) when the macro was
     /// parsed from source in this process.
-    pub fn input_tokens(&self) -> Option<&[MTok]> { self.input.as_ref().map(|i| &i.tokens[..]) }
+    pub fn input_tokens(&self) -> Option<&[MTok]> { self.input.map(|i| &self.rules.toks[..i.tokens as usize]) }
+
+    fn has_input(&self, tokens: &RuleTokens, local_inner: bool) -> bool {
+        self.input.is_some_and(|i| i.local_inner == local_inner)
+            && self.input_tokens().is_some_and(|v| v.len() == tokens.toks.len()
+                && v.iter().zip(&tokens.toks).all(|(a, b)| a.kind == b.kind && a.pos == b.pos && self.rules.text(a.text) == tokens.text(b.text)))
+    }
 }
 
 pub type MacroRef = std::sync::Arc<MacroDef>;
@@ -116,32 +322,39 @@ pub(crate) fn extern_target(externs: &HashMap<String, String>, name: &str) -> Op
 /// `$crate::name!` (rustc), so a body's `inner!(..)` names the defining crate's macro wherever
 /// it expands (downcast-rs: `impl_downcast!` calls itself; Relax left those calls unexpanded).
 pub fn local_inner_macros(d: &mut MacroDef) {
-    if let Some(input) = &mut d.input { std::sync::Arc::make_mut(input).local_inner = true; }
-    fn walk(v: &mut Vec<TNode>) {
-        let mut i = 0;
-        while i < v.len() {
-            match &mut v[i] {
-                TNode::Rep(inner, _, _) | TNode::Group(_, _, inner) => walk(inner),
-                _ => {}
+    if let Some(input) = &mut d.input { input.local_inner = true; }
+    fn walk(b: &mut RuleBuilder, all: &[TNode], nodes: Nodes) -> Nodes {
+        let v = &all[nodes.range()];
+        let begin = b.begin_body();
+        for (i, n) in v.iter().enumerate() {
+            let n = match *n {
+                TNode::Rep { nodes, sep, op } => TNode::Rep { nodes: walk(b, all, nodes), sep, op },
+                TNode::Group { open, close, nodes } => TNode::Group { open, close, nodes: walk(b, all, nodes) },
+                n => n,
+            };
+            let tok = |i: usize| match v.get(i) {
+                Some(&TNode::Tok(t)) => Some(b.tokens.toks[t as usize]),
+                _ => None,
+            };
+            let call = tok(i).filter(|t| matches!(t.kind, T::Ident | T::RawIdent) && b.tokens.text(t.text) != "macro_rules"
+                && tok(i + 1).is_some_and(|t| t.kind == T::Not)
+                && !(i > 0 && tok(i - 1).is_some_and(|t| t.kind == T::PathSep || b.tokens.text(t.text) == "$")));
+            if let Some(t) = call {
+                let sep = b.tok(T::PathSep, "::", t.pos);
+                b.body_node(TNode::Crate);
+                b.body_node(TNode::Tok(sep));
             }
-            let call = matches!(&v[i], TNode::Tok(t) if matches!(t.kind, T::Ident | T::RawIdent) && t.text != "macro_rules")
-                && matches!(v.get(i + 1), Some(TNode::Tok(t)) if t.kind == T::Not)
-                && !(i > 0 && matches!(&v[i - 1], TNode::Tok(t) if t.kind == T::PathSep || t.text == "$"));
-            if call {
-                let pos = match &v[i] {
-                    TNode::Tok(t) => t.pos,
-                    _ => u32::MAX,
-                };
-                v.insert(i, TNode::Tok(MTok { kind: T::PathSep, text: "::".to_string(), pos }));
-                v.insert(i, TNode::Crate);
-                i += 3;
-            }
-            i += 1;
+            b.body_node(n);
         }
+        b.end_body(begin)
     }
-    for (_, body) in d.arms.iter_mut() {
-        walk(body);
+    let RuleSet { text, toks, mnodes, tnodes, arms } = std::mem::take(&mut d.rules);
+    let mut b = RuleBuilder { tokens: RuleTokens { text: text.into(), toks: toks.into() }, mnodes: mnodes.into(), ..Default::default() };
+    for arm in &arms {
+        let body = walk(&mut b, &tnodes, arm.body);
+        b.arm(arm.matcher, body);
     }
+    d.rules = b.finish();
 }
 
 /// Visibility of a prescanned import or module declaration.
@@ -191,11 +404,9 @@ impl ScopeVis {
     fn super_of(m: &str) -> Self { Self::private(m.rsplit_once("::").map_or(m, |(p, _)| p)) }
     fn in_ancestor(m: &str, ancestor: &str) -> Option<Self> { within(m, ancestor).then(|| Self::private(ancestor)) }
     fn is_pub(self) -> bool { self == Self::PUB }
-    fn visible_to_req(self, k: &str, m: &str, asker_k: &str, req: Option<&str>) -> bool {
-        self.is_pub() || (k == asker_k && req.is_some_and(|asker| within(asker, &m[..self.0 as usize])))
-    }
-    fn visible_to(self, k: &str, m: &str, asker_k: &str, asker: &str) -> bool {
-        self.visible_to_req(k, m, asker_k, Some(asker))
+    /// Whether a binding of module `m` is visible from module `req`; `same_crate`: of `m`'s crate.
+    fn visible(self, same_crate: bool, m: &str, req: Option<&str>) -> bool {
+        self.is_pub() || (same_crate && req.is_some_and(|asker| within(asker, &m[..self.0 as usize])))
     }
     fn min(self, other: Self) -> Self {
         if self.is_wider_than(other) { other } else { self }
@@ -231,7 +442,7 @@ fn exp_vis_visible(r: &Res, ks: &str, ms: &str, vis: &UseVis, req: Option<&str>)
         let (tk, tm) = r.resolve_mod(ks, ms, path)?;
         (tk == ks).then(|| ScopeVis::in_ancestor(ms, tm)).flatten()
     }).unwrap_or_else(|| ScopeVis::private(ms));
-    resolved.visible_to_req(ks, ms, ks, req)
+    resolved.visible(true, ms, req)
 }
 
 impl UseVis {
@@ -317,7 +528,7 @@ pub struct CrateMods {
     /// crate-level `#![recursion_limit = ".."]` from the root file
     pub recursion_limit: Option<u32>,
     /// the crate's resolved scopes, computed once on first use (CrateScope::compute)
-    pub scope: std::sync::OnceLock<CrateScope>,
+    pub(crate) scope: ScopeCell,
 }
 
 /// A file's imports as the prescan reads them: what it gives its crate's macro path resolution.
@@ -381,6 +592,18 @@ impl CrateMods {
     pub(crate) fn unresolved(&self) -> CrateMods {
         CrateMods { root: self.root.clone(), src: self.src.clone(), mods: self.mods.clone(), items: self.items.clone(), inner_macro_use: self.inner_macro_use.clone(), uses: self.uses.clone(),
             externs: self.externs.clone(), renames: self.renames.clone(), recursion_limit: self.recursion_limit, scope: Default::default() }
+    }
+
+    /// Name the crates of `use ::dep as alias` at the root, now that `externs` has the
+    /// dependencies, while leaving unavailable crates named in discarded macro input out of it.
+    pub(crate) fn bind_extern_aliases(&mut self) {
+        for u in self.uses.get(&self.root).into_iter().flatten() {
+            if let Some(bind) = &u.bind {
+                if u.path.len() == 2 && u.path[0].is_empty() {
+                    if let Some(target) = extern_target(&self.externs, &u.path[1]) { self.externs.insert(bind.clone(), target); }
+                }
+            }
+        }
     }
 
     fn replace_imports(&mut self, e: &ImportEdit) {
@@ -458,45 +681,88 @@ impl CrateMods {
     }
 }
 
+/// A crate's scopes, one per interner they were computed under: their names are ids of that
+/// interner, and tables of separate lineages can share a crate's modules. There is one lineage
+/// in all but the rarest process, so the first entry answers.
+#[derive(Default)]
+pub(crate) struct ScopeCell {
+    first: std::sync::OnceLock<LineageScope>,
+}
+
+struct LineageScope {
+    names: std::sync::Arc<MacroNames>,
+    scope: std::sync::OnceLock<CrateScope>,
+    next: std::sync::OnceLock<Box<LineageScope>>,
+}
+
+impl LineageScope {
+    fn new(names: &std::sync::Arc<MacroNames>) -> Self {
+        Self { names: names.clone(), scope: Default::default(), next: Default::default() }
+    }
+}
+
+impl ScopeCell {
+    /// No scope was asked for, under any interner.
+    fn is_empty(&self) -> bool { self.first.get().is_none() }
+
+    /// The scope computed under `names`, if it was.
+    fn get(&self, names: &std::sync::Arc<MacroNames>) -> Option<&CrateScope> {
+        let mut at = self.first.get()?;
+        while !std::sync::Arc::ptr_eq(&at.names, names) { at = at.next.get()?; }
+        at.scope.get()
+    }
+
+    fn get_or_init(&self, names: &std::sync::Arc<MacroNames>, compute: impl FnOnce() -> CrateScope) -> &CrateScope {
+        let mut at = self.first.get_or_init(|| LineageScope::new(names));
+        while !std::sync::Arc::ptr_eq(&at.names, names) { at = at.next.get_or_init(|| Box::new(LineageScope::new(names))); }
+        at.scope.get_or_init(compute)
+    }
+}
+
 /// A crate's module scopes resolved once (rustc_resolve's import fixpoint, for the macro and
 /// module namespaces): per module, the modules / crates and the macros each name denotes --
 /// non-glob bindings (child modules, `use` / `extern crate`, the root's `#[macro_export]`s)
-/// ahead of glob ones. Lookups are then hash probes.
+/// ahead of glob ones. Lookups are then hash probes on ids of the table's `MacroNames`.
 #[derive(Default)]
-pub struct CrateScope {
-    /// module -> name -> (crate, module) of its non-glob bindings; its glob imports' source
+struct CrateScope {
+    /// (module, name) -> (crate, module) of its non-glob bindings; its glob imports' source
     /// modules in source order (searched on demand: copying every module's names into every
     /// glob importer costs more than the few path lookups that need them)
-    tnon: HashMap<String, HashMap<String, (String, String, ScopeVis)>>,
+    tnon: HashMap<(Name, Name), ModuleBinding>,
     /// Glob sources and the visibility of each import.
-    tglobs: HashMap<String, Vec<(String, String, ScopeVis)>>,
+    tglobs: HashMap<Name, Vec<ModuleBinding>>,
     /// module -> name -> macro, non-glob then glob
-    mnon: HashMap<String, HashMap<String, (MacroRef, ScopeVis)>>,
-    mglob: HashMap<String, HashMap<String, (MacroRef, ScopeVis)>>,
+    mnon: HashMap<Name, MacroBindings>,
+    mglob: HashMap<Name, MacroBindings>,
     /// this computation's identity (unique per process, never 0): a memoized answer that went
     /// through another crate's scope holds while that crate still has this very scope
     id: u64,
-    /// module -> name -> the answer of `Res::type_in` (a glob walk can visit hundreds of
+    /// (module, name) -> the answer of `Res::type_in` (a glob walk can visit hundreds of
     /// modules; the same few names are asked from the same modules over and over)
-    memo: std::sync::RwLock<HashMap<String, HashMap<String, TypeInMemo>>>,
-    pub_memo: std::sync::RwLock<HashMap<String, HashMap<String, TypeInMemo>>>,
+    memo: std::sync::RwLock<HashMap<(Name, Name), TypeInMemo>>,
+    pub_memo: std::sync::RwLock<HashMap<(Name, Name), TypeInMemo>>,
 }
+
+/// The (crate, module) a name denotes or a glob reads, and the visibility of the import.
+type ModuleBinding = (Name, Name, ScopeVis);
+type MacroBindings = HashMap<Name, (MacroRef, ScopeVis)>;
 
 static SCOPE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// A `type_in` answer: the module whose non-glob bindings had the name (None: no module had
-/// it), and every crate the walk visited with its scope's id then (0: no scope). The answer
-/// holds while each of those crates has the same scope (scopes never change once computed).
+/// A `type_in` answer: the (crate, module) the name denotes (None: no module had it), and
+/// every crate the walk visited with its scope's id then (0: the table had no such crate). The
+/// answer holds while each of those crates has the same scope (scopes never change once
+/// computed) or is still absent.
 struct TypeInMemo {
-    at: Option<(String, String)>,
-    deps: Box<[(String, u64)]>,
+    at: Option<(Name, Name)>,
+    deps: Box<[(Name, u64)]>,
 }
 
-/// Answers verified in this table, rather than in the shared CrateScope. Cloning a
-/// publication starts an empty cache; changing its module graph clears it. A hit
-/// therefore needs no walk over the other crates consulted by the original query.
+/// Answers verified in this table, rather than in the shared CrateScope, by (crate, module,
+/// name). Cloning a publication starts an empty cache; changing its module graph clears it. A
+/// hit therefore needs no walk over the other crates consulted by the original query.
 #[derive(Default)]
-struct TypeSnapshot(std::sync::RwLock<HashMap<String, HashMap<String, HashMap<String, Option<(String, String)>>>>>);
+struct TypeSnapshot(std::sync::RwLock<HashMap<(Name, Name, Name), Option<(Name, Name)>>>);
 
 impl Clone for TypeSnapshot {
     fn clone(&self) -> Self { Self::default() }
@@ -570,7 +836,7 @@ const NAME_CHUNKS: usize = 26;
 /// outline/expansion workers use it). Lookups of known strings take one shard's read lock; an id
 /// indexes its string with no lock at all.
 pub struct MacroNames {
-    shards: [std::sync::RwLock<HashMap<Box<str>, Name>>; NAME_SHARDS],
+    shards: [crate::CachePadded<std::sync::RwLock<HashMap<Box<str>, Name>>>; NAME_SHARDS],
     next: std::sync::atomic::AtomicU32,
     chunks: [std::sync::OnceLock<Box<[std::sync::OnceLock<Box<str>>]>>; NAME_CHUNKS],
 }
@@ -578,7 +844,7 @@ pub struct MacroNames {
 impl Default for MacroNames {
     fn default() -> Self {
         let names = Self {
-            shards: Default::default(),
+            shards: std::array::from_fn(|_| crate::CachePadded::new(Default::default())),
             next: Default::default(),
             chunks: std::array::from_fn(|_| std::sync::OnceLock::new()),
         };
@@ -621,18 +887,6 @@ impl MacroNames {
     pub fn str(&self, n: Name) -> &str {
         let (chunk, at, _) = Self::slot(n.0);
         self.chunks[chunk].get().expect("name chunk")[at].get().expect("name slot")
-    }
-}
-
-/// `f` with the strings of `path` (on the stack for the short paths there are).
-fn with_strs<R>(names: &MacroNames, path: &[Name], f: impl FnOnce(&[&str]) -> R) -> R {
-    let mut near = [""; 8];
-    if path.len() <= near.len() {
-        for (slot, &n) in near.iter_mut().zip(path) { *slot = names.str(n); }
-        f(&near[..path.len()])
-    } else {
-        let all: Vec<&str> = path.iter().map(|&n| names.str(n)).collect();
-        f(&all)
     }
 }
 
@@ -687,7 +941,7 @@ impl LookupInputs {
         self.reads.entry(key).or_insert_with_key(|key| match *key {
             LookupInput::Definitions(name) => InputValue::Definitions(table.defs.get(names.str(name)).cloned().unwrap_or_default()),
             LookupInput::Prelude(krate) => InputValue::Prelude(table.macro_use.get(names.str(krate)).cloned().unwrap_or_default()),
-            LookupInput::Import(krate, module, name) => InputValue::Import(table.exp_uses.get(names.str(krate)).and_then(|u| u.get(&(names.str(module).to_string(), names.str(name).to_string()))).cloned()),
+            LookupInput::Import(krate, module, name) => InputValue::Import(table.exp_uses.get(names.str(krate)).and_then(|u| exp_uses_of(u, names.str(module), names.str(name))).cloned()),
             LookupInput::GeneratedModule(krate, module) => InputValue::Present(table.expansion_module(names.str(krate), names.str(module))),
             LookupInput::Alias(name) => InputValue::Present(table.expansion_alias(names.str(name))),
         });
@@ -703,7 +957,7 @@ impl LookupInputs {
                 now.len() == was.len() && now.iter().zip(was).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
             }
             (LookupInput::Prelude(krate), InputValue::Prelude(was)) => table.macro_use.get(names.str(krate)).map_or(&[][..], |v| &v[..]) == was,
-            (LookupInput::Import(krate, module, name), InputValue::Import(was)) => table.exp_uses.get(names.str(krate)).and_then(|u| u.get(&(names.str(module).to_string(), names.str(name).to_string()))) == was.as_ref(),
+            (LookupInput::Import(krate, module, name), InputValue::Import(was)) => table.exp_uses.get(names.str(krate)).and_then(|u| exp_uses_of(u, names.str(module), names.str(name))) == was.as_ref(),
             (LookupInput::GeneratedModule(krate, module), InputValue::Present(was)) => table.expansion_module(names.str(krate), names.str(module)) == *was,
             (LookupInput::Alias(name), InputValue::Present(was)) => table.expansion_alias(names.str(name)) == *was,
             _ => unreachable!(),
@@ -741,6 +995,34 @@ impl Drop for LookupInputs {
             }
         }
     }
+}
+
+/// A (module, name) key of `MacroTable::exp_uses` as a lookup spells it, so that a probe copies
+/// neither string.
+trait ExpUseKey {
+    fn key(&self) -> (&str, &str);
+}
+impl ExpUseKey for (String, String) {
+    fn key(&self) -> (&str, &str) { (&self.0, &self.1) }
+}
+impl ExpUseKey for (&str, &str) {
+    fn key(&self) -> (&str, &str) { *self }
+}
+impl std::hash::Hash for dyn ExpUseKey + '_ {
+    // as the tuple of two `String`s hashes
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.key().hash(h) }
+}
+impl PartialEq for dyn ExpUseKey + '_ {
+    fn eq(&self, o: &Self) -> bool { self.key() == o.key() }
+}
+impl Eq for dyn ExpUseKey + '_ {}
+impl<'a> std::borrow::Borrow<dyn ExpUseKey + 'a> for (String, String) {
+    fn borrow(&self) -> &(dyn ExpUseKey + 'a) { self }
+}
+
+/// The imports expansions wrote in `module` that bind `name`.
+fn exp_uses_of<'t>(uses: &'t HashMap<(String, String), Vec<ExpUse>>, module: &str, name: &str) -> Option<&'t Vec<ExpUse>> {
+    uses.get(&(module, name) as &dyn ExpUseKey)
 }
 
 fn import_modules<'a>(owners: impl Iterator<Item = &'a String>) -> crate::fxhash::HashSet<String> {
@@ -816,11 +1098,11 @@ impl MacroTable {
     /// it that glob-import it, and through `pub` re-exports (rustc_resolve ident.rs
     /// `visit_scopes`: a plain name's module scope is the current module, not its parents).
     /// Returns the module it asked when the path resolves.
-    pub(crate) fn import_binds(&self, cur: &str, module: &str, path: &[String], name: &str) -> (bool, Option<(String, String)>) {
+    fn import_binds(&self, cur: &str, module: &str, path: &[String], name: &str) -> (bool, Option<(Name, Name)>) {
         let r = Res { table: self };
-        let Some((k, m)) = (if path.is_empty() { Some((cur, module)) } else { r.resolve_mod(cur, module, path) }) else { return (false, None) };
-        let mut seen = Seen::new();
-        (r.import_binds(k, m, (cur == k).then_some(module), name, &mut seen), Some((k.to_string(), m.to_string())))
+        let cur = r.id(cur);
+        let Some((k, m)) = r.resolve_path(cur, r.id(module), &r.ids(path)) else { return (false, None) };
+        (r.import_binds(k, m, (cur == k).then_some(module), r.id(name), &mut Seen::new()), Some((k, m)))
     }
 
     /// Records an import alias of crate `krate` (copies that crate's map only if a snapshot
@@ -955,10 +1237,17 @@ impl MacroTable {
         found
     }
 
+    /// Crate `name`'s modules, their scopes resolved in this table.
+    pub(crate) fn resolve_scope(&self, name: &str) -> Option<std::sync::Arc<CrateMods>> {
+        Res { table: self }.scope(self.names.id(name))?;
+        self.crates.get(name).cloned()
+    }
+
     /// The definition `path::name!` names in module `module` of crate `cur` (`path` empty: an
     /// unqualified `name!`).
     pub fn lookup(&self, name: &str, cur: &str, path: &[String], module: &str) -> Option<MacroRef> {
-        lookup_in(self, &[], name, cur, path, module)
+        let r = Res { table: self };
+        lookup_in(self, &[], r.id(name), r.id(cur), &r.ids(path), r.id(module))
     }
 
     /// A parse's `use` bindings (MacroUse::uses) join crate `k`'s expansion-made imports (glob
@@ -1025,9 +1314,12 @@ impl MacroTable {
         self.forget_scopes();
     }
 
+    /// Gives every crate a scope cell of this table's own. A cell shared with another table goes
+    /// even while empty: whichever table filled it first would answer for both import graphs.
     fn forget_scopes(&mut self) {
-        let computed: Vec<String> = self.crates.iter().filter(|(_, c)| c.scope.get().is_some()).map(|(n, _)| n.clone()).collect();
-        for n in computed {
+        self.type_snapshot.0.get_mut().unwrap().clear();
+        let stale: Vec<String> = self.crates.iter().filter(|(_, c)| std::sync::Arc::strong_count(c) > 1 || !c.scope.is_empty()).map(|(n, _)| n.clone()).collect();
+        for n in stale {
             let fresh = self.crates[&n].unresolved();
             self.crates.insert(n, std::sync::Arc::new(fresh));
         }
@@ -1044,7 +1336,7 @@ impl MacroTable {
         // rustc_resolve/src/build_reduced_graph.rs::define_macro puts every #[macro_export]
         // in the root, including expansion output. A scope computed before file publication
         // lacks those definitions; rebuild it before a dependent crate starts parsing.
-        let mut added = old.scope.get().is_some();
+        let mut added = old.scope.get(&self.names).is_some();
         let eu = self.exp_uses.get(k);
         if !added && eu.is_none() { return; }
         let mut uses = old.uses.clone();
@@ -1087,7 +1379,7 @@ impl MacroTable {
         self.add_crate(k.to_string(), std::sync::Arc::new(cm));
         // a crate not loaded yet whose scope a parse ahead of its load computed (preloaded files'
         // lookups) copied this crate's names as they were: computed afresh on next use
-        let stale: Vec<String> = self.crates.iter().filter(|(n, c)| !self.sealed.contains(n.as_str()) && c.scope.get().is_some()).map(|(n, _)| n.clone()).collect();
+        let stale: Vec<String> = self.crates.iter().filter(|(n, c)| !self.sealed.contains(n.as_str()) && c.scope.get(&self.names).is_some()).map(|(n, _)| n.clone()).collect();
         for n in stale {
             let fresh = self.crates[&n].unresolved();
             self.crates.insert(n, std::sync::Arc::new(fresh));
@@ -1108,29 +1400,27 @@ pub const GLOB: &str = "*";
 /// loaded: only this crate's imports and what they name.
 pub static SCOPE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn lookup_in<S: AsRef<str>>(table: &MacroTable, local: &[MacroRef], name: &str, cur: &str, path: &[S], module: &str) -> Option<MacroRef> {
-    lookup_in_t(table, local, name, cur, path, module)
-}
-
-fn lookup_in_t<S: AsRef<str>>(table: &MacroTable, local: &[MacroRef], name: &str, cur: &str, path: &[S], module: &str) -> Option<MacroRef> {
+fn lookup_in(table: &MacroTable, local: &[MacroRef], name_id: Name, cur_id: Name, path: &[Name], module_id: Name) -> Option<MacroRef> {
+    let r = Res { table };
+    let (name, cur, module) = (r.str(name_id), r.str(cur_id), r.str(module_id));
     // a name no macro_rules has and no import renames to (Relax's built-in macros: format!,
     // vec!, write! -- the parser takes those): nothing to resolve
     if !table.defs.contains_key(name) && !local.iter().any(|d| d.name == name) && !table.renames.contains(name) {
         return None;
     }
-    let r = Res { table };
     let all = || {
         let base = table.defs.get(name).map_or(&[][..], |v| &v[..]);
         base.iter().chain(local.iter().filter(|d| d.name == name)).rev()
     };
     if !path.is_empty() {
-        let (k, m) = r.resolve_mod(cur, module, path)?;
+        let (kid, mid) = r.resolve_path(cur_id, module_id, path)?;
+        let (k, m) = (r.str(kid), r.str(mid));
         if k == cur && table.crates.get(k).is_some_and(|c| c.root == m) {
             if let Some(d) = local.iter().rev().find(|d| d.exported && d.krate == cur && d.name == name) {
                 return Some(d.clone());
             }
         }
-        if let Some(d) = r.macro_in(cur, module, k, m, name) {
+        if let Some(d) = r.macro_in(cur_id, module, kid, mid, name_id) {
             return Some(d);
         }
         // Relax's std does not mirror std's module layout for its macros (`std::mem::offset_of!`
@@ -1146,15 +1436,16 @@ fn lookup_in_t<S: AsRef<str>>(table: &MacroTable, local: &[MacroRef], name: &str
     if let Some(d) = all().find(|d| d.krate == cur && cm.map_or(true, |c| c.in_textual_scope(d, module, None))) {
         return Some(d.clone());
     }
-    lookup_after_textual(table, name, cur, module)
+    lookup_after_textual(table, name_id, cur_id, module_id)
 }
 
 /// Resolve the remaining scopes after the parser has rejected closed textual definitions.
-fn lookup_after_textual(table: &MacroTable, name: &str, cur: &str, module: &str) -> Option<MacroRef> {
+fn lookup_after_textual(table: &MacroTable, name_id: Name, cur_id: Name, module_id: Name) -> Option<MacroRef> {
     let r = Res { table };
+    let (name, cur) = (r.str(name_id), r.str(cur_id));
     let cm = table.crates.get(cur);
     // the module's imports (non-glob, then glob)
-    if let Some(d) = r.macro_in(cur, module, cur, module, name) {
+    if let Some(d) = r.macro_in(cur_id, r.str(module_id), cur_id, module_id, name_id) {
         return Some(d);
     }
     if let Some(us) = table.macro_use.get(cur) {
@@ -1173,40 +1464,44 @@ fn lookup_after_textual(table: &MacroTable, name: &str, cur: &str, module: &str)
 #[derive(Default)]
 pub(crate) struct ProcReach(HashMap<(String, String), std::rc::Rc<crate::fxhash::HashSet<String>>>);
 
-type MacroWalkSeen = crate::fxhash::HashSet<(String, String, String, usize)>;
+// A re-export walk borrows every segment from the query or the immutable table.
+// The builtin walk also visits paths constructed during expansion.
+type MacroWalkSeen<'a> = crate::fxhash::HashSet<(&'a str, &'a str, &'a str, usize)>;
+type BuiltinWalkSeen = crate::fxhash::HashSet<(String, String, String, usize)>;
 
 struct Res<'a> {
     table: &'a MacroTable,
 }
 
 /// The (crate, module) pairs one `type_in` query has visited: a query visits a handful, so they
-/// sit on the stack and compare by content; a query that walks a large glob web spills to a hash
-/// set. Nothing is allocated or copied per lookup (the strings are borrowed from the scopes).
-struct Seen<'b> {
-    near: [(&'b str, &'b str, usize); 16],
+/// sit on the stack; a query that walks a large glob web spills to a hash set. Nothing is
+/// allocated per lookup.
+struct Seen {
+    near: [((Name, Name), usize); 16],
     n: usize,
-    spill: Option<HashMap<(&'b str, &'b str), usize>>,
+    spill: Option<HashMap<(Name, Name), usize>>,
 }
 
-impl<'b> Seen<'b> {
-    fn new() -> Self { Self { near: [("", "", 0); 16], n: 0, spill: None } }
+impl Seen {
+    fn new() -> Self { Self { near: Default::default(), n: 0, spill: None } }
 
-    fn insert(&mut self, k: &'b str, m: &'b str, req: Option<&str>) -> bool {
-        let len = req.map_or(0, |r| common_mod_prefix(m, r).len());
+    /// Visits module `m` of crate `k`, whose path is `path`, for the module `req`.
+    fn insert(&mut self, k: Name, m: Name, path: &str, req: Option<&str>) -> bool {
+        let len = req.map_or(0, |r| common_mod_prefix(path, r).len());
         if self.spill.is_none() {
-            for (prev_k, prev_m, widest) in &mut self.near[..self.n] {
-                if (*prev_k, *prev_m) == (k, m) {
+            for (at, widest) in &mut self.near[..self.n] {
+                if *at == (k, m) {
                     if *widest >= len { return false; }
                     *widest = len;
                     return true;
                 }
             }
             if self.n < self.near.len() {
-                self.near[self.n] = (k, m, len);
+                self.near[self.n] = ((k, m), len);
                 self.n += 1;
                 return true;
             }
-            self.spill = Some(self.near.iter().map(|&(k, m, n)| ((k, m), n)).collect());
+            self.spill = Some(self.near.iter().copied().collect());
         }
         let spill = self.spill.as_mut().unwrap();
         if spill.get(&(k, m)).is_some_and(|&prev| prev >= len) { return false; }
@@ -1214,15 +1509,19 @@ impl<'b> Seen<'b> {
         true
     }
 
-    fn each(&self, mut f: impl FnMut(&'b str, &'b str)) {
+    fn each(&self, mut f: impl FnMut(Name)) {
         match &self.spill {
-            Some(s) => s.keys().for_each(|&(k, m)| f(k, m)),
-            None => self.near[..self.n].iter().for_each(|&(k, m, _)| f(k, m)),
+            Some(s) => s.keys().for_each(|&(k, _)| f(k)),
+            None => self.near[..self.n].iter().for_each(|&((k, _), _)| f(k)),
         }
     }
 }
 
 impl<'a> Res<'a> {
+    fn id(&self, s: &str) -> Name { self.table.names.id(s) }
+    fn ids<S: AsRef<str>>(&self, path: &[S]) -> Vec<Name> { path.iter().map(|s| self.id(s.as_ref())).collect() }
+    fn str(&self, n: Name) -> &'a str { self.table.names.str(n) }
+
     /// `#[macro_export] macro_rules! name` of crate `k` (an item of its root).
     fn exported(&self, k: &str, name: &str) -> Option<MacroRef> {
         self.table.defs.get(name)?.iter().rev().find(|d| d.krate == krate_name(k) && d.exported).cloned()
@@ -1230,19 +1529,20 @@ impl<'a> Res<'a> {
 
     /// `#[macro_use] extern crate` imports public root macro bindings, including re-exports.
     fn exported_in(&self, k: &str, m: &str, name: &str) -> Option<MacroRef> {
-        self.macro_in_vis(k, None, k, m, name).map(|(d, _)| d)
+        let k = self.id(k);
+        self.macro_in_vis(k, None, k, self.id(m), self.id(name)).map(|(d, _)| d)
     }
 
     /// Resolve an import's prefix where it was written, then check its leaf
     /// against the visibility required by the caller and intervening imports.
-    fn imported_macro<T>(&self, k: &str, m: &str, name: &str, req: Option<&str>, seen: &mut MacroWalkSeen,
-        leaf: &impl Fn(&str, &str, &str) -> Option<T>) -> Option<T> {
+    fn imported_macro<'b, T>(&self, k: &'b str, m: &'b str, name: &'b str, req: Option<&str>, seen: &mut MacroWalkSeen<'b>,
+        leaf: &impl Fn(&str, &str, &str) -> Option<T>) -> Option<T> where 'a: 'b {
         let depth = req.map_or(0, |r| common_mod_prefix(m, r).len());
-        if !seen.insert((k.into(), m.into(), name.into(), depth)) { return None; }
+        if !seen.insert((k, m, name, depth)) { return None; }
         if let Some(value) = leaf(k, m, name) { return Some(value); }
         let cm = self.table.crates.get(k)?;
         let uses = cm.uses.get(m)?;
-        let visible = |u: &UseItem| u.vis.resolve(&cm.root, m).visible_to_req(k, m, k, req);
+        let visible = |u: &UseItem| u.vis.resolve(&cm.root, m).visible(true, m, req);
         for u in uses.iter().filter(|u| u.bind.as_deref() == Some(name) && visible(u)) {
             let Some((target, prefix)) = u.path.split_last() else { continue; };
             let Some((tk, tm)) = self.import_prefix(k, m, prefix) else { continue; };
@@ -1255,7 +1555,7 @@ impl<'a> Res<'a> {
         None
     }
 
-    fn import_prefix<'b>(&self, k: &'b str, m: &'b str, path: &'b [String]) -> Option<(&'b str, &'b str)> where 'a: 'b {
+    fn import_prefix<'b>(&self, k: &'b str, m: &'b str, path: &[String]) -> Option<(&'b str, &'b str)> where 'a: 'b {
         if path.is_empty() { Some((k, m)) } else { self.resolve_mod(k, m, path) }
     }
 
@@ -1268,6 +1568,12 @@ impl<'a> Res<'a> {
         'a: 'b,
     {
         (k, self.table.crates.get(k).map_or(k, |c| c.root.as_str()))
+    }
+
+    fn crate_root_id(&self, k: Name) -> (Name, Name) { (k, self.id(self.crate_root(self.str(k)).1)) }
+
+    fn extern_crate_id(&self, k: Name, n: Name) -> Option<(Name, Name)> {
+        self.extern_crate(self.str(k), self.str(n)).map(|(k, m)| (self.id(k), self.id(m)))
     }
 
     /// An extern-prelude name of crate `k` (a dependency, or std / core / alloc).
@@ -1293,219 +1599,235 @@ impl<'a> Res<'a> {
     }
 
     /// Crate `k`'s scopes (computed on first use; its dependencies' first).
-    fn scope(&self, k: &str) -> Option<&'a CrateScope> {
-        let cm = self.table.crates.get(k)?;
-        Some(cm.scope.get_or_init(|| {
+    fn scope(&self, k: Name) -> Option<&'a CrateScope> {
+        let ks = self.str(k);
+        let cm = self.table.crates.get(ks)?;
+        Some(cm.scope.get_or_init(&self.table.names, || {
             let t = std::time::Instant::now();
             let sc = CrateScope::compute(self.table, k, cm);
             SCOPE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if crate::preload::trace() {
-                let n: usize = sc.mnon.values().map(|m| m.len()).sum::<usize>() + sc.mglob.values().map(|m| m.len()).sum::<usize>() + sc.tnon.values().map(|m| m.len()).sum::<usize>() + sc.tglobs.values().map(|m| m.len()).sum::<usize>();
-                eprintln!("boot-trace-mscope: {} {:.2} ms, {} entries", k, t.elapsed().as_secs_f64() * 1e3, n);
+                let n: usize = sc.mnon.values().chain(sc.mglob.values()).map(|m| m.len()).sum::<usize>() + sc.tnon.len() + sc.tglobs.values().map(|m| m.len()).sum::<usize>();
+                eprintln!("boot-trace-mscope: {} {:.2} ms, {} entries", ks, t.elapsed().as_secs_f64() * 1e3, n);
             }
             sc
         }))
     }
 
-    /// The module a name denotes in module `m` of crate `k`.
-    fn type_in<'b>(&self, k: &'b str, m: &'b str, n: &str) -> Option<(&'b str, &'b str)>
-    where
-        'a: 'b,
-    {
-        self.cached_type(k, m, n, false)
-    }
-
-    fn type_in_as<'b>(&self, from: &str, req: Option<&str>, k: &'b str, m: &'b str, n: &str) -> Option<(&'b str, &'b str)>
-    where 'a: 'b {
-        if k == from && req.is_some_and(|r| within(r, m)) { return self.type_in(k, m, n); }
+    /// The module a name denotes in module `m` of crate `k`, asked from module `req` of `from`.
+    fn type_in_as(&self, from: Name, req: Option<&str>, k: Name, m: Name, n: Name) -> Option<(Name, Name)> {
+        let path = self.str(m);
+        if k == from && req.is_some_and(|r| within(r, path)) { return self.cached_type(k, m, n, false); }
         let req = req.filter(|_| k == from);
         let sc = self.scope(k)?;
-        if let Some((tk, tm, vis)) = sc.tnon.get(m).and_then(|t| t.get(n)) {
-            return vis.visible_to_req(k, m, from, req).then_some((tk, tm));
+        if let Some(&(tk, tm, vis)) = sc.tnon.get(&(m, n)) {
+            return vis.visible(k == from, path, req).then_some((tk, tm));
         }
-        if !sc.tglobs.contains_key(m) { return None; }
+        if !sc.tglobs.contains_key(&m) { return None; }
         if req.is_none() { return self.cached_type(k, m, n, true); }
         self.type_in_seen(k, m, n, req, None).map(|(tk, tm, _)| (tk, tm))
     }
 
-    fn cached_type<'b>(&self, k: &'b str, m: &'b str, n: &str, public: bool) -> Option<(&'b str, &'b str)>
-    where 'a: 'b {
-        let binding = |at: &Option<(String, String)>| {
-            let (c, at) = at.as_ref()?;
-            let t = self.table.crates.get(c.as_str())?.scope.get()?.tnon.get(at.as_str())?.get(n)?;
-            Some((t.0.as_str(), t.1.as_str()))
-        };
+    fn cached_type(&self, k: Name, m: Name, n: Name, public: bool) -> Option<(Name, Name)> {
+        let snapshot = &self.table.type_snapshot.0;
         if !public {
-            if let Some(at) = self.table.type_snapshot.0.read().unwrap().get(k).and_then(|c| c.get(m)).and_then(|t| t.get(n)) {
-                return binding(at);
-            }
+            if let Some(&at) = snapshot.read().unwrap().get(&(k, m, n)) { return at; }
         }
         let remember = |at| {
-            if !public {
-                self.table.type_snapshot.0.write().unwrap().entry(k.to_string()).or_default()
-                    .entry(m.to_string()).or_default().insert(n.to_string(), at);
-            }
+            if !public { snapshot.write().unwrap().insert((k, m, n), at); }
         };
         let sc = self.scope(k)?;
         let memo = if public { &sc.pub_memo } else { &sc.memo };
-        let scope_id = |c: &str| self.table.crates.get(c).and_then(|cm| cm.scope.get()).map_or(0, |s| s.id);
-        if let Some(e) = memo.read().unwrap().get(m).and_then(|t| t.get(n)) {
-            if e.deps.iter().all(|(c, id)| scope_id(c) == *id) {
-                remember(e.at.clone());
-                return binding(&e.at);
+        let scope_id = |cm: &CrateMods| cm.scope.get(&self.table.names).map_or(0, |s| s.id);
+        if let Some(e) = memo.read().unwrap().get(&(m, n)) {
+            // a crate present without a scope under these names is not the absent one of id 0
+            if e.deps.iter().all(|&(c, id)| self.table.crates.get(self.str(c)).map_or(id == 0, |cm| id != 0 && scope_id(cm) == id)) {
+                remember(e.at);
+                return e.at;
             }
         }
         let mut seen = Seen::new();
-        let found = self.glob_find(k, m, n, (!public).then_some(m), &mut seen, None);
-        let mut deps = Vec::new();
-        seen.each(|c, _| {
-            if !deps.iter().any(|(dep, _)| dep == c) { deps.push((c.to_string(), scope_id(c))); }
+        let at = self.glob_find(k, m, n, (!public).then_some(self.str(m)), &mut seen, None).map(|(tk, tm, _)| (tk, tm));
+        let mut deps: Vec<(Name, u64)> = Vec::new();
+        seen.each(|c| {
+            if !deps.iter().any(|&(dep, _)| dep == c) { deps.push((c, self.table.crates.get(self.str(c)).map_or(0, |cm| scope_id(cm)))); }
         });
-        let at = found.map(|(c, at, _, _)| (c.to_string(), at.to_string()));
-        remember(at.clone());
-        memo.write().unwrap().entry(m.to_string()).or_default().insert(n.to_string(), TypeInMemo { at, deps: deps.into_boxed_slice() });
-        found.map(|(_, _, t, _)| (t.0.as_str(), t.1.as_str()))
+        remember(at);
+        memo.write().unwrap().insert((m, n), TypeInMemo { at, deps: deps.into_boxed_slice() });
+        at
     }
 
-    fn type_in_seen<'b>(&self, k: &'b str, m: &'b str, n: &str, req: Option<&str>, partial: Option<(&str, &'b CrateScope)>)
-        -> Option<(&'b str, &'b str, ScopeVis)> where 'a: 'b {
+    fn type_in_seen(&self, k: Name, m: Name, n: Name, req: Option<&str>, partial: Option<(Name, &CrateScope)>) -> Option<ModuleBinding> {
         self.glob_find(k, m, n, req, &mut Seen::new(), partial)
-            .map(|(_, _, t, vis)| (t.0.as_str(), t.1.as_str(), vis))
     }
 
-    /// Return the defining module (for memo replay), its binding and the effective
-    /// visibility through the globs that supplied it.
-    fn glob_find<'b>(&self, k: &'b str, m: &'b str, n: &str, req: Option<&str>, seen: &mut Seen<'b>, partial: Option<(&str, &'b CrateScope)>)
-        -> Option<(&'b str, &'b str, &'b (String, String, ScopeVis), ScopeVis)> where 'a: 'b {
-        if !seen.insert(k, m, req) { return None; }
+    /// The binding of the first module that has the name, with the effective visibility through
+    /// the globs that supplied it.
+    fn glob_find(&self, k: Name, m: Name, n: Name, req: Option<&str>, seen: &mut Seen, partial: Option<(Name, &CrateScope)>) -> Option<ModuleBinding> {
+        let path = self.str(m);
+        if !seen.insert(k, m, path, req) { return None; }
         let sc = match partial {
             Some((pk, sc)) if pk == k => sc,
             _ => self.scope(k)?,
         };
-        if let Some(t) = sc.tnon.get(m).and_then(|t| t.get(n)) {
-            return t.2.visible_to_req(k, m, k, req).then_some((k, m, t, t.2));
+        if let Some(&t) = sc.tnon.get(&(m, n)) {
+            return t.2.visible(true, path, req).then_some(t);
         }
-        if partial.is_some_and(|(pk, _)| pk == k) && scope_waits_req(k, m, n, true, req) { return None; }
-        for (k2, m2, edge) in sc.tglobs.get(m).into_iter().flatten() {
-            if edge.visible_to_req(k, m, k, req) {
-                if let Some((dk, dm, t, vis)) = self.glob_find(k2, m2, n, next_req(k, m, k2, req), seen, partial) {
-                    return Some((dk, dm, t, edge.min(vis)));
+        if partial.is_some_and(|(pk, _)| pk == k) && scope_waits_req(k, (m, path), n, true, req) { return None; }
+        for &(k2, m2, edge) in sc.tglobs.get(&m).into_iter().flatten() {
+            if edge.visible(true, path, req) {
+                if let Some((tk, tm, vis)) = self.glob_find(k2, m2, n, self.next_req(k, path, k2, req), seen, partial) {
+                    return Some((tk, tm, edge.min(vis)));
                 }
             }
         }
         None
     }
 
-    fn macro_in_vis(&self, from: &str, req: Option<&str>, k: &str, m: &str, n: &str) -> Option<(MacroRef, ScopeVis)> {
-        let sc = self.scope(k)?;
-        sc.mnon.get(m).and_then(|t| t.get(n)).or_else(|| sc.mglob.get(m).and_then(|t| t.get(n)))
-            .filter(|(_, vis)| vis.visible_to_req(k, m, from, req)).cloned()
+    /// `next_req` of crates by id.
+    fn next_req<'r>(&self, k: Name, m: &str, target: Name, req: Option<&'r str>) -> Option<&'r str> {
+        if k == target { next_req("", m, "", req) } else { None }
     }
 
-    fn macro_in(&self, from: &str, asker: &str, k: &str, m: &str, n: &str) -> Option<MacroRef> {
+    fn macro_in_vis(&self, from: Name, req: Option<&str>, k: Name, m: Name, n: Name) -> Option<(MacroRef, ScopeVis)> {
+        let sc = self.scope(k)?;
+        sc.mnon.get(&m).and_then(|t| t.get(&n)).or_else(|| sc.mglob.get(&m).and_then(|t| t.get(&n)))
+            .filter(|(_, vis)| vis.visible(k == from, self.str(m), req)).cloned()
+    }
+
+    fn macro_in(&self, from: Name, asker: &str, k: Name, m: Name, n: Name) -> Option<MacroRef> {
         self.macro_in_vis(from, Some(asker), k, m, n).map(|(d, _)| d)
     }
 
-    fn import_binds<'b>(&self, k: &'b str, m: &'b str, req: Option<&str>, name: &str, seen: &mut Seen<'b>) -> bool
-    where 'a: 'b {
-        if !seen.insert(k, m, req) { return false; }
-        let Some(cm) = self.table.crates.get(k) else { return false };
+    fn import_binds(&self, k: Name, m: Name, req: Option<&str>, name: Name, seen: &mut Seen) -> bool {
+        let path = self.str(m);
+        if !seen.insert(k, m, path, req) { return false; }
+        let Some(cm) = self.table.crates.get(self.str(k)) else { return false };
         let Some(sc) = self.scope(k) else { return false };
-        if sc.mnon.get(m).and_then(|t| t.get(name)).is_some_and(|(_, v)| !v.visible_to_req(k, m, k, req)) { return false; }
-        if cm.uses.get(m).into_iter().flatten().any(|u| {
-            u.bind.as_deref() == Some(name) && u.vis.resolve(&cm.root, m).visible_to_req(k, m, k, req)
+        if sc.mnon.get(&m).and_then(|t| t.get(&name)).is_some_and(|(_, v)| !v.visible(true, path, req)) { return false; }
+        let name_s = self.str(name);
+        if cm.uses.get(path).into_iter().flatten().any(|u| {
+            u.bind.as_deref() == Some(name_s) && u.vis.resolve(&cm.root, path).visible(true, path, req)
         }) {
             return true;
         }
-        sc.tglobs.get(m).into_iter().flatten().any(|(k2, m2, edge)| {
-            edge.visible_to_req(k, m, k, req) && self.import_binds(k2, m2, next_req(k, m, k2, req), name, seen)
+        sc.tglobs.get(&m).into_iter().flatten().any(|&(k2, m2, edge)| {
+            edge.visible(true, path, req) && self.import_binds(k2, m2, self.next_req(k, path, k2, req), name, seen)
         })
     }
 
     /// The module path `path` names from module `m` of crate `k` (type namespace), with
-    /// `type_in` answering for the crate's own modules.
-    fn resolve_mod<'b, S: AsRef<str>>(&self, k: &'b str, m: &'b str, path: &'b [S]) -> Option<(&'b str, &'b str)>
-    where
-        'a: 'b,
-    {
-        resolve_path(self, k, m, path, &|kk, mm, n| self.type_in_as(k, Some(m), kk, mm, n))
+    /// `type_in_as` answering for the crate's own modules.
+    fn resolve_path(&self, k: Name, m: Name, path: &[Name]) -> Option<(Name, Name)> {
+        if path.is_empty() { return Some((k, m)); }
+        let asker = self.str(m);
+        resolve_path(self, k, m, path, &|kk, mm, n| self.type_in_as(k, Some(asker), kk, mm, n))
+    }
+
+    /// `resolve_path` of a path as it is written.
+    fn resolve_mod(&self, k: &str, m: &str, path: &[String]) -> Option<(&'a str, &'a str)> {
+        if path.is_empty() { return None; }
+        self.resolve_path(self.id(k), self.id(m), &self.ids(path)).map(|(k, m)| (self.str(k), self.str(m)))
     }
 }
 
 /// The module `path` names from module `m` of crate `k`; `type_in` gives the module a name
 /// denotes in a module (the finished scopes, or the ones being computed).
-fn resolve_path<'b, S: AsRef<str>>(r: &Res<'b>, k: &'b str, m: &'b str, path: &'b [S], type_in: &dyn Fn(&'b str, &'b str, &'b str) -> Option<(&'b str, &'b str)>) -> Option<(&'b str, &'b str)> {
-    let s0 = path.first()?.as_ref();
+fn resolve_path(r: &Res, k: Name, m: Name, path: &[Name], type_in: &dyn Fn(Name, Name, Name) -> Option<(Name, Name)>) -> Option<(Name, Name)> {
+    let parent = |m: Name| r.str(m).rsplit_once("::").map(|x| r.id(x.0));
+    let first = *path.first()?;
+    let s0 = r.str(first);
     let (mut cur, rest) = if s0 == "crate" {
-        (r.crate_root(k), &path[1..])
+        (r.crate_root_id(k), &path[1..])
     } else if s0 == "self" {
         ((k, m), &path[1..])
     } else if s0 == "super" {
-        ((k, m.rsplit_once("::").map(|x| x.0)?), &path[1..])
+        ((k, parent(m)?), &path[1..])
     } else if let Some(c) = s0.strip_prefix("__relax_crate_") {
-        (r.crate_root(c), &path[1..])
+        (r.crate_root_id(r.id(c)), &path[1..])
     } else if s0.is_empty() {
         // `::dep` (2018: the extern prelude); 2015: `::` is the crate root, `::m` its item `m`
-        match path.get(1) {
-            None => (r.crate_root(k), &path[1..]),
-            Some(n) => match r.extern_crate(k, n.as_ref()) {
-                Some(c) => (c, &path[2..]),
-                None => (r.crate_root(k), &path[1..]),
-            },
+        match path.get(1).and_then(|&n| r.extern_crate_id(k, n)) {
+            Some(c) => (c, &path[2..]),
+            None => (r.crate_root_id(k), &path[1..]),
         }
     } else {
-        let first = match type_in(k, m, s0) {
+        let at = match type_in(k, m, first) {
             Some(x) => x,
-            None => r.extern_crate(k, s0)?,
+            None => r.extern_crate_id(k, first)?,
         };
-        (first, &path[1..])
+        (at, &path[1..])
     };
-    for s in rest {
-        cur = match s.as_ref() {
-            "super" => (cur.0, cur.1.rsplit_once("::").map(|x| x.0)?),
+    for &s in rest {
+        cur = match r.str(s) {
+            "super" => (cur.0, parent(cur.1)?),
             "self" => cur,
-            _ => type_in(cur.0, cur.1, s.as_ref())?,
+            _ => type_in(cur.0, cur.1, s)?,
         };
     }
     Some(cur)
 }
 
+/// A module of the crate whose scope is being computed, its imports in source order.
+struct ScanModule<'c> {
+    id: Name,
+    path: &'c str,
+    uses: Vec<ScanUse<'c>>,
+}
+
+/// A `UseItem` by ids. `may_type`, `may_macro`: `use_may_bind`.
+struct ScanUse<'c> {
+    bind: Option<Name>,
+    path: Vec<Name>,
+    vis: &'c UseVis,
+    may_type: bool,
+    may_macro: bool,
+}
+
+/// The module part of an import's path, when it has one: `x` and `::x` are bare names.
+fn import_prefix_of<'p>(r: &Res, path: &'p [Name]) -> Option<(Name, Option<&'p [Name]>)> {
+    let (&last, prefix) = path.split_last()?;
+    let bare = prefix.is_empty() || (prefix.len() == 1 && r.str(prefix[0]).is_empty());
+    Some((last, (!bare).then_some(prefix)))
+}
+
 impl CrateScope {
     /// Resolves crate `k`'s imports to a fixpoint (globs only add names; non-glob bindings win
     /// over glob ones), seeing its dependencies' finished scopes.
-    fn compute(table: &MacroTable, k: &str, cm: &CrateMods) -> CrateScope {
+    fn compute(table: &MacroTable, k: Name, cm: &CrateMods) -> CrateScope {
         let r = Res { table };
+        let ks = r.str(k);
         let t0 = std::time::Instant::now();
         let mut sc = CrateScope { id: SCOPE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..CrateScope::default() };
-        let mut mods: Vec<String> = cm.mods.iter().cloned().collect();
-        for m in cm.uses.keys() {
-            if !cm.mods.contains(m) {
-                mods.push(m.clone());
-            }
-        }
-        mods.sort_unstable();
-        mods.dedup();
+        // in path order: the order imports resolve in is not that of the ids
+        let mut paths: Vec<&str> = cm.mods.iter().chain(cm.uses.keys()).map(|m| m.as_str()).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let mods: Vec<ScanModule> = paths.into_iter().map(|path| ScanModule { id: r.id(path), path,
+            uses: cm.uses.get(path).into_iter().flatten().map(|u| {
+                let (may_type, may_macro) = use_may_bind(table, u);
+                ScanUse { bind: u.bind.as_deref().map(|b| r.id(b)), path: r.ids(&u.path), vis: &u.vis, may_type, may_macro }
+            }).collect() }).collect();
         // child modules
         for m in &mods {
-            if let Some((parent, name)) = m.rsplit_once("::") {
-                let vis = cm.items.get(m).map_or(ScopeVis::PUB, |it| it.vis.resolve(&cm.root, parent));
-                sc.tnon.entry(parent.to_string()).or_default().insert(name.to_string(), (k.to_string(), m.clone(), vis));
+            if let Some((parent, name)) = m.path.rsplit_once("::") {
+                let vis = cm.items.get(m.path).map_or(ScopeVis::PUB, |it| it.vis.resolve(&cm.root, parent));
+                sc.tnon.insert((r.id(parent), r.id(name)), (k, m.id, vis));
             }
         }
         // the root's `#[macro_export]` macros (the latest definition of each name)
-        let mut exported = HashMap::default();
+        let mut exported = MacroBindings::default();
         for (n, ds) in table.defs.iter() {
-            if let Some(d) = ds.iter().rev().find(|d| d.krate == krate_name(k) && d.exported) {
-                exported.insert(n.clone(), (d.clone(), ScopeVis::PUB));
+            if let Some(d) = ds.iter().rev().find(|d| d.krate == krate_name(ks) && d.exported) {
+                exported.insert(r.id(n), (d.clone(), ScopeVis::PUB));
             }
         }
-        sc.mnon.insert(cm.root.clone(), exported);
+        sc.mnon.insert(r.id(&cm.root), exported);
         let t_exp = t0.elapsed().as_secs_f64() * 1e3;
         let mut passes = 0;
         let mut copies = 0usize;
-        let empty: Vec<UseItem> = Vec::new();
         // A wider binding needs another copy even when the source's name count is unchanged.
-        let mod_index: HashMap<&str, usize> = mods.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
+        let mod_index: HashMap<Name, usize> = mods.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
         let mut rev = vec![1usize; mods.len()];
         let mut copied: HashMap<(usize, usize), usize> = HashMap::default();
         // imports whose answer is final (found, or resolved into another crate's finished scope)
@@ -1513,7 +1835,7 @@ impl CrateScope {
         // rustc's fixpoint: a name a glob gives is undetermined while a single import of the module
         // may still bind it (ScopeRun). A stall makes the imports that failed without waiting stop
         // making names wait; one with none of those lifts the waits until the next binding
-        let outer = SCOPE_RUN.with(|c| c.replace(Some(ScopeRun::new(table, k, &mods, cm))));
+        let outer = SCOPE_RUN.with(|c| c.replace(Some(ScopeRun::new(k, &mods, cm))));
         let mut force = false;
         let (mut waits, mut determined, mut forced) = (0usize, 0usize, 0usize);
         loop {
@@ -1522,8 +1844,9 @@ impl CrateScope {
             // the single imports of this pass that failed without waiting
             let mut failing: Vec<(usize, usize)> = Vec::new();
             passes += 1;
-            for (mi, m) in mods.iter().enumerate() {
-                for (ui, u) in cm.uses.get(m).unwrap_or(&empty).iter().enumerate() {
+            for (mi, module) in mods.iter().enumerate() {
+                let (m, path) = (module.id, module.path);
+                for (ui, u) in module.uses.iter().enumerate() {
                     if settled.contains(&(mi, ui)) {
                         continue;
                     }
@@ -1532,21 +1855,16 @@ impl CrateScope {
                         forced += 1;
                     }
                     scope_try(mi, ui, !force);
-                    let import_vis = sc.resolve_use_vis(&r, k, &cm.root, m, &u.vis);
-                    match &u.bind {
+                    let import_vis = sc.resolve_use_vis(&r, k, &cm.root, m, u.vis);
+                    match u.bind {
                         Some(b) => {
-                            let (may_type, may_macro) = use_may_bind(table, u);
-                            if !may_type && !may_macro {
+                            if !u.may_type && !u.may_macro {
                                 settled.insert((mi, ui));
                                 continue;
                             }
+                            let target = import_prefix_of(&r, &u.path);
                             // where the path's prefix leads: another crate's module is final
-                            let prefix_crate = match u.path.split_last() {
-                                Some((_, prefix)) if !prefix.is_empty() && !(prefix.len() == 1 && prefix[0].is_empty()) => {
-                                    sc.import_module(&r, k, m, prefix).map(|x| x.0)
-                                }
-                                _ => None,
-                            };
+                            let prefix_crate = target.and_then(|(_, prefix)| sc.import_module(&r, k, m, prefix?)).map(|x| x.0);
                             if scope_take_wait() {
                                 waited = true;
                                 waits += 1;
@@ -1559,42 +1877,41 @@ impl CrateScope {
                             }
                             // a module / crate under that name
                             let mut type_waited = false;
-                            if may_type && sc.tnon.get(m).and_then(|t| t.get(b)).is_none_or(|old| import_vis.is_wider_than(old.2)) {
-                                let target = sc.import_type(&r, k, m, &u.path).map(|(tk, tm, vis)| (tk.to_string(), tm.to_string(), import_vis.min(vis)));
+                            if u.may_type && sc.tnon.get(&(m, b)).is_none_or(|old| import_vis.is_wider_than(old.2)) {
+                                let target = sc.import_type(&r, k, m, &u.path).map(|(tk, tm, vis)| (tk, tm, import_vis.min(vis)));
                                 type_waited = scope_take_wait();
                                 if let Some(target) = target.filter(|_| !type_waited) {
-                                    let bindings = sc.tnon.entry(m.clone()).or_default();
-                                    if bindings.get(b).is_none_or(|old| old.0 == target.0 && old.1 == target.1 && target.2.is_wider_than(old.2)) {
-                                        bindings.insert(b.clone(), target);
+                                    if sc.tnon.get(&(m, b)).is_none_or(|old| old.0 == target.0 && old.1 == target.1 && target.2.is_wider_than(old.2)) {
+                                        sc.tnon.insert((m, b), target);
                                         changed = true;
                                     }
                                 }
                             }
                             let mut macro_waited = false;
-                            if may_macro && sc.mnon.get(m).and_then(|t| t.get(b)).is_none_or(|old| import_vis.is_wider_than(old.1)) {
-                                let d = match u.path.split_last() {
-                                    Some((last, prefix)) if prefix.is_empty() || (prefix.len() == 1 && prefix[0].is_empty()) => {
+                            if u.may_macro && sc.mnon.get(&m).and_then(|t| t.get(&b)).is_none_or(|old| import_vis.is_wider_than(old.1)) {
+                                let d = match target {
+                                    Some((last, None)) => {
                                         // `use name;` of a macro in scope (2018 `pub use mac;`): the latest
                                         // macro_rules of the name in this module's textual scope (one of
                                         // the same name in another module is another macro)
-                                        table.defs.get(last).and_then(|ds| ds.iter().rev().find(|d| d.krate == krate_name(k) && cm.in_textual_scope(d, m, None)).cloned())
+                                        table.defs.get(r.str(last)).and_then(|ds| ds.iter().rev().find(|d| d.krate == krate_name(ks) && cm.in_textual_scope(d, path, None)).cloned())
                                             .map(|d| {
-                                                let vis = if d.exported { ScopeVis::PUB } else { ScopeVis::krate(&cm.root, m) };
+                                                let vis = if d.exported { ScopeVis::PUB } else { ScopeVis::krate(&cm.root, path) };
                                                 (d, vis)
                                             })
                                     }
-                                    Some((last, prefix)) => {
+                                    Some((last, Some(prefix))) => {
                                         let t = sc.import_module(&r, k, m, prefix);
-                                        t.and_then(|(k2, m2)| sc.lookup_macro(&r, k, m, k2, m2, last))
+                                        t.and_then(|(k2, m2)| sc.lookup_macro(&r, k, path, k2, m2, last))
                                     }
                                     None => None,
                                 };
                                 macro_waited = scope_take_wait();
                                 if let Some((d, src_vis)) = d.filter(|_| !macro_waited) {
                                     let vis = import_vis.min(src_vis);
-                                    let bindings = sc.mnon.entry(m.clone()).or_default();
-                                    if bindings.get(b).is_none_or(|(old, v)| std::sync::Arc::ptr_eq(old, &d) && vis.is_wider_than(*v)) {
-                                        bindings.insert(b.clone(), (d, vis));
+                                    let bindings = sc.mnon.entry(m).or_default();
+                                    if bindings.get(&b).is_none_or(|(old, v)| std::sync::Arc::ptr_eq(old, &d) && vis.is_wider_than(*v)) {
+                                        bindings.insert(b, (d, vis));
                                         rev[mi] += 1;
                                         changed = true;
                                     }
@@ -1608,29 +1925,29 @@ impl CrateScope {
                             }
                         }
                         None => {
-                            let t = sc.import_module(&r, k, m, &u.path).map(|(a, b)| (a.to_string(), b.to_string()));
+                            let t = sc.import_module(&r, k, m, &u.path);
                             if scope_take_wait() {
                                 waited = true;
                                 waits += 1;
                                 continue;
                             }
                             let Some((k2, m2)) = t else { continue };
-                            if (k2.as_str(), m2.as_str()) == (k, m.as_str()) {
+                            if (k2, m2) == (k, m) {
                                 continue;
                             }
                             // another crate's module: final, copied once
                             if k2 != k {
                                 settled.insert((mi, ui));
                             }
-                            let src_rev = mod_index.get(m2.as_str()).map_or(0, |&j| rev[j]);
-                            let srcs = sc.tglobs.entry(m.clone()).or_default();
+                            let src_rev = mod_index.get(&m2).map_or(0, |&j| rev[j]);
+                            let srcs = sc.tglobs.entry(m).or_default();
                             match srcs.iter_mut().find(|x| x.0 == k2 && x.1 == m2) {
                                 Some(x) if import_vis.is_wider_than(x.2) => { x.2 = import_vis; changed = true; }
                                 Some(_) => {}
-                                None => { srcs.push((k2.clone(), m2.clone(), import_vis)); changed = true; }
+                                None => { srcs.push((k2, m2, import_vis)); changed = true; }
                             }
                             if k2 == k && copied.get(&(mi, ui)) == Some(&src_rev) { continue; }
-                            let macros = sc.all_macros_of(&r, k, m, &k2, &m2);
+                            let macros = sc.all_macros_of(&r, k, path, k2, m2);
                             if scope_take_wait() {
                                 waited = true;
                                 waits += 1;
@@ -1639,9 +1956,9 @@ impl CrateScope {
                             }
                             copies += macros.len();
                             for (name, d, src_vis) in macros {
-                                if sc.mnon.get(m).is_some_and(|t| t.contains_key(&name)) { continue; }
+                                if sc.mnon.get(&m).is_some_and(|t| t.contains_key(&name)) { continue; }
                                 let vis = import_vis.min(src_vis);
-                                let bindings = sc.mglob.entry(m.clone()).or_default();
+                                let bindings = sc.mglob.entry(m).or_default();
                                 if bindings.get(&name).is_none_or(|(_, old)| vis.is_wider_than(*old)) {
                                     bindings.insert(name, (d, vis));
                                     rev[mi] += 1;
@@ -1676,71 +1993,75 @@ impl CrateScope {
         }
         SCOPE_RUN.with(|c| c.replace(outer));
         if crate::preload::trace() {
-            eprintln!("boot-trace-mscope-detail: {} exported {:.2} ms, {} passes, {} copied, {} mods, {} uses; {} tries waited, {} failures determined, {} forced", k, t_exp, passes, copies, mods.len(), cm.uses.values().map(|v| v.len()).sum::<usize>(), waits, determined, forced);
+            eprintln!("boot-trace-mscope-detail: {} exported {:.2} ms, {} passes, {} copied, {} mods, {} uses; {} tries waited, {} failures determined, {} forced", ks, t_exp, passes, copies, mods.len(), cm.uses.values().map(|v| v.len()).sum::<usize>(), waits, determined, forced);
         }
         sc
     }
 
-    fn resolve_use_vis(&self, r: &Res, k: &str, root: &str, m: &str, vis: &UseVis) -> ScopeVis {
-        if let Some(v) = vis.ancestor(root, m) { return v; }
-        if let UseVis::In(path) = vis {
-            if let Some((tk, tm)) = self.import_module(r, k, m, path) {
+    fn resolve_use_vis(&self, r: &Res, k: Name, root: &str, m: Name, vis: &UseVis) -> ScopeVis {
+        let path = r.str(m);
+        if let Some(v) = vis.ancestor(root, path) { return v; }
+        if let UseVis::In(within) = vis {
+            if let Some((tk, tm)) = self.import_module(r, k, m, &r.ids(within)) {
                 if tk == k {
-                    if let Some(v) = ScopeVis::in_ancestor(m, tm) { return v; }
+                    if let Some(v) = ScopeVis::in_ancestor(path, r.str(tm)) { return v; }
                 }
             }
         }
-        ScopeVis::private(m)
+        ScopeVis::private(path)
     }
 
-    fn lookup_type<'b>(&'b self, r: &Res<'b>, k: &str, m: &str, kk: &'b str, mm: &'b str, n: &str)
-        -> Option<(&'b str, &'b str, ScopeVis)> {
-        r.type_in_seen(kk, mm, n, (kk == k).then_some(m), Some((k, self)))
+    /// What `n` denotes in module `mm` of crate `kk`, for module `m` of the crate `k` being computed.
+    fn lookup_type(&self, r: &Res, k: Name, m: Name, kk: Name, mm: Name, n: Name) -> Option<ModuleBinding> {
+        r.type_in_seen(kk, mm, n, (kk == k).then_some(r.str(m)), Some((k, self)))
     }
 
-    fn import_module<'b>(&'b self, r: &Res<'b>, k: &'b str, m: &'b str, path: &'b [String]) -> Option<(&'b str, &'b str)> {
+    fn import_module(&self, r: &Res, k: Name, m: Name, path: &[Name]) -> Option<(Name, Name)> {
         resolve_path(r, k, m, path, &|kk, mm, n| self.lookup_type(r, k, m, kk, mm, n).map(|(a, b, _)| (a, b)))
     }
 
     /// Only the leaf contributes its visibility. A public item can be exported
     /// through an intermediate module private to its importer.
-    fn import_type<'b>(&'b self, r: &Res<'b>, k: &'b str, m: &'b str, path: &'b [String]) -> Option<(&'b str, &'b str, ScopeVis)> {
-        let (last, prefix) = path.split_last()?;
-        if matches!(last.as_str(), "crate" | "self" | "super") || last.starts_with("__relax_crate_") {
+    fn import_type(&self, r: &Res, k: Name, m: Name, path: &[Name]) -> Option<ModuleBinding> {
+        let (&last, prefix) = path.split_last()?;
+        let last_s = r.str(last);
+        if matches!(last_s, "crate" | "self" | "super") || last_s.starts_with("__relax_crate_") {
             return self.import_module(r, k, m, path).map(|(a, b)| (a, b, ScopeVis::PUB));
         }
         if prefix.is_empty() {
             return self.lookup_type(r, k, m, k, m, last)
-                .or_else(|| r.extern_crate(k, last).map(|(a, b)| (a, b, ScopeVis::PUB)));
+                .or_else(|| r.extern_crate_id(k, last).map(|(a, b)| (a, b, ScopeVis::PUB)));
         }
-        if prefix.len() == 1 && prefix[0].is_empty() {
-            if let Some((a, b)) = r.extern_crate(k, last) { return Some((a, b, ScopeVis::PUB)); }
+        if prefix.len() == 1 && r.str(prefix[0]).is_empty() {
+            if let Some((a, b)) = r.extern_crate_id(k, last) { return Some((a, b, ScopeVis::PUB)); }
         }
         let (tk, tm) = self.import_module(r, k, m, prefix)?;
         self.lookup_type(r, k, m, tk, tm, last)
     }
 
-    fn lookup_macro(&self, r: &Res, k: &str, asker: &str, kk: &str, mm: &str, n: &str) -> Option<(MacroRef, ScopeVis)> {
+    fn lookup_macro(&self, r: &Res, k: Name, asker: &str, kk: Name, mm: Name, n: Name) -> Option<(MacroRef, ScopeVis)> {
         if kk != k { return r.macro_in_vis(k, Some(asker), kk, mm, n); }
-        self.mnon.get(mm).and_then(|t| t.get(n)).or_else(|| {
-            if scope_waits_req(k, mm, n, false, Some(asker)) { return None; }
-            self.mglob.get(mm)?.get(n)
-        }).filter(|(_, v)| v.visible_to(kk, mm, k, asker)).cloned()
+        let path = r.str(mm);
+        self.mnon.get(&mm).and_then(|t| t.get(&n)).or_else(|| {
+            if scope_waits_req(k, (mm, path), n, false, Some(asker)) { return None; }
+            self.mglob.get(&mm)?.get(&n)
+        }).filter(|(_, v)| v.visible(true, path, Some(asker))).cloned()
     }
 
-    fn all_macros_of(&self, r: &Res, k: &str, asker: &str, kk: &str, mm: &str) -> Vec<(String, MacroRef, ScopeVis)> {
+    fn all_macros_of(&self, r: &Res, k: Name, asker: &str, kk: Name, mm: Name) -> Vec<(Name, MacroRef, ScopeVis)> {
         let sc = if kk == k { self } else {
             let Some(sc) = r.scope(kk) else { return Vec::new(); };
             sc
         };
-        let singles = sc.mnon.get(mm);
+        let path = r.str(mm);
+        let singles = sc.mnon.get(&mm);
         let mut macros = Vec::new();
-        for (glob, bindings) in [(false, singles), (true, sc.mglob.get(mm))] {
-            for (name, (d, vis)) in bindings.into_iter().flatten() {
-                if !vis.visible_to(kk, mm, k, asker) { continue; }
-                if glob && (singles.is_some_and(|t| t.contains_key(name))
-                    || (kk == k && scope_waits_req(k, mm, name, false, Some(asker)))) { continue; }
-                macros.push((name.clone(), d.clone(), *vis));
+        for (glob, bindings) in [(false, singles), (true, sc.mglob.get(&mm))] {
+            for (&name, (d, vis)) in bindings.into_iter().flatten() {
+                if !vis.visible(kk == k, path, Some(asker)) { continue; }
+                if glob && (singles.is_some_and(|t| t.contains_key(&name))
+                    || (kk == k && scope_waits_req(k, (mm, path), name, false, Some(asker)))) { continue; }
+                macros.push((name, d.clone(), *vis));
             }
         }
         macros
@@ -1759,30 +2080,36 @@ fn use_may_bind(table: &MacroTable, u: &UseItem) -> (bool, bool) {
 /// the import being resolved, the imports found to fail whatever the others bind, whether the
 /// lookups wait (`block`: off for a forced step) and whether one of the import's did.
 struct ScopeRun {
-    krate: String,
-    mods: Vec<String>,
-    /// name -> the single imports binding it: (module index, use index, may bind a module, may bind
-    /// a macro, `pub`)
-    single: HashMap<String, Vec<(usize, usize, bool, bool, ScopeVis)>>,
+    krate: Name,
+    /// (module, name) -> the single imports binding it
+    single: HashMap<(Name, Name), Vec<SingleImport>>,
     current: (usize, usize),
     block: bool,
     waited: bool,
     failed: crate::fxhash::HashSet<(usize, usize)>,
 }
 
+/// A single import that may bind its name: where it is (module index, use index), whether it may
+/// bind a module and a macro, and its visibility.
+struct SingleImport {
+    at: (usize, usize),
+    may_type: bool,
+    may_macro: bool,
+    vis: ScopeVis,
+}
+
 impl ScopeRun {
-    fn new(table: &MacroTable, k: &str, mods: &[String], cm: &CrateMods) -> ScopeRun {
-        let mut single: HashMap<String, Vec<(usize, usize, bool, bool, ScopeVis)>> = HashMap::default();
+    fn new(k: Name, mods: &[ScanModule], cm: &CrateMods) -> ScopeRun {
+        let mut single: HashMap<(Name, Name), Vec<SingleImport>> = HashMap::default();
         for (mi, m) in mods.iter().enumerate() {
-            for (ui, u) in cm.uses.get(m).map_or(&[][..], |v| &v[..]).iter().enumerate() {
-                let Some(b) = &u.bind else { continue };
-                let (may_type, may_macro) = use_may_bind(table, u);
-                if may_type || may_macro {
-                    single.entry(b.clone()).or_default().push((mi, ui, may_type, may_macro, u.vis.resolve(&cm.root, m)));
+            for (ui, u) in m.uses.iter().enumerate() {
+                let Some(b) = u.bind else { continue };
+                if u.may_type || u.may_macro {
+                    single.entry((m.id, b)).or_default().push(SingleImport { at: (mi, ui), may_type: u.may_type, may_macro: u.may_macro, vis: u.vis.resolve(&cm.root, m.path) });
                 }
             }
         }
-        ScopeRun { krate: k.to_string(), mods: mods.to_vec(), single, current: (usize::MAX, 0), block: true, waited: false, failed: Default::default() }
+        ScopeRun { krate: k, single, current: (usize::MAX, 0), block: true, waited: false, failed: Default::default() }
     }
 }
 
@@ -1822,20 +2149,17 @@ fn scope_take_wait() -> bool {
 /// visible from the module of the one being tried (`pub`, or that module is inside `m`) whose
 /// failure is not determined (rustc ident.rs: undetermined while such an import may still define
 /// the name). Marks the try waited.
-fn scope_waits_req(k: &str, m: &str, n: &str, type_ns: bool, req: Option<&str>) -> bool {
+fn scope_waits_req(k: Name, (m, path): (Name, &str), n: Name, type_ns: bool, req: Option<&str>) -> bool {
     SCOPE_RUN.with(|c| {
         let mut c = c.borrow_mut();
         let Some(run) = c.as_mut() else { return false };
-        if !run.block {
+        if !run.block || run.krate != k {
             return false;
         }
-        let Some(v) = run.single.get(n) else { return false };
-        if run.krate != k {
-            return false;
-        }
-        let waits = v.iter().any(|&(mi, ui, may_type, may_macro, vis)| {
-            run.mods[mi] == m && (mi, ui) != run.current && (if type_ns { may_type } else { may_macro })
-                && vis.visible_to_req(k, m, k, req) && !run.failed.contains(&(mi, ui))
+        let Some(v) = run.single.get(&(m, n)) else { return false };
+        let waits = v.iter().any(|u| {
+            u.at != run.current && (if type_ns { u.may_type } else { u.may_macro })
+                && u.vis.visible(true, path, req) && !run.failed.contains(&u.at)
         });
         if waits {
             run.waited = true;
@@ -1866,6 +2190,76 @@ pub struct MacroScope {
     /// `shadows_pure_builtins`' last answer: (crate, module, local definitions then, answer);
     /// an import (`add_use`, `add_glob_use`) clears it
     pure_shadow: std::cell::RefCell<Option<(String, String, usize, bool)>>,
+    /// A parse ahead of its dependencies' load (`ahead`) notes what else it asked here.
+    asks: Option<std::cell::RefCell<Asks>>,
+    /// set while the loader checks `asks` (ForeignWalks)
+    foreign_walks: Option<std::cell::RefCell<ForeignWalks>>,
+}
+
+/// What a parse asked of its table besides the `macro_rules!` lookups in `looked`: proc macros,
+/// built-ins and import bindings. A dependency's expansions can change each of these answers.
+#[derive(Clone, Default)]
+struct Asks {
+    /// Names no proc macro had and no import renamed to.
+    plain: crate::fxhash::HashSet<Name>,
+    log: Vec<Asked>,
+    /// The questions in `log`, with the definitions and bindings they saw where they read those.
+    seen: crate::fxhash::HashSet<(Ask, u32, u32)>,
+}
+
+#[derive(Clone)]
+struct Asked { ask: Ask, nlocal: u32, nuses: u32, got: Answer }
+
+/// The question `what` about `path`, whose last segment is the macro's name.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Ask { what: AskKind, module: Name, path: Box<[Name]> }
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AskKind {
+    /// `proc_macro_at`
+    Proc(crate::macro_reg::Kind),
+    /// `proc_macro_use`
+    ProcUse(crate::macro_reg::Kind),
+    /// `builtin_macro`
+    Builtin,
+    /// `reaches_builtin`
+    ReachesBuiltin,
+    /// `builtin_derive_path`
+    BuiltinDerive,
+    /// `lookup_after_textual`
+    AfterTextual,
+    /// `import_binds`
+    Binds,
+    /// `has_program_macro`
+    Program,
+}
+
+impl AskKind {
+    /// Whether the answer reads what the parse itself defined and imported so far.
+    fn reads_local(self) -> bool { matches!(self, Self::Builtin | Self::ReachesBuiltin | Self::AfterTextual | Self::Binds | Self::Program) }
+}
+
+#[derive(Clone)]
+enum Answer { Entry(Option<(usize, String)>), Name(Option<String>), Is(bool), Macro(Option<MacroRef>) }
+
+impl Answer {
+    fn entry(e: &Option<crate::macro_reg::Entry>) -> Self { Self::Entry(e.as_ref().map(|e| (e.unit, e.fname.clone()))) }
+
+    /// Whether a parse of the file `here` comes out the same with the answer `now`.
+    fn same(&self, now: &Self, here: &str) -> bool {
+        match (self, now) {
+            (Self::Entry(a), Self::Entry(b)) => a == b,
+            (Self::Name(a), Self::Name(b)) => a == b,
+            (Self::Is(a), Self::Is(b)) => a == b,
+            (Self::Macro(a), Self::Macro(b)) => same_answer(a, b, here),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the definitions two lookups of the file `here` found expand the same there.
+fn same_answer(a: &Option<MacroRef>, b: &Option<MacroRef>, here: &str) -> bool {
+    ptr_of(a) == ptr_of(b) || matches!((a, b), (Some(a), Some(b)) if a.def_file != here && b.def_file != here && same_expansion(a, b))
 }
 
 /// Deferred contexts share these bindings; individual lookups only retain a
@@ -1937,23 +2331,6 @@ struct LookupMemo {
     imports: HashMap<ImportKey, ImportAnswer>,
 }
 
-/// The immutable macro environment of a deferred body, safe to send to a worker.
-#[derive(Clone)]
-pub struct MacroContext {
-    table: std::sync::Arc<MacroTable>,
-    local: Vec<MacroRef>,
-    uses: std::sync::Arc<LocalImports>,
-}
-impl MacroContext {
-    pub fn set_table(&mut self, table: std::sync::Arc<MacroTable>) {
-        // the bindings' ids belong to the old table's names
-        if !std::sync::Arc::ptr_eq(&self.table.names, &table.names) {
-            self.uses = std::sync::Arc::new(self.uses.remap(&self.table.names, &table.names));
-        }
-        self.table = table;
-    }
-}
-
 /// One lookup of a parse: what it asked, how many own definitions existed then, what it got.
 #[derive(Clone)]
 pub struct Looked {
@@ -1993,6 +2370,8 @@ pub struct MacroUse {
     pub uses: crate::fxhash::HashMap<(String, String), Vec<ExpUse>>,
     /// decoded from a file image's replay data (from_replay): those bytes, recorded again as they are
     replay_image: Option<std::sync::Arc<[u8]>>,
+    /// what else a parse ahead of its dependencies' load asked (`asks_hold`)
+    asks: Option<Box<Asks>>,
 }
 
 fn ptr_of(d: &Option<MacroRef>) -> usize {
@@ -2000,16 +2379,49 @@ fn ptr_of(d: &Option<MacroRef>) -> usize {
 }
 
 impl MacroScope {
-    pub fn context(&self) -> MacroContext {
-        MacroContext { table: self.table.clone(), local: self.local.clone(), uses: self.local_uses.borrow().clone() }
-    }
-
-    pub fn from_context(ctx: &MacroContext) -> Self {
-        Self { table: ctx.table.clone(), local: ctx.local.clone(), local_uses: std::cell::RefCell::new(ctx.uses.clone()), looked: Default::default(), uses_base: ctx.uses.clone(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default(), pure_shadow: Default::default() }
-    }
-
     pub fn new(table: std::sync::Arc<MacroTable>) -> MacroScope {
-        MacroScope { table, local: Vec::new(), looked: Default::default(), local_uses: Default::default(), uses_base: Default::default(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default(), pure_shadow: Default::default() }
+        MacroScope { table, local: Vec::new(), looked: Default::default(), local_uses: Default::default(), uses_base: Default::default(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default(), pure_shadow: Default::default(), asks: None, foreign_walks: None }
+    }
+
+    /// The scope of a parse whose dependencies have not all loaded: `MacroUse::asks_hold` says
+    /// whether it came out as one in the loader's table.
+    pub(crate) fn ahead(table: std::sync::Arc<MacroTable>) -> MacroScope {
+        MacroScope { asks: Some(Default::default()), ..Self::new(table) }
+    }
+
+    fn asked(&self, what: AskKind, module: &str, prefix: &[String], name: &str, got: impl FnOnce() -> Answer) {
+        let Some(asks) = &self.asks else { return };
+        let names = &*self.table.names;
+        let ask = Ask { what, module: names.id(module), path: prefix.iter().map(|s| names.id(s)).chain([names.id(name)]).collect() };
+        let (nlocal, nuses) = (self.local.len() as u32, self.uses_log.borrow().len() as u32);
+        let (saw_local, saw_uses) = if what.reads_local() { (nlocal, nuses) } else { (0, 0) };
+        let mut asks = asks.borrow_mut();
+        if asks.seen.insert((ask.clone(), saw_local, saw_uses)) { asks.log.push(Asked { ask, nlocal, nuses, got: got() }); }
+    }
+
+    /// The answer to `ask`, whose names are in `names`, for a file of crate `cur`.
+    fn answer(&self, ask: &Ask, names: &MacroNames, cur: &str) -> Answer {
+        let module = names.str(ask.module);
+        let path: Vec<String> = ask.path.iter().map(|&n| names.str(n).to_owned()).collect();
+        let (name, prefix) = path.split_last().expect("an ask's name");
+        match ask.what {
+            AskKind::Proc(kind) => Answer::entry(&self.proc_macro_at(cur, module, prefix, name, kind, &mut Default::default())),
+            AskKind::ProcUse(kind) => Answer::entry(&self.proc_macro_use(cur, name, kind)),
+            AskKind::Builtin => Answer::Name(self.builtin_macro(cur, module, &path)),
+            AskKind::ReachesBuiltin => Answer::Is(self.reaches_builtin(cur, module, &path)),
+            AskKind::BuiltinDerive => Answer::Is(self.builtin_derive_path(cur, module, &path, &mut Default::default())),
+            AskKind::AfterTextual => Answer::Macro(self.lookup_after_textual(name, cur, module)),
+            AskKind::Binds => Answer::Is(self.import_binds(cur, module, prefix, name)),
+            AskKind::Program => Answer::Is(self.has_program_macro(name)),
+        }
+    }
+
+    /// Whether a crate other than std's defines a `macro_rules!` of this name.
+    pub(crate) fn has_program_macro(&self, name: &str) -> bool {
+        let found = self.table.defs.get(name).into_iter().flatten().chain(self.local.iter())
+            .any(|x| x.name == name && x.builtin == 0 && !matches!(x.krate.as_str(), "std" | "core" | "alloc"));
+        self.asked(AskKind::Program, "", &[], name, || Answer::Is(found));
+        found
     }
 
     /// Whether a macro_rules definition in scope in module `module` of crate `krate` takes a
@@ -2026,17 +2438,17 @@ impl MacroScope {
         answer
     }
 
-    pub(crate) fn define_tokens(&mut self, name: &str, krate: &str, edition: u16, file: &str, module: &str, pos: u32, scope_pos: Option<u32>, exported: bool, local_inner: bool, tokens: &[MTok]) -> Result<(), String> {
+    pub(crate) fn define_tokens(&mut self, name: &str, krate: &str, edition: u16, file: &str, module: &str, pos: u32, scope_pos: Option<u32>, exported: bool, local_inner: bool, tokens: &RuleTokens) -> Result<(), String> {
         let same = self.table.defs.get(name).into_iter().flatten().rev().chain(self.local.iter().rev()).find(|d| {
             d.name == name && d.krate == krate && d.edition == expansion_edition(krate, edition) && d.def_file == file && d.def_pos == pos && d.scope_pos == scope_pos && d.exported == exported && d.builtin == 0
-                && d.input.as_ref().is_some_and(|input| input.local_inner == local_inner && input.tokens == tokens)
+                && d.has_input(tokens, local_inner)
         }).cloned();
         if let Some(d) = same {
             uses::defined(&d);
             self.local.push(d);
             *self.memo.get_mut() = LookupMemo::default();
         } else {
-            let mut d = parse_def(name, krate, edition, tokens)?;
+            let mut d = parse_tokens(name, krate, edition, tokens.clone())?;
             d.exported = exported;
             if local_inner { local_inner_macros(&mut d); }
             d.def_file = file.into();
@@ -2063,7 +2475,7 @@ impl MacroScope {
     pub fn define(&mut self, d: MacroDef) {
         uses::defined(&d);
         let same = self.table.defs.get(&d.name).and_then(|v| {
-            v.iter().rev().find(|x| x.krate == d.krate && x.exported == d.exported && x.edition == d.edition && x.builtin == d.builtin && x.arms == d.arms && x.def_file == d.def_file && x.def_pos == d.def_pos && x.scope_pos == d.scope_pos && x.def_mod == d.def_mod).cloned()
+            v.iter().rev().find(|x| x.krate == d.krate && x.exported == d.exported && x.edition == d.edition && x.builtin == d.builtin && x.rules == d.rules && x.def_file == d.def_file && x.def_pos == d.def_pos && x.scope_pos == d.scope_pos && x.def_mod == d.def_mod).cloned()
         });
         self.local.push(same.unwrap_or_else(|| std::sync::Arc::new(d)));
         *self.memo.get_mut() = LookupMemo::default();
@@ -2138,8 +2550,8 @@ impl MacroScope {
             }
         }
         self.table.exp_uses.get(cur_s).is_some_and(|u| {
-            u.contains_key(&(mod_s.to_string(), fs.to_string()))
-                || u.contains_key(&(mod_s.to_string(), GLOB.to_string()))
+            exp_uses_of(u, mod_s, fs).is_some()
+                || exp_uses_of(u, mod_s, GLOB).is_some()
                 || self.table.expansion_module(cur_s, &format!("{mod_s}::{fs}"))
         })
     }
@@ -2165,7 +2577,7 @@ impl MacroScope {
             }
         }
         let r = (!shadowed)
-            .then(|| with_strs(names, path, |path| lookup_in(&self.table, &self.local, names.str(name), names.str(cur), path, names.str(module))))
+            .then(|| lookup_in(&self.table, &self.local, name, cur, path, module))
             .flatten()
             .or_else(|| self.lookup_via_local_use(name, cur, path, module, &mut memo, &mut inputs));
         if record {
@@ -2184,43 +2596,52 @@ impl MacroScope {
     /// The parser owns block positions; after excluding every textual candidate it must
     /// continue through imports and both preludes, rather than retain the closed definition.
     pub(crate) fn lookup_after_textual(&self, name: &str, cur: &str, module: &str) -> Option<MacroRef> {
-        lookup_after_textual(&self.table, name, cur, module).or_else(|| {
-            let names = &*self.table.names;
+        let names = &*self.table.names;
+        let (name_id, cur, module_id) = (names.id(name), names.id(cur), names.id(module));
+        let found = lookup_after_textual(&self.table, name_id, cur, module_id).or_else(|| {
             let mut memo = self.memo.borrow_mut();
             let mut inputs = LookupInputs::new(&self.table);
-            self.lookup_via_local_use(names.id(name), names.id(cur), &[], names.id(module), &mut memo, &mut inputs)
-        })
+            self.lookup_via_local_use(name_id, cur, &[], module_id, &mut memo, &mut inputs)
+        });
+        self.asked(AskKind::AfterTextual, module, &[], name, || Answer::Macro(found.clone()));
+        found
     }
 
     /// `MacroTable::import_binds`, with the imports macro expansions wrote: this parse's and the
     /// crate's earlier ones (a binding of the name in that module, or any glob of theirs there:
     /// expansion-made globs are not followed, so one is taken to bind it).
     pub(crate) fn import_binds(&self, cur: &str, module: &str, path: &[String], name: &str) -> bool {
+        let binds = self.import_binds_now(cur, module, path, name);
+        self.asked(AskKind::Binds, module, path, name, || Answer::Is(binds));
+        binds
+    }
+
+    fn import_binds_now(&self, cur: &str, module: &str, path: &[String], name: &str) -> bool {
         let (bound, at) = self.table.import_binds(cur, module, path, name);
         if bound {
             return true;
         }
-        let Some((k, m)) = at else { return false };
-        if k != cur { return false; }
+        let Some((kid, mid)) = at else { return false };
         let r = Res { table: &self.table };
+        let (k, m) = (r.str(kid), r.str(mid));
+        if k != cur { return false; }
         let req = Some(module);
-        let names = &*self.table.names;
-        let mid = names.id(&m);
+        let nid = r.id(name);
         let local = self.local_uses.borrow();
-        let any_local = |v: &[LocalExpUse]| v.iter().any(|u| exp_vis_visible(&r, &k, &m, &u.vis, req));
-        let any_exp = |v: &[ExpUse]| v.iter().any(|u| exp_vis_visible(&r, &k, &m, &u.vis, req));
-        if local.bindings.get(&(mid, names.id(name))).is_some_and(|v| any_local(v))
-            || self.table.exp_uses.get(cur).and_then(|t| t.get(&(m.clone(), name.to_string()))).is_some_and(|v| any_exp(v))
+        let any_local = |v: &[LocalExpUse]| v.iter().any(|u| exp_vis_visible(&r, k, m, &u.vis, req));
+        let any_exp = |v: &[ExpUse]| v.iter().any(|u| exp_vis_visible(&r, k, m, &u.vis, req));
+        if local.bindings.get(&(mid, nid)).is_some_and(|v| any_local(v))
+            || self.table.exp_uses.get(cur).and_then(|t| exp_uses_of(t, m, name)).is_some_and(|v| any_exp(v))
         {
             return true;
         }
-        if r.scope(&k).is_some_and(|sc| {
-            sc.mnon.get(&m).and_then(|t| t.get(name)).is_some_and(|(_, v)| !v.visible_to_req(&k, &m, &k, req))
+        if r.scope(kid).is_some_and(|sc| {
+            sc.mnon.get(&mid).and_then(|t| t.get(&nid)).is_some_and(|(_, v)| !v.visible(true, m, req))
         }) {
             return false;
         }
         local.bindings.get(&(mid, GLOB_ID)).is_some_and(|v| any_local(v))
-            || self.table.exp_uses.get(cur).and_then(|t| t.get(&(m.clone(), GLOB.to_string()))).is_some_and(|v| any_exp(v))
+            || self.table.exp_uses.get(cur).and_then(|t| exp_uses_of(t, m, GLOB)).is_some_and(|v| any_exp(v))
     }
 
     /// An explicit binding, or an attribute exported through a glob. The outer Option keeps
@@ -2242,27 +2663,56 @@ impl MacroScope {
             crate::macro_reg::Kind::Bang => false,
         };
         for u in uses.iter().filter(|u| u.bind.is_none()) {
-            let mut path = u.path.clone();
-            path.push(name.into());
-            if let Some(entry) = self.proc_macro_path(cur, module, &path, kind, &mut seen) { return Some(if builtin { None } else { Some(entry) }); }
+            if let Some(entry) = self.proc_macro_at(cur, module, &u.path, name, kind, &mut seen) { return Some(if builtin { None } else { Some(entry) }); }
         }
         None
     }
 
-    pub(crate) fn attr_path(&self, cur: &str, module: &str, path: &[String], seen: &mut MacroWalkSeen) -> Option<crate::macro_reg::Entry> {
+    pub(crate) fn attr_path<'a>(&'a self, cur: &'a str, module: &'a str, path: &'a [String], seen: &mut MacroWalkSeen<'a>) -> Option<crate::macro_reg::Entry> {
         self.proc_macro_path(cur, module, path, crate::macro_reg::Kind::Attr, seen)
     }
 
-    pub(crate) fn proc_macro_path(&self, cur: &str, module: &str, path: &[String], kind: crate::macro_reg::Kind, seen: &mut MacroWalkSeen) -> Option<crate::macro_reg::Entry> {
+    pub(crate) fn proc_macro_path<'a>(&'a self, cur: &'a str, module: &'a str, path: &'a [String], kind: crate::macro_reg::Kind, seen: &mut MacroWalkSeen<'a>) -> Option<crate::macro_reg::Entry> {
         let (name, prefix) = path.split_last()?;
+        self.proc_macro_at(cur, module, prefix, name, kind, seen)
+    }
+
+    fn proc_macro_at<'a>(&'a self, cur: &'a str, module: &'a str, prefix: &'a [String], name: &'a str, kind: crate::macro_reg::Kind, seen: &mut MacroWalkSeen<'a>) -> Option<crate::macro_reg::Entry> {
+        if !self.names_proc_macro(name, kind) { return None; }
         let r = Res { table: &self.table };
-        let (k, m) = if prefix.is_empty() { (cur, module) } else { r.resolve_mod(cur, module, prefix)? };
-        self.proc_macro_in(k, m, name, kind, (k == cur).then_some(module), seen)
+        let found = r.import_prefix(cur, module, prefix)
+            .and_then(|(k, m)| {
+                let Some(walks) = self.foreign_walks.as_ref().filter(|_| k != cur) else {
+                    return self.proc_macro_in(k, m, name, kind, (k == cur).then_some(module), seen);
+                };
+                let key = (r.id(k), r.id(m), r.id(name), kind);
+                if let Some(found) = walks.borrow().proc.get(&key) { return found.clone(); }
+                let found = self.proc_macro_in(k, m, name, kind, None, seen);
+                walks.borrow_mut().proc.insert(key, found.clone());
+                found
+            });
+        self.asked(AskKind::Proc(kind), module, prefix, name, || Answer::entry(&found));
+        found
+    }
+
+    /// Whether a walk of the imports can end at a proc macro from `name`: one of that name is
+    /// registered, or an import binds the name to another. Most attributes and derives are neither.
+    pub(crate) fn names_proc_macro(&self, name: &str, kind: crate::macro_reg::Kind) -> bool {
+        let named = crate::macro_reg::has_entry(name, kind) || self.table.renames.contains(name);
+        // (a name that is one is asked about in its module next)
+        if let (false, Some(asks)) = (named, &self.asks) { asks.borrow_mut().plain.insert(self.table.names.id(name)); }
+        named
     }
 
     /// `builtin_macro_path` of a lookup of its own (no walk in progress): the answer reads only
     /// the table, so each (crate, module, path) is walked once per table.
     pub fn builtin_macro(&self, cur: &str, module: &str, path: &[String]) -> Option<String> {
+        let found = self.builtin_macro_known(cur, module, path);
+        if let Some((name, prefix)) = path.split_last() { self.asked(AskKind::Builtin, module, prefix, name, || Answer::Name(found.clone())); }
+        found
+    }
+
+    fn builtin_macro_known(&self, cur: &str, module: &str, path: &[String]) -> Option<String> {
         let key = (cur.to_string(), module.to_string(), path.to_vec());
         if let Some((table, known)) = self.builtin_paths.borrow().as_ref() {
             if std::sync::Arc::ptr_eq(table, &self.table) {
@@ -2288,8 +2738,8 @@ impl MacroScope {
         let m_id = names.id(m);
         let ids: Vec<Name> = prefix.iter().map(|s| names.id(s)).collect();
         if !self.extern_shadowed(origin_id, k_id, m_id, &ids) {
-            if let Some((tk, tm)) = r.resolve_mod(k, m, prefix) {
-                return Some((tk.to_string(), tm.to_string()));
+            if let Some((tk, tm)) = r.resolve_path(k_id, m_id, &ids) {
+                return Some((names.str(tk).to_string(), names.str(tm).to_string()));
             }
         }
         let mut memo = self.memo.borrow_mut();
@@ -2305,22 +2755,38 @@ impl MacroScope {
     /// (else rustc's E0433 at the segment that names nothing), of a std crate, whose built-ins
     /// Relax takes by name, or one that re-exports the built-in (builtin_macro). A plain name: true.
     pub fn reaches_builtin(&self, cur: &str, module: &str, path: &[String]) -> bool {
-        let Some((_, prefix)) = path.split_last() else { return false };
+        let Some((name, prefix)) = path.split_last() else { return false };
         if prefix.is_empty() { return true; }
-        match self.resolve_mod_path(cur, cur, module, prefix) {
+        let reaches = match self.resolve_mod_path(cur, cur, module, prefix) {
             None => false,
             Some((k, _)) => matches!(krate_name(&k), "core" | "std" | "alloc") || self.builtin_macro(cur, module, path).is_some(),
-        }
+        };
+        self.asked(AskKind::ReachesBuiltin, module, prefix, name, || Answer::Is(reaches));
+        reaches
     }
 
     /// Follow standard macro re-exports as well as re-exported library modules.
-    pub(crate) fn builtin_macro_path(&self, cur: &str, module: &str, path: &[String], seen: &mut MacroWalkSeen) -> Option<String> {
+    pub(crate) fn builtin_macro_path(&self, cur: &str, module: &str, path: &[String], seen: &mut BuiltinWalkSeen) -> Option<String> {
         let (name, prefix) = path.split_last()?;
         let (k, m) = self.resolve_mod_path(cur, cur, module, prefix)?;
-        self.builtin_macro_in(cur, &k, &m, name, (k == cur).then_some(module), seen)
+        self.builtin_macro_at(cur, cur, &k, &m, name, (k == cur).then_some(module), seen)
     }
 
-    fn builtin_macro_in(&self, origin: &str, k: &str, m: &str, name: &str, req: Option<&str>, seen: &mut MacroWalkSeen) -> Option<String> {
+    /// `builtin_macro_in`, reached from a module of crate `from`.
+    fn builtin_macro_at(&self, origin: &str, from: &str, k: &str, m: &str, name: &str, req: Option<&str>, seen: &mut BuiltinWalkSeen) -> Option<String> {
+        // (only a walk that enters the other crate: one inside it may be cut short by its cycles)
+        let Some(walks) = self.foreign_walks.as_ref().filter(|_| from == origin && k != origin) else {
+            return self.builtin_macro_in(origin, k, m, name, req, seen);
+        };
+        let names = &*self.table.names;
+        let key = (names.id(k), names.id(m), names.id(name));
+        if let Some(found) = walks.borrow().builtin.get(&key) { return found.clone(); }
+        let found = self.builtin_macro_in(origin, k, m, name, req, seen);
+        walks.borrow_mut().builtin.insert(key, found.clone());
+        found
+    }
+
+    fn builtin_macro_in(&self, origin: &str, k: &str, m: &str, name: &str, req: Option<&str>, seen: &mut BuiltinWalkSeen) -> Option<String> {
         let depth = req.map_or(0, |r| common_mod_prefix(m, r).len());
         if !seen.insert((k.into(), m.into(), name.into(), depth)) { return None; }
         let r = Res { table: &self.table };
@@ -2334,7 +2800,7 @@ impl MacroScope {
                 for u in uses.iter().filter(|u| u.bind.as_deref() == Some(name) && visible(u)) {
                     let Some((target, prefix)) = u.path.split_last() else { continue };
                     let Some((tk, tm)) = self.resolve_mod_path(origin, k, m, prefix) else { continue };
-                    if let Some(v) = self.builtin_macro_in(origin, &tk, &tm, target, next_req(k, m, &tk, req), seen) { return Some(v); }
+                    if let Some(v) = self.builtin_macro_at(origin, k, &tk, &tm, target, next_req(k, m, &tk, req), seen) { return Some(v); }
                 }
             }
         }
@@ -2363,12 +2829,12 @@ impl MacroScope {
             }
         }
         if let Some(eu) = self.table.exp_uses.get(k) {
-            if let Some(entries) = eu.get(&(m.to_string(), name.to_string())) {
+            if let Some(entries) = exp_uses_of(eu, m, name) {
                 for u in entries.iter().rev() {
                     if exp_vis_visible(&r, k, m, &u.vis, req) { exp_single.push(u.path.clone()); }
                 }
             }
-            if let Some(entries) = eu.get(&(m.to_string(), GLOB.to_string())) {
+            if let Some(entries) = exp_uses_of(eu, m, GLOB) {
                 for u in entries {
                     if exp_vis_visible(&r, k, m, &u.vis, req) { exp_globs.push(u.path.clone()); }
                 }
@@ -2377,20 +2843,20 @@ impl MacroScope {
         for path in exp_single {
             let Some((target, prefix)) = path.split_last() else { continue };
             let Some((tk, tm)) = self.resolve_mod_path(origin, k, m, prefix) else { continue };
-            if let Some(v) = self.builtin_macro_in(origin, &tk, &tm, target, next_req(k, m, &tk, req), seen) { return Some(v); }
+            if let Some(v) = self.builtin_macro_at(origin, k, &tk, &tm, target, next_req(k, m, &tk, req), seen) { return Some(v); }
         }
         if let Some(cm) = self.table.crates.get(k) {
             if let Some(uses) = cm.uses.get(m) {
                 let visible = |u: &UseItem| exp_vis_visible(&r, k, m, &u.vis, req);
                 for u in uses.iter().filter(|u| u.bind.is_none() && visible(u)) {
                     let Some((tk, tm)) = self.resolve_mod_path(origin, k, m, &u.path) else { continue };
-                    if let Some(v) = self.builtin_macro_in(origin, &tk, &tm, name, next_req(k, m, &tk, req), seen) { return Some(v); }
+                    if let Some(v) = self.builtin_macro_at(origin, k, &tk, &tm, name, next_req(k, m, &tk, req), seen) { return Some(v); }
                 }
             }
         }
         for path in exp_globs {
             let Some((tk, tm)) = self.resolve_mod_path(origin, k, m, &path) else { continue };
-            if let Some(v) = self.builtin_macro_in(origin, &tk, &tm, name, next_req(k, m, &tk, req), seen) { return Some(v); }
+            if let Some(v) = self.builtin_macro_at(origin, k, &tk, &tm, name, next_req(k, m, &tk, req), seen) { return Some(v); }
         }
         None
     }
@@ -2408,7 +2874,7 @@ impl MacroScope {
 
     /// Compiler derives are exported by core and re-exported alongside their traits.
     /// Resolve the container and re-exports before recognizing the builtin spelling.
-    pub(crate) fn builtin_derive_path(&self, cur: &str, module: &str, path: &[String], seen: &mut MacroWalkSeen) -> bool {
+    pub(crate) fn builtin_derive_path<'a>(&'a self, cur: &'a str, module: &'a str, path: &'a [String], seen: &mut MacroWalkSeen<'a>) -> bool {
         let Some((name, prefix)) = path.split_last() else { return false; };
         let r = Res { table: &self.table };
         let is_builtin = |k: &str, m: &str, name: &str| {
@@ -2419,9 +2885,11 @@ impl MacroScope {
             suffix.is_empty() || suffix == container || matches!(suffix,
                 "prelude::v1" | "prelude::rust_2015" | "prelude::rust_2018" | "prelude::rust_2021" | "prelude::rust_2024")
         };
-        let Some((k, m)) = (if prefix.is_empty() { Some((cur, module)) } else { r.resolve_mod(cur, module, prefix) }) else { return false; };
-        r.imported_macro(k, m, name, (k == cur).then_some(module), seen,
-            &|k, m, name| is_builtin(k, m, name).then_some(())).is_some()
+        let at = if prefix.is_empty() { Some((cur, module)) } else { r.resolve_mod(cur, module, prefix) };
+        let found = at.is_some_and(|(k, m)| r.imported_macro(k, m, name, (k == cur).then_some(module), seen,
+            &|k, m, name| is_builtin(k, m, name).then_some(())).is_some());
+        self.asked(AskKind::BuiltinDerive, module, prefix, name, || Answer::Is(found));
+        found
     }
 
     /// The proc macro `name` of `kind` that module `m` of crate `k` binds as another crate sees it:
@@ -2430,7 +2898,7 @@ impl MacroScope {
         self.proc_macro_in(k, m, name, kind, None, &mut Default::default())
     }
 
-    fn proc_macro_in(&self, k: &str, m: &str, name: &str, kind: crate::macro_reg::Kind, req: Option<&str>, seen: &mut MacroWalkSeen) -> Option<crate::macro_reg::Entry> {
+    fn proc_macro_in<'a>(&'a self, k: &'a str, m: &'a str, name: &'a str, kind: crate::macro_reg::Kind, req: Option<&str>, seen: &mut MacroWalkSeen<'a>) -> Option<crate::macro_reg::Entry> {
         let r = Res { table: &self.table };
         r.imported_macro(k, m, name, req, seen, &|k, m, name| {
             if r.crate_root(k).1 == m { crate::macro_reg::exported_proc_macro(krate_name(k), name, kind) } else { None }
@@ -2504,11 +2972,12 @@ impl MacroScope {
 
     pub(crate) fn proc_macro_use(&self, cur: &str, name: &str, kind: crate::macro_reg::Kind) -> Option<crate::macro_reg::Entry> {
         let r = Res { table: &self.table };
-        for dep in self.table.macro_use.get(cur)?.iter().rev() {
-            let Some((k, m)) = r.extern_crate(cur, dep) else { continue };
-            if let Some(e) = self.proc_macro_in(k, m, name, kind, None, &mut Default::default()) { return Some(e); }
-        }
-        None
+        let found = self.table.macro_use.get(cur)?.iter().rev().find_map(|dep| {
+            let (k, m) = r.extern_crate(cur, dep)?;
+            self.proc_macro_in(k, m, name, kind, None, &mut Default::default())
+        });
+        self.asked(AskKind::ProcUse(kind), "", &[], name, || Answer::entry(&found));
+        found
     }
 
     pub fn finish(self) -> MacroUse {
@@ -2521,7 +2990,12 @@ impl MacroScope {
                 ((names.str(m).to_owned(), names.str(b).to_owned()), entries)
             })
             .collect();
-        MacroUse { trusted_image: false, local: self.local, looked: self.looked.into_inner(), uses_base: self.uses_base, uses_log: self.uses_log.into_inner(), names: Some(names), uses, replay_image: None }
+        MacroUse { trusted_image: false, local: self.local, looked: self.looked.into_inner(), uses_base: self.uses_base, uses_log: self.uses_log.into_inner(), names: Some(names), uses, replay_image: None,
+            asks: self.asks.map(|asks| {
+                let mut asks = asks.into_inner();
+                asks.seen = Default::default();
+                Box::new(asks)
+            }) }
     }
 }
 
@@ -2829,7 +3303,7 @@ impl<'a> ImportLookup<'a> {
         }
         self.inputs.read(table, LookupInput::Import(k, m, n));
         let ids = |path: &[String]| path.iter().map(|s| names.id(s)).collect::<Vec<Name>>();
-        if let Some(entries) = table.exp_uses.get(ks).and_then(|u| u.get(&(ms.to_string(), ns.to_string()))) {
+        if let Some(entries) = table.exp_uses.get(ks).and_then(|u| exp_uses_of(u, ms, ns)) {
             for u in entries.iter().rev() {
                 let path = ids(&u.path);
                 if exp_vis_visible(&r, ks, ms, &u.vis, req) {
@@ -2868,7 +3342,7 @@ impl<'a> ImportLookup<'a> {
                 if exp_vis_visible(&r, ks, ms, &u.vis, req) { push_unique(u.path.clone()); }
             }
         }
-        if let Some(entries) = table.exp_uses.get(ks).and_then(|u| u.get(&(ms.to_string(), GLOB.to_string()))) {
+        if let Some(entries) = table.exp_uses.get(ks).and_then(|u| exp_uses_of(u, ms, GLOB)) {
             for u in entries {
                 if exp_vis_visible(&r, ks, ms, &u.vis, req) { push_unique(ids(&u.path)); }
             }
@@ -2988,7 +3462,7 @@ impl<'a> ImportLookup<'a> {
                 return Some(ImportValue::Macro(d.clone()));
             }
             let inner_req = next_req(ks, ms, ks, req);
-            if let Some(d) = r.macro_in_vis(ks, inner_req, ks, ms, last_s).map(|(d, _)| d)
+            if let Some(d) = r.macro_in_vis(k, inner_req, k, m, last).map(|(d, _)| d)
                 .or_else(|| table.macro_use.get(ks).and_then(|us| us.iter().rev().find_map(|u| {
                     let uk = cm.and_then(|c| c.externs.get(u.as_str())).map_or(u.as_str(), |s| s.as_str());
                     r.exported_in(uk, r.crate_root(uk).1, last_s)
@@ -3011,7 +3485,7 @@ impl<'a> ImportLookup<'a> {
         let (ks, ms) = (names.str(k), names.str(m));
         let r = Res { table };
         match ns {
-            ImportNs::Module => with_strs(names, path, |ps| r.resolve_mod(ks, ms, ps).is_some()),
+            ImportNs::Module => !path.is_empty() && r.resolve_path(k, m, path).is_some(),
             ImportNs::Macro => {
                 let Some((&last, prefix)) = path.split_last() else { return false };
                 let last_s = names.str(last);
@@ -3019,18 +3493,17 @@ impl<'a> ImportLookup<'a> {
                     self.inputs.read(table, LookupInput::Definitions(last));
                     self.inputs.read(table, LookupInput::Prelude(k));
                     let local = if k == self.origin { &scope.local[..] } else { &[] };
-                    return lookup_in(table, local, last_s, ks, &[] as &[&str], ms).is_some();
+                    return lookup_in(table, local, last, k, &[], m).is_some();
                 }
-                with_strs(names, prefix, |ps| {
-                    let (tk, tm) = r.resolve_mod(ks, ms, ps)?;
-                    if tk == ks && k == self.origin && r.crate_root(tk).1 == tm
-                        && scope.local.iter().any(|d| d.exported && d.krate == krate_name(ks) && d.name == last_s)
-                    {
-                        return Some(());
-                    }
-                    r.macro_in(ks, ms, tk, tm, last_s).map(|_| ())
-                        .or_else(|| matches!(tk, "std" | "core" | "alloc").then(|| r.std_prelude(last_s)).flatten().map(|_| ()))
-                }).is_some()
+                let Some((tk, tm)) = r.resolve_path(k, m, prefix) else { return false };
+                let tks = names.str(tk);
+                if tk == k && k == self.origin && r.crate_root(tks).1 == names.str(tm)
+                    && scope.local.iter().any(|d| d.exported && d.krate == krate_name(ks) && d.name == last_s)
+                {
+                    return true;
+                }
+                r.macro_in_vis(k, Some(ms), tk, tm, last).is_some()
+                    || matches!(tks, "std" | "core" | "alloc") && r.std_prelude(last_s).is_some()
             }
         }
     }
@@ -3054,16 +3527,16 @@ impl<'a> ImportLookup<'a> {
         let r = Res { table };
         let req = req.map(|n| names.str(n));
         let next = |target| next_req(ks, ms, names.str(target), req).map(|m| names.id(m));
-        if let Some(sc) = r.scope(ks) {
+        if let Some(sc) = r.scope(k) {
             let direct = match ns {
-                ImportNs::Module => sc.tnon.get(ms).and_then(|t| t.get(nm)).map(|t| t.2),
-                ImportNs::Macro => sc.mnon.get(ms).and_then(|t| t.get(nm)).map(|t| t.1),
+                ImportNs::Module => sc.tnon.get(&(m, n)).map(|t| t.2),
+                ImportNs::Macro => sc.mnon.get(&m).and_then(|t| t.get(&n)).map(|t| t.1),
             };
-            if direct.is_some_and(|v| !v.visible_to_req(ks, ms, ks, req)) { return None; }
+            if direct.is_some_and(|v| !v.visible(true, ms, req)) { return None; }
         }
         match ns {
             ImportNs::Module => {
-                if let Some((k2, m2)) = r.type_in_as(ks, req, ks, ms, nm) { return Some(ImportValue::Module(names.id(k2), names.id(m2))); }
+                if let Some((k2, m2)) = r.type_in_as(k, req, k, m, n) { return Some(ImportValue::Module(k2, m2)); }
                 let child = names.id(&format!("{ms}::{nm}"));
                 if self.generated_module(k, child) { return Some(ImportValue::Module(k, child)); }
             }
@@ -3073,7 +3546,7 @@ impl<'a> ImportLookup<'a> {
                         return Some(ImportValue::Macro(d.clone()));
                     }
                 }
-                if let Some((d, _)) = r.macro_in_vis(ks, req, ks, ms, nm) { return Some(ImportValue::Macro(d)); }
+                if let Some((d, _)) = r.macro_in_vis(k, req, k, m, n) { return Some(ImportValue::Macro(d)); }
                 if matches!(ks, "std" | "core" | "alloc") {
                     self.inputs.read(table, LookupInput::Definitions(n));
                     if let Some(d) = r.std_prelude(nm) { return Some(ImportValue::Macro(d)); }
@@ -3479,7 +3952,7 @@ impl MacroUse {
     pub(crate) fn looked_count(&self) -> usize { self.looked.len() }
 
     pub fn from_image(local: Vec<MacroRef>, uses: crate::fxhash::HashMap<(String, String), Vec<ExpUse>>) -> Self {
-        Self { local, uses, looked: Vec::new(), uses_base: Default::default(), uses_log: Vec::new(), names: None, trusted_image: true, replay_image: None }
+        Self { local, uses, looked: Vec::new(), uses_base: Default::default(), uses_log: Vec::new(), names: None, trusted_image: true, replay_image: None, asks: None }
     }
 
     /// The names of this parse's lookups that found no definition: textual ones, and ones by a
@@ -3540,7 +4013,10 @@ impl MacroUse {
                 }
             }
         };
-        bindings(&mut w, &mut strs, &mut self.uses_base.bindings.iter(), self.uses_base.bindings.len());
+        // in the order of their names: ids differ between runs
+        let mut base: Vec<_> = self.uses_base.bindings.iter().collect();
+        base.sort_unstable_by_key(|((m, b), _)| (names.str(*m), names.str(*b)));
+        bindings(&mut w, &mut strs, &mut base.into_iter(), self.uses_base.bindings.len());
         bindings(&mut w, &mut strs, &mut self.uses_log.iter().map(|(k, v)| (k, v)), self.uses_log.len());
         let mut out = Vec::with_capacity(w.len() + strs.iter().map(|s| s.len() + 4).sum::<usize>() + 4);
         put(&mut out, strs.len() as u32);
@@ -3613,7 +4089,7 @@ impl MacroUse {
         let uses_log = bindings(&mut r)?;
         if !r.0.is_empty() || looked.iter().any(|l| l.nuses as usize > uses_log.len()) { return None; }
         let uses_base = std::sync::Arc::new(LocalImports { bindings: base.into_iter().collect(), index: Default::default() });
-        Some(Self { trusted_image: false, local, looked, uses_base, uses_log, names: Some(names), uses, replay_image: Some(bytes.into()) })
+        Some(Self { trusted_image: false, local, looked, uses_base, uses_log, names: Some(names), uses, replay_image: Some(bytes.into()), asks: None })
     }
 
     /// Did every lookup get what it gets against `table` (the table as a sequential parse at
@@ -3628,32 +4104,15 @@ impl MacroUse {
         }
         let names = &*table.names;
         let from = self.names.as_ref().expect("a parse's names");
-        // made under another table lineage: translate its ids (its certificates read the old ids)
-        let foreign = !std::sync::Arc::ptr_eq(from, &table.names);
+        let mut replay = Replay::new(self, from, table);
+        let foreign = replay.foreign;
         let tr = |n: Name| if foreign { names.id(from.str(n)) } else { n };
-        let mut scope = MacroScope::new(table.clone());
-        *scope.local_uses.get_mut() = if foreign { std::sync::Arc::new(self.uses_base.remap(from, names)) } else { self.uses_base.clone() };
         let cur_id = names.id(cur);
-        let mut applied = 0;
         self.looked.iter().all(|l| {
             if !foreign && l.inputs.unchanged(table) { return true; }
             // Reproduce both lookup paths, with the imports visible at this particular
             // call. A later import must not change the meaning of an earlier expansion.
-            if scope.local.len() != l.nlocal as usize || applied != l.nuses as usize {
-                // Lookups are recorded in source order: copy each local definition
-                // once, not the whole prefix for every call.
-                scope.local.extend_from_slice(&self.local[scope.local.len()..l.nlocal as usize]);
-                // Include writes preceding certificate-skipped lookups too. Each
-                // entry is applied once, and a later import never reaches back.
-                if applied != l.nuses as usize {
-                    let uses = std::sync::Arc::make_mut(scope.local_uses.get_mut());
-                    for (key, entries) in &self.uses_log[applied..l.nuses as usize] {
-                        *uses.entry(names, (tr(key.0), tr(key.1))) = entries.iter().map(|u| u.remap(tr)).collect();
-                    }
-                    applied = l.nuses as usize;
-                }
-                *scope.memo.get_mut() = LookupMemo::default();
-            }
+            let scope = replay.at(l.nlocal, l.nuses);
             let moved: Box<[Name]>;
             let path = if foreign { moved = l.path.iter().map(|&p| tr(p)).collect(); &moved[..] } else { &l.path[..] };
             let now = scope.resolve(tr(l.name), cur_id, path, tr(l.module), false);
@@ -3667,11 +4126,7 @@ impl MacroUse {
                         && (a.def_file != here && w.def_file != here || a.def_file == w.def_file && a.def_pos == w.def_pos),
                     _ => false,
                 },
-                None => ptr_of(&now) == ptr_of(&l.got)
-                    || match (&now, &l.got) {
-                        (Some(a), Some(b)) => a.def_file != here && b.def_file != here && same_expansion(a, b),
-                        _ => false,
-                    },
+                None => same_answer(&now, &l.got, here),
             };
             if !ok && crate::preload::trace() {
                 let path: Vec<&str> = l.path.iter().map(|&p| from.str(p)).collect();
@@ -3680,32 +4135,128 @@ impl MacroUse {
             ok
         })
     }
+
+    /// Does everything else a parse ahead of its dependencies' load asked have the same answer in
+    /// `table`? Other parses ask once their dependencies have loaded, and note nothing.
+    /// `walks`: of the checks before this one.
+    pub(crate) fn asks_hold(&self, table: &std::sync::Arc<MacroTable>, cur: &str, here: &str, walks: &mut ForeignWalks) -> bool {
+        let Some(asks) = &self.asks else { return true };
+        let from = self.names.as_ref().expect("a parse's names");
+        if asks.plain.iter().any(|&n| table.renames.contains(from.str(n))) { return false; }
+        let mut replay = Replay::new(self, from, table);
+        walks.keep_for(table, crate::macro_reg::REG.generation());
+        replay.scope.foreign_walks = Some(std::mem::take(walks).into());
+        let hold = asks.log.iter().all(|a| a.got.same(&replay.at(a.nlocal, a.nuses).answer(&a.ask, from, cur), here));
+        *walks = replay.scope.foreign_walks.take().unwrap_or_default().into_inner();
+        hold
+    }
+}
+
+/// Walks from modules of other crates, which ask only the table: the loader keeps them from file
+/// to file (MacroUse::asks_hold) while its table and the registered proc macros are the very ones
+/// they ran with.
+#[derive(Clone, Default)]
+pub(crate) struct ForeignWalks {
+    /// (the table is changed through `Arc::make_mut`, which moves it while this points to it)
+    table: std::sync::Weak<MacroTable>,
+    registered: u64,
+    builtin: HashMap<(Name, Name, Name), Option<String>>,
+    proc: HashMap<(Name, Name, Name, crate::macro_reg::Kind), Option<crate::macro_reg::Entry>>,
+}
+
+impl ForeignWalks {
+    /// Forgets the walks unless they ran in `table` with the registrations up to `registered`.
+    fn keep_for(&mut self, table: &std::sync::Arc<MacroTable>, registered: u64) {
+        if self.registered == registered && std::ptr::eq(self.table.as_ptr(), std::sync::Arc::as_ptr(table)) { return; }
+        *self = ForeignWalks { table: std::sync::Arc::downgrade(table), registered, ..Default::default() };
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn foreign_walks_end_with_a_registration_or_another_table() {
+    let table = std::sync::Arc::new(MacroTable::default());
+    let mut walks = ForeignWalks::default();
+    walks.keep_for(&table, 1);
+    let miss = (GLOB_ID, GLOB_ID, GLOB_ID, crate::macro_reg::Kind::Derive);
+    walks.proc.insert(miss, None);
+    walks.keep_for(&table, 1);
+    assert!(walks.proc.contains_key(&miss));
+    walks.keep_for(&table, 2);
+    assert!(walks.proc.is_empty(), "a proc macro registered since");
+    walks.proc.insert(miss, None);
+    walks.keep_for(&std::sync::Arc::new(MacroTable::default()), 2);
+    assert!(walks.proc.is_empty());
+}
+
+/// A finished parse's scope over another table, as it was at each of its lookups in turn.
+struct Replay<'u> {
+    used: &'u MacroUse,
+    from: &'u MacroNames,
+    /// made under another table lineage: its ids are translated (its certificates read the old ids)
+    foreign: bool,
+    scope: MacroScope,
+    applied: usize,
+}
+
+impl<'u> Replay<'u> {
+    fn new(used: &'u MacroUse, from: &'u std::sync::Arc<MacroNames>, table: &std::sync::Arc<MacroTable>) -> Self {
+        let foreign = !std::sync::Arc::ptr_eq(from, &table.names);
+        let mut scope = MacroScope::new(table.clone());
+        *scope.local_uses.get_mut() = if foreign { std::sync::Arc::new(used.uses_base.remap(from, &table.names)) } else { used.uses_base.clone() };
+        Self { used, from, foreign, scope, applied: 0 }
+    }
+
+    /// The scope with the parse's first `nlocal` definitions and `nuses` bindings.
+    fn at(&mut self, nlocal: u32, nuses: u32) -> &MacroScope {
+        let Self { used, from, foreign, scope, applied } = self;
+        let (nlocal, nuses) = (nlocal as usize, nuses as usize);
+        if scope.local.len() != nlocal || *applied != nuses {
+            // Lookups are recorded in source order: copy each local definition
+            // once, not the whole prefix for every call.
+            scope.local.extend_from_slice(&used.local[scope.local.len()..nlocal]);
+            // Include writes preceding certificate-skipped lookups too. Each
+            // entry is applied once, and a later import never reaches back.
+            if *applied != nuses {
+                let names = &*scope.table.names;
+                let tr = |n: Name| if *foreign { names.id(from.str(n)) } else { n };
+                let uses = std::sync::Arc::make_mut(scope.local_uses.get_mut());
+                for (key, entries) in &used.uses_log[*applied..nuses] {
+                    *uses.entry(names, (tr(key.0), tr(key.1))) = entries.iter().map(|u| u.remap(tr)).collect();
+                }
+                *applied = nuses;
+                *scope.builtin_paths.get_mut() = None;
+            }
+            *scope.memo.get_mut() = LookupMemo::default();
+        }
+        scope
+    }
 }
 
 /// A hash of what same_expansion compares: definitions with equal hashes expand the same anywhere
 /// outside their files (name, crate, built-in kind, the rules' token kinds and texts).
 fn expansion_hash(d: &MacroDef) -> u128 {
-    fn tok(h: &mut crate::sip::Sip128, t: &MTok) { h.u8(t.kind as u8); h.str(&t.text); }
-    fn opt(h: &mut crate::sip::Sip128, t: &Option<MTok>) { match t { None => h.u8(0), Some(t) => { h.u8(1); tok(h, t) } } }
-    fn m(h: &mut crate::sip::Sip128, v: &[MNode]) {
-        h.u32(v.len() as u32);
-        for x in v {
-            match x {
-                MNode::Tok(t) => { h.u8(0); tok(h, t) }
-                MNode::Var(n, f) => { h.u8(1); h.str(n); h.u8(*f as u8) }
-                MNode::Rep(v, s, o) => { h.u8(2); h.u8(*o); opt(h, s); m(h, v) }
-                MNode::Group(o, c, v) => { h.u8(3); tok(h, o); tok(h, c); m(h, v) }
+    fn tok(h: &mut crate::sip::Sip128, r: &RuleSet, t: u32) { h.u8(r.tok(t).kind as u8); h.str(r.tok_text(t)); }
+    fn opt(h: &mut crate::sip::Sip128, r: &RuleSet, t: Option<u32>) { match t { None => h.u8(0), Some(t) => { h.u8(1); tok(h, r, t) } } }
+    fn m(h: &mut crate::sip::Sip128, r: &RuleSet, v: Nodes) {
+        h.u32(v.len);
+        for x in r.matcher(v) {
+            match *x {
+                MNode::Tok(t) => { h.u8(0); tok(h, r, t) }
+                MNode::Var(n, f) => { h.u8(1); h.str(r.text(n)); h.u8(f as u8) }
+                MNode::Rep { nodes, sep, op } => { h.u8(2); h.u8(op); opt(h, r, sep); m(h, r, nodes) }
+                MNode::Group { open, close, nodes } => { h.u8(3); tok(h, r, open); tok(h, r, close); m(h, r, nodes) }
             }
         }
     }
-    fn t(h: &mut crate::sip::Sip128, v: &[TNode]) {
-        h.u32(v.len() as u32);
-        for x in v {
-            match x {
-                TNode::Tok(p) => { h.u8(0); tok(h, p) }
-                TNode::Var(n, _) => { h.u8(1); h.str(n) }
-                TNode::Rep(v, s, o) => { h.u8(2); h.u8(*o); opt(h, s); t(h, v) }
-                TNode::Group(o, c, v) => { h.u8(3); tok(h, o); tok(h, c); t(h, v) }
+    fn t(h: &mut crate::sip::Sip128, r: &RuleSet, v: Nodes) {
+        h.u32(v.len);
+        for x in r.body(v) {
+            match *x {
+                TNode::Tok(p) => { h.u8(0); tok(h, r, p) }
+                TNode::Var { name, .. } => { h.u8(1); h.str(r.text(name)) }
+                TNode::Rep { nodes, sep, op } => { h.u8(2); h.u8(op); opt(h, r, sep); t(h, r, nodes) }
+                TNode::Group { open, close, nodes } => { h.u8(3); tok(h, r, open); tok(h, r, close); t(h, r, nodes) }
                 TNode::Crate => h.u8(4),
             }
         }
@@ -3713,45 +4264,14 @@ fn expansion_hash(d: &MacroDef) -> u128 {
     let mut h = crate::sip::Sip128::new();
     h.str("macro-expansion");
     h.str(&d.name); h.str(&d.krate); h.u32(d.builtin as u32); h.u32(d.edition as u32);
-    h.u32(d.arms.len() as u32);
-    for (a, b) in &d.arms { m(&mut h, a); t(&mut h, b); }
+    h.u32(d.rules.arms().len() as u32);
+    for a in d.rules.arms() { m(&mut h, &d.rules, a.matcher); t(&mut h, &d.rules, a.body); }
     h.finish128()
 }
 
 /// Two definitions expand the same anywhere outside their files (token text, not positions).
 fn same_expansion(a: &MacroDef, b: &MacroDef) -> bool {
-    fn tok(a: &MTok, b: &MTok) -> bool {
-        a.kind == b.kind && a.text == b.text
-    }
-    fn opt(a: &Option<MTok>, b: &Option<MTok>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => tok(x, y),
-            _ => false,
-        }
-    }
-    fn m(a: &[MNode], b: &[MNode]) -> bool {
-        a.len() == b.len()
-            && a.iter().zip(b).all(|(x, y)| match (x, y) {
-                (MNode::Tok(p), MNode::Tok(q)) => tok(p, q),
-                (MNode::Var(n1, f1), MNode::Var(n2, f2)) => n1 == n2 && f1 == f2,
-                (MNode::Rep(v1, s1, o1), MNode::Rep(v2, s2, o2)) => o1 == o2 && opt(s1, s2) && m(v1, v2),
-                (MNode::Group(o1, c1, v1), MNode::Group(o2, c2, v2)) => tok(o1, o2) && tok(c1, c2) && m(v1, v2),
-                _ => false,
-            })
-    }
-    fn t(a: &[TNode], b: &[TNode]) -> bool {
-        a.len() == b.len()
-            && a.iter().zip(b).all(|(x, y)| match (x, y) {
-                (TNode::Tok(p), TNode::Tok(q)) => tok(p, q),
-                (TNode::Var(n1, _), TNode::Var(n2, _)) => n1 == n2,
-                (TNode::Rep(v1, s1, o1), TNode::Rep(v2, s2, o2)) => o1 == o2 && opt(s1, s2) && t(v1, v2),
-                (TNode::Group(o1, c1, v1), TNode::Group(o2, c2, v2)) => tok(o1, o2) && tok(c1, c2) && t(v1, v2),
-                (TNode::Crate, TNode::Crate) => true,
-                _ => false,
-            })
-    }
-    a.name == b.name && a.krate == b.krate && a.builtin == b.builtin && a.edition == b.edition && a.arms.len() == b.arms.len() && a.arms.iter().zip(&b.arms).all(|(x, y)| m(&x.0, &y.0) && t(&x.1, &y.1))
+    a.name == b.name && a.krate == b.krate && a.builtin == b.builtin && a.edition == b.edition && a.rules.same(&b.rules, false)
 }
 
 
@@ -3759,7 +4279,7 @@ fn same_expansion(a: &MacroDef, b: &MacroDef) -> bool {
 /// `unused_macro_rules` lints (rustc_resolve: a macro is used when an invocation resolves to it,
 /// a rule when an expansion matched it).
 pub mod uses {
-    use super::{close_of, is_open, MTok, MacroDef};
+    use super::{close_of, is_open, MacroDef};
     use crate::lexer::T;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3806,8 +4326,7 @@ pub mod uses {
 
     pub(super) fn defined(d: &MacroDef) {
         if !recording() || d.builtin != 0 { return; }
-        let Some(input) = &d.input else { return };
-        let toks: &[MTok] = &input.tokens;
+        let Some(toks) = d.input_tokens() else { return };
         let mut rules = Vec::new();
         let mut i = 0;
         while i < toks.len() {
@@ -3820,7 +4339,7 @@ pub mod uses {
             i += 1;
             if i >= toks.len() || !is_open(toks[i].kind) { break; }
             let bc = close_of(toks, i);
-            let compile_error = toks[i..bc].windows(3).any(|w| w[0].text == "compile_error" && w[1].kind == T::Not && is_open(w[2].kind));
+            let compile_error = toks[i..bc].windows(3).any(|w| d.rules.text(w[0].text) == "compile_error" && w[1].kind == T::Not && is_open(w[2].kind));
             rules.push((pos, compile_error));
             i = bc + 1;
         }
@@ -4100,7 +4619,7 @@ fn frag_of(s: &str, edition: u16) -> Option<Frag> {
     })
 }
 
-fn is_rep_op(t: &MTok) -> Option<u8> {
+fn is_rep_op(t: MTok) -> Option<u8> {
     match t.kind {
         T::Star => Some(b'*'),
         T::Plus => Some(b'+'),
@@ -4109,108 +4628,118 @@ fn is_rep_op(t: &MTok) -> Option<u8> {
     }
 }
 
-/// `$( .. )` at `i` (pointing at `$`): returns (inner range, separator, op, next index).
-pub(crate) fn rep_at(toks: &[MTok], i: usize) -> Option<(usize, usize, Option<MTok>, u8, usize)> {
+/// `$( .. )` at `i` (pointing at `$`): returns (inner range, index of the separator, op, next index).
+pub(crate) fn rep_at(toks: &[MTok], i: usize) -> Option<(usize, usize, Option<usize>, u8, usize)> {
     let open = i + 1;
     let close = close_of(toks, open);
-    let mut k = close + 1;
+    let k = close + 1;
     if k < toks.len() {
-        if let Some(op) = is_rep_op(&toks[k]) {
+        if let Some(op) = is_rep_op(toks[k]) {
             return Some((open + 1, close, None, op, k + 1));
         }
         if k + 1 < toks.len() {
-            if let Some(op) = is_rep_op(&toks[k + 1]) {
-                let sep = toks[k].clone();
-                k += 2;
-                return Some((open + 1, close, Some(sep), op, k));
+            if let Some(op) = is_rep_op(toks[k + 1]) {
+                return Some((open + 1, close, Some(k), op, k + 2));
             }
         }
     }
     None
 }
 
-fn parse_matcher(toks: &[MTok], edition: u16) -> Result<Vec<MNode>, String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        let t = &toks[i];
-        // rustc_expand mbe/macro_parser.rs: TtParser::match_one ignores matcher docs.
-        if t.kind == T::DocComment { i += 1; continue; }
-        if t.kind == T::Dollar && i + 1 < toks.len() {
-            let n = &toks[i + 1];
-            if n.kind == T::OpenParen {
-                let (lo, hi, sep, op, next) = rep_at(toks, i).ok_or("bad repetition in macro matcher")?;
-                if sep.is_some() && op == b'?' {
-                    return Err("the `?` macro repetition operator does not take a separator".to_string());
-                }
-                let inner = parse_matcher(&toks[lo..hi], edition)?;
-                // mbe/macro_rules.rs check_lhs_no_empty_seq: a repetition without separator must not match nothing
-                if sep.is_none()
-                    && inner.iter().all(|n| matches!(n, MNode::Var(_, Frag::Vis) | MNode::Rep(_, _, b'*' | b'?'))) {
-                    return Err("repetition matches empty token tree".to_string());
-                }
-                out.push(MNode::Rep(inner, sep, op));
-                i = next;
-                continue;
-            }
-            if matches!(n.kind, T::Ident | T::RawIdent) || n.text.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                if i + 3 < toks.len() + 1 && i + 2 < toks.len() && toks[i + 2].kind == T::Colon && i + 3 < toks.len() {
-                    let f = frag_of(&toks[i + 3].text, edition).ok_or_else(|| format!("invalid fragment specifier `{}`", toks[i + 3].text))?;
-                    out.push(MNode::Var(n.text.clone(), f));
-                    i += 4;
+impl RuleBuilder {
+    /// Whether token `i` can follow a `$` as a variable's name.
+    fn names_var(&self, i: usize) -> bool {
+        let n = self.tokens.toks[i];
+        matches!(n.kind, T::Ident | T::RawIdent) || self.tokens.text(n.text).chars().all(|c| c.is_alphanumeric() || c == '_')
+    }
+
+    /// The matcher in tokens [i, end).
+    fn parse_matcher(&mut self, mut i: usize, end: usize, edition: u16) -> Result<Nodes, String> {
+        let begin = self.begin_matcher();
+        while i < end {
+            let t = self.tokens.toks[i];
+            // rustc_expand mbe/macro_parser.rs: TtParser::match_one ignores matcher docs.
+            if t.kind == T::DocComment { i += 1; continue; }
+            if t.kind == T::Dollar && i + 1 < end {
+                let n = self.tokens.toks[i + 1];
+                if n.kind == T::OpenParen {
+                    let (lo, hi, sep, op, next) = rep_at(&self.tokens.toks[..end], i).ok_or("bad repetition in macro matcher")?;
+                    if sep.is_some() && op == b'?' {
+                        return Err("the `?` macro repetition operator does not take a separator".to_string());
+                    }
+                    let nodes = self.parse_matcher(lo, hi, edition)?;
+                    // mbe/macro_rules.rs check_lhs_no_empty_seq: a repetition without separator must not match nothing
+                    if sep.is_none()
+                        && self.mnodes[nodes.range()].iter().all(|n| matches!(n, MNode::Var(_, Frag::Vis) | MNode::Rep { op: b'*' | b'?', .. })) {
+                        return Err("repetition matches empty token tree".to_string());
+                    }
+                    self.matcher_node(MNode::Rep { nodes, sep: sep.map(|k| k as u32), op });
+                    i = next;
                     continue;
                 }
-                if matches!(n.kind, T::Ident | T::RawIdent) {
-                    return Err(format!("missing fragment specifier for `${}`", n.text));
+                if self.names_var(i + 1) {
+                    if i + 3 < end && self.tokens.toks[i + 2].kind == T::Colon {
+                        let frag = self.tokens.text(self.tokens.toks[i + 3].text);
+                        let f = frag_of(frag, edition).ok_or_else(|| format!("invalid fragment specifier `{frag}`"))?;
+                        self.matcher_node(MNode::Var(n.text, f));
+                        i += 4;
+                        continue;
+                    }
+                    if matches!(n.kind, T::Ident | T::RawIdent) {
+                        return Err(format!("missing fragment specifier for `${}`", self.tokens.text(n.text)));
+                    }
                 }
             }
+            if is_open(t.kind) {
+                let c = close_of(&self.tokens.toks[..end], i);
+                let nodes = self.parse_matcher(i + 1, c, edition)?;
+                self.matcher_node(MNode::Group { open: i as u32, close: c as u32, nodes });
+                i = c + 1;
+                continue;
+            }
+            self.matcher_node(MNode::Tok(i as u32));
+            i += 1;
         }
-        if is_open(t.kind) {
-            let c = close_of(toks, i);
-            out.push(MNode::Group(t.clone(), toks[c].clone(), parse_matcher(&toks[i + 1..c], edition)?));
-            i = c + 1;
-            continue;
-        }
-        out.push(MNode::Tok(t.clone()));
-        i += 1;
+        Ok(self.end_matcher(begin))
     }
-    Ok(out)
-}
 
-fn parse_transcriber(toks: &[MTok]) -> Result<Vec<TNode>, String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        let t = &toks[i];
-        if t.kind == T::Dollar && i + 1 < toks.len() {
-            let n = &toks[i + 1];
-            if n.kind == T::OpenParen {
-                let (lo, hi, sep, op, next) = rep_at(toks, i).ok_or("bad repetition in macro body")?;
-                out.push(TNode::Rep(parse_transcriber(&toks[lo..hi])?, sep, op));
-                i = next;
+    /// The transcriber in tokens [i, end).
+    fn parse_transcriber(&mut self, mut i: usize, end: usize) -> Result<Nodes, String> {
+        let begin = self.begin_body();
+        while i < end {
+            let t = self.tokens.toks[i];
+            if t.kind == T::Dollar && i + 1 < end {
+                let n = self.tokens.toks[i + 1];
+                if n.kind == T::OpenParen {
+                    let (lo, hi, sep, op, next) = rep_at(&self.tokens.toks[..end], i).ok_or("bad repetition in macro body")?;
+                    let nodes = self.parse_transcriber(lo, hi)?;
+                    self.body_node(TNode::Rep { nodes, sep: sep.map(|k| k as u32), op });
+                    i = next;
+                    continue;
+                }
+                if n.kind == T::KwCrate {
+                    self.body_node(TNode::Crate);
+                    i += 2;
+                    continue;
+                }
+                if self.names_var(i + 1) {
+                    self.body_var(n.text, t.pos);
+                    i += 2;
+                    continue;
+                }
+            }
+            if is_open(t.kind) {
+                let c = close_of(&self.tokens.toks[..end], i);
+                let nodes = self.parse_transcriber(i + 1, c)?;
+                self.body_node(TNode::Group { open: i as u32, close: c as u32, nodes });
+                i = c + 1;
                 continue;
             }
-            if n.kind == T::KwCrate {
-                out.push(TNode::Crate);
-                i += 2;
-                continue;
-            }
-            if matches!(n.kind, T::Ident | T::RawIdent) || n.text.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                out.push(TNode::Var(n.text.clone(), t.pos));
-                i += 2;
-                continue;
-            }
+            self.body_node(TNode::Tok(i as u32));
+            i += 1;
         }
-        if is_open(t.kind) {
-            let c = close_of(toks, i);
-            out.push(TNode::Group(t.clone(), toks[c].clone(), parse_transcriber(&toks[i + 1..c])?));
-            i = c + 1;
-            continue;
-        }
-        out.push(TNode::Tok(t.clone()));
-        i += 1;
+        Ok(self.end_body(begin))
     }
-    Ok(out)
 }
 
 /// Arms of a `macro_rules!` body: `(matcher) => {transcriber};*`.
@@ -4220,10 +4749,10 @@ pub fn forwarding_def(alias: &str, krate: &str, target: &str) -> Option<MacroRef
     let text = format!("($($__t:tt)*) => {{ {}!($($__t)*) }}", target);
     let mut toks = Vec::new();
     crate::lexer::lex(text.as_bytes(), 2021, &mut toks).ok()?;
-    let mt: Vec<MTok> = toks
+    let mt: Vec<SrcTok> = toks
         .iter()
         .filter(|t| t.kind != T::Eof)
-        .map(|t| MTok { kind: t.kind, text: String::from_utf8_lossy(&text.as_bytes()[t.lo as usize..t.hi as usize]).into_owned(), pos: u32::MAX })
+        .map(|t| SrcTok { kind: t.kind, text: String::from_utf8_lossy(&text.as_bytes()[t.lo as usize..t.hi as usize]), pos: u32::MAX })
         .collect();
     // (a forwarder has no edition of its own: its tokens are the caller's)
     parse_def(alias, krate, 2021, &mt).ok().map(|mut d| { d.edition = 0; std::sync::Arc::new(d) })
@@ -4237,34 +4766,42 @@ fn expansion_edition(krate: &str, edition: u16) -> u16 {
     if matches!(krate, "core" | "alloc" | "std") { 2024 } else { edition }
 }
 
-pub fn parse_def(name: &str, krate: &str, edition: u16, toks: &[MTok]) -> Result<MacroDef, String> {
-    let mut arms = Vec::new();
+pub fn parse_def(name: &str, krate: &str, edition: u16, toks: &[SrcTok<'_>]) -> Result<MacroDef, String> {
+    let mut tokens = RuleTokens { text: String::with_capacity(toks.iter().map(|t| t.text.len()).sum()), toks: Vec::with_capacity(toks.len()) };
+    for t in toks { tokens.push(t.kind, &t.text, t.pos); }
+    parse_tokens(name, krate, edition, tokens)
+}
+
+fn parse_tokens(name: &str, krate: &str, edition: u16, tokens: RuleTokens) -> Result<MacroDef, String> {
+    let end = tokens.toks.len();
+    let mut b = RuleBuilder { tokens, ..Default::default() };
+    let kind = |b: &RuleBuilder, i: usize| b.tokens.toks.get(i).map(|t| t.kind);
     let mut i = 0;
-    while i < toks.len() {
-        if toks[i].kind == T::Semi {
+    while let Some(k) = kind(&b, i) {
+        if k == T::Semi {
             i += 1;
             continue;
         }
-        if !is_open(toks[i].kind) {
+        if !is_open(k) {
             return Err(format!("macro `{}`: expected `(matcher) => {{..}}`", name));
         }
-        let mc = close_of(toks, i);
-        let matcher = parse_matcher(&toks[i + 1..mc], edition)?;
+        let mc = close_of(&b.tokens.toks, i);
+        let matcher = b.parse_matcher(i + 1, mc, edition)?;
         i = mc + 1;
-        if i >= toks.len() || toks[i].kind != T::FatArrow {
+        if kind(&b, i) != Some(T::FatArrow) {
             return Err(format!("macro `{}`: expected `=>`", name));
         }
         i += 1;
-        if i >= toks.len() || !is_open(toks[i].kind) {
+        if !kind(&b, i).is_some_and(is_open) {
             return Err(format!("macro `{}`: expected a delimited body", name));
         }
-        let bc = close_of(toks, i);
-        let body = parse_transcriber(&toks[i + 1..bc])?;
+        let bc = close_of(&b.tokens.toks, i);
+        let body = b.parse_transcriber(i + 1, bc)?;
         i = bc + 1;
-        arms.push((matcher, body));
+        b.arm(matcher, body);
     }
-    Ok(MacroDef { name: name.to_string(), krate: krate.to_string(), exported: false, arms, builtin: 0, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(),
-        edition: expansion_edition(krate, edition), input: Some(std::sync::Arc::new(RuleInput { tokens: toks.to_vec(), local_inner: false })) })
+    Ok(MacroDef { name: name.to_string(), krate: krate.to_string(), exported: false, rules: b.finish(), builtin: 0, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(),
+        edition: expansion_edition(krate, edition), input: Some(RuleInput { tokens: end as u32, local_inner: false }) })
 }
 
 /// What can come after a matcher fragment (rustc_expand mbe macro_rules.rs `check_matcher`).
@@ -4297,26 +4834,26 @@ fn frag_name(f: Frag) -> &'static str {
 }
 
 /// The tokens that can start `nodes`, and whether they can all match nothing.
-fn first_of(nodes: &[MNode]) -> (Vec<Follow>, bool) {
+fn first_of(rules: &RuleSet, nodes: &[MNode]) -> (Vec<Follow>, bool) {
     let mut out = Vec::new();
     for n in nodes {
-        match n {
+        match *n {
             MNode::Tok(t) => {
-                out.push(Follow::Tok(t.text.clone()));
+                out.push(Follow::Tok(rules.tok_text(t).to_string()));
                 return (out, false);
             }
             MNode::Var(_, f) => {
-                out.push(Follow::Frag(*f));
+                out.push(Follow::Frag(f));
                 return (out, false);
             }
-            MNode::Group(open, _, _) => {
-                out.push(Follow::Open(open.text.clone()));
+            MNode::Group { open, .. } => {
+                out.push(Follow::Open(rules.tok_text(open).to_string()));
                 return (out, false);
             }
-            MNode::Rep(inner, _, op) => {
-                let (f, nullable) = first_of(inner);
+            MNode::Rep { nodes, op, .. } => {
+                let (f, nullable) = first_of(rules, rules.matcher(nodes));
                 out.extend(f);
-                if !(*op == b'*' || *op == b'?' || nullable) {
+                if !(op == b'*' || op == b'?' || nullable) {
                     return (out, false);
                 }
             }
@@ -4357,31 +4894,31 @@ fn follow_text(f: &Follow) -> String {
     }
 }
 
-fn check_seq(nodes: &[MNode], after: &[Follow], edition: u16) -> Result<(), String> {
+fn check_seq(rules: &RuleSet, nodes: &[MNode], after: &[Follow], edition: u16) -> Result<(), String> {
     for (i, n) in nodes.iter().enumerate() {
-        let (mut followers, nullable) = first_of(&nodes[i + 1..]);
+        let (mut followers, nullable) = first_of(rules, &nodes[i + 1..]);
         if nullable {
             followers.extend_from_slice(after);
         }
-        match n {
+        match *n {
             MNode::Var(name, frag) => {
                 for fol in &followers {
-                    if !follow_ok(*frag, fol, edition) {
-                        let fname = frag_name(*frag);
+                    if !follow_ok(frag, fol, edition) {
+                        let (name, fname) = (rules.text(name), frag_name(frag));
                         return Err(format!("`${name}:{fname}` is followed by `{}`, which is not allowed for `{fname}` fragments", follow_text(fol)));
                     }
                 }
             }
-            MNode::Group(_, _, inner) => check_seq(inner, &[Follow::End], edition)?,
-            MNode::Rep(inner, sep, op) => {
+            MNode::Group { nodes, .. } => check_seq(rules, rules.matcher(nodes), &[Follow::End], edition)?,
+            MNode::Rep { nodes, sep, op } => {
                 // (`?` repeats at most once: nothing of it follows itself)
                 let mut inner_after: Vec<Follow> = match sep {
-                    _ if *op == b'?' => Vec::new(),
-                    Some(t) => vec![Follow::Tok(t.text.clone())],
+                    _ if op == b'?' => Vec::new(),
+                    Some(t) => vec![Follow::Tok(rules.tok_text(t).to_string())],
                     None => Vec::new(),
                 };
                 inner_after.extend(followers);
-                check_seq(inner, &inner_after, edition)?;
+                check_seq(rules, rules.matcher(nodes), &inner_after, edition)?;
             }
             MNode::Tok(_) => {}
         }
@@ -4392,15 +4929,16 @@ fn check_seq(nodes: &[MNode], after: &[Follow], edition: u16) -> Result<(), Stri
 /// A `macro_rules!` definition's matchers: no variable bound twice in one rule, and every
 /// fragment followed only by what its fragment kind allows.
 pub fn check_rules(d: &MacroDef, edition: u16) -> Result<(), String> {
-    for (matcher, _) in &d.arms {
+    for arm in d.rules.arms() {
         let mut vars = Vec::new();
-        vars_of(matcher, &mut vars);
+        vars_of(&d.rules.mnodes, arm.matcher, &mut vars);
+        let vars: Vec<&str> = vars.into_iter().map(|v| d.rules.text(v)).collect();
         for (i, v) in vars.iter().enumerate() {
             if vars[..i].contains(v) {
                 return Err(format!("duplicate matcher binding `${v}`"));
             }
         }
-        check_seq(matcher, &[Follow::End], edition)?;
+        check_seq(&d.rules, d.rules.matcher(arm.matcher), &[Follow::End], edition)?;
     }
     Ok(())
 }
@@ -4415,27 +4953,45 @@ pub enum Bind {
     Seq(Vec<Bind>),
 }
 
+/// What variable slot `slot` holds in the repetitions `idx`: `slots` are the fragments one arm
+/// matched, one per metavariable in declaration order (the numbering of `compute_locs`).
+fn bound<'b>(slots: &'b [Bind], slot: u32, idx: &[usize]) -> Option<&'b Bind> {
+    let mut b = slots.get(slot as usize)?;
+    for &k in idx {
+        match b {
+            Bind::Seq(v) => b = v.get(k)?,
+            Bind::One(..) => return Some(b),
+        }
+    }
+    Some(b)
+}
+
+/// How often a repetition of `nodes` runs: the length of the first metavariable in it that
+/// still repeats in `idx`.
+fn repeat_count(rules: &RuleSet, nodes: Nodes, slots: &[Bind], idx: &[usize]) -> Option<usize> {
+    rules.body(nodes).iter().find_map(|n| match *n {
+        TNode::Var { slot, .. } => match bound(slots, slot, idx) {
+            Some(Bind::Seq(v)) => Some(v.len()),
+            _ => None,
+        },
+        TNode::Rep { nodes, .. } | TNode::Group { nodes, .. } => repeat_count(rules, nodes, slots, idx),
+        _ => None,
+    })
+}
+
 enum ArmMatch {
-    Matched(HashMap<String, Bind>),
+    /// the fragments, one slot per metavariable
+    Matched(Vec<Bind>),
     Failed { index: usize, vis_taken: u32 },
 }
 
-fn vars_of(nodes: &[MNode], out: &mut Vec<String>) {
-    for n in nodes {
-        match n {
-            MNode::Var(v, _) => out.push(v.clone()),
-            MNode::Rep(x, _, _) | MNode::Group(_, _, x) => vars_of(x, out),
+/// The names `nodes` declares, in declaration order.
+fn vars_of(mnodes: &[MNode], nodes: Nodes, out: &mut Vec<TextSpan>) {
+    for n in &mnodes[nodes.range()] {
+        match *n {
+            MNode::Var(v, _) => out.push(v),
+            MNode::Rep { nodes, .. } | MNode::Group { nodes, .. } => vars_of(mnodes, nodes, out),
             MNode::Tok(_) => {}
-        }
-    }
-}
-
-fn tvars_of(nodes: &[TNode], out: &mut Vec<String>) {
-    for n in nodes {
-        match n {
-            TNode::Var(v, _) => out.push(v.clone()),
-            TNode::Rep(x, _, _) | TNode::Group(_, _, x) => tvars_of(x, out),
-            _ => {}
         }
     }
 }
@@ -4445,14 +5001,14 @@ fn tvars_of(nodes: &[TNode], out: &mut Vec<String>) {
 enum MLoc<'m> {
     /// a token to match; `true`: a group's opening delimiter (a synthetic parenthesis around
     /// an interpolated expression does not match one)
-    Token(&'m MTok, bool),
+    Token(T, &'m str, bool),
     /// `$(`: the `vars` metavariables declared inside are numbered from `first_var`; `after`
     /// is the location past the repetition, `depth` the number of repetitions around it
     Sequence { op: u8, vars: usize, after: usize, first_var: usize, depth: usize },
     /// the end of a repetition without a separator: repeat (from `first`) or leave
     KleeneNoSep { op: u8, first: usize },
     /// the end of a repetition with a separator, before it: take it and repeat, or leave
-    Sep(&'m MTok),
+    Sep(T, &'m str),
     /// past a separator: repeat
     KleeneAfterSep { first: usize },
     /// `$name:frag`
@@ -4462,33 +5018,33 @@ enum MLoc<'m> {
 }
 
 /// rustc `compute_locs`; the caller pushes the final `Eof`.
-fn compute_locs<'m>(nodes: &'m [MNode], locs: &mut Vec<MLoc<'m>>, next_var: &mut usize, depth: usize) {
-    for n in nodes {
-        match n {
-            MNode::Tok(t) => locs.push(MLoc::Token(t, false)),
-            MNode::Group(open, close, inner) => {
-                locs.push(MLoc::Token(open, true));
-                compute_locs(inner, locs, next_var, depth);
-                locs.push(MLoc::Token(close, false));
+fn compute_locs<'m>(rules: &'m RuleSet, nodes: Nodes, locs: &mut Vec<MLoc<'m>>, next_var: &mut usize, depth: usize) {
+    for n in rules.matcher(nodes) {
+        match *n {
+            MNode::Tok(t) => locs.push(MLoc::Token(rules.tok(t).kind, rules.tok_text(t), false)),
+            MNode::Group { open, close, nodes } => {
+                locs.push(MLoc::Token(rules.tok(open).kind, rules.tok_text(open), true));
+                compute_locs(rules, nodes, locs, next_var, depth);
+                locs.push(MLoc::Token(rules.tok(close).kind, rules.tok_text(close), false));
             }
-            MNode::Rep(inner, sep, op) => {
+            MNode::Rep { nodes, sep, op } => {
                 let at = locs.len();
                 // overwritten once the repetition's end is known
                 locs.push(MLoc::Eof);
                 let first_var = *next_var;
                 let first = locs.len();
-                compute_locs(inner, locs, next_var, depth + 1);
+                compute_locs(rules, nodes, locs, next_var, depth + 1);
                 match sep {
                     Some(s) => {
-                        locs.push(MLoc::Sep(s));
+                        locs.push(MLoc::Sep(rules.tok(s).kind, rules.tok_text(s)));
                         locs.push(MLoc::KleeneAfterSep { first });
                     }
-                    None => locs.push(MLoc::KleeneNoSep { op: *op, first }),
+                    None => locs.push(MLoc::KleeneNoSep { op, first }),
                 }
-                locs[at] = MLoc::Sequence { op: *op, vars: *next_var - first_var, after: locs.len(), first_var, depth };
+                locs[at] = MLoc::Sequence { op, vars: *next_var - first_var, after: locs.len(), first_var, depth };
             }
             MNode::Var(name, frag) => {
-                locs.push(MLoc::Var { name, frag: *frag, var: *next_var, depth });
+                locs.push(MLoc::Var { name: rules.text(name), frag, var: *next_var, depth });
                 *next_var += 1;
             }
         }
@@ -4568,9 +5124,9 @@ fn frag_desc(f: Frag) -> &'static str {
 }
 
 impl<'a> Parser<'a> {
-    fn mtok_eq(&self, i: usize, m: &MTok) -> bool {
+    fn mtok_eq(&self, i: usize, kind: T, text: &str) -> bool {
         let t = self.toks.at(i);
-        if t.kind != m.kind {
+        if t.kind != kind {
             return false;
         }
         // a forwarded fragment is one opaque nonterminal (rustc's invisible group), not its first
@@ -4579,7 +5135,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         match t.kind {
-            T::Ident | T::RawIdent | T::Lifetime | T::Int | T::Float | T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte => self.tok_text(t) == m.text.as_bytes(),
+            T::Ident | T::RawIdent | T::Lifetime | T::Int | T::Float | T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte => self.tok_text(t) == text.as_bytes(),
             _ => true,
         }
     }
@@ -4612,7 +5168,7 @@ impl<'a> Parser<'a> {
         }
         let k = if i < end { self.toks.at(i).kind } else { T::Eof };
         // a forwarded `$s:stmt` matched as a statement again: the whole fragment, as one
-        if f == Frag::Stmt && i < end && !self.stmt_frags.is_empty() && self.stmt_frags.contains(&{ self.toks.at(i).lo }) {
+        if f == Frag::Stmt && i < end && self.frags_at(self.toks.at(i).lo) & crate::parser::STMT_START != 0 {
             let Some(&hi) = self.frag_groups.get(&{ self.toks.at(i).lo }) else { return expected() };
             return (i..end).find(|&j| self.toks.at(j).hi == hi).map(|j| (j + 1, None, false)).ok_or_else(|| format!("expected {}", frag_desc(f)));
         }
@@ -4753,25 +5309,14 @@ impl<'a> Parser<'a> {
     /// tokens (ident, lifetime, tt).
     fn forwarded_kind(&self, lo: u32) -> Option<Frag> {
         // nothing forwarded in this parse, or a written token: no per-kind lookups
-        if self.fwd_starts.is_empty() || !self.fwd_starts.contains(&lo) {
-            return None;
-        }
+        if self.frags.is_empty() { return None; }
+        let kinds = *self.frags.get(&lo)?;
         // an outer statement stays a statement when it begins with a captured expression
-        if !self.stmt_frags.is_empty() && self.stmt_frags.contains(&lo) {
-            return Some(Frag::Stmt);
-        }
-        if self.synth_parens.contains(&lo) {
-            return Some(Frag::Expr);
-        }
-        if self.ty_frags.contains(&lo) {
-            return Some(Frag::Ty);
-        }
-        if self.path_frags.contains(&lo) {
-            return Some(Frag::Path);
-        }
-        if self.block_frags.contains(&lo) {
-            return Some(Frag::Block);
-        }
+        if kinds & crate::parser::STMT_START != 0 { return Some(Frag::Stmt); }
+        if self.synth_parens.contains(&lo) { return Some(Frag::Expr); }
+        if kinds & crate::parser::TY_START != 0 { return Some(Frag::Ty); }
+        if kinds & crate::parser::PATH_START != 0 { return Some(Frag::Path); }
+        if kinds & crate::parser::BLOCK_START != 0 { return Some(Frag::Block); }
         match self.meta_frags.get(&lo) {
             Some(&"expr") => Some(Frag::Expr),
             Some(_) => Some(Frag::Literal),
@@ -4901,7 +5446,7 @@ impl<'a> Parser<'a> {
     /// no backtracking; the fragment parser runs only when exactly one position waits for a
     /// fragment and no position wants a token. An ordinary failure records the input position
     /// for the next arm to beat. A fragment parse error or ambiguity ends the call.
-    fn parse_tt(&mut self, locs: &[MLoc], name: &str, edition: u16, lo: usize, hi: usize) -> Result<ArmMatch, String> {
+    fn parse_tt(&mut self, locs: &[MLoc<'_>], name: &str, edition: u16, lo: usize, hi: usize) -> Result<ArmMatch, String> {
         let mut cur = vec![MPos { idx: 0, matches: std::rc::Rc::new(Vec::new()), vis_taken: (usize::MAX, 0) }];
         let mut next: Vec<MPos> = Vec::new();
         let mut bb: Vec<MPos> = Vec::new();
@@ -4912,13 +5457,14 @@ impl<'a> Parser<'a> {
             let eof = i >= hi;
             // All current matcher positions share the input cursor, including empty vis groups.
             let failure = ArmMatch::Failed { index: i, vis_taken: cur[0].vis_taken_at(i) };
-            let mut eof_mps: Vec<MPos> = Vec::new();
+            let mut matched = None;
+            let mut ambiguous = false;
             // parse_tt_inner
             while let Some(mut mp) = cur.pop() {
                 match &locs[mp.idx] {
-                    &MLoc::Token(t, open) => {
+                    &MLoc::Token(kind, text, open) => {
                         // an interpolated expression's synthetic parenthesis is no written group
-                        if !eof && self.mtok_eq(i, t) && !(open && self.synth_parens.contains(&{ self.toks.at(i).lo })) {
+                        if !eof && self.mtok_eq(i, kind, text) && !(open && self.synth_parens.contains(&{ self.toks.at(i).lo })) {
                             mp.idx += 1;
                             next.push(mp);
                         }
@@ -4944,10 +5490,10 @@ impl<'a> Parser<'a> {
                             cur.push(mp);
                         }
                     }
-                    &MLoc::Sep(sep) => {
+                    &MLoc::Sep(kind, text) => {
                         // end the repetition, or take the separator and repeat
                         cur.push(MPos { idx: mp.idx + 2, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
-                        if !eof && self.mtok_eq(i, sep) {
+                        if !eof && self.mtok_eq(i, kind, text) {
                             mp.idx += 1;
                             next.push(mp);
                         }
@@ -4964,30 +5510,18 @@ impl<'a> Parser<'a> {
                         }
                     }
                     MLoc::Eof => {
-                        if eof {
-                            eof_mps.push(mp);
-                        }
+                        if eof && matched.replace(mp).is_some() { ambiguous = true; }
                     }
                 }
             }
             // at the end of the input exactly one position must be past the matcher's end (one
             // that waits for a forwarded empty `vis` first takes it)
             if eof && bb.is_empty() {
-                return match eof_mps.len() {
-                    0 => Ok(failure),
-                    1 => {
-                        let mp = eof_mps.pop().unwrap();
-                        let matches = std::rc::Rc::try_unwrap(mp.matches).unwrap_or_else(|m| (*m).clone());
-                        let mut binds = HashMap::default();
-                        for loc in locs {
-                            if let &MLoc::Var { name, var, .. } = loc {
-                                binds.insert(name.to_string(), matches[var].clone());
-                            }
-                        }
-                        Ok(ArmMatch::Matched(binds))
-                    }
-                    _ => Err("ambiguity: multiple successful parses".to_string()),
-                };
+                if ambiguous { return Err("ambiguity: multiple successful parses".to_string()); }
+                let Some(mp) = matched else { return Ok(failure); };
+                let slots = std::rc::Rc::try_unwrap(mp.matches).unwrap_or_else(|m| (*m).clone());
+                debug_assert_eq!(locs.iter().filter(|l| matches!(l, MLoc::Var { .. })).count(), slots.len());
+                return Ok(ArmMatch::Matched(slots));
             }
             match (next.len(), bb.len()) {
                 (0, 0) => return Ok(failure),
@@ -5042,35 +5576,29 @@ impl<'a> Parser<'a> {
         self.empty_vis_before(i).saturating_sub(mp.vis_taken_at(i))
     }
 
-    fn lookup_bind<'b>(binds: &'b HashMap<String, Bind>, name: &str, idx: &[usize]) -> Option<&'b Bind> {
-        let mut b = binds.get(name)?;
-        for &k in idx {
-            match b {
-                Bind::Seq(v) => b = v.get(k)?,
-                Bind::One(..) => return Some(b),
-            }
-        }
-        Some(b)
-    }
-
-    fn transcribe(&self, nodes: &[TNode], binds: &HashMap<String, Bind>, idx: &mut Vec<usize>, krate_path: &str, out: &mut Transcript) -> Result<(), String> {
+    fn transcribe(&self, rules: &RuleSet, nodes: Nodes, binds: &[Bind], idx: &mut Vec<usize>, krate_path: &str, out: &mut Transcript) -> Result<(), String> {
+        let nodes = rules.body(nodes);
+        let push = |out: &mut Transcript, t: u32| {
+            let t = rules.tok(t);
+            out.push(t.kind, rules.text(t.text), None, t.pos);
+        };
         for (ni, n) in nodes.iter().enumerate() {
-            match n {
-                TNode::Tok(t) => out.push(t.kind, &t.text, None, t.pos),
+            match *n {
+                TNode::Tok(t) => push(out, t),
                 // rustc_expand mbe/quoted.rs: parse_tree keeps `$crate` one Ident;
                 // rustc_parse parser/nonterminal.rs: get_macro_ident accepts it.
-                TNode::Crate => out.push(T::Ident, krate_path, None, u32::MAX),
-                TNode::Group(o, c, inner) => {
-                    out.push(o.kind, &o.text, None, o.pos);
-                    self.transcribe(inner, binds, idx, krate_path, out)?;
-                    out.push(c.kind, &c.text, None, c.pos);
+                TNode::Crate => { out.push(T::Ident, krate_path, None, u32::MAX); }
+                TNode::Group { open, close, nodes } => {
+                    push(out, open);
+                    self.transcribe(rules, nodes, binds, idx, krate_path, out)?;
+                    push(out, close);
                 }
-                TNode::Var(v, var_pos) => match Self::lookup_bind(binds, v, idx) {
+                TNode::Var { name, pos: var_pos, slot } => match bound(binds, slot, idx) {
                     Some(Bind::One(lo, hi, f, taken, bare)) => {
                         // a macro-call expression stays unparenthesised only where it ends the
                         // statement-like position (`$e;` / last): `m!{..} * 2` would otherwise parse as
                         // a statement macro followed by `*2` (the fragment is one opaque expression)
-                        let ends = nodes.get(ni + 1).map_or(true, |n| matches!(n, TNode::Tok(t) if t.text == ";"));
+                        let ends = nodes.get(ni + 1).map_or(true, |n| matches!(n, TNode::Tok(t) if rules.tok_text(*t) == ";"));
                         let bare_macro = *f == Frag::Expr && taken.is_none() && ends && self.is_macro_call(*lo, *hi);
                         let wrap = *f == Frag::Expr && hi - lo + usize::from(taken.is_some()) > 1 && !*bare && !bare_macro;
                         let wrap_at = wrap.then(|| {
@@ -5080,15 +5608,9 @@ impl<'a> Parser<'a> {
                             out.push(T::OpenParen, "(", None, u32::MAX);
                             at
                         });
-                        let group_start = if lo < hi {
-                            let t = self.toks.at(*lo);
-                            out.start(t.kind, &String::from_utf8_lossy(self.tok_text(t)), Some(t.lo))
-                        } else if let Some((a, b)) = *taken {
-                            let part = self.bytes(a, b);
-                            out.start(lexed_kind(part), &String::from_utf8_lossy(part), Some(a))
-                        } else {
-                            out.s.len() as u32 + 1
-                        } as usize;
+                        // The first push determines spacing. Empty fragments stand
+                        // where a separate token would start.
+                        let mut group_start = out.s.len() + 1;
                         let mut groups = Vec::new();
                         if *f == Frag::Vis && lo == hi && taken.is_none() {
                             // an empty `vis` goes on as one (rustc: an empty invisible group)
@@ -5109,20 +5631,21 @@ impl<'a> Parser<'a> {
                                 let at = out.start(t.kind, &text, Some(t.lo));
                                 out.groups.push((at, at | WRAP_PAREN | META_ONLY));
                             }
+                            let start = out.push(t.kind, &text, Some(t.lo), u32::MAX);
+                            if k == *lo { group_start = start as usize; }
                             // rustc_expand mbe/transcribe.rs: transcribe_pnr preserves
                             // invisible groups inside every captured fragment, including
                             // a path inside a type-macro call subsequently matched as tt.
                             if let Some((end, flags)) = self.fragment_group(t.lo) {
-                                groups.push((end, out.start(t.kind, &text, Some(t.lo)), flags));
+                                groups.push((end, start, flags));
                             } else if let Some(&kind) = self.meta_frags.get(&{ t.lo }) {
                                 // a one-token expression or literal inside the copy stays one: its
                                 // kind, and a proc macro's invisible group (builtins.rs
                                 // group_fragments; const_format's `__str_const!` passes on the block
                                 // holding `formatcp!`'s `"b"` argument)
                                 let kind = if kind == "expr" { EXPR_FRAG } else { LIT_FRAG };
-                                groups.push((t.hi, out.start(t.kind, &text, Some(t.lo)), kind | META_ONLY));
+                                groups.push((t.hi, start, kind | META_ONLY));
                             }
-                            out.push(t.kind, &text, Some(t.lo), u32::MAX);
                             while groups.last().is_some_and(|&(end, _, _)| end == t.hi) {
                                 let (_, start, flags) = groups.pop().unwrap();
                                 out.groups.push((start, out.s.len() as u32 | flags));
@@ -5130,7 +5653,8 @@ impl<'a> Parser<'a> {
                         }
                         if let Some((a, b)) = *taken {
                             let part = self.bytes(a, b);
-                            out.push(lexed_kind(part), &String::from_utf8_lossy(part), Some(a), u32::MAX);
+                            let start = out.push(lexed_kind(part), &String::from_utf8_lossy(part), Some(a), u32::MAX);
+                            if lo == hi { group_start = start as usize; }
                         }
                         // a fragment of one of these kinds stays one token tree where the
                         // expansion is matched again (`$i:item` forwarded to `$t:tt`)
@@ -5155,39 +5679,30 @@ impl<'a> Parser<'a> {
                         // `tt` goes on as one token or invisible group spanned at its `$x`, where a
                         // parse or match error on it is reported
                         let (start, end) = (wrap_at.unwrap_or(group_start as u32), out.s.len() as u32);
-                        if *f != Frag::Tt && *var_pos != u32::MAX && end > start {
-                            out.metas.push((start, *var_pos, end - start));
+                        if *f != Frag::Tt && var_pos != u32::MAX && end > start {
+                            out.metas.push((start, var_pos, end - start));
                         }
                     }
-                    Some(Bind::Seq(_)) => return Err(format!("`${}` is still repeating here -- use it inside `$( .. )*`", v)),
+                    Some(Bind::Seq(_)) => return Err(format!("`${}` is still repeating here -- use it inside `$( .. )*`", rules.text(name))),
                     // not a macro variable: `$x` literally (rare; keeps the text)
                     None => {
                         out.push(T::Dollar, "$", None, u32::MAX);
-                        out.push(crate::lexer::keyword(v.as_bytes(), self.edition).unwrap_or(T::Ident), v, None, u32::MAX);
+                        let name = rules.text(name);
+                        out.push(crate::lexer::keyword(name.as_bytes(), self.edition).unwrap_or(T::Ident), name, None, u32::MAX);
                     }
                 },
-                TNode::Rep(inner, sep, _) => {
-                    let mut names = Vec::new();
-                    tvars_of(inner, &mut names);
-                    let mut count = None;
-                    for nm in &names {
-                        if let Some(Bind::Seq(v)) = Self::lookup_bind(binds, nm, idx) {
-                            count = Some(v.len());
-                            break;
-                        }
-                    }
-                    let count = match count {
-                        Some(c) => c,
-                        None => return Err("repetition without a repeating macro variable".to_string()),
+                TNode::Rep { nodes, sep, .. } => {
+                    let Some(count) = repeat_count(rules, nodes, binds, idx) else {
+                        return Err("repetition without a repeating macro variable".to_string());
                     };
                     for k in 0..count {
                         if k > 0 {
                             if let Some(s) = sep {
-                                out.push(s.kind, &s.text, None, s.pos);
+                                push(out, s);
                             }
                         }
                         idx.push(k);
-                        self.transcribe(inner, binds, idx, krate_path, out)?;
+                        self.transcribe(rules, nodes, binds, idx, krate_path, out)?;
                         idx.pop();
                     }
                 }
@@ -5266,12 +5781,13 @@ impl<'a> Parser<'a> {
         // metavariable's span edition)
         let edition = if def.edition == 0 { self.edition } else { def.edition };
         let mut best_failure = None;
-        for (arm, (matcher, body)) in def.arms.iter().enumerate() {
+        let mut locs = Vec::new();
+        for (arm, rule) in def.rules.arms().iter().enumerate() {
             // rustc_expand mbe/macro_rules.rs: try_match_macro starts each arm with
             // a fresh parser. A failed arm must not leave grammar-split tokens behind.
             let undo = self.tok_undo.len();
-            let mut locs = Vec::new();
-            compute_locs(matcher, &mut locs, &mut 0, 0);
+            locs.clear();
+            compute_locs(&def.rules, rule.matcher, &mut locs, &mut 0, 0);
             locs.push(MLoc::Eof);
             // Failure: the next arm; an error (a fragment that did not parse, an ambiguity)
             // ends the call, as rustc's ErrorReported / Error do
@@ -5300,7 +5816,7 @@ impl<'a> Parser<'a> {
                 // name the crate expanding that macro.
                 let krate_path = format!("__relax_crate_{}", def.krate);
                 let mut out = Transcript { edition: self.edition, ..Default::default() };
-                let result = self.transcribe(body, &binds, &mut Vec::new(), &krate_path, &mut out);
+                let result = self.transcribe(&def.rules, rule.body, &binds, &mut Vec::new(), &krate_path, &mut out);
                 self.restore_match_tokens(undo);
                 result.map_err(|msg| RulesError { at: None, msg })?;
                 out.s.push(' ');
@@ -5387,7 +5903,7 @@ impl Transcript {
         } else { kind }
     }
 
-    fn push(&mut self, kind: T, t: &str, origin: Option<u32>, bp: u32) {
+    fn push(&mut self, kind: T, t: &str, origin: Option<u32>, bp: u32) -> u32 {
         let kind = self.classify(kind, t);
         if !self.joins(kind, t, origin) {
             self.s.push(' ');
@@ -5414,6 +5930,7 @@ impl Transcript {
         } else {
             self.toks.push(Tok { kind, lo: at, hi: at + t.len() as u32 });
         }
+        at
     }
 }
 
@@ -5429,48 +5946,56 @@ fn lexed_kind(part: &[u8]) -> T {
 }
 
 /// Owned tokens of a token range (definition bodies outlive the parse of their file).
-pub fn mtoks(p: &Parser, toks: &[Tok]) -> Vec<MTok> {
-    definition_tokens(toks, |lo, hi| p.bytes(lo, hi))
+pub fn mtoks(p: &Parser, toks: &[Tok]) -> RuleTokens {
+    let mut out = RuleTokens { text: String::new(), toks: Vec::with_capacity(toks.len()) };
+    each_definition_token(toks, |lo, hi| p.bytes(lo, hi), |t| { out.push(t.kind, &t.text, t.pos); });
+    out
 }
 
 /// A definition's tokens with each `$crate` named as crate `krate`, the way a transcription
 /// names it (`__relax_crate_<krate>`): for a `macro_rules!` whose `$crate` is not the crate that
 /// holds it (Parser::dollar_crate_of). `$$crate` stays: it writes a `$crate` for a later macro.
-pub(crate) fn name_dollar_crate(toks: Vec<MTok>, krate: &str) -> Vec<MTok> {
-    let mut out: Vec<MTok> = Vec::with_capacity(toks.len());
+pub(crate) fn name_dollar_crate(tokens: RuleTokens, krate: &str) -> RuleTokens {
+    let toks = &tokens.toks;
+    let mut out = RuleTokens { text: String::with_capacity(tokens.text.len()), toks: Vec::with_capacity(toks.len()) };
     let mut escaped = false;
     let mut i = 0;
     while i < toks.len() {
-        let t = &toks[i];
+        let t = toks[i];
         if t.kind == T::Dollar && !escaped && toks.get(i + 1).is_some_and(|n| n.kind == T::KwCrate) {
-            out.push(MTok { kind: T::Ident, text: format!("__relax_crate_{krate}"), pos: t.pos });
+            out.push(T::Ident, &format!("__relax_crate_{krate}"), t.pos);
             i += 2;
             continue;
         }
         // (`$$` is one escape: the `$` after it is the escaped one)
         escaped = t.kind == T::Dollar && !escaped;
-        out.push(t.clone());
+        out.push(t.kind, tokens.text(t.text), t.pos);
         i += 1;
     }
     out
 }
 
+/// The tokens of a definition written in `toks`, whose text `bytes` reads.
+pub(crate) fn definition_tokens<'a>(toks: &[Tok], bytes: impl Fn(u32, u32) -> &'a [u8]) -> Vec<SrcTok<'a>> {
+    let mut out = Vec::with_capacity(toks.len());
+    each_definition_token(toks, bytes, |t| out.push(t));
+    out
+}
+
 /// rustc_expand mbe/quoted.rs: parse_tree retains DocComment tokens in definitions.
 /// Recover the lexer trivia for both the prescan and the parser's definitions.
-pub(crate) fn definition_tokens<'a>(toks: &[Tok], bytes: impl Fn(u32, u32) -> &'a [u8]) -> Vec<MTok> {
-    let mut out = Vec::with_capacity(toks.len());
+fn each_definition_token<'a>(toks: &[Tok], bytes: impl Fn(u32, u32) -> &'a [u8], mut push: impl FnMut(SrcTok<'a>)) {
     let mut prev = toks.first().map_or(0, |t| t.lo);
     for t in toks {
         if prev < t.lo {
             let gap = bytes(prev, t.lo);
-            crate::pm_tokens::for_each_gap_doc(gap, |d| out.push(MTok {
-                kind: T::DocComment, text: String::from_utf8_lossy(&gap[d.lo..d.hi]).into_owned(), pos: prev + d.lo as u32,
+            crate::pm_tokens::for_each_gap_doc(gap, |d| push(SrcTok {
+                kind: T::DocComment, text: String::from_utf8_lossy(&gap[d.lo..d.hi]), pos: prev + d.lo as u32,
             }));
         }
-        out.push(MTok { kind: t.kind, text: String::from_utf8_lossy(bytes(t.lo, t.hi)).into_owned(), pos: t.lo });
+        push(SrcTok { kind: t.kind, text: String::from_utf8_lossy(bytes(t.lo, t.hi)), pos: t.lo });
         prev = t.hi;
     }
-    out
 }
 
 #[cfg(test)]
@@ -5512,6 +6037,87 @@ mod replay_tests {
             bind: Some("selected".into()), vis: UseVis::Private });
         assert_eq!(app.uses["app"].len(), 1);
         assert!(snapshot.crates["app"].uses.is_empty());
+    }
+
+    #[test]
+    fn tables_of_separate_lineages_share_a_crates_modules() {
+        let mut first = macro_table();
+        first.push(definition("dep", "one"));
+        let mut app = first.crates["app"].unresolved();
+        app.add_use(UseItem { module: "app".into(), path: vec!["dep".into()], bind: None, vis: UseVis::Pub });
+        first.add_crate("app".into(), std::sync::Arc::new(app));
+        let mut second = MacroTable::default();
+        // the same names under other ids
+        for name in ["value", "second", "dep", "app"] { second.names.id(name); }
+        second.push(definition("dep", "one"));
+        for (name, cm) in &first.crates { second.add_crate(name.clone(), cm.clone()); }
+        for table in [&first, &second, &first] {
+            assert!(table.lookup("value", "app", &["crate".into()], "app").is_some_and(|d| d.krate == "dep"));
+            assert!(table.lookup("value", "app", &["first".into()], "app").is_none());
+        }
+        assert!(std::sync::Arc::ptr_eq(&first.crates["app"], &second.crates["app"]));
+    }
+
+    #[test]
+    fn an_import_edit_of_a_clone_leaves_the_other_clones_scopes_alone() {
+        let public_use = |module: &str, path: &[&str], bind: Option<&str>| UseItem { module: module.into(),
+            path: path.iter().map(|s| s.to_string()).collect(), bind: bind.map(str::to_owned), vis: UseVis::Pub };
+        let selects = |krate: &str| public_use("dep", &[krate, "value"], Some("value"));
+        for edited_first in [false, true] {
+            let mut first = macro_table();
+            for krate in ["first", "second"] { first.push(definition(krate, krate)); }
+            let mut dep = first.crates["dep"].unresolved();
+            dep.src = "dep/src/lib.rs".into();
+            for krate in ["first", "second"] { dep.externs.insert(krate.into(), krate.into()); }
+            dep.add_use(selects("first"));
+            first.add_crate("dep".into(), std::sync::Arc::new(dep));
+            let mut app = first.crates["app"].unresolved();
+            app.add_use(public_use("app", &["dep"], None));
+            first.add_crate("app".into(), std::sync::Arc::new(app));
+            let value = |table: &MacroTable| table.lookup("value", "app", &["crate".into()], "app").map(|d| d.krate.clone());
+            assert_eq!(value(&first).as_deref(), Some("first"));
+
+            // another interner's table shares the crates, and is cloned before it resolves any
+            let mut kept = MacroTable::default();
+            for krate in ["first", "second"] { kept.push(definition(krate, krate)); }
+            for (name, cm) in &first.crates { kept.add_crate(name.clone(), cm.clone()); }
+            let mut edited = kept.clone();
+            edited.apply_import_edit(&ImportEdit { krate: "dep".into(), root: "dep/src/lib.rs".into(),
+                was: FileImports { uses: vec![selects("first")], ..Default::default() },
+                now: FileImports { uses: vec![selects("second")], ..Default::default() } });
+            let mut order = [(&kept, "first"), (&edited, "second")];
+            if edited_first { order.reverse(); }
+            for (table, krate) in order {
+                assert_eq!(value(table).as_deref(), Some(krate), "edited clone first: {edited_first}");
+            }
+            assert_eq!(value(&first).as_deref(), Some("first"));
+        }
+    }
+
+    #[test]
+    fn a_missed_glob_import_is_asked_again_once_its_crate_is_there() {
+        let mut dep = CrateMods { root: "dep".into(), ..Default::default() };
+        dep.mods.extend(["dep".to_string(), "dep::facade".into()]);
+        dep.items.insert("dep::facade".into(), ModItem { vis: UseVis::Pub, ..Default::default() });
+        dep.add_use(UseItem { module: "dep::facade".into(), path: vec!["crate".into(), "value".into()],
+            bind: Some("value".into()), vis: UseVis::Pub });
+        let mut warm = MacroTable::default();
+        warm.push(definition("dep", "one"));
+        warm.add_crate("dep".into(), std::sync::Arc::new(dep));
+        assert!(warm.lookup("value", "dep", &["crate".into(), "facade".into()], "dep").is_some());
+
+        let mut table = MacroTable::default();
+        table.push(definition("dep", "one"));
+        let mut app = CrateMods { root: "app".into(), ..Default::default() };
+        app.mods.insert("app".into());
+        app.externs.insert("dep".into(), "dep".into());
+        app.add_use(UseItem { module: "app".into(), path: vec!["dep".into()], bind: None, vis: UseVis::Private });
+        table.add_crate("app".into(), std::sync::Arc::new(app));
+        let value = |table: &MacroTable| table.lookup("value", "app", &["crate".into(), "facade".into()], "app").is_some();
+        assert!(!value(&table), "dep is not there yet");
+        // its scope is there under the other table's names only
+        table.add_crate("dep".into(), warm.crates["dep"].clone());
+        assert!(value(&table));
     }
 
     #[test]
@@ -5944,9 +6550,9 @@ mod replay_tests {
         assert!(table.lookup("value", root, &[], "app::sibling").is_none(), "private single import shadows public glob");
         assert!(scope.lookup("value", root, &[], "app::sibling").is_none(), "the fallback must also honor shadowing");
         let restricted = ScopeVis::super_of("app::a::b");
-        assert!(restricted.visible_to(root, "app::a::b", root, "app::a::c"));
-        assert!(!restricted.visible_to(root, "app::a::b", root, "app::ab"));
-        assert!(!restricted.visible_to(root, "app::a::b", "dep", "app::a"));
+        assert!(restricted.visible(true, "app::a::b", Some("app::a::c")));
+        assert!(!restricted.visible(true, "app::a::b", Some("app::ab")));
+        assert!(!restricted.visible(false, "app::a::b", Some("app::a")));
         assert_eq!(restricted.min(ScopeVis::PUB), restricted);
         assert_eq!(common_mod_prefix("app::a::b", "app::ab"), root);
     }
@@ -5995,6 +6601,13 @@ mod spacing_tests {
     use super::*;
     use crate::pm_tokens::TokenTree;
 
+    #[test]
+    fn name_shards_share_no_cache_line() {
+        let (names, line) = (MacroNames::default(), std::mem::align_of::<crate::CachePadded<u8>>());
+        let at: Vec<usize> = names.shards.iter().map(|s| std::ptr::from_ref(&**s) as usize).collect();
+        assert!(at.iter().all(|a| a % line == 0) && at.windows(2).all(|w| w[1] - w[0] >= line), "{at:x?}");
+    }
+
     /// The expansion of the last call `name!(..)` in `src` of the `macro_rules! name` written there,
     /// both in a crate of `edition`: its text and tokens, or the matcher's error.
     fn expand_in(src: &str, name: &str, edition: u16) -> Result<(String, Vec<Tok>), String> {
@@ -6018,8 +6631,12 @@ mod spacing_tests {
         let def = parse_def(name, "c", edition, &rules)?;
         let call = (end..toks.len()).rev().find(|&i| text(i) == name).unwrap();
         let session = std::sync::Arc::new(crate::Session::default());
-        let mut p = Parser::new(&session, src.as_bytes(), toks.clone(), edition);
-        p.expand_rules(&def, call + 3, close(call + 2)).map(|(s, etoks, ..)| (s, etoks)).map_err(|e| e.msg)
+        let expand = |def: &MacroDef| Parser::new(&session, src.as_bytes(), toks.clone(), edition).expand_rules(def, call + 3, close(call + 2)).map_err(|e| e.msg);
+        // a definition from an image expands as the parsed one
+        let restored = crate::crate_image::decode(&crate::crate_image::encode(&def)).unwrap();
+        let out = expand(&def);
+        assert_eq!(out, expand(&restored));
+        out.map(|(s, etoks, ..)| (s, etoks))
     }
 
     /// The expansion of the last call `name!(..)` in `src` of the `macro_rules! name` written there:
@@ -6075,6 +6692,121 @@ mod spacing_tests {
         }
         let e = expand_in(&format!("{}{call}", def.replace("expr_2021", "expr")), "pick", 2024).expect_err("expr at `_` in edition 2024");
         assert!(e.contains("local ambiguity") && e.contains("expr ('m') or 1 other option"), "{e}");
+    }
+
+    /// The tokens of an expansion, one space apart.
+    fn expanded(src: &str, name: &str) -> Result<String, String> {
+        expand_in(src, name, 2021).map(|(s, toks)| toks.iter().map(|t| &s[t.lo as usize..t.hi as usize]).collect::<Vec<_>>().join(" "))
+    }
+
+    /// Every metavariable is found in its slot at each repetition depth, whatever order the body
+    /// names them in.
+    #[test]
+    fn metavariables_bind_through_nested_repetitions() {
+        let def = "macro_rules! t { ($($k:ident : [$($v:tt),*] $(= $d:literal)?);+ => $last:ident) => { $last $({ $($v $k)* $(or $d)? })+ $crate::end } }\n";
+        assert_eq!(expanded(&format!("{def}t!(a: [1, (2 3)] = 4; b: []; c: [5] => z)"), "t").unwrap(),
+            "z { 1 a ( 2 3 ) a or 4 } { } { 5 c } __relax_crate_c :: end");
+    }
+
+    /// Arms share no slots: a name means what the matching arm declares, a failed arm leaves
+    /// nothing behind, and an undeclared `$name` stays as written.
+    #[test]
+    fn metavariables_belong_to_the_arm_that_matched() {
+        let def = "macro_rules! t { ($a:ident, $b:ident) => { two $b $a }; ($b:ident; $($a:tt)*) => { many $($a $b)* $c }; ($b:tt) => { one $b } }\n";
+        for (call, want) in [("x, y", "two y x"), ("x; 1 2", "many 1 x 2 x $ c"), ("7", "one 7")] {
+            assert_eq!(expanded(&format!("{def}t!({call})"), "t").unwrap(), want);
+        }
+    }
+
+    /// rustc rejects a name bound twice in one matcher where the macro is defined (`check_rules`);
+    /// an expansion that runs all the same takes the later binding.
+    #[test]
+    fn a_name_bound_twice_is_the_later_binding() {
+        let src = "macro_rules! t { ($a:ident $a:ident) => { $a } }\nt!(x y)";
+        assert_eq!(expanded(src, "t").unwrap(), "y");
+    }
+
+    #[test]
+    fn misused_repetitions_name_the_fault() {
+        let e = |body: &str| expanded(&format!("macro_rules! t {{ ($o:ident $($a:ident)*) => {{ {body} }} }}\nt!(o x y)"), "t").unwrap_err();
+        assert_eq!(e("$a"), "`$a` is still repeating here -- use it inside `$( .. )*`");
+        assert_eq!(e("$($o)*"), "repetition without a repeating macro variable");
+    }
+
+    /// Token text has no 16-bit limit: a literal over 64 KiB is whole in the body, in the matcher
+    /// (it differs from the call's only in its last byte) and as a fragment.
+    #[test]
+    fn long_literals_are_not_truncated() {
+        let long = |end: char| format!("\"{}{end}\"", "x".repeat(70_000));
+        let (a, b) = (long('a'), long('b'));
+        let def = format!("macro_rules! t {{ ({a}) => {{ first }}; ({b}) => {{ {a} }}; ($l:literal $n:ident) => {{ $n $l }} }}\n");
+        assert!(expanded(&format!("{def}t!({b})"), "t").unwrap() == a);
+        assert!(expanded(&format!("{def}t!({b} n)"), "t").unwrap() == format!("n {b}"));
+    }
+}
+
+#[cfg(test)]
+mod rule_set_tests {
+    use super::*;
+    use crate::crate_image::{decode, encode};
+
+    /// `macro_rules! m` with these rules, written at `at` of its file.
+    fn def(rules: &str, at: u32) -> MacroDef {
+        let mut toks = Vec::new();
+        crate::lexer::lex(rules.as_bytes(), 2021, &mut toks).unwrap_or_else(|e| panic!("{}", e.msg));
+        toks.retain(|t| t.kind != T::Eof);
+        for t in &mut toks { t.lo += at; t.hi += at; }
+        parse_def("m", "c", 2021, &definition_tokens(&toks, |lo, hi| &rules.as_bytes()[(lo - at) as usize..(hi - at) as usize])).unwrap()
+    }
+
+    const RULES: &str = "/// d\n(@a $x:expr_2021 $(, $k:ident = [$($v:tt)*])+ $(;)?) => { $crate::f!($x); g!(h) $($k { $($v)|* })+ $y }; ($t:ty) => ($t)";
+
+    /// Arena offsets say nothing about a definition: only its tokens and structure do.
+    #[test]
+    fn rules_compare_and_hash_by_content() {
+        let a = def(&RULES[6..], 0);
+        // an image holds no `$`, no fragment specifier and no input list: other offsets, same rules
+        let restored: MacroDef = decode(&encode(&a)).unwrap();
+        assert!(a.rules.toks.len() > restored.rules.toks.len());
+        assert!(a.rules == restored.rules && same_expansion(&a, &restored) && expansion_hash(&a) == expansion_hash(&restored));
+        // elsewhere in the file: the same expansion, but another hygiene origin
+        let moved = def(&RULES[6..], 100);
+        assert!(same_expansion(&a, &moved) && expansion_hash(&a) == expansion_hash(&moved));
+        assert!(a.rules != moved.rules && encode(&a.rules) != encode(&moved.rules));
+        // the same offsets and structure with one other text, in a body, a matcher, a name
+        for (from, to) in [("g!", "q!"), ("@a", "@b"), ("$y", "$z"), ("$t:ty) => ($t", "$u:ty) => ($u"), ("$(;)?", "$(,)?"), (")|*", ")&*")] {
+            let b = def(&RULES[6..].replace(from, to), 0);
+            assert_eq!(a.rules.toks.len(), b.rules.toks.len());
+            assert!(a.rules != b.rules && !same_expansion(&a, &b) && expansion_hash(&a) != expansion_hash(&b), "{from} -> {to}");
+            assert!(encode(&a.rules) != encode(&b.rules), "{from} -> {to}");
+        }
+    }
+
+    /// The prescan's definition is found again by its input tokens, not by their offsets.
+    #[test]
+    fn input_tokens_identify_a_definition() {
+        let tokens = |d: &MacroDef| {
+            let mut out = RuleTokens::default();
+            out.add_text("elsewhere");
+            for t in d.input_tokens().unwrap() { out.push(t.kind, d.rules.text(t.text), t.pos); }
+            out
+        };
+        let mut a = def(RULES, 0);
+        assert!(a.has_input(&tokens(&a), false) && !a.has_input(&tokens(&a), true));
+        assert!(!a.has_input(&tokens(&def(&RULES.replace("g!", "q!"), 0)), false));
+        let written = tokens(&a);
+        local_inner_macros(&mut a);
+        assert!(a.has_input(&written, true), "the `$crate::` it adds is no input");
+    }
+
+    #[test]
+    fn local_inner_macros_qualifies_only_plain_calls() {
+        let mut a = def("($($a:ident)*) => { f!($(g!($a))*); x::h!(); $crate::i!(); macro_rules! n {} $a!() }", 0);
+        local_inner_macros(&mut a);
+        let want = def("($($a:ident)*) => { $crate::f!($($crate::g!($a))*); x::h!(); $crate::i!(); macro_rules! n {} $a!() }", 0);
+        assert!(same_expansion(&a, &want));
+        let restored: MacroDef = decode(&encode(&a)).unwrap();
+        assert!(a.rules == restored.rules);
     }
 }
 

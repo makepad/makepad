@@ -125,13 +125,6 @@ impl Program {
         (b.non_glob.is_some() && self.vis_visible(b.non_glob_vis, from)) || (b.glob.is_some() && self.vis_visible(b.glob_vis, from))
     }
 
-    /// Whether `name` is found in module `m` only through glob imports that bring different
-    /// items (rustc_resolve: a glob binding that conflicts with another glob's is ambiguous
-    /// when used; E0659). `from`: the module the name is used from.
-    pub fn glob_ambiguous(&self, m: u32, name: Sym, ns_type: bool, from: u32, skip_direct: bool) -> bool {
-        self.glob_ambiguity(m, name, ns_type, from, skip_direct) != 0
-    }
-
     /// 0: not ambiguous; 1: two globs of `m` bring different items; 2: only inherited through a
     /// glob whose module is itself ambiguous for `name`. In a checked module, what rustc's import
     /// resolution has a use of the name find, a name the module binds itself included (a single

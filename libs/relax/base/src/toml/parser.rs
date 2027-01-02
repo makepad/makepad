@@ -46,12 +46,6 @@ pub enum Toml {
 }
 
 impl Toml {
-    pub fn into_str(self) -> Option<String> {
-        match self {
-            Self::Str(v, _) => Some(v),
-            _ => None,
-        }
-    }
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(v, _) => Some(v.as_str()),

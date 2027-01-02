@@ -26,8 +26,12 @@ fn borrower(fx: &Fx, ty: crate::types::TyId, stmts: Vec<Statement>) -> Body {
     body(fx.def("nf"), K::Fn, fx.ref_ty(false, ty), &[], &[ty], vec![block(stmts, TerminatorKind::Return)])
 }
 
-fn is_promoted_const(stmt: &Statement, index: u32) -> bool {
-    matches!(&stmt.kind, StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) if matches!(c.const_, Const::Unevaluated { promoted: Some(p), .. } if p.0 == index))
+fn assigned<'a>(b: &'a Body, stmt: &'a Statement) -> Option<(&'a Place, &'a Rvalue)> {
+    stmt.kind.as_assign(&b.arena)
+}
+
+fn is_promoted_const(b: &Body, stmt: &Statement, index: u32) -> bool {
+    matches!(assigned(b, stmt), Some((_, Rvalue::Use(Operand::Constant(c)))) if matches!(b.arena[*c].const_, Const::Unevaluated { promoted: Some(p), .. } if p.0 == index))
 }
 
 #[test]
@@ -48,13 +52,13 @@ fn a_borrow_of_a_constant_is_promoted() {
     assert_eq!(p.phase, MirPhase::Analysis(AnalysisPhase::Initial));
     assert_eq!(p.local_decls.ty_at(0), fx.ref_ty(false, u8));
     assert_eq!(p.basic_blocks.len(), 1);
-    assert!(matches!(&p.basic_blocks[0].statements[0].kind, StatementKind::Assign(dest, Rvalue::Use(Operand::Constant(_))) if dest.local.0 == 1));
-    assert!(matches!(&p.basic_blocks[0].statements[1].kind, StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local.0 == 0 && place.local.0 == 1));
+    assert!(matches!(assigned(p, &p.basic_blocks[0].statements[0]), Some((dest, Rvalue::Use(Operand::Constant(_)))) if dest.local.0 == 1));
+    assert!(matches!(assigned(p, &p.basic_blocks[0].statements[1]), Some((dest, Rvalue::Ref(_, BorrowKind::Shared, place))) if dest.local.0 == 0 && place.local.0 == 1));
     // the parent reads the promoted through a fresh temporary; the temp's definition and storage are gone
     let stmts = &b.basic_blocks[0].statements;
     assert_eq!(stmts.len(), 2, "{stmts:?}");
-    assert!(is_promoted_const(&stmts[0], 0));
-    assert!(matches!(&stmts[1].kind, StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local.0 == 0 && place.local.0 == 2 && b.projs.elems(place.proj) == [PlaceElem::Deref]));
+    assert!(is_promoted_const(&b, &stmts[0], 0));
+    assert!(matches!(assigned(&b, &stmts[1]), Some((dest, Rvalue::Ref(_, BorrowKind::Shared, place))) if dest.local.0 == 0 && place.local.0 == 2 && b.arena.projs.elems(place.proj) == [PlaceElem::Deref]));
     assert_eq!(b.local_decls.ty_at(2), fx.ref_ty(false, u8));
 }
 
@@ -98,7 +102,7 @@ fn only_empty_arrays_are_promoted_mutably() {
         let elems = (0..n).map(|_| int(u8, 0)).collect();
         body(fx.def("nf"), K::Fn, fx.ref_ty(true, arr), &[], &[arr], vec![block(
             vec![
-                assign(local(1), Rvalue::Aggregate(Box::new(AggregateKind::Array(u8)), elems)),
+                assign(local(1), aggregate(AggregateKind::Array(u8), elems)),
                 assign(local(0), borrow(BorrowKind::Mut { kind: MutBorrowKind::Default }, local(1))),
             ],
             TerminatorKind::Return,
@@ -117,7 +121,7 @@ fn division_by_zero_and_overflow_are_not_promoted() {
     let i8 = fx.tcx.tys.prim(crate::program::Prim::I8);
     let div = |fx: &Fx, ty, lhs: u128, rhs: u128| {
         body(fx.def("nf"), K::Fn, fx.ref_ty(false, ty), &[], &[ty], vec![block(
-            vec![assign(local(1), Rvalue::BinaryOp(BinOp::Div, Box::new((int(ty, lhs), int(ty, rhs))))), assign(local(0), borrow(BorrowKind::Shared, local(1)))],
+            vec![assign(local(1), Rvalue::BinaryOp(BinOp::Div, (int(ty, lhs), int(ty, rhs)))), assign(local(0), borrow(BorrowKind::Shared, local(1)))],
             TerminatorKind::Return,
         )])
     };
@@ -166,7 +170,7 @@ fn a_temp_used_twice_stays_in_the_parent() {
     let promoted = promote(&fx, &mut b);
     assert_eq!(promoted.len(), 2);
     // the definition stays (it has two uses); both borrows are replaced
-    let assigns_one = b.basic_blocks[0].statements.iter().any(|s| matches!(&s.kind, StatementKind::Assign(p, Rvalue::Use(Operand::Constant(c))) if p.local.0 == 1 && matches!(c.const_, Const::Val(..))));
+    let assigns_one = b.basic_blocks[0].statements.iter().any(|s| matches!(assigned(&b, s), Some((p, Rvalue::Use(Operand::Constant(c)))) if p.local.0 == 1 && matches!(b.arena[*c].const_, Const::Val(..))));
     assert!(assigns_one, "{:?}", b.basic_blocks[0].statements);
 }
 
@@ -179,7 +183,7 @@ fn call_body(fx: &Fx, owner: &str, kind: K, callee: &str, safe_block: bool) -> B
     if !safe_block {
         // reached only through a branch: not guaranteed to execute
         blocks = vec![
-            block(vec![], TerminatorKind::SwitchInt { discr: int(u8, 1), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(2)], otherwise: BasicBlock(1) } }),
+            block(vec![], switch_to(int(u8, 1), vec![0], vec![BasicBlock(2)], BasicBlock(1))),
             block(vec![], call(zst(fx.fn_ty(callee)), vec![], local(1), 3)),
             block(vec![assign(local(0), Rvalue::Use(zst(fx.ref_ty(false, u8))))], TerminatorKind::Return),
             block(vec![assign(local(0), borrow(BorrowKind::Shared, local(1)))], TerminatorKind::Return),
@@ -218,14 +222,14 @@ fn promoted_constants_name_their_own_allocations() {
     )]);
     b.allocs.insert(Allocation { bytes: vec![1], align: 1, init_mask: vec![true], deallocated: false, provenance: vec![], provenance_fragments: vec![], mutability: Mutability::Not });
     let second = b.allocs.insert(Allocation { bytes: vec![2, 3], align: 1, init_mask: vec![true, true], deallocated: false, provenance: vec![], provenance_fragments: vec![], mutability: Mutability::Not });
-    if let StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) = &mut b.basic_blocks[0].statements[0].kind {
-        c.const_ = Const::Val(ConstValue::Slice { alloc: second, meta: 2 }, str_ref);
+    if let Some((_, &Rvalue::Use(Operand::Constant(c)))) = b.basic_blocks[0].statements[0].kind.as_assign(&b.arena) {
+        b.arena[c].const_ = Const::Val(ConstValue::Slice { alloc: second, meta: 2 }, str_ref);
     }
     let promoted = promote(&fx, &mut b);
     assert_eq!(promoted.len(), 1);
     let p = &promoted[0];
     assert_eq!(p.allocs.entries.len(), 1, "only the allocation the constant names is copied");
-    assert!(matches!(&p.basic_blocks[0].statements[0].kind, StatementKind::Assign(_, Rvalue::Use(Operand::Constant(c))) if matches!(c.const_, Const::Val(ConstValue::Slice { alloc: AllocId(0), .. }, _))));
+    assert!(matches!(assigned(p, &p.basic_blocks[0].statements[0]), Some((_, Rvalue::Use(Operand::Constant(c)))) if matches!(p.arena[*c].const_, Const::Val(ConstValue::Slice { alloc: AllocId(0), .. }, _))));
     assert_eq!(p.allocs.get(AllocId(0)).unwrap().bytes, vec![2, 3]);
 }
 
@@ -281,7 +285,7 @@ fn promote_consts_remaps_proj_ids_across_source_and_promoted() {
     let u8 = fx.u8();
     let pair = fx.tcx.tys.intern(TyKind::Tuple(fx.tcx.tys.mk_list(&[u8, u8])));
     let r = fx.ref_ty(false, u8);
-    let tuple = |a, b| Rvalue::Aggregate(Box::new(AggregateKind::Tuple), vec![int(u8, a), int(u8, b)]);
+    let tuple = |a, b| aggregate(AggregateKind::Tuple, vec![int(u8, a), int(u8, b)]);
     // `.1` is interned first, so the parent's id for `.0` is not the promoted body's (its first)
     let second = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(1), u8)]);
     let first = crate::mir::place_table::fixture::place(Local(2), &[PlaceElem::Field(FieldIdx(0), u8)]);
@@ -296,23 +300,23 @@ fn promote_consts_remaps_proj_ids_across_source_and_promoted() {
     let promoted = promote(&fx, &mut b);
     assert_eq!(promoted.len(), 2, "{:?}", b.basic_blocks[0].statements);
     // the parent borrows through the promoted reference: `&(*_t).1`, `_t: &(u8, u8)`
-    let parent = b.basic_blocks[0].statements.iter().find_map(|s| match &s.kind {
-        StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local == Local(0) => Some(*place),
+    let parent = b.basic_blocks[0].statements.iter().find_map(|s| match assigned(&b, s) {
+        Some((dest, Rvalue::Ref(_, BorrowKind::Shared, place))) if dest.local == Local(0) => Some(*place),
         _ => None,
     }).expect("the parent's borrow");
-    assert_eq!(b.projs.elems(parent.proj), [PlaceElem::Deref, PlaceElem::Field(FieldIdx(1), u8)]);
+    assert_eq!(b.arena.projs.elems(parent.proj), [PlaceElem::Deref, PlaceElem::Field(FieldIdx(1), u8)]);
     assert_eq!(b.local_decls.ty(parent.local), fx.ref_ty(false, pair));
     // the promoted `_3 = _2.0` resolves in the promoted body's own table
-    let copied: Vec<(usize, Place)> = promoted.iter().enumerate().flat_map(|(i, p)| p.basic_blocks[0].statements.iter().filter_map(move |s| match &s.kind {
-        StatementKind::Assign(_, Rvalue::Use(Operand::Copy(place))) if !place.proj.is_empty() => Some((i, *place)),
+    let copied: Vec<(usize, Place)> = promoted.iter().enumerate().flat_map(|(i, p)| p.basic_blocks[0].statements.iter().filter_map(move |s| match assigned(p, s) {
+        Some((_, Rvalue::Use(Operand::Copy(place)))) if !place.proj.is_empty() => Some((i, *place)),
         _ => None,
     })).collect();
     let [(i, inner)] = copied[..] else { panic!("one projected copy among the promoted bodies: {copied:?}") };
     let p = &promoted[i];
-    assert_eq!(p.projs.elems(inner.proj), [PlaceElem::Field(FieldIdx(0), u8)]);
-    assert_eq!(p.projs.num_projections(), 1, "a promoted body interns only its own places");
+    assert_eq!(p.arena.projs.elems(inner.proj), [PlaceElem::Field(FieldIdx(0), u8)]);
+    assert_eq!(p.arena.projs.num_projections(), 1, "a promoted body interns only its own places");
     assert_ne!(inner.proj, first.proj, "the same projection has another id in the parent's table");
-    assert_eq!(b.projs.elems(first.proj), p.projs.elems(inner.proj));
+    assert_eq!(b.arena.projs.elems(first.proj), p.arena.projs.elems(inner.proj));
     for body in std::iter::once(&b).chain(&promoted) {
         let errors = crate::mir::validate::validate(body, &fx.tcx);
         assert!(errors.is_empty(), "{errors:?}\n{}", crate::mir::pretty::print_body(&fx.prog, &fx.tcx, "promote", body));

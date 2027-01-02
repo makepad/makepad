@@ -73,7 +73,7 @@ fn build(p: Place, np: bool, na: bool, w: bool, vector: bool) -> Code {
     };
     let mut f = Func::new("fma_nan".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let (a, b, c, d) = (f.vreg(cls), f.vreg(cls), f.vreg(cls), f.vreg(cls));
     let load = |v: VReg, k: i32| if vector { Inst::VLoad(v, ps, k * sz) } else { Inst::Load(mem, v, ps, k * sz) };
@@ -103,9 +103,8 @@ fn build(p: Place, np: bool, na: bool, w: bool, vector: bool) -> Code {
     for &(v, k) in live {
         insts.push(store(v, k));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     compile(&f)
 }
 
@@ -259,7 +258,7 @@ fn vector_fma_nans_whatever_the_placement() {
 fn build_splat(np: bool, na: bool) -> Code {
     let mut f = Func::new("fma_nan_splat".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let s = f.vreg(Cls::F32);
     let (x, a, c, d0, d1) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
@@ -273,9 +272,8 @@ fn build_splat(np: bool, na: bool) -> Code {
         Inst::VStore(pd, 0, d0),
         Inst::VStore(pd, 16, d1),
     ];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     compile(&f)
 }
 

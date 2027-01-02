@@ -5,6 +5,7 @@ use crate::fxhash::{HashMap, HashSet};
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
 use crate::types::TyId;
+use crate::CachePadded;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -41,7 +42,7 @@ type ItemKey = (usize, DefId, u64);
 // workers recording verdicts do not wait on one another; a stripe is locked after QUEUE (never
 // before it), and at most one stripe at a time.
 const VERDICT_SHARDS: usize = 16;
-static VERDICTS: LazyLock<[Mutex<HashMap<DefId, Instances>>; VERDICT_SHARDS]> = LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::default())));
+static VERDICTS: LazyLock<[CachePadded<Mutex<HashMap<DefId, Instances>>>; VERDICT_SHARDS]> = LazyLock::new(|| std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::default()))));
 /// The verdict stripe of `def`'s owner.
 fn verdicts_of(def: DefId) -> MutexGuard<'static, HashMap<DefId, Instances>> {
     VERDICTS[(def.0 as usize) & (VERDICT_SHARDS - 1)].lock().unwrap_or_else(|e| e.into_inner())
@@ -1391,6 +1392,9 @@ impl Drop for RunCheck {
 /// The caller holds the program (`prog`, `tcx` are the running unit's), so no front lock is taken.
 pub fn check_before_run(prog: &Program, tcx: &Tcx, src: &Arc<dyn FrontSource>, def: DefId, epoch: u64, cache_key: Option<u128>, cached: Option<StoredVerdict>) -> Vec<GandalfEvent> {
     let identity = src.identity();
+    // A verdict recorded under this very key stands whatever the queue holds (a later epoch drops it
+    // with its owner's stripe locked), and an accepted body asks nothing more of the queue.
+    if let Some(FnVerdict::Clean | FnVerdict::Unchecked(_)) = verdicts_of(def).get(&def).and_then(|i| i.get(&(identity, def, epoch))) { return Vec::new(); }
     let check = {
         let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = guard.get_or_insert_with(Queue::default);
@@ -1538,7 +1542,7 @@ fn grew(b: &super::field_views::Summary, a: &super::field_views::Summary) -> boo
     match (b, a) {
         (Summary::Whole, _) => false,
         (Summary::Parts(_), Summary::Whole) => true,
-        (Summary::Parts(bv), Summary::Parts(av)) => av.iter().any(|(p, m)| !bv.iter().any(|(q, qm)| q.len() <= p.len() && p[..q.len()] == q[..] && (*qm || !*m))),
+        (Summary::Parts(bv), Summary::Parts(av)) => av.iter().any(|(p, m)| !bv.iter().any(|(q, qm)| p.starts_with(q) && (qm || !m))),
     }
 }
 
@@ -1549,6 +1553,13 @@ mod lazy_tests;
 #[cfg(test)]
 mod verdict_key_tests {
     use super::*;
+
+    #[test]
+    fn verdict_stripes_share_no_cache_line() {
+        let line = std::mem::align_of::<CachePadded<u8>>();
+        let at: Vec<usize> = VERDICTS.iter().map(|s| std::ptr::from_ref(&**s) as usize).collect();
+        assert!(at.iter().all(|a| a % line == 0) && at.windows(2).all(|w| w[1] - w[0] >= line), "{at:x?}");
+    }
 
     /// The run monitor's lock-free view of the queued verdict keys: the pending count follows
     /// pushes and takes, the generation only grows (a take leaves it), and a run's end resets both.
@@ -1587,7 +1598,7 @@ pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&WITHHELD, AtomicU64::new(0));
     reset(&SUBS, Mutex::new(Vec::new()));
-    reset(&VERDICTS, LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::default()))));
+    reset(&VERDICTS, LazyLock::new(|| std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::default())))));
     reset(&UNKEYED, LazyLock::new(|| Mutex::new(HashSet::default())));
     reset(&DISJOINT, LazyLock::new(|| Mutex::new(HashMap::default())));
     reset(&RECORDED_OWNERS, Mutex::new(None));

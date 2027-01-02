@@ -34,8 +34,7 @@ enum Before {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// `fn(q: *mut u64, n: u64, v: u64) -> u64` with a 16-byte slot `s`:
@@ -43,8 +42,8 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(body: Body, before: Before, off: i32) -> Func {
     let mut f = Func::new("licm_slot".into(), 0);
     let (q, n, v) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![q, n, v];
-    f.rets = vec![Cls::I];
+    f.set_params([q, n, v]);
+    f.set_rets([Cls::I]);
     let sl = f.slot(16, 8);
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let (s, i, acc, c, x, one) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -53,7 +52,10 @@ fn build(body: Body, before: Before, off: i32) -> Func {
     match before {
         Before::Nothing => {}
         Before::Stored => push(&mut f, b[0], Inst::Store(Mem::Int(8, false), q, 0, s)),
-        Before::Call => push(&mut f, b[0], Inst::Call(Callee::Fn(7), vec![s], vec![])),
+        Before::Call => {
+            let call = f.ops.call(Callee::Fn(7), [s], []);
+            push(&mut f, b[0], call);
+        }
     }
     push(&mut f, b[0], Inst::Iconst(i, 0));
     push(&mut f, b[0], Inst::Iconst(acc, 0));
@@ -63,27 +65,33 @@ fn build(body: Body, before: Before, off: i32) -> Func {
     push(&mut f, b[2], Inst::Load(Mem::Int(8, false), x, s, off));
     match body {
         Body::OtherStore => push(&mut f, b[2], Inst::Store(Mem::Int(8, false), q, 0, i)),
-        Body::CallWithoutSlot => push(&mut f, b[2], Inst::Call(Callee::Fn(0), vec![q], vec![])),
+        Body::CallWithoutSlot => {
+            let call = f.ops.call(Callee::Fn(0), [q], []);
+            push(&mut f, b[2], call);
+        }
         Body::SlotStore => push(&mut f, b[2], Inst::Store(Mem::Int(8, false), s, 0, i)),
         Body::DerivedStore => {
             let d = f.vreg(Cls::I);
             push(&mut f, b[2], Inst::IBinI(IOp::Add, U64, d, s, 8));
             push(&mut f, b[2], Inst::Store(Mem::Int(8, false), d, 0, i));
         }
-        Body::CallWithSlot => push(&mut f, b[2], Inst::Call(Callee::Fn(0), vec![s], vec![])),
+        Body::CallWithSlot => {
+            let call = f.ops.call(Callee::Fn(0), [s], []);
+            push(&mut f, b[2], call);
+        }
     }
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, acc, acc, x));
     push(&mut f, b[2], Inst::Iconst(one, 1));
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, i, i, one));
     f.blocks[b[2] as usize].term = Term::Jump(b[1]);
-    f.blocks[b[3] as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b[3] as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     f
 }
 
 /// LICM, then the block holding the load.
 fn run(f: &mut Func, options: &relax_session::Options) -> usize {
-    let x = f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| if let Inst::Load(_, d, ..) = i { Some(*d) } else { None }).unwrap();
+    let x = f.blocks.iter().flat_map(|b| b.insts).find_map(|i| if let Inst::Load(_, d, ..) = i { Some(*d) } else { None }).unwrap();
     passes::licm(options, f);
     f.verify().unwrap();
     f.blocks.iter().position(|b| b.insts.iter().any(|i| matches!(i, Inst::Load(_, d, ..) if *d == x))).expect("load vanished")
@@ -118,7 +126,7 @@ fn slot_load_stays_when_the_slot_address_is_stored() {
 fn slot_load_is_hoisted_past_a_call_before_the_loop_only_when_it_keeps_nothing() {
     for (kept_by_callee, hoisted) in [(false, true), (true, false)] {
         let mut f = build(Body::OtherStore, Before::Call, 8);
-        passes::set_sroa_nocapture(Some(Box::new(move |c: &Callee, k: usize| matches!(c, Callee::Fn(7)) && k == 0 && !kept_by_callee)));
+        passes::set_sroa_nocapture(Some(Box::new(move |c: Callee, k: usize| matches!(c, Callee::Fn(7)) && k == 0 && !kept_by_callee)));
         let b = run(&mut f, &relax_session::Options::default());
         passes::set_sroa_nocapture(None);
         assert_eq!(b == 0, hoisted, "kept_by_callee {kept_by_callee}: load in b{b}");
@@ -130,7 +138,7 @@ fn slot_load_is_hoisted_past_a_call_before_the_loop_only_when_it_keeps_nothing()
     // no copy; one that may return the pointer hands it back
     for (returned, hoisted) in [(false, true), (true, false)] {
         let mut f = build(Body::OtherStore, Before::Call, 8);
-        f.nocapture = vec![(Callee::Fn(7), 0, returned, None)];
+        f.aux_mut().nocapture = vec![(Callee::Fn(7), 0, returned, None)];
         let b = run(&mut f, &relax_session::Options::default());
         assert_eq!(b == 0, hoisted, "returned {returned}: load in b{b}");
     }

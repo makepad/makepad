@@ -100,7 +100,7 @@ pub(super) fn collect_fake_borrows(
         // Fake borrows are only used when there is a guard.
         return Ok(Vec::new());
     }
-    let mut collector = FakeBorrowCollector { projs: &cx.projs, scrutinee_base, fake_borrows: OrderedMap::new() };
+    let mut collector = FakeBorrowCollector { projs: &cx.cfg.arena.projs, scrutinee_base, fake_borrows: OrderedMap::new() };
     for candidate in candidates.iter() {
         collector.visit_candidate(candidate);
     }

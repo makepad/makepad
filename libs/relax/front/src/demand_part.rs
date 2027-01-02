@@ -207,8 +207,8 @@ impl DemandPart {
         images.store_name().to_owned().put(&mut w);
         let header_len = u32::try_from(w.len()).ok()?;
         w[..4].copy_from_slice(&header_len.to_le_bytes());
-        let mut sizes = BTreeMap::<&str, (usize, usize)>::new();
-        sizes.insert("header", (w.len(), w.len()));
+        let mut sizes = BTreeMap::<&str, usize>::new();
+        sizes.insert("header", w.len());
         let start = w.len();
         self.scans.len().put(&mut w);
         for (path, module, hash, scan, parameters, positions) in &self.scans {
@@ -223,7 +223,7 @@ impl DemandPart {
             }
             parameters.put(&mut w); positions.put(&mut w);
         }
-        sizes.insert("scans", (w.len() - start, w.len() - start));
+        sizes.insert("scans", w.len() - start);
         let mut prefix = w;
         let mut w = Vec::new();
         let mut strings = Strings::default();
@@ -232,7 +232,7 @@ impl DemandPart {
             ($field:ident) => {{
                 let start = w.len();
                 self.$field.pack(&mut w, &mut strings);
-                sizes.insert(stringify!($field), (if profile { self.$field.plain_size() } else { 0 }, w.len() - start));
+                sizes.insert(stringify!($field), w.len() - start);
             }};
         }
         packed!(aliases);
@@ -241,15 +241,15 @@ impl DemandPart {
         // the same bytes as Vec<u8>::put (length, then the bytes), in one copy
         self.namespace.len().put(&mut w);
         w.extend_from_slice(&self.namespace);
-        sizes.insert("namespace_data", (4 + if profile { demand::namespace_legacy_size(&self.namespace)? } else { self.namespace.len() }, w.len() - start));
+        sizes.insert("namespace_data", w.len() - start);
         let start = w.len();
         self.namespace_id.put(&mut w);
         self.surface_id.put(&mut w);
         self.input_id.put(&mut w);
-        sizes.insert("identities", (w.len() - start, w.len() - start));
+        sizes.insert("identities", w.len() - start);
         let start = w.len();
         self.macros.put_referenced(&mut w, images, &mut strings, &mut macro_records)?;
-        sizes.insert("macros", (if profile { self.macros.referenced_size() } else { 0 }, w.len() - start));
+        sizes.insert("macros", w.len() - start);
         packed!(files);
         packed!(unindexed);
         packed!(items);
@@ -260,30 +260,26 @@ impl DemandPart {
         packed!(roots);
         let start = w.len();
         self.closure_delta.put(&mut w);
-        let old_delta = if profile { 1 + self.closure_delta.as_ref().map_or(0, |delta| delta.legacy_size()) } else { 0 };
-        sizes.insert("closure_delta", (old_delta, w.len() - start));
+        sizes.insert("closure_delta", w.len() - start);
         packed!(reached);
         packed!(counts);
         let before = prefix.len();
         strings.write_header(&mut prefix);
-        sizes.insert("strings", (0, prefix.len() - before));
+        sizes.insert("strings", prefix.len() - before);
         prefix.extend_from_slice(&w);
         drop(w);
         let w = prefix;
         if profile {
-            for (old, label, version) in [(true, "rust-demand-part-bytes-before", 5), (false, "rust-demand-part-bytes", PART_VERSION)] {
-                let size = |key: &str| { let pair = sizes[key]; if old { pair.0 } else { pair.1 } };
-                let sum = |keys: &[&str]| keys.iter().map(|key| size(key)).sum::<usize>();
-                let items = sum(&["items", "eager", "outlined", "failures"]);
-                let namespace = sum(&["aliases", "dependencies", "namespace_data", "identities"]);
-                let other = sum(&["header", "macros", "files", "unindexed", "roots", "closure_delta", "reached", "counts", "strings"]);
-                let total = size("scans") + items + namespace + size("boundary") + other;
-                let fields = sizes.iter().filter(|(key, _)| !matches!(**key, "scans" | "items"))
-                    .map(|(key, _)| format!(" {key}={}", size(key))).collect::<String>();
-                eprintln!("{label}: crate={name} version={version} scans={} scans_src=0 scans_toks=0 items={items} namespace={namespace} contributions={} other={other} total={total} items_data={}{}",
-                    size("scans"), size("boundary"), size("items"), fields);
-                debug_assert!(old || total == w.len());
-            }
+            let sum = |keys: &[&str]| keys.iter().map(|key| sizes[key]).sum::<usize>();
+            let items = sum(&["items", "eager", "outlined", "failures"]);
+            let namespace = sum(&["aliases", "dependencies", "namespace_data", "identities"]);
+            let other = sum(&["header", "macros", "files", "unindexed", "roots", "closure_delta", "reached", "counts", "strings"]);
+            let total = sizes["scans"] + items + namespace + sizes["boundary"] + other;
+            let fields = sizes.iter().filter(|(key, _)| !matches!(**key, "scans" | "items"))
+                .map(|(key, size)| format!(" {key}={size}")).collect::<String>();
+            eprintln!("rust-demand-part-bytes: crate={name} version={PART_VERSION} scans={} scans_src=0 scans_toks=0 items={items} namespace={namespace} contributions={} other={other} total={total} items_data={}{}",
+                sizes["scans"], sizes["boundary"], sizes["items"], fields);
+            debug_assert!(total == w.len());
         }
         Some((crate::crate_image::file_hash(PART_DOMAIN, &w), w))
     }
@@ -385,10 +381,6 @@ impl MacroPart {
     pub(super) fn definitions(&self) -> &[Arc<crate::macros::MacroDef>] { &self.definitions }
     /// The crate's expansion-made imports ((module, binding) -> import paths and visibilities), as its outline found them.
     pub(super) fn expansions(&self) -> &Arc<HashMap<(String, String), Vec<crate::macros::ExpUse>>> { &self.expansions }
-    fn referenced_size(&self) -> usize {
-        4 + self.definitions.len() * 16 + self.aliases.plain_size() + self.uses.plain_size()
-            + self.modules.plain_size() + self.expansions.plain_size() + 1
-    }
     fn put_referenced(&self, w: &mut Vec<u8>, images: &mut dyn DemandWriter,
         strings: &mut Strings, records: &mut HashMap<Vec<u8>, usize>) -> Option<()> {
         let mut bytes = Vec::new();
@@ -596,9 +588,7 @@ impl DemandImage {
             // The closure delta covers this graph, including other edited crates: the plan's
             // namespaces over themselves, none (a local selection keeps its stored one, above).
             // An equivalent local edit leaves this row untouched too.
-            let value = demand::NamespaceDelta::default();
-            let legacy = if profile { value.legacy_size(true) } else { 0 };
-            let delta = demand::ClosureDelta::new(&value, legacy);
+            let delta = demand::ClosureDelta::new(&demand::NamespaceDelta::default());
             if first.closure_delta.as_ref().is_none_or(|old| !old.same_image(&delta)) {
                 first.key = 0;
             }

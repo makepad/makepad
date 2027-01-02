@@ -15,6 +15,7 @@ pub struct Map<I, F> {
 }
 
 impl<I, F> Map<I, F> {
+    #[inline(always)]
     pub(crate) const fn new(iter: I, f: F) -> Map<I, F> {
         Map { iter, f }
     }
@@ -306,7 +307,7 @@ pub(crate) unsafe fn try_get_unchecked<I: Iterator>(it: &mut I, idx: usize) -> I
 }
 
 impl<A: Iterator, B: Iterator> Zip<A, B> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn new(a: A, b: B) -> Zip<A, B> {
         if zip_tra::<A, B>() {
             // TrustedRandomAccessNoCoerce::size, which is the lower size hint
@@ -342,7 +343,7 @@ impl<A: Iterator, B: Iterator> Zip<A, B> {
 impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<(A::Item, B::Item)> {
         if zip_tra::<A, B>() {
             if self.index < self.len {
@@ -615,6 +616,7 @@ pub struct Take<I> {
 }
 
 impl<I> Take<I> {
+    #[inline(always)]
     pub(crate) const fn new(iter: I, n: usize) -> Take<I> {
         Take { iter, n }
     }
@@ -622,6 +624,7 @@ impl<I> Take<I> {
 
 impl<I: Iterator> Iterator for Take<I> {
     type Item = I::Item;
+    #[inline(always)]
     fn next(&mut self) -> Option<I::Item> {
         if self.n != 0 {
             self.n -= 1;

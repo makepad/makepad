@@ -43,7 +43,7 @@ impl ProbeCtxt<'_, '_, '_> {
         self.ecx.opaque_accesses.should_bail()?;
         let outer = self.ecx;
         let mut nested = EvalCtxt { inspect: outer.inspect.take_and_enter_probe(), delegate: outer.delegate, solver: outer.solver, search_graph: outer.search_graph,
-            var_values: outer.var_values.clone(), var_kinds: outer.var_kinds,
+            var_values: outer.var_values, var_kinds: outer.var_kinds,
             max_input_universe: outer.max_input_universe,
             initial_opaque_types_storage_num_entries: outer.initial_opaque_types_storage_num_entries,
             current_goal_kind: outer.current_goal_kind, nested_goals, opaque_accesses: Default::default(), tainted: outer.tainted };
@@ -53,7 +53,7 @@ impl ProbeCtxt<'_, '_, '_> {
             result
         });
         outer.inspect = nested.inspect.finish_probe();
-        outer.opaque_accesses.update(nested.opaque_accesses)?;
+        outer.opaque_accesses.update(&outer.delegate.tcx.tys, nested.opaque_accesses)?;
         result
     }
 }

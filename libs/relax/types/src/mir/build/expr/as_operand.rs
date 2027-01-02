@@ -44,7 +44,7 @@ impl Builder<'_> {
         match category {
             Category::Constant if !needs_temporary || !self.root.cx.tcx.needs_drop(self.root.cx.prog, env, ty) => {
                 let constant = self.as_constant(expr_id)?;
-                Ok(block.and(Operand::Constant(Box::new(constant))))
+                Ok(block.and(self.cfg.arena.constant(constant)))
             }
             Category::Constant | Category::Place | Category::Rvalue(..) => {
                 let BlockAnd(b, operand) = self.as_temp(block, scope, expr_id, Mutability::Mut)?;

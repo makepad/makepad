@@ -14,24 +14,23 @@ const I64: IntTy = IntTy { bits: 64, signed: true };
 fn diamond(join: impl Fn(&mut Func, VReg, VReg, VReg) -> (Vec<Inst>, VReg)) -> Func {
     let mut f = Func::new("diamond".into(), 0);
     let (a, b, p) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b, p];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b, p]);
+    f.set_rets([Cls::I]);
     let (c, m) = (f.vreg(Cls::I), f.vreg(Cls::I));
     let (insts, jc) = join(&mut f, m, p, a);
     for _ in 0..6 {
         f.block();
     }
     let set = |f: &mut Func, k: usize, insts: Vec<Inst>, term: Term| {
-        f.blocks[k].pos = vec![0; insts.len()];
-        f.blocks[k].insts = insts;
+        f.blocks.at_mut(k).set_insts(insts, 0);
         f.blocks[k].term = term;
     };
     set(&mut f, 0, vec![Inst::ICmp(Cond::Lt, true, c, a, b)], Term::Branch(c, 1, 2));
     set(&mut f, 1, vec![Inst::Mov(m, a)], Term::Jump(3));
     set(&mut f, 2, vec![Inst::Mov(m, b)], Term::Jump(3));
     set(&mut f, 3, insts, Term::Branch(jc, 4, 5));
-    set(&mut f, 4, vec![], Term::Ret(vec![m]));
-    set(&mut f, 5, vec![], Term::Ret(vec![m]));
+    set(&mut f, 4, vec![], Term::Ret1(m));
+    set(&mut f, 5, vec![], Term::Ret1(m));
     f.verify().unwrap();
     f
 }
@@ -39,7 +38,7 @@ fn diamond(join: impl Fn(&mut Func, VReg, VReg, VReg) -> (Vec<Inst>, VReg)) -> F
 fn converted(mut f: Func) -> bool {
     let changed = passes::if_convert(&mut f, true, true);
     f.verify().unwrap();
-    let sel = f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Sel(..)));
+    let sel = f.blocks.insts(0).iter().any(|i| matches!(i, Inst::Sel(..)));
     assert_eq!(changed, sel && matches!(f.blocks[0].term, Term::Jump(3)), "a conversion leaves a select and a jump to the join");
     sel
 }

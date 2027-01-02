@@ -2,7 +2,7 @@
 //! bodies type-checked on several threads read and fill the same process-wide caches
 //! (rustc's sharded query caches, rustc_data_structures::sharded). Values are small and Clone.
 
-use crate::fxhash::{FxHasher, HashMap};
+use crate::fxhash::{FxHasher, HashMap, HashSet};
 use crate::CachePadded;
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
@@ -10,7 +10,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-const SHARDS: usize = 32;
+const SHARDS: usize = 64;
 
 pub struct ShardMap<K, V> {
     shards: Box<[CachePadded<RwLock<HashMap<K, V>>>]>,
@@ -476,6 +476,21 @@ impl<K: Hash + Eq, V: Clone> MemoMap<K, V> {
             while !ptr.is_null() {
                 let node = unsafe { &*ptr };
                 out.entry(node.key.clone()).or_insert_with(|| node.val.clone());
+                ptr = node.next;
+            }
+        }
+        out
+    }
+
+    /// The keys of the current table, as `snapshot` reads them.
+    pub fn keys(&self) -> HashSet<K> where K: Clone {
+        let mut out = HashSet::default();
+        let table = unsafe { &*self.table.load(std::sync::atomic::Ordering::Acquire) };
+        for bucket in table.used() {
+            let mut ptr = bucket.load(std::sync::atomic::Ordering::Acquire);
+            while !ptr.is_null() {
+                let node = unsafe { &*ptr };
+                out.insert(node.key.clone());
                 ptr = node.next;
             }
         }

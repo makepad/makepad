@@ -1,5 +1,5 @@
-//! Lock poisoning. Under Relax a panic never unwinds through a guard's Drop (R11), so
-//! locks are never poisoned there; the API and the rustc behaviour are kept.
+//! Lock poisoning, as rustc's std: a guard dropped by a panic that began while it was held
+//! poisons its lock.
 
 use core::error::Error;
 use core::fmt;
@@ -19,16 +19,18 @@ impl Flag {
     pub const fn new() -> Flag {
         Flag { failed: AtomicBool::new(false) }
     }
+    #[inline]
     pub fn guard(&self) -> LockResult<Guard> {
-        let ret = Guard { panicking: crate::thread::panicking() };
+        let ret = Guard { panicking: crate::sys::rt::unwinding() };
         if self.get() {
             Err(PoisonError::new(ret))
         } else {
             Ok(ret)
         }
     }
+    #[inline]
     pub fn done(&self, guard: &Guard) {
-        if !guard.panicking && crate::thread::panicking() {
+        if !guard.panicking && crate::sys::rt::unwinding() {
             self.failed.store(true, Relaxed);
         }
     }
@@ -40,6 +42,7 @@ impl Flag {
     }
 }
 
+#[inline(always)]
 pub fn map_result<T, U, F: FnOnce(T) -> U>(result: LockResult<T>, f: F) -> LockResult<U> {
     match result {
         Ok(t) => Ok(f(t)),

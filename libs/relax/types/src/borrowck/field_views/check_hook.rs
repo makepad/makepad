@@ -62,15 +62,15 @@ impl<'a> MirBorrowckCtxt<'a> {
         let l = &self.borrows[li];
         // a borrow of a value reached through derefs and fields (`*self`, `*cx`, `cx.vm`, a
         // local) is narrowed; element / variant places stay whole
-        if self.body.projs.elems(l.borrowed_place.proj).iter().any(|p| matches!(p, PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } | PlaceElem::Downcast(..))) {
+        if self.body.arena.projs.elems(l.borrowed_place.proj).iter().any(|p| matches!(p, PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. } | PlaceElem::Downcast(..))) {
             return None;
         }
         let closures = views.closure_summaries(self.tcx);
         let summ = match feed {
             Feed::Call(bi, ai) => {
-                let Some(Terminator { kind: TerminatorKind::Call { func, .. }, .. }) = &self.body.basic_blocks[bi].terminator else { return None };
+                let func = &self.body.basic_blocks[bi].terminator.as_ref()?.kind.as_call(&self.body.arena)?.func;
                 views.with_env(self.tcx, |env| {
-                    let (d, a) = callee_of(env, func)?;
+                    let (d, a) = callee_of(env, &self.body.arena, func)?;
                     summaries(env, d, &a, 0).get(ai).cloned()
                 })?
             }
@@ -79,9 +79,9 @@ impl<'a> MirBorrowckCtxt<'a> {
         match summ {
             crate::borrowck::field_views::Summary::Whole => None,
             crate::borrowck::field_views::Summary::Parts(v) => Some(
-                v.into_iter().map(|(sub, m)| {
-                    let mut q = self.body.projs.owned(l.borrowed_place);
-                    q.projection.extend(sub);
+                v.iter().map(|(sub, m)| {
+                    let mut q = self.body.arena.projs.owned(l.borrowed_place);
+                    q.projection.extend_from_slice(sub);
                     (q, if m && matches!(l.kind, BorrowKind::Mut { .. }) { l.kind } else { BorrowKind::Shared })
                 }).collect(),
             ),
@@ -100,8 +100,8 @@ impl<'a> MirBorrowckCtxt<'a> {
             _ => false,
         };
         if !ok_access { return false; }
-        let k = self.body.projs.len(place.proj);
-        let lelems = self.body.projs.elems(lplace.proj);
+        let k = self.body.arena.projs.len(place.proj);
+        let lelems = self.body.arena.projs.elems(lplace.proj);
         lelems.len() <= k || lelems[k..].iter().all(|x| matches!(x, PlaceElem::Field(..)))
     }
 
@@ -117,7 +117,8 @@ impl<'a> MirBorrowckCtxt<'a> {
             // before the statement
             let mut record = None;
             if let Some(Feed::Call(bi, _)) = self.fv_feed(li) {
-                if let Some(Terminator { kind: TerminatorKind::Call { arg_spans, .. }, .. }) = &self.body.basic_blocks[bi].terminator {
+                if let Some(call) = self.body.basic_blocks[bi].terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
+                    let arg_spans = &self.body.arena[call.arg_spans];
                     if let Some(k) = arg_spans.iter().position(|a| a.file == span.file && a.lo <= span.lo && span.hi <= a.hi && a.hi > a.lo) {
                         record = Some(FvRecordRaw { span: arg_spans[k], place: None, default: false, access: span, hoist: Some(arg_spans[..k].to_vec()) });
                     }
@@ -142,15 +143,15 @@ impl<'a> MirBorrowckCtxt<'a> {
         let remains = if acc_parts.is_none() && loan_parts.is_none() {
             true
         } else {
-            let ap = acc_parts.unwrap_or_else(|| vec![(self.body.projs.owned(*place), access)]);
-            let lp = loan_parts.unwrap_or_else(|| vec![(self.body.projs.owned(lplace), lkind)]);
+            let ap = acc_parts.unwrap_or_else(|| vec![(self.body.arena.projs.owned(*place), access)]);
+            let lp = loan_parts.unwrap_or_else(|| vec![(self.body.arena.projs.owned(lplace), lkind)]);
             ap.iter().any(|(aq, arw)| lp.iter().any(|(lq, lk)| self.pair_conflicts(aq, depth, *arw, lq, *lk, li, at)))
         };
         if !remains {
             // accepted only with field views. The export moves the field-level borrow (the
             // loan, or the access when the loan is the whole value) out around the statement.
             let why = self.fv_explain(own, li);
-            let (fspan, fplace) = if self.body.projs.elems(lplace.proj).iter().any(|x| matches!(x, PlaceElem::Field(..))) {
+            let (fspan, fplace) = if self.body.arena.projs.elems(lplace.proj).iter().any(|x| matches!(x, PlaceElem::Field(..))) {
                 (self.span_at(self.borrows[li].reserve_location), lplace)
             } else { (span, *place) };
             let views = self.fv.as_ref()?.views;
@@ -158,7 +159,7 @@ impl<'a> MirBorrowckCtxt<'a> {
             let default = views.default_trait().is_some_and(|td| {
                 self.tcx.type_implements_trait(views.prog, views.typing_env, crate::next_solver::TraitRef { def_id: td, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(fty)]) }).must_apply_modulo_regions()
             });
-            let mut fplace = self.body.projs.owned(fplace);
+            let mut fplace = self.body.arena.projs.owned(fplace);
             for elem in &mut fplace.projection {
                 if let PlaceElem::Field(_, ty) = elem {
                     *ty = self.tcx.tys.erase_regions(*ty);
@@ -181,10 +182,10 @@ impl<'a> MirBorrowckCtxt<'a> {
         for x in [own, Some(li)].into_iter().flatten() {
             let Some(parts) = self.fv_parts(x) else { continue };
             let (callee, is_closure) = match self.fv_feed(x) {
-                Some(Feed::Call(bi, _)) => match &self.body.basic_blocks[bi].terminator {
-                    Some(Terminator { kind: TerminatorKind::Call { func, .. }, .. }) => {
+                Some(Feed::Call(bi, _)) => match self.body.basic_blocks[bi].terminator.as_ref().and_then(|t| t.kind.as_call(&self.body.arena)) {
+                    Some(CallTerm { func, .. }) => {
                         let views = self.fv.as_ref().unwrap().views;
-                        (views.with_env(self.tcx, |env| callee_of(env, func)).map(|(d, _)| d), false)
+                        (views.with_env(self.tcx, |env| callee_of(env, &self.body.arena, func)).map(|(d, _)| d), false)
                     }
                     _ => (None, false),
                 },

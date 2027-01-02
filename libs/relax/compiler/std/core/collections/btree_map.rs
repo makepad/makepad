@@ -55,17 +55,6 @@ impl<K, V> BTreeMap<K, V> {
         if self.tree.root().is_null() { NIL } else { self.tree.last(&Self::node_layout()) }
     }
 
-    fn drop_all(&mut self) {
-        // Unlink each element before calling user Drop, so unwinding cannot
-        // leave already-dropped elements reachable from a surviving map.
-        if crate::mem::needs_drop::<(K, V)>() {
-            while let Some(pair) = self.pop_first() { drop(pair); }
-        }
-        if !self.tree.root().is_null() {
-            unsafe { self.tree.free_nodes(&Self::node_layout()); }
-        }
-    }
-
     #[inline]
     fn kv_at(&self, n: Cursor) -> (&K, &V) {
         let l = Self::node_layout();
@@ -216,6 +205,7 @@ impl<K, V> BTreeMap<K, V> {
 }
 
 impl<K: Ord, V> BTreeMap<K, V> {
+    #[relax(hot)]
     fn search_key<Q: ?Sized + Ord>(&self, key: &Q) -> (Cursor, bool)
     where K: Borrow<Q>,
     {
@@ -350,6 +340,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// Inserts; an existing key keeps its key and gets the new value (as real std).
+    #[relax(hot)]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let (at, found) = self.search_key(&key);
         if found {
@@ -440,17 +431,58 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 }
 
-// Keep draining during unwinding if an element destructor panics. Every pair
-// is detached before its destructor runs, so the guard sees only live elements.
-struct DropRemaining<'a, K, V> { map: &'a mut BTreeMap<K, V> }
+// Drops a pair's value, also when its key's destructor panics.
+struct DropVal<V>(*mut V);
+impl<V> Drop for DropVal<V> {
+    fn drop(&mut self) {
+        if crate::mem::needs_drop::<V>() {
+            // SAFETY: the value is live, and nothing uses it after this.
+            unsafe { crate::ptr::drop_in_place(self.0) }
+        }
+    }
+}
+
+// Drops the pairs in order, then frees the nodes: nothing sees a dying map, so its tree stays as
+// it is. `next` is past a pair before its destructor runs, so if one panics the guard's own drop
+// goes on with the live pairs only.
+//
+// The map may outlive what its keys and values borrow (`may_dangle`), so a pair is dropped where
+// it lies and a field without a destructor is never read.
+struct DropRemaining<'a, K, V> { map: &'a mut BTreeMap<K, V>, next: Cursor }
+impl<'a, K, V> DropRemaining<'a, K, V> {
+    fn drop_pairs(&mut self) {
+        let l = BTreeMap::<K, V>::node_layout();
+        while self.next != NIL {
+            let n = self.next;
+            self.next = self.map.tree.next(n, &l);
+            // SAFETY: `n` is a live pair of the unchanged tree, and no later step reads it.
+            unsafe {
+                let _val = DropVal(l.val(n) as *mut V);
+                if crate::mem::needs_drop::<K>() {
+                    crate::ptr::drop_in_place(l.key(n) as *mut K);
+                }
+            }
+        }
+    }
+}
 impl<'a, K, V> Drop for DropRemaining<'a, K, V> {
-    fn drop(&mut self) { self.map.drop_all(); }
+    fn drop(&mut self) {
+        self.drop_pairs();
+        // SAFETY: every pair is dropped.
+        unsafe { self.map.tree.free_nodes(&BTreeMap::<K, V>::node_layout()); }
+    }
 }
 
 unsafe impl<#[may_dangle] K, #[may_dangle] V> Drop for BTreeMap<K, V> {
     fn drop(&mut self) {
-        let guard = DropRemaining { map: self };
-        guard.map.drop_all();
+        if self.tree.root().is_null() { return; }
+        if crate::mem::needs_drop::<(K, V)>() {
+            let next = self.first_node();
+            DropRemaining { map: self, next }.drop_pairs();
+        } else {
+            // SAFETY: the pairs need no drop.
+            unsafe { self.tree.free_nodes(&Self::node_layout()); }
+        }
     }
 }
 
@@ -736,6 +768,7 @@ impl<'a, K, V> Clone for Iter<'a, K, V> {
     }
 }
 
+#[relax(hot)]
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
     #[inline]
@@ -907,6 +940,7 @@ impl<'a, K, V> Clone for Range<'a, K, V> {
     }
 }
 
+#[relax(hot)]
 impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
     #[inline]

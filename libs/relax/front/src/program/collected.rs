@@ -210,6 +210,7 @@ impl Program {
     /// definition and resolves every binding. Symbols are opaque identities, not queries.
     pub fn seed_collected_symbols(&mut self, saved: &Self) {
         self.syms = Interner::default();
+        self.anon_def_names = Default::default();
         for s in saved.syms.names() { self.syms.intern(s); }
         for s in saved.syms.late_names() { self.syms.intern_late(s); }
     }
@@ -270,6 +271,7 @@ impl Program {
     /// (legacy const generic arguments, RPITIT items) go with the suffix and are created
     /// again by its resolve in the same order (Relink), with the ids a fresh build gives them.
     pub fn retain_collected_prefix(&mut self, crates: usize) -> Option<usize> {
+        crate::def_collector::flush_new_defs(self);
         let s = *self.collected_starts.get(crates)?;
         let no = |why: &str| { if crate::preload::trace() { eprintln!("relax collected: prefix of {crates} crates not retained: {why}"); } };
         if s.mods > self.mods.len() || self.mods.iter().skip(s.mods).any(|m| (m.krate as usize) < crates) { no("a module of a retained crate after the suffix start"); return None; }
@@ -322,7 +324,7 @@ impl Program {
         for &ii in &relink.impls { self.impls.get_mut(ii)?.items.retain(kept); }
         self.repeat_expr_counts.remove_from(s.defs as u128);
         self.collected_definitions.remove_from(s.defs as u128);
-        self.legacy_call_names.retain(|d, _| (d.0 as usize) < s.defs);
+        self.legacy_call_names.truncate(s.defs);
         self.def_disambiguators.remove_from((s.defs as u128) << 39);
         for &(parent, first) in &relink.ordinals {
             let key = (parent, DefKind::AnonConst, None);
@@ -427,6 +429,7 @@ impl Program {
     /// `stop`: asked every 256 files and between the tables; yes drops the image (None) -- an
     /// encode under a front read gives way to a waiting writer.
     pub fn collected_writer_with(&self, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'_>> {
+        debug_assert!(self.new_defs.is_empty(), "definitions the tables lack");
         if !self.imports_done || !self.errors.is_empty() || !self.pending_macs.is_empty() {
             if crate::preload::trace() { eprintln!("relax collected: Program not recordable: imports {}, errors {}, macros {}", self.imports_done, self.errors.len(), self.pending_macs.len()); if let Some(e) = self.errors.first() { eprintln!("relax collected: first program error: {e}"); } }
             return None;

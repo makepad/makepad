@@ -1,6 +1,7 @@
 //! MIR type check on hand-built analysis MIR, with N01's operations supplied by a
 //! recording fake. These establish the consumer side (relations, locations,
 //! categories, provenance), not normalization/WF/opaque producer correctness.
+use crate::mir::transform::fixtures::{aggregate, assign_kind, call_to, drop_to, konst, switch_to, yield_to};
 use super::constraints::{AnnotationSource, ConstraintCategory as Cat, OutlivesConstraint, OutlivesConstraintSet, OutlivesEdge, ReturnConstraint};
 use super::region_infer::NllRegionVariableOrigin as Origin;
 use super::type_check::*;
@@ -12,7 +13,7 @@ use crate::mir::*;
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
 use crate::types::variance::V;
-use crate::types::{BoundVar, FnHeader, RegionArgsId, RegionId, RegionKind, Safety, TyId, TyKind, UniverseIndex};
+use crate::types::{BoundVar, FnHeader, List, RegionArgsId, RegionId, RegionKind, Safety, TyId, TyKind, UniverseIndex};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Op {
@@ -94,6 +95,12 @@ impl super::mir_nll::RegionDriverOps for Fake<'_> {
                 let i = std::cell::Cell::new(0);
                 *ty = tys.map_regions(*ty, &|r, depth| if free(r, depth) { i.set(i.get() + 1); fresh[i.get() - 1] } else { r }, 0);
             }
+            fn visit_args(&mut self, args: &mut crate::types::List<GenericArg>) {
+                let tys = &self.0.tcx.tys;
+                let mut fresh = tys.list(*args).to_vec();
+                for arg in &mut fresh { if let GenericArg::Type(ty) = arg { self.visit_ty(ty); } }
+                *args = tys.mk_list(&fresh);
+            }
             fn visit_region(&mut self, region: &mut Region) {
                 let RegionKind::ReVar(v) = self.0.tcx.tys.region_kind(self.0.next_nll_region_var(Origin::Existential, UniverseIndex::ROOT)) else { unreachable!() };
                 *region = Region(v);
@@ -145,6 +152,7 @@ impl BorrowckTypeOps for Fake<'_> {
         self.fields.get(f.0 as usize).copied().ok_or(self.fields.len())
     }
     fn rvalue_query_ty(&self, _: &Body, _: &Rvalue) -> TyId { self.query_ty.unwrap() }
+    fn aggregate_query_ty(&self, _: &AggregateKind) -> TyId { self.query_ty.unwrap() }
     fn unevaluated_const_ty(&self, _: DefId, _: &[GenericArg]) -> TyId { self.const_ty.unwrap() }
     fn static_ptr(&self, _: &ConstOperand) -> Option<DefId> { None }
     fn static_ty(&mut self, _: &mut MirTypeckRegionConstraints, _: DefId, _: Locations) -> TyId { unreachable!() }
@@ -171,14 +179,14 @@ fn body(tys: &[TyId], blocks: Vec<BasicBlockData>) -> Body {
             local_info: if i == 0 { LocalInfo::Boring } else { LocalInfo::user_var(BindingMode(ByRef::No, Mutability::Mut), None, Span::default()) },
             kind: match i { 0 => LocalKind::Return, 1 => LocalKind::Arg, _ => LocalKind::UserVar } }).collect(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        var_debug_info: vec![], arg_count: 1, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn re(tcx: &Tcx, v: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReVar(v)) }
 fn bound(tcx: &Tcx, v: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReBound(0, BoundVar(v))) }
 fn rf(tcx: &Tcx, r: RegionId, t: TyId, m: bool) -> TyId { tcx.tys.intern(TyKind::Ref(m, t, r)) }
 fn fn_ptr(tcx: &Tcx, inputs: Vec<TyId>, output: TyId, n: u32) -> TyId { tcx.tys.intern(TyKind::FnPtr(tcx.tys.mk_list(&inputs), output, FnHeader::RUST, n)) }
-fn val(ty: TyId) -> Operand { Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) })) }
-fn assign(dst: u32, rv: Rvalue) -> StatementKind { StatementKind::Assign(p(dst), rv) }
+fn val(ty: TyId) -> Operand { konst(Const::Val(ConstValue::ZeroSized, ty)) }
+fn assign(dst: u32, rv: Rvalue) -> StatementKind { assign_kind(p(dst), rv) }
 fn copy(src: u32) -> Rvalue { Rvalue::Use(Operand::Copy(p(src))) }
 fn check<'t>(tcx: &'t Tcx, fake: &mut Fake<'t>, b: &Body) -> MirTypeckResults {
     check_in(tcx, &test_prog(), fake, b)
@@ -193,7 +201,7 @@ fn check_in<'t>(tcx: &'t Tcx, prog: &Program, fake: &mut Fake<'t>, b: &Body) -> 
 fn run<'t>(tcx: &'t Tcx, prog: &Program, fake: &mut Fake<'t>, b: &Body, io: &[TyId], yield_resume: Option<(TyId, TyId)>) -> MirTypeckResults {
     let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
     // gathering interns the body's move paths: check a copy
-    let mut b = b.clone();
+    let mut b = crate::mir::place_table::fixture::refreshed(b);
     let moves = crate::mir::place_table::fixture::gather_moves(&mut b, prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &|_| true);
     let b = &b;
     type_check(tcx, prog, fake, b, TypeckInputs { normalized_inputs_and_output: io, universal_yield_resume: yield_resume,
@@ -266,8 +274,7 @@ fn call_arguments_destination_and_late_bound_regions() {
     // fn f<'x>(&'x i32) -> &'x i32, called as `_3 = f(copy _2)`.
     let f = tcx.tys.intern(TyKind::FnDef(named(&prog, "f"), tcx.tys.mk_list(&[]), RegionArgsId::EMPTY));
     let late = rf(&tcx, bound(&tcx, 0), t, false);
-    let call = |source| TerminatorKind::Call { func: val(f), args: vec![Operand::Copy(p(2))], destination: p(3), target: Some(BasicBlock(1)),
-        unwind: UnwindAction::Continue, call_source: source, fn_span: span(80), arg_spans: vec![] };
+    let call = |source| call_to(val(f), vec![Operand::Copy(p(2))], p(3), Some(BasicBlock(1)), UnwindAction::Continue, source, span(80), vec![]);
     let mut b = body(&[tcx.tys.unit, t, rf(&tcx, re(&tcx, 1), t, false), rf(&tcx, re(&tcx, 2), t, false)],
         vec![block(vec![], call(CallSource::Normal)), block(vec![], TerminatorKind::Return)]);
     let mut fake = Fake::new(&tcx, 3);
@@ -285,8 +292,7 @@ fn call_arguments_destination_and_late_bound_regions() {
     let mut fake = Fake::new(&tcx, 3); fake.fn_sig = Some(PolyFnSig { sig: FnSig { inputs: vec![late], output: late, header: FnHeader::RUST }, bound_regions: 1 });
     assert_eq!(edges(&run(&tcx, &prog, &mut fake, &b, &[t, tcx.tys.unit], None))[1].3, Cat::Boring);
     // Wrong arity is ill-typed MIR.
-    b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Call { func: val(f), args: vec![], destination: p(3), target: Some(BasicBlock(1)),
-        unwind: UnwindAction::Continue, call_source: CallSource::Normal, fn_span: span(80), arg_spans: vec![] };
+    b.basic_blocks[0].terminator.as_mut().unwrap().kind = call_to(val(f), vec![], p(3), Some(BasicBlock(1)), UnwindAction::Continue, CallSource::Normal, span(80), vec![]);
     let mut fake = Fake::new(&tcx, 3); fake.fn_sig = Some(PolyFnSig { sig: FnSig { inputs: vec![late], output: late, header: FnHeader::RUST }, bound_regions: 1 });
     let r = run(&tcx, &prog, &mut fake, &b, &[t, tcx.tys.unit], None);
     assert!(r.tainted_by_errors && r.mir_bugs[0].message.contains("wrong # of args"));
@@ -297,7 +303,7 @@ fn return_and_yield_categories() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
     let (r0, r1) = (rf(&tcx, re(&tcx, 0), t, false), rf(&tcx, re(&tcx, 1), t, false));
     let mut b = body(&[r0, r1, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![assign(0, copy(1))],
-        TerminatorKind::Yield { value: Operand::Copy(p(1)), resume: BasicBlock(1), resume_arg: p(2), drop: None }), block(vec![], TerminatorKind::Return)]);
+        yield_to(Operand::Copy(p(1)), BasicBlock(1), p(2), None)), block(vec![], TerminatorKind::Return)]);
     b.coroutine = Some(CoroutineInfo { yield_ty: rf(&tcx, re(&tcx, 3), t, false), resume_ty: rf(&tcx, re(&tcx, 4), t, false), kind: CoroutineKind::Coroutine(Movability::Movable) });
     let mut fake = Fake::new(&tcx, 7);
     let io = [r1, r0];
@@ -487,7 +493,7 @@ fn user_annotations_hold_everywhere() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
     let annotated = rf(&tcx, re(&tcx, 0), t, false);
     let mut b = body(&[tcx.tys.unit, t, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![
-        StatementKind::AscribeUserType(p(2), UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] }, Variance::Covariant),
+        StatementKind::AscribeUserType(p(2), crate::mir::place_table::fixture::with(|a| a.alloc(UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] })), Variance::Covariant),
     ], TerminatorKind::Return)]);
     b.user_type_annotations = vec![CanonicalUserTypeAnnotation::for_test(annotated, span(40))];
     b.local_decls.set_user_tys(Local(2), vec![UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![] }]);
@@ -509,8 +515,8 @@ fn promoted_constraints_move_to_the_use_location() {
     let promoted_ty = rf(&tcx, re(&tcx, 5), t, false);
     let mut promoted = body(&[promoted_ty, t, rf(&tcx, re(&tcx, 6), t, false)], vec![block(vec![StatementKind::Nop, assign(0, copy(2))], TerminatorKind::Return)]);
     promoted.arg_count = 0; promoted.source.kind = BodyKind::Promoted(DefId(0), PromotedId(0));
-    let use_promoted = Operand::Constant(Box::new(ConstOperand { span: span(30), user_ty: None,
-        const_: Const::Unevaluated { def: DefId(0), args: vec![], promoted: Some(PromotedId(0)), ty: promoted_ty } }));
+    let use_promoted = crate::mir::place_table::fixture::with(|a| a.constant(ConstOperand { span: span(30), user_ty: None,
+        const_: Const::Unevaluated { def: DefId(0), args: List::EMPTY, promoted: Some(PromotedId(0)), ty: promoted_ty } }));
     let mut b = body(&[tcx.tys.unit, t, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![StatementKind::Nop, StatementKind::Nop, assign(2, Rvalue::Use(use_promoted))], TerminatorKind::Return)]);
     b.promoted = vec![promoted];
     let mut fake = Fake::new(&tcx, 7);
@@ -529,7 +535,7 @@ fn closure_aggregates_defer_requirements_and_prove_bounds() {
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
     let id = ClosureId { file: 7, expr: 3 };
     let closure = tcx.tys.intern(TyKind::Closure(7, 3, crate::types::ClosureArgs { parent_args: tcx.tys.unit, closure_kind_ty: tcx.tys.prim(crate::program::Prim::I8), closure_sig_as_fn_ptr_ty: fn_ptr(&tcx, vec![], tcx.tys.unit, 0), tupled_upvars_ty: tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[]))) }));
-    let b = body(&[tcx.tys.unit, t, closure], vec![block(vec![StatementKind::Nop, assign(2, Rvalue::Aggregate(Box::new(AggregateKind::Closure(id, vec![GenericArg::Type(t)])), vec![]))], TerminatorKind::Return)]);
+    let b = body(&[tcx.tys.unit, t, closure], vec![block(vec![StatementKind::Nop, assign(2, aggregate(AggregateKind::Closure(id, tcx.tys.mk_list(&[GenericArg::Type(t)])), vec![]))], TerminatorKind::Return)]);
     let mut fake = Fake::new(&tcx, 3);
     fake.query_ty = Some(closure);
     let r = check(&tcx, &mut fake, &b); clean(&r);
@@ -571,8 +577,7 @@ fn reaudit_inline_const_bounds_follow_the_constant_checks() {
     // mod.rs:1707-1732: super_operand runs visit_const_operand (here the TypeOf
     // ascription) before the inline const's closure bounds are proven.
     let tcx = Tcx::new(); let t = tcx.tys.i32_;
-    let konst = Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
-        const_: Const::Unevaluated { def: DefId(5), args: vec![], promoted: None, ty: t } }));
+    let konst = konst(Const::Unevaluated { def: DefId(5), args: List::EMPTY, promoted: None, ty: t });
     let b = body(&[tcx.tys.unit, t, t], vec![block(vec![assign(2, Rvalue::Use(konst))], TerminatorKind::Return)]);
     let mut fake = Fake::new(&tcx, 3);
     fake.inline_const = true; fake.const_ty = Some(t);
@@ -618,7 +623,7 @@ fn reaudit_closure_parent_arguments_are_related_first() {
 
 // --- liveness (C-NLL5 §2 / trace.rs): dropck through LivenessOps ---
 fn drop_term(place: u32, target: u32) -> TerminatorKind {
-    TerminatorKind::Drop { place: p(place), target: BasicBlock(target), unwind: UnwindAction::Continue, replace: false }
+    drop_to(p(place), BasicBlock(target), UnwindAction::Continue, false)
 }
 fn dropck(kinds: &[RegionId]) -> liveness::DropckData {
     liveness::DropckData { kinds: kinds.iter().map(|&r| GenericArg::Lifetime(r)).collect(), ..Default::default() }
@@ -668,8 +673,7 @@ fn dropck_constraints_are_registered_at_every_initialized_drop_location() {
     let dropped = rf(&tcx, re(&tcx, 3), t, false);
     // bb0 assigns _2 and branches; both arms drop it; the third arm leaves it uninitialized.
     let b = body(&[tcx.tys.unit, rf(&tcx, re(&tcx, 1), t, false), dropped, tcx.tys.bool_], vec![
-        block(vec![assign(2, copy(1))], TerminatorKind::SwitchInt { discr: Operand::Copy(p(3)),
-            targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+        block(vec![assign(2, copy(1))], switch_to(Operand::Copy(p(3)), vec![0], vec![BasicBlock(1)], BasicBlock(2))),
         block(vec![], drop_term(2, 3)), block(vec![], drop_term(2, 3)), block(vec![], TerminatorKind::Return)]);
     let mut fake = Fake::new(&tcx, 4);
     fake.dropck.insert(dropped, liveness::DropckData { kinds: vec![GenericArg::Lifetime(re(&tcx, 3))], overflows: vec![],
@@ -695,8 +699,7 @@ fn partially_initialized_locals_drop_only_where_initialized() {
     let dropped = rf(&tcx, re(&tcx, 3), t, false);
     // _2 is assigned only on the arm through bb1, and dropped in the join block bb3.
     let b = body(&[tcx.tys.unit, rf(&tcx, re(&tcx, 1), t, false), dropped, tcx.tys.bool_], vec![
-        block(vec![], TerminatorKind::SwitchInt { discr: Operand::Copy(p(3)),
-            targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+        block(vec![], switch_to(Operand::Copy(p(3)), vec![0], vec![BasicBlock(1)], BasicBlock(2))),
         block(vec![assign(2, copy(1))], TerminatorKind::Goto { target: BasicBlock(3) }),
         block(vec![], TerminatorKind::Goto { target: BasicBlock(3) }),
         block(vec![], drop_term(2, 4)), block(vec![], TerminatorKind::Return)]);
@@ -779,7 +782,7 @@ fn unique_and_mutable_captured_references_stay_invariant() {
         closure_sig_as_fn_ptr_ty: fn_ptr(&tcx, vec![], tcx.tys.unit, 0), tupled_upvars_ty: tcx.tys.unit }));
     for (mutable, expected) in [(true, vec![(1, 2), (3, 4), (4, 3)]), (false, vec![(1, 2), (3, 4)])] {
         let capture = |a, b| rf(&tcx, re(&tcx, a), rf(&tcx, re(&tcx, b), t, false), mutable);
-        let b = body(&[tcx.tys.unit, capture(1, 3), closure], vec![block(vec![assign(2, Rvalue::Aggregate(Box::new(AggregateKind::Closure(id, vec![])), vec![Operand::Move(p(1))]))], TerminatorKind::Return)]);
+        let b = body(&[tcx.tys.unit, capture(1, 3), closure], vec![block(vec![assign(2, aggregate(AggregateKind::Closure(id, List::EMPTY), vec![Operand::Move(p(1))]))], TerminatorKind::Return)]);
         let mut fake = Fake::new(&tcx, 5);
         fake.query_ty = Some(closure); fake.fields = vec![capture(2, 4)];
         let r = check(&tcx, &mut fake, &b); clean(&r);
@@ -795,7 +798,7 @@ fn dead_annotations_are_still_ascribed_and_projections_follow_fields() {
     // projected through field 0 of the annotated pair `(&'4 i32, i32)`.
     let (dead, live) = (rf(&tcx, re(&tcx, 3), t, false), tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[rf(&tcx, re(&tcx, 4), t, false), t]))));
     let mut b = body(&[tcx.tys.unit, t, rf(&tcx, re(&tcx, 2), t, false)], vec![block(vec![StatementKind::AscribeUserType(p(2),
-        UserTypeProjection { base: UserTypeAnnotationIndex(1), projection: vec![UserTypeProjectionElem::Field(FieldIdx(0))] }, Variance::Covariant)], TerminatorKind::Return)]);
+        crate::mir::place_table::fixture::with(|a| a.alloc(UserTypeProjection { base: UserTypeAnnotationIndex(1), projection: vec![UserTypeProjectionElem::Field(FieldIdx(0))] })), Variance::Covariant)], TerminatorKind::Return)]);
     b.user_type_annotations = vec![CanonicalUserTypeAnnotation::for_test(dead, span(40)), CanonicalUserTypeAnnotation::for_test(live, span(41))];
     let mut fake = Fake::new(&tcx, 5);
     fake.fields = vec![rf(&tcx, re(&tcx, 4), t, false), t];
@@ -814,7 +817,8 @@ fn promoted_uses_at_two_parent_locations_get_their_own_points() {
     let mut promoted = body(&[promoted_ty, t, rf(&tcx, re(&tcx, 6), t, false)], vec![block(vec![StatementKind::Nop], TerminatorKind::Return)]);
     promoted.arg_count = 0; promoted.source.kind = BodyKind::Promoted(DefId(0), PromotedId(0));
     promoted.basic_blocks[0].statements = vec![Statement { kind: assign(0, copy(2)), source_info: SourceInfo { span: span(7), ..SourceInfo::default() } }];
-    let uses = || Operand::Constant(Box::new(ConstOperand { span: span(30), user_ty: None, const_: Const::Unevaluated { def: DefId(0), args: vec![], promoted: Some(PromotedId(0)), ty: promoted_ty } }));
+    promoted.arena = crate::mir::place_table::fixture::arena();
+    let uses = || crate::mir::place_table::fixture::with(|a| a.constant(ConstOperand { span: span(30), user_ty: None, const_: Const::Unevaluated { def: DefId(0), args: List::EMPTY, promoted: Some(PromotedId(0)), ty: promoted_ty } }));
     let mut b = body(&[tcx.tys.unit, t, rf(&tcx, re(&tcx, 2), t, false), rf(&tcx, re(&tcx, 3), t, false)],
         vec![block(vec![assign(2, Rvalue::Use(uses())), assign(3, Rvalue::Use(uses()))], TerminatorKind::Return)]);
     b.promoted = vec![promoted];

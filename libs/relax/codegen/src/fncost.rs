@@ -370,7 +370,7 @@ pub fn name(slot: u32, name: &str) {
     });
 }
 pub fn size(input: bool, f: &relax_backend::rir::Func) {
-    if !input { crate::exec_census::tier(f.baseline, f.full); }
+    if !input { crate::exec_census::tier(f.baseline(), f.full()); }
     if !enabled() {
         return;
     }

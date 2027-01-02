@@ -9,19 +9,44 @@
 #![cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
 use relax_backend::{exec::Code, passes, rir::*};
 
-struct Rng(u64);
-impl Rng {
+#[path = "fuzz_support/calls.rs"]
+mod calls;
+#[path = "fuzz_support/choices.rs"]
+mod choices;
+use choices::Choices;
+
+/// Where the generator's choices come from: a seed (the fixed batches) or a fuzz input's bytes.
+enum Rng<'a> {
+    Seed(u64),
+    Input(Choices<'a>),
+}
+impl Rng<'_> {
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        match self {
+            Rng::Seed(x) => {
+                *x ^= *x << 13;
+                *x ^= *x >> 7;
+                *x ^= *x << 17;
+                *x
+            }
+            Rng::Input(c) => u64::from_le_bytes(std::array::from_fn(|_| c.byte())),
+        }
     }
     fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
+        match self {
+            Rng::Seed(_) => self.next() % n.max(1),
+            Rng::Input(c) => c.below(n as usize) as u64,
+        }
     }
     fn chance(&mut self, pct: u64) -> bool {
-        self.below(100) < pct
+        match self {
+            Rng::Seed(_) => self.below(100) < pct,
+            Rng::Input(c) => c.chance(pct as usize),
+        }
+    }
+    /// An input's choices are all made: the program ends here.
+    fn done(&self) -> bool {
+        matches!(self, Rng::Input(c) if !c.more())
     }
 }
 
@@ -44,9 +69,11 @@ const WIDE_K: [i64; 14] = [0xffff_ffff, 0x8000_0000, 0x7fff_ffff, -0x8000_0000, 
 const INT_WORDS: usize = 48;
 const WORDS: usize = 64;
 
+#[inline(never)]
 extern "C" fn host2(a: u64, b: u64) -> u64 {
     a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.rotate_left(17)
 }
+#[inline(never)]
 extern "C" fn host6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     a.wrapping_add(b.wrapping_mul(3)).wrapping_sub(c) ^ d.rotate_left(5) ^ e.wrapping_mul(f | 1)
 }
@@ -58,9 +85,9 @@ const CONDS: [Cond; 6] = [Cond::Eq, Cond::Ne, Cond::Lt, Cond::Le, Cond::Gt, Cond
 const FOPS: [FOp; 5] = [FOp::Add, FOp::Sub, FOp::Mul, FOp::Min, FOp::Max];
 
 /// A program builder: structured control flow (so every program ends), values kept live across it.
-struct Gen<'a> {
+struct Gen<'a, 'b> {
     f: Func,
-    r: &'a mut Rng,
+    r: &'a mut Rng<'b>,
     mem: VReg,
     ints: Vec<VReg>,
     flts: Vec<VReg>,
@@ -70,18 +97,24 @@ struct Gen<'a> {
     budget: u32,
     /// loop counters in scope: read, never redefined (every loop ends)
     counters: Vec<VReg>,
+    /// whole programs (fuzz_support/calls.rs): aggregates, calls, throws, atomics
+    ext: Option<calls::Ext>,
 }
 
-impl Gen<'_> {
+impl Gen<'_, '_> {
     fn i(&mut self, inst: Inst) {
-        let b = &mut self.f.blocks[self.cur as usize];
-        b.insts.push(inst);
-        b.pos.push(0);
+        let mut b = self.f.blocks.at_mut(self.cur as usize);
+        b.push(inst, 0);
     }
     fn int(&mut self) -> VReg {
         self.ints[self.r.below(self.ints.len() as u64) as usize]
     }
     fn flt(&mut self) -> VReg {
+        if self.flts.is_empty() {
+            let (v, x) = (self.f.vreg(Cls::F64), (self.r.below(200) as f64 - 100.0) / 8.0);
+            self.i(Inst::Fconst(v, x.to_bits(), true));
+            self.flts.push(v);
+        }
         self.flts[self.r.below(self.flts.len() as u64) as usize]
     }
     /// the result register: a fresh value (pressure) or an old one redefined (non-SSA, colouring)
@@ -150,8 +183,22 @@ impl Gen<'_> {
         self.i(Inst::IBin(IOp::Add, W64, a, self.mem, t));
         (a, base as i32)
     }
+    /// The values in scope, for `leave` at the end of a block that may not run.
+    fn enter(&self) -> (usize, usize, usize) {
+        (self.ints.len(), self.flts.len(), self.ext.as_ref().map_or(0, |e| e.aggs()))
+    }
+    fn leave(&mut self, (ints, flts, aggs): (usize, usize, usize)) {
+        self.ints.truncate(ints);
+        self.flts.truncate(flts);
+        if let Some(e) = &mut self.ext {
+            e.truncate(aggs);
+        }
+    }
     fn op(&mut self) {
-        match self.r.below(16) {
+        if self.ext.is_some() && self.r.chance(45) {
+            return self.ext_op();
+        }
+        match self.r.below(if self.ext.is_some() { 14 } else { 16 }) {
             0..=3 => {
                 let (a, mut b) = (self.int(), self.int());
                 let (op, ty) = self.op_ty();
@@ -249,11 +296,13 @@ impl Gen<'_> {
                 if self.r.chance(50) {
                     let (a, b) = (self.int(), self.int());
                     let d = self.dst_i();
-                    self.i(Inst::Call(Callee::Indirect(self.host2), vec![a, b], vec![d]));
+                    let call = self.f.ops.call(Callee::Indirect(self.host2), [a, b], [d]);
+                    self.i(call);
                 } else {
                     let args: Vec<VReg> = (0..6).map(|_| self.int()).collect();
                     let d = self.dst_i();
-                    self.i(Inst::Call(Callee::Indirect(self.host6), args, vec![d]));
+                    let call = self.f.ops.call(Callee::Indirect(self.host6), args, [d]);
+                    self.i(call);
                 }
             }
             _ => {
@@ -267,7 +316,7 @@ impl Gen<'_> {
     fn seq(&mut self, depth: u32) {
         let n = 2 + self.r.below(10);
         for _ in 0..n {
-            if self.budget == 0 {
+            if self.budget == 0 || self.r.done() {
                 return;
             }
             self.budget -= 1;
@@ -283,17 +332,15 @@ impl Gen<'_> {
         let (t, e, j) = (self.f.block(), self.f.block(), self.f.block());
         self.f.blocks[self.cur as usize].term = Term::Branch(c, t, e);
         // values first defined in an arm are that arm's (not defined on the other path)
-        let (ni, nf) = (self.ints.len(), self.flts.len());
+        let scope = self.enter();
         self.cur = t;
         self.seq(depth + 1);
-        self.ints.truncate(ni);
-        self.flts.truncate(nf);
+        self.leave(scope);
         self.f.blocks[self.cur as usize].term = Term::Jump(j);
         self.cur = e;
         if self.r.chance(60) {
             self.seq(depth + 1);
-            self.ints.truncate(ni);
-            self.flts.truncate(nf);
+            self.leave(scope);
         }
         self.f.blocks[self.cur as usize].term = Term::Jump(j);
         self.cur = j;
@@ -313,13 +360,12 @@ impl Gen<'_> {
             let (body, exit) = (self.f.block(), self.f.block());
             self.f.blocks[self.cur as usize].term = Term::Branch(c, body, exit);
             self.cur = body;
-            let (ni, nf) = (self.ints.len(), self.flts.len());
+            let scope = self.enter();
             self.ints.push(i);
             self.counters.push(i);
             self.seq(depth + 1);
             self.counters.pop();
-            self.ints.truncate(ni);
-            self.flts.truncate(nf);
+            self.leave(scope);
             self.i(Inst::Mov(k, i));
             self.i(Inst::IBinI(IOp::Add, W64, i, i, 1));
             self.i(Inst::ICmp(Cond::Lt, false, c2, i, n));
@@ -335,14 +381,13 @@ impl Gen<'_> {
         self.f.blocks[h as usize].term = Term::Branch(c, body, exit);
         self.cur = body;
         // the counter is readable in the body
-        let (ni, nf) = (self.ints.len(), self.flts.len());
+        let scope = self.enter();
         self.ints.push(i);
         self.counters.push(i);
         self.seq(depth + 1);
         self.counters.pop();
         // (the body may run zero times: what it first defines is not defined after the loop)
-        self.ints.truncate(ni);
-        self.flts.truncate(nf);
+        self.leave(scope);
         self.i(Inst::IBinI(IOp::Add, W64, i, i, 1));
         self.f.blocks[self.cur as usize].term = Term::Jump(h);
         self.cur = exit;
@@ -351,15 +396,15 @@ impl Gen<'_> {
 
 /// A random program: f(mem, a, b, c) -> u64, every value defined at entry (no undefined reads).
 fn program(seed: u64) -> Func {
-    let mut r = Rng(seed | 1);
+    let mut r = Rng::Seed(seed | 1);
     let mut f = Func::new(format!("fuzz_{:x}", seed), 0);
     let mem = f.vreg(Cls::I);
     let ps: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
-    f.params = std::iter::once(mem).chain(ps.iter().copied()).collect();
-    f.rets = vec![Cls::I];
+    f.set_params(std::iter::once(mem).chain(ps.iter().copied()).collect::<Vec<_>>());
+    f.set_rets([Cls::I]);
     let entry = f.block();
     let (h2, h6) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    let mut g = Gen { f, r: &mut r, mem, ints: ps.clone(), flts: Vec::new(), cur: entry, host2: h2, host6: h6, budget: 0, counters: Vec::new() };
+    let mut g = Gen { f, r: &mut r, mem, ints: ps.clone(), flts: Vec::new(), cur: entry, host2: h2, host6: h6, budget: 0, counters: Vec::new(), ext: None };
     g.i(Inst::Iconst(h2, host2 as *const () as usize as i64));
     g.i(Inst::Iconst(h6, host6 as *const () as usize as i64));
     // the pressure: 20-60 integer values and 4-16 floats live from the entry on
@@ -398,7 +443,7 @@ fn program(seed: u64) -> Func {
         acc = a;
     }
     let cur = g.cur;
-    g.f.blocks[cur as usize].term = Term::Ret(vec![acc]);
+    g.f.blocks[cur as usize].term = Term::Ret1(acc);
     g.f
 }
 
@@ -411,13 +456,13 @@ fn undefined_read(f: &Func) -> Option<String> {
     let mut work = vec![0u32];
     while let Some(b) = work.pop() {
         if !std::mem::replace(&mut reach[b as usize], true) {
-            work.extend(f.blocks[b as usize].term.succs());
+            work.extend(f.blocks[b as usize].term.succs(&f.ops));
         }
     }
     let preds = relax_backend::regalloc::preds_of(f, &reach);
     // out[b]: defined at b's end (start: everything, shrinking to the fixed point)
     let mut out = vec![vec![true; nv]; nb];
-    let entry_in: Vec<bool> = (0..nv).map(|v| f.params.iter().any(|p| p.0 as usize == v)).collect();
+    let entry_in: Vec<bool> = (0..nv).map(|v| f.params.iter().any(|p| p.vreg.0 as usize == v)).collect();
     let block_in = |out: &Vec<Vec<bool>>, b: usize| -> Vec<bool> {
         if b == 0 {
             return entry_in.clone();
@@ -437,8 +482,8 @@ fn undefined_read(f: &Func) -> Option<String> {
                 continue;
             }
             let mut d = block_in(&out, b);
-            for i in &f.blocks[b].insts {
-                for_defs(i, |v| d[v.0 as usize] = true);
+            for i in f.blocks.insts(b) {
+                for_defs(&f.ops, i, |v| d[v.0 as usize] = true);
             }
             if d != out[b] {
                 out[b] = d;
@@ -455,9 +500,9 @@ fn undefined_read(f: &Func) -> Option<String> {
             continue;
         }
         let mut d = block_in(&out, b);
-        for (k, i) in f.blocks[b].insts.iter().enumerate() {
+        for (k, i) in f.blocks.insts(b).iter().enumerate() {
             let mut bad = None;
-            for_uses(i, |v| {
+            for_uses(&f.ops, i, |v| {
                 if !d[v.0 as usize] && bad.is_none() {
                     bad = Some(v);
                 }
@@ -465,9 +510,9 @@ fn undefined_read(f: &Func) -> Option<String> {
             if let Some(v) = bad {
                 return Some(format!("b{} +{} {:?} reads v{} before any definition", b, k, i, v.0));
             }
-            for_defs(i, |v| d[v.0 as usize] = true);
+            for_defs(&f.ops, i, |v| d[v.0 as usize] = true);
         }
-        term_uses(&f.blocks[b].term, &mut tu);
+        term_uses(&f.ops, &f.blocks[b].term, &mut tu);
         if let Some(v) = tu.iter().find(|v| !d[v.0 as usize]) {
             return Some(format!("b{} terminator reads v{} before any definition", b, v.0));
         }
@@ -479,96 +524,13 @@ fn undefined_read(f: &Func) -> Option<String> {
 
 /// None: no end (a reduction broke a loop) or a call to no known function.
 fn eval(f: &Func, mem: &mut [u64; WORDS], args: [u64; 3]) -> Option<u64> {
-    let mut r = vec![0u64; f.vregs.len()];
-    r[f.params[0].0 as usize] = mem.as_mut_ptr() as u64;
-    for k in 0..3 {
-        r[f.params[k + 1].0 as usize] = args[k];
-    }
     let base = mem.as_ptr() as u64;
-    // (an access within one word: the generator makes aligned ones; a reduction may not)
-    let at = |a: u64, off: i32, size: usize| -> Option<(usize, usize)> {
-        let o = a.wrapping_add(off as i64 as u64).wrapping_sub(base) as usize;
-        (o / 8 < WORDS && o % size == 0).then_some((o / 8, o % 8))
-    };
-    let size = |m: Mem| match m {
-        Mem::Int(n, _) => n as usize,
-        _ => 8,
-    };
-    let mut b = 0usize;
-    let mut steps = 0u64;
-    loop {
-        steps += 1;
-        if steps > 1_000_000 {
-            return None;
-        }
-        for i in &f.blocks[b].insts {
-            match *i {
-                Inst::Iconst(d, k) => r[d.0 as usize] = k as u64,
-                Inst::Fconst(d, k, _) => r[d.0 as usize] = k,
-                Inst::Mov(d, a) => r[d.0 as usize] = r[a.0 as usize],
-                Inst::IBin(op, it, d, a, x) => r[d.0 as usize] = passes::fold_ibin(op, it, r[a.0 as usize] as i64, r[x.0 as usize] as i64).expect("fold") as u64,
-                Inst::IBinI(op, it, d, a, k) => r[d.0 as usize] = passes::fold_ibin(op, it, r[a.0 as usize] as i64, k).expect("fold") as u64,
-                Inst::ICmp(c, s, d, a, x) => r[d.0 as usize] = passes::cmp_i(c, s, r[a.0 as usize] as i64, r[x.0 as usize] as i64) as u64,
-                Inst::ICmpI(c, s, d, a, k) => r[d.0 as usize] = passes::cmp_i(c, s, r[a.0 as usize] as i64, k) as u64,
-                Inst::Conv(Conv::IntToInt(it), d, a) => r[d.0 as usize] = passes::fold_ibin(IOp::Add, it, r[a.0 as usize] as i64, 0).unwrap() as u64,
-                Inst::Sel(d, c, a, x) => r[d.0 as usize] = if r[c.0 as usize] != 0 { r[a.0 as usize] } else { r[x.0 as usize] },
-                Inst::FBin(op, w, d, a, x) => r[d.0 as usize] = passes::fold_fbin(op, w, r[a.0 as usize], r[x.0 as usize]),
-                Inst::Conv(Conv::FToInt(w, it), d, a) => r[d.0 as usize] = passes::f_to_int(passes::fval(r[a.0 as usize], w), it) as u64,
-                Inst::Conv(Conv::IntToF(it, true), d, a) => {
-                    let x = passes::fold_ibin(IOp::Add, it, r[a.0 as usize] as i64, 0).unwrap();
-                    r[d.0 as usize] = (if it.signed { x as f64 } else { x as u64 as f64 }).to_bits();
-                }
-                Inst::Load(m, d, a, off) => {
-                    let (w, o) = at(r[a.0 as usize], off, size(m))?;
-                    let word = mem[w];
-                    r[d.0 as usize] = match m {
-                        Mem::F64 => word,
-                        Mem::Int(n, s) => {
-                            let bits = n as u32 * 8;
-                            let v = if bits == 64 { word } else { (word >> (o * 8)) & ((1u64 << bits) - 1) };
-                            if s && bits < 64 { (((v << (64 - bits)) as i64) >> (64 - bits)) as u64 } else { v }
-                        }
-                        Mem::F32 => unreachable!(),
-                    };
-                }
-                Inst::Store(m, a, off, v) => {
-                    let (w, o) = at(r[a.0 as usize], off, size(m))?;
-                    let x = r[v.0 as usize];
-                    match m {
-                        Mem::F64 => mem[w] = x,
-                        Mem::Int(n, _) => {
-                            let bits = n as u32 * 8;
-                            if bits == 64 {
-                                mem[w] = x;
-                            } else {
-                                let mask = ((1u64 << bits) - 1) << (o * 8);
-                                mem[w] = (mem[w] & !mask) | ((x << (o * 8)) & mask);
-                            }
-                        }
-                        Mem::F32 => unreachable!(),
-                    }
-                }
-                Inst::Call(Callee::Indirect(t), ref args, ref rets) => {
-                    let a: Vec<u64> = args.iter().map(|v| r[v.0 as usize]).collect();
-                    let tgt = r[t.0 as usize];
-                    let v = if tgt == host2 as *const () as usize as u64 && a.len() == 2 {
-                        host2(a[0], a[1])
-                    } else if tgt == host6 as *const () as usize as u64 && a.len() == 6 {
-                        host6(a[0], a[1], a[2], a[3], a[4], a[5])
-                    } else {
-                        return None;
-                    };
-                    r[rets[0].0 as usize] = v;
-                }
-                ref other => panic!("evaluator: {:?}", other),
-            }
-        }
-        match &f.blocks[b].term {
-            Term::Jump(t) => b = *t as usize,
-            Term::Branch(c, t, e) => b = if r[c.0 as usize] != 0 { *t as usize } else { *e as usize },
-            Term::Ret(v) => return Some(r[v[0].0 as usize]),
-            other => panic!("evaluator: {:?}", other),
-        }
+    let mut m = calls::Memory::new(base, mem);
+    let end = calls::run(&[], f, &[base, args[0], args[1], args[2]], &mut m, &mut 2_000_000_000)?;
+    *mem = m.words();
+    match end {
+        calls::Flow::Return(v) => Some(v[0]),
+        calls::Flow::Throw => None,
     }
 }
 
@@ -639,7 +601,7 @@ fn pipe(o: &relax_session::Options, f: &Func, p: Pipe) -> Func {
 const KNOBS: [&[&str]; 6] = [&[], &["-storeskip"], &["-saveskip"], &["-copyreuse"], &["-edgeload", "-defregion"], &["-regionwin", "-slotcolor"]];
 
 fn inputs(seed: u64) -> Vec<([u64; 3], [u64; WORDS])> {
-    let mut r = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+    let mut r = Rng::Seed(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
     (0..3)
         .map(|_| {
             let a = [r.next(), r.below(20), r.next() >> r.below(60)];
@@ -722,12 +684,11 @@ fn reduce(mut f: Func, seed: u64, p: Pipe, knobs: &[&str], thorough: bool) -> Fu
     loop {
         let mut changed = false;
         for b in 0..f.blocks.len() {
-            let mut k = f.blocks[b].insts.len();
+            let mut k = f.blocks.insts(b).len();
             while k > 0 {
                 k -= 1;
                 let mut g = f.clone();
-                g.blocks[b].insts.remove(k);
-                g.blocks[b].pos.remove(k);
+                g.blocks.at_mut(b).remove(k);
                 if disagrees(&g, seed, p, knobs, thorough) {
                     f = g;
                     changed = true;
@@ -736,21 +697,21 @@ fn reduce(mut f: Func, seed: u64, p: Pipe, knobs: &[&str], thorough: bool) -> Fu
         }
         // an instruction with one result becomes a copy of one of its operands (chains collapse)
         for b in 0..f.blocks.len() {
-            for k in 0..f.blocks[b].insts.len() {
+            for k in 0..f.blocks.insts(b).len() {
                 let mut defs = Vec::new();
-                relax_backend::regalloc::for_defs(&f.blocks[b].insts[k], |d| defs.push(d));
+                relax_backend::regalloc::for_defs(&f.ops, &f.blocks.insts(b)[k], |d| defs.push(d));
                 let mut uses = Vec::new();
-                relax_backend::regalloc::for_uses(&f.blocks[b].insts[k], |u| uses.push(u));
-                if defs.len() != 1 || matches!(f.blocks[b].insts[k], Inst::Mov(..)) {
+                relax_backend::regalloc::for_uses(&f.ops, &f.blocks.insts(b)[k], |u| uses.push(u));
+                if defs.len() != 1 || matches!(f.blocks.insts(b)[k], Inst::Mov(..)) {
                     continue;
                 }
                 let d = defs[0];
                 for u in uses {
-                    if f.vregs[u.0 as usize] != f.vregs[d.0 as usize] || u == d {
+                    if f.cls(u) != f.cls(d) || u == d {
                         continue;
                     }
                     let mut g = f.clone();
-                    g.blocks[b].insts[k] = Inst::Mov(d, u);
+                    g.blocks.at_mut(b).set(k, Inst::Mov(d, u));
                     if disagrees(&g, seed, p, knobs, thorough) {
                         f = g;
                         changed = true;
@@ -761,18 +722,17 @@ fn reduce(mut f: Func, seed: u64, p: Pipe, knobs: &[&str], thorough: bool) -> Fu
         }
         for b in 0..f.blocks.len() {
             let mut k = 0;
-            while k < f.blocks[b].insts.len() {
+            while k < f.blocks.insts(b).len() {
                 let mut defs = Vec::new();
-                relax_backend::regalloc::for_defs(&f.blocks[b].insts[k], |d| defs.push(d));
+                relax_backend::regalloc::for_defs(&f.ops, &f.blocks.insts(b)[k], |d| defs.push(d));
                 let mut g = f.clone();
-                let repl: Vec<Inst> = defs.iter().map(|d| if g.vregs[d.0 as usize] == Cls::I { Inst::Iconst(*d, 0) } else { Inst::Fconst(*d, 0, true) }).collect();
-                if repl.len() == 1 && format!("{:?}", repl[0]) == format!("{:?}", g.blocks[b].insts[k]) {
+                let repl: Vec<Inst> = defs.iter().map(|d| if g.cls(*d) == Cls::I { Inst::Iconst(*d, 0) } else { Inst::Fconst(*d, 0, true) }).collect();
+                if repl.len() == 1 && format!("{:?}", repl[0]) == format!("{:?}", g.blocks.insts(b)[k]) {
                     k += 1;
                     continue;
                 }
                 let n = repl.len();
-                g.blocks[b].insts.splice(k..k + 1, repl);
-                g.blocks[b].pos.splice(k..k + 1, std::iter::repeat(0).take(n));
+                g.blocks.at_mut(b).splice(k..k + 1, repl, 0);
                 if disagrees(&g, seed, p, knobs, thorough) {
                     f = g;
                     changed = true;
@@ -818,9 +778,7 @@ fn random_programs_agree_across_tiers() {
                         eprintln!("after the pipeline:\n{}", g.dump());
                         // the allocation (RELAX_RA_TRACE) and the code (FUZZ_CODE_OUT=<file>)
                         // of the reduced program, for reading the miscompile
-                        std::env::set_var("RELAX_RA_TRACE", &r.name);
-                        let bytes = native(&o, &g, thorough).unwrap();
-                        std::env::remove_var("RELAX_RA_TRACE");
+                        let bytes = relax_backend::regalloc::with_trace_filter(&r.name(), || native(&o, &g, thorough)).unwrap();
                         if let Ok(path) = std::env::var("FUZZ_CODE_OUT") {
                             std::fs::write(path, &bytes).unwrap();
                         }
@@ -833,7 +791,7 @@ fn random_programs_agree_across_tiers() {
                             let got = run(mm.as_mut_ptr(), a[0], a[1], a[2]);
                             eprintln!("args {:?}: got {:#x} want {:#x}; memory differs at {:?}", a, got, want, mm.iter().zip(wm.iter()).enumerate().filter(|(_, (x, y))| x != y).map(|(k, (x, y))| (k, *x, *y)).collect::<Vec<_>>());
                         }
-                        return;
+                        panic!("{:#x} disagrees in {:?} {:?} thorough={} (reduced above)", s, p, knobs, thorough);
                     }
                 }
             }
@@ -924,12 +882,11 @@ fn regress_call_redefines(n_live: usize) -> Func {
     let mut f = Func::new("regress_call_redefines".to_string(), 0);
     let mem = f.vreg(Cls::I);
     let ps: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
-    f.params = std::iter::once(mem).chain(ps.iter().copied()).collect();
-    f.rets = vec![Cls::I];
+    f.set_params(std::iter::once(mem).chain(ps.iter().copied()).collect::<Vec<_>>());
+    f.set_rets([Cls::I]);
     let (b0, head, body, exit) = (f.block(), f.block(), f.block(), f.block());
     let push = |f: &mut Func, b: u32, i: Inst| {
-        f.blocks[b as usize].insts.push(i);
-        f.blocks[b as usize].pos.push(0);
+        f.blocks.at_mut(b as usize).push(i, 0);
     };
     let (h6, x, i, n, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::Iconst(h6, host6 as *const () as usize as i64));
@@ -958,7 +915,8 @@ fn regress_call_redefines(n_live: usize) -> Func {
         }
     }
     push(&mut f, body, Inst::Store(Mem::Int(8, false), mem, 0, t));
-    push(&mut f, body, Inst::Call(Callee::Indirect(h6), vec![z, live[0], x, i, z, z], vec![x]));
+    let call = f.ops.call(Callee::Indirect(h6), [z, live[0], x, i, z, z], [x]);
+    push(&mut f, body, call);
     push(&mut f, body, Inst::IBinI(IOp::Add, W64, i, i, 1));
     f.blocks[body as usize].term = Term::Jump(head);
     let mut acc = x;
@@ -967,7 +925,7 @@ fn regress_call_redefines(n_live: usize) -> Func {
         push(&mut f, exit, Inst::IBin(IOp::Xor, W64, a, acc, v));
         acc = a;
     }
-    f.blocks[exit as usize].term = Term::Ret(vec![acc]);
+    f.blocks[exit as usize].term = Term::Ret1(acc);
     f
 }
 
@@ -995,15 +953,14 @@ fn regress_narrow_forward(m: Mem) -> Func {
     let mut f = Func::new("regress_narrow_forward".to_string(), 0);
     let mem = f.vreg(Cls::I);
     let ps: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
-    f.params = std::iter::once(mem).chain(ps.iter().copied()).collect();
-    f.rets = vec![Cls::I];
+    f.set_params(std::iter::once(mem).chain(ps.iter().copied()).collect::<Vec<_>>());
+    f.set_rets([Cls::I]);
     let b0 = f.block();
     let x = f.vreg(Cls::I);
     for i in [Inst::Store(m, mem, 8, ps[0]), Inst::Load(m, x, mem, 8)] {
-        f.blocks[b0 as usize].insts.push(i);
-        f.blocks[b0 as usize].pos.push(0);
+        f.blocks.at_mut(b0 as usize).push(i, 0);
     }
-    f.blocks[b0 as usize].term = Term::Ret(vec![x]);
+    f.blocks[b0 as usize].term = Term::Ret1(x);
     f
 }
 
@@ -1030,12 +987,11 @@ fn regress_narrow_store_forwarded_to_load() {
 fn regress_dead_copy_reuse(load: bool) -> Func {
     let mut f = Func::new("regress_dead_copy_reuse".to_string(), 0);
     let v: Vec<VReg> = (0..20).map(|_| f.vreg(Cls::I)).collect();
-    f.params = vec![v[0], v[1], v[2], v[3]];
-    f.rets = vec![Cls::I];
+    f.params = vec![v[0].into(), v[1].into(), v[2].into(), v[3].into()];
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b4, b5, b6, b12, b27, b29) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
     let push = |f: &mut Func, b: u32, i: Inst| {
-        f.blocks[b as usize].insts.push(i);
-        f.blocks[b as usize].pos.push(0);
+        f.blocks.at_mut(b as usize).push(i, 0);
     };
     push(&mut f, b0, Inst::Iconst(v[4], 0));
     for (d, s) in [(5, 4), (6, 3), (7, 3), (8, 4), (9, 3), (10, 4), (11, 3), (12, 4), (13, 4)] {
@@ -1058,7 +1014,7 @@ fn regress_dead_copy_reuse(load: bool) -> Func {
     push(&mut f, b12, Inst::IBin(IOp::Xor, W64, x16, v[5], v[8]));
     push(&mut f, b12, Inst::IBin(IOp::Xor, W64, x17, x16, v[10]));
     push(&mut f, b12, Inst::IBin(IOp::Xor, W64, x18, x17, v[12]));
-    f.blocks[b12 as usize].term = Term::Ret(vec![x18]);
+    f.blocks[b12 as usize].term = Term::Ret1(x18);
     f.blocks[b27 as usize].term = Term::Branch(v[3], b12, b29);
     push(&mut f, b29, Inst::Mov(v[3], v[1]));
     push(&mut f, b29, if load { Inst::Load(Mem::Int(8, false), v[19], v[0], 8) } else { Inst::ICmpI(Cond::Ne, false, v[19], v[4], 0) });
@@ -1116,12 +1072,11 @@ fn regress_latch_step() -> Func {
     let mut f = Func::new("regress_latch_step".to_string(), 0);
     let mem = f.vreg(Cls::I);
     let ps: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
-    f.params = std::iter::once(mem).chain(ps.iter().copied()).collect();
-    f.rets = vec![Cls::I];
+    f.set_params(std::iter::once(mem).chain(ps.iter().copied()).collect::<Vec<_>>());
+    f.set_rets([Cls::I]);
     let (b0, body, exit) = (f.block(), f.block(), f.block());
     let push = |f: &mut Func, b: u32, i: Inst| {
-        f.blocks[b as usize].insts.push(i);
-        f.blocks[b as usize].pos.push(0);
+        f.blocks.at_mut(b as usize).push(i, 0);
     };
     let (h6, n0, n, i, len, t, c0, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b0, Inst::Iconst(h6, host6 as *const () as usize as i64));
@@ -1149,7 +1104,8 @@ fn regress_latch_step() -> Func {
     push(&mut f, body, Inst::IBinI(IOp::Add, W64, k1, k0, 1));
     push(&mut f, body, Inst::Store(Mem::Int(8, false), mem, 8 * 41, k1));
     push(&mut f, body, Inst::Iconst(z, 0));
-    push(&mut f, body, Inst::Call(Callee::Indirect(h6), vec![k1, live[0], ps[0], n, z, z], vec![x]));
+    let call = f.ops.call(Callee::Indirect(h6), [k1, live[0], ps[0], n, z, z], [x]);
+    push(&mut f, body, call);
     let mut acc = x;
     for r in 0..8 {
         for &l in &live {
@@ -1177,7 +1133,7 @@ fn regress_latch_step() -> Func {
         push(&mut f, exit, Inst::IBin(IOp::Xor, W64, a, r, l));
         r = a;
     }
-    f.blocks[exit as usize].term = Term::Ret(vec![r]);
+    f.blocks[exit as usize].term = Term::Ret1(r);
     f
 }
 
@@ -1202,4 +1158,66 @@ fn regress_latch_step_branches_on_the_new_count() {
             assert_eq!(got, want, "thorough={} args {:?}: result", thorough, a);
         }
     }
+}
+
+/// f(mem, a, b, c): b is never read before a load defines it, so its register is free for others
+/// until then, but not at entry, where the prologue moves the argument there.
+#[test]
+fn regress_parameter_dead_at_entry() {
+    let mut f = Func::new("dead_at_entry".into(), 0);
+    let [mem, a, b, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+    f.set_params([mem, a, b, c]);
+    f.set_rets([Cls::I]);
+    f.block();
+    let m = Mem::Int(8, false);
+    f.blocks.at_mut(0).set_insts(vec![
+        Inst::Load(m, b, mem, 376),
+        Inst::IBin(IOp::Add, W64, c, b, a),
+    ], 0);
+    f.blocks[0].term = Term::Ret1(c);
+    f.verify().unwrap();
+    for checker in [false, true] {
+        // (without the checker the code itself must be right)
+        let o = if checker { options(&[]) } else { relax_session::Options::default() };
+        for thorough in [false, true] {
+            let code = Code::new(&native(&o, &f, thorough).unwrap_or_else(|e| panic!("thorough={thorough}: {e}"))).unwrap();
+            let run: extern "C" fn(*const u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            let mut words = [0u64; WORDS];
+            words[47] = 1000;
+            // b and c are addresses too: a base they overwrote gives a wrong sum, not a crash
+            let other = [5u64; WORDS];
+            let at = other.as_ptr() as u64;
+            assert_eq!(run(words.as_ptr(), 1, at, at), 1001, "thorough={thorough}");
+        }
+    }
+}
+
+// ---- whole programs, on libs/fuzz
+
+/// One fuzz input: the arguments' and memory's seed, a knob set, then the program.
+fn run_rir(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut r = Rng::Input(Choices::new(bytes));
+    let seed = r.below(256);
+    let knobs = KNOBS[r.below(KNOBS.len() as u64) as usize];
+    calls::check_program(&calls::program(&mut r), &inputs(seed), knobs);
+}
+
+static RIR: makepad_fuzz::Target = makepad_fuzz::Target {
+    name: "rir",
+    run: run_rir,
+    fixup: Some(|input| choices::fill(input, calls::INPUT_LEN)),
+    max_len: 2048,
+    smoke_execs: 150,
+    ..makepad_fuzz::Target::BASE
+};
+
+/// Inputs that failed once: (what they found, the input).
+const RIR_REGRESS: &[(&str, &[u8])] = &[];
+
+#[test]
+fn fuzz_rir() {
+    makepad_fuzz::run(&RIR, RIR_REGRESS);
 }

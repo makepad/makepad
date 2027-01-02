@@ -127,9 +127,9 @@ pub fn eval(f: &Func, input: &EvalInput) -> EvalOutcome {
 /// `f` on `input` in `env`.
 pub fn eval_in(env: &Env, f: &Func, input: &EvalInput) -> EvalOutcome {
     let wide_cls = |c: &Cls| matches!(c, Cls::V256 | Cls::V512);
-    let wide = |g: &Func| g.vregs.iter().any(wide_cls);
+    let wide = |g: &Func| g.vregs.iter().any(|i| wide_cls(&i.cls()));
     if wide(f) || env.funcs.iter().any(|&(_, g)| wide(g)) {
-        let at_interface = |g: &&Func| g.rets.iter().any(wide_cls) || g.params.iter().any(|p| wide_cls(&g.vregs[p.0 as usize]));
+        let at_interface = |g: &&Func| g.rets().iter().any(wide_cls) || g.params.iter().any(|p| wide_cls(&g.cls(p.vreg)));
         if let Some(g) = std::iter::once(f).chain(env.funcs.iter().map(|&(_, g)| g)).find(at_interface) {
             return unsupported(g, "a 256- or 512-bit value at its interface");
         }
@@ -145,7 +145,7 @@ pub fn eval_in(env: &Env, f: &Func, input: &EvalInput) -> EvalOutcome {
 /// `f` with every 512-bit vector split into its 256-bit halves, and every 256-bit one into its
 /// 128-bit halves.
 fn halves(f: &Func) -> Cow<'_, Func> {
-    if !f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512)) {
+    if !f.vregs.iter().any(|c| matches!(c.cls(), Cls::V256 | Cls::V512)) {
         return Cow::Borrowed(f);
     }
     let mut g = f.clone();
@@ -921,7 +921,7 @@ struct Frame<'f> {
 }
 
 fn unsupported(f: &Func, what: impl std::fmt::Display) -> EvalOutcome {
-    EvalOutcome::Unsupported(format!("{}: {}", f.name, what))
+    EvalOutcome::Unsupported(format!("{}: {}", f.name(), what))
 }
 
 fn ub_poison(v: VReg) -> EvalOutcome {
@@ -1059,7 +1059,7 @@ fn rmw(op: RmwOp, bits: u32, old: u64, x: u64) -> u64 {
 }
 
 fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutcome> {
-    if f0.cabi.is_some() {
+    if f0.aux().cabi.is_some() {
         return Err(unsupported(f0, "a C ABI body"));
     }
     if f0.params.len() != input.args.len() {
@@ -1076,10 +1076,10 @@ fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutco
     }
     let mut regs = vec![Val::Uninit; f0.vregs.len()];
     for (p, a) in f0.params.iter().zip(&input.args) {
-        if f0.vregs[p.0 as usize] != Cls::I {
-            return Err(unsupported(f0, format_args!("parameter v{} is not an integer", p.0)));
+        if f0.cls(p.vreg) != Cls::I {
+            return Err(unsupported(f0, format_args!("parameter v{} is not an integer", p.vreg.0)));
         }
-        regs[p.0 as usize] = Val::I(match *a {
+        regs[p.vreg.0 as usize] = Val::I(match *a {
             Arg::I(x) => x,
             Arg::Buf { buf, off } if buf < nbufs => base_of(Space::Buf, buf) + off as u64,
             Arg::Ro { data, off } if data < ro_ids.len() => base_of(Space::Ro, ro_ids[data]) + off as u64,
@@ -1097,7 +1097,7 @@ fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutco
         }
         let fr = frames.last_mut().expect("a frame runs");
         let f = fr.f;
-        let b = &f.blocks[fr.block];
+        let b = f.blocks.at(fr.block);
         if fr.ip < b.insts.len() {
             let inst = &b.insts[fr.ip];
             fr.ip += 1;
@@ -1106,12 +1106,12 @@ fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutco
                 if frames.len() >= MAX_DEPTH {
                     return Ok(EvalOutcome::Ub(UbKind::StackOverflow));
                 }
-                if callee.params.len() != args.len() || callee.cabi.is_some() {
-                    return Err(unsupported(f, format_args!("call of {} with {} arguments", callee.name, args.len())));
+                if callee.params.len() != args.len() || callee.aux().cabi.is_some() {
+                    return Err(unsupported(f, format_args!("call of {} with {} arguments", callee.name(), args.len())));
                 }
                 let mut cregs = vec![Val::Uninit; callee.vregs.len()];
                 for (p, a) in callee.params.iter().zip(args) {
-                    cregs[p.0 as usize] = a;
+                    cregs[p.vreg.0 as usize] = a;
                 }
                 let slots = enter_slots(&mut mem, callee)?;
                 frames.push(Frame { f: callee, regs: cregs, slots, block: 0, ip: 0, ret_into: rets });
@@ -1122,14 +1122,15 @@ fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutco
             Term::Jump(t) => *t,
             Term::Branch(c, t, e) => if need_i(f, &fr.regs, *c)? != 0 { *t } else { *e },
             Term::BranchCmp(c, t, e) => {
-                let Some(h) = cmp_holds(f, &fr.regs, *c)? else {
+                let Some(h) = cmp_holds(f, &fr.regs, f.ops.cmp(*c))? else {
                     let mut v = VReg(0);
-                    c.uses(|u| if matches!(fr.regs[u.0 as usize], Val::Uninit) { v = u });
+                    f.ops.cmp(*c).uses(|u| if matches!(fr.regs[u.0 as usize], Val::Uninit) { v = u });
                     return Ok(ub_poison(v));
                 };
                 if h { *t } else { *e }
             }
             Term::Switch(v, sw) => {
+                let sw = f.ops.switch(*sw);
                 let x = need_i(f, &fr.regs, *v)?.wrapping_sub(sw.min as u64);
                 if x < sw.targets.len() as u64 { sw.targets[x as usize] } else { sw.default }
             }
@@ -1137,7 +1138,8 @@ fn run(env: &Env, f0: &Func, input: &EvalInput) -> Result<EvalOutcome, EvalOutco
             Term::Invoke(normal, _) => *normal,
             Term::Unreachable => return Ok(EvalOutcome::Trap(TrapKind::Unreachable)),
             Term::Resume => return Err(unsupported(f, "unwinding (Resume)")),
-            Term::Ret(vs) => {
+            any_ret!() => {
+                let vs = f.ops.as_ret(&b.term).unwrap();
                 let mut out = Vec::with_capacity(vs.len());
                 for v in vs {
                     let x = fr.regs[v.0 as usize];
@@ -1292,10 +1294,11 @@ fn step(f: &Func, regs: &mut [Val], slots: &[usize], mem: &mut Memory, inst: &In
             let Some(&id) = slots.get(s as usize) else { return Err(unsupported(f, format_args!("slot {} out of range", s))) };
             set(regs, d, Val::I(base_of(Space::Slot, id)))
         }
-        Inst::Call(ref c, ref args, ref rets) => {
-            let Callee::Fn(id) = *c else { return Err(unsupported(f, format_args!("call of {:?}", c))) };
+        any_call!() => {
+            let CallRef { callee: c, args, rets, .. } = f.ops.as_call(inst).unwrap();
+            let Callee::Fn(id) = c else { return Err(unsupported(f, format_args!("call of {:?}", f.ops.callee(c)))) };
             let vals = args.iter().map(|a| regs[a.0 as usize]).collect();
-            return Ok(Next::Call(id, vals, rets.clone()));
+            return Ok(Next::Call(id, vals, rets.to_vec()));
         }
         Inst::Copy(dst, src, n) => {
             let (d, s) = (need_i(f, regs, dst)?, need_i(f, regs, src)?);
@@ -1312,7 +1315,7 @@ fn step(f: &Func, regs: &mut [Val], slots: &[usize], mem: &mut Memory, inst: &In
             set(regs, d, r)
         }
         Inst::SelCmp(d, c, a, b) => {
-            let r = match cmp_holds(f, regs, c)? {
+            let r = match cmp_holds(f, regs, f.ops.cmp(c))? {
                 Some(h) => {
                     let pick = if h { a } else { b };
                     regs[pick.0 as usize]
@@ -1411,7 +1414,7 @@ fn step(f: &Func, regs: &mut [Val], slots: &[usize], mem: &mut Memory, inst: &In
             let r = match get_v(f, regs, v)? {
                 Some(x) => {
                     let w = lane(&x, 32, (l & 3) as usize);
-                    if f.vregs[d.0 as usize] == Cls::F32 { Val::F32(w as u32) } else { Val::I(extend(w, 32, true)) }
+                    if f.cls(d) == Cls::F32 { Val::F32(w as u32) } else { Val::I(extend(w, 32, true)) }
                 }
                 None => Val::Uninit,
             };
@@ -1506,7 +1509,8 @@ fn step(f: &Func, regs: &mut [Val], slots: &[usize], mem: &mut Memory, inst: &In
             }
             set(regs, d, Val::V128(out))
         }
-        Inst::VShuffle(d, a, b, ref idx) => {
+        Inst::VShuffle(d, a, b, idx) => {
+            let idx = f.ops.shuffle(idx);
             let r = match (get_v(f, regs, a)?, get_v(f, regs, b)?) {
                 (Some(x), Some(y)) => Val::V128(std::array::from_fn(|i| match idx[i] {
                     k @ 0..=15 => x[k as usize],
@@ -1605,15 +1609,14 @@ mod tests {
     fn func(name: &str, nparams: usize, rets: &[Cls]) -> (Func, Vec<VReg>) {
         let mut f = Func::new(name.into(), 0);
         let ps: Vec<VReg> = (0..nparams).map(|_| f.vreg(Cls::I)).collect();
-        f.params = ps.clone();
-        f.rets = rets.to_vec();
+        f.set_params(ps.clone());
+        f.set_rets(rets.to_vec());
         (f, ps)
     }
 
     fn put(f: &mut Func, insts: Vec<Inst>, term: Term) -> u32 {
         let b = f.block();
-        f.blocks[b as usize].pos = vec![0; insts.len()];
-        f.blocks[b as usize].insts = insts;
+        f.blocks.at_mut(b as usize).set_insts(insts, 0);
         f.blocks[b as usize].term = term;
         b
     }
@@ -1647,7 +1650,7 @@ mod tests {
             Inst::IBin(IOp::Add, U64, g, g, c),
             Inst::IBin(IOp::Add, U64, g, g, d),
             Inst::IBin(IOp::Add, U64, h, g, e),
-        ], Term::Ret(vec![h]));
+        ], Term::Ret1(h));
         let (x, y) = (0x8000_0001_7fu64, 3u64);
         let a = ((0x7fu8 as i8).wrapping_add(3)) as i64 as u64;
         let b = (0x0000_017fu32).rotate_left(4) as u64;
@@ -1661,7 +1664,7 @@ mod tests {
     fn division_by_zero_and_overflow_are_undefined() {
         let (mut f, p) = func("div", 2, &[Cls::I]);
         let q = f.vreg(Cls::I);
-        put(&mut f, vec![Inst::IBin(IOp::Div, I32, q, p[0], p[1])], Term::Ret(vec![q]));
+        put(&mut f, vec![Inst::IBin(IOp::Div, I32, q, p[0], p[1])], Term::Ret1(q));
         assert_eq!(eval(&f, &ints(&[7, 0])), EvalOutcome::Ub(UbKind::DivByZero));
         assert_eq!(eval(&f, &ints(&[(i32::MIN as i64) as u64, u64::MAX])), EvalOutcome::Ub(UbKind::DivOverflow));
         assert_eq!(ret_i(eval(&f, &ints(&[(-7i64) as u64, 2]))), (-3i64) as u64);
@@ -1673,7 +1676,7 @@ mod tests {
         let [x, y, z] = std::array::from_fn(|_| f.vreg(Cls::I));
         // y = x + 1 with x never written: poison flows; branching on it is undefined
         put(&mut f, vec![Inst::IBinI(IOp::Add, U64, y, x, 1), Inst::Iconst(z, 5)], Term::Branch(p[0], 1, 2));
-        put(&mut f, vec![], Term::Ret(vec![z]));
+        put(&mut f, vec![], Term::Ret1(z));
         put(&mut f, vec![], Term::Branch(y, 1, 1));
         assert_eq!(ret_i(eval(&f, &ints(&[1]))), 5);
         assert_eq!(eval(&f, &ints(&[0])), EvalOutcome::Ub(UbKind::UninitVReg(y)));
@@ -1689,13 +1692,13 @@ mod tests {
             Inst::Store(Mem::Int(4, false), s, 0, p[0]),
             Inst::Load(Mem::Int(4, true), v, s, 0),
             Inst::Load(Mem::Int(8, false), w, s, 0),
-        ], Term::Ret(vec![v]));
+        ], Term::Ret1(v));
         assert_eq!(ret_i(eval(&f, &ints(&[0xffff_fffe]))), (-2i64) as u64);
         // returning the half-written word is returning poison
-        f.blocks[0].term = Term::Ret(vec![w]);
+        f.blocks[0].term = Term::Ret1(w);
         assert_eq!(eval(&f, &ints(&[1])), EvalOutcome::Ub(UbKind::UninitVReg(w)));
-        f.blocks[0].insts[2] = Inst::Load(Mem::Int(4, false), v, s, 6);
-        f.blocks[0].term = Term::Ret(vec![v]);
+        f.blocks.at_mut(0).set(2, Inst::Load(Mem::Int(4, false), v, s, 6));
+        f.blocks[0].term = Term::Ret1(v);
         assert!(matches!(eval(&f, &ints(&[1])), EvalOutcome::Ub(UbKind::OutOfBounds { len: 4, .. })));
     }
 
@@ -1705,7 +1708,7 @@ mod tests {
         let c = f.vreg(Cls::I);
         put(&mut f, vec![Inst::Store(Mem::Int(2, false), p[0], 1, p[1]), Inst::ICmpI(Cond::Eq, false, c, p[1], 0)], Term::Branch(c, 1, 2));
         put(&mut f, vec![], Term::Unreachable);
-        put(&mut f, vec![], Term::Ret(vec![]));
+        put(&mut f, vec![], Term::Ret0);
         let input = |x| EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::I(x)], bufs: vec![vec![9; 4]], ro: Vec::new() };
         assert_eq!(eval(&f, &input(0x1234)), EvalOutcome::Return(Vec::new(), MemDigest { bufs: vec![vec![9, 0x34, 0x12, 9]] }));
         assert_eq!(eval(&f, &input(0)), EvalOutcome::Trap(TrapKind::Unreachable));
@@ -1717,7 +1720,7 @@ mod tests {
     fn nan_results_compare_equal_and_min_max_pick_numbers() {
         let (mut f, p) = func("fmin", 2, &[Cls::F64]);
         let [a, b, m] = std::array::from_fn(|_| f.vreg(Cls::F64));
-        put(&mut f, vec![Inst::Conv(Conv::BitsToF(true), a, p[0]), Inst::Conv(Conv::BitsToF(true), b, p[1]), Inst::FBin(FOp::Min, true, m, a, b)], Term::Ret(vec![m]));
+        put(&mut f, vec![Inst::Conv(Conv::BitsToF(true), a, p[0]), Inst::Conv(Conv::BitsToF(true), b, p[1]), Inst::FBin(FOp::Min, true, m, a, b)], Term::Ret1(m));
         let run = |x: f64, y: f64| match eval(&f, &ints(&[x.to_bits(), y.to_bits()])) {
             EvalOutcome::Return(v, _) => v[0],
             other => panic!("{:?}", other),
@@ -1735,8 +1738,9 @@ mod tests {
         let [c, one, s, m, r, k] = std::array::from_fn(|_| f.vreg(Cls::I));
         let slot = f.slot(8, 8);
         put(&mut f, vec![Inst::SlotAddr(s, slot), Inst::Store(Mem::Int(8, false), s, 0, p[0]), Inst::ICmpI(Cond::Le, false, c, p[0], 1)], Term::Branch(c, 1, 2));
-        put(&mut f, vec![Inst::Iconst(one, 1)], Term::Ret(vec![one]));
-        put(&mut f, vec![Inst::IBinI(IOp::Sub, U64, m, p[0], 1), Inst::Call(Callee::Fn(3), vec![m], vec![r]), Inst::Load(Mem::Int(8, false), k, s, 0), Inst::IBin(IOp::Mul, U64, r, r, k)], Term::Ret(vec![r]));
+        put(&mut f, vec![Inst::Iconst(one, 1)], Term::Ret1(one));
+        let call = f.ops.call(Callee::Fn(3), [m], [r]);
+        put(&mut f, vec![Inst::IBinI(IOp::Sub, U64, m, p[0], 1), call, Inst::Load(Mem::Int(8, false), k, s, 0), Inst::IBin(IOp::Mul, U64, r, r, k)], Term::Ret1(r));
         let funcs = [(3u32, &f)];
         let env = Env { funcs: &funcs, max_steps: DEFAULT_MAX_STEPS };
         assert_eq!(ret_i(eval_in(&env, &f, &ints(&[10]))), 3_628_800);
@@ -1775,7 +1779,7 @@ mod tests {
                 Inst::VX(VX::Xor, x, j, a),
                 Inst::VStore(p[1], 0, s),
                 Inst::VStore(p[1], n as i32, x),
-            ], Term::Ret(vec![]));
+            ], Term::Ret0);
             let src: Vec<u8> = (0..2 * n as u32).map(|i| (i * 37 + 200) as u8).collect();
             let input = EvalInput { args: vec![Arg::Ro { data: 0, off: 0 }, Arg::Buf { buf: 0, off: 0 }], bufs: vec![vec![0; 2 * n]], ro: vec![src.clone()] };
             let word = |k: usize| u32::from_le_bytes(src[4 * k..4 * k + 4].try_into().unwrap());
@@ -1784,11 +1788,12 @@ mod tests {
             let want = EvalOutcome::Return(Vec::new(), MemDigest { bufs: vec![[sum, swapped].concat()] });
             assert_eq!(eval(&f, &input), want, "{cls:?}");
             let (mut g, q) = func("wide_caller", 2, &[]);
-            put(&mut g, vec![Inst::Call(Callee::Fn(1), vec![q[0], q[1]], Vec::new())], Term::Ret(vec![]));
+            let call = g.ops.call(Callee::Fn(1), [q[0], q[1]], []);
+        put(&mut g, vec![call], Term::Ret0);
             let funcs = [(1u32, &f)];
             assert_eq!(eval_in(&Env { funcs: &funcs, max_steps: DEFAULT_MAX_STEPS }, &g, &input), want, "{cls:?}");
-            f.rets = vec![cls];
-            f.blocks[0].term = Term::Ret(vec![s]);
+            f.set_rets([cls]);
+            f.blocks[0].term = Term::Ret1(s);
             assert!(matches!(eval(&f, &input), EvalOutcome::Unsupported(_)), "{cls:?}");
         }
     }

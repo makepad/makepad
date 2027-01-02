@@ -224,19 +224,19 @@ impl Qualif for NeedsNonConstDrop {
 pub fn operand_ty(cx: &ConstCx<'_>, operand: &Operand) -> TyId {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => place_ty(cx, place),
-        Operand::Constant(c) => c.const_.ty(&cx.tcx.tys),
+        Operand::Constant(c) => cx.body.arena[*c].const_.ty(&cx.tcx.tys),
         Operand::RuntimeChecks(_) => cx.tcx.tys.bool_,
     }
 }
 
 pub fn place_ty(cx: &ConstCx<'_>, place: &Place) -> TyId {
-    place_prefix_ty(cx, place, cx.body.projs.len(place.proj))
+    place_prefix_ty(cx, place, cx.body.arena.projs.len(place.proj))
 }
 
 /// The type of `place` after its first `n` projection elements.
 pub fn place_prefix_ty(cx: &ConstCx<'_>, place: &Place, n: usize) -> TyId {
     let mut ty = PlaceTy::from_ty(cx.body.local_decls.ty(place.local));
-    for elem in &cx.body.projs.elems(place.proj)[..n] {
+    for elem in &cx.body.arena.projs.elems(place.proj)[..n] {
         ty = ty.projection_ty(cx.tcx, elem).expect("ill-typed place in const checking");
     }
     ty.ty
@@ -265,7 +265,7 @@ pub fn in_rvalue<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local:
 
         Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
             // Special-case reborrows to be more like a copy of the reference.
-            if let Some((place_base, PlaceElem::Deref)) = last_projection(&cx.body.projs, place) {
+            if let Some((place_base, PlaceElem::Deref)) = last_projection(&cx.body.arena.projs, place) {
                 let base_ty = place_ty(cx, &place_base);
                 if matches!(cx.tcx.tys.kind(base_ty), TyKind::Ref(..)) {
                     return in_place::<Q, _>(cx, in_local, &place_base);
@@ -277,18 +277,18 @@ pub fn in_rvalue<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local:
 
         Rvalue::Aggregate(kind, operands) => {
             // Return early if we know that the struct or enum being constructed is always qualified.
-            if let AggregateKind::Adt(adt, _variant, args, _, _) = &**kind {
-                let is_union = cx.tcx.adts.get(adt).is_some_and(|a| a.is_union());
+            if let AggregateKind::Adt(adt, _variant, args, _, _) = cx.body.arena[*kind] {
+                let is_union = cx.tcx.adts.get(&adt).is_some_and(|a| a.is_union());
                 // Don't do any value-based reasoning for unions. Also, if the ADT is not structural
                 // in its fields, then we cannot recurse on its fields. Instead, we fall back to
                 // checking the qualif for *any* value of the ADT.
-                if is_union || !Q::is_structural_in_adt_value(cx, *adt) {
-                    return Q::in_any_value_of_ty(cx, adt_ty(cx, *adt, args));
+                if is_union || !Q::is_structural_in_adt_value(cx, adt) {
+                    return Q::in_any_value_of_ty(cx, adt_ty(cx, adt, cx.tcx.tys.list(args)));
                 }
             }
 
             // Otherwise, proceed structurally...
-            operands.iter().any(|o| in_operand::<Q, _>(cx, in_local, o))
+            cx.body.arena[*operands].iter().any(|o| in_operand::<Q, _>(cx, in_local, o))
         }
     }
 }
@@ -317,7 +317,7 @@ pub fn last_projection(projs: &ProjTable, place: &Place) -> Option<(Place, Place
 
 /// Returns `true` if this `Place` contains qualif `Q`.
 pub fn in_place<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local: &mut F, place: &Place) -> bool {
-    let elems = cx.body.projs.elems(place.proj);
+    let elems = cx.body.arena.projs.elems(place.proj);
     let mut len = elems.len();
     while len > 0 {
         let elem = &elems[len - 1];
@@ -351,7 +351,7 @@ pub fn in_operand<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local
     let constant = match operand {
         Operand::Copy(place) | Operand::Move(place) => return in_place::<Q, _>(cx, in_local, place),
         Operand::RuntimeChecks(_) => return Q::in_any_value_of_ty(cx, cx.tcx.tys.bool_),
-        Operand::Constant(c) => c,
+        Operand::Constant(c) => &cx.body.arena[*c],
     };
 
     // Check the qualifs of the value of `const` items.
@@ -532,10 +532,10 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
     }
 
     fn assign_qualif_direct(&mut self, place: &Place, mut value: bool) {
-        debug_assert!(!is_indirect(&self.ccx.body.projs, place));
+        debug_assert!(!is_indirect(&self.ccx.body.arena.projs, place));
 
         if !value {
-            for n in 0..self.ccx.body.projs.len(place.proj) {
+            for n in 0..self.ccx.body.arena.projs.len(place.proj) {
                 let base_ty = place_prefix_ty(self.ccx, place, n);
                 let is_union = matches!(*self.ccx.tcx.tys.kind(base_ty), TyKind::Adt(d, ..) if self.ccx.tcx.adts.get(&d).is_some_and(|a| a.is_union()));
                 if is_union && Q::in_any_value_of_ty(self.ccx, base_ty) {
@@ -563,7 +563,7 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
         let return_ty = place_ty(self.ccx, place);
         let qualif = Q::in_any_value_of_ty(self.ccx, return_ty);
 
-        if !is_indirect(&self.ccx.body.projs, place) {
+        if !is_indirect(&self.ccx.body.arena.projs, place) {
             self.assign_qualif_direct(place, qualif);
         }
     }
@@ -596,8 +596,8 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
 }
 
 impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
-    fn visit_operand(&mut self, projs: &ProjTable, operand: &Operand, location: Location) {
-        self.super_operand(projs, operand, location);
+    fn visit_operand(&mut self, arena: &MirArena, operand: &Operand, location: Location) {
+        self.super_operand(arena, operand, location);
 
         if !Q::IS_CLEARED_ON_MOVE {
             return;
@@ -617,12 +617,12 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
         }
     }
 
-    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(projs, rvalue, location);
+    fn visit_rvalue(&mut self, arena: &MirArena, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(arena, rvalue, location);
 
         match rvalue {
             Rvalue::RawPtr(_mt, borrowed_place) => {
-                if !is_indirect(&self.ccx.body.projs, borrowed_place) && self.address_of_allows_mutation() {
+                if !is_indirect(&self.ccx.body.arena.projs, borrowed_place) && self.address_of_allows_mutation() {
                     let place_ty = place_ty(self.ccx, borrowed_place);
                     if Q::in_any_value_of_ty(self.ccx, place_ty) {
                         self.state.insert_qualif(borrowed_place.local);
@@ -632,7 +632,7 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
             }
 
             Rvalue::Ref(_, kind, borrowed_place) => {
-                if !is_indirect(&self.ccx.body.projs, borrowed_place) && self.ref_allows_mutation(*kind, borrowed_place) {
+                if !is_indirect(&self.ccx.body.arena.projs, borrowed_place) && self.ref_allows_mutation(*kind, borrowed_place) {
                     let place_ty = place_ty(self.ccx, borrowed_place);
                     if Q::in_any_value_of_ty(self.ccx, place_ty) {
                         self.state.insert_qualif(borrowed_place.local);
@@ -653,7 +653,7 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
         }
     }
 
-    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, location: Location) {
+    fn visit_statement(&mut self, arena: &MirArena, statement: &Statement, location: Location) {
         match &statement.kind {
             StatementKind::StorageDead(local) => {
                 self.state.remove_qualif(*local);
@@ -661,25 +661,25 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
             }
             StatementKind::Assign(place, rvalue) => {
                 let state = &*self.state;
-                let qualif = in_rvalue::<Q, _>(self.ccx, &mut |l| state.contains(l), rvalue);
-                if !is_indirect(&self.ccx.body.projs, place) {
+                let qualif = in_rvalue::<Q, _>(self.ccx, &mut |l| state.contains(l), &arena[*rvalue]);
+                if !is_indirect(&self.ccx.body.arena.projs, place) {
                     self.assign_qualif_direct(place, qualif);
                 }
 
                 // We need to assign qualifs to the left-hand side before visiting `rvalue` since
                 // qualifs can be cleared on move.
-                self.visit_rvalue(projs, rvalue, location);
+                self.visit_rvalue(arena, &arena[*rvalue], location);
             }
-            _ => self.super_statement(projs, statement, location),
+            _ => self.super_statement(arena, statement, location),
         }
     }
 
-    fn visit_terminator(&mut self, projs: &ProjTable, terminator: &Terminator, location: Location) {
+    fn visit_terminator(&mut self, arena: &MirArena, terminator: &Terminator, location: Location) {
         // The effect of assignment to the return place in `TerminatorKind::Call` is not applied
         // here; that occurs in `apply_call_return_effect`.
 
         // We ignore borrow on drop because custom drop impls are not allowed in consts.
-        self.super_terminator(projs, terminator, location);
+        self.super_terminator(arena, terminator, location);
     }
 }
 
@@ -710,15 +710,15 @@ impl<Q: Qualif> crate::mir::dataflow::Analysis for FlowSensitiveAnalysis<'_, Q> 
         join_state(self.n, state, incoming)
     }
     fn apply_primary_statement_effect(&self, state: &mut crate::mir::dataflow::BitSet, stmt: &Statement, at: Location) {
-        self.transfer(state, |t| t.visit_statement(&self.ccx.body.projs, stmt, at));
+        self.transfer(state, |t| t.visit_statement(&self.ccx.body.arena, stmt, at));
     }
-    fn apply_primary_terminator_effect<'t>(&self, state: &mut crate::mir::dataflow::BitSet, term: &'t Terminator, at: Location) -> crate::mir::dataflow::TerminatorEdges<'t> {
-        self.transfer(state, |t| t.visit_terminator(&self.ccx.body.projs, term, at));
-        crate::mir::dataflow::TerminatorEdges::for_terminator(term)
+    fn apply_primary_terminator_effect(&self, state: &mut crate::mir::dataflow::BitSet, arena: &MirArena, term: &Terminator, at: Location) -> crate::mir::dataflow::TerminatorEdges {
+        self.transfer(state, |t| t.visit_terminator(arena, term, at));
+        crate::mir::dataflow::TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, state: &mut crate::mir::dataflow::BitSet, _block: BasicBlock, place: crate::mir::dataflow::CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut crate::mir::dataflow::BitSet, _block: BasicBlock, place: crate::mir::dataflow::CallReturnPlaces) {
         let (crate::mir::dataflow::CallReturnPlaces::Call(place) | crate::mir::dataflow::CallReturnPlaces::Yield(place)) = place;
-        self.transfer(state, |t| t.apply_call_return_effect(place));
+        self.transfer(state, |t| t.apply_call_return_effect(&place));
     }
 }
 
@@ -758,7 +758,7 @@ impl<Q: Qualif> QualifResults<Q> {
         };
         let block = &ccx.body.basic_blocks[block_index];
         while next < location.statement_index {
-            TransferFunction::<Q>::new(ccx, &mut state).visit_statement(&ccx.body.projs, &block.statements[next], Location { block: location.block, statement_index: next });
+            TransferFunction::<Q>::new(ccx, &mut state).visit_statement(&ccx.body.arena, &block.statements[next], Location { block: location.block, statement_index: next });
             next += 1;
         }
         let contains = state.contains(local);

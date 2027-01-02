@@ -6,7 +6,7 @@ use crate::types::{BoundVar, DebruijnIndex, RegionId, TyId, Types, UniverseIndex
 use crate::CachePadded;
 use relax_session::sync::Mutex;
 use std::num::NonZeroU8;
-use std::sync::Arc;
+use std::ptr::NonNull;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -127,7 +127,7 @@ impl AliasConstKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConstKind {
     Param(ParamConst),
     Infer(InferConst),
@@ -169,30 +169,36 @@ impl ScalarInt {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ValTreeKind { Leaf(ScalarInt), Branch(Arc<[Const]>) }
+/// A value tree's content, borrowed from the interner that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValTreeKind<'a> { Leaf(ScalarInt), Branch(&'a [Const]) }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ValTree(Arc<ValTreeKind>);
+/// An interned `ValTreeKind`. Permanent ids are canonical: equal ids are equal trees. A tree
+/// holding a scratch constant, or an inference variable of an active scratch scope, lives in
+/// that scope's frame, as such a `Const` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ValTree(pub(crate) u32);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Value { pub ty: TyId, pub valtree: ValTree }
 
-/// Const storage is separate from TyKind: u128 payloads do not enlarge type entries.
-/// Branches contain typed constants (const_kind.rs:223), not untyped child valtrees.
-///
-/// Shared by every thread that type-checks or lowers, like the type interner: the kinds live in
-/// an append-only arena of fixed-size chunks read without a lock (an id is handed out only after
-/// its entry is written); an insert takes the shard of its kind's hash, then `grow` for the id.
-/// (One mutex over the whole table, taken by every `const_kind` read too, was the most contended
-/// lock of makepad run's parallel app check: a third of ~1M acquisitions waited.)
-pub(crate) struct ConstInterner {
-    chunks: Box<[std::sync::atomic::AtomicPtr<ConstKind>]>,
+const _: () = {
+    assert!(std::mem::size_of::<ValTree>() == 4 && !std::mem::needs_drop::<ValTree>());
+    assert!(std::mem::size_of::<Value>() == 8);
+    assert!(std::mem::size_of::<ConstKind>() == 16 && !std::mem::needs_drop::<ConstKind>());
+};
+
+/// Entries in an append-only arena of fixed-size chunks read without a lock (an id is handed out
+/// only after its entry is written); an insert takes the shard of its key's hash, then `grow` for
+/// the id. (One mutex over the whole table, taken by every read too, was the most contended lock
+/// of makepad run's parallel app check: a third of ~1M acquisitions waited.)
+struct Interned<T> {
+    chunks: Box<[std::sync::atomic::AtomicPtr<T>]>,
     len: CachePadded<std::sync::atomic::AtomicU32>,
-    ids: Box<[CachePadded<Mutex<crate::fxhash::HashMap<ConstKind, Const>>>]>,
+    ids: Box<[CachePadded<Mutex<crate::fxhash::HashMap<T, u32>>>]>,
     /// serialises chunk allocation and id assignment (ids stay dense)
     grow: CachePadded<Mutex<()>>,
-    valtrees: CachePadded<Mutex<crate::fxhash::HashMap<ValTreeKind, ValTree>>>,
 }
 
 const CONST_CHUNK_BITS: u32 = 12;
@@ -200,72 +206,66 @@ const CONST_CHUNK: usize = 1 << CONST_CHUNK_BITS;
 const CONST_MAX_CHUNKS: usize = 1 << 13;
 const CONST_SHARDS: usize = 32;
 
-// The arena's chunks are owned by the interner; entries are written once before their id is
-// handed out and never mutated after.
-unsafe impl Send for ConstInterner {}
-unsafe impl Sync for ConstInterner {}
+// SAFETY: the arena's chunks are owned by the interner; entries are written once before their id
+// is handed out and never mutated after.
+unsafe impl<T: Send> Send for Interned<T> {}
+unsafe impl<T: Send + Sync> Sync for Interned<T> {}
 
-impl Default for ConstInterner {
+impl<T> Default for Interned<T> {
     fn default() -> Self {
-        ConstInterner {
+        Interned {
             chunks: (0..CONST_MAX_CHUNKS).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
             len: CachePadded::new(std::sync::atomic::AtomicU32::new(0)),
             ids: (0..CONST_SHARDS).map(|_| CachePadded::new(Mutex::new(Default::default()))).collect(),
             grow: CachePadded::new(Mutex::new(())),
-            valtrees: CachePadded::new(Mutex::new(Default::default())),
         }
     }
 }
 
-impl Drop for ConstInterner {
+impl<T> Drop for Interned<T> {
     fn drop(&mut self) {
-        let n = *self.len.get_mut() as usize;
-        for (ci, c) in self.chunks.iter_mut().enumerate() {
+        const { assert!(!std::mem::needs_drop::<T>()) };
+        for c in self.chunks.iter_mut() {
             let p = *c.get_mut();
-            if p.is_null() { continue; }
-            let live = n.saturating_sub(ci * CONST_CHUNK).min(CONST_CHUNK);
-            unsafe {
-                for i in 0..live { std::ptr::drop_in_place(p.add(i)); }
-                std::alloc::dealloc(p as *mut u8, std::alloc::Layout::array::<ConstKind>(CONST_CHUNK).unwrap());
-            }
+            // SAFETY: `intern` allocated the chunk with this layout.
+            if !p.is_null() { unsafe { std::alloc::dealloc(p as *mut u8, std::alloc::Layout::array::<T>(CONST_CHUNK).unwrap()) }; }
         }
     }
 }
 
-impl ConstInterner {
-    /// True iff `self`'s interned constants `0..c0` are an exact prefix of `live`'s.
-    /// Safe under concurrent interning into `live` (`len` is Acquire, chunks published before `len`).
-    pub(crate) fn is_prefix_of(&self, live: &ConstInterner) -> bool {
-        let (c0, c1) = (self.len(), live.len());
-        c0 <= c1 && (0..c0).all(|i| self.kind(Const(i as u32)) == live.kind(Const(i as u32)))
+impl<T: Copy + Eq + std::hash::Hash> Interned<T> {
+    fn shard(&self, key: &T) -> &Mutex<crate::fxhash::HashMap<T, u32>> {
+        use std::hash::Hasher;
+        let mut h = crate::fxhash::FxHasher::default();
+        key.hash(&mut h);
+        &self.ids[(h.finish() >> 40) as usize % CONST_SHARDS]
+    }
+
+    /// The id of `key`, if it is interned.
+    fn find(&self, key: &T) -> Option<u32> {
+        self.shard(key).lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
     }
 
     fn len(&self) -> usize {
         self.len.load(std::sync::atomic::Ordering::Acquire) as usize
     }
 
-    /// The argument lists of every interned `ConstKind::Alias` (a restored image checks they are
-    /// lists of its own arena).
-    pub(crate) fn alias_arg_lists(&self) -> impl Iterator<Item = crate::types::List<GenericArg>> + '_ {
-        (0..self.len() as u32).filter_map(|i| match self.kind(Const(i)) { ConstKind::Alias(_, alias) => Some(alias.args), _ => None })
-    }
-
-    fn kind(&self, ct: Const) -> &ConstKind {
-        let i = ct.0 as usize;
-        // Acquire: pairs with the chunk's publication (whoever holds `ct` got it after its entry
+    #[inline]
+    fn get(&self, id: u32) -> &T {
+        let i = id as usize;
+        // Acquire: pairs with the chunk's publication (whoever holds `id` got it after its entry
         // was written)
         let c = self.chunks[i >> CONST_CHUNK_BITS].load(std::sync::atomic::Ordering::Acquire);
         assert!(!c.is_null(), "relax: constant {} not interned", i);
         unsafe { &*c.add(i & (CONST_CHUNK - 1)) }
     }
 
-    fn intern(&self, kind: ConstKind) -> Const {
-        debug_assert!(!matches!(&kind, ConstKind::Alias(_, alias) if alias.args.is_scratch()), "relax: scratch alias arguments in the permanent const interner");
-        use std::hash::{Hash, Hasher};
-        let mut h = crate::fxhash::FxHasher::default();
-        kind.hash(&mut h);
-        let mut shard = self.ids[(h.finish() >> 40) as usize % CONST_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&id) = shard.get(&kind) { return id; }
+    /// The id of `key`; a new one is stored as `keep(key)`, an equal key that lives as long as the
+    /// interner.
+    fn intern(&self, key: T, keep: impl FnOnce(T) -> T) -> u32 {
+        let mut shard = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = shard.get(&key) { return id; }
+        let key = keep(key);
         let id = {
             let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
             let i = self.len.load(std::sync::atomic::Ordering::Relaxed) as usize;
@@ -273,17 +273,132 @@ impl ConstInterner {
             assert!(ci < CONST_MAX_CHUNKS, "relax: too many constants");
             let mut c = self.chunks[ci].load(std::sync::atomic::Ordering::Relaxed);
             if c.is_null() {
-                let layout = std::alloc::Layout::array::<ConstKind>(CONST_CHUNK).unwrap();
-                c = unsafe { std::alloc::alloc(layout) as *mut ConstKind };
+                let layout = std::alloc::Layout::array::<T>(CONST_CHUNK).unwrap();
+                c = unsafe { std::alloc::alloc(layout) as *mut T };
                 if c.is_null() { std::alloc::handle_alloc_error(layout); }
                 self.chunks[ci].store(c, std::sync::atomic::Ordering::Release);
             }
-            unsafe { c.add(i & (CONST_CHUNK - 1)).write(kind.clone()) };
+            unsafe { c.add(i & (CONST_CHUNK - 1)).write(key) };
             self.len.store(i as u32 + 1, std::sync::atomic::Ordering::Release);
-            Const(i as u32)
+            i as u32
         };
-        shard.insert(kind, id);
+        shard.insert(key, id);
         id
+    }
+}
+
+/// A `ValTreeKind` as the interner stores it: a branch by pointer, which keeps the right to free
+/// its box.
+#[derive(Clone, Copy)]
+enum ValTreeEntry { Leaf(ScalarInt), Branch(NonNull<[Const]>) }
+
+// SAFETY: a branch's elements are never written after the entry is made, so any thread may read
+// them; only `ConstInterner::drop`, which has exclusive access, frees them.
+unsafe impl Send for ValTreeEntry {}
+unsafe impl Sync for ValTreeEntry {}
+
+impl ValTreeEntry {
+    /// A lookup key over borrowed elements: it must not outlive `kind`'s borrow.
+    fn key(kind: ValTreeKind<'_>) -> Self {
+        match kind {
+            ValTreeKind::Leaf(scalar) => Self::Leaf(scalar),
+            ValTreeKind::Branch(b) => Self::Branch(NonNull::from(b)),
+        }
+    }
+
+    /// This entry over a copy of its elements in a box of their own.
+    fn owned(self) -> Self {
+        match self.kind() {
+            ValTreeKind::Leaf(_) => self,
+            ValTreeKind::Branch(b) => Self::Branch(NonNull::new(Box::into_raw(Box::<[Const]>::from(b))).unwrap()),
+        }
+    }
+
+    #[inline(always)]
+    fn kind(&self) -> ValTreeKind<'_> {
+        match self {
+            Self::Leaf(scalar) => ValTreeKind::Leaf(*scalar),
+            // SAFETY: the elements outlive the entry: a key is used within its elements' borrow,
+            // and a stored entry's box lives until the interner drops.
+            Self::Branch(b) => ValTreeKind::Branch(unsafe { b.as_ref() }),
+        }
+    }
+}
+
+impl PartialEq for ValTreeEntry {
+    fn eq(&self, other: &Self) -> bool { self.kind() == other.kind() }
+}
+impl Eq for ValTreeEntry {}
+impl std::hash::Hash for ValTreeEntry {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.kind().hash(h) }
+}
+
+/// Const storage is separate from TyKind: u128 payloads do not enlarge type entries.
+/// Branches contain typed constants (const_kind.rs:223), not untyped child valtrees.
+///
+/// Shared by every thread that type-checks or lowers, like the type interner.
+#[derive(Default)]
+pub(crate) struct ConstInterner {
+    kinds: Interned<ConstKind>,
+    /// A branch's elements are a boxed slice of their own, owned here (`drop` frees them): a
+    /// string literal's tree may be longer than the list arena's chunks.
+    valtrees: Interned<ValTreeEntry>,
+}
+
+impl Drop for ConstInterner {
+    fn drop(&mut self) {
+        // the shards' keys point into the boxes freed below
+        self.valtrees.ids = Box::default();
+        for i in 0..self.valtrees.len() as u32 {
+            if let ValTreeEntry::Branch(b) = *self.valtrees.get(i) {
+                // SAFETY: `ValTreeEntry::owned` made this pointer from a box, each entry its own;
+                // no kind borrowed from `self` is left, and no entry is read again.
+                drop(unsafe { Box::from_raw(b.as_ptr()) });
+            }
+        }
+    }
+}
+
+impl ConstInterner {
+    /// True iff `self`'s interned value trees and constants are an exact prefix of `live`'s.
+    /// Safe under concurrent interning into `live` (`len` is Acquire, chunks published before `len`).
+    pub(crate) fn is_prefix_of(&self, live: &ConstInterner) -> bool {
+        fn prefix<T: Copy + Eq + std::hash::Hash>(a: &Interned<T>, b: &Interned<T>) -> bool {
+            // (`a` may be growing too: one count bounds both)
+            let n = a.len();
+            n <= b.len() && (0..n as u32).all(|i| a.get(i) == b.get(i))
+        }
+        prefix(&self.valtrees, &live.valtrees) && prefix(&self.kinds, &live.kinds)
+    }
+
+    fn len(&self) -> usize { self.kinds.len() }
+
+    /// (constants, value trees) that name only each other, while other threads intern: a kind is
+    /// interned after what it names, so the counts of one moment are closed.
+    fn closed_counts(&self) -> (u32, u32) {
+        let _kinds = self.kinds.grow.lock().unwrap_or_else(|e| e.into_inner());
+        let _valtrees = self.valtrees.grow.lock().unwrap_or_else(|e| e.into_inner());
+        (self.kinds.len() as u32, self.valtrees.len() as u32)
+    }
+
+    /// The argument lists of every interned `ConstKind::Alias` (a restored image checks they are
+    /// lists of its own arena).
+    pub(crate) fn alias_arg_lists(&self) -> impl Iterator<Item = crate::types::List<GenericArg>> + '_ {
+        (0..self.len() as u32).filter_map(|i| match self.kinds.get(i) { ConstKind::Alias(_, alias) => Some(alias.args), _ => None })
+    }
+
+    fn intern(&self, kind: ConstKind) -> Const {
+        debug_assert!(!matches!(&kind, ConstKind::Alias(_, alias) if alias.args.is_scratch()), "relax: scratch alias arguments in the permanent const interner");
+        debug_assert!(!matches!(&kind, ConstKind::Value(v) if v.valtree.is_scratch()), "relax: scratch value tree in the permanent const interner");
+        Const(self.kinds.intern(kind, |kind| kind))
+    }
+
+    fn intern_valtree(&self, kind: ValTreeKind<'_>) -> ValTree {
+        ValTree(self.valtrees.intern(ValTreeEntry::key(kind), ValTreeEntry::owned))
+    }
+
+    fn find_valtree(&self, kind: ValTreeKind<'_>) -> Option<ValTree> {
+        self.valtrees.find(&ValTreeEntry::key(kind)).map(ValTree)
     }
 }
 
@@ -310,13 +425,10 @@ impl Types {
             ConstKind::Value(value) => {
                 has_scratch_id |= value.ty.is_scratch();
                 has_infer |= self.flags(value.ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER);
-                if let Some(branches) = value.valtree.try_to_branch() {
-                    for &c in branches {
-                        has_scratch_id |= c.is_scratch();
-                        if !has_infer && !has_scratch_id {
-                            has_infer |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0;
-                        }
-                    }
+                // a tree holding a scratch id is itself scratch
+                has_scratch_id |= value.valtree.is_scratch();
+                if !has_infer && !has_scratch_id {
+                    has_infer = value.valtree.try_to_branch(self).is_some_and(|b| b.iter().any(|&c| self.const_has_infer(c)));
                 }
             }
             _ => {}
@@ -334,37 +446,62 @@ impl Types {
 
     pub fn const_kind(&self, ct: Const) -> ConstKind {
         if ct.is_scratch() {
-            return crate::types::scratch::const_kind_clone(self.instance_id(), ct);
+            return crate::types::scratch::const_kind(self.instance_id(), ct);
         }
-        self.consts.kind(ct).clone()
+        *self.consts.kinds.get(ct.0)
     }
 
-    fn intern_valtree(&self, kind: ValTreeKind) -> ValTree {
-        if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch() || (self.scratch_active() && c.has_non_region_infer(self)))) {
-            return ValTree(Arc::new(kind));
+    fn const_has_infer(&self, ct: Const) -> bool {
+        self.const_flags(ct).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0
+    }
+
+    fn intern_valtree(&self, kind: ValTreeKind<'_>) -> ValTree {
+        if let ValTreeKind::Branch(b) = kind {
+            use crate::types::scratch;
+            if b.iter().any(|c| c.is_scratch()) {
+                return scratch::intern_valtree(self.instance_id(), kind);
+            }
+            if self.scratch_active() && b.iter().any(|&c| self.const_has_infer(c)) {
+                // The frame first, as `mk_list`: a tree already interned there keeps its id even
+                // if another thread has interned the same one globally since.
+                return scratch::find_valtree(self.instance_id(), kind)
+                    .or_else(|| self.consts.find_valtree(kind))
+                    .unwrap_or_else(|| scratch::intern_valtree(self.instance_id(), kind));
+            }
         }
-        let mut table = self.consts.valtrees.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = table.get(&kind) { return value.clone(); }
-        let value = ValTree(Arc::new(kind.clone()));
-        table.insert(kind, value.clone());
-        value
+        self.consts.intern_valtree(kind)
     }
 }
 
 impl ValTree {
-    pub fn kind(&self) -> &ValTreeKind { &self.0 }
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { crate::types::scratch::is_scratch_raw(self.0) }
+    #[inline]
+    pub fn kind(self, tys: &Types) -> ValTreeKind<'_> {
+        if self.is_scratch() {
+            return crate::types::scratch::valtree_kind(tys.instance_id(), self);
+        }
+        tys.consts.valtrees.get(self.0).kind()
+    }
+    /// Whether both are the same tree. Ids decide it, except that a scratch frame may hold
+    /// another copy of a tree interned outside it.
+    pub fn same(self, other: Self, tys: &Types) -> bool {
+        self == other || ((self.is_scratch() || other.is_scratch()) && self.kind(tys) == other.kind(tys))
+    }
     pub fn zst(tys: &Types) -> Self { Self::from_branches(tys, &[]) }
     pub fn from_scalar_int(tys: &Types, scalar: ScalarInt) -> Self {
         tys.intern_valtree(ValTreeKind::Leaf(scalar))
     }
     pub fn from_branches(tys: &Types, branches: &[Const]) -> Self {
-        tys.intern_valtree(ValTreeKind::Branch(branches.into()))
+        tys.intern_valtree(ValTreeKind::Branch(branches))
     }
-    pub fn try_to_leaf(&self) -> Option<ScalarInt> {
-        match self.kind() { ValTreeKind::Leaf(scalar) => Some(*scalar), ValTreeKind::Branch(_) => None }
+    #[inline]
+    pub fn try_to_leaf(self, tys: &Types) -> Option<ScalarInt> {
+        match self.kind(tys) { ValTreeKind::Leaf(scalar) => Some(scalar), ValTreeKind::Branch(_) => None }
     }
-    pub fn try_to_branch(&self) -> Option<&[Const]> {
-        match self.kind() { ValTreeKind::Branch(branches) => Some(branches), ValTreeKind::Leaf(_) => None }
+    #[inline]
+    pub fn try_to_branch(self, tys: &Types) -> Option<&[Const]> {
+        match self.kind(tys) { ValTreeKind::Branch(branches) => Some(branches), ValTreeKind::Leaf(_) => None }
     }
 }
 
@@ -387,7 +524,7 @@ impl Const {
                 }
                 ConstKind::Value(value) => {
                     if tys.has_infer(value.ty) { return true; }
-                    if let Some(branches) = value.valtree.try_to_branch() { todo.extend_from_slice(branches); }
+                    if let Some(branches) = value.valtree.try_to_branch(tys) { todo.extend_from_slice(branches); }
                 }
                 _ => {}
             }
@@ -422,7 +559,7 @@ mod tests {
         let high = scalar(&tys, u128_, 1u128 << 127, 16);
         assert_ne!(zero, high);
         assert_eq!(high, scalar(&tys, u128_, 1u128 << 127, 16));
-        assert_eq!(high.try_to_value(&tys).unwrap().valtree.try_to_leaf().unwrap().to_bits(16), 1u128 << 127);
+        assert_eq!(high.try_to_value(&tys).unwrap().valtree.try_to_leaf(&tys).unwrap().to_bits(16), 1u128 << 127);
         assert_ne!(scalar(&tys, tys.u8_, 1, 1), scalar(&tys, tys.bool_, 1, 1));
         assert!(ScalarInt::try_from_uint(256, 1).is_none());
         assert!(ScalarInt::try_from_uint(u128::MAX, 16).is_some());
@@ -437,12 +574,159 @@ mod tests {
         let byte = scalar(&tys, tys.u8_, 7, 1);
         let boolean = scalar(&tys, tys.bool_, 1, 1);
         let fields = ValTree::from_branches(&tys, &[byte, boolean]);
-        let value = Const::new_value(&tys, fields.clone(), tys.intern(TyKind::Tuple(tys.mk_list(&[tys.u8_, tys.bool_]))));
+        let value = Const::new_value(&tys, fields, tys.intern(TyKind::Tuple(tys.mk_list(&[tys.u8_, tys.bool_]))));
         assert_eq!(value.try_to_value(&tys).unwrap().valtree, fields);
-        assert_eq!(fields.try_to_branch(), Some(&[byte, boolean][..]));
+        assert_eq!(fields.try_to_branch(&tys), Some(&[byte, boolean][..]));
         assert_eq!(boolean.try_to_value(&tys).unwrap().ty, tys.bool_);
-        assert_eq!(ValTree::zst(&tys).try_to_branch(), Some(&[][..]));
-        assert!(fields.try_to_leaf().is_none());
+        assert_eq!(ValTree::zst(&tys).try_to_branch(&tys), Some(&[][..]));
+        assert!(fields.try_to_leaf(&tys).is_none());
+    }
+
+    #[test]
+    fn branches_longer_than_a_list_chunk_intern_and_restore() {
+        let live = Types::new();
+        let bytes = |tys: &Types, last: u128| -> Vec<Const> {
+            let mut all: Vec<Const> = (0..70_000u128).map(|i| scalar(tys, tys.u8_, i % 251, 1)).collect();
+            all.push(scalar(tys, tys.u8_, last, 1));
+            all
+        };
+        let (a, b) = (bytes(&live, 1), bytes(&live, 2));
+        let (big, other) = (ValTree::from_branches(&live, &a), ValTree::from_branches(&live, &b));
+        assert_ne!(big, other);
+        assert_eq!(ValTree::from_branches(&live, &a), big);
+        assert!(big.try_to_branch(&live) == Some(&a[..]) && other.try_to_branch(&live) == Some(&b[..]));
+        assert!(big.try_to_leaf(&live).is_none());
+        let slice = live.intern(TyKind::Slice(live.u8_));
+        let value = Const::new_value(&live, big, slice);
+        assert_eq!(Const::new_value(&live, big, slice), value);
+
+        let image = Box::leak(live.collected_image().unwrap().into_boxed_slice());
+        let mut restored = Types::restore_collected(image).unwrap();
+        assert!(restored.is_prefix_of(&live));
+        assert_eq!(value.try_to_value(&restored).unwrap(), Value { ty: slice, valtree: big });
+        assert!(big.try_to_branch(&restored) == Some(&a[..]) && other.try_to_branch(&restored) == Some(&b[..]));
+        assert_eq!(a[7].try_to_value(&restored).unwrap().valtree.try_to_leaf(&restored).unwrap().to_bits(1), 7);
+        assert_eq!(ValTree::from_branches(&restored, &a), big);
+        assert_eq!(ValTree::zst(&restored), ValTree::zst(&live));
+
+        // a tree interned after the image, which no constant names, tops up at its id
+        let late = ValTree::from_branches(&live, &a[..69_000]);
+        restored.top_up_from(&live).unwrap();
+        assert!(late.try_to_branch(&restored) == Some(&a[..69_000]));
+        // equal constants, but another tree at the late one's id
+        let foreign = Types::restore_collected(image).unwrap();
+        ValTree::from_branches(&foreign, &a[..68_000]);
+        assert!(!foreign.is_prefix_of(&live));
+    }
+
+    #[test]
+    fn value_trees_intern_to_one_id_across_threads_and_images_are_closed() {
+        let tys = Types::new();
+        let tree = |i: u32| {
+            let field = scalar(&tys, tys.u32_, i as u128, 4);
+            let pair = Const::new_value(&tys, ValTree::from_branches(&tys, &[field, field]), tys.unit);
+            ValTree::from_branches(&tys, &[pair, field])
+        };
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4u32).map(|t| s.spawn(move || (0..5_000).map(|i| (i + t * 1_201) % 5_000).map(|i| (i, tree(i))).collect::<Vec<_>>())).collect();
+            for _ in 0..4 {
+                let image = tys.collected_image().unwrap();
+                assert!(Types::restore_collected(Box::leak(image.into_boxed_slice())).is_some(), "an image taken while the threads interned");
+            }
+            for t in threads { for (i, id) in t.join().unwrap() { assert_eq!(id, tree(i)); } }
+        });
+    }
+
+    #[test]
+    fn scratch_value_trees_stay_in_their_frame() {
+        let tys = Types::new();
+        let byte = scalar(&tys, tys.u8_, 7, 1);
+        let permanent = ValTree::from_branches(&tys, &[byte]);
+        let trees = tys.consts.valtrees.len();
+        for _ in 0..2 {
+            let _guard = tys.enter_scratch();
+            let var = tys.intern_const(ConstKind::Infer(InferConst::Var(ConstVid(0))));
+            let elems = vec![var; 70_000];
+            let big = ValTree::from_branches(&tys, &elems);
+            let small = ValTree::from_branches(&tys, &[byte, var]);
+            assert!(big.is_scratch() && small.is_scratch() && big != small);
+            assert_eq!(ValTree::from_branches(&tys, &elems), big);
+            assert!(big.try_to_branch(&tys) == Some(&elems[..]));
+            assert_eq!(small.try_to_branch(&tys), Some(&[byte, var][..]));
+            assert!(Const::new_value(&tys, small, tys.unit).is_scratch());
+            assert_eq!(ValTree::from_branches(&tys, &[byte]), permanent);
+            // an inner frame's copy is another id for the same tree
+            let _inner = tys.enter_scratch();
+            let copy = ValTree::from_branches(&tys, &[byte, var]);
+            assert!(copy != small && copy.same(small, &tys) && !copy.same(big, &tys) && !copy.same(permanent, &tys));
+        }
+        assert_eq!(tys.consts.valtrees.len(), trees);
+    }
+
+    #[test]
+    fn permanent_trees_keep_their_id_in_a_scratch_frame() {
+        struct Swap(Const, Const);
+        impl crate::types::fold::TypeFolder for Swap {
+            fn fold_const(&mut self, tys: &Types, ct: Const, depth: u32) -> Const {
+                if ct == self.0 { self.1 } else if ct == self.1 { self.0 } else { crate::types::fold::super_fold_const(tys, ct, self, depth) }
+            }
+        }
+        struct Keep;
+        impl crate::types::fold::TypeFolder for Keep {}
+        use crate::types::fold::super_fold_const;
+
+        let tys = Types::new();
+        let var = |i| tys.intern_const(ConstKind::Infer(InferConst::Var(ConstVid(i))));
+        // interned with no scope active, so permanent though they hold inference variables
+        let (a, b) = (var(0), var(1));
+        let (ab, ba) = (ValTree::from_branches(&tys, &[a, b]), ValTree::from_branches(&tys, &[b, a]));
+        let value = Const::new_value(&tys, ab, tys.unit);
+        assert!(!a.is_scratch() && !ab.is_scratch() && !value.is_scratch());
+
+        let _guard = tys.enter_scratch();
+        assert_eq!(ValTree::from_branches(&tys, &[a, b]), ab);
+        assert_eq!(super_fold_const(&tys, value, &mut Keep, 0), value);
+        let swapped = super_fold_const(&tys, value, &mut Swap(a, b), 0);
+        assert_eq!(swapped.try_to_value(&tys).unwrap().valtree, ba);
+        assert_eq!(super_fold_const(&tys, swapped, &mut Swap(a, b), 0).try_to_value(&tys).unwrap().valtree, ab);
+
+        // a tree the frame interned first keeps that id once a permanent copy exists
+        let own = ValTree::from_branches(&tys, &[a, a]);
+        assert!(own.is_scratch());
+        let global = crate::types::scratch::permanent(|| ValTree::from_branches(&tys, &[a, a]));
+        assert!(!global.is_scratch() && own.same(global, &tys));
+        assert_eq!(ValTree::from_branches(&tys, &[a, a]), own);
+    }
+
+    #[test]
+    fn corrupt_images_are_refused() {
+        use crate::crate_image::{Codec, Decode};
+        let restores = |image: &[u8]| ConstInterner::get(&mut Decode::new(image)).is_some();
+        let image = |trees: usize, kinds: usize, kind: Option<ConstKind>| {
+            let mut w = Vec::new();
+            trees.put(&mut w);
+            kinds.put(&mut w);
+            if let Some(kind) = kind { kind.put(&mut w); }
+            w
+        };
+        assert!(restores(&image(0, 0, None)));
+        assert!(restores(&image(0, 1, Some(ConstKind::Error))));
+        for count in [CONST_MAX_CHUNKS * CONST_CHUNK + 1, u32::MAX as usize] {
+            // refused at the count, with every entry still unread
+            for (image, unread) in [(image(count, 0, None), 4), (image(0, count, Some(ConstKind::Error)), 1)] {
+                let mut r = Decode::new(&image);
+                assert!(ConstInterner::get(&mut r).is_none());
+                assert_eq!(r.bytes.len(), unread);
+            }
+        }
+        // the alias's argument list is its last word; the encoder refuses to write a scratch one
+        let args = crate::types::List::from_raw(1);
+        let mut alias = image(0, 1, Some(ConstKind::Alias(IsRigid::No, AliasConst { kind: AliasConstKind::Free { def_id: DefId(1) }, args })));
+        assert!(restores(&alias));
+        let at = alias.len() - 4;
+        assert_eq!(alias[at..], 1u32.to_le_bytes());
+        alias[at..].copy_from_slice(&(crate::types::scratch::SCRATCH_BIT | 1).to_le_bytes());
+        assert!(!restores(&alias));
     }
 
     #[test]
@@ -472,7 +756,7 @@ impl Const {
     pub fn try_to_target_usize(self, tys: &Types) -> Option<u64> {
         let value = self.try_to_value(tys)?;
         if value.ty != tys.usize_ { return None; }
-        Some(value.valtree.try_to_leaf()?.to_bits(tys.ptr_bytes as u8) as u64)
+        Some(value.valtree.try_to_leaf(tys)?.to_bits(tys.ptr_bytes as u8) as u64)
     }
 }
 
@@ -538,7 +822,7 @@ impl Types {
 
     pub fn const_to_string(&self, ct: Const) -> String {
         match self.const_kind(ct) {
-            ConstKind::Value(value) => match value.valtree.kind() {
+            ConstKind::Value(value) => match value.valtree.kind(self) {
                 ValTreeKind::Leaf(bits) => format!("{}", bits.to_bits(bits.size())),
                 ValTreeKind::Branch(_) => "{aggregate}".into(),
             },
@@ -608,7 +892,6 @@ mod collected {
     crate::collected_enum!(InferConst; 0 => Var(v));
     crate::collected_enum!(IsRigid; 0 => Yes, 1 => No);
     crate::collected_enum!(ConstKind; 0 => Param(p), 1 => Infer(v), 2 => Bound(d,b), 3 => Placeholder(p), 4 => Alias(r,a), 5 => Value(v), 6 => Error);
-    crate::collected_enum!(ValTreeKind; 0 => Leaf(s), 1 => Branch(v));
     impl Codec for ScalarInt {
         fn put(&self, w: &mut Vec<u8>) { self.size().put(w); self.to_bits(self.size()).put(w); }
         fn get(r: &mut Decode<'_>) -> Option<Self> {
@@ -616,9 +899,13 @@ mod collected {
             Self::try_from_uint(u128::get(r)?, size)
         }
     }
-    impl Codec for ValTree {
-        fn put(&self, w: &mut Vec<u8>) { self.kind().put(w); }
-        fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Self(Arc::new(Codec::get(r)?))) }
+    impl ValTreeKind<'_> {
+        pub(crate) fn put(&self, w: &mut Vec<u8>) {
+            match self {
+                Self::Leaf(s) => { 0u8.put(w); s.put(w); }
+                Self::Branch(b) => { 1u8.put(w); b.len().put(w); for c in *b { c.put(w); } }
+            }
+        }
     }
     impl Codec for AliasConstKind {
         fn put(&self, w: &mut Vec<u8>) {
@@ -632,18 +919,40 @@ mod collected {
     }
     impl Codec for ConstInterner {
         fn put(&self, w: &mut Vec<u8>) {
-            // (the count first: every entry below it is written)
-            let kinds: Vec<ConstKind> = (0..self.len() as u32).map(|i| self.kind(Const(i)).clone()).collect();
-            kinds.put(w);
+            let (kinds, valtrees) = self.closed_counts();
+            (valtrees as usize).put(w);
+            for i in 0..valtrees { self.valtrees.get(i).kind().put(w); }
+            (kinds as usize).put(w);
+            for i in 0..kinds { self.kinds.get(i).put(w); }
         }
         fn get(r: &mut Decode<'_>) -> Option<Self> {
-            let kinds = Vec::<ConstKind>::get(r)?;
+            // more entries than the table holds: a corrupt count
+            let count = |r: &mut Decode<'_>| usize::get(r).filter(|&n| n <= CONST_MAX_CHUNKS * CONST_CHUNK);
             let table = Self::default();
-            for (i, kind) in kinds.into_iter().enumerate() {
-                if let ConstKind::Value(v) = &kind { table.valtrees.lock().unwrap_or_else(|e| e.into_inner()).insert(v.valtree.kind().clone(), v.valtree.clone()); }
+            for i in 0..count(r)? {
+                let tree = match u8::get(r)? {
+                    0 => table.intern_valtree(ValTreeKind::Leaf(Codec::get(r)?)),
+                    1 => table.intern_valtree(ValTreeKind::Branch(&Vec::<Const>::get(r)?)),
+                    _ => return None,
+                };
+                if tree != ValTree(i as u32) { return None; }
+            }
+            let valtrees = table.valtrees.len();
+            for i in 0..count(r)? {
+                let kind = ConstKind::get(r)?;
+                match kind {
+                    ConstKind::Value(v) if v.valtree.0 as usize >= valtrees => return None,
+                    ConstKind::Alias(_, a) if a.args.is_scratch() => return None,
+                    _ => {}
+                }
                 if table.intern(kind) != Const(i as u32) { return None; }
             }
-            Some(table)
+            let kinds = table.len();
+            let closed = (0..valtrees as u32).all(|i| match table.valtrees.get(i).kind() {
+                ValTreeKind::Branch(b) => b.iter().all(|c| (c.0 as usize) < kinds),
+                ValTreeKind::Leaf(_) => true,
+            });
+            closed.then_some(table)
         }
     }
 }

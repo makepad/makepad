@@ -14,7 +14,7 @@
 //! `PC_VARS`, four bytes of the table each), so every install path, the disk cache and the
 //! startup image carry it unchanged.
 
-use crate::regalloc::{for_defs, for_uses, term_uses, Alloc, Loc, Remat};
+use crate::regalloc::{for_defs, for_uses, term_uses, Alloc, Loc, Remat, Run};
 use crate::rir::*;
 
 /// Code offset of the pc-map entries carrying the variable table (after every instruction's
@@ -249,19 +249,19 @@ pub struct Frame<'a> {
 /// = (the call's instruction position `Alloc::inst_pos`, its return address's code offset).
 /// Empty when `f` keeps no variables.
 pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> {
-    if f.dbg.is_empty() || !on() {
+    if f.aux().dbg.is_empty() || !on() {
         return Vec::new();
     }
     let nv = f.vregs.len();
     // variables by (context, local); every debug entry is one of them (live-range pieces of a
     // leaf are twins of an entry)
     let mut vars: Vec<Var> = Vec::new();
-    let mut var_of: Vec<((u16, u32), usize)> = f.dbg.iter().map(|d| ((d.ctx, d.local), usize::MAX)).collect();
+    let mut var_of: Vec<((u16, u32), usize)> = f.aux().dbg.iter().map(|d| ((d.ctx, d.local), usize::MAX)).collect();
     var_of.sort_unstable_by_key(|x| x.0);
     var_of.dedup_by_key(|x| x.0);
-    let mut of_entry: Vec<u32> = Vec::with_capacity(f.dbg.len());
+    let mut of_entry: Vec<u32> = Vec::with_capacity(f.aux().dbg.len());
     let mut slots = Vec::new();
-    if f.dbg.iter().any(|d| matches!(d.loc, DbgLoc::Slot(..))) {
+    if f.aux().dbg.iter().any(|d| matches!(d.loc, DbgLoc::Slot(..))) {
         slots.resize(f.slots.len(), None);
         let mut ranges = Vec::new();
         for (s, used) in used_slots(f).into_iter().enumerate() {
@@ -287,7 +287,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
             }
         }
     }
-    for d in &f.dbg {
+    for d in &f.aux().dbg {
         let kind = match &d.loc {
             DbgLoc::Regs(r) => VarKind::Regs(r.len() as u32),
             DbgLoc::Slot(s, off) => {
@@ -327,19 +327,19 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         DbgLoc::Mem(v, _) => *v != DBG_NONE && (v.0 as usize) < nv,
         DbgLoc::Slot(..) => false,
     };
-    if calls.is_empty() || !f.dbg.iter().enumerate().any(tracks) {
+    if calls.is_empty() || !f.aux().dbg.iter().enumerate().any(tracks) {
         return finish(f, al, Built::new(vars));
     }
     // one walk: definition counts, and the instructions copy classes and `Calc` read
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
-        ndef[p.0 as usize] += 1;
+        ndef[p.vreg.0 as usize] += 1;
     }
     let mut movs: Vec<(VReg, VReg)> = Vec::new();
     let mut bins: Vec<(CalcOp, IntTy, VReg, VReg, i64)> = Vec::new();
     for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] = ndef[d.0 as usize].saturating_add(1));
+        for i in b.insts {
+            for_defs(&f.ops, i, |d| ndef[d.0 as usize] = ndef[d.0 as usize].saturating_add(1));
             match *i {
                 Inst::Mov(d, s) if d != s => movs.push((d, s)),
                 Inst::IBinI(op, ty, d, s, imm) => {
@@ -354,7 +354,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
     // copies between single-definition values hold the same value everywhere (O1 code is full
     // of them: a local read through a copy into a temporary): a leaf is held by any value of its
     // class
-    movs.retain(|&(d, s)| ndef[d.0 as usize] == 1 && ndef[s.0 as usize] == 1 && f.vregs[d.0 as usize] == f.vregs[s.0 as usize]);
+    movs.retain(|&(d, s)| ndef[d.0 as usize] == 1 && ndef[s.0 as usize] == 1 && f.cls(d) == f.cls(s));
     // (no such copy: every value is its own class, and no table of them is made)
     let mut rep: Vec<u32> = if movs.is_empty() { Vec::new() } else { (0..nv as u32).collect() };
     fn find(rep: &mut [u32], mut v: u32) -> u32 {
@@ -388,14 +388,14 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
     let mut idx: Vec<u32> = vec![NONE; nv];
     let mut regs_of: Vec<u32> = Vec::new();
     let mut held_by: Vec<(u32, u32, u32)> = Vec::new();
-    for (e, d) in f.dbg.iter().enumerate() {
+    for (e, d) in f.aux().dbg.iter().enumerate() {
         let var = of_entry[e];
         if var == u32::MAX {
             continue;
         }
         let leaves: &[VReg] = match &d.loc {
             DbgLoc::Regs(r) => r,
-            DbgLoc::Mem(v, _) => std::slice::from_ref(v),
+            DbgLoc::Mem(v, _) => std::slice::from_ref(&v),
             DbgLoc::Slot(..) => &[],
         };
         for (k, v) in leaves.iter().enumerate() {
@@ -432,7 +432,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
     let mut calc_of: Vec<Option<(u32, CalcOp, IntTy, i64)>> = vec![None; regs_of.len()];
     for &(op, ty, d, s, imm) in &bins {
         let Some(&n) = idx.get(d.0 as usize).filter(|n| **n != NONE && (**n as usize) < calc_of.len()) else { continue };
-        if ndef[d.0 as usize] != 1 || ndef[s.0 as usize] != 1 || f.vregs[s.0 as usize] != Cls::I {
+        if ndef[d.0 as usize] != 1 || ndef[s.0 as usize] != 1 || f.cls(s) != Cls::I {
             continue;
         }
         if idx[s.0 as usize] == NONE {
@@ -481,7 +481,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         // block b's are preds[preds_at[b]..preds_at[b + 1]]
         let mut preds_at: Vec<u32> = vec![0; nb + 1];
         for blk in &f.blocks {
-            for t in blk.term.succs() {
+            for t in blk.term.succs(&f.ops) {
                 if (t as usize) < nb {
                     preds_at[t as usize + 1] += 1;
                 }
@@ -493,7 +493,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         let mut preds: Vec<u32> = vec![0; preds_at[nb] as usize];
         let mut fill: Vec<u32> = preds_at.clone();
         for (bi, blk) in f.blocks.iter().enumerate() {
-            for t in blk.term.succs() {
+            for t in blk.term.succs(&f.ops) {
                 if (t as usize) < nb {
                     preds[fill[t as usize] as usize] = bi as u32;
                     fill[t as usize] += 1;
@@ -518,28 +518,28 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
         let mut int_args: Vec<u32> = Vec::new();
         let mut calc_rows: Vec<(u32, u32, Home)> = Vec::new();
         for (b, blk) in f.blocks.iter().enumerate() {
-            if !blk.insts.iter().any(|i| matches!(i, Inst::Call(..))) {
+            if !blk.insts.iter().any(|i| matches!(i, any_call!())) {
                 continue;
             }
             // backward: the tracked values live after each call of the block
             after.clear();
             live.copy_from_slice(&live_out[b * words..(b + 1) * words]);
-            term_uses(&blk.term, &mut uses);
+            term_uses(&f.ops, &blk.term, &mut uses);
             for u in &uses {
                 if let Some(i) = tracked(*u) {
                     set(&mut live, i);
                 }
             }
             for inst in blk.insts.iter().rev() {
-                if matches!(inst, Inst::Call(..)) {
+                if matches!(inst, any_call!()) {
                     after.extend_from_slice(&live);
                 }
-                for_defs(inst, |d| {
+                for_defs(&f.ops, inst, |d| {
                     if let Some(i) = tracked(d) {
                         clr(&mut live, i);
                     }
                 });
-                for_uses(inst, |u| {
+                for_uses(&f.ops, inst, |u| {
                     if let Some(i) = tracked(u) {
                         set(&mut live, i);
                     }
@@ -554,10 +554,10 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                 for &pb in into {
                     tmp.copy_from_slice(&live_out[pb as usize * words..(pb as usize + 1) * words]);
                     // reached by unwinding out of an invoked call: its results were never written
-                    let pblk = &f.blocks[pb as usize];
+                    let pblk = f.blocks.at(pb as usize);
                     if matches!(pblk.term, Term::Invoke(_, u) if u as usize == b) {
                         if let Some(last) = pblk.insts.last() {
-                            for_defs(last, |d| {
+                            for_defs(&f.ops, last, |d| {
                                 if let Some(i) = tracked(d) {
                                     clr(&mut tmp, i);
                                 }
@@ -586,7 +586,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                     set(&mut hit_regs, r as u32);
                     k_window += 1;
                 }
-                if let Inst::Call(callee, args, _) = inst {
+                if let Some(CallRef { callee, args, .. }) = f.ops.as_call(inst) {
                     // Snapshots were appended in reverse call order; read them back from
                     // the end without allocating a separate liveness vector for each call.
                     k_after -= words;
@@ -599,12 +599,12 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                     if let Ok(k) = at.binary_search_by_key(&pos, |x| x.0) {
                         let ret = at[k].1;
                         defs_here.clear();
-                        for_defs(inst, |d| defs_here.push(d.0));
+                        for_defs(&f.ops, inst, |d| defs_here.push(d.0));
                         // integer argument k of the call (the Relax ABI's register order), and
                         // the registers the call sequence writes before the call begins
                         let relax_call = matches!(callee, Callee::Fn(_) | Callee::Host(_));
                         int_args.clear();
-                        int_args.extend(args.iter().filter(|a| f.vregs[a.0 as usize] == Cls::I).map(|a| a.0));
+                        int_args.extend(args.iter().filter(|a| f.cls(**a) == Cls::I).map(|a| a.0));
                         let written = |r: u8| fr.call_writes.contains(&r) || !relax_call || fr.arg_regs.iter().take(int_args.len()).any(|x| *x == r);
                         // the stop's innermost call only: a caller-saved register as the call began
                         let call_reg = |v: u32, dead_ok: bool| -> Option<Home> {
@@ -622,7 +622,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                         for w in 0..words {
                             cand[w] = held[w] | live_after[w];
                         }
-                        for a in args.iter().chain(match callee { Callee::Indirect(x) => std::slice::from_ref(x), _ => &[] }) {
+                        for a in args.iter().chain(match callee { Callee::Indirect(ref x) => std::slice::from_ref(x), _ => &[] }) {
                             if let Some(i) = tracked(*a) {
                                 set(&mut cand, i);
                             }
@@ -701,7 +701,7 @@ pub fn build(f: &Func, al: &Alloc, fr: &Frame, calls: &[(u32, u32)]) -> Vec<u8> 
                 }
                 // what this instruction writes: its results' homes; a value defined is no longer
                 // the one held on entry
-                for_defs(inst, |d| {
+                for_defs(&f.ops, inst, |d| {
                     if let Some(i) = tracked(d) {
                         clr(&mut held, i);
                     }
@@ -726,7 +726,7 @@ fn tracked_live_out(f: &Func, words: usize, tracked: impl Fn(VReg) -> Option<u32
     let nb = f.blocks.len();
     let mut live_out = vec![0u64; nb * words];
     // (one block without a successor: nothing is live at its end)
-    if nb == 1 && f.blocks[0].term.succs().next().is_none() {
+    if nb == 1 && f.blocks[0].term.succs(&f.ops).next().is_none() {
         return live_out;
     }
     // per block: upward-exposed uses and definitions of the tracked values
@@ -735,20 +735,20 @@ fn tracked_live_out(f: &Func, words: usize, tracked: impl Fn(VReg) -> Option<u32
     let mut uses = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         let (g, k) = (&mut gen[b * words..(b + 1) * words], &mut kill[b * words..(b + 1) * words]);
-        term_uses(&blk.term, &mut uses);
+        term_uses(&f.ops, &blk.term, &mut uses);
         for u in &uses {
             if let Some(i) = tracked(*u) {
                 g[(i / 64) as usize] |= 1 << (i % 64);
             }
         }
         for inst in blk.insts.iter().rev() {
-            for_defs(inst, |d| {
+            for_defs(&f.ops, inst, |d| {
                 if let Some(i) = tracked(d) {
                     k[(i / 64) as usize] |= 1 << (i % 64);
                     g[(i / 64) as usize] &= !(1 << (i % 64));
                 }
             });
-            for_uses(inst, |u| {
+            for_uses(&f.ops, inst, |u| {
                 if let Some(i) = tracked(u) {
                     g[(i / 64) as usize] |= 1 << (i % 64);
                 }
@@ -773,7 +773,7 @@ fn tracked_live_out(f: &Func, words: usize, tracked: impl Fn(VReg) -> Option<u32
             for w in 0..words {
                 live_out[at + w] = 0;
             }
-            for s in f.blocks[b].term.succs() {
+            for s in f.blocks[b].term.succs(&f.ops) {
                 let s = s as usize;
                 again |= first && !done[s];
                 for w in 0..words {
@@ -845,9 +845,9 @@ fn finish(f: &Func, al: &Alloc, mut table: Built) -> Vec<u8> {
     let sites = table.sites.iter().map(|&(ret, a, z)| (ret, &rows[a as usize..z as usize]));
     static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(w) = TRACE.get_or_init(|| std::env::var("RELAX_VARS_TRACE").ok()) {
-        if f.name.contains(w.as_str()) {
+        if f.name().contains(w.as_str()) {
             let shown = Table { vars: table.vars.clone(), sites: sites.clone().map(|(ret, row)| (ret, row.to_vec())).collect() };
-            eprintln!("=== vars {}\ndbg {:?}\nloc {:?}\ntable {:?}\n{}", f.name, f.dbg, f.dbg.iter().flat_map(|d| match &d.loc { DbgLoc::Regs(r) => r.clone(), _ => Vec::new() }).filter(|v| *v != DBG_NONE).map(|v| (v.0, al.loc[v.0 as usize], al.remat[v.0 as usize])).collect::<Vec<_>>(), shown, f.dump());
+            eprintln!("=== vars {}\ndbg {:?}\nloc {:?}\ntable {:?}\n{}", f.name(), f.aux().dbg, f.aux().dbg.iter().flat_map(|d| match &d.loc { DbgLoc::Regs(r) => r.clone(), _ => Vec::new() }).filter(|v| *v != DBG_NONE).map(|v| (v.0, al.loc[v.0 as usize], al.remat[v.0 as usize])).collect::<Vec<_>>(), shown, f.dump());
         }
     }
     encode_sites(&table.vars, table.sites.len(), sites)
@@ -858,13 +858,13 @@ fn finish(f: &Func, al: &Alloc, mut table: Built) -> Vec<u8> {
 /// is its last use and only a callee-saved register still holds it for sure (a spill slot's
 /// storage may go to another value once it is dead).
 #[allow(clippy::too_many_arguments)]
-fn home(f: &Func, al: &Alloc, fr: &Frame, saves: Option<&Vec<(VReg, i32)>>, skipped: &[u32], v: u32, across: bool) -> Option<Home> {
+fn home(f: &Func, al: &Alloc, fr: &Frame, saves: Option<Run<'_, (VReg, i32)>>, skipped: &[u32], v: u32, across: bool) -> Option<Home> {
     if across {
         if let Some(&(_, off)) = saves.and_then(|s| s.iter().find(|x| x.0 .0 == v)) {
             return Some(Home::Fp((fr.spill_fp)(off)));
         }
     }
-    let vec = f.vregs[v as usize].is_vec();
+    let vec = f.vregs[v as usize].cls().is_vec();
     match al.loc[v as usize] {
         Loc::Reg(r) if fr.callee_int.contains(&r) => return Some(Home::Reg(r)),
         Loc::Flt(x) if !vec && fr.callee_flt.contains(&x) => return Some(Home::Flt(x)),
@@ -881,7 +881,7 @@ fn home(f: &Func, al: &Alloc, fr: &Frame, saves: Option<&Vec<(VReg, i32)>>, skip
 /// The home of a value held on entry to a block (live at the end of every predecessor), when
 /// it is one a stop can read: a callee-saved register, its spill slot, a recomputed constant.
 fn held_home(f: &Func, al: &Alloc, fr: &Frame, skipped: &[u32], v: u32) -> Option<Home> {
-    let vec = f.vregs[v as usize].is_vec();
+    let vec = f.vregs[v as usize].cls().is_vec();
     match al.loc[v as usize] {
         Loc::Reg(r) if fr.callee_int.contains(&r) => Some(Home::Reg(r)),
         Loc::Flt(x) if !vec && fr.callee_flt.contains(&x) => Some(Home::Flt(x)),

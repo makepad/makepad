@@ -20,8 +20,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(p, x, n): p[0] = (p[0] as u8 - n as u8); s = x >> (n as u8) (64-bit shift); c = (x as u8 - n as u8);
@@ -31,8 +30,8 @@ fn build() -> Func {
     let w = IntTy { bits: 64, signed: false };
     let mut f = Func::new("low_bits".into(), 0);
     let (p, x, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, x, n];
-    f.rets = vec![Cls::I];
+    f.set_params([p, x, n]);
+    f.set_rets([Cls::I]);
     let b = f.block();
     let v: Vec<VReg> = (0..12).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, b, Inst::Conv(Conv::IntToInt(u8t), v[0], n));
@@ -46,7 +45,7 @@ fn build() -> Func {
     push(&mut f, b, Inst::IBin(IOp::Add, w, v[7], v[3], v[6]));
     push(&mut f, b, Inst::Load(Mem::Int(1, false), v[8], p, 0));
     push(&mut f, b, Inst::IBin(IOp::Add, w, v[9], v[7], v[8]));
-    f.blocks[b as usize].term = Term::Ret(vec![v[9]]);
+    f.blocks[b as usize].term = Term::Ret1(v[9]);
     f.verify().unwrap();
     f
 }
@@ -80,8 +79,8 @@ fn build_bitwise() -> Func {
     let w = IntTy { bits: 64, signed: true };
     let mut f = Func::new("low_bits_bitwise".into(), 0);
     let (p, x, y) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, x, y];
-    f.rets = vec![Cls::I];
+    f.set_params([p, x, y]);
+    f.set_rets([Cls::I]);
     let b = f.block();
     let v: Vec<VReg> = (0..10).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, b, Inst::Conv(Conv::IntToInt(i8t), v[0], x));
@@ -94,7 +93,7 @@ fn build_bitwise() -> Func {
     push(&mut f, b, Inst::IBin(IOp::Add, i16t, v[7], v[5], v[6]));
     push(&mut f, b, Inst::IBin(IOp::Or, i16t, v[8], v[7], v[6]));
     push(&mut f, b, Inst::Store(Mem::Int(1, false), p, 0, v[8]));
-    f.blocks[b as usize].term = Term::Ret(vec![v[4]]);
+    f.blocks[b as usize].term = Term::Ret1(v[4]);
     f.verify().unwrap();
     f
 }

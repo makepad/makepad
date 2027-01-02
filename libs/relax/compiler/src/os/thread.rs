@@ -18,6 +18,7 @@ mod unix {
     extern "C" {
         pub fn pthread_self() -> usize;
         fn pthread_kill(t: usize, sig: i32) -> i32;
+        fn pthread_detach(t: usize) -> i32;
         fn pthread_getname_np(t: usize, name: *mut u8, len: usize) -> i32;
         #[cfg(target_vendor = "apple")]
         fn pthread_setname_np(name: *const std::ffi::c_char) -> i32;
@@ -30,6 +31,12 @@ mod unix {
 
     pub fn current() -> u64 {
         unsafe { pthread_self() as u64 }
+    }
+
+    /// The calling thread's run ended, so nobody has its handle any more: the system frees the
+    /// thread once it is gone. (Refused where it was detached already or a join waits for it.)
+    pub fn disown_current() {
+        unsafe { pthread_detach(pthread_self()) };
     }
 
     /// The calling thread's name into `b`: its length (no allocation; a fault report's).
@@ -292,7 +299,7 @@ mod unix {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
-    pub use super::unix::{current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
+    pub use super::unix::{current, disown_current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
 
     pub fn realtime() -> bool {
         extern "C" {
@@ -305,7 +312,7 @@ mod imp {
 
 #[cfg(target_vendor = "apple")]
 mod imp {
-    pub use super::unix::{current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
+    pub use super::unix::{current, disown_current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
     use super::unix::pthread_self;
 
     /// A thread with a time-constraint policy (CoreAudio's IO threads, audio workgroups).
@@ -330,6 +337,9 @@ mod imp {
     pub fn current() -> u64 {
         unsafe { GetCurrentThreadId() as u64 }
     }
+
+    /// (a thread's handle is one of what its run held: the run's end closes it)
+    pub fn disown_current() {}
 
     /// (thread ids name ended threads safely: nothing to record)
     #[inline]

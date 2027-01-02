@@ -103,6 +103,14 @@ impl Codec for crate::consts::Const {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Self(u32::get(r)?)) }
 }
+impl Codec for crate::consts::ValTree {
+    fn put(&self, w: &mut Vec<u8>) {
+        assert!(!self.is_scratch(), "relax: scratch ValTree cannot be serialized");
+        let types = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| s.types)).ok().flatten();
+        if let Some(types) = types { self.kind(unsafe { &*types }).put(w); } else { self.0.put(w); }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Self(u32::get(r)?)) }
+}
 // Shape types only occur in codegen. A semantic walk hashes their
 // representation, but collected typeck results cannot refer to a unit's plans.
 impl Codec for ShapeId {
@@ -189,7 +197,7 @@ impl Types {
 
     /// True iff `self` (a restored, private interner) is an exact ID-for-ID prefix of `live` across
     /// pointer width, pre-interned IDs, type rows `0..n0`, region kinds `0..r0`, region args `0..a0`,
-    /// list words & slots `0..e0`, and constants `0..c0`.
+    /// list words & slots `0..e0`, value trees and constants `0..c0`.
     /// Safe to call while other threads concurrently intern into `live` (under a `front_read`).
     pub fn is_prefix_of(&self, live: &Types) -> bool {
         if self.ptr_bytes != live.ptr_bytes
@@ -224,19 +232,12 @@ impl Types {
             "the restored interner was used before its top-up"
         );
         let new_lists = self.lists.collect_top_up(&live.lists)?;
-        let layout = std::alloc::Layout::array::<Entry>(CHUNK).ok()?;
         let mut w = Vec::new();
         live.consts.put(&mut w);
         let consts = Codec::get(&mut Decode::new(&w))?;
         // Infallible commit phase: nothing below can return None.
         for i in n0..n1 {
-            let row = *live.entry(TyId(i as u32));
-            let c = self.chunks[i >> CHUNK_BITS].get_mut();
-            if c.is_null() {
-                *c = unsafe { std::alloc::alloc(layout) as *mut Entry };
-                if c.is_null() { std::alloc::handle_alloc_error(layout); }
-            }
-            unsafe { c.add(i & (CHUNK - 1)).write(row) };
+            self.write_row(i, *live.entry(TyId(i as u32)));
         }
         *self.len.get_mut() = n1 as u32;
         {
@@ -342,8 +343,8 @@ impl Types {
         if n == 0 || n > self.len() || !(0..n).all(same) { return Adopt::Mismatch; }
         let whole = n >> CHUNK_BITS;
         for c in 0..whole {
-            let p = std::mem::replace(self.chunks[c].get_mut(), std::ptr::null_mut());
-            if !p.is_null() { unsafe { std::alloc::dealloc(p.cast(), std::alloc::Layout::array::<Entry>(CHUNK).unwrap()) }; }
+            free_chunk(&mut self.chunks[c]);
+            free_chunk(&mut self.meta_chunks[c]);
         }
         self.image = Some(MappedTypes { rows });
         self.index.free_retired();
@@ -407,7 +408,8 @@ impl Types {
             consts,
             regions,
             free_regions: std::sync::atomic::AtomicBool::new(free_regions),
-            chunks: (0..MAX_CHUNKS).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
+            chunks: null_chunks(),
+            meta_chunks: null_chunks(),
             len: std::sync::atomic::AtomicU32::new(n as u32),
             index,
             unit, bool_, char_, str_, never, error, i32_, i64_, u8_, u32_, u64_, usize_, isize_, f32_, f64_, str_ref,
@@ -423,7 +425,8 @@ impl Types {
 /// The interner image's format (its meta section's first word): 2 maps the intern tables as they
 /// are (their entry counts in the head), and carries the pre-interned ids. Version 3 extends the region-variable ids to 4096.
 /// Version 4 stores a constant's alias arguments as an interned `List<GenericArg>` id.
-const TYPES_IMAGE_VERSION: u32 = 0x7479_0004;
+/// Version 5 stores the interned value trees before the constants, which name them by id.
+const TYPES_IMAGE_VERSION: u32 = 0x7479_0005;
 
 impl Preinterned {
     /// The ids as words, in field order (an interner image's meta).
@@ -448,6 +451,14 @@ mod tests {
 
     fn image_of(tys: &Types) -> &'static [u8] {
         Box::leak(tys.collected_image().unwrap().into_boxed_slice())
+    }
+
+    /// Every type's flag word is its row's, and rows and words have the same chunks.
+    fn assert_meta_matches_rows(tys: &Types) {
+        for i in 0..tys.len() as u32 { assert_eq!(tys.meta_of(TyId(i)), tys.entry(TyId(i)).meta, "type {i}"); }
+        for (c, m) in tys.chunks.iter().zip(&tys.meta_chunks) {
+            assert_eq!(c.load(Ordering::Relaxed).is_null(), m.load(Ordering::Relaxed).is_null());
+        }
     }
 
     #[test]
@@ -618,6 +629,7 @@ mod tests {
         assert!(whole >= 2 && (0..whole).all(|c| tys.chunks[c].load(Ordering::Relaxed).is_null()));
         assert!(!tys.chunks[whole].load(Ordering::Relaxed).is_null());
         assert_eq!(tys.adopt_collected(bytes), Adopt::Mapped);
+        assert_meta_matches_rows(&tys);
         for (t, k) in arrays.iter().step_by(997).zip(&kinds) { assert!(tys.kind(*t) == k); }
         // interning finds the mapped rows and the late one, and appends after both
         assert_eq!(tys.mk_array(u8_ref, tys.const_usize(5)), arrays[5]);
@@ -628,6 +640,7 @@ mod tests {
         let again: &'static [u8] = Box::leak(tys.collected_image().unwrap().into_boxed_slice());
         let restored = Types::restore_collected(again).unwrap();
         assert_eq!(restored.len(), tys.len());
+        assert_meta_matches_rows(&restored);
         for t in arrays.iter().step_by(997).chain([&late]) { assert!(restored.kind(*t) == tys.kind(*t)); }
         // an image of other types at the same ids is refused
         let other = Types::new();
@@ -666,6 +679,7 @@ mod tests {
         assert!(restored.len() < tys.len());
         restored.top_up_from(&tys).unwrap();
         assert_eq!(restored.len(), tys.len());
+        assert_meta_matches_rows(&restored);
         assert_eq!(restored.region_counts(), tys.region_counts());
         assert_eq!(restored.list_const_counts(), tys.list_const_counts());
         for &t in early.iter().chain(&late) {
@@ -779,7 +793,7 @@ mod tests {
         assert_eq!(&image[at..at + 4], &TYPES_IMAGE_VERSION.to_le_bytes());
         assert!(Types::restore_collected(copy(image)).is_some(), "an unpatched copy restores");
         let old = copy(image);
-        old[at..at + 4].copy_from_slice(&0x7479_0003u32.to_le_bytes());
-        assert!(Types::restore_collected(old).is_none(), "a version 3 image restored");
+        old[at..at + 4].copy_from_slice(&0x7479_0004u32.to_le_bytes());
+        assert!(Types::restore_collected(old).is_none(), "a version 4 image restored");
     }
 }

@@ -83,7 +83,8 @@ impl<'a> Lcx<'a> {
                 let stream = if name.starts_with('e') { 2 } else { 1 };
                 let s = self.iconst(stream);
                 let rt = self.u.rs.fmt_print;
-                self.emit(Inst::Call(Callee::Host(rt), vec![s], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [s], []);
+                self.emit(call);
                 self.unit()
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
@@ -195,7 +196,8 @@ impl<'a> Lcx<'a> {
         let site = self.u.site_sym(self.b.file, self.pos, msg);
         let s = self.sym_val(site);
         let rt = self.u.rs.panic_site;
-        self.emit(Inst::Call(Callee::Host(rt), vec![s], Vec::new()));
+        let call = self.f.ops.call(Callee::Host(rt), [s], []);
+        self.emit(call);
         self.term(Term::Unreachable);
     }
 
@@ -211,7 +213,8 @@ impl<'a> Lcx<'a> {
         let l = self.iconst(s.len() as i64);
         let z = self.iconst(0);
         let rt = self.u.rs.fmt_str;
-        self.emit(Inst::Call(Callee::Host(rt), vec![p, l, z], Vec::new()));
+        let call = self.f.ops.call(Callee::Host(rt), [p, l, z], []);
+        self.emit(call);
     }
 
     /// Appends a formatted value to the runtime's format buffer.
@@ -245,7 +248,8 @@ impl<'a> Lcx<'a> {
                 };
                 let k = self.iconst(kind | ((it.bits as i64) << 8));
                 let rt = self.u.rs.fmt_int;
-                self.emit(Inst::Call(Callee::Host(rt), vec![r[0], k, sp], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [r[0], k, sp], []);
+                self.emit(call);
             }
             TyKind::Float(_) => {
                 let f64_ = self.is_f64(t);
@@ -259,12 +263,14 @@ impl<'a> Lcx<'a> {
                 };
                 let k = self.iconst(if f64_ { 1 } else { 0 });
                 let rt = self.u.rs.fmt_float;
-                self.emit(Inst::Call(Callee::Host(rt), vec![x, k, sp], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [x, k, sp], []);
+                self.emit(call);
             }
             TyKind::Ref(_, inner, _) if matches!(self.kind_ref(inner), TyKind::Str) => {
                 let r = self.to_leaves(v, t);
                 let rt = self.u.rs.fmt_str;
-                self.emit(Inst::Call(Callee::Host(rt), vec![r[0], r[1], sp], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [r[0], r[1], sp], []);
+                self.emit(call);
             }
             _ => {
                 let s = crate::typeck::ty_to_string(false, &self.u.prog, &self.u.tcx, t);

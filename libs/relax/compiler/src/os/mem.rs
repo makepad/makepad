@@ -60,7 +60,7 @@ pub fn anonymous_exec_regions() -> Vec<(u64, u64, i32)> {
 /// The VM region that holds `addr`, or the first one above it (macOS): (start, size,
 /// protection). None past the last one. Takes no lock and allocates nothing.
 #[cfg(target_vendor = "apple")]
-fn vm_region(addr: u64) -> Option<(u64, u64, i32)> {
+pub(crate) fn vm_region(addr: u64) -> Option<(u64, u64, i32)> {
     // `vm_region_basic_info_64` as the SDK declares it, under `#pragma pack(4)`: 36 bytes, so
     // `count` is exactly `VM_REGION_BASIC_INFO_COUNT_64` (9).
     #[repr(C, packed(4))]
@@ -194,6 +194,11 @@ impl Drop for CodeReservation {
 /// `code` bytes of code memory (a whole number of pages) and `rest` bytes of read-write memory
 /// after them, as `reserve` makes them, or why not. An error leaves nothing mapped.
 pub fn try_reserve_code(code: usize, rest: usize) -> Result<CodeReservation, CodeMemError> {
+    try_reserve_code_sparing(code, rest, 0)
+}
+
+/// [`try_reserve_code`] that leaves `spare` code regions free, where there is a small number of them.
+fn try_reserve_code_sparing(code: usize, rest: usize, spare: usize) -> Result<CodeReservation, CodeMemError> {
     if no_codegen() {
         return Err(CodeMemError::Unsupported);
     }
@@ -202,7 +207,31 @@ pub fn try_reserve_code(code: usize, rest: usize) -> Result<CodeReservation, Cod
     }
     #[cfg(test)]
     inject::check(inject::Op::Reserve, None)?;
-    try_reserve(code, rest).map(|base| CodeReservation { base, code, rest })
+    #[cfg(target_vendor = "apple")]
+    let base = imp::try_reserve_sparing(code, rest, spare);
+    #[cfg(not(target_vendor = "apple"))]
+    let base = { let _ = spare; try_reserve(code, rest) };
+    base.map(|base| CodeReservation { base, code, rest })
+}
+
+/// How many code regions and bands stay free for the units to come, which cannot do without, when
+/// something takes one that it can do without.
+const SPARE_REGIONS: usize = 8;
+
+/// `len` bytes of code memory that is one sealed band, for code that has a place in its unit too.
+/// None: no room, or none that the next units can spare.
+pub(crate) fn try_reserve_spare_band(len: usize) -> Option<CodeReservation> {
+    // (each count is taken under the lock that the claim is made under)
+    let code = try_reserve_code_sparing(len, 0, SPARE_REGIONS).ok()?;
+    reserve_band_sparing(code.base(), len, SPARE_REGIONS).then_some(code)
+}
+
+/// [`try_reserve_spare_band`] at the first free place from `at` on.
+#[cfg(test)]
+pub(crate) fn try_reserve_band_above(at: u64, len: usize) -> Option<CodeReservation> {
+    let base = (0..1024).map(|i| reserve_at(at.next_multiple_of(1 << 24) + (i << 24), len, 0)).find(|&base| base != 0)?;
+    let code = CodeReservation { base, code: len, rest: 0 };
+    reserve_sealed_band(base, len).then_some(code)
 }
 
 /// Where code [addr, addr + len) is written, or why it is no range to write or sync.
@@ -299,18 +328,20 @@ pub fn bump_code_sync_epoch() {
 }
 
 /// How code is published for a pool thunk's head to branch straight to (`x64::thunk_head`: one
-/// `b` patched in place, which the Arm ARM lets one core modify while others run it), so the
-/// cores that take that branch need no context synchronisation of their own.
+/// `b` patched in place, which the Arm ARM lets one core modify while others run it; on x86-64 one
+/// `jmp rel32` in an aligned quadword), so the cores that take that branch need no context
+/// synchronisation of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seal {
     /// Not here: every thunk keeps its table-word path.
     None,
     /// Whole pages of a sealed band, inaccessible since the band was taken, turn executable once,
-    /// after their code is visible to instruction fetch (macOS arm64): no core can hold a stale
+    /// after their code is visible to instruction fetch (macOS arm64, MakepadOS): no core can hold a stale
     /// instruction of a page it could never fetch from.
     Pages,
     /// After the instruction cache is told, every thread of the process context-synchronises
-    /// (Linux arm64: `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)`).
+    /// (Linux arm64 and x86-64: `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)`).
+    /// RELAX_X64_DIRECT_CALLS=0 turns it off on x86-64.
     Cores,
 }
 
@@ -318,8 +349,9 @@ pub enum Seal {
 pub fn seal_kind() -> Seal {
     if no_codegen() {
         Seal::None
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Seal::Pages
+    } else if cfg!(any(all(target_os = "macos", target_arch = "aarch64"), all(feature = "makepados", makepad_os, target_os = "linux"))) {
+        // (MakepadOS: without a checked publication no page could be sealed)
+        if code_mem_caps().checked_sync { Seal::Pages } else { Seal::None }
     } else if sync_cores_ready() {
         Seal::Cores
     } else {
@@ -338,20 +370,26 @@ static BANDS_LOCK: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::
 /// sealed band: code gets there only through `seal_and_sync_code_pages`, and `sealed_code` names
 /// it. Pages: the band stays inaccessible until each of its pages is sealed. False: no band (no
 /// `Seal` here, a range that is not code memory, a full band table, or the OS refused).
-pub fn reserve_sealed_band(addr: u64, len: usize) -> bool {
+pub fn reserve_sealed_band(addr: u64, len: usize) -> bool { reserve_band_sparing(addr, len, 0) }
+
+/// How many more sealed bands this process can have. Under `BANDS_LOCK` nothing takes one meanwhile.
+fn bands_free() -> usize { BANDS.iter().filter(|b| b[1].load(std::sync::atomic::Ordering::Acquire) == 0).count() }
+
+/// [`reserve_sealed_band`] that leaves `spare` bands free.
+fn reserve_band_sparing(addr: u64, len: usize, spare: usize) -> bool {
     use std::sync::atomic::Ordering;
     let seal = seal_kind();
     if seal == Seal::None || len == 0 || (addr | len as u64) % page_size() != 0 || checked_span(addr, len).is_err() {
         return false;
     }
     let _g = BANDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if spare != 0 && bands_free() <= spare { return false; }
     let used = BANDS_N.load(Ordering::Acquire);
     let n = BANDS[..used].iter().position(|b| b[1].load(Ordering::Acquire) == 0).unwrap_or(used);
     if n == BANDS_CAP {
         return false;
     }
-    #[cfg(unix)]
-    if seal == Seal::Pages && unsafe { unix::mprotect(addr as *mut u8, len, 0) } != 0 {
+    if seal == Seal::Pages && !close_band(addr, len) {
         return false;
     }
     BANDS[n][0].store(addr, Ordering::Relaxed);
@@ -362,6 +400,22 @@ pub fn reserve_sealed_band(addr: u64, len: usize) -> bool {
         BANDS_N.store(n + 1, Ordering::Release);
     }
     true
+}
+
+/// Makes the pages of a new band inaccessible to instruction fetch (`Seal::Pages`).
+fn close_band(addr: u64, len: usize) -> bool {
+    #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+    let closed = imp::close_band(addr, len).is_ok();
+    #[cfg(all(unix, not(all(feature = "makepados", makepad_os, target_os = "linux"))))]
+    // SAFETY: whole pages of code memory (`reserve_sealed_band` checked them) that nothing was
+    // written to and in which nothing runs.
+    let closed = unsafe { unix::mprotect(addr as *mut u8, len, 0) } == 0;
+    #[cfg(not(unix))]
+    let closed = {
+        let _ = (addr, len);
+        false
+    };
+    closed
 }
 
 /// The band that holds all of [addr, addr + len), if one does.
@@ -381,8 +435,7 @@ pub fn sealed_code(addr: u64) -> bool {
 
 /// The bands of a reservation [lo, hi) that is given back go first (an end of 0: no lookup
 /// finds them), so no later reservation at their addresses counts as sealed.
-#[cfg(not(all(feature = "makepados", makepad_os, target_os = "linux")))]
-fn drop_bands(lo: u64, hi: u64) {
+pub(super) fn drop_bands(lo: u64, hi: u64) {
     use std::sync::atomic::Ordering;
     let _g = BANDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for b in &BANDS[..BANDS_N.load(Ordering::Acquire)] {
@@ -424,11 +477,37 @@ pub unsafe fn seal_and_sync_code_pages(addr: u64, len: usize) -> Result<(), Code
     Ok(())
 }
 
+/// Makes [addr, addr + len) of a sealed band, whole pages written as data that code there reads,
+/// read-only at that address. They never turn executable.
+///
+/// # Safety
+/// As for `seal_and_sync_code_pages`, and nothing writes the pages any more.
+pub(crate) unsafe fn seal_data_pages(addr: u64, len: usize) -> Result<(), CodeMemError> {
+    checked_span(addr, len)?;
+    let band = band_of(addr, len as u64).ok_or(CodeMemError::InvalidRange)?;
+    if seal_kind() == Seal::None { return Err(CodeMemError::Unsupported); }
+    if (addr | len as u64) % page_size() != 0 { return Err(CodeMemError::InvalidRange); }
+    #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+    // SAFETY: the caller's.
+    unsafe { imp::protect_band_data(addr, len) }?;
+    #[cfg(all(unix, not(all(feature = "makepados", makepad_os, target_os = "linux"))))]
+    // SAFETY: the caller's: whole pages of a band, in which nothing runs.
+    if unsafe { unix::mprotect(addr as *mut u8, len, 1) } != 0 { return Err(CodeMemError::ProtectFailed); }
+    #[cfg(not(unix))]
+    return Err(CodeMemError::Unsupported);
+    #[cfg(unix)]
+    {
+        // (a forked child of a macOS process holds back the pages from here on)
+        band[2].fetch_max(addr + len as u64, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+}
+
 /// `Seal::Pages` for [addr, addr + len): whole pages of a band, inaccessible so far.
 unsafe fn seal_pages(addr: u64, len: usize) -> Result<(), CodeMemError> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(feature = "makepados", makepad_os, target_os = "linux")))]
     let sealed = imp::seal_band_pages(addr, len);
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(feature = "makepados", makepad_os, target_os = "linux"))))]
     let sealed = {
         let _ = (addr, len);
         Err(CodeMemError::Unsupported)
@@ -439,18 +518,18 @@ unsafe fn seal_pages(addr: u64, len: usize) -> Result<(), CodeMemError> {
 /// Whether every thread of the process can be made to context-synchronise (`Seal::Cores`): the
 /// first call registers the process for it.
 fn sync_cores_ready() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(all(feature = "makepados", makepad_os))))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"), not(all(feature = "makepados", makepad_os))))]
     let ready = imp::membarrier_sync_core_ready();
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(all(feature = "makepados", makepad_os)))))]
+    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"), not(all(feature = "makepados", makepad_os)))))]
     let ready = false;
     ready
 }
 
 /// Every thread of the process context-synchronises before this returns (`Seal::Cores`).
-fn sync_cores() -> Result<(), CodeMemError> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(all(feature = "makepados", makepad_os))))]
+pub(crate) fn sync_cores() -> Result<(), CodeMemError> {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"), not(all(feature = "makepados", makepad_os))))]
     let synced = imp::membarrier_sync_core();
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(all(feature = "makepados", makepad_os)))))]
+    #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"), not(all(feature = "makepados", makepad_os)))))]
     let synced = Err(CodeMemError::Unsupported);
     synced
 }
@@ -536,7 +615,7 @@ pub(crate) mod inject {
 }
 
 /// Replaces the 8 code bytes at `addr` (8-aligned) with one atomic store: a thread executing
-/// them meanwhile runs the old or the new instruction, never a mix (x64 thunk heads).
+/// them meanwhile runs the old or the new instruction, never a mix (x64 thunk heads, entry pads).
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub unsafe fn patch_code_u64(addr: u64, w: u64) {
     debug_assert!(addr & 7 == 0, "patch_code_u64: unaligned {:#x}", addr);
@@ -1154,19 +1233,22 @@ mod imp {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     const SYS_MEMBARRIER: i64 = 283;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const SYS_MEMBARRIER: i64 = 324;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     const MEMBARRIER_CMD_QUERY: i64 = 0;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: i64 = 1 << 5;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i64 = 1 << 6;
 
     /// Whether the kernel makes every thread of the process context-synchronise on request
     /// (`membarrier_sync_core`). The first call asks and registers the process, once.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(super) fn membarrier_sync_core_ready() -> bool {
         static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *READY.get_or_init(|| unsafe {
+            if cfg!(target_arch = "x86_64") && std::env::var_os("RELAX_X64_DIRECT_CALLS").is_some_and(|v| v == "0") { return false; }
             let want = MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
             let cmds = syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_QUERY, 0i64, 0i64);
             cmds >= 0 && cmds & want == want
@@ -1176,7 +1258,7 @@ mod imp {
 
     /// Every running thread of the process context-synchronises before this returns, and every
     /// other one does before it runs again (`membarrier_sync_core_ready` said yes).
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(super) fn membarrier_sync_core() -> Result<(), super::CodeMemError> {
         match unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0i64, 0i64) } {
             0 => Ok(()),
@@ -1517,7 +1599,10 @@ mod imp {
     /// alias) at the start, then `rest` bytes of plain read-write memory right after it, so code
     /// can reach its table, data and statics pc-relatively. Returns the base; an error leaves
     /// nothing mapped.
-    pub(super) fn try_reserve(code: usize, rest: usize) -> Result<u64, super::CodeMemError> {
+    pub(super) fn try_reserve(code: usize, rest: usize) -> Result<u64, super::CodeMemError> { try_reserve_sparing(code, rest, 0) }
+
+    /// [`try_reserve`] that leaves `spare` code regions free.
+    pub(super) fn try_reserve_sparing(code: usize, rest: usize, spare: usize) -> Result<u64, super::CodeMemError> {
         const VM_FLAGS_ANYWHERE: i32 = 1;
         unsafe {
             let task = mach_task_self();
@@ -1529,7 +1614,7 @@ mod imp {
             if super::no_codegen() {
                 return Ok(base);
             }
-            if let Err(e) = code_alloc_at(code, base) {
+            if let Err(e) = code_alloc_at(code, base, spare) {
                 free(base, code + rest);
                 return Err(e);
             }
@@ -1554,7 +1639,7 @@ mod imp {
             if super::no_codegen() {
                 return base;
             }
-            if let Err(e) = code_alloc_at(code, base) {
+            if let Err(e) = code_alloc_at(code, base, 0) {
                 super::reservation_refused(e, code, rest);
             }
             base
@@ -1582,9 +1667,16 @@ mod imp {
         super::unix::retire(base, code + rest);
     }
 
+    /// How many more code regions this process can have. Under `CODE_REGIONS_LOCK` nothing takes one
+    /// meanwhile.
+    pub(super) fn code_regions_free() -> usize {
+        CODE_REGIONS.iter().filter(|r| r[1].load(Ordering::Acquire) == 0).count()
+    }
+
     /// Code memory whose RX view replaces the pages at `at` (a reservation's own). On an error no
-    /// RW view is left, and `at`'s range is still the caller's to free.
-    fn code_alloc_at(size: usize, at: u64) -> Result<(), super::CodeMemError> {
+    /// RW view is left, and `at`'s range is still the caller's to free. `spare`: how many regions it
+    /// leaves free.
+    fn code_alloc_at(size: usize, at: u64, spare: usize) -> Result<(), super::CodeMemError> {
         static ATFORK: std::sync::Once = std::sync::Once::new();
         ATFORK.call_once(|| unsafe {
             pthread_atfork(None, None, Some(code_regions_after_fork));
@@ -1592,6 +1684,7 @@ mod imp {
         const VM_FLAGS_ANYWHERE: i32 = 1;
         const VM_INHERIT_NONE: u32 = 2;
         let _g = CODE_REGIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if spare != 0 && code_regions_free() <= spare { return Err(super::CodeMemError::OutOfMemory); }
         let used = CODE_REGIONS_N.load(Ordering::Acquire);
         // a slot a released reservation emptied, else the next one
         let n = CODE_REGIONS[..used].iter().position(|r| r[1].load(Ordering::Acquire) == 0).unwrap_or(used);
@@ -2251,6 +2344,34 @@ mod tests {
 
     fn reserve() -> CodeReservation {
         reserve_with(0)
+    }
+
+    /// However many take what can be done without at once, the places for the units to come stay free.
+    #[test]
+    fn spare_places_stay_free_when_many_take_at_once() {
+        isolated_test!(spare_places_stay_free_when_many_take_at_once);
+        if seal_kind() == Seal::None { return; }
+        let free = || {
+            #[cfg(target_vendor = "apple")]
+            return super::bands_free().min(super::imp::code_regions_free());
+            #[cfg(not(target_vendor = "apple"))]
+            super::bands_free()
+        };
+        let page = page_size() as usize;
+        let take = || super::try_reserve_spare_band(page);
+        let mut taken: Vec<_> = std::iter::from_fn(take).collect();
+        assert_eq!(free(), super::SPARE_REGIONS);
+        // One more than may stay: of all that want it, one gets it. They meet at the lock, past
+        // whatever was looked at before it.
+        taken.pop();
+        let got: Vec<_> = std::thread::scope(|s| {
+            let held = super::BANDS_LOCK.lock().unwrap();
+            let all: Vec<_> = (0..8).map(|_| s.spawn(take)).collect();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            all.into_iter().filter_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!((got.len(), free()), (1, super::SPARE_REGIONS));
     }
 
     /// A launch's publication, as a linker publishes a target: its code written, synced, and only

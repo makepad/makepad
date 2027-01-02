@@ -164,8 +164,10 @@ WROTE = ("startup image of ", "startup manifest rewritten")
 
 
 def run(jit, pkg, home, start, frames_log):
+    # (the legacy store holds what this checks: the startup manifest and image)
     env = dict(os.environ, RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"), RELAX_TARGET_DIR=os.path.join(home, "target"),
-               MAKEPAD_HIDE_WINDOWS="1", MAKEPAD_MUTE="1", UNION_START=start, RELAX_POSTFRAME_LOG=frames_log)
+               MAKEPAD_HIDE_WINDOWS="1", MAKEPAD_MUTE="1", UNION_START=start, RELAX_POSTFRAME_LOG=frames_log,
+               RELAX_POOL_BACKEND="v1", RELAX_O3="0")
     env.setdefault("RELAX_STD", os.path.join(ROOT, "libs/relax/compiler/std"))
     p = subprocess.run(jit + ["run", "--quiet", "--verbose", "relax-warm-image-union"], cwd=pkg, env=env, capture_output=True, text=True, errors="replace")
     err = p.stderr.splitlines()

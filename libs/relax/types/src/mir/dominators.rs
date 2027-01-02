@@ -34,7 +34,7 @@ impl Dominators {
         let mut successors = BlockCsr { starts: Vec::with_capacity(n + 1), blocks: Vec::with_capacity(n) };
         successors.starts.push(0);
         for block in &body.basic_blocks {
-            successors.blocks.extend(simplify::successors(&block.terminator.as_ref().expect("missing terminator").kind));
+            successors.blocks.extend(simplify::successors(&body.arena, &block.terminator.as_ref().expect("missing terminator").kind));
             successors.starts.push(u32::try_from(successors.blocks.len()).expect("MIR edge count exceeds u32"));
         }
         let mut starts = vec![0u32; n + 1];
@@ -97,28 +97,26 @@ impl Dominators {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::transform::fixtures::{block, body, copy, Fx};
+    use crate::mir::transform::fixtures::{block, body, copy, switch_to, Fx};
 
     // Branch (with a duplicate edge), join, a loop back to the join's head, and a dead block
     // that still names the join as its target.
     #[test]
     fn csr_dominators_predecessors_parity() {
         let fx = Fx::new("");
-        let switch = |values: Vec<u128>, targets: Vec<u32>, otherwise| TerminatorKind::SwitchInt { discr: copy(1),
-            targets: SwitchTargets { values, targets: targets.into_iter().map(BasicBlock).collect(), otherwise: BasicBlock(otherwise) } };
         let goto = |target| TerminatorKind::Goto { target: BasicBlock(target) };
         let b = body(fx.def("nf"), BodyKind::Fn, fx.tcx.tys.unit, &[fx.u8()], &[], vec![
-            block(vec![], switch(vec![0, 1], vec![1, 1], 2)),
+            block(vec![], switch_to(copy(1), [0, 1], [BasicBlock(1), BasicBlock(1)], BasicBlock(2))),
             block(vec![], goto(3)),
             block(vec![], goto(3)),
-            block(vec![], switch(vec![0], vec![1], 4)),
+            block(vec![], switch_to(copy(1), [0], [BasicBlock(1)], BasicBlock(4))),
             block(vec![], TerminatorKind::Return),
             block(vec![], goto(3)),
         ]);
         // Reference: the per-block lists the CSR replaced.
         let mut expected = vec![vec![]; b.basic_blocks.len()];
         for (i, data) in b.basic_blocks.iter().enumerate() {
-            for s in simplify::successors(&data.terminator.as_ref().unwrap().kind) { expected[s.0 as usize].push(BasicBlock(i as u32)); }
+            for s in simplify::successors(&b.arena, &data.terminator.as_ref().unwrap().kind) { expected[s.0 as usize].push(BasicBlock(i as u32)); }
         }
         let doms = Dominators::new(&b);
         for (i, preds) in expected.iter().enumerate() { assert_eq!(&doms.predecessors[i], &preds[..], "predecessors of bb{i}"); }

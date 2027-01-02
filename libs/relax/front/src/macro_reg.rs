@@ -73,7 +73,7 @@ impl UnitInfo {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Derive,
     Bang,
@@ -215,6 +215,11 @@ pub(crate) fn attr_entry_for(krate: &str, name: &str) -> Option<Entry> {
 /// once: what any module can export in the macro namespace besides its `macro_rules!`.
 pub(crate) fn proc_macro_names() -> Vec<String> {
     if in_world() { return Vec::new(); }
+    registered_macro_names()
+}
+
+/// All names recognized by `has_macro`, including during the macro world's own load.
+pub(crate) fn registered_macro_names() -> Vec<String> {
     REG.with(|r| {
         let r = r.borrow();
         let Some(r) = r.as_ref() else { return Vec::new() };
@@ -513,9 +518,15 @@ pub fn call_krate_env(key: &str) -> Option<String> {
         return None;
     }
     // a graph node's environment answers alone: its own variables and cargo's `[env]`, both part
-    // of its identity (no late input to note); the caller falls back to the process environment
+    // of its identity (no late input to note, but for OUT_DIR, whose run dir is none of it); the
+    // caller falls back to the process environment
     if let Some(env) = env {
-        return env.get(key).map(str::to_string);
+        let value = env.get(key);
+        if key == "OUT_DIR" && value.is_some() {
+            crate::crates::note_late_input_in(Some(&env), &krate, crate::sip::LATE_ENV, key, value.map(str::as_bytes));
+            crate::crates::note_out_dir_value(Some(&env), &krate, 0);
+        }
+        return value.map(str::to_string);
     }
     if let Some(v) = crate::crates::crate_env_registered(&krate, key) {
         return Some(v);
@@ -554,15 +565,24 @@ pub fn call_krate_env(key: &str) -> Option<String> {
 }
 
 /// The registry and the stats are process-wide: files parse on worker threads too.
-pub struct Shared<T>(relax_session::sync::Mutex<RefCell<Option<T>>>);
+pub struct Shared<T> {
+    cell: relax_session::sync::Mutex<RefCell<Option<T>>>,
+    /// how many registrations wrote it
+    generation: std::sync::atomic::AtomicU64,
+}
 
 impl<T> Shared<T> {
+    const fn new() -> Self { Self { cell: relax_session::sync::Mutex::new(RefCell::new(None)), generation: std::sync::atomic::AtomicU64::new(0) } }
+
+    /// An answer read after this holds while it returns the same number.
+    pub(crate) fn generation(&self) -> u64 { self.generation.load(std::sync::atomic::Ordering::Acquire) }
+
     pub fn with<R>(&self, f: impl FnOnce(&RefCell<Option<T>>) -> R) -> R {
-        f(&self.0.lock().unwrap())
+        f(&self.cell.lock().unwrap())
     }
 }
 
-pub static REG: Shared<Reg> = Shared(relax_session::sync::Mutex::new(RefCell::new(None)));
+pub static REG: Shared<Reg> = Shared::new();
 
 /// Registrations run one at a time, from their clone of REG to their write. A domain started into
 /// a running program registers its graph on its own load thread (the HAL host starts one per
@@ -599,10 +619,10 @@ fn register_step(step: RegisterStep) {
 /// test's load at any time).
 #[cfg(test)]
 fn test_registry() -> (Shared<Reg>, relax_session::sync::Mutex<()>) {
-    (Shared(relax_session::sync::Mutex::new(RefCell::new(None))), relax_session::sync::Mutex::new(()))
+    (Shared::new(), relax_session::sync::Mutex::new(()))
 }
 
-static STATS_CELL: Shared<HostStats> = Shared(relax_session::sync::Mutex::new(RefCell::new(None)));
+static STATS_CELL: Shared<HostStats> = Shared::new();
 
 /// `STATS.with(|s| ..)` over the shared stats (a copy in a Cell, written back).
 pub struct StatsAccess;
@@ -664,10 +684,6 @@ pub fn bang_index_for(krate: &str, name: &str) -> Option<usize> {
         let e = resolve_entry(reg, krate, name, Kind::Bang)?;
         reg.macros.iter().position(|(n, ex)| n == name && ex.unit == e.unit && ex.fname == e.fname && ex.kind == Kind::Bang)
     })
-}
-
-pub fn bang_name(i: usize) -> Option<String> {
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|x| x.0.clone())))
 }
 
 /// Hosted proc macros re-run on every edited input unless their package is a
@@ -811,7 +827,10 @@ fn register_in(cell: &Shared<Reg>, one: &relax_session::sync::Mutex<()>, sess: &
             eprintln!("pmhost: macro {}! ({:?}) -> {}", n, e.kind, reg.units[e.unit].name);
         }
     }
-    cell.with(|r| *r.borrow_mut() = Some(reg));
+    cell.with(|r| {
+        *r.borrow_mut() = Some(reg);
+        cell.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    });
 }
 
 #[cfg(test)]
@@ -922,6 +941,7 @@ fn two_loads_registering_at_once_keep_both_graphs() {
     };
     first.join().unwrap();
     second.join().unwrap();
+    assert_eq!(reg.0.generation(), 2, "an answer read before either registration is stale");
     let names: Vec<String> = reg.0.with(|r| r.borrow().as_ref().map_or(Vec::new(), |reg| reg.units.iter().map(|u| u.name.clone()).collect()));
     assert!(names.iter().any(|n| n == "first"), "the first load's units are registered: {names:?}");
     assert!(names.iter().any(|n| n == "second"), "the second load's units are registered: {names:?}");
@@ -1172,8 +1192,10 @@ fn unit_named(entry: &Entry, name: &str) -> bool {
     REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.units.get(entry.unit).is_some_and(|u| u.name == name)))
 }
 
-pub fn has_attr(name: &str) -> bool {
-    REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.macros.iter().any(|(n, e)| n == name && e.kind == Kind::Attr)))
+pub fn has_attr(name: &str) -> bool { has_entry(name, Kind::Attr) }
+
+pub(crate) fn has_entry(name: &str, kind: Kind) -> bool {
+    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.derives.iter().chain(&r.macros).any(|(n, e)| n == name && e.kind == kind)))
 }
 
 /// Outlining may run only source-matched linked implementations. Other hosts
@@ -1577,8 +1599,8 @@ pub(crate) fn run_derive_entry(sess: &std::sync::Arc<crate::Session>, krate: &st
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&DERIVE_FAILED, relax_session::sync::Mutex::new(None));
-    reset(&REG, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
-    reset(&STATS_CELL, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
+    reset(&REG, Shared::new());
+    reset(&STATS_CELL, Shared::new());
 }
 
 #[cfg(test)]
@@ -1610,6 +1632,12 @@ mod call_env_tests {
             }
             assert_eq!(call_krate_env("A13_PM").as_deref(), Some(""), "the inner caller's guard restores the outer one");
         }
+        // the run dir is no part of the node: a macro's read of OUT_DIR is a late input, and of its value
+        let c = caller(&vars(&[("OUT_DIR", "/g/out")]), false);
+        assert_eq!({ let _c = with_call_node("a13_caller", Some(&c)); call_krate_env("OUT_DIR") }.as_deref(), Some("/g/out"));
+        let hash = crate::sip::late_hash;
+        assert_eq!(crate::sip::late_inputs_of_node(c.node()), [(crate::sip::LATE_ENV, "OUT_DIR".into(), hash(Some(b"/g/out"))),
+            (crate::sip::LATE_ENV, crate::crates::OUT_DIR_VALUE.into(), hash(None))]);
         let _legacy = with_call_krate("a13_caller");
         assert_eq!((call_krate_env("A13_PM").as_deref(), current_call_krate().as_str()), (Some("legacy"), "a13_caller"));
         assert!(current_call_env().is_none());

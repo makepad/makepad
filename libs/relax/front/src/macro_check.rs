@@ -6,21 +6,20 @@
 //! own matcher may not bind a variable twice. The check works on the definition's own tokens, so
 //! it runs for the macros of the checked crates (macros loaded from an image have no tokens).
 use crate::lexer::T;
-use crate::macros::{close_of, is_open, rep_at, MTok, MacroDef};
+use crate::macros::{close_of, is_open, rep_at, MTok, MacroDef, RuleSet};
 use crate::fxhash::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Kleene { op: u8 }
 
-#[derive(Clone, Debug)]
-enum Tt {
-    Token(MTok),
+enum Tt<'a> {
+    Token(T, &'a str),
     /// `$name` (in a matcher of a nested macro, `$name:frag` is a meta-variable, a colon, a token)
-    MetaVar(u32, String),
+    MetaVar(u32, &'a str),
     /// `$name:frag` in a top-level matcher
-    MetaVarDecl(String),
-    Delimited(MTok, Vec<Tt>),
-    Sequence(Vec<Tt>, Kleene),
+    MetaVarDecl(&'a str),
+    Delimited(T, Vec<Tt<'a>>),
+    Sequence(Vec<Tt<'a>>, Kleene),
 }
 
 /// One finding: where, and the lint's message.
@@ -30,12 +29,13 @@ pub struct MetaVarLint {
     pub msg: String,
 }
 
-fn ident_like(t: &MTok) -> bool {
-    matches!(t.kind, T::Ident | T::RawIdent) || (!t.text.is_empty() && t.text.chars().all(|c| c.is_alphanumeric() || c == '_') && t.kind != T::KwCrate)
+fn ident_like(kind: T, text: &str) -> bool {
+    matches!(kind, T::Ident | T::RawIdent) || (!text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_') && kind != T::KwCrate)
 }
 
-/// `mbe::quoted::parse`: the token trees of `toks`; `lhs` reads `$x:frag` as a declaration.
-fn parse_tts(toks: &[MTok], lhs: bool) -> Vec<Tt> {
+/// `mbe::quoted::parse`: the token trees of `toks`, tokens of `rules`; `lhs` reads `$x:frag` as a declaration.
+fn parse_tts<'a>(rules: &'a RuleSet, toks: &[MTok], lhs: bool) -> Vec<Tt<'a>> {
+    let name = |t: &MTok| ident_like(t.kind, rules.text(t.text));
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -44,16 +44,16 @@ fn parse_tts(toks: &[MTok], lhs: bool) -> Vec<Tt> {
             let n = &toks[i + 1];
             if n.kind == T::OpenParen {
                 if let Some((lo, hi, _sep, op, next)) = rep_at(toks, i) {
-                    out.push(Tt::Sequence(parse_tts(&toks[lo..hi], lhs), Kleene { op }));
+                    out.push(Tt::Sequence(parse_tts(rules, &toks[lo..hi], lhs), Kleene { op }));
                     i = next;
                     continue;
                 }
-            } else if ident_like(n) {
-                if lhs && i + 3 < toks.len() && toks[i + 2].kind == T::Colon && ident_like(&toks[i + 3]) {
-                    out.push(Tt::MetaVarDecl(n.text.clone()));
+            } else if name(n) {
+                if lhs && i + 3 < toks.len() && toks[i + 2].kind == T::Colon && name(&toks[i + 3]) {
+                    out.push(Tt::MetaVarDecl(rules.text(n.text)));
                     i += 4;
                 } else {
-                    out.push(Tt::MetaVar(t.pos, n.text.clone()));
+                    out.push(Tt::MetaVar(t.pos, rules.text(n.text)));
                     i += 2;
                 }
                 continue;
@@ -61,11 +61,11 @@ fn parse_tts(toks: &[MTok], lhs: bool) -> Vec<Tt> {
         }
         if is_open(t.kind) {
             let c = close_of(toks, i);
-            out.push(Tt::Delimited(t.clone(), parse_tts(&toks[i + 1..c], lhs)));
+            out.push(Tt::Delimited(t.kind, parse_tts(rules, &toks[i + 1..c], lhs)));
             i = c + 1;
             continue;
         }
-        out.push(Tt::Token(t.clone()));
+        out.push(Tt::Token(t.kind, rules.text(t.text)));
         i += 1;
     }
     out
@@ -96,17 +96,17 @@ impl Ck<'_> {
     }
 
     /// `macros`: the outer macros, innermost last.
-    fn check_binders(&mut self, lhs: &Tt, macros: &[MacroState], binders: &mut Binders, ops: &[Kleene]) {
+    fn check_binders(&mut self, lhs: &Tt<'_>, macros: &[MacroState], binders: &mut Binders, ops: &[Kleene]) {
         match lhs {
-            Tt::Token(_) => {}
+            Tt::Token(..) => {}
             // only in a nested macro's matcher (the RHS of the outer macro)
             Tt::MetaVar(pos, name) => {
                 if macros.is_empty() { return; }
-                if let Some(prev) = binders.get(name) {
+                if let Some(prev) = binders.get(*name) {
                     let _ = prev;
                     self.lint(*pos, "duplicate matcher binding".to_string());
                 } else if get_binder_info(macros, binders, name).is_none() {
-                    binders.insert(name.clone(), BinderInfo { ops: ops.to_vec() });
+                    binders.insert(name.to_string(), BinderInfo { ops: ops.to_vec() });
                 } else {
                     self.check_occurrences(lhs, macros, binders, ops);
                 }
@@ -116,7 +116,7 @@ impl Ck<'_> {
                 if !macros.is_empty() { return; }
                 // (a duplicate there is a hard error, reported by the rule check)
                 if get_binder_info(macros, binders, name).is_none() {
-                    binders.insert(name.clone(), BinderInfo { ops: ops.to_vec() });
+                    binders.insert(name.to_string(), BinderInfo { ops: ops.to_vec() });
                 }
             }
             Tt::Delimited(_, tts) => for tt in tts { self.check_binders(tt, macros, binders, ops); },
@@ -128,9 +128,9 @@ impl Ck<'_> {
         }
     }
 
-    fn check_occurrences(&mut self, rhs: &Tt, macros: &[MacroState], binders: &Binders, ops: &[Kleene]) {
+    fn check_occurrences(&mut self, rhs: &Tt<'_>, macros: &[MacroState], binders: &Binders, ops: &[Kleene]) {
         match rhs {
-            Tt::Token(_) | Tt::MetaVarDecl(_) => {}
+            Tt::Token(..) | Tt::MetaVarDecl(_) => {}
             Tt::MetaVar(pos, name) => self.check_ops_is_prefix(macros, binders, ops, *pos, name),
             Tt::Delimited(_, tts) => self.check_nested_occurrences(tts, macros, binders, ops),
             Tt::Sequence(tts, k) => {
@@ -141,26 +141,26 @@ impl Ck<'_> {
         }
     }
 
-    fn check_nested_occurrences(&mut self, tts: &[Tt], macros: &[MacroState], binders: &Binders, ops: &[Kleene]) {
+    fn check_nested_occurrences(&mut self, tts: &[Tt<'_>], macros: &[MacroState], binders: &Binders, ops: &[Kleene]) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum S { Empty, MacroRules, MacroRulesBang, MacroRulesBangName, Macro, MacroName, MacroNameParen }
         let mut state = S::Empty;
         let mut nested_macros: Vec<MacroState> = macros.to_vec();
         nested_macros.push(MacroState { binders: binders.clone(), ops: ops.to_vec() });
         let mut nested_binders = Binders::default();
-        let is_ident = |tt: &Tt| matches!(tt, Tt::Token(t) if matches!(t.kind, T::Ident) || (t.kind != T::RawIdent && ident_like(t) && !t.text.chars().next().is_some_and(|c| c.is_ascii_digit())));
+        let is_ident = |tt: &Tt| matches!(tt, &Tt::Token(kind, text) if kind == T::Ident || (kind != T::RawIdent && ident_like(kind, text) && !text.chars().next().is_some_and(|c| c.is_ascii_digit())));
         for tt in tts {
             match (state, tt) {
-                (S::Empty, Tt::Token(t)) if t.kind != T::RawIdent && (t.text == "macro_rules" || t.text == "macro") => {
-                    state = if t.text == "macro_rules" { S::MacroRules } else { S::Macro };
+                (S::Empty, &Tt::Token(kind, text @ ("macro_rules" | "macro"))) if kind != T::RawIdent => {
+                    state = if text == "macro_rules" { S::MacroRules } else { S::Macro };
                 }
-                (S::MacroRules, Tt::Token(t)) if t.kind == T::Not => state = S::MacroRulesBang,
+                (S::MacroRules, Tt::Token(T::Not, _)) => state = S::MacroRulesBang,
                 (S::MacroRulesBang, tt) if is_ident(tt) => state = S::MacroRulesBangName,
                 (S::MacroRulesBang, Tt::MetaVar(..)) => {
                     state = S::MacroRulesBangName;
                     self.check_occurrences(tt, macros, binders, ops);
                 }
-                (S::MacroRulesBangName, Tt::Delimited(open, inner)) | (S::MacroName, Tt::Delimited(open, inner)) if open.kind == T::OpenBrace => {
+                (S::MacroRulesBangName, Tt::Delimited(open, inner)) | (S::MacroName, Tt::Delimited(open, inner)) if *open == T::OpenBrace => {
                     let macro_rules = state == S::MacroRulesBangName;
                     state = S::Empty;
                     let rest = self.check_nested_macro(macro_rules, inner, &nested_macros);
@@ -171,12 +171,12 @@ impl Ck<'_> {
                     state = S::MacroName;
                     self.check_occurrences(tt, macros, binders, ops);
                 }
-                (S::MacroName, Tt::Delimited(open, _)) if open.kind == T::OpenParen => {
+                (S::MacroName, Tt::Delimited(open, _)) if *open == T::OpenParen => {
                     state = S::MacroNameParen;
                     nested_binders = Binders::default();
                     self.check_binders(tt, &nested_macros, &mut nested_binders, &[]);
                 }
-                (S::MacroNameParen, Tt::Delimited(open, _)) if open.kind == T::OpenBrace => {
+                (S::MacroNameParen, Tt::Delimited(open, _)) if *open == T::OpenBrace => {
                     state = S::Empty;
                     self.check_occurrences(tt, &nested_macros, &nested_binders, &[]);
                 }
@@ -189,18 +189,18 @@ impl Ck<'_> {
     }
 
     /// The body of a nested macro, as long as it looks like `(LHS) => {RHS}` rules; where the check stopped.
-    fn check_nested_macro(&mut self, macro_rules: bool, tts: &[Tt], macros: &[MacroState]) -> usize {
+    fn check_nested_macro(&mut self, macro_rules: bool, tts: &[Tt<'_>], macros: &[MacroState]) -> usize {
         let n = tts.len();
         let mut i = 0;
         let separator = if macro_rules { T::Semi } else { T::Comma };
         loop {
-            if i + 2 >= n || !matches!(tts[i], Tt::Delimited(..)) || !matches!(&tts[i + 1], Tt::Token(t) if t.kind == T::FatArrow) || !matches!(tts[i + 2], Tt::Delimited(..)) { break; }
+            if i + 2 >= n || !matches!(tts[i], Tt::Delimited(..)) || !matches!(&tts[i + 1], Tt::Token(T::FatArrow, _)) || !matches!(tts[i + 2], Tt::Delimited(..)) { break; }
             let (lhs, rhs) = (&tts[i], &tts[i + 2]);
             let mut binders = Binders::default();
             self.check_binders(lhs, macros, &mut binders, &[]);
             self.check_occurrences(rhs, macros, &binders, &[]);
             i += 3;
-            if i == n || !matches!(&tts[i], Tt::Token(t) if t.kind == separator) { break; }
+            if i == n || !matches!(&tts[i], Tt::Token(kind, _) if *kind == separator) { break; }
             i += 1;
         }
         i
@@ -251,13 +251,13 @@ pub fn check_meta_variables(d: &MacroDef) -> Option<Vec<MetaVarLint>> {
         if toks[i].kind == T::Semi { i += 1; continue; }
         if !is_open(toks[i].kind) { break; }
         let mc = close_of(toks, i);
-        let lhs = Tt::Delimited(toks[i].clone(), parse_tts(&toks[i + 1..mc], true));
+        let lhs = Tt::Delimited(toks[i].kind, parse_tts(&d.rules, &toks[i + 1..mc], true));
         i = mc + 1;
         if i >= toks.len() || toks[i].kind != T::FatArrow { break; }
         i += 1;
         if i >= toks.len() || !is_open(toks[i].kind) { break; }
         let bc = close_of(toks, i);
-        let rhs = Tt::Delimited(toks[i].clone(), parse_tts(&toks[i + 1..bc], false));
+        let rhs = Tt::Delimited(toks[i].kind, parse_tts(&d.rules, &toks[i + 1..bc], false));
         i = bc + 1;
         let mut binders = Binders::default();
         ck.check_binders(&lhs, &[], &mut binders, &[]);

@@ -95,6 +95,11 @@ for line in open(os.path.join(ROOT, "Cargo.toml")):
         patch.append("%s = { path = %s }" % (name.strip(), json.dumps(os.path.relpath(os.path.join(ROOT, path), ws))))
 open(os.path.join(ws, "Cargo.toml"), "w").write('[workspace]\nmembers = ["app", "dep"]\nresolver = "2"\n\n[patch.crates-io]\n' + "\n".join(patch) + "\n")
 app_src = os.path.join(pkg, "src", "window.rs")
+# the hot-fail stage's fn, there from the start: an edit builds the fns it adds, and is refused where
+# one of them fails
+text = open(app_src).read()
+assert text.count("impl AppMain for App {") == 1
+open(app_src, "w").write(text.replace("impl AppMain for App {", "#[inline(never)]\nfn hot_fail_target() -> u64 { 1 }\n\nimpl AppMain for App {"))
 ready = os.path.join(tmp, "ready")
 home = os.path.join(tmp, "home")
 env = dict(os.environ, RELAX_LIVE_READY=ready, RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"),
@@ -596,16 +601,16 @@ if not fails:
             elif os.path.isdir("/proc/%d/task" % pid) and not wait(lambda: not os.path.exists("/proc/%d/task/%s" % (pid, tid)), 30):
                 fails.append("held-thread-stayed")
 # a failed hot load (the app's main thread calls a fn whose build fails, so it cannot hand over its
-# state): the call parks for the person, and the app is never restarted by itself (a landing
+# state; through a pointer, so the edit does not build it): the call parks for the person, and the
+# app is never restarted by itself (a landing
 # restarted the person's app in place); `resume P<n> restart` is the next run, in the same process
 # and window; nothing stays parked; the ledger has the failure and its restart
 if not fails:
     n_out, n_err = len(out), len(err)
     src = open(app_src).read()
-    for a, b in (("                self.tick += 1;\n", "                self.tick += hot_fail_target();\n"),
-                 ("impl AppMain for App {", "#[inline(never)]\nfn hot_fail_target() -> u64 { 1 }\n\nimpl AppMain for App {")):
-        assert src.count(a) == 1, a
-        src = src.replace(a, b)
+    direct = "                self.tick += 1;\n"
+    assert src.count(direct) == 1, direct
+    src = src.replace(direct, "                self.tick += std::hint::black_box(hot_fail_target as fn() -> u64)();\n")
     with open(app_src + ".new", "w") as f:
         f.write(src)
     os.rename(app_src + ".new", app_src)

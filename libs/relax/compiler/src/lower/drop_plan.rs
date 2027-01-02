@@ -55,8 +55,14 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("RELAX_NO_DROP_PLAN").is_none())
 }
 
-/// RELAX_SHAPE_VERIFY=1: each type that folds to a plan is checked against its own drop.
+/// RELAX_SHAPE_VERIFY=1, or this crate's tests: each type that folds to a plan is checked against
+/// its own drop.
 pub(crate) fn verify_on() -> bool {
+    cfg!(test) || verify_asked()
+}
+
+/// RELAX_SHAPE_VERIFY=1 itself.
+pub(crate) fn verify_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RELAX_SHAPE_VERIFY").is_some_and(|v| v == "1"))
 }
@@ -142,69 +148,84 @@ pub enum DropPlan {
     Enum { user_drop: Option<UserDrop>, kind: EnumDropKind },
 }
 
+/// Every planned type is laid out first, and `Layouts` holds 2^24 entries.
+const MAX_PLANS: usize = 1 << 24;
+const _: () = assert!(MAX_PLANS <= GLUE_DROP_PLAN_BASE as usize);
+/// log2 of `by_ty`'s buckets.
+const BY_TY_BITS: u32 = 14;
+
 /// The unit's plans (`Unit::drop_plans`): an interner, and each planned type's canonical key.
-/// Grown in the slot arena (unit-lifetime state; a settle rebuild keeps it with the slots).
-#[derive(Default)]
+/// Every read is lock-free; only interning takes a lock. Grown in the slot arena (unit-lifetime
+/// state; a settle rebuild keeps it with the slots), and freed by this table's Drop.
 pub struct DropPlanTable {
-    inner: std::sync::RwLock<DropPlanTableInner>,
+    plans: crate::conc::AppendVec<PlanEntry>,
+    /// a fold-safe type's canonical drop glue key (canonicalize_drop_glue)
+    by_ty: crate::conc::MemoMap<TyId, FnKey>,
+    /// Held over `plans.push` too: equal plans get one id, and an id found here is published.
+    by_plan: relax_session::sync::Mutex<crate::fxhash::HashMap<Arc<DropPlan>, DropPlanId>>,
 }
 
-#[derive(Default)]
-struct DropPlanTableInner {
-    plans: Vec<Arc<DropPlan>>,
-    text: Vec<Option<PlanText>>,
-    by_plan: crate::fxhash::HashMap<Arc<DropPlan>, DropPlanId>,
-    /// a fold-safe type's canonical drop glue key (canonicalize_drop_glue)
-    by_ty: crate::fxhash::HashMap<TyId, FnKey>,
+struct PlanEntry {
+    /// Shared with `by_plan`'s key; its count changes only when the plan is interned.
+    plan: Arc<DropPlan>,
+    text: std::sync::OnceLock<PlanText>,
+}
+
+impl Default for DropPlanTable {
+    fn default() -> Self {
+        let _s = crate::zone_alloc::slots();
+        DropPlanTable {
+            plans: crate::conc::AppendVec::new_slots(MAX_PLANS),
+            by_ty: crate::conc::MemoMap::with_bits(BY_TY_BITS),
+            by_plan: Default::default(),
+        }
+    }
 }
 
 impl DropPlanTable {
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, DropPlanTableInner> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, DropPlanTableInner> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// `plan`'s index: the one an equal plan has, else a new one.
     pub fn intern(&self, plan: DropPlan) -> DropPlanId {
-        let _s = crate::zone_alloc::slots();
-        let plan = Arc::new(plan);
-        let mut w = self.write();
-        let DropPlanTableInner { plans, by_plan, .. } = &mut *w;
-        match by_plan.entry(plan) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let id = DropPlanId(plans.len() as u32);
-                assert!(id.0 < GLUE_DROP_PLAN_BASE, "drop plan index overflow");
-                plans.push(e.key().clone());
-                e.insert(id);
-                id
-            }
+        let mut by_plan = self.by_plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = by_plan.get(&plan) {
+            return id;
         }
+        // Re-allocate the retained plan and its nested vectors inside `slots()` so callers in
+        // compiler/burst phase never pin temporary arena blocks for the unit's lifetime.
+        let _s = crate::zone_alloc::slots();
+        let plan = Arc::new(plan.clone());
+        let id = DropPlanId(self.plans.push(PlanEntry { plan: plan.clone(), text: Default::default() }) as u32);
+        by_plan.insert(plan, id);
+        id
     }
 
+    /// A copy of plan `id`; a reader takes `get_ref`.
     pub fn get(&self, id: DropPlanId) -> DropPlan {
-        (*self.get_arc(id)).clone()
+        self.get_ref(id).clone()
     }
 
-    fn get_arc(&self, id: DropPlanId) -> Arc<DropPlan> {
-        self.read().plans[id.0 as usize].clone()
+    /// Plan `id` in place: an interned plan never moves or changes.
+    #[inline]
+    pub fn get_ref(&self, id: DropPlanId) -> &DropPlan {
+        &self.plans[id.0 as usize].plan
+    }
+
+    #[inline]
+    fn text(&self, id: DropPlanId) -> &std::sync::OnceLock<PlanText> {
+        &self.plans[id.0 as usize].text
     }
 
     pub fn len(&self) -> usize {
-        self.read().plans.len()
+        self.plans.len()
     }
 
     fn memo(&self, t: TyId) -> Option<FnKey> {
-        self.read().by_ty.get(&t).cloned()
+        self.by_ty.get(&t)
     }
 
     fn remember(&self, t: TyId, key: &FnKey) {
+        // (the map's nodes are allocated in the caller's phase)
         let _s = crate::zone_alloc::slots();
-        let key = key.clone();
-        self.write().by_ty.entry(t).or_insert(key);
+        self.by_ty.insert_if_absent_hashed(crate::conc::MemoMap::<TyId, FnKey>::hash_key(&t), t, key.clone());
     }
 }
 
@@ -309,7 +330,7 @@ fn user_drop_of(u: &Unit, d: DefId, ty: TyId, unwind: bool) -> Result<Option<(Us
     let selected = u.tcx.codegen_select_candidate(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), trait_ref).map_err(|_| ())?;
     let relax_types::next_solver::select::ImplSource::UserDefined { args, .. } = selected else { return Err(()) };
     let mut iargs = Vec::new();
-    for arg in args {
+    for &arg in u.tcx.tys.list(args) {
         match arg {
             GenericArg::Type(t) => iargs.push(u.tcx.tys.erase_regions(t)),
             GenericArg::Const(c) => iargs.push(u.tcx.tys.intern(TyKind::Const(c))),
@@ -361,7 +382,7 @@ fn field_steps(u: &Unit, unwind: bool, off: u32, ft: TyId, flat_depth: u32, dept
         // A shape has its type's plan, whose fields stand in place here as the type's would.
         if let &TyKind::Shape(id) = u.tcx.tys.kind(ft) {
             if let crate::types::shape::ShapeDrop::Plan(plan, _) = id.drop {
-                if let DropPlan::Flat { user_drop: None, steps } = &*u.drop_plans.get_arc(plan) {
+                if let DropPlan::Flat { user_drop: None, steps } = u.drop_plans.get_ref(plan) {
                     let moved: Option<Vec<_>> = steps.iter().map(|st| Some(DropStep { off: off.checked_add(st.off)?, ..st.clone() })).collect();
                     if let Some(sub) = moved.filter(|sub| sub.len() <= FLATTEN_MAX_STEPS && sub.iter().all(|st| st.packed_copy.is_none() && st.count == 1)) {
                         out.extend(sub);
@@ -573,16 +594,11 @@ pub(crate) fn plan_func(u: &mut Unit, kind: u32) -> Func {
     let mut f = Func::new(name, 0);
     let entry = f.block();
     let p = f.vreg(Cls::I);
-    f.params.push(p);
-    f.param_ints.push((p, u.ptr_bytes() as u8, false));
+    f.params.push(p.into());
+    f.set_param_int(p, u.ptr_bytes() as u8, false);
     let mut cur = entry;
     lower_drop_plan(u, &mut f, &mut cur, p, drop_plan_id(kind));
-    f.blocks[cur as usize].term = Term::Ret(Vec::new());
-    for b in f.blocks.iter_mut() {
-        while b.pos.len() < b.insts.len() {
-            b.pos.push(0);
-        }
-    }
+    f.blocks[cur as usize].term = Term::Ret0;
     f
 }
 
@@ -620,9 +636,8 @@ fn lower_steps(u: &Unit, f: &mut Func, cur: &mut u32, p: VReg, steps: &[DropStep
 /// the destructor first, then the fields' ladder (an enum's destructor that may unwind gets a
 /// pad dropping the active variant's fields).
 pub(crate) fn lower_drop_plan(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg, id: DropPlanId) {
-    let plan = u.drop_plans.get_arc(id);
     let u = &*u;
-    match &*plan {
+    match u.drop_plans.get_ref(id) {
         DropPlan::Flat { user_drop, steps } => {
             let mut items = Vec::new();
             if let Some(ud) = user_drop {
@@ -634,7 +649,7 @@ pub(crate) fn lower_drop_plan(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg
         DropPlan::Enum { user_drop, kind } => {
             if let Some(ud) = user_drop {
                 let c = Callee::Fn(u.fn_id((*ud.key).clone()));
-                super::glue::push(f, *cur, Inst::Call(c, vec![p], Vec::new()));
+                super::glue::push_call(f, *cur, c, &[p]);
                 if ud.may_unwind {
                     let next = f.block();
                     let mut pad = f.block();
@@ -773,8 +788,7 @@ fn child_text(u: &Unit, source: PlanSource<'_>, id: DropPlanId, out: &mut String
         PlanSource::Wire(plans) => return plan_text(u, source, &plans[id.0 as usize], out, depth),
         PlanSource::Cached(deepest) => {
             // A cached subtree is interchangeable only if it cannot move the ellipsis.
-            let table = u.drop_plans.read();
-            if let Some(Some(saved)) = table.text.get(id.0 as usize) {
+            if let Some(saved) = u.drop_plans.text(id).get() {
                 if depth + saved.height <= TEXT_MAX_DEPTH {
                     deepest.set(deepest.get().max(depth + saved.height));
                     out.push_str(&saved.text);
@@ -785,7 +799,7 @@ fn child_text(u: &Unit, source: PlanSource<'_>, id: DropPlanId, out: &mut String
         }
         PlanSource::Uncached => {}
     }
-    plan_text(u, source, &u.drop_plans.get_arc(id), out, depth);
+    plan_text(u, source, u.drop_plans.get_ref(id), out, depth);
 }
 
 /// A key as text that is the same in every run (syms.rs stable_fn_name's parts).
@@ -888,28 +902,25 @@ fn fnv64(b: &[u8]) -> u64 {
 /// Plan `id`'s structure as a hash that is the same in every process (never its index).
 pub(crate) fn plan_digest(u: &Unit, id: DropPlanId) -> u64 {
     let cache = !u.staging && !u.prog.has_edit_versions();
-    let i = id.0 as usize;
     if cache {
-        if let Some(Some(saved)) = u.drop_plans.read().text.get(i) { return saved.digest; }
+        if let Some(saved) = u.drop_plans.text(id).get() { return saved.digest; }
     }
     let mut s = String::new();
     let deepest = std::cell::Cell::new(0);
     let source = if cache { PlanSource::Cached(&deepest) } else { PlanSource::Uncached };
-    plan_text(u, source, &u.drop_plans.get_arc(id), &mut s, 0);
+    plan_text(u, source, u.drop_plans.get_ref(id), &mut s, 0);
     let digest = fnv64(s.as_bytes());
     if cache {
         let _slots = crate::zone_alloc::slots();
-        let text = Arc::from(s.as_str());
-        let mut w = u.drop_plans.write();
-        if i >= w.text.len() { w.text.resize_with(i + 1, || None); }
-        w.text[i].get_or_insert(PlanText { text, digest, height: deepest.get() });
+        // (racing renderings are equal: the first one stays)
+        let _ = u.drop_plans.text(id).set(PlanText { text: Arc::from(s.as_str()), digest, height: deepest.get() });
     }
     digest
 }
 
 /// The name of plan `id`'s slot.
 pub(crate) fn plan_name(u: &Unit, id: DropPlanId) -> String {
-    format_plan_name(&u.drop_plans.get_arc(id), plan_digest(u, id))
+    format_plan_name(u.drop_plans.get_ref(id), plan_digest(u, id))
 }
 
 pub(crate) fn wire_plan_name(u: &Unit, plans: &[DropPlan]) -> String {
@@ -937,7 +948,6 @@ pub(crate) fn plan_keys(u: &Unit, id: DropPlanId) -> Vec<FnKey> {
     let mut seen = vec![id];
     let mut work = vec![id];
     while let Some(id) = work.pop() {
-        let plan = u.drop_plans.get_arc(id);
         let mut steps_of = |steps: &[DropStep], out: &mut Vec<FnKey>| {
             for s in steps {
                 match &s.callee {
@@ -950,7 +960,7 @@ pub(crate) fn plan_keys(u: &Unit, id: DropPlanId) -> Vec<FnKey> {
                 }
             }
         };
-        let (user, kind) = match &*plan {
+        let (user, kind) = match u.drop_plans.get_ref(id) {
             DropPlan::Flat { user_drop, steps } => {
                 steps_of(steps, &mut out);
                 (user_drop, None)
@@ -1026,7 +1036,7 @@ fn expand_plan(u: &Unit, plan: &DropPlan, base: u32, out: &mut Vec<Norm>, depth:
             for i in 0..s.count.max(1) {
                 let off = base + s.off + i * s.stride;
                 match (&s.callee, s.packed_copy) {
-                    (DropCallee::Plan(id), None) => expand_plan(u, &u.drop_plans.get_arc(*id), off, out, depth + 1)?,
+                    (DropCallee::Plan(id), None) => expand_plan(u, u.drop_plans.get_ref(*id), off, out, depth + 1)?,
                     (c, packed) => out.push(Norm::Call { off, key: callee_key(u, c), may: s.may_unwind, packed }),
                 }
             }
@@ -1101,7 +1111,7 @@ fn reference_of(u: &Unit, unwind: bool, ty: TyId, off: u32, out: &mut Vec<Norm>,
     let tys = &u.tcx.tys;
     match tys.kind(ty).clone() {
         TyKind::Shape(id) => match id.drop {
-            crate::types::shape::ShapeDrop::Plan(plan, _) => expand_plan(u, &u.drop_plans.get_arc(plan), off, out, depth + 1),
+            crate::types::shape::ShapeDrop::Plan(plan, _) => expand_plan(u, u.drop_plans.get_ref(plan), off, out, depth + 1),
             _ => reference_field(u, unwind, ty, off, out, depth),
         },
         TyKind::Adt(d, args, _) => {
@@ -1224,7 +1234,7 @@ fn verify_key(u: &Unit, ty: TyId, key: FnKey, build: fn(&Unit, TyId) -> Option<D
     let unwind = u.prog.session.options.unwind;
     let mut got = Vec::new();
     let expanded = match &key {
-        FnKey::Glue(g, _) if is_drop_plan_glue(*g) => expand_plan(u, &u.drop_plans.get_arc(drop_plan_id(*g)), 0, &mut got, 0),
+        FnKey::Glue(g, _) if is_drop_plan_glue(*g) => expand_plan(u, u.drop_plans.get_ref(drop_plan_id(*g)), 0, &mut got, 0),
         k if *k == unit_glue(u) => Some(()),
         k => {
             got.push(Norm::Call { off: 0, key: k.clone(), may: unwind && u.drop_may_unwind(ty), packed: None });
@@ -1465,6 +1475,55 @@ pub fn go(out: &mut [usize; 12]) {
         assert_eq!(out[11], 401, "an element's panicking drop still drops the ones after it");
     }
 
+    /// Racing workers give equal plans one id, read an id's plan as soon as they have it, and
+    /// keep one key per type.
+    #[test]
+    fn drop_plan_table_interns_once_and_reads_in_place() {
+        const PLANS: u32 = 5000; // past the first chunk
+        const WORKERS: u32 = 8;
+        let plan = |n: u32| DropPlan::Flat {
+            user_drop: None,
+            steps: vec![DropStep { off: n, callee: DropCallee::Key(Box::new(FnKey::Glue(GLUE_DROP, TyId(n)))), may_unwind: false, packed_copy: None, count: 1, stride: 0 }],
+        };
+        let table = DropPlanTable::default();
+        let start = std::sync::Barrier::new(WORKERS as usize);
+        let ids: Vec<Vec<DropPlanId>> = std::thread::scope(|s| {
+            let (table, start, plan) = (&table, &start, &plan);
+            let workers: Vec<_> = (0..WORKERS).map(|w| s.spawn(move || {
+                start.wait();
+                let mut ids = vec![DropPlanId(u32::MAX); PLANS as usize];
+                for k in 0..PLANS {
+                    let n = (k + w * (PLANS / WORKERS)) % PLANS;
+                    let id = table.intern(plan(n));
+                    assert_eq!(*table.get_ref(id), plan(n));
+                    table.remember(TyId(n), &FnKey::Glue(drop_plan_glue(id), TyId(0)));
+                    assert_eq!(table.memo(TyId(n)), Some(FnKey::Glue(drop_plan_glue(id), TyId(0))));
+                    ids[n as usize] = id;
+                }
+                ids
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(table.len(), PLANS as usize);
+        assert!(ids.iter().all(|v| *v == ids[0]));
+        let mut seen = ids[0].clone();
+        seen.sort_unstable_by_key(|id| id.0);
+        assert!(seen.iter().enumerate().all(|(i, id)| id.0 as usize == i), "the ids are dense");
+
+        // A read is the interned plan itself: no copy, and no count taken on it.
+        let id = ids[0][7];
+        let entry = &table.plans[id.0 as usize];
+        let held = table.get_ref(id);
+        assert!(std::ptr::eq(held, &*entry.plan) && std::ptr::eq(held, table.get_ref(id)));
+        assert_eq!(Arc::strong_count(&entry.plan), 2, "the entry and the interner's key");
+        assert_eq!(table.get(id), *held);
+
+        // The first key of a type stays.
+        table.remember(TyId(7), &FnKey::Glue(GLUE_DROP, TyId(7)));
+        assert_eq!(table.memo(TyId(7)), Some(FnKey::Glue(drop_plan_glue(id), TyId(0))));
+        assert_eq!(table.memo(TyId(PLANS)), None);
+    }
+
     #[test]
     fn drop_plan_own_glue_skips_layout() {
         isolated_test!(drop_plan_own_glue_skips_layout);
@@ -1529,7 +1588,7 @@ pub fn go(out: &mut [usize; 12]) {
         child_text(u, PlanSource::Uncached, id, &mut text, 0);
         assert!(text.contains('…'));
         assert_eq!(plan_digest(u, id), fnv64(text.as_bytes()));
-        assert_eq!(&*u.drop_plans.read().text[id.0 as usize].as_ref().unwrap().text, &text);
+        assert_eq!(&*u.drop_plans.text(id).get().unwrap().text, &text);
         std::mem::forget(x.u);
     }
 
@@ -1539,20 +1598,18 @@ pub fn go(out: &mut [usize; 12]) {
         let mut x = Fixture::new("memo");
         let id = x.plan(x.ty("L1"));
         let file = x.u.prog.def(x.def("DropLog")).file;
-        let i = id.0 as usize;
         let u = &mut x.u;
         let name = plan_name(u, id);
         let (text, digest) = {
-            let table = u.drop_plans.read();
-            let saved = table.text[i].as_ref().unwrap();
+            let saved = u.drop_plans.text(id).get().unwrap();
             (saved.text.clone(), saved.digest)
         };
         assert_eq!(fnv64(text.as_bytes()), digest);
         assert_eq!(plan_digest(u, id), digest);
-        assert!(Arc::ptr_eq(&text, &u.drop_plans.read().text[i].as_ref().unwrap().text));
+        assert!(Arc::ptr_eq(&text, &u.drop_plans.text(id).get().unwrap().text));
 
         // A stale rendering must neither supply a name nor be refreshed after an edit.
-        u.drop_plans.write().text[i] = Some(PlanText { text: Arc::from("stale"), digest: !digest, height: 0 });
+        u.drop_plans.plans[id.0 as usize].text = PlanText { text: Arc::from("stale"), digest: !digest, height: 0 }.into();
         u.staging = true;
         assert_eq!(plan_name(u, id), name);
         u.staging = false;
@@ -1563,7 +1620,7 @@ pub fn go(out: &mut [usize; 12]) {
         u.prog.commit_body_version(edit, &pairs).unwrap();
         assert!(u.prog.has_edit_versions());
         assert_eq!(plan_name(u, id), name);
-        assert_eq!(u.drop_plans.read().text[i].as_ref().unwrap().digest, !digest);
+        assert_eq!(u.drop_plans.text(id).get().unwrap().digest, !digest);
         std::mem::forget(x.u);
     }
 

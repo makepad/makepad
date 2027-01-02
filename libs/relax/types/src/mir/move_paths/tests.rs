@@ -1,3 +1,4 @@
+use crate::mir::transform::fixtures::{assign_kind, call_to, drop_to, fake_read, konst, switch_to, yield_to};
 use super::*;
 use crate::mir::dataflow::*;
 use crate::mir::drop_flag_effects::*;
@@ -9,9 +10,9 @@ fn field(i: u32, f: u32, ty: TyId) -> Place { project(i, vec![PlaceElem::Field(F
 fn copy(i: u32) -> Operand { Operand::Copy(place(i)) }
 fn moved(i: u32) -> Operand { Operand::Move(place(i)) }
 fn constant(ty: TyId) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) }))
+    konst(Const::Val(ConstValue::ZeroSized, ty))
 }
-fn assign(i: u32, op: Operand) -> StatementKind { StatementKind::Assign(place(i), Rvalue::Use(op)) }
+fn assign(i: u32, op: Operand) -> StatementKind { assign_kind(place(i), Rvalue::Use(op)) }
 fn block(stmts: Vec<StatementKind>, kind: TerminatorKind) -> BasicBlockData {
     let mut statements = Vec::new();
     for kind in stmts { statements.push(Statement { source_info: SourceInfo::default(), kind }); }
@@ -26,21 +27,21 @@ fn body(types: &[TyId], args: u32, blocks: Vec<BasicBlockData>) -> Body {
     Body { phase: MirPhase::Built, source: MirSource { owner: DefId(0), kind: BodyKind::Fn }, basic_blocks: blocks, local_decls,
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: args,
-        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        spread_arg: None, promoted: Vec::new(), coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn goto(i: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(i) } }
 fn switch(discr: Operand, target: u32, otherwise: u32) -> TerminatorKind {
-    TerminatorKind::SwitchInt { discr, targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(target)], otherwise: BasicBlock(otherwise) } }
+    switch_to(discr, vec![0], vec![BasicBlock(target)], BasicBlock(otherwise))
 }
 fn call(func: Operand, args: Vec<Operand>, destination: Place, target: Option<u32>, cleanup: u32) -> TerminatorKind {
-    TerminatorKind::Call { func, arg_spans: vec![Span::default(); args.len()], args, destination,
-        target: target.map(BasicBlock), unwind: UnwindAction::Cleanup(BasicBlock(cleanup)), call_source: CallSource::Normal, fn_span: Span::default() }
+    let arg_spans = vec![Span::default(); args.len()];
+    call_to(func, args, destination, target.map(BasicBlock), UnwindAction::Cleanup(BasicBlock(cleanup)), CallSource::Normal, Span::default(), arg_spans)
 }
 fn at(block: u32, statement_index: usize) -> Location { Location { block: BasicBlock(block), statement_index } }
 fn gather(b: &mut Body, prog: &Program, tcx: &Tcx) -> MoveData { crate::mir::place_table::fixture::gather_moves(b, prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true) }
 fn exact(data: &MoveData, b: &Body, place: &Place) -> usize {
     let b = crate::mir::place_table::fixture::refreshed(b);
-    let LookupResult::Exact(index) = data.rev_lookup.find(&b.projs, place) else { panic!("untracked {place:?}"); };
+    let LookupResult::Exact(index) = data.rev_lookup.find(&b.arena.projs, place) else { panic!("untracked {place:?}"); };
     index
 }
 fn bits(state: BitRow<'_>, expected: &[usize]) {
@@ -96,8 +97,8 @@ fn partial_struct_move_and_whole_drop_children() {
     let (prog, tcx) = collect("struct Pair { a: u8, b: u8 }"); let t = tcx.tys.u8_; let pair = adt(&prog, &tcx, "Pair", vec![]);
     let a = field(1, 0, t); let c = field(1, 1, t);
     let mut b = body(&[tcx.tys.unit, pair, t], 1, vec![
-        block(vec![StatementKind::FakeRead(FakeReadCause::ForMatchedPlace(None), c.clone()), assign(2, Operand::Move(a.clone()))],
-            TerminatorKind::Drop { place: place(1), target: BasicBlock(1), unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: false }),
+        block(vec![fake_read(FakeReadCause::ForMatchedPlace(None), c.clone()), assign(2, Operand::Move(a.clone()))],
+            drop_to(place(1), BasicBlock(1), UnwindAction::Cleanup(BasicBlock(2)), false)),
         block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::UnwindResume),
     ]);
     let data = gather(&mut b, &prog, &tcx); let pa = exact(&data, &b, &a); let pc = exact(&data, &b, &c);
@@ -106,7 +107,7 @@ fn partial_struct_move_and_whole_drop_children() {
     bits(i.entry_state(BasicBlock(1)), &[2]); bits(i.entry_state(BasicBlock(2)), &[2]);
     let mut children = Vec::new(); on_all_children_bits(&data, 1, &mut |p| children.push(p));
     assert_eq!(children, vec![1, pa, pc]);
-    assert_eq!(move_path_children_matching(&b.projs, &data, 1, &mut |e| matches!(e, PlaceElem::Field(FieldIdx(1), _))), Some(pc));
+    assert_eq!(move_path_children_matching(&b.arena.projs, &data, 1, &mut |e| matches!(e, PlaceElem::Field(FieldIdx(1), _))), Some(pc));
     assert_eq!(data.moves.len(), 1, "Drop is an effect, not MoveOut");
     let uninit = MaybeUninitializedPlaces::new(&prog, &tcx, &b, &data); let u = iterate_to_fixpoint(&b, &uninit);
     bits(u.entry_state(BasicBlock(1)), &[0, 1, pa, pc]);
@@ -138,7 +139,7 @@ fn call_moves_before_cleanup_and_inits_only_on_return() {
     let ever = EverInitializedPlaces::new(&b, &data); let e = iterate_to_fixpoint(&b, &ever);
     bits(e.entry_state(BasicBlock(1)), &[1, 2, 3]); bits(e.entry_state(BasicBlock(2)), &[1, 2]);
     let mut diverging = b.clone();
-    if let TerminatorKind::Call { target, .. } = &mut diverging.basic_blocks[0].terminator.as_mut().unwrap().kind { *target = None; }
+    if let TerminatorKind::Call(call) = diverging.basic_blocks[0].terminator.as_ref().unwrap().kind { diverging.arena[call].target = None; }
     let data = gather(&mut diverging, &prog, &tcx); assert_eq!(data.inits.len(), 2); assert_eq!(data.moves.len(), 2);
 }
 
@@ -162,9 +163,9 @@ fn semantic_box_deref_reference_raw_pointer_and_destructor() {
     ], TerminatorKind::Return)]);
     let data = gather(&mut b, &prog, &tcx); let path = exact(&data, &b, &project(1, vec![PlaceElem::Deref]));
     assert_eq!(data.moves.len(), 1); assert_eq!(data.moves[0].path, path); assert_eq!(data.base_local(path), Local(1));
-    assert_eq!(data.rev_lookup.find(&b.projs, &project(2, vec![PlaceElem::Deref])), LookupResult::Parent(Some(2)));
-    assert_eq!(data.rev_lookup.find(&b.projs, &project(3, vec![PlaceElem::Deref])), LookupResult::Parent(Some(3)));
-    assert_eq!(data.rev_lookup.find(&b.projs, &field(4, 0, t)), LookupResult::Parent(Some(4)));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &project(2, vec![PlaceElem::Deref])), LookupResult::Parent(Some(2)));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &project(3, vec![PlaceElem::Deref])), LookupResult::Parent(Some(3)));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &field(4, 0, t)), LookupResult::Parent(Some(4)));
     assert!(!tcx.adts[&named(&prog, "Box")].is_box());
     assert_eq!(project(1, vec![PlaceElem::Deref]).ty(&b, &tcx).unwrap().ty, t);
 }
@@ -175,12 +176,12 @@ fn unions_coalesce_but_check_later_dereferences() {
     let t = tcx.tys.u8_; let union = adt(&prog, &tcx, "Storage", vec![]); let reference = tcx.tys.intern(TyKind::Ref(false, t, crate::types::RegionId::ERASED));
     let mut b = body(&[tcx.tys.unit, union, t], 1, vec![block(vec![
         assign(2, Operand::Move(field(1, 0, t))),
-        StatementKind::Assign(field(1, 0, t), Rvalue::Use(constant(t))),
+        assign_kind(field(1, 0, t), Rvalue::Use(constant(t))),
         assign(2, Operand::Move(project(1, vec![PlaceElem::Field(FieldIdx(1), reference), PlaceElem::Deref]))),
     ], TerminatorKind::Return)]);
     let data = gather(&mut b, &prog, &tcx); assert_eq!(data.move_paths.len(), 3); assert_eq!(data.moves.len(), 1); assert_eq!(data.moves[0].path, 1);
     assert_eq!(data.inits[data.init_loc_map[at(0, 1)][0]].path, 1);
-    assert_eq!(data.rev_lookup.find(&b.projs, &field(1, 0, t)), LookupResult::Parent(Some(1)));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &field(1, 0, t)), LookupResult::Parent(Some(1)));
     let init = MaybeInitializedPlaces::new(&prog, &tcx, &b, &data); let i = iterate_to_fixpoint(&b, &init);
     after(&i, at(0, 0), &[2]); after(&i, at(0, 1), &[1, 2]); after(&i, at(0, 2), &[1, 2]);
 }
@@ -190,21 +191,21 @@ fn arrays_subslice_paths_are_disjoint_and_slices_stop() {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(sess); let tcx = Tcx::new(); let t = tcx.tys.u8_;
     let array = tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(4))); let slice = tcx.tys.intern(TyKind::Slice(t));
-    let ci = |offset| PlaceElem::ConstantIndex { offset, min_length: 4, from_end: false };
-    let sub = project(1, vec![PlaceElem::Subslice { from: 1, to: 3, from_end: false }]);
+    let ci = |offset| PlaceElem::constant_index(offset, 4, false);
+    let sub = project(1, vec![PlaceElem::subslice(1, 3, false)]);
     let mut b = body(&[tcx.tys.unit, array, slice, t, tcx.tys.usize_], 2, vec![block(vec![
         assign(3, Operand::Move(sub.clone())), assign(3, Operand::Move(project(1, vec![ci(1)]))),
         assign(3, Operand::Move(project(1, vec![PlaceElem::Index(Local(4))]))),
-        assign(3, Operand::Move(project(1, vec![PlaceElem::ConstantIndex { offset: 1, min_length: 4, from_end: true }]))),
+        assign(3, Operand::Move(project(1, vec![PlaceElem::constant_index(1, 4, true)]))),
         assign(3, Operand::Move(project(2, vec![ci(1)]))),
-        assign(3, Operand::Move(project(2, vec![PlaceElem::Subslice { from: 1, to: 1, from_end: true }]))),
+        assign(3, Operand::Move(project(2, vec![PlaceElem::subslice(1, 1, true)]))),
     ], TerminatorKind::Return)]);
     let data = gather(&mut b, &prog, &tcx); let a = exact(&data, &b, &project(1, vec![ci(1)])); let c = exact(&data, &b, &project(1, vec![ci(2)]));
     assert_eq!(data.move_paths.len(), 7); assert_eq!(data.moves.len(), 3);
     assert_eq!(data.moves[0].path, a); assert_eq!(data.moves[1].path, c); assert_eq!(data.moves[2].path, a);
-    assert_eq!(data.rev_lookup.find(&b.projs, &sub), LookupResult::Parent(Some(1)));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &sub), LookupResult::Parent(Some(1)));
     assert_eq!(sub.ty(&b, &tcx).unwrap().ty, tcx.tys.intern(TyKind::Array(t, tcx.tys.const_usize(2))));
-    let end = project(1, vec![PlaceElem::Subslice { from: 1, to: 1, from_end: true }]);
+    let end = project(1, vec![PlaceElem::subslice(1, 1, true)]);
     assert_eq!(end.ty(&b, &tcx).unwrap().ty, sub.ty(&b, &tcx).unwrap().ty);
 }
 
@@ -215,11 +216,10 @@ fn enum_discriminant_edges_and_otherwise_options() {
     let variant = |v| project(1, vec![PlaceElem::Downcast(None, VariantIdx(v))]);
     let vf = |v| project(1, vec![PlaceElem::Downcast(None, VariantIdx(v)), PlaceElem::Field(FieldIdx(0), t)]);
     let mut stmts = Vec::new();
-    for v in 0..3 { stmts.push(StatementKind::FakeRead(FakeReadCause::ForMatchedPlace(None), vf(v))); }
-    stmts.push(StatementKind::Assign(place(2), Rvalue::Discriminant(place(1))));
+    for v in 0..3 { stmts.push(fake_read(FakeReadCause::ForMatchedPlace(None), vf(v))); }
+    stmts.push(assign_kind(place(2), Rvalue::Discriminant(place(1))));
     let mut b = body(&[tcx.tys.unit, en, tcx.tys.intern(TyKind::Int(crate::program::Prim::I8)), t], 1, vec![
-        block(stmts, TerminatorKind::SwitchInt { discr: copy(2), targets: SwitchTargets {
-            values: vec![255, 5], targets: vec![BasicBlock(1), BasicBlock(2)], otherwise: BasicBlock(3) } }),
+        block(stmts, switch_to(copy(2), vec![255, 5], vec![BasicBlock(1), BasicBlock(2)], BasicBlock(3))),
         block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::Return),
     ]);
     let data = gather(&mut b, &prog, &tcx);
@@ -240,9 +240,10 @@ fn enum_discriminant_edges_and_otherwise_options() {
     bits(u.entry_state(BasicBlock(3)), &[0, 3, a, af, c, cf]);
     let init = init.precise_enum_drop_elaboration(false); let i = iterate_to_fixpoint(&b, &init);
     bits(i.entry_state(BasicBlock(1)), &[1, 2, a, af, d, df, c, cf]);
-    let mut separated = b.clone(); separated.basic_blocks[0].statements.push(Statement { source_info: SourceInfo::default(), kind: StatementKind::Nop });
+    let TerminatorKind::SwitchInt { targets, .. } = switch_to(copy(2), [255], [BasicBlock(1)], BasicBlock(2)) else { unreachable!() };
+    let mut separated = crate::mir::place_table::fixture::refreshed(&b); separated.basic_blocks[0].statements.push(Statement { source_info: SourceInfo::default(), kind: StatementKind::Nop });
     let init = MaybeInitializedPlaces::new(&prog, &tcx, &separated, &data);
-    assert!(!init.has_switch_int_edge_effect(BasicBlock(0), &SwitchTargets { values: vec![255], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) }, &copy(2)));
+    assert!(!init.has_switch_int_edge_effect(BasicBlock(0), &separated.arena[targets], &copy(2)));
 }
 
 #[test]
@@ -256,7 +257,7 @@ fn mutable_and_raw_borrows_restore_maybe_init_children() {
             _ => Rvalue::Ref(Region::ERASED, BorrowKind::Shared, place(1)),
         };
         let mut b = body(&[tcx.tys.unit, tuple, t, tcx.tys.intern(TyKind::Ref(true, tuple, crate::types::RegionId::ERASED))], 1, vec![block(vec![
-            assign(2, Operand::Move(field(1, 0, t))), StatementKind::Assign(place(3), value),
+            assign(2, Operand::Move(field(1, 0, t))), assign_kind(place(3), value),
         ], TerminatorKind::Return)]);
         let data = gather(&mut b, &prog, &tcx); let f = exact(&data, &b, &field(1, 0, t));
         let init = MaybeInitializedPlaces::new(&prog, &tcx, &b, &data); let i = iterate_to_fixpoint(&b, &init);
@@ -269,8 +270,7 @@ fn mutable_and_raw_borrows_restore_maybe_init_children() {
 fn dead_drop_unwind_does_not_generate_from_unreachable_cleanup() {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(sess); let tcx = Tcx::new(); let t = tcx.tys.unit;
-    let mut b = body(&[t, t, t], 0, vec![block(vec![], TerminatorKind::Drop { place: place(1), target: BasicBlock(1),
-        unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: false }),
+    let mut b = body(&[t, t, t], 0, vec![block(vec![], drop_to(place(1), BasicBlock(1), UnwindAction::Cleanup(BasicBlock(2)), false)),
         block(vec![], goto(3)), block(vec![assign(2, constant(t))], goto(3)), block(vec![], TerminatorKind::Return)]);
     let data = gather(&mut b, &prog, &tcx);
     let init = MaybeInitializedPlaces::new(&prog, &tcx, &b, &data).skipping_unreachable_unwind(); let i = iterate_to_fixpoint(&b, &init);
@@ -288,7 +288,7 @@ fn deref_temporaries_recover_the_original_move_path() {
     let (prog, tcx) = collect("#[lang = \"owned_box\"] struct Heap<T>(*mut T);"); let t = tcx.tys.u8_;
     let heap = adt(&prog, &tcx, "Heap", vec![t]); let tuple = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[heap])));
     let mut b = body(&[tcx.tys.unit, tuple, heap, t], 1, vec![block(vec![
-        StatementKind::Assign(place(2), Rvalue::CopyForDeref(field(1, 0, heap))),
+        assign_kind(place(2), Rvalue::CopyForDeref(field(1, 0, heap))),
         assign(3, Operand::Move(project(2, vec![PlaceElem::Deref]))), StatementKind::StorageDead(Local(2)),
     ], TerminatorKind::Return)]);
     b.local_decls.set_local_info(Local(2), LocalInfo::DerefTemp);
@@ -327,11 +327,11 @@ fn filtered_arguments_and_untracked_writes() {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(sess); let tcx = Tcx::new(); let t = tcx.tys.u8_; let r = tcx.tys.intern(TyKind::Ref(true, t, crate::types::RegionId::ERASED));
     let mut b = body(&[tcx.tys.unit, t, r], 2, vec![block(vec![
-        StatementKind::Assign(project(2, vec![PlaceElem::Deref]), Rvalue::Use(constant(t))),
+        assign_kind(project(2, vec![PlaceElem::Deref]), Rvalue::Use(constant(t))),
     ], TerminatorKind::Return)]);
     let data = crate::mir::place_table::fixture::gather_moves(&mut b, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|ty| ty == r);
     assert_eq!(data.move_paths.len(), 1); assert_eq!(data.inits.len(), 1);
-    assert_eq!(data.rev_lookup.find(&b.projs, &place(1)), LookupResult::Parent(None));
+    assert_eq!(data.rev_lookup.find(&b.arena.projs, &place(1)), LookupResult::Parent(None));
     assert!(data.init_loc_map[at(0, 0)].is_empty());
     // every argument starts initialized (nightly `args_iter`), tracked or not
     let ever = EverInitializedPlaces::new(&b, &data); let e = iterate_to_fixpoint(&b, &ever); bits(e.entry_state(BasicBlock(0)), &[1, 2]);
@@ -352,8 +352,7 @@ fn self_move_assignment_applies_move_before_init() {
 fn yield_initializations_match_reference_deep_init() {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(sess); let tcx = Tcx::new(); let t = tcx.tys.unit;
-    let mut b = body(&[t, t, t], 1, vec![block(vec![], TerminatorKind::Yield { value: moved(1), resume: BasicBlock(1),
-        resume_arg: place(2), drop: Some(BasicBlock(2)) }), block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::CoroutineDrop)]);
+    let mut b = body(&[t, t, t], 1, vec![block(vec![], yield_to(moved(1), BasicBlock(1), place(2), Some(BasicBlock(2)))), block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::CoroutineDrop)]);
     let data = gather(&mut b, &prog, &tcx); assert_eq!(data.inits[1].kind, InitKind::Deep);
     let init = MaybeInitializedPlaces::new(&prog, &tcx, &b, &data); let i = iterate_to_fixpoint(&b, &init);
     bits(i.entry_state(BasicBlock(1)), &[2]); bits(i.entry_state(BasicBlock(2)), &[2]);

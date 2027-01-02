@@ -20,7 +20,7 @@ impl<'a> Lcx<'a> {
                 None => return AtomOrd::SeqCst,
             };
             let mut c = None;
-            for i in &s.f.blocks[s.cur as usize].insts {
+            for i in s.f.blocks.insts(s.cur as usize) {
                 if let Inst::Iconst(d, x) = i {
                     if *d == v {
                         c = Some(*x);
@@ -445,6 +445,14 @@ impl<'a> Lcx<'a> {
         self.read_place(&place, ty)
     }
 
+    /// Only field 0 of core's Vec is NonNull<T>, even for an empty buffer or a ZST.
+    pub(super) fn load_vec_word(&mut self, p: VReg, fields: &[u32], field: usize) -> VReg {
+        let r = self.f.vreg(Cls::I);
+        self.emit(Inst::Load(self.pmem(), r, p, fields[field] as i32));
+        if field == 0 { self.f.mark(r, NONNULL); }
+        r
+    }
+
     /// Construct the same pointer pair as slice::Iter{,Mut}::new. For a
     /// ZST the end address is a wrapping byte count, never a dereference.
     pub(super) fn slice_iter(&mut self, elem: TyId, data: VReg, len: VReg, ret: TyId) -> Val {
@@ -627,11 +635,7 @@ impl<'a> Lcx<'a> {
                 let p = self.to_leaves(arg.0.clone(), arg.1)[0];
                 let fields = &self.layout(vec).fields;
                 let word = u.tcx.tys.usize_;
-                let load = |s: &mut Self, i: usize| {
-                    let r = s.f.vreg(Cls::I);
-                    s.emit(Inst::Load(s.pmem(), r, p, fields[i] as i32));
-                    r
-                };
+                let load = |s: &mut Self, i| s.load_vec_word(p, fields, i);
                 let capacity = |s: &mut Self| {
                     if s.layout(*elem).size == 0 { s.iconst(if s.pb() == 4 { u32::MAX as i64 } else { -1 }) }
                     else { load(s, 1) }
@@ -725,7 +729,7 @@ impl<'a> Lcx<'a> {
     /// scope so it unwinds before even a pre-2024 tail expression's locals.
     /// The normal edge consumes it and discards the scope without dropping.
     fn keep_on_unwind(&mut self, value: &Val, ty: TyId) -> usize {
-        let mark = self.scope_marks.len();
+        let mark = self.scratch.scope_marks.len();
         if self.unwind_on() && self.needs_drop_glue(ty) {
             let pl = self.val_to_place(value.clone());
             let addr = self.place_addr(&pl, ty);
@@ -783,7 +787,7 @@ impl<'a> Lcx<'a> {
                     self.test_tag(&place, src, yes, failed);
                     let ok = self.cur;
                     self.switch(failed);
-                    let mark = self.scope_marks.len();
+                    let mark = self.scratch.scope_marks.len();
                     let mut args = rest.to_vec();
                     if let Some(dy) = debug {
                         if name == "unwrap" {
@@ -1049,7 +1053,8 @@ impl<'a> Lcx<'a> {
                         let join = self.f.block();
                         self.term(Term::Branch(fp, yes, join));
                         self.switch(yes);
-                        self.emit(Inst::Call(Callee::Indirect(fp), vec![p[0]], Vec::new()));
+                        let call = self.f.ops.call(Callee::Indirect(fp), [p[0]], []);
+                        self.emit(call);
                         self.goto(join);
                         self.switch(join);
                     } else if p.len() == 2 && self.unsized_ty(g) {
@@ -1060,7 +1065,8 @@ impl<'a> Lcx<'a> {
                         // a call like any other: its unwind edge runs this frame's cleanup (the
                         // value dropped here is not part of it)
                         let id = self.u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, g));
-                        self.emit(Inst::Call(Callee::Fn(id), vec![p[0]], Vec::new()));
+                        let call = self.f.ops.call(Callee::Fn(id), [p[0]], []);
+                        self.emit(call);
                     }
                 }
                 self.unit()
@@ -1150,77 +1156,7 @@ impl<'a> Lcx<'a> {
                                     self.iconst(l.align as i64)
                                 }
                             }
-                            Some((_, _, TyKind::Dyn(..))) => {
-                                // the tail at the end of the sized fields rounded up to the dynamic
-                                // type's alignment; the whole rounded up to the larger alignment
-                                let pa = self.sized_prefix_align(g) as i64;
-                                let unaligned = {
-                                    let mut m = 0u32;
-                                    if let TyKind::Adt(d, args, _) = self.kind(g) {
-                                        if let Some(adt) = self.u.tcx.adts.get(&d) {
-                                            let fs = adt.variants[0].fields.clone();
-                                            for j in 0..fs.len().saturating_sub(1) {
-                                                let ft = self.u.tcx.field_ty(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, 0, j as u32, self.u.tcx.tys.list(args));
-                                                let sz = self.layout(ft).size;
-                                                m = m.max(l.fields.get(j).copied().unwrap_or(0) + sz);
-                                            }
-                                        }
-                                    }
-                                    m as i64
-                                };
-                                let vs = self.f.vreg(Cls::I);
-                                let pm = self.pmem();
-                                self.emit(Inst::Load(pm, vs, p[1], (VT_SIZE * self.pb()) as i32));
-                                let va0 = self.f.vreg(Cls::I);
-                                self.emit(Inst::Load(pm, va0, p[1], (VT_ALIGN * self.pb()) as i32));
-                                // `repr(packed(n))`: the tail's alignment is capped at n (rustc:
-                                // packed structs clamp every field's alignment, the dynamic one too)
-                                let packed = match self.kind(g) {
-                                    TyKind::Adt(d, _, _) => self.u.tcx.adts.get(&d).map_or(0, |a| a.repr_packed),
-                                    _ => 0,
-                                };
-                                let va = if packed > 0 {
-                                    let pn = self.iconst(packed as i64);
-                                    let c0 = self.f.vreg(Cls::I);
-                                    self.emit(Inst::ICmp(Cond::Lt, false, c0, va0, pn));
-                                    let v = self.f.vreg(Cls::I);
-                                    self.emit(Inst::Sel(v, c0, va0, pn));
-                                    v
-                                } else {
-                                    va0
-                                };
-                                let pa = if packed > 0 { pa.min(packed as i64) } else { pa };
-                                let pk = self.iconst(pa);
-                                let c = self.f.vreg(Cls::I);
-                                self.emit(Inst::ICmp(Cond::Lt, false, c, va, pk));
-                                let al = self.f.vreg(Cls::I);
-                                self.emit(Inst::Sel(al, c, pk, va));
-                                if size {
-                                    // offset = align_to(unaligned, va); size = align_to(offset + vs, al)
-                                    let am1 = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBinI(IOp::Sub, U64, am1, va, 1));
-                                    let t1 = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBinI(IOp::Add, U64, t1, am1, unaligned));
-                                    let nva = self.f.vreg(Cls::I);
-                                    let z = self.iconst(0);
-                                    self.emit(Inst::IBin(IOp::Sub, U64, nva, z, va));
-                                    let off = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBin(IOp::And, U64, off, t1, nva));
-                                    let end = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBin(IOp::Add, U64, end, off, vs));
-                                    let alm1 = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBinI(IOp::Sub, U64, alm1, al, 1));
-                                    let t2 = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBin(IOp::Add, U64, t2, end, alm1));
-                                    let nal = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBin(IOp::Sub, U64, nal, z, al));
-                                    let r = self.f.vreg(Cls::I);
-                                    self.emit(Inst::IBin(IOp::And, U64, r, t2, nal));
-                                    r
-                                } else {
-                                    al
-                                }
-                            }
+                            Some((_, _, TyKind::Dyn(..))) => if size { self.dyn_size_align(g, p[1]).0 } else { self.dyn_align(g, p[1]) },
                             _ => self.iconst(if size { crate::layout::round_up(l.size, l.align) } else { l.align } as i64),
                         }
                     }
@@ -1325,7 +1261,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::IBin(IOp::Mul, pt, off, n[0], k));
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Sub, pt, d, p[0], off));
-                self.f.nonnull.push(d);
+                self.f.mark(d, NONNULL);
                 Val::L(SmallVRegs::single(d))
             }
             // wrapping element offset (two's complement: the same instructions as ptr_add)
@@ -1383,7 +1319,8 @@ impl<'a> Lcx<'a> {
                 let bytes = self.f.vreg(Cls::I);
                 self.emit(Inst::IBinI(IOp::Mul, U64, bytes, n[0], stride));
                 let rt = self.u.rs.memcpy;
-                self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [dst[0], src[0], bytes], []);
+                self.emit(call);
                 self.unit()
             }
             "copy" | "write_bytes" => {
@@ -1397,12 +1334,14 @@ impl<'a> Lcx<'a> {
                     let src = leaf(self, 0);
                     let dst = leaf(self, 1);
                     let rt = self.u.rs.memmove;
-                    self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
+                    let call = self.f.ops.call(Callee::Host(rt), [dst[0], src[0], bytes], []);
+                    self.emit(call);
                 } else {
                     let dst = leaf(self, 0);
                     let b = leaf(self, 1);
                     let rt = self.u.rs.memset;
-                    self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], b[0], bytes], Vec::new()));
+                    let call = self.f.ops.call(Callee::Host(rt), [dst[0], b[0], bytes], []);
+                    self.emit(call);
                 }
                 self.unit()
             }
@@ -1413,7 +1352,8 @@ impl<'a> Lcx<'a> {
                 let z = self.iconst(0);
                 let n = self.iconst(l.size as i64);
                 let rt = self.u.rs.memset;
-                self.emit(Inst::Call(Callee::Host(rt), vec![slot, z, n], Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [slot, z, n], []);
+                self.emit(call);
                 self.load_val(slot, 0, g)
             }
             // rustc_codegen_llvm (intrinsic black_box): the value goes to the result's place and
@@ -1424,12 +1364,16 @@ impl<'a> Lcx<'a> {
             "black_box" => {
                 let g = g0?;
                 if self.layout(g).size == 0 {
-                    self.emit(Inst::Call(Callee::Asm(Box::new(AsmBlock::opaque(Vec::new()))), Vec::new(), Vec::new()));
+                    let block = self.f.ops.new_asm(AsmBlock::opaque(Vec::new()));
+                    let call = self.f.ops.call(Callee::Asm(block), [], []);
+                    self.emit(call);
                     vals[0].0.clone()
                 } else {
                     let slot = self.new_slot_for(g);
                     self.store_val(slot, 0, g, vals[0].0.clone());
-                    self.emit(Inst::Call(Callee::Asm(Box::new(AsmBlock::opaque(vec![relax_backend::asm::PReg::int(0)]))), vec![slot], Vec::new()));
+                    let block = self.f.ops.new_asm(AsmBlock::opaque(vec![relax_backend::asm::PReg::int(0)]));
+                    let call = self.f.ops.call(Callee::Asm(block), [slot], []);
+                    self.emit(call);
                     self.load_val(slot, 0, g)
                 }
             }
@@ -1514,7 +1458,7 @@ impl<'a> Lcx<'a> {
         let scalar = |s: &mut Self, k: usize| s.to_leaves(vals[k].0.clone(), vals[k].1)[0];
         let constant = |s: &mut Self, k: usize| -> i64 {
             let r = scalar(s, k);
-            let insts = &s.f.blocks[s.cur as usize].insts;
+            let insts = s.f.blocks.insts(s.cur as usize);
             if let Some(x) = const_of(insts, insts.len(), r) {
                 return x;
             }
@@ -1936,6 +1880,13 @@ impl<'a> Lcx<'a> {
                     self.err(self.pos, format!("kernel uses allocator `{op}` without a #[global_allocator] static"));
                     return self.dummy_val(t);
                 }
+                // The default allocator is the host's: called from here, no wrapper stays between.
+                // MakepadOS keeps the slot of the shim.
+                if self.u.session.options.check_target == crate::options::CheckTarget::Host {
+                    if let Some(host) = self.u.core_path(&["heap", "sys", &format!("relax_{op}")]).filter(|&d| self.u.prog.def(d).kind == DefKind::ForeignFn) {
+                        return self.emit_instance(Instance { def: InstanceKind::Item(host), args: Default::default() }, args, t);
+                    }
+                }
                 let Some(default) = self.u.core_path(&["heap", &format!("__rdl_{op}")]) else {
                     self.err(self.pos, format!("core has no heap::__rdl_{op} (the default allocator)"));
                     return self.dummy_val(t);
@@ -2075,7 +2026,8 @@ impl<'a> Lcx<'a> {
                     return Some(self.unit());
                 }
                 let rt = self.u.rs.panic_impl;
-                self.emit(Inst::Call(Callee::Host(rt), args, Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), args, []);
+                self.emit(call);
                 self.term(Term::Unreachable);
                 self.dead();
                 Some(self.unit())
@@ -2202,7 +2154,8 @@ impl<'a> Lcx<'a> {
                 }
                 let r = self.f.vreg(Cls::I);
                 let rt = self.u.rs.catch_panic;
-                self.emit(Inst::Call(Callee::Host(rt), a.into_vec(), vec![r]));
+                let call = self.f.ops.call(Callee::Host(rt), a.into_vec(), [r]);
+                self.emit(call);
                 let z = self.f.vreg(Cls::I);
                 self.emit(Inst::ICmpI(Cond::Ne, false, z, r, 0));
                 Some(Val::L(SmallVRegs::single(z)))
@@ -2213,7 +2166,8 @@ impl<'a> Lcx<'a> {
                     return Some(self.dummy_val(t));
                 }
                 let ds = [self.f.vreg(Cls::I), self.f.vreg(Cls::I), self.f.vreg(Cls::I), self.f.vreg(Cls::I)];
-                self.emit(Inst::Cpuid(ds, a[0], a[1]));
+                let cpuid = self.f.ops.cpuid(ds, a[0], a[1]);
+                self.emit(cpuid);
                 // A four-u32 tuple may use an indirect return; respect the layout.
                 let dst = self.new_slot_for(t);
                 let layout = self.layout(t);
@@ -2250,7 +2204,8 @@ impl<'a> Lcx<'a> {
                 // intrinsics_rt::panicking() -> bool: Rt::panicking (this thread is unwinding)
                 let r = self.f.vreg(Cls::I);
                 let rt = self.u.rs.panicking;
-                self.emit(Inst::Call(Callee::Host(rt), Vec::new(), vec![r]));
+                let call = self.f.ops.call(Callee::Host(rt), [], [r]);
+                self.emit(call);
                 Some(Val::L(SmallVRegs::single(r)))
             }
             "overflow_checks" => {
@@ -2262,14 +2217,16 @@ impl<'a> Lcx<'a> {
             "rethrow" => {
                 // intrinsics_rt::rethrow(): Rt::rethrow (the next panic continues a reported one)
                 let rt = self.u.rs.rethrow;
-                self.emit(Inst::Call(Callee::Host(rt), Vec::new(), Vec::new()));
+                let call = self.f.ops.call(Callee::Host(rt), [], []);
+                self.emit(call);
                 Some(self.unit())
             }
             "args" => {
                 // intrinsics_rt::args() -> (usize, *const *const c_char): Rt::args (argc, argv)
                 let (c, v) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
                 let rt = self.u.rs.args;
-                self.emit(Inst::Call(Callee::Host(rt), Vec::new(), vec![c, v]));
+                let call = self.f.ops.call(Callee::Host(rt), [], [c, v]);
+                self.emit(call);
                 Some(Val::L(SmallVRegs::pair(c, v)))
             }
             "caller_location" => {

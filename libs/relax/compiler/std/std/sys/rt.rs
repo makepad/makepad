@@ -15,19 +15,93 @@ pub fn args() -> (usize, *const *const c_char) {
 }
 
 /// True while the panic hook or unwinding drops run, until catch_unwind or thread start.
-#[cfg(not(relax_standalone))]
+#[cfg(any(not(relax_standalone), relax_unwind))]
 pub fn panicking() -> bool {
-    #[cfg(not(relax_web))]
     if crate::panic::panic_depth_step(0) != 0 {
         return true;
     }
     unsafe { core::intrinsics_rt::panicking() }
 }
 
-/// Standalone panics abort before any unwinding can begin.
-#[cfg(relax_standalone)]
+/// A standalone panic aborts before any unwinding can begin, unless the image unwinds.
+#[cfg(all(relax_standalone, not(relax_unwind)))]
 pub fn panicking() -> bool {
     false
+}
+
+thread_local! {
+    /// This thread's panic nesting (real std's LOCAL_PANIC_COUNT role), for core::panicking
+    /// (std::panic's panic_depth_step).
+    pub(crate) static HOOK_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// `panicking` for lock poisoning, which only compares its answers at a guard's start and end: one
+/// load until the program's first panic. (No "panic" in its name: the compiler builds such
+/// functions as cold ones.)
+#[cfg(not(any(relax_web, relax_standalone)))]
+#[inline(always)]
+pub fn unwinding() -> bool {
+    use core::panicking::{UNWINDS, UNWINDS_NONE};
+    UNWINDS.load(core::sync::atomic::Ordering::Relaxed) != UNWINDS_NONE && unwinding_slow()
+}
+
+#[cfg(any(relax_web, relax_standalone))]
+#[inline(always)]
+pub fn unwinding() -> bool {
+    panicking()
+}
+
+#[cfg(not(any(relax_web, relax_standalone)))]
+#[inline(never)]
+fn unwinding_slow() -> bool {
+    if HOOK_DEPTH.try_with(|d| d.get()).unwrap_or(1) != 0 || unsafe { core::intrinsics_rt::panicking() } {
+        return true;
+    }
+    #[cfg(not(makepad_os))]
+    if core::panicking::UNWINDS.load(core::sync::atomic::Ordering::Relaxed) == core::panicking::UNWINDS_UNKNOWN {
+        watch_unwinds();
+    }
+    false
+}
+
+/// From here on every panic that can unwind through a guard marks UNWINDS: core's in panic_at, the
+/// runtime's in the hook set here. One that began before the runtime had the hook marked the
+/// runtime instead, which setting the hook answers. (Both sides are SeqCst there, a mark and then a
+/// look for the other's, so `unwinding` needs no order of its own.)
+/// Two unwind without either, so locks go on asking the runtime:
+/// - in a sandboxed module, whose host's panics can unwind through it, and in a host that loaded
+///   one (std::relax::Module), for the module's;
+/// - on MakepadOS, where a panic of the resident runtime itself can reach the program's frames.
+#[cfg(not(any(relax_web, relax_standalone, makepad_os)))]
+#[cold]
+#[inline(never)]
+fn watch_unwinds() {
+    use core::panicking::{UNWINDS, UNWINDS_NONE, UNWINDS_UNKNOWN};
+    use core::sync::atomic::Ordering::{Relaxed, Release};
+    // the runtime gives a module's std no process id, and no default hook
+    #[cfg(unix)]
+    let module = unsafe { crate::sys::getpid() } == 0;
+    #[cfg(not(unix))]
+    let module = unsafe { relax_std_default_hook() } == 0;
+    if module {
+        foreign_unwinds();
+        return;
+    }
+    let seen = unsafe {
+        relax_set_payload_end(payload_end);
+        relax_set_panic_hook(runtime_panic_hook) != 0
+    };
+    if seen {
+        foreign_unwinds();
+        return;
+    }
+    let _ = UNWINDS.compare_exchange(UNWINDS_UNKNOWN, UNWINDS_NONE, Release, Relaxed);
+}
+
+/// Panics may from now on begin outside this std (UNWINDS).
+#[cfg(not(any(relax_web, relax_standalone)))]
+pub fn foreign_unwinds() {
+    core::panicking::UNWINDS.store(core::panicking::UNWINDS_SEEN, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The next panic continues one already reported (resume_unwind).
@@ -64,12 +138,15 @@ fn report_panic(message: core::fmt::Arguments<'_>, location: Option<&core::panic
     }
 }
 
-#[cfg(not(relax_web))]
+/// A program under a Relax runtime tells it what a panic of the runtime's own code runs. A
+/// standalone image has only its own panics.
+#[cfg(not(any(relax_web, relax_standalone)))]
 type RuntimePanicHook = extern "C" fn(*const u8, usize, *const u8, usize, u32, u32, bool);
 
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" {
-    fn relax_set_panic_hook(hook: RuntimePanicHook);
+    /// 1 if a panic began to unwind before this (watch_unwinds), else 0
+    fn relax_set_panic_hook(hook: RuntimePanicHook) -> u8;
     fn relax_set_payload_end(end: extern "C" fn());
     /// std's default hook (panic::trampoline) as the runtime built it for this program, 0 for none
     fn relax_std_default_hook() -> usize;
@@ -77,14 +154,15 @@ extern "C" {
 
 /// A catch of native code (a catch_unwind of a provided crate's rustc code around a callback)
 /// ended this thread's panic: the payload kept for catch_unwind / join goes.
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" fn payload_end() {
     crate::panic::clear_payload();
 }
 
 /// Static message bytes are interned by the loader; formatted bytes live through this call.
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" fn runtime_panic_hook(msg: *const u8, len: usize, file: *const u8, file_len: usize, line: u32, col: u32, is_static: bool) {
+    core::panicking::UNWINDS.store(core::panicking::UNWINDS_SEEN, core::sync::atomic::Ordering::Relaxed);
     // A catch point with no source location records the runtime's message as the payload.
     if file.is_null() {
         let msg = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(msg, len)) };
@@ -115,7 +193,7 @@ pub fn set_panic_trampoline(f: fn(&str, &core::panic::Location<'_>)) {
     unsafe {
         STD_HOOK = Some(f);
     }
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe {
         relax_set_panic_hook(runtime_panic_hook);
         relax_set_payload_end(payload_end);
@@ -133,7 +211,7 @@ pub fn install_core_hook() {
     if INSTALLED.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe {
         relax_set_panic_hook(runtime_panic_hook);
         relax_set_payload_end(payload_end);
@@ -146,14 +224,14 @@ pub fn install_core_hook() {
     // waits, stderr), so a module that caught a panic would not load. There the runtime has none:
     // a module's std has no stdio, and its panics reach the host as their payload.
     if unsafe { STD_HOOK }.is_none() {
-        #[cfg(not(relax_web))]
+        #[cfg(not(any(relax_web, relax_standalone)))]
         unsafe {
             let hook = relax_std_default_hook();
             if hook != 0 {
                 STD_HOOK = Some(core::mem::transmute::<usize, fn(&str, &core::panic::Location<'_>)>(hook));
             }
         }
-        #[cfg(relax_web)]
+        #[cfg(any(relax_web, relax_standalone))]
         unsafe {
             STD_HOOK = Some(crate::panic::trampoline)
         };
@@ -166,4 +244,7 @@ pub fn install_core_hook() {
 }
 }
 
-pub use self::imp::{args, catch_panic, install_core_hook, panicking, rethrow, set_panic_trampoline};
+pub use self::imp::{args, catch_panic, install_core_hook, panicking, rethrow, set_panic_trampoline, unwinding};
+pub(crate) use self::imp::HOOK_DEPTH;
+#[cfg(not(any(relax_web, relax_standalone)))]
+pub use self::imp::foreign_unwinds;

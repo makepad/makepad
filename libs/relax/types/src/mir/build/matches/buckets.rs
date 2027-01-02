@@ -171,7 +171,7 @@ impl Builder<'_> {
 
             (TestKind::If, TestableCase::Constant { value, kind: PatConstKind::Bool }) => {
                 fully_matched = true;
-                let Some(value) = super::pattern_bool(value) else {
+                let Some(value) = super::pattern_bool(value, tys) else {
                     return Err(self.error(test.span, UnsupportedReason::UnresolvedFact("boolean pattern value")));
                 };
                 Some(if value { TestBranch::Success } else { TestBranch::Failure })

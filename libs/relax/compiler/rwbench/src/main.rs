@@ -2,6 +2,7 @@
 // `makepad run`. Each workload is `setup() -> iteration closure`; the timing loop, output line and env
 // are in harness.rs (shared by path with the commercial set, apps/commercial/relax_tests).
 // Usage: relax-rwbench <workload>...
+#![cfg_attr(relax, relax(hot))]
 mod harness;
 mod audio;
 mod box3d;

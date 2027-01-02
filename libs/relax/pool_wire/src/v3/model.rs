@@ -2,6 +2,7 @@
 //! [`super::Archive::model`] reads back, with the encoding of each element.
 
 use super::*;
+use crate::recipe::AppSeal;
 use crate::types::{LoweringMode, RelocField, RelocRole};
 use crate::record::{BodyFeatureStamp, DataKind};
 use alloc::string::String;
@@ -29,6 +30,14 @@ pub(super) struct Limits {
     pub data: u32,
 }
 
+impl Limits {
+    pub fn of(header: &Header) -> Self {
+        let count = |section| header.count(section);
+        Self { strings: count(Section::Strings), nodes: count(Section::Dict), stamps: count(Section::Stamps), fns: count(Section::Fns),
+            descs: count(Section::Descs), data: count(Section::Data) }
+    }
+}
+
 /// What code, data and boot items point at. Ordinals, so no digest is repeated in a body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ref {
@@ -36,7 +45,8 @@ pub enum Ref {
     Fn(u32),
     Desc(u32),
     Data(u32),
-    /// The body holding the reference, whichever function it runs as. Only in code.
+    /// The code of the body holding the reference, whichever function it runs as; its function's
+    /// slot is a [`Ref::Fn`]. Only in code.
     Own,
 }
 
@@ -83,10 +93,12 @@ pub enum Tier {
     O3Pgo = 4,
     /// Optimised for size: cold code.
     CompactOz = 5,
+    /// O3 without a measured profile that copies callees outside its loops too.
+    O3Full = 6,
 }
 
 impl Tier {
-    pub const ALL: [Tier; 6] = [Tier::Base, Tier::O1, Tier::O2, Tier::O3, Tier::O3Pgo, Tier::CompactOz];
+    pub const ALL: [Tier; 7] = [Tier::Base, Tier::O1, Tier::O2, Tier::O3, Tier::O3Pgo, Tier::CompactOz, Tier::O3Full];
 
     pub fn from_u8(v: u8) -> Result<Self, WireError> {
         Tier::ALL.get(usize::from(v)).copied().ok_or(WireError::UnknownTag { field: "tier", tag: v.into() })
@@ -100,6 +112,7 @@ impl Tier {
             Tier::O3 => "O3",
             Tier::O3Pgo => "O3+PGO",
             Tier::CompactOz => "Oz",
+            Tier::O3Full => "O3 full",
         }
     }
 }
@@ -237,16 +250,24 @@ impl Reloc {
         Ok(())
     }
 
-    pub(super) fn get_all(r: &mut WireReader<'_>, limits: &Limits) -> Result<Vec<Reloc>, WireError> {
-        let mut relocs = Vec::new();
+    /// The relocation after one at `at`.
+    fn get(r: &mut WireReader<'_>, at: u32, limits: &Limits) -> Result<Self, WireError> {
+        let off = at.checked_add(uint32(r, "relocation offset")?).ok_or(WireError::Overflow { field: "relocation offset" })?;
+        let kind = r.u8()?;
+        Ok(Reloc { off, field: RelocField::from_u8(kind & 15)?, role: RelocRole::from_u8(kind >> 4)?, target: Ref::get(r, limits)?, addend: int(r)? })
+    }
+
+    /// Appends the relocations up to the end of `r`.
+    fn get_all(r: &mut WireReader<'_>, limits: &Limits, relocs: &mut Vec<Reloc>) -> Result<(), WireError> {
+        // Each takes four bytes at least.
+        relocs.reserve(r.remaining() / 4);
         let mut at = 0u32;
         while r.remaining() > 0 {
-            at = at.checked_add(uint32(r, "relocation offset")?).ok_or(WireError::Overflow { field: "relocation offset" })?;
-            let kind = r.u8()?;
-            relocs.push(Reloc { off: at, field: RelocField::from_u8(kind & 15)?, role: RelocRole::from_u8(kind >> 4)?, target: Ref::get(r, limits)?,
-                addend: int(r)? });
+            let reloc = Reloc::get(r, at, limits)?;
+            at = reloc.off;
+            relocs.push(reloc);
         }
-        Ok(relocs)
+        Ok(())
     }
 
     /// Checks relocations against the bytes they patch, code for `arch` or a data image for None:
@@ -255,28 +276,86 @@ impl Reloc {
     pub(super) fn check_all(relocs: &[Reloc], bytes: &[u8], arch: Option<TargetArch>) -> Result<(), WireError> {
         require(relocs.is_sorted_by(|a, b| a.key() < b.key()), "relocation order")?;
         let mut patched = 0;
-        for r in relocs {
-            let end = checked_range(r.off.into(), r.field.width(), bytes.len() as u64, "reloc site")?;
-            match (r.field, arch) {
-                (RelocField::Pool64 | RelocField::Imm32, _) => {}
-                (RelocField::Note, Some(_)) => require(r.off == 0, "note offset")?,
-                (RelocField::X64Rel32 | RelocField::X64Branch32, Some(TargetArch::X86_64)) => {}
-                (RelocField::A64Adrp | RelocField::A64AddLo12 | RelocField::A64LdrLo12X | RelocField::A64LdrUImm12X | RelocField::A64MovzMovk
-                    | RelocField::A64Branch26, Some(TargetArch::Aarch64)) => {
-                    if r.off % insn(TargetArch::Aarch64) != 0 { return Err(WireError::Misaligned { field: "reloc site" }); }
-                }
-                _ => return Err(WireError::Invalid { field: "reloc field for target" }),
+        relocs.iter().try_for_each(|r| r.check(&mut patched, bytes, arch))
+    }
+
+    /// The rules of one relocation. `patched` is where the patches before it end.
+    fn check(&self, patched: &mut u64, bytes: &[u8], arch: Option<TargetArch>) -> Result<(), WireError> {
+        let end = checked_range(self.off.into(), self.field.width(), bytes.len() as u64, "reloc site")?;
+        match (self.field, arch) {
+            (RelocField::Pool64 | RelocField::Imm32, _) => {}
+            (RelocField::Note, Some(_)) => require(self.off == 0, "note offset")?,
+            (RelocField::X64Rel32 | RelocField::X64Branch32, Some(TargetArch::X86_64)) => {}
+            (RelocField::A64Adrp | RelocField::A64AddLo12 | RelocField::A64LdrLo12X | RelocField::A64LdrUImm12X | RelocField::A64MovzMovk
+                | RelocField::A64Branch26, Some(TargetArch::Aarch64)) => {
+                if self.off % insn(TargetArch::Aarch64) != 0 { return Err(WireError::Misaligned { field: "reloc site" }); }
             }
-            require(arch.is_some() || r.target != Some(Ref::Own), "data reference to itself")?;
-            if r.field == RelocField::Note { continue; }
-            require(u64::from(r.off) >= patched, "overlapping relocations")?;
-            patched = end;
-            if matches!(r.field, RelocField::Pool64 | RelocField::Imm32 | RelocField::X64Rel32 | RelocField::X64Branch32) {
-                require(bytes[r.off as usize..end as usize].iter().all(|&b| b == 0), "reloc placeholder")?;
-            }
+            _ => return Err(WireError::Invalid { field: "reloc field for target" }),
+        }
+        require(arch.is_some() || self.target != Some(Ref::Own), "data reference to itself")?;
+        if self.field == RelocField::Note { return Ok(()); }
+        require(u64::from(self.off) >= *patched, "overlapping relocations")?;
+        *patched = end;
+        if matches!(self.field, RelocField::Pool64 | RelocField::Imm32 | RelocField::X64Rel32 | RelocField::X64Branch32) {
+            require(bytes[self.off as usize..end as usize].iter().all(|&b| b == 0), "reloc placeholder")?;
         }
         Ok(())
     }
+}
+
+/// A body's relocations, each decoded and checked against its code ([`Reloc::check_all`]) as it is
+/// taken. The first bad one is the last.
+pub(super) struct Relocs<'a> {
+    r: WireReader<'a>,
+    limits: Limits,
+    code: &'a [u8],
+    arch: TargetArch,
+    last: Option<Reloc>,
+    patched: u64,
+}
+
+impl<'a> Relocs<'a> {
+    pub(super) fn new(r: WireReader<'a>, limits: Limits, code: &'a [u8], arch: TargetArch) -> Self { Self { r, limits, code, arch, last: None, patched: 0 } }
+
+    fn take(&mut self) -> Result<Reloc, WireError> {
+        let reloc = Reloc::get(&mut self.r, self.last.map_or(0, |l| l.off), &self.limits)?;
+        require(self.last.is_none_or(|l| l.key() < reloc.key()), "relocation order")?;
+        reloc.check(&mut self.patched, self.code, Some(self.arch))?;
+        self.last = Some(reloc);
+        Ok(reloc)
+    }
+}
+
+impl Iterator for Relocs<'_> {
+    type Item = Result<Reloc, WireError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.r.remaining() == 0 { return None; }
+        let next = self.take();
+        if next.is_err() { self.r = WireReader::new(&[]); }
+        Some(next)
+    }
+
+    // Each takes four bytes at least.
+    fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(self.r.remaining() / 4)) }
+}
+
+/// Whether no row of `list` is there twice.
+fn distinct(list: &[u32]) -> bool {
+    let Some(&max) = list.iter().max() else { return true };
+    let words = max as usize / 64 + 1;
+    if words > list.len().max(1024) {
+        let mut sorted = list.to_vec();
+        sorted.sort_unstable();
+        return sorted.is_sorted_by(|a, b| a < b);
+    }
+    let mut seen = alloc::vec![0u64; words];
+    list.iter().all(|&n| {
+        let (word, bit) = (&mut seen[n as usize / 64], 1 << (n % 64));
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    })
 }
 
 /// The outlined (cold) part of a body, inside its code.
@@ -332,8 +411,6 @@ pub enum EdgeFact {
     None,
     /// On [`Edge::ADDRESS_TAKEN`] edges: whether the subject's address is taken.
     AddressTaken(bool),
-    /// On [`Edge::PATCH_OFFSET`] edges: the signed offset a profile guard patches (`offsets_fact`).
-    Offset(i64),
 }
 
 /// Something a build read: an input whose change makes the body stale.
@@ -348,7 +425,6 @@ pub struct Edge {
 }
 
 impl Edge {
-    pub const PATCH_OFFSET: u8 = 22;
     pub const ADDRESS_TAKEN: u8 = 23;
 
     /// Kind, whether edges have a context, and the subject's space: one run on the wire.
@@ -372,7 +448,7 @@ impl Edge {
     fn key(&self) -> (u8, u32, Option<u32>, EdgeFact) { (self.run(), self.ordinal(), self.context, self.fact) }
 
     /// Sorts and deduplicates `edges` and writes them as runs: a run byte, a count, and per edge
-    /// the ordinal's step (shifted over the flag of an `ADDRESS_TAKEN` edge), context and offset.
+    /// the ordinal's step (shifted over the flag of an `ADDRESS_TAKEN` edge) and context.
     pub(super) fn put_all(mut edges: Vec<Edge>, w: &mut Vec<u8>) -> Result<(), WireError> {
         edges.sort_unstable_by_key(Edge::key);
         edges.dedup();
@@ -386,21 +462,18 @@ impl Edge {
                 last = e.ordinal();
                 match (e.kind, e.fact) {
                     (Edge::ADDRESS_TAKEN, EdgeFact::AddressTaken(taken)) => put_uint(w, step << 1 | u64::from(taken))?,
-                    (Edge::PATCH_OFFSET, EdgeFact::Offset(_)) => put_uint(w, step)?,
-                    (Edge::ADDRESS_TAKEN | Edge::PATCH_OFFSET, _) | (_, EdgeFact::AddressTaken(_) | EdgeFact::Offset(_)) =>
-                        return Err(WireError::Invalid { field: "edge fact" }),
+                    (Edge::ADDRESS_TAKEN, _) | (_, EdgeFact::AddressTaken(_)) => return Err(WireError::Invalid { field: "edge fact" }),
                     (_, EdgeFact::None) => put_uint(w, step)?,
                 }
                 if let Some(node) = e.context { put_uint(w, node.into())?; }
-                if let EdgeFact::Offset(off) = e.fact { put_int(w, off)?; }
             }
         }
         Ok(())
     }
 
-    pub(super) fn get_all(bytes: &[u8], limits: &Limits) -> Result<Vec<Edge>, WireError> {
+    /// Each edge of a function, in order.
+    pub(super) fn each(bytes: &[u8], limits: &Limits, mut f: impl FnMut(Edge) -> Result<(), WireError>) -> Result<(), WireError> {
         let mut r = WireReader::new(bytes);
-        let mut edges = Vec::new();
         while r.remaining() > 0 {
             let run = r.u8()?;
             let kind = run & 31;
@@ -424,11 +497,10 @@ impl Edge {
                     }
                 };
                 let context = if run & 0x80 != 0 { Some(below(uint(&mut r)?, limits.nodes, "edge context")?) } else { None };
-                if kind == Edge::PATCH_OFFSET { fact = EdgeFact::Offset(int(&mut r)?); }
-                edges.push(Edge { kind, subject, context, fact });
+                f(Edge { kind, subject, context, fact })?;
             }
         }
-        Ok(edges)
+        Ok(())
     }
 }
 
@@ -499,7 +571,7 @@ pub struct Data {
 }
 
 /// A data item without its image: where that is in DATA_IMAGE, `size` bytes of it.
-pub(super) struct DataItem {
+pub struct DataItem {
     pub data: Data,
     pub image: Option<u64>,
 }
@@ -516,15 +588,16 @@ impl Data {
         Reloc::put_all(&self.relocs, w)
     }
 
-    pub(super) fn decode(key: Key, bytes: &[u8], limits: &Limits) -> Result<DataItem, WireError> {
+    /// The object without its relocations, which go to the end of `relocs`.
+    pub(super) fn decode(key: Key, bytes: &[u8], limits: &Limits, relocs: &mut Vec<Reloc>) -> Result<DataItem, WireError> {
         let mut r = WireReader::new(bytes);
         let kind = DataKind::from_u16(r.u8()?.into())?;
         let align = 1u32.checked_shl(r.u8()?.into()).ok_or(WireError::Invalid { field: "data align" })?;
         let size = uint(&mut r)?;
         let node = node_option(&mut r, limits)?;
         let image = if kind.zero_filled() { None } else { Some(uint(&mut r)?) };
-        let data = Data { key, kind, align, size, node, init: Vec::new(), relocs: Reloc::get_all(&mut r, limits)? };
-        Ok(DataItem { data, image })
+        Reloc::get_all(&mut r, limits, relocs)?;
+        Ok(DataItem { data: Data { key, kind, align, size, node, init: Vec::new(), relocs: Vec::new() }, image })
     }
 
     pub(super) fn check(&self) -> Result<(), WireError> {
@@ -570,7 +643,28 @@ pub struct App {
     pub slots: Vec<u32>,
 }
 
+impl BootItem {
+    /// Present if every body below O3 is a deliberate cold decision.
+    pub const COMPLETE: u8 = 10;
+    /// The app's whole seal, which [`App::seal`] is the digest of.
+    pub const SEAL: u8 = 11;
+}
+
 impl App {
+    /// The seal the app was built for, if the archive states it: every field, so that a receiver
+    /// can tell which one differs from its own.
+    pub fn stated_seal(&self, sha: &dyn crate::frame::Sha256) -> Result<Option<AppSeal>, WireError> {
+        let Some(item) = self.boot.iter().find(|b| b.tag == BootItem::SEAL) else { return Ok(None) };
+        let mut r = WireReader::new(&item.payload);
+        let seal = AppSeal::decode(&mut r)?;
+        r.finish()?;
+        require(seal.key.app_id_digest == self.id && crate::page::seal_digest(&seal, sha)? == self.seal, "app seal")?;
+        Ok(Some(seal))
+    }
+
+    /// Whether nothing is left to build at O3.
+    pub fn complete_o3(&self) -> bool { self.boot.iter().any(|b| b.tag == BootItem::COMPLETE) }
+
     pub(super) fn encode(&self, w: &mut Vec<u8>) -> Result<(), WireError> {
         self.check()?;
         w.put(&self.id.0)?;
@@ -609,9 +703,10 @@ impl App {
         let (entry, main) = (uint32(&mut r, "app root")?, uint32(&mut r, "app root")?);
         let lang_item = uint(&mut r)?.checked_sub(1).map(|n| below(n, limits.fns, "app root")).transpose()?;
         let mut list = |limit| -> Result<Vec<u32>, WireError> {
-            let mut out = Vec::new();
+            let n = count_of(&mut r, "app list")?;
+            let mut out = Vec::with_capacity(n);
             let mut last = 0i64;
-            for _ in 0..count_of(&mut r, "app list")? {
+            for _ in 0..n {
                 last = last.checked_add(int(&mut r)?).filter(|n| (0..i64::from(limit)).contains(n)).ok_or(WireError::OutOfBounds { field: "app list" })?;
                 out.push(last as u32);
             }
@@ -621,16 +716,18 @@ impl App {
         let mut boot = Vec::new();
         for _ in 0..count_of(&mut r, "boot plan")? {
             let tag = r.u8()?;
-            let mut refs = Vec::new();
-            for _ in 0..count_of(&mut r, "boot references")? {
+            let n = count_of(&mut r, "boot references")?;
+            let mut refs = Vec::with_capacity(n);
+            for _ in 0..n {
                 refs.push(Ref::get(&mut r, limits)?.ok_or(WireError::Invalid { field: "boot reference" })?);
             }
             let n = count_of(&mut r, "boot payload")?;
             boot.push(BootItem { tag, refs, payload: r.take(n)?.into() });
         }
-        let mut slots = Vec::new();
+        let n = count_of(&mut r, "slot list")?;
+        let mut slots = Vec::with_capacity(n);
         let mut next = 0u64;
-        for _ in 0..count_of(&mut r, "slot list")? {
+        for _ in 0..n {
             let slot = below(next.checked_add(uint(&mut r)?).ok_or(WireError::Overflow { field: "slot list" })?, limits.fns, "slot list")?;
             next = u64::from(slot) + 1;
             slots.push(slot);
@@ -649,11 +746,7 @@ impl App {
         require(self.slots.is_sorted_by(|a, b| a < b), "slot order")?;
         let mut rows = [self.entry, self.main].into_iter().chain(self.lang_item).chain(self.ctors.iter().chain(&self.callbacks).chain(&self.startup).copied());
         require(rows.all(|row| self.has(row)), "app function outside its slots")?;
-        for list in [&self.startup, &self.data] {
-            let mut sorted = list.clone();
-            sorted.sort_unstable();
-            require(sorted.is_sorted_by(|a, b| a < b), "repeated startup row")?;
-        }
+        require(distinct(&self.startup) && distinct(&self.data), "repeated startup row")?;
         require(self.boot.iter().all(|item| !item.refs.contains(&Ref::Own)), "boot reference")
     }
 }

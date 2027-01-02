@@ -51,7 +51,7 @@ impl B {
     fn new() -> B {
         let mut f = Func::new("wide".into(), 0);
         let (input, output) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![input, output];
+        f.set_params([input, output]);
         B { f, insts: Vec::new(), input, output, at: 0 }
     }
     fn reg(&mut self) -> VReg {
@@ -77,9 +77,8 @@ impl B {
     }
     fn finish(mut self) -> Func {
         let b = self.f.block() as usize;
-        self.f.blocks[b].pos = vec![0; self.insts.len()];
-        self.f.blocks[b].insts = self.insts;
-        self.f.blocks[b].term = Term::Ret(Vec::new());
+        self.f.blocks.at_mut(b).set_insts(self.insts, 0);
+        self.f.blocks[b].term = Term::Ret0;
         self.f.verify().unwrap();
         self.f
     }

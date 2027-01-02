@@ -14,10 +14,10 @@ include = ["../print_direct.rs", "../stamp_build.rs", "../self_stamp.rs", "../ba
 name = "relax_lex"
 path = "src/lib.rs"
 
-[features]
-# No AVX2 code in the build at all: the chunk scans stop at their SSE2 backends. For an image
-# that may hold no AVX instruction (MakepadOS's resident JIT image). Off everywhere else.
-no-avx2 = []
-
 [dependencies]
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
+
+[lints.rust]
+# `cfg(makepad_os)`: MakepadOS's kernel saves the FXSAVE state only, so its image holds no AVX code
+# and the chunk scans stop at their SSE2 backends.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_os)"] }

@@ -97,10 +97,10 @@ static COUNTS: relax_session::sync::Mutex<Option<HashMap<u32, Vec<(u64, u64)>>>>
 pub fn record_counts(id: u32, f: &relax_backend::rir::Func) {
     let _k = crate::zone_alloc::kept();
     let mut v: Vec<(u64, u64)> = Vec::new();
-    for b in f.blocks.iter().filter(|b| b.count >= 0.0) {
-        for &p in b.pos.iter().chain(std::iter::once(&b.term_pos)) {
+    for b in f.blocks.iter().filter(|b| b.count() >= 0.0) {
+        for p in b.pos().iter().chain(std::iter::once(b.term_pos())) {
             if p != 0 {
-                v.push((p, b.count as u64));
+                v.push((p, b.count() as u64));
             }
         }
     }

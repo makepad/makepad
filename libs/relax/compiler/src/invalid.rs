@@ -312,7 +312,10 @@ pub fn why_at<R>(addr: u64, f: impl FnOnce(&Why) -> R) -> Option<R> {
 pub(crate) fn check_terminal(u: &Unit) -> Result<(), String> {
     if !u.immutable_dispatch() { return Ok(()); }
     let caps = crate::os::mem::code_mem_caps();
-    if cfg!(all(feature = "makepados", makepad_os)) || !caps.strict_wx || !caps.checked_sync {
+    // MakepadOS on x86-64 never interrupts its hard real-time core, for a TLB shootdown neither.
+    // AArch64 invalidates every core's TLB without an interrupt.
+    let core_left_out = cfg!(all(feature = "makepados", makepad_os, not(target_arch = "aarch64")));
+    if core_left_out || !caps.strict_wx || !caps.checked_sync {
         let why = "cannot exclude execution during pool code retirement";
         crate::reload::offer_restart(why);
         return Err(format!("{why}; restart the app"));
@@ -451,8 +454,10 @@ pub(crate) struct FirstFill {
 }
 
 /// Retire the bump-shared bodies replaced by this layout patch. The index includes earlier
-/// tier installs and gives the whole extent of a body with a joined patched path.
-pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
+/// tier installs and gives the whole extent of a body with a joined part. A slab's bodies are in
+/// none of it. Their entry pads stay: slab code goes on calling the slots by them. `aliases`: the
+/// slots the patch took from the exemplar whose body they ran, each maybe by a slab's copy of it.
+pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str, aliases: impl Iterator<Item = u32>) -> FirstFill {
     if let Err(why) = check_terminal(u) {
         return FirstFill { warnings: vec![why], ..FirstFill::default() };
     }
@@ -462,9 +467,13 @@ pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
     let affected: crate::fxhash::HashSet<u32> = u.patch_log.iter().filter(|(_, g)| *g == gen).map(|(id, _)| *id).collect();
     let bodies: Vec<_> = {
         let code = u.code.read().unwrap_or_else(|e| e.into_inner());
-        code.index.iter().copied().filter(|&(start, _, slot)| {
-            affected.contains(&slot) && start != u.fns[slot as usize].code && crate::stale::lookup(start).is_none()
-        }).collect()
+        let copies: crate::fxhash::HashSet<u32> = affected.iter().copied().chain(aliases).collect();
+        let in_slabs = copies.into_iter().filter_map(|slot| crate::jit::slab_load::app_body(&code, slot).map(|(start, len)| (start, len, slot)));
+        let mut bodies: Vec<_> = code.index.iter().copied().filter(|x| affected.contains(&x.2)).chain(in_slabs).filter(|&(start, _, slot)| {
+            start != u.fns[slot as usize].code && crate::stale::lookup(start).is_none()
+        }).collect();
+        bodies.sort_unstable();
+        bodies
     };
     // A borrowed SPEC-V word can address its twin's code, and an SPCS alias's its exemplar's (in
     // either direction: an alias of a replaced body, or the exemplar a rebuilt alias ran). Check
@@ -711,6 +720,37 @@ pub fn stats_line() -> String {
     )
 }
 
+/// The return address the walk's frame records leave out: the word at sp in a frameless leaf, before
+/// `push rbp` and after `pop rbp`; the word above it between `push rbp` and `mov rbp, rsp`, where sp
+/// holds the caller's rbp and rbp is still the caller's, so the walk skips the caller. That one
+/// instruction is told by its bytes: at any other pc the word above sp may be a local.
+#[cfg(target_arch = "x86_64")]
+fn leaf_return_address(pc: u64, sp: u64) -> Option<u64> {
+    use crate::inspect::threads::read_mem;
+    const ENTRY: [u8; 4] = [0x55, 0x48, 0x89, 0xe5]; // push rbp; mov rbp, rsp
+    let pushed = pc != 0 && read_mem(pc - 1, ENTRY.len()).is_some_and(|b| b == ENTRY);
+    let word = read_mem(if pushed { sp.checked_add(8)? } else { sp }, 8)?;
+    Some(u64::from_le_bytes(word.try_into().ok()?))
+}
+
+/// Where a captured thread runs and returns to, each an address inside that code, with its frame's
+/// number: the pc, the return addresses (the call is the byte before) and, as `usize::MAX`, the
+/// caller the frame records leave out (arm64 lr; x86-64 [`leaf_return_address`]).
+pub(crate) fn code_addresses(c: &crate::inspect::Captured) -> Vec<(usize, u64)> {
+    let mut at: Vec<(usize, u64)> = c.frames.iter().enumerate().map(|(k, &a)| (k, if k == 0 { a } else { a.wrapping_sub(1) })).collect();
+    // (the registers of a capture that failed say nothing of the thread)
+    if c.lr != 0 && c.err.is_none() {
+        at.push((usize::MAX, c.lr.wrapping_sub(1)));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if c.sp != 0 && c.err.is_none() {
+        if let Some(ra) = leaf_return_address(c.frames.first().copied().unwrap_or(0), c.sp) {
+            at.push((usize::MAX, ra.wrapping_sub(1)));
+        }
+    }
+    at
+}
+
 /// Report frames in first-generation bodies retired by this patch. A thread may have entered one
 /// after the pre-install stack check. It parks by its own fault when it returns to those bytes.
 pub(crate) fn report_old_frames(u: &Unit, gen: u32, why: &str, bodies: &[(u64, u32, u32)], paused: bool) -> usize {
@@ -720,26 +760,13 @@ pub(crate) fn report_old_frames(u: &Unit, gen: u32, why: &str, bodies: &[(u64, u
         Err(e) => eprintln!("relax: layout patch gen {gen}: could not read the program's stacks ({e}). A thread in replaced code parks when it returns there"),
         Ok(caps) => {
             for c in caps {
-                // pc, return addresses; a leaf's caller (arm64 lr; x86-64 the word at sp: a
-                // frameless leaf, a prologue)
-                let mut at: Vec<(usize, u64)> = c.frames.iter().enumerate().map(|(k, &a)| (k, if k == 0 { a } else { a.wrapping_sub(1) })).collect();
-                if c.lr != 0 {
-                    at.push((usize::MAX, c.lr.wrapping_sub(1)));
-                }
-                #[cfg(target_arch = "x86_64")]
-                if c.sp != 0 && c.err.is_none() {
-                    if let Some(w) = crate::inspect::threads::read_mem(c.sp, 8) {
-                        at.push((usize::MAX, u64::from_le_bytes(w[..8].try_into().unwrap()).wrapping_sub(1)));
-                    }
-                }
-                let hit = at.iter().find_map(|&(k, pc)| {
+                let hit = code_addresses(&c).into_iter().find_map(|(k, pc)| {
                     let i = bodies.partition_point(|&(lo, _, _)| lo <= pc).checked_sub(1)?;
                     let (start, len, slot) = bodies[i];
                     (pc < start + u64::from(len)).then_some((k, pc, start, len, slot))
                 });
                 if let Some((k, pc, start, len, slot)) = hit {
-                    let path = if crate::inspect::codever::in_patched_path(u, slot, start, pc) { ", its patched path" } else { "" };
-                    let what = format!("slot #{} `{}` first-version code [{:#x}, {:#x}) (+{:#x}{})", slot, u.fns[slot as usize].name(), start, start + len as u64, pc - start, path);
+                    let what = format!("slot #{} `{}` first-version code [{:#x}, {:#x}) (+{:#x})", slot, u.fns[slot as usize].name(), start, start + len as u64, pc - start);
                     reports.push((c.t.os_id, c.frames, k, what));
                 }
             }
@@ -772,10 +799,12 @@ pub(crate) static FRAME_CHECK_MISSES: AtomicU64 = AtomicU64::new(0);
 /// now that holds a copy of what the patch rebuilds: [`earlier_body`]; an earlier build the records
 /// show to be of the text now and free of it is no reason), named for the restart's reason. Every thread's frames
 /// are read, those of a walk that ends short too: a frame found is the answer. Err: none was
-/// found, and a stack could not be read to its end (what it hides is not known).
+/// found, and a stack could not be read to its end (what it hides is not known), or the platform
+/// lists no threads.
 pub(crate) fn frame_in(u: &Unit, slots: &crate::fxhash::HashSet<u32>) -> Result<Option<String>, String> {
     check_terminal(u)?;
     let caps = crate::inspect::capture_all(&crate::inspect::instrument::program_thread)?;
+    if caps.is_empty() { return Err("no thread of the program can be listed".into()); }
     // (a thread is named as reports name it: one nobody named is its program thread, or `unnamed`)
     let listed: Vec<crate::inspect::threads::Thread> = caps.iter().map(|c| c.t.clone()).collect();
     // the hosts of copies of a closure a patch kept on its old code, for linked code below O3 (the
@@ -797,23 +826,15 @@ pub(crate) fn frame_in(u: &Unit, slots: &crate::fxhash::HashSet<u32>) -> Result<
         if let Some(why) = c.stops() {
             unread.get_or_insert_with(|| format!("thread {}: {}", c.t.os_id, why));
         }
-        let mut at: Vec<u64> = c.frames.iter().enumerate().map(|(k, &a)| if k == 0 { a } else { a.wrapping_sub(1) }).collect();
-        if c.lr != 0 {
-            at.push(c.lr.wrapping_sub(1));
-        }
-        #[cfg(target_arch = "x86_64")]
-        if c.sp != 0 {
-            if let Some(w) = crate::inspect::threads::read_mem(c.sp, 8) {
-                at.push(u64::from_le_bytes(w[..8].try_into().unwrap()).wrapping_sub(1));
-            }
-        }
         let thread = format!("`{}` (tid {})", crate::inspect::shown_name(&c.t, &listed), c.t.os_id);
-        for a in at {
+        for (_, a) in code_addresses(&c) {
             // (the code tables' lock for the lookups alone: naming a closure below asks type
             // queries, and one can run code whose install takes the lock to write)
             let found = {
                 let code = u.code.read().unwrap_or_else(|e| e.into_inner());
-                code.entry_at(a).map(|(start, _, slot)| (start, slot, code.inlined_at(start).map(|l| l.to_vec()), code.kind_of(start).origin))
+                // (a thread in a body's entry pad may be past the word that leads elsewhere: it is about to
+                // run the body)
+                code.entry_at(a).or_else(|| code.padded_at(a)).map(|(start, _, slot)| (start, slot, code.inlined_at(start).map(|l| l.to_vec()), code.kind_of(start).origin))
             };
             let Some((start, slot, inlined, origin)) = found else { continue };
             // Only slots can have retained bodies or appear in the rebuild
@@ -922,4 +943,21 @@ pub(crate) unsafe fn reset_statics() {
     reset(&FILLING, relax_session::sync::Mutex::new(()));
     reset(&WHYS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&PATCH_EVENTS, relax_session::sync::Mutex::new(Vec::new()));
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::leaf_return_address;
+
+    #[test]
+    fn a_pushed_rbp_hides_no_return_address() {
+        // push rbp; mov rbp, rsp; nop
+        let code = [0x55u8, 0x48, 0x89, 0xe5, 0x90];
+        let stack = [0x1111u64, 0x2222];
+        let at = |pc: usize| leaf_return_address(code.as_ptr() as u64 + pc as u64, stack.as_ptr() as u64);
+        assert_eq!(at(0), Some(0x1111), "before the push the return address is at sp");
+        assert_eq!(at(1), Some(0x2222), "after it, above the saved rbp");
+        assert_eq!(at(4), Some(0x1111), "with the frame made, the word above sp is no return address");
+        assert_eq!(leaf_return_address(0, stack.as_ptr() as u64), Some(0x1111), "an unreadable pc still reads sp");
+    }
 }

@@ -68,3 +68,26 @@ fn nested_borrowed_flags_have_independent_storage() {
     assert_eq!(poll_same_frame(first.as_mut()), Poll::Ready(Ok(3)));
     assert_eq!(poll_same_frame(second.as_mut()), Poll::Ready(Ok(6)));
 }
+
+// A block's tail `.await` (editions before 2024): the awaited future drops before the block's local it
+// borrows, when the suspended coroutine is dropped and when the poll panics.
+struct Named<'a>(&'static str, &'a std::cell::RefCell<Vec<&'static str>>);
+impl Drop for Named<'_> { fn drop(&mut self) { self.1.borrow_mut().push(self.0); } }
+struct Waits<'a>(&'a Named<'a>, bool);
+impl Drop for Waits<'_> { fn drop(&mut self) { self.0.1.borrow_mut().push("future"); } }
+impl Future for Waits<'_> {
+    type Output = u32;
+    fn poll(self: Pin<&mut Self>, _: &mut Context) -> Poll<u32> { if self.1 { std::panic::resume_unwind(Box::new(1)) } Poll::Pending }
+}
+
+#[test]
+fn awaited_future_drops_before_the_tail_blocks_locals() {
+    for panics in [false, true] {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut f = Box::pin(async { let _outer = Named("outer", &log); 1 + { let local = Named("local", &log); Waits(&local, panics).await } });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| poll_same_frame(f.as_mut()).is_pending()));
+        assert_eq!(r.is_err(), panics);
+        drop(f);
+        assert_eq!(*log.borrow(), ["future", "local", "outer"]);
+    }
+}

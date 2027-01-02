@@ -105,7 +105,7 @@ impl<'a> LivenessComputation<'a> {
             let start = locations.point(Location { block: bb, statement_index: 0 });
             is_block_start.insert(start);
             point_block.resize(start + block.statements.len() + 1, bb.0);
-            uses.visit_basic_block_data(&body.projs, bb, block);
+            uses.visit_basic_block_data(&body.arena, bb, block);
         }
         // Each same-block range needs a distinct def and at least one use.
         let max_ranges = uses.locals.iter().map(|row| row.defs.len().min(row.uses.len())).max().unwrap_or(0);
@@ -454,13 +454,13 @@ fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
         /// Polonius reads the variances (`has_loans`); NLL only the live points.
         record_polonius: bool, map: &'a LocationMap, point: usize }
     impl Visitor for Regular<'_> {
-        fn visit_statement(&mut self, projs: &ProjTable, s: &Statement, at: Location) { self.point = self.map.point(at); self.super_statement(projs, s, at); }
-        fn visit_terminator(&mut self, projs: &ProjTable, t: &Terminator, at: Location) { self.point = self.map.point(at); self.super_terminator(projs, t, at); }
+        fn visit_statement(&mut self, arena: &MirArena, s: &Statement, at: Location) { self.point = self.map.point(at); self.super_statement(arena, s, at); }
+        fn visit_terminator(&mut self, arena: &MirArena, t: &Terminator, at: Location) { self.point = self.map.point(at); self.super_terminator(arena, t, at); }
         fn visit_ty(&mut self, ty: &TyId) { self.record(*ty, V::Co); }
         fn visit_aggregate_kind(&mut self, kind: &AggregateKind) {
             match kind {
                 AggregateKind::Adt(_, _, args, _, _) | AggregateKind::Closure(_, args) | AggregateKind::Coroutine(_, args) | AggregateKind::CoroutineClosure(_, args) => {
-                    for &arg in args { self.record_arg(arg); }
+                    for &arg in self.tcx.tys.list(*args) { self.record_arg(arg); }
                 }
                 AggregateKind::Array(ty) | AggregateKind::RawPtr(ty, _) => self.record(*ty, V::Co),
                 AggregateKind::Tuple => {}
@@ -469,7 +469,7 @@ fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
         fn visit_const(&mut self, value: &Const, _: Location) {
             match value {
                 Const::Val(_, ty) | Const::Ty(ty, _) => self.record(*ty, V::Co),
-                Const::Unevaluated { args, .. } => { for &arg in args { self.record_arg(arg); } }
+                Const::Unevaluated { args, .. } => { for &arg in self.tcx.tys.list(*args) { self.record_arg(arg); } }
             }
         }
         fn visit_region(&mut self, region: &Region) {
@@ -500,7 +500,7 @@ fn record_regular_live_regions(cx: &mut LivenessCx<'_>) {
     let (tcx, prog, universals, locations, body) = (cx.tcx, cx.prog, cx.universals, cx.locations, cx.body);
     let mut regular = Regular { tcx, prog, universals, liveness: &mut cx.constraints.liveness_constraints, polonius: &mut *cx.polonius,
         record_polonius: cx.has_loans, map: locations, point: 0 };
-    for (b, block) in body.basic_blocks.iter().enumerate() { regular.visit_basic_block_data(&body.projs, BasicBlock(b as u32), block); }
+    for (b, block) in body.basic_blocks.iter().enumerate() { regular.visit_basic_block_data(&body.arena, BasicBlock(b as u32), block); }
 }
 
 #[cfg(test)]
@@ -510,7 +510,7 @@ mod tests {
     use crate::borrowck::infer_ctxt::BorrowckInferCtxt;
     use crate::borrowck::type_check_tests::Fake;
     use crate::borrowck::universal_regions::RegionClassification;
-    use crate::mir::transform::fixtures::{assign, block, body, copy, drop_, int, local, stmt};
+    use crate::mir::transform::fixtures::{assign, block, body, copy, drop_, int, local, stmt, switch_to};
     use crate::program::DefId;
     use crate::tcx::TypingEnv;
     use crate::types::{RegionKind, TyKind};
@@ -526,8 +526,7 @@ mod tests {
         let end = || stmt(StatementKind::StorageDead(Local(2)));
         let mut mir = body(DefId(0), BodyKind::Fn, tcx.tys.unit, &[ty], &[ty; 6], vec![
             block(vec![start(), set(2, 1), set(5, 2), set(5, 2), set(2, 2), set(5, 2), end(),
-                set(3, 1), set(5, 4), set(4, 1), set(6, 6)], TerminatorKind::SwitchInt {
-                    discr: int(tcx.tys.u8_, 0), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(0)], otherwise: BasicBlock(1) } }),
+                set(3, 1), set(5, 4), set(4, 1), set(6, 6)], switch_to(int(tcx.tys.u8_, 0), vec![0], vec![BasicBlock(0)], BasicBlock(1))),
             block(vec![start(), set(2, 1), set(5, 2), end(), set(5, 3)], TerminatorKind::Return),
         ]);
         let map = LocationMap::new(&mir);

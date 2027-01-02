@@ -16,7 +16,7 @@
 //! Not built (`BuildError`): async fn (the region tree has one body for the wrapper and the coroutine,
 //! so the wrapper has no scopes of its own) and async closures, `yield` (typeck rejects it), `box`, asm. They match what the BIR checker leaves unchecked.
 use super::{
-    Arm, ArmId, Block, BlockId, BlockSafety, ClosureExpr, ClosureExprKind, Expr, ExprId, ExprKind, LocalVarId, Param, ParamId, Pat, PatKind, Stmt, StmtId, StmtKind,
+    Arm, ArmId, Block, BlockId, BlockSafety, CallExpr, ClosureExpr, ClosureExprKind, Expr, ExprId, ExprKind, IfExpr, LocalVarId, Param, ParamId, GenericArgs, OptPatId, OptScope, Pat, PatId, PatKind, Stmt, StmtId, StmtKind,
     Thir, ThirBody, BodyTy, CoroutineThir,
 };
 use crate::ast;
@@ -147,23 +147,32 @@ impl<'a> Cx<'a> {
     }
     /// rustc `temp_scope_id`, resolved through the scope tree: the scope the temporaries of `e` die in
     /// (None: static extension).
-    pub(super) fn temp_scope(&self, e: ast::ExprId) -> Option<ScopeId> {
+    pub(super) fn temp_scope(&self, e: ast::ExprId) -> OptScope {
         let e = strip_paren(self.ast(), e);
-        self.scope_of(Node::Expr(e.0), ScopeData::Node)?;
-        self.root.scope_tree.temporary_scope(e)
+        self.scope_of(Node::Expr(e.0), ScopeData::Node).and_then(|_| self.root.scope_tree.temporary_scope(e)).into()
     }
 
     /// The scope `e`'s temporaries die in from edition 2024, when that differs (the lint
     /// `tail_expr_drop_order`).
-    pub(super) fn bid_scope(&self, e: ast::ExprId) -> Option<ScopeId> {
+    pub(super) fn bid_scope(&self, e: ast::ExprId) -> OptScope {
         let e = strip_paren(self.ast(), e);
-        self.scope_of(Node::Expr(e.0), ScopeData::Node)?;
-        self.root.scope_tree.temp_lifetime(e).1
+        self.scope_of(Node::Expr(e.0), ScopeData::Node).and_then(|_| self.root.scope_tree.temp_lifetime(e).1).into()
     }
 
     // ---- arena
     pub(super) fn push(&mut self, expr: Expr) -> ExprId {
         self.thir.alloc_expr(expr)
+    }
+    /// The call `fun(args)`, `fun` of type `ty`.
+    pub(super) fn call_kind(&mut self, ty: TyId, fun: ExprId, args: &[ExprId], from_hir_call: bool, fn_span: Span) -> ExprKind {
+        let args = self.thir.alloc_list(args);
+        self.call_kind_with(ty, fun, args, from_hir_call, fn_span)
+    }
+    pub(super) fn call_kind_with(&mut self, ty: TyId, fun: ExprId, args: ast::List<ExprId>, from_hir_call: bool, fn_span: Span) -> ExprKind {
+        ExprKind::Call { ty, fun, call: self.thir.alloc_call(CallExpr { args, from_hir_call, fn_span }) }
+    }
+    pub(super) fn if_kind(&mut self, if_then_scope: ScopeId, cond: ExprId, then: ExprId, else_opt: Option<ExprId>) -> ExprKind {
+        ExprKind::If(self.thir.alloc_if(IfExpr { if_then_scope, cond, then, else_opt }))
     }
     /// An expression of `e`'s temporary scope and span.
     pub(super) fn mk(&self, e: ast::ExprId, kind: ExprKind, ty: TyId) -> Expr {
@@ -176,14 +185,14 @@ impl<'a> Cx<'a> {
     // ---- generic arguments
     /// The full argument list of `def` from typeck's compact list (types and consts), with erased
     /// region slots.
-    pub(super) fn full_args(&self, def: DefId, compact: &[TyId], span: Span) -> BuildResult<Vec<GenericArg>> {
+    pub(super) fn full_args(&self, def: DefId, compact: &[TyId], span: Span) -> BuildResult<GenericArgs> {
         let (tcx, prog) = (self.tcx(), self.prog());
         let indices = tcx.generic_indices_of(prog, def);
         if compact.len() != indices.types_consts.len() {
             return self.unresolved(span, "generic argument count");
         }
         let regions = tcx.tys.intern_region_args(&vec![RegionId::ERASED; indices.lifetimes.len()]);
-        Ok(tcx.complete_args(prog, def, compact, regions))
+        Ok(tcx.tys.mk_list(&tcx.complete_args(prog, def, compact, regions)))
     }
     /// A `FnDef` type with erased region slots.
     pub(super) fn fn_def_ty(&self, def: DefId, args: &[TyId]) -> TyId {
@@ -193,10 +202,10 @@ impl<'a> Cx<'a> {
         tcx.tys.intern(TyKind::FnDef(def, tcx.tys.mk_list(args), regions))
     }
     /// The full arguments of an ADT type.
-    pub(super) fn adt_args(&self, ty: TyId, span: Span) -> BuildResult<(DefId, Vec<GenericArg>)> {
+    pub(super) fn adt_args(&self, ty: TyId, span: Span) -> BuildResult<(DefId, GenericArgs)> {
         let tcx = self.tcx();
         let TyKind::Adt(def, args, regions) = *tcx.tys.kind(ty) else { return self.unresolved(span, "ADT type") };
-        Ok((def, tcx.complete_args(self.prog(), def, tcx.tys.list(args), regions)))
+        Ok((def, tcx.tys.mk_list(&tcx.complete_args(self.prog(), def, tcx.tys.list(args), regions))))
     }
 
     // ---- synthetic locals
@@ -212,13 +221,12 @@ impl<'a> Cx<'a> {
         Pat {
             ty,
             span,
-            extra: None,
             kind: PatKind::Binding {
                 name,
                 mode: BindingMode(ByRef::No, if mutable { Mutability::Mut } else { Mutability::Not }),
                 var,
                 ty,
-                subpattern: None,
+                subpattern: OptPatId::NONE,
                 is_primary: true,
                 is_shorthand: false,
             },
@@ -271,7 +279,7 @@ impl<'a> Cx<'a> {
             }
         };
         let mut coroutine = None;
-        let mut prologue: Vec<(Pat, LocalVarId)> = Vec::new();
+        let mut prologue: Vec<(PatId, LocalVarId)> = Vec::new();
         let (params, expr, body_ty, body_span, ret_span, scopes) = match self.owner.kind {
             OwnerKind::Function => {
                 let ast::ItemKind::Fn(sig, _, _) = item.kind else { return self.unresolved(span, "function item") };
@@ -287,7 +295,7 @@ impl<'a> Cx<'a> {
                     let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::AsyncReturn(def.item)) else { return self.unresolved(item_span, "async fn return type") };
                     let Some(&coroutine_ty) = tb.hidden_types.get(&opaque) else { return self.unresolved(item_span, "async fn coroutine type") };
                     let body_span = self.span(b.lo, b.hi);
-                    let root = self.closure_aggregate_at(crate::tcx::ASYNC_FN_BODY | body.0, None, body_span, coroutine_ty, Some(crate::mir::Movability::Static))?;
+                    let root = self.closure_aggregate_at(crate::tcx::ASYNC_FN_BODY | body.0, OptScope::NONE, body_span, coroutine_ty, Some(crate::mir::Movability::Static))?;
                     let expr = self.push(root);
                                 let ret_span = self.span(b.lo, b.lo);
                     let output = self.declared_output(self.owner.owner).unwrap_or(tb.ret);
@@ -296,7 +304,7 @@ impl<'a> Cx<'a> {
                 let b = ast.block(body);
                 let params = self.fn_params(sig, item.lo)?;
                 let block = self.mirror_block(body)?;
-                let root = Expr { kind: ExprKind::Block { block }, ty: tb.ret, temp_scope: None, bid: None, span: self.span(b.lo, b.hi) };
+                let root = Expr { kind: ExprKind::Block { block }, ty: tb.ret, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: self.span(b.lo, b.hi) };
                 let scopes = fn_scopes(&self, Node::Block(body.0), item_span)?;
                 let rust_call = false;
                 // the return place has the signature's declared output (an `impl Trait` stays the opaque type, which
@@ -329,7 +337,7 @@ impl<'a> Cx<'a> {
                 let Some(&ty) = tb.inline_const_types.get(&e.0) else { return self.unresolved(self.espan(e), "inline const type") };
                 let block = self.mirror_block(b)?;
                 let blk = ast.block(b);
-                let root = Expr { kind: ExprKind::Block { block }, ty, temp_scope: None, bid: None, span: self.span(blk.lo, blk.hi) };
+                let root = Expr { kind: ExprKind::Block { block }, ty, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: self.span(blk.lo, blk.hi) };
                 (Vec::new(), self.push(root), BodyTy::Const(ty), self.espan(e), self.espan(e), None)
             }
             OwnerKind::Closure(ce) if ce.0 & crate::tcx::ASYNC_FN_BODY != 0 => {
@@ -356,9 +364,10 @@ impl<'a> Cx<'a> {
                 let task_context = self.synthetic_binding(scopes.expect("scopes").1);
                 self.task_context = Some(task_context);
                 let pat = self.binding_pat(task_context, "_task_context", resume_ty, true, item_span);
-                let resume = self.thir.alloc_param(Param { pat: Some(Box::new(pat)), ty: resume_ty, ty_span: None, self_kind: None, node: None });
+                let pat = self.thir.alloc_pat(pat);
+                let resume = self.thir.alloc_param(Param { pat: Some(pat), ty: resume_ty, ty_span: None, self_kind: None, node: None });
                 let block = self.mirror_block(b)?;
-                let root = Expr { kind: ExprKind::Block { block }, ty: output, temp_scope: None, bid: None, span: body_span };
+                let root = Expr { kind: ExprKind::Block { block }, ty: output, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: body_span };
                 let kind = crate::mir::CoroutineKind::Desugared(crate::mir::CoroutineDesugaring::Async, crate::mir::CoroutineSource::Fn);
                 coroutine = Some(CoroutineThir { kind, yield_ty: tcx.tys.unit, resume_ty });
                 (vec![env, resume], self.push(root), BodyTy::Fn { output, rust_call: false }, item_span, self.span(blk.lo, blk.lo), scopes)
@@ -376,10 +385,11 @@ impl<'a> Cx<'a> {
                     let task_context = self.synthetic_binding(scopes.expect("scopes").1);
                     self.task_context = Some(task_context);
                     let pat = self.binding_pat(task_context, "_task_context", resume_ty, true, ce_span);
-                    let resume = self.thir.alloc_param(Param { pat: Some(Box::new(pat)), ty: resume_ty, ty_span: None, self_kind: None, node: None });
+                    let pat = self.thir.alloc_pat(pat);
+                    let resume = self.thir.alloc_param(Param { pat: Some(pat), ty: resume_ty, ty_span: None, self_kind: None, node: None });
                     let block = self.mirror_block(b)?;
                     let blk = ast.block(b);
-                    let root = Expr { kind: ExprKind::Block { block }, ty: output, temp_scope: None, bid: None, span: self.span(blk.lo, blk.hi) };
+                    let root = Expr { kind: ExprKind::Block { block }, ty: output, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: self.span(blk.lo, blk.hi) };
                     let kind = crate::mir::CoroutineKind::Desugared(crate::mir::CoroutineDesugaring::Async, crate::mir::CoroutineSource::Block);
                     coroutine = Some(CoroutineThir { kind, yield_ty: tcx.tys.unit, resume_ty });
                     (vec![env, resume], self.push(root), BodyTy::Fn { output, rust_call: false }, ce_span, self.span(blk.lo, blk.lo), scopes)
@@ -394,8 +404,8 @@ impl<'a> Cx<'a> {
                 for (i, p) in ast.list(row.params).iter().enumerate() {
                     self.pat_hint = ce_span.lo;
                     let pat = self.lower_pattern(p.pat)?;
-                    let ty = inputs.get(i).copied().unwrap_or(pat.ty);
-                    params.push(self.thir.alloc_param(Param { pat: Some(Box::new(pat)), ty, ty_span: None, self_kind: None, node: Some(p.pat.0) }));
+                    let ty = inputs.get(i).copied().unwrap_or(self.thir[pat].ty);
+                    params.push(self.thir.alloc_param(Param { pat: Some(pat), ty, ty_span: None, self_kind: None, node: Some(p.pat.0) }));
                 }
                 let expr = self.mirror_expr(row.body)?;
                 let scopes = fn_scopes(&self, Node::Expr(row.body.0), ce_span)?;
@@ -463,7 +473,8 @@ impl<'a> Cx<'a> {
                 ast::SelfParam::Typed(..) => None,
             };
             let ty = pat.ty;
-            out.push(self.thir.alloc_param(Param { pat: Some(Box::new(pat)), ty, ty_span: None, self_kind, node: None }));
+            let pat = self.thir.alloc_pat(pat);
+            out.push(self.thir.alloc_param(Param { pat: Some(pat), ty, ty_span: None, self_kind, node: None }));
             next_param = 1;
         }
         let _ = next_param;
@@ -474,12 +485,13 @@ impl<'a> Cx<'a> {
                 Some(&whole) => {
                     let local = &tb.locals[whole as usize];
                     let span = self.span(0, 0);
-                    self.binding_pat(LocalVarId(whole), "_", local.ty, true, span)
+                    let pat = self.binding_pat(LocalVarId(whole), "_", local.ty, true, span);
+                    self.thir.alloc_pat(pat)
                 }
                 None => self.lower_pattern(p.pat)?,
             };
-            let ty = pat.ty;
-            out.push(self.thir.alloc_param(Param { pat: Some(Box::new(pat)), ty, ty_span: None, self_kind: None, node: Some(p.pat.0) }));
+            let ty = self.thir[pat].ty;
+            out.push(self.thir.alloc_param(Param { pat: Some(pat), ty, ty_span: None, self_kind: None, node: Some(p.pat.0) }));
         }
         Ok(out)
     }
@@ -497,7 +509,7 @@ impl<'a> Cx<'a> {
 
     /// The closure id and aggregate arguments of a closure expression's type: the parent's identity
     /// arguments (types, consts, then region slots) followed by `[kind, sig, tupled upvars]`.
-    pub(super) fn closure_parts(&self, ty: TyId, span: Span) -> BuildResult<(crate::mir::ClosureId, Vec<GenericArg>, ClosureExprKind, TyId)> {
+    pub(super) fn closure_parts(&self, ty: TyId, span: Span) -> BuildResult<(crate::mir::ClosureId, GenericArgs, ClosureExprKind, TyId)> {
         let tcx = self.tcx();
         let TyKind::Closure(file, ce, args) = *tcx.tys.kind(ty) else { return self.unresolved(span, "closure type") };
         let TyKind::FnDef(owner, parent, regions) = *tcx.tys.kind(args.parent_args) else { return self.unresolved(span, "closure parent arguments") };
@@ -508,7 +520,7 @@ impl<'a> Cx<'a> {
         out.push(GenericArg::Type(args.closure_sig_as_fn_ptr_ty));
         out.push(GenericArg::Type(args.tupled_upvars_ty));
         let kind = if tcx.is_coroutine(ty) { ClosureExprKind::Coroutine } else { ClosureExprKind::Closure };
-        Ok((crate::mir::ClosureId { file, expr: ce }, out, kind, args.tupled_upvars_ty))
+        Ok((crate::mir::ClosureId { file, expr: ce }, tcx.tys.mk_list(&out), kind, args.tupled_upvars_ty))
     }
 }
 

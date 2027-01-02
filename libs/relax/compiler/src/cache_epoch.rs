@@ -21,32 +21,47 @@ pub use relax_backend::rir::{IrFeature, IrFeatureMask};
 
 pub const STORE_FORMAT_VERSION: u32 = 3;
 pub const RUNTIME_ABI_EPOCH: u32 = 1;
-pub const CORRECTNESS_EPOCH_COMMON: u32 = 6;
+pub const CORRECTNESS_EPOCH_COMMON: u32 = 12;
 pub const CORRECTNESS_EPOCH_X86_64: u32 = 2;
 pub const CORRECTNESS_EPOCH_AARCH64: u32 = 1;
-pub const OPT_EPOCH_COMMON: u32 = 5;
-pub const OPT_EPOCH_X86_64: u32 = 1;
-pub const OPT_EPOCH_AARCH64: u32 = 3;
+pub const OPT_EPOCH_COMMON: u32 = 33;
+pub const OPT_EPOCH_X86_64: u32 = 4;
+pub const OPT_EPOCH_AARCH64: u32 = 5;
 pub const FRONT_LAYOUT_EPOCH: u32 = 2;
 /// The global function pool's (v2) producer contract: the immutable dispatch its bodies are built
 /// for, the checked code publication its receivers run them after, and the pool wire schemas.
 /// Every v2 family key and app seal names it (codegen_id::pool_abi).
-pub const POOL_ABI_EPOCH: u32 = 9;
+pub const POOL_ABI_EPOCH: u32 = 18;
 /// The MakepadOS kernel PAL a v2 producer and receiver for MakepadOS are built against (os/abi
 /// KERNEL_PAL_VERSION; v20 added checked code publication and the pool's Store protocol, v21
 /// the digest of the resident image, v22 vm_mincore page-residency queries, v23 streamed pool file
-/// staging, v24 the network card's link speed, v25 source-patch answers with text).
-pub const MAKEPADOS_PAL_VERSION: u32 = 25;
+/// staging, v24 the network card's link speed, v25 source-patch answers with text,
+/// v26 platform interrupts, lent pool slots, the clock page and Hard-RT channels).
+pub const MAKEPADOS_PAL_VERSION: u32 = 27;
 
 /// Indexed by IrFeature. Keep these out of the global codegen identity. A
 /// producer and consumer compare only the bits actually used by each body.
-pub const FEATURE_EPOCHS_COMMON: [u16; 64] = [1; 64];
+pub const FEATURE_EPOCHS_COMMON: [u16; 64] = {
+    let mut epochs = [1; 64];
+    // indexed vector and atomic accesses count as reads and writes of the stack slots they reach
+    epochs[IrFeature::SimdV128 as usize] = 2;
+    epochs[IrFeature::SimdV256 as usize] = 2;
+    epochs[IrFeature::SimdAvx512 as usize] = 2;
+    epochs[IrFeature::Atomics as usize] = 2;
+    epochs[IrFeature::AllocatorShim as usize] = 2;
+    epochs
+};
 pub const FEATURE_EPOCHS_X86_64: [u16; 64] = {
     let mut epochs = [1; 64];
     epochs[IrFeature::SimdV256 as usize] = 2;
     epochs
 };
-pub const FEATURE_EPOCHS_AARCH64: [u16; 64] = [1; 64];
+pub const FEATURE_EPOCHS_AARCH64: [u16; 64] = {
+    let mut epochs = [1; 64];
+    epochs[IrFeature::IntArith as usize] = 2;
+    epochs[IrFeature::SimdV128 as usize] = 2;
+    epochs
+};
 
 pub fn feature_epoch_digest(used_mask: IrFeatureMask, arch: &str) -> u64 {
     let target = match arch {
@@ -150,4 +165,125 @@ mod codegen_id_tests;
 // 2026-12-22  POOL_ABI_EPOCH 8 -> 9: function records no longer repeat the name and reload edges their page
 //             and certificate hold, and an image page (schema 4) can name a record stored for another
 //             function that matches in everything but its identity digests.
+// 2026-12-22  POOL_ABI_EPOCH 9 -> 10: function records hold no source rows or inlined calls. A pack (schema 2)
+//             keeps its functions' line tables in a LINES section, outside every object's identity.
+// 2026-12-22  POOL_ABI_EPOCH 10 -> 11: a release image keys its functions by the build domain and their crates,
+//             as a desktop pool does, and lists the crate scopes its certificates hold in. Imports are named
+//             under the pool ABI, and an optional one is an input of the crate that declares it.
 // 2026-12-22  OPT_EPOCH_COMMON 4 -> 5 for deep inlining in precompiled O3 bodies.
+// 2026-12-22  CORRECTNESS_EPOCH_COMMON 6 -> 7: a call from unverified code sees a pointer in an array nested
+//             four or more types deep and calls the callee's twin. Stored unverified code may hold the
+//             direct call. POOL_ABI_EPOCH unchanged: no wire schema changed.
+// 2026-12-23  POOL_ABI_EPOCH 11 -> 12: a function's certificate names each const folded into its body, also
+//             those its values were computed from. A live edit of a const could not find an older record.
+// 2026-12-23  OPT_EPOCH_COMMON 5 -> 6: a precompiled O3 body without a loop runs the full pass list unless it
+//             is tiny, and slot copies are joined in large bodies too.
+// 2026-12-23  FEATURE_EPOCHS_COMMON[AllocatorShim] 1 -> 2: a program on the default allocator calls the host
+//             allocator from the body that allocates, and no longer through the slot of core's shim.
+// 2026-12-23  OPT_EPOCH_X86_64 1 -> 2: x86-64 makes a frame late (x64/late.rs), compares with 0 read the flags of
+//             the op that made the value, and a switch indexes its table with the value's own register.
+// 2026-12-23  OPT_EPOCH_AARCH64 3 -> 4 for threaded test edges and rounding converts.
+// 2026-12-24  POOL_ABI_EPOCH 12 -> 13: a coroutine's dictionary row holds the size, alignment, shape and type
+//             digest of its frame, so a front built from sources lays it out as the running code does.
+// 2026-12-25  MAKEPADOS_PAL_VERSION 25 -> 26: eight entries for platform interrupts, lent pool slots, the
+//             shared clock page and Hard-RT channels end the kernel's table (-ENODEV until a kernel has them).
+//             A pool built against PAL 25 is refused: ship pools built with 26 beside the kernel.
+//             POOL_ABI_EPOCH unchanged: no wire schema changed.
+// 2026-12-27  OPT_EPOCH_COMMON 6 -> 7: merge_lagging_counters removes dual lagging induction counters after
+//             loop rotation and unswitch_loops budgets by added instructions across all branches on the condition.
+// 2026-12-27  OPT_EPOCH_COMMON 7 -> 8: backend tail::self_loops (wired in tier1_optimize_body_with), ARM64 late
+//             frames with caller-saved stand-ins, cold shared epilogues, trap-free noreturn calls, and ARM64 peepholes.
+// 2026-12-27  OPT_EPOCH_COMMON 8 -> 9: room for the calls of small bodies, zipped byte loops as vectors,
+//             range lengths of loop indices, merged store constants beside their stores.
+// 2026-12-27  OPT_EPOCH_COMMON 9 -> 10: precompiled O3 straight-line copy and repeated drop-glue limits in opt.rs.
+// 2026-12-27  OPT_EPOCH_COMMON 10 -> 11: ranges.rs chained order search, counting-down loop intervals, and needless
+//             mask/sign-extension narrowing.
+// 2026-12-27  OPT_EPOCH_COMMON 11 -> 12: compact cold fast_emit (copy coalescing, single-pred reg carry,
+//             leaf caller-saved regs, compare fusion, tail jumps, 16-byte micro-SROA, shorter frames).
+// 2026-12-27  OPT_EPOCH_COMMON 12 -> 13: x64 scaled LEA / memory ALU / compact imul-test / literal fstore,
+//             ARM64 UBFX / sign-bit branch / scalar pair scheduling, and join-branch elision.
+// 2026-12-28  OPT_EPOCH_COMMON 13 -> 14: switch.rs packed register LUTs, two-word ASCII bitmasks, and late
+//             integer if-conversion.
+// 2026-12-28  OPT_EPOCH_COMMON 14 -> 15: regalloc.rs coalesced ABI hints, scalar FP ABI hints, repeat-copy
+//             coalescing, call-crossing spill cost, direct imm/pool remat, and O(log n) spill-slot reuse.
+// 2026-12-28  POOL_ABI_EPOCH 13 -> 14: FastPages store section 15 certificates as a compact ProofColumn
+//             (RLXFAST4 -> RLXFAST5), and precompile packs share identical baseline O3 records per batch.
+// 2026-12-28  OPT_EPOCH_COMMON 15 -> 16: vectorize.rs constant/shift u8 & u64 loops, ARM64 paired byte
+//             vectors, and loops.rs constant/f32 field store merging.
+// 2026-12-28  OPT_EPOCH_COMMON 16 -> 17: passes.rs cross-block/V128 load forwarding, opt.rs repeated-decision
+//             threading, early empty-loop exits, load-chain sinking, and loop #[inline(always)] step allowance.
+// 2026-12-28  OPT_EPOCH_COMMON 17 -> 18: switch.rs hot-arm retention and folded-range ordering, ARM64 CCMP
+//             equality pairing and CSET flag reuse, x64 BMI2 memory shifts and proven u32 high-word compares.
+// 2026-12-28  OPT_EPOCH_COMMON 18 -> 19: switch.rs Planner::lead keeps a majority leading range/folded-range
+//             test ahead of two-word bitmasks and trees.
+// 2026-12-28  OPT_EPOCH_COMMON 19 -> 20: regalloc.rs CallHomes weighs actual reload-before-read sites and
+//             path frequencies instead of summing mutually-exclusive branch call weights.
+// 2026-12-28  CORRECTNESS_EPOCH_COMMON 7 -> 8: passes.rs forward_loads intersects Func::nonnull and Func::ranged
+//             marks when forwarding loads into unmarked raw loads (fixes nonnull_pointers O3 miscompile).
+// 2026-12-28  OPT_EPOCH_COMMON 20 -> 21: relax std in-place Vec/VecDeque/slice fills, word-at-a-time ASCII
+//             UTF-8/is_ascii scans, and o3_baseline.rs whole-call-tree inlining room (TREE_ROOM = 2500).
+// 2026-12-28  OPT_EPOCH_COMMON 21 -> 22: vectorize.rs integer/compare/fixed-block reductions and entry load
+//             hoisting, loops.rs cold-call header load sharing and ARM64 shared record field bases.
+// 2026-12-28  OPT_EPOCH_X86_64 2 -> 3: x64.rs out-of-line aligned jump tables (-jtpool), RIP-relative 64-bit
+//             literal pools (-ipool), BMI1 BEXTR bitfield extraction (-bextr), MOVABS far thunk heads (-thunkimm),
+//             and skipping loop-head padding on call-heavy headers (-callpad).
+// 2026-12-28  OPT_EPOCH_COMMON 22 -> 23: opt.rs late drop-flag branch folding, post-call private slot load
+//             sinking, and packed word-pair splitting.
+// 2026-12-29  POOL_ABI_EPOCH 14 -> 15: remove superopt and +guard mid-frame hot-swap wire tags,
+//             InlineCopy wait context, and MKPPOOL3 patch-offset edges (v3::EPOCH 1 -> 2).
+// 2026-12-29  CORRECTNESS_EPOCH_COMMON 8 -> 9: a panicking drop unwinds through its own frame's cleanup, and
+//             std destructors that call user code (BufWriter, Splice, PeekMut, Waker, io::Error, an
+//             allocator other than Global) may unwind.
+//             OPT_EPOCH_COMMON 23 -> 24: nounwind.rs proves whole call chains and cycles.
+// 2026-12-29  OPT_EPOCH_COMMON 24 -> 25: ahead-of-time bodies copy only call-sized callees outside their loops,
+//             but for functions marked #[relax(hot)] / O2 / O3 or promoted by a live run (aot_class.rs).
+// 2026-12-29  POOL_ABI_EPOCH 15 -> 16: TierRank::O3Full (stored as 5) and v3 Tier::O3Full record which
+//             baseline O3 bodies were built in full (v3::EPOCH 2 -> 3); a fast page offers
+//             PoolFeatureFlags::SETTLED where its O1 bodies are the precompile's cold decisions.
+// 2026-12-29  OPT_EPOCH_COMMON 25 -> 26: a bounded body its inlining round left alone is not optimized again, and
+//             calls outside loops take no callee over 7 times their size limit as lowered.
+// 2026-12-31  OPT_EPOCH_AARCH64 4 -> 5: arm64.rs copies merged into their definition, narrow logical immediates
+//             and right shifts of extended values.
+//             OPT_EPOCH_AARCH64 4 -> 5, OPT_EPOCH_X86_64 3 -> 4: ahead-of-time bodies pair a sin and a cos of one
+//             value into the combined libm call, as a run's own do (code_mem.rs note_sincos).
+// 2026-12-31  FEATURE_EPOCHS_AARCH64[IntArith] 1 -> 2: fix arm64 selects that read a compare's flags under the
+//             condition as written, not as emitted (x <= 8191 compares with 8192), and a branch that took the
+//             overflow of an add or sub which had overwritten its own operand.
+// 2026-12-31  CORRECTNESS_EPOCH_COMMON 9 -> 10: a Rust-ABI result of at most two words that lives in memory (an
+//             enum with a payload) returns in registers (lower/ret.rs), and extern "C" trait methods called
+//             through a trait object or a reify shim follow their C signature: bodies of either side do not mix.
+// 2026-12-31  CORRECTNESS_EPOCH_COMMON 10 -> 11: loads that become one (local_cse, forward_loads) keep a value
+//             range (Func::ranged) only where both promised it, for every width.
+//             OPT_EPOCH_COMMON 26 -> 27: if_convert makes a branch around one cheap integer operation a select.
+// 2026-12-31  OPT_EPOCH_COMMON 27 -> 28: version loops with fixed-array bounds, multi-slice loops and loops
+//             whose index is copied in the header.
+// 2026-12-31  OPT_EPOCH_COMMON 28 -> 29: a precompiled loop takes in the one #[inline] dispatch body it calls,
+//             and longer explicit #[inline] bodies are offered to the inliner.
+// 2026-12-31  CORRECTNESS_EPOCH_COMMON 11 -> 12: a panic in a closure capture's drop, or in what a struct update
+//             leaves of its base, still drops the rest; the base's leftovers drop at the end of the statement;
+//             a value moved out of a Box in a temporary drops once, and a packed capture drops aligned.
+// 2026-12-31  FEATURE_EPOCHS_AARCH64[SimdV128] 1 -> 2: fix arm64 vector builds (lane insert, select, fused
+//             multiply-add) that overwrote an operand held in a spill window ending at the instruction.
+// 2027-01-01  POOL_ABI_EPOCH 16 -> 17: a coroutine's state digest (CoroFrame.shape) names every slot, value and drop
+//             flag it saves by its place in the source and its type. An older digest matches no lowering, so each live
+//             edit of a pooled coroutine would ask for a restart. Certificates also name consts read through
+//             statics, promoted values and coroutines, which an older record leaves out.
+// 2027-01-01  POOL_ABI_EPOCH 17 -> 18: a body's proof names every vtable the body makes (ReadKind::VtableMaker),
+//             one it reaches only through a promoted constant too. Resume and adoption drop a vtable's own list
+//             of makers and rely on those proofs, so a pool whose proofs leave such makers out is not reused.
+// 2027-01-01  FEATURE_EPOCHS_COMMON[SimdV128, SimdV256, SimdAvx512, Atomics] 1 -> 2: slot forwarding sees indexed
+//             vector, gather, table and atomic accesses (opt.rs forward_slot_dests, promote_dyn_read_slots). Before,
+//             a copied slot could keep a value from before such a write.
+// 2027-01-01  OPT_EPOCH_COMMON 29 -> 30: pool bodies of more than 1,200 values that have a loop split the live
+//             ranges their loops spill, as smaller bodies do; bodies of any size split a value only where its loop's
+//             references outweigh the copies, and keep the split only when it costs less. Old code stays correct.
+// 2027-01-01  MAKEPADOS_PAL_VERSION 26 -> 27: FaultContext ends with ARM64's link register. The table is that of 26;
+//             a kernel and an image of different versions refuse each other as ever. POOL_ABI_EPOCH unchanged.
+// 2027-01-01  OPT_EPOCH_COMMON 30 -> 31: a bounded ahead-of-time body is optimized once, behind its copies, and a
+//             large one grows by at most half of itself and skips the whole-graph passes. Old code stays correct.
+// 2027-01-02  OPT_EPOCH_COMMON 31 -> 32: explicit #[relax(hot)]/O3 bodies keep unbounded inlining while unmarked
+//             cold/streaming bodies use bounded tiny inlining (18/32/140), six-field SROA, leaf-loop FP pinning,
+//             destination forwarding and x64 rep movsb copy compaction. Old code stays ABI-compatible and correct.
+// 2027-01-02  OPT_EPOCH_COMMON 32 -> 33: streamed bodies inline forced wrappers with cleanup edges, forward large
+//             aggregate results, sink checked-branch FP fallbacks, and retain FP registers / share cells in FastEmit;
+//             x64 shortens proven unsigned range checks after narrow loads (canonical on bare metal). Old code stays correct.

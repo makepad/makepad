@@ -18,9 +18,7 @@ pub(super) unsafe fn reset_statics() { relax_session::reset_static(&TABLES, Mute
 type UnitGuards = (RwLockWriteGuard<'static, CodeTables>, MutexGuard<'static, Vec<Site>>);
 struct Guards {
     // Fields drop in this order. Unit guards drop in reverse registration order.
-    globals: (MutexGuard<'static, Option<std::collections::HashSet<(usize, u32)>>>,
-        MutexGuard<'static, Vec<u32>>, MutexGuard<'static, Vec<(Arc<FrontShared>, AheadWork, u64)>>,
-        MutexGuard<'static, queue::Queue>),
+    globals: (relax_types::tcx::ForkGuard, MutexGuard<'static, Vec<u32>>, MutexGuard<'static, queue::Queue>),
     units: Vec<UnitGuards>,
     registry: MutexGuard<'static, Vec<Tables>>,
 }
@@ -37,10 +35,9 @@ pub(super) fn prepare() {
         units.push((code, sites));
     }
     let q = queue::queue().lock().unwrap_or_else(|e| e.into_inner());
-    let ahead = queue::AHEAD_INBOX.lock().unwrap_or_else(|e| e.into_inner());
     let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = O2_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    HELD.with(|h| h.set(Some(Guards { globals: (seen, active, ahead, q), units, registry })));
+    let bound_vars = relax_types::tcx::lock_for_fork();
+    HELD.with(|h| h.set(Some(Guards { globals: (bound_vars, active, q), units, registry })));
     crate::vfs::fork_prepare();
 }
 

@@ -1,6 +1,6 @@
 # Contributing to Relax
 
-Relax is a developer JIT for Rust code from the Makepad project: it parses, type-checks and compiles Rust from source at run time.
+Relax is an AOT-first Rust compiler with shared per-function AOT caches from the Makepad project: it parses, type-checks and compiles Rust from source ahead of time (`precompile`, `run --ahead`) with live hot-patching / JIT alongside it.
 The crates are in libs/relax (front end, types, codegen, backend, compiler) and the command-line
 runner, `relax`, is in tools/run/runner. Open gaps with repros: KNOWN_GAPS.md.
 

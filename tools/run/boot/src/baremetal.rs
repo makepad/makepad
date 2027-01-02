@@ -81,11 +81,11 @@ impl BootStage {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ProbeCache => "Checking JIT cache",
+            Self::ProbeCache => "Checking Relax cache",
             Self::MountSource => "Mounting source tree",
             Self::ResolveGraph => "Resolving crate graph",
             Self::ParseFront => "Parsing Rust sources",
-            Self::CompileCrates => "JIT compiling crates",
+            Self::CompileCrates => "Relax compiling crates",
             Self::PrelinkCode => "Prelinking native code",
             Self::LaunchApp => "Launching application",
             Self::AppFirstFrame => "Ready",

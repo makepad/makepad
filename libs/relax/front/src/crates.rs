@@ -663,6 +663,16 @@ pub fn note_late_input_in(env: Option<&CrateEnv>, krate: &str, kind: u8, name: &
     }
 }
 
+/// The late input that says a crate observed `OUT_DIR`'s value, not only the files under it: its
+/// code can hold the path. No variable has this name, so the read always finds none.
+pub const OUT_DIR_VALUE: &str = "OUT_DIR=";
+
+/// Notes that code of the crate can hold the path of its `OUT_DIR` (OUT_DIR_VALUE). `flags`:
+/// the read's position bits (Parser::late_flags).
+pub fn note_out_dir_value(env: Option<&CrateEnv>, krate: &str, flags: u8) {
+    note_late_input_in(env, krate, crate::sip::LATE_ENV | flags, OUT_DIR_VALUE, None);
+}
+
 /// The process environment before the target program's runtime overrides.
 pub fn process_env_before(key: &str) -> Option<String> {
     match program_env_before(key) {
@@ -762,6 +772,8 @@ impl CrateEnv {
 
     /// The node's identity: its name, version, origin, root, edition, kind and side, features,
     /// cfg set, environment and its (alias, dependency node) edges, never its position in a graph.
+    /// `OUT_DIR` counts by its anchored path, so two run dirs give one node: whoever keeps code
+    /// across run dirs also compares the reads of its value (late inputs) or `digest`.
     pub fn node(&self) -> u128 { self.node }
     /// The crate's name as Relax knows it.
     pub fn name(&self) -> &str { &self.name }
@@ -798,14 +810,17 @@ impl CrateEnv {
         let mut vars: Vec<(Box<str>, Box<str>)> = n.env.iter().chain(config).filter(|(k, _)| seen.insert(k.as_str()))
             .map(|(k, v)| (k.as_str().into(), v.as_str().into())).collect();
         vars.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut h = crate::sip::Sip128::new();
-        h.str("relax-crate-env-v1");
-        h.u64(vars.len() as u64);
-        for (k, v) in &vars {
-            h.str(k);
-            h.str(v);
-        }
-        let env = h.finish128();
+        let digest = |portable: bool| {
+            let mut h = crate::sip::Sip128::new();
+            h.str("relax-crate-env-v1");
+            h.u64(vars.len() as u64);
+            for (k, v) in &vars {
+                h.str(k);
+                if portable && &**k == "OUT_DIR" { h.str(&crate::dirs::anchored(v)); } else { h.str(v); }
+            }
+            h.finish128()
+        };
+        let env = digest(false);
         let set = |h: &mut crate::sip::Sip128, items: &[String]| {
             let mut v: Vec<&str> = items.iter().map(String::as_str).collect();
             v.sort_unstable();
@@ -823,7 +838,7 @@ impl CrateEnv {
         h.u8(n.proc_macro as u8 | (n.bin as u8) << 1 | (n.harness as u8) << 2 | (n.host as u8) << 3);
         set(&mut h, n.features);
         set(&mut h, n.cfg);
-        h.u128(env);
+        h.u128(digest(true));
         h.u64(edges.len() as u64);
         for (alias, dep) in edges {
             h.str(alias);
@@ -1013,6 +1028,22 @@ mod crate_env_tests {
         assert_eq!(e[4].digest(), e[5].digest(), "equal variables, equal digest");
         // the same node again (another graph, same content): the same identity
         assert_eq!(envs(&twins(), &[]).unwrap()[10].node(), e[10].node());
+    }
+
+    /// One script output in two run dirs is one node, and so is every dependent of it.
+    #[test]
+    fn a_node_counts_out_dir_by_its_place_in_the_run_dir() {
+        let run = crate::dirs::relax_dir().to_string_lossy().into_owned();
+        let graph = |out: &str| envs(&[("gen", "/g/gen/lib.rs", 2021, vec![], kv(&[("OUT_DIR", out)]), vec![]),
+            ("app", "/g/app/lib.rs", 2021, vec![], vec![], vec![(0, "gen".into())])], &[]).unwrap();
+        let here = format!("{run}/build/gen-1/out");
+        let (a, there, other) = (graph(&here), graph("\0run\0build/gen-1/out"), graph(&format!("{run}/build/gen-2/out")));
+        for i in 0..2 {
+            assert_eq!(a[i].node(), there[i].node());
+            assert_ne!(a[i].node(), other[i].node());
+        }
+        assert_ne!(a[0].digest(), there[0].digest(), "the digest keeps the path");
+        assert_eq!(a[0].get("OUT_DIR"), Some(here.as_str()));
     }
 
     #[test]

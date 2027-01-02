@@ -1,7 +1,7 @@
 //! HashMap over the open-addressing RawTable. Same API and semantics as real std's, except
 //! iteration order (per process and map as in real std, but a different hash: see hash/fast.rs).
 
-use super::raw_table::{next_full, ExtractIf as RawExtractIf, RawTable};
+use super::raw_table::{next_full, BucketHasher, ExtractIf as RawExtractIf, RawTable};
 use crate::borrow::Borrow;
 use crate::fmt;
 use crate::hash::{BuildHasher, Hash};
@@ -92,7 +92,19 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         self.hash_builder.hash_one(k)
     }
 
+    /// The table's hasher for growing and shrinking: the hash of a bucket's key.
     #[inline]
+    fn bucket_hasher(hash_builder: &S) -> BucketHasher<'_> {
+        unsafe fn hash_key<K: Hash, V, S: BuildHasher>(hash_builder: *const (), kv: *const u8) -> u64 {
+            // SAFETY: the caller passes this map's hash builder and one of its live elements.
+            unsafe { (*(hash_builder as *const S)).hash_one(&(*(kv as *const (K, V))).0) }
+        }
+        // SAFETY: hash_key reads the state as the S it is, and the table's elements are (K, V).
+        unsafe { BucketHasher::new(hash_builder, hash_key::<K, V, S>) }
+    }
+
+    #[inline]
+    #[relax(hot)]
     fn find<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
@@ -105,26 +117,27 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        let hb = &self.hash_builder;
-        self.table.reserve(additional, &|kv: &(K, V)| hb.hash_one(&kv.0));
+        let hasher = Self::bucket_hasher(&self.hash_builder);
+        self.table.reserve(additional, hasher);
     }
 
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
-        let hb = &self.hash_builder;
-        self.table.try_reserve(additional, &|kv: &(K, V)| hb.hash_one(&kv.0))
+        let hasher = Self::bucket_hasher(&self.hash_builder);
+        self.table.try_reserve(additional, hasher)
     }
 
     pub fn shrink_to_fit(&mut self) {
-        let hb = &self.hash_builder;
-        self.table.shrink_to(0, &|kv: &(K, V)| hb.hash_one(&kv.0));
+        let hasher = Self::bucket_hasher(&self.hash_builder);
+        self.table.shrink_to(0, hasher);
     }
 
     pub fn shrink_to(&mut self, min_capacity: usize) {
-        let hb = &self.hash_builder;
-        self.table.shrink_to(min_capacity, &|kv: &(K, V)| hb.hash_one(&kv.0));
+        let hasher = Self::bucket_hasher(&self.hash_builder);
+        self.table.shrink_to(min_capacity, hasher);
     }
 
     #[inline]
+    #[relax(hot)]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = self.hash_of(&key);
         if let Some(i) = self.table.find(hash, |kv: &(K, V)| kv.0 == key) {
@@ -142,6 +155,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
 
     #[inline]
+    #[relax(hot)]
     pub fn get<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -173,6 +187,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
 
     #[inline]
+    #[relax(hot)]
     pub fn get_mut<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -233,14 +248,15 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
 
     /// Inserts; on an existing key the value is replaced (the key is kept, as in real std).
+    #[relax(hot)]
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
         let hash = self.hash_of(&k);
         if let Some(i) = self.table.find(hash, |kv: &(K, V)| kv.0 == k) {
             let slot = unsafe { &mut self.table.get_mut(i).1 };
             return Some(crate::mem::replace(slot, v));
         }
-        let hb = &self.hash_builder;
-        self.table.insert(hash, (k, v), &|kv: &(K, V)| hb.hash_one(&kv.0));
+        let hasher = Self::bucket_hasher(&self.hash_builder);
+        self.table.insert(hash, (k, v), hasher);
         None
     }
 
@@ -251,6 +267,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         }
     }
 
+    #[relax(hot)]
     pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -323,6 +340,7 @@ impl<K: Eq + Hash, V, S: BuildHasher + Default> FromIterator<(K, V)> for HashMap
 }
 
 impl<K: Eq + Hash, V, S: BuildHasher> Extend<(K, V)> for HashMap<K, V, S> {
+    #[relax(hot)]
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
         let iter = iter.into_iter();
         // as real std: reserve the lower bound, or half of it when not empty
@@ -336,6 +354,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> Extend<(K, V)> for HashMap<K, V, S> {
 }
 
 impl<'a, K: Eq + Hash + Copy, V: Copy, S: BuildHasher> Extend<(&'a K, &'a V)> for HashMap<K, V, S> {
+    #[relax(hot)]
     fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: T) {
         for (k, v) in iter {
             self.insert(*k, *v);

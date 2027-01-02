@@ -90,12 +90,12 @@ impl TypesCodeDbReader for Reader {
     }
     fn generic_provenance(&self, tys: &Types, instance: &Instance) -> Result<Option<Arc<GenericProvenance>>, ReadError> {
         Ok(Some(Arc::new(GenericProvenance {
-            canonical: instance.clone(), target_layout_digest: [8; 32],
+            canonical: *instance, target_layout_digest: [8; 32],
             selections: Arc::from([(goal(tys, DefId(45), tys.u32_), DefId(90))]), normalizations: Arc::from([]),
         })))
     }
     fn dependent_instances(&self, tys: &Types, _: DefId) -> Result<Arc<[Instance]>, ReadError> {
-        Ok([92, 54, 600].map(|id| Instance { def: InstanceKind::Item(DefId(id)), args: vec![GenericArg::Type(tys.u32_)] }).into())
+        Ok([92, 54, 600].map(|id| Instance { def: InstanceKind::Item(DefId(id)), args: tys.mk_list(&[GenericArg::Type(tys.u32_)]) }).into())
     }
 }
 
@@ -214,6 +214,32 @@ fn unloaded_blanket_invalidates_miss_then_hit_and_solver_result() {
     reader.root.store(7, SeqCst);
     assert!(t.relevant_impls(&p, &tr, Positive, None).unwrap().is_empty());
     assert_eq!(reader.calls.load(SeqCst), 4);
+}
+
+/// Every level holds the next one twice. Proved once per path instead of once per type, the auto
+/// trait of the outermost level takes 2^40 goals.
+#[test]
+fn shared_fields_are_proved_once_with_a_metadata_reader() {
+    let mut p = Program::new(&Arc::new(Session::default()));
+    let mut src = String::from("pub auto trait Mark {} pub struct A<T>(T); pub struct B<T>(T); pub struct L0(u32);");
+    for i in 1..=40 { src.push_str(&format!("pub struct L{i}(A<L{0}>, B<L{0}>);", i - 1)); }
+    load(&mut p, "local", &src, &[]);
+    let mut t = Tcx::new();
+    t.collect(&p);
+    let td = named(&p, "Mark");
+    let last = t.tys.intern(TyKind::Adt(named(&p, "L40"), t.tys.mk_list(&[]), RegionArgsId::EMPTY));
+    let tr = goal(&t.tys, td, last);
+    let reader = Arc::new(Reader { added: Some(DefId(900_002)), ..Reader::default() });
+    t.attach_codedb(reader.clone());
+    // A failed read leaves no answer behind.
+    let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+    *reader.fault.lock().unwrap() = Some(ReadError::Cancelled);
+    let cancelled = infcx.try_evaluate_root_goal(&p, Goal { param_env: ParamEnvId::EMPTY, predicate: tr.to_predicate() });
+    assert_eq!(cancelled.unwrap_err(), ReadError::Cancelled);
+    for epoch in [1, 2] {
+        reader.epoch.store(epoch, SeqCst);
+        assert!(holds(&t, &p, tr));
+    }
 }
 
 #[test]

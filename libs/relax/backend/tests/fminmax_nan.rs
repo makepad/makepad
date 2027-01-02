@@ -11,12 +11,11 @@ fn build(op: FOp, w: bool, no_avx: bool) -> Code {
     let cls = if w { Cls::F64 } else { Cls::F32 };
     let mut f = Func::new("fminmax".into(), 0);
     let (a, b, d) = (f.vreg(cls), f.vreg(cls), f.vreg(cls));
-    f.params = vec![a, b];
-    f.rets = vec![cls];
+    f.set_params([a, b]);
+    f.set_rets([cls]);
     f.block();
-    f.blocks[0].insts.push(Inst::FBin(op, w, d, a, b));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks.at_mut(0).push(Inst::FBin(op, w, d, a, b), 0);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     let mut options = relax_session::Options::default();
     options.no_avx = no_avx;
@@ -29,13 +28,12 @@ fn build(op: FOp, w: bool, no_avx: bool) -> Code {
 fn build_const(op: FOp, c: f64, first: bool, no_avx: bool) -> Code {
     let mut f = Func::new("fminmax_k".into(), 0);
     let (x, k, d) = (f.vreg(Cls::F64), f.vreg(Cls::F64), f.vreg(Cls::F64));
-    f.params = vec![x];
-    f.rets = vec![Cls::F64];
+    f.set_params([x]);
+    f.set_rets([Cls::F64]);
     f.block();
-    f.blocks[0].insts.push(Inst::Fconst(k, c.to_bits(), true));
-    f.blocks[0].insts.push(if first { Inst::FBin(op, true, d, k, x) } else { Inst::FBin(op, true, d, x, k) });
-    f.blocks[0].pos = vec![0, 0];
-    f.blocks[0].term = Term::Ret(vec![d]);
+    f.blocks.at_mut(0).push(Inst::Fconst(k, c.to_bits(), true), 0);
+    f.blocks.at_mut(0).push(if first { Inst::FBin(op, true, d, k, x) } else { Inst::FBin(op, true, d, x, k) }, 0);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     let mut options = relax_session::Options::default();
     options.no_avx = no_avx;

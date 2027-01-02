@@ -21,8 +21,8 @@ fn compile(f: &Func) -> Code {
 fn func(m: Mem, w: i32, swap: bool) -> Func {
     let mut f = Func::new("pairs".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
-    f.rets = vec![];
+    f.set_params([ps, pd]);
+    f.set_rets([]);
     f.block();
     let cls = match m {
         Mem::F64 => Cls::F64,
@@ -46,10 +46,9 @@ fn func(m: Mem, w: i32, swap: bool) -> Func {
         Inst::Store(m, pd, 16 + w, d),
     ];
     for i in insts {
-        f.blocks[0].insts.push(i);
-        f.blocks[0].pos.push(0);
+        f.blocks.at_mut(0).push(i, 0);
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }

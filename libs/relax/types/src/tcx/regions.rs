@@ -81,6 +81,11 @@ impl Tcx {
         }
     }
 
+    pub(super) fn lifetime_ident_def(&self, prog: &Program, owner: DefId, module: u32, name: crate::program::Sym) -> Option<DefId> {
+        if self.lifetime_path_is_parameter(prog, owner, name) { return None; }
+        prog.lookup_in_scope(module, name, true)
+    }
+
     /// Declaration path resolution for the lifetime passes. Generic parameters
     /// shadow module items; qualified associated paths resolve through their
     /// written trait, without lowering the self type or asking for a signature.
@@ -94,8 +99,10 @@ impl Tcx {
             return self.trait_assoc(prog, td, name);
         }
         if !path.global() && ast.seg_kind(*first) == SegKind::Ident {
-            let name = prog.syms.get(prog.files[file as usize].seg_text(*first));
-            if name.is_some_and(|name| self.lifetime_path_is_parameter(prog, owner, name)) { return None; }
+            if let Some(name) = prog.syms.get(prog.files[file as usize].seg_text(*first)) {
+                if path.segs.len() == 1 { return self.lifetime_ident_def(prog, owner, module, name); }
+                if self.lifetime_path_is_parameter(prog, owner, name) { return None; }
+            }
         }
         self.resolve_type_path_def(prog, file, module, path)
     }
@@ -110,13 +117,15 @@ impl Tcx {
     }
     fn region_env_of(owner: DefId, table: std::sync::Arc<super::resolve_bound_vars::ResolveBoundVars>) -> RegionEnv {
         let mut env = RegionEnv { owner: Some(owner), enabled: true, next_param: (table.generic_indices.lifetimes.len() + table.generic_indices.types_consts.len()) as u32,
-            table: Some(table.clone()), binder: Some(BinderId::Item), ..Default::default() };
+            binder: Some(BinderId::Item), ..Default::default() };
         for declaration in table.names.inherited.iter().chain(&table.names.declarations) {
             if declaration.binder != BinderId::Item { continue; }
             let region = table.declaration_region(declaration.id);
             if let Some(name) = &declaration.name { env.names.push((name.clone(), region)); }
             else if let RegionKind::ReEarlyParam(i) = region { env.anonymous_params.push(i); }
         }
+        // (moved in: most items share one table, whose count every worker would touch twice more)
+        env.table = Some(table);
         env
     }
     pub(super) fn lower_fn_pointer(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, module: u32, env: &GenEnv, fp: &ast::FnPtr, binder: BinderId) -> TyId {

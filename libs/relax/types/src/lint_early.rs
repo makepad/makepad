@@ -1812,6 +1812,11 @@ impl<'a> W<'a> {
         self.lt_end_scope();
     }
 
+    /// The definition of item `it` of this file among an impl's or a trait's `defs`.
+    fn own_def(&self, defs: &[DefId], it: ItemId) -> Option<DefId> {
+        defs.iter().copied().find(|&k| { let c = self.prog.def(k); c.file == self.file && c.item == it })
+    }
+
     /// The lifetime analysis of an impl block: its header, generics and associated items.
     fn lt_impl(&mut self, d: DefId, id: ItemId) {
         let ast = self.ast;
@@ -1824,8 +1829,7 @@ impl<'a> W<'a> {
         self.generics(i.generics);
         let outer = self.def;
         for &it in ast.list(i.items) {
-            let child = (0..self.prog.defs.len()).map(|k| DefId(k as u32)).find(|&k| { let c = self.prog.def(k); c.parent == d && c.file == self.file && c.item == it });
-            if let Some(c) = child { self.def = c; }
+            if let Some(c) = self.own_def(&self.prog.impls[self.prog.def(d).sub as usize].items, it) { self.def = c; }
             match ast.item(it).kind {
                 ItemKind::Fn(..) => self.lt_fn(it),
                 ItemKind::Const(t, _) => {
@@ -1859,8 +1863,7 @@ impl<'a> W<'a> {
         let outer = self.def;
         for &it in ast.list(t.items) {
             if !matches!(ast.item(it).kind, ItemKind::Fn(..)) { continue; }
-            let child = (0..self.prog.defs.len()).map(|k| DefId(k as u32)).find(|&k| { let c = self.prog.def(k); c.parent == d && c.file == self.file && c.item == it });
-            if let Some(c) = child { self.def = c; }
+            if let Some(c) = self.own_def(&self.prog.traits[self.prog.def(d).sub as usize], it) { self.def = c; }
             self.lt_fn(it);
             self.def = outer;
         }

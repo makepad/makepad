@@ -699,11 +699,11 @@ fn const_into(prog: &Program, tcx: &Tcx, ct: crate::consts::Const, h: &mut Sip12
         }
         ConstKind::Value(value) => {
             h.u8(4); type_into(prog, tcx, value.ty, h, depth + 1);
-            match value.valtree.kind() {
+            match value.valtree.kind(&tcx.tys) {
                 ValTreeKind::Leaf(scalar) => { h.u8(0); h.u8(scalar.size()); let bits = scalar.to_bits(scalar.size()); h.u64(bits as u64); h.u64((bits >> 64) as u64); }
                 ValTreeKind::Branch(fields) => {
                     h.u8(1); h.u32(fields.len() as u32);
-                    for &ct in &**fields { const_into(prog, tcx, ct, h, depth + 1); }
+                    for &ct in fields { const_into(prog, tcx, ct, h, depth + 1); }
                 }
             }
         }

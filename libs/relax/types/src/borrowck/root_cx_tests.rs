@@ -23,7 +23,7 @@ fn empty_body(tcx: &Tcx) -> Body {
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: DefId(0), kind: BodyKind::Fn }, basic_blocks: vec![block],
         local_decls: vec![LocalDecl { ty: tcx.tys.unit, mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }].into(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], var_debug_info: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn region(tcx: &Tcx, i: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReEarlyParam(i)) }
 /// A type-checked body whose universal regions are `names` (global first) with their classes; its
@@ -85,7 +85,7 @@ fn nested_type_requirements_are_converted_by_the_parents_context() {
     let (mut child, mut cf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
     // `T: 'a` for a type parameter: unprovable in the child, so promoted to its creator.
     child.constraints.type_tests.push(TypeTest { generic_kind: tcx.tys.intern(TyKind::Param(0)), lower_bound: 1,
-        span: super::constraints::Span { lo: 4, hi: 5 }, verify_bound: VerifyBound::AnyBound(vec![]) });
+        span: super::constraints::Span { lo: 4, hi: 5 }, verify_bound: VerifyBound::AnyBound(crate::infer::outlives::verify::Bounds::new()) });
     let (mut parent, mut pf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
     parent.summary.deferred_closure_requirements = vec![uses(CHILD, at(0, 0))];
     pf.query_ty = Some(tcx.tys.i32_);

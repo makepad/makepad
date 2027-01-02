@@ -13,7 +13,7 @@ use crate::jit::{FnKey, Unit};
 use crate::program::{DefKind, Program};
 use crate::syms::SymKind;
 use relax_backend::{arm64, asm, rir::{self, Reloc, RelocKind}};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub struct Artifact {
@@ -176,20 +176,18 @@ impl Linker {
             sig.conv = rir::CConv::Darwin64;
             Ok(())
         };
-        if let Some(sig) = &mut f.cabi { darwin(sig)?; }
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-            use rir::Callee::{CHost, CIndirect, CFn};
-            match inst {
-                rir::Inst::Call(CHost(_, sig) | CIndirect(_, sig) | CFn(_, sig), _, _) => darwin(sig)?,
-                rir::Inst::Call(rir::Callee::Fn(id), args, _) if Self::abort_only(u, *id) => {
+        if f.aux().cabi.is_some() { darwin(f.aux_mut().cabi.as_mut().unwrap())?; }
+        for bi in 0..f.blocks.len() {
+            for inst in &mut *f.blocks.insts_mut(bi) {
+                f.ops.edit_csig(inst, darwin)?;
+                if matches!(f.ops.as_call(inst), Some(rir::CallRef { callee: rir::Callee::Fn(id), args: [_, ..], .. }) if Self::abort_only(u, id)) {
                     // Argument evaluation stays in RIR. DCE may discard pure computations.
-                    args.clear();
+                    f.ops.edit_call(inst, |_, args, _| args.clear());
                 }
-                _ => {}
             }
         }
-        f.baseline = false;
-        f.full = true;
+        f.set_baseline(false);
+        f.set_full(true);
         let options = &u.prog.session.options;
         f.verify()?;
         relax_backend::passes::simplify(options, &mut f, None, true, true);
@@ -198,12 +196,12 @@ impl Linker {
     }
 
     fn function(&mut self, u: &Unit, id: u32, f: rir::Func) -> Result<icf::Code, String> {
-        if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+        if f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i,
             rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage { .. })) {
             return Err("JIT TLS or profiling required".into());
         }
         f.verify()?;
-        let mut body = arm64::compile_pic(&u.prog.session.options, &f)?;
+        let mut body = arm64::compile_pic(&u.prog.session.options, &f, None)?;
         if !body.part_calls.is_empty() { return Err("unlinked outlined call".into()); }
         let len = rir::split_unwind_info(&body.code).code_len;
         body.code.truncate(len);
@@ -220,7 +218,7 @@ impl Linker {
             };
             fixes.push(Fixup { at: r.at as usize, kind: r.kind, target, addend });
         }
-        Ok(icf::Code { target: Target::Function(id), bytes: body.code, fixes })
+        Ok(icf::Code { target: Target::Function(id), bytes: body.code, align: 4, fixes })
     }
 
     fn link(mut self, u: &mut Unit, entry: u32) -> Result<Artifact, String> {
@@ -256,7 +254,7 @@ impl Linker {
                             continue;
                         }
                         // Preserve distinct function pointers even for abort-only helpers.
-                        Ok(icf::Code { target: t, bytes: 0x14000000u32.to_le_bytes().to_vec(),
+                        Ok(icf::Code { target: t, bytes: 0x14000000u32.to_le_bytes().to_vec(), align: 4,
                             fixes: vec![Fixup { at: 0, kind: RelocKind::A64Branch26, target: Target::Import(stub), addend: 0 }] })
                     }
                     Target::Function(id) => {
@@ -282,7 +280,7 @@ impl Linker {
                     for fix in &body.fixes {
                         pending.push_back(fix.target);
                         if let Target::Function(id) = fix.target {
-                            if fix.kind != RelocKind::A64Branch26 || fix.addend != 0 { inputs.keep.insert(id); }
+                            if fix.callee().is_none() { inputs.keep.insert(id); }
                         }
                     }
                     code.push(body);
@@ -302,6 +300,39 @@ impl Linker {
         self.place_code(code, &inputs.keep, enabled("icf"), enabled("order"));
         self.place_data(objects);
         self.emit()
+    }
+
+    /// Lay out the code, with equal bodies placed once.
+    fn place_code(&mut self, mut code: Vec<icf::Code>, keep: &HashSet<u32>, icf: bool, order: bool) {
+        let mut folded = Vec::new();
+        if icf {
+            let stand_in = icf::representatives(&code, keep);
+            folded = stand_in.iter().enumerate().filter(|&(i, &r)| i != r).map(|(i, &r)| (code[i].target, code[r].target)).collect();
+            let mut own = stand_in.iter().enumerate().map(|(i, &r)| i == r);
+            code.retain(|_| own.next().unwrap());
+        }
+        if order {
+            // Compare arm64 instructions opcode first. Stable ties retain
+            // discovery order, including for bodies with different fixups.
+            code.sort_by(|a, b| {
+                let words = |chunk: &[u8]| u32::from_le_bytes(chunk.try_into().unwrap());
+                a.bytes.chunks_exact(4).map(words).cmp(b.bytes.chunks_exact(4).map(words))
+            });
+        }
+        for body in code {
+            let start = self.text.len().next_multiple_of(body.align);
+            self.text.resize(start, 0);
+            self.text.extend_from_slice(&body.bytes);
+            self.locations.insert(body.target, Location::Text(start));
+            if matches!(body.target, Target::Function(_)) { self.functions += 1; }
+            for mut fix in body.fixes {
+                fix.at += start;
+                self.fixes.push(fix);
+            }
+        }
+        for (target, stand_in) in folded {
+            self.locations.insert(target, self.locations[&stand_in]);
+        }
     }
 
     fn emit(mut self) -> Result<Artifact, String> {

@@ -156,7 +156,7 @@ fn compile_jobs_run_while_every_app_token_is_held() {
     let waited = fns[0];
     let caller = std::thread::spawn(move || rt_compile_in(up, waited as u64));
     // (a cycle through the budget reads as a chain in the wait registry: a plain failure)
-    while !caller.is_finished() || queue::counts()[3] + queue::running()[3] != 0 {
+    while !caller.is_finished() || queue::counts()[queue::SPEC] + queue::running()[queue::SPEC] != 0 {
         if let Some(chain) = crate::inspect::budget_deadlock(1_000_000_000) {
             panic!("deadlock: {chain}");
         }
@@ -193,7 +193,7 @@ fn app_jobs_are_admitted_while_every_drain_builds() {
         queue::spec(up, f);
     }
     back_ends_held(up, b as u32);
-    assert_eq!((queue::running()[3], queue::counts()[3]), (b, 2), "the JIT runs its own width and queues the rest: {}", queue::pool_line());
+    assert_eq!((queue::running()[queue::SPEC], queue::counts()[queue::SPEC]), (b, 2), "the JIT runs its own width and queues the rest: {}", queue::pool_line());
     // (Background counts all that runs against its ceiling, so it goes first; Visible's is higher)
     let background: Vec<u32> = (0..budget::background_limit()).map(|i| {
         budget::Admission::default().poll(budget::BACKGROUND, budget::APP, "the app's Background work")
@@ -207,7 +207,7 @@ fn app_jobs_are_admitted_while_every_drain_builds() {
     }
     budget::release(visible);
     BACK_END_GATE.store(0, Ordering::SeqCst);
-    while queue::counts()[3] + queue::running()[3] != 0 {
+    while queue::counts()[queue::SPEC] + queue::running()[queue::SPEC] != 0 {
         std::thread::yield_now();
     }
     for &f in &fns {

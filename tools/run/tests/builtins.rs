@@ -40,8 +40,8 @@ mod inner {
 fn id_family_matches_rustc() {
     let xs: [LiveId; 14] = [
         id!(apple), id!(), id!(r#type), id!($array), id!(a_b_c), id!(fn), id!(Self), id!(_),
-        live_id!(x0), live_id!(draw_bg), some_id!(foo).unwrap(), id!(z9),
-        live_id!(very_long_identifier_name_for_hashing), id!(0),
+        id!(x0), id!(draw_bg), some_id!(foo).unwrap(), id!(z9),
+        id!(very_long_identifier_name_for_hashing), id!(0),
     ];
     let want: [u64; 14] = [
         24341239519098, 0, 30568617325874, 49353809276448, 49434654882476, 55012217286103, 47616252309034,
@@ -60,7 +60,7 @@ fn id_family_matches_rustc() {
     assert!(arr.len() == 3 && arr[0].len() == 2 && arr[1].len() == 1 && arr[2].len() == 3);
     assert!(arr[1][0].0 == 29102912674847 && arr[2][2].0 == 52354895671766);
     assert!(live_id_num!(item, 5).0 == 52312143043854);
-    assert!(pick(id!(apple)) == 1 && pick(id!(banana)) == 2 && pick(live_id!(cherry)) == 3);
+    assert!(pick(id!(apple)) == 1 && pick(id!(banana)) == 2 && pick(id!(cherry)) == 3);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use crate::types::TyKind;
 impl Builder<'_> {
     /// The temporary lifetime of `expr` (rustc `region_scope_tree.temporary_scope(expr.temp_scope_id)`).
     pub fn expr_temp_lifetime(&self, expr: ExprId) -> TempLifetime {
-        TempLifetime { temp_lifetime: self.thir.thir[expr].temp_scope, backwards_incompatible: self.thir.thir[expr].bid }
+        TempLifetime { temp_lifetime: self.thir.thir[expr].temp_scope.get(), backwards_incompatible: self.thir.thir[expr].bid.get() }
     }
 
     /// Compile `expr`, yielding a place that we can move from etc.
@@ -95,34 +95,32 @@ impl Builder<'_> {
                 };
                 Ok(block.and(place_builder))
             }
-            ExprKind::PlaceTypeAscription { source, user_ty, user_ty_span } => {
+            ExprKind::PlaceTypeAscription { source, ascription } => {
                 let place_builder = unpack!(block = self.expr_as_place(block, *source, mutability, fake_borrow_temps));
-                if let Some(user_ty) = user_ty {
-                    let ty_source_info = self.source_info(*user_ty_span);
-                    let annotation_index = self.push_annotation(CanonicalUserTypeAnnotation { span: *user_ty_span, user_ty: user_ty.clone(), inferred_ty: expr.ty });
+                let ascription = &thir.thir[*ascription];
+                if let Some(user_ty) = thir.thir.user_ty(ascription.user_ty) {
+                    let ty_source_info = self.source_info(ascription.span);
+                    let annotation_index = self.push_annotation(CanonicalUserTypeAnnotation { span: ascription.span, user_ty, inferred_ty: expr.ty });
                     let place = place_builder.to_place(self);
+                    let projection = self.cfg.arena.alloc(UserTypeProjection { base: annotation_index, projection: vec![] });
                     self.cfg.push(
                         block,
-                        Statement {
-                            source_info: ty_source_info,
-                            kind: StatementKind::AscribeUserType(place, UserTypeProjection { base: annotation_index, projection: vec![] }, Variance::Invariant),
-                        },
+                        Statement { source_info: ty_source_info, kind: StatementKind::AscribeUserType(place, projection, Variance::Invariant) },
                     );
                 }
                 Ok(block.and(place_builder))
             }
-            ExprKind::ValueTypeAscription { source, user_ty, user_ty_span } => {
+            ExprKind::ValueTypeAscription { source, ascription } => {
                 let temp_lifetime = self.expr_temp_lifetime(*source);
                 let temp = unpack!(block = self.as_temp(block, temp_lifetime, *source, mutability));
-                if let Some(user_ty) = user_ty {
-                    let ty_source_info = self.source_info(*user_ty_span);
-                    let annotation_index = self.push_annotation(CanonicalUserTypeAnnotation { span: *user_ty_span, user_ty: user_ty.clone(), inferred_ty: expr.ty });
+                let ascription = &thir.thir[*ascription];
+                if let Some(user_ty) = thir.thir.user_ty(ascription.user_ty) {
+                    let ty_source_info = self.source_info(ascription.span);
+                    let annotation_index = self.push_annotation(CanonicalUserTypeAnnotation { span: ascription.span, user_ty, inferred_ty: expr.ty });
+                    let projection = self.cfg.arena.alloc(UserTypeProjection { base: annotation_index, projection: vec![] });
                     self.cfg.push(
                         block,
-                        Statement {
-                            source_info: ty_source_info,
-                            kind: StatementKind::AscribeUserType(Place::local(temp), UserTypeProjection { base: annotation_index, projection: vec![] }, Variance::Invariant),
-                        },
+                        Statement { source_info: ty_source_info, kind: StatementKind::AscribeUserType(Place::local(temp), projection, Variance::Invariant) },
                     );
                 }
                 Ok(block.and(PlaceBuilder::from(temp)))
@@ -232,7 +230,7 @@ impl Builder<'_> {
             Operand::Move(place) => Operand::Copy(place.clone()),
             other => other.clone(),
         };
-        self.cfg.push_assign(block, source_info, lt.clone(), Rvalue::BinaryOp(BinOp::Lt, Box::new((Operand::Copy(Place::local(index)), len_copy))));
+        self.cfg.push_assign(block, source_info, lt.clone(), Rvalue::BinaryOp(BinOp::Lt, (Operand::Copy(Place::local(index)), len_copy)));
         let msg = AssertKind::BoundsCheck { len, index: Operand::Copy(Place::local(index)) };
 
         // assert!(lt, "...")
@@ -246,9 +244,9 @@ impl Builder<'_> {
             // We need to create fake borrows to ensure that the bounds check that we just did stays valid. Since we
             // can't assign to unsized values, we only need to ensure that none of the pointers up to the base place
             // change.
-            for i in (0..self.projs.len(base_place.proj)).rev() {
-                let prefix = base_place.prefix(&self.projs, i);
-                match &self.projs.elems(base_place.proj)[i] {
+            for i in (0..self.cfg.arena.projs.len(base_place.proj)).rev() {
+                let prefix = base_place.prefix(&self.cfg.arena.projs, i);
+                match &self.cfg.arena.projs.elems(base_place.proj)[i] {
                     PlaceElem::Deref => {
                         let fake_borrow_deref_ty = self.place_ty(&prefix)?.ty;
                         let fake_borrow_ty = tcx.tys.intern(TyKind::Ref(false, fake_borrow_deref_ty, crate::types::RegionId::ERASED));

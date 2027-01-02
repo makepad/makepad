@@ -12,28 +12,29 @@ use crate::mir::dataflow::BitSet;
 use crate::mir::*;
 
 /// Every successor of a terminator, in rustc's order (normal edges, then the unwind edge).
-pub fn successors(kind: &TerminatorKind) -> Vec<BasicBlock> {
-    let cleanup = |unwind: &UnwindAction| match unwind {
-        UnwindAction::Cleanup(target) => Some(*target),
+pub fn successors<'a>(arena: &'a MirArena, kind: &TerminatorKind) -> impl DoubleEndedIterator<Item = BasicBlock> + 'a {
+    let cleanup = |unwind| match unwind {
+        UnwindAction::Cleanup(target) => Some(target),
         _ => None,
     };
-    match kind {
-        TerminatorKind::Goto { target } => vec![*target],
-        TerminatorKind::SwitchInt { targets, .. } => targets.targets.iter().copied().chain([targets.otherwise]).collect(),
-        TerminatorKind::Drop { target, unwind, .. } | TerminatorKind::Assert { target, unwind, .. } | TerminatorKind::FalseUnwind { real_target: target, unwind } => {
-            [Some(*target), cleanup(unwind)].into_iter().flatten().collect()
-        }
-        TerminatorKind::Call { target, unwind, .. } => [*target, cleanup(unwind)].into_iter().flatten().collect(),
-        TerminatorKind::Yield { resume, drop, .. } => [Some(*resume), *drop].into_iter().flatten().collect(),
-        TerminatorKind::FalseEdge { real_target, imaginary_target } => vec![*real_target, *imaginary_target],
+    let (cases, normal, other): (&[BasicBlock], _, _) = match *kind {
+        TerminatorKind::Goto { target } => (&[], Some(target), None),
+        TerminatorKind::SwitchInt { targets, .. } => (&arena[arena[targets].targets], Some(arena[targets].otherwise), None),
+        TerminatorKind::Drop(id) => (&[], Some(arena[id].target), cleanup(arena[id].unwind)),
+        TerminatorKind::Assert(id) => (&[], Some(arena[id].target), cleanup(arena[id].unwind)),
+        TerminatorKind::FalseUnwind { real_target, unwind } => (&[], Some(real_target), cleanup(unwind)),
+        TerminatorKind::Call(id) => (&[], arena[id].target, cleanup(arena[id].unwind)),
+        TerminatorKind::Yield(id) => (&[], Some(arena[id].resume), arena[id].drop),
+        TerminatorKind::FalseEdge { real_target, imaginary_target } => (&[], Some(real_target), Some(imaginary_target)),
         TerminatorKind::UnwindResume
         | TerminatorKind::UnwindTerminate(_)
         | TerminatorKind::Return
         | TerminatorKind::Unreachable
-        | TerminatorKind::TailCall { .. }
+        | TerminatorKind::TailCall(_)
         | TerminatorKind::CoroutineDrop
-        | TerminatorKind::InlineAsm(_) => Vec::new(),
-    }
+        | TerminatorKind::InlineAsm(_) => (&[], None, None),
+    };
+    cases.iter().copied().chain(normal).chain(other)
 }
 
 fn unwind_cleanup(unwind: &mut UnwindAction, f: &mut impl FnMut(&mut BasicBlock)) {
@@ -43,30 +44,33 @@ fn unwind_cleanup(unwind: &mut UnwindAction, f: &mut impl FnMut(&mut BasicBlock)
 }
 
 /// rustc `Terminator::successors_mut`.
-pub fn successors_mut(kind: &mut TerminatorKind, mut f: impl FnMut(&mut BasicBlock)) {
+pub fn successors_mut(arena: &mut MirArena, kind: &mut TerminatorKind, mut f: impl FnMut(&mut BasicBlock)) {
     match kind {
         TerminatorKind::Goto { target } => f(target),
-        TerminatorKind::SwitchInt { targets, .. } => {
-            for target in targets.targets.iter_mut() {
-                f(target);
-            }
-            f(&mut targets.otherwise);
+        TerminatorKind::SwitchInt { targets: id, .. } => {
+            let targets = arena[*id].targets;
+            arena[targets].iter_mut().for_each(&mut f);
+            f(&mut arena[*id].otherwise);
         }
-        TerminatorKind::Drop { target, unwind, .. } | TerminatorKind::Assert { target, unwind, .. } | TerminatorKind::FalseUnwind { real_target: target, unwind } => {
-            f(target);
+        TerminatorKind::Drop(id) => {
+            f(&mut arena[*id].target);
+            unwind_cleanup(&mut arena[*id].unwind, &mut f);
+        }
+        TerminatorKind::Assert(id) => {
+            f(&mut arena[*id].target);
+            unwind_cleanup(&mut arena[*id].unwind, &mut f);
+        }
+        TerminatorKind::FalseUnwind { real_target, unwind } => {
+            f(real_target);
             unwind_cleanup(unwind, &mut f);
         }
-        TerminatorKind::Call { target, unwind, .. } => {
-            if let Some(target) = target {
-                f(target);
-            }
-            unwind_cleanup(unwind, &mut f);
+        TerminatorKind::Call(id) => {
+            arena[*id].target.iter_mut().for_each(&mut f);
+            unwind_cleanup(&mut arena[*id].unwind, &mut f);
         }
-        TerminatorKind::Yield { resume, drop, .. } => {
-            f(resume);
-            if let Some(drop) = drop {
-                f(drop);
-            }
+        TerminatorKind::Yield(id) => {
+            f(&mut arena[*id].resume);
+            arena[*id].drop.iter_mut().for_each(&mut f);
         }
         TerminatorKind::FalseEdge { real_target, imaginary_target } => {
             f(real_target);
@@ -95,7 +99,7 @@ pub fn preorder(body: &Body) -> Vec<BasicBlock> {
         out.push(bb);
         if let Some(term) = &body.basic_blocks[bb.0 as usize].terminator {
             // pushed in reverse so the first successor is visited first, like rustc's preorder
-            for succ in successors(&term.kind).into_iter().rev() {
+            for succ in successors(&body.arena, &term.kind).rev() {
                 if !visited[succ.0 as usize] {
                     visited[succ.0 as usize] = true;
                     stack.push(succ);
@@ -123,18 +127,14 @@ pub fn reverse_postorder(body: &Body) -> Vec<BasicBlock> {
         return post;
     }
     // iterative DFS with an explicit successor cursor
-    let mut stack: Vec<(BasicBlock, Vec<BasicBlock>, usize)> = Vec::new();
+    let successors_of = |bb: BasicBlock| body.basic_blocks[bb.0 as usize].terminator.iter().flat_map(|t| successors(&body.arena, &t.kind));
     visited[0] = true;
-    let first = body.basic_blocks[0].terminator.as_ref().map_or_else(Vec::new, |t| successors(&t.kind));
-    stack.push((BasicBlock(0), first, 0));
-    while let Some((bb, succs, i)) = stack.last_mut() {
-        if *i < succs.len() {
-            let succ = succs[*i];
-            *i += 1;
+    let mut stack = vec![(BasicBlock(0), successors_of(BasicBlock(0)))];
+    while let Some((bb, succs)) = stack.last_mut() {
+        if let Some(succ) = succs.next() {
             if !visited[succ.0 as usize] {
                 visited[succ.0 as usize] = true;
-                let next = body.basic_blocks[succ.0 as usize].terminator.as_ref().map_or_else(Vec::new, |t| successors(&t.kind));
-                stack.push((succ, next, 0));
+                stack.push((succ, successors_of(succ)));
             }
         } else {
             post.push(*bb);
@@ -149,7 +149,10 @@ pub fn reverse_postorder(body: &Body) -> Vec<BasicBlock> {
 /// analysis MIR always preserve it. Relax has no CFG cache or statement-attached debug locations to
 /// invalidate.
 pub fn simplify_cfg(body: &mut Body, preserve_ub: bool) {
-    CfgSimplifier::new(body, preserve_ub).simplify();
+    let pred_count = reachable_pred_counts(body);
+    // Preserve `SwitchInt` reads on built and analysis MIR.
+    let preserve_switch_reads = matches!(body.phase, MirPhase::Built | MirPhase::Analysis(_)) || preserve_ub;
+    CfgSimplifier { preserve_switch_reads, basic_blocks: &mut body.basic_blocks, pred_count, goto_chain: Vec::new() }.simplify(&mut body.arena);
     remove_dead_blocks(body);
     body.basic_blocks.shrink_to_fit();
 }
@@ -162,27 +165,25 @@ struct CfgSimplifier<'a> {
     goto_chain: Vec<(BasicBlock, Terminator)>,
 }
 
-impl<'a> CfgSimplifier<'a> {
-    /// simplify.rs:121-144. Count reachable predecessors only; dead blocks must not prevent chain
-    /// merging.
-    fn new(body: &'a mut Body, preserve_ub: bool) -> Self {
-        let mut pred_count = vec![0; body.basic_blocks.len()];
-        pred_count[0] = 1;
-        for bb in preorder(body) {
-            if let Some(term) = &body.basic_blocks[bb.0 as usize].terminator {
-                for target in successors(&term.kind) {
-                    pred_count[target.0 as usize] += 1;
-                }
+/// simplify.rs:121-144. Count reachable predecessors only; dead blocks must not prevent chain
+/// merging.
+fn reachable_pred_counts(body: &Body) -> Vec<u32> {
+    let mut pred_count = vec![0; body.basic_blocks.len()];
+    pred_count[0] = 1;
+    for bb in preorder(body) {
+        if let Some(term) = &body.basic_blocks[bb.0 as usize].terminator {
+            for target in successors(&body.arena, &term.kind) {
+                pred_count[target.0 as usize] += 1;
             }
         }
-        // Preserve `SwitchInt` reads on built and analysis MIR.
-        let preserve_switch_reads = matches!(body.phase, MirPhase::Built | MirPhase::Analysis(_)) || preserve_ub;
-        Self { preserve_switch_reads, basic_blocks: &mut body.basic_blocks, pred_count, goto_chain: Vec::new() }
     }
+    pred_count
+}
 
+impl CfgSimplifier<'_> {
     /// simplify.rs:149-213. Statement storage moves only once when merging a chain; source_info
     /// stays on statements.
-    fn simplify(mut self) {
+    fn simplify(mut self, arena: &mut MirArena) {
         self.strip_nops();
         let mut merged_blocks = Vec::new();
         loop {
@@ -192,11 +193,11 @@ impl<'a> CfgSimplifier<'a> {
                     continue;
                 }
                 let mut terminator = self.basic_blocks[bb].terminator.take().expect("invalid terminator state");
-                successors_mut(&mut terminator.kind, |successor| self.collapse_goto_chain(successor, &mut changed));
+                successors_mut(arena, &mut terminator.kind, |successor| self.collapse_goto_chain(successor, &mut changed));
                 let mut inner_changed = true;
                 merged_blocks.clear();
                 while inner_changed {
-                    inner_changed = self.simplify_branch(&mut terminator);
+                    inner_changed = self.simplify_branch(arena, &mut terminator);
                     inner_changed |= self.merge_successor(&mut merged_blocks, &mut terminator);
                     changed |= inner_changed;
                 }
@@ -273,7 +274,7 @@ impl<'a> CfgSimplifier<'a> {
     }
 
     /// simplify.rs:307-332: turn a branch with all successors identical to a goto.
-    fn simplify_branch(&mut self, terminator: &mut Terminator) -> bool {
+    fn simplify_branch(&mut self, arena: &MirArena, terminator: &mut Terminator) -> bool {
         // Removing a `SwitchInt` terminator may remove reads that result in UB, so we must not apply
         // this optimization before borrowck.
         if self.preserve_switch_reads {
@@ -282,12 +283,16 @@ impl<'a> CfgSimplifier<'a> {
         if !matches!(terminator.kind, TerminatorKind::SwitchInt { .. }) {
             return false;
         }
-        let successors = successors(&terminator.kind);
-        let Some(&first) = successors.first() else { return false };
-        if !successors.iter().all(|&target| target == first) {
-            return false;
+        let mut others = successors(arena, &terminator.kind);
+        let Some(first) = others.next() else { return false };
+        let mut duplicates = 0;
+        for target in others {
+            if target != first {
+                return false;
+            }
+            duplicates += 1;
         }
-        self.pred_count[first.0 as usize] -= (successors.len() - 1) as u32;
+        self.pred_count[first.0 as usize] -= duplicates;
         terminator.kind = TerminatorKind::Goto { target: first };
         true
     }
@@ -302,17 +307,10 @@ impl<'a> CfgSimplifier<'a> {
 
 /// simplify.rs:341-353. Unlike replacing the switch by a goto, removing redundant cases retains the
 /// discriminant read.
-pub fn simplify_duplicate_switch_targets(terminator: &mut Terminator) {
-    if let TerminatorKind::SwitchInt { targets, .. } = &mut terminator.kind {
-        assert_eq!(targets.values.len(), targets.targets.len());
-        let otherwise = targets.otherwise;
-        let mut index = 0;
-        targets.values.retain(|_| {
-            let keep = targets.targets[index] != otherwise;
-            index += 1;
-            keep
-        });
-        targets.targets.retain(|target| *target != otherwise);
+pub fn simplify_duplicate_switch_targets(arena: &mut MirArena, terminator: &Terminator) {
+    if let TerminatorKind::SwitchInt { targets, .. } = terminator.kind {
+        let otherwise = arena[targets].otherwise;
+        arena.retain_switch_cases(targets, |_, target| target != otherwise);
     }
 }
 
@@ -360,7 +358,7 @@ pub fn remove_dead_blocks(body: &mut Body) {
         body.basic_blocks[kept_unreachable.unwrap().0 as usize].terminator.as_mut().unwrap().source_info = SourceInfo::default();
     }
     for block in &mut body.basic_blocks {
-        successors_mut(&mut block.terminator.as_mut().expect("reachable block has no terminator").kind, |target| *target = replacements[target.0 as usize]);
+        successors_mut(&mut body.arena, &mut block.terminator.as_mut().expect("reachable block has no terminator").kind, |target| *target = replacements[target.0 as usize]);
     }
 }
 
@@ -413,7 +411,7 @@ mod tests {
         let fx = Fx::new("");
         let make = |phase| {
             let mut b = unit_body(&fx, vec![
-                block(vec![], TerminatorKind::SwitchInt { discr: copy(0), targets: SwitchTargets { values: vec![0, 1], targets: vec![BasicBlock(1), BasicBlock(1)], otherwise: BasicBlock(1) } }),
+                block(vec![], switch_to(copy(0), [0, 1], [BasicBlock(1), BasicBlock(1)], BasicBlock(1))),
                 block(vec![], TerminatorKind::Return),
             ]);
             b.phase = phase;
@@ -435,14 +433,15 @@ mod tests {
     fn empty_unreachable_blocks_are_shared_but_cleanup_ones_are_not() {
         let fx = Fx::new("");
         let mut b = unit_body(&fx, vec![
-            block(vec![], TerminatorKind::SwitchInt { discr: copy(0), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+            block(vec![], switch_to(copy(0), [0], [BasicBlock(1)], BasicBlock(2))),
             block(vec![], TerminatorKind::Unreachable),
             block(vec![], TerminatorKind::Unreachable),
         ]);
         simplify_cfg(&mut b, false);
-        let TerminatorKind::SwitchInt { targets, .. } = &b.basic_blocks[0].terminator.as_ref().unwrap().kind else { panic!() };
+        let TerminatorKind::SwitchInt { targets, .. } = b.basic_blocks[0].terminator.as_ref().unwrap().kind else { panic!() };
+        let targets = b.arena[targets];
         assert_eq!(b.basic_blocks.len(), 2);
-        assert_eq!(targets.targets[0], targets.otherwise);
+        assert_eq!(b.arena[targets.targets][0], targets.otherwise);
     }
 
     #[test]
@@ -461,7 +460,7 @@ mod tests {
     fn reverse_postorder_starts_at_the_entry_and_visits_each_block_once() {
         let fx = Fx::new("");
         let b = unit_body(&fx, vec![
-            block(vec![], TerminatorKind::SwitchInt { discr: copy(0), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(1)], otherwise: BasicBlock(2) } }),
+            block(vec![], switch_to(copy(0), [0], [BasicBlock(1)], BasicBlock(2))),
             block(vec![], goto(3)),
             block(vec![], goto(3)),
             block(vec![], TerminatorKind::Return),

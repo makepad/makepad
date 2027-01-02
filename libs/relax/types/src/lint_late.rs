@@ -1494,7 +1494,7 @@ impl<'a> Kp<'a> {
         if !self.const_terminates(d, &mut Vec::new()) { return V::Unknown; }
         let env = crate::tcx::TypingEnv::fully_monomorphized(self.prog);
         match self.tcx.const_eval_resolve(self.prog, env, d, &args) {
-            Ok(v) => match v.try_to_leaf() {
+            Ok(v) => match v.try_to_leaf(&self.tcx.tys) {
                 Some(s) if s.size() as u32 == bytes => { let b = s.to_bits(bytes as u8); V::Int(if signed { signed_of(b, bytes) as u128 } else { b }) }
                 _ => V::Unknown,
             },
@@ -1865,9 +1865,7 @@ impl<'a> Ffic<'a> {
     }
 
     fn repr_transparent(&self, d: DefId) -> bool {
-        let def = self.prog.def(d);
-        let ast = &self.prog.files[def.file as usize].ast;
-        ast.list(ast.item(def.item).attrs).iter().any(|a| lint::attr_path(self.prog, def.file, a) == b"repr" && lint::attr_args(self.prog, def.file, a).iter().any(|w| w == "transparent"))
+        self.tcx.adts[&d].repr_transparent
     }
 
     fn is_sized(&self, t: TyId) -> bool {

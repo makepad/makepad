@@ -270,40 +270,73 @@ pub(super) struct DefPathIndex {
     files: Vec<String>,
     /// The reverse directory and the recorder share the same path allocations.
     paths: Vec<Option<DefPathId>>,
+    /// The reverse directory, made ahead of the binder that takes it.
+    ahead: Option<DefPaths>,
 }
 
 impl DefPathIndex {
     pub(super) fn new(prog: &Program, anchors: &Anchors) -> Self {
-        Self { places: crate::stable::BlockPlaces::new(prog), paths: Vec::new(),
+        Self { places: crate::stable::BlockPlaces::new(prog), paths: Vec::new(), ahead: None,
             files: prog.file_paths.iter().map(|p| path_key(anchors, p)).collect() }
     }
 
+    /// An index whose collected definitions are already reversed.
+    pub(super) fn reversed(prog: &Program, anchors: &Anchors, crates: &[CrateLogicalId]) -> Result<Self, String> {
+        let mut index = Self::new(prog, anchors);
+        index.ahead = Some(index.reverse_collected(prog, crates)?);
+        Ok(index)
+    }
+
     pub(super) fn reverse(&mut self, prog: &Program, crates: &[CrateLogicalId]) -> Result<DefPaths, String> {
+        let mut paths = match self.ahead.take() {
+            Some(paths) => paths,
+            None => self.reverse_collected(prog, crates)?,
+        };
+        // Bodies can open until the binder starts.
+        for (d, _) in prog.opened_body_defs() {
+            let Some(&krate) = crates.get(prog.def(d).krate as usize) else { continue };
+            if let Ok(key) = self.path(prog, krate, d) { let _ = paths.bind(key, d); }
+        }
+        Ok(paths)
+    }
+
+    fn reverse_collected(&mut self, prog: &Program, crates: &[CrateLogicalId]) -> Result<DefPaths, String> {
         let path = |d: DefId| self.path(prog, *crates.get(prog.def(d).krate as usize)?, d).ok();
         let mut keys = vec![None; prog.defs.len()];
+        let mut shards = vec![0u8; keys.len()];
         let per = keys.len().div_ceil(super::image_workers().max(1)).max(2048);
-        let write = |first: usize, rows: &mut [Option<DefPathId>]| {
+        let write = |first: usize, rows: &mut [Option<DefPathId>], shards: &mut [u8]| {
             let _slot = crate::zone_alloc::slots();
-            for (i, dst) in rows.iter_mut().enumerate() { *dst = path(DefId((first + i) as u32)); }
+            for (i, (dst, shard)) in rows.iter_mut().zip(shards).enumerate() {
+                *dst = path(DefId((first + i) as u32));
+                if let Some(key) = dst { *shard = DefPaths::shard(&key.0) as u8; }
+            }
         };
         let mut paths = DefPaths::default();
-        paths.0.reserve(keys.len());
         crate::pool::scope(|scope| {
-            let mut chunks = keys.chunks_mut(per);
+            let mut chunks = keys.chunks_mut(per).zip(shards.chunks_mut(per));
             let Some(first) = chunks.next() else { return Ok::<_, String>(()) };
             let write = &write;
-            let jobs: Vec<_> = chunks.enumerate().map(|(i, rows)| scope.spawn(move || write((i + 1) * per, rows))).collect();
-            write(0, first);
+            let jobs: Vec<_> = chunks.enumerate().map(|(i, (rows, shards))| scope.spawn(move || write((i + 1) * per, rows, shards))).collect();
+            write(0, first.0, first.1);
             for job in jobs { job.join().map_err(|_| "definition path worker failed")?; }
             Ok(())
         })?;
         // A collision permanently marks just this path unresolvable.
-        for (i, key) in keys.iter().enumerate() {
-            if let Some(key) = key { let _ = paths.bind(key.clone(), DefId(i as u32)); }
-        }
-        for (d, _) in prog.opened_body_defs() {
-            if let Some(key) = path(d) { let _ = paths.bind(key, d); }
-        }
+        let bind = |of: usize, shard: &mut crate::fxhash::HashMap<_, _>| {
+            let _slot = crate::zone_alloc::slots();
+            shard.reserve(keys.len() / DefPaths::SHARDS);
+            for (i, key) in keys.iter().enumerate().filter(|&(i, _)| usize::from(shards[i]) == of) {
+                if let Some(key) = key { let _ = DefPaths::bind_in(shard, key.clone(), DefId(i as u32)); }
+            }
+        };
+        let per = DefPaths::SHARDS.div_ceil(super::image_workers().clamp(1, DefPaths::SHARDS));
+        crate::pool::scope(|scope| {
+            for (i, part) in paths.0.chunks_mut(per).enumerate() {
+                let bind = &bind;
+                scope.spawn(move || for (j, shard) in part.iter_mut().enumerate() { bind(i * per + j, shard) });
+            }
+        });
         self.paths = keys;
         Ok(paths)
     }
@@ -424,11 +457,24 @@ impl DefPathId {
 /// Reverse binding is local to one validated program. An ambiguous entry stays
 /// ambiguous even when a third candidate arrives.
 #[derive(Default)]
-pub struct DefPaths(crate::fxhash::HashMap<DefPathId, Option<DefId>>);
+pub struct DefPaths([crate::fxhash::HashMap<DefPathId, Option<DefId>>; DefPaths::SHARDS]);
 
 impl DefPaths {
+    const SHARDS: usize = 16;
+
+    fn shard(bytes: &[u8]) -> usize {
+        let mut h = crate::fxhash::FxHasher::default();
+        std::hash::Hasher::write(&mut h, bytes);
+        // the maps index by the low bits and tag by the top ones
+        (std::hash::Hasher::finish(&h) >> 32) as usize % Self::SHARDS
+    }
+
     pub fn bind(&mut self, path: DefPathId, def: DefId) -> Result<(), String> {
-        let old = self.0.entry(path).or_insert(Some(def));
+        Self::bind_in(&mut self.0[Self::shard(&path.0)], path, def)
+    }
+
+    fn bind_in(shard: &mut crate::fxhash::HashMap<DefPathId, Option<DefId>>, path: DefPathId, def: DefId) -> Result<(), String> {
+        let old = shard.entry(path).or_insert(Some(def));
         if def == NO_DEF || *old != Some(def) {
             *old = None;
             return Err("ambiguous definition binding".into());
@@ -437,11 +483,11 @@ impl DefPaths {
     }
 
     pub(super) fn shared(&self, bytes: &[u8]) -> Option<std::sync::Arc<[u8]>> {
-        Some(self.0.get_key_value(bytes)?.0.shared_bytes())
+        Some(self.0[Self::shard(bytes)].get_key_value(bytes)?.0.shared_bytes())
     }
 
     pub fn resolve(&self, bytes: &[u8]) -> Option<DefId> {
-        self.0.get(bytes).copied().flatten()
+        self.0[Self::shard(bytes)].get(bytes).copied().flatten()
     }
 }
 

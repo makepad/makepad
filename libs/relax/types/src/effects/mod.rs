@@ -3,6 +3,7 @@
 pub use relax_front::effects::*;
 
 mod bounded_loop;
+mod demand;
 mod lock_rank;
 mod summary;
 mod solve;
@@ -10,12 +11,14 @@ mod codec;
 
 pub(crate) use bounded_loop::{stable_iterators, stepped_iterator};
 pub use summary::{summarize, summarize_with_contracts};
-pub use solve::{verify, verify_structured, verify_fn, audit, audit_diagnostics, EffectHop, EffectViolation, ViolationKind};
+pub use demand::Demand;
+pub use solve::{verify, verify_structured, verify_with, verify_fn, audit, audit_diagnostics, EffectHop, EffectViolation, ViolationKind};
 
 use crate::program::{DefId, Program};
 
 /// Index zero holds the item. Closure indices are local to this owner, so moving
-/// another item in the file cannot invalidate a cached closure edge.
+/// another item in the file cannot invalidate a cached closure edge. No node at all: a body
+/// no directive asks about (demand.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BodyEffectSummary(Vec<Node>);
 

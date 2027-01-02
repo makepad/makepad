@@ -665,7 +665,7 @@ pub fn verify_image<S: ImageSource>(head: &ImageHead, src: &mut S, sha: &dyn Sha
                     } else {
                         match tier.rank {
                             crate::TierRank::O1 => mapped[0] += 1,
-                            crate::TierRank::O3Baseline => mapped[1] += 1,
+                            crate::TierRank::O3Baseline | crate::TierRank::O3Full => mapped[1] += 1,
                             crate::TierRank::O3Pgo => mapped[2] += 1,
                             _ => {}
                         }
@@ -821,7 +821,7 @@ pub fn check_image<S: ImageSource<Error = WireError>>(file: &[u8], entry: Option
     let proofs = decode_blocks(bytes(ImageSection::FastProofs))?;
     let names = decode_blocks(bytes(ImageSection::FastNames))?;
     let env = crate::proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs,
-        common: crate::proofs::common_contexts(sha) };
+        cert_scopes: launch.cert_scopes, common: crate::proofs::common_contexts(sha) };
     let (shared, certs) = crate::proofs::SharedReads::decode(&proofs)?;
     let mut sym_of = |slot: u32| digests.get(slot as usize).map(|d| d.sym).map_err(|_| WireError::Invalid { field: "slot id" });
     let lookup = SlotLookup::decode(bytes(ImageSection::FastSlotLookup), head.total_syms())?;

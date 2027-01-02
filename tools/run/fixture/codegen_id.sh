@@ -71,7 +71,7 @@ b0=$(sha256sum "$BIN" | cut -c1-16); id0=$(id)
 cold=$(session cold); warm=$(session warm)
 echo "baseline: codegen id $id0, binary $b0"; echo "  cold: $cold" | tr '\n' ' '; echo; echo "  warm: $warm" | tr '\n' ' '; echo
 # 2. outside the code generator
-sed 's/this machine.s JITs only/this machine'"'"'s JITs only (codegen_id fixture)/' "$dir/devhub.orig" > "$DEVHUB"
+sed 's/this machine.s Relax apps only/this machine'"'"'s Relax apps only (codegen_id fixture)/' "$dir/devhub.orig" > "$DEVHUB"
 cmp -s "$dir/devhub.orig" "$DEVHUB" && fail="$fail devhub-edit-not-applied"
 build
 b1=$(sha256sum "$BIN" | cut -c1-16); id1=$(id)

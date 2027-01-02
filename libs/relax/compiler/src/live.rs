@@ -103,7 +103,7 @@ pub fn cmd_live(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     run_tests(&mut u, &tests);
     // RELAX_LIVE_SETTLE (a case's env): the second run starts once the first run's O3 work
     // is done and stays done a moment (a thread the first run left running turns its code hot
-    // meanwhile), so the edits meet settled code: O3 builds and the guarded copies they inline
+    // meanwhile), so the edits meet settled code: O3 builds and the copies they inline
     if std::env::var_os("RELAX_LIVE_SETTLE").is_some() {
         let up: *const Unit = &*u;
         let mut quiet = 0;

@@ -162,6 +162,9 @@ pub fn waited_ns(id: u64) -> u64 {
 /// suspends itself (macOS) never runs again, one that signals itself (Linux) waits for itself.
 pub fn capture(t: &Thread, raw: &mut Raw) -> Result<(), &'static str> {
     raw.n = 0;
+    // (not every capture learns these)
+    raw.lr = 0;
+    raw.sp = 0;
     raw.stop = None;
     raw.stop_at = 0;
     if t.os_id == self_os_id() {
@@ -1139,6 +1142,9 @@ mod imp {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+pub(crate) use x64_walk::host::jit_code as host_jit_code;
 
 /// The x86_64 walk (Linux and Windows): JIT frames by their frame records, host frames by the
 /// module's unwind tables (Linux: DWARF CFI, cfi.rs; Windows: PE unwind info, pe_unwind.rs, as

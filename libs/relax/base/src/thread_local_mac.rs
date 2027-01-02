@@ -13,6 +13,7 @@
 //! initialisers (they have no side effects), and the thread's cache of its value in a
 //! `#[thread_local]` static beside it (`KeyCache`). The web targets need no runtime key: the
 //! value (`EagerStorage`) or its lazy cell (the inline `LazyKey`) is the `#[thread_local]` static.
+//! Nor does a standalone image, whose lazy cell also holds the constants with drop glue.
 
 use crate::lexer::T;
 use crate::tg;
@@ -110,6 +111,10 @@ pub fn expand(toks: &[(T, &[u8], u32)], edition: u16) -> Result<TokBuf, String> 
         let mut lazy_key = TokBuf::new(edition);
         tg!(&mut lazy_key; static __RELAX_TLS_KEY : #std() :: thread :: LazyKey < #append(&ty) > = #std() :: thread :: LazyKey :: new () ;);
         tg!(&mut lazy_key; #[thread_local] static __RELAX_TLS_CACHE : #std() :: thread :: KeyCache = #std() :: thread :: KeyCache :: new () ;);
+        // the key's value inline (std/thread/local.rs)
+        let mut cell = TokBuf::new(edition);
+        tg!(&mut cell; #[thread_local] static __RELAX_TLS_KEY : #std() :: thread :: LazyKey < #append(&ty) > = #std() :: thread :: LazyKey :: new () ;);
+        tg!(&mut cell; __RELAX_TLS_KEY . get ( __relax_tls_init ));
         tg!(&mut out; const #word(&name) : #std() :: thread :: LocalKey < #append(&ty) > =);
         let mut body = TokBuf::new(edition);
         if konst {
@@ -129,21 +134,20 @@ pub fn expand(toks: &[(T, &[u8], u32)], edition: u16) -> Result<TokBuf, String> 
             tg!(&mut body; fn __relax_tls_get () -> #append(&ret) {
                 #[cfg(target_family = "wasm")]
                 { #append(&web) }
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(not(any(target_family = "wasm", relax_standalone)))]
                 if #std() :: mem :: needs_drop :: < #append(&ty) > () { #append(&keyed) } else { #append(&plain) }
+                #[cfg(all(relax_standalone, not(target_family = "wasm")))]
+                if #std() :: mem :: needs_drop :: < #append(&ty) > () { fn __relax_tls_init () -> #append(&ty) { __RELAX_TLS_INIT } #append(&cell) } else { #append(&plain) }
             });
         } else {
             tg!(&mut body; fn __relax_tls_init () -> #append(&ty) { #append(&init) });
             let mut get = TokBuf::new(edition);
             get.append(&lazy_key);
             tg!(&mut get; __RELAX_TLS_KEY . get ( & raw const __RELAX_TLS_CACHE , __relax_tls_init ));
-            let mut web = TokBuf::new(edition);
-            tg!(&mut web; #[thread_local] static __RELAX_TLS_KEY : #std() :: thread :: LazyKey < #append(&ty) > = #std() :: thread :: LazyKey :: new () ;);
-            tg!(&mut web; __RELAX_TLS_KEY . get ( __relax_tls_init ));
             tg!(&mut body; fn __relax_tls_get () -> #append(&ret) {
-                #[cfg(target_family = "wasm")]
-                { #append(&web) }
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(any(target_family = "wasm", relax_standalone))]
+                { #append(&cell) }
+                #[cfg(not(any(target_family = "wasm", relax_standalone)))]
                 { #append(&get) }
             });
         }

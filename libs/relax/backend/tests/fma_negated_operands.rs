@@ -45,13 +45,12 @@ fn scalar(np: bool, na: bool, w: bool) -> Code {
     let (cls, mem, sz) = if w { (Cls::F64, Mem::F64, 8) } else { (Cls::F32, Mem::F32, 4) };
     let mut f = Func::new("fma".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let (a, b, c, d) = (f.vreg(cls), f.vreg(cls), f.vreg(cls), f.vreg(cls));
     let insts = vec![Inst::Load(mem, a, ps, 0), Inst::Load(mem, b, ps, sz), Inst::Load(mem, c, ps, 2 * sz), Inst::FMulAdd(np, na, w, d, a, b, c), Inst::Store(mem, pd, 0, d)];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     compile(&f)
 }
 
@@ -59,13 +58,12 @@ fn scalar(np: bool, na: bool, w: bool) -> Code {
 fn vector(np: bool, na: bool, keep: bool, w: bool) -> Code {
     let mut f = Func::new("vfma".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let (a, b, c, d) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
     let insts = vec![Inst::VLoad(a, ps, 0), Inst::VLoad(b, ps, 16), Inst::VLoad(c, ps, 32), Inst::VFma(np, na, keep, w, d, a, b, c), Inst::VStore(pd, 0, d)];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     compile(&f)
 }
 

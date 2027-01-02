@@ -30,7 +30,8 @@ ready = os.path.join(tmp, "live-ready")
 # cache; the edits below then run on a program restored from it (collected graph), not parsed.
 warm = "--warm" in sys.argv
 if warm:
-    env = dict(os.environ, RELAX_LIVE_READY=ready, RELAX_CACHE_DIR=os.path.join(tmp, "cache"), RELAX_TARGET_DIR=os.path.join(tmp, "target"))
+    # (the legacy store holds the collected graph)
+    env = dict(os.environ, RELAX_POOL_BACKEND="v1", RELAX_O3="0", RELAX_LIVE_READY=ready, RELAX_CACHE_DIR=os.path.join(tmp, "cache"), RELAX_TARGET_DIR=os.path.join(tmp, "target"))
     fill = subprocess.run([relax, "run", "--quiet", "relax-live-app"], cwd=pkg, env=dict(env, LIVE_APP_TICKS="1"), capture_output=True, text=True, timeout=600)
     print("%s warm-up run fills the cache (exit %d)" % ("PASS" if fill.returncode == 0 else "FAIL", fill.returncode))
     if fill.returncode != 0:

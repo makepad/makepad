@@ -39,8 +39,8 @@ fn partial(f: &Func, fields: usize, uses: &[(usize, usize, Option<usize>)]) -> b
     while let Some(b) = todo.pop() {
         let rest = missing[b] & !written[b];
         if rest == 0 { continue; }
-        if matches!(f.blocks[b].term, Term::Ret(_)) { return true; }
-        for next in f.blocks[b].term.succs() {
+        if matches!(f.blocks[b].term, any_ret!()) { return true; }
+        for next in f.blocks[b].term.succs(&f.ops) {
             let n = next as usize;
             if rest & !missing[n] != 0 {
                 missing[n] |= rest;
@@ -60,16 +60,16 @@ fn analyze(f: &Func, index: usize, output: bool, limit: usize) -> Option<Plan> {
         multiple[j] |= defined[j];
         defined[j] = true;
     };
-    f.params.iter().copied().for_each(&mut def);
-    for i in f.blocks.iter().flat_map(|b| &b.insts) { i.defs(&mut def); }
-    if multiple[p.0 as usize] { return None; }
+    f.param_vregs().for_each(&mut def);
+    for i in f.blocks.iter().flat_map(|b| b.insts) { i.defs(&f.ops, &mut def); }
+    if multiple[p.vreg.0 as usize] { return None; }
 
     let bytes = if output { 16 } else { 12 };
     let mut addr = vec![None; f.vregs.len()];
-    addr[p.0 as usize] = Some(0i32);
+    addr[p.vreg.0 as usize] = Some(0i32);
     // Bodies are in layout order. A derived address we miss here will
     // disqualify the parameter on the separate use check below.
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+    for i in f.blocks.iter().flat_map(|b| b.insts) {
         let (d, a, k) = match *i {
             Inst::Mov(d, a) => (d, a, 0),
             Inst::IBinI(IOp::Add, ty, d, a, k) if ty.bits >= 32 && (0..bytes as i64).contains(&k) => (d, a, k as i32),
@@ -85,7 +85,7 @@ fn analyze(f: &Func, index: usize, output: bool, limit: usize) -> Option<Plan> {
     let mut uses = Vec::new();
     let mut term = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        term_uses(&b.term, &mut term);
+        term_uses(&f.ops, &b.term, &mut term);
         if term.iter().any(|&v| at(v).is_some()) { return None; }
         for (ii, i) in b.insts.iter().enumerate() {
             let (mem, base, off) = match *i {
@@ -97,7 +97,7 @@ fn analyze(f: &Func, index: usize, output: bool, limit: usize) -> Option<Plan> {
                 Inst::Load(m, _, a, off) if !output && at(a).is_some() => (m, a, off),
                 _ => {
                     let mut escapes = false;
-                    i.for_uses(|v| escapes |= at(v).is_some());
+                    i.for_uses(&f.ops, |v| escapes |= at(v).is_some());
                     if escapes { return None; }
                     continue;
                 }
@@ -138,7 +138,7 @@ impl Plan {
             || self.cells.iter().any(|c| (c.off + mem_size(c.mem)) as u32 > slot.size) {
             return false;
         }
-        if !self.output { return slot.arg; }
+        if !self.output { return slot.arg(); }
         // Zeroing the absent payload is valid only for a fresh result.
         // Slot coalescing can leave the ret flag on a reused buffer.
         if sc.ret_call[s] != Some((bi, ii)) || sc.writes[s] != 0 { return false; }
@@ -158,16 +158,12 @@ impl Plan {
 
     fn rewrite(&self, f: &mut Func) {
         let p = f.params.remove(self.index);
-        f.noalias.retain(|&v| v != p);
-        f.withheld_noalias.retain(|&v| v != p);
-        f.nonnull.retain(|&v| v != p);
-        f.owned.retain(|&v| v != p);
-        f.param_ints.retain(|x| x.0 != p);
-        f.deref.retain(|x| x.0 != p);
-        f.ranged.retain(|x| x.0 != p);
+        f.unmark(p.vreg, NONNULL | NOALIAS | OWNED);
+        f.clear_deref(p.vreg);
+        f.retain_ranges(|x| x.0 != p.vreg);
         let regs: Vec<_> = self.cells.iter().map(|c| f.vreg(c.cls())).collect();
         for &(bi, ii, field) in &self.uses {
-            let i = &mut f.blocks[bi].insts[ii];
+            let mut i = f.blocks.inst_mut(bi, ii);
             // Derived addresses now have no users. Remove their references
             // to the old parameter before feeding the body back to DCE.
             *i = match (field, &*i) {
@@ -180,24 +176,25 @@ impl Plan {
             };
         }
         if self.output {
-            f.sret = None;
-            f.rets = self.cells.iter().map(|c| c.cls()).collect();
-            for b in &mut f.blocks {
-                if let Term::Ret(v) = &mut b.term { *v = regs.clone(); }
+            f.set_sret(None);
+            f.set_rets(self.cells.iter().map(|c| c.cls()).collect::<Vec<_>>());
+            for bi in 0..f.blocks.len() {
+                let mut b = f.blocks.at_mut(bi);
+                if matches!(b.term, any_ret!()) { b.term = f.ops.ret(&regs); }
             }
             if self.partial {
-                let b = &mut f.blocks[0];
-                b.insts.splice(..0, regs.iter().zip(&f.rets).map(|(&r, c)| match c {
+                let rets = f.rets().to_vec();
+                let mut b = f.blocks.at_mut(0);
+                b.splice(..0, regs.iter().zip(rets).map(|(&r, c)| match c {
                     Cls::I => Inst::Iconst(r, 0),
-                    _ => Inst::Fconst(r, 0, *c == Cls::F64),
-                }));
-                b.pos.splice(..0, std::iter::repeat(0).take(regs.len()));
+                    _ => Inst::Fconst(r, 0, c == Cls::F64),
+                }), 0);
             }
         } else {
+            f.params.splice(self.index..self.index, regs.iter().map(|&r| Param::from(r)));
             for (&r, c) in regs.iter().zip(&self.cells) {
-                if let Mem::Int(n, signed) = c.mem { f.param_ints.push((r, n, signed)); }
+                if let Mem::Int(n, signed) = c.mem { f.set_param_int(r, n, signed); }
             }
-            f.params.splice(self.index..self.index, regs);
         }
     }
 }
@@ -205,17 +202,16 @@ impl Plan {
 fn rewrite_calls(f: &mut Func, plans: &HashMap<u32, Vec<Plan>>) -> bool {
     let mut changed = false;
     for bi in 0..f.blocks.len() {
-        if !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(id), ..) if plans.contains_key(id))) {
+        if !f.blocks.insts(bi).iter().any(|i| matches!(f.ops.as_call(i), Some(CallRef { callee: Callee::Fn(id), .. }) if plans.contains_key(&id))) {
             continue;
         }
         changed = true;
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let pos = std::mem::take(&mut f.blocks[bi].pos);
-        for (ii, mut i) in old.into_iter().enumerate() {
-            let at = pos.get(ii).copied().unwrap_or(0);
+        let (old, pos) = f.blocks.at_mut(bi).take();
+        for (mut i, at) in old.into_iter().zip(pos) {
             let mut stores = Vec::new();
-            if let Inst::Call(Callee::Fn(id), args, results) = &mut i {
-                if let Some(changes) = plans.get(id) {
+            if let Some(CallRef { callee: Callee::Fn(id), flags, args, rets }) = f.ops.as_call(&i) {
+                if let Some(changes) = plans.get(&id) {
+                    let (mut args, mut results) = (args.to_vec(), rets.to_vec());
                     for plan in changes.iter().rev() {
                         let p = args.remove(plan.index);
                         let regs: Vec<_> = plan.cells.iter().map(|c| f.vreg(c.cls())).collect();
@@ -223,26 +219,29 @@ fn rewrite_calls(f: &mut Func, plans: &HashMap<u32, Vec<Plan>>) -> bool {
                             for (c, &r) in plan.cells.iter().zip(&regs) {
                                 stores.push(Inst::Store(c.mem, p, c.off, r));
                             }
-                            *results = regs;
+                            results = regs;
                         } else {
                             for (c, &r) in plan.cells.iter().zip(&regs) {
-                                f.blocks[bi].insts.push(Inst::Load(c.mem, r, p, c.off));
+                                f.blocks.at_mut(bi).push(Inst::Load(c.mem, r, p, c.off), at);
                             }
                             args.splice(plan.index..plan.index, regs);
                         }
                     }
+                    let flags = if changes[0].output { flags & !CALL_SRET } else { flags };
+                    i = f.ops.call_with(Callee::Fn(id), flags, &args, &results);
                 }
             }
-            let b = &mut f.blocks[bi];
-            b.insts.push(i);
-            b.insts.extend(stores);
-            b.pos.resize(b.insts.len(), at);
+            let mut b = f.blocks.at_mut(bi);
+            b.push(i, at);
+            b.extend(stores, at);
         }
     }
     if changed {
-        f.sret_callees.retain(|id| !plans.get(id).is_some_and(|p| p[0].output));
-        f.nocapture.retain(|(c, ..)| !matches!(c, Callee::Fn(id) if plans.contains_key(id)));
-        f.call_summaries.retain(|(id, _)| !plans.contains_key(id));
+        if let Some(aux) = f.aux_if() {
+            aux.sret_callees.retain(|id| !plans.get(id).is_some_and(|p| p[0].output));
+            aux.nocapture.retain(|(c, ..)| !matches!(c, Callee::Fn(id) if plans.contains_key(id)));
+            aux.call_summaries.retain(|(id, _)| !plans.contains_key(id));
+        }
     }
     changed
 }
@@ -254,7 +253,7 @@ pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>,
     let workers = relax_backend::wasm::jobs();
     for round in 1..=3 {
         let mut candidates: Vec<_> = funcs.iter().filter_map(|(&id, f)| {
-            ((f.sret.is_some() || !f.owned.is_empty()) && !keep.contains(&id) && !f.naked && f.cabi.is_none() && !f.blocks.is_empty())
+            ((f.sret().is_some() || f.any_marked(OWNED)) && !keep.contains(&id) && !f.naked() && f.aux().cabi.is_none() && !f.blocks.is_empty())
                 .then_some((id, f, Vec::new()))
         }).collect();
         // A round reads the candidates, then every caller, then rewrites every body.
@@ -263,8 +262,8 @@ pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>,
         relax_backend::wasm::parallel_mut(&mut candidates, workers, |_, (_, f, changes)| {
             ticker.tick();
             for (j, &p) in f.params.iter().enumerate() {
-                let output = j == 0 && f.sret == Some(p) && f.rets.is_empty();
-                let limit = if output { max_results } else if f.owned.contains(&p) { max_args } else { continue };
+                let output = j == 0 && f.sret() == Some(p.vreg) && f.rets().is_empty();
+                let limit = if output { max_results } else if f.has(p.vreg, OWNED) { max_args } else { continue };
                 if limit == 0 { continue; }
                 if let Some(plan) = analyze(f, j, output, limit) { changes.push(plan); }
             }
@@ -280,19 +279,19 @@ pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>,
             let (mut scan, mut dom) = (None, None);
             for (bi, b) in f.blocks.iter().enumerate() {
                 for (ii, i) in b.insts.iter().enumerate() {
-                    let Inst::Call(c, args, results) = i else { continue };
+                    let Some(CallRef { callee: c, args, rets: results, .. }) = f.ops.as_call(i) else { continue };
                     let id = match c {
-                        Callee::CFn(id, _) => { rejected.push((*id, None)); continue; }
+                        Callee::CFn(id, _) => { rejected.push((id, None)); continue; }
                         Callee::Fn(id) => id,
                         _ => continue,
                     };
-                    let Some(changes) = plans.get(id) else { continue };
-                    if matches!(b.term, Term::Invoke(..)) && ii + 1 == b.insts.len() || f.guard_call(bi, ii) {
-                        rejected.push((*id, None));
+                    let Some(changes) = plans.get(&id) else { continue };
+                    if matches!(b.term, Term::Invoke(..)) && ii + 1 == b.insts.len() {
+                        rejected.push((id, None));
                     } else {
                         for p in changes {
                             if !p.accepts(f, bi, ii, args, results, &mut scan, &mut dom) {
-                                rejected.push((*id, Some(p.index)));
+                                rejected.push((id, Some(p.index)));
                             }
                         }
                     }

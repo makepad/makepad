@@ -661,6 +661,12 @@ fn report(prog: &Program, def: DefId, lint: &Lint, spec: Resolved, file: u32, po
 /// its crates or items so: the sink takes reports from any thread, and the check's sort orders
 /// them (check_order.rs), never the order they came in.
 pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_each_chunked(items, 1, f)
+}
+
+/// Keep nearby items on the same worker when they share queries. Leave
+/// several claims per worker near the end to balance uneven work.
+pub fn par_each_chunked<T: Sync, R: Send>(items: &[T], max_chunk: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let jobs = crate::preload::jobs().min(items.len());
     if jobs < 2 { return items.iter().map(&f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -671,9 +677,17 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
             let _g = BucketGuard::enter(bucket.clone());
             let mut out = Vec::new();
             loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(x) = items.get(k) else { break };
-                out.push((k, f(x)));
+                let count = if max_chunk <= 1 { 1 } else {
+                    // This estimate only sizes the claim. The fetch_add assigns it.
+                    let left = items.len().saturating_sub(next.load(Ordering::Relaxed));
+                    if left == 0 { break; }
+                    left.div_ceil(4 * jobs).min(max_chunk)
+                };
+                let start = next.fetch_add(count, Ordering::Relaxed);
+                if start >= items.len() { break; }
+                for (i, x) in items[start..].iter().take(count).enumerate() {
+                    out.push((start + i, f(x)));
+                }
             }
             out
         })).collect();
@@ -1147,6 +1161,17 @@ pub fn import_resolution_diags(prog: &mut Program, own: &[bool]) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_workers_visit_each_item_once_and_return_input_order() {
+        let items: Vec<usize> = (0..4099).collect();
+        let visited: Vec<_> = items.iter().map(|_| AtomicBool::new(false)).collect();
+        let output = par_each_chunked(&items, 128, |&i| {
+            assert!(!visited[i].swap(true, Ordering::Relaxed), "repeated item {i}");
+            i
+        });
+        assert_eq!(output, items);
+    }
 
     #[test]
     fn renamed_lints_resolve_to_their_new_name() {

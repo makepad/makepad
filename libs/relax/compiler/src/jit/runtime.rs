@@ -1,7 +1,7 @@
 //! The host runtime around program threads: thread-local blocks, watchdog, fork, calls into JIT code, compile jobs.
 
 use super::*;
-use super::o3_baseline::Work as O3Work;
+use super::aot_opt::Work as O3Work;
 
 // ------------------------------------------------------------ thread-local blocks
 
@@ -28,10 +28,12 @@ pub(super) fn tls_block_new() -> u64 {
 
 /// A thread is done with block `p`: zeroed as far as a thread can have written it, it is kept
 /// for the next thread, or unmapped when enough are kept.
-pub(super) fn tls_block_done(p: u64) {
+pub(super) fn tls_block_done(p: u64) { block_done(p, TLS_USED.load(Ordering::Acquire)); }
+
+fn block_done(p: u64, used: u32) {
     // SAFETY: this is the last use of the block on this thread. The zeroed bytes include
     // TLS_SYNC_EPOCH: no thread inherits another's synchronization.
-    unsafe { std::ptr::write_bytes(p as *mut u8, 0, TLS_USED.load(Ordering::Acquire) as usize) };
+    unsafe { std::ptr::write_bytes(p as *mut u8, 0, used as usize) };
     if let Some(p) = SPARE_TLS_BLOCKS.keep(p) {
         os::mem::free(p, TLS_CAP);
     }
@@ -39,21 +41,191 @@ pub(super) fn tls_block_done(p: u64) {
 
 /// Reserves `size` bytes of every thread's thread-local block, bytes no other variable has
 /// (TLS_NEXT, TLS_USED); returns their offset.
-pub(super) fn tls_block_alloc(size: u32, align: u32) -> u32 {
+pub(super) fn tls_block_alloc(size: u32, align: u32) -> u32 { block_alloc(&TLS_NEXT, &TLS_USED, size, align) }
+
+fn block_alloc(next: &AtomicU32, used: &AtomicU32, size: u32, align: u32) -> u32 {
     let a = align.max(1);
-    let mut cur = TLS_NEXT.load(Ordering::Relaxed);
+    let mut cur = next.load(Ordering::Relaxed);
     let at = loop {
         let at = (cur + a - 1) / a * a;
         if (at + size) as usize > TLS_CAP {
             panic!("thread-local block full");
         }
-        match TLS_NEXT.compare_exchange(cur, at + size, Ordering::AcqRel, Ordering::Relaxed) {
+        match next.compare_exchange(cur, at + size, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => break at,
             Err(c) => cur = c,
         }
     };
-    TLS_USED.fetch_max(at + size, Ordering::Release);
+    used.fetch_max(at + size, Ordering::Release);
     at
+}
+
+// ---- domains with a thread-local layout of their own
+
+/// A prelinked image has its thread-locals at offsets chosen when it was built, from
+/// TLS_FIRST_FREE. The first such domain of a run takes them in the block every thread has. One
+/// that starts beside it gets an entry here: a layout of its own, and on each thread that enters
+/// it a block of its own. [`enter_tls`] installs the block with the domain's base.
+struct TlsDomain {
+    /// The static block of the domain (0: a free entry).
+    base: AtomicU64,
+    /// The entry whose layout it uses: its own, or that of the domain its Unit started with.
+    layout: AtomicU32,
+    /// Counts the claims of this entry: a thread's block of an earlier one holds dead values.
+    claim: AtomicU32,
+    next: AtomicU32,
+    /// As `TLS_USED`: no thread writes a block of this layout beyond it, whatever the claim.
+    used: AtomicU32,
+    freed: relax_session::sync::Mutex<os::tls::TlsFreed>,
+}
+
+impl TlsDomain {
+    const fn new() -> Self {
+        Self { base: AtomicU64::new(0), layout: AtomicU32::new(0), claim: AtomicU32::new(0), next: AtomicU32::new(TLS_FIRST_FREE),
+            used: AtomicU32::new(TLS_FIRST_FREE), freed: relax_session::sync::Mutex::new(os::tls::TlsFreed::new()) }
+    }
+}
+
+/// Two for each domain the registry has room for (domain.rs `COMPILES`): its unit's and its own.
+static TLS_DOMAINS: [TlsDomain; 512] = [const { TlsDomain::new() }; 512];
+/// The entries ever used are below it. 0: no domain has a layout of its own, and none is looked up.
+static TLS_DOMAINS_END: AtomicU32 = AtomicU32::new(0);
+static TLS_DOMAINS_CLAIM: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
+
+/// A domain's hold on its entry. Its Unit keeps it, so it outlives every thread in the domain.
+pub(crate) struct TlsLayout(u32);
+
+impl Drop for TlsLayout {
+    fn drop(&mut self) { TLS_DOMAINS[self.0 as usize].base.store(0, Ordering::Release); }
+}
+
+impl TlsLayout {
+    /// A layout of its own for the domain at `base`, which no thread has entered. None: every
+    /// entry is taken, or the program's blocks are in a wasm32 window.
+    pub(crate) fn claim(base: u64) -> Option<Self> { (!crate::web32::on()).then(|| Self::take(base, None)).flatten() }
+
+    /// The layout this one's Unit has, for another domain that runs its code.
+    pub(crate) fn also_for(&self, base: u64) -> Option<Self> {
+        Self::take(base, Some(TLS_DOMAINS[self.0 as usize].layout.load(Ordering::Acquire)))
+    }
+
+    fn take(base: u64, layout: Option<u32>) -> Option<Self> {
+        let _one = TLS_DOMAINS_CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+        let (d, at) = TLS_DOMAINS.iter().zip(0..).find(|(d, _)| d.base.load(Ordering::Acquire) == 0)?;
+        d.layout.store(layout.unwrap_or(at), Ordering::Relaxed);
+        d.next.store(TLS_FIRST_FREE, Ordering::Relaxed);
+        d.claim.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut freed = d.freed.lock().unwrap_or_else(|e| e.into_inner());
+            *freed = freed.after_run_end();
+        }
+        d.base.store(base, Ordering::Release);
+        TLS_DOMAINS_END.fetch_max(at + 1, Ordering::Release);
+        Some(Self(at))
+    }
+
+    fn domain(&self) -> &'static TlsDomain { &TLS_DOMAINS[TLS_DOMAINS[self.0 as usize].layout.load(Ordering::Acquire) as usize] }
+
+    pub(super) fn alloc(&self, size: u32, align: u32) -> u32 {
+        let d = self.domain();
+        block_alloc(&d.next, &d.used, size, align)
+    }
+
+    pub(super) fn arena(&self) -> os::tls::TlsArena<'static> {
+        let d = self.domain();
+        os::tls::TlsArena::new(&d.next, &d.freed, TLS_FIRST_FREE, TLS_CAP as u32).with_high_water(&d.used)
+    }
+}
+
+/// The entry whose layout the domain at `base` has. None: that of the block every thread has.
+#[inline]
+fn tls_layout_of(base: u64) -> Option<u32> {
+    let end = TLS_DOMAINS_END.load(Ordering::Acquire) as usize;
+    if end == 0 || base == 0 { return None; }
+    TLS_DOMAINS[..end].iter().find(|d| d.base.load(Ordering::Acquire) == base).map(|d| d.layout.load(Ordering::Acquire))
+}
+
+/// A thread's block of one of [`TLS_DOMAINS`]' layouts.
+pub(crate) struct DomainBlock { layout: u32, claim: u32, block: u64 }
+
+/// Puts the calling thread in the domain at `base`: names it in the thread's block, and installs
+/// the block that has the domain's thread-locals. Returns the base of the domain it was in, which
+/// the caller enters again on its way back.
+#[inline]
+pub(crate) fn enter_tls(base: u64) -> u64 {
+    let block = tls_block();
+    // SAFETY: the calling thread's own live block, whose word 0 is the base.
+    let previous = unsafe { std::mem::replace(&mut *(block as *mut u64), base) };
+    if TLS_DOMAINS_END.load(Ordering::Acquire) != 0 { switch_tls(block, base); }
+    previous
+}
+
+fn switch_tls(block: u64, base: u64) {
+    // SAFETY: as for `enter_tls`; word 1 is null or the thread's record.
+    let record = unsafe { *(block as *const u64).add(1) };
+    let layout = tls_layout_of(base);
+    // (a thread with no record was never in a block but its first)
+    if layout.is_none() && record == 0 { return; }
+    // SAFETY: the thread's record, which only this thread uses.
+    let thread = unsafe { crate::domain_threads::data(block) };
+    let to = match layout {
+        None => thread.first_block,
+        Some(layout) => {
+            let d = &TLS_DOMAINS[layout as usize];
+            let claim = d.claim.load(Ordering::Acquire);
+            match thread.blocks.iter_mut().find(|b| b.layout == layout) {
+                Some(b) => {
+                    if b.claim != claim {
+                        let first = TLS_FIRST_FREE as usize;
+                        // SAFETY: the thread's own block, of a domain that is gone with its code.
+                        unsafe { std::ptr::write_bytes((b.block as *mut u8).add(first), 0, d.used.load(Ordering::Acquire) as usize - first) };
+                        b.claim = claim;
+                    }
+                    b.block
+                }
+                None => {
+                    let _kept = crate::zone_alloc::kept();
+                    let new = tls_block_new();
+                    thread.blocks.push(DomainBlock { layout, claim, block: new });
+                    new
+                }
+            }
+        }
+    };
+    if to != block { install_block(block, to); }
+}
+
+/// Installs the thread's block `to` for `from`, with the words that are the thread's.
+fn install_block(from: u64, to: u64) {
+    let _keep = os::proc::KeepLastError::new();
+    // SAFETY: two live blocks of the calling thread. The words below TLS_FIRST_FREE are the runtime's.
+    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, TLS_FIRST_FREE as usize) };
+    set_tls_block(to as *mut u8);
+}
+
+/// The first block of the thread whose block `block` is: what names the thread in a table.
+pub(crate) fn first_block(block: u64) -> u64 {
+    if block == 0 { return 0; }
+    // SAFETY: the caller's thread's live block; word 1 is null or its record.
+    unsafe { if *(block as *const u64).add(1) == 0 { block } else { crate::domain_threads::data(block).first_block } }
+}
+
+/// The calling thread's thread-locals are destroyed: it is back in its first block, and those of
+/// its domains go to the next thread that needs one.
+pub(crate) fn leave_domain_blocks(first: u64, blocks: Vec<DomainBlock>) {
+    if blocks.is_empty() { return; }
+    let here = tls_block();
+    if here != first { install_block(here, first); }
+    for b in blocks { block_done(b.block, TLS_DOMAINS[b.layout as usize].used.load(Ordering::Acquire)); }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(super) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    // (a block of a thread that stays goes with `fresh_thread`; `claim` and `used` go on, as TLS_USED)
+    for d in &TLS_DOMAINS[..TLS_DOMAINS_END.load(Ordering::Acquire) as usize] { d.base.store(0, Ordering::Release); }
+    // SAFETY: the caller's.
+    unsafe { reset(&TLS_DOMAINS_CLAIM, relax_session::sync::Mutex::new(())) };
 }
 
 /// `__relax_test_reset_tls` (std::relax::test): a pooled test worker between two tests. Not an
@@ -81,10 +253,12 @@ pub extern "C" fn relax_test_reset_tls(phase: u32) -> u32 {
         if crate::web32::on() {
             return 1;
         }
+        let words = tls_block() as *const u64;
+        let (base, coverage, entered) = (*words, *words.add(2), *words.add(3));
+        let (registrations, dtor_panicked) = crate::domain_threads::finish_caught(words as u64);
+        // (the worker's first block: those of its domains went with their values)
         let block = tls_block();
         let words = block as *mut u64;
-        let (base, coverage, entered) = (*words, *words.add(2), *words.add(3));
-        let (registrations, dtor_panicked) = crate::domain_threads::finish_caught(block);
         let used = TLS_USED.load(Ordering::Acquire) as usize;
         let first = TLS_FIRST_FREE as usize;
         if used > first {
@@ -148,7 +322,10 @@ pub extern "C" fn relax_tls_cell(key: u64) -> u64 {
     #[cfg(all(not(relax), any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), target_os = "android")))]
     {
         if key == 0 {
-            return os::tls::cell_key(tls_block_alloc(8, 8));
+            // (a runtime's code runs in the domain it was started in)
+            // SAFETY: the calling thread's block.
+            let layout = tls_layout_of(unsafe { *(tls_block() as *const u64) }).map(|at| &TLS_DOMAINS[at as usize]);
+            return os::tls::cell_key(layout.map_or_else(|| tls_block_alloc(8, 8), |d| block_alloc(&d.next, &d.used, 8, 8)));
         }
         tls_block() + key as u32 as u64
     }
@@ -181,6 +358,10 @@ pub(super) fn fresh_thread_now(ended: u32) {
     let b = tls_block_if_any();
     if b != 0 {
         let _keep = os::proc::KeepLastError::new();
+        let first = first_block(b);
+        // SAFETY: the calling thread's block, which no code of the ended run uses any more.
+        unsafe { crate::domain_threads::discard(b) };
+        let b = first;
         set_tls_block(std::ptr::null_mut());
         if crate::web32::on() {
             crate::web32::free(b, TLS_CAP);
@@ -207,17 +388,21 @@ pub(crate) fn in_thread_exit() -> bool {
 /// runtime's own (no program code runs on the thread after that).
 pub(super) extern "C" fn tls_exit(p: *mut u8) {
     let _ = THREAD_EXIT.try_with(|e| e.set(true));
-    tls_dtor(p);
+    let registrations = drain_tls(p);
+    // (the unit of a program's thread may go with the last of them)
+    set_thread_unit(std::ptr::null_mut());
+    for (base, token) in registrations { crate::domain::thread_finished(base, token); }
     free_runtime_tls();
 }
 
-/// Runs the program's thread-local destructors of block `p` and frees it (thread exit, or the end
-/// of a native worker's callback: domain_callback).
+/// Runs the program's thread-local destructors of block `p` and frees it.
+#[cfg(target_vendor = "apple")]
 pub(super) fn tls_dtor(p: *mut u8) {
     for (base, token) in drain_tls(p) { crate::domain::thread_finished(base, token); }
 }
 
 fn drain_tls(p: *mut u8) -> Vec<(u64, u64)> {
+    relax_base::test_point!("tls-drain");
     // pthread clears its key before calling us. Reinstall it while Relax std destructors run.
     set_tls_block(p);
     // The thread body has already left its recovery point. Give each JIT
@@ -227,6 +412,8 @@ fn drain_tls(p: *mut u8) -> Vec<(u64, u64)> {
         if cur_unit().is_null() { crate::domain_threads::finish(p as u64) }
         else { crate::domain_threads::finish_caught(p as u64).0 }
     };
+    // (the thread's first block: those of its domains went with their values)
+    let p = tls_block() as *mut u8;
     crate::harness::reach::exit(p as u64);
     set_tls_block(std::ptr::null_mut());
     if crate::web32::on() {
@@ -256,6 +443,8 @@ pub(crate) fn window_tls_block() {
     unsafe { std::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, TLS_FIRST_FREE as usize) };
     // (the runtime's thread record moves with the copy: slot 1 points to it)
     crate::harness::reach::moved(old, new);
+    // SAFETY: the new block has the old one's words.
+    if unsafe { *(new as *const u64).add(1) } != 0 { unsafe { crate::domain_threads::data(new) }.first_block = new; }
     set_tls_block(new as *mut u8);
     // the old block stays mapped (a frame of the compile's code may still hold its address);
     // only the current one is freed at the thread's exit
@@ -273,6 +462,7 @@ pub(crate) fn domain_callback<R>(base: u64, token: u64, unit: Option<*mut Unit>,
             // Destructors still dispatch in the private unit. Restore the
             // worker before the last registration can destroy that unit.
             let registrations = drain_tls(os::tls::get(tls_key()));
+            relax_base::test_point!("callback-leaving");
             CUR_UNIT.with(|c| c.set(self.2));
             set_tls_block(self.0 as *mut u8);
             os::tls::static_tls_swap(&mut self.1);
@@ -289,6 +479,7 @@ pub(crate) fn domain_callback<R>(base: u64, token: u64, unit: Option<*mut Unit>,
     let previous_unit = CUR_UNIT.with(|c| c.replace(unit.unwrap_or_else(|| c.get())));
     let _restore = Restore(previous, saved, previous_unit, place);
     crate::domain::relax_domain_enter(base, token);
+    relax_base::test_point!("callback-entered");
     f()
 }
 
@@ -312,7 +503,11 @@ pub(super) fn rt_tls_block() -> u64 {
     unsafe { *(b as *mut u64) = crate::domain::default_base() };
     crate::harness::reach::init(b);
     set_tls_block(b as *mut u8);
-    b
+    if TLS_DOMAINS_END.load(Ordering::Acquire) == 0 { return b; }
+    // The default domain may have a layout of its own, and its block then.
+    // SAFETY: the thread's own first block, whose word 0 was just written.
+    switch_tls(b, unsafe { *(b as *const u64) });
+    tls_block_if_any()
 }
 }
 
@@ -333,6 +528,16 @@ pub(crate) fn cur_unit() -> *mut Unit {
     if t.is_null() { unsafe { UNIT } } else { t }
 }
 
+/// The calling thread runs the code of `u` from here on, outside any `call_jit_in` too (null: of the
+/// runtime's unit). Something else keeps `u` meanwhile.
+pub(crate) fn set_thread_unit(u: *mut Unit) { let _ = CUR_UNIT.try_with(|c| c.set(u)); }
+
+/// The runtime's unit (`UNIT`), whichever unit's code the calling thread runs.
+#[inline]
+pub(crate) fn runtime_unit() -> *mut Unit {
+    unsafe { UNIT }
+}
+
 /// Makes `u` the runtime's unit unless that would put an auxiliary unit (the macro world) in
 /// place of a program's.
 pub(super) unsafe fn adopt_runtime_unit(u: *mut Unit) {
@@ -345,12 +550,18 @@ pub(super) unsafe fn adopt_runtime_unit(u: *mut Unit) {
             AUX_UNITS_ANY.store(true, Ordering::Release);
         }
     }
-    if UNIT.is_null() || !(*u).aux || (*UNIT).aux {
+    // Program threads read UNIT unsynchronized, and a constructor's may run already: a unit that
+    // is the runtime's is not written again.
+    let now = UNIT;
+    if now != u && (now.is_null() || !(*u).aux || (*now).aux) {
         UNIT = u;
     }
     if !(*u).aux {
         APP_ENTER.store((*u).enter, Ordering::Release);
     }
+    // SAFETY: image_boundary is a boundary's function, and the unit it reads is there now.
+    #[cfg(relax_unwind)]
+    unsafe { super::image_unwind::__mkp_set_unwind_boundary(image_boundary) }
 }
 
 pub(super) struct WatchdogCall {
@@ -500,7 +711,7 @@ pub(super) unsafe fn drop_why(up: *mut Unit, why: &'static str) {
 /// recorded in the disk cache (a warm launch would install it at the first call, before a deep
 /// recursion has run, and multiply its frame by the depth: makepad_script_compute::lower::expr:
 /// 68 KB per level overflowed a 2 MB kernel worker). A body's own locals always fit
-/// (o3_baseline::frame_fits).
+/// (aot_opt::frame_fits).
 pub(super) const TIER1_CACHE_FRAME_MAX: u32 = 16 * 1024;
 
 /// A caught panic's message, and whether its payload is one of the preemption/bail payloads
@@ -518,8 +729,8 @@ pub(crate) fn panic_payload(p: &(dyn std::any::Any + Send)) -> (String, bool) {
     if let Some(b) = p.downcast_ref::<crate::preempt::PublishBail>() {
         return (format!("publish bail ({}, {} slots)", b.what, b.slots.len()), true);
     }
-    let bail = if p.is::<o3_baseline::O3BaselineBail>() {
-        "o3-baseline bail"
+    let bail = if p.is::<aot_opt::UpgradeBail>() {
+        "O3 upgrade bail"
     } else if p.is::<crate::preempt::Preempted>() {
         "preempted"
     } else if p.is::<crate::preempt::OwnerBusy>() {
@@ -537,7 +748,7 @@ pub(crate) fn panic_payload(p: &(dyn std::any::Any + Send)) -> (String, bool) {
 /// An O3 candidate's optimize_tree panicked (off the owner): counted, printed once per slot
 /// (bails only counted), and handed on as a failed build.
 pub(super) fn optimize_tree_panicked(up: *mut Unit, id: u32, p: Box<dyn std::any::Any + Send>) -> Deferred {
-    if p.is::<o3_baseline::O3BaselineBail>() || is_off_owner_statics_panic(&*p) {
+    if p.is::<aot_opt::UpgradeBail>() || is_off_owner_statics_panic(&*p) {
         std::panic::resume_unwind(p);
     }
     let (msg, bail) = panic_payload(&*p);
@@ -649,11 +860,11 @@ pub(super) const FORK_PRECOMPILE_MAX: usize = 4096;
 
 /// `__relax_precompile(roots, len, exhaustive)`: builds the functions at the `len` addresses at
 /// `roots` (each one's code, thunk or lazy stub) and every function their code calls or takes the
-/// address of, transitively and in one walk, on the calling thread as its lazy compiles would.
-/// Returns how many were built. Relax std's fork_exec asks before its fork, bounded by
-/// FORK_PRECOMPILE_MAX (a forked child runs only code built before the fork: forkexec.rs); the
-/// test harness's `--precompile` asks for the whole graph of its selected tests before any of
-/// them starts.
+/// address of, transitively. Returns how many were built. Relax std's fork_exec asks before its
+/// fork, bounded by FORK_PRECOMPILE_MAX (a forked child runs only code built before the fork:
+/// forkexec.rs), and its builds stay on the calling thread: no worker may start or wake there.
+/// The test harness asks with `exhaustive` for the whole graph of its selected tests before any
+/// of them starts (`precompile_all`).
 /// # Safety
 /// `roots` points to `len` addresses that stay alive for the call.
 pub(crate) unsafe extern "C" fn relax_precompile(roots: *const usize, len: usize, exhaustive: bool) -> u64 {
@@ -680,8 +891,50 @@ pub(crate) unsafe extern "C" fn relax_precompile(roots: *const usize, len: usize
                 })
                 .collect()
         });
-        precompile_from(&roots, exhaustive)
+        if exhaustive { unsafe { precompile_all(up, &roots) } } else { precompile_from(&roots, false) }
     })
+}
+
+/// Everything slots `roots` of `up` reach, built before it runs on the compiler's workers: at O3
+/// where the unit has an O3 backend, else as lazy calls build it. With one worker and no O3, and on
+/// the owner (which the workers need), one by one on the calling thread. Returns how many were
+/// built or linked from the cache; 0: all had code. A body whose build panics stays lazy, so only
+/// its callers fail.
+///
+/// # Safety
+/// `up` is a live unit, or null.
+pub(crate) unsafe fn precompile_all(up: *mut Unit, roots: &[u32]) -> u64 {
+    if up.is_null() {
+        return 0;
+    }
+    let (o3, workers) = if owner::is_owner() { (false, 1) } else {
+        owner::publish(|| {
+            let u = &*up;
+            (u.tier1.is_some(), u.session.runtime.parse_jobs.min(makepad_cpu_budget::cores() as usize).max(1))
+        })
+    };
+    let (built, failed) = if o3 {
+        // (the reports of a walk that fails still say what it built)
+        let built = AtomicU64::new(0);
+        let failed = precompile_o3_parallel(up, roots, workers, &|| false, &|p| {
+            built.fetch_max(p.compiled_o3 + p.compiled_fallback + p.linked_from_cache, Ordering::Relaxed);
+        }).err();
+        (built.into_inner(), failed)
+    } else if workers > 1 {
+        let (fresh, linked, failed) = precompile_parallel_from(up, roots, workers, false, &|_, _| {});
+        ((fresh + linked) as u64, failed)
+    } else {
+        return precompile_in(up, roots, true);
+    };
+    match failed {
+        // The O3 walk ends at the first body whose build panics: the others still get their code.
+        Some(why) if !crate::preempt::is_stopped() => {
+            eprintln!("relax: {why}; building the rest one by one");
+            built + precompile_in(up, roots, true)
+        }
+        // (or the program is ending: nothing more is built)
+        _ => built,
+    }
 }
 
 /// `relax_precompile` from the slots `roots`: up to FORK_PRECOMPILE_MAX functions, or with
@@ -689,21 +942,37 @@ pub(crate) unsafe extern "C" fn relax_precompile(roots: *const usize, len: usize
 /// in referenced data and static initializers in one owner request. Its uncompiled frontier
 /// builds on the calling thread, then the next round reads what those builds reference.
 pub(crate) fn precompile_from(roots: &[u32], exhaustive: bool) -> u64 {
-    let up = cur_unit();
+    unsafe { precompile_in(cur_unit(), roots, exhaustive) }
+}
+
+/// `precompile_from` in unit `up`. With `exhaustive` a body whose build panics stays lazy (its call
+/// reports the failure: rt_compile_in) and the walk goes on.
+unsafe fn precompile_in(up: *mut Unit, roots: &[u32], exhaustive: bool) -> u64 {
     if up.is_null() {
         return 0;
     }
     let mut walk = ReachWalk::new(roots, exhaustive);
     let mut built = 0u64;
     loop {
-        // SAFETY: cur_unit is the calling program's live unit for this walk.
+        // SAFETY: the caller's unit is live for this walk.
         let (frontier, _) = unsafe { walk.round(up, ReachEdges::Lowered) };
         if frontier.is_empty() {
             break;
         }
         for &id in &frontier {
-            unsafe { compile_slot(up, id) };
-            built += 1;
+            if !exhaustive {
+                unsafe { compile_slot(up, id) };
+                built += 1;
+                continue;
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { compile_slot(up, id) })) {
+                Ok(_) => built += 1,
+                // the request this runs in is made again as a whole
+                Err(p) if owner::is_owner() && crate::preempt::is_cancelled(&*p) => std::panic::resume_unwind(p),
+                // the program is ending: nothing more is built
+                Err(_) if crate::preempt::is_stopped() => return built,
+                Err(p) => eprintln!("relax: {}; left to its first call", precompile_error("precompile", id, &*p)),
+            }
         }
         walk.revisit(frontier);
     }
@@ -800,7 +1069,7 @@ fn prewarm_yield(start: u64) -> bool {
 }
 
 impl LinkBatch {
-    unsafe fn link(&mut self, up: *mut Unit, ids: &[u32], baseline: Option<(O3BaselineConfig, O3Work)>, can_run: &dyn Fn() -> bool) -> usize {
+    unsafe fn link(&mut self, up: *mut Unit, ids: &[u32], upgrades: Option<O3Work>, can_run: &dyn Fn() -> bool) -> usize {
         let _z = crate::zone_alloc::compiler();
         let _job = compile_job();
         let _signals = compiling(ids[0]);
@@ -842,7 +1111,7 @@ impl LinkBatch {
                         // Check while we still own the slot. A complete O3 hit
                         // needs no second owner request to reject a tier-up.
                         let needs_build = result == CacheTry::Miss
-                            || baseline.is_some_and(|(cfg, work)| o3_baseline::candidate(&*up, id, cfg, work));
+                            || upgrades.is_some_and(|work| aot_opt::candidate(&*up, id, work) != Some(false));
                         self.results.push(BatchHit { result, needs_build });
                     }
                 });
@@ -939,8 +1208,8 @@ unsafe fn compile_o3_ahead_off_owner(up: *mut Unit, id: u32, width: usize, class
     }
     let eligible = owner::publish(|| {
         let u = &*up;
-        if (id as usize) < u.fns.len() && matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) { None }
-        else { Some(slot_o3_eligible(u, id) && work.wants(u, id)) }
+        if (id as usize) < u.fns.len() && matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) { return None; }
+        if slot_o3_eligible(u, id) { work.try_wants(u, id) } else { Some(false) }
     }).unwrap_or_else(|| owner::call(class, || native_first_o3(&mut *up, id, work)));
     if !eligible {
         return None;
@@ -1082,7 +1351,7 @@ struct ReachWalk {
 enum ReachEdges {
     Lowered,
     InstalledO3,
-    Prewarm(O3BaselineConfig),
+    Prewarm,
 }
 
 impl ReachWalk {
@@ -1119,10 +1388,10 @@ impl ReachWalk {
         let limit = *limit;
         let background = ready.is_some();
         let mut unbound = Vec::new();
-        enum Advance { Yield, Statics, Done }
+        enum Advance { Yield, Statics, Unread(u32), Done }
         let mut next = Vec::new();
         let mut data = Vec::new();
-        let mut advance = |statics: &mut Vec<u32>, through_data: &mut Vec<u32>, take: &mut dyn FnMut() -> bool| {
+        let mut advance = |statics: &mut Vec<u32>, through_data: &mut Vec<u32>, take: &mut dyn FnMut() -> bool, known: Option<(u32, bool)>| {
             let u = &*up;
             let slots = u.fns.len();
             loop {
@@ -1141,17 +1410,26 @@ impl ReachWalk {
                     break;
                 }
                 let Some(mark) = seen.get_mut(id as usize) else { continue };
+                if !revisit && *mark { continue; }
+                let f = &u.fns[id as usize];
+                let o3 = f.is_o3(Ordering::Relaxed) || f.is_o3_baseline(Ordering::Acquire);
+                // Code below O3 may be that for good. A signature nobody read yet takes the walk
+                // out of this publish, before the slot counts as visited.
+                let cold = if o3 || matches!(edges, ReachEdges::Lowered) || !revisit && !f.is_compiled() { Some(false) }
+                    else { try_skip_cold_o3(u, id).or(known.filter(|k| k.0 == id).map(|k| k.1)) };
+                let Some(cold) = cold else {
+                    todo.push((id, revisit));
+                    return Advance::Unread(id);
+                };
                 if !revisit {
-                    if *mark { continue; }
                     *mark = true;
                     *visited += 1;
                 }
-                let f = &u.fns[id as usize];
                 if matches!(*f.key(), FnKey::Ctfe(_)) {
                     continue;
                 }
                 if !revisit && (!f.is_compiled()
-                    || matches!(edges, ReachEdges::Prewarm(cfg) if o3_baseline::candidate(u, id, cfg, O3Work::Walk)))
+                    || matches!(edges, ReachEdges::Prewarm) && aot_opt::candidate(u, id, O3Work::Walk).unwrap_or(!cold))
                 {
                     if background && u.needs_pool_binding(id) { unbound.push(id); }
                     frontier.push(id);
@@ -1163,8 +1441,7 @@ impl ReachWalk {
                 // O3 and its cold O1 fallbacks still have pre-inline call lists.
                 // Follow the installed code just as we do when relinking it.
                 // Keep all versions, and fall back if any lacks references.
-                let installed = !matches!(edges, ReachEdges::Lowered)
-                    && (f.is_o3(Ordering::Relaxed) || f.is_o3_baseline(Ordering::Acquire) || skip_cold_o3(u, id));
+                let installed = !matches!(edges, ReachEdges::Lowered) && (o3 || cold);
                 let mut missing = false;
                 {
                     let code = u.code.read().unwrap_or_else(|e| e.into_inner());
@@ -1181,7 +1458,7 @@ impl ReachWalk {
                     let mut collect = |at| {
                         // Prewarm must also ship the standalone body of each
                         // copied callee, even if its call disappeared entirely.
-                        if matches!(edges, ReachEdges::Prewarm(_)) {
+                        if matches!(edges, ReachEdges::Prewarm) {
                             next.extend(code.inlined_at(at).unwrap_or_default().iter().filter_map(|c| c.as_slot()));
                         }
                         if let Some(refs) = code.refs_at(at) {
@@ -1218,6 +1495,7 @@ impl ReachWalk {
         let mut at = 0;
         let mut pending = Vec::new();
         let mut through_data = Vec::new();
+        let mut known: Option<(u32, bool)> = None;
         let mut turn = || {
             let start = if background { wall_ns() } else { 0 };
             let mut left = PRECOMPILE_PARALLEL_BATCH;
@@ -1228,9 +1506,11 @@ impl ReachWalk {
                 true
             };
             loop {
-                match owner::publish(|| advance(&mut statics, &mut through_data, &mut take)) {
+                match owner::publish(|| advance(&mut statics, &mut through_data, &mut take, known)) {
                     Advance::Done => return true,
                     Advance::Yield => return false,
+                    // (kept: a signature CodeDB does not have stays unread)
+                    Advance::Unread(id) => { known = Some((id, skip_cold_o3(&*up, id))); continue; }
                     Advance::Statics => {}
                 }
                 while let Some(&d) = statics.get(at) {
@@ -1238,7 +1518,7 @@ impl ReachWalk {
                         if !take() { return false; }
                         pending.extend(crate::syms::initializer_root(&*up, DefId(d), None));
                     }
-                    if !crate::syms::visit_initializer(&*up, &mut pending, true, &mut through_data, seen_static_syms, &mut take) {
+                    if !crate::syms::visit_initializer(&*up, &mut pending, true, &mut through_data, seen_static_syms, None, &mut take) {
                         return false;
                     }
                     at += 1;
@@ -1273,14 +1553,30 @@ impl ReachWalk {
 /// Progress reports of `precompile_parallel_from`: one per this many finished slots (and one at
 /// the end of each round).
 pub(super) const PRECOMPILE_PARALLEL_BATCH: u32 = 16;
+/// The bodies a desktop worker builds before it hands its scratch and its arena chunks back.
+const RECLAIM_BODIES: usize = if cfg!(feature = "makepados") { 256 } else { 2048 };
 
-fn precompile_error(pass: &str, id: u32, payload: &(dyn std::any::Any + Send)) -> String {
-    let (reason, bail) = panic_payload(payload);
-    let status = if bail { "interrupted" } else { "panicked" };
-    format!("{pass} of slot {id} {status}: {reason}")
+/// The bodies a desktop wave takes with `headroom` bytes to spare.
+fn wave_bodies(headroom: u64, workers: usize) -> usize {
+    // With room for a full journal batch, avoid draining half a
+    // checkpoint's worth of work and restarting the entire team.
+    // Each wave ends in a barrier, so a machine that can hold them takes few.
+    match headroom >> 30 {
+        16.. => 262_144,
+        8.. => workers.saturating_mul(4096).min(65_536),
+        _ => workers.saturating_mul(2048).min(65_536),
+    }
 }
 
-/// Builds everything slots `roots` of unit `up` reach, ahead of any call, on `workers` threads:
+fn precompile_error(pass: &str, id: impl Into<Option<u32>>, payload: &(dyn std::any::Any + Send)) -> String {
+    let (reason, bail) = panic_payload(payload);
+    let status = if bail { "interrupted" } else { "panicked" };
+    let of = id.into().map_or(String::new(), |id| format!(" of slot {id}"));
+    format!("{pass}{of} {status}: {reason}")
+}
+
+/// Builds everything slots `roots` of unit `up` reach, ahead of any call, on `workers` threads,
+/// the calling one among them (so a round ends also when no other starts):
 /// the walk of `precompile_o3_from` (exhaustive), a round at a time, each round's frontier split
 /// over the workers. A slot without code is linked from the attached disk cache when it has it
 /// (nothing is built); else, with `o3`, built by the O3 backend first; else compiled as a lazy
@@ -1296,9 +1592,9 @@ fn precompile_error(pass: &str, id: u32, payload: &(dyn std::any::Any + Send)) -
 /// `total`, the slots without code found so far (it grows as rounds find more); the last call
 /// has `done == total`. Every install counts in `boot_stats` as any install does.
 ///
-/// Ok((compiled_fresh, linked_cached)): slots built this run, and slots linked from the disk
-/// cache. Err: a worker's build panicked (the slots it had not reached stay lazy; the others
-/// are built).
+/// Returns the slots built this run, the slots linked from the disk cache, and the first build
+/// that panicked (its slot stays lazy; the others are built). Once the process is ending no
+/// further slot is taken: the rest stay lazy, and the last report has `done < total`.
 ///
 /// # Safety
 /// `up` is a live unit; called off the owner thread (each step is an owner request).
@@ -1308,7 +1604,7 @@ pub unsafe fn precompile_parallel_from(
     workers: usize,
     o3: bool,
     on_batch: &dyn Fn(u32, u32),
-) -> Result<(usize, usize), String> {
+) -> (usize, usize, Option<String>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Built {
         Already,
@@ -1346,148 +1642,68 @@ pub unsafe fn precompile_parallel_from(
     unsafe impl Send for SharedUnit {}
 
     if up.is_null() {
-        return Ok((0, 0));
+        return (0, 0, None);
     }
     let workers = workers.max(1);
     let (mut fresh, mut linked) = (0usize, 0usize);
     let (mut done, mut total) = (0u32, 0u32);
     let mut first_err: Option<String> = None;
     let mut walk = ReachWalk::new(roots, true);
-    loop {
+    while !crate::preempt::is_stopped() {
         let edges = if o3 { ReachEdges::InstalledO3 } else { ReachEdges::Lowered };
         let (frontier, _already) = walk.round(up, edges);
         if frontier.is_empty() {
             break;
         }
         total += frontier.len() as u32;
-        let mut tally = |b: Built, done: &mut u32| {
-            match b {
-                Built::Fresh => fresh += 1,
-                Built::Linked => linked += 1,
-                Built::Already => {}
+        let mut tally = |built: Result<Built, String>| {
+            match built {
+                Ok(Built::Fresh) => fresh += 1,
+                Ok(Built::Linked) => linked += 1,
+                Ok(Built::Already) => {}
+                Err(why) => { first_err.get_or_insert(why); }
             }
-            *done += 1;
-            if *done % PRECOMPILE_PARALLEL_BATCH == 0 {
-                on_batch(*done, total);
+            done += 1;
+            if done % PRECOMPILE_PARALLEL_BATCH == 0 {
+                on_batch(done, total);
             }
         };
-        if workers == 1 || frontier.len() == 1 {
-            for &id in &frontier {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(up, id, o3, false))) {
-                    Ok(b) => tally(b, &mut done),
-                    Err(p) => {
-                        first_err.get_or_insert_with(|| precompile_error("precompile", id, &*p));
-                        tally(Built::Already, &mut done);
-                    }
-                }
+        let threads = workers.min(frontier.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let shared = SharedUnit(up);
+        // builds the next slot of the round; None: all are taken, or the process is ending
+        let build_next = || {
+            if crate::preempt::is_stopped() {
+                return None;
             }
-        } else {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let shared = SharedUnit(up);
-            let (tx, rx) = std::sync::mpsc::channel::<Result<Built, String>>();
-            let threads = workers.min(frontier.len());
-            crate::pool::scope(|scope| {
-                for _k in 0..threads {
-                    let tx = tx.clone();
-                    let (next, shared, frontier) = (&next, &shared, &frontier);
-                    scope.spawn(move || {
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&id) = frontier.get(i) else { break };
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { build_one(shared.0, id, o3, true) }))
-                                .map_err(|p| precompile_error("precompile", id, &*p));
-                            if tx.send(r).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                drop(tx);
-                // the calling thread reports progress; with no worker started it builds the round itself
-                let mut got = 0usize;
-                while got < frontier.len() {
-                    match rx.recv() {
-                        Ok(r) => {
-                            got += 1;
-                            match r {
-                                Ok(b) => tally(b, &mut done),
-                                Err(e) => {
-                                    first_err.get_or_insert(e);
-                                    tally(Built::Already, &mut done);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // every worker ended: what no worker took is built here
-                            loop {
-                                let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&id) = frontier.get(i) else { break };
-                                let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_one(up, id, o3, false)));
-                                match b {
-                                    Ok(b) => tally(b, &mut done),
-                                    Err(p) => {
-                                        first_err.get_or_insert_with(|| precompile_error("precompile", id, &*p));
-                                        tally(Built::Already, &mut done);
-                                    }
-                                }
-                            }
-                            break;
-                        }
+            let &id = frontier.get(next.fetch_add(1, Ordering::Relaxed))?;
+            let shared = &shared;
+            Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { build_one(shared.0, id, o3, threads > 1) }))
+                .map_err(|p| precompile_error("precompile", id, &*p)))
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::pool::scope(|scope| {
+            for _ in 1..threads {
+                let (build_next, tx) = (&build_next, tx.clone());
+                scope.spawn(move || {
+                    while let Some(built) = build_next() {
+                        let _ = tx.send(built);
                     }
-                }
-            });
-        }
+                });
+            }
+            // Never waits for a result: a worker the OS refused runs only as the scope ends.
+            while let Some(built) = build_next() {
+                tally(built);
+                rx.try_iter().for_each(&mut tally);
+            }
+        });
+        rx.try_iter().for_each(&mut tally);
         if done % PRECOMPILE_PARALLEL_BATCH != 0 {
             on_batch(done, total);
         }
         walk.revisit(frontier);
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok((fresh, linked)),
-    }
-}
-
-/// The first-tier patch has already committed. Upgrade only its members,
-/// using the usual version checks if another edit overtakes the workers.
-/// The caller keeps the unit alive until the scope joins.
-pub(crate) unsafe fn upgrade_patch(up: *mut Unit, gen: u32) {
-    let workers = patch_workers(&unit_session(up));
-    if workers == 1 || owner::is_owner() { return o3_after_patch(up, gen); }
-    let ids = owner::call(owner::Class::Program, || {
-        let u = &*up;
-        if u.tier1.is_none() { return Vec::new(); }
-        let mut ids: Vec<_> = u.patch_log.iter().filter_map(|&(id, g)| {
-            (g == gen && u.fns[id as usize].patch_gen() == gen && o3_always(u, id)
-                && u.fns[id as usize].is_compiled() && u.forward_of(id).is_none()).then_some(id)
-        }).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    });
-    if ids.is_empty() { return; }
-    let team = workers.min(ids.len());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let unit = up as usize;
-    let build = || {
-        // A small patch can still have a wide inline frontier. Prepare it
-        // off-owner, dividing the grant between concurrent snapshots.
-        let _inputs = O3Inputs::enter(workers / team);
-        let mut served = None;
-        while let Some(&id) = ids.get(next.fetch_add(1, Ordering::Relaxed)) {
-            crate::postframe::yield_to_ui(&mut served, crate::run_threads::ending);
-            if crate::run_threads::ending() { return; }
-            // SAFETY: the scope pins the unit. Tier-up snapshots and installs
-            // go through the owner, just as on the regular tier workers.
-            if !unsafe { compile_tier1(unit as *mut Unit, id) } {
-                eprintln!("relax o3-only: slot #{id} keeps its patch code pending tier-up");
-            }
-        }
-    };
-    crate::pool::scope(|scope| {
-        for _ in 1..team { scope.spawn(&build); }
-        build();
-    });
+    (fresh, linked, first_err)
 }
 
 /// Multi-core full-O3 cache pre-warming from `roots` across Relax's persistent compiler pool.
@@ -1500,7 +1716,7 @@ pub(crate) unsafe fn upgrade_patch(up: *mut Unit, gen: u32) {
 ///
 /// With resident baseline O3 enabled, the walk also attempts to upgrade lower-tier
 /// bodies already running or just linked from the cache. Guarded slots stay on their
-/// current code and remain eligible for the idle sweep.
+/// current code.
 ///
 /// Workers cooperatively pause between slots whenever `should_pause()` returns `true` (for example,
 /// while UI frames or foreground demand compiles are active) without dropping work or blocking the
@@ -1582,7 +1798,7 @@ unsafe fn compile_o3_set(
         O3,
         Fallback,
     }
-    unsafe fn build_slot(up: *mut Unit, id: u32, width: Option<usize>, baseline: Option<O3BaselineConfig>,
+    unsafe fn build_slot(up: *mut Unit, id: u32, width: Option<usize>, upgrades: Option<UpgradeLimits>,
         work: O3Work, linked: Option<CacheTry>) -> Outcome {
         let outcome = match linked.unwrap_or_else(|| try_link_cached_slot(up, id, true, owner::Class::Background)) {
             CacheTry::AlreadyCompiled => Outcome::Already,
@@ -1592,13 +1808,18 @@ unsafe fn compile_o3_set(
                 if compile_o3_ahead_off_owner(up, id, width.unwrap_or(1), owner::Class::Background, work).is_some() {
                     return Outcome::O3;
                 }
+                let open = |u: &Unit| (id as usize) < u.fns.len() && !u.fns[id as usize].is_compiled();
                 let cold = owner::publish(|| {
                     let u = &*up;
-                    if (id as usize) >= u.fns.len() || u.fns[id as usize].is_compiled() { return None; }
+                    if !open(u) { return Some(None); }
                     // An unbound pool slot still needs its worker to select CodeDB inputs.
-                    Some(width.is_some() && !u.needs_pool_binding(id) && !work.wants(u, id)
-                        && !relax_backend::stats::opt_off(&u.prog.session.options, "-o3coldowner"))
-                });
+                    if width.is_none() || u.needs_pool_binding(id)
+                        || relax_backend::stats::opt_off(&u.prog.session.options, "-o3coldowner") { return Some(Some(false)); }
+                    work.try_wants(u, id).map(|wants| Some(!wants))
+                }).unwrap_or_else(|| owner::call(owner::Class::Background, || {
+                    let u = &*up;
+                    open(u).then(|| !work.wants(u, id))
+                }));
                 let Some(cold) = cold else { return Outcome::Already };
                 // A cold precompile is not a foreground demand. Finish it on
                 // the owner without scheduling another split front and back.
@@ -1610,7 +1831,7 @@ unsafe fn compile_o3_set(
                 Outcome::Fallback
             }
         };
-        if baseline.is_some_and(|cfg| o3_baseline::upgrade_for_prewarm(up, id, cfg, work)) {
+        if upgrades.is_some_and(|limits| aot_opt::upgrade_for_prewarm(up, id, limits, work)) {
             Outcome::O3
         } else {
             outcome
@@ -1675,7 +1896,7 @@ unsafe fn compile_o3_set(
     };
 
     let work = match set { PrecompileSet::Selected(_) => O3Work::Selected, PrecompileSet::Reachable(_) => O3Work::Walk };
-    let baseline = o3_baseline::prewarm_config();
+    let upgrades = aot_opt::upgrade_limits();
     // (`stored`: the app's store keeps what the walk makes; elsewhere the startup image does)
     let (warm, stored, slots) = if target.is_some() { (false, false, 0) } else { owner::publish(|| {
         let u = &mut *up;
@@ -1689,29 +1910,30 @@ unsafe fn compile_o3_set(
     };
     let run_desktop = |target: &cache_target::DesktopWalk<'_>, frontier: Vec<u32>, remaining: usize,
         outputs: &mut Vec<crate::cache::pool_record::UnlinkedOutput>| {
-        let threads = workers.min(frontier.len());
         let jobs = target.jobs(frontier, workers, remaining);
+        // A narrow start fans out inside the round: workers without a job yet wait for its edges.
+        let threads = workers.min(jobs.capacity());
         // Output positions stay fixed as the walk appends to this round.
         // Only hand the packer the positions the walk actually assigned.
         let first = outputs.len();
-        outputs.resize_with(first + jobs.capacity, Default::default);
+        outputs.resize_with(first + jobs.capacity(), Default::default);
         let shared = SharedUnit(up);
         crate::pool::scope(|scope| {
             let outputs = &outputs[..];
             for _ in 0..threads {
-                let (jobs, shared, total) = (&jobs, &shared, &total);
+                let (jobs, shared, total, ready) = (&jobs, &shared, &total, &ready);
                 scope.spawn(move || {
+                    let _unpacked = cache_target::KeepUnpacked::enter();
                     let mut keys = crate::cache::GateWorker::default();
                     let mut batch = 0;
-                    while ready() {
-                        let Some(job) = jobs.take() else { break };
-                        let id = job.slot;
+                    while let Some((job, _turn)) = jobs.take(ready) {
+                        let id = job.body();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             if let Some(o3) = ensure_sufficient_stack(|| target.build(shared.0, jobs, job, outputs, first, total, &mut keys))? {
                                 record_outcome(if o3 { Outcome::O3 } else { Outcome::Fallback });
                                 batch += 1;
                                 // Keep a single large check from pinning scratch for the whole wave.
-                                if batch == 256 {
+                                if batch == RECLAIM_BODIES {
                                     relax_types::tcx::trim_thread_scratch();
                                     crate::zone_alloc::compiler_hand_back();
                                     batch = 0;
@@ -1729,8 +1951,11 @@ unsafe fn compile_o3_set(
             }
         });
         owner::publish(|| target.publish_calls(&mut *up));
-        let slots = jobs.into_slots();
+        let (mut slots, hits) = jobs.into_slots();
         outputs.truncate(first + slots.len());
+        linked_from_cache.fetch_add(hits.len() as u64, Ordering::Relaxed);
+        done.fetch_add(hits.len() as u64, Ordering::AcqRel);
+        slots.extend(hits);
         on_progress(snapshot());
         slots
     };
@@ -1751,7 +1976,7 @@ unsafe fn compile_o3_set(
         if workers == 1 {
             for &id in frontier {
                 if !ready() { break; }
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_slot(up, id, None, baseline, work, None))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_slot(up, id, None, upgrades, work, None))) {
                     Ok(o) => record_outcome(o),
                     Err(p) => {
                         first_err.lock().unwrap_or_else(|e| e.into_inner())
@@ -1780,12 +2005,12 @@ unsafe fn compile_o3_set(
                             while i < end {
                                 let mut id = frontier[i];
                                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                                    let count = if step == 1 { 1 } else { batch.link(shared.0, &frontier[i..end], baseline.map(|cfg| (cfg, work)), &can_run) };
+                                    let count = if step == 1 { 1 } else { batch.link(shared.0, &frontier[i..end], upgrades.map(|_| work), &can_run) };
                                     for k in 0..count {
                                         id = frontier[i];
                                         let hit = batch.results.get(k).copied();
                                         if hit.is_some_and(|h| h.needs_build) && !ready() { return Ok(()); }
-                                        let upgrade = baseline.filter(|_| hit.is_none_or(|h| h.needs_build));
+                                        let upgrade = upgrades.filter(|_| hit.is_none_or(|h| h.needs_build));
                                         record_outcome(build_slot(shared.0, id, Some(width), upgrade, work, hit.map(|h| h.result)));
                                         i += 1;
                                     }
@@ -1810,12 +2035,10 @@ unsafe fn compile_o3_set(
     // longest optimizations before the packer joins the wave.
     // Keep at least one reclaim per stream journal checkpoint.
     let wave = if cfg!(feature = "makepados") { 2048 } else {
-        // With room for a full journal batch, avoid draining half a
-        // checkpoint's worth of work and restarting the entire team.
-        let batch = if target.is_some() && o3_baseline::available_ram()
-            .is_some_and(|n| n.min(crate::stack::physical_memory() as u64) >= 8 << 30) { 4096usize } else { 2048 };
-        batch.saturating_mul(workers).min(65_536)
+        wave_bodies(target.map_or(0, |_| super::aot_opt::precompile_headroom()), workers)
     };
+    #[cfg(test)]
+    let wave = if target.is_some_and(|t| t.one_body_waves()) { 1 } else { wave };
     let mut reclaimed = 0;
     let mut outputs = Vec::new();
     let (visited, reached_order) = match set {
@@ -1832,7 +2055,7 @@ unsafe fn compile_o3_set(
             (ids.len() as u64, Vec::new())
         }
         PrecompileSet::Reachable(roots) => {
-            let edges = baseline.map_or(ReachEdges::InstalledO3, ReachEdges::Prewarm);
+            let edges = if upgrades.is_some() { ReachEdges::Prewarm } else { ReachEdges::InstalledO3 };
             let mut reached_order: Vec<u32> = Vec::new();
             let mut walk = ReachWalk::new(roots, true);
             if target.is_none() && !roots.is_empty() { walk.seen.resize(slots, false); }
@@ -1937,7 +2160,7 @@ unsafe fn compile_o3_set(
             debug_assert!(link_code_flushed());
             let u = &mut *up;
             u.defer_link_edges = false;
-            if u.linked_copies.is_empty() && u.linked_guards.is_empty() && u.linked_kept.is_empty() { return None; }
+            if u.linked_copies.is_empty() && u.linked_kept.is_empty() { return None; }
             let boot = crate::run::running_unit() == up;
             if !u.aux && (boot || UNIT == up && u.tier1.is_some()) {
                 Some((boot, up as usize, u.code_ended.clone()))
@@ -2122,6 +2345,7 @@ pub(super) unsafe fn call_jit_inner(u: *mut Unit, entry: u64, arg: u64) -> Resul
     // depth is put back below; left raised, every later host-code fault on the thread would be
     // contained (JITSAFE fix 7)
     let safe_depth = FAULT_SAFE.try_with(|c| c.get()).unwrap_or(0);
+    let image = ImageState::here();
     let enter: rt_fn_ty!(fn(u64, u64, *mut u64) -> u64) = std::mem::transmute((&*u).enter as usize);
     // Hosted under the JIT, `catch_unwind` is the outer runtime's recovery point: only its return
     // puts the thread's outer recovery context back. A panic of the code `enter` runs leaves
@@ -2135,6 +2359,7 @@ pub(super) unsafe fn call_jit_inner(u: *mut Unit, entry: u64, arg: u64) -> Resul
     *ctx = saved_ctx[0];
     *ctx.add(1) = saved_ctx[1];
     let _ = FAULT_SAFE.try_with(|c| c.set(safe_depth));
+    if r != 0 { image.put_back(); }
     if r == LEAVE_RUN_ENDED {
         note_abandoned_frames(false);
         return Err(PanicInfo { kind: RUN_ENDED_KIND.to_string(), message: String::new(), site: u64::MAX, frames: Vec::new(), fault_addr: 0, location: String::new() });
@@ -2356,7 +2581,7 @@ pub fn demand_compiled() -> u64 {
 /// progress: a busy queue is reported as busy and sampled again on the next tick.
 #[cfg(unix)]
 pub(crate) fn compile_progress() -> (Option<usize>, u64) {
-    (Some(queue::counts()[..5].iter().sum()), STARTUP_COMPILES.load(Ordering::Relaxed))
+    (Some(queue::counts()[..queue::CHECK].iter().sum()), STARTUP_COMPILES.load(Ordering::Relaxed))
 }
 
 /// Installation precedes releasing O3 reader pins. Wake reclamation at both boundaries,
@@ -2674,15 +2899,13 @@ pub fn global_allocator_static_of(prog: &crate::program::Program, aux: bool) -> 
 
 /// A job the worker was admitted for a moment ago (its admission was its checkpoint).
 pub(super) fn run_job(job: queue::Job) {
-    set_worker(!matches!(job, queue::Job::Ahead(..)));
+    set_worker(true);
     match job {
-        queue::Job::Ahead(front, work) => { let _mem = crate::memstat::tag(crate::memstat::Tag::Typeck); run_ahead(front, work); },
-        queue::Job::O2(unit, id, kind) => { let _mem = crate::memstat::tag(crate::memstat::Tag::Opt); run_o2(unit, id, kind); }
         queue::Job::O3(entry) => { let _mem = crate::memstat::tag(crate::memstat::Tag::Tier1); run_o3(entry); }
+        queue::Job::Promote(ask) => { let _mem = crate::memstat::tag(crate::memstat::Tag::Tier1); hot_promote::run(&ask); }
         queue::Job::Spec(unit, id) => { let _mem = crate::memstat::tag(crate::memstat::Tag::Codegen); run_spec(unit, id); },
         queue::Job::Reach(unit, id, _) => {
             let _mem = crate::memstat::tag(crate::memstat::Tag::Codegen);
-            set_worker(true);
             if !run_reach(unit, id) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -2703,15 +2926,14 @@ pub(crate) fn promote_checks() {
 }
 
 pub(super) fn tick_delay() -> std::time::Duration {
-    tick_delay_for(pgo_counting(), W0_IDLING.load(Ordering::Relaxed), || !crate::borrowck::lazy::worker_parked())
+    tick_delay_for(W0_IDLING.load(Ordering::Relaxed), || !crate::borrowck::lazy::worker_parked())
 }
 
 /// The first O3 worker's next poll. An idle one still polls at TIER1_POLL while the borrow
 /// checker has work: a verdict it records wakes nobody, and the sweep that acts on it (the
 /// verified rebuild of code that ran unverified) would wait out an idle second.
-pub(super) fn tick_delay_for(counting: bool, idle: bool, verdicts_coming: impl FnOnce() -> bool) -> std::time::Duration {
-    if counting { PGO_POLL }
-    else if idle && !verdicts_coming() { W0_IDLE }
+pub(super) fn tick_delay_for(idle: bool, verdicts_coming: impl FnOnce() -> bool) -> std::time::Duration {
+    if idle && !verdicts_coming() { W0_IDLE }
     else { TIER1_POLL }
 }
 
@@ -2724,16 +2946,8 @@ pub(super) fn run_tick() {
     crate::inspect::tierlog::drain();
     sweep_verdicts();
     rearm_bailed(TIER_UNIT.load(Ordering::Acquire));
-    unsafe { ahead_o3_tick(TIER_UNIT.load(Ordering::Acquire)) };
-    unsafe { o3_baseline::tick(TIER_UNIT.load(Ordering::Acquire)) };
-    pgo_poll();
     queue::cleanup_ahead();
-    drain_pending_stub_arms();
-    drain_slow_base();
-    settle_tier_tick();
-    note_startup_calls();
     if records_due() { drain_records_bounded(); }
-    o2_offer_hottest();
     let now = w0_activity();
     let mut state = TICK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.0 == now { state.1 = state.1.saturating_add(1); } else { *state = (now, 0); }
@@ -2741,9 +2955,71 @@ pub(super) fn run_tick() {
 }
 
 pub(super) fn compile_checkpoint() {
-    o3_baseline::checkpoint();
+    aot_opt::upgrade_checkpoint();
     if !queue::takes_jobs() { return; }
     crate::pool::checkpoint();
+}
+
+/// Stops the background compilers (speculative workers, O3) so the owner thread is free
+/// for a cache write while the app keeps running: an Android host about to be backgrounded, where
+/// the process is killed rather than exited and the write must finish first.
+pub fn stop_background_tiers() {
+    DRAIN_ANYWAY.store(true, Ordering::SeqCst);
+    SPEC_STOP.store(true, Ordering::SeqCst);
+    TIER_STOP.store(true, Ordering::SeqCst);
+    tier_wake_all();
+}
+
+/// The run summary's count of the speculative builds that ended without their code: the takes
+/// that gave up, by reason, and the panics.
+pub fn spec_drops_summary() -> String {
+    let mut parts: Vec<String> = TD_NAMES.iter().zip(SPEC_TAKE_DROPS.iter()).map(|(name, n)| (name, n.load(Ordering::Relaxed))).filter(|(_, n)| *n > 0).map(|(name, n)| format!("take {name} {n}")).collect();
+    let panics = SPEC_PANICS.load(Ordering::Relaxed);
+    if panics > 0 {
+        parts.push(format!("panics {panics}"));
+    }
+    parts.join(", ")
+}
+
+/// The process is ending on this thread: stops the background compilers (speculative workers,
+/// O3, preemptible checks); from now on the owner serves only this thread's requests (and its
+/// exit helper's): every other thread asking for a compile waits until the process is gone.
+pub fn begin_exit() {
+    begin_exit_for(owner::current_thread());
+}
+
+pub fn begin_exit_for(tid: u64) {
+    crate::preempt::stop_all();
+    owner::begin_exit_for(tid);
+    SPEC_STOP.store(true, Ordering::SeqCst);
+    TIER_STOP.store(true, Ordering::SeqCst);
+    queue::wake();
+    tier_wake_all();
+}
+
+/// Takes the pause turn (waits for a pause in progress to end). A thread inside a compile job
+/// is not counted as running while it waits: the pause in progress may be waiting for it.
+pub(super) fn take_pause_turn(mine: u32) {
+    let me = me();
+    if PAUSE_HOLDER.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        return;
+    }
+    if mine > 0 {
+        job_rows::counted(false);
+        BG_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+    let _budget = crate::pool::suspend();
+    while PAUSE_HOLDER.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    if mine > 0 {
+        BG_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        job_rows::counted(true);
+    }
+}
+
+pub(crate) fn end_pause_turn() {
+    PAUSE_HOLDER.store(0, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -2753,6 +3029,16 @@ mod precompile_parallel_tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LazyInput { Function, Closure, Fact, TwoStores, Demand, Inspect, BoundInputs }
+
+    #[test]
+    fn a_wave_is_as_wide_as_the_memory_left_allows() {
+        for workers in [1, 4, 16, 64] {
+            assert_eq!(wave_bodies(0, workers), 2048 * workers.min(32));
+            assert_eq!(wave_bodies((8 << 30) - 1, workers), 2048 * workers.min(32));
+            assert_eq!(wave_bodies((16 << 30) - 1, workers), 4096 * workers.min(16));
+            assert_eq!(wave_bodies(16 << 30, workers), 262_144);
+        }
+    }
 
     macro_rules! lazy_callee_test {
         ($name:ident, $input:ident) => {
@@ -2844,9 +3130,9 @@ mod precompile_parallel_tests {
             let mut batch = LinkBatch::default();
             assert_eq!(unsafe { batch.link(up, &[host], None, &|| true) }, 1);
             assert!(batch.results[0].result == CacheTry::LinkedFromCache);
-            owner::call(owner::Class::Program, || assert!(u.cache.as_ref().unwrap().last_callees.is_empty(), "unexpected call relocation"));
             let f = &u.fns[host as usize];
             assert!(f.is_o3(Ordering::Relaxed));
+            assert!(u.code.read().unwrap().refs_at(f.code).unwrap().slots().is_empty(), "unexpected call relocation");
             let inline = u.code.read().unwrap().inlined_at(f.code).unwrap().to_vec();
             let callee = match input {
                 LazyInput::Fact => {
@@ -2910,18 +3196,13 @@ mod precompile_parallel_tests {
         }
         if input == LazyInput::Inspect {
             owner::call(owner::Class::Program, || {
-                use relax_backend::rir::{Reloc, RelocAt, RelocKind};
                 let start = u.fns[first as usize].code;
                 let (names, n) = crate::inspect::codever::inlined_names(&u, start, 1).unwrap();
                 assert_eq!(n, 1);
                 assert!(names[0].ends_with("helper::leaf"), "{names:?}");
                 assert_eq!(u.fn_map.get(&leaf), None, "looking at a version must leave the callee lazy");
                 assert!(u.ident_def_index.is_none());
-                // A background replacement names a new slot before the
-                // store's dense column binds it. Its host still counts.
                 let s = u.fn_id(leaf.clone());
-                let reloc = RelocAt { at: 0, kind: RelocKind::X64Branch32, target: Reloc::Call(s) };
-                assert_eq!(collect_uncompiled_replacement_callees(&u, first, [], &[reloc]), [s]);
                 let targets = crate::inspect::instrument::find_targets(&mut u, "helper::leaf", 1);
                 assert_eq!(targets.len(), 1);
                 assert_eq!(targets[0].0, s);
@@ -3063,11 +3344,8 @@ mod precompile_parallel_tests {
             "jit::runtime::precompile_parallel_tests::batched_link_edit_rebuilds_exactly_the_inlining_hosts",
             "RELAX_BATCH_EDIT_PHASE", "RELAX_BATCH_EDIT_DIR", &[
                 "cold", "serial", "batch", "serial_layout", "batch_layout",
-                "guard_cold", "guard_serial", "guard_batch", "guard_serial_layout", "guard_batch_layout",
             ],
         ) else { return };
-        let guarded = phase.starts_with("guard_");
-        let phase = phase.trim_start_matches("guard_");
         crate::borrowck::lazy::disable_gandalf();
         let source = "#![no_std]
             mod caller;
@@ -3085,7 +3363,6 @@ mod precompile_parallel_tests {
         session.options.live = true;
         session.options.tier1 = true;
         session.options.tyck_ahead = false;
-        if guarded { session.options.opt.push("+guard".into()); }
         let session = std::sync::Arc::new(session);
         let mut prog = Program::new(&session);
         let krate = prog.load_crate("batch_edit", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
@@ -3094,7 +3371,7 @@ mod precompile_parallel_tests {
         let mut u = Unit::new(prog, tcx, krate);
         let up = &mut *u as *mut Unit;
         unsafe { set_runtime_unit(up); }
-        let cache = dir.join(if guarded { "guard_cache" } else { "cache" });
+        let cache = dir.join("cache");
         let attach = unsafe { attach_disk_cache(up, cache, krate) }.unwrap();
         let [leaf, first, other, second] = owner::call(owner::Class::Program, || {
             ["leaf", "first", "other", "second"].map(|name| crate::cache::tests::slot(&u, krate, name))
@@ -3132,8 +3409,6 @@ mod precompile_parallel_tests {
         assert_eq!(u.stats.tier1_cached, 3);
         assert!(u.has_copies(leaf));
         assert_eq!(u.copies_of(leaf).as_ref(), [first, second]);
-        if guarded { assert_eq!(u.copy_hosts_of(leaf).as_ref(), [first, second]); }
-        else { assert!(u.copy_hosts_of(leaf).is_empty()); }
         let run = |id| {
             let mut out = 0u32;
             unsafe { call_jit(up, (*up).entry(id), &mut out as *mut u32 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
@@ -3199,6 +3474,7 @@ mod precompile_parallel_tests {
             "precompile_o3 of slot 42 interrupted: owner busy");
         assert_eq!(precompile_error("precompile", 3, &"bad body"),
             "precompile of slot 3 panicked: bad body");
+        assert_eq!(precompile_error("precompile_o3", None, &"bad image"), "precompile_o3 panicked: bad image");
     }
 
     /// Tree `p` of the fixture: a table of chained leaves (several walk rounds, a wide round
@@ -3277,7 +3553,7 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
         // resumes outside the publish and the direct call still comes first.
         let mut roots = [u32::MAX; PRECOMPILE_PARALLEL_BATCH as usize];
         roots[0] = root;
-        for edges in [ReachEdges::InstalledO3, ReachEdges::Prewarm(O3BaselineConfig::default())] {
+        for edges in [ReachEdges::InstalledO3, ReachEdges::Prewarm] {
             let mut walk = ReachWalk::new(&roots, true);
             let turns = std::cell::Cell::new(0);
             let ready = || {
@@ -3389,7 +3665,7 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
         assert_eq!(frontier, [target]);
         let mut walk = ReachWalk::new(&[root], true);
         // SAFETY: the isolated test still owns this unchanged unit.
-        let (mut frontier, already) = unsafe { walk.round(&mut *u, ReachEdges::Prewarm(O3BaselineConfig::default())) };
+        let (mut frontier, already) = unsafe { walk.round(&mut *u, ReachEdges::Prewarm) };
         assert_eq!(already, 1);
         frontier.sort_unstable();
         assert_eq!(frontier, [target, copied]);
@@ -3424,9 +3700,13 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
 
     /// The same compile with one worker and with four: the same functions built (and each
     /// installed once more in the boot stats), the same result when run, no deadlock, and
-    /// progress that never goes back and ends at its total.
+    /// progress that never goes back and ends at its total. The same again when the OS refuses
+    /// every worker; and once the process is ending no further slot is built.
     #[test]
     fn precompile_parallel_matches_serial_results() {
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64")))]
+        if !crate::test_child::run_alone_within(module_path!(), "precompile_parallel_matches_serial_results", 90) { return; }
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64"))))]
         isolated_test!(precompile_parallel_matches_serial_results);
         if std::env::var_os("RELAX_STD").is_none() {
             std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
@@ -3434,7 +3714,7 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
         let dir = std::env::temp_dir().join(format!("relax-precompile-parallel-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lib.rs");
-        std::fs::write(&path, format!("{}{}", tree("ppa"), tree("ppb"))).unwrap();
+        std::fs::write(&path, ["ppa", "ppb", "ppc", "ppd"].map(tree).concat()).unwrap();
         let mut session = crate::Session::default();
         session.options.tier1 = false;
         session.options.tyck_ahead = false;
@@ -3475,7 +3755,8 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
             let before = crate::boot_stats::installs();
             let reports = std::sync::Mutex::new(Vec::<(u32, u32)>::new());
             let built = unsafe { precompile_parallel_from(up, &[root], workers, false, &|done, total| reports.lock().unwrap().push((done, total))) };
-            let (fresh, linked) = built.unwrap_or_else(|e| panic!("{workers} workers: {e}"));
+            let (fresh, linked, failed) = built;
+            assert_eq!(failed, None, "{workers} workers");
             assert_eq!(linked, 0, "{workers} workers: no disk cache is attached");
             let reports = reports.into_inner().unwrap();
             assert!(!reports.is_empty(), "{workers} workers: progress was reported");
@@ -3496,6 +3777,21 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
         assert!(serial_installs >= serial.len(), "every built function of the tree was installed ({serial_installs} installs, {} functions)", serial.len());
         assert_eq!(serial_installs, parallel_installs, "as many installs of the tree's functions");
         assert_eq!(serial_out, parallel_out, "the same result");
+        let (refused, refused_installs, refused_out) = relax_base::test_points::without_workers(|| run("ppc", 4));
+        assert_eq!((&refused, refused_installs, refused_out), (&serial, serial_installs, serial_out), "no worker started");
+
+        // the process ends at the first report of a full batch
+        let (root, _) = into_slot("ppd");
+        let last = std::cell::Cell::new((0, 0));
+        let (fresh, _, failed) = relax_base::test_points::without_workers(|| unsafe {
+            precompile_parallel_from(up, &[root], 4, false, &|done, total| {
+                last.set((done, total));
+                if done == PRECOMPILE_PARALLEL_BATCH { crate::preempt::stop_all(); }
+            })
+        });
+        let (done, total) = last.get();
+        assert!(done == PRECOMPILE_PARALLEL_BATCH && total > done, "nothing is taken after the stop: {done} of {total}");
+        assert!(failed.is_none() && fresh > 0 && fresh as u32 <= done, "what was built still counts: {fresh}, {failed:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3634,8 +3930,7 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
                 let pre = unsafe { prelink_crate_startup(up, krate) };
                 assert!(pre.image_hit && pre.prelinked_slots >= 24, "prelinked O3 startup image: {pre:?}");
                 let mut batch = LinkBatch::default();
-                let cfg = O3BaselineConfig { enabled: true, min_o1_code_len: 0, ..Default::default() };
-                assert_eq!(unsafe { batch.link(up, &[root], Some((cfg, O3Work::Walk)), &|| true) }, 1);
+                assert_eq!(unsafe { batch.link(up, &[root], Some(O3Work::Walk), &|| true) }, 1);
                 assert!(batch.results[0].result == CacheTry::AlreadyCompiled);
                 assert!(!batch.results[0].needs_build, "prelinked O3 must skip the tier-up request");
                 let (report, _) = unsafe {
@@ -3725,9 +4020,50 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
                 assert!(matches!(u.verdict_state(id), Verdict::Unverifiable(_)));
                 assert!(f.is_compiled() && f.alias_of().is_none() && f.is_o3(Ordering::Acquire));
                 assert!(f.is_unverified(Ordering::Acquire));
-                assert!(f.meta().rir.as_ref().is_some_and(|r| r.noalias.is_empty()));
+                assert!(f.meta().rir.as_ref().is_some_and(|r| !r.any_marked(relax_backend::rir::NOALIAS)));
             }
         });
+    }
+
+    /// A signature nobody read yet runs queries, and another thread can hold one of them. The
+    /// publishes of a prewarm leave such a read to an owner call (rule I-PUB).
+    #[test]
+    fn prewarm_reads_no_signature_in_a_publish() {
+        isolated_test!(prewarm_reads_no_signature_in_a_publish, cores = 4);
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.tier1 = true;
+        session.options.tyck_ahead = false;
+        let (mut u, ids) = crate::jit::tests::unit_of_session("prewarm_unread", r#"
+            #![no_std]
+            pub fn quick(x: &mut u64) { *x = 7; }
+            pub fn stuck(x: &mut u64) -> ! { loop { *x ^= 1; } }
+            pub fn walked(x: &mut u64) { *x = 9; }
+        "#, &["quick", "stuck", "walked"], session);
+        let up = &mut *u as *mut Unit;
+        // SAFETY: this isolated process owns the unit, and all workers join before it ends.
+        unsafe {
+            UNIT = up;
+            let ready = |id: u32| {
+                let FnKey::Inst(d, _) = *(&*up).fns[id as usize].key() else { panic!("no instance") };
+                (&*up).tcx.fn_sig_ready(&(&*up).prog, d).is_some()
+            };
+            for &id in &ids {
+                assert!(!ready(id), "the fixture must leave its signatures unread");
+                assert_eq!(owner::publish(|| O3Work::Walk.try_wants(&*up, id)), None);
+                assert_eq!(owner::publish(|| O3Work::Selected.try_wants(&*up, id)), Some(true));
+                assert!(!ready(id), "a publish must not compute a signature");
+            }
+            // The question itself refuses to run there, whether or not it would have to wait.
+            let strict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner::publish(|| O3Work::Walk.wants(&*up, ids[1]))));
+            assert!(strict.is_err() && !ready(ids[1]));
+            let class = owner::Class::Background;
+            assert!(compile_o3_ahead_off_owner(up, ids[0], 2, class, O3Work::Walk).is_some());
+            assert!(compile_o3_ahead_off_owner(up, ids[1], 2, class, O3Work::Walk).is_none());
+            assert_eq!(owner::publish(|| ids[..2].iter().map(|&id| O3Work::Walk.try_wants(&*up, id)).collect::<Vec<_>>()), [Some(true), Some(false)]);
+            let (report, _) = precompile_o3_parallel(up, &ids, 4, &|| false, &|_| {}).unwrap();
+            assert_eq!((report.compiled_o3, report.compiled_fallback, report.already_compiled), (1, 1, 1), "{report:?}");
+        }
     }
 
     #[test]
@@ -3782,7 +4118,7 @@ pub fn {p}_into(out: *mut u32) {{ unsafe {{ *out = {p}_root(0x1234) }}; }}
         let entry = owner::call(owner::Class::Program, || {
             let f = &u.fns[ids[1] as usize];
             assert!(f.is_compiled() && !f.is_o3(Ordering::Acquire));
-            assert!(!o3_baseline::candidate(&u, ids[1], O3BaselineConfig { min_o1_code_len: 0, ..Default::default() }, O3Work::Walk));
+            assert_eq!(aot_opt::candidate(&u, ids[1], O3Work::Walk), Some(false));
             u.entry(ids[0])
         });
         let before = COMPILED_FNS.load(Ordering::Relaxed);

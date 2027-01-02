@@ -64,6 +64,7 @@ pub(crate) const fn is_utf8_char_boundary(b: u8) -> bool {
     (b as i8) >= -0x40
 }
 
+#[relax(hot)]
 pub(crate) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
     let mut index = 0;
     let len = v.len();
@@ -137,11 +138,7 @@ pub(crate) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
             }
             index += 1;
         } else {
-            // ASCII run
-            index += 1;
-            while index < len && v[index] < 128 {
-                index += 1;
-            }
+            index = crate::slice::ascii_run(v, index + 1);
         }
     }
     Ok(())
@@ -149,6 +146,7 @@ pub(crate) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
 
 /// Decodes the code point starting at byte `i` of valid UTF-8 `b`: (code point, width).
 #[inline]
+#[relax(hot)]
 pub(crate) fn decode_at(b: &[u8], i: usize) -> (u32, usize) {
     let x = b[i];
     if x < 128 {
@@ -160,6 +158,7 @@ pub(crate) fn decode_at(b: &[u8], i: usize) -> (u32, usize) {
 /// decode_at past ASCII, `x` the first byte. The checked read of a sequence's last byte is the
 /// bounds proof of those before it.
 #[inline(never)]
+#[relax(hot)]
 fn decode_multibyte(b: &[u8], i: usize, x: u32) -> (u32, usize) {
     if x < 0xE0 {
         let y = (b[i + 1] & 0x3F) as u32;
@@ -178,6 +177,7 @@ fn decode_multibyte(b: &[u8], i: usize, x: u32) -> (u32, usize) {
 }
 
 /// Decodes the code point ending just before byte `end` of valid UTF-8 `b`: (code point, width).
+#[relax(hot)]
 pub(crate) fn decode_before(b: &[u8], end: usize) -> (u32, usize) {
     let w = b[end - 1];
     if w < 128 {

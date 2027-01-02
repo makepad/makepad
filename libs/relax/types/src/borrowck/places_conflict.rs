@@ -49,8 +49,8 @@ pub fn borrow_conflicts_with_place(
     access: AccessDepth,
     bias: PlaceConflictBias,
 ) -> bool {
-    borrow_conflicts_with_elems(tcx, body, (borrow_place.local, body.projs.elems(borrow_place.proj)), borrow_kind,
-        (access_place.local, body.projs.elems(access_place.proj)), access, bias)
+    borrow_conflicts_with_elems(tcx, body, (borrow_place.local, body.arena.projs.elems(borrow_place.proj)), borrow_kind,
+        (access_place.local, body.arena.projs.elems(access_place.proj)), access, bias)
 }
 
 /// `borrow_conflicts_with_place` for places given as their elements, which need not be interned
@@ -150,53 +150,53 @@ fn place_projection_conflict(
                 Disjoint
             }
         }
-        (ConstantIndex { offset: o1, from_end: e1, .. }, ConstantIndex { offset: o2, from_end: e2, .. }) if e1 == e2 => {
-            if o1 == o2 {
+        (ConstantIndex { offset: o1, min_length: m1, from_end: e1 }, ConstantIndex { offset: o2, min_length: m2, from_end: e2 }) if e1 == e2 => {
+            if o1.get(*m1) == o2.get(*m2) {
                 EqualOrDisjoint
             } else {
                 Disjoint
             }
         }
         (
-            ConstantIndex { offset: begin, min_length: m1, from_end: false },
-            ConstantIndex { offset: end, min_length: m2, from_end: true },
+            ConstantIndex { offset: begin, min_length: begin_len, from_end: false },
+            ConstantIndex { offset: end, min_length: end_len, from_end: true },
         )
         | (
-            ConstantIndex { offset: end, min_length: m1, from_end: true },
-            ConstantIndex { offset: begin, min_length: m2, from_end: false },
+            ConstantIndex { offset: end, min_length: end_len, from_end: true },
+            ConstantIndex { offset: begin, min_length: begin_len, from_end: false },
         ) => {
-            if *begin >= m1.max(m2) - end {
+            if begin.get(*begin_len) >= begin_len.max(end_len) - end.get(*end_len) {
                 EqualOrDisjoint
             } else {
                 Disjoint
             }
         }
-        (ConstantIndex { offset, from_end: false, .. }, Subslice { from, to, from_end: false })
-        | (Subslice { from, to, from_end: false }, ConstantIndex { offset, from_end: false, .. }) => {
-            if (from..to).contains(&offset) {
+        (ConstantIndex { offset, min_length, from_end: false }, Subslice { from, to, from_end: false })
+        | (Subslice { from, to, from_end: false }, ConstantIndex { offset, min_length, from_end: false }) => {
+            if (from.get(*to)..*to).contains(&offset.get(*min_length)) {
                 EqualOrDisjoint
             } else {
                 Disjoint
             }
         }
-        (ConstantIndex { offset, from_end: false, .. }, Subslice { from, .. })
-        | (Subslice { from, .. }, ConstantIndex { offset, from_end: false, .. }) => {
-            if offset >= from {
+        (ConstantIndex { offset, min_length, from_end: false }, Subslice { from, to, .. })
+        | (Subslice { from, to, .. }, ConstantIndex { offset, min_length, from_end: false }) => {
+            if offset.get(*min_length) >= from.get(*to) {
                 EqualOrDisjoint
             } else {
                 Disjoint
             }
         }
-        (ConstantIndex { offset, from_end: true, .. }, Subslice { to, from_end: true, .. })
-        | (Subslice { to, from_end: true, .. }, ConstantIndex { offset, from_end: true, .. }) => {
-            if offset > to {
+        (ConstantIndex { offset, min_length, from_end: true }, Subslice { to, from_end: true, .. })
+        | (Subslice { to, from_end: true, .. }, ConstantIndex { offset, min_length, from_end: true }) => {
+            if offset.get(*min_length) > *to {
                 EqualOrDisjoint
             } else {
                 Disjoint
             }
         }
         (Subslice { from: f1, to: t1, from_end: false }, Subslice { from: f2, to: t2, from_end: false }) => {
-            if f2 >= t1 || f1 >= t2 {
+            if f2.get(*t2) >= *t1 || f1.get(*t1) >= *t2 {
                 Disjoint
             } else {
                 EqualOrDisjoint

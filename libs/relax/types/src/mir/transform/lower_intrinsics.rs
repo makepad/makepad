@@ -10,10 +10,11 @@ use crate::types::TyKind;
 pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
     for i in 0..body.basic_blocks.len() {
         let term = body.basic_blocks[i].terminator.as_ref().expect("missing terminator");
-        let TerminatorKind::Call { func, args, destination, target, .. } = &term.kind else { continue; };
+        let TerminatorKind::Call(call) = term.kind else { continue; };
+        let CallTerm { func, args, destination, target, .. } = body.arena[call];
         let func_ty = match func {
             Operand::Copy(place) | Operand::Move(place) => place.ty(body, tcx).expect("invalid callee place").ty,
-            Operand::Constant(c) => c.const_.ty(&tcx.tys),
+            Operand::Constant(c) => body.arena[c].const_.ty(&tcx.tys),
             Operand::RuntimeChecks(_) => continue,
         };
         let TyKind::FnDef(def, generic_args, _) = *tcx.tys.kind(func_ty) else { continue; };
@@ -21,11 +22,14 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
         if !path.contains("intrinsic_decls::") && !path.starts_with("core::intrinsics::") { continue; }
         let name = prog.name(def);
         let source_info = term.source_info;
-        let assign = |rv| StatementKind::Assign(destination.clone(), rv);
-        let mut next = *target;
-        let statement = match name {
+        let mut next = target;
+        let mut intrinsic = None;
+        let rvalue = match name {
             // lower_intrinsics.rs:23-25.
-            "unreachable" => { next = None; None }
+            "unreachable" => {
+                next = None;
+                None
+            }
             // lower_intrinsics.rs:26-42.
             "ub_checks" | "overflow_checks" | "contract_checks" => {
                 let checks = match name {
@@ -33,31 +37,32 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                     "overflow_checks" => RuntimeChecks::OverflowChecks,
                     _ => RuntimeChecks::ContractChecks,
                 };
-                Some(assign(Rvalue::Use(Operand::RuntimeChecks(checks))))
+                Some(Rvalue::Use(Operand::RuntimeChecks(checks)))
             }
             // lower_intrinsics.rs:43-60.
-            "forget" => Some(assign(Rvalue::Use(Operand::Constant(Box::new(ConstOperand {
+            "forget" => Some(Rvalue::Use(body.arena.constant(ConstOperand {
                 span: source_info.span,
                 user_ty: None,
                 const_: Const::Val(ConstValue::ZeroSized, tcx.tys.unit),
-            }))))),
+            }))),
             // lower_intrinsics.rs:61-92.
             "copy_nonoverlapping" => {
-                let [src, dst, count] = args.as_slice() else { panic!("wrong arguments for copy_nonoverlapping"); };
-                Some(StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping {
-                    src: src.clone(), dst: dst.clone(), count: count.clone(),
-                }))
+                let [src, dst, count] = body.arena[args] else { panic!("wrong arguments for copy_nonoverlapping"); };
+                let copy = body.arena.alloc(CopyNonOverlapping { src, dst, count });
+                intrinsic = Some(NonDivergingIntrinsic::CopyNonOverlapping(copy));
+                None
             }
             "assume" => {
-                let [arg] = args.as_slice() else { panic!("wrong arguments for assume"); };
-                Some(StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(arg.clone())))
+                let [arg] = body.arena[args] else { panic!("wrong arguments for assume"); };
+                intrinsic = Some(NonDivergingIntrinsic::Assume(arg));
+                None
             }
             // lower_intrinsics.rs:93-150,203-219. Offset uses the same binary form.
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "three_way_compare"
             | "unchecked_add" | "unchecked_sub" | "unchecked_mul" | "unchecked_div"
             | "unchecked_rem" | "unchecked_shl" | "unchecked_shr"
             | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" | "offset" => {
-                let [lhs, rhs] = args.as_slice() else { panic!("wrong arguments for {name}"); };
+                let [lhs, rhs] = body.arena[args] else { panic!("wrong arguments for {name}"); };
                 let op = match name {
                     "wrapping_add" => BinOp::Add,
                     "wrapping_sub" => BinOp::Sub,
@@ -76,33 +81,33 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                     "offset" => BinOp::Offset,
                     _ => unreachable!(),
                 };
-                Some(assign(Rvalue::BinaryOp(op, Box::new((lhs.clone(), rhs.clone())))))
+                Some(Rvalue::BinaryOp(op, (lhs, rhs)))
             }
             // lower_intrinsics.rs:151-182. Keep the read even without a return edge.
             "read_via_copy" => {
-                let [Operand::Copy(place) | Operand::Move(place)] = args.as_slice() else {
+                let [Operand::Copy(place) | Operand::Move(place)] = body.arena[args] else {
                     panic!("read_via_copy requires a local");
                 };
                 assert!(place.proj.is_empty(), "read_via_copy requires a local");
-                let deref = body.projs.project_place(*place, PlaceElem::Deref);
-                Some(assign(Rvalue::Use(Operand::Copy(deref))))
+                let deref = body.arena.projs.project_place(place, PlaceElem::Deref);
+                Some(Rvalue::Use(Operand::Copy(deref)))
             }
             // lower_intrinsics.rs:184-202.
             "discriminant_value" => {
-                let [Operand::Copy(place) | Operand::Move(place)] = args.as_slice() else {
+                let [Operand::Copy(place) | Operand::Move(place)] = body.arena[args] else {
                     panic!("discriminant_value requires a place");
                 };
-                let place = body.projs.project_place(*place, PlaceElem::Deref);
-                Some(assign(Rvalue::Discriminant(place)))
+                let place = body.arena.projs.project_place(place, PlaceElem::Deref);
+                Some(Rvalue::Discriminant(place))
             }
             // lower_intrinsics.rs:220-265. TyKind pointer/reference mutability is a bool.
             "slice_get_unchecked" => {
-                let [Operand::Copy(place) | Operand::Move(place), Operand::Copy(index) | Operand::Move(index)] = args.as_slice() else {
+                let [Operand::Copy(place) | Operand::Move(place), Operand::Copy(index) | Operand::Move(index)] = body.arena[args] else {
                     panic!("slice_get_unchecked requires places");
                 };
-                assert!(!body.projs.is_indirect(place.proj), "slice pointer must not be indirect");
+                assert!(!body.arena.projs.is_indirect(place.proj), "slice pointer must not be indirect");
                 assert!(index.proj.is_empty(), "slice index must be a local");
-                let place = body.projs.extend_place(*place, &[PlaceElem::Deref, PlaceElem::Index(index.local)]);
+                let place = body.arena.projs.extend_place(place, &[PlaceElem::Deref, PlaceElem::Index(index.local)]);
                 let ret_ty = tcx.tys.list(generic_args)[0];
                 let rv = match *tcx.tys.kind(ret_ty) {
                     TyKind::Ptr(false, _) => Rvalue::RawPtr(RawPtrKind::Const, place),
@@ -112,29 +117,29 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
                         BorrowKind::Mut { kind: MutBorrowKind::Default }, place),
                     _ => panic!("unknown slice_get_unchecked return type"),
                 };
-                Some(assign(rv))
+                Some(rv)
             }
             // lower_intrinsics.rs:266-290. Do not use MirPatch: its Unreachable
             // replacement clears statements, including this required cast.
             "transmute" | "transmute_unchecked" => {
-                let [arg] = args.as_slice() else { panic!("wrong arguments for {name}"); };
+                let [arg] = body.arena[args] else { panic!("wrong arguments for {name}"); };
                 let dst_ty = destination.ty(body, tcx).expect("invalid transmute destination").ty;
-                Some(assign(Rvalue::Cast(CastKind::Transmute, arg.clone(), dst_ty)))
+                Some(Rvalue::Cast(CastKind::Transmute, arg, dst_ty))
             }
             // lower_intrinsics.rs:291-317.
             "aggregate_raw_ptr" => {
-                let [data, meta] = args.as_slice() else { panic!("wrong arguments for aggregate_raw_ptr"); };
+                let [data, meta] = body.arena[args] else { panic!("wrong arguments for aggregate_raw_ptr"); };
                 let pointer_ty = tcx.tys.list(generic_args)[0];
                 let TyKind::Ptr(mutable, pointee_ty) = *tcx.tys.kind(pointer_ty) else {
                     panic!("aggregate_raw_ptr must return a raw pointer");
                 };
                 let kind = AggregateKind::RawPtr(pointee_ty, if mutable { Mutability::Mut } else { Mutability::Not });
-                Some(assign(Rvalue::Aggregate(Box::new(kind), vec![data.clone(), meta.clone()])))
+                Some(body.arena.aggregate(kind, [data, meta]))
             }
             // lower_intrinsics.rs:318-334.
             "ptr_metadata" => {
-                let [ptr] = args.as_slice() else { panic!("wrong arguments for ptr_metadata"); };
-                Some(assign(Rvalue::UnaryOp(UnOp::PtrMetadata, ptr.clone())))
+                let [ptr] = body.arena[args] else { panic!("wrong arguments for ptr_metadata"); };
+                Some(Rvalue::UnaryOp(UnOp::PtrMetadata, ptr))
             }
             _ => continue,
         };
@@ -142,6 +147,7 @@ pub fn lower_intrinsics(prog: &Program, tcx: &Tcx, body: &mut Body) {
         if !matches!(name, "unreachable" | "read_via_copy" | "transmute" | "transmute_unchecked") {
             assert!(next.is_some(), "nondiverging intrinsic without a return target");
         }
+        let statement = rvalue.map(|rvalue| body.arena.assign(destination, rvalue)).or(intrinsic.map(StatementKind::Intrinsic));
         let block = &mut body.basic_blocks[i];
         if let Some(kind) = statement { block.statements.push(Statement { source_info, kind }); }
         block.terminator.as_mut().unwrap().kind = match next {

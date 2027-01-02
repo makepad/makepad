@@ -43,12 +43,12 @@ impl TypesCodeDbReader for Reader {
 
     fn generic_provenance(&self, tys: &Types, instance: &Instance) -> Result<Option<Arc<GenericProvenance>>, ReadError> {
         if instance.def != InstanceKind::Item(OWNER) { return Ok(None); }
-        let tr = TraitRef::new(tys, TRAIT, &instance.args);
+        let tr = TraitRef::new(tys, TRAIT, instance.args_slice(tys));
         let projection = tys.intern(TyKind::Alias(IsRigid::No, AliasTy {
             kind: AliasTyKind::Projection { def_id: ITEM }, args: tys.mk_list(&[tys.bool_]), regions: RegionArgsId::EMPTY,
         }));
         Ok(Some(Arc::new(GenericProvenance {
-            canonical: instance.clone(),
+            canonical: *instance,
             target_layout_digest: [4; 32],
             selections: Arc::from([(tr, DefId(42))]),
             normalizations: Arc::from([NormalizesTo { alias: AliasTerm::Ty(projection), term: Term::Ty(tys.u32_) }]),
@@ -60,7 +60,7 @@ impl TypesCodeDbReader for Reader {
         let scalar = ScalarInt::try_from_uint(11, 4).unwrap();
         let ct = Const::new_value(tys, ValTree::from_scalar_int(tys, scalar), tys.u32_);
         Ok(Arc::from([Instance {
-            def: InstanceKind::Item(OWNER), args: vec![GenericArg::Type(tys.bool_), GenericArg::Const(ct)],
+            def: InstanceKind::Item(OWNER), args: tys.mk_list(&[GenericArg::Type(tys.bool_), GenericArg::Const(ct)]),
         }]))
     }
 
@@ -108,9 +108,9 @@ fn owned_answers_use_the_callers_interner() {
     drop(reader);
     assert_eq!(sig.params(&tys), &[tys.bool_]);
     assert_eq!(evidence.canonical, uses[0]);
-    assert!(matches!(evidence.canonical.args[1], GenericArg::Const(_)));
+    assert!(matches!(evidence.canonical.args_slice(&tys)[1], GenericArg::Const(_)));
     assert_eq!(evidence.target_layout_digest, [4; 32]);
-    assert_eq!(evidence.selections[0].0.args(&tys), uses[0].args.as_slice());
+    assert_eq!(evidence.selections[0].0.args(&tys), uses[0].args_slice(&tys));
     assert_eq!(evidence.normalizations[0].term, Term::Ty(sig.ret));
 }
 

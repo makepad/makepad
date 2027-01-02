@@ -8,7 +8,7 @@ use relax_backend::{exec::Code, rir::*};
 type Entry = extern "sysv64" fn(*const u8, *mut u8);
 
 fn options() -> relax_session::Options {
-    let mut o = relax_session::Options::default();
+    let mut o = relax_session::Options::from_env();
     o.cpu = relax_backend::x64::detect_cpu(&o);
     o
 }
@@ -20,7 +20,7 @@ const N: usize = 40;
 fn build(cls: Cls, mem: Mem, sz: i32, vector: bool) -> (Code, bool) {
     let mut f = Func::new("xmm_hi".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(cls)).collect();
@@ -54,9 +54,8 @@ fn build(cls: Cls, mem: Mem, sz: i32, vector: bool) -> (Code, bool) {
             insts.push(Inst::Store(mem, pd, i as i32 * sz, r));
         }
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&options(), &f, &env).unwrap();
@@ -123,7 +122,7 @@ fn many_live_shuffles() {
     const K: [u8; 4] = [0b11_00_10_01, 0b11_01_00_10, 0b00_01_10_11, 0b01_01_01_01];
     let mut f = Func::new("xmm_hi_shuf".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(Cls::V128)).collect();
@@ -142,9 +141,8 @@ fn many_live_shuffles() {
         insts.push(Inst::VX(VX::FSub(VW::S, NanBits::Host), r, ss[i], xs[i]));
         insts.push(Inst::VStore(pd, i as i32 * 16, r));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     for o in [options(), { let mut o = relax_session::Options::default(); o.no_avx = true; o.cpu = relax_backend::x64::detect_cpu(&o); o }] {
@@ -170,7 +168,7 @@ fn build_fma(f64_: bool) -> Code {
     let (cls, mem, sz) = if f64_ { (Cls::F64, Mem::F64, 8) } else { (Cls::F32, Mem::F32, 4) };
     let mut f = Func::new("xmm_hi_fma".into(), 0);
     let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![ps, pd];
+    f.set_params([ps, pd]);
     f.block();
     let mut insts = Vec::new();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(cls)).collect();
@@ -192,9 +190,8 @@ fn build_fma(f64_: bool) -> Code {
         insts.push(Inst::FBin(FOp::Add, f64_, r, ds[i], xs[i]));
         insts.push(Inst::Store(mem, pd, i as i32 * sz, r));
     }
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&options(), &f, &env).unwrap();
@@ -235,12 +232,11 @@ fn block_copies_of_every_size() {
     for n in [32u32, 33, 47, 48, 63, 64, 100, 200, 255, 256, 300, 511, 512] {
         let mut f = Func::new("copy".into(), 0);
         let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![ps, pd];
+        f.set_params([ps, pd]);
         f.block();
         let insts = vec![Inst::Copy(pd, ps, n)];
-        f.blocks[0].pos = vec![0; insts.len()];
-        f.blocks[0].insts = insts;
-        f.blocks[0].term = Term::Ret(vec![]);
+        f.blocks.at_mut(0).set_insts(insts, 0);
+        f.blocks[0].term = Term::Ret0;
         f.verify().unwrap();
         let env = relax_backend::x64::Env::standalone(true);
         let c = relax_backend::x64::compile(&options(), &f, &env).unwrap();
@@ -251,5 +247,78 @@ fn block_copies_of_every_size() {
         run(src.as_ptr(), dst.as_mut_ptr());
         assert_eq!(&dst[..n as usize], &src[..n as usize], "copy {}", n);
         assert!(dst[n as usize..].iter().all(|b| *b == 0xee), "copy {} wrote past its end", n);
+    }
+}
+
+/// fn(src, dst, index): dst[i] = x[i] op load src[N + i] (or the load first), every x live to the end: the
+/// load, read once, goes into the operation as its memory operand. `again`: the loaded vector is
+/// stored too, so it stays a load of its own.
+fn packed_load_fn(op: VX, load_first: bool, again: bool) -> Func {
+    let mut f = Func::new("packed_load".into(), 0);
+    let (ps, pd) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    let idx = f.vreg(Cls::I);
+    f.set_params([ps, pd, idx]);
+    f.block();
+    let xs: Vec<VReg> = (0..N).map(|_| f.vreg(Cls::V128)).collect();
+    let mut insts: Vec<Inst> = xs.iter().enumerate().map(|(i, x)| Inst::VLoad(*x, ps, i as i32 * 16)).collect();
+    for (i, x) in xs.iter().enumerate() {
+        let (t, r) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
+        insts.push(if i % 2 == 0 {
+            Inst::VLoadX(t, ps, idx, 2, i as i32 * 16 - 4)
+        } else {
+            Inst::VLoad(t, ps, (N + i) as i32 * 16)
+        });
+        insts.push(if load_first { Inst::VX(op, r, t, *x) } else { Inst::VX(op, r, *x, t) });
+        insts.push(Inst::VStore(pd, i as i32 * 16, r));
+        if again { insts.push(Inst::VStore(pd, (2 * N + i) as i32 * 16, t)); }
+    }
+    insts.extend(xs.iter().enumerate().map(|(i, x)| Inst::VStore(pd, (N + i) as i32 * 16, *x)));
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
+    f.verify().unwrap();
+    f
+}
+
+#[test]
+fn packed_loads_fold_into_the_operation() {
+    use NanBits::{Host, Intel};
+    let mut ops: Vec<(VX, bool)> = vec![(VX::And, true), (VX::Or, true), (VX::Xor, true)];
+    ops.extend([VW::B, VW::H, VW::S, VW::D].iter().flat_map(|&w| [(VX::Add(w), true), (VX::Sub(w), false)]));
+    for w in [VW::S, VW::D] {
+        ops.extend([(VX::FAdd(w, Host), true), (VX::FMul(w, Host), true), (VX::FSub(w, Host), false), (VX::FDiv(w, Host), false)]);
+        ops.extend([(VX::FAdd(w, Intel), false), (VX::FMul(w, Intel), false), (VX::FMinLt(w), false), (VX::FMaxGt(w), false)]);
+    }
+    // lanes with signed zeros, infinities and NaNs; two NaNs meet only where the first one's bits
+    // are promised
+    let special = [0x8000_0000u32, 0, 0x7f80_0000, 0xff80_0000, 0x3fc0_0000, 0xc020_0000, 0x7fc0_1234, 0x0000_0001];
+    let input = |both: bool| -> Vec<u32> {
+        (0..8 * N).map(|k| {
+            let (second, k) = (k >= 4 * N, k % (4 * N));
+            let v = special[if second { k / 8 + k } else { k } % 8];
+            if v == 0x7fc0_1234 && second { if both { 0xffc0_4321 } else { 0x4040_0000 } } else { v }
+        }).collect()
+    };
+    let env = relax_backend::x64::Env::standalone(true);
+    for (op, commutes) in ops {
+        for load_first in [false, true] {
+            let run = |again: bool, src: &[u32]| {
+                let c = relax_backend::x64::compile(&options(), &packed_load_fn(op, load_first, again), &env).unwrap();
+                let text = relax_backend::asm::dis_x64::decode(&c.code[..c.text_len as usize], 0);
+                // (a spilled value's reload is no load of the source)
+                let loads = text.iter().filter(|i| i.mnem.contains("mov") && i.ops.starts_with("xmm") && !i.ops.starts_with("xmmword") && i.ops.contains('[') && !i.ops.contains("[rbp")).count();
+                let code = Code::new(&c.code).unwrap();
+                let entry: extern "sysv64" fn(*const u8, *mut u8, usize) = unsafe { std::mem::transmute(code.ptr()) };
+                let mut out = vec![0u32; 12 * N];
+                entry(src.as_ptr() as *const u8, out.as_mut_ptr() as *mut u8, 4 * N + 1);
+                out.truncate(8 * N);
+                (out, loads)
+            };
+            let src = input(!matches!(op, VX::FAdd(_, Host) | VX::FMul(_, Host)));
+            let (folded, few) = run(false, &src);
+            let (plain, many) = run(true, &src);
+            assert_eq!(folded, plain, "{op:?} load first: {load_first}");
+            let folds = options().cpu.avx && (commutes || !load_first);
+            assert_eq!((few, many), (if folds { N } else { 2 * N }, 2 * N), "{op:?} load first: {load_first}");
+        }
     }
 }

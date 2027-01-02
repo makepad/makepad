@@ -83,9 +83,11 @@ class Run:
         self.ready = os.path.join(work, "ready")
         if os.path.exists(self.ready):
             os.remove(self.ready)
+        # (the legacy store holds the collected program and the verdicts this checks)
         env = dict(os.environ, RELAX_LIVE_READY=self.ready, RELAX_HOME=home, RELAX_CACHE_DIR=os.path.join(home, "cache"),
                    RELAX_TARGET_DIR=os.path.join(home, "target"), MAKEPAD_HIDE_WINDOWS="1", MAKEPAD_MUTE="1",
-                   LIVE_KINDS_SECS=str(secs), RELAX_LIVE_TRACE="1", RELAX_BOOT_TRACE="1", MAKEPAD_REMOTE="1")
+                   LIVE_KINDS_SECS=str(secs), RELAX_LIVE_TRACE="1", RELAX_BOOT_TRACE="1", MAKEPAD_REMOTE="1",
+                   RELAX_POOL_BACKEND="v1", RELAX_O3="0")
         # traced: each lookup of the cache, so a miss names its fn (cache.rs trace_keyed; kept in
         # memory, written at the exit)
         self.trace = os.path.join(work, "cache-trace-%s" % tag)

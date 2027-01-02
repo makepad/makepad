@@ -1,0 +1,14 @@
+[package]
+name = "relax-bench-untuned"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Small ordinary programs for the `aot` pillar of ../suite.py. No optimization is tuned on them.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

@@ -3,13 +3,15 @@ use super::*;
 // With a wasm32 stack pointer an address inside the slot already fits a
 // u32. Expose that address to the slot analysis without truncating it.
 pub(super) fn slot_casts(f: &mut Func) {
-    if f.slots.is_empty() || !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Conv(Conv::IntToInt(U32), ..))) { return; }
+    if f.slots.is_empty() || !f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::Conv(Conv::IntToInt(U32), ..))) { return; }
     let offsets = slot_offsets(f);
-    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        let Inst::Conv(Conv::IntToInt(U32), d, x) = *inst else { continue };
-        let Some((s, off)) = offsets[x.0 as usize] else { continue };
-        if (0..i64::from(f.slots[s as usize].size)).contains(&off) {
-            *inst = Inst::Mov(d, x);
+    for bi in 0..f.blocks.len() {
+        for inst in &mut *f.blocks.insts_mut(bi) {
+            let Inst::Conv(Conv::IntToInt(U32), d, x) = *inst else { continue };
+            let Some((s, off)) = offsets[x.0 as usize] else { continue };
+            if (0..i64::from(f.slots[s as usize].size)).contains(&off) {
+                *inst = Inst::Mov(d, x);
+            }
         }
     }
 }
@@ -27,7 +29,7 @@ pub(super) fn borrowed_slots(funcs: &mut BTreeMap<u32, Box<Func>>) -> HashSet<u3
         for (s, uses) in scan.call_args.iter().enumerate() {
             if scan.esc_other[s] || scan.reads[s] == 0 || scan.writes[s] == 0 { continue; }
             for &(bi, ii, j) in uses {
-                let Inst::Call(Callee::Fn(next), ..) = f.blocks[bi].insts[ii] else { continue };
+                let Some(CallRef { callee: Callee::Fn(next), .. }) = f.ops.as_call(&f.blocks.insts(bi)[ii]) else { continue };
                 requests.push((next, j));
             }
         }
@@ -62,9 +64,8 @@ pub(super) fn borrowed_slots(funcs: &mut BTreeMap<u32, Box<Func>>) -> HashSet<u3
     for (id, key @ (next, j)) in requests {
         if escapes.contains(&key) { continue; }
         let f = funcs.get_mut(&id).unwrap();
-        let fact = (Callee::Fn(next), j, false, None);
-        if !f.nocapture.contains(&fact) {
-            f.nocapture.push(fact);
+        if !f.nocapture_of(Callee::Fn(next), j as usize).any(|x| !x.2 && x.3.is_none()) {
+            f.aux_mut().nocapture.push((Callee::Fn(next), j, false, None));
             affected.insert(id);
         }
     }
@@ -81,11 +82,11 @@ pub(super) fn group_bounds(f: &mut Func) {
         && matches!(b.term, Term::Branch(..))) { return; }
     let mut preds = vec![0; f.blocks.len()];
     for b in &f.blocks {
-        for s in b.term.succs() { preds[s as usize] += 1; }
+        for s in b.term.succs(&f.ops) { preds[s as usize] += 1; }
     }
     let mut changed = false;
     for head in 0..f.blocks.len() {
-        let b = &f.blocks[head];
+        let b = f.blocks.at(head);
         let Term::Branch(cond, first, _) = b.term else { continue };
         let Some(&Inst::ICmp(Cond::Lt, false, d, base, n)) = b.insts.last() else { continue };
         if d != cond || d == n || d == base { continue; }
@@ -93,43 +94,37 @@ pub(super) fn group_bounds(f: &mut Func) {
         let mut chain = Vec::new();
         let mut error = None;
         while next != 0 && preds[next as usize] == 1 && next as usize != head {
-            let b = &f.blocks[next as usize];
+            let b = f.blocks.at(next as usize);
             let Term::Branch(test, pass, fail) = b.term else { break };
             if fail == 0 || preds[fail as usize] != 1 || pass == fail { break; }
             let [body @ .., Inst::IBinI(IOp::Add, U32, idx, root, k),
-                Inst::ICmp(Cond::Lt, false, c, x, len)] = b.insts.as_slice() else { break };
+                Inst::ICmp(Cond::Lt, false, c, x, len)] = b.insts else { break };
             if *c != test || *root != base || *len != n || idx != x || idx == c || *k != chain.len() as i64 + 1 { break; }
             let mut stable = true;
-            for i in &b.insts { i.defs(|v| stable &= v != base && v != n); }
+            for i in b.insts { i.defs(&f.ops, |v| stable &= v != base && v != n); }
             if !stable || !body.iter().all(vectorize::speculatable) { break; }
-            let edge = &f.blocks[fail as usize];
-            let [Inst::Call(Callee::Fn(id), args, results)] = edge.insts.as_slice() else { break };
-            if !matches!(edge.term, Term::Unreachable) || !results.is_empty() || args.as_slice() != [*idx, n] { break; }
-            if error.replace(*id).is_some_and(|id0| id0 != *id) { break; }
+            let edge = f.blocks.at(fail as usize);
+            let [i] = edge.insts else { break };
+            let Some(CallRef { callee: Callee::Fn(id), args, rets: results, .. }) = f.ops.as_call(i) else { break };
+            if !matches!(edge.term, Term::Unreachable) || !results.is_empty() || args != [*idx, n] { break; }
+            if error.replace(id).is_some_and(|id0| id0 != id) { break; }
             chain.push((next, pass, fail));
             next = pass;
         }
         if chain.len() < 2 { continue; }
         let [left, room, large, check] = std::array::from_fn(|_| f.vreg(Cls::I));
         let (_, pass, fail) = chain[0];
-        let b = &mut f.blocks[first as usize];
-        let mut code = std::mem::take(&mut b.insts);
-        let mut pos = std::mem::take(&mut b.pos);
-        b.insts.extend([
+        let mut b = f.blocks.at_mut(first as usize);
+        let (code, pos) = b.take();
+        b.extend([
             Inst::IBin(IOp::Sub, U64, left, n, base),
             Inst::ICmpI(Cond::Gt, false, room, left, chain.len() as i64),
             Inst::ICmpI(Cond::Gt, false, large, n, u32::MAX as i64),
             Inst::IBin(IOp::Or, U32, check, large, room),
-        ]);
-        b.pos.resize(b.insts.len(), b.term_pos);
+        ], b.term_pos());
         b.term = Term::Branch(check, pass, fail);
-        let b = &mut f.blocks[pass as usize];
-        code.append(&mut b.insts);
-        pos.append(&mut b.pos);
-        b.insts = code;
-        b.pos = pos;
-        let Inst::Call(_, args, _) = &mut f.blocks[fail as usize].insts[0] else { unreachable!() };
-        args[0] = n;
+        f.blocks.at_mut(pass as usize).splice_with(..0, &code, &pos);
+        f.ops.edit_call(&mut f.blocks.inst_mut(fail as usize, 0), |_, args, _| args[0] = n);
         for &(at, pass, _) in &chain[1..] { f.blocks[at as usize].term = Term::Jump(pass); }
         changed = true;
     }
@@ -143,10 +138,10 @@ fn zero_bytes(f: &Func) -> Vec<u8> {
     let empty = |k: i64| k.to_le_bytes().iter().enumerate()
         .fold(0u8, |bits, (i, b)| bits | (u8::from(*b == 0) << i));
     let mut zeros = vec![0xff; f.vregs.len()];
-    for p in &f.params { zeros[p.0 as usize] = 0; }
+    for p in &f.params { zeros[p.vreg.0 as usize] = 0; }
     loop {
         let mut changed = false;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for i in f.blocks.iter().flat_map(|b| b.insts) {
             let at = |v: VReg| zeros[v.0 as usize];
             let z = match *i {
                 Inst::Iconst(_, k) => empty(k),
@@ -157,7 +152,7 @@ fn zero_bytes(f: &Func) -> Vec<u8> {
                 Inst::IBinI(IOp::Shl, U64, _, x, k @ 8..=56) if k % 8 == 0 => !(!at(x) << (k / 8)),
                 _ => 0,
             };
-            i.defs(|v| {
+            i.defs(&f.ops, |v| {
                 let old = &mut zeros[v.0 as usize];
                 changed |= *old & z != *old;
                 *old &= z;
@@ -174,7 +169,7 @@ pub(super) fn fold_bytes(f: &mut Func) {
     enum Byte { Zero, Ones, Load(VReg, u8), Unknown }
     use Byte::*;
     let candidate = |i: &Inst| matches!(i, Inst::IBin(IOp::Or, U32 | U64, ..));
-    if !f.blocks.iter().flat_map(|b| &b.insts).any(candidate) { return; }
+    if !f.blocks.iter().flat_map(|b| b.insts).any(candidate) { return; }
     let counts = reg_counts(f);
     let bytes = |i: &&Inst| matches!(i, Inst::Load(Mem::Int(1, false), ..));
     let packed = f.blocks.iter().any(|b| b.insts.iter().filter(bytes).nth(3).is_some());
@@ -182,12 +177,12 @@ pub(super) fn fold_bytes(f: &mut Func) {
     let mut origins = HashMap::<VReg, [Byte; 8]>::new();
     let mut changed = false;
     for bi in 0..f.blocks.len() {
-        let block = &f.blocks[bi];
+        let block = f.blocks.at(bi);
         if !block.insts.iter().any(candidate) { continue; }
         origins.clear();
         let mut changes = Vec::new();
         for ii in 0..block.insts.len() {
-            let inst = &f.blocks[bi].insts[ii];
+            let inst = &f.blocks.insts(bi)[ii];
             let at = |v: VReg| origins.get(&v).copied().unwrap_or_else(|| {
                 let z = zeros.get(v.0 as usize).copied().unwrap_or(0);
                 std::array::from_fn(|i| if z & (1 << i) != 0 { Zero } else { Unknown })
@@ -237,7 +232,7 @@ pub(super) fn fold_bytes(f: &mut Func) {
                     b[ty.bits as usize / 8..].fill(Zero);
                     (d, b)
                 }
-                _ => { inst.defs(|v| { origins.remove(&v); }); continue; }
+                _ => { inst.defs(&f.ops, |v| { origins.remove(&v); }); continue; }
             };
             origins.insert(dst, lanes);
             let Load(src, 0) = lanes[0] else { continue };
@@ -267,10 +262,9 @@ pub(super) fn fold_bytes(f: &mut Func) {
             ]));
         }
         for (ii, code) in changes.into_iter().rev() {
-            let b = &mut f.blocks[bi];
-            let pos = b.pos[ii];
-            b.pos.splice(ii..=ii, std::iter::repeat(pos).take(code.len()));
-            b.insts.splice(ii..=ii, code);
+            let mut b = f.blocks.at_mut(bi);
+            let pos = b.pos().at(ii);
+            b.splice(ii..=ii, code, pos);
             changed = true;
         }
     }

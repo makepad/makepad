@@ -33,10 +33,16 @@ fn apply<F: FnOnce() -> u64>(f: F) -> u64 {
     f()
 }
 
-// Runs on every tick, so the disk cache holds it; its callee `apply<closure>` first runs after the
-// patch: nothing has built that closure's owner body in this process.
+#[inline(never)]
+fn apply_to<F: FnOnce(&u64) -> u64>(x: &u64, f: F) -> u64 {
+    f(x)
+}
+
+// Runs on every tick, so the disk cache holds it; its callees `apply<closure>` and
+// `apply_to<closure>` (a closure that takes a reference) first run after the patch: nothing has
+// built those closures' owner body in this process.
 fn late(run: bool, n: u64) -> u64 {
-    if run { apply(move || n + 1) } else { 0 }
+    if run { apply(move || n + 1) + apply_to(&n, move |x| x - n) } else { 0 }
 }
 
 fn main() {

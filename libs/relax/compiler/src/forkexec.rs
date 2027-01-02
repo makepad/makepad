@@ -7,7 +7,7 @@
 //!   jit.rs: its half of the spawn and each closure, with everything they call);
 //! - `__relax_fork_exec` forks at once and marks the child (`exec_child`): a lazy stub reached
 //!   there anyway ends the child at once with the function's name (`child_reached_unbuilt`), a
-//!   count stub or loop counter just runs on (rt_hot, rt_loop_hot);
+//!   loop's counter only starts over (rt_loop_hot);
 //! - nothing of the compiler is paused, parked or copied for that fork (as the loader's `fork`
 //!   does, jit.rs relax_fork, for a child that compiles on): the child runs only code built before
 //!   the fork, and code memory is only added to, so it shares the parent's code pages as one more

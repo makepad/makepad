@@ -51,6 +51,11 @@ fn short_path(file: &str) -> &str {
     &file[cut + 1..]
 }
 
+/// An update's reason as the view says it: the logs' readers match its "The JIT itself changed".
+fn update_headline(why: &str) -> String {
+    why.strip_prefix("The JIT itself changed").map_or_else(|| why.to_string(), |rest| format!("Relax itself changed{rest}"))
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -63,7 +68,7 @@ pub(crate) fn choice_text(choice: &str, main: bool, keeps_state: bool) -> (&'sta
         "retry" => ("Retry", "runs the call that panicked again; what it did before the panic may happen twice"),
         "restart" if keeps_state => ("Restart app (keep state)", "starts the app again (a fresh process) with the state it saves for restarts"),
         "restart" => ("Restart app", "starts the app again (a fresh process); what it holds only in memory is lost"),
-        "panic" if main => ("Let it panic", "the panic goes on as without the JIT: the event handler unwinds and the app redraws"),
+        "panic" if main => ("Let it panic", "the panic goes on as without Relax: the event handler unwinds and the app redraws"),
         "panic" => ("Unwind the thread", "the panic goes on to this thread's catch boundary, so the app's own failure path runs (a job ends as failed)"),
         "return" => ("Return a value", "the stopped function returns a value you type"),
         "stop" => ("Stop", "ends the app"),
@@ -86,11 +91,11 @@ pub fn format_host_update(u: &HostUpdate) -> String {
     match u.phase {
         HostUpdatePhase::Building if !u.waiting.is_empty() => format!("Waiting for {} · {} s", u.waiting, u.elapsed_secs),
         HostUpdatePhase::Building if u.total > 0 && !u.building.is_empty() => {
-            format!("Building new JIT {}/{}: {} · {} s", u.done, u.total, cut(&u.building, 32), u.elapsed_secs)
+            format!("Building new Relax Compiler {}/{}: {} · {} s", u.done, u.total, cut(&u.building, 32), u.elapsed_secs)
         }
-        HostUpdatePhase::Building if u.total > 0 => format!("Building new JIT {}/{} · {} s", u.done, u.total, u.elapsed_secs),
-        HostUpdatePhase::Building => format!("Building new JIT · {} s", u.elapsed_secs),
-        HostUpdatePhase::Restarting => "New JIT built · restarting…".into(),
+        HostUpdatePhase::Building if u.total > 0 => format!("Building new Relax Compiler {}/{} · {} s", u.done, u.total, u.elapsed_secs),
+        HostUpdatePhase::Building => format!("Building new Relax Compiler · {} s", u.elapsed_secs),
+        HostUpdatePhase::Restarting => "New Relax Compiler built · restarting…".into(),
         HostUpdatePhase::Failed => "Rebuild failed · fix the error below and retry".into(),
         HostUpdatePhase::CannotBuild => u.detail.clone(),
         HostUpdatePhase::Offered => "Press R or click Restart to rebuild and relaunch".into(),
@@ -215,7 +220,7 @@ impl Renderer {
         } else if !state.diagnostics.is_empty() {
             halted_label.clone()
         } else {
-            state.domain.clone()
+            update_headline(&state.domain)
         };
         if caption.height > 0.0 {
             let height = (caption.size * 1.3).round();
@@ -264,7 +269,7 @@ impl Renderer {
         } else if errors > 0 {
             plural(errors, "error", "errors")
         } else if state.mode == Mode::Update {
-            state.domain.clone()
+            update_headline(&state.domain)
         } else {
             state.app.clone()
         };
@@ -664,23 +669,24 @@ mod tests {
             format_host_update(&u)
         };
         assert_eq!(says(|u| u.waiting = "another restart's build".into()), "Waiting for another restart's build · 8 s");
-        assert_eq!(says(|u| u.building.clear()), "Building new JIT 14/42 · 8 s");
-        assert_eq!(says(|u| u.total = 0), "Building new JIT · 8 s");
-        assert_eq!(says(|u| u.building = "x".repeat(40)), format!("Building new JIT 14/42: {}… · 8 s", "x".repeat(31)));
-        assert_eq!(says(|u| u.phase = HostUpdatePhase::Restarting), "New JIT built · restarting…");
+        assert_eq!(says(|u| u.building.clear()), "Building new Relax Compiler 14/42 · 8 s");
+        assert_eq!(says(|u| u.total = 0), "Building new Relax Compiler · 8 s");
+        assert_eq!(says(|u| u.building = "x".repeat(40)), format!("Building new Relax Compiler 14/42: {}… · 8 s", "x".repeat(31)));
+        assert_eq!(says(|u| u.phase = HostUpdatePhase::Restarting), "New Relax Compiler built · restarting…");
         // a retry's progress stands ahead of the failure it answers
-        assert!(update_sub(&state, "1 root cause".into()).starts_with("Building new JIT 14/42: makepad-run · 8 s · 1 root cause"));
+        assert!(update_sub(&state, "1 root cause".into()).starts_with("Building new Relax Compiler 14/42: makepad-run · 8 s · 1 root cause"));
         // the offer, as before any of this: its button
         let offered = update(HostUpdatePhase::Offered);
         assert!(cards(&offered).contains(&Action::Restart), "the offer lost its button");
         assert_eq!(update_footer(&offered), (Some("Restart to update"), None));
+        assert_eq!(update_headline(&offered.domain), "Relax itself changed (makepad_script_std) -- Restart to update");
         assert_eq!(update_footer(&State { host_update: None, ..offered }).0, Some("Restart to update"), "a run that says no phase offers the update");
     }
 
     #[test]
     fn update_mode_cannot_build_hides_restart_button() {
         let mut state = update(HostUpdatePhase::CannotBuild);
-        let detail = "This JIT cannot rebuild itself · rebuild it by hand: cargo run --profile host -p makepad-run --bin makepad -- run x";
+        let detail = "This Relax Compiler cannot rebuild itself · rebuild it by hand: cargo run --profile host -p makepad-run --bin makepad -- run x";
         state.host_update.as_mut().unwrap().detail = detail.into();
         assert!(!cards(&state).contains(&Action::Restart), "a loader that cannot build itself shows a button that cannot work");
         assert_eq!(update_sub(&state, String::new()), detail, "the view says how to rebuild by hand");

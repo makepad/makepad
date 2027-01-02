@@ -1,3 +1,4 @@
+#![cfg_attr(relax, relax(hot))]
 use crate::s;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::hint::black_box;

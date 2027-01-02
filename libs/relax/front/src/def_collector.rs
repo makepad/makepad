@@ -17,123 +17,444 @@ pub enum NodeId {
 
 static NO_NAMES: std::sync::LazyLock<crate::fxhash::HashSet<crate::program::Sym>> = std::sync::LazyLock::new(Default::default);
 
-#[derive(Clone, Debug)]
+/// The identifier of a planned name: a row of `FilePreDefs::names`.
+type NameRow = u32;
+
+/// What a parse worker knows of a file's definitions before the loader collects it, in flat
+/// per-file tables (a row range per item). The loader gives the ids, in collection order.
+#[derive(Debug, Default)]
 pub struct FilePreDefs {
-    pub items: Vec<PreItemDefs>,
+    items: Vec<PreItem>,
+    children: Vec<PreChildDef>,
+    reparent_items: Vec<(ParentSlot, ItemId)>,
+    call_names: Vec<NameRow>,
+    /// the file's identifiers (`FilePrep::idents`), then the names outside that list
+    names: Vec<(u32, u32)>,
+    /// no AST node has two rows in `children`
+    unique: bool,
 }
 
-#[derive(Clone, Debug)]
-pub enum PreItemDefs { NeedsWalk, Ready(PreItemPlan) }
+/// One item's facts and its ranges of the file's tables.
+#[derive(Clone, Copy, Debug)]
+struct PreItem {
+    name: NameRow,
+    flags: u8,
+    children: (u32, u32),
+    reparent_items: (u32, u32),
+    call_names: (u32, u32),
+    /// Preserve fn_body's publication of identifiers from expansions in the lazy part: the
+    /// child before which the walk opens the body (u32::MAX: it opens none).
+    body_at: u32,
+}
+const _: () = assert!(std::mem::size_of::<PreItem>() <= 36 && !std::mem::needs_drop::<PreItem>());
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The walk of the item is planned (else the loader walks it).
+const PLANNED: u8 = 1;
+const CONST_RIBS: u8 = 2;
+/// cfg attributes keep the item.
+const ACTIVE: u8 = 4;
+const TEST: u8 = 8;
+/// A body or signature block of the item holds items.
+const BLOCK_ITEMS: u8 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParentSlot { Owner, Variant(u32), Child(u32) }
 
+/// The name a walk gives a child definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreFieldName { None, Span(u32, u32), TupleIndex(u32) }
+enum ChildName { None, Ident(Ident), TupleIndex(u32) }
 
-impl PreFieldName {
+impl ChildName {
     fn intern(self, prog: &mut Program, file: u32) -> Option<crate::program::Sym> {
         match self {
             Self::None => None,
-            Self::Span(lo, hi) => Some(prog.ident(file, Ident { lo, hi })),
+            Self::Ident(id) => Some(prog.ident(file, id)),
             Self::TupleIndex(i) => Some(prog.syms.intern(&i.to_string())),
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PreFieldName { None, Name(NameRow), TupleIndex(u32) }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreChildDef {
-    pub parent: ParentSlot,
-    pub node: NodeId,
-    pub kind: DefKind,
-    pub name: PreFieldName,
-    pub is_pub: bool,
-    pub is_opaque: bool,
-    pub is_repeat_count: bool,
-    pub block_id: Option<u32>,
+struct PreChildDef {
+    parent: ParentSlot,
+    node: NodeId,
+    kind: DefKind,
+    name: PreFieldName,
+    is_repeat_count: bool,
+    block_id: Option<u32>,
+    /// how many children of its parent before it have its kind and name
+    sub: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreItemPlan {
-    pub children: Vec<PreChildDef>,
-    pub reparent_items: Vec<(ParentSlot, ItemId)>,
-    pub call_names: Vec<(u32, u32)>,
-    pub has_const_ribs: bool,
-    // Preserve fn_body's publication of identifiers from expansions in the lazy part.
-    body_at: Option<usize>,
+/// A file's plans while its crate loads, with the symbols of its names (`NO_SYM`: not asked yet).
+pub(crate) struct PreFile {
+    plans: std::sync::Arc<FilePreDefs>,
+    syms: Vec<crate::program::Sym>,
+}
+pub(crate) const NO_SYM: crate::program::Sym = u32::MAX;
+
+impl PreFile {
+    /// `syms`: of the file's identifiers, in their order.
+    pub(crate) fn new(plans: std::sync::Arc<FilePreDefs>, mut syms: Vec<crate::program::Sym>) -> Self {
+        syms.resize(plans.names.len(), NO_SYM);
+        PreFile { plans, syms }
+    }
+
+    fn item(&self, item: ItemId) -> Option<&PreItem> { self.plans.items.get(item.0 as usize) }
+    /// Whether the item's cfg attributes keep it, and whether it is a `#[test]` fn.
+    pub(crate) fn active(&self, item: ItemId) -> Option<(bool, bool)> {
+        self.item(item).map(|it| (it.flags & ACTIVE != 0, it.flags & TEST != 0))
+    }
+    /// No block of the item's signature or body holds an item.
+    pub(crate) fn no_block_items(&self, item: ItemId) -> bool { self.item(item).is_some_and(|it| it.flags & BLOCK_ITEMS == 0) }
+    /// The item's name, when it is one of the file's identifiers.
+    pub(crate) fn name(&self, item: ItemId) -> Option<crate::program::Sym> {
+        self.item(item).map(|it| self.syms[it.name as usize]).filter(|&s| s != NO_SYM)
+    }
 }
 
-pub fn scan_file_defs(pf: &crate::parser::ParsedFile, cfg: &crate::cfg::CfgSet) -> FilePreDefs {
-    // Includes calls already expanded away by the parser, including empty expansions.
-    let mut calls: Vec<_> = pf.exp_map.iter().chain(pf.parts().flat_map(|p| p.exp_map.iter()))
-        .map(|(_, _, call)| pf.call_site(call)).collect();
-    calls.sort_unstable();
-    let items = pf.ast.items.iter().enumerate().map(|(i, it)| {
-        let call = calls.partition_point(|&lo| lo < it.lo);
-        if matches!(it.kind, ItemKind::Mac(_) | ItemKind::MacroRules(_)) || it.lo >= pf.src_len
-            || calls.get(call).is_some_and(|&lo| lo < it.hi)
-            || pf.ast.list(it.attrs).iter().any(|a| {
-                if a.toks.lo == a.toks.hi { return false; }
-                let head = pf.tok_text(a.toks.lo);
-                matches!(head, "derive" | "cfg_attr" | "test" | "bench") || !crate::builtin_attrs::is_builtin_attr(head)
-                    || (a.toks.lo + 1 < a.toks.hi && pf.tok_text(a.toks.lo + 1) == "::")
-            })
-        { return PreItemDefs::NeedsWalk; }
+impl FilePreDefs {
+    fn plan(&self, item: ItemId) -> Option<&PreItem> { self.items.get(item.0 as usize).filter(|it| it.flags & PLANNED != 0) }
+    fn children(&self, it: &PreItem) -> &[PreChildDef] { &self.children[it.children.0 as usize..it.children.1 as usize] }
+    /// How many definitions the walk of `item` makes, when that is planned.
+    #[cfg(test)]
+    pub(crate) fn planned_children(&self, item: usize) -> Option<usize> { self.plan(ItemId(item as u32)).map(|it| self.children(it).len()) }
+}
+
+/// The file's names by text, for the rows of the scan's plans.
+struct PreNames<'a> {
+    pf: &'a crate::parser::ParsedFile,
+    rows: crate::fxhash::HashMap<&'a [u8], NameRow>,
+    names: Vec<(u32, u32)>,
+}
+
+impl PreNames<'_> {
+    /// (the text Program::ident interns)
+    fn row(&mut self, id: Ident) -> NameRow {
+        let bytes = self.pf.bytes(id.lo, id.hi);
+        let (lo, bytes) = match bytes.strip_prefix(b"r#") { Some(b) => (id.lo + 2, b), None => (id.lo, bytes) };
+        *self.rows.entry(bytes).or_insert_with(|| {
+            self.names.push((lo, id.hi));
+            self.names.len() as u32 - 1
+        })
+    }
+}
+
+/// Plans the collection of a finished parse (`prep`: its preparation), on the worker that made it.
+pub(crate) fn scan_file_defs(pf: &crate::parser::ParsedFile, cfg: &crate::cfg::CfgSet, prep: &crate::program::FilePrep) -> FilePreDefs {
+    let rows = prep.idents.iter().enumerate().map(|(i, &(lo, hi))| (pf.bytes(lo, hi), i as u32)).collect();
+    let mut sink = PreDefScanner { pf, cfg, needs_walk: false, first_child: 0, body_at: u32::MAX, subs: Default::default(), plans: FilePreDefs::default(),
+        names: PreNames { pf, rows, names: prep.idents.clone() } };
+    let mut items = Vec::with_capacity(pf.ast.items.len());
+    let mut blocks = Vec::new();
+    // `async` fns of extern blocks, which are errors: the walk takes them for plain ones
+    let mut foreign_async: Vec<ItemId> = Vec::new();
+    for it in pf.ast.items.iter() {
+        let ItemKind::ForeignMod(r) = it.kind else { continue };
+        foreign_async.extend(pf.ast.list(pf.ast.row(r).items).iter().filter(|&&i| matches!(pf.ast.item(i).kind, ItemKind::Fn(sig, ..) if pf.ast.fn_sig(sig).asyncness)));
+    }
+    for (i, it) in pf.ast.items.iter().enumerate() {
         let item = ItemId(i as u32);
-        if let ItemKind::Fn(sig, b, _) = it.kind {
-            let sig = pf.ast.fn_sig(sig);
-            if sig.asyncness && b.is_none() && sig.lazy_body.is_none() {
-                return PreItemDefs::NeedsWalk;
+        let first = (sink.plans.children.len(), sink.plans.reparent_items.len(), sink.plans.call_names.len());
+        let attrs = pf.ast.list(it.attrs);
+        let mut flags = if crate::cfg::active(pf.src_view(), attrs, cfg) { ACTIVE } else { 0 };
+        if matches!(it.kind, ItemKind::Fn(..)) && crate::cfg::is_test(pf.src_view(), attrs) { flags |= TEST; }
+        if !prep.blocks.is_empty() {
+            crate::program::item_blocks(&pf.ast, &it.kind, &mut blocks);
+            if blocks.drain(..).any(|b| prep.blocks.contains_key(&b.0)) { flags |= BLOCK_ITEMS; }
+        }
+        let bodyless_async = matches!(it.kind, ItemKind::Fn(sig, b, _) if b.is_none() && { let sig = pf.ast.fn_sig(sig); sig.asyncness && sig.lazy_body.is_none() });
+        sink.needs_walk = bodyless_async || foreign_async.contains(&item) || matches!(it.kind, ItemKind::Mac(_) | ItemKind::MacroRules(_));
+        (sink.first_child, sink.body_at) = (first.0 as u32, u32::MAX);
+        sink.subs.clear();
+        if !sink.needs_walk {
+            let mut walk = AstDefWalk::new(sink, &pf.ast, 0, ParentSlot::Owner, u32::MAX);
+            // a lazily parsed body's definitions are body-local (ensure_body_defs): the plan, like
+            // the live walk, covers the signature alone and opens no body
+            walk.skip_lazy_body = true;
+            let failed = walk.visit_item_syntax(ParentSlot::Owner, item, false).is_err();
+            if walk.const_ribs { flags |= CONST_RIBS; }
+            sink = walk.prog;
+            sink.needs_walk |= failed;
+        }
+        if sink.needs_walk {
+            sink.plans.children.truncate(first.0);
+            sink.plans.reparent_items.truncate(first.1);
+            sink.plans.call_names.truncate(first.2);
+        } else { flags |= PLANNED; }
+        let calls = &mut sink.plans.call_names;
+        calls[first.2..].sort_unstable();
+        let mut kept = first.2;
+        for k in first.2..calls.len() {
+            if k == first.2 || calls[k] != calls[kept - 1] { calls[kept] = calls[k]; kept += 1; }
+        }
+        calls.truncate(kept);
+        items.push(PreItem { name: sink.names.row(it.name), flags, body_at: sink.body_at,
+            children: (first.0 as u32, sink.plans.children.len() as u32),
+            reparent_items: (first.1 as u32, sink.plans.reparent_items.len() as u32),
+            call_names: (first.2 as u32, sink.plans.call_names.len() as u32) });
+    }
+    let mut plans = sink.plans;
+    let mut nodes = crate::fxhash::HashSet::default();
+    nodes.reserve(plans.children.len());
+    plans.unique = plans.children.iter().all(|c| nodes.insert(c.node));
+    plans.items = items;
+    plans.names = sink.names.names;
+    plans
+}
+
+/// The call names of each collected owner, in one list. A missing result still needs the full
+/// walk (an owner from an image, or one with constant ribs).
+#[derive(Default, Debug)]
+pub(crate) struct LegacyCallNames {
+    /// by definition number: 0 missing, 1 no calls, u32::MAX collected with constant ribs, else the row of `rows` its names start at, plus 2
+    owners: Vec<u32>,
+    /// per owner with calls: how many names, then the names
+    rows: Vec<crate::program::Sym>,
+    /// how many words of `rows` no owner has
+    dead: usize,
+}
+
+impl LegacyCallNames {
+    /// Called once per collection. Recollection first removes the old result.
+    /// None: an owner with constant ribs.
+    fn insert(&mut self, owner: DefId, names: Option<impl ExactSizeIterator<Item = crate::program::Sym>>) {
+        debug_assert!(self.get(&owner).is_none());
+        let i = owner.0 as usize;
+        if self.owners.len() <= i { self.owners.resize(i + 1, 0); }
+        self.owners[i] = match names {
+            None => u32::MAX,
+            Some(names) if names.len() == 0 => 1,
+            Some(names) => {
+                let at = self.rows.len() as u32 + 2;
+                self.rows.push(names.len() as u32);
+                self.rows.extend(names);
+                at
             }
+        };
+    }
+
+    fn collected(&self, owner: DefId) -> bool { self.owners.get(owner.0 as usize).is_some_and(|&row| row != 0) }
+
+    fn get(&self, owner: &DefId) -> Option<&[crate::program::Sym]> {
+        match *self.owners.get(owner.0 as usize)? {
+            0 | u32::MAX => None,
+            1 => Some(&[]),
+            at => { let (n, names) = self.rows[at as usize - 2..].split_first()?; names.get(..*n as usize) }
         }
-        let sink = PreDefScanner { pf, cfg, plan: Default::default(), needs_walk: false };
-        let mut walk = AstDefWalk::new(sink, &pf.ast, 0, ParentSlot::Owner, u32::MAX);
-        // a lazily parsed body's definitions are body-local (ensure_body_defs): the plan, like
-        // the live walk, covers the signature alone and opens no body
-        walk.skip_lazy_body = true;
-        if walk.visit_item_syntax(ParentSlot::Owner, item, false).is_err() || walk.prog.needs_walk {
-            return PreItemDefs::NeedsWalk;
+    }
+
+    pub(crate) fn remove(&mut self, owner: &DefId) {
+        self.dead += self.get(owner).map_or(0, Self::words);
+        if let Some(row) = self.owners.get_mut(owner.0 as usize) { *row = 0; }
+        self.compact();
+    }
+
+    pub(crate) fn truncate(&mut self, first: usize) {
+        self.dead += (first..self.owners.len()).filter_map(|i| self.get(&DefId(i as u32))).map(Self::words).sum::<usize>();
+        self.owners.truncate(first);
+        self.compact();
+    }
+
+    /// The words of `rows` that `names` takes.
+    fn words(names: &[crate::program::Sym]) -> usize { if names.is_empty() { 0 } else { names.len() + 1 } }
+
+    /// Drops the dead words once they outnumber the live ones, and are enough to pay for the pass
+    /// over `owners`.
+    fn compact(&mut self) {
+        let live = self.rows.len() - self.dead;
+        if self.dead <= live || self.dead < self.owners.len() / 8 { return; }
+        let mut rows = Vec::with_capacity(live);
+        for at in self.owners.iter_mut().filter(|at| !matches!(**at, 0 | 1 | u32::MAX)) {
+            let from = *at as usize - 2;
+            *at = rows.len() as u32 + 2;
+            rows.extend_from_slice(&self.rows[from..=from + self.rows[from] as usize]);
         }
-        let mut plan = walk.prog.plan;
-        plan.has_const_ribs = walk.const_ribs;
-        plan.call_names.sort_unstable();
-        plan.call_names.dedup();
-        PreItemDefs::Ready(plan)
-    }).collect();
-    FilePreDefs { items }
+        (self.rows, self.dead) = (rows, 0);
+    }
+}
+
+/// A planned definition's row of the program's tables, and the owners collected from plans, which
+/// a batch load adds to the tables together (flush_new_defs): hundreds of thousands of rows, each
+/// table filled on a thread of its own.
+#[derive(Default)]
+pub(crate) struct NewDefs { rows: Vec<NewDef>, owners: Vec<DefId> }
+
+#[derive(Clone, Copy)]
+struct NewDef { id: DefId, parent: DefId, kind: DefKind, name: Option<crate::program::Sym>, sub: u32, file: u32, node: NodeId }
+const _: () = assert!(std::mem::size_of::<NewDef>() <= 40 && !std::mem::needs_drop::<NewDef>());
+
+impl NewDefs {
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.owners.is_empty() }
+}
+
+/// Adds the planned definitions made so far to the tables. What reads or edits those calls this first.
+pub(crate) fn flush_new_defs(prog: &mut Program) {
+    /// Fewer rows cost less than the threads.
+    const WORTH: usize = 4096;
+    if prog.new_defs.is_empty() { return; }
+    let NewDefs { rows, owners } = std::mem::take(&mut prog.new_defs);
+    let Program { node_id_to_def_id, def_id_to_node_id, def_disambiguators, child_definitions, collected_definitions, .. } = prog;
+    let mut nodes = || node_id_to_def_id.extend(rows.iter().map(|d| ((d.file, d.node), d.id)));
+    let mut ids = || def_id_to_node_id.extend(rows.iter().map(|d| (d.id, (d.file, d.node))));
+    // (rows are in order: the last of a name has the highest ordinal)
+    let mut counts = || def_disambiguators.extend(rows.iter().map(|d| ((d.parent, d.kind, d.name), d.sub + 1)));
+    let mut children = || child_definitions.extend(rows.iter().map(|d| ((d.parent, d.kind, d.name, d.sub), d.id)));
+    let mut collected = || for &owner in &owners { collected_definitions.insert(owner); };
+    if rows.len() < WORTH || crate::preload::jobs() < 2 {
+        (nodes(), ids(), counts(), children(), collected());
+        return;
+    }
+    crate::pool::scope(|scope| {
+        let fills = [scope.spawn(nodes), scope.spawn(ids), scope.spawn(counts), scope.spawn(children)];
+        collected();
+        for fill in fills { fill.join().unwrap_or_else(|e| std::panic::resume_unwind(e)); }
+    });
 }
 
 pub fn collect_definitions(prog: &mut Program, owner: DefId) -> Result<(), String> {
-    if !prog.collected_definitions.insert(owner) { return Ok(()); }
-    // (a body opened before this collection was walked against the previous one)
-    prog.body_defs.clear(owner);
+    if prog.legacy_call_names.collected(owner) || prog.collected_definitions.contains(&owner) { return Ok(()); }
     let def = *prog.def(owner);
     let file = def.file;
-    let pf = prog.files[file as usize].clone();
-    let pre = prog.file_pre_defs.get(&file).cloned();
-    let skip_lazy = owner.0 <= BODY_DEF_MAX_OWNER;
-    let mut visitor = DefCollector::new(prog, &pf.ast, file, owner, def.scope);
-    visitor.skip_lazy_body = skip_lazy;
+    // (a body opened before this collection was walked against the previous one)
+    if !prog.body_defs.is_empty() { prog.body_defs.clear(owner, file); }
     // (a plan skips every lazily parsed body: an owner past the body-local range walks its own)
-    let plan_fits = skip_lazy || !is_lazy_fn(&pf.ast, def.item);
-    if let Some(PreItemDefs::Ready(plan)) = pre.as_ref().filter(|_| plan_fits).and_then(|fd| fd.items.get(def.item.0 as usize)) {
-        // Usually load_file already interned every call name. If a body introduces a new
-        // symbol, let the live walk intern it in order among generated child names.
-        let names: Option<Vec<_>> = plan.call_names.iter().map(|&(lo, hi)| {
-            visitor.prog.syms.get(pf.text(Ident { lo, hi }))
-        }).collect();
-        if let Some(names) = names {
-            // A skipped block module can leave the live walk in an enclosing block's
-            // scope. Its nearest syntactic block alone cannot identify that scope.
-            if plan.children.iter().all(|c| c.block_id.is_none_or(|b| visitor.prog.block_mods.contains_key(&(file, b)))) {
-                visitor.replay(owner, plan, names)?;
-                return Ok(());
+    let plan_fits = owner.0 <= BODY_DEF_MAX_OWNER || !is_lazy_fn(&prog.files[file as usize].ast, def.item);
+    if plan_fits {
+        if let Some(pre) = prog.file_pre_defs.get_mut(&file) {
+            let plans = pre.plans.clone();
+            if let Some(plan) = plans.plan(def.item) {
+                let mut syms = std::mem::take(&mut pre.syms);
+                let done = replay(prog, owner, &def, &plans, plan, &mut syms);
+                if let Some(pre) = prog.file_pre_defs.get_mut(&file) { pre.syms = syms; }
+                if done? { return Ok(()); }
             }
         }
     }
-    visitor.visit_item(owner)?;
-    if let Some(names) = visitor.finish_names() { visitor.prog.legacy_call_names.insert(owner, names); }
+    flush_new_defs(prog);
+    prog.collected_definitions.insert(owner);
+    let pf = prog.files[file as usize].clone();
+    let mut visitor = DefCollector::new(prog, &pf.ast, file, owner, def.scope);
+    visitor.skip_lazy_body = owner.0 <= BODY_DEF_MAX_OWNER;
+    visitor.visit_item(owner, def.item)?;
+    let names = visitor.finish_names();
+    visitor.prog.legacy_call_names.insert(owner, names.map(Vec::into_iter));
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's replays are checked as RELAX_VERIFY_PRE_DEFS=1 does.
+    static VERIFY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives the planned definitions of `owner` their ids, as its walk would. False: the walk must
+/// run after all, and nothing was added. `syms`: the symbols of the file's names.
+fn replay(prog: &mut Program, owner: DefId, def: &Def, plans: &FilePreDefs, plan: &PreItem, syms: &mut [crate::program::Sym]) -> Result<bool, String> {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let verify = *VERIFY.get_or_init(|| std::env::var("RELAX_VERIFY_PRE_DEFS").is_ok_and(|v| v == "1"));
+    #[cfg(test)]
+    let verify = verify || VERIFY_IN_TEST.get();
+    let file = def.file;
+    let children = plans.children(plan);
+    let calls = &plans.call_names[plan.call_names.0 as usize..plan.call_names.1 as usize];
+    // Usually load_file already interned every call name. If a body introduces a new
+    // symbol, let the live walk intern it in order among generated child names.
+    for &row in calls {
+        if syms[row as usize] != NO_SYM { continue; }
+        let (lo, hi) = plans.names[row as usize];
+        let Some(sym) = prog.syms.get(prog.files[file as usize].text(Ident { lo, hi })) else { return Ok(false) };
+        syms[row as usize] = sym;
+    }
+    // A skipped block module can leave the live walk in an enclosing block's
+    // scope. Its nearest syntactic block alone cannot identify that scope.
+    if !children.iter().all(|c| c.block_id.is_none_or(|b| prog.block_mods.contains_key(&(file, b)))) { return Ok(false); }
+    // (an owner collected again finds its definitions by node)
+    let fresh = plans.unique && !verify && children.first().is_none_or(|c| !prog.node_id_to_def_id.contains_key(&(file, c.node)));
+    if !fresh { flush_new_defs(prog); }
+    let expected = if verify {
+        let pf = prog.files[file as usize].clone();
+        let mut walk = DefCollector::new(prog, &pf.ast, file, owner, def.scope);
+        walk.skip_lazy_body = owner.0 <= BODY_DEF_MAX_OWNER;
+        walk.expected = Some(Vec::new());
+        walk.visit_item(owner, def.item)?;
+        let names = walk.finish_names();
+        walk.expected.take().map(|events| (events, names))
+    } else { None };
+    let first = prog.defs.len() as u32;
+    // (ids are consecutive when every row adds one; otherwise they are kept)
+    let mut ids: Vec<DefId> = Vec::new();
+    let resolve = |slot, ids: &[DefId], p: &Program| match slot {
+        ParentSlot::Owner => owner,
+        ParentSlot::Variant(i) => p.variants[def.sub as usize][i as usize],
+        ParentSlot::Child(i) if fresh => DefId(first + i),
+        ParentSlot::Child(i) => ids[i as usize],
+    };
+    // (verification) the nodes met, and how many of each parent, kind and name: a node the walk
+    // meets again (a `where Self:` bound, also one of the supertraits) is still one definition
+    let mut met = crate::fxhash::HashSet::default();
+    let mut subs: crate::fxhash::HashMap<(DefId, DefKind, Option<crate::program::Sym>), u32> = Default::default();
+    // fn_body also records demand and interns the lazy part's names. Preserve its
+    // position relative to allocations in both the written signature and the body.
+    for (i, c) in children.iter().enumerate() {
+        if plan.body_at == i as u32 { prog.fn_body(file, def.item)?; }
+        let parent = resolve(c.parent, &ids, prog);
+        let scope = c.block_id.and_then(|b| prog.block_mods.get(&(file, b)).copied()).unwrap_or(def.scope);
+        let name = match c.name {
+            PreFieldName::None => None,
+            PreFieldName::TupleIndex(i) => Some(prog.syms.intern(&i.to_string())),
+            PreFieldName::Name(row) => {
+                let sym = &mut syms[row as usize];
+                if *sym == NO_SYM { let (lo, hi) = plans.names[row as usize]; *sym = prog.ident(file, Ident { lo, hi }); }
+                Some(*sym)
+            }
+        };
+        let id = if fresh {
+            let id = add_child(prog, file, parent, scope, name, c.kind, c.sub);
+            prog.new_defs.rows.push(NewDef { id, parent, kind: c.kind, name, sub: c.sub, file, node: c.node });
+            if c.kind == DefKind::OpaqueTy {
+                note_opaque(prog, id, parent, |_, d| d.0 >= first && matches!(children[(d.0 - first) as usize].node, NodeId::InlineConst(_)));
+            }
+            id
+        } else { create_def(prog, file, parent, scope, c.node, name, c.kind) };
+        if let Some((events, _)) = &expected {
+            assert_eq!(events.get(i), Some(&(id, parent, scope, c.node, name, c.kind)), "pre-def allocation in {owner:?}");
+            assert_eq!(prog.repeat_expr_counts.contains(&id), c.is_repeat_count);
+            if met.insert(c.node) {
+                let next = subs.entry((parent, c.kind, name)).or_default();
+                assert_eq!(prog.def(id).sub, *next, "definition ordinal in {owner:?}");
+                // (the plan counts visits)
+                if met.len() == i + 1 { assert_eq!(c.sub, *next, "pre-def ordinal in {owner:?}"); }
+                *next += 1;
+            }
+        }
+        if c.is_repeat_count { prog.repeat_expr_counts.insert(id); }
+        if fresh { debug_assert_eq!(id, DefId(first + i as u32)); } else { ids.push(id); }
+    }
+    if plan.body_at == children.len() as u32 { prog.fn_body(file, def.item)?; }
+    if matches!(def.kind, DefKind::Const | DefKind::AssocConst | DefKind::Static) { prog.const_body(file, def.item)?; }
+    if let Some((events, _)) = &expected { assert_eq!(events.len(), children.len(), "pre-def count in {owner:?}"); }
+    for &(slot, item) in &plans.reparent_items[plan.reparent_items.0 as usize..plan.reparent_items.1 as usize] {
+        if let Some(&d) = prog.item_defs.get(&(file, item.0)) {
+            let parent = resolve(slot, &ids, prog);
+            if verify { assert_eq!(prog.def(d).parent, parent); }
+            prog.defs[d.0 as usize].parent = parent;
+        }
+    }
+    let ribs = plan.flags & CONST_RIBS != 0;
+    let names = calls.iter().map(|&row| syms[row as usize]);
+    if let Some((_, names_of_walk)) = expected {
+        let mut sorted: Vec<_> = names.clone().collect();
+        sorted.sort_unstable();
+        assert_eq!(names_of_walk, (!ribs).then_some(sorted), "pre-def call names in {owner:?}");
+        prog.verified_pre_defs += 1;
+    }
+    prog.legacy_call_names.insert(owner, (!ribs).then_some(names));
+    if fresh { prog.new_defs.owners.push(owner); } else { prog.collected_definitions.insert(owner); }
+    Ok(true)
 }
 
 /// Whether item `item` is a fn whose body the load skipped (parsed on demand: ParsedFile::part).
@@ -157,24 +478,26 @@ fn owner_expr_ranges(prog: &Program, owner: DefId, file: u32, item: ItemId) -> V
 /// order, with the same parents, names and disambiguators, under body-local ids
 /// (`DefId::body_local(owner, ordinal)`, the ordinal the walk's pre-order). The body's legacy
 /// const generic calls are lowered here too. Nothing here depends on what opened the body or
-/// when: the same ids in every run, on every thread.
+/// when: the same ids in every run, on every thread, and also after an edit moved the owner to
+/// a new file version (the body is the one its file was loaded with: OwnerBodyDefs::file).
 pub fn ensure_body_defs(prog: &Program, owner: DefId) -> Result<&OwnerBodyDefs, String> {
     if let Some(b) = prog.body_defs.get(owner) { return Ok(b); }
-    if !prog.fn_is_lazy(owner) { return Err(format!("`{}` has no lazily parsed body", prog.def_path(owner))); }
+    let file = prog.first_version(prog.def(owner).file);
+    let Some(item) = prog.lazy_body_item(owner, file) else { return Err(format!("`{}` has no lazily parsed body", prog.def_path(owner))) };
     if !prog.collected_definitions.contains(&owner) { return Err(format!("`{}` is not collected", prog.def_path(owner))); }
-    let built = build_body_defs(prog, owner)?;
+    let built = build_body_defs(prog, owner, file, item)?;
     Ok(prog.body_defs.publish(owner, Box::new(built)))
 }
 
-fn build_body_defs(prog: &Program, owner: DefId) -> Result<OwnerBodyDefs, String> {
+/// `item`: the owner's in file version `file`, whose nodes and ids the walk reads.
+fn build_body_defs(prog: &Program, owner: DefId, file: u32, item: ItemId) -> Result<OwnerBodyDefs, String> {
     let def = *prog.def(owner);
-    let file = def.file;
     let pf = prog.files[file as usize].clone();
-    let sink = BodySink { prog, owner, file, krate: def.krate, item: def.item, defs: Vec::new(), nodes: Vec::new(),
+    let sink = BodySink { prog, owner, file, krate: def.krate, item, defs: Vec::new(), nodes: Vec::new(),
         repeat_counts: Vec::new(), counters: Default::default(), errors: Vec::new(), overflow: false };
     // the collection's walk of the whole item: the signature's nodes are the skeleton's
     let mut walk = AstDefWalk::new(sink, &pf.ast, file, owner, def.scope);
-    walk.visit_item(owner)?;
+    walk.visit_item(owner, item)?;
     let const_ribs = walk.const_ribs;
     let call_names = walk.call_names.take().unwrap_or_default();
     let mut sink = walk.prog;
@@ -185,17 +508,13 @@ fn build_body_defs(prog: &Program, owner: DefId) -> Result<OwnerBodyDefs, String
     let names = prog.legacy_callee_names();
     let mut legacy = None;
     if const_ribs || (!attrs.is_empty() && call_names.iter().any(|s| names.contains(s))) {
-        let mut lw = AstDefWalk::new(sink, &pf.ast, file, owner, def.scope);
-        lw.legacy = true;
-        lw.legacy_attrs = Some(&attrs);
-        lw.legacy_names = &names;
-        lw.call_names = None;
-        lw.owner_lo = pf.ast.item(def.item).lo;
-        if let Err(error) = lw.visit_item(owner) { lw.prog.report(error); }
+        let mut lw = AstDefWalk::legacy(sink, &pf.ast, file, owner, def.scope, item, &attrs, &names);
+        lw.skip_lazy_body = false;
+        if let Err(error) = lw.visit_item(owner, item) { lw.prog.report(error); }
         let (calls, children, restricted) = (std::mem::take(&mut lw.legacy_calls), std::mem::take(&mut lw.legacy_children), std::mem::take(&mut lw.restricted));
         sink = lw.prog;
         if !calls.is_empty() || !restricted.is_empty() {
-            let ranges = if calls.is_empty() { Vec::new() } else { prog.item_expr_ranges(file, def.item) };
+            let ranges = if calls.is_empty() { Vec::new() } else { prog.item_expr_ranges(file, item) };
             legacy = Some(std::sync::Arc::new(LegacyOwner { file, ranges, calls, children, restricted }));
         }
     }
@@ -230,6 +549,7 @@ pub struct LegacyOwner {
     pub restricted: Vec<u32>,
 }
 
+#[cfg(test)]
 pub fn lower_legacy_const_generics(prog: &mut Program) -> usize {
     lower_legacy_const_generics_in(prog, None)
 }
@@ -265,7 +585,14 @@ pub fn lower_legacy_const_generics_in(prog: &mut Program, visible: Option<&[bool
             if !sees(prog, owner) { attrs.insert(owner, indices.clone()); }
         }
     }
+    // (few owners have the attribute: found on the workers, read in order here)
+    let mut marked = crate::preload::par_lookups(&owners, |_: &mut (), &owner| {
+        let def = prog.def(owner);
+        let pf = &prog.files[def.file as usize];
+        Some(pf.ast.list(pf.ast.item(def.item).attrs).iter().any(|a| is_legacy_attr(pf, a)))
+    });
     for &owner in &owners {
+        if marked.next(prog) == Some(false) { continue; }
         if let Some(indices) = legacy_const_generic_args(prog, owner) { attrs.insert(owner, indices); }
     }
     prog.legacy_const_attrs = std::sync::Arc::new(attrs);
@@ -324,42 +651,59 @@ pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize 
     // the module bindings and attributes the names come from may have changed: an opened lazy
     // body lowers its calls again with the names of now
     prog.forget_legacy_names();
+    // an owner none of whose calls names a legacy callee (legacy_call_names, recorded by its
+    // definition collection over the same syntax): every lower_legacy_call returns before
+    // resolving, the walk splits nothing and creates nothing -- its result is empty
+    let calls_none = |prog: &Program, owner: DefId| prog.legacy_call_names.get(&owner).is_some_and(|c| !c.iter().any(|s| names.contains(s)));
+    // Most walks find every definition they meet and report nothing: those only read the program,
+    // and run on the workers. The others, which add definitions or report, run below in order.
+    // (an answer of None: `calls_none`)
+    let mut looked = crate::preload::par_lookups(owners, |_: &mut (), &owner| {
+        if calls_none(prog, owner) { return Some(None); }
+        probe_legacy_owner(prog, owner, &attrs, &names).map(|result| Some(std::sync::Arc::new(result)))
+    });
     let mut results = Vec::with_capacity(owners.len());
     // Empty results contain only a file number. Share their immutable payload
     // across consecutive owners of one file, within this lowering pass.
     let mut empty: Option<std::sync::Arc<LegacyOwner>> = None;
     for &owner in owners {
-        if !prog.body_defs.is_empty() && prog.fn_is_lazy(owner) { prog.body_defs.clear(owner); }
         let def = prog.def(owner);
         let (file, scope, item) = (def.file, def.scope, def.item);
-        // an owner none of whose calls names a legacy callee (legacy_call_names, recorded by its
-        // definition collection over the same syntax): every lower_legacy_call returns before
-        // resolving, the walk splits nothing and creates nothing -- its result is empty
-        if prog.legacy_call_names.get(&owner).is_some_and(|c| !c.iter().any(|s| names.contains(s))) {
+        if !prog.body_defs.is_empty() { prog.body_defs.clear(owner, file); }
+        let walked = looked.next(prog).unwrap_or_else(|| (!calls_none(prog, owner)).then(|| {
+            let pf = prog.files[file as usize].clone();
+            let mut visitor = AstDefWalk::legacy(&mut *prog, &pf.ast, file, owner, scope, item, &attrs, &names);
+            if let Err(error) = visitor.visit_item(owner, item) { visitor.prog.errors.push(error); }
+            std::sync::Arc::new(visitor.into_legacy_owner())
+        }));
+        let Some(mut result) = walked else {
             if empty.as_ref().is_some_and(|r| r.file != file) { empty = None; }
             let result = empty.get_or_insert_with(|| std::sync::Arc::new(LegacyOwner {
                 file, ranges: Vec::new(), calls: Default::default(), children: Vec::new(), restricted: Vec::new()
             }));
             results.push((owner, result.clone()));
             continue;
+        };
+        if !result.calls.is_empty() {
+            let ranges = owner_expr_ranges(prog, owner, file, item);
+            std::sync::Arc::get_mut(&mut result).expect("an owner's result is shared once finished").ranges = ranges;
         }
-        let pf = prog.files[file as usize].clone();
-        let mut visitor = DefCollector { prog, expected: None, ast: &pf.ast, file, parent_def: owner, scope,
-            legacy: true, legacy_attrs: Some(&attrs), legacy_names: &names, call_names: None, const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, creates_defs_at: 0,
-            legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: pf.ast.item(item).lo,
-            skip_lazy_body: owner.0 <= BODY_DEF_MAX_OWNER };
-        if let Err(error) = visitor.visit_item(owner) { visitor.prog.errors.push(error); }
-        let calls = visitor.legacy_calls;
-        let children = visitor.legacy_children;
-        let restricted = visitor.restricted;
-        let ranges = if calls.is_empty() { Vec::new() } else { owner_expr_ranges(prog, owner, file, item) };
-        let result = LegacyOwner { file, ranges, calls, children, restricted };
-        results.push((owner, std::sync::Arc::new(result)));
+        results.push((owner, result));
     }
     // No preemption point exists in declaration collection. The front writer
     // publishes completed owner results together before releasing its lock.
     prog.legacy_const_args.extend(results);
     owners.len()
+}
+
+/// The legacy pass's walk of `owner` over the program as it is, without its `ranges`; None when the
+/// walk must write to the program (a new definition, a report, a body's part to open).
+fn probe_legacy_owner(prog: &Program, owner: DefId, attrs: &crate::fxhash::HashMap<DefId, Vec<u32>>, names: &crate::fxhash::HashSet<crate::program::Sym>) -> Option<LegacyOwner> {
+    let def = prog.def(owner);
+    let ast = &prog.files[def.file as usize].ast;
+    let mut walk = AstDefWalk::legacy(LegacyProbe { prog, writes: false }, ast, def.file, owner, def.scope, def.item, attrs, names);
+    let done = walk.visit_item(owner, def.item).is_ok() && !walk.prog.writes;
+    done.then(|| walk.into_legacy_owner())
 }
 
 /// The names a call path's last segment can have when it resolves to a function with
@@ -436,6 +780,10 @@ pub(crate) fn restore_legacy_children(prog: &mut Program, result: &LegacyOwner) 
     }
 }
 
+fn is_legacy_attr(pf: &crate::parser::ParsedFile, attr: &Attr) -> bool {
+    attr.toks.lo != attr.toks.hi && pf.tok_text(attr.toks.lo) == "rustc_legacy_const_generics"
+}
+
 /// rustc_attr_parsing/src/attributes/rustc_internal.rs:134-214.
 fn legacy_const_generic_args(prog: &mut Program, owner: DefId) -> Option<Vec<u32>> {
     let def = prog.def(owner);
@@ -443,7 +791,7 @@ fn legacy_const_generic_args(prog: &mut Program, owner: DefId) -> Option<Vec<u32
     let pf = &prog.files[file as usize];
     let mut result = None;
     for attr in pf.ast.list(pf.ast.item(item).attrs) {
-        if attr.toks.lo == attr.toks.hi || pf.tok_text(attr.toks.lo) != "rustc_legacy_const_generics" { continue; }
+        if !is_legacy_attr(pf, attr) { continue; }
         let mut indices = Vec::new();
         let mut error = None;
         if result.is_some() { error = Some("multiple rustc_legacy_const_generics attributes"); }
@@ -538,7 +886,7 @@ struct AstDefWalk<'a, S: DefSink> {
 /// offsets into a worker plan. Legacy resolution uses the live sink and the same traversal.
 trait DefSink: Sized {
     type Parent: Copy;
-    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> Self::Parent;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: ChildName, kind: DefKind) -> Self::Parent;
     fn variant(&self, owner: Self::Parent, i: usize) -> Self::Parent;
     fn body(&mut self, file: u32, item: ItemId) -> Result<Option<BlockId>, String>;
     fn initializer(&self, file: u32, item: ItemId) -> Result<Option<ExprId>, String>;
@@ -546,14 +894,13 @@ trait DefSink: Sized {
     fn reparent(&mut self, file: u32, i: ItemId, parent: Self::Parent);
     fn repeat(&mut self, def: Self::Parent);
     fn call(w: &mut AstDefWalk<'_, Self>, name: Ident);
-    fn skip_macro(&mut self) -> bool { false }
     fn generic_path(_w: &mut AstDefWalk<'_, Self>, _p: Path, _ty: bool) {}
     fn legacy_call(_w: &mut AstDefWalk<'_, Self>, _e: ExprId, _f: ExprId, _args: List<ExprId>) {}
 }
 
 impl DefSink for &mut Program {
     type Parent = DefId;
-    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> DefId {
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: ChildName, kind: DefKind) -> DefId {
         let sym = name.intern(w.prog, w.file);
         let id = w.create_live_def(node, sym, kind);
         if let Some(events) = &mut w.expected { events.push((id, w.parent_def, w.scope, node, sym, kind)); }
@@ -589,8 +936,9 @@ struct BodySink<'p> {
     nodes: Vec<NodeId>,
     repeat_counts: Vec<u16>,
     /// (parent, kind) -> the next disambiguator (create_live_def's def_disambiguators: a body
-    /// definition's parent is the owner, whose counter the signature's children advanced, or
-    /// another body definition)
+    /// definition's parent is the owner, whose counter the signature's children advance as the
+    /// walk finds them, or another body definition). Counted here: the program's own counters are
+    /// the current version's, and this body may be a replaced one's.
     counters: crate::fxhash::HashMap<(DefId, DefKind), u32>,
     errors: Vec<String>,
     /// more definitions than an ordinal holds
@@ -606,20 +954,22 @@ impl BodySink<'_> {
 
 impl DefSink for BodySink<'_> {
     type Parent = DefId;
-    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> DefId {
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: ChildName, kind: DefKind) -> DefId {
         // create_live_def, with the program's tables read and the body's own written
-        if w.checking_defs {
-            if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (w.creates_defs, node) { w.creates_defs_at = w.ast.expr(e).lo; }
-            w.creates_defs = true; return w.parent_def;
+        if w.only_checks(node) { return w.parent_def; }
+        if let Some(d) = w.prog.find(node) {
+            if !d.is_body_local() {
+                let found = *w.prog.prog.def(d);
+                let next = w.prog.counters.entry((found.parent, found.kind)).or_default();
+                *next = (*next).max(found.sub + 1);
+            }
+            return d;
         }
-        if let Some(d) = w.prog.find(node) { return d; }
         let sink = &mut w.prog;
-        debug_assert!(matches!(name, PreFieldName::None) && kind != DefKind::OpaqueTy, "a body definition is unnamed and no opaque type: {node:?}");
+        debug_assert!(matches!(name, ChildName::None) && kind != DefKind::OpaqueTy, "a body definition is unnamed and no opaque type: {node:?}");
         let parent = w.parent_def;
         let prog = sink.prog;
-        let next = sink.counters.entry((parent, kind)).or_insert_with(|| {
-            if parent == sink.owner { prog.def_disambiguators.get(&(parent, kind, None)).copied().unwrap_or(0) } else { 0 }
-        });
+        let next = sink.counters.entry((parent, kind)).or_default();
         let disambiguator = *next;
         *next += 1;
         let label = match kind {
@@ -661,26 +1011,81 @@ impl LiveSink for BodySink<'_> {
     }
 }
 
+/// The sink of a legacy walk that may only read the program (probe_legacy_owner): definitions are
+/// found by node, and whatever a live walk would write sets `writes`, which voids the walk.
+struct LegacyProbe<'p> {
+    prog: &'p Program,
+    writes: bool,
+}
+
+impl DefSink for LegacyProbe<'_> {
+    type Parent = DefId;
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, _: ChildName, _: DefKind) -> DefId {
+        if w.only_checks(node) { return w.parent_def; }
+        let found = w.prog.prog.node_id_to_def_id.get(&(w.file, node)).copied();
+        w.prog.writes |= found.is_none();
+        found.unwrap_or(w.parent_def)
+    }
+    fn variant(&self, owner: DefId, i: usize) -> DefId { self.prog.variants[self.prog.def(owner).sub as usize][i] }
+    fn body(&mut self, file: u32, item: ItemId) -> Result<Option<BlockId>, String> {
+        // (opening a lazily parsed body, or reading one of its items', interns the part's names)
+        let ast = &self.prog.files[file as usize].ast;
+        if is_lazy_fn(ast, item) || item.0 as usize >= ast.items.len() { self.writes = true; return Ok(None); }
+        self.prog.fn_body(file, item)
+    }
+    fn initializer(&self, file: u32, item: ItemId) -> Result<Option<ExprId>, String> { self.prog.const_body(file, item) }
+    fn block(&self, _: &Ast, file: u32, b: BlockId) -> Option<u32> { self.prog.block_mods.get(&(file, b.0)).copied() }
+    fn reparent(&mut self, _: u32, _: ItemId, _: DefId) { self.writes = true; }
+    fn repeat(&mut self, d: DefId) { self.writes |= !self.prog.repeat_expr_counts.contains(&d); }
+    fn call(w: &mut AstDefWalk<'_, Self>, _: Ident) { w.prog.writes = true; }
+    fn generic_path(w: &mut AstDefWalk<'_, Self>, p: Path, ty: bool) { w.check_generic_path(p, ty); }
+    fn legacy_call(w: &mut AstDefWalk<'_, Self>, e: ExprId, f: ExprId, args: List<ExprId>) { w.lower_legacy_call(e, f, args); }
+}
+
+impl LiveSink for LegacyProbe<'_> {
+    fn program(&self) -> &Program { self.prog }
+    fn def_krate(&self, d: DefId) -> u32 { self.prog.def(d).krate }
+    fn report(&mut self, _: String) { self.writes = true; }
+    // (recording the error writes too)
+    fn report_at(&mut self, _: u32, _: u32, _: String) { self.writes = true; }
+}
+
 struct PreDefScanner<'a> {
     pf: &'a crate::parser::ParsedFile,
     cfg: &'a crate::cfg::CfgSet,
-    plan: PreItemPlan,
+    /// the file's tables so far, the current item's rows last
+    plans: FilePreDefs,
+    names: PreNames<'a>,
+    /// the current item's first row of `plans.children`
+    first_child: u32,
+    body_at: u32,
+    /// the current item's children so far, by parent, kind and name
+    subs: crate::fxhash::HashMap<(ParentSlot, DefKind, PreFieldName), u32>,
     needs_walk: bool,
 }
 
 impl DefSink for PreDefScanner<'_> {
     type Parent = ParentSlot;
-    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: PreFieldName, kind: DefKind) -> ParentSlot {
-        let children = &mut w.prog.plan.children;
-        let slot = ParentSlot::Child(children.len() as u32);
-        children.push(PreChildDef { parent: w.parent_def, node, name, kind, is_pub: false,
-            is_opaque: kind == DefKind::OpaqueTy, is_repeat_count: false, block_id: (w.scope != u32::MAX).then_some(w.scope) });
+    fn child(w: &mut AstDefWalk<'_, Self>, node: NodeId, name: ChildName, kind: DefKind) -> ParentSlot {
+        let name = match name {
+            ChildName::None => PreFieldName::None,
+            ChildName::Ident(id) => PreFieldName::Name(w.prog.names.row(id)),
+            ChildName::TupleIndex(i) => PreFieldName::TupleIndex(i),
+        };
+        let first = w.prog.first_child;
+        let children = &mut w.prog.plans.children;
+        let slot = ParentSlot::Child(children.len() as u32 - first);
+        let next = w.prog.subs.entry((w.parent_def, kind, name)).or_default();
+        let sub = *next;
+        *next += 1;
+        children.push(PreChildDef { parent: w.parent_def, node, name, kind, sub,
+            is_repeat_count: false, block_id: (w.scope != u32::MAX).then_some(w.scope) });
         slot
     }
     fn variant(&self, _: ParentSlot, i: usize) -> ParentSlot { ParentSlot::Variant(i as u32) }
     fn body(&mut self, _: u32, item: ItemId) -> Result<Option<BlockId>, String> {
         let ItemKind::Fn(_, b, _) = self.pf.ast.item(item).kind else { unreachable!() };
-        self.plan.body_at = Some(self.plan.children.len());
+        self.body_at = self.plans.children.len() as u32 - self.first_child;
         if b.is_some() { return Ok(b.get()); }
         self.pf.lazy_body(item, self.cfg).transpose().map(|b| b.map(|x| x.0))
     }
@@ -693,122 +1098,84 @@ impl DefSink for PreDefScanner<'_> {
     fn block(&self, ast: &Ast, _: u32, b: BlockId) -> Option<u32> {
         ast.stmts(b).iter().any(|s| matches!(s, Stmt::Item(_))).then_some(b.0)
     }
-    fn reparent(&mut self, _: u32, i: ItemId, parent: ParentSlot) {
-        self.plan.reparent_items.push((parent, i));
-        if matches!(self.pf.ast.item(i).kind, ItemKind::Mac(_) | ItemKind::MacroRules(_)) { self.needs_walk = true; }
+    fn reparent(&mut self, _: u32, i: ItemId, parent: ParentSlot) { self.plans.reparent_items.push((parent, i)); }
+    fn repeat(&mut self, _: ParentSlot) { self.plans.children.last_mut().expect("the count's own row").is_repeat_count = true; }
+    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident) {
+        let row = w.prog.names.row(name);
+        w.prog.plans.call_names.push(row);
     }
-    fn repeat(&mut self, d: ParentSlot) {
-        let ParentSlot::Child(i) = d else { unreachable!() };
-        self.plan.children[i as usize].is_repeat_count = true;
+}
+
+/// A new child of `parent_def`, the `sub`th of its kind and name there.
+fn child_def(prog: &mut Program, file: u32, parent_def: DefId, scope: u32, name: Option<crate::program::Sym>, kind: DefKind, sub: u32) -> Def {
+    let name = name.unwrap_or_else(|| {
+        let (slot, label) = match kind {
+            DefKind::AnonConst => (0, "constant"), DefKind::OpaqueTy => (1, "opaque"),
+            DefKind::Closure => (2, "closure"), _ => unreachable!(),
+        };
+        if let Some(&sym) = prog.anon_def_names[slot].get(sub as usize) { return sym; }
+        let sym = prog.syms.intern(&format!("{{{}#{}}}", label, sub));
+        // (the list has every smaller ordinal's, or this one is not kept)
+        if prog.anon_def_names[slot].len() == sub as usize { prog.anon_def_names[slot].push(sym); }
+        sym
+    });
+    let parent = prog.def(parent_def);
+    Def { kind, name, parent: parent_def, file, item: parent.item, sub, is_pub: false, krate: parent.krate, scope }
+}
+
+fn add_child(prog: &mut Program, file: u32, parent: DefId, scope: u32, name: Option<crate::program::Sym>, kind: DefKind, sub: u32) -> DefId {
+    let def = child_def(prog, file, parent, scope, name, kind, sub);
+    prog.add_def(def)
+}
+
+/// rustc_ty_utils/src/opaque_types.rs:310-318 (RpitAndAsyncFnOnly; TAITs are
+/// feature-gated): an RPIT/async-fn opaque is defined by its item, and
+/// typeck children (closures, nested opaques, non-type-system inline
+/// consts) answer with their typeck root's list.
+fn note_opaque(prog: &mut Program, id: DefId, parent: DefId, inline_const: impl Fn(&Program, DefId) -> bool) {
+    let mut owner = parent;
+    loop {
+        let typeck_child = match prog.def(owner).kind {
+            DefKind::OpaqueTy | DefKind::Closure => true,
+            DefKind::AnonConst => inline_const(prog, owner),
+            _ => false,
+        };
+        if !typeck_child { break; }
+        owner = prog.def(owner).parent;
     }
-    fn call(w: &mut AstDefWalk<'_, Self>, name: Ident) { w.prog.plan.call_names.push((name.lo, name.hi)); }
-    fn skip_macro(&mut self) -> bool { self.needs_walk = true; true }
+    let definitions = prog.opaque_types_defined_by.entry(owner).or_default();
+    if !definitions.contains(&id) { definitions.push(id); }
+}
+
+/// The definition of AST node `node` under `parent`: the one it has, or a new one.
+fn create_def(prog: &mut Program, file: u32, parent_def: DefId, scope: u32, node: NodeId, name: Option<crate::program::Sym>, kind: DefKind) -> DefId {
+    let key = (file, node);
+    if let Some(&def) = prog.node_id_to_def_id.get(&key) { return def; }
+    let next = prog.def_disambiguators.entry((parent_def, kind, name)).or_default();
+    let disambiguator = *next;
+    *next += 1;
+    let def = child_def(prog, file, parent_def, scope, name, kind, disambiguator);
+    let path = (parent_def, kind, name, disambiguator);
+    let id = if let Some(&id) = prog.child_definitions.get(&path) {
+        prog.defs[id.0 as usize] = def;
+        id
+    } else {
+        let id = prog.add_def(def);
+        prog.child_definitions.insert(path, id);
+        id
+    };
+    prog.node_id_to_def_id.insert(key, id);
+    prog.def_id_to_node_id.insert(id, key);
+    if kind == DefKind::OpaqueTy {
+        note_opaque(prog, id, parent_def, |p, d| matches!(p.def_id_to_node_id.get(&d), Some((_, NodeId::InlineConst(_)))));
+    }
+    id
 }
 
 impl AstDefWalk<'_, &mut Program> {
-    fn replay(&mut self, owner: DefId, plan: &PreItemPlan, names: Vec<crate::program::Sym>) -> Result<(), String> {
-        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let verify = *VERIFY.get_or_init(|| std::env::var("RELAX_VERIFY_PRE_DEFS").is_ok_and(|v| v == "1"));
-        let def = *self.prog.def(owner);
-        let file = def.file;
-        let expected_names = if verify {
-            self.expected = Some(Vec::new());
-            self.visit_item(owner)?;
-            self.finish_names()
-        } else { None };
-        let expected = self.expected.take();
-        let mut allocated = Vec::with_capacity(plan.children.len());
-        let resolve = |slot, ids: &[DefId], p: &Program| match slot {
-            ParentSlot::Owner => owner,
-            ParentSlot::Variant(i) => p.variants[def.sub as usize][i as usize],
-            ParentSlot::Child(i) => ids[i as usize],
-        };
-        // fn_body also records demand and interns the lazy part's names. Preserve its
-        // position relative to allocations in both the written signature and the body.
-        for (i, c) in plan.children.iter().enumerate() {
-            if plan.body_at == Some(i) { self.prog.fn_body(file, def.item)?; }
-            self.parent_def = resolve(c.parent, &allocated, self.prog);
-            self.scope = c.block_id.and_then(|b| self.prog.block_mods.get(&(file, b)).copied()).unwrap_or(def.scope);
-            let name = c.name.intern(self.prog, file);
-            let id = self.create_live_def(c.node, name, c.kind);
-            if let Some(events) = &expected {
-                assert_eq!(events.get(i), Some(&(id, self.parent_def, self.scope, c.node, name, c.kind)), "pre-def allocation in {owner:?}");
-                assert_eq!(self.prog.repeat_expr_counts.contains(&id), c.is_repeat_count);
-            }
-            if c.is_repeat_count { self.prog.repeat_expr_counts.insert(id); }
-            allocated.push(id);
-        }
-        if plan.body_at == Some(allocated.len()) { self.prog.fn_body(file, def.item)?; }
-        if matches!(self.ast.item(def.item).kind, ItemKind::Const(..) | ItemKind::Static(..)) {
-            self.prog.const_body(file, def.item)?;
-        }
-        if let Some(events) = expected { assert_eq!(events.len(), allocated.len(), "pre-def count in {owner:?}"); }
-        for &(slot, item) in &plan.reparent_items {
-            if let Some(&d) = self.prog.item_defs.get(&(file, item.0)) {
-                let parent = resolve(slot, &allocated, self.prog);
-                if verify { assert_eq!(self.prog.def(d).parent, parent); }
-                self.prog.defs[d.0 as usize].parent = parent;
-            }
-        }
-        self.const_ribs = plan.has_const_ribs;
-        self.call_names = Some(names);
-        let actual = self.finish_names();
-        if verify {
-            assert_eq!(expected_names, actual, "pre-def call names in {owner:?}");
-            self.prog.verified_pre_defs += 1;
-        }
-        if let Some(names) = actual { self.prog.legacy_call_names.insert(owner, names); }
-        Ok(())
-    }
-
     fn create_live_def(&mut self, node: NodeId, name: Option<crate::program::Sym>, kind: DefKind) -> DefId {
-        if self.checking_defs {
-            if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (self.creates_defs, node) { self.creates_defs_at = self.ast.expr(e).lo; }
-            self.creates_defs = true; return self.parent_def;
-        }
-        let key = (self.file, node);
-        if let Some(&def) = self.prog.node_id_to_def_id.get(&key) { return def; }
-        let next = self.prog.def_disambiguators.entry((self.parent_def, kind, name)).or_default();
-        let disambiguator = *next;
-        *next += 1;
-        let label = match kind {
-            DefKind::AnonConst => "constant", DefKind::OpaqueTy => "opaque",
-            DefKind::Closure => "closure", DefKind::Field => "field", _ => unreachable!(),
-        };
-        let symbol = name.unwrap_or_else(|| self.prog.syms.intern(&format!("{{{}#{}}}", label, disambiguator)));
-        let parent = self.prog.def(self.parent_def);
-        let def = Def { kind, name: symbol, parent: self.parent_def, file: self.file, item: parent.item,
-            sub: disambiguator, is_pub: false, krate: parent.krate, scope: self.scope };
-        let path = (self.parent_def, kind, name, disambiguator);
-        let id = if let Some(&id) = self.prog.child_definitions.get(&path) {
-            self.prog.defs[id.0 as usize] = def;
-            id
-        } else {
-            let id = self.prog.add_def(def);
-            self.prog.child_definitions.insert(path, id);
-            id
-        };
-        self.prog.node_id_to_def_id.insert(key, id);
-        self.prog.def_id_to_node_id.insert(id, key);
-        if kind == DefKind::OpaqueTy {
-            // rustc_ty_utils/src/opaque_types.rs:310-318 (RpitAndAsyncFnOnly; TAITs are
-            // feature-gated): an RPIT/async-fn opaque is defined by its item, and
-            // typeck children (closures, nested opaques, non-type-system inline
-            // consts) answer with their typeck root's list.
-            let mut owner = self.parent_def;
-            loop {
-                let typeck_child = match self.prog.def(owner).kind {
-                    DefKind::OpaqueTy | DefKind::Closure => true,
-                    DefKind::AnonConst => matches!(self.prog.def_id_to_node_id.get(&owner), Some((_, NodeId::InlineConst(_)))),
-                    _ => false,
-                };
-                if !typeck_child { break; }
-                owner = self.prog.def(owner).parent;
-            }
-            let definitions = self.prog.opaque_types_defined_by.entry(owner).or_default();
-            if !definitions.contains(&id) { definitions.push(id); }
-        }
-        id
+        if self.only_checks(node) { return self.parent_def; }
+        create_def(self.prog, self.file, self.parent_def, self.scope, node, name, kind)
     }
 
     fn finish_names(&mut self) -> Option<Vec<crate::program::Sym>> {
@@ -820,15 +1187,23 @@ impl AstDefWalk<'_, &mut Program> {
     }
 }
 
-/// A sink whose parents are real definitions of a program: the collection's (`&mut Program`)
-/// and a lazily parsed body's (BodySink). Legacy const generic lowering and the generic-path
-/// checks run over either.
+/// A sink whose parents are real definitions of a program: the collection's (`&mut Program`),
+/// a lazily parsed body's (BodySink) and a read-only legacy walk's (LegacyProbe). Legacy const
+/// generic lowering and the generic-path checks run over each.
 trait LiveSink: DefSink<Parent = DefId> {
     fn program(&self) -> &Program;
     /// The crate of definition `d` (a body's own definitions are not in the program yet).
     fn def_krate(&self, d: DefId) -> u32;
     /// Report a collection error (once).
     fn report(&mut self, error: String);
+    /// Record a resolution error at `pos` of `file` and report it; one without a code (`E0128: ..`)
+    /// is one rustc emits without.
+    fn report_at(&mut self, file: u32, pos: u32, message: String) {
+        let prog = self.program();
+        let error = if message.starts_with('E') { prog.record_error(file, pos, "resolve", message) }
+            else { prog.record_uncoded_error(file, pos, "resolve", message) };
+        self.report(error);
+    }
 }
 
 impl LiveSink for &mut Program {
@@ -837,7 +1212,19 @@ impl LiveSink for &mut Program {
     fn report(&mut self, error: String) { if !self.errors.contains(&error) { self.errors.push(error); } }
 }
 
-impl<S: LiveSink> AstDefWalk<'_, S> {
+impl<'a, S: LiveSink> AstDefWalk<'a, S> {
+    /// The legacy pass's walk of `owner` (item `item` of `file`).
+    fn legacy(prog: S, ast: &'a Ast, file: u32, owner: DefId, scope: u32, item: ItemId,
+        attrs: &'a crate::fxhash::HashMap<DefId, Vec<u32>>, names: &'a crate::fxhash::HashSet<crate::program::Sym>) -> Self {
+        Self { legacy: true, legacy_attrs: Some(attrs), legacy_names: names, call_names: None, owner_lo: ast.item(item).lo,
+            skip_lazy_body: owner.0 <= BODY_DEF_MAX_OWNER, ..Self::new(prog, ast, file, owner, scope) }
+    }
+
+    /// The finished legacy walk's result, its `ranges` left out.
+    fn into_legacy_owner(self) -> LegacyOwner {
+        LegacyOwner { file: self.file, ranges: Vec::new(), calls: self.legacy_calls, children: self.legacy_children, restricted: self.restricted }
+    }
+
     // rustc_resolve/src/late.rs:5224-5283 and ident.rs:1609-1780.
     // Generic and constant ribs share the lexical stack with legacy-call resolution.
     fn push_item_generics(&mut self, item: ItemId) {
@@ -896,9 +1283,7 @@ impl<S: LiveSink> AstDefWalk<'_, S> {
             ConstRestriction::ParamTy => "E0770: the type of const parameters must not depend on other generic parameters",
         }) };
         if let Some(message) = message {
-            let error = if message.starts_with('E') { prog.record_error(self.file, p.lo, "resolve", message.into()) }
-                else { prog.record_uncoded_error(self.file, p.lo, "resolve", message.into()) };
-            self.prog.report(error);
+            self.prog.report_at(self.file, p.lo, message.into());
             if p.lo >= self.owner_lo && !self.restricted.contains(&(p.lo - self.owner_lo)) { self.restricted.push(p.lo - self.owner_lo); }
         }
     }
@@ -924,18 +1309,19 @@ impl<S: LiveSink> AstDefWalk<'_, S> {
         }
     }
 
-    fn visit_item(&mut self, owner: DefId) -> Result<(), String> {
+    /// `item`: the owner's in this collector's file version.
+    fn visit_item(&mut self, owner: DefId, item: ItemId) -> Result<(), String> {
         let prog = self.prog.program();
         let def = *prog.def(owner);
         if self.legacy {
             let parent = def.parent;
             if parent != crate::program::NO_DEF && matches!(prog.def(parent).kind, DefKind::Trait | DefKind::Impl) {
-                let container = self.container_item(parent, def.item);
+                let container = self.container_item(parent, item);
                 self.push_item_generics(container);
             }
-            self.push_item_generics(def.item);
+            self.push_item_generics(item);
         }
-        self.visit_item_syntax(owner, def.item, def.kind == DefKind::ForeignFn)
+        self.visit_item_syntax(owner, item, def.kind == DefKind::ForeignFn)
     }
 }
 
@@ -945,6 +1331,14 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
             legacy_names: &NO_NAMES, call_names: Some(Vec::new()), const_ribs: false, bindings: Vec::new(),
             checking_defs: false, creates_defs: false, creates_defs_at: 0, legacy_calls: Default::default(),
             legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: 0, skip_lazy_body: false }
+    }
+
+    /// Whether the walk only checks for definitions (WillCreateDefIdsVisitor), noting `node`'s.
+    fn only_checks(&mut self, node: NodeId) -> bool {
+        if !self.checking_defs { return false; }
+        if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (self.creates_defs, node) { self.creates_defs_at = self.ast.expr(e).lo; }
+        self.creates_defs = true;
+        true
     }
 
     fn with_parent(&mut self, parent: S::Parent) -> S::Parent {
@@ -962,12 +1356,12 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
                 if sig.asyncness && !foreign {
                     // Nightly :270: the written output is inside the return opaque;
                     // the body is inside the desugared coroutine closure.
-                    let ret = S::child(self, NodeId::AsyncReturn(item), PreFieldName::None, DefKind::OpaqueTy);
+                    let ret = S::child(self, NodeId::AsyncReturn(item), ChildName::None, DefKind::OpaqueTy);
                     let saved = self.with_parent(ret);
                     if let Some(t) = sig.ret.get() { self.visit_ty(t, true); }
                     self.parent_def = saved;
                     if let Some(b) = if walks_body { self.prog.body(self.file, item)? } else { None } {
-                        let closure = S::child(self, NodeId::AsyncBody(item), PreFieldName::None, DefKind::Closure);
+                        let closure = S::child(self, NodeId::AsyncBody(item), ChildName::None, DefKind::Closure);
                         let saved = self.with_parent(closure);
                         self.visit_block(b);
                         self.parent_def = saved;
@@ -1028,8 +1422,8 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
     fn visit_fields(&mut self, fields: List<FieldDef>) {
         for (i, f) in self.ast.list(fields).iter().enumerate() {
             let name = match f.name.get() {
-                Some(id) => PreFieldName::Span(id.lo, id.hi),
-                None => PreFieldName::TupleIndex(i as u32),
+                Some(id) => ChildName::Ident(id),
+                None => ChildName::TupleIndex(i as u32),
             };
             let def = S::child(self, NodeId::Field(fields.lo + i as u32), name, DefKind::Field);
             let saved = self.with_parent(def);
@@ -1129,7 +1523,7 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
             Ty::Array(t, n) => { self.visit_ty(t, opaque); self.visit_anon_const(n); }
             Ty::ImplTrait(bs) => {
                 if opaque {
-                    let def = S::child(self, NodeId::OpaqueTy(ty), PreFieldName::None, DefKind::OpaqueTy);
+                    let def = S::child(self, NodeId::OpaqueTy(ty), ChildName::None, DefKind::OpaqueTy);
                     let saved = self.with_parent(def); self.visit_bounds(bs, true); self.parent_def = saved;
                 } else { self.visit_bounds(bs, false); }
             }
@@ -1162,7 +1556,7 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
         self.visit_const(e, reason, false);
     }
     fn visit_const(&mut self, e: ExprId, reason: Option<ConstRestriction>, repeat: bool) {
-        let def = S::child(self, NodeId::AnonConst(e), PreFieldName::None, DefKind::AnonConst);
+        let def = S::child(self, NodeId::AnonConst(e), ChildName::None, DefKind::AnonConst);
         if repeat && !self.checking_defs { self.prog.repeat(def); }
         let ribs = self.bindings.len();
         if reason.is_some() { self.const_ribs = true; }
@@ -1235,12 +1629,12 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
                 self.visit_const(n, reason, true);
             }
             ExprKind::ConstBlock(b) => {
-                let def = S::child(self, NodeId::InlineConst(e), PreFieldName::None, DefKind::AnonConst);
+                let def = S::child(self, NodeId::InlineConst(e), ChildName::None, DefKind::AnonConst);
                 let saved = self.with_parent(def); self.visit_block(b); self.parent_def = saved;
             }
             ExprKind::Closure(row) => {
                 let ClosureRow { params, ret, body, .. } = *self.ast.row(row);
-                let def = S::child(self, NodeId::Closure(e), PreFieldName::None, DefKind::Closure);
+                let def = S::child(self, NodeId::Closure(e), ChildName::None, DefKind::Closure);
                 let saved = self.with_parent(def);
                 let bindings = self.bindings.len();
                 for p in self.ast.list(params) { self.visit_pat(p.pat); if let Some(t) = p.ty.get() { self.visit_ty(t, false); } self.bind_pat(p.pat); }
@@ -1248,7 +1642,7 @@ impl<'a, S: DefSink> AstDefWalk<'a, S> {
                 self.bindings.truncate(bindings);
             }
             ExprKind::Async(_, b) => {
-                let def = S::child(self, NodeId::Closure(e), PreFieldName::None, DefKind::Closure);
+                let def = S::child(self, NodeId::Closure(e), ChildName::None, DefKind::Closure);
                 let saved = self.with_parent(def);
                 self.visit_block(b); self.parent_def = saved;
             }
@@ -1383,7 +1777,7 @@ impl<S: LiveSink> AstDefWalk<'_, S> {
         let mut split = LegacyConstArgs { callee: target, positions, const_args: Vec::new(), value_args: Vec::new(), invalid: false };
         for (index, &arg) in self.ast.list(args).iter().enumerate() {
             if split.positions.contains(&(index as u32)) {
-                let child = S::child(self, NodeId::AnonConst(arg), PreFieldName::None, DefKind::AnonConst);
+                let child = S::child(self, NodeId::AnonConst(arg), ChildName::None, DefKind::AnonConst);
                 self.legacy_children.push((arg, child));
                 // WillCreateDefIdsVisitor (expr.rs:90-109) uses the same AST walk;
                 // the checking mode records definition-producing nodes without installing them.
@@ -1392,9 +1786,8 @@ impl<S: LiveSink> AstDefWalk<'_, S> {
                 self.checking_defs = false;
                 // (once per call, at the node that creates the definition: InvalidLegacyConstGenericArg)
                 if self.creates_defs && !split.invalid {
-                    let error = self.prog.program().record_uncoded_error(self.file, self.creates_defs_at, "resolve",
+                    self.prog.report_at(self.file, self.creates_defs_at,
                         "invalid argument to a legacy const generic: cannot have const blocks, closures, async blocks or items".into());
-                    self.prog.report(error);
                     split.invalid = true;
                 }
                 self.visit_anon_const(arg);
@@ -1408,7 +1801,7 @@ impl<S: LiveSink> AstDefWalk<'_, S> {
 
 impl<S: DefSink> AstDefWalk<'_, S> {
     fn visit_mac(&mut self, m: MacCall) {
-        if self.prog.skip_macro() || m.args == NO_MAC_ARGS { return; }
+        if m.args == NO_MAC_ARGS { return; }
         let args = *self.ast.mac_arg(m.args);
         for e in self.ast.list(args.exprs) { self.visit_expr(*e); }
         if let Some(p) = args.pat.get() { self.visit_pat(p); } if let Some(e) = args.guard.get() { self.visit_expr(e); }
@@ -1437,15 +1830,28 @@ mod tests {
             let m = p.crates[k as usize].root_mod;
             let file = p.files.len() as u32;
             let mut pf = crate::parser::parse_owned(&session, source.as_bytes().to_vec(), 2021).unwrap();
-            crate::program::prepare_file(&mut pf, &cfg);
+            let prep = crate::program::prepare_file(&mut pf, &cfg);
             if pf.lazy.is_some() { let _ = pf.part(&cfg); }
-            let plans = std::sync::Arc::new(scan_file_defs(&pf, &cfg));
-            if use_plan { p.file_pre_defs.insert(file, plans.clone()); }
+            let plans = std::sync::Arc::new(scan_file_defs(&pf, &cfg, &prep));
+            if use_plan { p.file_pre_defs.insert(file, PreFile::new(plans.clone(), Vec::new())); }
             assert_eq!(p.add_generated_file("defs.rs", pf, k, m).unwrap(), file);
             (p, plans)
         };
         let (live, _) = collect(false);
         let (mut replay, plans) = collect(true);
+        // (the replay that checks itself against the walk gives the same program)
+        VERIFY_IN_TEST.set(true);
+        let (verified, _) = collect(true);
+        VERIFY_IN_TEST.set(false);
+        assert!(verified.verified_pre_defs > 0);
+        same_collection(&live, &verified);
+        same_collection(&live, &replay);
+        replay.file_pre_defs.clear();
+        std::fs::remove_file(root).unwrap();
+        (replay, std::sync::Arc::try_unwrap(plans).unwrap())
+    }
+
+    fn same_collection(live: &Program, replay: &Program) {
         assert_eq!(live.defs.len(), replay.defs.len());
         for (i, (a, b)) in live.defs.iter().zip(&replay.defs).enumerate() {
             let fields = |d: &Def| (d.kind, d.name, d.parent, d.file, d.item, d.sub, d.is_pub, d.krate, d.scope);
@@ -1465,10 +1871,73 @@ mod tests {
         same_map!(child_definitions);
         assert_eq!(replay.repeat_expr_counts.iter().collect::<std::collections::BTreeSet<_>>(),
             live.repeat_expr_counts.iter().collect::<std::collections::BTreeSet<_>>());
-        assert_eq!(replay.legacy_call_names, live.legacy_call_names);
-        replay.file_pre_defs.clear();
-        std::fs::remove_file(root).unwrap();
-        (replay, std::sync::Arc::try_unwrap(plans).unwrap())
+        let calls = |p: &Program| (0..p.defs.len() as u32).map(|d| p.legacy_call_names.get(&DefId(d)).map(|names| {
+            let mut names = names.to_vec();
+            names.sort_unstable();
+            names
+        })).collect::<Vec<_>>();
+        assert_eq!(calls(replay), calls(live));
+    }
+
+    #[test]
+    fn legacy_call_names_distinguish_empty_missing_and_recollected() {
+        let mut calls = LegacyCallNames::default();
+        calls.insert(DefId(1), Some([].into_iter()));
+        calls.insert(DefId(2), Some([3].into_iter()));
+        assert_eq!(calls.get(&DefId(0)), None);
+        assert_eq!(calls.get(&DefId(1)), Some(&[][..]));
+        calls.remove(&DefId(1));
+        calls.remove(&DefId(2));
+        calls.insert(DefId(1), Some([4, 6].into_iter()));
+        calls.insert(DefId(2), Some([].into_iter()));
+        calls.insert(DefId(3), Some([5].into_iter()));
+        calls.truncate(2);
+        assert_eq!(calls.get(&DefId(1)), Some(&[4, 6][..]));
+        assert_eq!(calls.get(&DefId(2)), None);
+        assert_eq!(calls.get(&DefId(3)), None);
+    }
+
+    /// The storage stays within the live names, however often owners are collected again.
+    #[test]
+    fn legacy_call_names_drop_the_rows_of_replaced_owners() {
+        let mut calls = LegacyCallNames::default();
+        let names = |owner: u32, round: u32| (0..owner % 4).map(move |k| owner * 100 + round + k);
+        for owner in 0..40 { calls.insert(DefId(owner), Some(names(owner, 0))); }
+        let live = calls.rows.len();
+        for round in 1..200 {
+            for owner in (round % 3..40).step_by(3) {
+                calls.remove(&DefId(owner));
+                calls.insert(DefId(owner), Some(names(owner, round)));
+            }
+            // a suffix rolled back and collected again
+            calls.truncate(30);
+            for owner in 30..40 { calls.insert(DefId(owner), Some(names(owner, round))); }
+            assert!(calls.rows.len() <= 2 * live + 4, "{} words for {live}", calls.rows.len());
+            for owner in 30..40 { assert!(calls.get(&DefId(owner)).unwrap().iter().copied().eq(names(owner, round))); }
+            for owner in (round % 3..30).step_by(3) { assert!(calls.get(&DefId(owner)).unwrap().iter().copied().eq(names(owner, round))); }
+        }
+        calls.truncate(0);
+        assert!(calls.rows.is_empty());
+    }
+
+    /// A bound of `where Self:` is one of the supertraits too: its constant is one definition.
+    #[test]
+    fn a_node_the_walk_meets_twice_is_one_definition() {
+        let (_, plans) = pre_defs_parity("trait B<T> {} trait A where Self: B<[u8; 3]> {} struct S([u8; 2], [u8; 4]);", "twice");
+        assert!(!plans.unique);
+        let (_, plans) = pre_defs_parity("trait B<T> {} trait A: B<[u8; 3]> {} struct S([u8; 2], [u8; 4]);", "once");
+        assert!(plans.unique);
+    }
+
+    /// An `async` fn with a body in an extern block is an error the walk takes for a plain fn.
+    #[test]
+    fn an_async_fn_of_an_extern_block_is_walked() {
+        let (p, plans) = pre_defs_parity(r#"extern "C" { async fn f() { let _ = || 1; } fn g(x: [u8; 2]); } async fn h() {}"#, "extern-async");
+        let pf = p.files.last().unwrap();
+        for (name, planned) in [("f", false), ("g", true), ("h", true)] {
+            let i = pf.ast.items.iter().position(|it| pf.text(it.name) == name).unwrap();
+            assert_eq!(plans.planned_children(i).is_some(), planned, "{name}");
+        }
     }
 
     #[test]
@@ -1486,10 +1955,10 @@ mod tests {
                 S { r#type: [0; 3] }
             }
         "#, "rich");
-        assert!(plans.items.iter().all(|i| matches!(i, PreItemDefs::Ready(_))));
+        assert!(plans.unique && plans.items.iter().all(|i| i.flags & PLANNED != 0));
         assert!(!prog.repeat_expr_counts.is_empty() && !prog.opaque_types_defined_by.is_empty());
-        assert!(plans.items.iter().any(|i| matches!(i, PreItemDefs::Ready(p) if !p.reparent_items.is_empty())));
-        assert!(prog.legacy_call_names.values().any(|names| !names.is_empty()));
+        assert!(!plans.reparent_items.is_empty());
+        assert!(!prog.legacy_call_names.rows.is_empty());
     }
 
     #[test]
@@ -1502,9 +1971,9 @@ mod tests {
             fn plain() { let _ = || 2; }
         "#, "macros");
         let pf = p.files.last().unwrap();
-        for name in ["S", "uses_expr", "uses_items", "plain"] {
+        for (name, children) in [("S", 1), ("uses_expr", 0), ("uses_items", 0), ("plain", 1)] {
             let i = pf.ast.items.iter().position(|it| pf.text(it.name) == name).unwrap();
-            assert_eq!(matches!(plans.items[i], PreItemDefs::NeedsWalk), name != "plain", "{name}");
+            assert_eq!(plans.planned_children(i), Some(children), "{name}");
         }
     }
 
@@ -1637,6 +2106,256 @@ mod legacy_tests {
         std::fs::remove_file(dep).unwrap();
         std::fs::remove_file(root).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// Whether this process runs `test` of this module alone; if not, one that does has passed.
+    /// (Import uses are recorded process-wide, and every import resolution pauses that for a while.)
+    fn runs_alone(test: &str) -> bool {
+        const ALONE: &str = "RELAX_LEGACY_TEST_ALONE";
+        if std::env::var(ALONE).as_deref() == Ok(test) { return true; }
+        let name = format!("def_collector::legacy_tests::{test}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).env(ALONE, test).output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        false
+    }
+
+    /// Loads `lib` with crate `dep` (functions with legacy const generics) and resolves it on `jobs`
+    /// lookup workers, the last items first when `backward`; import uses are recorded.
+    fn resolve_on((jobs, backward): (usize, bool), dep: &str, lib: &str) -> (Program, crate::preload::LookupSchedule) {
+        crate::program::set_record_import_uses(true);
+        let schedule = crate::preload::LookupSchedule::set(jobs, backward);
+        let _ = (crate::preload::LookupSchedule::answered(), crate::program::take_missing());
+        let mut prog = Program::new(&Arc::new(crate::Session::default()));
+        let (dep_path, lib_path) = ("legacy_workers_dep.rs", "legacy_workers_lib.rs");
+        prog.sources = Arc::new(prog.sources.overlay(dep_path, Arc::from(dep.as_bytes())).overlay(lib_path, Arc::from(lib.as_bytes())));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        let dependency = prog.load_crate("dep", dep_path, 2021, cfg.clone(), vec![]).unwrap();
+        let sym = prog.syms.intern("dep");
+        prog.load_crate("test", lib_path, 2021, cfg, vec![(sym, dependency)]).unwrap();
+        prog.resolve_imports();
+        assert_eq!(crate::preload::LookupSchedule::answered() > 0, jobs > 1, "{jobs} workers");
+        (prog, schedule)
+    }
+
+    /// What the passes over workers leave: definitions, trait links, impl items, errors in order,
+    /// legacy results, import uses and this thread's deferred misses in order (taken).
+    fn left_by(prog: &Program) -> impl PartialEq + std::fmt::Debug {
+        let defs: Vec<_> = prog.defs.iter().map(|d| (d.kind, d.name, prog.syms.str(d.name).to_string(), d.parent, d.sub, d.scope)).collect();
+        let mut links: Vec<_> = prog.trait_item_def_id.iter().map(|(a, b)| (*a, *b)).collect();
+        links.sort_unstable();
+        let items: Vec<_> = prog.impls.iter().map(|i| i.items.clone()).collect();
+        let uses: Vec<_> = (0..prog.crates.len() as u32).map(|k| {
+            let mut uses = prog.snapshot_import_uses(k);
+            uses.sort_dedup();
+            uses
+        }).collect();
+        (defs, links, items, prog.errors.clone(), crate::crate_image::encode(&prog.legacy_const_args), uses, crate::program::take_missing())
+    }
+
+    const SCHEDULES: [(usize, bool); 3] = [(1, false), (3, false), (3, true)];
+
+    /// Ids, names, links, errors and notes are those of one thread, in a first pass and in a second
+    /// one, whose walks find the definitions of the first and so finish on the workers.
+    #[test]
+    fn workers_leave_the_program_of_one_thread() {
+        if !runs_alone("workers_leave_the_program_of_one_thread") { return; }
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn f<const N: i32>(x: i32) -> i32 { x + N }";
+        let mut lib = String::from("#![no_std] use dep::f; use m::*; mod m { pub trait Tr { type A; fn a(&self) -> impl Copy; fn b(&self); } } ");
+        for i in 0..300 {
+            let call = if i % 7 == 0 { "f(1, 2 + 3);" } else if i % 101 == 0 { "f(1, const { 2 });" } else { "" };
+            let extra = if i % 97 == 0 { "fn c(&self) {}" } else { "" };
+            let len = if i % 89 == 0 { "N + 1" } else { "1 + 1" };
+            lib += &format!("struct S{i}<const N: usize>([u8; {len}]); impl<const N: usize> Tr for S{i}<N> {{ type A = [u8; 2]; fn a(&self) -> impl Copy {{ {call} 1 }} fn b(&self) {{ let _ = [0; 1 + 1]; }} {extra} }}\n");
+            if i % 50 == 0 { lib += &format!("impl Gone{} for S{i}<1> {{}}\n", i % 100); }
+        }
+        let run = |schedule| {
+            let (mut prog, _schedule) = resolve_on(schedule, dep, &lib);
+            for (code, n) in [("E0407", 4), ("generic parameters may not be used in const operations", 4), ("invalid argument to a legacy const generic", 2)] {
+                assert_eq!(prog.errors.iter().filter(|e| e.contains(code)).count(), n, "{code}: {:?}", prog.errors.first());
+            }
+            let first = left_by(&prog);
+            // (as if the crate's root waited for a skipped module: missed names are noted)
+            let root = prog.crates[1].root_mod;
+            prog.wait_for_skipped(root, 7);
+            prog.body_memos.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::assoc::collect_in(&mut prog, None);
+            let misses = crate::program::missing_since(0);
+            assert_eq!(misses, [(7, "Gone0".to_string()), (7, "Gone50".to_string())]);
+            lower_legacy_const_generics(&mut prog);
+            if schedule.0 > 1 {
+                let _ = crate::preload::LookupSchedule::answered();
+                let split = prog.legacy_const_args.iter().filter(|(_, r)| !r.calls.is_empty()).map(|(d, _)| *d).collect::<Vec<_>>();
+                assert_eq!(lower_legacy_const_owners(&mut prog, &split), 45);
+                assert_eq!(crate::preload::LookupSchedule::answered(), 43, "all but the two that report");
+            }
+            (first, left_by(&prog))
+        };
+        let [one, forward, backward] = SCHEDULES.map(run);
+        assert!(one == forward);
+        assert!(one == backward);
+    }
+
+    /// Modules of a glob cycle bind what the cycle's first lookup in source order finds, whichever
+    /// worker gets there first.
+    #[test]
+    fn glob_cycles_resolve_in_source_order_on_workers() {
+        if !runs_alone("glob_cycles_resolve_in_source_order_on_workers") { return; }
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn fx<const N: i32>(x: i32) -> i32 { x + N }
+            #[rustc_legacy_const_generics(0)] pub fn fy<const N: i32>(x: i32) -> i32 { x + N }";
+        let cycle = "#![no_std]
+            mod x { pub trait T { fn x(); } pub use dep::fx as f; }
+            mod y { pub trait T { fn y(); } pub use dep::fy as f; }
+            mod a { pub use crate::b::*; pub use crate::x::*; }
+            mod b { pub use crate::a::*; pub use crate::y::*; }
+            struct S<const N: usize>;\n";
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let mut lib = String::from(cycle);
+            for (m, base) in [(first, 0), (second, 40)] {
+                for i in base..base + 40 {
+                    lib += &format!("impl {m}::T for S<{i}> {{ fn x() {{}} fn y() {{}} }} fn g{i}() {{ {m}::f(1, 2); }}\n");
+                }
+            }
+            let run = |schedule| {
+                let (prog, _schedule) = resolve_on(schedule, dep, &lib);
+                assert!(!prog.trait_item_def_id.is_empty() && prog.legacy_const_args.values().any(|r| !r.calls.is_empty()));
+                left_by(&prog)
+            };
+            let [one, forward, backward] = SCHEDULES.map(run);
+            assert_eq!(one, forward, "{first} first");
+            assert_eq!(one, backward, "{first} first, workers backward");
+        }
+    }
+
+    /// A pass inside a capture leaves its import uses there, a quiet one records and caches nothing.
+    #[test]
+    fn workers_record_import_uses_where_their_caller_does() {
+        if !runs_alone("workers_record_import_uses_where_their_caller_does") { return; }
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn f<const N: i32>(x: i32) -> i32 { x + N }";
+        let mut lib = String::from("#![no_std] use dep::f; use m::*; mod m { pub use crate::n::Tr; } mod n { pub trait Tr {} } struct S<const N: usize>;\n");
+        for i in 0..40 { lib += &format!("impl Tr for S<{i}> {{}} fn g{i}() {{ f(1, 2); }}\n"); }
+        let run = |schedule| {
+            let (mut prog, _schedule) = resolve_on(schedule, dep, &lib);
+            let krates = prog.crates.len();
+            let mut again = |quiet: bool| {
+                prog.glob_cache.clear(); prog.scope_cache.clear();
+                prog.reset_import_uses_for_crates(&vec![true; krates], &[]);
+                let ((), mut captured) = crate::program::capture_import_uses(|| {
+                    let _quiet = quiet.then(crate::program::QuietLookups::begin);
+                    crate::assoc::collect_in(&mut prog, None);
+                    lower_legacy_const_generics(&mut prog);
+                });
+                captured.sort_dedup();
+                let program: Vec<_> = (0..krates as u32).map(|k| prog.snapshot_import_uses(k)).collect();
+                assert!(program.iter().all(|u| *u == Default::default()), "the uses are the capture's: {program:?}");
+                (captured, prog.glob_cache.snapshot().len())
+            };
+            let (captured, cached) = again(false);
+            assert!(!captured.import.is_empty() && !captured.glob.is_empty() && cached > 0);
+            assert_eq!(again(true), (Default::default(), 0), "quiet");
+            (captured, cached)
+        };
+        let [one, forward, backward] = SCHEDULES.map(run);
+        assert_eq!(one, forward);
+        assert_eq!(one, backward);
+    }
+
+    /// An item a worker drops leaves its import uses to the item's turn, also those of answers the
+    /// worker cached before it had to stop: at a new definition, or at a glob cycle.
+    #[test]
+    fn dropped_items_record_the_import_uses_of_cached_answers() {
+        if !runs_alone("dropped_items_record_the_import_uses_of_cached_answers") { return; }
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn f<const N: i32>(x: i32) -> i32 { x + N }";
+        let cycle = "mod o { pub mod p { pub use crate::a::*; } }
+            mod x { pub trait T {} }
+            mod a { pub use crate::b::*; pub use crate::x::*; }
+            mod b { pub use crate::a::*; }";
+        for (glob, rest, item) in [("dep::*", "", "fn g#() { f(1, 2); }"), ("o::*", cycle, "impl p::T for S<#> {}")] {
+            let mut lib = format!("#![no_std] use {glob}; {rest} struct S<const N: usize>;\n");
+            for i in 0..40 { lib += &item.replace('#', &i.to_string()); }
+            let run = |schedule| {
+                let (prog, _schedule) = resolve_on(schedule, dep, &lib);
+                let root = prog.crates[1].root_mod;
+                assert!(prog.snapshot_import_uses(1).glob.iter().any(|g| g.0 == root), "{glob} is used, {schedule:?}");
+                left_by(&prog)
+            };
+            let [one, forward, backward] = SCHEDULES.map(run);
+            assert_eq!(one, forward, "{glob}");
+            assert_eq!(one, backward, "{glob}, workers backward");
+        }
+    }
+
+    /// A name missed on the way to an answer (in a visibility's path) is noted by every lookup of it,
+    /// so in source order: also when the worker's item had missed it before, or its query had.
+    #[test]
+    fn misses_behind_an_answer_are_noted_in_source_order() {
+        if !runs_alone("misses_behind_an_answer_are_noted_in_source_order") { return; }
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn f<const N: i32>(x: i32) -> i32 { x + N }";
+        for (mods, first, rest) in [
+            ("use m::*; mod m { pub(in crate::Missing) trait Tr {} }", "Tr", "Tr"),
+            ("use m::*; use m::p as q; mod m { pub(in crate::Missing) mod p { pub use crate::n::*; } } mod n { pub(in crate::Missing) trait Tr {} }", "q::Tr", "p::Tr"),
+            ("use a::*; use b::*; mod a { pub use crate::n::*; } mod b { pub use crate::n::*; } mod n { pub use crate::k::*; } mod k { pub(in crate::Missing) trait Tr {} }", "b::Tr", "Tr"),
+        ] {
+            let mut lib = format!("#![no_std] {mods} struct S<const N: usize>; impl {first} for S<0> {{}} impl Gone for S<1> {{}}\n");
+            for i in 2..240 { lib += &format!("impl {rest} for S<{i}> {{}}\n"); }
+            for memos in [false, true] {
+                let run = |schedule| {
+                    let (mut prog, _schedule) = resolve_on(schedule, dep, &lib);
+                    let root = prog.crates[1].root_mod;
+                    prog.wait_for_skipped(root, 7);
+                    prog.body_memos.store(memos, std::sync::atomic::Ordering::Relaxed);
+                    prog.glob_cache.clear(); prog.scope_cache.clear();
+                    // (the second pass runs over the caches the first one leaves)
+                    [(); 2].map(|_| {
+                        crate::assoc::collect_in(&mut prog, None);
+                        crate::program::take_missing()
+                    })
+                };
+                let want = ["Missing", "Gone"].map(|n| (7, n.to_string()));
+                for schedule in SCHEDULES { assert_eq!(run(schedule), [&want, &want], "{first}, memos {memos}, {schedule:?}"); }
+            }
+        }
+    }
+
+    /// The first lookup of a glob cycle settles its answer also when it missed a name on the way:
+    /// later lookups and passes take that answer and note the miss again.
+    #[test]
+    fn a_miss_leaves_a_glob_cycles_first_answer_standing() {
+        if !runs_alone("a_miss_leaves_a_glob_cycles_first_answer_standing") { return; }
+        let lib = "#![no_std] mod z {} use z::*;
+            mod x { pub trait T { fn t(); } }
+            mod y { pub(in crate::Missing) trait T { fn t(); } }
+            mod a { pub use crate::b::*; pub use crate::x::*; }
+            mod b { pub use crate::a::*; pub use crate::y::*; }
+            struct S<const N: usize>;
+            impl a::T for S<0> { fn t() {} } impl Gone for S<1> {} impl b::T for S<2> { fn t() {} } impl a::T for S<3> { fn t() {} }
+            impl S<4> {} impl S<5> {} impl S<6> {} impl S<7> {}";
+        let dep = "#![no_std] #[rustc_legacy_const_generics(1)] pub fn f<const N: i32>(x: i32) -> i32 { x + N }";
+        for memos in [false, true] {
+            for schedule in SCHEDULES {
+                let (mut prog, _schedule) = resolve_on(schedule, dep, lib);
+                let root = prog.crates[1].root_mod;
+                prog.wait_for_skipped(root, 7);
+                prog.body_memos.store(memos, std::sync::atomic::Ordering::Relaxed);
+                prog.glob_cache.clear(); prog.scope_cache.clear();
+                let missed = |name: &str| (7, name.to_string());
+                for pass in 0..2 {
+                    crate::assoc::collect_in(&mut prog, None);
+                    assert_eq!(crate::program::take_missing(), [missed("Missing"), missed("Gone")], "pass {pass}, memos {memos}, {schedule:?}");
+                    let linked: Vec<_> = prog.impls.iter().flat_map(|i| i.items.iter()).map(|i| {
+                        prog.trait_item_def_id.get(i).map(|&t| prog.def_path(prog.def(t).parent))
+                    }).collect();
+                    assert_eq!(linked, [(); 3].map(|_| Some("test::y::T".to_string())), "pass {pass}, memos {memos}, {schedule:?}");
+                }
+                // each lookup of its own notes the miss, whatever was cached before it
+                for m in ["a", "b", "a"] {
+                    let sym = |n: &str| prog.syms.get(n).unwrap();
+                    let module = prog.def(prog.lookup_in_module(root, sym(m), true, &mut Vec::new()).unwrap()).sub;
+                    let found = prog.lookup_in_module(module, sym("T"), true, &mut Vec::new()).unwrap();
+                    assert_eq!((prog.def_path(found).as_str(), crate::program::take_missing()), ("test::y::T", vec![missed("Missing")]), "{m}");
+                }
+            }
+        }
     }
 }
 

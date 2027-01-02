@@ -78,8 +78,6 @@ pub(crate) fn warm_worthwhile_stats(up: *mut Unit, boot_compiler_bytes: u64) -> 
         owner::publish(|| unsafe { (*up).prog.crates.len() > n })
     });
     let fresh_builds = crate::jit::COMPILED_FNS.load(Ordering::Relaxed)
-        + crate::jit::o2_installed_count()
-        + crate::cache::warm_count::get(crate::cache::warm_count::O1V_BUILT)
         + crate::jit::TIER1_INSTALLS.load(Ordering::Relaxed);
     let compiler_bytes = crate::zone_alloc::compiler_stats().1 as u64;
     let worthy = warm_worthwhile_counts(added_crates, fresh_builds, compiler_bytes, boot_compiler_bytes);
@@ -473,7 +471,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     // during the tail: 18-22k RIR bodies and 190k query nodes regrown, 400 MB live, against 2k
     // and 250 MB after a rebuild behind it)
     if patient {
-        let queued = queue::counts()[2] + TIER_ACTIVE.lock().map_or(0, |a| a.len());
+        let queued = queue::counts()[queue::O3] + TIER_ACTIVE.lock().map_or(0, |a| a.len());
         if queued > 0 {
             return Outcome::Retry("O3 builds are queued".into());
         }
@@ -900,7 +898,7 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     // the background borrow checker keeps every verdict and queued check (the same program)
     let epoch_to = u.tcx.collect_epoch.load(Ordering::SeqCst);
     crate::borrowck::lazy::carry_whole(u.front.checker_id, checked_epoch, epoch_to);
-    set_shared_front(u, u.core_crate);
+    set_shared_front(u);
     // ... and reads them from the new front state: the old one (dead now) is not kept alive by
     // the queue or the worker (its memos pinned the cold state's chunks)
     let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(u.front.clone()));

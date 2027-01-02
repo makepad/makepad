@@ -508,3 +508,52 @@ fn a19_float_powi_abs_sub() {
     cases!(f32);
     cases!(f64);
 }
+
+#[test]
+fn a20_float_powi_bits() {
+    use std::hint::black_box;
+
+    macro_rules! cases {
+        ($t:ident) => {{
+            let tiny = $t::from_bits(1);
+            // The first power is the base itself: rustc leaves a signaling NaN unquieted too.
+            let signaling = black_box($t::from_bits($t::INFINITY.to_bits() | 0x4321));
+            assert_eq!(signaling.powi(1).to_bits(), signaling.to_bits());
+            assert_eq!(signaling.powi(black_box(1)).to_bits(), signaling.to_bits());
+            for (base, n, expected) in [
+                ($t::NAN, 0, 1.0 as $t), (-0.0, 0, 1.0), ($t::INFINITY, 0, 1.0),
+                (tiny, 1, tiny), (-tiny, 3, -0.0), (-tiny, -1, $t::NEG_INFINITY),
+                (0.0, -2, $t::INFINITY), (-0.0, -1, $t::NEG_INFINITY),
+                (-0.0, 2, 0.0), (-0.0, 35, -0.0), ($t::INFINITY, -1, 0.0),
+                ($t::NEG_INFINITY, -3, -0.0), ($t::NEG_INFINITY, 4, $t::INFINITY),
+                (-2.0, -2, 0.25), (-2.0, 3, -8.0), (-2.0, 5, -32.0),
+                (2.0, i32::MIN, 0.0), (0.5, i32::MIN, $t::INFINITY), (2.0, i32::MAX, $t::INFINITY),
+            ] {
+                assert_eq!(black_box(base).powi(black_box(n)).to_bits(), expected.to_bits(), "{base} ^ {n}");
+            }
+            for n in [-1, 1, 2, 35, i32::MIN, i32::MAX] {
+                assert!(black_box($t::NAN).powi(black_box(n)).is_nan());
+            }
+
+            // Compare rounding with rustc across the piano model's range and its reciprocals.
+            let mut d = D::new();
+            for n in -35..=35 {
+                black_box(1.21 as $t).powi(black_box(n)).to_bits().obs(&mut d);
+                d.1 += 1;
+            }
+            for n in [i32::MIN, i32::MAX] {
+                black_box(-1.0 as $t).powi(black_box(n)).to_bits().obs(&mut d);
+                d.1 += 1;
+            }
+            // Constant exponents, which both compilers expand to multiplies.
+            let x = black_box(1.21 as $t);
+            for y in [x.powi(-2), x.powi(-1), x.powi(0), x.powi(1), x.powi(2), x.powi(3), x.powi(4), x.powi(7)] {
+                y.to_bits().obs(&mut d);
+                d.1 += 1;
+            }
+            line!($t, "powi", d);
+        }};
+    }
+    cases!(f32);
+    cases!(f64);
+}

@@ -22,13 +22,11 @@ pub const CANON_ENV_SKIPPED: usize = 12;
 pub const CANON_PRED_SKIPPED: usize = 13;
 pub const CANON_TY_SKIPPED: usize = 14;
 pub const RESULT_READS: usize = 15;
-pub const RESULT_CLONES: usize = 16;
 pub const ANON_TASKS: usize = 17;
 pub const ANON_LOCKS: usize = 18;
 pub const SOLVER_GLOBAL_LOCKS: usize = 19;
 pub const SOLVER_INTERN_LOCKS: usize = 20;
 pub const SOLVER_MAP_LOCKS: usize = 21;
-pub const ENV_CACHE_LOCKS: usize = 22;
 pub const SEARCH_GOALS: usize = 23;
 /// search-graph goals answered by the global cache / the provisional cache
 pub const GLOBAL_HITS: usize = 24;

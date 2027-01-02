@@ -13,9 +13,6 @@ pub fn cmd_counters(req: &Req, out: &mut Out) {
     let secs = req.get("s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).clamp(0.1, 30.0);
     let n = req.num("n", 12) as usize;
     imp::run(secs, n, out);
-    if let Some(line) = crate::jit::ahead_o3_line() {
-        out.line(&line);
-    }
     out.line(&format!("note: {}", crate::report::reliability::line(true)));
     out.line("more: asm top vs=rustc ev=cycles  asm <fn> ev=instructions  prof threads=main");
 }

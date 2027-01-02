@@ -48,8 +48,8 @@ pub struct Advisory {
     pub category: super::constraints::ConstraintCategory,
     pub callable: crate::infer::outlives::components::Callable,
 }
-#[derive(Clone, Debug)]
-pub enum VerifyBound { IfEq { ty: TyId, bound: RegionId }, IsEmpty, OutlivedBy(RegionVid), AnyBound(Vec<VerifyBound>), AllBounds(Vec<VerifyBound>) }
+/// A verify bound over region variables (constraint_conversion.rs maps the inference context's).
+pub type VerifyBound = crate::infer::outlives::verify::VerifyBound<RegionVid>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClosureTypeRequirement { pub subject: TyId, pub outlived_free_region: RegionVid, pub blame_span: super::constraints::Span }

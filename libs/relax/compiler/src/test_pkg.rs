@@ -16,6 +16,8 @@
 //! as cargo runs it: its exit status is its verdict.
 //! `--affected` runs only the tests that reach the items of the changed `.rs` files (git's, or the
 //! named ones), through `makepad code affected`; where that graph cannot say, every test runs.
+//! `--serve` answers from a resident process of the one test target, which later calls find with
+//! their edits patched in (test_serve.rs); with it, `--affected` runs the tests those edits reach.
 //! `--live` runs one test target across source edits (default: the lib, else the package's only harness target).
 //! Every run builds with the cargo profile `cargo test` takes: `test` (debug assertions and
 //! overflow checks as the workspace's `[profile.test]` / `[profile.dev]` set them, both on by
@@ -28,11 +30,13 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     // Loader options go before each run's package; feature flags go after it. This invocation's
     // grants (`--allow-*`, which the session took out of `args`) are each run's: words of its
     // command line (options.rs GRANTS).
+    if let Some(code) = crate::test_serve::command(args) { return code; }
     let mut i = 0;
     let mut pre: Vec<String> = grants.to_vec();
     let mut flags: Vec<String> = Vec::new();
     let mut feature_flags: Vec<String> = Vec::new();
     let mut live = false;
+    let mut serve = false;
     // `--affected [path..]` / `--changed <path>`: only the tests reaching the changed files
     let mut affected = false;
     let mut changed: Vec<String> = Vec::new();
@@ -42,6 +46,11 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     while i < args.len() && args[i].starts_with('-') && args[i] != "-p" && args[i] != "--package" {
         if args[i] == "--live" {
             live = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--serve" {
+            serve = true;
             i += 1;
             continue;
         }
@@ -96,7 +105,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         i += 1;
     }
     let Some(package) = args.get(i).cloned() else {
-        eprintln!("usage: {tool} test <package> [--lib] [--bins] [--bin <name>] [--tests] [--test <name>] [--examples] [--example <name>] [--affected [path..] | --changed <path>] [cargo flags] [-- <test args>]", tool = crate::tool_name());
+        eprintln!("usage: {tool} test <package> [--lib] [--bins] [--bin <name>] [--tests] [--test <name>] [--examples] [--example <name>] [--affected [path..] | --changed <path>] [--serve | --live] [cargo flags] [-- <test args>]\n       {tool} test --serve status|stop", tool = crate::tool_name());
         return 2;
     };
     let mut lib = false;
@@ -117,6 +126,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
                 break;
             }
             "--live" => live = true,
+            "--serve" => serve = true,
             "--affected" => {
                 affected = true;
                 while let Some(path) = words.next_if(|w| !w.starts_with('-')) { changed.push(path.clone()); }
@@ -212,13 +222,17 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             }
         }
     }
-    if live {
+    if serve && (live || !changed.is_empty()) {
+        eprintln!("relax test: --serve does not combine with {}", if live { "--live" } else { "named files: its --affected follows the edits since each test last passed" });
+        return serve_usage();
+    }
+    if live || serve {
         if package.starts_with('-') || package.ends_with(".rs") || all_tests || selections > 1 || extra_package
             || examples.is_some() || pre.iter().chain(&flags).any(|s| matches!(s.as_str(), "--tests" | "--bins" | "--bin" | "--test" | "--lib" | "--no-live" | "--workspace" | "--all-targets" | "-p" | "--package")
                 || s.starts_with("--package=") || s.starts_with("--bin=") || s.starts_with("--test=")) {
-            return live_usage();
+            return if serve { serve_usage() } else { live_usage() };
         }
-        pre.push("--live".to_string());
+        if live { pre.push("--live".to_string()); }
     }
     let profile = match (release, profile) {
         (true, Some(p)) if p != "release" => {
@@ -238,7 +252,9 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         return 2;
     }
     let sess = std::sync::Arc::new(crate::Session::default());
-    let live_default = live && !lib && bins.is_none() && tests.is_none();
+    // --live and --serve: one target, the lib or the only harness target when none is named
+    let one_target = live || serve;
+    let live_default = one_target && !lib && bins.is_none() && tests.is_none();
     let ws = crate::run::workspace_dir();
     let bins_arg = bins.as_deref().unwrap_or_default();
     let tests_arg = tests.as_deref().unwrap_or_default();
@@ -266,7 +282,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
                 .chain(targets.iter().filter(|t| t.2).map(|t| ("--test", &t.0))).collect();
             if harness.len() != 1 {
                 let names = harness.iter().map(|(flag, name)| format!("{flag} {name}")).collect::<Vec<_>>().join(", ");
-                eprintln!("relax test --live: package `{package}` has no lib and {} harness targets ({names}): select one", harness.len());
+                eprintln!("relax test {}: package `{package}` has no lib and {} harness targets ({names}): select one", if serve { "--serve" } else { "--live" }, harness.len());
                 return 2;
             }
             let (flag, name) = harness[0];
@@ -280,10 +296,18 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         Err((named, e)) => {
             eprintln!("{e}");
             // under --live a selector that matched nothing is a usage error; a missing named target is not
-            return if live && !named { 2 } else { 101 };
+            return if one_target && !named { 2 } else { 101 };
         }
     };
-    if live && !live_accepts(&runs) { return live_usage(); }
+    if one_target && !live_accepts(&runs) { return if serve { serve_usage() } else { live_usage() }; }
+    // a `harness = false` program is no test table: each call runs it afresh
+    let unserved = if !serve { None } else if !cfg!(unix) { Some("this system has no test servers") }
+        else if runs[0].as_ref().is_some_and(|r| r.1) { Some("a harness = false target runs without a test server") } else { None };
+    if let Some(why) = unserved {
+        eprintln!("test-serve: {why}; every test runs");
+        serve = false;
+        affected = false;
+    }
     let exe = match crate::dirs::loader_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -312,7 +336,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     // the daily case (one harness target, no bins to check beside it, not --live): its run is
     // this process's, as the child's would be (its own executable, its self-spawns, its exit
     // status), without a second process's start and unit graph. RELAX_TEST_IN_PROCESS=0: a child.
-    let selection = if affected {
+    let selection = if affected && !serve {
         if changed.is_empty() {
             changed = match git_changed(&ws) {
                 Ok(paths) => paths,
@@ -373,7 +397,21 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             Some((path, _)) => path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\'])).to_string(),
             None => "the lib's unit tests".to_string(),
         };
-        let c = if in_process {
+        #[cfg(not(unix))]
+        let served: Option<i32> = None;
+        #[cfg(unix)]
+        let served = if serve {
+            let line = |word: &str, prog: &[String]| {
+                let pre: Vec<String> = pre.iter().cloned().chain([word.to_string()]).collect();
+                run_words(&run, &profile, &pre, &package, &flags, &graph, prog)
+            };
+            let target = crate::test_serve::Target { exe: &exe, triple: crate::cfg::CfgSet::machine(&sess, &[]).triple(), package: &package, what: &what, line: &line };
+            crate::test_serve::run(target, affected, &prog, &|| stop::signalled().is_some())
+        } else { None };
+        if let Some(sig) = stop::signalled() { return 128 + sig; }
+        let c = if let Some(code) = served {
+            code
+        } else if in_process {
             // what the child's start would have: TEST_PACKAGE (its no-match exit), its command
             // line as its own (the program's self-spawns run it again: run.rs `pre`), and the
             // grants the session took out of the words (cli_main), which its session has
@@ -854,6 +892,11 @@ fn live_usage() -> i32 {
     2
 }
 
+fn serve_usage() -> i32 {
+    eprintln!("usage: {tool} test --serve <package> [--lib | --bin <name> | --test <name>] [--affected] [cargo flags] [-- <test args>] (exactly one test target; default: the lib, else the package's only harness target)\n       {tool} test --serve status|stop", tool = crate::tool_name());
+    2
+}
+
 fn is_feature_flag(flag: &str) -> bool {
     matches!(flag, "--features" | "--all-features" | "--no-default-features") || flag.starts_with("--features=") || flag.starts_with("-F")
 }
@@ -974,6 +1017,16 @@ mod tests {
         }
         assert_eq!(super::run_words(&None, "test", &[], "sample", &[], &[], &[]),
             ["run", "--harness", "--profile", "test", "sample", "--lib", "--"]);
+    }
+
+    #[test]
+    fn serve_takes_one_test_target_and_no_live_session() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        for args in [&["--serve", "--live", "sample"][..], &["--serve", "sample", "--lib", "--test", "a"], &["--serve", "sample", "--tests"],
+            &["--serve", "sample", "--affected", "src/lib.rs"], &["--serve", "sample", "--changed", "src/lib.rs"], &["--serve"]] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(super::cmd_test_package_with_session(&sess, &args, &[]), 2, "{args:?}");
+        }
     }
 
     #[test]

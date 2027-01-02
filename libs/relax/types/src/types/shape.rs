@@ -229,6 +229,7 @@ impl ShapeAbi {
 
 impl Types {
     pub fn intern_shape(&self, abi: &ShapeAbi, drop: ShapeDrop) -> TyId {
+        assert!(!matches!(drop, ShapeDrop::Glue(t) if t.is_scratch()), "relax: closed shape cannot hold a scratch drop-glue type");
         let mut buf = [0; MAX_WORDS];
         let words = abi.encode(&mut buf);
         debug_assert_eq!(ShapeAbi::decode(words).as_ref(), Some(abi));

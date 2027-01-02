@@ -18,9 +18,12 @@ crate::memo_local! {
     static SOLVER_SCRATCH: RefCell<SolverScratch>;
 }
 
+/// Whether idle storage may keep this buffer: not one an arena holds, nor one of a program domain,
+/// whose heap ends before the thread does (whatever the phase now: the run phase that allocated it
+/// may have ended).
 #[inline]
 pub(super) fn can_keep_buffer(ptr: *const u8, capacity: usize, limit: usize) -> bool {
-    capacity <= limit && (capacity == 0 || !(zone_alloc::compiler_owns(ptr) || zone_alloc::burst_owns(ptr)))
+    capacity <= limit && (capacity == 0 || !(zone_alloc::compiler_owns(ptr) || zone_alloc::burst_owns(ptr) || zone_alloc::domain_owns(ptr)))
 }
 
 #[inline]
@@ -171,6 +174,40 @@ mod tests {
             }
             active.push((graph, infcx));
         }
+    }
+
+    /// A buffer of a program domain's heap is not kept, in the run phase or after it; one of the kept
+    /// heap is.
+    #[test]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+    fn solver_scratch_keeps_no_domain_buffer() {
+        use std::alloc::{GlobalAlloc, Layout};
+        use zone_alloc::domain;
+        if !zone_alloc::compiler_arena_enabled() { return; }
+        // SAFETY: no program allocator and no statics, so nothing is required of them.
+        let heap = unsafe { domain::DomainHeap::new(None, (0, 0)) }.unwrap();
+        let outer = domain::current();
+        let layout = Layout::new::<[u64; 8]>();
+        // SAFETY: `heap` outlives the scope this thread is in it, and each block goes back to the
+        // allocator it came from with its own layout.
+        let (owned, domain_kept, kept_kept, kept_after) = unsafe {
+            domain::enter(&*heap);
+            let kept = zone_alloc::kept_with(|| zone_alloc::RelaxAlloc.alloc(layout));
+            let run = relax_session::phase::run();
+            let ptr = zone_alloc::RelaxAlloc.alloc(layout);
+            assert!(!kept.is_null() && !ptr.is_null());
+            let in_run = (zone_alloc::domain_owns(ptr), can_keep_buffer(ptr, 8, 256), can_keep_buffer(kept, 8, 256));
+            drop(run);
+            assert!(!relax_session::phase::in_run());
+            let seen = (in_run.0, in_run.1, in_run.2, can_keep_buffer(ptr, 8, 256));
+            zone_alloc::RelaxAlloc.dealloc(ptr, layout);
+            zone_alloc::RelaxAlloc.dealloc(kept, layout);
+            domain::restore(outer);
+            seen
+        };
+        assert!(owned, "the run phase allocates in the domain");
+        assert!(!domain_kept && kept_kept);
+        assert!(!kept_after, "the domain still holds the block once the run phase is over");
     }
 
     #[test]

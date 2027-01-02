@@ -247,13 +247,13 @@ impl<'a> DiagCx<'a> {
     }
     pub fn ty_string(&self, ty: TyId) -> String { crate::typeck::ty_to_string(false, self.prog, self.tcx, ty) }
 
-    pub fn place_ty(&self, place: &Place) -> TyId { self.elems_ty(place.local, self.body.projs.elems(place.proj)) }
+    pub fn place_ty(&self, place: &Place) -> TyId { self.elems_ty(place.local, self.body.arena.projs.elems(place.proj)) }
     pub fn elems_ty(&self, local: Local, elems: &[PlaceElem]) -> TyId {
         elems.iter().fold(PlaceTy::from_ty(self.body.local_decls.ty(local)),
             |ty, elem| ty.projection_ty(self.tcx, elem).expect("invalid MIR place")).ty
     }
     pub fn prefix_ty(&self, place: &Place, len: usize) -> TyId {
-        self.elems_ty(place.local, &self.body.projs.elems(place.proj)[..len])
+        self.elems_ty(place.local, &self.body.arena.projs.elems(place.proj)[..len])
     }
 
     /// The user name of a local (var_debug_info), if it is a user variable or argument.
@@ -270,13 +270,13 @@ impl<'a> DiagCx<'a> {
         if let Some(v) = self.body.var_debug_info.iter().find(|v| v.place == *place && !v.place.proj.is_empty()) {
             return Some(v.name.clone());
         }
-        self.describe_unaliased(place.local, self.body.projs.elems(place.proj))
+        self.describe_unaliased(place.local, self.body.arena.projs.elems(place.proj))
     }
 
     /// `describe_place` of a place the body need not have interned (a field-view part).
     pub fn describe_owned(&self, place: &OwnedPlace) -> Option<String> {
         if let Some(v) = self.body.var_debug_info.iter().find(|v| v.place.local == place.local && !v.place.proj.is_empty()
-            && self.body.projs.elems(v.place.proj) == &place.projection[..]) {
+            && self.body.arena.projs.elems(v.place.proj) == &place.projection[..]) {
             return Some(v.name.clone());
         }
         self.describe_unaliased(place.local, &place.projection)
@@ -323,11 +323,11 @@ impl<'a> DiagCx<'a> {
     /// capture; the closure expression is the span.
     pub fn move_spans(&self, moved_place: &Place, at: Location) -> UseSpans {
         let block = &self.body.basic_blocks[at.block.0 as usize];
-        if let Some(Statement { kind: StatementKind::Assign(_, Rvalue::Aggregate(kind, operands)), source_info }) = block.statements.get(at.statement_index) {
-            let is_coroutine = match &**kind { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };
+        if let Some((source_info, (_, Rvalue::Aggregate(kind, operands)))) = block.statements.get(at.statement_index).and_then(|s| Some((s.source_info, s.kind.as_assign(&self.body.arena)?))) {
+            let is_coroutine = match &self.body.arena[*kind] { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };
             if let Some((is_coroutine, is_coroutine_closure, expr)) = is_coroutine {
-                let captured = operands.iter().any(|op| matches!(op, Operand::Move(p) | Operand::Copy(p)
-                    if p.local == moved_place.local && (self.body.projs.starts_with(p.proj, moved_place.proj) || self.body.projs.starts_with(moved_place.proj, p.proj))));
+                let captured = self.body.arena[*operands].iter().any(|op| matches!(op, Operand::Move(p) | Operand::Copy(p)
+                    if p.local == moved_place.local && (self.body.arena.projs.starts_with(p.proj, moved_place.proj) || self.body.arena.projs.starts_with(moved_place.proj, p.proj))));
                 if captured {
                     let s = source_info.span;
                     return UseSpans::ClosureUse { is_coroutine, is_coroutine_closure, expr, args_span: s, capture_kind_span: s, path_span: s };
@@ -347,10 +347,10 @@ impl<'a> DiagCx<'a> {
         };
         if self.body.local_decls.kind(target) != LocalKind::Temp { return UseSpans::OtherUse(use_span); }
         for stmt in block.statements.iter().skip(at.statement_index + 1) {
-            if let StatementKind::Assign(_, Rvalue::Aggregate(kind, operands)) = &stmt.kind {
-                let is_coroutine = match &**kind { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };
+            if let Some((_, Rvalue::Aggregate(kind, operands))) = stmt.kind.as_assign(&self.body.arena) {
+                let is_coroutine = match &self.body.arena[*kind] { AggregateKind::Closure(id, _) => Some((false, false, id.expr)), AggregateKind::CoroutineClosure(id, _) => Some((false, true, id.expr)), AggregateKind::Coroutine(id, _) => Some((true, false, id.expr)), _ => None };
                 if let Some((is_coroutine, is_coroutine_closure, expr)) = is_coroutine {
-                    if operands.iter().any(|op| matches!(op, Operand::Move(p) | Operand::Copy(p) if p.local == target)) {
+                    if self.body.arena[*operands].iter().any(|op| matches!(op, Operand::Move(p) | Operand::Copy(p) if p.local == target)) {
                         return UseSpans::ClosureUse { is_coroutine, is_coroutine_closure, expr, args_span: stmt.source_info.span, capture_kind_span: use_span, path_span: use_span };
                     }
                 }

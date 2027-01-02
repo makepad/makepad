@@ -140,6 +140,7 @@ pub fn validate_body_soa(src: &[u8], toks: &crate::lexer::LexToks, edition: u16,
 /// The lexical errors of `src[body_lo..body_hi]` (a `T::LazyBody` that is never parsed: a
 /// cfg-stripped fn's body): rustc lexes and cooks every token of a file, stripped or not. The
 /// literal lowering errors are not lexical (a stripped literal is never lowered) and are dropped.
+#[cfg(test)]
 pub fn validate_lazy_slice(src: &[u8], body_lo: u32, body_hi: u32, edition: u16) -> Option<crate::lexer::LexError> {
     let body = &src[body_lo as usize..body_hi as usize];
     let mut toks = crate::lexer::LexToks::with_capacity(body.len() / 4);
@@ -155,7 +156,8 @@ fn validate_impl(src: &[u8], toks: &(impl TokenRead + ?Sized), edition: u16) -> 
     if let Err(e) = std::str::from_utf8(src) {
         return err(e.valid_up_to(), "stream did not contain valid UTF-8");
     }
-    doc_comment_crs(src, toks)?;
+    // With no CR, no token gap can contain a malformed doc comment.
+    if crate::lexer::find_byte(src, 0, b'\r') < src.len() { doc_comment_crs(src, toks)?; }
     let text_at = |i| {
         let span = toks.span_at(i);
         &src[span.lo as usize..span.hi as usize]
@@ -167,43 +169,44 @@ fn validate_impl(src: &[u8], toks: &(impl TokenRead + ?Sized), edition: u16) -> 
     let mut stack: Vec<bool> = Vec::new();
     let mut lowers = Vec::new();
     for k in 0..len {
-        let t = toks.at(k);
-        let (lo, hi) = (t.lo as usize, t.hi as usize);
+        let kind = toks.kind_at(k);
         // (`#[name = value]`: rustc parses the value as an expression)
-        let parse_level = !stack.last().copied().unwrap_or(false) || (k >= 2 && toks.kind_at(k - 1) == T::Eq && attr_start(toks, k - 2));
-        match t.kind {
+        let parse_level = || !stack.last().copied().unwrap_or(false) || (k >= 2 && toks.kind_at(k - 1) == T::Eq && attr_start(toks, k - 2));
+        match kind {
             T::OpenParen | T::OpenBracket | T::OpenBrace => {
                 let prev = |n: usize| if k >= n { Some(toks.kind_at(k - n)) } else { None };
                 let bang = prev(1) == Some(T::Not) || (prev(2) == Some(T::Not) && matches!(prev(1), Some(T::Ident)));
-                let attr = t.kind == T::OpenBracket && (prev(1) == Some(T::Pound) || (prev(1) == Some(T::Not) && prev(2) == Some(T::Pound)));
+                let attr = kind == T::OpenBracket && (prev(1) == Some(T::Pound) || (prev(1) == Some(T::Not) && prev(2) == Some(T::Pound)));
                 // (the std macros that parse their arguments as expressions consume the literals)
                 let parsed_args = bang && prev(1) == Some(T::Not) && k >= 2 && toks.kind_at(k - 2) == T::Ident && matches!(text_at(k - 2),
                     b"println" | b"print" | b"eprintln" | b"eprint" | b"format" | b"format_args" | b"write" | b"writeln" | b"panic" | b"assert" | b"assert_eq" | b"assert_ne"
                     | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne" | b"vec" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg"
                     | b"concat" | b"env" | b"option_env" | b"include" | b"include_str" | b"include_bytes" | b"compile_error" | b"cfg");
                 // (rustc parses `#[cfg(..)]` as a predicate; any other attribute's list is its macro's tokens)
-                let cfg = t.kind == T::OpenParen && prev(1) == Some(T::Ident) && text_at(k - 1) == b"cfg" && attr_start(toks, k - 1);
-                stack.push(!cfg && (!parse_level || (bang && !parsed_args) || attr));
+                let cfg = kind == T::OpenParen && prev(1) == Some(T::Ident) && text_at(k - 1) == b"cfg" && attr_start(toks, k - 1);
+                stack.push(!cfg && (!parse_level() || (bang && !parsed_args) || attr));
+                continue;
             }
-            T::CloseParen | T::CloseBracket | T::CloseBrace => {
-                stack.pop();
-            }
-            _ => {}
+            T::CloseParen | T::CloseBracket | T::CloseBrace => { stack.pop(); continue; }
+            T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte | T::Int | T::Float | T::Ident | T::RawIdent => {}
+            _ => continue,
         }
-        let sink = parse_level.then_some(&mut lowers);
-        match t.kind {
+        let span = toks.span_at(k);
+        let (lo, hi) = (span.lo as usize, span.hi as usize);
+        let sink = parse_level().then_some(&mut lowers);
+        match kind {
             T::Str => quoted(src, lo, hi, 0, b'"', Mode::Str, sink)?,
             T::ByteStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::ByteStr, sink)?,
             T::CStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::CStr, sink)?,
-            T::ByteStr | T::CStr | T::RawStr => raw(src, lo, hi, t.kind, sink)?,
+            T::ByteStr | T::CStr | T::RawStr => raw(src, lo, hi, kind, sink)?,
             T::Char => quoted(src, lo, hi, 0, b'\'', Mode::Char, sink)?,
             T::Byte => quoted(src, lo, hi, 1, b'\'', Mode::Byte, sink)?,
-            T::Int | T::Float => number(src, lo, hi, t.kind == T::Float, sink)?,
+            T::Int | T::Float => number(src, lo, hi, kind == T::Float, sink)?,
             T::Ident | T::RawIdent => {
                 if src[lo..hi].is_ascii() {
                     // an ASCII identifier directly followed by a quote is a reserved prefix
                     // (rustc_lexer `UnknownPrefix`; an error from edition 2021)
-                    if edition >= 2021 && t.kind == T::Ident {
+                    if edition >= 2021 && kind == T::Ident {
                         if k + 1 < len {
                             let n = toks.at(k + 1);
                             if n.lo as usize == hi && matches!(n.kind, T::Str | T::Char) {
@@ -214,7 +217,7 @@ fn validate_impl(src: &[u8], toks: &(impl TokenRead + ?Sized), edition: u16) -> 
                 } else {
                     ident(src, lo, hi)?;
                 }
-                if t.kind == T::RawIdent && matches!(&src[lo + 2..hi], b"self" | b"super" | b"crate" | b"Self" | b"_") {
+                if kind == T::RawIdent && matches!(&src[lo + 2..hi], b"self" | b"super" | b"crate" | b"Self" | b"_") {
                     return err(lo, format!("`{}` cannot be a raw identifier", String::from_utf8_lossy(&src[lo + 2..hi])));
                 }
             }

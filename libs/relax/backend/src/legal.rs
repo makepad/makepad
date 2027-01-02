@@ -38,9 +38,34 @@ fn dot_parts(signed: bool) -> [VX; 6] {
     [lo, hi, VX::MaddH, VX::PairAddLongU(VW::S), VX::Narrow(VW::D), VX::Add(VW::S)]
 }
 
+/// What a target's legalisers would change in a body, collected in a walk the back end makes
+/// anyway. Each flag is the answer of the whole-body test named; an edit of the body voids it.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct LegalFeatures {
+    /// [`lowers_vmask`]
+    pub vmask: bool,
+    /// [`has_fma_negations`]
+    pub fma_negations: bool,
+    /// [`needed`]
+    pub expands: bool,
+}
+
+impl LegalFeatures {
+    /// Adds one instruction: the arguments of the three tests.
+    #[inline]
+    pub fn note(&mut self, i: &Inst, native_vmask: &dyn Fn(VW) -> bool, x86: bool, native: &dyn Fn(VX) -> bool, native_shuffle: bool) {
+        match i {
+            Inst::VMaskLoad(..) | Inst::VMaskStore(..) => self.vmask |= masks(i, native_vmask),
+            Inst::FMulAdd(..) | Inst::VFma(..) => self.fma_negations |= negates_fma(i, x86),
+            Inst::VX(..) | Inst::VX3(..) | Inst::VShuffle(..) => self.expands |= expands(i, native, native_shuffle),
+            _ => {}
+        }
+    }
+}
+
 /// Whether `legalize` would change `f`.
 pub fn needed(f: &Func, native: &dyn Fn(VX) -> bool, native_shuffle: bool) -> bool {
-    f.blocks.iter().any(|b| b.insts.iter().any(|i| expands(i, native, native_shuffle)))
+    f.blocks.insts_with(op::LEGAL).any(|i| expands(i, native, native_shuffle))
 }
 
 /// Expands every `Inst::VX` (and dot product `Inst::VX3`) that is expandable and not `native`,
@@ -49,12 +74,11 @@ pub fn legalize(f: &mut Func, native: &dyn Fn(VX) -> bool, native_shuffle: bool)
     let wants = |i: &Inst| expands(i, native, native_shuffle);
     let mut changed = false;
     for bi in 0..f.blocks.len() {
-        if !f.blocks[bi].insts.iter().any(|i| wants(i)) {
+        if !f.blocks[bi].may_have(op::LEGAL) || !f.blocks.insts(bi).iter().any(|i| wants(i)) {
             continue;
         }
         changed = true;
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let old_pos = std::mem::take(&mut f.blocks[bi].pos);
+        let (old, old_pos) = f.blocks.at_mut(bi).take();
         let mut out = Vec::with_capacity(old.len() + 64);
         let mut pos = Vec::with_capacity(old.len() + 64);
         for (k, i) in old.into_iter().enumerate() {
@@ -73,13 +97,15 @@ pub fn legalize(f: &mut Func, native: &dyn Fn(VX) -> bool, native_shuffle: bool)
                     let vector = dot_parts(signed).iter().all(|&p| native(p));
                     e.dot(signed, vector, d, acc, a, b);
                 }
-                Inst::VShuffle(d, a, b, idx) => e.shuffle(d, a, b, idx),
+                Inst::VShuffle(d, a, b, idx) => {
+                    let idx = *e.f.ops.shuffle(idx);
+                    e.shuffle(d, a, b, idx)
+                },
                 _ => unreachable!(),
             }
             pos.resize(pos.len() + (out.len() - start), p);
         }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = pos;
+        f.blocks.at_mut(bi).replace(&out, &pos);
     }
     changed
 }
@@ -95,7 +121,7 @@ fn negates_fma(i: &Inst, x86: bool) -> bool {
 
 /// Whether [`expand_fma_negations`] changes `f`.
 pub fn has_fma_negations(f: &Func, x86: bool) -> bool {
-    f.blocks.iter().any(|b| b.insts.iter().any(|i| negates_fma(i, x86)))
+    f.blocks.insts_with(op::LEGAL).any(|i| negates_fma(i, x86))
 }
 
 /// Fused multiply-adds whose negations the back end's instructions do not have, as negations
@@ -107,12 +133,11 @@ pub fn has_fma_negations(f: &Func, x86: bool) -> bool {
 pub fn expand_fma_negations(f: &mut Func, x86: bool) -> bool {
     let mut changed = false;
     for bi in 0..f.blocks.len() {
-        if !f.blocks[bi].insts.iter().any(|i| negates_fma(i, x86)) {
+        if !f.blocks[bi].may_have(op::LEGAL) || !f.blocks.insts(bi).iter().any(|i| negates_fma(i, x86)) {
             continue;
         }
         changed = true;
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let old_pos = std::mem::take(&mut f.blocks[bi].pos);
+        let (old, old_pos) = f.blocks.at_mut(bi).take();
         let mut out = Vec::with_capacity(old.len() + 8);
         let mut pos = Vec::with_capacity(old.len() + 8);
         for (k, i) in old.into_iter().enumerate() {
@@ -140,7 +165,7 @@ pub fn expand_fma_negations(f: &mut Func, x86: bool) -> bool {
                     out.push(Inst::FMulAdd(false, false, w, d, a, b, c));
                 }
                 Inst::VFma(np, na, keep, w, d, a, b, c) => {
-                    let cls = f.vregs[d.0 as usize];
+                    let cls = f.cls(d);
                     let vw = if w { VW::D } else { VW::S };
                     let mut neg = |x: VReg| {
                         let t = f.vreg(cls);
@@ -165,8 +190,7 @@ pub fn expand_fma_negations(f: &mut Func, x86: bool) -> bool {
             }
             pos.push(p);
         }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = pos;
+        f.blocks.at_mut(bi).replace(&out, &pos);
     }
     changed
 }
@@ -197,7 +221,7 @@ pub fn split_v512(f: &mut Func) -> bool {
 /// Every vreg of class `wide` (V256 or V512) as its two halves (`split_v256`, `split_v512`).
 fn split_halves(f: &mut Func, wide_cls: Cls) -> bool {
     let n = f.vregs.len();
-    if !f.vregs.contains(&wide_cls) {
+    if !f.vregs.iter().any(|i| i.cls() == wide_cls) {
         return false;
     }
     let half = if wide_cls == Cls::V512 { Cls::V256 } else { Cls::V128 };
@@ -205,49 +229,49 @@ fn split_halves(f: &mut Func, wide_cls: Cls) -> bool {
     let mut hi = vec![VReg(u32::MAX); n];
     let mut wide = vec![false; n];
     for v in 0..n {
-        if f.vregs[v] == wide_cls {
+        if f.vregs[v].cls() == wide_cls {
             wide[v] = true;
-            f.vregs[v] = half;
+            f.vregs[v] = half.into();
             hi[v] = f.vreg(half);
         }
     }
-    assert!(!f.params.iter().any(|p| wide[p.0 as usize]) && !f.rets.contains(&wide_cls), "split_v{bits}: a {bits}-bit value at {}'s interface", f.name);
+    assert!(!f.params.iter().any(|p| wide[p.vreg.0 as usize]) && !f.rets().contains(&wide_cls), "split_v{bits}: a {bits}-bit value at {}'s interface", f.name());
     let y = |v: VReg| wide.get(v.0 as usize).copied().unwrap_or(false);
     // the high half of a split operand; another operand (a scalar, a narrower vector) as it is
     let h = |v: VReg| if y(v) { hi[v.0 as usize] } else { v };
     let mut tu = Vec::new();
     for bi in 0..f.blocks.len() {
-        crate::regalloc::term_uses(&f.blocks[bi].term, &mut tu);
-        assert!(!tu.iter().any(|&v| y(v)), "split_v{bits}: {}'s terminator reads a {bits}-bit value", f.name);
-        let touches = |i: &Inst| {
+        crate::regalloc::term_uses(&f.ops, &f.blocks[bi].term, &mut tu);
+        assert!(!tu.iter().any(|&v| y(v)), "split_v{bits}: {}'s terminator reads a {bits}-bit value", f.name());
+        let touches = |ops: &OpPool, i: &Inst| {
             let mut any = false;
-            i.for_uses(|u| any |= y(u));
-            i.for_defs(|d| any |= y(d));
+            i.for_uses(ops, |u| any |= y(u));
+            i.for_defs(ops, |d| any |= y(d));
             any
         };
-        if !f.blocks[bi].insts.iter().any(touches) {
+        if !f.blocks.insts(bi).iter().any(|i| touches(&f.ops, i)) {
             continue;
         }
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let old_pos = std::mem::take(&mut f.blocks[bi].pos);
+        let (old, old_pos) = f.blocks.at_mut(bi).take();
         let mut out = Vec::with_capacity(old.len() + 16);
         let mut pos = Vec::with_capacity(old.len() + 16);
         for (k, i) in old.into_iter().enumerate() {
             let p = old_pos.get(k).copied().unwrap_or(0);
             let start = out.len();
-            if !touches(&i) {
+            if !touches(&f.ops, &i) {
                 out.push(i);
             } else {
                 split_inst(f, &i, half, &y, &h, &mut out);
             }
             pos.resize(pos.len() + (out.len() - start), p);
         }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = pos;
+        f.blocks.at_mut(bi).replace(&out, &pos);
     }
     // pair256 seeds name V128 halves; none are left to pair
     if wide_cls == Cls::V256 {
-        f.halves.clear();
+        if let Some(a) = f.aux_if() {
+            a.halves.clear();
+        }
     }
     // no 512-bit value is left: its class's feature bit would name AVX-512 in the body's record
     // (`emitted_isa`); what the halves' code needs, its back end notes as it emits it
@@ -362,9 +386,9 @@ fn split_inst(f: &mut Func, i: &Inst, half: Cls, y: &dyn Fn(VReg) -> bool, h: &d
             }
             // lane-wise (a scalar operand, a splat's, read by both)
             _ if y(d) => out.extend([Inst::VX(op, d, a, b), Inst::VX(op, h(d), h(a), h(b))]),
-            _ => panic!("split_v{bits}: {i:?} reads a {bits}-bit value into a narrower one in {}", f.name),
+            _ => panic!("split_v{bits}: {i:?} reads a {bits}-bit value into a narrower one in {}", f.name()),
         },
-        _ => panic!("split_v{bits}: {i:?} on a {bits}-bit value in {}", f.name),
+        _ => panic!("split_v{bits}: {i:?} on a {bits}-bit value in {}", f.name()),
     }
 }
 
@@ -375,9 +399,14 @@ pub fn vmask_native(options: &relax_session::Options, w: VW) -> bool {
     options.cpu.avx512 && (options.cpu.avx512bw || matches!(w, VW::S | VW::D)) && options.target != "x86_64-unknown-none"
 }
 
+/// Whether `i` is a masked access [`lower_vmask`] expands.
+fn masks(i: &Inst, native: &dyn Fn(VW) -> bool) -> bool {
+    matches!(*i, Inst::VMaskLoad(_, _, _, w, _) | Inst::VMaskStore(_, _, _, w, _) if !native(w))
+}
+
 /// Whether [`lower_vmask`] would change `f`.
 pub fn lowers_vmask(f: &Func, native: &dyn Fn(VW) -> bool) -> bool {
-    f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(*i, Inst::VMaskLoad(_, _, _, w, _) | Inst::VMaskStore(_, _, _, w, _) if !native(w))))
+    f.blocks.insts_with(op::LEGAL).any(|i| masks(i, native))
 }
 
 /// Masked vector accesses (`VMaskLoad` / `VMaskStore`) of a lane width the target has no opmask
@@ -391,42 +420,38 @@ pub fn lowers_vmask(f: &Func, native: &dyn Fn(VW) -> bool) -> bool {
 /// Returns the block each block of `f` came from (a back end's per-block frequencies follow
 /// it), None when nothing changed.
 pub fn lower_vmask(f: &mut Func, native: &dyn Fn(VW) -> bool) -> Option<Vec<u32>> {
-    let lowers = |i: &Inst| matches!(*i, Inst::VMaskLoad(_, _, _, w, _) | Inst::VMaskStore(_, _, _, w, _) if !native(w));
+    let lowers = |i: &Inst| masks(i, native);
     if !lowers_vmask(f, native) {
         return None;
     }
     let mut origin: Vec<u32> = (0..f.blocks.len() as u32).collect();
     let mut bi = 0;
     while bi < f.blocks.len() {
-        let Some(k) = f.blocks[bi].insts.iter().position(lowers) else {
+        let Some(k) = f.blocks.insts(bi).iter().position(lowers) else {
             bi += 1;
             continue;
         };
-        let (from, count) = (origin[bi], f.blocks[bi].count);
+        let (from, count) = (origin[bi], f.blocks.count(bi));
+        // the block after the access: the rest of the instructions and the terminator
+        let rest = f.blocks.split_block(bi, k + 1) as u32;
+        origin.push(from);
         let mut new_block = |f: &mut Func| {
             let b = f.block();
-            f.blocks[b as usize].count = count;
+            f.blocks.set_count(b as usize, count);
             origin.push(from);
             b
         };
-        // the block after the access: the rest of the instructions and the terminator
-        let rest = new_block(f);
-        let b = &mut f.blocks[bi];
-        let insts = b.insts.split_off(k + 1);
-        let pos = if b.pos.len() > k + 1 { b.pos.split_off(k + 1) } else { Vec::new() };
-        let inst = b.insts.pop().unwrap();
-        let p = if b.pos.len() > k { b.pos.pop().unwrap() } else { 0 };
-        let term = std::mem::replace(&mut b.term, Term::Unreachable);
-        let term_pos = b.term_pos;
-        let r = &mut f.blocks[rest as usize];
-        (r.insts, r.pos, r.term, r.term_pos) = (insts, pos, term, term_pos);
+        let mut b = f.blocks.at_mut(bi);
+        let p = b.pos().at(k);
+        let inst = b.pop().unwrap();
+        b.term = Term::Unreachable;
         let (v, base, off, w, mask, store) = match inst {
             Inst::VMaskLoad(d, base, off, w, mask) => (d, base, off, w, mask, false),
             Inst::VMaskStore(base, off, s, w, mask) => (s, base, off, w, mask, true),
             _ => unreachable!(),
         };
-        assert_ne!(f.vregs[v.0 as usize], Cls::V512, "lower_vmask: a 512-bit masked access in {} (split_v512 first)", f.name);
-        let wide = f.vregs[v.0 as usize] == Cls::V256;
+        assert_ne!(f.cls(v), Cls::V512, "lower_vmask: a 512-bit masked access in {} (split_v512 first)", f.name());
+        let wide = f.cls(v) == Cls::V256;
         let bytes = w.bits() / 8;
         let per_half = 16 / bytes;
         // the 128-bit halves the lanes move through: the vector itself unless it is 256-bit
@@ -460,22 +485,23 @@ pub fn lower_vmask(f: &mut Func, native: &dyn Fn(VW) -> bool) -> Option<Vec<u32>
             } else {
                 body.extend([Inst::Load(mem, x, lb, lo), Inst::VX(VX::Insert(w, k), hv, hv, x)]);
             }
-            let c = &mut f.blocks[cur];
-            c.pos.resize(c.insts.len(), p);
-            c.pos.extend(std::iter::repeat_n(p, cur_insts.len()));
-            c.insts.append(&mut cur_insts);
-            (c.term, c.term_pos) = (Term::Branch(on, access, next), p);
-            let a = &mut f.blocks[access as usize];
-            (a.pos, a.insts, a.term, a.term_pos) = (vec![p; body.len()], body, Term::Jump(next), p);
+            let mut c = f.blocks.at_mut(cur);
+            c.extend(cur_insts.drain(..), p);
+            c.term = Term::Branch(on, access, next);
+            c.set_term_pos(p);
+            let mut a = f.blocks.at_mut(access as usize);
+            a.set_insts(body, p);
+            a.term = Term::Jump(next);
+            a.set_term_pos(p);
             cur = next as usize;
         }
         if wide && !store {
             cur_insts.push(Inst::VX(VX::Join, v, halves[0], halves[1]));
         }
-        let c = &mut f.blocks[cur];
-        c.pos = vec![p; cur_insts.len()];
-        c.insts = cur_insts;
-        (c.term, c.term_pos) = (Term::Jump(rest), p);
+        let mut c = f.blocks.at_mut(cur);
+        c.set_insts(cur_insts, p);
+        c.term = Term::Jump(rest);
+        c.set_term_pos(p);
         // the rest may hold another access: its turn comes when the walk reaches it
         bi += 1;
     }
@@ -861,5 +887,48 @@ impl Ex<'_> {
             acc = self.put(VW::B, acc, j as u8, v);
         }
         self.out.push(Inst::Mov(d, acc));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One walk's flags are the three whole-body tests' answers, for either back end's inputs.
+    #[test]
+    fn features_match_the_separate_tests() {
+        let mut f = Func::new("features".into(), 0);
+        let [p, m] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [a, b, c, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
+        let [x, y] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        f.block();
+        let zeros = f.ops.new_shuffle([0; 16]);
+        let kinds = [
+            Inst::Mov(p, m),
+            Inst::VX(VX::Add(VW::S), d, a, b), Inst::VX(VX::MulLo(VW::D), d, a, b), Inst::VX(VX::AvgU(VW::B), d, a, b),
+            Inst::VX3(VX::SDot, d, a, b, c), Inst::VShuffle(d, a, b, zeros),
+            Inst::VMaskLoad(d, p, 0, VW::S, m), Inst::VMaskStore(p, 0, d, VW::B, m),
+            Inst::VFma(false, false, false, false, d, a, b, c), Inst::VFma(true, false, false, false, d, a, b, c), Inst::VFma(false, true, true, false, d, a, b, c),
+            Inst::FMulAdd(false, false, true, x, x, y, y), Inst::FMulAdd(true, false, true, x, x, y, y),
+        ];
+        let native_vx = |op| !matches!(op, VX::MulLo(VW::D) | VX::SDot);
+        let native_mask = |w| matches!(w, VW::S | VW::D);
+        let mut seen = [false; 3];
+        // every pair of kinds
+        for i in &kinds {
+            for j in &kinds {
+                f.blocks.at_mut(0).set_insts(vec![i.clone(), j.clone()], 0);
+                for (x86, shuffle) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let mut l = LegalFeatures::default();
+                    for i in f.blocks.insts(0) { l.note(i, &native_mask, x86, &native_vx, shuffle); }
+                    let want = LegalFeatures {
+                        vmask: lowers_vmask(&f, &native_mask), fma_negations: has_fma_negations(&f, x86), expands: needed(&f, &native_vx, shuffle),
+                    };
+                    assert_eq!(l, want, "{i:?} {j:?} x86 {x86} shuffle {shuffle}");
+                    for (s, w) in seen.iter_mut().zip([want.vmask, want.fma_negations, want.expands]) { *s |= w; }
+                }
+            }
+        }
+        assert_eq!(seen, [true; 3]);
     }
 }

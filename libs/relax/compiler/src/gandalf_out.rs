@@ -2,6 +2,11 @@
 use crate::borrowck::{event::{GandalfEvent, Origin}, lazy};
 use std::thread::JoinHandle;
 
+/// A borrow error of code that runs before its verdict.
+pub(crate) fn print_failed(ev: &GandalfEvent) {
+    eprintln!("relax: [t={:.0} ms] borrow check failed: {} at {}:{}: {}\n{}", crate::clock::ms_since_start(), ev.error.fn_path, ev.error.file, ev.error.line, ev.error.message, ev.error.render());
+}
+
 /// (a run detaches the printer; a test waits for it to read what it printed)
 pub struct Console { id: u64, #[cfg(test)] join: JoinHandle<usize> }
 impl Console {
@@ -20,7 +25,7 @@ impl Console {
                 // check-before-run (Origin::Run) printed its refusal on the installing thread
                 if !quiet && !gate && ev.origin != Origin::Run {
                     if ev.origin == Origin::Background {
-                        eprintln!("relax: [t={:.0} ms] borrow check failed: {} at {}:{}: {}\n{}", crate::clock::ms_since_start(), ev.error.fn_path, ev.error.file, ev.error.line, ev.error.message, ev.error.render());
+                        print_failed(&ev);
                     } else { eprintln!("{}", ev.error.render()); }
                 }
                 if json && !gate { crate::diag::emit(&ev.error.to_diagnostic()); }

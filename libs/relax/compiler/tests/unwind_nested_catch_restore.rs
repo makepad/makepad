@@ -89,3 +89,32 @@ fn explicit_and_oob_restore_every_level() {
         assert_eq!(scenario(oob), want, "second run oob={oob}");
     }
 }
+
+// a destructor run by an unwind catches a panic of its own: the outer panic goes on with its
+// payload, and the thread is panicking until the outer catch
+#[test]
+fn catch_in_a_destructor_keeps_the_outer_panic() {
+    use std::thread::panicking;
+    struct Catches<'a>(&'a RefCell<Vec<(bool, bool, Option<u32>)>>, bool);
+    impl Drop for Catches<'_> {
+        fn drop(&mut self) {
+            let mut inside = false;
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                inside = panicking();
+                if self.1 { std::panic::panic_any(5u32) }
+            }));
+            let payload = r.err().map(|p| *p.downcast::<u32>().unwrap());
+            self.0.borrow_mut().push((inside, panicking(), payload));
+        }
+    }
+    let seen = RefCell::new(Vec::new());
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _a = Catches(&seen, true);
+        let _b = Catches(&seen, false);
+        let _c = Catches(&seen, true);
+        std::panic::panic_any(String::from("outer"));
+    }));
+    assert_eq!(*r.unwrap_err().downcast::<String>().unwrap(), "outer");
+    assert!(!panicking());
+    assert_eq!(*seen.borrow(), [(true, true, Some(5)), (true, true, None), (true, true, Some(5))]);
+}

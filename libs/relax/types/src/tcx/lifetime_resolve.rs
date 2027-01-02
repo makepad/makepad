@@ -140,10 +140,7 @@ impl PathCache {
             let seg = pf.ast.segs(path.segs)[0];
             if pf.ast.seg_kind(seg) == SegKind::Ident {
                 if let Some(name) = prog.syms.get(pf.seg_text(seg)) {
-                    if let Some(&def) = self.defs.get(&(module, name)) { return def; }
-                    let def = tcx.lifetime_path_def(prog, owner, file, module, path);
-                    self.defs.insert((module, name), def);
-                    return def;
+                    return *self.defs.entry((module, name)).or_insert_with(|| tcx.lifetime_ident_def(prog, owner, module, name));
                 }
             }
         }
@@ -344,8 +341,8 @@ impl LifetimeResolver<'_> {
                 let sig = ast.fn_sig(sig);
                 self.push_generics(BinderId::Item, sig.generics.params);
                 self.visit_generics(&sig.generics);
-                let inputs: Vec<_> = ast.list(sig.params).iter().map(|p| p.ty).collect();
-                self.resolve_fn_signature(BinderId::Item, sig.self_param.get(), &inputs, sig.ret.get(), sig.asyncness);
+                let inputs = ast.list(sig.params).iter().map(|p| p.ty);
+                self.resolve_fn_signature(BinderId::Item, sig.self_param.get(), inputs, sig.ret.get(), sig.asyncness);
                 if self.include_body {
                     self.push(LifetimeRibKind::Elided { res: LifetimeRes::Infer, error_in_path: false });
                     for param in ast.list(sig.params) { self.visit_pat(param.pat); }
@@ -636,7 +633,7 @@ impl LifetimeResolver<'_> {
                     match self.ribs[i].kind {
                         LifetimeRibKind::Generics { binder: Some(binder), poly_trait: true } => {
                             let outer = self.candidates.take();
-                            self.resolve_fn_signature(binder, None, ast.list(params), ret.get(), false);
+                            self.resolve_fn_signature(binder, None, ast.list(params).iter().copied(), ret.get(), false);
                             self.candidates = outer;
                             break;
                         }
@@ -705,7 +702,7 @@ impl LifetimeResolver<'_> {
                 let pointer = ast.fn_ptr(pointer);
                 let outer = self.candidates.take();
                 self.push_generics(BinderId::FnPointer(ty.0), pointer.hrtb);
-                self.resolve_fn_signature(BinderId::FnPointer(ty.0), None, ast.list(pointer.params), pointer.ret.get(), false);
+                self.resolve_fn_signature(BinderId::FnPointer(ty.0), None, ast.list(pointer.params).iter().copied(), pointer.ret.get(), false);
                 self.ribs.pop();
                 self.candidates = outer;
             }
@@ -724,14 +721,13 @@ impl LifetimeResolver<'_> {
 
     /// late.rs:2474-2647: a single distinct lifetime in a single input permits
     /// output elision. A receiver containing Self takes precedence.
-    fn resolve_fn_signature(&mut self, binder: BinderId, receiver: Option<ast::SelfParam>, inputs: &[ast::TyId], output: Option<ast::TyId>, report_in_path: bool) {
+    fn resolve_fn_signature(&mut self, binder: BinderId, receiver: Option<ast::SelfParam>, inputs: impl Iterator<Item = ast::TyId>, output: Option<ast::TyId>, report_in_path: bool) {
         let outer = self.candidates.take();
         self.push(LifetimeRibKind::AnonymousCreateParameter { binder, report_in_path });
         let mut candidate = None;
         let mut ambiguous = false;
         let mut self_candidate = None;
         if let Some(receiver) = receiver {
-            self.candidates = Some(Vec::new());
             match receiver {
                 ast::SelfParam::Value(_) => {},
                 ast::SelfParam::Ref(name, _) => {
@@ -746,20 +742,23 @@ impl LifetimeResolver<'_> {
                     else if found.len() > 1 { ambiguous = true; }
                 }
             }
-            self.candidates = None;
         }
-        for &ty in inputs {
-            self.candidates = Some(Vec::new());
+        // Every input still resolves its lifetimes. Only collect candidates while
+        // an input can determine the elided output.
+        if output.is_some() && self_candidate.is_none() && !ambiguous { self.candidates = Some(Vec::new()); }
+        for ty in inputs {
             self.visit_ty(ty);
-            let mut distinct = Vec::new();
-            for res in self.candidates.take().unwrap() {
-                if !distinct.contains(&res) { distinct.push(res); }
-            }
-            if !distinct.is_empty() {
-                if candidate.is_some() || distinct.len() > 1 { ambiguous = true; }
-                else { candidate = Some(distinct[0]); }
+            let Some(found) = &mut self.candidates else { continue; };
+            let Some(&first) = found.first() else { continue; };
+            if candidate.is_some() || found.iter().any(|&res| res != first) {
+                ambiguous = true;
+                self.candidates = None;
+            } else {
+                candidate = Some(first);
+                found.clear();
             }
         }
+        self.candidates = None;
         let output_res = self_candidate.or(if ambiguous { None } else { candidate });
         self.push(output_res.map_or(LifetimeRibKind::ElisionFailure, |res| LifetimeRibKind::Elided { res, error_in_path: false }));
         if let Some(ty) = output { self.visit_ty(ty); }

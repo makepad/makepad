@@ -64,6 +64,7 @@ struct Format {
 const F64: Format = Format { mantissa_bits: 52, minimum_exponent: -1023, infinite_power: 0x7ff, fast_exp: 22, disguised_exp: 37, smallest_power: -342, largest_power: 308, min_even: -4, max_even: 23 };
 const F32: Format = Format { mantissa_bits: 23, minimum_exponent: -127, infinite_power: 0xff, fast_exp: 10, disguised_exp: 17, smallest_power: -65, largest_power: 38, min_even: -17, max_even: 10 };
 
+#[relax(hot)]
 pub fn parse_f64(src: &str) -> Result<f64, ParseFloatError> {
     match parse(src, &F64) {
         Ok(Parsed::Bits(neg, bits)) => {
@@ -80,6 +81,7 @@ pub fn parse_f64(src: &str) -> Result<f64, ParseFloatError> {
     }
 }
 
+#[relax(hot)]
 pub fn parse_f32(src: &str) -> Result<f32, ParseFloatError> {
     match parse(src, &F32) {
         Ok(Parsed::Bits(neg, bits)) => {
@@ -121,6 +123,7 @@ fn eq_ignore_case(s: &[u8], word: &[u8]) -> bool {
     true
 }
 
+#[relax(hot)]
 fn parse(src: &str, fmt: &Format) -> Result<Parsed, ParseFloatError> {
     let s = src.as_bytes();
     if s.is_empty() {
@@ -271,6 +274,7 @@ fn parse_8digits(mut v: u64) -> u64 {
 }
 
 #[inline]
+#[relax(hot)]
 fn parse_digits(s: &[u8], i: &mut usize, mantissa: &mut u64) {
     while s.len() - *i >= 8 {
         let mut bytes = [0u8; 8];
@@ -290,6 +294,7 @@ fn parse_digits(s: &[u8], i: &mut usize, mantissa: &mut u64) {
     }
 }
 
+#[relax(hot)]
 fn parse_19digits(s: &[u8], i: &mut usize, mantissa: &mut u64) {
     while *i < s.len() && *mantissa < 1_000_000_000_000_000_000 {
         let digit = s[*i].wrapping_sub(b'0');
@@ -318,6 +323,7 @@ fn parse_19digits(s: &[u8], i: &mut usize, mantissa: &mut u64) {
 /// section 6, "Exact Numbers And Ties", available online:
 /// <https://arxiv.org/abs/2101.11408.pdf>.
 #[relax(keep_reachable)]
+#[relax(hot)]
 fn compute_float(q: i64, mut w: u64, fmt: &Format) -> (u64, i32) {
     let fp_zero = (0, 0);
     let fp_inf = (0, fmt.infinite_power);

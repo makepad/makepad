@@ -17,7 +17,7 @@ impl<'a> Lcx<'a> {
                         let l = self.layout(t);
                         if l.leaves.is_none() {
                             if *off == 0 {
-                                let depth = self.scratch.decl_depth[li as usize].unwrap_or(self.scope_marks.len() - 1);
+                                let depth = self.scratch.decl_depth[li as usize].unwrap_or(self.scratch.scope_marks.len() - 1);
                                 self.storage_lives_to(*base, depth, Some(l.size));
                             }
                             let a = self.addr_add(*base, *off);
@@ -107,7 +107,7 @@ impl<'a> Lcx<'a> {
                                 None => None,
                             };
                             if let Some(mv) = mv {
-                                match &mut self.defer_moves {
+                                match self.rare.as_mut().and_then(|r| r.defer_moves.as_mut()) {
                                     Some(v) => v.push(mv),
                                     None => self.do_move(mv),
                                 }
@@ -213,7 +213,7 @@ impl<'a> Lcx<'a> {
                                         }
                                     }
                                     for mv in mvs {
-                                        match &mut self.defer_moves {
+                                        match self.rare.as_mut().and_then(|r| r.defer_moves.as_mut()) {
                                             Some(dv) => dv.push(mv),
                                             None => self.do_move(mv),
                                         }
@@ -239,8 +239,8 @@ impl<'a> Lcx<'a> {
                     self.bind_pat_place(*x, &pl, sp.elem);
                 }
             }
-            Pat::Or(alts) if self.or_force.contains_key(&p.0) => {
-                let k = self.or_force[&p.0];
+            Pat::Or(alts) if self.rare.as_ref().is_some_and(|r| r.or_force.contains_key(&p.0)) => {
+                let k = self.rare().or_force[&p.0];
                 let a = ast.list(*alts)[k];
                 self.bind_pat_place(a, place, t);
             }
@@ -252,7 +252,7 @@ impl<'a> Lcx<'a> {
                 if bound.is_empty() {
                     return;
                 }
-                let sel = match self.or_sel.get(&p.0) {
+                let sel = match self.rare.as_ref().and_then(|r| r.or_sel.get(&p.0)) {
                     Some(r) => *r,
                     None => {
                         // irrefutable position (`let (Ok(x) | Err(x)) = r;`): find the alternative now
@@ -263,7 +263,7 @@ impl<'a> Lcx<'a> {
                         self.switch(none);
                         self.term(Term::Unreachable);
                         self.switch(go);
-                        self.or_sel[&p.0]
+                        self.rare().or_sel[&p.0]
                     }
                 };
                 // the bound locals get their storage here, before the branches (a slot address
@@ -301,8 +301,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn bind_pat_owned(&mut self, p: PatId, v: Val, t: TyId, scope: usize) {
         let place = self.val_to_place(v);
         let a = self.place_addr(&place, t);
-        let f = self.f.vreg(Cls::I);
-        self.entry_inits.push(Inst::Iconst(f, 0));
+        let f = self.new_drop_flag(|| FlagOf::Temp(a, t));
         self.emit(Inst::Iconst(f, 1));
         let saved = (self.match_root, self.pat_path.take());
         self.match_root = Some(MatchRoot::Temp(f));
@@ -312,7 +311,7 @@ impl<'a> Lcx<'a> {
         self.bind_pat_place(p, &Place::Mem(a, 0), t);
         self.match_root = saved.0;
         self.pat_path = saved.1;
-        if scope < self.scope_marks.len() {
+        if scope < self.scratch.scope_marks.len() {
             self.push_scope_temp_at(scope, (a, t, Some(f)), pos);
         }
     }
@@ -340,55 +339,30 @@ impl<'a> Lcx<'a> {
         }
     }
 
-    /// Does pattern `p` bind anything by mutable reference (`ref mut x` or binding mode)?
     pub(super) fn pat_binds_mut_ref(&self, p: PatId) -> bool {
-        let ast = self.ast();
-        match ast.pat(p) {
-            Pat::Ident { by_ref, mutbl, sub, .. } => {
-                (*by_ref && *mutbl) || self.b.pat_bind_ref.get(&p.0) == Some(&2) || sub.map_or(false, |x| self.pat_binds_mut_ref(x))
-            }
-            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).iter().any(|x| self.pat_binds_mut_ref(*x)),
-            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().any(|x| self.pat_binds_mut_ref(*x)),
-            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().any(|f| self.pat_binds_mut_ref(f.pat)),
-            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds_mut_ref(*x),
-            _ => false,
-        }
+        self.pat_binds_ref(p, true)
     }
 
-    /// Does pattern `p` bind anything by reference (`ref x`, or by the default binding mode)?
     pub(super) fn pat_binds_by_ref(&self, p: PatId) -> bool {
-        let mut lis = Vec::new();
-        self.pat_binding_locals(p, &mut lis);
+        self.pat_binds_ref(p, false)
+    }
+
+    /// Explicit `ref` bindings and bindings by the default binding mode.
+    fn pat_binds_ref(&self, p: PatId, mutable_only: bool) -> bool {
         let ast = self.ast();
-        let mut found = false;
-        fn walk(s: &Lcx, ast: &Ast, p: PatId, found: &mut bool) {
-            match ast.pat(p) {
-                Pat::Ident { by_ref, sub, .. } => {
-                    if *by_ref || s.b.pat_bind_ref.contains_key(&p.0) {
-                        *found = true;
-                    }
-                    if let Some(x) = &sub.get() {
-                        walk(s, ast, *x, found);
-                    }
-                }
-                Pat::TupleStruct(r) => for x in ast.list(ast.row(*r).fields) { walk(s, ast, *x, found); },
-                Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
-                    for x in ast.list(*v) {
-                        walk(s, ast, *x, found);
-                    }
-                }
-                Pat::Struct(r) => {
-                    for f in ast.list(ast.row(*r).fields()) {
-                        walk(s, ast, f.pat, found);
-                    }
-                }
-                Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => walk(s, ast, *x, found),
-                _ => {}
+        let binds = |p| self.pat_binds_ref(p, mutable_only);
+        match ast.pat(p) {
+            Pat::Ident { by_ref, mutbl, sub, .. } => {
+                (*by_ref && (!mutable_only || *mutbl))
+                    || self.b.pat_bind_ref.get(&p.0).is_some_and(|&mode| !mutable_only || mode == 2)
+                    || sub.map_or(false, binds)
             }
+            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).iter().copied().any(binds),
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().copied().any(binds),
+            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().any(|f| binds(f.pat)),
+            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => binds(*x),
+            _ => false,
         }
-        let _ = lis;
-        walk(self, ast, p, &mut found);
-        found
     }
 
     /// Elements of a tuple / array type (types and their places in `pl`), primitives only.
@@ -684,8 +658,8 @@ impl<'a> Lcx<'a> {
                     self.test_pat(*x, &pl, inner, fail);
                 }
             }
-            Pat::Or(alts) if self.or_force.contains_key(&p.0) => {
-                let k = self.or_force[&p.0];
+            Pat::Or(alts) if self.rare.as_ref().is_some_and(|r| r.or_force.contains_key(&p.0)) => {
+                let k = self.rare().or_force[&p.0];
                 let a = ast.list(*alts)[k];
                 self.test_pat(a, place, t, fail);
             }
@@ -694,12 +668,12 @@ impl<'a> Lcx<'a> {
                 // which alternative matched is only needed to bind its names
                 let mut bound = Vec::new();
                 self.pat_binding_locals(p, &mut bound);
-                let sel = match self.or_sel.get(&p.0) {
+                let sel = match self.rare.as_ref().and_then(|r| r.or_sel.get(&p.0)) {
                     Some(r) => Some(*r),
                     None if bound.is_empty() => None,
                     None => {
                         let r = self.f.vreg(Cls::I);
-                        self.or_sel.insert(p.0, r);
+                        self.rare_mut().or_sel.insert(p.0, r);
                         Some(r)
                     }
                 };
@@ -931,5 +905,32 @@ impl<'a> Lcx<'a> {
             }
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refs_in_nested_let_else_borrow_the_original_locals() {
+        isolated_test!(refs_in_nested_let_else_borrow_the_original_locals);
+        let source = r#"
+fn run(out: &mut u64, input: Option<u64>) {
+    let mut pair = (1u64, 2u64);
+    let Some(_) = input else {
+        let Some(_) = input else {
+            let (ref mut a, ref mut b) = pair;
+            *a += 3;
+            *b += 4;
+            *out = pair.0 * 10 + pair.1;
+            return;
+        };
+        return;
+    };
+}
+pub fn entry(out: &mut u64) { run(out, None); }
+"#;
+        crate::reload_async_tests::live_app("lower_let_else_refs", &[("lib.rs", source)], &["entry"], |call, _| {
+            assert_eq!(call("entry"), 46);
+        });
     }
 }

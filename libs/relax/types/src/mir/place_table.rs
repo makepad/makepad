@@ -97,13 +97,15 @@ const _: () = assert!(std::mem::size_of::<ProjNode>() == 12);
 /// `&[]`); `nodes[id - 1]` stores node `id`. Every node's full slice is contiguous in `elems`
 /// (a child appended right after its parent shares the parent's slice). Nothing is ever
 /// rewritten, so every `ProjId` handed out stays valid for the table's life. An empty table
-/// allocates nothing.
+/// allocates nothing. A small table finds a node by scanning `nodes`; `index` is built once there
+/// are more than `MAX_SCAN`, which few bodies reach.
 #[derive(Clone, Debug, Default)]
 pub struct ProjTable {
     nodes: Vec<ProjNode>,
     elems: Vec<PlaceElem>,
-    index: crate::fxhash::HashMap<(ProjId, PlaceElem), ProjId>,
+    index: Option<Box<crate::fxhash::HashMap<(ProjId, PlaceElem), ProjId>>>,
 }
+const MAX_SCAN: usize = 16;
 
 impl ProjTable {
     #[inline]
@@ -182,10 +184,19 @@ impl ProjTable {
         self.len(id) >= plen && self.prefix(id, plen) == prefix
     }
 
+    /// `parent` extended by `elem`, if the table has it.
+    fn find_child(&self, parent: ProjId, elem: PlaceElem) -> Option<ProjId> {
+        if let Some(index) = &self.index {
+            return index.get(&(parent, elem)).copied();
+        }
+        let i = self.nodes.iter().position(|n| n.parent == parent && self.elems[n.start as usize + n.len as usize - 1] == elem)?;
+        Some(ProjId(i as u32 + 1))
+    }
+
     /// `parent` extended by `elem`, hash-consed. O(1) amortized for a fresh child appended to
     /// the newest node; otherwise it copies the parent's slice once.
     pub fn child(&mut self, parent: ProjId, elem: PlaceElem) -> ProjId {
-        if let Some(&id) = self.index.get(&(parent, elem)) {
+        if let Some(id) = self.find_child(parent, elem) {
             return id;
         }
         let (start, len, flags) = if parent.is_empty() {
@@ -208,7 +219,12 @@ impl ProjTable {
         assert!(len <= u16::MAX as usize && start <= u32::MAX as usize && self.nodes.len() < u32::MAX as usize - 1, "projection table overflow");
         self.nodes.push(ProjNode { parent, start: start as u32, len: len as u16, flags, _pad: 0 });
         let id = ProjId(self.nodes.len() as u32);
-        self.index.insert((parent, elem), id);
+        if let Some(index) = &mut self.index {
+            index.insert((parent, elem), id);
+        } else if self.nodes.len() > MAX_SCAN {
+            let entries = self.nodes.iter().enumerate().map(|(i, n)| ((n.parent, self.elems[n.start as usize + n.len as usize - 1]), ProjId(i as u32 + 1)));
+            self.index = Some(Box::new(entries.collect()));
+        }
         id
     }
 
@@ -263,52 +279,52 @@ impl ProjTable {
 
     #[cfg(test)]
     pub(crate) fn capacities(&self) -> (usize, usize, usize) {
-        (self.nodes.capacity(), self.elems.capacity(), self.index.capacity())
+        (self.nodes.capacity(), self.elems.capacity(), self.index.as_ref().map_or(0, |index| index.capacity()))
     }
 }
 
-/// Test fixtures: places made before their body exists. A fixture body takes a copy of this
-/// thread's fixture table when it is built (`projs()`), so every fixture place made before then
-/// resolves in it. `gather_moves` (which interns move-path places into the body) hands the
+/// Test fixtures: places and nodes made before their body exists. A fixture body takes a copy of this
+/// thread's fixture arena when it is built (`arena()`), so every fixture place and node made before
+/// then resolves in it. `gather_moves` (which interns move-path places into the body) hands the
 /// extended table back, so fixture places made afterwards resolve in that body too; a fixture
 /// table that no longer matches the body gathered last refuses further places.
 #[cfg(test)]
 pub(crate) mod fixture {
     use super::*;
     thread_local! {
-        /// (the fixture table, whether it diverged from a gathered body's)
-        static PROJS: std::cell::RefCell<(ProjTable, bool)> = std::cell::RefCell::new((ProjTable::new(), false));
+        /// (the fixture arena, whether its table diverged from a gathered body's)
+        static ARENA: std::cell::RefCell<(MirArena, bool)> = std::cell::RefCell::new((MirArena::default(), false));
+    }
+    /// Makes nodes in this thread's fixture arena.
+    pub fn with<R>(make: impl FnOnce(&mut MirArena) -> R) -> R {
+        ARENA.with(|t| {
+            let mut t = t.borrow_mut();
+            assert!(!t.1, "fixture places made before one body and gathered with another: build each body's places right before it");
+            make(&mut t.0)
+        })
     }
     /// `local` projected by `elems`, interned in this thread's fixture table.
     pub fn place(local: Local, elems: &[PlaceElem]) -> Place {
-        PROJS.with(|t| {
-            let mut t = t.borrow_mut();
-            assert!(!t.1, "fixture places made before one body and gathered with another: build each body's places right before it");
-            t.0.place_from_slice(local, elems)
-        })
+        with(|arena| arena.projs.place_from_slice(local, elems))
     }
     /// `place` projected by `elem`, interned in this thread's fixture table.
     pub fn project(place: Place, elem: PlaceElem) -> Place {
-        PROJS.with(|t| {
-            let mut t = t.borrow_mut();
-            assert!(!t.1, "fixture places made before one body and gathered with another: build each body's places right before it");
-            t.0.project_place(place, elem)
-        })
+        with(|arena| arena.projs.project_place(place, elem))
     }
-    /// A copy of this thread's fixture table, for a fixture body's `projs`.
-    pub fn projs() -> ProjTable {
-        PROJS.with(|t| t.borrow().0.clone())
+    /// A copy of this thread's fixture arena, for a fixture body's.
+    pub fn arena() -> MirArena {
+        ARENA.with(|t| t.borrow().0.clone())
     }
-    /// A copy of `body` whose table is this thread's fixture table, so fixture places made after the
-    /// body was built resolve in it. The body's own table must be a prefix of the fixture table.
+    /// A copy of `body` whose arena is this thread's fixture arena, so fixture places and nodes made
+    /// after the body was built resolve in it. The body's own table must be a prefix of the fixture table.
     pub fn refreshed(body: &Body) -> Body {
-        PROJS.with(|t| {
+        ARENA.with(|t| {
             let t = t.borrow();
-            let n = body.projs.num_projections();
-            assert!(!t.1 && n <= t.0.num_projections() && (1..=n as u32).all(|i| t.0.elems(ProjId(i)) == body.projs.elems(ProjId(i))),
+            let n = body.arena.projs.num_projections();
+            assert!(!t.1 && n <= t.0.projs.num_projections() && (1..=n as u32).all(|i| t.0.projs.elems(ProjId(i)) == body.arena.projs.elems(ProjId(i))),
                 "the body's projections are not the fixture table's");
             let mut body = body.clone();
-            body.projs = t.0.clone();
+            body.arena = t.0.clone();
             body
         })
     }
@@ -316,11 +332,11 @@ pub(crate) mod fixture {
     pub fn gather_moves(body: &mut Body, prog: &crate::program::Program, tcx: &crate::tcx::Tcx, env: crate::tcx::TypingEnv,
         filter: &dyn Fn(crate::types::TyId) -> bool) -> crate::mir::move_paths::MoveData {
         let data = crate::mir::move_paths::MoveData::gather_moves(body, prog, tcx, env, filter);
-        PROJS.with(|t| {
+        ARENA.with(|t| {
             let mut t = t.borrow_mut();
-            let (n, m) = (t.0.num_projections(), body.projs.num_projections());
-            let same = (1..=n.min(m) as u32).all(|i| t.0.elems(ProjId(i)) == body.projs.elems(ProjId(i)));
-            if !same { t.1 = true; } else if m > n { t.0 = body.projs.clone(); }
+            let (n, m) = (t.0.projs.num_projections(), body.arena.projs.num_projections());
+            let same = (1..=n.min(m) as u32).all(|i| t.0.projs.elems(ProjId(i)) == body.arena.projs.elems(ProjId(i)));
+            if !same { t.1 = true; } else if m > n { t.0.projs = body.arena.projs.clone(); }
         });
         data
     }
@@ -342,8 +358,8 @@ mod tests {
 
         let ty = TyId(7);
         let field = PlaceElem::Field(FieldIdx(1), ty);
-        let ci = PlaceElem::ConstantIndex { offset: 1u64 << 33, min_length: (1u64 << 33) + 1, from_end: true };
-        let sub = PlaceElem::Subslice { from: 1u64 << 33, to: 3, from_end: false };
+        let ci = PlaceElem::constant_index(1u64 << 33, (1u64 << 33) + 1, true);
+        let sub = PlaceElem::subslice(1u64 << 33, (1u64 << 33) + 3, false);
         let a = t.intern_slice(&[PlaceElem::Deref, field, PlaceElem::Index(Local(4))]);
         let b = t.intern_slice(&[PlaceElem::Deref, field, PlaceElem::Index(Local(4))]);
         assert_eq!(a, b, "equal slices intern to one id");
@@ -380,6 +396,14 @@ mod tests {
         assert!(t.is_indirect(p) && !t.is_indirect(other));
         let cast = t.intern_slice(&[ci, PlaceElem::OpaqueCast(ty)]);
         assert_eq!(t.flags(cast), PROJ_HAS_TY);
+
+        // Past the scanned size the index answers, for nodes made before it and after it.
+        let mut wide = ProjTable::new();
+        let fields = |t: &mut ProjTable| (0..3 * MAX_SCAN as u32).map(|i| t.intern_slice(&[PlaceElem::Field(FieldIdx(i / 2), ty), PlaceElem::Index(Local(i))])).collect::<Vec<_>>();
+        let first = fields(&mut wide);
+        let n = wide.num_projections();
+        assert!(n > 2 * MAX_SCAN && wide.capacities().2 >= n && t.capacities().2 == 0);
+        assert_eq!((fields(&mut wide), wide.num_projections()), (first, n), "equal slices intern to one id");
 
         // Places compare by (local, id) and project through the table.
         let base = Place::local(Local(3));

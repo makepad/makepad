@@ -244,10 +244,11 @@ impl<K: Ord + Wire> Wire for BTreeSet<K> {
     }
 }
 
-// Only crate segments gained replay evidence. Keeping the directory
-// format stable lets a writer advance the previous authenticated root.
-fn version(magic: &[u8; 8]) -> u32 {
-    if magic == super::schema::CRATE_MAGIC { 3 } else { 2 }
+// Segments of version 4 state the same rows whatever app they were written for.
+// A new segment version needs a new root magic too: a root must not select
+// segments its readers refuse.
+pub(super) fn version(magic: &[u8; 8]) -> u32 {
+    if magic == super::schema::CRATE_MAGIC { 4 } else { 2 }
 }
 pub(super) const HEADER: usize = 8 + 4 + 8;
 

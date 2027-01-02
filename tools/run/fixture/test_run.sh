@@ -28,7 +28,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/test_run.XXXXXX") || exit 2
 trap 'rm -rf -- "$dir"' EXIT
 export CARGO_TARGET_DIR=$dir/target
-unset GATE_PROVEN GATE_RETRY GATE_FULL GATE_QUEUE GATE_TEST_TIMES DEVHUB_TOLD DEVHUB_LEASE
+unset GATE_COMPARE GATE_NATIVE GATE_CEILING_MB GATE_PEAKS KNOWN_RED GATE_PROVEN GATE_RETRY GATE_FULL GATE_QUEUE GATE_TEST_TIMES DEVHUB_TOLD DEVHUB_LEASE
 g() { git -C "$dir/repo" -c user.name=test-run -c user.email= -c commit.gpgsign=false "$@" > /dev/null; }
 put() { mkdir -p "$dir/repo/$(dirname "$1")"; printf '%s\n' "$2" > "$dir/repo/$1"; }
 lib() { # lib <dir> <package> <lib.rs> [Cargo.toml dependency lines]
@@ -62,7 +62,11 @@ put libs/other/tests/more.rs '#[test] fn more() {}'
 put libs/other/tests/heavy.rs '#[test] fn heavy() {}'
 put Cargo.toml '[workspace]
 members = ["tools/run", "libs/shape", "libs/plan", "libs/user", "libs/other", "libs/draw"]
-resolver = "2"'
+resolver = "2"
+
+[profile.release-checks]
+inherits = "release"
+debug-assertions = true'
 put tools/run/Cargo.toml '[package]
 name = "makepad-run"
 version = "0.1.0"
@@ -75,7 +79,7 @@ put tools/run/src/main.rs '// `makepad test <package> [<target>] [-- --list]` fr
 // two, the second never ending, when it says HANGS (the first run again in a child of its own before it, as the
 // harness self-exec says it: its own `running 1 test` to `test result:` inside the target; its pid in
 // TEST_RUN_LOG.pids), working 6 s when it says BUSY, 60 s in the second of two when it says SPINS (its pid in
-// TEST_RUN_LOG.pids), its build failing before any test when it says UNBUILT;
+// TEST_RUN_LOG.pids), holding 600 MB in its second test when it says GROWS, its build failing before any test when it says UNBUILT;
 // each run is said in TEST_RUN_LOG; with `-Z unstable-options --report-time` and RUSTC_BOOTSTRAP (the run of a part), its
 // result line ends in its time. `makepad inspect <pid> <question>`: a stub answer.
 use std::io::Write;
@@ -112,7 +116,7 @@ fn main() {
         let line = format!("{}\n", std::iter::once(pkg.as_str()).chain(sel).collect::<Vec<_>>().join(" "));
         f.write_all(line.as_bytes()).unwrap();
         // the queue values of a run stay in the shell of its gate: a unit that inherits one is said (land_gate.sh QUEUE_VARS)
-        let inherited: Vec<&str> = ["GATE_PROVEN", "GATE_TIMES", "GATE_PEAKS", "GATE_JOBS", "GATE_APPS", "GATE_TEST_TIMES", "GATE_QUEUE_DIR"].into_iter().filter(|v| std::env::var_os(v).is_some()).collect();
+        let inherited: Vec<&str> = ["GATE_PROVEN", "GATE_TIMES", "GATE_PEAKS", "GATE_JOBS", "GATE_APPS", "GATE_TEST_TIMES", "GATE_NATIVE", "GATE_QUEUE_DIR"].into_iter().filter(|v| std::env::var_os(v).is_some()).collect();
         if !inherited.is_empty() {
             let line = format!("{}\n", inherited.join(" "));
             std::fs::OpenOptions::new().create(true).append(true).open(format!("{log}.env")).unwrap().write_all(line.as_bytes()).unwrap();
@@ -154,6 +158,16 @@ fn main() {
         while start.elapsed().as_secs() < 60 { n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(1)); }
         println!("test tests::stuck ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored");
         return;
+    }
+    if src.contains("GROWS") {
+        println!("running 2 tests\ntest tests::it ... ok");
+        if let Some(log) = &log {
+            let line = format!("{}\n", std::process::id());
+            std::fs::OpenOptions::new().create(true).append(true).open(format!("{log}.pids")).unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        let held = std::hint::black_box(vec![1u8; 600 << 20]);
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+        drop(held);
     }
     if src.contains("BUSY") {
         let start = std::time::Instant::now();
@@ -395,6 +409,59 @@ DEVHUB_KEEP=$keep GATE_RETRY="test test-run-other" GATE_QUEUE=1 DEVHUB_TOLD=$dir
 while read -r pid; do
   ! kill -0 "$pid" 2>/dev/null || { fail="$fail stop(its process $pid still runs)"; kill -KILL "$pid"; }
 done < "$dir/ran.pids"
+# a unit whose processes hold more than its ceiling (GATE_CEILING_MB) is stopped at its watch's next look and fails
+# MEMORY, naming the test it was in and what held it; the other units pass. Its ceiling is never under 3 times its last
+# peak, and 0 is none
+g checkout -q -b grow "$base"
+lib libs/plan test-run-plan '// GROWS
+pub fn floor(w: u32) -> u32 { test_run_shape::area(w) }' '[dependencies]
+test-run-shape = { path = "../shape" }'
+g commit -q -am grow
+rm -f "$dir/ran.pids"
+GATE_RETRY="test test-run-other" GATE_CEILING_MB=300 HUNG_LOOK=1 gate grow grow fail "test-run-other test-run-plan" "GATEUNIT ok test test-run-other|GATEUNIT fail test test-run-plan|test test-run-plan: MEMORY (it held 0.6 GB, past its ceiling of 0.3 GB|MEMORY: it held 0.6 GB|; tests::stuck; its stacks: testrun-test-run-plan.hung|-- its processes, the largest first|its resident memory by mapping|anonymous rw-p|Relax's account of pid|NODEGATE-FAIL: test:test-run-plan"
+! echo "$gate_out" | grep -q "^HUNG: " || fail="$fail grow(said as a hang)"
+! echo "$gate_out" | grep -qE "^GATE(TIME|PEAK) test test-run-plan " || fail="$fail grow(a stopped unit's seconds or peak are a measure)"
+GATE_CEILING_MB=300 GATE_PEAKS="test test-run-plan=400" HUNG_QUIET=3 HUNG_LOOK=1 gate grown grow fail "test-run-plan" "HUNG: tests::stuck"
+GATE_CEILING_MB=0 HUNG_QUIET=3 HUNG_LOOK=1 gate unbounded grow fail "test-run-plan" "HUNG: tests::stuck"
+while read -r pid; do
+  ! kill -0 "$pid" 2>/dev/null || { fail="$fail grow(its process $pid still runs)"; kill -KILL "$pid"; }
+done < "$dir/ran.pids"
+# the tests that failed under the JIT run natively by name (GATE_COMPARE=1): one that passes at both profiles is said a
+# Relax bug; one that fails, or passes only without the debug assertions the JIT ran with, is none. An earlier run's
+# answers (GATE_NATIVE) are said again and nothing runs
+g checkout -q -b compare "$base"
+lib libs/plan test-run-plan '// BROKEN
+pub fn floor(w: u32) -> u32 { test_run_shape::area(w) + 1 }
+#[cfg(test)]
+mod tests {
+    #[test] fn it() { println!("its own output"); }
+    #[test] fn other() { panic!("red natively too") }
+    #[test] fn harness() { debug_assert!(std::hint::black_box(false)) }
+}' '[dependencies]
+test-run-shape = { path = "../shape" }'
+g commit -q -am compare
+GATE_COMPARE=1 gate compare compare fail "test-run-plan" "GATEUNIT fail test test-run-plan|GATENATIVE test test-run-plan :: tests::harness=fail tests::it=pass tests::other=fail|RELAX-BUG test test-run-plan :: tests::it|STEP native_compare "
+[ "$(echo "$gate_out" | grep '^RELAX-BUG')" = "RELAX-BUG test test-run-plan :: tests::it" ] || fail="$fail compare(another test is said a Relax bug)"
+GATE_COMPARE=1 GATE_NATIVE="test test-run-plan :: tests::harness=fail tests::it=none tests::other=fail" gate compared compare fail "test-run-plan" "GATENATIVE test test-run-plan :: tests::harness=fail tests::it=none tests::other=fail"
+! echo "$gate_out" | grep -q '^RELAX-BUG' || fail="$fail compared(it ran again)"
+gate uncompared compare fail "test-run-plan" "GATEUNIT fail test test-run-plan"
+! echo "$gate_out" | grep -qE '^(GATENATIVE|RELAX-BUG)' || fail="$fail uncompared(it was not asked)"
+# a step of the known-red list is said and fails nothing; one that passes is said too; another still fails
+printf 'known-step slow why it waits\n' > "$dir/known"
+known_out=$(
+  sed -n '/^step_fail() {/,/^as_step() {/p; /^timed() {/,/^}/p' "$here/land_gate.sh" | sed '/^as_step() {/d' > "$dir/known.sh"
+  KNOWN_RED=$dir/known; here=$here fail=""; . "$dir/known.sh"
+  step_slow() { step_fail known-step; }; timed step_slow; echo "fail:$fail"
+  known_said=""; step_slow() { :; }; timed step_slow
+  step_slow() { step_fail new-step; }; timed step_slow; echo "fail:$fail"
+)
+known_want="GATEKNOWN fail known-step :: why it waits
+fail:
+GATEKNOWN ok known-step :: it passed: its line can go from known_red.allow
+GATESTEP fail new-step
+GATEKNOWN ok known-step :: it passed: its line can go from known_red.allow
+fail: new-step"
+[ "$(echo "$known_out" | grep -v '^STEP ')" = "$known_want" ] || fail="$fail known(said: $known_out)"
 if [ -n "$fail" ]; then echo "test_run FAILED:$fail"; exit 1; fi
 
 # A second workspace for selection inside product subtrees. Reuse the built stub for the gate run.
@@ -609,7 +676,7 @@ STUB
   export DEVHUB_TOLD=$log/told HUNG_LOOK=1
   printf '%s\n' 'stop step demo :: main :: stuck' > "$DEVHUB_TOLD"
   B=true fail=""
-  . <(sed -n '/^watched()/,/^}/p; /^watched_step()/,/^}/p; /^gate_mark()/,/^}/p; /^watch_hung()/,/^}/p; /^stage_manifest()/,/^}/p; /^step_fail()/p' "$here/land_gate.sh")
+  . <(sed -n '/^watched()/,/^}/p; /^watched_step()/,/^}/p; /^gate_mark()/,/^}/p; /^watch_hung()/,/^}/p; /^stage_manifest()/,/^}/p; /^step_fail()/,/^}/p; /^known_red()/p' "$here/land_gate.sh")
   if watched_step demo "$log/demo" sh -c 'echo $$ > "$1"; exec sleep 20' _ "$log/pid" > "$log/verdict"; then exit 1; fi
   [ "$fail" = " demo" ] && [ -s "$log/demo.hung" ] || exit 1
   grep -q '^HUNG: stopped by main: stuck' "$log/verdict"

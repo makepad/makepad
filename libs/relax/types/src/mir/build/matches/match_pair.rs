@@ -1,6 +1,6 @@
 //! rustc_mir_build/src/builder/matches/match_pair.rs: the match pair tree of a pattern.
 use super::{FlatPat, MatchPairTree, PatConstKind, PatternExtraData, SliceLenOp, SubpatternBindings, TestableCase};
-use crate::mir::build::thir::{DerefPatBorrowMode, FieldPat, Pat, PatKind, Pinnedness};
+use crate::mir::build::thir::{DerefPatBorrowMode, FieldPat, OptPatId, PatId, PatKind, Pinnedness};
 use crate::mir::build::{BuildResult, Builder, PlaceBase, PlaceBuilder, UnsupportedReason};
 use crate::mir::{FieldIdx, PlaceElem};
 use crate::types::TyKind;
@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 /// For an array or slice pattern's subpatterns (prefix/slice/suffix), returns a list
 /// of those subpatterns, each paired with a suitably-projected [`PlaceBuilder`].
-fn prefix_slice_suffix<'a>(
+fn prefix_slice_suffix(
     place: &PlaceBuilder,
     array_len: Option<u64>, // Some for array patterns; None for slice patterns
-    prefix: &'a [Pat],
-    opt_slice: &'a Option<Box<Pat>>,
-    suffix: &'a [Pat],
-) -> Vec<(PlaceBuilder, &'a Pat)> {
+    prefix: &[PatId],
+    opt_slice: OptPatId,
+    suffix: &[PatId],
+) -> Vec<(PlaceBuilder, PatId)> {
     let prefix_len = prefix.len() as u64;
     let suffix_len = suffix.len() as u64;
 
@@ -30,26 +30,18 @@ fn prefix_slice_suffix<'a>(
         None => (prefix_len + suffix_len, false),
     };
 
-    for (offset, prefix_subpat) in (0u64..).zip(prefix) {
-        let elem = PlaceElem::ConstantIndex { offset, min_length, from_end: false };
+    for (offset, &prefix_subpat) in (0u64..).zip(prefix) {
+        let elem = PlaceElem::constant_index(offset, min_length, false);
         output_pairs.push((place.clone().project(elem), prefix_subpat));
     }
 
-    if let Some(slice_subpat) = opt_slice {
-        let elem = PlaceElem::Subslice {
-            from: prefix_len,
-            to: if is_array { min_length - suffix_len } else { suffix_len },
-            from_end: !is_array,
-        };
+    if let Some(slice_subpat) = opt_slice.get() {
+        let elem = PlaceElem::subslice(prefix_len, if is_array { min_length - suffix_len } else { suffix_len }, !is_array);
         output_pairs.push((place.clone().project(elem), slice_subpat));
     }
 
-    for (offset_from_end, suffix_subpat) in (1u64..).zip(suffix.iter().rev()) {
-        let elem = PlaceElem::ConstantIndex {
-            offset: if is_array { min_length - offset_from_end } else { offset_from_end },
-            min_length,
-            from_end: !is_array,
-        };
+    for (offset_from_end, &suffix_subpat) in (1u64..).zip(suffix.iter().rev()) {
+        let elem = PlaceElem::constant_index(if is_array { min_length - offset_from_end } else { offset_from_end }, min_length, !is_array);
         output_pairs.push((place.clone().project(elem), suffix_subpat));
     }
 
@@ -60,11 +52,13 @@ impl MatchPairTree {
     /// Recursively builds a match pair tree for the given pattern and its subpatterns.
     pub(super) fn for_pattern(
         mut place_builder: PlaceBuilder,
-        pattern: &Pat,
+        pattern_id: PatId,
         cx: &mut Builder<'_>,
         match_pairs: &mut Vec<Self>,     // Newly-created nodes are added to this vector
         extra_data: &mut PatternExtraData, // Bindings/ascriptions are added here
     ) -> BuildResult<()> {
+        let thir = &cx.thir.thir;
+        let pattern = &thir[pattern_id];
         // Force the place type to the pattern's type.
         if let Some(resolved) = place_builder.resolve_upvar(cx) {
             place_builder = resolved;
@@ -75,7 +69,7 @@ impl MatchPairTree {
         let place = place_builder.try_to_place(cx);
 
         // Apply any type ascriptions to the value at `match_pair.place`.
-        if let (Some(place), Some(extra)) = (&place, &pattern.extra) {
+        if let (Some(place), Some(extra)) = (&place, thir.pat_extra(pattern_id)) {
             for ascription in &extra.ascriptions {
                 extra_data.ascriptions.push(super::Ascription {
                     source: place.clone(),
@@ -87,13 +81,14 @@ impl MatchPairTree {
 
         let tcx = cx.root.cx.tcx;
         let mut subpairs = Vec::new();
-        let testable_case = match &pattern.kind {
+        let testable_case = match pattern.kind {
             PatKind::Missing | PatKind::Wild | PatKind::Error(_) => None,
 
             PatKind::Or { pats } => {
-                let pats = pats
+                let pats = thir
+                    .list(pats)
                     .iter()
-                    .map(|pat| FlatPat::new(place_builder.clone(), pat, cx))
+                    .map(|&pat| FlatPat::new(place_builder.clone(), pat, cx))
                     .collect::<BuildResult<Vec<_>>>()?
                     .into_boxed_slice();
                 if !pats[0].extra_data.bindings.is_empty() {
@@ -107,6 +102,7 @@ impl MatchPairTree {
             }
 
             PatKind::Range(range) => {
+                let range = &thir[range];
                 assert_eq!(pattern.ty, range.ty);
                 if range.is_full_range(&tcx.tys) == Some(true) {
                     None
@@ -116,6 +112,7 @@ impl MatchPairTree {
             }
 
             PatKind::Constant { value } => {
+                let value = &thir[value];
                 assert_eq!(pattern.ty, value.ty);
 
                 // Classify the constant-pattern into further kinds, to reduce the number of ad-hoc
@@ -152,7 +149,7 @@ impl MatchPairTree {
                 // ```
 
                 // First, recurse into the subpattern, if any.
-                if let Some(subpattern) = subpattern.as_ref() {
+                if let Some(subpattern) = subpattern.get() {
                     // this is the `x @ P` case; have to keep matching against `P` now
                     MatchPairTree::for_pattern(place_builder, subpattern, cx, &mut subpairs, extra_data)?;
                 }
@@ -162,9 +159,9 @@ impl MatchPairTree {
                     extra_data.bindings.push(SubpatternBindings::One(super::Binding {
                         span: pattern.span,
                         source,
-                        var_id: *var,
-                        binding_mode: *mode,
-                        is_shorthand: *is_shorthand,
+                        var_id: var,
+                        binding_mode: mode,
+                        is_shorthand,
                     }));
                 }
 
@@ -183,13 +180,13 @@ impl MatchPairTree {
                 let Some(array_len) = array_len else {
                     return Err(cx.error(pattern.span, UnsupportedReason::UnresolvedFact("array length in a pattern")));
                 };
-                for (subplace, subpat) in prefix_slice_suffix(&place_builder, Some(array_len), prefix, slice, suffix) {
+                for (subplace, subpat) in prefix_slice_suffix(&place_builder, Some(array_len), thir.list(prefix), slice, thir.list(suffix)) {
                     MatchPairTree::for_pattern(subplace, subpat, cx, &mut subpairs, extra_data)?;
                 }
                 None
             }
             PatKind::Slice { prefix, slice, suffix } => {
-                for (subplace, subpat) in prefix_slice_suffix(&place_builder, None, prefix, slice, suffix) {
+                for (subplace, subpat) in prefix_slice_suffix(&place_builder, None, thir.list(prefix), slice, thir.list(suffix)) {
                     MatchPairTree::for_pattern(subplace, subpat, cx, &mut subpairs, extra_data)?;
                 }
 
@@ -209,25 +206,25 @@ impl MatchPairTree {
             }
 
             PatKind::Variant { adt_def, variant_index, args: _, subpatterns } => {
-                let Some(adt) = tcx.adts.get(adt_def) else {
+                let Some(adt) = tcx.adts.get(&adt_def) else {
                     return Err(cx.error(pattern.span, UnsupportedReason::UnresolvedFact("variant pattern of an unknown ADT")));
                 };
                 let name = adt.variants.get(variant_index.0 as usize).map(|v| v.name);
-                let downcast_place = place_builder.downcast(name, *variant_index); // `(x as Variant)`
-                for FieldPat { field, pattern: subpat } in subpatterns {
-                    let subplace = downcast_place.clone().project(PlaceElem::Field(*field, subpat.ty));
+                let downcast_place = place_builder.downcast(name, variant_index); // `(x as Variant)`
+                for &FieldPat { field, pattern: subpat } in thir.list(subpatterns) {
+                    let subplace = downcast_place.clone().project(PlaceElem::Field(field, thir[subpat].ty));
                     MatchPairTree::for_pattern(subplace, subpat, cx, &mut subpairs, extra_data)?;
                 }
 
                 // We treat non-exhaustive enums the same independent of the crate they are defined
                 // in, to avoid differences in the operational semantics between crates.
                 let refutable = adt.variants.len() > 1 || adt.is_variant_list_non_exhaustive();
-                if refutable { Some(TestableCase::Variant { adt_def: *adt_def, variant_index: *variant_index }) } else { None }
+                if refutable { Some(TestableCase::Variant { adt_def, variant_index }) } else { None }
             }
 
             PatKind::Leaf { subpatterns } => {
-                for FieldPat { field, pattern: subpat } in subpatterns {
-                    let subplace = place_builder.clone().project(PlaceElem::Field(*field, subpat.ty));
+                for &FieldPat { field, pattern: subpat } in thir.list(subpatterns) {
+                    let subplace = place_builder.clone().project(PlaceElem::Field(field, thir[subpat].ty));
                     MatchPairTree::for_pattern(subplace, subpat, cx, &mut subpairs, extra_data)?;
                 }
                 None
@@ -250,10 +247,10 @@ impl MatchPairTree {
 
             PatKind::DerefPattern { subpattern, borrow: DerefPatBorrowMode::Borrow(mutability) } => {
                 // Create a new temporary for each deref pattern.
-                let temp_ty = cx.ref_ty(*mutability == crate::mir::Mutability::Mut, subpattern.ty);
+                let temp_ty = cx.ref_ty(mutability == crate::mir::Mutability::Mut, thir[subpattern].ty);
                 let temp = cx.temp(temp_ty, pattern.span);
                 MatchPairTree::for_pattern(PlaceBuilder::from(temp.local).deref(), subpattern, cx, &mut subpairs, extra_data)?;
-                Some(TestableCase::Deref { temp, mutability: *mutability })
+                Some(TestableCase::Deref { temp, mutability })
             }
 
             PatKind::Guard { .. } => {

@@ -93,7 +93,7 @@ impl PlaceBuilder {
     /// as_place.rs:`try_to_place`: None while the base is an upvar no capture resolves.
     pub fn try_to_place(&self, cx: &mut Builder<'_>) -> Option<Place> {
         match self.base {
-            PlaceBase::Local(local) => Some(cx.projs.place_from_slice(local, &self.projection)),
+            PlaceBase::Local(local) => Some(cx.cfg.arena.projs.place_from_slice(local, &self.projection)),
             PlaceBase::Upvar { .. } => {
                 let resolved = self.resolve_upvar(cx)?;
                 resolved.try_to_place(cx)

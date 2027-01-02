@@ -23,8 +23,26 @@ pub(super) fn publish_reload(u: &mut Unit, versions: &[(u32, u32)], full: bool, 
 pub(super) fn restore_copies(u: &mut Unit, saved: Vec<(u32, Vec<u32>)>) {
     for (id, hosts) in saved {
         for host in hosts {
-            jit::insert_inlined_into(u, id, host);
+            jit::note_inlined_copy(u, id, host);
         }
+    }
+}
+
+/// The initializers of `consts` that ran as code (Unit::run_init_code) are built again when they
+/// next run. No patch group holds that code: the readers an edit builds evaluate its consts
+/// before it installs, and a refused or rolled-back edit's text must not make a later value.
+pub(super) fn forget_initializers(u: &mut Unit, consts: &[DefId]) {
+    for s in u.slots_of_defs(consts.iter().copied()) {
+        if let Some(t) = crate::ctfe_twin::twin_of(u, s).filter(|&t| u.fns[t as usize].is_compiled()) { u.back_to_stub(t); }
+    }
+}
+
+/// The values a refused or rolled-back edit took out, each with what it was computed from: the edit
+/// may have computed it from something else, and a later edit has to reach its readers.
+pub(super) fn restore_consts(u: &mut Unit, saved: Vec<SavedConst>) {
+    for (key, v, origin) in saved {
+        jit::restore_const_origin(u, &key, origin);
+        u.put_const(key.0, key.1, v);
     }
 }
 
@@ -70,7 +88,8 @@ pub(super) fn recollect_impls(u: &mut Unit, removed: &[DefId], scope: Option<&[b
 /// versions forwarders), and a later installed group gave a struct its new layout. That patch left
 /// the superseded closures on code of the layout before (I3: no build takes a superseded closure
 /// as input), which nothing can run while the group stays: rolling it back makes its parents' old
-/// code make their values again. The group stays installed; its undo record comes back.
+/// code make their values again. Or the group's code may have suspended values that no other code can
+/// be shown to take over. The group stays installed; its undo record comes back.
 pub struct RollbackRestart {
     pub undo: Undo,
     pub why: String,
@@ -95,7 +114,8 @@ pub(super) fn superseded_by(u: &Unit, g: u32) -> Option<u32> {
 /// The group's code is invalidated (`why`: what rejected it): it never runs again (invalid.rs), its
 /// O3 code and unverified-mode twins included; a thread still in it parks at its next instruction.
 /// A group that superseded closures, under a later group's layout patch, is not rolled back: the
-/// answer is a restart (RollbackRestart). Rolling back newest first never meets that.
+/// answer is a restart (RollbackRestart). Rolling back newest first never meets that. So is the answer
+/// for a group with code of a coroutine whose saved state has no name (UNNAMED_STATE).
 pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<String>, RollbackRestart> {
     crate::owner::call(crate::owner::Class::Program, || {
         let u = &mut *up;
@@ -108,6 +128,17 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
                 );
                 return Err(RollbackRestart { undo, why });
             }
+        }
+        // what code of the group suspended goes on in the restored text's, whose state is compared
+        // with it: one without a name matches none
+        let unnamed = {
+            let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+            let ours = |s: u32| u.fns[s as usize].patch_gen() == undo.group || undo.coros.contains(&s) || undo.consts_hit.iter().any(|d| readers.of_const(*d).contains(&s));
+            u.tcx.coro_slot_ty.keys().into_iter().find(|&s| u.unnamed_state_in_use(s) && std::iter::once(s).chain(u.plain_twin_of(s)).any(ours))
+        };
+        if let Some(s) = unnamed {
+            let why = format!("suspended `{}` values {}", u.fns[s as usize].name(), crate::lower::ANOTHER_STATE);
+            return Err(RollbackRestart { undo, why });
         }
         u.flush_cache_records();
         jit::bump_patch_epoch();
@@ -146,6 +177,18 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         let names = ids.iter().map(|id| u.fns[*id as usize].name().to_string()).collect();
         {
             let fw = jit::front_write();
+            {
+                // A poll function's kept lowering was made from the text rolled back (a twin's: its
+                // base's). Values it suspended may be alive: what the restored text makes of it has
+                // to save the same state (lower.rs finish), as over a pool's code.
+                let stale: crate::fxhash::HashSet<u32> = {
+                    let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+                    let hit = undo.consts_hit.iter().flat_map(|d| readers.of_const(*d));
+                    ids.iter().chain(hit).chain(&undo.coros).map(|&s| if let FnKey::Plain(b) = *u.fns[s as usize].key() { b } else { s }).collect()
+                };
+                u.coro_rir.retain_exclusive(|id, _| !stale.contains(id));
+                for &s in &stale { u.keep_coro_frame(s); }
+            }
             u.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let impls: Vec<DefId> = undo.added.iter().copied().filter(|d| u.prog.def(*d).kind == DefKind::Impl).collect();
             u.prog.unbind_defs(&undo.added);
@@ -175,13 +218,14 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
             u.consts.retain(|(d, _), _| !in_scope(prog, scope, *d));
             u.const_failed.retain(|(d, _)| !in_scope(prog, scope, *d));
         }
+        forget_initializers(u, &undo.consts_hit);
         for k in &undo.consts_hit {
             let ks: Vec<(DefId, Vec<TyId>)> = u.consts.keys().filter(|(d, _)| d == k).cloned().collect();
             for x in ks {
                 u.consts.remove(&x);
             }
         }
-        for ((d, args), v) in undo.consts { u.put_const(d, args, v); }
+        restore_consts(u, undo.consts);
         u.const_failed.retain(|(d, _)| !undo.consts_hit.contains(d));
         u.const_failed.extend(undo.const_failed);
         // RIR built from the rolled-back text (inlining sources) is dropped
@@ -199,14 +243,16 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         // code may still run (a version a layout patch invalidated never runs again: the slot
         // builds from the restored text at its next call)
         let u = &mut *up;
-        // A pre-existing cold slot may have joined an exemplar at any time since commit.
-        for p in u.aliased_by.keys().copied().collect::<Vec<_>>() {
-            u.detach_all_aliases_of(p);
-        }
+        // A pre-existing cold slot may have joined an exemplar at any time since commit. The
+        // program's own aliases of an exemplar the group left alone stay.
+        let back: crate::fxhash::HashSet<u32> = ids.iter().copied().collect();
+        let joined: Vec<u32> = u.aliased_by.iter().flat_map(|(&p, v)| v.iter().map(move |&l| (l, p)))
+            .filter(|&(l, p)| back.contains(&p) || !u.is_boot_alias(l, p)).map(|x| x.0).collect();
+        for l in joined { u.detach_alias(l); }
         for &(l, p) in &undo.detached_aliases {
             let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
             if lf.alias_of().is_none() && !lf.is_compiled() && pf.is_compiled() && pf.alias_of().is_none() && pf.meta().build_err.is_none() && pf.code_len > 0 && u.forward_of(p).is_none() && pf.patch_gen() < undo.group && crate::stale::lookup(pf.code).is_none() {
-                u.attach_alias(l, p);
+                u.restore_alias(l, p);
             }
         }
         // (the versions before the patch's: the boot text again, for a first edit)

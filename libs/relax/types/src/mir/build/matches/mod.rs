@@ -11,7 +11,7 @@
 //!   (`static_pattern_match`) or pinned bindings (unstable); `Place` is `Clone`, not `Copy`.
 //! - `OpaqueCast` projections are not added (see `match_pair.rs`).
 use crate::mir::build::scope::DropKind;
-use crate::mir::build::thir::{Arm, ArmId, ExprId, ExprKind, LocalVarId, LogicalOp, Pat, PatKind};
+use crate::mir::build::thir::{Arm, ArmId, ExprId, ExprKind, LocalVarId, LogicalOp, OptPatId, PatId, PatKind};
 use crate::mir::build::{BlockAnd, BlockAndExtension, BuildResult, Builder, GuardFrame, GuardFrameLocal, LocalsForNode, PlaceBuilder, UnsupportedReason};
 use crate::mir::build::builder::ForGuard::{self, OutsideGuard, RefWithinGuard};
 use crate::mir::{
@@ -48,13 +48,13 @@ mod util;
 mod tests;
 
 /// `PatKind::Constant` of `bool` type as a Rust bool.
-pub(super) fn pattern_bool(value: &crate::consts::Value) -> Option<bool> {
-    crate::mir::build::pattern::range::leaf_bits(&value.valtree).map(|bits| bits != 0)
+pub(super) fn pattern_bool(value: &crate::consts::Value, tys: &crate::types::Types) -> Option<bool> {
+    crate::mir::build::pattern::range::leaf_bits(value.valtree, tys).map(|bits| bits != 0)
 }
 
 /// The bits of a scalar pattern constant.
-pub(super) fn pattern_bits(value: &crate::consts::Value) -> Option<u128> {
-    crate::mir::build::pattern::range::leaf_bits(&value.valtree)
+pub(super) fn pattern_bits(value: &crate::consts::Value, tys: &crate::types::Types) -> Option<u128> {
+    crate::mir::build::pattern::range::leaf_bits(value.valtree, tys)
 }
 
 /// Arguments to [`Builder::then_else_break_inner`] that are usually forwarded to recursive invocations.
@@ -163,7 +163,7 @@ impl<'a> Builder<'a> {
             ExprKind::Let { expr, pat } => self.lower_let_expr(
                 block,
                 *expr,
-                pat,
+                *pat,
                 Some(args.variable_source_info.scope),
                 args.variable_source_info.span,
                 args.declare_let_bindings,
@@ -189,7 +189,7 @@ impl<'a> Builder<'a> {
 
                 let then_block = self.cfg.start_new_block();
                 let else_block = self.cfg.start_new_block();
-                let term = TerminatorKind::if_(operand, then_block, else_block);
+                let term = TerminatorKind::if_(&mut self.cfg.arena, operand, then_block, else_block);
 
                 let source_info = self.source_info(expr_span);
                 self.cfg.terminate(block, source_info, term);
@@ -332,7 +332,7 @@ impl<'a> Builder<'a> {
             .map(|&arm| {
                 let arm = &thir.thir[arm];
                 let has_match_guard = if arm.guard.is_some() { HasMatchGuard::Yes } else { HasMatchGuard::No };
-                (&*arm.pattern, has_match_guard)
+                (arm.pattern, has_match_guard)
             })
             .collect();
         let built_tree = self.lower_match_tree(block, scrutinee_span, &scrutinee_place, match_start_span, patterns, false)?;
@@ -406,7 +406,7 @@ impl<'a> Builder<'a> {
                         // ```
                         let scrutinee_place = scrutinee_place_builder.try_to_place(this);
                         let opt_scrutinee_place = scrutinee_place.as_ref().map(|place| (Some(place), scrutinee_span));
-                        let scope = this.declare_bindings(None, arm.span, &arm.pattern, arm.guard, opt_scrutinee_place)?;
+                        let scope = this.declare_bindings(None, arm.span, arm.pattern, arm.guard, opt_scrutinee_place)?;
 
                         let arm_block = this.bind_pattern(outer_source_info, branch, &fake_borrow_temps, scrutinee_span, Some((arm, match_scope)))?;
 
@@ -491,11 +491,13 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub fn expr_into_pattern(&mut self, mut block: BasicBlock, irrefutable_pat: &Pat, initializer_id: ExprId) -> BuildResult<BlockAnd<()>> {
+    pub fn expr_into_pattern(&mut self, mut block: BasicBlock, pat_id: PatId, initializer_id: ExprId) -> BuildResult<BlockAnd<()>> {
+        let thir = self.thir;
+        let irrefutable_pat = &thir.thir[pat_id];
         match &irrefutable_pat.kind {
             // Optimize `let x = ...` and `let x: T = ...` to write directly into `x`, and then
             // require that `T == typeof(x)` if present.
-            PatKind::Binding { mode: BindingMode(ByRef::No, _), var, subpattern: None, .. } => {
+            PatKind::Binding { mode: BindingMode(ByRef::No, _), var, subpattern: OptPatId::NONE, .. } => {
                 let place = self.storage_live_binding(block, *var, irrefutable_pat.span, false, OutsideGuard, ScheduleDrops::Yes)?;
                 block = self.expr_into_dest(place.clone(), block, initializer_id)?.into_block();
 
@@ -503,7 +505,7 @@ impl<'a> Builder<'a> {
                 let source_info = self.source_info(irrefutable_pat.span);
                 self.cfg.push_fake_read(block, source_info, FakeReadCause::ForLet(None), place.clone());
 
-                let ascriptions: &[_] = match irrefutable_pat.extra.as_deref() {
+                let ascriptions: &[_] = match thir.thir.pat_extra(pat_id) {
                     Some(extra) => extra.ascriptions.as_slice(),
                     None => &[],
                 };
@@ -512,11 +514,12 @@ impl<'a> Builder<'a> {
                     let ty_source_info = self.source_info(annotation.span);
 
                     let base = self.push_user_type_annotation(annotation.clone());
+                    let projection = self.cfg.arena.alloc(UserTypeProjection { base, projection: Vec::new() });
                     let stmt = Statement {
                         source_info: ty_source_info,
                         kind: StatementKind::AscribeUserType(
                             place.clone(),
-                            UserTypeProjection { base, projection: Vec::new() },
+                            projection,
                             // We always use invariant as the variance here. This is because the
                             // variance field from the ascription refers to the variance to use when
                             // applying the type to the value being matched, but this ascription
@@ -540,10 +543,9 @@ impl<'a> Builder<'a> {
             }
 
             _ => {
-                let thir = self.thir;
                 let initializer = &thir.thir[initializer_id];
                 let place_builder = unpack!(block = self.lower_scrutinee(block, initializer_id, initializer.span));
-                self.place_into_pattern(block, irrefutable_pat, place_builder, true)
+                self.place_into_pattern(block, pat_id, place_builder, true)
             }
         }
     }
@@ -551,13 +553,14 @@ impl<'a> Builder<'a> {
     pub fn place_into_pattern(
         &mut self,
         block: BasicBlock,
-        irrefutable_pat: &Pat,
+        irrefutable_pat: PatId,
         initializer: PlaceBuilder,
         set_match_place: bool,
     ) -> BuildResult<BlockAnd<()>> {
+        let pat_span = self.thir.thir[irrefutable_pat].span;
         let built_tree =
-            self.lower_match_tree(block, irrefutable_pat.span, &initializer, irrefutable_pat.span, vec![(irrefutable_pat, HasMatchGuard::No)], false)?;
-        let [branch]: [MatchTreeBranch; 1] = built_tree.branches.try_into().map_err(|_| self.error(irrefutable_pat.span, UnsupportedReason::UnresolvedFact("one branch for one pattern")))?;
+            self.lower_match_tree(block, pat_span, &initializer, pat_span, vec![(irrefutable_pat, HasMatchGuard::No)], false)?;
+        let [branch]: [MatchTreeBranch; 1] = built_tree.branches.try_into().map_err(|_| self.error(pat_span, UnsupportedReason::UnresolvedFact("one branch for one pattern")))?;
 
         // For matches and function arguments, the place that is being matched can be set when
         // creating the variables. But the place for let PATTERN = ... might not even exist until we
@@ -595,8 +598,8 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let outer = self.source_info(irrefutable_pat.span);
-        let block = self.bind_pattern(outer, branch, &[], irrefutable_pat.span, None)?;
+        let outer = self.source_info(pat_span);
+        let block = self.bind_pattern(outer, branch, &[], pat_span, None)?;
         Ok(block.unit())
     }
 
@@ -607,11 +610,12 @@ impl<'a> Builder<'a> {
         &mut self,
         visibility_scope: Option<SourceScope>,
         scope_span: Span,
-        pattern: &Pat,
+        pattern: PatId,
         guard: Option<ExprId>,
         opt_match_place: Option<(Option<&Place>, Span)>,
     ) -> BuildResult<Option<SourceScope>> {
         let mut visibility_scope = visibility_scope;
+        let pat_span = self.thir.thir[pattern].span;
         self.visit_primary_bindings_special(pattern, &ProjectedUserTypesNode::None, &mut |this, name, mode, var, span, ty, user_tys| {
             let saved_scope = this.source_scope;
             let vis_scope = *visibility_scope.get_or_insert_with(|| this.new_source_scope(scope_span, None));
@@ -628,7 +632,7 @@ impl<'a> Builder<'a> {
                 user_tys,
                 ArmHasGuard(guard.is_some()),
                 opt_match_place.map(|(x, y)| (x.cloned(), y)),
-                pattern.span,
+                pat_span,
             );
             this.source_scope = saved_scope;
             Ok(())
@@ -646,7 +650,7 @@ impl<'a> Builder<'a> {
         match &thir.thir[guard_expr].kind {
             ExprKind::Let { expr: _, pat: guard_pat } => {
                 // FIXME: pass a proper `opt_match_place`
-                self.declare_bindings(visibility_scope, scope_span, guard_pat, None, None)?;
+                self.declare_bindings(visibility_scope, scope_span, *guard_pat, None, None)?;
             }
             ExprKind::Scope { value, .. } => {
                 self.declare_guard_bindings(*value, scope_span, visibility_scope)?;
@@ -709,9 +713,9 @@ impl<'a> Builder<'a> {
     ///
     /// This variant provides only the limited subset of binding data needed by its callers, and
     /// should be a "pure" visit without side-effects.
-    pub fn visit_primary_bindings(&mut self, pattern: &Pat, f: &mut impl FnMut(&mut Self, LocalVarId, Span) -> BuildResult<()>) -> BuildResult<()> {
+    pub fn visit_primary_bindings(&mut self, pattern: PatId, f: &mut impl FnMut(&mut Self, LocalVarId, Span) -> BuildResult<()>) -> BuildResult<()> {
         let mut result = Ok(());
-        pattern.walk_always(|pat| {
+        self.thir.thir.walk_pat_always(pattern, |_, pat| {
             if result.is_ok() {
                 if let PatKind::Binding { var, is_primary: true, .. } = pat.kind {
                     result = f(self, var, pat.span);
@@ -735,16 +739,18 @@ impl<'a> Builder<'a> {
     /// with any bindings.
     fn visit_primary_bindings_special(
         &mut self,
-        pattern: &Pat,
+        pattern_id: PatId,
         user_tys: &ProjectedUserTypesNode<'_>,
         f: &mut impl FnMut(&mut Self, Sym, BindingMode, LocalVarId, Span, TyId, &ProjectedUserTypesNode<'_>) -> BuildResult<()>,
     ) -> BuildResult<()> {
+        let thir = &self.thir.thir;
+        let pattern = &thir[pattern_id];
         // Ascriptions correspond to user-written types like `let A::<'a>(_): A<'static> = ...;`.
         //
         // Caution: Pushing user types here is load-bearing even for patterns containing no
         // bindings, to ensure that the type ends up represented in MIR _somewhere_.
         let pushed;
-        let user_tys = match pattern.extra.as_deref() {
+        let user_tys = match thir.pat_extra(pattern_id) {
             Some(extra) if !extra.ascriptions.is_empty() => {
                 let base_user_tys = extra
                     .ascriptions
@@ -761,12 +767,12 @@ impl<'a> Builder<'a> {
             _ => user_tys,
         };
 
-        match &pattern.kind {
+        match pattern.kind {
             PatKind::Binding { name, mode, var, ty, subpattern, is_primary, .. } => {
-                if *is_primary {
-                    f(self, *name, *mode, *var, pattern.span, *ty, user_tys)?;
+                if is_primary {
+                    f(self, name, mode, var, pattern.span, ty, user_tys)?;
                 }
-                if let Some(subpattern) = subpattern.as_ref() {
+                if let Some(subpattern) = subpattern.get() {
                     self.visit_primary_bindings_special(subpattern, user_tys, f)?;
                 }
             }
@@ -774,13 +780,13 @@ impl<'a> Builder<'a> {
             PatKind::Array { prefix, slice, suffix } | PatKind::Slice { prefix, slice, suffix } => {
                 let from = prefix.len() as u64;
                 let to = suffix.len() as u64;
-                for subpattern in prefix.iter() {
+                for &subpattern in thir.list(prefix) {
                     self.visit_primary_bindings_special(subpattern, &user_tys.index(), f)?;
                 }
-                if let Some(subpattern) = slice {
+                if let Some(subpattern) = slice.get() {
                     self.visit_primary_bindings_special(subpattern, &user_tys.subslice(from, to), f)?;
                 }
-                for subpattern in suffix.iter() {
+                for &subpattern in thir.list(suffix) {
                     self.visit_primary_bindings_special(subpattern, &user_tys.index(), f)?;
                 }
             }
@@ -800,24 +806,24 @@ impl<'a> Builder<'a> {
             }
 
             PatKind::Leaf { subpatterns } => {
-                for subpattern in subpatterns {
+                for subpattern in thir.list(subpatterns) {
                     let subpattern_user_tys = user_tys.leaf(subpattern.field);
-                    self.visit_primary_bindings_special(&subpattern.pattern, &subpattern_user_tys, f)?;
+                    self.visit_primary_bindings_special(subpattern.pattern, &subpattern_user_tys, f)?;
                 }
             }
 
             PatKind::Variant { adt_def, args: _, variant_index, subpatterns } => {
-                let name = self.root.cx.tcx.adts.get(adt_def).and_then(|a| a.variants.get(variant_index.0 as usize)).map(|v| v.name);
-                for subpattern in subpatterns {
-                    let subpattern_user_tys = user_tys.variant(*adt_def, name, *variant_index, subpattern.field);
-                    self.visit_primary_bindings_special(&subpattern.pattern, &subpattern_user_tys, f)?;
+                let name = self.root.cx.tcx.adts.get(&adt_def).and_then(|a| a.variants.get(variant_index.0 as usize)).map(|v| v.name);
+                for subpattern in thir.list(subpatterns) {
+                    let subpattern_user_tys = user_tys.variant(adt_def, name, variant_index, subpattern.field);
+                    self.visit_primary_bindings_special(subpattern.pattern, &subpattern_user_tys, f)?;
                 }
             }
             PatKind::Or { pats } => {
                 // In cases where we recover from errors the primary bindings may not all be in the
                 // leftmost subpattern. For example in `let (x | y) = ...`, the primary binding of
                 // `y` occurs in the right subpattern
-                for subpattern in pats.iter() {
+                for &subpattern in thir.list(pats) {
                     self.visit_primary_bindings_special(subpattern, user_tys, f)?;
                 }
             }
@@ -879,10 +885,11 @@ struct FlatPat {
 impl FlatPat {
     /// Creates a `FlatPat` containing a simplified [`MatchPairTree`] list/forest for the given
     /// pattern.
-    fn new(place: PlaceBuilder, pattern: &Pat, cx: &mut Builder<'_>) -> BuildResult<Self> {
+    fn new(place: PlaceBuilder, pattern: PatId, cx: &mut Builder<'_>) -> BuildResult<Self> {
         // Recursively build a tree of match pairs for the given pattern.
         let mut match_pairs = vec![];
-        let mut extra_data = PatternExtraData { span: pattern.span, bindings: Vec::new(), ascriptions: Vec::new(), is_never: pattern.is_never_pattern() };
+        let thir = &cx.thir.thir;
+        let mut extra_data = PatternExtraData { span: thir[pattern].span, bindings: Vec::new(), ascriptions: Vec::new(), is_never: thir.is_never_pattern(pattern) };
         MatchPairTree::for_pattern(place, pattern, cx, &mut match_pairs, &mut extra_data)?;
 
         Ok(Self { match_pairs, extra_data })
@@ -971,7 +978,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn new(place: PlaceBuilder, pattern: &Pat, has_guard: HasMatchGuard, cx: &mut Builder<'_>) -> BuildResult<Self> {
+    fn new(place: PlaceBuilder, pattern: PatId, has_guard: HasMatchGuard, cx: &mut Builder<'_>) -> BuildResult<Self> {
         // Use `FlatPat` to build simplified match pairs, then immediately incorporate them into a
         // new candidate.
         Ok(Self::from_flat_pat(FlatPat::new(place, pattern, cx)?, matches!(has_guard, HasMatchGuard::Yes)))
@@ -1378,7 +1385,7 @@ impl Builder<'_> {
         scrutinee_span: Span,
         scrutinee_place_builder: &PlaceBuilder,
         match_start_span: Span,
-        patterns: Vec<(&Pat, HasMatchGuard)>,
+        patterns: Vec<(PatId, HasMatchGuard)>,
         refutable: bool,
     ) -> BuildResult<BuiltMatchTree> {
         // Assemble the initial list of candidates. These top-level candidates are 1:1 with the
@@ -2049,17 +2056,17 @@ impl Builder<'_> {
         &mut self,
         mut block: BasicBlock,
         expr_id: ExprId,
-        pat: &Pat,
+        pat: PatId,
         source_scope: Option<SourceScope>,
         scope_span: Span,
         declare_let_bindings: DeclareLetBindings,
     ) -> BuildResult<BlockAnd<()>> {
         let thir = self.thir;
-        let expr_span = thir.thir[expr_id].span;
+        let (expr_span, pat_span) = (thir.thir[expr_id].span, thir.thir[pat].span);
         let scrutinee = unpack!(block = self.lower_scrutinee(block, expr_id, expr_span));
-        let built_tree = self.lower_match_tree(block, expr_span, &scrutinee, pat.span, vec![(pat, HasMatchGuard::No)], true)?;
+        let built_tree = self.lower_match_tree(block, expr_span, &scrutinee, pat_span, vec![(pat, HasMatchGuard::No)], true)?;
         let otherwise_block = built_tree.otherwise_block;
-        let [branch]: [MatchTreeBranch; 1] = built_tree.branches.try_into().map_err(|_| self.error(pat.span, UnsupportedReason::UnresolvedFact("one branch for one pattern")))?;
+        let [branch]: [MatchTreeBranch; 1] = built_tree.branches.try_into().map_err(|_| self.error(pat_span, UnsupportedReason::UnresolvedFact("one branch for one pattern")))?;
 
         let si = self.source_info(expr_span);
         self.break_for_else(otherwise_block, si)?;
@@ -2068,7 +2075,7 @@ impl Builder<'_> {
             DeclareLetBindings::Yes => {
                 let expr_place = scrutinee.try_to_place(self);
                 let opt_expr_place = expr_place.as_ref().map(|place| (Some(place), expr_span));
-                let scope_span = Span { file: pat.span.file, lo: pat.span.lo.min(scope_span.lo), hi: pat.span.hi.max(scope_span.hi) };
+                let scope_span = Span { file: pat_span.file, lo: pat_span.lo.min(scope_span.lo), hi: pat_span.hi.max(scope_span.hi) };
                 self.declare_bindings(source_scope, scope_span, pat, None, opt_expr_place)?;
             }
             DeclareLetBindings::No => {} // Caller is responsible for bindings.
@@ -2077,7 +2084,7 @@ impl Builder<'_> {
             }
         }
 
-        let outer = self.source_info(pat.span);
+        let outer = self.source_info(pat_span);
         let success = self.bind_pattern(outer, branch, &[], expr_span, None)?;
 
         Ok(success.unit())
@@ -2213,11 +2220,12 @@ impl Builder<'_> {
             let source_info = self.source_info(ascription.annotation.span);
 
             let base = self.push_user_type_annotation(ascription.annotation);
+            let projection = self.cfg.arena.alloc(UserTypeProjection { base, projection: Vec::new() });
             self.cfg.push(
                 block,
                 Statement {
                     source_info,
-                    kind: StatementKind::AscribeUserType(ascription.source, UserTypeProjection { base, projection: Vec::new() }, ascription.variance),
+                    kind: StatementKind::AscribeUserType(ascription.source, projection, ascription.variance),
                 },
             );
         }

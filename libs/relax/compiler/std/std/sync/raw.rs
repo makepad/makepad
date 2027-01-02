@@ -96,10 +96,12 @@ impl RawMutex {
         RawMutex { futex: AtomicU32::new(UNLOCKED) }
     }
 
+    #[inline(always)]
     pub fn try_lock(&self) -> bool {
         self.futex.compare_exchange(UNLOCKED, holder_tag(), Acquire, Relaxed).is_ok()
     }
 
+    #[inline(always)]
     pub fn lock(&self) {
         let me = holder_tag();
         if self.futex.compare_exchange(UNLOCKED, me, Acquire, Relaxed).is_err() {
@@ -154,10 +156,18 @@ impl RawMutex {
     }
 
     /// # Safety: the calling thread holds the lock.
+    #[inline(always)]
     pub unsafe fn unlock(&self) {
         if self.futex.swap(UNLOCKED, Release) & CONTENDED != 0 {
-            futex_wake(&self.futex);
+            self.wake();
         }
+    }
+
+    // Contention depends on thread timing, so the next run can meet it.
+    #[cold]
+    #[relax(keep_reachable)]
+    fn wake(&self) {
+        futex_wake(&self.futex);
     }
 }
 
@@ -244,6 +254,7 @@ impl RawRwLock {
         }
     }
 
+    #[inline(always)]
     pub fn read(&self) {
         let state = self.state.load(Relaxed);
         if !is_read_lockable(state) || self.state.compare_exchange_weak(state, state + READ_LOCKED, Acquire, Relaxed).is_err() {
@@ -252,6 +263,7 @@ impl RawRwLock {
     }
 
     /// # Safety: read-locked by this thread.
+    #[inline(always)]
     pub unsafe fn read_unlock(&self) {
         let state = self.state.fetch_sub(READ_LOCKED, Release) - READ_LOCKED;
         if is_unlocked(state) && has_writers_waiting(state) {
@@ -303,6 +315,7 @@ impl RawRwLock {
         }
     }
 
+    #[inline(always)]
     pub fn write(&self) {
         if self.state.compare_exchange_weak(0, WRITE_LOCKED, Acquire, Relaxed).is_err() {
             self.write_contended();
@@ -310,6 +323,7 @@ impl RawRwLock {
     }
 
     /// # Safety: write-locked by this thread.
+    #[inline(always)]
     pub unsafe fn write_unlock(&self) {
         let state = self.state.fetch_sub(WRITE_LOCKED, Release) - WRITE_LOCKED;
         if has_writers_waiting(state) || has_readers_waiting(state) {

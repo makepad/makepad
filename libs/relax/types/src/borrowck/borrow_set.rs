@@ -48,7 +48,7 @@ impl LocalsStateAtExit {
         let mut visitor = HasStorageDead(BitSet::new_empty(body.local_decls.len()));
         // Relax's visit_body also descends into promoted bodies, which have separate locals.
         for (i, block) in body.basic_blocks.iter().enumerate() {
-            visitor.visit_basic_block_data(&body.projs, BasicBlock(i as u32), block);
+            visitor.visit_basic_block_data(&body.arena, BasicBlock(i as u32), block);
         }
         for moved in &move_data.moves {
             visitor.0.insert(move_data.base_local(moved.path).0 as usize);
@@ -104,7 +104,7 @@ impl BorrowSet {
         let mut visited = BitSet::new_empty(body.basic_blocks.len());
         while let Some(block) = visitor.worklist.pop() {
             if visited.insert(block.0 as usize) {
-                visitor.visit_basic_block_data(&body.projs, block, &body.basic_blocks[block.0 as usize]);
+                visitor.visit_basic_block_data(&body.arena, block, &body.basic_blocks[block.0 as usize]);
             }
         }
         let GatherBorrows { mut set, mut activations, .. } = visitor;
@@ -187,8 +187,8 @@ struct GatherBorrows<'a> {
 }
 const NO_LOAN: u32 = u32::MAX;
 impl Visitor for GatherBorrows<'_> {
-    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, location: Location) {
-        if let StatementKind::Assign(assigned_place, Rvalue::Ref(region, kind, borrowed_place)) = &statement.kind {
+    fn visit_statement(&mut self, arena: &MirArena, statement: &Statement, location: Location) {
+        if let Some((assigned_place, Rvalue::Ref(region, kind, borrowed_place))) = statement.kind.as_assign(arena) {
             if ignore_borrow(borrowed_place, self.tcx, self.body, &self.set.locals_state_at_exit) {
                 return;
             }
@@ -211,7 +211,7 @@ impl Visitor for GatherBorrows<'_> {
                 *slot = u32::try_from(idx).expect("loan count exceeds u32");
             }
         }
-        self.super_statement(projs, statement, location);
+        self.super_statement(arena, statement, location);
     }
     fn visit_local(&mut self, temp: &Local, context: PlaceContext, location: Location) {
         if !context.is_use() {
@@ -233,9 +233,9 @@ impl Visitor for GatherBorrows<'_> {
     fn visit_target(&mut self, target: &BasicBlock, _: bool, _: Location) {
         self.worklist.push(*target);
     }
-    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, location: Location) {
+    fn visit_terminator(&mut self, arena: &MirArena, term: &Terminator, location: Location) {
         assert!(!matches!(term.kind, TerminatorKind::InlineAsm(_)), "M0 has no inline-asm operands");
-        self.super_terminator(projs, term, location);
+        self.super_terminator(arena, term, location);
     }
 }
 
@@ -264,7 +264,7 @@ mod tests {
             block(vec![take(5, 10, BorrowKind::Shared, local(1))], TerminatorKind::Return),
             block(vec![take(6, 9, two_phase, local(2))], call(zst(fx.fn_ty("take")), vec![mv(3), mv(6)], local(0), 1)),
         ]);
-        b.projs = projs;
+        b.arena.projs = projs;
         let moves = MoveData::gather_moves(&mut b, &fx.prog, &fx.tcx, fx.env, &|_| true);
         let set = BorrowSet::build(&fx.tcx, &b, true, &moves);
         let at = |block, statement_index| Location { block: BasicBlock(block), statement_index };

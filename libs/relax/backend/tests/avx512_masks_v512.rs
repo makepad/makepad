@@ -25,17 +25,16 @@ fn every_x64() -> CpuFeatures {
 fn func(name: &str, float: bool, body: impl FnOnce(&mut Func, VReg, VReg) -> (Vec<Inst>, VReg)) -> Func {
     let mut f = Func::new(name.into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
+    f.set_params([p]);
     f.block();
     let (cls, mem) = if float { (Cls::F64, Mem::F64) } else { (Cls::I, Mem::Int(8, false)) };
     let [a, b] = [f.vreg(cls), f.vreg(cls)];
     let (ops, r) = body(&mut f, a, b);
     let mut insts = vec![Inst::Load(mem, a, p, 0), Inst::Load(mem, b, p, 8)];
     insts.extend(ops);
-    insts.push(Inst::Store(if f.vregs[r.0 as usize] == Cls::I { Mem::Int(8, false) } else { Mem::F64 }, p, 16, r));
-    f.blocks[0].pos = vec![1; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    insts.push(Inst::Store(if f.cls(r) == Cls::I { Mem::Int(8, false) } else { Mem::F64 }, p, 16, r));
+    f.blocks.at_mut(0).set_insts(insts, 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -88,13 +87,12 @@ fn corpus() -> Vec<(Func, CpuFeatures)> {
 fn added(name: &str, cls: Cls, op: VX) -> Func {
     let mut f = Func::new(name.into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
+    f.set_params([p]);
     f.block();
     let [x, y] = [f.vreg(cls), f.vreg(cls)];
     let bytes = relax_backend::passes::vec_bytes(&f.vregs, x) as i32;
-    f.blocks[0].insts = vec![Inst::VLoad(x, p, 0), Inst::VX(op, y, x, x), Inst::VStore(p, bytes, y)];
-    f.blocks[0].pos = vec![1; 3];
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(vec![Inst::VLoad(x, p, 0), Inst::VX(op, y, x, x), Inst::VStore(p, bytes, y)], 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -104,15 +102,14 @@ fn added(name: &str, cls: Cls, op: VX) -> Func {
 fn masked(name: &str, cls: Cls, w: VW) -> Func {
     let mut f = Func::new(name.into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
+    f.set_params([p]);
     f.block();
     let m = f.vreg(Cls::I);
     let [x, y] = [f.vreg(cls), f.vreg(cls)];
     let out = if cls == Cls::V512 { 96 } else { 64 };
-    f.blocks[0].insts = vec![Inst::Load(Mem::Int(8, false), m, p, 0), Inst::VMaskLoad(x, p, 32, w, m), Inst::VX(VX::Add(w), y, x, x),
-        Inst::VMaskStore(p, out, y, w, m)];
-    f.blocks[0].pos = vec![1; 4];
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(vec![Inst::Load(Mem::Int(8, false), m, p, 0), Inst::VMaskLoad(x, p, 32, w, m), Inst::VX(VX::Add(w), y, x, x),
+        Inst::VMaskStore(p, out, y, w, m)], 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -141,23 +138,23 @@ fn x64_bodies_record_the_extensions_they_use() {
     options.cpu = every_x64();
     for (f, need) in corpus() {
         let c = relax_backend::x64::compile(&options, &f, &relax_backend::x64::Env::standalone(true)).unwrap();
-        let isa = c.emitted_isa().unwrap_or_else(|| panic!("{}: the x64 back end records its extensions", f.name));
-        assert!(covers(&isa, &need), "{}: {isa:?} lacks {need:?}", f.name);
-        assert!(relax_backend::x64::isa_excess(&options.cpu, &isa).is_empty(), "{}: {isa:?}", f.name);
-        if need == CpuFeatures::default() && matches!(&*f.name, "scalar" | "shift") {
-            assert_eq!(isa, CpuFeatures::default(), "{}", f.name);
+        let isa = c.emitted_isa().unwrap_or_else(|| panic!("{}: the x64 back end records its extensions", f.name()));
+        assert!(covers(&isa, &need), "{}: {isa:?} lacks {need:?}", f.name());
+        assert!(relax_backend::x64::isa_excess(&options.cpu, &isa).is_empty(), "{}: {isa:?}", f.name());
+        if need == CpuFeatures::default() && matches!(f.name(), "scalar" | "shift") {
+            assert_eq!(isa, CpuFeatures::default(), "{}", f.name());
         }
         for (at, need) in needs(&c.code[..c.text_len as usize]) {
-            assert!(covers(&isa, &need), "{}: the instruction at {at:#x} needs {need:?}, the body records {isa:?}", f.name);
+            assert!(covers(&isa, &need), "{}: the instruction at {at:#x} needs {need:?}, the body records {isa:?}", f.name());
         }
     }
     // the same code for a CPU with none: nothing beyond the baseline (the 256-bit add as halves).
     // (A fused multiply-add is one instruction on any CPU: its producers check that it fuses.)
     options.cpu = CpuFeatures::default();
-    for (f, _) in corpus().into_iter().filter(|(f, _)| &*f.name != "fma") {
+    for (f, _) in corpus().into_iter().filter(|(f, _)| f.name() != "fma") {
         let c = relax_backend::x64::compile(&options, &f, &relax_backend::x64::Env::standalone(true)).unwrap();
-        assert_eq!(c.emitted_isa(), Some(CpuFeatures::default()), "{}", f.name);
-        assert!(needs(&c.code[..c.text_len as usize]).is_empty(), "{}", f.name);
+        assert_eq!(c.emitted_isa(), Some(CpuFeatures::default()), "{}", f.name());
+        assert!(needs(&c.code[..c.text_len as usize]).is_empty(), "{}", f.name());
     }
 }
 
@@ -225,7 +222,7 @@ fn v512_byte_lanes_need_avx512bw() {
     options.cpu = avx2;
     for f in [added("v512_b", Cls::V512, VX::Add(VW::B)), added("v512_s", Cls::V512, VX::Add(VW::S))] {
         let halves = x64_isa(&options, &f);
-        assert!(relax_backend::x64::isa_excess(&avx2, &halves).is_empty(), "{}: {halves:?}", f.name);
+        assert!(relax_backend::x64::isa_excess(&avx2, &halves).is_empty(), "{}: {halves:?}", f.name());
     }
 }
 
@@ -239,19 +236,18 @@ fn v512_values_spill_whole_across_a_call() {
     const N: usize = 40;
     let mut f = Func::new("v512_spills".into(), 0);
     let [src, dst, fp, k, r] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![src, dst, fp];
+    f.set_params([src, dst, fp]);
     f.block();
     let xs: Vec<VReg> = (0..N).map(|_| f.vreg(Cls::V512)).collect();
     let ys: Vec<VReg> = (0..N).map(|_| f.vreg(Cls::V512)).collect();
     let mut insts: Vec<Inst> = xs.iter().enumerate().map(|(j, &x)| Inst::VLoad(x, src, 64 * j as i32)).collect();
     insts.extend((0..N).map(|j| Inst::VX(VX::FAdd(VW::S, NanBits::Host), ys[j], xs[j], xs[(j + 1) % N])));
     insts.push(Inst::Iconst(k, 7));
-    insts.push(Inst::Call(Callee::Indirect(fp), vec![k], vec![r]));
+    insts.push(f.ops.call(Callee::Indirect(fp), [k], [r]));
     insts.extend(ys.iter().enumerate().map(|(j, &y)| Inst::VStore(dst, 64 * j as i32, y)));
     insts.push(Inst::Store(Mem::Int(8, false), dst, 64 * N as i32, r));
-    f.blocks[0].pos = vec![1; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 1);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let mut options = relax_session::Options::default();
     options.cpu = every_x64();
@@ -304,27 +300,28 @@ fn v512_values_spill_whole_across_a_call() {
 fn masked_accesses_move_their_mask_once_a_block() {
     let mut f = Func::new("vmask_blocks".into(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
+    f.set_params([p]);
     let m = f.vreg(Cls::I);
     let [x, y, b, c] = [f.vreg(Cls::V256), f.vreg(Cls::V256), f.vreg(Cls::V256), f.vreg(Cls::V256)];
     let z = f.vreg(Cls::V128);
     for _ in 0..3 {
         f.block();
     }
-    f.blocks[0].insts = vec![
+    f.blocks.at_mut(0).set_insts(vec![
         Inst::Load(Mem::Int(8, false), m, p, 0),
         Inst::VMaskLoad(x, p, 32, VW::S, m),
         Inst::VX(VX::Add(VW::S), y, x, x),
         Inst::VMaskStore(p, 64, y, VW::S, m),
         Inst::VMaskLoad(z, p, 96, VW::D, m),
         Inst::VMaskStore(p, 112, z, VW::D, m),
-    ];
+    ], 0);
     f.blocks[0].term = Term::Branch(m, 1, 2);
-    f.blocks[1].insts = vec![Inst::VMaskLoad(b, p, 128, VW::B, m), Inst::VX(VX::Add(VW::B), c, b, b), Inst::VMaskStore(p, 160, c, VW::B, m)];
+    f.blocks.at_mut(1).set_insts(vec![Inst::VMaskLoad(b, p, 128, VW::B, m), Inst::VX(VX::Add(VW::B), c, b, b), Inst::VMaskStore(p, 160, c, VW::B, m)], 0);
     f.blocks[1].term = Term::Jump(2);
-    f.blocks[2].term = Term::Ret(vec![]);
-    for b in &mut f.blocks {
-        b.pos = vec![1; b.insts.len()];
+    f.blocks[2].term = Term::Ret0;
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.set_all_pos(vec![1; b.insts().len()]);
     }
     f.verify().unwrap();
     let mut options = relax_session::Options::default();
@@ -365,12 +362,11 @@ fn lowered_masks_match_the_evaluator() {
             // fn(dst, src, out, m): the selected lanes of src to dst, the loaded vector to out
             let mut f = Func::new("vmask".into(), 0);
             let [dst, src, out, m] = std::array::from_fn(|_| f.vreg(Cls::I));
-            f.params = vec![dst, src, out, m];
+            f.set_params([dst, src, out, m]);
             f.block();
             let x = f.vreg(cls);
-            f.blocks[0].insts = vec![Inst::VMaskLoad(x, src, 0, w, m), Inst::VMaskStore(dst, 0, x, w, m), Inst::VStore(out, 0, x)];
-            f.blocks[0].pos = vec![1; 3];
-            f.blocks[0].term = Term::Ret(vec![]);
+            f.blocks.at_mut(0).set_insts(vec![Inst::VMaskLoad(x, src, 0, w, m), Inst::VMaskStore(dst, 0, x, w, m), Inst::VStore(out, 0, x)], 1);
+            f.blocks[0].term = Term::Ret0;
             f.verify().unwrap();
             let mut g = f.clone();
             // (a 512-bit access as its 256-bit halves first: the high half's mask the next lanes')
@@ -378,7 +374,7 @@ fn lowered_masks_match_the_evaluator() {
             assert!(relax_backend::legal::lowers_vmask(&g, &none));
             relax_backend::legal::lower_vmask(&mut g, &none).unwrap();
             g.verify().unwrap();
-            assert!(!g.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::VMaskLoad(..) | Inst::VMaskStore(..))), "{}", g.dump());
+            assert!(!g.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::VMaskLoad(..) | Inst::VMaskStore(..))), "{}", g.dump());
             let input = |mask: u64, len: usize| EvalInput {
                 args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::Buf { buf: 2, off: 0 }, Arg::I(mask)],
                 bufs: vec![vec![0xa5; len], (0..len).map(|k| (k * 29 + 7) as u8).collect(), vec![0x5a; bytes]],
@@ -411,7 +407,7 @@ fn doubled(cls: Cls, w: VW, float: bool) -> Func {
     let lanes = bytes / i64::from(w.bits() / 8);
     let mut f = Func::new("doubled".into(), 0);
     let [dst, src, n] = std::array::from_fn(|_| f.vreg(Cls::I));
-    f.params = vec![dst, src, n];
+    f.set_params([dst, src, n]);
     let [more, all, m] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [x, y, u, v] = std::array::from_fn(|_| f.vreg(cls));
     for _ in 0..4 {
@@ -419,16 +415,17 @@ fn doubled(cls: Cls, w: VW, float: bool) -> Func {
     }
     let add = if float { VX::FAdd(w, NanBits::Host) } else { VX::Add(w) };
     f.blocks[0].term = Term::Jump(1);
-    f.blocks[1].insts = vec![Inst::ICmpI(Cond::Ge, false, more, n, lanes)];
+    f.blocks.at_mut(1).set_insts(vec![Inst::ICmpI(Cond::Ge, false, more, n, lanes)], 0);
     f.blocks[1].term = Term::Branch(more, 2, 3);
-    f.blocks[2].insts = vec![Inst::VLoad(x, src, 0), Inst::VX(add, y, x, x), Inst::VStore(dst, 0, y), Inst::IBinI(IOp::Add, U64, src, src, bytes),
-        Inst::IBinI(IOp::Add, U64, dst, dst, bytes), Inst::IBinI(IOp::Sub, U64, n, n, lanes)];
+    f.blocks.at_mut(2).set_insts(vec![Inst::VLoad(x, src, 0), Inst::VX(add, y, x, x), Inst::VStore(dst, 0, y), Inst::IBinI(IOp::Add, U64, src, src, bytes),
+        Inst::IBinI(IOp::Add, U64, dst, dst, bytes), Inst::IBinI(IOp::Sub, U64, n, n, lanes)], 0);
     f.blocks[2].term = Term::Jump(1);
-    f.blocks[3].insts = vec![Inst::Iconst(all, -1), Inst::IBin(IOp::Bzhi, U64, m, all, n), Inst::VMaskLoad(u, src, 0, w, m), Inst::VX(add, v, u, u),
-        Inst::VMaskStore(dst, 0, v, w, m)];
-    f.blocks[3].term = Term::Ret(vec![]);
-    for b in &mut f.blocks {
-        b.pos = vec![1; b.insts.len()];
+    f.blocks.at_mut(3).set_insts(vec![Inst::Iconst(all, -1), Inst::IBin(IOp::Bzhi, U64, m, all, n), Inst::VMaskLoad(u, src, 0, w, m), Inst::VX(add, v, u, u),
+        Inst::VMaskStore(dst, 0, v, w, m)], 0);
+    f.blocks[3].term = Term::Ret0;
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
+        b.set_all_pos(vec![1; b.insts().len()]);
     }
     f.verify().unwrap();
     f
@@ -555,9 +552,9 @@ fn arm64_scalar_bodies_record_no_extension() {
     let mut options = relax_session::Options::default();
     options.cpu.arm_lse = Some(true);
     options.cpu.arm_dotprod = Some(true);
-    for (f, _) in corpus().into_iter().filter(|(f, _)| matches!(&*f.name, "scalar" | "shift" | "float")) {
+    for (f, _) in corpus().into_iter().filter(|(f, _)| matches!(f.name(), "scalar" | "shift" | "float")) {
         let c = relax_backend::arm64::compile(&options, &f, &relax_backend::arm64::Env::standalone(true)).unwrap();
-        assert_eq!(c.emitted_isa(), Some(CpuFeatures::default()), "{}", f.name);
+        assert_eq!(c.emitted_isa(), Some(CpuFeatures::default()), "{}", f.name());
     }
 }
 

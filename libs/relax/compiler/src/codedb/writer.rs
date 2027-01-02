@@ -3,17 +3,18 @@
 //! recollects it instead of learning that it does not exist.
 #![forbid(unsafe_code)]
 
-use super::{terms::{self, Encoder, UNSETTLED}, schema::StagedCrate, AppRecipe, AssociatedItem, Binding, BodyPlace,
+use super::{base::{BaseCrate, StdBase}, terms::{self, Encoder, UNSETTLED}, schema::StagedCrate, AppRecipe, AssociatedItem, Binding, BodyPlace,
     CodeDbRoot, CodeDbStore, Coherence, CrateIdentity, CrateMeta, Definition, DefPath, Error, Expansion, FileInstance,
-    GenericHeader, HygieneMark, ImplHeader, MacroKind, MacroReplay, Module, Namespace, Origin, PathData, Polarity, Producer,
+    GenericHeader, HygieneMark, ImplHeader, InputsAhead, MacroKind, MacroReplay, Module, Namespace, Origin, PathData, Polarity, Producer,
     Publisher, Receiver, ReplayFailure, RootId, Segment, Signature, TermBytes, TraitRef, Transparency, Visibility};
 use crate::cache::pool_identity::{CrateLogicalId, DefPathId};
 use crate::cache::pool_runtime::crate_logical_ids;
 use crate::cache::pool_symbols::DefBytes;
 use crate::front::{file_manifest, FileRow};
 use crate::lexer::T;
-use relax_base::{dirs::Anchors, fxhash::HashMap, sha256::sha256};
+use relax_base::{dirs::Anchors, fxhash::{HashMap, HashSet}, sha256::sha256};
 use relax_front::codedb_front as front;
+use relax_front::def_collector::NodeId;
 use relax_front::parser::ParsedFile;
 use relax_front::program::{BindVis, DefId, DefKind, Program, NO_DEF};
 use relax_pool_wire::{Digest32, SourceFence};
@@ -21,8 +22,9 @@ use relax_types::tcx::{ty_key, Tcx};
 use relax_types::types::TyKind;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What became durable. The segments are in the recipe's crate order.
@@ -55,12 +57,39 @@ impl WriteSnapshot {
     }
 
     pub(crate) fn recipe(&self, prog: &Program, facts: &super::GraphFacts) -> Result<AppRecipe, Error> {
+        self.recipe_after(prog, facts, None)
+    }
+
+    fn recipe_after(&self, prog: &Program, facts: &super::GraphFacts, ahead: Option<&InputsAhead>) -> Result<AppRecipe, Error> {
         self.check_files(prog)?;
-        AppRecipe::of_program(prog, facts)
+        AppRecipe::after(prog, facts, ahead)
+    }
+
+    /// The recipe of a program that `settle_app_declarations` settled with this `base`. The
+    /// crates whose base does not match after all are settled here. Where one is given, the
+    /// write takes the matching bases and stores the others.
+    pub(crate) fn measure(&self, prog: &Program, tcx: &Tcx, facts: &super::GraphFacts, base: Option<StdBase>) -> Result<(AppRecipe, Option<StdBase>), Error> {
+        let start = Instant::now();
+        self.check_files(prog)?;
+        let Some(mut base) = base else { return Ok((self.recipe(prog, facts)?, None)) };
+        let reads = || super::LateLedger::of(prog, &super::LateLedger::node_reads()).reads;
+        let ahead = base.ahead.take().filter(|a| a.is_of(&self.files));
+        let recipe = || self.recipe_after(prog, facts, ahead.as_ref());
+        let mut gap = base.keep_out(self.bodies.iter().map(|&d| prog.def(d).krate));
+        let recipe = loop {
+            let mut recipe = if gap.is_empty() { recipe() }
+                else { made_beside(reads, || settle(prog, tcx, |k| gap.contains(&k)), &recipe) }?;
+            gap = base.adopt(prog, &mut recipe)?;
+            if gap.is_empty() { break recipe; }
+        };
+        if crate::preload::trace() {
+            eprintln!("boot-trace: codedb: {} of {} crates have a base, measure {:.1} ms", base.hits(), prog.crates.len(), start.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok((recipe, Some(base)))
     }
 
     fn write_generation(self, store: &dyn CodeDbStore, prog: &Program, tcx: &Tcx, recipe: AppRecipe) -> Result<CodeDbCommit, Error> {
-        self.encode(store, prog, tcx, &recipe, false, || true)?.publish(|| recipe.certify(prog))
+        self.encode(store, prog, tcx, &recipe, false, None, || true)?.publish(|| recipe.certify(prog))
     }
 }
 
@@ -74,7 +103,7 @@ pub fn write_embedded(cache: &std::path::Path, seal: relax_pool_wire::recipe::Ap
     settle_declarations(&u.prog, &u.tcx);
     let snapshot = WriteSnapshot::new(&u.prog);
     let recipe = snapshot.recipe(&u.prog, &super::GraphFacts { root, ..Default::default() })?;
-    snapshot.encode(&store, &u.prog, &u.tcx, &recipe, true, || true)?.publish(|| recipe.certify(&u.prog))
+    snapshot.encode(&store, &u.prog, &u.tcx, &recipe, true, None, || true)?.publish(|| recipe.certify(&u.prog))
 }
 
 /// Write each crate's segment and then the one root that selects them. The
@@ -94,6 +123,8 @@ pub(crate) struct EncodedGeneration<'a> {
     environments: Vec<Option<super::RecordedEnv>>,
     selections: Vec<u128>,
     rows: Vec<Result<StagedCrate, Error>>,
+    /// The bases these rows make, for the next write.
+    base: Option<(StdBase, Vec<BaseCrate>)>,
     start: Instant,
     extracted: Duration,
     staging: Duration,
@@ -102,16 +133,17 @@ pub(crate) struct EncodedGeneration<'a> {
 
 impl WriteSnapshot {
     pub(crate) fn encode<'s>(&self, store: &'s dyn CodeDbStore, prog: &Program, tcx: &Tcx, recipe: &'s AppRecipe,
-        embedded: bool, current: impl Fn() -> bool + Sync) -> Result<EncodedGeneration<'s>, Error> {
+        embedded: bool, base: Option<&StdBase>, current: impl Fn() -> bool + Sync) -> Result<EncodedGeneration<'s>, Error> {
         let start = Instant::now();
-        let extractor = Extractor::new(prog, tcx, recipe, self)?;
+        let anchors = Anchors::current(&crate::std_dir());
+        let extractor = Extractor::new(prog, tcx, recipe, self, &anchors, base)?;
+        let reused = |k: usize| base.and_then(|base| base.reused(k));
         let extracted = start.elapsed();
         let identity = store.identity();
         let previous = store.selected()?;
         let crates = &recipe.crates;
         let mut environments: Vec<_> = prog.crates.iter().map(super::RecordedEnv::of).collect();
         if embedded {
-            let anchors = Anchors::current(&crate::std_dir());
             for (env, c) in environments.iter_mut().zip(crates) {
                 if let Some(env) = env { env.record_outputs(c, &anchors)?; }
             }
@@ -119,28 +151,44 @@ impl WriteSnapshot {
         let selections = prog.crates.iter().map(|c| c.context.fingerprint()).collect();
         let slowest = relax_session::sync::Mutex::new((Duration::ZERO, 0));
         let begun = Instant::now();
-        // Each crate's rows and encoding are its own: every worker takes the next crate.
-        let rows = par_map(crates.len(), 1, |k| {
-            if !current() { return Err(Error::Stale); }
+        // Each crate's rows and encoding are its own. The largest crates start first, a run of
+        // definitions at a time, and the worker that finishes a crate's last part encodes it.
+        let parts: Vec<_> = (0..crates.len()).map(|k| CrateParts::new(extractor.parts(k, RUN))).collect();
+        // A base already states its crate.
+        let mut tasks: Vec<(usize, usize)> = parts.iter().enumerate().filter(|&(k, _)| reused(k).is_none()).flat_map(|(k, c)| (0..c.steps.len()).map(move |i| (k, i))).collect();
+        tasks.sort_by_key(|&(k, _)| std::cmp::Reverse(extractor.weight(k)));
+        let done = par_map(tasks.len(), 1, |t| {
+            let (k, i) = tasks[t];
             let one = Instant::now();
-            let staged = StagedCrate::of(k, crates[k].id, extractor.segment(k as u32, crates[k].id));
+            let part = if current() { extractor.part(k as u32, &parts[k].steps[i]) } else { Err(Error::Stale) };
+            let staged = parts[k].finish(i, part).map(|parts| (k, StagedCrate::of(k, crates[k].id, extractor.merge(k, crates[k].id, parts))));
             let took = one.elapsed();
             let mut slowest = slowest.lock().unwrap();
             if took > slowest.0 { *slowest = (took, k); }
             staged
         });
         if !current() { return Err(Error::Stale); }
+        let mut done: Vec<_> = done.into_iter().flatten().collect();
+        done.extend((0..crates.len()).filter_map(|k| reused(k).map(|c| (k, Ok(StagedCrate::stored(c.segment, c.rows.clone()))))));
+        let rows: Vec<_> = crate::lint::in_index_order(crates.len(), done).collect();
+        // A build that takes a base never states its crate again, so it would not meet the
+        // crate's errors either. Every declaration is stated by now, and its error is known.
+        let base = base.filter(|_| !tcx.has_errors()).map(|base| Ok::<_, Error>((base.clone(), base.made(recipe, &rows, |k| extractor.twins(k))?))).transpose()?;
         let slowest = *slowest.lock().unwrap();
-        Ok(EncodedGeneration { store, identity, previous, recipe, environments, selections, rows, start, extracted, staging: begun.elapsed(), slowest })
+        Ok(EncodedGeneration { store, identity, previous, recipe, environments, selections, rows, base, start, extracted, staging: begun.elapsed(), slowest })
     }
 }
 
 impl EncodedGeneration<'_> {
     /// Keep the certification's guard through the atomic compare and switch.
     pub(crate) fn publish<G>(self, certify: impl Fn() -> Result<G, Error>) -> Result<CodeDbCommit, Error> {
-        let Self { store, identity: (seal, fence), previous, recipe, environments, selections, rows, start, extracted, staging, slowest } = self;
+        let Self { store, identity: (seal, fence), previous, recipe, environments, selections, rows, base, start, extracted, staging, slowest } = self;
         let mut txn = Transaction { store, certify: &certify, segments: Vec::new(), root_len: 0, times: Times::default() };
         let root = CodeDbRoot::publish_recorded(&mut txn, previous, fence, seal, recipe.clone(), environments, selections, |_| rows)?;
+        // The generation stands without it. The next app only writes cold again.
+        if let Some(Err(e)) = base.map(|(store, base)| store.save(&base)) {
+            if crate::preload::trace() { eprintln!("boot-trace: codedb: bases not stored: {e:?}"); }
+        }
         if crate::preload::trace() {
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let (slow, k) = slowest;
@@ -180,16 +228,13 @@ impl<G> Publisher for Transaction<'_, G> {
     fn selected(&self) -> Result<Option<RootId>, Error> { self.store.selected() }
 
     fn stage(&mut self, segment: Segment, bytes: &[u8]) -> Result<(), Error> {
-        self.store.stage(segment, bytes)?;
-        self.segments.push(segment);
-        Ok(())
+        self.store.stage(segment, bytes)
     }
 
     fn stage_batch(&mut self, segments: &[(Segment, Vec<u8>)]) -> Result<(), Error> {
         let start = Instant::now();
         self.store.stage_batch(segments)?;
         self.times.stage = start.elapsed();
-        self.segments.extend(segments.iter().map(|&(segment, _)| segment));
         Ok(())
     }
 
@@ -202,18 +247,28 @@ impl<G> Publisher for Transaction<'_, G> {
         let _guard = self.certified(fence, bytes)?;
         let start = Instant::now();
         self.store.select_encoded(previous, root, bytes)?;
+        self.segments.clone_from(&root.directory);
         self.times.select = start.elapsed();
         Ok(())
     }
 }
 
-/// `f` over `0..n` on up to `budget::cores()` workers, this thread one of them. Each worker
+/// The most workers a CodeDB pass takes. Its items share the front's tables, and the largest
+/// crate's last part bounds a write however many there are. `settle` takes every core.
+const WORKERS: usize = 16;
+
+/// The definitions or impls one worker states at a time. A crate with more of them is split.
+const RUN: usize = 1024;
+
+/// `f` over `0..n` on up to [`WORKERS`] workers, this thread one of them. Each worker
 /// claims the next `chunk` indices, so uneven items balance and each worker reads a
 /// contiguous run. Results come back in index order.
-pub(super) fn par_map<R: Send>(n: usize, chunk: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+pub(super) fn par_map<R: Send>(n: usize, chunk: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> { par_map_on(WORKERS, n, chunk, f) }
+
+fn par_map_on<R: Send>(workers: usize, n: usize, chunk: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
     let chunk = chunk.max(1);
     let parts = n.div_ceil(chunk);
-    let width = (makepad_cpu_budget::cores() as usize).min(parts);
+    let width = (makepad_cpu_budget::cores() as usize).min(workers).min(parts);
     if width < 2 { return (0..n).map(f).collect(); }
     let next = AtomicUsize::new(0);
     let run = || {
@@ -236,22 +291,78 @@ pub(super) fn par_map<R: Send>(n: usize, chunk: usize, f: impl Fn(usize) -> R + 
 /// Lower every declaration a generation states. This also reads the late inputs
 /// their constants name, so it comes before `AppRecipe::of_program`. Each
 /// declaration is a query of its own, whichever worker asks first.
-pub fn settle_declarations(prog: &Program, tcx: &Tcx) {
+pub fn settle_declarations(prog: &Program, tcx: &Tcx) { settle(prog, tcx, |_| true); }
+
+/// `settle_declarations` for a write that can take crates from their bases, which are read here.
+/// It leaves those crates out.
+pub(crate) fn settle_app_declarations(prog: &Program, tcx: &Tcx, mut base: Option<StdBase>) -> Option<StdBase> {
+    if let Some(base) = &mut base { base.find(prog, tcx); }
+    settle(prog, tcx, |k| stated(base.as_ref(), k));
+    base
+}
+
+/// `settle_app_declarations` beside a check of `app`, whose crates are left to `settle_crates`.
+/// Also reads ahead what the recipe takes from the sources alone.
+pub(crate) fn settle_dependency_declarations(prog: &Program, tcx: &Tcx, mut base: Option<StdBase>, app: &[u32]) -> Option<StdBase> {
+    let Some(base_ref) = &mut base else {
+        settle(prog, tcx, |k| !app.contains(&k));
+        return None;
+    };
+    base_ref.find(prog, tcx);
+    let ahead = crate::pool::scope(|scope| {
+        let ahead = scope.spawn(|| InputsAhead::read(prog));
+        settle(prog, tcx, |k| !app.contains(&k) && stated(Some(base_ref), k));
+        ahead.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    });
+    base_ref.ahead = Some(ahead);
+    base
+}
+
+/// Settle what `settle_dependency_declarations` left: the crates `app`.
+pub(crate) fn settle_crates(prog: &Program, tcx: &Tcx, base: Option<&StdBase>, app: &[u32]) {
+    settle(prog, tcx, |k| app.contains(&k) && stated(base, k));
+}
+
+/// Whether the write states crate `k` itself.
+fn stated(base: Option<&StdBase>, k: u32) -> bool { base.is_none_or(|base| base.reused(k as usize).is_none()) }
+
+/// What `make` answers once `settle` is done. Both run at the same time, and `make` runs
+/// again if `settle` read an input the first answer may lack.
+fn made_beside<R: PartialEq, T>(reads: impl Fn() -> R, settle: impl FnOnce() + Send, make: impl Fn() -> T) -> T {
+    let before = reads();
+    let made = crate::pool::scope(|scope| {
+        let settling = scope.spawn(settle);
+        let made = make();
+        settling.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        made
+    });
+    if reads() == before { made } else { make() }
+}
+
+/// Settle the declarations of the crates `own` names.
+fn settle(prog: &Program, tcx: &Tcx, own: impl Fn(u32) -> bool) {
     let start = Instant::now();
-    par_map(prog.defs.len(), 32, |i| {
-        let d = DefId(i as u32);
+    let own: Vec<bool> = (0..prog.crates.len() as u32).map(own).collect();
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize) == Some(&true)).collect();
+    let workers = makepad_cpu_budget::cores() as usize;
+    par_map_on(workers, defs.len(), 32, |i| {
+        let d = defs[i];
         // Every impl and trait gets its own query. Only signature
         // encoding needs to combine those clauses with a method's.
         match declared(prog, d) {
             Declared::Callable => { tcx.fn_sig(prog, d); tcx.own_clauses_of(prog, d); }
-            Declared::Typed => { let _ = tcx.type_of(prog, d); }
+            Declared::Typed => {
+                let _ = tcx.type_of(prog, d);
+                if prog.def(d).kind == DefKind::AssocTy && !prog.impl_trait_in_trait_data.contains_key(&d) { tcx.own_clauses_of(prog, d); }
+            }
             Declared::Alias => { let _ = tcx.type_of(prog, d); tcx.own_clauses_of(prog, d); tcx.generic_indices_of(prog, d); }
             Declared::Generic => { tcx.own_clauses_of(prog, d); tcx.generic_indices_of(prog, d); }
             Declared::Plain | Declared::Unstated => {}
         }
+        if has_defaults(prog.def(d).kind) { tcx.settle_param_defaults(prog, d); }
     });
     if crate::preload::trace() {
-        eprintln!("boot-trace: codedb: settle {} declarations on {} cores {:.1} ms", prog.defs.len(), makepad_cpu_budget::cores(),
+        eprintln!("boot-trace: codedb: settle {} declarations on {} workers {:.1} ms", defs.len(), workers,
             start.elapsed().as_secs_f64() * 1e3);
     }
 }
@@ -263,6 +374,7 @@ fn declared(prog: &Program, d: DefId) -> Declared {
     let def = prog.def(d);
     match def.kind {
         DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn => Declared::Callable,
+        DefKind::AnonConst if !settles_const(prog, d) => Declared::Unstated,
         DefKind::Const | DefKind::AssocConst | DefKind::AnonConst | DefKind::Static => Declared::Typed,
         DefKind::TypeAlias => Declared::Alias,
         DefKind::AssocTy if prog.impl_trait_in_trait_data.contains_key(&d) => Declared::Typed,
@@ -279,31 +391,190 @@ fn declared(prog: &Program, d: DefId) -> Declared {
     }
 }
 
+/// The items whose generic parameters can have defaults.
+fn has_defaults(kind: DefKind) -> bool { matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TypeAlias) }
+
+/// Whether collecting and settling the declarations gives an anonymous constant its type.
+/// The type comes from whatever lowers the constant's holder. For one in a body, a pattern,
+/// a field default or an associated type's bounds, that is a check or a use elsewhere in the
+/// program, at any time or never. Those are always unstated: a reader lowers the holder.
+/// This must name exactly the positions that `Tcx::collect_declarations` and `settle` lower.
+fn settles_const(prog: &Program, d: DefId) -> bool {
+    use crate::ast::{ItemKind, List, FieldDef, SelfParam};
+    if d.is_body_local() { return false; }
+    let Some((file, NodeId::AnonConst(e))) = prog.def_node(d) else { return false };
+    let owner = prog.def(d).parent;
+    if owner == NO_DEF { return false; }
+    let def = prog.def(owner);
+    if def.file != file { return false; }
+    let ast = &prog.files[file as usize].ast;
+    let find = FindConst { ast, e };
+    match def.kind {
+        // Its only constant of its own is the discriminant.
+        DefKind::Variant => return true,
+        DefKind::Field => {
+            let Some((_, NodeId::Field(row))) = prog.def_node(owner) else { return false };
+            return ast.list(List::<FieldDef>::new(row, 1)).first().is_some_and(|f| find.ty(f.ty));
+        }
+        DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::TypeAlias
+            | DefKind::AssocTy | DefKind::Trait | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Impl => {}
+        _ => return false,
+    }
+    let item = ast.item(def.item);
+    let declares = match item.kind {
+        ItemKind::Fn(sig, ..) => {
+            let sig = ast.fn_sig(sig);
+            matches!(sig.self_param.get(), Some(SelfParam::Typed(_, ty)) if find.ty(ty))
+                || ast.list(sig.params).iter().any(|p| find.ty(p.ty)) || sig.ret.get().is_some_and(|t| find.ty(t))
+        }
+        ItemKind::Const(ty, _) => ty.get().is_some_and(|t| find.ty(t)),
+        ItemKind::Static(_, ty, _) => find.ty(ty),
+        ItemKind::TypeAlias(row) => match ast.row(row).ty.get() {
+            Some(ty) => find.ty(ty),
+            // An associated type a trait leaves open is unstated itself.
+            None => return false,
+        },
+        ItemKind::Trait(row) => find.bounds(ast.row(row).supers),
+        ItemKind::Impl(row) => {
+            let imp = ast.row(row);
+            imp.trait_.get().is_some_and(|p| find.path(&p)) || find.ty(imp.self_ty)
+        }
+        _ => false,
+    };
+    declares || ast.kind_generics(&item.kind).is_some_and(|g| find.generics(g, has_defaults(def.kind)))
+}
+
+/// Whether some syntax holds one anonymous constant, not counting those nested in another.
+/// Binders (`for<..>`) hold lifetimes only, and a relaxed bound (`?Sized`) is not lowered.
+#[derive(Clone, Copy)]
+struct FindConst<'a> { ast: &'a crate::ast::Ast, e: crate::ast::ExprId }
+
+impl FindConst<'_> {
+    fn ty(self, t: crate::ast::TyId) -> bool {
+        use crate::ast::Ty;
+        let ast = self.ast;
+        match *ast.ty(t) {
+            Ty::Array(item, len) => len == self.e || self.ty(item),
+            Ty::Path(p) => self.path(&p),
+            Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Paren(t) => self.ty(t),
+            Ty::Tuple(ts) => ast.list(ts).iter().any(|&t| self.ty(t)),
+            Ty::Fn(f) => { let f = ast.fn_ptr(f); ast.list(f.params).iter().any(|&t| self.ty(t)) || f.ret.get().is_some_and(|t| self.ty(t)) }
+            Ty::ImplTrait(bounds) | Ty::DynTrait(bounds, _) => self.bounds(bounds),
+            Ty::Never | Ty::Infer | Ty::ImplicitSelf | Ty::CVarArgs | Ty::Mac(_) => false,
+        }
+    }
+
+    fn path(self, p: &crate::ast::Path) -> bool {
+        self.ast.qself(p).is_some_and(|q| self.ty(q.ty) || q.trait_path.get().is_some_and(|p| self.path(&p)))
+            || self.ast.segs(p.segs).iter().any(|&s| self.args(self.ast.seg_args(s)))
+    }
+
+    fn args(self, args: crate::ast::GenericArgsId) -> bool {
+        use crate::ast::{GenericArgKind, GenericArgsKind};
+        let ast = self.ast;
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => ast.list(args).iter().any(|a| match a.kind() {
+                GenericArgKind::Lifetime(_) => false,
+                GenericArgKind::Type(t) => self.ty(t),
+                GenericArgKind::Const(e) => e == self.e,
+                GenericArgKind::Binding(row) => { let b = ast.row(row); self.args(b.args) || self.ty(b.ty) }
+                GenericArgKind::Constraint(row) => { let c = ast.row(row); self.args(c.args) || self.bounds(c.bounds) }
+            }),
+            Some(GenericArgsKind::Paren(row)) => {
+                let row = ast.row(row);
+                ast.list(row.inputs).iter().any(|&t| self.ty(t)) || row.ret.get().is_some_and(|t| self.ty(t))
+            }
+            None => false,
+        }
+    }
+
+    fn bounds(self, bounds: crate::ast::List<crate::ast::Bound>) -> bool {
+        self.ast.list(bounds).iter().any(|b| matches!(b, crate::ast::Bound::Trait { maybe: false, path, .. } if self.path(path)))
+    }
+
+    fn generics(self, g: &crate::ast::Generics, defaults: bool) -> bool {
+        use crate::ast::{GenericParamKind, WherePred};
+        self.ast.list(g.params).iter().any(|p| match p.kind {
+            GenericParamKind::Lifetime(_) => false,
+            GenericParamKind::Type(bounds, default) => self.bounds(bounds) || defaults && default.get().is_some_and(|t| self.ty(t)),
+            GenericParamKind::Const(ty, default) => self.ty(ty) || defaults && default.get() == Some(self.e),
+        }) || self.ast.list(g.where_).iter().any(|w| matches!(*w, WherePred::Bound { ty, bounds, .. } if self.ty(ty) || self.bounds(bounds)))
+    }
+}
+
+/// Each definition's path. Those of a crate that a base states are made as rows name them.
+struct Paths<'a> {
+    skeleton: Vec<OnceLock<DefPath>>,
+    bodies: HashMap<DefId, DefPath>,
+    twins: BTreeMap<u32, u32>,
+    /// None for a crate stated here, whose paths are all made at the start.
+    encode: Box<dyn Fn(DefId) -> Option<Result<DefPathId, String>> + Sync + 'a>,
+}
+
+impl Paths<'_> {
+    fn get(&self, d: DefId) -> Result<&DefPath, Error> {
+        if d.is_body_local() { return self.bodies.get(&d).ok_or(UNSETTLED); }
+        let cell = self.skeleton.get(d.0 as usize).ok_or(UNSETTLED)?;
+        if let Some(path) = cell.get() { return Ok(path); }
+        let id = (self.encode)(d).ok_or(UNSETTLED)?.map_err(|_| Error::Corrupt("definition path"))?;
+        let path = placed(&id, self.twins.get(&d.0).copied())?;
+        Ok(cell.get_or_init(|| path))
+    }
+}
+
+/// What a crate's macro calls can name: the macros and renamed imports of the crate
+/// and its dependencies. No other crate of the program counts, whatever its name.
+struct MacroView<'a> {
+    crates: BTreeSet<u32>,
+    names: BTreeSet<&'a str>,
+    /// None if some crate has no module tree, so that its renames are unknown.
+    trees: Option<Vec<&'a relax_front::macros::CrateMods>>,
+}
+
+impl<'a> MacroView<'a> {
+    fn of(prog: &'a Program, krate: u32) -> Self {
+        let mut crates = BTreeSet::from([krate]);
+        let mut todo = vec![krate];
+        while let Some(k) = todo.pop() {
+            for &(_, d) in &prog.crates[k as usize].deps { if crates.insert(d) { todo.push(d); } }
+        }
+        let name = |k: u32| prog.syms.str(prog.crates[k as usize].name);
+        // A binary takes its library's name. The library's tree moves aside.
+        let trees = crates.iter().map(|&k| [name(k).to_owned(), format!("{}\u{1}lib", name(k))].iter()
+            .filter_map(|key| prog.macros.crates.get(key)).find(|tree| tree.src == prog.crates[k as usize].root_path()).map(|tree| &**tree)).collect();
+        Self { names: crates.iter().map(|&k| name(k)).collect(), crates, trees }
+    }
+
+    fn renamed(&self, name: &str) -> bool { self.trees.as_ref().is_none_or(|t| t.iter().any(|tree| tree.renames.contains(name))) }
+}
+
 struct Extractor<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
     ids: Vec<CrateIdentity>,
     files: Vec<FileRow>,
-    anchors: Anchors,
-    paths: HashMap<DefId, DefPath>,
+    anchors: &'a Anchors,
+    paths: Paths<'a>,
     /// Each crate's definitions in number order, opened bodies last.
     owned: Vec<Vec<DefId>>,
     /// Each crate's impls with their place in the eager candidate order.
     impls: Vec<Vec<(u64, DefId)>>,
     /// Modules that wait for a file the selection left out.
     incomplete: BTreeSet<u32>,
-    /// `macro_rules!` items by file and start.
-    macros: BTreeMap<(&'a str, u32), DefId>,
+    /// `macro_rules!` items by file and start. Crates can share a file.
+    macros: BTreeSet<(&'a str, u32, DefId)>,
+    /// The crates each file belongs to, skipped files too.
+    homes: HashMap<&'a str, Vec<u32>>,
 }
 
 impl<'a> Extractor<'a> {
-    fn new(prog: &'a Program, tcx: &'a Tcx, recipe: &AppRecipe, snapshot: &WriteSnapshot) -> Result<Self, Error> {
+    fn new(prog: &'a Program, tcx: &'a Tcx, recipe: &AppRecipe, snapshot: &WriteSnapshot, anchors: &'a Anchors,
+        base: Option<&StdBase>) -> Result<Self, Error> {
         // An edited file has two versions, and one generation states only one.
         snapshot.check_files(prog)?;
         if prog.codedb_generation().is_some() || tcx.candidate_universe().is_some() { return Err(Error::Incompatible); }
         if !prog.errors.is_empty() || !tcx.errors.is_empty() { return Err(Error::Corrupt("program errors")); }
-        let anchors = Anchors::current(&crate::std_dir());
-        let logical = crate_logical_ids(prog, &anchors).map_err(|_| Error::DuplicateKey)?;
+        let logical = crate_logical_ids(prog, anchors).map_err(|_| Error::DuplicateKey)?;
         if logical.len() != recipe.crates.len() || logical.iter().zip(&recipe.crates).any(|(id, c)| id.0 != c.id.logical) {
             return Err(Error::Incompatible);
         }
@@ -315,58 +586,187 @@ impl<'a> Extractor<'a> {
         if crate::preload::trace() {
             eprintln!("boot-trace: codedb: manifest {} files {:.1} ms", files.len(), start.elapsed().as_secs_f64() * 1e3);
         }
+        // Nothing states the crates with a base here.
+        let based: Vec<_> = (0..prog.crates.len()).map(|k| base.and_then(|base| base.reused(k))).collect();
         let mut owned = vec![Vec::new(); prog.crates.len()];
+        let mut prims = Vec::new();
         for d in (0..prog.defs.len()).map(|i| DefId(i as u32)).chain(snapshot.bodies.iter().copied()) {
             let def = prog.def(d);
-            if matches!(def.kind, DefKind::Prim(_)) { continue; }
-            owned.get_mut(def.krate as usize).ok_or(Error::Corrupt("definition crate"))?.push(d);
+            if matches!(def.kind, DefKind::Prim(_)) { prims.push(d); continue; }
+            let own = owned.get_mut(def.krate as usize).ok_or(Error::Corrupt("definition crate"))?;
+            if based[def.krate as usize].is_none() { own.push(d); }
         }
-        let prims = (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|&d| matches!(prog.def(d).kind, DefKind::Prim(_)));
-        let paths = paths_of(prog, &logical, &anchors, prims.chain(owned.iter().flatten().copied()).collect())?;
+        // Skeleton IDs are dense. Only open bodies have sparse IDs.
+        let skeleton: Vec<_> = (0..prog.defs.len()).map(|_| OnceLock::new()).collect();
+        let mut bodies = HashMap::with_capacity_and_hasher(snapshot.bodies.len(), Default::default());
+        let defs = prims.into_iter().chain(owned.iter().flatten().copied()).collect();
+        let mut twins = paths_with_twins(prog, &logical, anchors, defs, |d, path| {
+            if d.is_body_local() { bodies.insert(d, path); } else { let _ = skeleton[d.0 as usize].set(path); }
+        })?;
+        twins.extend(based.iter().flatten().flat_map(|c| &c.twins));
+        let based: Vec<bool> = based.iter().map(Option::is_some).collect();
+        let encode = DefPathId::batch_for(prog, anchors, 0);
+        let paths = Paths { skeleton, bodies, twins, encode: Box::new(move |d| {
+            let k = prog.def(d).krate as usize;
+            based[k].then(|| encode(logical[k], d))
+        }) };
         let macros = prog.defs.iter().enumerate().filter(|(_, d)| d.kind == DefKind::MacroRules).map(|(i, d)| {
             let item = prog.files[d.file as usize].ast.item(d.item);
-            ((prog.file_paths[d.file as usize].as_str(), item.lo), DefId(i as u32))
+            (prog.file_paths[d.file as usize].as_str(), item.lo, DefId(i as u32))
         }).collect();
+        let mut homes = HashMap::<&str, Vec<u32>>::default();
+        let skipped = prog.skipped_files.iter().map(|(&m, (path, ..))| (path, prog.mods[m as usize].krate));
+        for (path, krate) in prog.file_paths.iter().zip(prog.file_crate.iter().copied()).chain(skipped) { homes.entry(path.as_str()).or_default().push(krate); }
         Ok(Self { prog, tcx, ids: recipe.crates.iter().map(|c| c.id).collect(), files, anchors, paths,
-            impls: impl_order(prog, tcx)?, owned, incomplete: incomplete_modules(prog), macros })
+            impls: impl_order(prog, tcx)?, owned, incomplete: incomplete_modules(prog), macros, homes })
     }
 
-    fn path(&self, d: DefId) -> Result<&DefPath, Error> { self.paths.get(&d).ok_or(UNSETTLED) }
+    fn path(&self, d: DefId) -> Result<&DefPath, Error> { self.paths.get(d) }
 
+    /// The places of crate `k`'s definitions that share a path.
+    fn twins(&self, k: u32) -> BTreeMap<u32, u32> {
+        self.paths.twins.iter().filter(|&(&d, _)| self.prog.defs[d as usize].krate == k).map(|(&d, &place)| (d, place)).collect()
+    }
+
+    /// The rows a crate states, for the order its workers start in.
+    fn weight(&self, k: usize) -> usize { self.owned[k].len() + self.impls[k].len() }
+
+    /// Crate `k`'s steps, dealt out to parts of at most `run` definitions or impls. The first
+    /// error in step order is the crate's, whichever part finishes first.
+    fn parts(&self, k: usize, run: usize) -> Vec<Vec<Step>> {
+        let ranges = |n: usize| (0..n).step_by(run).map(move |lo| lo..n.min(lo.saturating_add(run)));
+        let mut steps = vec![Step::Names];
+        steps.extend(ranges(self.owned[k].len()).map(Step::Definitions));
+        steps.extend(ranges(self.impls[k].len()).map(Step::Impls));
+        steps.extend([Step::Expansions, Step::Replay]);
+        if self.weight(k) <= run { vec![steps] } else { steps.into_iter().map(|s| vec![s]).collect() }
+    }
+
+    /// The whole segment on this thread, which every split must match.
+    #[cfg(test)]
     fn segment(&self, k: u32, id: CrateIdentity) -> Result<CrateMeta, Error> {
-        let references = RefCell::new(BTreeMap::new());
+        self.merge(k as usize, id, self.parts(k as usize, usize::MAX).iter().map(|steps| self.part(k, steps)).collect())
+    }
+
+    fn part(&self, k: u32, steps: &[Step]) -> Result<Part, Error> {
+        let references = RefCell::new(HashSet::default());
         let path = |d: DefId| {
             let path = self.path(d)?;
             let def = self.prog.def(d);
-            if def.krate != k || matches!(def.kind, DefKind::Prim(_)) { references.borrow_mut().insert(path.clone(), d.0); }
+            if def.krate != k || matches!(def.kind, DefKind::Prim(_)) { references.borrow_mut().insert(d); }
             Ok(path.clone())
         };
         let mut row = Rows { x: self, krate: k, path: &path, terms: Encoder { tys: &self.tcx.tys, path: &path },
             headers: BTreeMap::new(), variants: BTreeMap::new(), unstated: BTreeSet::new() };
-        let files = row.files()?;
-        let modules = row.modules()?;
-        let definitions = self.owned[k as usize].iter().map(|&d| Ok((d.0, row.definition(d)?))).collect::<Result<BTreeMap<_, _>, Error>>()?;
-        let impls = self.impls[k as usize].iter().map(|&(at, d)| Ok((at, row.impl_header(d)?))).collect::<Result<BTreeMap<_, _>, Error>>()?;
-        let expansions = row.expansions()?;
-        let mut replay = BTreeMap::new();
-        for &f in files.keys() {
-            if let Some(proof) = super::macro_replay::output(&self.prog.files[f as usize])? {
-                replay.insert(f, proof);
+        let mut part = Part::default();
+        for step in steps {
+            match step {
+                Step::Names => { part.files = row.files()?; part.modules = row.modules()?; }
+                Step::Definitions(run) => part.definitions = self.owned[k as usize][run.clone()].iter()
+                    .map(|&d| Ok((d.0, row.definition(d)?))).collect::<Result<_, Error>>()?,
+                Step::Impls(run) => part.impls = self.impls[k as usize][run.clone()].iter()
+                    .map(|&(at, d)| Ok((at, row.impl_header(d)?))).collect::<Result<_, Error>>()?,
+                Step::Expansions => part.expansions = row.expansions()?,
+                Step::Replay => for (f, file) in self.prog.files.iter().enumerate().filter(|(f, _)| self.prog.file_crate[*f] == k) {
+                    if let Some(proof) = super::macro_replay::output(file)? { part.replay.insert(f as u32, proof); }
+                },
             }
         }
-        let (headers, variants, unstated) = (row.headers, row.variants, row.unstated);
-        let info = &self.prog.crates[k as usize];
-        Ok(CrateMeta { id, crate_name: info.crate_name(self.prog).into_owned(), recursion_limit: info.recursion_limit as u64, files, modules, definitions, impls, expansions, replay, headers, variants, unstated,
-            references: references.into_inner(), slots: BTreeMap::new(), provenance: BTreeMap::new(), dependents: BTreeMap::new() })
+        (part.headers, part.variants, part.unstated) = (row.headers, row.variants, row.unstated);
+        part.references = references.into_inner();
+        Ok(part)
+    }
+
+    /// One segment from its parts, in step order. Their rows are disjoint, and parts that name
+    /// the same foreign definition agree on its number.
+    fn merge(&self, k: usize, id: CrateIdentity, parts: Vec<Result<Part, Error>>) -> Result<CrateMeta, Error> {
+        fn join<K: Ord, V>(parts: &mut [Part], field: impl Fn(&mut Part) -> &mut BTreeMap<K, V>) -> BTreeMap<K, V> {
+            if let [only] = parts { return std::mem::take(field(only)); }
+            parts.iter_mut().flat_map(|p| std::mem::take(field(p))).collect()
+        }
+        let mut parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let parts = parts.as_mut_slice();
+        // Each foreign definition can occur many times in a signature or in
+        // different runs. Order its full path just once, for the wire map.
+        let foreign: HashSet<_> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.references)).collect();
+        let references = foreign.into_iter().map(|d| Ok((self.path(d)?.clone(), d.0))).collect::<Result<_, Error>>()?;
+        let info = &self.prog.crates[k];
+        Ok(CrateMeta { id, crate_name: info.crate_name(self.prog).into_owned(), recursion_limit: info.recursion_limit as u64,
+            files: join(parts, |p| &mut p.files), modules: join(parts, |p| &mut p.modules),
+            definitions: parts.iter_mut().flat_map(|p| std::mem::take(&mut p.definitions)).collect(),
+            impls: parts.iter_mut().flat_map(|p| std::mem::take(&mut p.impls)).collect(),
+            expansions: join(parts, |p| &mut p.expansions), replay: join(parts, |p| &mut p.replay),
+            headers: join(parts, |p| &mut p.headers), variants: join(parts, |p| &mut p.variants),
+            unstated: parts.iter_mut().flat_map(|p| std::mem::take(&mut p.unstated)).collect(),
+            references,
+            slots: BTreeMap::new(), provenance: BTreeMap::new(), dependents: BTreeMap::new() })
+    }
+}
+
+/// What one part of a segment states. The ranges index the crate's `owned` and `impls`.
+enum Step { Names, Definitions(Range<usize>), Impls(Range<usize>), Expansions, Replay }
+
+/// The rows of some steps of one crate.
+#[derive(Default)]
+struct Part {
+    files: BTreeMap<u32, FileInstance>,
+    modules: BTreeMap<u32, Module>,
+    definitions: Vec<(u32, Definition)>,
+    impls: Vec<(u64, ImplHeader)>,
+    expansions: BTreeMap<DefPath, MacroReplay>,
+    replay: BTreeMap<u32, Digest32>,
+    headers: BTreeMap<u32, GenericHeader>,
+    variants: BTreeMap<u32, Vec<(u32, bool)>>,
+    unstated: BTreeSet<u32>,
+    references: HashSet<DefId>,
+}
+
+/// A crate's parts while workers state them.
+struct CrateParts {
+    steps: Vec<Vec<Step>>,
+    done: relax_session::sync::Mutex<Vec<(usize, Result<Part, Error>)>>,
+}
+
+impl CrateParts {
+    fn new(steps: Vec<Vec<Step>>) -> Self { Self { steps, done: relax_session::sync::Mutex::new(Vec::new()) } }
+
+    /// Every part in step order, for the worker that brings the last one.
+    fn finish(&self, i: usize, part: Result<Part, Error>) -> Option<Vec<Result<Part, Error>>> {
+        let mut done = self.done.lock().unwrap();
+        done.push((i, part));
+        if done.len() < self.steps.len() { return None; }
+        let mut all = std::mem::take(&mut *done);
+        drop(done);
+        all.sort_unstable_by_key(|&(i, _)| i);
+        Some(all.into_iter().map(|(_, part)| part).collect())
     }
 }
 
 /// The pool's paths. Items of sibling blocks can share one. Each of those then
 /// carries its place among them, in definition order.
 pub(super) fn paths_of(prog: &Program, logical: &[CrateLogicalId], anchors: &Anchors, defs: Vec<DefId>) -> Result<HashMap<DefId, DefPath>, Error> {
+    let mut paths = HashMap::with_capacity_and_hasher(defs.len(), Default::default());
+    paths_with_twins(prog, logical, anchors, defs, |d, path| { paths.insert(d, path); })?;
+    Ok(paths)
+}
+
+fn placed(id: &DefPathId, place: Option<u32>) -> Result<DefPath, Error> {
+    let bytes = if let Some(place) = place {
+        let mut path = id.bytes().to_vec();
+        path.push(10);
+        path.extend_from_slice(&4u64.to_le_bytes());
+        path.extend_from_slice(&place.to_le_bytes());
+        path.into()
+    } else { id.shared_bytes() };
+    Ok(DefPath::new(PathData::from_pool(DefBytes(bytes))?))
+}
+
+/// Also the place of each of the skeleton's definitions that has one.
+fn paths_with_twins(prog: &Program, logical: &[CrateLogicalId], anchors: &Anchors, defs: Vec<DefId>, mut put: impl FnMut(DefId, DefPath))
+    -> Result<BTreeMap<u32, u32>, Error> {
     let start = Instant::now();
-    let encode = DefPathId::batch_for(prog, anchors, defs.len());
-    let indexed = start.elapsed();
+    // Let each worker build the block index of the files it reaches, even on a full write.
+    let encode = DefPathId::batch_for(prog, anchors, 0);
     let ids = par_map(defs.len(), 64, |k| {
         let d = defs[k];
         encode(logical[prog.def(d).krate as usize], d).map_err(|_| Error::Corrupt("definition path"))
@@ -374,41 +774,38 @@ pub(super) fn paths_of(prog: &Program, logical: &[CrateLogicalId], anchors: &Anc
     drop(encode);
     crate::jit::jit_obs().inc_codedb_defs_hashed(ids.len() as u64);
     if crate::preload::trace() {
-        eprintln!("boot-trace: codedb: paths {} definitions, block index {:.1}, path ids {:.1} ms",
-            defs.len(), indexed.as_secs_f64() * 1e3, (start.elapsed() - indexed).as_secs_f64() * 1e3);
+        eprintln!("boot-trace: codedb: paths {} definitions, block index and path ids {:.1} ms",
+            defs.len(), start.elapsed().as_secs_f64() * 1e3);
     }
-    // A second occurrence gives the first one ordinal zero. Keep the
-    // latest index so each path needs just one full lookup.
-    let mut seen = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
-    let mut places = vec![None; ids.len()];
-    for (k, id) in ids.iter().enumerate() {
-        if let Some(previous) = seen.insert(id.bytes(), k) {
-            let last = *places[previous].get_or_insert(0u32);
-            places[k] = Some(last + 1);
+    // A path starts with its crate's logical id. Count twins independently
+    // per crate, keeping definition order within each group.
+    let mut groups = vec![Vec::new(); logical.len()];
+    for (i, &d) in defs.iter().enumerate() { groups[prog.def(d).krate as usize].push(i); }
+    groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.len()));
+    let repeated = par_map(groups.len(), 1, |g| {
+        let group = &groups[g];
+        let mut seen = HashMap::with_capacity_and_hasher(group.len(), Default::default());
+        let mut repeated = Vec::new();
+        for &i in group {
+            let (first, count) = seen.entry(ids[i].bytes()).or_insert((i, 0u32));
+            if *first != i {
+                if *count == 0 { repeated.push((*first, 0)); }
+                *count += 1;
+                repeated.push((i, *count));
+            }
         }
-    }
-    drop(seen);
-    let paths = par_map(defs.len(), 256, |k| -> Result<_, Error> {
-        let bytes = if let Some(place) = places[k] {
-            let mut path = ids[k].bytes().to_vec();
-            path.push(10);
-            path.extend_from_slice(&4u64.to_le_bytes());
-            path.extend_from_slice(&place.to_le_bytes());
-            path.into()
-        } else { ids[k].shared_bytes() };
-        Ok((defs[k], DefPath::new(PathData::from_pool(DefBytes(bytes))?)))
+        repeated
     });
-    let mut by_def = HashMap::with_capacity_and_hasher(paths.len(), Default::default());
-    for path in paths {
-        let (def, path) = path?;
-        by_def.insert(def, path);
-    }
-    Ok(by_def)
+    let mut places = vec![None; ids.len()];
+    for (i, place) in repeated.into_iter().flatten() { places[i] = Some(place); }
+    let paths = par_map(defs.len(), 256, |k| placed(&ids[k], places[k]));
+    for (&d, path) in defs.iter().zip(paths) { put(d, path?); }
+    Ok(defs.iter().zip(places).filter(|(d, _)| !d.is_body_local()).filter_map(|(d, place)| Some((d.0, place?))).collect())
 }
 
 /// Each list's own impl numbers, sorted and dealt out in list order. Lists are
 /// disjoint, so every impl has one number and each list sorts as it was.
-fn impl_order(prog: &Program, tcx: &Tcx) -> Result<Vec<Vec<(u64, DefId)>>, Error> {
+pub(super) fn impl_order(prog: &Program, tcx: &Tcx) -> Result<Vec<Vec<(u64, DefId)>>, Error> {
     let mut impls = vec![Vec::new(); prog.crates.len()];
     let mut listed = 0;
     let traits = (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|&d| prog.def(d).kind == DefKind::Trait);
@@ -532,7 +929,7 @@ impl Rows<'_> {
         let def = prog.def(d);
         let body = d.is_body_local().then(|| BodyPlace { skeleton: d.body_owner().0, ordinal: d.body_ord() as u32 });
         let (mut ty, mut signature) = (None, None);
-        let stated = if body.is_some() && def.kind != DefKind::AnonConst { false } else {
+        let stated = if body.is_some() { false } else {
             match declared(prog, d) {
                 Declared::Callable => { signature = self.signature(d)?.map(Into::into); signature.is_some() }
                 Declared::Typed => { ty = self.type_of(d)?; ty.is_some() }
@@ -640,11 +1037,12 @@ impl Rows<'_> {
                 && innermost(pf, pf.ast.item(parent.item).lo) == Some(row);
             if !inherited { scopes.entry(def.parent).or_default().entry((def.file, row)).or_default().push(d); }
         }
+        let view = MacroView::of(prog, self.krate);
         let mut all = BTreeMap::new();
         for (scope, regions) in scopes {
             let replay = match failed.remove(&scope) {
                 Some(reason) => MacroReplay::Unverifiable { reason },
-                None => self.replay(scope, &regions)?,
+                None => self.replay(&view, scope, &regions)?,
             };
             all.insert((self.path)(scope)?, replay);
         }
@@ -652,7 +1050,7 @@ impl Rows<'_> {
         Ok(all)
     }
 
-    fn replay(&self, scope: DefId, regions: &BTreeMap<(u32, usize), Vec<DefId>>) -> Result<MacroReplay, Error> {
+    fn replay(&self, view: &MacroView, scope: DefId, regions: &BTreeMap<(u32, usize), Vec<DefId>>) -> Result<MacroReplay, Error> {
         let prog = self.x.prog;
         let mut chain = BTreeMap::<(u32, usize), Expansion>::new();
         for (&(file, row), made) in regions {
@@ -671,7 +1069,7 @@ impl Rows<'_> {
             let mut marks = Vec::new();
             let mut outer = None;
             for row in nest {
-                let mut step = match self.expansion(scope, file, row, outer)? { Ok(step) => step, Err(reason) => return Ok(MacroReplay::Unverifiable { reason }) };
+                let mut step = match self.expansion(view, scope, file, row, outer)? { Ok(step) => step, Err(reason) => return Ok(MacroReplay::Unverifiable { reason }) };
                 marks.append(&mut step.hygiene);
                 step.hygiene = marks.clone();
                 let (lo, _, _) = pf.exp_map.get(row).ok_or(Error::Corrupt("expansion"))?;
@@ -689,7 +1087,7 @@ impl Rows<'_> {
 
     /// One `macro_rules!` expansion with everything it depended on, or why that
     /// is not known. Other producers do not report what they read.
-    fn expansion(&self, scope: DefId, file: u32, row: usize, outer: Option<(u32, Digest32)>) -> Result<Result<Expansion, ReplayFailure>, Error> {
+    fn expansion(&self, view: &MacroView, scope: DefId, file: u32, row: usize, outer: Option<(u32, Digest32)>) -> Result<Result<Expansion, ReplayFailure>, Error> {
         let (x, prog) = (self.x, self.x.prog);
         let pf = &*prog.files[file as usize];
         let (lo, hi, call) = pf.exp_map.get(row).ok_or(Error::Corrupt("expansion"))?;
@@ -699,13 +1097,13 @@ impl Rows<'_> {
         let Some((name, end)) = macro_call(pf, call) else { return Ok(Err(ReplayFailure::UnknownHygiene)) };
         let here = prog.file_paths[file as usize].as_str();
         // The preload and the parse can both register one definition.
-        let mut found = prog.macros.defs.get(&name).into_iter().flatten()
+        let mut found = prog.macros.defs.get(&name).into_iter().flatten().filter(|m| x.sees(view, m))
             .filter(|m| if at == u32::MAX { m.def_file != here } else { m.def_file == here && m.def_pos == at });
         let Some(rules) = found.next() else { return Ok(Err(ReplayFailure::UntrackedProducer)) };
         if found.any(|m| (&m.def_file, m.def_pos) != (&rules.def_file, rules.def_pos)) { return Ok(Err(ReplayFailure::UntrackedProducer)); }
         // A renamed import can give another macro this name.
-        if rules.builtin != 0 || prog.macros.renames.contains(&name) { return Ok(Err(ReplayFailure::UntrackedProducer)); }
-        let Some((definition, text)) = x.macro_source(&rules.def_file, rules.def_pos) else { return Ok(Err(ReplayFailure::UntrackedProducer)) };
+        if rules.builtin != 0 || view.renamed(&name) { return Ok(Err(ReplayFailure::UntrackedProducer)); }
+        let Some((definition, text)) = x.macro_source(view, &rules.def_file, rules.def_pos) else { return Ok(Err(ReplayFailure::UntrackedProducer)) };
         let (input, output) = (pf.bytes(call, end), pf.bytes(lo, hi));
         if [text, input, output].iter().any(|t| reads_input(t)) { return Ok(Err(ReplayFailure::MissingInput)); }
         let defining_crate = x.ids[prog.def(definition).krate as usize];
@@ -726,8 +1124,14 @@ impl Rows<'_> {
 }
 
 impl Extractor<'_> {
-    fn macro_source(&self, file: &str, at: u32) -> Option<(DefId, &[u8])> {
-        let (&(path, _), &d) = self.macros.range(..=(file, at)).next_back()?;
+    /// The table knows a macro's crate by name only. Its file tells namesakes apart.
+    fn sees(&self, view: &MacroView, m: &relax_front::macros::MacroDef) -> bool {
+        m.krate.is_empty() || view.names.contains(m.krate.as_str())
+            && self.homes.get(m.def_file.as_str()).is_none_or(|homes| homes.iter().any(|k| view.crates.contains(k)))
+    }
+
+    fn macro_source(&self, view: &MacroView, file: &str, at: u32) -> Option<(DefId, &[u8])> {
+        let &(path, _, d) = self.macros.range(..=(file, at, DefId(u32::MAX))).rev().find(|&&(_, _, d)| view.crates.contains(&self.prog.def(d).krate))?;
         let def = self.prog.def(d);
         let pf = &self.prog.files[def.file as usize];
         let item = pf.ast.item(def.item);
@@ -811,6 +1215,26 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_made_beside_a_settlement_has_every_input_that_read() {
+        for late in [false, true] {
+            let read = relax_session::sync::Mutex::new(vec!["seen"]);
+            let (send, made) = std::sync::mpsc::channel();
+            let inputs = &read;
+            let settle = move || {
+                made.recv().unwrap();
+                if late { inputs.lock().unwrap().push("late"); }
+            };
+            let runs = AtomicUsize::new(0);
+            let recipe = made_beside(|| read.lock().unwrap().clone(), settle, || {
+                let seen = read.lock().unwrap().clone();
+                if runs.fetch_add(1, Ordering::Relaxed) == 0 { send.send(()).unwrap(); }
+                seen
+            });
+            assert_eq!((recipe, runs.into_inner()), (read.into_inner().unwrap(), 1 + late as usize));
+        }
+    }
+
+    #[test]
     fn indexed_blocks_match_item_order_and_exclude_aliases() {
         let (mut p, _) = load();
         let check = |p: &Program| {
@@ -840,6 +1264,88 @@ mod tests {
             let encode = DefPathId::batch_for(&p, &anchors, count);
             assert_eq!(encode(CrateLogicalId(Digest32::ZERO), a).unwrap_err(), "missing or cyclic definition owner");
         }
+    }
+
+    /// Every position a constant can have. Those from 100 up have no type until a check or
+    /// a use lowers their holder.
+    const CONSTS: &str = r#"
+        #![feature(associated_type_defaults, default_field_values)]
+        pub struct P<const N: usize>(pub u8);
+        pub trait R<const N: usize> {}
+        pub trait F<const N: usize> { type A; }
+        pub trait Q<const N: usize = { 1 + 0 }, T = [u8; { 2 + 0 }]>: R<{ 3 + 0 }> where P<{ 4 + 0 }>: R<0> {
+            type Out = [u8; { 5 + 0 }];
+            type Open: R<{ 100 + 0 }>;
+            const C: [u8; { 6 + 0 }];
+            fn m(&self, a: [u8; { 7 + 0 }]) -> [u8; { 8 + 0 }] where P<{ 9 + 0 }>: R<0>;
+        }
+        pub type Buf<T: R<{ 10 + 0 }> = [u8; { 11 + 0 }]> = [T; { 12 + 0 }];
+        pub struct S<T = u8, const M: usize = { 13 + 0 }> where [u8; { 14 + 0 }]: R<{ 15 + 0 }> {
+            pub x: [T; { 16 + 0 }], pub y: fn(&dyn F<{ 17 + 0 }, A = [u8; { 18 + 0 }]>) -> P<{ 19 + 0 }>,
+        }
+        pub enum E { A = 20 + 0 }
+        pub union U<T = [u8; { 21 + 0 }]> { pub a: &'static T }
+        impl<T: R<{ 22 + 0 }>> F<{ 23 + 0 }> for [T; { 24 + 0 }] where P<{ 25 + 0 }>: R<1> { type A = [u8; { 26 + 0 }]; }
+        pub trait G { type A<T> where T: R<{ 101 + 0 }>; }
+        impl G for S { type A<T> = [T; { 27 + 0 }] where T: R<{ 28 + 0 }>; }
+        pub const K: [u8; { 29 + 0 }] = [0; { 102 + 0 }];
+        pub static L: [u8; { 30 + 0 }] = [0; { 103 + 0 }];
+        impl<const N: usize> R<N> for P<1> {}
+        pub fn f<T: R<{ 31 + 0 }>>(P::<{ 104 + 0 }>(_a): P<{ 32 + 0 }>, _b: impl R<{ 33 + 0 }>) -> impl R<{ 105 + 0 }> {
+            let _x: [u8; { 106 + 0 }] = [0; { 107 + 0 }]; P::<1>(0)
+        }
+        pub struct D { pub z: usize = 108 + 0, pub w: [u8; { 34 + 0 }] }
+        extern "C" { pub fn ff(a: &[u8; { 35 + 0 }]); pub static FS: [u8; { 109 + 0 }]; }
+        pub type Nested = P<{ 36 + 0 * { let _y = [0u8; { 110 + 0 }]; 1 } }>;
+    "#;
+
+    #[test]
+    fn a_constant_is_stated_exactly_where_settling_types_it() {
+        let mut p = Program::new(&Arc::new(crate::Session::default()));
+        p.sources = Arc::new(p.sources.overlay("consts/lib.rs", CONSTS.as_bytes().into()));
+        p.load_crate("consts", "consts/lib.rs", 2021, CfgSet::host(&p.session, &[]), vec![]).unwrap();
+        p.resolve_imports();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut t = Tcx::new();
+        t.collect_declarations(&p);
+        settle_declarations(&p, &t);
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        let mut seen = BTreeSet::new();
+        for (d, (file, node)) in p.def_nodes() {
+            let NodeId::AnonConst(e) = node else { continue };
+            let pf = &p.files[file as usize];
+            let (lo, hi) = pf.ast.expr_span(e);
+            let text = std::str::from_utf8(pf.bytes(lo, hi)).unwrap();
+            let digits: String = text.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+            if !text.contains('+') { continue; }
+            let n: u32 = digits.parse().unwrap();
+            assert_eq!(settles_const(&p, d), n < 100, "{text}");
+            // A signature also lowers the bounds of its opaque type, which no segment states.
+            assert!(t.const_ty(&p, d).is_some() == (n < 100) || n == 105, "{text}");
+            seen.insert(n);
+        }
+        assert!((1..=36).chain([100, 101, 102, 103, 104, 105, 108, 109, 110]).all(|n| seen.contains(&n)), "{seen:?}");
+    }
+
+    #[test]
+    fn a_root_of_an_older_version_only_counts_the_generation() {
+        let (p, t) = load();
+        settle_declarations(&p, &t);
+        let recipe = AppRecipe::of_program(&p, &GraphFacts { root: p.crates.len() as u32 - 1, ..GraphFacts::default() }).unwrap();
+        let seal = crate::cache::pool_pack::tests::seal(1);
+        let fence = SourceFence { sequence: 3, seal: seal.source_seal };
+        let scratch = Scratch::new("older-root");
+        let store = SealedStore::new(DirectoryStore::new(&scratch.0, Arc::new(RwLock::new(fence))), seal, fence);
+        let first = write_generation(&store, &p, &t, recipe.clone()).unwrap();
+        // The magic is all that tells a root over segments of version 3 apart.
+        let root = store.read_root().unwrap();
+        let old = super::super::codec::frame(b"MKPCDBR6", &root[super::super::codec::HEADER..root.len() - Digest32::LEN]);
+        std::fs::write(scratch.0.join("root"), &old).unwrap();
+        assert_eq!(CodeDbRoot::decode(&old, &seal, fence), Err(Error::BadMagic));
+        assert_eq!(store.selected().unwrap().map(|r| r.generation), Some(first.root.generation));
+        let next = write_generation(&store, &p, &t, recipe).unwrap();
+        assert_eq!((next.root.generation, next.segments), (first.root.generation + 1, first.segments));
+        assert_eq!(CodeDbRoot::decode(&store.read_root().unwrap(), &seal, fence).unwrap().generation, next.root.generation);
     }
 
     #[test]
@@ -878,8 +1384,8 @@ mod tests {
 
         let stale = WriteSnapshot::new(&p);
         assert_eq!(stale.recipe(&p, &GraphFacts::default()).unwrap(), recipe);
-        assert!(matches!(stale.encode(&after, &p, &t, &recipe, false, || false), Err(Error::Stale)));
-        let generation = stale.encode(&after, &p, &t, &recipe, false, || true).unwrap();
+        assert!(matches!(stale.encode(&after, &p, &t, &recipe, false, None, || false), Err(Error::Stale)));
+        let generation = stale.encode(&after, &p, &t, &recipe, false, None, || true).unwrap();
         let sources = p.sources.clone();
         p.sources = Arc::new(p.sources.overlay(path, b"pub fn changed() {}".as_slice().into()));
         assert_eq!(generation.publish(|| recipe.certify(&p)), Err(Error::Stale));
@@ -893,28 +1399,77 @@ mod tests {
         assert_eq!(before.read_root().unwrap(), after.read_root().unwrap());
     }
 
+    /// A crate of several full runs, beside one with nothing but its root module: every run size
+    /// around the crate's weight gives the bytes of the segment stated in one part.
+    #[test]
+    fn a_large_segment_split_into_runs_keeps_its_bytes() {
+        use std::fmt::Write;
+        let mut big = String::from("pub trait Tag { fn tag(&self, x: base::Base) -> u32; }\n");
+        // Each item names a foreign definition and one a run or more away.
+        let n = 2 * RUN / 3 + 5;
+        for i in 0..n {
+            let far = (i + n / 2) % n;
+            writeln!(big, "pub struct S{i}(pub base::Base, pub *const S{far}); impl Tag for S{i} {{ fn tag(&self, _: base::Base) -> u32 {{ {i} }} }}").unwrap();
+        }
+        let mut p = Program::new(&Arc::new(crate::Session::default()));
+        for (name, text) in [("base", "pub struct Base;"), ("empty", ""), ("big", big.as_str())] {
+            let path = format!("{name}/lib.rs");
+            p.sources = Arc::new(p.sources.overlay(&path, text.as_bytes().into()));
+            let deps = p.crates.iter().zip(0..).map(|(c, k)| (c.name, k)).collect();
+            p.load_crate(name, &path, 2021, CfgSet::host(&p.session, &[]), deps).unwrap();
+        }
+        p.resolve_imports();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut t = Tcx::new();
+        t.collect_declarations(&p);
+        settle_declarations(&p, &t);
+        let recipe = AppRecipe::of_program(&p, &GraphFacts { root: 2, ..GraphFacts::default() }).unwrap();
+        let anchors = Anchors::current(&crate::std_dir());
+        let x = Extractor::new(&p, &t, &recipe, &WriteSnapshot::new(&p), &anchors, None).unwrap();
+        for (k, c) in recipe.crates.iter().enumerate() {
+            let (whole, weight) = (x.segment(k as u32, c.id).unwrap(), x.weight(k));
+            let bytes = whole.encode().unwrap();
+            for run in [1000, RUN, weight - 1, weight, weight + 1].into_iter().filter(|&run| run > 0) {
+                let split = CrateParts::new(x.parts(k, run));
+                assert_eq!(split.steps.len() > 1, weight > run, "{weight} rows in runs of {run}");
+                let steps = split.steps.iter().flatten();
+                let covered: usize = steps.map(|s| match s { Step::Definitions(r) | Step::Impls(r) => { assert!(r.len() <= run); r.len() } _ => 0 }).sum();
+                assert_eq!(covered, weight);
+                let mut merged = par_map(split.steps.len(), 1, |i| split.finish(i, x.part(k as u32, &split.steps[i]))).into_iter().flatten();
+                let split = x.merge(k, c.id, merged.next().unwrap()).unwrap();
+                assert!(merged.next().is_none());
+                assert_eq!(sha256(&split.encode().unwrap()), sha256(&bytes), "{weight} rows in runs of {run}");
+                assert_eq!(split, whole);
+            }
+        }
+        assert!(x.owned[2].len() > 2 * RUN && x.owned[2].len() % RUN != 0);
+        assert_eq!((x.weight(1), x.impls[2].len()), (1, n));
+    }
+
     #[test]
     fn parallel_writing_matches_one_crate_at_a_time() {
         let (p, t) = load();
         settle_declarations(&p, &t);
         let recipe = AppRecipe::of_program(&p, &GraphFacts { root: p.crates.len() as u32 - 1, ..GraphFacts::default() }).unwrap();
         let snapshot = WriteSnapshot::new(&p);
-        let x = Extractor::new(&p, &t, &recipe, &snapshot).unwrap();
-        // A shared path's definitions are numbered in definition order.
         let anchors = Anchors::current(&crate::std_dir());
+        let x = Extractor::new(&p, &t, &recipe, &snapshot, &anchors, None).unwrap();
+        // A shared path's definitions are numbered in definition order.
         let logical = crate_logical_ids(&p, &anchors).unwrap();
         let prims = (0..p.defs.len() as u32).map(DefId).filter(|&d| matches!(p.def(d).kind, DefKind::Prim(_)));
         let mut same = HashMap::<Vec<u8>, Vec<DefId>>::default();
         for d in prims.chain(x.owned.iter().flatten().copied()) {
             same.entry(DefPathId::of(&p, logical[p.def(d).krate as usize], d, &anchors).unwrap().bytes().to_vec()).or_default().push(d);
         }
-        assert_eq!(x.paths.len(), same.values().map(Vec::len).sum::<usize>());
-        assert_eq!(x.paths.values().collect::<BTreeSet<_>>().len(), x.paths.len());
+        let stated = x.paths.skeleton.iter().filter_map(OnceLock::get).chain(x.paths.bodies.values());
+        let count = same.values().map(Vec::len).sum::<usize>();
+        assert_eq!(stated.clone().count(), count);
+        assert_eq!(stated.collect::<BTreeSet<_>>().len(), count);
         for (path, defs) in &same {
             for (i, d) in (0u32..).zip(defs) {
                 let mut expected = path.clone();
                 if defs.len() > 1 { expected.extend([10].into_iter().chain(4u64.to_le_bytes()).chain(i.to_le_bytes())); }
-                assert_eq!(x.paths[d], DefPath::new(PathData::from_pool(DefBytes(expected.into())).unwrap()));
+                assert_eq!(*x.path(*d).unwrap(), DefPath::new(PathData::from_pool(DefBytes(expected.into())).unwrap()));
             }
         }
         // The batched, parallel write selects the same bytes as a serial one.
@@ -942,6 +1497,30 @@ mod tests {
         assert_eq!(id, Ok(commit.root));
         assert_eq!(store.read_root().unwrap(), memory.read_root().unwrap());
         for &segment in &commit.segments { assert_eq!(store.read_segment(segment).unwrap(), memory.read_segment(segment).unwrap()); }
+        // A segment split at any size has the bytes of the one stated in a single part.
+        for (k, c) in recipe.crates.iter().enumerate() {
+            let whole = x.segment(k as u32, c.id).unwrap();
+            let bytes = whole.encode().unwrap();
+            for run in [1, 2, 3, x.weight(k).max(2) - 1, RUN] {
+                let parts = x.parts(k, run);
+                assert_eq!(parts.len() > 1, x.weight(k) > run, "crate {k} in runs of {run}");
+                let split = CrateParts::new(parts);
+                let mut merged = None;
+                for i in (0..split.steps.len()).rev() {
+                    assert!(merged.is_none());
+                    merged = split.finish(i, x.part(k as u32, &split.steps[i]));
+                }
+                let split = x.merge(k, c.id, merged.unwrap()).unwrap();
+                assert_eq!(split, whole);
+                assert_eq!(split.encode().unwrap(), bytes);
+            }
+            // The first failing part in step order decides, not the first to finish.
+            let failed = CrateParts::new(x.parts(k, 1));
+            let last = failed.steps.len() - 1;
+            let mut merged = None;
+            for i in (0..=last).rev() { merged = failed.finish(i, Err(Error::UnknownVersion(i as u32))); }
+            assert_eq!(x.merge(k, c.id, merged.unwrap()), Err(Error::UnknownVersion(0)));
+        }
         // Where crates fail, the first in recipe order decides, the crates before it
         // are staged, and nothing is selected.
         for k in 0..recipe.crates.len() {

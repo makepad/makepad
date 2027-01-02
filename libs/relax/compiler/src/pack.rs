@@ -61,6 +61,9 @@ pub(crate) struct Scratch {
     // delete-on-close file there, sharing a single descriptor on Unix.
     #[cfg(unix)]
     file: Option<std::sync::Arc<std::fs::File>>,
+    /// The next range loses its last byte.
+    #[cfg(test)]
+    pub(crate) tear: bool,
 }
 
 impl Scratch {
@@ -104,6 +107,8 @@ impl Scratch {
         let mut out = std::io::BufWriter::new(f);
         write(&mut out)?;
         let len = usize::try_from(out.into_inner()?.stream_position()? - base).map_err(Error::other)?;
+        #[cfg(test)]
+        let len = len - usize::from(std::mem::take(&mut self.tear));
         let ptr = map_view(f, base, len).ok_or_else(|| Error::other("cannot map spill file"))?;
         // SAFETY: this file has no name or external handles. The only
         // writer is serialized by &mut self and always appends past EOF.
@@ -112,6 +117,8 @@ impl Scratch {
             start: ptr as usize,
             len,
             scratch: true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            keep: Vec::new(),
             #[cfg(target_vendor = "apple")]
             again: Some(Remap::Scratch(file.clone(), base)),
         });
@@ -199,6 +206,9 @@ struct Mapping {
     start: usize,
     len: usize,
     scratch: bool,
+    /// Whole pages, ascending and apart, that `release_resident` leaves (`Bytes::keep_resident`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    keep: Vec<std::ops::Range<usize>>,
     #[cfg(target_vendor = "apple")]
     again: Option<Remap>,
 }
@@ -234,6 +244,8 @@ fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
         start,
         len,
         scratch: false,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        keep: Vec::new(),
         #[cfg(target_vendor = "apple")]
         again,
     });
@@ -261,6 +273,25 @@ pub fn release_resident() -> usize { release_mappings(|_| true) }
 pub(crate) fn release_scratch() -> usize { release_mappings(|x| x.scratch) }
 
 impl Bytes {
+    /// `release_resident` leaves the pages of `range` from here on. Where a dropped page comes
+    /// back from the OS's page cache there is nothing to gain, and only Linux targets do it.
+    pub(crate) fn keep_resident(&self, range: std::ops::Range<usize>) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _k = crate::zone_alloc::kept();
+            let page = view_align() as usize;
+            let mut m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(x) = m.iter_mut().find(|x| x.start == self.ptr as usize) else { return };
+            let (start, end) = (range.start / page * page, range.end.min(x.len).next_multiple_of(page));
+            let at = x.keep.partition_point(|k| k.end < start);
+            let to = x.keep.partition_point(|k| k.start <= end);
+            let joined = x.keep[at..to].iter().fold(start..end, |a, k| a.start.min(k.start)..a.end.max(k.end));
+            if start < end { x.keep.splice(at..to, [joined]); }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = range;
+    }
+
     pub(crate) fn release_wave(&self) {
         release_mappings(|x| x.scratch && x.start == self.ptr as usize);
     }
@@ -277,8 +308,13 @@ fn release_mappings(select: impl Fn(&Mapping) -> bool) -> usize {
         let m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         for x in m.iter().filter(|x| select(x)) {
-            if unsafe { madvise(x.start as *mut u8, x.len, MADV_DONTNEED) } == 0 {
-                n += x.len;
+            let mut at = 0;
+            for keep in x.keep.iter().cloned().chain([x.len..x.len]) {
+                // SAFETY: the range lies in this live read-only file mapping, and starts on a page.
+                if at < keep.start && unsafe { madvise((x.start + at) as *mut u8, keep.start - at, MADV_DONTNEED) } == 0 {
+                    n += keep.start - at;
+                }
+                at = keep.end;
             }
         }
         return n;
@@ -367,6 +403,14 @@ pub fn write_atomic_with(dir: &Path, name: &str, write: impl FnOnce(&mut std::fs
         return Err(e);
     }
     Ok(dst)
+}
+
+/// The name of the file that `write_atomic_with` was to make of the temporary file `tmp`. None: it
+/// gives no file the name `tmp`.
+pub(crate) fn half_written(tmp: &str) -> Option<&str> {
+    let (pid, rest) = tmp.strip_prefix(".tmp-")?.split_once('-')?;
+    let (name, nonce) = rest.rsplit_once('-')?;
+    (pid.parse::<u32>().ok()?.to_string() == pid && nonce.parse::<u64>().ok()?.to_string() == nonce).then_some(name)
 }
 
 pub(crate) fn nonce() -> u64 {
@@ -526,6 +570,26 @@ mod tests {
             let e = super::own_run_dir(std::path::Path::new("/")).unwrap_err();
             assert!(e.contains("belongs to another user") && e.contains("never uses"), "another user's run dir was taken: {e}");
         }
+    }
+    /// Ranges asked to stay are left out of the release, whole pages of them, overlapping or not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_release_leaves_the_ranges_asked_to_stay() {
+        let page = super::view_align() as usize;
+        let path = std::env::temp_dir().join(format!("relax-pack-keep-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 16 * page + 1]).unwrap();
+        let map = super::Bytes::map(&path).unwrap();
+        let released = || super::release_mappings(|x| x.start == map.as_ptr() as usize);
+        assert_eq!(released(), 16 * page + 1);
+        for (range, left) in [(9 * page + 1..10 * page + 1, 14), (2 * page..3 * page, 13), (4 * page..5 * page, 12), (2 * page + 5..5 * page, 11), (0..0, 11)] {
+            map.keep_resident(range);
+            assert_eq!(released(), left * page + 1);
+        }
+        map.keep_resident(15 * page..usize::MAX);
+        assert_eq!(released(), 10 * page);
+        assert!(map.iter().all(|&b| b == 7));
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
     }
     /// The settle's release of the cache mappings' resident pages: the process's resident size
     /// falls by about the mapped size and the same bytes are read again from the file.

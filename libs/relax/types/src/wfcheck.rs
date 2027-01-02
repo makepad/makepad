@@ -489,7 +489,7 @@ pub mod obligations {
         /// made when the outlives environment first asks for them (most items never do)
         assumed_wf: Option<Vec<TyId>>,
         /// the normalized form of each type already normalized (one fresh region variable set per type, as rustc's wfcx shares)
-        normalized: std::collections::HashMap<TyId, TyId>,
+        normalized: crate::fxhash::HashMap<TyId, TyId>,
     }
 
     impl<'a, 'tcx> Wfcx<'a, 'tcx> {
@@ -612,7 +612,7 @@ pub mod obligations {
         /// left to the rest of the check.
         fn finish(mut self, file: u32) -> Vec<String> {
             let mut out: Vec<String> = std::mem::take(&mut self.extra);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::fxhash::HashSet::default();
             // wfcheck.rs: `select_all_or_error` -- an ambiguous obligation is an error (E0283)
             let fulfillment = self.ocx.engine.evaluate_obligations_error_on_ambiguity(self.infcx, self.prog);
             let fulfilled = fulfillment.is_empty();
@@ -811,13 +811,13 @@ pub mod obligations {
             use crate::types::RegionKind;
             let data = tcx.opaque_generics(prog, opaque_def_id);
             let offset = (data.parent.lifetimes.len() + data.parent.types_consts.len()) as u32;
-            let mut mapping = std::collections::HashMap::new();
+            let mut mapping = crate::fxhash::HashMap::default();
             for (index, &orig) in tcx.opaque_captured_parent_lifetimes(prog, opaque_def_id).iter().enumerate() {
                 if matches!(tcx.tys.region_kind(orig), RegionKind::ReLateParam(..)) {
                     mapping.insert(orig, tcx.tys.intern_region(RegionKind::ReEarlyParam(offset + index as u32)));
                 }
             }
-            struct Remap<'m>(&'m std::collections::HashMap<crate::types::RegionId, crate::types::RegionId>);
+            struct Remap<'m>(&'m crate::fxhash::HashMap<crate::types::RegionId, crate::types::RegionId>);
             impl crate::types::fold::TypeFolder for Remap<'_> {
                 fn fold_region(&mut self, _: &crate::types::Types, r: crate::types::RegionId, _: u32) -> crate::types::RegionId { self.0.get(&r).copied().unwrap_or(r) }
             }
@@ -1634,7 +1634,7 @@ pub mod obligations {
     /// The number of distinct type / const parameters a clause mentions.
     fn count_params(tys: &crate::types::Types, p: &Predicate) -> usize {
         use crate::types::fold::{TypeFolder, super_fold_ty}; use crate::next_solver::fold::fold_predicate;
-        struct C(std::collections::HashSet<u32>);
+        struct C(crate::fxhash::HashSet<u32>);
         impl TypeFolder for C {
             fn fold_ty(&mut self, tys: &crate::types::Types, t: TyId, depth: u32) -> TyId {
                 if let TyKind::Param(i) = tys.kind(t) { self.0.insert(*i); }

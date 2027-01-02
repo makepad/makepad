@@ -169,6 +169,7 @@ impl Drop for UrgencyGuard {
 
 /// Boost the current job, or give a caller outside the pool a scoped job
 /// whose urgency its sections can inherit.
+#[cfg(test)]
 pub fn with_urgency<R>(class: u8, f: impl FnOnce() -> R) -> R {
     let mut root = None;
     let job = current_job().unwrap_or_else(|| {
@@ -460,6 +461,10 @@ fn worker_main(w: Arc<Worker>) {
 }
 
 fn dispatch(pool: &'static Pool, task: Task) -> Result<(), (Task, std::io::Error)> {
+    #[cfg(any(test, feature = "test-points"))]
+    if crate::test_points::workers_refused() {
+        return Err((task, std::io::ErrorKind::WouldBlock.into()));
+    }
     let idle = {
         let _k = zone_alloc::kept();
         pool.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()

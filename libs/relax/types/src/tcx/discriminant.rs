@@ -60,7 +60,7 @@ impl AdtT {
         assert!(self.is_enum());
         let initial = self.initial_discriminant(tcx);
         let value = tcx.const_eval_resolve(prog, TypingEnv::fully_monomorphized(prog), def, &[])?;
-        let leaf = value.try_to_leaf().ok_or_else(evaluation_error)?;
+        let leaf = value.try_to_leaf(&tcx.tys).ok_or_else(evaluation_error)?;
         Ok(Discr { val: leaf.to_bits(initial.bytes as u8), ty: initial.ty, bytes: initial.bytes })
     }
     pub fn discriminants(&self, tcx: &Tcx, prog: &Program) -> Vec<(u32, Discr)> {
@@ -89,7 +89,7 @@ impl AdtT {
             let mut discr = prev.map_or(initial, Discr::wrap_incr);
             if let VariantDiscr::Explicit(def) = v.discr {
                 let value = crate::const_eval::fold_without_execution(tcx, prog, TypingEnv::fully_monomorphized(prog), def)?;
-                if let Some(leaf) = value.ok().and_then(|v| v.try_to_leaf()) {
+                if let Some(leaf) = value.ok().and_then(|v| v.try_to_leaf(&tcx.tys)) {
                     discr = Discr { val: leaf.to_bits(initial.bytes as u8), ty: initial.ty, bytes: initial.bytes };
                 }
             }

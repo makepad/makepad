@@ -44,9 +44,12 @@ use crate::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use std::path::PathBuf;
 
 mod collected;
+mod clear_gate;
+pub use clear_gate::{clear_gate, Clearing};
 pub mod pool_reloc;
 pub mod pool_identity;
 mod pool_dag;
+pub(crate) use pool_dag::OptionalImports;
 mod pool_stream;
 mod pool_source;
 pub mod pool_data;
@@ -59,11 +62,17 @@ mod pool_delta;
 pub mod pool_symbols;
 pub mod pool_cert;
 pub mod pool_pack;
+pub mod pool_app;
+pub mod pool_archive;
 pub mod pool_index;
 pub mod pool_live;
 mod pool_lease;
 pub mod pool_gc;
 pub mod pool_publish;
+#[cfg(all(test, unix))]
+mod pool_model_tests;
+#[cfg(all(test, unix))]
+mod pool_share_tests;
 pub use collected::{CollectedCache, CollectedDest, CollectedRecord, CollectedWritten};
 pub(crate) use collected::GRAPH_MOVED_ON;
 pub(crate) mod code_keys;
@@ -82,7 +91,7 @@ pub(crate) use image::{front_read, FrontRead, prelink_unit};
 use image::{ManifestImage, IMAGE_MAGIC_SPLIT_V3, MANIFEST_SPLIT_MAGIC};
 pub(crate) use image::{PrelinkBatch, PrelinkedSlot};
 mod items;
-pub(crate) use items::{check_extra, file_digest, live_places, owner_body_hash, places_crates, FileDigest, PendingDigests};
+pub(crate) use items::{check_extra, code_interface, file_digest, header_hides_type, live_places, owner_body_hash, places_crates, FileDigest, PendingDigests};
 mod deps;
 pub(crate) use deps::{name_of, scan, user_names, CheckNode, Name, UserNames};
 mod demand;
@@ -232,13 +241,7 @@ const KIND_DEPS: u32 = 18;
 const KIND_FRONT_ORDER: u32 = 19;
 const KIND_CONST: u32 = 9;
 const KIND_WARM_OUTCOME: u32 = 10;
-/// a slot's tier verdict, keyed by the slot's code key xor a salt: parked (TIER_PARKED_SALT, empty
-/// payload: its counted window showed too little work for O3, jit.rs pgo_poll) or queued for O3
-/// (TIER_QUEUED_SALT, payload: the cost rate it was queued at, 8 bytes LE: jit.rs tier_drain). A
-/// launch that links the entry starts from that decision (jit.rs stored_tier_verdict) instead of
-/// making it again from its own start: parked -> final, queued -> it counts as fresh code does
-/// (never final at link), no verdict (it counted and never turned hot) -> final
-const KIND_TIER: u32 = 20;
+// (20: a kind older stores hold)
 /// `makepad test`'s check of its crates under test that passed with warnings (run.rs
 /// check_test_subjects): the warnings it printed, under the key of their check keys together
 /// (test_warnings_key). The crates' clean verdicts are not stored then: a rerun prints these.
@@ -388,12 +391,6 @@ pub fn startup_image_present(cache_root: &std::path::Path, manifest_root: &std::
     }
     false
 }
-const TIER_PARKED_SALT: u128 = 0x7469_6572_2d76_6572_6469_6374_2d70_6b64;
-const TIER_QUEUED_SALT: u128 = 0x7469_6572_2d71_7565_7565_642d_7261_7465;
-/// Root-crate marker (`KIND_TIER`, empty payload) recorded once a `--ahead` run finishes draining
-/// its stand-in O3 queue to idle, so subsequent warm `--ahead` launches know the cache already
-/// holds a complete stand-in pass.
-const TIER_AHEAD_SALT: u128 = 0x6168_6561_642d_6f33_2d73_7461_6e64_696e;
 /// stores a front image was mapped from: kept for the rest of the process (the arrays point
 /// into their mappings)
 static FRONT_STORES: relax_session::sync::Mutex<Vec<std::sync::Arc<Store>>> = relax_session::sync::Mutex::new(Vec::new());
@@ -707,20 +704,8 @@ const TIER_BASE: u8 = 3;
 /// The flag on a tier byte for provisional code: built before one of its inputs was final -- a
 /// body without a clean verdict (SPEC-V: calls to unverified-mode twins, its noalias facts
 /// withheld), or one whose pending slots (rir::Func::pending) are recorded with it. It ranks
-/// below the complete code of its level, which replaces it (a warm launch that links it has it
-/// built again: jit.rs o1v_enqueue), and verify compares it only with code built the same way.
+/// below the complete code of its level, which replaces it, and verify compares it only with code built the same way.
 const TIER_PROVISIONAL: u8 = 0x80;
-
-/// What an earlier run decided for a slot's code below O3 (KIND_TIER; jit.rs stored_tier_verdict).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum TierVerdict {
-    /// counted, never queued for O3
-    None,
-    /// queued for O3 at this cost rate (units/s), no parked verdict since
-    Queued(u64),
-    /// its counted window showed too little work for O3
-    Parked,
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -1077,8 +1062,6 @@ pub mod warm_count {
     /// entry in the stores this session opened (none, baseline, O1, O2, O3): what a tier-up rebuilt
     /// over (an O3 entry means the earlier session's O3 code was there but not what the slot ran)
     pub const RETIER_O3_OVER: usize = 24;
-    /// ... and fresh O2 builds (the O2 worker's) the same way
-    pub const RETIER_O2_OVER: usize = 29;
     /// queued O3 records not stored: the slot was patched / an edit version / it has no key
     pub const O3_DROPPED: usize = 34;
     /// deferred records waiting for the record batches now (set by the batches and the installs)
@@ -1091,14 +1074,8 @@ pub mod warm_count {
     /// and entry stay the unverified lowering)
     pub const REC_UNVERIFIED: usize = 38;
     pub const SPECV_LATE: usize = 39;
-    /// verified O1 rebuilds (jit.rs o1v): queued because the verdict came late / because O3
-    /// inlined a slot with no standalone code; built; written as the slot's entry; dropped
-    /// (not verified, O3 meanwhile, entry already O1+, build failed)
-    pub const O1V_LATE: usize = 40;
-    pub const O1V_INLINED: usize = 41;
-    pub const O1V_BUILT: usize = 42;
+    /// verified O1 rebuilds written as the slot's entry
     pub const O1V_WRITTEN: usize = 43;
-    pub const O1V_DROPPED: usize = 44;
     /// SPEC-V: bodies with no entry of their own that linked their twin's stored entry
     pub const TWIN_ENTRY: usize = 45;
     pub static N: [AtomicU64; 46] = [const { AtomicU64::new(0) }; 46];
@@ -1145,9 +1122,8 @@ pub fn warm_summary() -> String {
         s.push_str(&format!("; startup image: {} slots placed, {} stale, {} failed, {} had code", k(g(IMG_PLACED)), k(g(IMG_STALE)), k(g(IMG_FAILED)), k(g(IMG_HAD_CODE))));
     }
     s.push_str(&format!("; {} code stores opened, {} crate stores rejected; {} entries recorded this session", g(STORES), g(STORES_REJECTED), k(g(RECORDED))));
-    let over = |b: usize| (0..5).map(|i| k(g(b + i))).collect::<Vec<_>>().join("/");
-    if (0..10).any(|i| g(RETIER_O3_OVER + i) > 0) {
-        s.push_str(&format!("; fresh builds over the stored entry (none/baseline/O1/O2/O3): O3 {}, O2 {}", over(RETIER_O3_OVER), over(RETIER_O2_OVER)));
+    if (0..5).any(|i| g(RETIER_O3_OVER + i) > 0) {
+        s.push_str(&format!("; fresh O3 builds over the stored entry (none/baseline/O1/O2/O3): {}", (0..5).map(|i| k(g(RETIER_O3_OVER + i))).collect::<Vec<_>>().join("/")));
     }
     if g(REC_UNVERIFIED) + g(SPECV_LATE) > 0 {
         s.push_str(&format!("; SPEC-V: {} records of unverified lowerings, {} compiled slots below O3 verified after their build, {} base slots ran their twins' code until their own build (none compiled on a program thread for it), {} of them have their own code now, {} callees built ahead of a replacement's install, {} calls of linked code sent to a twin's base, {} bases of twins built for their own entry ({} asked at a link of the twin's stored code)", k(g(REC_UNVERIFIED)), k(g(SPECV_LATE)), k(crate::jit::SPECV_BORROWS.load(std::sync::atomic::Ordering::Relaxed)), k(crate::jit::SPECV_BORROWS_OWN.load(std::sync::atomic::Ordering::Relaxed)), k(crate::jit::SPECV_PREBUILT.load(std::sync::atomic::Ordering::Relaxed)), k(crate::jit::TWIN_RETARGETS.load(std::sync::atomic::Ordering::Relaxed)), k(crate::jit::TWIN_BASE_BUILDS.load(std::sync::atomic::Ordering::Relaxed)), k(crate::jit::TWIN_BASE_STORED.load(std::sync::atomic::Ordering::Relaxed))));
@@ -1162,9 +1138,8 @@ pub fn warm_summary() -> String {
         s.push_str(&format!("; O3 installs kept as entries: {} queued (written {}, same as stored {}, not encodable {}, stale {}, dropped {}; {} deferred records waiting, last drain {} with {}), not kept: unverified {}, frame too big {}, speculative/inspect {}; O2 entries written {}",
             k(g(O3_QUEUED)), k(g(O3_WRITTEN)), k(g(O3_SAME)), k(g(O3_UNENCODABLE)), k(g(O3_STALE)), k(g(O3_DROPPED)), k(g(RECORDS_WAITING)), g(DRAIN_WHY), k(g(DRAIN_LEN)), k(g(O3_UNVERIFIED)), k(g(O3_FRAME)), k(g(O3_SPEC)), k(g(O2_WRITTEN))));
     }
-    if g(O1V_LATE) + g(O1V_INLINED) > 0 {
-        s.push_str(&format!("; verified O1 rebuilds: queued {} (verdict late) + {} (inlined-only), built {}, written {}, dropped {}",
-            k(g(O1V_LATE)), k(g(O1V_INLINED)), k(g(O1V_BUILT)), k(g(O1V_WRITTEN)), k(g(O1V_DROPPED))));
+    if g(O1V_WRITTEN) > 0 {
+        s.push_str(&format!("; verified O1 rebuilds written {}", k(g(O1V_WRITTEN))));
     }
     if g(NO_ENTRY) > 0 && g(KEY_CHANGED) + g(ENTRY_GONE) + g(NOT_RECORDED) == 0 {
         s.push_str(" (why an entry is missing -- key changed, never recorded, not flushed -- needs a RELAX_WARM_STRICT=1 cold run then warm run)");
@@ -1324,22 +1299,6 @@ impl PendingRecord {
         self.pending = kept;
         self
     }
-
-    /// An uninstalled baseline carries its own summary inputs. Registering
-    /// them on the live body would change the running profiler's dependencies.
-    pub(crate) fn with_summaries(mut self, u: &Unit, summaries: &[u32]) -> Self {
-        if !summaries.is_empty() {
-            self.deps.extend(record_deps(u, self.id, summaries));
-            self.deps.sort_unstable();
-            self.deps.dedup();
-            if let Some(facts) = &mut self.pool_facts {
-                facts.ip.extend_from_slice(summaries);
-                facts.ip.sort_unstable();
-                facts.ip.dedup();
-            }
-        }
-        self
-    }
 }
 
 pub(crate) struct PendingRecord {
@@ -1350,6 +1309,8 @@ pub(crate) struct PendingRecord {
     used_features: u64,
     nounwind: Vec<(u32, bool)>,
     baseline: bool,
+    /// a baseline O3 build in full (`TierRank::O3Full`), whatever the slot's class is by now
+    full: bool,
     /// built without a clean verdict (TIER_PROVISIONAL)
     unverified: bool,
     deps: Vec<u32>,
@@ -1421,7 +1382,7 @@ fn record_inlined(u: &Unit, id: u32, extra: &[u32]) -> Vec<u32> {
     // a sandboxed twin's code is its base's lowered body transformed: the base's inputs are its own
     let src = record_src(u, id);
     let mut stack: Vec<u32> = extra.iter().copied().chain(u.direct_inlined_deps(src).iter().copied()).collect();
-    if let Some(f) = &u.fns[id as usize].meta().rir { stack.extend_from_slice(&f.inl_slots); }
+    if let Some(f) = &u.fns[id as usize].meta().rir { stack.extend_from_slice(&f.aux().inl_slots); }
     let mut inlined = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(id);
@@ -1698,9 +1659,6 @@ pub struct Cache {
     /// whether this cache opened at startup with existing code entries from an earlier session
     /// (stays false across mid-run spills during a cold run; preserved across settle rebuilds)
     pub(crate) warm_code_boot: bool,
-    /// whether this cache opened at startup with a completed `--ahead` stand-in pass marker for
-    /// this program (`record_ahead_persisted`)
-    pub(crate) warm_ahead_boot: bool,
     /// per crate: its store file's path, and whether that file's contents are stale (a late
     /// input changed: the next write replaces it whole)
     crate_path: Vec<PathBuf>,
@@ -1718,7 +1676,6 @@ pub struct Cache {
     cur_crate: u32,
     /// key -> (store, its index entry)
     index: std::sync::Arc<KeyMap<(u32, u32)>>,
-    tier_keys: crate::fxhash::HashSet<u128>,
     mapped_index: Option<collected::MappedIndexes>,
     /// crate fingerprints (stable.rs), per crate index
     fps: Vec<u128>,
@@ -1895,8 +1852,6 @@ pub struct Cache {
     data_why: FxHashMap<u32, &'static str>,
     slot_links: SlotLinks,
     linking_data: FxHashSet<u128>,
-    /// the slots the last linked entry calls (speculative linking follows them)
-    pub last_callees: Vec<u32>,
     /// SPCS: the lookup of slot `.0` found its KIND_ALIAS entry instead of code: it runs exemplar
     /// `.1`'s code, made from dependency crates `.2` (jit/install.rs `ready_code_locked` attaches it)
     pub(crate) last_alias: Option<(u32, u32, Box<[u32]>)>,
@@ -1923,10 +1878,6 @@ pub struct Cache {
     /// the hit just linked is O2 code (a `#[relax(O2)]` slot's, or a slot an earlier run found
     /// hot): no O2 build for it this run
     pub last_o2: bool,
-    /// the entry just decoded is provisional code (TIER_PROVISIONAL): its level (baseline 0, O1 1,
-    /// O2 2), for the run summary's count of builds started for such slots (jit.rs
-    /// linked_provisional): it starts none
-    pub last_provisional: Option<u8>,
     /// the entry just decoded is baseline code (TIER_BASE): lookup marks it for installation
     pub last_base: bool,
     /// the entry just decoded is provisional `--ahead` stand-in O3 (`TIER_O3 | TIER_PROVISIONAL`):
@@ -2181,7 +2132,7 @@ struct E(Vec<u8>);
 struct TyTree {
     buf: usize,
     written: u32,
-    first: HashMap<TyId, (u32, u32)>,
+    first: FxHashMap<TyId, (u32, u32)>,
 }
 
 impl E {
@@ -2829,7 +2780,6 @@ impl Cache {
             first_code_store: 0,
             has_stored_code: false,
             warm_code_boot: false,
-            warm_ahead_boot: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: Vec::new(),
@@ -2838,7 +2788,6 @@ impl Cache {
             pending_code_keys: Default::default(),
             cur_crate: 0,
             index: Default::default(),
-            tier_keys: Default::default(),
             mapped_index: None,
             fps,
             crate_names: (0..ncr).map(|ci| prog.syms.str(prog.crates[ci].name).to_string()).collect(),
@@ -2962,7 +2911,6 @@ impl Cache {
             slot_keys: Default::default(),
             key_waits: false,
             ordinal_in_edits: false,
-            last_callees: Vec::new(),
             last_alias: None,
             alias_stale: Default::default(),
             alias_crates: Default::default(),
@@ -2972,7 +2920,6 @@ impl Cache {
             cur_inl: Vec::new(),
             cert_files: Default::default(),
             last_o2: false,
-            last_provisional: None,
             last_base: false,
             last_standin_o3: false,
             fnkey_bytes: Default::default(),
@@ -3384,17 +3331,12 @@ impl Cache {
         }
     }
 
-    /// What the stores hold as the run opens them: whether code, and whether an earlier run's
-    /// ahead compile of it.
+    /// Whether the stores hold code as the run opens them.
     fn note_stored_code(&mut self) {
         self.warm_code_boot = match self.pool_backend {
             PoolBackendMode::LegacyV1 => self.has_stored_code,
             PoolBackendMode::PoolV2 => self.live.stores.is_some(),
         };
-        let root = crate::layout::root_crate();
-        let root = if (root as usize) < self.fps.len() { root } else { self.fps.len().saturating_sub(1) as u32 };
-        self.warm_ahead_boot = self.warm_code_boot
-            && self.ahead_persisted_key(root).is_some_and(|k| matches!(self.get(k), Some((KIND_TIER, _))));
     }
 
     fn add_store(&mut self, store: std::sync::Arc<Store>) {
@@ -3517,14 +3459,13 @@ impl Cache {
         self.front_files[file] |= images;
     }
 
-    /// Warm-session diagnostics (`makepad inspect cache`): counts a fresh build of slot `id` (`base`: one of
-    /// warm_count's RETIER_*_OVER) by the tier of its entry in the opened stores.
-    pub(crate) fn note_retier_over(&mut self, u: &Unit, id: u32, base: usize) {
+    /// Warm-session diagnostics (`makepad inspect cache`): counts a fresh O3 build of slot `id` by the tier of its entry in the opened stores.
+    pub(crate) fn note_retier_over(&mut self, u: &Unit, id: u32) {
         if !self.has_code_entries() { return; }
         let key = self.slot_key(u, id);
         let rank = key.and_then(|k| self.entry_tier(k)).map_or(0, |t| tier_level(t) as usize + 1);
-        warm_count::add(base + rank, 1);
-        if trace_on() { trace_keyed(u, id, &format!("fresh-{}-over:{}", if base == warm_count::RETIER_O3_OVER { "O3" } else { "O2" }, ["none", "base", "O1", "O2", "O3"][rank]), key); }
+        warm_count::add(warm_count::RETIER_O3_OVER + rank, 1);
+        if trace_on() { trace_keyed(u, id, &format!("fresh-O3-over:{}", ["none", "base", "O1", "O2", "O3"][rank]), key); }
     }
 
     /// One key can occur in multiple crate stores or in several completed spills.
@@ -3565,17 +3506,13 @@ impl Cache {
                 slot.insert(next);
             }
         }
-        if kind == KIND_TIER {
-            self.tier_keys.insert(key);
-        } else if !self.tier_keys.is_empty() {
-            self.tier_keys.remove(&key);
-        }
     }
 
     fn code_index_at(&self, key: u128) -> Option<(u32, u32)> {
         self.index.get(&key).copied()
     }
 
+    #[cfg(test)]
     fn get_code(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         let (p, e) = self.code_index_at(key)?;
         legacy_read(self.stores[p as usize].get_at(e as usize, key))
@@ -3605,7 +3542,7 @@ impl Cache {
 
     fn alias_lookup_ok(&self, u: &Unit, id: u32, key: u128) -> bool {
         let f = &u.fns[id as usize];
-        crate::lower::shape::enabled() && !crate::lower::shape::verify_on() && !u.aux && u.reload_rir.is_none()
+        crate::lower::shape::takes_stored_aliases() && !u.aux && u.reload_rir.is_none()
             && f.patch_gen() == 0 && f.meta().build_err.is_none() && f.alias_of().is_none() && !f.is_compiled()
             && matches!(*f.key(), FnKey::Inst(..) | FnKey::Glue(..))
             && self.mode != Mode::Verify && self.has_index(&(key ^ ALIAS_SALT))
@@ -4267,7 +4204,7 @@ impl Cache {
             let k = dd.u128()?;
             let ord = dd.u32()?;
             let owner = self.dec_def_key(u, ci, k)?;
-            let def = body_local_def(owner, ord)?;
+            let def = body_local_def(&u.prog, owner, ord)?;
             if self.closed_body.is_none() && !u.prog.has_def(def) { self.closed_body = Some(def); }
             return Some(def);
         }
@@ -4420,6 +4357,8 @@ impl IdentityEncoder for Cache {
     fn owner(&mut self) -> Option<&mut Cache> { Some(self) }
     fn type_writes(&mut self) -> (&mut Vec<TyTree>, &mut Vec<TyTree>) { (&mut self.ty_written, &mut self.ty_written_spare) }
     fn write_def(&mut self, u: &Unit, d: DefId, e: &mut E, crates: &mut Vec<u32>) -> Option<()> {
+        // (a replaced body's definition: its ordinal says nothing of the text the entry is keyed by)
+        if d.is_body_local() && !u.prog.fn_is_lazy(d.body_owner()) { return None; }
         self.enc_def(u, d, e, crates);
         Some(())
     }
@@ -4480,7 +4419,22 @@ pub(crate) struct GateWorker {
     writes: Vec<TyTree>,
     spare: Vec<TyTree>,
     bytes: E,
+    crates: Vec<u32>,
+    trees: Vec<GateTree>,
+    tree_bytes: Vec<u8>,
 }
+
+/// One complete argument tree in this worker's wave. A collision just
+/// replaces the entry. Nested types have tree-local back references.
+#[derive(Clone, Copy)]
+struct GateTree {
+    ty: TyId,
+    depth: u32,
+    start: u32,
+    end: u32,
+}
+
+const _: () = assert!(size_of::<GateTree>() <= 16 && !std::mem::needs_drop::<GateTree>());
 
 struct GateWriter<'a> {
     gate: &'a TargetGate,
@@ -4490,6 +4444,42 @@ struct GateWriter<'a> {
 impl IdentityEncoder for GateWriter<'_> {
     fn type_writes(&mut self) -> (&mut Vec<TyTree>, &mut Vec<TyTree>) {
         (&mut self.local.writes, &mut self.local.spare)
+    }
+
+    fn enc_ty(&mut self, u: &Unit, ty: TyId, e: &mut E, crates: &mut Vec<u32>, depth: u32) -> Option<()> {
+        if !self.local.writes.is_empty() || ty.is_scratch() { return self.write_ty(u, ty, e, crates, depth); }
+        // TyIds are global to the collection. Keep a small dense table per
+        // worker instead of allocating a copy of the whole universe on each.
+        const SLOTS: usize = 4096;
+        // Recycle the entire byte arena on overflow. A larger tree still
+        // encodes normally, without displacing all the small arguments.
+        const BYTES: usize = SLOTS * 64;
+        let i = ty.0 as usize % SLOTS;
+        if let Some(tree) = self.local.trees.get(i) {
+            if tree.ty == ty && tree.depth == depth && tree.start != tree.end {
+                e.0.extend_from_slice(&self.local.tree_bytes[tree.start as usize..tree.end as usize]);
+                return Some(());
+            }
+        }
+        let (from, first) = (e.0.len(), crates.len());
+        self.write_ty(u, ty, e, crates, depth)?;
+        // GateWriter only appends crate indices for closures. Their coroutine
+        // tags can change as more bodies are checked in this wave.
+        let encoded = &e.0[from..];
+        if crates.len() == first && encoded.len() <= BYTES {
+            let bytes = &mut self.local.tree_bytes;
+            if bytes.len() + encoded.len() > BYTES {
+                self.local.trees.clear();
+                bytes.clear();
+            }
+            if self.local.trees.is_empty() {
+                self.local.trees.resize(SLOTS, GateTree { ty, depth, start: 0, end: 0 });
+            }
+            let start = bytes.len() as u32;
+            bytes.extend_from_slice(encoded);
+            self.local.trees[i] = GateTree { ty, depth, start, end: bytes.len() as u32 };
+        }
+        Some(())
     }
 
     fn write_def(&mut self, u: &Unit, d: DefId, e: &mut E, _: &mut Vec<u32>) -> Option<()> {
@@ -4523,10 +4513,13 @@ impl IdentityEncoder for GateWriter<'_> {
 impl crate::gate::Ids for GateWriter<'_> {
     fn slot(&mut self, u: &Unit, id: u32) -> Option<u128> {
         if let Some(hash) = self.gate.slots.get(&id) { return Some(hash); }
-        let mut bytes = std::mem::take(&mut self.local.bytes);
+        let (mut bytes, mut crates) = (E::default(), Vec::new());
+        std::mem::swap(&mut bytes, &mut self.local.bytes);
+        std::mem::swap(&mut crates, &mut self.local.crates);
         bytes.0.clear();
-        let done = self.enc_fnkey(u, u.fns[id as usize].key(), &mut bytes, &mut Vec::new(), 0);
-        self.local.bytes = bytes;
+        crates.clear();
+        let done = self.enc_fnkey(u, u.fns[id as usize].key(), &mut bytes, &mut crates, 0);
+        (self.local.bytes, self.local.crates) = (bytes, crates);
         done?;
         let hash = relax_session::sip::hash_bytes(&self.local.bytes.0);
         self.gate.slots.insert(id, hash);
@@ -4557,7 +4550,7 @@ impl TargetGate {
         let mut writer = GateWriter { gate: self, local };
         let mut ids = crate::gate::Resolver::new(u, &mut writer);
         ids.resolve_front(&mut digest.own);
-        for (_, d, _) in &mut digest.ctx { ids.resolve_front(d); }
+        for (_, d) in &mut digest.ctx { ids.resolve_front(d); }
     }
 }
 
@@ -4614,6 +4607,10 @@ trait IdentityEncoder {
     /// Each top-level type (a key's argument, a list's element) is a tree of its own, so its
     /// bytes are the same wherever it is written.
     fn enc_ty(&mut self, u: &Unit, t: TyId, e: &mut E, crates: &mut Vec<u32>, depth: u32) -> Option<()> {
+        self.write_ty(u, t, e, crates, depth)
+    }
+
+    fn write_ty(&mut self, u: &Unit, t: TyId, e: &mut E, crates: &mut Vec<u32>, depth: u32) -> Option<()> {
         let buf = e as *const E as usize;
         let (stack, spare) = self.type_writes();
         let top = stack.last().is_none_or(|w| w.buf != buf);
@@ -4622,7 +4619,9 @@ trait IdentityEncoder {
             w.buf = buf;
             stack.push(w);
         }
-        let seen = stack.last().and_then(|w| w.first.get(&t).copied());
+        // The root starts with an empty table and finishes the tree.
+        // Only a nested type can be a later back reference.
+        let seen = if top { None } else { stack.last().and_then(|w| w.first.get(&t).copied()) };
         let written = match seen {
             Some((n, len)) if len > TY_BACKREF_LEN => {
                 e.u8(TY_BACKREF);
@@ -4633,7 +4632,7 @@ trait IdentityEncoder {
                 let start = e.0.len();
                 let r = self.enc_ty_tree(u, t, e, crates, depth);
                 // (a tree in another buffer, started inside this one, has ended: this is the last)
-                if let (Some(()), Some(w)) = (r, self.type_writes().0.last_mut()) {
+                if let (false, Some(()), Some(w)) = (top, r, self.type_writes().0.last_mut()) {
                     let n = w.written;
                     w.written += 1;
                     w.first.entry(t).or_insert((n, (e.0.len() - start) as u32));
@@ -4790,11 +4789,11 @@ trait IdentityEncoder {
             ConstKind::Value(value) => {
                 e.u8(0);
                 self.enc_ty(u, value.ty, e, crates, depth + 1)?;
-                match value.valtree.kind() {
+                match value.valtree.kind(&u.tcx.tys) {
                     ValTreeKind::Leaf(scalar) => { e.u8(0); e.u8(scalar.size()); e.u128(scalar.to_bits(scalar.size())); }
                     ValTreeKind::Branch(fields) => {
                         e.u8(1); e.u32(fields.len() as u32);
-                        for &ct in &**fields { self.enc_const(u, ct, e, crates, depth + 1)?; }
+                        for &ct in fields { self.enc_const(u, ct, e, crates, depth + 1)?; }
                     }
                 }
             }
@@ -5457,8 +5456,8 @@ impl Cache {
             // a canonical drop plan: its structure (the index is this run's)
             FnKey::Glue(g, _) if crate::jit::is_drop_plan_glue(g) => {
                 e.u8(KeyKind::DropPlan as u8);
-                let plan = u.drop_plans.get(crate::jit::drop_plan_id(g));
-                self.enc_drop_plan(u, &plan, e, crates, depth + 1)
+                let plan = u.drop_plans.get_ref(crate::jit::drop_plan_id(g));
+                self.enc_drop_plan(u, plan, e, crates, depth + 1)
             }
             FnKey::Inst(..) | FnKey::Shim(_) | FnKey::Glue(..) | FnKey::Closure(..) => unreachable!("independent key"),
         }
@@ -5542,8 +5541,8 @@ impl Cache {
             match &s.callee {
                 DropCallee::Plan(id) => {
                     e.u8(0);
-                    let child = u.drop_plans.get(*id);
-                    self.enc_drop_plan(u, &child, e, crates, depth + 1)?;
+                    let child = u.drop_plans.get_ref(*id);
+                    self.enc_drop_plan(u, child, e, crates, depth + 1)?;
                 }
                 DropCallee::Key(k) => {
                     e.u8(1);
@@ -5658,6 +5657,8 @@ impl Cache {
 
     /// Whether slot `id` has an entry (speculative linking only follows cached callees).
     pub fn has(&mut self, u: &Unit, id: u32) -> bool {
+        // without code in the index no key can match, and making one builds the item graph
+        if !self.has_stored_code { return false; }
         match self.slot_key(u, id) {
             Some(k) => self.has_index(&k),
             None => false,
@@ -6776,7 +6777,7 @@ impl Cache {
         self.defer_record_as(u, id, code, relocs, pc_map, used_features, RecKind::First, pc)
     }
 
-    /// `defer_record` for O2 code (`record_o2`'s) or verified O1 code (`record_o1_verified`'s):
+    /// `defer_record` for O2 code (`record_o2`'s) or verified O1 code:
     /// they replace the slot's entry, so a slot whose code came from the cache gets them too.
     pub(crate) fn defer_record_as<'a>(
         &self, u: &Unit, id: u32, code: impl Into<Cow<'a, [u8]>>,
@@ -6794,13 +6795,14 @@ impl Cache {
             relocs: relocs.into().into_owned(),
             used_features,
             pc_map: pc_map.into().into_owned(),
-            nounwind: rir.map_or_else(Vec::new, |r| r.nounwind_inputs.clone()),
-            baseline: rir.is_some_and(|r| r.baseline),
+            nounwind: rir.map_or_else(Vec::new, |r| r.aux().nounwind_inputs.clone()),
+            baseline: rir.is_some_and(|r| r.baseline()),
+            full: false,
             unverified: u.fns[id as usize].is_unverified(std::sync::atomic::Ordering::Relaxed),
             deps: record_deps(u, id, &[]),
             inlined: record_inlined(u, id, &[]),
             nocapture: record_nocapture(u, id)?,
-            pending: rir.map_or_else(Vec::new, |r| r.pending.clone()),
+            pending: rir.map_or_else(Vec::new, |r| r.aux().pending.clone()),
             epoch: crate::jit::patch_epoch(),
             o3: None,
             digest: rir.map(|r| crate::gate::of_func(r)),
@@ -6826,6 +6828,7 @@ impl Cache {
             pc_map: pc_map.to_vec(),
             nounwind: nounwind.to_vec(),
             baseline: false,
+            full: false,
             unverified: false,
             deps: record_deps(u, id, &extra),
             inlined: record_inlined(u, id, inlined),
@@ -6840,18 +6843,13 @@ impl Cache {
         })
     }
 
-    /// A verified ahead build has the same cache rank as baseline O3. It can replace
-    /// lower-tier code and remains eligible for promotion by the profiler.
-    pub(crate) fn defer_record_o3_standin(&self, u: &Unit, id: u32, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], used_features: u64, inlined: &[u32], nounwind: &[(u32, bool)], digest: std::sync::Arc<crate::gate::CodeDigest>) -> Option<PendingRecord> {
-        self.defer_record_o3_baseline(u, id, code, relocs, pc_map, used_features, inlined, nounwind, digest)
-    }
-
     #[cfg(test)]
     pub(crate) fn test_mark_linked(&mut self, id: u32) {
         self.slot_links.set(id, SlotLinks::LINKED);
     }
 
-    pub(crate) fn defer_record_o3_baseline(&self, u: &Unit, id: u32, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], used_features: u64, inlined: &[u32], nounwind: &[(u32, bool)], digest: std::sync::Arc<crate::gate::CodeDigest>) -> Option<PendingRecord> {
+    /// `full`: the build was one in full.
+    pub(crate) fn defer_record_o3_baseline(&self, u: &Unit, id: u32, full: bool, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], used_features: u64, inlined: &[u32], nounwind: &[(u32, bool)], digest: std::sync::Arc<crate::gate::CodeDigest>) -> Option<PendingRecord> {
         let f = &u.fns[id as usize];
         if matches!(*f.key(), FnKey::Ctfe(_) | FnKey::Sandbox(_)) || !self.takes_builds()
             || f.patch_gen() != 0 || u.prog.is_edit_version(f.file) || f.is_o3(Ordering::Relaxed) {
@@ -6871,6 +6869,7 @@ impl Cache {
         }
         let mut p = self.defer_record_o3(u, id, code, relocs, pc_map, used_features, inlined, nounwind, digest)?;
         p.kind = RecKind::O3Baseline;
+        p.full = full;
         Some(p)
     }
 
@@ -6887,7 +6886,7 @@ impl Cache {
             return;
         }
         // O2, verified O1, and provisional stand-in O3 code never go below the slot's full O3 code
-        // (record_o2, record_o1_verified), installed since or linked from the cache
+        // (record_o2), installed since or linked from the cache
         if p.kind != RecKind::First && u.fns[p.id as usize].is_o3(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -6906,37 +6905,6 @@ impl Cache {
         // downgrade its entry, even when that O3 build itself was too large to cache.
         if u.fns[id as usize].is_o3(std::sync::atomic::Ordering::Relaxed) { return; }
         self.record_entry(u, id, code, relocs, pc_map, used_features, None, RecKind::O2, None)
-    }
-
-    /// Records verified O1 code of slot `id` (jit.rs o1v: a slot whose SPEC-V verdict came clean
-    /// after its unverified -- baseline -- code was built, or a slot only ever inlined into O3
-    /// code) as its entry, replacing an entry below O1 (baseline), never one at O1 or above:
-    /// the cache keeps the session's final verified code. False: nothing was recorded.
-    pub fn record_o1_verified(&mut self, u: &Unit, id: u32, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], used_features: u64) -> bool {
-        if u.fns[id as usize].is_o3(std::sync::atomic::Ordering::Relaxed) { return false; }
-        let before = warm_count::get(warm_count::O1V_WRITTEN);
-        self.record_entry(u, id, code, relocs, pc_map, used_features, None, RecKind::O1Up, None);
-        warm_count::get(warm_count::O1V_WRITTEN) != before
-    }
-
-    /// Records that slot `id`'s counted window showed too little work for O3 (KIND_TIER).
-    pub fn record_tier_parked(&mut self, u: &Unit, id: u32) {
-        self.record_tier(u, id, TIER_PARKED_SALT, Vec::new());
-    }
-
-    /// Records that slot `id` was queued for O3 by its calls or loops at cost rate `rate` (KIND_TIER).
-    pub fn record_tier_queued(&mut self, u: &Unit, id: u32, rate: u64) {
-        self.record_tier(u, id, TIER_QUEUED_SALT, rate.to_le_bytes().to_vec());
-    }
-
-    fn record_tier(&mut self, u: &Unit, id: u32, salt: u128, payload: Vec<u8>) {
-        if !self.writes_code() || u.fns[id as usize].patch_gen() != 0 { return; }
-        let Some(key) = self.slot_key(u, id) else { return };
-        let vk = key ^ salt;
-        if self.has_index(&vk) || !self.pending_keys.insert(vk) { return; }
-        let kc = self.key_crate.get(&key).copied().unwrap_or(0);
-        let kc = self.verdict_store(key, kc);
-        self.push_pending(kc, NewEntry { key: vk, kind: KIND_TIER, payload });
     }
 
     /// SPCS: slot `logical` runs exemplar `phys`'s code (KIND_ALIAS). The entry goes to the store
@@ -7043,52 +7011,6 @@ impl Cache {
         warm_count::add(warm_count::NO_ENTRY, 1);
     }
 
-    /// The tier verdict an earlier run stored for code entry `key` (record_tier_parked / _queued).
-    pub(crate) fn tier_verdict_key(&self, key: u128) -> TierVerdict {
-        if self.tier_keys.is_empty() { return TierVerdict::None; }
-        let parked = key ^ TIER_PARKED_SALT;
-        if self.tier_keys.contains(&parked) && matches!(self.get_code(parked), Some((KIND_TIER, _))) {
-            return TierVerdict::Parked;
-        }
-        let queued = key ^ TIER_QUEUED_SALT;
-        if self.tier_keys.contains(&queued) {
-            if let Some((KIND_TIER, p)) = self.get_code(queued) {
-                return TierVerdict::Queued(p.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap())));
-            }
-        }
-        TierVerdict::None
-    }
-
-    fn ahead_persisted_key(&self, root: u32) -> Option<u128> {
-        let ident = *self.crate_ident.get(root as usize)?;
-        let fp = *self.fps.get(root as usize)?;
-        let mut h = Sip128::new();
-        h.str("ahead-o3-persisted");
-        // A better optimizer reopens background work without changing any code key.
-        let (common, target) = crate::codegen_id::opt_epoch();
-        h.u32(common);
-        h.u32(target);
-        h.u128(self.cfg);
-        h.u128(ident);
-        h.u128(fp);
-        Some(h.finish128() ^ TIER_AHEAD_SALT)
-    }
-
-    /// Marks the root crate's store as holding a completed `--ahead` stand-in O3 pass, once
-    /// run-ahead O3 has drained to idle.
-    pub(crate) fn record_ahead_persisted(&mut self, root: u32) {
-        if !self.writes_code() { return; }
-        let root = if (root as usize) < self.fps.len() { root } else { self.fps.len().saturating_sub(1) as u32 };
-        let Some(key) = self.ahead_persisted_key(root) else { return };
-        if self.has_index(&key) || !self.pending_keys.insert(key) { return; }
-        self.push_pending(root, NewEntry { key, kind: KIND_TIER, payload: Vec::new() });
-    }
-
-    /// Whether the code linked for this slot came from its own cache entry.
-    pub(crate) fn linked_from_own_entry(&mut self, u: &Unit, id: u32) -> bool {
-        self.slot_key(u, id).is_some_and(|k| self.linked_key.get(&id) == Some(&k))
-    }
-
     /// Whether slot `id` was linked from the disk cache or startup image in this run.
     pub(crate) fn is_linked(&self, id: u32) -> bool {
         self.slot_links.has(id, SlotLinks::LINKED)
@@ -7106,17 +7028,6 @@ impl Cache {
         self.slot_links.take(id, SlotLinks::BASE)
     }
 
-    /// The tier verdict stored for the entry slot `id` was linked from this run; None: its code
-    /// was not linked from the cache (or is a provisional `--ahead` stand-in O3 entry without a
-    /// stored parked/queued verdict, which keeps its call counter armed to allow PGO promotion).
-    pub(crate) fn tier_verdict(&self, id: u32) -> Option<TierVerdict> {
-        let v = self.tier_verdict_key(*self.linked_key.get(&id)?);
-        if matches!(v, TierVerdict::None) && self.is_standin_o3(id) {
-            return None;
-        }
-        Some(v)
-    }
-
     /// A reopened store can contain a stronger build than this run recorded.
     /// A rejected certificate applies only to the old stored body.
     fn best_tier(&self, key: u128) -> Option<u8> {
@@ -7127,9 +7038,10 @@ impl Cache {
         recorded.into_iter().chain(self.entry_tier(key)).max_by_key(|&tier| tier_rank(tier))
     }
 
-    /// The rank (tier_rank: RANK_O1 and above is complete code at O1 or above) of slot `id`'s
+    /// The rank (tier_rank) of slot `id`'s
     /// newest entry, recorded this run or stored: None when the slot has no storable key,
     /// Some(None) when it has no entry.
+    #[cfg(test)]
     pub(crate) fn slot_entry_rank(&mut self, u: &Unit, id: u32) -> Option<Option<u8>> {
         let key = self.slot_key(u, id)?;
         Some(self.best_tier(key).map(tier_rank))
@@ -7169,7 +7081,7 @@ impl Cache {
             nounwind: match (pending, o3) {
                 (Some(p), _) => p.nounwind.as_slice(),
                 (_, Some(t)) => t.1,
-                _ => f.meta().rir.as_ref().map_or(&[][..], |r| r.nounwind_inputs.as_slice()),
+                _ => f.meta().rir.as_ref().map_or(&[][..], |r| r.aux().nounwind_inputs.as_slice()),
             },
             nocapture: nocapture.as_deref(),
             inlined: &inlined, deps: &deps,
@@ -7202,13 +7114,6 @@ impl Cache {
         }
         // a foreign fn's slot holds a jump to the C address (no relocation): never stored
         if matches!(*u.fns[id as usize].key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) {
-            return;
-        }
-        // a live session's guards that compare a copy version which moved (jit::copy_ver): a later
-        // session's version starts at 0 and would reach their value again
-        if crate::jit::names_moved_copy_ver(u, relocs.iter().filter_map(|r| match r.target { Reloc::Sym(s) => Some(s), _ => None })) {
-            trace_lookup(u, id, "norecord:copy version moved");
-            if full_o3 { warm_count::add(warm_count::O3_DROPPED, 1); }
             return;
         }
         if self.pool_backend == PoolBackendMode::PoolV2 {
@@ -7257,7 +7162,7 @@ impl Cache {
         }
         let old_tier = existing.then(|| self.best_tier(key)).flatten();
         // a verified O1 rebuild never replaces an entry at its level or above (a cold slot's
-        // verified baseline rebuild, jit o1v_base: complete baseline)
+        // verified baseline rebuild: complete baseline)
         let o1_level = if kind == RecKind::O1Up && record_baseline(u, id, pending) { TIER_BASE } else { TIER_O1 };
         if kind == RecKind::O1Up && existing && old_tier.is_some_and(|t| tier_rank(t) >= tier_rank(o1_level)) {
             trace_lookup(u, id, "norecord:o1v-not-below");
@@ -7338,7 +7243,7 @@ impl Cache {
                 // (what the record was made from: deferred or the slot as it is now, its RIR's kind
                 // and inlined slots, the code's length)
                 let r = u.fns[id as usize].meta().rir.as_ref();
-                let rir = r.map_or("none".to_string(), |r| format!("{}{} inl {}", if r.baseline { "baseline" } else if r.full { "full" } else { "normal" }, if r.plain_calls { " plain-calls" } else { "" }, r.inl_slots.len()));
+                let rir = r.map_or("none".to_string(), |r| format!("{}{} inl {}", if r.baseline() { "baseline" } else if r.full() { "full" } else { "normal" }, if r.plain_calls() { " plain-calls" } else { "" }, r.aux().inl_slots.len()));
                 trace_keyed(u, id, &format!("rec:{}{} {:?}{} rir {} deps {} code {}", ["base", "O1", "O2", "O3"][tier_level(t) as usize], if t & TIER_PROVISIONAL != 0 { "-provisional" } else { "" }, kind, if pending.is_some() { " deferred" } else { "" }, rir, u.body_deps.get(&id).map_or(0, |v| v.len()), code.len()), Some(key));
             }
         }
@@ -7611,7 +7516,7 @@ impl Cache {
         if breaches && !provisional && level != TIER_O2 && level != TIER_O3
             && !(level == TIER_BASE && crate::jit::baseline_leaf_only(&u.prog.session.options)) {
             for &x in inl {
-                if x != id && (x as usize) < u.fns.len() && crate::jit::inline_body(&u.fns[x as usize]).is_some_and(|r| !r.pending.is_empty()) {
+                if x != id && (x as usize) < u.fns.len() && crate::jit::inline_body(&u.fns[x as usize]).is_some_and(|r| !r.aux().pending.is_empty()) {
                     self.stats.purity_breaches += 1;
                     if self.verbose {
                         eprintln!("relax cache: purity breach: {} [{}] inlines {}, whose body is provisional", crate::syms::stable_fn_name(u, id), if level == TIER_BASE { "base" } else { "O1" }, crate::syms::stable_fn_name(u, x));
@@ -7648,7 +7553,7 @@ impl Cache {
         let facts = match (pending, o3) {
             (Some(p), _) => p.nounwind.as_slice(),
             (_, Some(t)) => t.1,
-            _ => u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.nounwind_inputs.as_slice()),
+            _ => u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.aux().nounwind_inputs.as_slice()),
         };
         e.0.extend_from_slice(&self.nounwind_bytes(u, facts)?);
         // the slots whose RIR this code took in, with their keys (link_entry checks them)
@@ -7862,8 +7767,8 @@ impl Cache {
         self.has_startup_manifest() && self.manifest_missing == 0
     }
 
-    /// A start that links cached code checks nothing ahead (slot_ahead's rule: its few misses
-    /// check their own bodies). Whether it does is known from its links, not at the open: once
+    /// A start that links cached code checks nothing ahead (its few misses check their
+    /// own bodies). Whether it does is known from its links, not at the open: once
     /// LINKED_START_MISSES lookups missed and more missed than slots linked (from the startup image
     /// or a lookup; an edit reached most of the program, as a field of a type almost every fn
     /// touches does), it is a cold start, and the ahead checks go back on.
@@ -7967,7 +7872,6 @@ impl Cache {
             }
         }
         self.warm_code_boot = old.warm_code_boot;
-        self.warm_ahead_boot = old.warm_ahead_boot;
         self.deferred_consts = old.deferred_consts.clone();
         self.cert_rejected = old.cert_rejected.clone();
         self.pending_keys = old.pending_keys.clone();
@@ -8210,8 +8114,6 @@ impl Cache {
         Some(i < self.manifest_main)
     }
 
-    pub(crate) fn image_ids_arc(&self) -> Option<std::sync::Arc<ImageIds>> { self.image_ids.clone() }
-
     pub fn load_manifest(&mut self, root: u32) {
         self.manifest_root = Some(root);
         if let Some(install) = self.manifest_read(root).and_then(ManifestRead::load) { install(self); }
@@ -8341,7 +8243,7 @@ impl ManifestRead {
                         })
                     };
                     // the session tail the last quit wrote (record_tail): the slots its run installed
-                    // past this manifest's, seeded after them (jit::spec_seed_manifest); their keys
+                    // past this manifest's, listed after them; their keys
                     // only when recorded from these very sources
                     let main = out.len();
                     // (the tail's slots past the list's, with their keys: after the list's in the key map)
@@ -8653,14 +8555,10 @@ impl Cache {
         // suite's tests, an app opened on another tab), and a new one is recorded with the slots
         // of the loaded ones added. Two tests that started differently each rebuilt the 38 MB image
         // for their own start, which the next test rebuilt back: 175-315 ms on the owner and up
-        // to half a second of the exit, every session. The image's slots no call reached are
-        // dropped once they outnumber the ones calls reached (`lean`): a start that moved on
-        // prelinks no dead weight. (A loaded manifest that is not valid is not kept either.)
-        let exit_refresh = crate::preempt::is_stopped() && self.image_built.is_none() && self.image_needs_refresh();
-        let lean = !self.startup_manifest_valid() || (!exit_refresh && crate::jit::not_called_at_present() * 2 > self.image_slots);
+        // to half a second of the exit, every session. A loaded manifest that is not valid is not kept (`lean`).
+        let lean = !self.startup_manifest_valid();
         // the same start as before (within 2%), the loaded manifest still valid and its image
-        // current (within 2%, covering all but 2% of its cached slots, and not mostly slots no
-        // call reached while its window was open: jit::startup_set_called): no new one
+        // current (within 2%, covering all but 2% of its cached slots): no new one
         let image_current = !self.image_rewrite && !self.image_needs_rebuild() && match &self.image_built {
             Some(_) => true,
             None => self.image_slots == 0 || (self.image_slots * 50 >= self.manifest_present_cached * 49 && !lean),
@@ -9769,7 +9667,7 @@ impl Cache {
 fn record_baseline(u: &Unit, id: u32, pending: Option<&PendingRecord>) -> bool {
     match pending {
         Some(p) => p.baseline,
-        None => u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline),
+        None => u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline()),
     }
 }
 
@@ -9785,6 +9683,8 @@ pub struct RecordTier {
     pub pending: bool,
     /// a verified baseline O3 stand-in (RecKind::O3Baseline)
     pub stand_in: bool,
+    /// a stand-in built in full
+    pub full: bool,
 }
 
 impl RecordTier {
@@ -9807,7 +9707,7 @@ impl RecordTier {
 /// Slot `id`'s record tier for code of `kind` (O3 code: `o3`), with the body's pending slots
 /// (O3 code: the callees it kept as calls).
 fn record_tier<'a>(u: &'a Unit, id: u32, o3: bool, kind: RecKind, pending: Option<&'a PendingRecord>) -> (RecordTier, &'a [u32]) {
-    // (a verified rebuild of a cold slot is baseline code too: jit o1v_base)
+    // (a verified rebuild of a cold slot is baseline code too)
     let base = !o3 && matches!(kind, RecKind::First | RecKind::O1Up) && record_baseline(u, id, pending);
     let unverified = base && match pending {
         Some(p) => p.unverified,
@@ -9817,16 +9717,17 @@ fn record_tier<'a>(u: &'a Unit, id: u32, o3: bool, kind: RecKind, pending: Optio
     let left: &[u32] = match pending {
         Some(p) => &p.pending,
         None if o3 => &[],
-        None => u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.pending.as_slice()),
+        None => u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.aux().pending.as_slice()),
     };
     let stand_in = kind == RecKind::O3Baseline;
     let level = if stand_in || o3 { TIER_O3 } else if kind == RecKind::O2 { TIER_O2 } else if base { TIER_BASE } else { TIER_O1 };
-    (RecordTier { level, unverified, pending: !o3 && !left.is_empty(), stand_in }, left)
+    let full = stand_in && pending.map_or_else(|| crate::jit::is_full(u, id), |p| p.full);
+    (RecordTier { level, unverified, pending: !o3 && !left.is_empty(), stand_in, full }, left)
 }
 
 /// What a code record is: a first record (O1 / baseline / O3: recorded once, O3 replaces), an O2
 /// build (replaces), a verified O1 rebuild (replaces only an entry below O1; a cold slot's
-/// verified baseline rebuild, jit o1v_base, only one below complete baseline), or verified
+/// verified baseline rebuild, only one below complete baseline), or verified
 /// baseline O3 (replaces lower tiers and remains eligible for PGO).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecKind { First, O2, O1Up, O3Baseline }
@@ -9843,10 +9744,8 @@ const fn tier_level(t: u8) -> u8 {
     tier_rank(t) / 2
 }
 
-/// The rank of complete O1 code (slot_entry_rank).
-pub(crate) const RANK_O1: u8 = tier_rank(TIER_O1);
-
 /// The rank of complete baseline code (slot_entry_rank).
+#[cfg(test)]
 pub(crate) const RANK_BASE: u8 = tier_rank(TIER_BASE);
 
 /// A stored code entry's tier byte as the function pool ranks it, and whether the code is
@@ -9880,8 +9779,8 @@ pub mod pool_capture {
     use crate::program::DefId;
     use relax_backend::asm::TargetArch as Isa;
     use relax_backend::rir::{self, Reloc, RelocAt};
-    use relax_pool_wire::record::{self as wire, DiagEntry, DiagKind, DiagTail, FnName, FnPart, FnRecord,
-        InlineSite, SourceLocation, StampedFnRecord, Table, TargetArch};
+    use relax_pool_wire::record::{self as wire, DiagTail, FnPart, FnRecord, StampedFnRecord, Table, TargetArch};
+    use relax_pool_wire::{lines::{encode_lines_borrowed, LineScratch}, v3::{LineRow, Lines, Site}};
     use relax_pool_wire::{Digest32, LoweringMode, WireError, WireReloc};
     use std::sync::{Arc, Mutex};
 
@@ -9922,7 +9821,6 @@ pub mod pool_capture {
     pub(crate) struct BuildFacts {
         nocapture: Vec<(rir::Callee, u32, bool, rir::Extent)>,
         summaries: Vec<(u32, rir::IpSummary)>,
-        guards: Vec<(u64, u32)>,
         pub(super) ip: Vec<u32>,
         summary_files: Vec<u64>,
         // The install path already fenced the measured counter window. Keep
@@ -9932,7 +9830,7 @@ pub mod pool_capture {
 
     impl BuildFacts {
         pub(crate) fn lowered(f: &rir::Func) -> Self {
-            Self { nocapture: f.nocapture.clone(), summaries: f.call_summaries.clone(), guards: f.guard_calls.clone(), ..Self::default() }
+            Self { nocapture: f.aux().nocapture.clone(), summaries: f.aux().call_summaries.clone(), ..Self::default() }
         }
 
         pub(super) fn installed(u: &Unit, slot: u32, o3: bool) -> Self {
@@ -10039,7 +9937,7 @@ pub mod pool_capture {
         /// Which symbol identities must be resolved now for storage reads.
         /// Descriptors without live data can be hashed by the encoder.
         fn storage_symbol(&self, _: &PoolSymDesc) -> bool { true }
-        fn storage_reads(&self, _: Digest32, _: &[(Digest32, PoolSymDesc)], _: &mut CertBuilder) -> Result<(), CaptureError> { Ok(()) }
+        fn storage_reads(&self, _: Digest32, _slot: u32, _: &[(Digest32, PoolSymDesc)], _: &mut CertBuilder) -> Result<(), CaptureError> { Ok(()) }
     }
 
     /// Live builds keep the encoder's allocation. A precompile wave shares
@@ -10136,9 +10034,9 @@ pub mod pool_capture {
 
     /// A symbol description's pool identity: the digest of its encoding.
     pub fn sym_desc_id(desc: &PoolSymDesc) -> Result<Digest32, WireError> {
-        let mut bytes = SYM_DESC_DOMAIN.to_vec();
-        desc.encode(&mut bytes)?;
-        Ok(super::pool_pack::digest(&bytes))
+        let mut hash = pool_cert::WireHash::new(SYM_DESC_DOMAIN);
+        desc.encode(&mut hash)?;
+        Ok(hash.finish())
     }
 
     /// The receiver capabilities code built with `options` may use on `arch` (wire::ABI_*).
@@ -10160,19 +10058,21 @@ pub mod pool_capture {
 
     /// The extensions of `c` (the ARM64 ones where `Some(true)`) as `arch`'s wire::ABI_* bits.
     fn isa_abi_flags(arch: TargetArch, c: &relax_session::options::CpuFeatures) -> u32 {
-        let used = match arch {
-            TargetArch::Aarch64 => vec![(c.arm_lse == Some(true), wire::ABI_A64_LSE), (c.arm_dotprod == Some(true), wire::ABI_A64_DOTPROD)],
-            TargetArch::X86_64 => vec![(c.popcnt, wire::ABI_X64_POPCNT), (c.lzcnt, wire::ABI_X64_LZCNT), (c.bmi1, wire::ABI_X64_BMI1),
+        let used: &[(bool, u32)] = match arch {
+            TargetArch::Aarch64 => &[(c.arm_lse == Some(true), wire::ABI_A64_LSE), (c.arm_dotprod == Some(true), wire::ABI_A64_DOTPROD)],
+            TargetArch::X86_64 => &[(c.popcnt, wire::ABI_X64_POPCNT), (c.lzcnt, wire::ABI_X64_LZCNT), (c.bmi1, wire::ABI_X64_BMI1),
                 (c.bmi2, wire::ABI_X64_BMI2), (c.avx, wire::ABI_X64_AVX), (c.avx2, wire::ABI_X64_AVX2), (c.fma, wire::ABI_X64_FMA),
                 (c.avx512, wire::ABI_X64_AVX512), (c.avx512bw, wire::ABI_X64_AVX512BW), (c.avx512dq, wire::ABI_X64_AVX512DQ),
                 (c.movbe, wire::ABI_X64_MOVBE)],
         };
-        used.into_iter().filter(|u| u.0).fold(0, |flags, u| flags | u.1)
+        used.iter().filter(|u| u.0).fold(0, |flags, u| flags | u.1)
     }
 
     /// Build `b`'s unlinked pool function record, its names from `dict`.
     pub fn capture_fn(cache: &mut Cache, u: &Unit, b: &UnlinkedBuild<'_>, dict: &impl CaptureDict) -> Result<CapturedFn, CaptureError> {
-        encode_fn(prepare_fn(Some(cache), u, b, dict, None)?, b.code)
+        let facts = Facts::take(u, b)?;
+        let owner = dict.slot_sym(b.slot).ok_or(CaptureError::NoIdentity("slot"))?;
+        encode_fn(prepare_fn(Some(cache), u, b, facts, dict, owner, None)?, b.code)
     }
 
     /// Once the owner has named the symbol, computing its family's proof
@@ -10211,9 +10111,11 @@ pub mod pool_capture {
         arch: TargetArch,
         sym: Digest32,
         family: Family,
+        // Most bodies have only this proof. Copies and retained edges use the vector.
+        own: Option<crate::gate::NamedBody>,
         proofs: Vec<(ReadKind, Subject, Digest32, Proof)>,
         identities: Vec<u128>,
-        pub(super) env: Option<Digest32>,
+        env: Option<super::pool_dag::BodyInputs>,
         reads: CertBuilder,
         verdict: relax_pool_wire::TierVerdict,
         used_features: u64,
@@ -10239,30 +10141,60 @@ pub mod pool_capture {
         } else { 0 };
         let origin = if b.stage == BuildStage::O3Baseline { crate::jit::origin::O3_BASELINE } else { crate::jit::origin::FRESH };
         u.pool_candidate_with_unverified(b.slot, crate::jit::CodeKind::new(b.tier.jit_tier(), origin),
-            b.built_unverified, b.tier.pending, false, profile_gen).ok_or(CaptureError::Verdict)
+            b.tier.full, b.built_unverified, b.tier.pending, false, profile_gen).ok_or(CaptureError::Verdict)
     }
 
-    pub(super) fn prepare_fn(mut cache: Option<&mut Cache>, u: &Unit, b: &UnlinkedBuild<'_>, dict: &impl CaptureDict,
-        measured: Option<Measured<'_>>) -> Result<Prepared, CaptureError> {
-        if !u.immutable_dispatch() { return Err(CaptureError::LegacyDispatch); }
+    /// What a build says of itself. A recorder's workers share one dictionary under a lock:
+    /// take this before it.
+    pub(super) struct Facts {
+        isa: Isa,
+        arch: TargetArch,
+        text_len: usize,
+        frame_size: u32,
+        named: Vec<(RelocAt, Option<Digest32>, Option<i64>)>,
+        verdict: relax_pool_wire::TierVerdict,
+        /// The consts folded into the body or a copy in it, sorted.
+        consts: Vec<DefId>,
+        sites: SourceSites,
+    }
+
+    impl Facts {
+        pub(super) fn take(u: &Unit, b: &UnlinkedBuild<'_>) -> Result<Self, CaptureError> {
+            if !u.immutable_dispatch() { return Err(CaptureError::LegacyDispatch); }
+            let (isa, arch) = match crate::codegen_id::target_arch() {
+                "x86_64" => (Isa::X64, TargetArch::X86_64),
+                "aarch64" => (Isa::Arm64, TargetArch::Aarch64),
+                _ => return Err(CaptureError::Target),
+            };
+            // the body, then its unwind trailer and its outlined part's, with nothing left over
+            let split = relax_backend::rir::split_unwind_info(b.code);
+            let host = split.host.ok_or(CaptureError::Unwind)?;
+            let text_len = split.code_len;
+            // A storage site's ordinal must not depend on backend emission order.
+            // Only zero-width notes can share an offset with another valid fixup.
+            let mut named: Vec<_> = b.relocs.iter().map(|&r| (r, None, None)).collect();
+            named.sort_unstable_by_key(|(r, ..)| (r.at, r.kind == rir::RelocKind::Note));
+            let verdict = build_verdict(u, b)?;
+            // A folded const leaves nothing in the code that names it, in a copied body either.
+            let mut consts: Vec<DefId> = {
+                let read = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+                std::iter::once(&b.slot).chain(b.inlined).flat_map(|&s| read.of_slot(s)).copied()
+                    .filter(|&d| matches!(u.prog.def(d).kind, super::DefKind::Const | super::DefKind::AssocConst)).collect()
+            };
+            consts.sort_unstable();
+            consts.dedup();
+            let sites = source_sites(u, b, text_len).map_err(CaptureError::Wire)?;
+            Ok(Self { isa, arch, text_len, frame_size: host.sp_off, named, verdict, consts, sites })
+        }
+    }
+
+    pub(super) fn prepare_fn(mut cache: Option<&mut Cache>, u: &Unit, b: &UnlinkedBuild<'_>, facts: Facts, dict: &impl CaptureDict,
+        (sym, mode): (Digest32, LoweringMode), measured: Option<Measured<'_>>) -> Result<Prepared, CaptureError> {
         if cache.is_none() && (measured.is_none() || b.digest.as_ref().is_none_or(|d| d.holds_taken())) {
             return Err(CaptureError::NoIdentity("unresolved worker proof"));
         }
-        let (isa, arch) = match crate::codegen_id::target_arch() {
-            "x86_64" => (Isa::X64, TargetArch::X86_64),
-            "aarch64" => (Isa::Arm64, TargetArch::Aarch64),
-            _ => return Err(CaptureError::Target),
-        };
-        let (sym, mode) = dict.slot_sym(b.slot).ok_or(CaptureError::NoIdentity("slot"))?;
-        // the body, then its unwind trailer and its outlined part's, with nothing left over
-        let split = relax_backend::rir::split_unwind_info(b.code);
-        let host = split.host.ok_or(CaptureError::Unwind)?;
-        let text_len = split.code_len;
-        // A storage site's ordinal must not depend on backend emission order.
-        // Only zero-width notes can share an offset with another valid fixup.
-        let mut named: Vec<_> = b.relocs.iter().map(|&r| (r, None, None)).collect();
-        named.sort_unstable_by_key(|(r, ..)| (r.at, r.kind == rir::RelocKind::Note));
-        let mut symbols = std::collections::BTreeMap::new();
+        let Facts { isa, arch, text_len, frame_size, mut named, verdict, consts, mut sites } = facts;
+        let mut symbols = Vec::new();
         let mut deferred = Vec::new();
         for (ordinal, (r, local, addend)) in named.iter_mut().enumerate() {
             (*local, *addend) = match r.target {
@@ -10273,7 +10205,7 @@ pub mod pool_capture {
                     let (desc, addend) = dict.describe(u, s).map_err(CaptureError::Symbol)?;
                     if dict.storage_symbol(&desc) {
                         let id = sym_desc_id(&desc).map_err(CaptureError::Symbol)?;
-                        symbols.entry(id).or_insert(desc);
+                        symbols.push((id, desc));
                         (Some(id), Some(addend))
                     } else {
                         deferred.push((ordinal, desc));
@@ -10283,12 +10215,16 @@ pub mod pool_capture {
                 _ => (None, None),
             };
         }
-        let symbols: Vec<_> = symbols.into_iter().collect();
+        by_id(&mut symbols);
         let facts = b.facts.ok_or(CaptureError::NoIdentity("install facts"))?;
-        let verdict = build_verdict(u, b)?;
         if verdict.mode != mode { return Err(CaptureError::Verdict); }
-        let mut reads = CertBuilder::new();
-        let mut proofs = Vec::new();
+        // (the encoder turns each proof into a read)
+        let bodies = b.digest.as_ref().map_or(0, |d| 1 + d.ctx.len());
+        let edges = b.inlined.len() + b.kept.len() + b.nocapture.map_or(0, |n| n.len()) + facts.ip.len() + b.deps.len();
+        let extra = b.nounwind.len() + facts.nocapture.len() + facts.summaries.len() + facts.summary_files.len();
+        let mut reads = CertBuilder::with_room(1 + bodies + edges + extra + symbols.len() + consts.len());
+        let mut own = None;
+        let mut proofs = Vec::with_capacity(if measured.is_some() { bodies.saturating_sub(1) + edges } else { 0 });
         let mut identities = Vec::new();
         // Backend O3 masks always include CoreAbi. Zero from an installer means
         // it did not supply the actual optimized body's feature set.
@@ -10306,6 +10242,7 @@ pub mod pool_capture {
                     crate::gate::Dg::Taken(_) => ids.as_mut()?.name_body(g, &mut identities),
                 };
                 crate::gate::cert_inputs(d, resolve, callee, |kind, answer| match answer {
+                    Some((Subject::SelfRef, Digest32::ZERO, body)) if kind == ReadKind::OwnLowering => own = Some(body),
                     Some((s, ctx, body)) => proofs.push((kind, s, ctx, Proof::Lowering(body))),
                     None => reads.unknown(kind),
                 });
@@ -10316,8 +10253,10 @@ pub mod pool_capture {
         } else {
             reads.unknown(ReadKind::OwnLowering);
         }
-        pool_cert::capture_facts(b.nounwind, &facts.nocapture, &facts.summaries,
-            &mut |c| match c { rir::Callee::Fn(s) => name(*s), _ => None }, &mut reads);
+        if extra != 0 {
+            pool_cert::capture_facts(b.nounwind, &facts.nocapture, &facts.summaries,
+                &mut |c| match c { rir::Callee::Fn(s) => name(*s), _ => None }, &mut reads);
+        }
         // Only the sealed graph can substitute for an untaken lowering digest. In
         // particular it cannot supply a missing reverse edge or a profile guard.
         if reads.unknown_kinds().iter().any(|k| *k != ReadKind::OwnLowering) {
@@ -10370,19 +10309,17 @@ pub mod pool_capture {
                 reads.read(ReadKind::Source, Subject::Key(key), pool_cert::summary_file_context(), pool_cert::Fact::legacy(input));
             }
         }
-        for &(pos, slot) in &facts.guards {
-            let (id, input) = dependency(cache.as_deref_mut(), slot)?;
-            let file = dict.stable(Identity::File(rir::pos_file(pos))).map_err(CaptureError::Symbol)?;
-            let ctx = pool_cert::context_of(b"relax-guard-call-v1", &[&file.0, &(pos as u32).to_le_bytes()]);
-            reads.read(ReadKind::GuardedTarget, Subject::Code(id), ctx, pool_cert::Fact::Digest(input.key(id)?));
-        }
         for r in b.relocs {
             if let Reloc::Thunk(slot) = r.target {
                 let id = dict.slot_sym(slot).ok_or(CaptureError::NoIdentity("address taken"))?.0;
                 reads.read(ReadKind::AddressTaken, Subject::Code(id), Digest32::ZERO, pool_cert::Fact::Bool(true));
             }
         }
-        dict.storage_reads(sym, &symbols, &mut reads)?;
+        dict.storage_reads(sym, b.slot, &symbols, &mut reads)?;
+        for d in consts {
+            let key = dict.stable(Identity::Definition(d)).map_err(CaptureError::Symbol)?;
+            reads.read(ReadKind::ConstReader, Subject::Key(key), Digest32::ZERO, pool_cert::Fact::Bool(true));
+        }
         let family = family_key(cache, b.slot, sym, mode, "own inputs")?;
         if verdict.profile_present {
             if b.used_features & rir::IrFeature::DevirtIc.bit() != 0 {
@@ -10410,29 +10347,50 @@ pub mod pool_capture {
             let questions = reads.reads().iter().map(|r| {
                 dict.note_input(sym, r);
                 (r.kind, r.subject)
-            }).chain(proofs.iter().map(|&(kind, subject, ..)| (kind, subject)));
+            }).chain(own.iter().map(|_| (ReadKind::OwnLowering, Subject::SelfRef)))
+                .chain(proofs.iter().map(|&(kind, subject, ..)| (kind, subject)));
             inputs.graph.body_inputs(sym, questions, b.used_features, inputs.scope)
-        } else { dict.body_env(sym, &reads, b.used_features) };
+        } else { dict.body_env(sym, &reads, b.used_features).map(super::pool_dag::BodyInputs::Known) };
         if env.is_none() && dict.graph_env().is_some() { return Err(CaptureError::NoIdentity("body input closure")); }
+        sites.label(|slot| dict.label(u, slot));
         Ok(Prepared {
-            isa, arch, sym, family, env, reads, proofs, identities, verdict, used_features: b.used_features,
-            abi_flags: body_abi_flags(arch, &u.prog.session.options, b.used_features), text_len, frame_size: host.sp_off,
-            named, symbols, deferred,
-            sources: source_maps(u, b, text_len, dict).map_err(CaptureError::Wire)?,
+            isa, arch, sym, family, env, reads, own, proofs, identities, verdict, used_features: b.used_features,
+            abi_flags: body_abi_flags(arch, &u.prog.session.options, b.used_features), text_len, frame_size,
+            named, symbols, deferred, sources: sites.sources(u, arch, text_len).map_err(CaptureError::Wire)?,
         })
     }
 
+    /// In the order of their ids, each once: the first one named stays.
+    fn by_id(symbols: &mut Vec<(Digest32, PoolSymDesc)>) {
+        symbols.sort_by_key(|s| s.0);
+        symbols.dedup_by_key(|s| s.0);
+    }
+
+    impl Prepared {
+        pub(super) fn has_environment(&self) -> bool { self.env.is_some() }
+
+        /// Hashed once: a desktop body's comes from the lock as the revisions it unites.
+        pub(super) fn environment(&mut self) -> Option<Digest32> {
+            let env = self.env.take()?.environment();
+            self.env = Some(super::pool_dag::BodyInputs::Known(env));
+            Some(env)
+        }
+    }
+
     /// Canonicalization, proof, hashing and serialization operate on owned facts.
-    pub(super) fn encode_fn(input: Prepared, bytes: &[u8]) -> Result<CapturedFn, CaptureError> {
-        let Prepared { isa, arch, sym, family, env, mut reads, proofs, identities, verdict, used_features, abi_flags,
+    pub(super) fn encode_fn(mut input: Prepared, bytes: &[u8]) -> Result<CapturedFn, CaptureError> {
+        let env = input.environment();
+        let Prepared { isa, arch, sym, family, env: _, mut reads, own, proofs, identities, verdict, used_features, abi_flags,
             text_len, frame_size, mut named, mut symbols, deferred, sources } = input;
         let family = family.key(sym)?;
         // A newly visible name or blanket impl can change a previously
         // negative lookup even without an existing callee edge.
         reads.read(ReadKind::NameLookup, Subject::SelfRef, Digest32::ZERO, pool_cert::Fact::Digest(family));
+        let lowering = |body: crate::gate::NamedBody| body.digest(&identities).map(pool_cert::Fact::legacy).ok_or(CaptureError::NoIdentity("lowering inputs"));
+        if let Some(body) = own { reads.read(ReadKind::OwnLowering, Subject::SelfRef, Digest32::ZERO, lowering(body)?); }
         for (kind, subject, context, proof) in proofs {
             let fact = match proof {
-                Proof::Lowering(body) => pool_cert::Fact::legacy(body.digest(&identities).ok_or(CaptureError::NoIdentity("lowering inputs"))?),
+                Proof::Lowering(body) => lowering(body)?,
                 Proof::Family(input) => {
                     let Subject::InlineOnly(id) = subject else { return Err(CaptureError::NoIdentity("retained input")) };
                     pool_cert::Fact::Digest(input.key(id)?)
@@ -10452,29 +10410,33 @@ pub mod pool_capture {
                 named[ordinal].1 = Some(id);
                 symbols.push((id, desc));
             }
-            symbols.sort_unstable_by_key(|s| s.0);
-            symbols.dedup_by_key(|s| s.0);
+            by_id(&mut symbols);
         }
         symbols.shrink_to_fit();
-        for (id, desc) in &symbols {
-            match desc {
-                PoolSymDesc::TierRec { slot, field } if *field != super::pool_data::TierField::Loop => {
-                    let off = if *field == super::pool_data::TierField::Patch { crate::jit::PATCH_FLAG_OFF } else { crate::jit::COPY_VER_OFF };
-                    reads.read(ReadKind::PatchOffset, Subject::Code(*slot), *id, pool_cert::offsets_fact(&[off]));
-                    if *field == super::pool_data::TierField::CopyVersion {
-                        // Only the initial version can be restored in a fresh session.
-                        let version = pool_cert::Fact::of(b"relax-copy-version-v1", &[&0u64.to_le_bytes()]);
-                        reads.read(ReadKind::GuardProducer, Subject::Code(*slot), *id, version);
-                    }
-                }
-                PoolSymDesc::Thunk(slot) => reads.read(ReadKind::AddressTaken, Subject::Code(*slot), Digest32::ZERO, pool_cert::Fact::Bool(true)),
-                _ => {}
+        for (_, desc) in &symbols {
+            if let PoolSymDesc::Thunk(slot) = desc {
+                reads.read(ReadKind::AddressTaken, Subject::Code(*slot), Digest32::ZERO, pool_cert::Fact::Bool(true));
             }
         }
-        let mut locals: Vec<Digest32> = named.iter().filter_map(|n| n.1).collect();
+        let mut guard = LineBufsGuard::take();
+        let bufs = guard.get();
+        if let Sources::Desktop(front, sites) = &sources {
+            {
+                // A front writer waits for the lookups alone.
+                let read = crate::jit::front_read("precompile source locations");
+                let (prog, _) = read.live(front).ok_or(CaptureError::NoIdentity("retired front"))?;
+                sites.resolve(prog, bufs).map_err(CaptureError::Wire)?;
+            }
+            bufs.encode(arch, text_len as u64).map_err(CaptureError::Wire)?;
+        }
+        let LineBufs { locals, relocs, bytes: table, .. } = bufs;
+        let lines = match &sources { Sources::Encoded(t) => t.as_slice(), Sources::Desktop(..) => table.as_slice() };
+        locals.clear();
+        locals.extend(named.iter().filter_map(|n| n.1));
         locals.sort_unstable();
         locals.dedup();
-        let mut relocs = Vec::with_capacity(named.len());
+        relocs.clear();
+        relocs.reserve(named.len());
         for (r, local, addend) in named {
             let local = local.map_or(WireReloc::NO_LOCAL, |l| locals.partition_point(|x| *x < l) as u32);
             let mut w = pool_reloc::rir_fixup_to_wire(isa, r, local, text_len as u64, locals.len() as u64).map_err(CaptureError::Reloc)?;
@@ -10484,151 +10446,248 @@ pub mod pool_capture {
         }
         relocs.sort_unstable_by_key(|r| (r.off, r.field as u8, r.role as u8, r.local, r.addend));
         // unlinked code only: a patched field is no placeholder
-        pool_reloc::validate_relocs(isa, code, &relocs, locals.len() as u64).map_err(CaptureError::Reloc)?;
+        pool_reloc::validate_relocs(isa, code, relocs, locals.len() as u64).map_err(CaptureError::Reloc)?;
         if verdict.profile_present { reads.profile(family, verdict.profile_gen, code); }
         let mut cert = reads.seal_body(sym, env).map_err(CaptureError::Cert)?;
         let stamp = cert.stamp(arch, used_features).map_err(CaptureError::Wire)?;
-        let mut rec = FnRecord {
+        let rec = FnRecord {
             object_id: family, fn_code_key: family, cert_digest: cert.digest(), verdict, target_arch: arch,
             abi_flags, code_align: CODE_ALIGN, frame_size, entry_off: 0,
             // (the back end's text and constant pool are one range here: no split reaches the record)
-            text_len: text_len as u64, code, syms: Table::new(&locals), relocs: Table::new(&relocs), unwind,
-            part: part.map(|(offset, unwind)| FnPart { offset: offset as u64, unwind }), diag: DiagTail::default(),
+            text_len: text_len as u64, code, syms: Table::new(locals), relocs: Table::new(relocs), unwind,
+            part: part.map(|(offset, unwind)| FnPart { offset: offset as u64, unwind }), diag: DiagTail::EMPTY.with_lines(lines),
         };
-        let sources = match sources {
-            Sources::Resolved(maps) => maps,
-            Sources::Desktop(front, sites) => {
-                let read = crate::jit::front_read("precompile source locations");
-                let (prog, _) = read.live(&front).ok_or(CaptureError::NoIdentity("retired front"))?;
-                sites.resolve(prog).map_err(CaptureError::Wire)?
-            }
-        };
-        let (source, inline) = sources.encode(&rec).map_err(CaptureError::Wire)?;
-        // Only what no other part of the pool holds: the slot row names the function, and the
-        // certificate's reads are its reload dependencies.
-        let entries = [
-            DiagEntry { kind: DiagKind::PcSource, bytes: &source },
-            DiagEntry { kind: DiagKind::InlineFrames, bytes: &inline },
-        ];
-        let entries: Vec<_> = entries.into_iter().filter(|e| !e.bytes.is_empty()).collect();
-        rec.diag = DiagTail::new(&entries);
-        let mut stamped = StampedFnRecord { body: rec, stamp };
-        stamped.body.object_id = stamped.digest(&super::pool_pack::WireSha).map_err(CaptureError::Wire)?;
-        let size = stamped.encoded_len().and_then(|n| relax_pool_wire::to_usize(n, "stamped function")).map_err(CaptureError::Wire)?;
-        let mut bytes = Vec::with_capacity(size);
-        stamped.encode(&mut bytes).map_err(CaptureError::Wire)?;
-        Ok(CapturedFn { object_id: stamped.body.object_id, family, sym, symbols, bytes: CapturedBytes::Owned(bytes, cert) })
+        let stamped = StampedFnRecord { body: rec, stamp };
+        let mut bytes = Vec::new();
+        let object_id = stamped.encode_with_digest(&mut bytes, pool_cert::sha).map_err(CaptureError::Wire)?;
+        Ok(CapturedFn { object_id, family, sym, symbols, bytes: CapturedBytes::Owned(bytes, cert) })
     }
 
-    #[derive(Clone, Copy)]
-    struct SourcePos {
-        path: usize,
-        byte: u32,
-        line: u32,
-        column: u32,
-        context: u32,
+    /// Storage for the line and relocation tables, reused across functions on this thread.
+    #[derive(Default)]
+    struct LineBufs {
+        /// The table. Until `number_sites` a row's `site` is its backend context.
+        lines: Lines,
+        /// Each context's call, its `parent` the context it is in.
+        calls: Vec<Option<Site>>,
+        /// Each context's site, 0 before its first use.
+        numbers: Vec<u32>,
+        chain: Vec<u32>,
+        /// The strings' text, and where each one is in it.
+        text: String,
+        strings: Vec<(usize, usize)>,
+        wire: LineScratch,
+        bytes: Vec<u8>,
+        locals: Vec<Digest32>,
+        relocs: Vec<WireReloc>,
     }
 
-    struct SourceMaps {
-        paths: Vec<Box<str>>,
-        pcs: Vec<(u32, SourcePos)>,
-        contexts: Vec<Option<(SourcePos, Arc<str>)>>,
-    }
+    impl LineBufs {
+        /// A thread keeps at most this much. One giant function's buffers go with it.
+        const KEEP_BYTES: usize = 256 << 10;
 
-    impl SourceMaps {
-        fn row<'a>(&'a self, pc: u32, pos: SourcePos, inline: Option<InlineSite<'a>>) -> SourceLocation<'a> {
-            SourceLocation { pc, path: &self.paths[pos.path], byte: pos.byte, line: pos.line, column: pos.column, inline }
+        /// Every buffer with its first storage in the kept phase. It grows there in any phase.
+        fn kept() -> Box<Self> {
+            fn room<T>() -> Vec<T> { Vec::with_capacity(16) }
+            crate::zone_alloc::kept_with(|| Box::new(Self { lines: Lines { sites: room(), rows: room() }, calls: room(), numbers: room(), chain: room(),
+                text: String::with_capacity(256), strings: room(), wire: LineScratch::with_room(), bytes: Vec::with_capacity(256),
+                locals: room(), relocs: room() }))
         }
 
-        // Adjacent source locations in the same inline context have the
-        // same call chain. Keep the individual PCs in PcSource.
-        fn frames(&self, end: u32) -> Result<Vec<SourceLocation<'_>>, WireError> {
+        fn storage(&self) -> impl Iterator<Item = (*const u8, usize)> {
+            fn of<T>(v: &Vec<T>) -> (*const u8, usize) { (v.as_ptr().cast(), v.capacity() * size_of::<T>()) }
+            let Self { lines, calls, numbers, chain, text, strings, wire, bytes, locals, relocs } = self;
+            [of(&lines.sites), of(&lines.rows), of(calls), of(numbers), of(chain), (text.as_ptr(), text.capacity()), of(strings), of(bytes), of(locals), of(relocs)]
+                .into_iter().chain(wire.storage())
+        }
+
+        /// Whether the thread may keep them: no arena or program domain holds one or this struct,
+        /// and they are no giant's.
+        fn keeps(&self) -> bool {
+            use crate::zone_alloc as z;
+            let own = ((self as *const Self).cast(), size_of::<Self>());
+            self.storage().chain([own]).all(|(p, n)| n == 0 || !(z::compiler_owns(p) || z::burst_owns(p) || z::slots_owns(p) || z::domain_owns(p)))
+                && self.storage().map(|s| s.1).sum::<usize>() <= Self::KEEP_BYTES
+        }
+
+        fn clear(&mut self) {
+            let Self { lines, calls, numbers, chain, text, strings, wire: _, bytes, .. } = self;
+            lines.sites.clear();
+            lines.rows.clear();
+            calls.clear();
+            numbers.clear();
+            chain.clear();
+            text.clear();
+            strings.clear();
+            bytes.clear();
+        }
+
+        /// The number of string `s`.
+        fn string(&mut self, s: &str) -> u32 {
+            let from = self.text.len();
+            self.text.push_str(s);
+            self.strings.push((from, self.text.len()));
+            self.strings.len() as u32 - 1
+        }
+
+        /// The backend's contexts as inlined calls, each after its caller.
+        fn number_sites(&mut self) -> Result<(), WireError> {
             let bad = WireError::Invalid { field: "executable source map" };
-            let mut rows = Vec::new();
-            let mut next = 0;
-            for span in self.pcs.chunk_by(|a, b| a.1.context == b.1.context) {
-                let (pc, pos) = span[0];
-                next += span.len();
-                let end = self.pcs.get(next).map_or(end, |p| p.0);
-                let mut ctx = pos.context as usize;
-                let mut left = self.contexts.len();
-                while ctx != 0 {
-                    if left == 0 { return Err(bad); }
-                    left -= 1;
-                    let (call, name) = self.contexts.get(ctx - 1).and_then(Option::as_ref).ok_or(bad)?;
-                    rows.push(self.row(pc, *call, Some(InlineSite { end, name: FnName(name) })));
-                    ctx = call.context as usize;
+            let Self { lines: Lines { sites, rows }, calls, numbers, chain, .. } = self;
+            numbers.resize(calls.len(), 0);
+            let site = |numbers: &[u32], ctx: u32| if ctx == 0 { 0 } else { numbers[ctx as usize - 1] };
+            for row in rows {
+                let mut ctx = row.site as usize;
+                while ctx != 0 && *numbers.get(ctx - 1).ok_or(bad)? == 0 {
+                    if chain.len() == calls.len() { return Err(bad); }
+                    chain.push(ctx as u32 - 1);
+                    ctx = calls[ctx - 1].ok_or(bad)?.parent as usize;
                 }
+                while let Some(i) = chain.pop() {
+                    let call = calls[i as usize].ok_or(bad)?;
+                    sites.push(Site { parent: site(numbers, call.parent), ..call });
+                    numbers[i as usize] = sites.len() as u32;
+                }
+                row.site = site(numbers, row.site);
             }
-            Ok(rows)
+            Ok(())
         }
 
-        fn encode(&self, body: &FnRecord<'_>) -> Result<(Vec<u8>, Vec<u8>), WireError> {
-            let encode = |kind: DiagKind, rows: &[SourceLocation<'_>]| -> Result<Vec<u8>, WireError> {
-                if rows.is_empty() { return Ok(Vec::new()); }
-                let mut bytes = Vec::new();
-                kind.encode_sources(rows, body, &mut bytes)?;
-                Ok(bytes)
-            };
-            let pcs: Vec<_> = self.pcs.iter().map(|&(pc, pos)| self.row(pc, pos, None)).collect();
-            let frames = self.frames(body.text_len as u32)?;
-            Ok((encode(DiagKind::PcSource, &pcs)?, encode(DiagKind::InlineFrames, &frames)?))
+        /// The line table of what [`SourceSites::resolve`] left here.
+        fn encode(&mut self, arch: TargetArch, text_len: u64) -> Result<&[u8], WireError> {
+            self.number_sites()?;
+            let Self { lines, text, strings, wire, bytes, .. } = self;
+            encode_lines_borrowed(arch, text_len, strings.len(), |i| &text[strings[i].0..strings[i].1], lines, wire, bytes)?;
+            Ok(bytes)
+        }
+    }
+
+    crate::memo_local! {
+        static LINE_BUFS: std::cell::Cell<Option<Box<LineBufs>>>;
+    }
+
+    /// This thread's LineBufs, taken out and handed back on drop; an unwind drops them. In the run
+    /// phase what grows may live in a program's domain heap, which ends before the thread does: a
+    /// table there has buffers of its own, freed with it.
+    struct LineBufsGuard(Option<Box<LineBufs>>);
+
+    impl LineBufsGuard {
+        fn take() -> Self {
+            if relax_session::phase::in_run() { return Self(Some(Box::default())); }
+            Self(Some(LINE_BUFS.try_with(|b| b.take()).ok().flatten().unwrap_or_else(LineBufs::kept)))
+        }
+
+        fn get(&mut self) -> &mut LineBufs { self.0.as_mut().unwrap() }
+    }
+
+    impl Drop for LineBufsGuard {
+        fn drop(&mut self) {
+            let Some(b) = self.0.take() else { return };
+            // (the phase is the one `take` saw)
+            if !std::thread::panicking() && !relax_session::phase::in_run() && b.keeps() {
+                let _ = LINE_BUFS.try_with(|c| c.set(Some(b)));
+            }
         }
     }
 
     // The owner resolves slot identities. A desktop walk holds the front
     // through its encoding wave, so workers can resolve the source spans.
     enum Sources {
-        Resolved(SourceMaps),
+        Encoded(Vec<u8>),
         Desktop(Arc<crate::jit::FrontShared>, SourceSites),
+    }
+
+    /// An inlined call: where it is, and the slot and the name of its callee.
+    struct SourceCall {
+        pos: u64,
+        slot: u32,
+        label: Option<Arc<str>>,
     }
 
     struct SourceSites {
         pcs: Vec<(u32, u64)>,
-        contexts: Vec<Option<(u64, Arc<str>)>>,
+        contexts: Vec<Option<SourceCall>>,
     }
 
     impl SourceSites {
-        fn resolve(self, prog: &crate::program::Program) -> Result<SourceMaps, WireError> {
-            let bad = WireError::Invalid { field: "executable source map" };
-            let mut paths: Vec<Box<str>> = Vec::new();
-            let mut location = |pos: u64| {
-                let file = rir::pos_file(pos);
-                if file as usize >= prog.files.len() || file as usize >= prog.file_paths.len() { return Err(bad); }
-                let loc = prog.source_location(file, pos as u32);
-                let path = loc.source.path();
-                if path.is_empty() || path == "?" || loc.span.lo as usize > loc.source.bytes().len() { return Err(bad); }
-                if paths.last().is_none_or(|last| &**last != path) { paths.push(path.into()); }
-                let (line, column) = loc.source.line_col(loc.span.lo);
-                Ok(SourcePos { path: paths.len() - 1, byte: loc.span.lo, context: rir::pos_ctx(pos) as u32,
-                    line: u32::try_from(line).map_err(|_| bad)?, column: u32::try_from(column - 1).map_err(|_| bad)? })
-            };
-            let mut rows = Vec::with_capacity(self.pcs.len());
-            for (pc, pos) in self.pcs { rows.push((pc, location(pos)?)); }
-            let mut calls = Vec::with_capacity(self.contexts.len());
-            for entry in self.contexts {
-                calls.push(match entry {
-                    Some((pos, label)) => Some((location(pos)?, label)),
-                    None => None,
-                });
+        fn label(&mut self, name: impl Fn(u32) -> Option<Arc<str>>) {
+            for call in self.contexts.iter_mut().flatten() { call.label = name(call.slot); }
+        }
+
+        fn sources(self, u: &Unit, arch: TargetArch, text_len: usize) -> Result<Sources, WireError> {
+            if u.cache_target_only && u.session.options.check_target == relax_session::options::CheckTarget::Host {
+                Ok(Sources::Desktop(u.front.clone(), self))
+            } else {
+                let mut bufs = LineBufsGuard::take();
+                self.resolve(&u.prog, bufs.get())?;
+                Ok(Sources::Encoded(bufs.get().encode(arch, text_len as u64)?.into()))
             }
-            Ok(SourceMaps { paths, pcs: rows, contexts: calls })
+        }
+
+        /// Copies the function's rows, calls and the strings they name into `bufs`, which then
+        /// needs the program no more.
+        fn resolve(&self, prog: &crate::program::Program, bufs: &mut LineBufs) -> Result<(), WireError> {
+            let bad = WireError::Invalid { field: "executable source map" };
+            bufs.clear();
+            // Rows and calls come back to the same places: the last one found in each of 32 buckets.
+            let mut seen = [(u64::MAX, (0u32, 0u32, 0u32)); 32];
+            // (file, line, column)
+            let mut location = |bufs: &mut LineBufs, pos: u64| {
+                let file = rir::pos_file(pos);
+                let place = rir::pos_plain(pos);
+                let bucket = (place.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+                if seen[bucket].0 == place { return Ok(seen[bucket].1); }
+                let parsed = prog.files.get(file as usize).ok_or(bad)?;
+                let current = prog.file_paths.get(file as usize).ok_or(bad)?;
+                // Plain files need only the start. Finding a token's end can lex its whole body.
+                let loc;
+                let (path, (line, column)) = if parsed.token_input {
+                    loc = prog.source_location(file, pos as u32);
+                    if loc.span.lo as usize > loc.source.bytes().len() { return Err(bad); }
+                    (loc.source.path(), loc.source.line_col(loc.span.lo))
+                } else {
+                    (current.as_str(), parsed.line_col(pos as u32))
+                };
+                if path.is_empty() || path == "?" { return Err(bad); }
+                // Inlined calls go back and forth between a few files. The encoder merges what is missed here.
+                let near = bufs.strings.iter().enumerate().rev().take(8).find(|(_, s)| &bufs.text[s.0..s.1] == path).map(|(i, _)| i as u32);
+                let path = near.unwrap_or_else(|| bufs.string(path));
+                let found = (path, u32::try_from(line).map_err(|_| bad)?, u32::try_from(column - 1).map_err(|_| bad)?);
+                seen[bucket] = (place, found);
+                Ok(found)
+            };
+            for &(pc, pos) in &self.pcs {
+                let (file, line, column) = location(bufs, pos)?;
+                bufs.lines.rows.push(LineRow { pc, site: rir::pos_ctx(pos) as u32, file, line, column });
+            }
+            for call in &self.contexts {
+                let call = match call {
+                    Some(SourceCall { pos, label, .. }) => {
+                        let (file, line, column) = location(bufs, *pos)?;
+                        let function = bufs.string(label.as_deref().unwrap_or_default());
+                        Some(Site { parent: rir::pos_ctx(*pos) as u32, function, file, line, column })
+                    }
+                    None => None,
+                };
+                bufs.calls.push(call);
+            }
+            Ok(())
         }
     }
 
     /// The backend appends locals and then (call, callee) pairs after the PC rows.
-    fn source_maps(u: &Unit, b: &UnlinkedBuild<'_>, text_len: usize, dict: &impl CaptureDict) -> Result<Sources, WireError> {
+    fn source_sites(u: &Unit, b: &UnlinkedBuild<'_>, text_len: usize) -> Result<SourceSites, WireError> {
         use relax_backend::dbgloc::PC_VARS;
         let bad = WireError::Invalid { field: "executable source map" };
-        let mut pcs = Vec::new();
-        let mut contexts = Vec::new();
         let end = u32::try_from(text_len).map_err(|_| bad)?;
+        let mut pcs = Vec::with_capacity(b.pc_map.partition_point(|&(pc, _)| pc < end));
+        let mut context_count = 0;
         let mut last = 0;
         for &(pc, pos) in b.pc_map {
             if pc < last { return Err(bad); }
             last = pc;
             match pc {
-                u32::MAX => contexts.push(pos),
+                u32::MAX => context_count += 1,
                 PC_VARS => {}
                 _ if pc > end => return Err(bad),
                 _ if pc == end => {}
@@ -10639,7 +10698,8 @@ pub mod pool_capture {
                 }
             }
         }
-        if contexts.len() % 2 != 0 { return Err(bad); }
+        if context_count % 2 != 0 { return Err(bad); }
+        let contexts = &b.pc_map[b.pc_map.len() - context_count..];
         if pcs.is_empty() {
             if let FnKey::Inst(def, _) = *u.fns[b.slot as usize].key() {
                 let def = u.prog.def(def);
@@ -10649,27 +10709,22 @@ pub mod pool_capture {
                 }
             }
         }
-        let mut calls = vec![None; contexts.len() / 2];
+        let mut calls: Vec<Option<SourceCall>> = std::iter::repeat_with(|| None).take(contexts.len() / 2).collect();
         for &(_, pos) in &pcs {
             let mut ctx = rir::pos_ctx(pos) as usize;
             while ctx != 0 {
                 if ctx == rir::POS_CTX_LOST as usize { return Err(bad); }
                 let entry = calls.get_mut(ctx - 1).ok_or(bad)?;
                 if entry.is_some() { break; }
-                let call = contexts[(ctx - 1) * 2];
+                let call = contexts[(ctx - 1) * 2].1;
                 let callee = b.digest.as_ref().and_then(|d| d.ctx.get(ctx - 1)).ok_or(bad)?.0;
                 let slot = if callee == crate::jit::Callee::CTX_SELF { b.slot } else { u.callee_slot(callee).ok_or(bad)? };
                 if slot as usize >= u.fns.len() { return Err(bad); }
-                *entry = Some((call, dict.label(u, slot).unwrap_or_default()));
+                *entry = Some(SourceCall { pos: call, slot, label: None });
                 ctx = rir::pos_ctx(call) as usize;
             }
         }
-        let sites = SourceSites { pcs, contexts: calls };
-        if u.cache_target_only && u.session.options.check_target == relax_session::options::CheckTarget::Host {
-            Ok(Sources::Desktop(u.front.clone(), sites))
-        } else {
-            sites.resolve(&u.prog).map(Sources::Resolved)
-        }
+        Ok(SourceSites { pcs, contexts: calls })
     }
 
     /// The names a unit's captures share: each program crate's logical id (pool_identity, by
@@ -10805,6 +10860,7 @@ pub mod pool_capture {
         use crate::cache::{Mode, PoolBackendMode, TIER_O1};
         use crate::jit::compile_fn_with_features;
         use crate::owner;
+        use relax_pool_wire::lines::FunctionLines;
         use relax_pool_wire::record::Record;
         use relax_pool_wire::{NeverCancel, TierRank};
 
@@ -10851,28 +10907,75 @@ pub mod pool_capture {
 
         #[test]
         fn shared_inline_contexts_cover_every_pc_and_reject_cycles() {
-            let pos = |context, byte| SourcePos { path: 0, byte, line: 1, column: byte, context };
-            let mut maps = SourceMaps {
-                paths: vec!["main.rs".into()],
-                pcs: vec![(0, pos(2, 1)), (4, pos(2, 2))],
-                contexts: vec![Some((pos(0, 3), "outer".into())), Some((pos(1, 4), "inner".into()))],
+            let maps = |cycle: bool| {
+                let call = |parent, function, column| Some(Site { parent, function, file: 0, line: 1, column });
+                let row = |pc, site, column| LineRow { pc, site, file: 0, line: 1, column };
+                let mut bufs = LineBufs { calls: vec![call(if cycle { 2 } else { 0 }, 1, 3), call(1, 2, 4)], ..Default::default() };
+                bufs.lines.rows = vec![row(0, 2, 1), row(4, 2, 2), row(8, 1, 5), row(16, 0, 7), row(20, 1, 8)];
+                bufs.number_sites().map(|()| FunctionLines { strings: ["main.rs", "outer", "inner"].map(String::from).into(), lines: bufs.lines })
             };
-            let rows = maps.frames(12).unwrap();
-            assert_eq!(rows.len(), 2);
-            let mut chain = Vec::new();
-            for (pc, end) in [(0, 4), (4, 12)] {
-                for r in &rows {
-                    let site = r.inline.unwrap();
-                    if r.pc <= pc && pc < site.end { chain.push((pc, end, r.byte, site.name.0)); }
+            let lines = maps(false).unwrap();
+            let chain = |pc| lines.resolve(pc).map(|f| (f.function, f.column)).collect::<Vec<_>>();
+            for pc in [0, 3] { assert_eq!(chain(pc), [(Some("inner"), 1), (Some("outer"), 4), (None, 3)]); }
+            assert_eq!(chain(4), [(Some("inner"), 2), (Some("outer"), 4), (None, 3)]);
+            assert_eq!(chain(8), [(Some("outer"), 5), (None, 3)]);
+            assert_eq!(chain(16), [(None, 7)]);
+            assert_eq!(chain(23), [(Some("outer"), 8), (None, 3)]);
+            assert!(maps(true).is_err());
+        }
+
+        #[test]
+        fn line_buffers_stay_with_their_thread_outside_a_run_and_under_the_cap() {
+            let _phase = crate::zone_alloc::compiler();
+            let kept = || LINE_BUFS.with(|b| {
+                let bufs = b.take();
+                let at = bufs.as_ref().map(|b| b.storage().collect::<Vec<_>>());
+                b.set(bufs);
+                at
+            });
+            let fill = |rows: u32| {
+                let mut guard = LineBufsGuard::take();
+                let bufs = guard.get();
+                bufs.clear();
+                for pc in 0..rows {
+                    let file = bufs.string(["src/lib.rs", "src/leaf.rs"][pc as usize % 2]);
+                    bufs.lines.rows.push(LineRow { pc, site: pc % 2, file, line: 1, column: 0 });
                 }
+                let function = bufs.string("leaf");
+                bufs.calls.push(Some(Site { parent: 0, function, file: 0, line: 9, column: 0 }));
+                bufs.encode(TargetArch::X86_64, 1 << 20).unwrap().to_vec()
+            };
+            let table = fill(300);
+            let warm = kept().expect("kept after a function");
+            assert_eq!(fill(300), table);
+            assert_eq!(kept().as_ref(), Some(&warm), "the next function allocates nothing");
+            {
+                let _run = relax_session::phase::run();
+                assert_eq!(fill(300), table);
+                assert_eq!(kept().as_ref(), Some(&warm), "a run neither takes nor leaves any");
             }
-            assert_eq!(chain, [(0, 4, 4, "inner"), (0, 4, 3, "outer"), (4, 12, 4, "inner"), (4, 12, 3, "outer")]);
-            maps.pcs.extend([(8, pos(1, 5)), (12, pos(1, 6)), (16, pos(0, 7)), (20, pos(1, 8))]);
-            let rows = maps.frames(24).unwrap();
-            let spans: Vec<_> = rows.iter().map(|r| (r.pc, r.inline.unwrap().end, r.byte)).collect();
-            assert_eq!(spans, [(0, 8, 4), (0, 8, 3), (8, 16, 3), (20, 24, 3)]);
-            maps.contexts[0].as_mut().unwrap().0.context = 2;
-            assert!(maps.frames(24).is_err());
+            fill(40_000);
+            assert_eq!(kept(), None, "a giant function's go");
+            fill(1);
+            assert!(kept().is_some());
+            let unwound = std::panic::catch_unwind(|| {
+                let _guard = LineBufsGuard::take();
+                std::panic::resume_unwind(Box::new(()));
+            });
+            assert!(unwound.is_err() && kept().is_none());
+        }
+
+        #[test]
+        fn symbols_are_ordered_and_the_first_of_an_id_stays() {
+            let note = |id: u8, text: &str| (Digest32([id; 32]), PoolSymDesc::Note(text.into()));
+            for n in [1, 3, 40] {
+                let given: Vec<_> = (0..n).map(|i| note((i * 7 % 11) as u8, &i.to_string())).collect();
+                let mut map = std::collections::BTreeMap::new();
+                for (id, desc) in given.iter().cloned() { map.entry(id).or_insert(desc); }
+                let mut symbols = given;
+                by_id(&mut symbols);
+                assert_eq!(symbols, map.into_iter().collect::<Vec<_>>());
+            }
         }
 
         #[test]
@@ -10882,12 +10985,29 @@ pub mod pool_capture {
             let root = std::env::temp_dir().join(format!("relax-pool-capture-{}", std::process::id()));
             let fresh_root = root.with_extension("fresh");
             let mut u = pool_unit("pool_capture");
+            // The context belongs to a PC, not to the source location it shares with other PCs.
+            let file = u.prog.def(def(&u, "leaf")).file;
+            let pcs = SOURCE.match_indices("leaf").flat_map(|(offset, _)| {
+                let pos = u64::from(file) << 32 | offset as u64;
+                [pos, rir::pos_with_ctx(pos, 1)]
+            }).enumerate().map(|(i, pos)| (i as u32, pos)).collect();
+            let sites = SourceSites { pcs, contexts: Vec::new() };
+            let mut bufs = LineBufs::default();
+            sites.resolve(&u.prog, &mut bufs).unwrap();
+            assert_eq!(bufs.lines.rows.len(), sites.pcs.len());
+            for (&(pc, pos), row) in sites.pcs.iter().zip(&bufs.lines.rows) {
+                let loc = u.prog.source_location(file, pos as u32);
+                let (line, col) = loc.source.line_col(loc.span.lo);
+                let (from, to) = bufs.strings[row.file as usize];
+                assert_eq!(&bufs.text[from..to], loc.source.path());
+                assert_eq!((row.pc, row.site, row.line, row.column), (pc, rir::pos_ctx(pos) as u32, line as u32, col as u32 - 1));
+            }
             let (mut legacy, legacy_ids) = crate::jit::tests::unit_of("pool_capture_v1", SOURCE, &["leaf"], false);
             let (refused, legacy_capture) = owner::call(owner::Class::Program, || {
                 // a legacy v1 cache takes no capture, and a legacy unit's code (patched in place) has no record
                 let mut c = Cache::open_in(&u, Mode::ReadOnly, root.join("v1")).unwrap();
                 let dict_names = names(&u);
-                let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false };
+                let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false, full: false };
                 let b = UnlinkedBuild { slot: legacy_ids[0], stage: BuildStage::Normal, tier, code: &[], relocs: &[], nounwind: &[],
                     pc_map: &[], used_features: 0, kept: &[], facts: None,
                     nocapture: Some(&[]), inlined: &[], deps: &[], built_unverified: false, digest: None };
@@ -10915,7 +11035,7 @@ pub mod pool_capture {
                     let p = c.defer_record_as(&u, id, code.as_slice(), relocs.as_slice(), pc.as_slice(), *features, RecKind::O1Up, None).unwrap();
                     c.record_pending(&u, &p);
                     c.record_o2(&u, id, code, relocs, pc, *features);
-                    let p = c.defer_record_o3_baseline(&u, id, code, relocs, pc, *features, &[], &[], digest(id)).unwrap();
+                    let p = c.defer_record_o3_baseline(&u, id, false, code, relocs, pc, *features, &[], &[], digest(id)).unwrap();
                     c.record_pending(&u, &p);
                     let p = c.defer_record_o3(&u, id, code, relocs, pc, *features, &[], &[], digest(id)).unwrap();
                     c.record_pending(&u, &p);
@@ -10943,7 +11063,7 @@ pub mod pool_capture {
                     stamped.validate_for(rec.target_arch, 0, core_abi, epoch).unwrap();
                 }
                 // The page has the name and the certificate the reload edges: neither is stored twice.
-                assert!(rec.diag_entries().unwrap().all(|e| matches!(e.kind, DiagKind::PcSource | DiagKind::InlineFrames)));
+                assert!(rec.diag_entries().unwrap().all(|e| e.kind == wire::DiagKind::Lines));
                 assert!(rec.reload_deps().is_err());
                 assert_eq!((rec.fn_code_key, rec.cert_digest), (got.family, got.certificate().unwrap().digest()));
                 let rank = match c.stage {
@@ -11007,7 +11127,8 @@ pub mod pool_capture {
                 let loc = placed[&id];
                 let pack = packs.iter().find(|p| p.entry.pack_id == loc.pack_id).unwrap();
                 let stream = PackStream::open(&pack.bytes, &pack.entry).unwrap();
-                let stored = FnRecord::decode(stream.record(&loc, id).unwrap()).unwrap();
+                let stored = stream.whole(&loc, id).unwrap();
+                let stored = FnRecord::decode(&stored).unwrap();
                 assert_eq!(stored, got.record().unwrap(), "the packed record is the fresh unit's");
                 assert_eq!(got, *want);
             }
@@ -11022,6 +11143,7 @@ pub mod pool_capture {
         /// scalar code built on an AVX-512 machine links on an SSE2 or AVX2 receiver while code
         /// that needs AVX-512BW links on none without it. Where a body's needs are unknown (inline
         /// assembly, a back end that does not record them) it keeps its producer's.
+        #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
         #[test]
         fn a_record_names_the_extensions_its_code_uses() {
             use relax_backend::rir::{Cls, Func, IOp, Inst, IrFeature, Mem, Term, U64};
@@ -11034,13 +11156,12 @@ pub mod pool_capture {
             // scalar code compiled for that CPU
             let mut f = Func::new("scalar".into(), 0);
             let p = f.vreg(Cls::I);
-            f.params = vec![p];
+            f.params = vec![p.into()];
             let b = f.block() as usize;
             let [x, y, z] = [f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I)];
-            f.blocks[b].insts = vec![Inst::Load(Mem::Int(8, false), x, p, 0), Inst::IBinI(IOp::Shl, U64, y, x, 1),
-                Inst::IBinI(IOp::Xor, U64, z, y, 5), Inst::Store(Mem::Int(8, false), p, 8, z)];
-            f.blocks[b].pos = vec![1; 4];
-            f.blocks[b].term = Term::Ret(vec![]);
+            f.blocks.at_mut(b).set_insts([Inst::Load(Mem::Int(8, false), x, p, 0), Inst::IBinI(IOp::Shl, U64, y, x, 1),
+                Inst::IBinI(IOp::Xor, U64, z, y, 5), Inst::Store(Mem::Int(8, false), p, 8, z)], 1);
+            f.blocks[b].term = Term::Ret0;
             f.verify().unwrap();
             let scalar = relax_backend::x64::compile(&options, &f, &relax_backend::x64::Env::standalone(true)).unwrap();
             assert_eq!(body_abi_flags(TargetArch::X86_64, &options, scalar.used_features), 0);
@@ -11630,16 +11751,6 @@ pub fn prune_root(root: &std::path::Path) -> (u64, u64) {
         eprintln!("relax cache: pruned {build} build script director(ies) no root names");
     }
     sizes
-}
-
-/// Fn `d`'s body text as written (its item's hole: what `body_hash` reads): superopt keys its
-/// durable entries by it (superopt/jit_link.rs). Pruning never reaches those entries: they live
-/// outside every cache root (`~/.makepad/relax/superopt`), under names no store has.
-pub(crate) fn superopt_body_text(prog: &crate::program::Program, d: crate::program::DefId) -> Option<String> {
-    let def = prog.def(d);
-    let pf = prog.files.get(def.file as usize)?;
-    let (lo, hi) = items::file_digest(pf).body_span(def.item)?;
-    Some(String::from_utf8_lossy(pf.src.get(lo as usize..hi as usize)?).into_owned())
 }
 
 /// Keeps a shared code folder (SharedCode, Target B) by use alone: prune with no programs, so no
@@ -12565,8 +12676,8 @@ impl Cache {
             _ => return Some(true),
         };
         let rir = u.fns[id as usize].meta().rir.as_ref();
-        let base = rir.is_some_and(|r| r.baseline);
-        let provisional = base && u.fns[id as usize].is_unverified(std::sync::atomic::Ordering::Relaxed) || rir.is_some_and(|r| !r.pending.is_empty());
+        let base = rir.is_some_and(|r| r.baseline());
+        let provisional = base && u.fns[id as usize].is_unverified(std::sync::atomic::Ordering::Relaxed) || rir.is_some_and(|r| !r.aux().pending.is_empty());
         let fresh_tier = (if base { TIER_BASE } else { TIER_O1 }) | (if provisional { TIER_PROVISIONAL } else { 0 });
         if let Some(t) = payload_tier(&cached).filter(|t| *t != fresh_tier) {
             match tier_level(t) {
@@ -12631,7 +12742,7 @@ impl Cache {
             let unv = if f.is_unverified(std::sync::atomic::Ordering::Relaxed) { " unverified" } else { "" };
             match f.meta().rir.as_ref() {
                 None => format!("no rir{unv}"),
-                Some(r) => format!("{}{}{}{unv}", if r.baseline { "baseline" } else if r.full { "full" } else { "normal" }, if r.plain_calls { " plain-calls" } else { "" }, if r.pending.is_empty() { "" } else { " provisional" }),
+                Some(r) => format!("{}{}{}{unv}", if r.baseline() { "baseline" } else if r.full() { "full" } else { "normal" }, if r.plain_calls() { " plain-calls" } else { "" }, if r.aux().pending.is_empty() { "" } else { " provisional" }),
             }
         };
         let mut fresh_only = Vec::new();
@@ -12655,7 +12766,7 @@ impl Cache {
         if d.u32() != Some(PENDING_VERSION) || read_features(&mut d).is_none() || d.str().is_none() { return Some(false); }
         let inputs_at = d.p;
         let Some((start, end)) = skip_build_inputs(&mut d) else { return Some(false) };
-        let facts = u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.nounwind_inputs.as_slice());
+        let facts = u.fns[id as usize].meta().rir.as_ref().map_or(&[][..], |r| r.aux().nounwind_inputs.as_slice());
         let Some(encoded) = self.nounwind_bytes(u, facts) else { return Some(false) };
         // provisional code (both sides: the tiers are equal) built with other pending slots or
         // nounwind answers: not compared
@@ -12873,9 +12984,10 @@ fn closure_text_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
 }
 
 /// The body-local definition `ord` of skeleton fn `owner` (a decoded BODY_LOCAL_DEF_TAG), if
-/// the pair can name one.
-pub(super) fn body_local_def(owner: DefId, ord: u32) -> Option<DefId> {
-    (!owner.is_body_local() && owner.0 <= crate::program::BODY_DEF_MAX_OWNER && ord <= crate::program::BODY_DEF_MAX_ORD)
+/// the pair can name one: a stored ordinal counts in the text its entry was made from, and the id
+/// names the lazily parsed body's, so none once an edit gave the owner another body.
+pub(super) fn body_local_def(prog: &crate::program::Program, owner: DefId, ord: u32) -> Option<DefId> {
+    (ord <= crate::program::BODY_DEF_MAX_ORD && prog.fn_is_lazy(owner))
         .then(|| DefId::body_local(owner, ord as u16))
 }
 
@@ -12897,7 +13009,7 @@ pub(super) fn closed_body_slot_name(u: &Unit, key: &FnKey, closed: Option<DefId>
 /// The slot and definition of the instance that owns a closure chain. An
 /// attached front can append the owner after its closures, so validate the
 /// live chain by its keys before recursively encoding any of them.
-fn closure_owner(u: &Unit, mut slot: u32) -> Option<(u32, DefId)> {
+pub(crate) fn closure_owner(u: &Unit, mut slot: u32) -> Option<(u32, DefId)> {
     let count = u.fns.len();
     for _ in 0..count {
         if slot as usize >= count { return None; }
@@ -12922,7 +13034,7 @@ fn closure_item(u: &Unit, mut d: DefId) -> DefId {
 
 /// A closure expression's text alone (closure_ordinal's identity): closure_text_fp without
 /// where the text is.
-fn closure_text_only_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
+pub(crate) fn closure_text_only_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
     #[cfg(test)]
     image::front_read(image::FrontRead::Fingerprint);
     let pf = u.prog.files.get(file as usize)?;
@@ -16088,7 +16200,7 @@ mod cold_tests {
         let identity = prog.front_graph.as_ref().unwrap().identity;
         let mut tcx = crate::tcx::Tcx::new();
         tcx.collect(&prog);
-        let unit = Unit::new(prog, tcx, 0);
+        let mut unit = Unit::new(prog, tcx, 0);
         let mut cache = Cache::open_in(&unit, Mode::On, dir.join("collected")).unwrap();
         cache.dir = store.clone();
         cache.crate_path = vec![store.join(front_store_name(&sess.options, "capture", cache.fps[0]))];
@@ -16115,6 +16227,26 @@ mod cold_tests {
         });
         assert!(crate::jit::front_epoch() > epoch, "the writer took the front lock");
         assert!(!stored(), "a stopped capture writes nothing");
+
+        // the definitions ask for the writer themselves, at each step until they are done: the
+        // Program written beside them may have been done long before
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let keyed = |last: usize| {
+            asked.store(0, Ordering::Relaxed);
+            inputs.keys_definitions(&unit.prog, &unit.tcx, &|| asked.fetch_add(1, Ordering::Relaxed) >= last)
+        };
+        assert!(keyed(usize::MAX));
+        for last in 0..asked.load(Ordering::Relaxed) {
+            assert!(!keyed(last));
+            assert_eq!(asked.load(Ordering::Relaxed), last + 1, "the definitions went on after they were stopped");
+        }
+        // a program with errors is not recorded, so nothing of it is encoded
+        unit.prog.errors.push("refused".into());
+        asked.store(0, Ordering::Relaxed);
+        let failed = inputs.capture(&unit.prog, &unit.tcx, &|| { asked.fetch_add(1, Ordering::Relaxed); false });
+        assert!(matches!(failed, Ok(CollectedRecord::Failed)));
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "a program with errors was encoded");
+        unit.prog.errors.clear();
 
         // a table changed without the front write while the capture ran
         collected::SHAPE_CHANGED.with(|c| c.set(true));
@@ -17262,15 +17394,14 @@ mod data_tests {
         let (kept_def, inner_def) = (def(&u, "kept"), def(&u, "inner"));
         let (kept, inner) = (u.fn_id(FnKey::Inst(kept_def, vec![])), u.fn_id(FnKey::Inst(inner_def, vec![])));
         let krate = u.prog.def(kept_def).krate;
-        // kept's code: its lowering names inner; it took in inner's body (a copy that can wait)
-        // and itself (an inlined recursive call, no digest)
+        // kept's code: its lowering names inner; it took in inner's body and
+        // itself (an inlined recursive call, no digest)
         let own = std::sync::Arc::new(BodyDigest { raw: 7, slots: vec![inner], syms: vec![] });
         let copied = std::sync::Arc::new(BodyDigest { raw: 8, slots: vec![], syms: vec![] });
         let mut f = relax_backend::rir::Func::new("kept".into(), 0);
         f.digest = Some(own.clone());
-        f.inl_slots = vec![inner, kept];
-        f.inl_digest = vec![Some(copied.clone()), None];
-        f.inl_waits = vec![true, false];
+        f.aux_mut().inl_slots = vec![inner, kept];
+        f.aux_mut().inl_digest = vec![Some(copied.clone()), None];
         u.fns[kept as usize].meta_mut().rir = Some(std::sync::Arc::new(f));
         let cache_dir = dir.join("cache");
         let mut cache = open_test_cache(&u, &cache_dir);
@@ -17294,14 +17425,14 @@ mod data_tests {
                 _ => None,
             };
             assert_eq!(v(&d.own), want.0, "{from}: its own digest");
-            let ctx: Vec<_> = d.ctx.iter().map(|(s, g, w)| {
+            let ctx: Vec<_> = d.ctx.iter().map(|(s, g)| {
                 let slot = s.as_slot().unwrap_or_else(|| {
                     assert_eq!(u.callee_bytes(*s), Some(inner_key.as_slice()), "{from}: its inlined key");
                     inner
                 });
-                (slot, v(g), *w)
+                (slot, v(g))
             }).collect();
-            assert_eq!(ctx, vec![(inner, want.1, true), (kept, None, false)], "{from}: its contexts");
+            assert_eq!(ctx, vec![(inner, want.1), (kept, None)], "{from}: its contexts");
             assert!(d.ctx.iter().all(|c| c.0 != crate::jit::Callee::NO_SLOT));
         };
         assert!(cache.lookup(&mut u, kept).is_some(), "kept links from its entry");
@@ -17663,7 +17794,6 @@ mod data_tests {
             first_code_store: 0,
             has_stored_code: false,
             warm_code_boot: false,
-            warm_ahead_boot: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: vec![0],
@@ -17672,7 +17802,6 @@ mod data_tests {
             pending_code_keys: Default::default(),
             cur_crate: 0,
             index: Default::default(),
-            tier_keys: Default::default(),
             mapped_index: None,
             fps: vec![fp],
             crate_names: vec!["app".to_string()],
@@ -17793,7 +17922,6 @@ mod data_tests {
             slot_keys: Default::default(),
             key_waits: false,
             ordinal_in_edits: false,
-            last_callees: Vec::new(),
             last_alias: None,
             alias_stale: Default::default(),
             alias_crates: Default::default(),
@@ -17803,7 +17931,6 @@ mod data_tests {
             cur_inl: Vec::new(),
             cert_files: Default::default(),
             last_o2: false,
-            last_provisional: None,
             last_base: false,
             last_standin_o3: false,
             fnkey_bytes: Default::default(),
@@ -19123,6 +19250,12 @@ mod data_tests {
         let mut bytes = E::default();
         worker.enc_tys(&u, &[ty, pair, ty], &mut bytes, &mut Vec::new(), 0).unwrap();
         assert_eq!(bytes.0, e.0);
+        assert_eq!(worker.local.tree_bytes.len(), bytes.0[4..].len() - b.len());
+        // A hit at one depth must not bypass the limit at another.
+        assert!(worker.enc_ty(&u, ty, &mut E::default(), &mut Vec::new(), 64).is_none());
+        let mut again = E::default();
+        worker.enc_tys(&u, &[ty, pair], &mut again, &mut Vec::new(), 0).unwrap();
+        assert_eq!(again.0[4..], worker.local.tree_bytes);
         assert!(gate.current(&u));
         u.tcx.collect_epoch.fetch_add(1, Ordering::SeqCst);
         assert!(!gate.current(&u));
@@ -21611,7 +21744,7 @@ impl Linker {
         Some(true)
     }
 
-    /// Links one code entry (sets `last_callees`, `last_tier1`).
+    /// Links one code entry (sets `last_tier1`).
     fn link_entry<'src>(&mut self, u: &mut Unit, id: u32, payload: &[u8], inputs: Option<LinkInputs<'_>>, source: PcSource<'_>, worker_bytes: Option<&'src [u8]>) -> Option<LinkedRow<'src>> {
         let mut stage = "header";
         let r = self.link_entry_at(u, id, payload, inputs, source, worker_bytes, &mut stage);
@@ -21629,7 +21762,6 @@ impl Linker {
             let hook = data_tests::BEFORE_LINK.with(|hook| hook.borrow_mut().take());
             if let Some(hook) = hook { hook(u); }
         }
-        let mut callees = Vec::new();
         // the slots hot sites call through their body words (Reloc::Body): reached with this code
         let mut bypassed = Vec::new();
         let expanded;
@@ -21750,16 +21882,9 @@ impl Linker {
                         u.twin_link_target(id, sid, |b| c.has_stored_entry(u, b))
                     };
                     match callee_tag(tag) {
-                        20 => {
-                            callees.push(sid);
-                            Reloc::Slot(sid)
-                        }
-                        25 => {
-                            callees.push(sid);
-                            Reloc::Call(sid)
-                        }
+                        20 => Reloc::Slot(sid),
+                        25 => Reloc::Call(sid),
                         RELOC_BODY => {
-                            callees.push(sid);
                             bypassed.push(sid);
                             Reloc::Body(sid)
                         }
@@ -21840,7 +21965,6 @@ impl Linker {
         let digest = tail.digest.map(|d| d.resolve(id, &inl));
         self.cache().last_digest = digest;
         let pc = tail.pc;
-        self.cache().last_callees = callees;
         // trait objects this code makes: the vtables it names (an impl's removal checks their makers)
         let symbols = syms.into_iter().filter_map(|(sym, used)| used.then_some(sym));
         u.note_vtable_makers(&u.syms.vtable_refs(symbols), id);
@@ -21856,13 +21980,10 @@ impl Linker {
         if is_standin_o3 { u.restore_linked_twin_inputs(id, &inl); }
         self.cache().last_tier1 = if is_o3 { Some(inl) } else { None };
         self.cache().last_kept = kept;
-        // (O2 code or provisional stand-in O3: no O2 downgrade for it this run; stand-in O3 is
-        // verified code so it stays out of unverified LINKED_PROVISIONAL, while keeping its call
-        // counter armed via `standin_o3_linked` so hot calls still promote to full PGO O3)
+        // (O2 code or provisional stand-in O3: no O2 downgrade for it this run)
         self.cache().last_o2 = tier & !TIER_PROVISIONAL == TIER_O2 || is_standin_o3;
         self.cache().last_base = tier & !TIER_PROVISIONAL == TIER_BASE;
         self.cache().last_standin_o3 = is_standin_o3;
-        self.cache().last_provisional = (!is_standin_o3 && tier & TIER_PROVISIONAL != 0).then(|| tier_level(tier));
         Some((LinkedText { bytes, refs: refs.map(crate::jit::CodeRefs::new), unwind }, pc, relocs))
     }
 }
@@ -22151,11 +22272,6 @@ pub(crate) fn linking(u: &Unit) -> bool {
     u.cache.as_ref().is_some_and(|c| { let c = unsafe { &*c.get() }; c.slot_links.active != 0 || !c.linking_data.is_empty() })
 }
 
-pub(crate) unsafe fn slot_for_bytes_unit(up: *mut Unit, bytes: &[u8]) -> Option<u32> {
-    let cache = (&*up).cache.as_ref()?.get();
-    Linker::new(cache).slot_of_bytes(&mut *up, bytes)
-}
-
 impl Cache {
     /// The value entry of a constant (including generated array lengths) or static: keyed by its
     /// identity alone (one entry per value; a newer one replaces it), certified by what the value
@@ -22196,11 +22312,14 @@ impl Cache {
     /// A value entry's certificate: complete (u8), the crates of its fast path (their idents and
     /// a hash of their whole fingerprints now: while it is the same, nothing the bodies are made
     /// of changed), and for a complete one each body by its identity with its code key. An
-    /// incomplete certificate (the value ran code, or read one that did) holds only by the fast
+    /// incomplete certificate (the value ran code, or read one that did, or `coarse`) holds only by the fast
     /// path over the crates its identity names (whose fingerprints cover their dependencies).
     /// With it, every crate it names.
     fn const_cert_bytes(&mut self, u: &Unit, own: &[u32], cert: &crate::jit::ConstCert) -> Option<(Vec<u8>, Vec<u32>)> {
-        let mut complete = cert.complete;
+        // `makepad check` without code in the store: the crates' fingerprints are the certificate,
+        // where a code key per body would build the item graph while the bodies wait on this value
+        let coarse = u.prog.session.options.const_fuel && self.deps.is_none() && !self.has_stored_code;
+        let mut complete = cert.complete && !coarse;
         let mut items: Vec<(Vec<u8>, u128)> = Vec::new();
         let mut crates: Vec<u32> = own.to_vec();
         let mut idents: Vec<u128> = Vec::new();
@@ -22270,6 +22389,8 @@ impl Cache {
     }
 
     pub fn record_const(&mut self, u: &Unit, def: DefId, args: &[TyId], addr: u64, cert: &crate::jit::ConstCert) -> Option<()> {
+        // (its callers took the cache out of the unit for this)
+        relax_base::test_point!("cache-taken");
         // Unlinked installers capture initializer bytes and their reads
         // through the pool dictionary. cached_const never admits a host
         // value here, so no legacy value entry needs a dependency graph.
@@ -22374,7 +22495,7 @@ unsafe fn cached_const(up: *mut Unit, def: DefId, args: &[TyId], preplaced: bool
         Some(s) => s,
         None => std::slice::from_raw_parts(ptr, len),
     };
-    let Some((data, cert)) = (&mut *c).const_entry(&mut *up, payload) else {
+    let Some((data, mut cert)) = (&mut *c).const_entry(&mut *up, payload) else {
         (&mut *c).const_stale.insert(key);
         return None;
     };
@@ -22391,10 +22512,30 @@ unsafe fn cached_const(up: *mut Unit, def: DefId, args: &[TyId], preplaced: bool
         return None;
     };
     (&mut *c).const_live.insert(key);
+    // (its entry names the bodies it was made from, by bytes; an evaluation reading it reads `def`)
+    crate::zone_alloc::kept_with(|| cert.keys.push(FnKey::Inst(def, args.to_vec())));
     crate::jit::cert_take_in(&cert);
     let u = &mut *up;
     crate::zone_alloc::kept_with(|| u.const_certs.insert((def, args.to_vec()), cert));
+    crate::jit::note_warm_value(u, def, args);
     Some((a, layout))
+}
+
+/// The consts among the bodies the complete certificate of a stored value names. None: this program
+/// has not all of them. Safety: the owner, with no other use of the cache on its stack.
+pub(crate) unsafe fn cert_consts(u: &Unit, cert: &crate::jit::ConstCert) -> Option<Vec<DefId>> {
+    let c = &mut *u.cache.as_ref()?.get();
+    let mut consts = Vec::new();
+    for (b, _) in &cert.items {
+        let mut d = D { b, p: 0 };
+        let kind = KeyKind::of(d.u8()?)?;
+        if !matches!(kind, KeyKind::Inst) { continue; }
+        let FnKey::Inst(x, _) = c.dec_independent_key(u, kind, &mut d)? else { return None };
+        if matches!(u.prog.def(x).kind, DefKind::Const | DefKind::AssocConst) { consts.push(x); }
+    }
+    consts.sort_unstable();
+    consts.dedup();
+    Some(consts)
 }
 
 impl Cache {
@@ -23247,6 +23388,7 @@ pub static RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
+    clear_gate::reset_statics();
     warm_count::reset_statics();
     crate::jit::obs::reset_statics();
     reset(&UPKEEP, relax_session::sync::Mutex::new(Upkeep::new()));
@@ -23356,6 +23498,55 @@ pub(crate) mod tests {
         let _ = warm.static_sym(defs[0]);
         assert!(warm.stats.ctfe_code > before, "invalidated initializer ran");
         drop((warm, cold));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A const's value from the disk cache, read by code lowered in this run: an edit of a const it was
+    /// computed from through a `const fn` reaches both, whether its certificate names it or not.
+    #[test]
+    fn an_edit_reaches_the_readers_of_a_warm_const_value() {
+        isolated_test!(an_edit_reaches_the_readers_of_a_warm_const_value);
+        crate::borrowck::lazy::disable_gandalf();
+        let src = "#![no_std] const BASE: u64 = 1; const fn via() -> u64 { BASE } const MID: u64 = via(); const RAN: u64 = via();
+            pub fn read(out: &mut u64) { *out = MID } pub fn read_ran(out: &mut u64) { *out = RAN }";
+        let dir = snapshot_dir("warm_inputs", src);
+        let start = || {
+            let (mut u, crates) = unit_over(&dir, &[("app", &[])]);
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &dir.join("cache")))));
+            (u, crates["app"])
+        };
+        let (mut cold, app) = start();
+        let (mid, ran) = (snapshot_def(&cold, app, "MID"), snapshot_def(&cold, app, "RAN"));
+        crate::owner::call(crate::owner::Class::Program, || {
+            cold.const_addr(mid, vec![]).unwrap();
+            // the value of one that ran as code: its certificate names no body
+            let mut cache = cold.cache.take().unwrap();
+            let at = cold.const_addr(ran, vec![]).unwrap();
+            let cert = crate::jit::ConstCert { keys: vec![], items: vec![], idents: vec![], complete: false };
+            cache.record_const(&cold, ran, &[], at, &cert).unwrap();
+            assert!(cache.flush().unwrap() > 0);
+        });
+        let (mut warm, app) = start();
+        // SAFETY: this isolated test owns the runtime until its end.
+        unsafe { crate::jit::set_runtime_unit(&mut *warm); }
+        let slots = ["read", "read_ran"].map(|n| slot(&warm, app, n));
+        fn run(u: &mut Unit, slot: u32) -> u64 {
+            let entry = crate::owner::call(crate::owner::Class::Program, || u.entry(slot));
+            let mut value = 0u64;
+            // SAFETY: each reader writes to this live, exclusive u64.
+            unsafe { crate::jit::call_jit(u, entry, &mut value as *mut u64 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            value
+        }
+        assert_eq!(slots.map(|s| run(&mut warm, s)), [1; 2]);
+        assert_eq!((warm.stats.ctfe_data, warm.stats.ctfe_code), (0, 0), "warm values");
+        let base = snapshot_def(&warm, app, "BASE");
+        assert_eq!(warm.const_readers.lock().unwrap().of_const(base), [slots[0]], "the complete certificate's constants");
+        let file = warm.prog.def(base).file;
+        let path = warm.prog.file_paths[file as usize].clone();
+        // SAFETY: outside the owner call.
+        let o = unsafe { crate::reload::apply(&mut *warm, vec![crate::reload::Edit { file, path, src: src.replacen("BASE: u64 = 1", "BASE: u64 = 2", 1).into_bytes() }]) };
+        assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+        assert_eq!(slots.map(|s| run(&mut warm, s)), [2; 2]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -23752,7 +23943,7 @@ pub(crate) mod tests {
         for word in relax_backend::rir::unwind_info_words(&[], &[], &[], 16) { o3.extend_from_slice(&word.to_le_bytes()); }
         let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
         c.test_mark_linked(id);
-        let ahead = c.defer_record_o3_standin(&u, id, &o3, &[], &[], 1, &[], &[], digest).unwrap();
+        let ahead = c.defer_record_o3_baseline(&u, id, false, &o3, &[], &[], 1, &[], &[], digest).unwrap();
         c.record_pending(&u, &ahead);
         assert_eq!(c.slot_entry_rank(&u, id), Some(Some(6)));
         assert!(c.flush().unwrap() > 0);
@@ -23763,7 +23954,7 @@ pub(crate) mod tests {
         next.record_entry(&u, id, &o3, &[], &[], 1, Some((&[], &[])), RecKind::First, None);
         next.flush().unwrap();
         let mut latest = open_test_cache(&u, &db);
-        assert_eq!(latest.slot_entry_rank(&u, id), Some(Some(7)), "reopened PGO wins over the earlier baseline");
+        assert_eq!(latest.slot_entry_rank(&u, id), Some(Some(7)), "a reopened full O3 wins over the earlier baseline");
         latest.record_pending(&u, &ahead);
         assert!(latest.pending.is_empty());
         let mut lower = open_test_cache(&u, &dir.join("other"));
@@ -23771,7 +23962,7 @@ pub(crate) mod tests {
         lower.flush().unwrap();
         WRITTEN.lock().unwrap().push((latest.dir.clone(), lower.code_path[0].clone(), vec![key]));
         assert!(latest.index_written(true));
-        assert_eq!(latest.entry_tier(key), Some(TIER_O3), "late lower spill must not mask PGO");
+        assert_eq!(latest.entry_tier(key), Some(TIER_O3), "late lower spill must not mask O3");
         let mut latest = open_test_cache(&u, &db);
         latest.cert_rejected.insert(key);
         latest.record_o2(&u, id, &body, &[], &[], 1);
@@ -23784,16 +23975,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tier_keys_index_written_inherit_and_image_tier_status() {
-        isolated_test!(tier_keys_index_written_inherit_and_image_tier_status);
+    fn index_written_inherit_and_image_tier_status() {
+        isolated_test!(index_written_inherit_and_image_tier_status);
         use image::ImageTierStatus::*;
-        let (u, _) = crate::jit::tests::unit_of("tier_keys", "#![no_std] pub fn body() {}", &["body"], false);
+        let (u, _) = crate::jit::tests::unit_of("index_written", "#![no_std] pub fn body() {}", &["body"], false);
         let root = std::env::temp_dir().join(format!("relax-tier-keys-{}-{}", std::process::id(), crate::clock::wall_ns()));
         let mut old = open_test_cache(&u, &root);
         let path = old.code_path[0].clone();
         let key = 123u128;
-        let parked = key ^ TIER_PARKED_SALT;
-        let queued = key ^ TIER_QUEUED_SALT;
+        let parked = key ^ 1 << 100;
+        let queued = key ^ 1 << 101;
         let mut body = E::default();
         body.u32(ENTRY_VERSION);
         body.u128(1);
@@ -23803,12 +23994,11 @@ pub(crate) mod tests {
         crate::store::append(&path, vec![
             NewEntry { key: LEDGER_KEY, kind: KIND_LEDGER, payload: old.code_ledger(0, &[]) },
             NewEntry { key, kind: KIND_CODE, payload: body.0 },
-            NewEntry { key: parked, kind: KIND_TIER, payload: Vec::new() },
+            NewEntry { key: parked, kind: KIND_CONST, payload: vec![1] },
         ], false).unwrap();
         let mut fresh = open_test_cache(&u, &root);
         fresh.inherit_run_state(&old);
-        assert!(fresh.tier_keys.contains(&parked), "newly opened parked markers survive inheritance");
-        assert_eq!(fresh.tier_verdict_key(key), TierVerdict::Parked);
+        assert_eq!(fresh.get_code(parked).unwrap().0, KIND_CONST);
         let sum = fresh.entry_sum(key).unwrap();
         assert_eq!(fresh.image_tier_status(key, sum, TIER_BASE), CurrentExact);
         assert_eq!(fresh.image_tier_status(key, sum ^ 1, TIER_O2), CurrentReplaced);
@@ -23819,15 +24009,14 @@ pub(crate) mod tests {
 
         WRITTEN.lock().unwrap().push((old.dir.clone(), path.clone(), vec![parked, key]));
         assert!(old.index_written(true));
-        assert_eq!(old.tier_verdict_key(key), TierVerdict::Parked);
+        assert_eq!(old.get_code(parked).unwrap().0, KIND_CONST);
         crate::store::append(&path, vec![
             NewEntry { key: parked, kind: KIND_DATA, payload: vec![0] },
-            NewEntry { key: queued, kind: KIND_TIER, payload: 37u64.to_le_bytes().to_vec() },
+            NewEntry { key: queued, kind: KIND_CONST, payload: vec![2] },
         ], false).unwrap();
         WRITTEN.lock().unwrap().push((old.dir.clone(), path, vec![parked, queued]));
         assert!(old.index_written(true));
-        assert!(!old.tier_keys.contains(&parked), "replacement by a different kind removes the old marker");
-        assert_eq!(old.tier_verdict_key(key), TierVerdict::Queued(37));
+        assert_eq!((old.get_code(parked).unwrap().0, old.get_code(queued).unwrap().0), (KIND_DATA, KIND_CONST), "the newest kind counts");
         drop((fresh, old, u));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -24150,7 +24339,6 @@ pub(crate) mod tests {
         assert_eq!(text.unwind.unwrap().code_len, 32);
         assert_eq!(text.refs.unwrap(), crate::jit::CodeRefs::of_relocs(&u, &linked));
         assert_eq!((text.bytes.into_owned(), linked, cache.last_tier1.take().map(|v| v.into_iter().map(|c| u.resolve_callee(c)).collect::<Vec<_>>())), (code, relocs, Some(vec![b.into()])));
-        assert_eq!(cache.last_callees, [a, a, b]);
         assert_eq!(u.direct_nounwind_deps(host), [Callee::from_slot(a)]);
         let (p, id) = cache.slot_idents[a as usize];
         let cell = &job.view.code_row[id as usize];
@@ -24369,7 +24557,7 @@ pub(crate) mod tests {
         let host = slot(&writer, index["app"], "host");
         let dep = slot(&writer, index["app"], "dep");
         let mut f = relax_backend::rir::Func::new("host".into(), 0);
-        f.nounwind_inputs = vec![(dep, true)];
+        f.aux_mut().nounwind_inputs = vec![(dep, true)];
         writer.fns[host as usize].meta_mut().rir = Some(std::sync::Arc::new(f));
         let mut cache = open_test_cache(&writer, &dir.join("cache"));
         let call = |id| RelocAt { at: 0, kind: RelocKind::Imm32, target: Reloc::Call(id) };
@@ -24833,7 +25021,7 @@ pub(crate) mod tests {
             u.body_deps.insert(a, vec![b, c]);
             u.body_deps.insert(c, vec![d]);
             let mut f = relax_backend::rir::Func::new("a".into(), 0);
-            f.nounwind_inputs = vec![(c, true)];
+            f.aux_mut().nounwind_inputs = vec![(c, true)];
             u.fns[a as usize].meta_mut().rir = Some(std::sync::Arc::new(f));
             (u, [a, b, c, d])
         };
@@ -25332,6 +25520,9 @@ mod body_def_tests {
         let owners: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| prog.fn_is_lazy(d)).collect();
         assert_eq!(owners.len(), 8);
         let before: Vec<Vec<DefId>> = owners.iter().map(|&o| lazy_body(&prog, o)).collect();
+        // each body definition and its node, as the boot's text has them
+        let nodes = |prog: &Program| before.iter().flatten().map(|&d| { let x = prog.def(d); (d, x.kind, x.name, x.parent, x.file, x.item, prog.def_node(d)) }).collect::<Vec<_>>();
+        let boot_nodes = nodes(&prog);
         prog.verify_collected(&rebuilt);
         // the checkpoint written after the bodies opened restores the boot: its bodies closed, and
         // each opens to the ids it had
@@ -25362,14 +25553,18 @@ mod body_def_tests {
         let pairs: Vec<(u32, u32)> = (0..v.pf.ast.items.len() as u32).map(|i| (i, i)).collect();
         let new = prog.commit_body_version(v, &pairs).unwrap();
         prog.lower_body_declarations(&[f1], &[new]);
-        assert!(owners.iter().all(|&o| prog.body_defs.get(o).is_none() && prog.def(o).file == new), "the edited file's opened bodies are cleared");
-        assert!(prog.opened_body_defs().next().is_none(), "no opened body is left of the old version");
-        // (the new version's bodies: body-local when it parses them lazily, program definitions when eagerly)
-        let body = |prog: &Program, o: DefId| if prog.fn_is_lazy(o) { lazy_body(prog, o) } else { eager_body(prog, o) };
-        let f1_after = body(&prog, f1);
+        // the owners' current bodies are the new version's, eagerly parsed: program definitions. The
+        // body-local ids still name the replaced version's definitions, which no reader of a
+        // current body takes for the new ones
+        assert!(owners.iter().all(|&o| prog.def(o).file == new && !prog.fn_is_lazy(o) && prog.owner_body_anon_consts(o).is_empty()));
+        assert!(owners.iter().all(|&o| prog.body_defs.get(o).is_some_and(|b| b.file == file) && prog.body_defs_in(o, new).is_none()));
+        assert_eq!(nodes(&prog), boot_nodes, "the replaced version's body definitions are as they were");
+        assert!(before.iter().flatten().all(|&d| { let (f, n) = prog.def_node(d).unwrap(); prog.node_def_in_owner(Some(d), f, n) == Some(d) && !prog.is_live_def(d) }));
+        assert!(before.iter().flatten().all(|&d| body_local_def(&prog, d.body_owner(), d.body_ord() as u32).is_none()), "no stored ordinal decodes to a replaced body's definition");
+        let f1_after = eager_body(&prog, f1);
         assert_eq!(f1_after.len(), before[owners.iter().position(|&o| o == f1).unwrap()].len() + 1, "f1 has its new closure");
         assert_eq!((prog.def(f1_after[0]).kind, prog.name(f1_after[0]), prog.def(f1_after[0]).file), (DefKind::Closure, "{closure#0}", new));
-        let f2_after = body(&prog, f2);
+        let f2_after = eager_body(&prog, f2);
         assert_eq!(shape(&prog, f2, &f2_after), f2_shape, "the sibling's body definitions are as they were");
         assert_eq!(keys(&prog, &f2_after), f2_keys, "the sibling's body definitions keep their cache identities");
         let _ = std::fs::remove_dir_all(&dir);

@@ -18,7 +18,7 @@ pub(super) const IC_WAYS: usize = 4;
 
 pub(super) const IC_SAMPLES: u32 = 1024;
 
-/// What one indirect call of a counted build was seen to call.
+/// What one indirect call of a recording build was seen to call.
 #[repr(C)]
 pub struct IndirectSiteIc {
     /// observed callee addresses (0: free)
@@ -67,7 +67,7 @@ impl IndirectSiteIc {
 }
 
 rt_fn! {
-/// The counted build's record of an indirect call (ic_instrument).
+/// A recording build's record of an indirect call (ic_instrument).
 pub(crate) leaf fn relax_ic_record(site: *const IndirectSiteIc, target: u64) {
     unsafe { &*site }.record(target);
 }
@@ -83,8 +83,8 @@ pub(super) fn indirect_sites(f: &relax_backend::rir::Func) -> Vec<(usize, usize,
     let mut nth: HashMap<u64, u32> = HashMap::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         for (i, inst) in blk.insts.iter().enumerate() {
-            if matches!(inst, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Indirect(_), _, _)) {
-                let pos = blk.pos.get(i).copied().unwrap_or(blk.term_pos);
+            if matches!(f.ops.as_call(inst), Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Indirect(_), .. })) {
+                let pos = blk.pos().get(i).unwrap_or(blk.term_pos());
                 let n = nth.entry(pos).or_insert(0);
                 out.push((b, i, (pos, *n)));
                 *n += 1;
@@ -98,26 +98,21 @@ pub(super) fn indirect_sites(f: &relax_backend::rir::Func) -> Vec<(usize, usize,
 /// made too: by position): `if !site.full { helper(site, target) }` into that site's `sites`
 /// entry. The call moves to the block after, still its last instruction.
 pub(super) fn ic_instrument(f: &mut relax_backend::rir::Func, keys: &[IcKey], sites: &'static [IndirectSiteIc], helper: relax_backend::rir::Sym) {
-    use relax_backend::rir::{Block, Callee, Cls, Inst, Mem, Term};
+    use relax_backend::rir::{CallRef, BlockBuf, Callee, Cls, Inst, Mem, Term};
     // (backwards: splitting a block leaves the earlier sites where they are)
     for &(b, i, key) in indirect_sites(f).iter().rev() {
         let Some(k) = keys.iter().position(|x| *x == key).or_else(|| keys.iter().position(|x| x.0 == key.0)) else { continue };
         let Some(site) = sites.get(k) else { continue };
-        let Inst::Call(Callee::Indirect(target), _, _) = f.blocks[b].insts[i] else { continue };
+        let Some(CallRef { callee: Callee::Indirect(target), .. }) = f.ops.as_call(&f.blocks.insts(b)[i]) else { continue };
         f.used_features |= relax_backend::rir::IrFeature::DevirtIc.bit();
         let (at, full, a) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        let (pos, count, term_pos) = (key.0, f.blocks[b].count, f.blocks[b].term_pos);
+        let (pos, count, term_pos) = (key.0, f.blocks.count(b), f.blocks.term_pos(b));
         let (call, record) = (f.blocks.len() as u32, f.blocks.len() as u32 + 1);
-        let blk = &mut f.blocks[b];
-        let insts = blk.insts.split_off(i);
-        let rest_pos = blk.pos.split_off(blk.pos.len().min(i));
-        let term = std::mem::replace(&mut blk.term, Term::Branch(full, call, record));
-        if blk.pos.len() == blk.insts.len() {
-            blk.pos.extend([pos; 2]);
-        }
-        blk.insts.extend([Inst::Iconst(at, &site.full as *const AtomicU32 as i64), Inst::Load(Mem::Int(4, false), full, at, 0)]);
-        f.blocks.push(Block { insts, pos: rest_pos, term, term_pos, count });
-        f.blocks.push(Block { insts: vec![Inst::Iconst(a, site as *const IndirectSiteIc as i64), Inst::Call(Callee::Host(helper), vec![a, target], vec![])], pos: vec![pos; 2], term: Term::Jump(call), term_pos, count: count.min(0.0) });
+        f.blocks.split_block(b, i);
+        let mut blk = f.blocks.at_mut(b);
+        blk.term = Term::Branch(full, call, record);
+        blk.extend([Inst::Iconst(at, &site.full as *const AtomicU32 as i64), Inst::Load(Mem::Int(4, false), full, at, 0)], pos);
+        f.blocks.push(BlockBuf { insts: vec![Inst::Iconst(a, site as *const IndirectSiteIc as i64), f.ops.call(Callee::Host(helper), [a, target], [])], pos: vec![pos; 2], term: Term::Jump(call), term_pos, count: count.min(0.0) });
     }
 }
 
@@ -154,7 +149,7 @@ pub(super) fn devirt_choose((ways, other): ([(u64, u32); IC_WAYS], u32), min_cal
     None
 }
 
-/// An indirect call a counted build recorded: (slot, calls) of its frequent targets, of `total`
+/// An indirect call a build recorded: (slot, calls) of its frequent targets, of `total`
 /// calls; no arm when its calls are too few (or `spread` over too many targets). `unnamed`: frequent
 /// addresses that are no slot's thunk.
 #[derive(Debug)]
@@ -167,14 +162,13 @@ pub(super) struct DevirtSite {
 }
 
 impl Unit {
-    /// A slot that turns hot before its verdict gets O3 code of its unverified lowering and no
-    /// counted build; that build is made again once verified, so it records its calls' targets
+    /// A slot queued before its verdict gets O3 code of its unverified lowering; that build is made again once verified, so it records its calls' targets
     /// for the rebuild. The sites of `rir`, their records and the helper, when `id` is such a
     /// slot (not a SPEC-V twin, whose code stays: nothing would read them).
     pub(super) fn devirt_record_unverified(&mut self, id: u32, rir: &relax_backend::rir::Func) -> Option<(Vec<IcKey>, &'static [IndirectSiteIc], relax_backend::rir::Sym)> {
         let f = &self.fns[id as usize];
-        if relax_backend::stats::opt_off(&self.prog.session.options, "-o3devirt") || !f.is_unverified(Ordering::Relaxed)
-            || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || rir.naked || relax_codegen::web32::cfg().is_some() || export_o3_mode() {
+        if relax_backend::stats::opt_off(&self.prog.session.options, "-o3devirt")
+            || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || rir.naked() || relax_codegen::web32::cfg().is_some() || export_o3_mode() {
             return None;
         }
         let keys: Vec<IcKey> = indirect_sites(rir).into_iter().map(|x| x.2).collect();
@@ -186,16 +180,14 @@ impl Unit {
         Some((keys, ics, self.rs.ic_record))
     }
 
-    /// The sites of `rir` (slot `id`'s O3 input) its counted build's records give targets for,
-    /// else its unverified O3 build's (a publish: addresses are named by the slot table).
+    /// The sites of `rir` (slot `id`'s O3 input) its unverified O3 build's records give targets for (a publish: addresses are named by the slot table).
     pub(super) fn devirt_plan(&self, id: u32, rir: &relax_backend::rir::Func) -> Vec<DevirtSite> {
-        let counted = self.profile_of(id).filter(|p| !p.ics.is_empty()).map(|p| (p.ic_keys.as_slice(), p.ics));
-        let Some((keys, ics)) = counted.or_else(|| self.devirt_unverified.get(&id).map(|r| (r.0.as_slice(), r.1))) else { return Vec::new() };
+        let Some((keys, ics)) = self.devirt_unverified.get(&id).map(|r| (r.0.as_slice(), r.1)) else { return Vec::new() };
         // (unverified code calls through relax_alias_entry: left as it is)
-        if rir.plain_calls || rir.naked {
+        if rir.plain_calls() || rir.naked() {
             return Vec::new();
         }
-        let min = if rir.hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MIN_CALLS } else { DEVIRT_MIN_CALLS };
+        let min = if rir.aux().hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MIN_CALLS } else { DEVIRT_MIN_CALLS };
         let mut plan = Vec::new();
         for (_, _, key) in indirect_sites(rir) {
             let Some(k) = keys.iter().position(|x| *x == key) else { continue };
@@ -227,11 +219,11 @@ impl Unit {
 
 /// Whether `callee` takes and returns what the call `args` -> `rets` of `f` passes (Relax ABI).
 pub(super) fn devirt_signature(f: &relax_backend::rir::Func, args: &[relax_backend::rir::VReg], rets: &[relax_backend::rir::VReg], callee: &relax_backend::rir::Func) -> bool {
-    let class = |g: &relax_backend::rir::Func, v: relax_backend::rir::VReg| g.vregs.get(v.0 as usize).copied();
-    callee.cabi.is_none() && !callee.naked
-        && callee.params.len() == args.len() && callee.rets.len() == rets.len()
-        && callee.params.iter().zip(args).all(|(&p, &a)| class(callee, p) == class(f, a))
-        && callee.rets.iter().zip(rets).all(|(&c, &r)| Some(c) == class(f, r))
+    let class = |g: &relax_backend::rir::Func, v: relax_backend::rir::VReg| g.vregs.get(v.0 as usize).map(|v| v.cls());
+    callee.aux().cabi.is_none() && !callee.naked()
+        && callee.params.len() == args.len() && callee.rets().len() == rets.len()
+        && callee.params.iter().zip(args).all(|(&p, &a)| class(callee, p.vreg) == class(f, a))
+        && callee.rets().iter().zip(rets).all(|(&c, &r)| Some(c) == class(f, r))
 }
 
 /// Whether a guard arm may call `callee` at the call `args` -> `rets` of `f`: its body is at most
@@ -245,13 +237,13 @@ fn arm_fits(f: &relax_backend::rir::Func, args: &[relax_backend::rir::VReg], ret
 fn devirt_signature_digest(callee: &relax_backend::rir::Func) -> u128 {
     let mut h = relax_session::sip::Sip128::new();
     h.str("relax devirt signature");
-    h.u8(callee.cabi.is_some() as u8 | (callee.naked as u8) << 1);
+    h.u8(callee.aux().cabi.is_some() as u8 | (callee.naked() as u8) << 1);
     h.u32(callee.params.len() as u32);
     for p in &callee.params {
-        h.u8(callee.vregs.get(p.0 as usize).map_or(u8::MAX, |&c| c as u8));
+        h.u8(callee.vregs.get(p.vreg.0 as usize).map_or(u8::MAX, |c| c.cls() as u8));
     }
-    h.u32(callee.rets.len() as u32);
-    for &c in &callee.rets {
+    h.u32(callee.rets().len() as u32);
+    for &c in callee.rets() {
         h.u8(c as u8);
     }
     h.finish128()
@@ -274,9 +266,10 @@ pub(crate) fn devirt_guard_reads<'a>(guarded: &[u32], body: &dyn Fn(u32) -> Opti
 /// the original's results and unwind edge. `body` gives the snapshot's inline candidate of a slot;
 /// a target without one, too large, or of another signature gets no arm. Returns the targets guarded.
 pub(super) fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[DevirtSite], body: &dyn Fn(u32) -> Option<&'a relax_backend::rir::Func>) -> Vec<u32> {
-    use relax_backend::rir::{Block, Callee, Cls, Cond, Inst, Term};
-    let cap = if f.hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MAX_INSTS } else { DEVIRT_MAX_INSTS };
+    use relax_backend::rir::{BlockBuf, CALL_SRET, Callee, Cls, Cond, Inst, Term};
+    let cap = if f.aux().hints.contains(relax_base::hints::RelaxHints::DEVIRT) { DEVIRT_HINT_MAX_INSTS } else { DEVIRT_MAX_INSTS };
     let mut guarded = Vec::new();
+    let mut sret_slots = None;
     let stat = |k: usize, n: u64| {
         DEVIRT_STATS[k].fetch_add(n, Ordering::Relaxed);
     };
@@ -286,7 +279,8 @@ pub(super) fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[Devir
         stat(0, 1);
         stat(3, site.unnamed as u64);
         stat(4, site.spread as u64);
-        let Inst::Call(Callee::Indirect(target), args, rets) = f.blocks[b].insts[i].clone() else { continue };
+        let Some(relax_backend::rir::CallRef { callee: Callee::Indirect(target), args, rets, .. }) = f.ops.as_call(&f.blocks.insts(b)[i]) else { continue };
+        let (args, rets) = (args.to_vec(), rets.to_vec());
         let arms: Vec<(u32, u32)> = site.arms.iter().copied().filter(|&(c, _)| {
             let ok = body(c).is_some_and(|g| arm_fits(f, &args, &rets, g, cap));
             if !ok {
@@ -298,50 +292,43 @@ pub(super) fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[Devir
             continue;
         }
         f.used_features |= relax_backend::rir::IrFeature::DevirtIc.bit();
-        let count = f.blocks[b].count;
+        let count = f.blocks.count(b);
         // the block's count split as the site's calls were
         let share = |n: u64| if count < 0.0 { -1.0 } else { count * (n as f32 / site.total.max(1) as f32) };
-        let pos = f.blocks[b].pos.get(i).copied().unwrap_or(f.blocks[b].term_pos);
-        let term_pos = f.blocks[b].term_pos;
-        let invokes = matches!(f.blocks[b].term, Term::Invoke(..)) && i + 1 == f.blocks[b].insts.len();
+        let pos = f.blocks.pos(b).at(i);
+        let term_pos = f.blocks.term_pos(b);
+        let invokes = matches!(f.blocks[b].term, Term::Invoke(..)) && i + 1 == f.blocks.insts(b).len();
         // where each call goes on: the invoke's own edges, else the rest of the block
         let next = if invokes {
             f.blocks[b].term.clone()
         } else {
-            let blk = &mut f.blocks[b];
-            let insts = blk.insts.split_off(i + 1);
-            let at = blk.pos.len().min(i + 1);
-            let rest_pos = blk.pos.split_off(at);
-            let term = blk.term.clone();
-            let join = f.blocks.len() as u32;
-            f.blocks.push(Block { insts, pos: rest_pos, term, term_pos, count });
-            Term::Jump(join)
+            Term::Jump(f.blocks.split_block(b, i + 1) as u32)
         };
-        let blk = &mut f.blocks[b];
-        blk.insts.truncate(i);
-        blk.pos.truncate(i);
+        let mut blk = f.blocks.at_mut(b);
+        blk.truncate(i);
         let push = |f: &mut relax_backend::rir::Func, insts: Vec<Inst>, term: Term, count: f32| {
             let n = f.blocks.len() as u32;
-            f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term, term_pos, count });
+            f.blocks.push(BlockBuf { pos: vec![pos; insts.len()], insts, term, term_pos, count });
             n
         };
         let mut left = site.total;
         let mut check = b;
         for (k, &(slot, n)) in arms.iter().enumerate() {
             let (thunk, same) = (f.vreg(Cls::I), f.vreg(Cls::I));
-            let hit = push(f, vec![Inst::Call(Callee::Fn(slot), args.clone(), rets.clone())], next.clone(), share(n as u64));
+            // (what one call tells of the slot holds of every call to it)
+            let sret = sret_slots.get_or_insert_with(|| f.sret_slots()).contains(&slot);
+            let direct = f.ops.call_with(Callee::Fn(slot), if sret { CALL_SRET } else { 0 }, &args, &rets);
+            let hit = push(f, vec![direct], next.clone(), share(n as u64));
             left = left.saturating_sub(n as u64);
             let miss = if k + 1 < arms.len() {
                 push(f, Vec::new(), Term::Unreachable, share(left))
             } else {
                 // every other address, as before
-                push(f, vec![Inst::Call(Callee::Indirect(target), args.clone(), rets.clone())], next.clone(), share(left))
+                let call = f.ops.call(Callee::Indirect(target), &args, &rets);
+                push(f, vec![call], next.clone(), share(left))
             };
-            let blk = &mut f.blocks[check];
-            if blk.pos.len() == blk.insts.len() {
-                blk.pos.extend([pos; 2]);
-            }
-            blk.insts.extend([Inst::FnAddr(thunk, slot), Inst::ICmp(Cond::Eq, false, same, target, thunk)]);
+            let mut blk = f.blocks.at_mut(check);
+            blk.extend([Inst::FnAddr(thunk, slot), Inst::ICmp(Cond::Eq, false, same, target, thunk)], pos);
             blk.term = Term::Branch(same, hit, miss);
             check = miss as usize;
             guarded.push(slot);

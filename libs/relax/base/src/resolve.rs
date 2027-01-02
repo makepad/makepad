@@ -721,12 +721,12 @@ impl Workspace {
             }
             out.extend(cur);
         }
-        out.retain(|d| !self.excludes.iter().any(|e| d == e || d.starts_with(&format!("{}/", e))));
+        out.retain(|d| !self.excluded(d));
         out
     }
 
     fn excluded(&self, dir: &str) -> bool {
-        self.excludes.iter().any(|e| dir == e || dir.starts_with(&format!("{}/", e)))
+        self.excludes.iter().any(|e| dir.strip_prefix(e.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
     }
 
     /// Is `dir` a member? Cargo's members are the listed ones plus every path dependency of a
@@ -1430,14 +1430,45 @@ impl Resolver {
         // manifests that did not load: (names the package, error), in the order met
         let mut broken: Vec<(bool, String)> = Vec::new();
         // fast path: a member whose manifest names the package (parsed only when the text matches)
-        let needle = format!("\"{}\"", package);
+        let needles = [format!("\"{package}\""), format!("'{package}'")];
+        // the members whose text has the name at all: one may have the package as a dependency
+        let mut naming = Vec::new();
+        // the ones that may spell it otherwise, with an escape or in a multi-line string
+        let mut spelled = Vec::new();
         for d in &queue {
             let path = format!("{}/Cargo.toml", d);
-            if read_text(&path).is_ok_and(|t| t.contains(&needle)) {
+            let Ok(text) = read_text(&path) else { continue };
+            if ["\\", "\"\"\"", "'''"].iter().any(|s| text.contains(s)) { spelled.push(d.clone()); }
+            if !text.contains(package) { continue; }
+            naming.push(d.clone());
+            if needles.iter().any(|n| text.contains(n)) {
                 match self.load(d, Source::Path) {
                     Ok(i) if self.manifests[i].name == package => return Ok(i),
                     Ok(_) => {}
                     Err(e) => broken.push((true, e)),
+                }
+            }
+        }
+        // No path dependency comes before a member of the name.
+        for d in &spelled {
+            match self.load(d, Source::Path) {
+                Ok(i) if self.manifests[i].name == package => return Ok(i),
+                Ok(_) => {}
+                Err(e) => if !broken.iter().any(|b| b.1 == e) { broken.push((false, e)); }
+            }
+        }
+        // A repository cloned into the workspace has one member there, whose path dependencies are
+        // its packages: go straight to the one of that name.
+        let ws = self.ws.clone();
+        let inside = format!("{}/", ws.root);
+        // as in Workspace::has_member
+        let is_member = |path: &String| path.starts_with(&inside) && !ws.excluded(path);
+        for d in &naming {
+            let Ok(i) = self.load(d, Source::Path) else { continue };
+            let named: Vec<String> = self.manifests[i].deps.iter().filter(|dep| dep.package == package).filter_map(|dep| dep.path.clone()).collect();
+            for path in named.iter().filter(|p| is_member(p)) {
+                if let Ok(i) = self.load(path, Source::Path) {
+                    if self.manifests[i].name == package { return Ok(i); }
                 }
             }
         }
@@ -1461,7 +1492,7 @@ impl Resolver {
             }
             for dep in self.manifests[i].deps.clone() {
                 if let Some(p) = dep.path {
-                    if p.starts_with(&format!("{}/", self.ws.root)) {
+                    if is_member(&p) {
                         queue.push(p);
                     }
                 }
@@ -3180,6 +3211,7 @@ pub fn unit_graph_for(sess: &std::sync::Arc<crate::Session>, workspace: &str, pa
 }
 
 /// `makepad check`'s unit graph: its target flags are cargo check's (parse_check_flags).
+#[cfg(test)]
 pub fn check_unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Result<Units, String> {
     graph_of(sess, workspace, package, &parse_check_flags(flags)?, GitPlaces::run(), &[])
 }
@@ -4131,6 +4163,72 @@ extra = []
         assert!(!e.contains("not a member"), "{e}");
         assert!(r.find_member("other").is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The package of a repository cloned into the workspace is found through the member that names
+    /// it, loading no other member's manifest. A key that renames another package is not it.
+    #[test]
+    fn a_path_dependency_of_a_member_is_found_by_name() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let pkg = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}\n");
+        let (a, b, tool, fake) = (pkg("a", ""), pkg("b", "tool = { path = \"../fake\", package = \"fake\" }"), pkg("tool", ""), pkg("fake", ""));
+        let repo = pkg("repo", "tool = { path = \"tool\" }\nout = { path = \"../ex/out\" }");
+        let out = pkg("out", "");
+        let root = tree("nested-member", &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"repo\", \"ex/*\"]\nexclude = [\"ex\"]\n"),
+            ("a/Cargo.toml", a.as_str()), ("b/Cargo.toml", b.as_str()), ("fake/Cargo.toml", fake.as_str()),
+            ("repo/Cargo.toml", repo.as_str()), ("repo/tool/Cargo.toml", tool.as_str()), ("ex/out/Cargo.toml", out.as_str()),
+        ]);
+        let mut r = Resolver::new(sess, &root).unwrap();
+        assert_eq!(r.ws.member_dirs().len(), 3, "an excluded folder's packages are no listed members");
+        let i = r.find_member("tool").unwrap();
+        assert!(r.manifests[i].dir.ends_with("/repo/tool"));
+        assert!(!r.manifests.iter().any(|m| m.name == "a"), "an unrelated member was loaded");
+        assert!(r.find_member("fake").is_ok() && r.find_member("missing").is_err());
+        assert!(r.find_member("out").is_err(), "an excluded path dependency is no member");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An excluded package is never the member of its name, however early a member names it, and a
+    /// listed member is before any path dependency, in either quotes of TOML.
+    #[test]
+    fn an_excluded_path_dependency_does_not_stand_in_for_a_member() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let pkg = |name: &str, deps: &str| format!("[package]\nname = {name}\nversion = \"0.1.0\"\n[dependencies]\n{deps}\n");
+        let (a, repo) = (pkg("\"a\"", "tool = { path = \"../ex/tool\" }"), pkg("\"repo\"", "tool = { path = \"tool\" }"));
+        let (tool, quoted) = (pkg("\"tool\"", ""), pkg("'tool'", ""));
+        for (members, tool_at, want) in [("\"a\", \"repo\"", "repo/tool", Some("/repo/tool")), ("\"a\"", "repo/tool", None), ("\"a\", \"repo\", \"listed\"", "listed", Some("/listed"))] {
+            let ws = format!("[workspace]\nmembers = [{members}]\nexclude = [\"ex\"]\n");
+            let manifest = format!("{tool_at}/Cargo.toml");
+            let root = tree("excluded-member", &[
+                ("Cargo.toml", ws.as_str()), ("a/Cargo.toml", a.as_str()), ("repo/Cargo.toml", repo.as_str()),
+                ("repo/tool/Cargo.toml", tool.as_str()), ("ex/tool/Cargo.toml", tool.as_str()), (manifest.as_str(), quoted.as_str()),
+            ]);
+            let mut r = Resolver::new(sess, &root).unwrap();
+            let found = r.find_member("tool").ok().map(|i| r.manifests[i].dir.clone());
+            assert_eq!(found, want.map(|w| format!("{}{w}", normalize(&root))));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A listed member whose name TOML spells with an escape or over lines is before any path dependency
+    /// of that name.
+    #[test]
+    fn a_member_whose_name_is_spelled_otherwise_is_found_before_a_path_dependency() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let pkg = |name: &str, deps: &str| format!("[package]\nname = {name}\nversion = \"0.1.0\"\n[dependencies]\n{deps}\n");
+        let (repo, tool) = (pkg("\"repo\"", "tool = { path = \"tool\" }"), pkg("\"tool\"", ""));
+        for name in ["\"t\\u006fol\"", "\"\"\"\ntool\"\"\"", "'''\ntool'''", "\"\"\"to\\\n  ol\"\"\""] {
+            let listed = pkg(name, "");
+            let root = tree("spelled-member", &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"repo\", \"listed\"]\n"), ("repo/Cargo.toml", repo.as_str()),
+                ("repo/tool/Cargo.toml", tool.as_str()), ("listed/Cargo.toml", listed.as_str()),
+            ]);
+            let mut r = Resolver::new(sess, &root).unwrap();
+            let i = r.find_member("tool").unwrap();
+            assert!(r.manifests[i].dir.ends_with("/listed"), "{name}: {}", r.manifests[i].dir);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// TOML 1.1 inline tables in a manifest (relax issue 36): a [workspace.dependencies] entry

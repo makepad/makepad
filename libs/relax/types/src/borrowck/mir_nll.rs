@@ -43,7 +43,7 @@ impl LocationMap {
             }
         }
         let mut targets = Targets { map: self, points: vec![] };
-        targets.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), at);
+        targets.visit_terminator(&body.arena, block.terminator.as_ref().unwrap(), at);
         targets.points
     }
     /// Each point's predecessors, in point order. Built per block: a statement's successor is the
@@ -404,7 +404,7 @@ impl RegionDriverOps for super::infer_ctxt::BorrowckInferCtxt<'_> {
             match b {
                 VerifyBound::IfEq { ty, bound } => { subject(tys, *ty, mark); region(tys, *bound, mark); }
                 VerifyBound::OutlivedBy(v) => mark(*v),
-                VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => for b in bs { bound(tys, b, mark); },
+                VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.for_each(|b| bound(tys, b, mark)),
                 VerifyBound::IsEmpty => {}
             }
         }
@@ -541,8 +541,8 @@ pub(crate) mod scope_tests {
         c.outlives_constraints.push(OutlivesConstraint { sup: candidates[0], sub: candidates[1], location: None,
             span: Default::default(), category: ConstraintCategory::Usage, from_closure: false });
         c.type_tests.push(TypeTest { lower_bound: candidates[2], generic_kind: ty(3), span: Default::default(),
-            verify_bound: VerifyBound::AllBounds(vec![VerifyBound::OutlivedBy(candidates[4]),
-                VerifyBound::AnyBound(vec![VerifyBound::IfEq { ty: ty(5), bound: reg(6) }])]) });
+            verify_bound: VerifyBound::AllBounds(FromIterator::from_iter([VerifyBound::OutlivedBy(candidates[4]),
+                VerifyBound::AnyBound(FromIterator::from_iter([VerifyBound::IfEq { ty: ty(5), bound: reg(6) }]))])) });
         c.advisories.push(Advisory { sup: candidates[7], sub: candidates[8], span: Default::default(),
             category: ConstraintCategory::Usage, callable: crate::infer::outlives::components::Callable::Closure });
         c.liveness_constraints.add_point(candidates[9], 0);

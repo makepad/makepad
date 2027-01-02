@@ -11,6 +11,8 @@
 //! `other`, except an op's blocks in its thread's domain heap (the run phase): those are the
 //! program's, carry no header and are not counted, since JIT code frees them by address.
 
+#![cfg_attr(any(relax, relax_unwind), relax(hot))]
+
 use std::alloc::{GlobalAlloc, Layout};
 // the heap underneath: the system allocator, Relax's own malloc zone after a program swaps
 // the default one (zone_alloc.rs)
@@ -131,6 +133,12 @@ fn on() -> bool {
         1 => false,
         _ => decide(),
     }
+}
+
+/// Neither accounting nor a tracker looks at the heap.
+#[inline(always)]
+fn unwatched() -> bool {
+    STATE.load(Relaxed) == 1 && !TRACK.load(Relaxed)
 }
 
 /// Accounting is on (RELAX_MEM_REPORT set).
@@ -354,100 +362,87 @@ fn track_free(p: *mut u8) {
     f(p)
 }
 
+// Each call is `unwatched` and the heap underneath while nothing watches it. What watches stays out of
+// line, reached by a tail call, so that the common call needs no frame of its own.
 unsafe impl GlobalAlloc for Counting {
     #[inline(always)]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if !on() {
-            let p = System.alloc(l);
-            if TRACK.load(Relaxed) {
-                track_alloc(p, l.size());
-            }
-            return p;
-        }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(p) = crate::zone_alloc::domain::run_alloc(l, false) { return p; }
-        let h = hdr(l.align());
-        let b = outside_domains(|| System.alloc(Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR))));
-        if b.is_null() {
-            return b;
-        }
-        let t = cur();
-        *b.add(HDR - 1) = t;
-        sites::on_alloc(b.add(h), l.size());
-        account(t, 0, l.size());
-        if TRACK.load(Relaxed) {
-            track_alloc(b.add(h), l.size());
-        }
-        b.add(h)
+        if unwatched() { System.alloc(l) } else { alloc_watched::<false>(l) }
     }
 
     #[inline(always)]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        if !on() {
-            let p = System.alloc_zeroed(l);
-            if TRACK.load(Relaxed) {
-                track_alloc(p, l.size());
-            }
-            return p;
-        }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(p) = crate::zone_alloc::domain::run_alloc(l, true) { return p; }
-        let h = hdr(l.align());
-        let b = outside_domains(|| System.alloc_zeroed(Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR))));
-        if b.is_null() {
-            return b;
-        }
-        let t = cur();
-        *b.add(HDR - 1) = t;
-        sites::on_alloc(b.add(h), l.size());
-        account(t, 0, l.size());
-        if TRACK.load(Relaxed) {
-            track_alloc(b.add(h), l.size());
-        }
-        b.add(h)
+        if unwatched() { System.alloc_zeroed(l) } else { alloc_watched::<true>(l) }
     }
 
     #[inline(always)]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        // JIT-owned Rust buffers have unprefixed slots, never a native tag header.
-        // A provided crate may take ownership of one and drop it through this allocator.
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if on() && crate::zone_alloc::domain::dealloc_layout(p, l) { return; }
-        if !on() {
-            if TRACK.load(Relaxed) {
-                track_free(p);
-            }
-            return System.dealloc(p, l);
-        }
-        if TRACK.load(Relaxed) {
-            track_free(p);
-        }
-        self.dealloc_counted(p, l);
+        if unwatched() { System.dealloc(p, l) } else { dealloc_watched(p, l) }
     }
 
     #[inline(always)]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if on() {
-            if let Some(q) = crate::zone_alloc::domain::realloc_layout(p, l, new) { return q; }
-        }
-        if !on() {
-            if TRACK.load(Relaxed) {
-                track_free(p);
-                let q = System.realloc(p, l, new);
-                track_alloc(q, new);
-                return q;
-            }
-            return System.realloc(p, l, new);
-        }
-        if TRACK.load(Relaxed) {
-            track_free(p);
-            let q = self.realloc_counted(p, l, new);
-            track_alloc(q, new);
-            return q;
-        }
-        self.realloc_counted(p, l, new)
+        if unwatched() { System.realloc(p, l, new) } else { realloc_watched(p, l, new) }
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn alloc_watched<const ZEROED: bool>(l: Layout) -> *mut u8 {
+    let system = |l| if ZEROED { System.alloc_zeroed(l) } else { System.alloc(l) };
+    if !on() {
+        let p = system(l);
+        if TRACK.load(Relaxed) {
+            track_alloc(p, l.size());
+        }
+        return p;
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+    if let Some(p) = crate::zone_alloc::domain::run_alloc(l, ZEROED) { return p; }
+    let h = hdr(l.align());
+    let b = outside_domains(|| system(Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR))));
+    if b.is_null() {
+        return b;
+    }
+    let t = cur();
+    *b.add(HDR - 1) = t;
+    sites::on_alloc(b.add(h), l.size());
+    account(t, 0, l.size());
+    if TRACK.load(Relaxed) {
+        track_alloc(b.add(h), l.size());
+    }
+    b.add(h)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn dealloc_watched(p: *mut u8, l: Layout) {
+    // JIT-owned Rust buffers have unprefixed slots, never a native tag header.
+    // A provided crate may take ownership of one and drop it through this allocator.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+    if on() && crate::zone_alloc::domain::dealloc_layout(p, l) { return; }
+    if TRACK.load(Relaxed) {
+        track_free(p);
+    }
+    if on() { Counting.dealloc_counted(p, l) } else { System.dealloc(p, l) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn realloc_watched(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+    if on() {
+        if let Some(q) = crate::zone_alloc::domain::realloc_layout(p, l, new) { return q; }
+    }
+    let track = TRACK.load(Relaxed);
+    if track {
+        track_free(p);
+    }
+    let q = if on() { Counting.realloc_counted(p, l, new) } else { System.realloc(p, l, new) };
+    if track {
+        track_alloc(q, new);
+    }
+    q
 }
 
 impl Counting {

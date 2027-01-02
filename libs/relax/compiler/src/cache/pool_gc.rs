@@ -23,7 +23,7 @@
 //! generation is retired ([`retire_previous`]) and no lease holds them, a collection sweeps them.
 
 use super::pool_desktop::DesktopPool;
-use super::pool_io::{self, pool_error, read_selector, PoolLayout, SelectorLock};
+use super::pool_io::{self, pool_error, read_selector, PoolLayout};
 use super::pool_index::{is_paged, CatalogModel, OpenPage};
 use super::pool_pack::{locality_order, publish_merge, publish_rebased, read_whole, AppChange, Incumbent, IndexModel, MergeBatch, MergePlan,
     MergeReport, MutationGate, PackGoals, PackRecord, PackStream, PagedPlan, PageEdit, Plan, PoolOpError, Published, Root, Writer, WireSha};
@@ -32,12 +32,16 @@ use relax_pool_wire::index::{FunctionEntry, Index, PackEntry, Section};
 use relax_pool_wire::page::{Catalog, PageEntry, PageKind};
 use relax_pool_wire::recipe::{AppKey, AppSeal};
 use relax_pool_wire::record::{Record, StampedFnRecord};
-use relax_pool_wire::{to_usize, Cancel, Digest32, FileId16, GenTuple, PoolError, PoolFile, PoolFileKind, PoolPublisher, PoolReader, PoolStager,
+use relax_pool_wire::{to_usize, Cancel, Digest32, FileId16, GenTuple, NeverCancel, PoolError, PoolFile, PoolFileKind, PoolPublisher, PoolReader, PoolStager,
     SelectorV2, WireError, SELECTOR_LEN};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn invalid(field: &'static str) -> WireError {
     WireError::Invalid { field }
@@ -125,22 +129,33 @@ enum Hold {
 }
 
 /// Every file a root's readers can open: its packs, those its rows locate into, and its pages.
-fn root_files(bytes: &[u8], tuple: GenTuple, cancel: &dyn Cancel) -> Result<(u64, Vec<PoolFile>), WireError> {
+fn root_files(bytes: &[u8], tuple: GenTuple, cancel: &dyn Cancel) -> Result<(u64, Vec<PoolFile>), PoolOpError> {
     if is_paged(bytes) {
+        pool_io::check_cancel(cancel)?;
         let catalog = CatalogModel::decode(&Catalog::decode(bytes, tuple, &WireSha)?)?;
+        pool_io::check_cancel(cancel)?;
         return Ok((catalog.apps.len() as u64, catalog.files().collect()));
     }
-    let index = Index::decode_with(bytes, tuple, &WireSha, cancel)?;
+    let index = Index::decode_with(bytes, tuple, &WireSha, cancel).map_err(|e| {
+        if matches!(e, WireError::Invalid { field: "cancelled" }) {
+            PoolOpError::Pool(PoolError::Cancelled)
+        } else {
+            e.into()
+        }
+    })?;
     let mut packs = HashSet::new();
     for i in 0..index.count(Section::Packs) {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
         packs.insert(index.pack(i)?.pack_id);
     }
     for i in 0..index.count(Section::Functions) {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
         let f = index.function(i)?;
         packs.insert(f.locator.pack_id);
         packs.extend(f.cert_locator.map(|c| c.pack_id));
     }
     for i in 0..index.count(Section::Data) {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
         packs.insert(index.data(i)?.locator.pack_id);
     }
     Ok((index.count(Section::Apps), packs.into_iter().map(|id| PoolFile { kind: PoolFileKind::Pack, id }).collect()))
@@ -178,7 +193,8 @@ fn live_packs(models: &[IndexModel]) -> BTreeMap<FileId16, (PackEntry, HashSet<D
     packs
 }
 
-/// A pack's decoded length and the part of it `live` records hold, from its head and tables.
+/// A pack's decoded length and the part of it `live` records hold, from its head and tables;
+/// nothing for a pack this build cannot read.
 pub fn pack_fill(entry: &PackEntry, live: Option<&HashSet<Digest32>>, read: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), PoolError>)
     -> Result<(u64, u64), PoolOpError> {
     if entry.file_len < PackLayout::HEAD_LEN as u64 {
@@ -186,7 +202,11 @@ pub fn pack_fill(entry: &PackEntry, live: Option<&HashSet<Digest32>>, read: &mut
     }
     let mut head = vec![0u8; PackLayout::HEAD_LEN];
     read(0, &mut head)?;
-    let layout = PackLayout::parse(&head, entry.file_len)?;
+    let layout = match PackLayout::parse(&head, entry.file_len) {
+        // A pack of another layout stays as it is until no app names it.
+        Err(WireError::BadVersion { .. }) => return Ok((0, 0)),
+        layout => layout?,
+    };
     let (start, end) = layout.tables_range();
     let mut tables = vec![0u8; to_usize(end - start, "pack tables")?];
     read(start, &mut tables)?;
@@ -202,8 +222,13 @@ pub fn collect<B: CollectBackend>(backend: &B, gate: &MutationGate, policy: &GcP
     gate.check()?;
     let mut session = backend.begin_collect()?;
     let scan = session.scan()?;
+    pool_io::check_cancel(cancel)?;
     let mut report = GcReport { debris: scan.debris, ..GcReport::default() };
-    let sizes: HashMap<PoolFile, u64> = scan.files.iter().copied().collect();
+    let mut sizes = HashMap::with_capacity(scan.files.len());
+    for (i, &(file, len)) in scan.files.iter().enumerate() {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
+        sizes.insert(file, len);
+    }
     // Visit the strongest holds first. A shared generation costs one walk of its
     // closure regardless of how many readers still have it open.
     let roots = scan.selector.iter().flat_map(|s| {
@@ -229,14 +254,27 @@ pub fn collect<B: CollectBackend>(backend: &B, gate: &MutationGate, policy: &GcP
             current = Some((bytes, tuple));
         }
         marks.entry(root).or_insert(hold);
-        for file in files { marks.entry(file).or_insert(hold); }
+        for (i, file) in files.into_iter().enumerate() {
+            if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
+            marks.entry(file).or_insert(hold);
+        }
     }
-    for claim in &scan.claims {
+    for (i, claim) in scan.claims.iter().enumerate() {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
         marks.entry(*claim).or_insert(Hold::Staged);
     }
-    report.missing_files = marks.iter().filter(|(f, h)| **h != Hold::Staged && !sizes.contains_key(f)).count() as u64;
+    pool_io::check_cancel(cancel)?;
+    let mut missing_files = 0u64;
+    for (i, (f, h)) in marks.iter().enumerate() {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
+        if *h != Hold::Staged && !sizes.contains_key(f) {
+            missing_files += 1;
+        }
+    }
+    report.missing_files = missing_files;
     let mut orphans = Vec::new();
-    for (file, len) in &scan.files {
+    for (i, (file, len)) in scan.files.iter().enumerate() {
+        if i & 4095 == 0 { pool_io::check_cancel(cancel)?; }
         match marks.get(file) {
             Some(Hold::Current) => report.named_live_bytes += len,
             Some(Hold::Previous) => report.superseded_previous_bytes += len,
@@ -263,8 +301,10 @@ pub fn collect<B: CollectBackend>(backend: &B, gate: &MutationGate, policy: &GcP
     }
     if policy.sweep {
         gate.check()?;
+        pool_io::check_cancel(cancel)?;
         // roots first: no root outlives a pack it names, orphans included
         orphans.sort_by_key(|(f, _)| (f.kind != PoolFileKind::Index, f.id));
+        pool_io::check_cancel(cancel)?;
         for (file, len) in orphans {
             if cancel.cancelled() {
                 return Err(PoolError::Cancelled.into());
@@ -292,7 +332,7 @@ impl Default for CompactPolicy {
     }
 }
 
-/// Repack a record authenticated by `PackStream::record` without changing its schema or identity.
+/// Repack a record authenticated by `PackStream::whole` without changing its schema or identity.
 pub(super) fn decode_record(bytes: &[u8]) -> Result<PackRecord<'_>, WireError> {
     match Record::decode(bytes) {
         Err(WireError::BadVersion { found }) if found == u32::from(StampedFnRecord::SCHEMA) =>
@@ -350,14 +390,15 @@ pub fn plan_compaction<B: PoolReader>(inc: &Incumbent<'_, B>, policy: &CompactPo
         let file = PoolFile { kind: PoolFileKind::Pack, id: entry.pack_id };
         let bytes = read_whole(entry.file_len, cancel, &mut |off, out| inc.backend.read_at(inc.lease, file, off, out))?;
         let stream = PackStream::open(&bytes, entry)?;
-        let rows = edits.iter().flat_map(|e| e.model.functions.values().map(|f| (f.object_id, f.locator)).chain(e.model.data.values().map(|d| (d.data_id, d.locator))));
-        for (id, loc) in rows {
+        let rows = edits.iter().flat_map(|e| e.model.functions.values().map(|f| (f.object_id, f.locator, Some(f)))
+            .chain(e.model.data.values().map(|d| (d.data_id, d.locator, None))));
+        for (id, loc, function) in rows {
             if loc.pack_id != entry.pack_id { continue; }
-            let bytes = stream.record(&loc, id)?;
-            let i = batches.iter().position(|batch| batch.get(&id).is_none_or(|old| old.as_slice() == bytes))
+            let bytes = match function { Some(f) => stream.whole_function(f)?, None => stream.whole(&loc, id)? };
+            let i = batches.iter().position(|batch| batch.get(&id).is_none_or(|old| *old == bytes))
                 .unwrap_or(batches.len());
             if i == batches.len() { batches.push(HashMap::new()); }
-            batches[i].entry(id).or_insert_with(|| bytes.to_vec());
+            batches[i].entry(id).or_insert(bytes);
             if i != 0 { versions.insert(loc, i); }
         }
     }
@@ -448,11 +489,15 @@ where
 /// it can lock exclusively is a dead process's.
 pub struct DesktopCollect<'p> {
     layout: &'p PoolLayout,
-    _lock: SelectorLock,
+    /// (`selector.lock`, held as a [`pool_io::SelectorLock`] is)
+    _lock: File,
     index: Option<(FileId16, super::pool_desktop::OpenFile)>,
     dead_leases: Vec<PathBuf>,
     dead_stages: Vec<PathBuf>,
     stale_tmp: bool,
+    /// The pool files, if they were listed before the lock was taken.
+    listed: Option<Vec<(PoolFile, u64)>>,
+    cancel: &'p dyn Cancel,
 }
 
 impl CollectBackend for DesktopPool {
@@ -460,12 +505,195 @@ impl CollectBackend for DesktopPool {
 
     fn begin_collect(&self) -> Result<DesktopCollect<'_>, PoolError> {
         self.check_writes()?;
-        let lock = SelectorLock::exclusive(self.layout())?;
+        let lock = pool_io::open_lock(&self.layout().selector_lock())?;
+        lock.lock().map_err(pool_error)?;
         // A publisher may have frozen the mount while we waited.
-        self.check_writes()?;
-        Ok(DesktopCollect { layout: self.layout(), _lock: lock, index: None, dead_leases: Vec::new(), dead_stages: Vec::new(),
-            stale_tmp: false })
+        self.check_writes_locked()?;
+        Ok(DesktopCollect::new(self.layout(), lock, None, &NeverCancel))
     }
+}
+
+impl<'p> DesktopCollect<'p> {
+    /// `lock` is the selector lock, held exclusively.
+    fn new(layout: &'p PoolLayout, lock: File, listed: Option<Vec<(PoolFile, u64)>>, cancel: &'p dyn Cancel) -> Self {
+        Self { layout, _lock: lock, index: None, dead_leases: Vec::new(), dead_stages: Vec::new(), stale_tmp: false, listed, cancel }
+    }
+}
+
+// ------------------------------------------------------------ the desktop's own collections
+
+/// What a pool may hold beyond what its last collection had to keep, before a publication starts the
+/// next one: pool files, and their bytes.
+const SPARE: (u64, u64) = (24, 1 << 30);
+/// How long one hold of the selector lock lasts. A launch or a publication may wait for it, so what is
+/// left waits for a later hold. One that removed nothing in its time gives the next twice as much.
+const HOLD: Duration = Duration::from_millis(5);
+/// Ceiling for a single lock hold even after retries that made progress.
+const HOLD_MAX: Duration = Duration::from_millis(80);
+/// Between two holds, and before the first: whoever wants the lock gets it.
+const PAUSE: Duration = Duration::from_millis(100);
+/// Holds in a row that get nothing done before the collection is left to a later publication.
+const TRIES: u32 = 5;
+
+/// The collections a desktop pool starts by itself, one at a time: each on a thread of its own after a
+/// publication, which waits for none of it.
+#[derive(Default)]
+pub(super) struct AutoCollect {
+    running: AtomicBool,
+    /// Files and bytes the last collection left.
+    kept: Mutex<(u64, u64)>,
+}
+
+/// One hold of the selector lock by an [`AutoCollect`]. It is taken only if it is free, in a pool that
+/// was checked in this epoch and selects something: collecting never settles or waits.
+struct LockHold<'p> {
+    layout: &'p PoolLayout,
+    uncertain: &'p AtomicBool,
+    /// The lock was another's.
+    taken: Cell<bool>,
+    /// The pool files, listed before the lock: that takes as long as the store is large. A file that
+    /// came since is not in the list, and stays.
+    files: Cell<Vec<(PoolFile, u64)>>,
+    time: Duration,
+    /// When it got the lock.
+    since: Cell<Option<Instant>>,
+    /// It removed something.
+    removed: Cell<bool>,
+}
+
+impl<'p> LockHold<'p> {
+    fn new(layout: &'p PoolLayout, uncertain: &'p AtomicBool, files: Vec<(PoolFile, u64)>, time: Duration) -> Self {
+        Self { layout, uncertain, taken: Cell::new(false), files: Cell::new(files), time, since: Cell::new(None), removed: Cell::new(false) }
+    }
+
+    fn late(&self) -> bool { self.since.get().is_some_and(|at| at.elapsed() >= self.time) }
+}
+
+/// The run or the process ends: a collection stops where it is.
+struct Ending;
+
+impl Cancel for Ending {
+    fn cancelled(&self) -> bool { crate::run_threads::ending() || crate::run_threads::run_ending() }
+}
+
+impl Cancel for LockHold<'_> {
+    fn cancelled(&self) -> bool {
+        Ending.cancelled() || self.uncertain.load(Ordering::Acquire) || self.late()
+    }
+}
+
+struct HoldSession<'a> { inner: DesktopCollect<'a>, removed: &'a Cell<bool> }
+
+impl CollectBackend for LockHold<'_> {
+    type Session<'a> = HoldSession<'a> where Self: 'a;
+
+    fn begin_collect(&self) -> Result<HoldSession<'_>, PoolError> {
+        let lock = pool_io::open_lock(&self.layout.selector_lock())?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => { self.taken.set(true); return Err(PoolError::Cancelled); }
+            Err(TryLockError::Error(e)) => return Err(pool_error(e)),
+        }
+        self.since.set(Some(Instant::now()));
+        if self.uncertain.load(Ordering::Acquire) || pool_io::settled_epoch(self.layout.root()).is_none() || read_selector(self.layout)?.is_none() {
+            return Err(PoolError::ReadOnly);
+        }
+        Ok(HoldSession { inner: DesktopCollect::new(self.layout, lock, Some(self.files.take()), self), removed: &self.removed })
+    }
+}
+
+impl CollectSession for HoldSession<'_> {
+    fn scan(&mut self) -> Result<PoolScan, PoolError> { self.inner.scan() }
+    fn read_at(&mut self, file: PoolFile, offset: u64, out: &mut [u8]) -> Result<(), PoolError> { self.inner.read_at(file, offset, out) }
+    fn remove(&mut self, file: PoolFile) -> Result<(), PoolError> {
+        self.inner.remove(file)?;
+        self.removed.set(true);
+        Ok(())
+    }
+    fn clean_debris(&mut self) -> Result<Debris, PoolError> {
+        let dead = |c: &DesktopCollect<'_>| c.dead_leases.len() + c.dead_stages.len();
+        let before = dead(&self.inner);
+        let done = self.inner.clean_debris();
+        if dead(&self.inner) < before { self.removed.set(true); }
+        done
+    }
+}
+
+/// The pool files there are now, with their lengths.
+fn list_files(layout: &PoolLayout, cancel: &dyn Cancel) -> Result<Vec<(PoolFile, u64)>, PoolError> {
+    let mut files = Vec::new();
+    for kind in [PoolFileKind::Pack, PoolFileKind::Index] {
+        for entry in entries(&layout.kind_dir(kind), cancel)? {
+            pool_io::check_cancel(cancel)?;
+            let Some(file) = entry.file_name().to_str().and_then(parse_file_name).filter(|f| f.kind == kind) else { continue };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // Without the lock another collection may have removed it meanwhile.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(pool_error(e)),
+            };
+            if meta.is_file() { files.push((file, meta.len())); }
+        }
+    }
+    Ok(files)
+}
+
+/// How many files, and their bytes.
+fn sum(files: &[(PoolFile, u64)]) -> (u64, u64) { (files.len() as u64, files.iter().map(|f| f.1).sum()) }
+
+impl AutoCollect {
+    /// Starts a collection if the pool holds [`SPARE`] more than the last one left. The caller just
+    /// published, and may hold the pool's lock still.
+    pub(super) fn after_publish(self: &Arc<Self>, layout: &PoolLayout, uncertain: &Arc<AtomicBool>) { self.start(layout, uncertain, SPARE); }
+
+    fn start(self: &Arc<Self>, layout: &PoolLayout, uncertain: &Arc<AtomicBool>, spare: (u64, u64)) -> Option<std::thread::JoinHandle<()>> {
+        if self.running.swap(true, Ordering::AcqRel) { return None; }
+        let (auto, layout, uncertain) = (Running(self.clone()), layout.clone(), uncertain.clone());
+        crate::run_threads::spawn("relax-pool-gc", move || {
+            // A collection is upkeep: what stops it, stops it until a later publication.
+            if let Err(e) = auto.0.run(&layout, &uncertain, spare) {
+                if crate::run::VERBOSE.load(Ordering::Relaxed) { eprintln!("relax pool: superseded files stay for now: {e}"); }
+            }
+        }).ok()
+    }
+
+    fn run(&self, layout: &PoolLayout, uncertain: &AtomicBool, spare: (u64, u64)) -> Result<(), PoolOpError> {
+        let kept = *self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let now = sum(&list_files(layout, &Ending)?);
+        if now.0 < kept.0.saturating_add(spare.0) && now.1 < kept.1.saturating_add(spare.1) { return Ok(()); }
+        let gate = MutationGate::new();
+        let (mut tries, mut time) = (0, HOLD);
+        loop {
+            if !crate::run_threads::sleep(PAUSE) { return Ok(()); }
+            let hold = LockHold::new(layout, uncertain, list_files(layout, &Ending)?, time);
+            let Err(e) = collect(&hold, &gate, &GcPolicy { sweep: true, measure_dead: false }, &hold) else { break };
+            if Ending.cancelled() { return Ok(()); }
+            // Out of time, with files left to remove.
+            let cancelled = matches!(
+                e,
+                PoolOpError::Pool(PoolError::Cancelled) | PoolOpError::Wire(WireError::Invalid { field: "cancelled" })
+            );
+            if cancelled && hold.late() && hold.removed.get() { tries = 0; continue; }
+            tries += 1;
+            // (a root that is not there: one was published after the listing)
+            let again = hold.taken.get() || (cancelled && hold.late()) || matches!(e, PoolOpError::Pool(PoolError::NotFound));
+            if !again || tries == TRIES { return if hold.taken.get() { Ok(()) } else { Err(e) }; }
+            if cancelled && hold.late() { time = (time * 2).min(HOLD_MAX); }
+        }
+        let left = sum(&list_files(layout, &Ending)?);
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = left;
+        if crate::run::VERBOSE.load(Ordering::Relaxed) {
+            eprintln!("relax pool: {} superseded files removed, {} MB", now.0.saturating_sub(left.0), now.1.saturating_sub(left.1) >> 20);
+        }
+        Ok(())
+    }
+}
+
+/// The one collection of its pool, until it ends in any way.
+struct Running(Arc<AutoCollect>);
+
+impl Drop for Running {
+    fn drop(&mut self) { self.0.running.store(false, Ordering::Release); }
 }
 
 /// The pool file `name` names exactly (`<32 hex>.pack` or `.idx`, as [`pool_io::file_name`]
@@ -489,9 +717,9 @@ pub fn parse_file_name(name: &str) -> Option<PoolFile> {
 }
 
 /// The names in `dir`, none when it is not there.
-fn entries(dir: &std::path::Path) -> Result<Vec<std::fs::DirEntry>, PoolError> {
+fn entries(dir: &std::path::Path, cancel: &dyn Cancel) -> Result<Vec<std::fs::DirEntry>, PoolError> {
     match std::fs::read_dir(dir) {
-        Ok(rd) => rd.collect::<io::Result<Vec<_>>>().map_err(pool_error),
+        Ok(rd) => rd.map(|entry| { pool_io::check_cancel(cancel)?; entry.map_err(pool_error) }).collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(pool_error(e)),
     }
@@ -515,18 +743,15 @@ fn held(path: &std::path::Path) -> Result<Option<File>, PoolError> {
 impl CollectSession for DesktopCollect<'_> {
     fn scan(&mut self) -> Result<PoolScan, PoolError> {
         let selector = read_selector(self.layout)?;
-        let mut files = Vec::new();
-        for kind in [PoolFileKind::Pack, PoolFileKind::Index] {
-            for entry in entries(&self.layout.kind_dir(kind))? {
-                let Some(file) = entry.file_name().to_str().and_then(parse_file_name).filter(|f| f.kind == kind) else { continue };
-                let meta = entry.metadata().map_err(pool_error)?;
-                if meta.is_file() {
-                    files.push((file, meta.len()));
-                }
-            }
-        }
+        // What a listing before the lock names and nothing reaches now is an orphan all the same: a stage
+        // that takes a file claims it before that, and claims and selector are read under the lock.
+        let files = match self.listed.take() {
+            Some(files) => files,
+            None => list_files(self.layout, self.cancel)?,
+        };
         let mut leases = Vec::new();
-        for entry in entries(&self.layout.leases())? {
+        for entry in entries(&self.layout.leases(), self.cancel)? {
+            pool_io::check_cancel(self.cancel)?;
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "lease") {
                 continue;
@@ -542,7 +767,8 @@ impl CollectSession for DesktopCollect<'_> {
             leases.push(SelectorV2::decode(&bytes)?);
         }
         let mut claims = Vec::new();
-        for entry in entries(&self.layout.staging())? {
+        for entry in entries(&self.layout.staging(), self.cancel)? {
+            pool_io::check_cancel(self.cancel)?;
             let dir = entry.path();
             if !entry.file_type().map_err(pool_error)?.is_dir() {
                 continue;
@@ -551,7 +777,7 @@ impl CollectSession for DesktopCollect<'_> {
                 self.dead_stages.push(dir);
                 continue;
             }
-            for claim in entries(&dir)? {
+            for claim in entries(&dir, self.cancel)? {
                 claims.extend(claim.file_name().to_str().and_then(parse_file_name));
             }
         }
@@ -585,12 +811,21 @@ impl CollectSession for DesktopCollect<'_> {
             _ => Ok(()),
         };
         let mut d = Debris::default();
-        for path in std::mem::take(&mut self.dead_leases) {
-            gone(std::fs::remove_file(&path))?;
+        while let Some(path) = self.dead_leases.last() {
+            pool_io::check_cancel(self.cancel)?;
+            gone(std::fs::remove_file(path))?;
+            self.dead_leases.pop();
             d.dead_leases += 1;
         }
-        for dir in std::mem::take(&mut self.dead_stages) {
-            gone(std::fs::remove_dir_all(&dir))?;
+        while let Some(dir) = self.dead_stages.last() {
+            // (its owner file may go first: a stage without one is dead too)
+            for claim in entries(dir, self.cancel)? {
+                pool_io::check_cancel(self.cancel)?;
+                gone(std::fs::remove_file(claim.path()))?;
+            }
+            pool_io::check_cancel(self.cancel)?;
+            gone(std::fs::remove_dir_all(dir))?;
+            self.dead_stages.pop();
             d.dead_stages += 1;
         }
         if std::mem::take(&mut self.stale_tmp) {
@@ -608,8 +843,9 @@ mod tests {
     use crate::cache::pool_pack::{build_packs, digest, read_root, AppModel, BindingModel, DataCandidate, FileIds, FnCandidate, RecipeSpec, UnknownHold};
     use crate::cache::Mode;
     use relax_pool_wire::index::{DataEntry, DataKind};
-    use relax_pool_wire::record::DataKind as StorageKind;
-    use relax_pool_wire::{FrameLocator, LoweringMode, NeverCancel, PoolLease, SourceFence, TierRank};
+    use relax_pool_wire::{lines::FunctionLines, v3::{LineRow, Lines}};
+    use relax_pool_wire::record::{DataKind as StorageKind, DiagTail, TargetArch};
+    use relax_pool_wire::{FrameLocator, LoweringMode, PoolLease, SourceFence, TierRank};
     use std::collections::BTreeMap;
     use std::sync::MutexGuard;
 
@@ -840,6 +1076,129 @@ mod tests {
         leases_stages_and_unknown(&pool, &|on| pool_io::cut_after(on.then_some(pool_io::Step::SelectorRename)), &|| DesktopPool::open(&root.0, Mode::On).unwrap());
     }
 
+    /// Publications start collections on their own. One waits for nobody, and takes nothing that is
+    /// current, previous, leased or staged.
+    #[test]
+    fn a_publication_starts_a_collection_that_waits_for_nobody() {
+        let root = TempRoot::new("auto");
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        pool_io::set_epoch(&root.0, Some(1));
+        let pool = { drop(pool); DesktopPool::open(&root.0, Mode::On).unwrap() };
+        let (gate, ids) = (MutationGate::new(), FileIds::seeded(27));
+        let w = writer(&gate, &ids, &SourceFence::default);
+        let publish = |app: u32| {
+            let b = bodies(app..app + 1, 1, TierRank::O1, 500);
+            committed(publish_merge(&pool, &w, &MergeBatch { functions: b.candidates(), data: vec![], apps: vec![install(1, &[app], 1, &[])] },
+                &mut prove_fixture, &small_goals()).unwrap()).0
+        };
+        let first = publish(0);
+        let lease = pool.pin_generation().unwrap().unwrap();
+        let leased = named(&pool, first.current);
+        let second = publish(1);
+        let superseded = named(&pool, second.current);
+        for app in 2..5 { publish(app); }
+        let mut stage = pool.begin_stage().unwrap();
+        let staged = pack_file(ids.next());
+        pool.stage_immutable(&mut stage, staged, b"claimed", &NeverCancel).unwrap();
+        let (keep, before) = (reachable(&pool), listed(&pool));
+        assert!(before.contains(&root_file(second.current)) && !keep.contains(&root_file(second.current)));
+
+        let auto = Arc::new(AutoCollect::default());
+        let (layout, free) = (pool.layout(), Arc::new(AtomicBool::new(false)));
+        let collect_now = |spare| auto.start(layout, &free, spare).unwrap().join().unwrap();
+        // Too little to collect.
+        collect_now(SPARE);
+        assert_eq!(listed(&pool), before);
+        // Someone holds the lock, as a launch or another publisher does: it gives up, still held.
+        let other = pool_io::SelectorLock::shared(layout).unwrap();
+        collect_now((1, u64::MAX));
+        assert_eq!(list_files(layout, &NeverCancel).unwrap().len(), before.len());
+        drop(other);
+        // A publication of this pool ended Unknown, or the pool was not checked in this epoch.
+        auto.start(layout, &Arc::new(AtomicBool::new(true)), (1, u64::MAX)).unwrap().join().unwrap();
+        pool_io::set_epoch(&root.0, None);
+        collect_now((1, u64::MAX));
+        pool_io::set_epoch(&root.0, Some(1));
+        assert_eq!(listed(&pool), before);
+
+        collect_now((1, u64::MAX));
+        let after = listed(&pool);
+        assert!(keep.is_subset(&after) && leased.is_subset(&after) && after.contains(&staged));
+        assert!(superseded.iter().all(|f| keep.contains(f) || leased.contains(f) || !after.contains(f)));
+        assert_eq!(after, keep.iter().chain(&leased).copied().chain([staged]).chain(lease.selector().previous.into_iter().flat_map(|p| named(&pool, p))).collect());
+        read_root(&pool, &lease, first.current, &NeverCancel).unwrap();
+        // What it had to keep starts no other.
+        collect_now((1, u64::MAX));
+        drop((lease, stage));
+        collect_now((1, u64::MAX));
+        assert_eq!(listed(&pool), after);
+        *auto.kept.lock().unwrap() = (0, 0);
+        collect_now((1, u64::MAX));
+        assert_eq!(listed(&pool), reachable(&pool));
+    }
+
+    /// The time of a hold runs from the lock on: with none left it removes nothing, and what one has no
+    /// time for, files or debris, is the next one's.
+    #[test]
+    fn a_hold_out_of_time_leaves_the_rest_to_the_next() {
+        let root = TempRoot::new("hold");
+        let pool = DesktopPool::open(&root.0, Mode::On).unwrap();
+        pool_io::set_epoch(&root.0, Some(1));
+        let pool = { drop(pool); DesktopPool::open(&root.0, Mode::On).unwrap() };
+        let (gate, ids) = (MutationGate::new(), FileIds::seeded(28));
+        let w = writer(&gate, &ids, &SourceFence::default);
+        let b = bodies(0..1, 1, TierRank::O1, 500);
+        committed(publish_merge(&pool, &w, &MergeBatch { functions: b.candidates(), data: vec![], apps: vec![install(1, &[0], 1, &[])] },
+            &mut prove_fixture, &small_goals()).unwrap());
+        let orphans: Vec<_> = (0..4).map(|_| pack_file(ids.next())).collect();
+        for &f in &orphans { std::fs::write(pool.layout().file(f), b"orphan").unwrap(); }
+        let uncertain = AtomicBool::new(false);
+        for i in 0..2 { std::fs::write(pool.layout().leases().join(format!("dead{i}.lease")), b"").unwrap(); }
+        let stage = pool.layout().staging().join("dead");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join(pool_io::file_name(orphans[0])), b"").unwrap();
+        // Out of time once it removed something.
+        struct Late<'a>(&'a LockHold<'a>);
+        impl Cancel for Late<'_> {
+            fn cancelled(&self) -> bool { self.0.removed.get() || self.0.cancelled() }
+        }
+        let sweep = GcPolicy { sweep: true, measure_dead: false };
+        let hold = |time| LockHold::new(pool.layout(), &uncertain, list_files(pool.layout(), &NeverCancel).unwrap(), time);
+        let there = || (orphans.iter().filter(|&&f| pool.layout().file(f).exists()).count(), std::fs::read_dir(pool.layout().leases()).unwrap().count(), stage.exists());
+        let hour = Duration::from_secs(3600);
+        let none = hold(Duration::ZERO);
+        assert!(collect(&none, &gate, &sweep, &none).is_err() && none.late() && !none.removed.get());
+        assert_eq!(there(), (4, 2, true));
+        for left in (0..orphans.len()).rev() {
+            let hold = hold(hour);
+            assert_eq!(collect(&hold, &gate, &sweep, &Late(&hold)).is_ok(), left == 0);
+            assert_eq!(there().0, left);
+        }
+        // Debris stops by the session's own time.
+        std::fs::write(pool.layout().leases().join("dead.lease"), b"").unwrap();
+        let out = hold(Duration::ZERO);
+        let lock = pool_io::open_lock(&pool.layout().selector_lock()).unwrap();
+        out.since.set(Some(Instant::now()));
+        let mut session = DesktopCollect::new(pool.layout(), lock, None, &out);
+        session.dead_leases.push(pool.layout().leases().join("dead.lease"));
+        assert_eq!(session.clean_debris(), Err(PoolError::Cancelled));
+        assert_eq!((session.dead_leases.len(), there().1), (1, 1));
+        drop(session);
+
+        // A publication after the listing: the hold sees that its list lacks a root, and takes nothing.
+        let stale = hold(hour);
+        let b = bodies(1..2, 1, TierRank::O1, 500);
+        committed(publish_merge(&pool, &w, &MergeBatch { functions: b.candidates(), data: vec![], apps: vec![install(1, &[1], 1, &[])] },
+            &mut prove_fixture, &small_goals()).unwrap());
+        let before = listed(&pool);
+        assert!(matches!(collect(&stale, &gate, &sweep, &stale), Err(PoolOpError::Pool(PoolError::NotFound))));
+        assert_eq!(listed(&pool), before);
+        let last = hold(hour);
+        collect(&last, &gate, &sweep, &last).unwrap();
+        assert_eq!(there(), (0, 0, false));
+        assert_eq!(listed(&pool), reachable(&pool));
+    }
+
     /// The launch outlives even the advertised fallback. A simultaneous sweep sees
     /// one lease throughout the handoff and every file of the next, unselected app.
     #[test]
@@ -1048,7 +1407,13 @@ mod tests {
         let images = [vec![3u8; 40], vec![4u8; 40], vec![5u8; 40]];
         let (d0, da, db) = (d(61_000), d(61_001), d(61_002));
         let data = |id, i: usize| DataCandidate { record: data_record(id, StorageKind::Rodata, &images[i]), static_item: false };
-        let o1c = o1.candidates();
+        // Each body with a line of its own.
+        let tables: Vec<Vec<u8>> = o1.0.iter().map(|(f, _, _, code)| FunctionLines { strings: vec!["src/lib.rs".into()],
+            lines: Lines { sites: vec![], rows: vec![LineRow { pc: 0, site: 0, file: 0, line: f + 1, column: 0 }] } }
+            .encode(TargetArch::X86_64, code.len() as u64).unwrap()).collect();
+        let mut o1c = o1.candidates();
+        for (c, table) in o1c.iter_mut().zip(&tables) { c.record.diag = DiagTail::EMPTY.with_lines(table); }
+        let lines_of: HashMap<Digest32, &Vec<u8>> = o1c.iter().map(|c| c.record.object_id).zip(&tables).collect();
         let pick = |fs: &[u32]| o1c.iter().filter(|c| fs.iter().any(|f| family(*f) == c.record.fn_code_key)).copied().collect::<Vec<_>>();
         committed(publish_merge(pool, &w, &MergeBatch { functions: pick(&a), data: vec![data(d0, 0), data(da, 1)], apps: vec![install(1, &a, 4, &[d0, da])] },
             &mut prove_fixture, &goals).unwrap());
@@ -1111,6 +1476,7 @@ mod tests {
             assert_eq!(stream_off(&stream.tables, &loc), at, "startup cohorts are not contiguous in order");
             at += loc.raw_len;
             assert_eq!(stream.record(&loc, id).unwrap(), &old_bytes_of[&id][..], "a compacted record changed");
+            if let Some(&table) = lines_of.get(&id) { assert_eq!(&stream.lines(&loc, &id).unwrap(), table, "compaction lost a body's lines"); }
         }
         assert_eq!(old_bytes_of.len(), want.len());
         drop(lease);
@@ -1703,6 +2069,7 @@ pub(super) mod startup {
                 roots: &ids(src.roots)?, ctors: &ids(src.ctors)?, callbacks: &ids(src.callbacks)?,
                 feature_stamps: &src.feature_stamps.iter().collect::<Result<Vec<_>, _>>()?,
                 pack_heads: &self.packs.iter().map(|p| p.head_sha256).collect::<Vec<_>>(), profile_gens: &gens,
+                cert_scopes: &src.cert_scopes.iter().collect::<Result<Vec<_>, _>>()?,
                 digest_hashes: h(FastColdDigests), dict_hashes: h(FastDict), proof_hashes: h(FastProofs), name_hashes: h(FastNames),
                 meta_hashes: h(FastColdMeta), slot_lookup_hashes: h(FastSlotLookup), desc_lookup_hashes: h(FastDescLookup),
                 desc_pool_hashes: h(FastDescPool), data_image_hashes: h(FastDataImage), data_map_hashes: h(FastDataMap),
@@ -1931,7 +2298,7 @@ pub(super) mod startup {
         fn proofs(&self, winners: &mut [Winner], facts: &super::super::pool_runtime::AppFactEnv) -> Result<Section, PoolError> {
             let launch = self.input.launch;
             let env = proofs::ProofEnv { feature_stamps: launch.feature_stamps, sealed_inputs: launch.head.sealed_inputs,
-                common: proofs::common_contexts(&WireSha) };
+                cert_scopes: launch.cert_scopes, common: proofs::common_contexts(&WireSha) };
             let stamps = launch.feature_stamps.iter().collect::<Result<Vec<_>, _>>()?;
             if stamps.iter().any(|&s| !super::super::pool_runtime::host_features_current(s.0, s.1)) {
                 return Err(invalid("startup features").into());

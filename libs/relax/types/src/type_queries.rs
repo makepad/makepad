@@ -89,7 +89,7 @@ pub struct QueryCx {
     pub(crate) compare_impl_item: QueryTable<DefId, Result<(), crate::next_solver::NoSolution>>,
     typeck: QueryTable<DefId, (u64, std::sync::Arc<crate::typeck::Body>)>,
     opaque_generics: QueryTable<DefId, crate::next_solver::rpitit::OpaqueGenerics>,
-    variances: QueryTable<DefId, Vec<crate::types::variance::V>>,
+    variances: QueryTable<DefId, crate::types::variance::Variances>,
     lifetime_names: QueryTable<DefId, (u64, std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>)>,
     resolved_bound_vars: QueryTable<DefId, (u64, std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars>)>,
     /// a lazily parsed fn's bound variables with its body's (`resolved_bound_vars` holds its
@@ -110,7 +110,8 @@ pub struct QueryCx {
     first_vtable_slot: QueryTable<crate::next_solver::TraitRef, (usize, Misses)>,
 }
 
-type Misses = std::sync::Arc<Vec<(u32, String)>>;
+/// None when nothing was missed, as nearly always: a cache hit then touches no shared count.
+pub(crate) type Misses = Option<std::sync::Arc<[(u32, String)]>>;
 
 /// `f` with this thread's miss notes started clean; returns its value and its misses, and
 /// leaves the enclosing notes plus these.
@@ -125,11 +126,28 @@ pub(crate) fn collect_misses<R>(f: impl FnOnce() -> R) -> (R, Vec<(u32, String)>
 
 pub(crate) fn with_misses<R>(f: impl FnOnce() -> R) -> (R, Misses) {
     let (r, misses) = collect_misses(f);
-    // Queries returning clones of their notes share the empty payload.
-    static EMPTY: std::sync::OnceLock<Misses> = std::sync::OnceLock::new();
-    let misses = if misses.is_empty() { EMPTY.get_or_init(|| crate::zone_alloc::kept_with(|| std::sync::Arc::new(Vec::new()))).clone() }
-        else { std::sync::Arc::new(misses) };
-    (r, misses)
+    (r, (!misses.is_empty()).then(|| misses.into()))
+}
+
+/// Retire the answers that nothing else holds and `kept` does not name. They are freed before
+/// this returns, since they can hold those of the table retired next, but on every worker.
+fn retire_shared<T: Send + Sync>(table: &mut QueryTable<DefId, (u64, std::sync::Arc<T>)>, engine: &mut QueryEngine, kept: &dyn Fn(&T) -> bool) -> usize {
+    let retired = std::cell::RefCell::new(Vec::new());
+    let values = table.compact_between_waves(engine, &|_, v| {
+        let keep = std::sync::Arc::strong_count(&v.1) > 1 && kept(&v.1);
+        if !keep { retired.borrow_mut().push(v.1.clone()); }
+        keep
+    });
+    let mut retired = retired.into_inner();
+    let per = retired.len().div_ceil(crate::preload::jobs()).max(1024);
+    crate::pool::scope(move |scope| {
+        while retired.len() > per {
+            let part = retired.split_off(retired.len() - per);
+            scope.spawn(move || drop(part));
+        }
+        drop(retired);
+    });
+    values
 }
 
 fn hash_fp<T: Hash>(value: &T) -> Fingerprint {
@@ -197,7 +215,7 @@ impl QueryCx {
             // keys hold an interned list id: 4 B, no heap. A Vec<TyId> key (the previous layout)
             // was 20 B more inline plus an exact-size heap block (glibc chunk: len * 4 + 8 rounded
             // up to 16, at least 32), held twice: by the slot and by the shard's key index.
-            let stats = self.resolve_instance.mem_stats(&|_, v| v.0.as_ref().map_or(0, |i| i.args.capacity() * std::mem::size_of::<crate::consts::GenericArg>()));
+            let stats = self.resolve_instance.mem_stats(&|_, _| 0);
             let mut vec_keys = 0usize;
             let inline = std::mem::size_of::<(TypingEnv, DefId, Vec<TyId>)>() - std::mem::size_of::<(TypingEnv, DefId, crate::types::TyList)>();
             self.resolve_instance.for_each(&mut |k, _, _| {
@@ -296,12 +314,9 @@ impl QueryCx {
         // A shared singleton is pinned by its interner even with no
         // readers. Release body answers before their signature and names.
         let live = self.engine.incremental();
-        let mut values = self.resolved_body_bound_vars.compact_between_waves(&mut self.engine,
-            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_trivial()));
-        values += self.resolved_bound_vars.compact_between_waves(&mut self.engine,
-            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_trivial()));
-        values += self.lifetime_names.compact_between_waves(&mut self.engine,
-            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_empty()));
+        let mut values = retire_shared(&mut self.resolved_body_bound_vars, &mut self.engine, &|v| live || !v.is_trivial());
+        values += retire_shared(&mut self.resolved_bound_vars, &mut self.engine, &|v| live || !v.is_trivial());
+        values += retire_shared(&mut self.lifetime_names, &mut self.engine, &|v| live || !v.is_empty());
         values
     }
 
@@ -557,7 +572,7 @@ impl Providers<'_> {
             Ok(self.tcx.opaque_generics_uncached(self.prog, def))
         }, &|id| self.force(id))
     }
-    pub(crate) fn variances_of(&self, def: DefId) -> Result<Vec<crate::types::variance::V>, QueryError> {
+    pub(crate) fn variances_of(&self, def: DefId) -> Result<crate::types::variance::Variances, QueryError> {
         let q = &self.tcx.queries;
         q.variances.get(&q.engine, def, &mut |def| {
             q.read_def_declarations(self.prog, def)?;
@@ -620,10 +635,10 @@ impl Providers<'_> {
             q.read_trait_ref_declarations(self.tcx, self.prog, typing_env, &trait_ref)?;
             computed = true;
             let value = with_misses(|| self.tcx.codegen_select_candidate_uncached(self.prog, typing_env, trait_ref));
-            if !value.1.is_empty() { q.read_declarations()?; }
+            if value.1.is_some() { q.read_declarations()?; }
             Ok(value)
         }, &|id| self.force(id))?;
-        if !computed && !misses.is_empty() { crate::program::note_misses(&misses); }
+        if let (false, Some(misses)) = (computed, &misses) { crate::program::note_misses(misses); }
         Ok(r)
     }
 
@@ -635,10 +650,11 @@ impl Providers<'_> {
             q.read_key_declarations(self.tcx, self.prog, typing_env, args, &[def])?;
             computed = true;
             let value = with_misses(|| self.tcx.resolve_instance_raw_uncached(self.prog, typing_env, def, args));
-            if !value.1.is_empty() { q.read_declarations()?; }
+            debug_assert!(!value.0.is_ok_and(|i| i.args.is_scratch()), "relax: scratch arguments in a cached instance");
+            if value.1.is_some() { q.read_declarations()?; }
             Ok(value)
         }, &|id| self.force(id))?;
-        if !computed && !misses.is_empty() { crate::program::note_misses(&misses); }
+        if let (false, Some(misses)) = (computed, &misses) { crate::program::note_misses(misses); }
         Ok(r)
     }
 
@@ -663,10 +679,10 @@ impl Providers<'_> {
             q.read_trait_ref_declarations(self.tcx, self.prog, TypingEnv::fully_monomorphized(self.prog), &key)?;
             computed = true;
             let value = with_misses(|| self.tcx.first_method_vtable_slot_uncached(self.prog, &key));
-            if !value.1.is_empty() { q.read_declarations()?; }
+            if value.1.is_some() { q.read_declarations()?; }
             Ok(value)
         }, &|id| self.force(id))?;
-        if !computed && !misses.is_empty() { crate::program::note_misses(&misses); }
+        if let (false, Some(misses)) = (computed, &misses) { crate::program::note_misses(misses); }
         Ok(value)
     }
 
@@ -1005,10 +1021,12 @@ impl Tcx {
 
     /// An offline wave drops instance lowerings. Keep one identity body per
     /// generic definition for later substitutions in the same collection.
+    /// Desktop closures can be lowered in later waves than their enclosing
+    /// function. They all read the same typeck root.
     pub fn precompile_wave_checkpoint(&mut self, max_solver_bytes: usize) {
         let waiting = &self.queries.awaiting_lower;
         self.queries.typeck.retire_between_waves(&mut self.queries.engine, &|d, (_, body)| {
-            if waiting.get(d.0 as usize).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) { return true; }
+            if waiting.get(d.0 as usize).is_some_and(|flag| !body.closures.is_empty() || flag.load(std::sync::atomic::Ordering::Relaxed)) { return true; }
             !body.args.is_empty() || std::sync::Arc::strong_count(body) > 1
                 || !body.errors.is_empty() || !body.deferred_misses.is_empty()
         });
@@ -1561,6 +1579,21 @@ mod tests {
     }
 
     #[test]
+    fn precompile_closure_uses_its_owners_check_across_waves() {
+        let (prog, mut tcx) = program(b"#![no_std] fn outer() { let _closure = || (); }");
+        let outer = named(&prog, "outer");
+        let closure = (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d|
+            prog.def(*d).kind == crate::program::DefKind::Closure && prog.def(*d).parent == outer).unwrap();
+        tcx.queries.disable_incremental();
+        tcx.retain_precompile_checks(&prog);
+        let checked = std::sync::Arc::downgrade(&tcx.typeck(&prog, outer));
+        tcx.precompile_wave_checkpoint(usize::MAX);
+        assert!(std::sync::Arc::ptr_eq(&checked.upgrade().unwrap(), &tcx.typeck(&prog, closure)));
+        tcx.retire_settled();
+        assert!(checked.upgrade().is_none());
+    }
+
+    #[test]
     fn typeck_is_definition_owned_and_invalidated() {
         let (prog, mut tcx) = program(b"#![no_std] fn identity<T>(value: T) -> T { let _closure = || (); value }");
         let def = named(&prog, "identity");
@@ -1607,7 +1640,7 @@ mod tests {
                 4 => key.args = vec![GenericArg::Lifetime(RegionId::ERASED), GenericArg::Type(tcx.tys.bool_), GenericArg::Const(n)].into(),
                 _ => {}
             }
-            assert_eq!(tcx.const_eval_resolve(&prog, key.typing_env, key.def, &key.args).unwrap().try_to_leaf().unwrap().to_bits(1), if key.def == named(&prog, "A") { 7 } else { 9 });
+            assert_eq!(tcx.const_eval_resolve(&prog, key.typing_env, key.def, &key.args).unwrap().try_to_leaf(&tcx.tys).unwrap().to_bits(1), if key.def == named(&prog, "A") { 7 } else { 9 });
             let id = tcx.queries.const_eval.query_id(&key).unwrap();
             assert!(!ids.contains(&id));
             ids.push(id);
@@ -1618,7 +1651,7 @@ mod tests {
             assert!(deps.iter().all(|d| d.kind == 0 || d.kind == 14), "{deps:?}");
         }
         tcx.publish_collected();
-        assert_eq!(tcx.const_eval_resolve(&prog, key.typing_env, key.def, &key.args).unwrap().try_to_leaf().unwrap().to_bits(1), if key.def == named(&prog, "A") { 7 } else { 9 });
+        assert_eq!(tcx.const_eval_resolve(&prog, key.typing_env, key.def, &key.args).unwrap().try_to_leaf(&tcx.tys).unwrap().to_bits(1), if key.def == named(&prog, "A") { 7 } else { 9 });
         assert_eq!(tcx.queries.const_eval.query_id(&key), ids.last().copied());
     }
 
@@ -1878,7 +1911,8 @@ impl Tcx {
                 if parent == crate::program::NO_DEF || prog.def(parent).kind != DefKind::Trait
                     || typing_env.param_env == crate::tcx::ParamEnvId::EMPTY && args.iter().all(|&t| self.tys.is_concrete(t))
                 {
-                    return self.resolve_instance_raw_uncached(prog, typing_env, def, args);
+                    let args = self.generic_indices_of(prog, def).intern_args_with_erased_regions(&self.tys, args);
+                    return self.resolve_instance_with_normalized_args(prog, typing_env, def, args);
                 }
             }
             self.tys.mk_list(args)
@@ -1965,7 +1999,7 @@ fn opaque_generics_fp(value: &crate::next_solver::rpitit::OpaqueGenerics) -> Fin
 fn item_bounds_fp(value: &Vec<crate::next_solver::Predicate>) -> Fingerprint {
     let mut hash = KeyHasher(crate::sip::Sip128::new()); value.hash(&mut hash); Fingerprint(hash.0.finish128())
 }
-fn variances_fp(value: &Vec<crate::types::variance::V>) -> Fingerprint {
+fn variances_fp(value: &crate::types::variance::Variances) -> Fingerprint {
     let mut hash = KeyHasher(crate::sip::Sip128::new()); value.hash(&mut hash); Fingerprint(hash.0.finish128())
 }
 

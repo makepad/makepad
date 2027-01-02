@@ -1,4 +1,4 @@
-//! `passes::compact_vregs` renames the declared parameter types (`Func::param_ints`) with their
+//! `passes::compact_vregs` renames the declared parameter types (`Param::int`) with their
 //! vregs: a stale number names another parameter, and the wasm backend narrows a declared
 //! <= 32-bit parameter to i32 (a game's size-first export: a closure's u64 LiveId parameter
 //! took the declared u32 of the pointer before it and lost its high half).
@@ -13,15 +13,14 @@ fn declared_parameter_types_follow_their_renamed_vregs() {
     let vm = f.vreg(Cls::I);
     let _gone2 = f.vreg(Cls::I);
     let key = f.vreg(Cls::I);
-    f.params = vec![env, vm, key];
-    f.param_ints = vec![(env, 4, false), (vm, 4, false), (key, 8, false)];
+    f.set_params([env, vm, key]);
+    for (v, bytes) in [(env, 4), (vm, 4), (key, 8)] { f.set_param_int(v, bytes, false); }
     f.block();
     let d = f.vreg(Cls::I);
-    f.blocks[0].insts.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, d, vm, key));
-    f.blocks[0].pos.push(0);
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, d, vm, key), 0);
+    f.blocks[0].term = Term::Ret0;
     passes::compact_vregs(&mut f);
-    assert_eq!(f.params, vec![VReg(0), VReg(1), VReg(2)]);
-    let declared: Vec<(VReg, u8)> = f.param_ints.iter().map(|(v, n, _)| (*v, *n)).collect();
+    assert_eq!(f.param_vregs().collect::<Vec<_>>(), [VReg(0), VReg(1), VReg(2)]);
+    let declared: Vec<(VReg, u8)> = f.params.iter().map(|p| (p.vreg, p.int().unwrap().0)).collect();
     assert_eq!(declared, vec![(VReg(0), 4), (VReg(1), 4), (VReg(2), 8)]);
 }

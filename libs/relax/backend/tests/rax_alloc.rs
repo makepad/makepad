@@ -6,7 +6,6 @@
 //! rax must change the code.
 #![cfg(all(target_arch = "x86_64", unix))]
 use relax_backend::{exec::Code, rir::*};
-use std::sync::Arc;
 
 fn options(off: &[&str]) -> relax_session::Options {
     let mut o = relax_session::Options::default();
@@ -23,15 +22,14 @@ fn compile(o: &relax_session::Options, f: &Func, thorough: bool) -> Vec<u8> {
 const W: IntTy = IntTy { bits: 64, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn build(k_n: usize) -> Func {
     let mut f = Func::new("rax_alloc".into(), 0);
     let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, seed];
-    f.rets = vec![Cls::I];
+    f.set_params([n, seed]);
+    f.set_rets([Cls::I]);
     // b0 entry, b1 header, b2 body (ends in the switch), b3..b6 cases, b7 default, b8 latch, b9 exit
     let bl: Vec<u32> = (0..10).map(|_| f.block()).collect();
     let slot = f.slot(64, 8);
@@ -66,7 +64,7 @@ fn build(k_n: usize) -> Func {
     let sel = f.vreg(Cls::I);
     push(&mut f, bl[2], Inst::IBinI(IOp::And, W, sel, i, 7));
     let targets = vec![bl[3], bl[4], bl[5], bl[6], bl[3], bl[4], bl[5]];
-    f.blocks[bl[2] as usize].term = Term::Switch(sel, Arc::new(SwitchTable::new(0, targets, bl[7])));
+    f.blocks[bl[2] as usize].term = Term::Switch(sel, f.ops.new_switch(SwitchTable::new(0, targets, bl[7])));
     for (case, b) in [bl[3], bl[4], bl[5], bl[6], bl[7]].into_iter().enumerate() {
         let j = (case * 3) % k_n;
         push(&mut f, b, Inst::IBinI(IOp::Add, W, acc[j], acc[j], case as i64 * 17 + 1));
@@ -81,7 +79,7 @@ fn build(k_n: usize) -> Func {
         push(&mut f, bl[9], Inst::IBinI(IOp::Rotl, W, t, r, 7));
         push(&mut f, bl[9], Inst::IBin(IOp::Xor, W, r, t, acc[k]));
     }
-    f.blocks[bl[9] as usize].term = Term::Ret(vec![r]);
+    f.blocks[bl[9] as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }

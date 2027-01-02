@@ -23,8 +23,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 const VALS: [u64; 8] = [0, 1, u64::MAX, 0x8000_0000_0000_0001, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0xffff_ffff, 0xdead_beef_0000_00ff];
@@ -56,8 +55,8 @@ fn crc_matches_the_folder(ops: [IOp; 4]) {
     let u64t = IntTy { bits: 64, signed: false };
     let mut f = Func::new("crc32".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     f.block();
     let v: Vec<VReg> = (0..9).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, Inst::IBin(ops[0], u64t, v[0], a, b));
@@ -69,7 +68,7 @@ fn crc_matches_the_folder(ops: [IOp; 4]) {
     push(&mut f, Inst::IBin(IOp::Xor, u64t, v[5], v[0], v[2]));
     push(&mut f, Inst::IBin(IOp::Xor, u64t, v[6], v[5], v[8]));
     push(&mut f, Inst::IBin(IOp::Xor, u64t, v[7], v[6], v[4]));
-    f.blocks[0].term = Term::Ret(vec![v[7]]);
+    f.blocks[0].term = Term::Ret1(v[7]);
     f.verify().unwrap();
     let code = Code::new(&compile(&f)).unwrap();
     let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
@@ -114,7 +113,7 @@ type Entry = extern "C" fn(*const u64, *const u64, *mut u64);
 fn clmul_fn(k: u8, alias: bool) -> Func {
     let mut f = Func::new("clmul".into(), 0);
     let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd];
+    f.set_params([pa, pb, pd]);
     f.block();
     let (va, vb) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
     let d = if alias { va } else { f.vreg(Cls::V128) };
@@ -122,7 +121,7 @@ fn clmul_fn(k: u8, alias: bool) -> Func {
     push(&mut f, Inst::VLoad(vb, pb, 0));
     push(&mut f, Inst::VX(VX::Clmul(k), d, va, vb));
     push(&mut f, Inst::VStore(pd, 0, d));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }

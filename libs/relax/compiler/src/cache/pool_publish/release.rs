@@ -17,7 +17,7 @@ use relax_pool_wire::{FrameLocator, LoweringMode, MappedBytes};
 
 pub(super) enum Prior {
     Tables(MappedAppPage),
-    Image(Box<MappedImage>, FxHashSet<Digest32>, BakedRefs),
+    Image(Box<MappedImage>, FxHashSet<Digest32>, BakedRefs, FxHashMap<Digest32, Vec<Digest32>>),
 }
 
 impl Prior {
@@ -37,7 +37,7 @@ impl Prior {
         let baked = &candidate.checked.baked;
         if !baked.is_empty() {
             let mut found = 0;
-            let bytes = image.data_map.range(0..image.data_map.stored_len(), &WireSha)?;
+            let bytes = image.columns()?.data_map.range(0..image.columns()?.data_map.stored_len(), &WireSha)?;
             for row in relax_pool_wire::fast::FastRows::<image::FastDataMap>::decode(bytes)?.iter() {
                 let mut row = row?;
                 if let Some(old) = baked.get(&row.data_id) {
@@ -57,7 +57,7 @@ impl Prior {
             if desc.storage().is_some_and(|id| baked.contains_key(&id)) {
                 if matches!(desc, PoolSymDesc::ThreadLocal(_)) {
                     // A template has exactly one definition and one order.
-                    let old = image.descriptors.descriptor(&id.namespace, &WireSha)?
+                    let old = image.columns()?.descriptors.descriptor(&id.namespace, &WireSha)?
                         .filter(|t| t.tag == FastTag::Tls).ok_or(invalid("duplicate TLS storage"))?;
                     if image.payload(old)? != id.payload { return Err(PoolOpError::SourceMoved); }
                     continue;
@@ -67,7 +67,7 @@ impl Prior {
                     if image.boot.statics.contains(&s)) { return Err(PoolOpError::SourceMoved); }
             }
         }
-        Ok(Self::Image(image, symbols, baked.clone()))
+        Ok(Self::Image(image, symbols, baked.clone(), candidate.checked.makers.clone()))
     }
 }
 
@@ -85,7 +85,7 @@ pub(super) fn election(image: &MappedImage, catalog: &pool_index::CatalogModel, 
     let launch = image.launch()?;
     let env = crate::cache::pool_runtime::AppFactEnv::new(seal, abi).map_err(|_| invalid("image inputs"))?;
     if &launch.head.seal != seal || launch.head.sealed_inputs != env.environment { return Err(PoolOpError::SourceMoved); }
-    let dict = image.dict.range(0..image.dict.stored_len(), &WireSha)?;
+    let dict = image.columns()?.dict.range(0..image.columns()?.dict.stored_len(), &WireSha)?;
     let global = SymArena::desktop_global(dict).map_err(|_| invalid("image dictionary header"))?;
     let arena = SymArena::decode_with_workers(dict, crate::cache::image_workers()).map_err(|_| invalid("image dictionary"))?;
     let mut model = IndexModel::default();
@@ -93,7 +93,7 @@ pub(super) fn election(image: &MappedImage, catalog: &pool_index::CatalogModel, 
         if catalog.packs.get(&p.entry.pack_id) != Some(&p.entry) { return Err(invalid("image catalog packs").into()); }
         if p.entry.pack_flags != PackEntry::STARTUP { model.packs.insert(p.entry.pack_id, p.entry); }
     }
-    let slots = image.head.total_syms();
+    let slots = image.total_syms();
     let mut bindings = Vec::with_capacity(slots as usize);
     let mut extra = Vec::new();
     let mut scratch = Vec::new();
@@ -130,7 +130,7 @@ pub(super) fn election(image: &MappedImage, catalog: &pool_index::CatalogModel, 
         bindings.push(BindingModel::new(bytes, row.family, mode, selected)?);
         extra.push(metadata(dictionary::NAME, row.sym, image.name(&row)?.as_bytes())?);
     }
-    let lookup = DescLookup::decode(image.descriptors.range(0..image.descriptors.stored_len(), &WireSha)?)?;
+    let lookup = DescLookup::decode(image.columns()?.descriptors.range(0..image.columns()?.descriptors.stored_len(), &WireSha)?)?;
     for i in 0..lookup.len() {
         check_cancel(cancel)?;
         let (key, target) = lookup.row(i)?;
@@ -163,7 +163,7 @@ pub(super) fn election(image: &MappedImage, catalog: &pool_index::CatalogModel, 
     let hot: FxHashSet<_> = recipe.startup_slots().collect();
     recipe.cold = (0..slots).map(u64::from).filter(|n| !hot.contains(n)).collect();
     model.apps.insert(seal.key, AppModel { recipe, bindings });
-    Ok((model, CheckedSymbols { arena, global, ..Default::default() }))
+    Ok((model, CheckedSymbols { arena: arena.into(), global, ..Default::default() }))
 }
 
 /// A sparse release write can carry forward the ordinary function records
@@ -174,6 +174,8 @@ pub(super) struct Base<'a> {
     pub map: &'a dyn Fn(FileId16) -> Result<Arc<dyn MappedBytes>, PoolError>,
     pub symbols: FxHashSet<Digest32>,
     pub baked: BakedRefs,
+    /// New makers of its vtables, by table.
+    pub makers: FxHashMap<Digest32, Vec<Digest32>>,
 }
 
 impl Base<'_> {
@@ -195,7 +197,7 @@ impl Base<'_> {
         }
         if missing.is_empty() { return Ok(Vec::new()); }
         staging_room(bytes)?;
-        let room = crate::jit::o3_baseline::available_ram().unwrap_or(0);
+        let room = crate::jit::available_ram().unwrap_or(0);
         let mut room = to_usize(room, "startup memory")?;
         missing.sort_unstable_by_key(|f| (f.locator.pack_id, f.locator.frame_id, f.locator.raw_offset));
         let mut out = Vec::with_capacity(missing.len());

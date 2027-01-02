@@ -18,9 +18,9 @@ use std::sync::{Arc, Weak};
 struct PoolIndex {
     // Structural edges require no local definition numbers. Keep the
     // installation address so a rollback can reuse its original proof.
-    struct_by_sym: HashMap<Digest32, Vec<u32>>,
-    struct_by_key: HashMap<Digest32, Vec<(ReadKind, u32)>>,
-    by_owner: HashMap<Digest32, Vec<u32>>,
+    struct_by_sym: Sharded<u32>,
+    struct_by_key: Sharded<(ReadKind, u32)>,
+    by_owner: Sharded<u32>,
     blind_installed: HashSet<(u32, u64)>,
     pending: HashSet<(u32, u64)>,
     source: Option<relax_pool_wire::SourceFence>,
@@ -34,6 +34,11 @@ struct PoolIndex {
     interfaces: HashMap<u32, Vec<u32>>,
     type_consts: HashSet<DefId>,
     vtables: HashMap<u64, (TyId, TyId)>,
+    effects: Option<Arc<EffectsSession>>,
+    /// Per slot: the pool body `index_body` last took in, and the (code, version) `pool_linked`
+    /// last found to have its row or to need none.
+    indexed: Vec<u64>,
+    linked: Vec<(u64, u32)>,
 }
 
 /// The code tables, unlike the front, stay with the running unit across attach.
@@ -55,6 +60,15 @@ fn update_pool<R>(u: &Unit, write: impl FnOnce(&mut PoolIndex) -> R) -> R {
         units.len() - 1
     });
     write(&mut units[at].1)
+}
+
+/// What the running unit's last installed patch knew of its bodies' effects.
+pub(super) fn effects_session(u: &Unit) -> Option<Arc<EffectsSession>> {
+    pool_index(u, |p| p.effects.clone()).flatten()
+}
+
+pub(super) fn keep_effects_session(u: &Unit, session: Option<EffectsSession>) {
+    update_pool(u, |p| p.effects = session.map(Arc::new));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,7 +145,9 @@ impl Unit {
 impl PoolReload<'_> {
     fn input(&mut self, key: Digest32, value: PoolInput) {
         let old = self.inputs.entry(key).or_insert(value);
-        if *old != value { *old = PoolInput::Conflict; }
+        // A proof asks the image's constants for their layout and for their value.
+        let both = [PoolInput::Storage, PoolInput::IndexedProof];
+        if *old != value { *old = if both.contains(old) && both.contains(&value) { PoolInput::Storage } else { PoolInput::Conflict }; }
     }
 
     /// A keyed fact or the owner of an inline-only input with no local slot.
@@ -204,18 +220,13 @@ impl PoolReload<'_> {
         let mut edges = Vec::new();
         let mut keys = Vec::new();
         let mut tables = Vec::new();
-        let mut guards = Vec::new();
         let mut refs = jit::RefList::default();
-        // restore_pool_bodies already published the relocation, copy, guard
+        // restore_pool_bodies already published the relocation, copy
         // and summary rows. Only supplement the missing reverse edges.
         if let Some(hit) = joined {
             let links = &hit.object.links;
             edges.extend(links.taken.iter().map(|&s| (AddressTaken, s)));
             edges.extend(links.kept.iter().map(|&s| (KeptCall, s)));
-            for sym in &links.guards {
-                let target = u.syms.tier_slot(sym.id).ok_or("missing pool guard slot")?;
-                edges.push((GuardProducer, target));
-            }
         }
         for r in cert.reads() {
             let k = r.kind;
@@ -224,7 +235,7 @@ impl PoolReload<'_> {
                 own = true;
                 continue;
             }
-            if k == InlineCopy && r.context != pool_cert::inline_context(false) && r.context != pool_cert::inline_context(true)
+            if k == InlineCopy && r.context != pool_cert::inline_context()
                 && !(joined.is_some() && r.context == pool_cert::retained_context()) {
                 return Err("missing inline copy context");
             }
@@ -274,6 +285,8 @@ impl PoolReload<'_> {
                                 || matches!(input, PoolInput::TypeConst(_)) && !constant { return Err("invalid definition binding"); }
                         }
                         PoolInput::Storage if k == Layout && joined.is_some() => {}
+                        // An edit of the const finds this reader in the index.
+                        PoolInput::IndexedProof | PoolInput::Storage if k == ConstReader && joined.is_some() => continue,
                         PoolInput::File(f) if (f as usize) < u.prog.files.len() && matches!(k, Source | CoarseFile) => {}
                         PoolInput::Interface(c) if (c as usize) < u.prog.crates.len() && matches!(k, CoarseInterface | NameLookup | TraitImpl | Specialization | Projection | Allocator | Layout) => {}
                         PoolInput::Vtable(a, src, dy) if k == VtableMaker && u.syms.is_vtable(a)
@@ -298,13 +311,6 @@ impl PoolReload<'_> {
             match k {
                 CoarseFile | CoarseInterface | VtableMaker => return Err("missing pool data binding"),
                 AddressTaken | KeptCall | GuardedTarget => refs.slot(target, k == AddressTaken),
-                PatchOffset => {
-                    // One read per tier symbol. The signed addend belongs to
-                    // this install, never to the address space of its writer.
-                    let off = [jit::PATCH_FLAG_OFF, jit::COPY_VER_OFF].into_iter()
-                        .find(|&off| r.fact == pool_cert::offsets_fact(&[off])).ok_or("invalid pool guard offset")?;
-                    guards.push((target, off));
-                }
                 ConstValue | ConstReader | FoldedLoad | AssocConst => {
                     if let Some((d, _)) = slot_instance(u, target) {
                         if matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst) {
@@ -344,6 +350,8 @@ impl PoolReload<'_> {
         // Joined image bodies may not have any until this point.
         {
             let mut code = u.code.write().unwrap_or_else(|e| e.into_inner());
+            // (a slab's body no real-time code reached has no reference record, and gets no partial one)
+            let unread = joined.is_some_and(|hit| hit.object.slab_only) && code.refs_at(at).is_none();
             let mut supplement = joined.is_none_or(|hit| inline.len() != hit.object.links.inlined.len());
             if let Some(old) = code.refs_at(at) {
                 supplement |= refs.slots.iter().any(|s| old.slots().binary_search(s).is_err())
@@ -355,18 +363,9 @@ impl PoolReload<'_> {
                 refs.statics.extend_from_slice(old.statics());
                 refs.notes.extend_from_slice(old.notes());
             }
-            if supplement { code.attach_snapshot_deps(at, refs, Some(&inline)); }
+            if supplement && unread { code.note_inlined(at, &inline); }
+            else if supplement { code.attach_snapshot_deps(at, refs, Some(&inline)); }
         }
-        let mut symbols: Vec<_> = guards.into_iter().map(|(target, off)| {
-            let mut sym = jit::loop_counter_sym(u, target);
-            sym.off += off;
-            sym
-        }).collect();
-        if let Some(hit) = joined {
-            let old = &hit.object.links.guards;
-            if symbols.iter().all(|s| old.contains(s)) { symbols.clear(); } else { symbols.extend_from_slice(old); }
-        }
-        if !symbols.is_empty() { jit::note_guard_reads(u, symbols.into_iter()); }
         for &s in &inline {
             if s != slot && joined.is_none_or(|hit| !hit.object.links.inlined.contains(&s)) { jit::note_inlined_copy(u, s, slot); }
         }
@@ -381,8 +380,7 @@ impl PoolReload<'_> {
         for &input in &keys {
             if let PoolInput::Definition(d) | PoolInput::TypeConst(d) = input {
                 if matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst) {
-                    let v = readers.entry(d).or_default();
-                    if !v.contains(&slot) { v.push(slot); }
+                    readers.note(d, slot);
                 }
             }
         }
@@ -466,83 +464,168 @@ fn impl_query(kind: ReadKind) -> bool {
         | ReadKind::NameLookup | ReadKind::CoarseInterface)
 }
 
-impl PoolIndex {
-    fn index_body(&mut self, u: &Unit, b: &Bridge, slot: u32, hit: &Installed) {
-        let object = &hit.object;
-        let install = (slot, hit.code);
-        if self.installed.contains_key(&install) { return; }
-        let Some(entry) = object.entry() else {
-            self.blind_installed.insert(install);
-            return;
-        };
-        self.installed.insert(install, entry.selection());
-        let cert = &object.proof;
-        let Some((a, owner)) = b.ready_arena().and_then(|a| Some((a, a.lookup(&b.symbol(slot)?)?))) else {
-            self.blind_installed.insert(install);
-            return;
-        };
-        if entry.cert_digest.is_zero() || cert.coverage() != Coverage::Exact
-            || cert.digest() != entry.cert_digest || cert.summary_digest() != entry.dep_summary_digest
-            || !cert.reads().iter().any(|r| r.kind == ReadKind::OwnLowering && r.subject == Subject::SelfRef
-                && matches!(r.fact, Fact::Digest(d) if !d.is_zero())) {
-            self.blind_installed.insert(install);
-            return;
-        }
-        self.pending.insert(install);
-        if let Some(key) = owner_key(a, owner) {
-            self.by_owner.entry(key).or_default().push(slot);
-        }
-        for &alias in u.aliased_by.get(&slot).into_iter().flatten() {
-            if let Some(key) = b.symbol(alias).and_then(|s| a.lookup(&s)).and_then(|r| owner_key(a, r)) {
-                self.by_owner.entry(key).or_default().push(alias);
+/// Rows by digest in a fixed number of maps, each filled by one worker.
+struct Sharded<V>([HashMap<Digest32, Vec<V>>; SHARDS]);
+const SHARDS: usize = 16;
+
+impl<V> Default for Sharded<V> {
+    fn default() -> Self { Sharded(std::array::from_fn(|_| HashMap::default())) }
+}
+
+impl<V> Sharded<V> {
+    fn shard(key: &Digest32) -> usize { key.0[0] as usize % SHARDS }
+    fn get(&self, key: &Digest32) -> Option<&Vec<V>> { self.0[Self::shard(key)].get(key) }
+    fn iter(&self) -> impl Iterator<Item = (&Digest32, &Vec<V>)> { self.0.iter().flatten() }
+}
+
+/// Rows on their way into a [`Sharded`], in the order their bodies were read.
+struct Rows<V>([Vec<(Digest32, V)>; SHARDS]);
+
+impl<V> Default for Rows<V> {
+    fn default() -> Self { Rows(std::array::from_fn(|_| Vec::new())) }
+}
+
+impl<V> Rows<V> {
+    fn push(&mut self, key: Digest32, v: V) { self.0[Sharded::<V>::shard(&key)].push((key, v)); }
+}
+
+#[derive(Clone, Copy)]
+struct Callee { at: SymRef, slot: Option<u32>, owner: Option<Digest32> }
+
+/// What a run of bodies adds to the index, read apart from the index and from every other run.
+#[derive(Default)]
+struct Edges {
+    bodies: Vec<BodyRow>,
+    by_sym: Rows<u32>,
+    by_key: Rows<(ReadKind, u32)>,
+    by_owner: Rows<u32>,
+    /// What the run's bodies read, each looked up once.
+    callees: HashMap<Digest32, Option<Callee>>,
+}
+
+struct BodyRow { install: (u32, u64), selection: Option<Selection>, proven: bool, blind: bool }
+
+impl Edges {
+    fn of(u: &Unit, b: &Bridge, run: &[(u32, &Installed)]) -> Edges {
+        let mut edges = Edges::default();
+        for &(slot, hit) in run { edges.body(u, b, slot, hit); }
+        edges.callees = HashMap::default();
+        edges
+    }
+
+    /// The first look at a callee files its slot under its owner.
+    fn callee(&mut self, a: &SymArena, b: &Bridge, sym: Digest32) -> Option<Callee> {
+        if let Some(&known) = self.callees.get(&sym) { return known; }
+        let callee = a.lookup(&sym).map(|at| Callee { at, slot: b.slot(sym), owner: owner_key(a, at) });
+        if let Some(Callee { slot: Some(id), owner: Some(key), .. }) = callee { self.by_owner.push(key, id); }
+        self.callees.insert(sym, callee);
+        callee
+    }
+
+    fn body(&mut self, u: &Unit, b: &Bridge, slot: u32, hit: &Installed) {
+        let mut row = BodyRow { install: (slot, hit.code), selection: hit.object.entry().map(|e| e.selection()), proven: false, blind: true };
+        let owner = b.ready_arena().and_then(|a| Some((a, a.lookup(&b.symbol(slot)?)?)));
+        if let (Some(_), Some((a, owner))) = (row.selection, owner) {
+            if let Some(cert) = PoolIndex::body_cert(hit) {
+                row.proven = true;
+                row.blind = self.reads(u, b, a, owner, slot, hit, &cert).is_none();
             }
         }
+        self.bodies.push(row);
+    }
+
+    /// None: a read the index cannot take.
+    #[allow(clippy::too_many_arguments)]
+    fn reads(&mut self, u: &Unit, b: &Bridge, a: &SymArena, owner: SymRef, slot: u32, hit: &Installed, cert: &Cert) -> Option<()> {
+        if let Some(key) = owner_key(a, owner) { self.by_owner.push(key, slot); }
+        for &alias in u.aliased_by.get(&slot).into_iter().flatten() {
+            if let Some(key) = b.symbol(alias).and_then(|s| a.lookup(&s)).and_then(|r| owner_key(a, r)) {
+                self.by_owner.push(key, alias);
+            }
+        }
+        let mut read = HashSet::default();
         for r in cert.reads() {
             match r.subject {
                 Subject::Code(sym) | Subject::InlineOnly(sym) => {
-                    let readers = self.struct_by_sym.entry(sym).or_default();
                     // A contextual read and a retained copy are one edit edge.
-                    if readers.last() == Some(&slot) && r.proof_input().is_some() { continue; }
-                    let Some(callee) = a.lookup(&sym) else {
-                        self.blind_installed.insert(install);
-                        return;
-                    };
-                    readers.push(slot);
-                    if let Some(id) = b.slot(sym) {
-                        if let Some(key) = owner_key(a, callee) {
-                            self.struct_by_key.entry(key).or_default().push((r.kind, slot));
-                            self.by_owner.entry(key).or_default().push(id);
-                        }
+                    if read.contains(&sym) && r.proof_input().is_some() { continue; }
+                    let callee = self.callee(a, b, sym)?;
+                    read.insert(sym);
+                    self.by_sym.push(sym, slot);
+                    if callee.slot.is_some() {
+                        if let Some(key) = callee.owner { self.by_key.push(key, (r.kind, slot)); }
                     } else {
-                        let Some(keys) = r.proof_input().and_then(|_| crate::cache::pool_bind::proof_keys(a, callee)) else {
-                            self.blind_installed.insert(install);
-                            return;
-                        };
-                        for key in keys { self.struct_by_key.entry(key).or_default().push((r.kind, slot)); }
+                        r.proof_input()?;
+                        for key in crate::cache::pool_bind::proof_keys(a, callee.at)? { self.by_key.push(key, (r.kind, slot)); }
                     }
                 }
-                Subject::Key(key) | Subject::Symbolic(key) => self.struct_by_key.entry(key).or_default().push((r.kind, slot)),
-                Subject::SelfRef if impl_query(r.kind) => {
-                    self.struct_by_key.entry(a.sym(owner)).or_default().push((r.kind, slot));
-                }
+                Subject::Key(key) | Subject::Symbolic(key) => self.by_key.push(key, (r.kind, slot)),
+                Subject::SelfRef if impl_query(r.kind) => self.by_key.push(a.sym(owner), (r.kind, slot)),
                 Subject::SelfRef => {}
             }
         }
-        let links = &object.links;
+        let links = &hit.object.links;
         for &hash in &links.summary_files {
-            let key = pool_cert::key_of(b"relax-summary-file-v1", &[&hash.to_le_bytes()]);
-            self.struct_by_key.entry(key).or_default().push((ReadKind::CoarseFile, slot));
+            self.by_key.push(pool_cert::key_of(b"relax-summary-file-v1", &[&hash.to_le_bytes()]), (ReadKind::CoarseFile, slot));
         }
-        let guards = links.guards.iter().filter_map(|s| u.syms.tier_slot(s.id));
         for s in links.inlined.iter().chain(&links.kept).chain(&links.nounwind).chain(&links.nocapture)
-            .chain(&links.taken).chain(&links.body_calls).copied().chain(guards) {
+            .chain(&links.taken).chain(&links.body_calls).copied() {
             if let Some(sym) = b.symbol(s) {
-                self.struct_by_sym.entry(sym).or_default().push(slot);
-                if let Some(key) = a.lookup(&sym).and_then(|r| owner_key(a, r)) {
-                    self.by_owner.entry(key).or_default().push(s);
+                self.by_sym.push(sym, slot);
+                if let Some(Callee { slot: named, owner: Some(key), .. }) = self.callee(a, b, sym) {
+                    if named != Some(s) { self.by_owner.push(key, s); }
                 }
             }
         }
+        Some(())
+    }
+}
+
+impl PoolIndex {
+    /// The body's certificate for the index, read apart from everything but the body itself.
+    /// None: it does not prove what the body was built from.
+    fn body_cert(hit: &Installed) -> Option<Cert> {
+        let entry = hit.object.entry()?;
+        let cert = hit.object.proof.detached();
+        let sound = !entry.cert_digest.is_zero() && cert.coverage() == Coverage::Exact
+            && cert.digest() == entry.cert_digest && cert.summary_digest() == entry.dep_summary_digest
+            && cert.reads().iter().any(|r| r.kind == ReadKind::OwnLowering && r.subject == Subject::SelfRef
+                && matches!(r.fact, Fact::Digest(d) if !d.is_zero()));
+        sound.then_some(cert)
+    }
+
+    /// Takes in what `runs` read. Each map gets its rows in the runs' order from one worker, so
+    /// neither the number of workers nor their pace shows in the index.
+    fn take(&mut self, runs: &[Edges]) {
+        let bodies: usize = runs.iter().map(|r| r.bodies.len()).sum();
+        self.installed.reserve(bodies);
+        self.pending.reserve(bodies);
+        for row in runs.iter().flat_map(|r| &r.bodies) {
+            if let Some(selection) = row.selection { self.installed.insert(row.install, selection); }
+            if row.proven { self.pending.insert(row.install); }
+            if row.blind { self.blind_installed.insert(row.install); }
+        }
+        let fill = |k: usize, syms: &mut HashMap<_, Vec<_>>, keys: &mut HashMap<_, Vec<_>>, owners: &mut HashMap<_, Vec<_>>| {
+            let _keep = crate::zone_alloc::kept();
+            for r in runs {
+                for &(key, v) in &r.by_sym.0[k] { syms.entry(key).or_default().push(v); }
+                for &(key, v) in &r.by_key.0[k] { keys.entry(key).or_default().push(v); }
+            }
+            // Every run that reads a callee files it.
+            let mut filed: Vec<_> = runs.iter().flat_map(|r| &r.by_owner.0[k]).copied().collect();
+            filed.sort_unstable();
+            filed.dedup();
+            for (key, v) in filed { owners.entry(key).or_default().push(v); }
+        };
+        let shards = self.struct_by_sym.0.iter_mut().zip(&mut self.struct_by_key.0).zip(&mut self.by_owner.0).enumerate();
+        if runs.len() < 2 || crate::preload::jobs() < 2 {
+            for (k, ((syms, keys), owners)) in shards { fill(k, syms, keys, owners); }
+            return;
+        }
+        let fill = &fill;
+        crate::pool::scope(|scope| {
+            for (k, ((syms, keys), owners)) in shards { scope.spawn(move || fill(k, syms, keys, owners)); }
+        });
     }
 }
 
@@ -551,21 +634,38 @@ impl PoolIndex {
 /// again on subsequent edits. Only new cells contribute edges.
 pub(super) fn pool_linked(u: &mut Unit) -> Result<usize, &'static str> {
     if let Some(b) = u.hydrate.pool_bridge() {
-        update_pool(u, |p| {
+        let _decoded = b.decoded();
+        let new: Vec<_> = update_pool(u, |p| {
+            p.indexed.resize(u.fns.len(), u64::MAX);
+            let mut new = Vec::new();
             for (slot, hit) in b.bodies() {
-                p.index_body(u, b, slot, hit);
+                let seen = p.indexed.get_mut(slot as usize).is_some_and(|at| std::mem::replace(at, hit.code) == hit.code);
+                if !seen && !p.installed.contains_key(&(slot, hit.code)) { new.push((slot, hit)); }
             }
+            new
         });
+        // The first edit finds every body new: the workers read them, a part at a time (the rows
+        // of all of them at once would be as large as the index).
+        for part in new.chunks(16384) {
+            let runs: Vec<_> = part.chunks(256).collect();
+            let edges = crate::lint::par_each(&runs, |run| crate::zone_alloc::kept_with(|| Edges::of(u, b, run)));
+            update_pool(u, |p| p.take(&edges));
+        }
+        trace_count("pool_indexed", new.len());
     }
     if u.cache.is_none() || u.hydrate.pool_bridge().is_some() {
-        let linked: Vec<_> = {
-            let code = u.code.read().unwrap_or_else(|e| e.into_inner());
-            u.fns.iter().enumerate().filter(|(_, f)| f.is_compiled() && f.alias_of().is_none() && matches!(code.kind_of(f.code).origin,
-                jit::origin::CACHE | jit::origin::IMAGE)).map(|(i, f)| (i as u32, f.code)).collect()
-        };
-        if !linked.is_empty() && !pool_index(u, |p| linked.iter().all(|k| p.installed.contains_key(k))).unwrap_or(false) {
-            return Err(MISSING);
-        }
+        let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+        let known = update_pool(u, |p| {
+            p.linked.resize(u.fns.len(), (0, 0));
+            u.fns.iter().zip(&mut p.linked).enumerate().all(|(i, (f, seen))| {
+                if !f.is_compiled() || *seen == (f.code, f.version) || f.alias_of().is_some() { return true; }
+                let known = !matches!(code.kind_of(f.code).origin, jit::origin::CACHE | jit::origin::IMAGE) || p.installed.contains_key(&(i as u32, f.code));
+                if known { *seen = (f.code, f.version); }
+                known
+            })
+        });
+        drop(code);
+        if !known { return Err(MISSING); }
     }
     pool_index(u, |p| {
         if !p.incomplete.is_empty() || !p.blind_installed.is_empty() {
@@ -636,7 +736,9 @@ fn pool_input(u: &Unit, b: &Bridge, hit: &Installed, kind: ReadKind, key: Digest
         if let Some(&d) = statics.get(&image.address) { return Some(PoolInput::Definition(d)); }
         if kind == Layout { return reachable(key).then_some(PoolInput::Storage); }
     }
-    let def = if let Some(&d) = lookups.touched.get(&key) { d } else {
+    let def = if let Some(&d) = lookups.touched.get(&key) { d } else if kind == ConstReader {
+        return Some(PoolInput::IndexedProof);
+    } else {
         let mut matching = (0..u.prog.defs.len() as u32).map(DefId)
             .filter(|&d| !matches!(u.prog.def(d).kind, DefKind::Prim(_)) && pool_definition_key(u, d, anchors) == Some(key));
         let def = matching.next()?;
@@ -681,32 +783,57 @@ fn bind_pool_body(u: &mut Unit, b: &Bridge, slot: u32, hit: &Installed, anchors:
     reload.bind_validated(&entry, cert, a, owner, |r| b.slot(a.sym(r))).map_err(|_| MISSING)
 }
 
+/// Binds the installed pool body of `slot` as the first edit that reaches it does.
+#[cfg(all(test, unix))]
+pub(crate) fn bind_installed(u: &mut Unit, slot: u32) -> Result<(), &'static str> {
+    let gate = u.hydrate.clone();
+    let b = gate.pool_bridge().ok_or(MISSING)?;
+    let hit = b.installed(slot).ok_or(MISSING)?;
+    bind_pool_body(u, b, slot, hit, &crate::dirs::Anchors::current(&crate::std_dir()), &PoolLookups::default())
+}
+
 pub(super) enum PoolBindings {
     Bound(Vec<u32>),
     NeedSlots(Vec<u32>),
 }
 
-/// The longest an edit is held up to name installed code: each name needs the sources its code
+/// The longest an edit of a running program is held up to name installed code: each name needs the sources its code
 /// sees looked through, which takes longer the larger the program (a fraction of a millisecond to
 /// more than a hundred).
 pub(super) const NAMING: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// What naming took per slot when last measured, in nanoseconds (0: not yet), and the first slots
-/// asked for with it unknown: when, and how many.
+/// What naming took per slot when last measured, in nanoseconds (0: not yet), and the batch being
+/// measured: when it was asked for, and how many.
 static NAMING_EACH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NAMING_FIRST: std::sync::Mutex<Option<(std::time::Instant, usize)>> = std::sync::Mutex::new(None);
+static NAMING_BATCH: std::sync::Mutex<Option<(std::time::Instant, usize)>> = std::sync::Mutex::new(None);
+/// Whether the edit under way has named a batch to measure.
+static NAMING_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An edit's transaction begins: it may measure once what naming takes.
+pub(super) fn naming_starts() {
+    NAMING_TRIED.store(false, std::sync::atomic::Ordering::Relaxed);
+    *NAMING_BATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// The slots to name now of `missing`: all of them, or a first few whose naming tells what the rest
-/// will take. None: longer than NAMING.
-fn name_in_time(missing: &[u32]) -> Option<&[u32]> {
+/// will take. None: longer than NAMING, which a unit that is not running yet (`apply_staged`) may take.
+///
+/// The names stay after a refusal, and the sources read for them serve the next ones. So where a few
+/// batches are left, each edit names one and measures again: a rate that holds the reading of the
+/// first sources would refuse every later edit of that fn too.
+fn name_in_time<'a>(u: &Unit, missing: &'a [u32]) -> Option<&'a [u32]> {
+    const FEW: usize = 4 * Unit::POOL_BIND_BATCH;
+    if u.unentered { return Some(missing); }
     let each = NAMING_EACH.load(std::sync::atomic::Ordering::Relaxed);
     // (a millisecond each, or more, where it is not yet known)
     if missing.len() as u128 > NAMING.as_millis() && each == 0 { return None; }
-    if each == 0 && missing.len() > Unit::POOL_BIND_BATCH {
-        *NAMING_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), Unit::POOL_BIND_BATCH));
-        return Some(&missing[..Unit::POOL_BIND_BATCH]);
-    }
-    (u128::from(each) * missing.len() as u128 <= NAMING.as_nanos()).then_some(missing)
+    let batch = missing.len() > Unit::POOL_BIND_BATCH;
+    if !batch && each == 0 || each != 0 && u128::from(each) * missing.len() as u128 <= NAMING.as_nanos() { return Some(missing); }
+    if each != 0 && (missing.len() > FEW || NAMING_TRIED.swap(true, std::sync::atomic::Ordering::Relaxed)) { return None; }
+    NAMING_TRIED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let few = &missing[..missing.len().min(Unit::POOL_BIND_BATCH)];
+    *NAMING_BATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), few.len()));
+    Some(few)
 }
 
 /// The crates of the running generation that cannot name an item of `files`.
@@ -827,7 +954,7 @@ impl<'a> PoolCode<'a> {
         // (past what name_in_time lets be named, how many more there are changes nothing)
         let (start, mut users) = (std::time::Instant::now(), 0u128);
         slots.retain(|&s| {
-            let may = users > NAMING.as_millis() || start.elapsed() > NAMING || self.bridge.symbol(s).is_none_or(|sym| self.may(sym, handles));
+            let may = !u.unentered && (users > NAMING.as_millis() || start.elapsed() > NAMING) || self.bridge.symbol(s).is_none_or(|sym| self.may(sym, handles));
             users += u128::from(may);
             may
         });
@@ -905,7 +1032,7 @@ pub(super) fn impl_adt(u: &Unit, imp: DefId) -> Option<DefId> {
 /// dependencies. The reload worker can then select their sources off-owner.
 pub(super) fn pool_bind_affected(u: &mut Unit, files: &[u32], defs: &[DefId], names: bool, impls: bool, layout: bool) -> Result<PoolBindings, String> {
     let Some(b) = u.hydrate.pool_bridge().cloned() else { return Ok(PoolBindings::Bound(Vec::new())) };
-    if let Some((t, n)) = NAMING_FIRST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some((t, n)) = NAMING_BATCH.lock().unwrap_or_else(|e| e.into_inner()).take() {
         NAMING_EACH.store((t.elapsed().as_nanos() as u64 / n as u64).max(1), std::sync::atomic::Ordering::Relaxed);
     }
     if layout || impls { update_pool(u, |p| p.copied = None); }
@@ -936,7 +1063,7 @@ pub(super) fn pool_bind_affected(u: &mut Unit, files: &[u32], defs: &[DefId], na
         if names {
             // A new blanket impl has no previous DefId. Prior negative
             // answers and specialization/lookup reads are dependencies too.
-            for &(kind, slot) in p.struct_by_key.values().flatten() {
+            for &(kind, slot) in p.struct_by_key.iter().flat_map(|(_, readers)| readers) {
                 if !(impls && impl_query(kind) || matches!(kind, ReadKind::NameLookup | ReadKind::CoarseInterface)) { continue; }
                 let owner = b.symbol(slot).and_then(|s| arena.lookup(&s)).map(|r| arena.krate(r));
                 if owner.is_some_and(|id| hidden.contains(&id)) { continue; }
@@ -981,9 +1108,9 @@ pub(super) fn pool_bind_affected(u: &mut Unit, files: &[u32], defs: &[DefId], na
         hinted.extend(unnamed_rebuilt(u, holding_any(u, removed.chain(own).collect())));
         unnamed(&mut hinted);
     }
-    let ask = match name_in_time(&hinted) {
+    let ask = match name_in_time(u, &hinted) {
         Some(slots) if !slots.is_empty() => slots,
-        _ => name_in_time(&missing).ok_or_else(|| format!("up to {} precompiled fns the edit may reach have to be read first, which would take over {} s -- restart the app", missing.len(), NAMING.as_secs()))?,
+        _ => name_in_time(u, &missing).ok_or_else(|| format!("up to {} precompiled fns the edit may reach have to be read first, which would take over {} s -- restart the app", missing.len(), NAMING.as_secs()))?,
     };
     if !ask.is_empty() {
         // A published key is immutable. A contradictory entry could
@@ -1153,16 +1280,15 @@ pub(super) fn twins_of(u: &Unit, s: u32) -> impl Iterator<Item = u32> {
 /// direct nounwind callees is still unbuilt: the chain from it to `s` passes through that callee.
 /// Once every direct callee is built or linked, their own lists carry the chain and the file is
 /// not asked.
-pub(super) fn hosts_of(u: &Unit, s: u32, facts: &crate::fxhash::HashMap<u32, Vec<u32>>) -> Vec<u32> {
+pub(super) fn hosts_of(u: &Unit, s: u32, facts: &FactReaders) -> Vec<u32> {
     let mut v = u.copies_of(s).into_owned();
     let coarse = !u.fact_deps.summary_file_hosts.is_empty();
-    if facts.get(&s).is_none() && !coarse {
+    let readers = facts.of(s);
+    if readers.is_empty() && !coarse {
         return v;
     }
     let mut have: crate::fxhash::HashSet<u32> = v.iter().copied().collect();
-    if let Some(r) = facts.get(&s) {
-        v.extend(r.iter().copied().filter(|&c| have.insert(c)));
-    }
+    v.extend(readers.into_iter().filter(|&c| have.insert(c)));
     if coarse {
         if let Some(file) = slot_source_file(u, s).and_then(|f| u.prog.file_paths.get(f as usize)) {
             let hosts = u.fact_deps.summary_hosts_for_file(crate::jit::DepGraph::file_path_hash(file));
@@ -1187,40 +1313,70 @@ fn slot_source_file(u: &Unit, mut s: u32) -> Option<u32> {
     }
 }
 
-/// Per slot, the slots whose build stood on an answer read from its body (`Unit::fact_deps`'
-/// nocapture, nounwind and callee-summary lists the other way round; each reader once, in slot
-/// order): one pass per patch.
-pub(super) fn fact_readers(u: &Unit) -> crate::fxhash::HashMap<u32, Vec<u32>> {
-    let mut m: crate::fxhash::HashMap<u32, Vec<u32>> = Default::default();
+/// Per slot, the slots whose build stood on an answer read from its body ([`fact_readers`]): one
+/// chain of readers per slot through a flat list, as a patch asks for a few of the program's slots.
+#[derive(Default)]
+pub(super) struct FactReaders {
+    /// per slot, its newest entry in `readers`, plus one (0: none)
+    newest: Vec<u32>,
+    /// (reader, the slot's entry before it, plus one)
+    readers: Vec<(u32, u32)>,
+}
+
+impl FactReaders {
+    fn add(&mut self, slot: u32, reader: u32) {
+        if slot as usize >= self.newest.len() { self.newest.resize(slot as usize + 1, 0); }
+        let newest = &mut self.newest[slot as usize];
+        self.readers.push((reader, *newest));
+        *newest = u32::try_from(self.readers.len()).expect("fewer than 2^32 readers");
+    }
+
+    /// The readers of `slot`: each once, in slot order.
+    pub(super) fn of(&self, slot: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut at = self.newest.get(slot as usize).copied().unwrap_or(0);
+        while at != 0 {
+            let (reader, before) = self.readers[at as usize - 1];
+            found.push(reader);
+            at = before;
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// The readers of every slot's answers (`Unit::fact_deps`' nocapture, nounwind and callee-summary
+/// lists the other way round): one pass per patch.
+pub(super) fn fact_readers(u: &Unit) -> FactReaders {
+    let mut m = FactReaders { newest: vec![0; u.fns.len()], readers: Vec::new() };
     let summaries = u.summary_deps();
     for deps in [&summaries.nocapture, &summaries.nounwind] {
         for (&caller, deps) in deps {
             for &d in deps {
                 if let Some(slot) = u.resolve_callee(d).as_slot() {
-                    if slot != caller { m.entry(slot).or_default().push(caller); }
+                    if slot != caller { m.add(slot, caller); }
                 }
             }
         }
     }
     for (&caller, deps) in &u.fact_deps.ip_summary {
-        for &d in deps { m.entry(d).or_default().push(caller); }
+        for &d in deps { m.add(d, caller); }
     }
     pool_index(u, |p| {
-        for (&s, hosts) in &p.hosts { m.entry(s).or_default().extend_from_slice(hosts); }
+        for (&s, hosts) in &p.hosts {
+            for &host in hosts { m.add(s, host); }
+        }
         // Rollback restores the old code word. Staging may already have
         // consumed its reverse copies, so recover them from the forward list.
         for &(host, at) in p.installed.keys() {
             if u.fns[host as usize].code != at { continue; }
-            for &s in u.fact_deps.inlined_of(host) { m.entry(s).or_default().push(host); }
+            for &s in u.fact_deps.inlined_of(host) { m.add(s, host); }
             if let FnKey::Plain(base) = *u.fns[host as usize].key() {
-                if u.fns[base as usize].is_borrowed() { m.entry(host).or_default().push(base); }
+                if u.fns[base as usize].is_borrowed() { m.add(host, base); }
             }
         }
     });
-    for v in m.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
     m
 }
 
@@ -1734,6 +1890,9 @@ pub(super) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&POOL_UNITS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&UNLOWERED_PARENTS, std::sync::atomic::AtomicU64::new(0));
+    reset(&NAMING_EACH, std::sync::atomic::AtomicU64::new(0));
+    reset(&NAMING_BATCH, std::sync::Mutex::new(None));
+    reset(&NAMING_TRIED, std::sync::atomic::AtomicBool::new(false));
 }
 
 #[cfg(test)]
@@ -1754,10 +1913,10 @@ mod tests {
         assert_eq!(hosts_of(&u, d, &facts), [a], "and an edit of a nocapture callee");
         assert_eq!(hosts_of(&u, b, &facts), [a], "and an edit of an inlined body, once");
         assert!(hosts_of(&u, e, &facts).is_empty(), "a callee that may unwind was assumed nothing of");
-        assert!(!facts.contains_key(&b) && !facts.contains_key(&e));
+        assert!(facts.of(b).is_empty() && facts.of(e).is_empty());
         // both answers of one callee: the reader is named once
         u.fact_deps.record_nocapture(a, [c]);
-        assert_eq!(fact_readers(&u).get(&c), Some(&vec![a]));
+        assert_eq!(fact_readers(&u).of(c), [a]);
         // `host` is linked code: it stood on `mid` not unwinding, and `mid` (not built this
         // session) on callees in this file
         let file = crate::jit::DepGraph::file_path_hash(&u.prog.file_paths[slot_source_file(&u, c).unwrap() as usize]);

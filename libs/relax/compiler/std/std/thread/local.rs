@@ -8,18 +8,20 @@
 //! (`KeyCache`): the domain it last found the slot in and the value's address. A thread can run
 //! several domains' code, each with its own values, so a hit needs the running domain.
 //! The web targets keep every value in a `#[thread_local]` static (`EagerStorage`, the inline
-//! `LazyKey`), as rustc's wasm std: thread-local destructors never run there.
+//! `LazyKey`), as rustc's wasm std: thread-local destructors never run there. A standalone image
+//! has one program and no runtime to keep keys: its inline `LazyKey` drops its value at the
+//! thread's end, as std's native storage.
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 use alloc::alloc::{handle_alloc_error, GlobalAlloc, Layout, System};
 use core::cell::{Cell, RefCell};
 use core::error::Error;
 #[cfg(not(target_family = "wasm"))]
 use core::ffi::c_void;
 use core::fmt;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 use core::sync::atomic::AtomicUsize;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 use core::sync::atomic::Ordering::{AcqRel, Acquire};
 
 #[cfg(not(target_family = "wasm"))]
@@ -52,7 +54,7 @@ impl KeyCache {
 
 /// The lazily created runtime key of a thread-local that needs one (lazy initialisation or
 /// drop glue): its `get` is what `LocalKey`'s fn calls. One per key (a `static` in that fn).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 pub struct LazyKey<T: 'static> {
     key: AtomicUsize, // runtime key + 1; 0 = not created yet
     _t: core::marker::PhantomData<*const T>,
@@ -69,16 +71,19 @@ pub struct EagerStorage<T> { pub value: T }
 #[cfg(target_family = "wasm")]
 unsafe impl<T> Sync for EagerStorage<T> {}
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", relax_standalone))]
 pub struct LazyKey<T: 'static> {
     value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
     state: Cell<u8>, // initial, alive, destroying
 }
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", relax_standalone))]
 impl<T: 'static> LazyKey<T> {
     pub const fn new() -> Self {
         Self { value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()), state: Cell::new(0) }
     }
+}
+#[cfg(target_family = "wasm")]
+impl<T: 'static> LazyKey<T> {
     pub fn get(&self, init: fn() -> T) -> *const T {
         if self.state.get() != 1 {
             let value = init();
@@ -92,6 +97,46 @@ impl<T: 'static> LazyKey<T> {
             self.state.set(1);
         }
         self.value.get() as *const T
+    }
+}
+
+#[cfg(all(relax_standalone, not(target_family = "wasm")))]
+impl<T: 'static> LazyKey<T> {
+    /// The calling thread's value, initialised by `init` on its first access; null from the
+    /// start of its destructor on.
+    #[inline]
+    pub fn get(&self, init: fn() -> T) -> *const T {
+        match self.state.get() {
+            0 => self.start(init),
+            1 => self.value.get() as *const T,
+            _ => core::ptr::null(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start(&self, init: fn() -> T) -> *const T {
+        let value = init();
+        let place = self.value.get() as *mut T;
+        match self.state.get() {
+            0 => unsafe {
+                place.write(value);
+                self.state.set(1);
+                if core::mem::needs_drop::<T>() {
+                    sys::at_thread_exit(Self::destroy, self as *const Self as *mut c_void);
+                }
+            },
+            // init initialised this key itself: its value goes once the new one is in place
+            1 => drop(unsafe { core::mem::replace(&mut *place, value) }),
+            _ => return core::ptr::null(),
+        }
+        place
+    }
+
+    unsafe extern "C" fn destroy(key: *mut c_void) {
+        let key = &*(key as *const Self);
+        key.state.set(2);
+        core::ptr::drop_in_place(key.value.get() as *mut T);
     }
 }
 
@@ -115,7 +160,7 @@ impl Error for AccessError {}
 
 /// Header first so one non-generic key destructor can drop any slot type. `cache`: the owning
 /// thread's cache of the key (the last one filled from this slot).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 #[repr(C)]
 struct Slot<T> {
     drop_slot: unsafe fn(*mut u8),
@@ -124,7 +169,7 @@ struct Slot<T> {
     value: T,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 #[repr(C)]
 struct SlotHeader {
     drop_slot: unsafe fn(*mut u8),
@@ -133,19 +178,19 @@ struct SlotHeader {
 }
 
 /// Stored in the key while a slot is being destroyed (and after): access fails.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 const DESTROYED: usize = 1;
 
 /// A slot is the thread's storage of the value, which std keeps in the thread's own TLS block
 /// (sys/thread_local/native): it comes from System, never from the program's global allocator
 /// (a `#[global_allocator]` may use thread-locals itself).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 unsafe fn drop_slot<T>(p: *mut u8) {
     core::ptr::drop_in_place(p as *mut Slot<T>);
     System.dealloc(p, Layout::new::<Slot<T>>());
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 extern "C" fn key_dtor(p: *mut c_void) {
     unsafe {
         // std's `destroy` (sys/thread_local/native/lazy.rs): the key is marked destroyed for good
@@ -165,7 +210,7 @@ extern "C" fn key_dtor(p: *mut c_void) {
 /// thread's block (word 1 points at its record, whose first three words are the domain the table
 /// belongs to, the table and its length -- domain_threads.rs ThreadData), the host call only
 /// when the thread runs another domain, has no record yet or has not set that key.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 #[inline(always)]
 fn key_value(key: sys::Key) -> usize {
     unsafe {
@@ -178,7 +223,7 @@ fn key_value(key: sys::Key) -> usize {
     sys::key_get(key) as usize
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 impl<T: 'static> LazyKey<T> {
     pub const fn new() -> LazyKey<T> {
         LazyKey { key: AtomicUsize::new(0), _t: core::marker::PhantomData }
@@ -261,7 +306,7 @@ impl<T: 'static> LazyKey<T> {
 
 /// `slot` is the calling thread's value of its key in the running domain: the thread's `cache`
 /// holds it from now on (and the slot's destructor empties that cache). The value's address.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 unsafe fn fill<T>(cache: *const KeyCache, slot: *mut Slot<T>) -> *const T {
     let value = &(*slot).value as *const T;
     (*slot).cache = cache;

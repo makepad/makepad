@@ -27,12 +27,13 @@
 //! - the **slot** arena: unit-lifetime slot data, segregated from disposable front-end state.
 //!   Its blocks stay here when reallocated, whatever phase the caller is in.
 //!
-//! The compiler arena (and a domain heap) allocates through thread-owned chunks: a chunk is the
+//! Every arena allocates through thread-owned chunks: a chunk is the
 //! current chunk of at most one thread per size class, and that thread allocates from it and
 //! frees its own blocks with plain loads and stores. A free from another thread pushes the block
 //! onto the chunk's lock-free remote list, which the owner drains when its free list runs dry; the
 //! chunk lock is only taken to attach a chunk, hand it back (the thread ends, the chunk is full or
-//! empty) or to free into a chunk nobody owns. Accounting is per chunk.
+//! empty) or to free into a chunk nobody owns. Accounting is per chunk. A thread keeps its burst
+//! chunks until its outermost scratch scope ends.
 //!
 //! Routing is by a per-thread phase: `compiler()` opts a thread (or a stretch of one) in; the
 //! default, `kept`, is the system heap. A free is decided by the block's address, never by the
@@ -49,6 +50,8 @@
 //! does an op of a crate whose objects are the program's (the run phase, `relax_session::phase::run`).
 //! Other native shims and runtime helpers use this global allocator and stay shared. Domain frees
 //! and reallocs find the owning range, including calls from native code and other threads.
+
+#![cfg_attr(any(relax, relax_unwind), relax(hot))]
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
 #[allow(dead_code)]
@@ -123,6 +126,8 @@ mod disabled {
         super::ArenaStats::default()
     }
     pub fn hand_back_burst() {}
+    pub fn trim_beside_jobs() {}
+    pub fn drain_warm() {}
     pub fn census() -> [usize; 11] {
         [0; 11]
     }
@@ -152,6 +157,10 @@ mod disabled {
     }
     pub fn detach_thread() {}
     pub unsafe fn alloc(_: Layout) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    pub const SMALL: usize = 0;
+    pub unsafe fn alloc_small(_: usize) -> *mut u8 {
         std::ptr::null_mut()
     }
     pub unsafe fn alloc_zeroed(_: Layout) -> *mut u8 {
@@ -187,7 +196,7 @@ pub fn close_for_fork_child() {
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
 pub fn close_for_fork_child() {}
 
-pub use burst::{copy_out, stats as burst_stats, trim as burst_trim, ScratchGuard};
+pub use burst::{copy_out, stats as burst_stats, ScratchGuard};
 
 // ------------------------------------------------------------------ job arena
 //
@@ -200,6 +209,8 @@ pub use burst::{copy_out, stats as burst_stats, trim as burst_trim, ScratchGuard
 thread_local! {
     /// Net bytes this thread allocated in the burst arena minus what it freed there.
     static JOB_LIVE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// The `JOB_LIVE` past which `BURST_BUDGET` has something to record (no budget: never).
+    static JOB_MARK: std::cell::Cell<isize> = const { std::cell::Cell::new(isize::MAX) };
     static PASS_CHECK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     static BURST_BUDGET: std::cell::Cell<Option<BurstBudget>> = const { std::cell::Cell::new(None) };
 }
@@ -209,6 +220,18 @@ struct BurstBudget {
     start: isize,
     limit: usize,
     exceeded: Option<usize>,
+}
+
+impl BurstBudget {
+    fn mark(&self) -> isize {
+        self.start.saturating_add(isize::try_from(self.exceeded.unwrap_or(self.limit)).unwrap_or(isize::MAX))
+    }
+}
+
+/// Puts `budget` in force on this thread and returns the one it replaces.
+fn set_budget(budget: Option<BurstBudget>) -> Option<BurstBudget> {
+    JOB_MARK.set(budget.map_or(isize::MAX, |b| b.mark()));
+    BURST_BUDGET.replace(budget)
 }
 
 /// Check only between passes, where the caller may unwind. Never called by the allocator.
@@ -223,13 +246,13 @@ pub struct PassGuard(Option<fn()>, Option<BurstBudget>, std::marker::PhantomData
 
 pub fn watch_passes(limit: usize, check: fn()) -> PassGuard {
     let budget = BurstBudget { start: JOB_LIVE.get(), limit, exceeded: None };
-    PassGuard(PASS_CHECK.replace(Some(check)), BURST_BUDGET.replace(Some(budget)), std::marker::PhantomData)
+    PassGuard(PASS_CHECK.replace(Some(check)), set_budget(Some(budget)), std::marker::PhantomData)
 }
 
 impl Drop for PassGuard {
     fn drop(&mut self) {
         PASS_CHECK.set(self.0);
-        BURST_BUDGET.set(self.1);
+        set_budget(self.1);
     }
 }
 
@@ -249,21 +272,65 @@ static SURVIVOR_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 #[inline(always)]
 fn job_count(bytes: isize) {
     let _ = JOB_LIVE.try_with(|c| {
-        let live = c.get().saturating_add(bytes);
+        let live = c.get().wrapping_add(bytes);
         c.set(live);
-        // Both allocation paths have returned from burst::alloc, including its chunk locks.
-        // Record only a high-water mark here. No callback, allocation or unwind in GlobalAlloc.
-        if bytes > 0 {
-            let _ = BURST_BUDGET.try_with(|cell| {
-                let Some(mut b) = cell.get() else { return };
-                let used = live.saturating_sub(b.start).max(0) as usize;
-                if used > b.exceeded.unwrap_or(b.limit) {
-                    b.exceeded = Some(used);
-                    cell.set(Some(b));
-                }
-            });
+        if bytes > 0 && JOB_MARK.try_with(|m| live > m.get()).unwrap_or(false) {
+            budget_exceeded(live);
         }
     });
+}
+
+/// Records a new high-water mark, and only that: no callback, allocation or unwind in GlobalAlloc.
+#[cold]
+#[inline(never)]
+fn budget_exceeded(live: isize) {
+    let _ = BURST_BUDGET.try_with(|cell| {
+        let Some(mut b) = cell.get() else { return };
+        b.exceeded = Some(live.saturating_sub(b.start).max(0) as usize);
+        cell.set(Some(b));
+        let _ = JOB_MARK.try_with(|m| m.set(b.mark()));
+    });
+}
+
+/// The open job scopes that allocate in the burst arena, and `TRIM_OWED`.
+static BURST_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A trim came while jobs ran and left their warm units: the last of them returns those.
+const TRIM_OWED: usize = 1 << (usize::BITS - 1);
+
+/// Returns the burst arena's empty units to the system. While jobs run (the pool writer trims after
+/// each pack, beside a pool full of them) their warm units stay until the last job ends: trimmed,
+/// every worker would fault its working set in again after each pack.
+pub fn burst_trim() {
+    let mut cur = BURST_JOBS.load(Ordering::Acquire);
+    loop {
+        if cur & !TRIM_OWED == 0 {
+            burst::trim();
+            return;
+        }
+        if cur & TRIM_OWED != 0 {
+            burst::trim_beside_jobs();
+            return;
+        }
+        match BURST_JOBS.compare_exchange_weak(
+            cur,
+            cur | TRIM_OWED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                burst::trim_beside_jobs();
+                return;
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn burst_job_ended() {
+    if BURST_JOBS.fetch_sub(1, Ordering::AcqRel) == TRIM_OWED | 1
+        && BURST_JOBS.compare_exchange(TRIM_OWED, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        burst::drain_warm();
+    }
 }
 
 /// One env flag read without allocating (the allocator may be on the stack): 1 = set to "1".
@@ -328,6 +395,8 @@ pub fn job_check_on() -> bool {
 /// RELAX_COMPILER_ARENA=0 too every block is in the system heap, for ASan/valgrind runs).
 pub struct JobScope {
     open: Option<(ScratchGuard, isize, &'static str)>,
+    /// counted in `BURST_JOBS`
+    burst: bool,
 }
 
 thread_local! {
@@ -337,25 +406,31 @@ thread_local! {
 
 pub fn job(label: &'static str, enabled: bool) -> JobScope {
     if JOB_OPEN.try_with(|o| o.replace(true)).unwrap_or(true) {
-        return JobScope { open: None };
+        return JobScope { open: None, burst: false };
     }
     let scratch = if enabled { burst::enter_scratch() } else { burst::no_scratch() };
-    JobScope { open: Some((scratch, JOB_LIVE.try_with(|c| c.get()).unwrap_or(0), label)) }
+    if enabled { BURST_JOBS.fetch_add(1, Ordering::AcqRel); }
+    JobScope { open: Some((scratch, JOB_LIVE.try_with(|c| c.get()).unwrap_or(0), label)), burst: enabled }
 }
 
 /// A transient job gives its empty chunks back at the outermost boundary.
 #[must_use]
 pub struct TransientJob {
-    outer: bool,
+    // In drop order. The job ends first and still transient: it finds its survivors in the
+    // thread's current chunks, and what the warm shard has no room for goes back at once.
     _job: JobScope,
+    _end: TransientEnd,
     _phase: PhaseGuard,
 }
 
-impl Drop for TransientJob {
+/// The end of the outermost transient job (true) returns the thread's warm shard.
+struct TransientEnd(bool);
+
+impl Drop for TransientEnd {
     fn drop(&mut self) {
-        if self.outer {
-            TRANSIENT.set(false);
+        if self.0 {
             burst::hand_back_burst();
+            TRANSIENT.set(false);
         }
     }
 }
@@ -366,7 +441,7 @@ pub fn burst_job(label: &'static str, enabled: bool) -> TransientJob {
     let phase = compiler();
     let job = job(label, enabled);
     let outer = burst::active() && !TRANSIENT.replace(true);
-    TransientJob { outer, _job: job, _phase: phase }
+    TransientJob { _job: job, _end: TransientEnd(outer), _phase: phase }
 }
 
 /// Run `f` in a `burst_job`. Build retained results in `compiler_with` or
@@ -382,21 +457,31 @@ pub(crate) fn transient_active() -> bool {
 
 impl Drop for JobScope {
     fn drop(&mut self) {
+        /// The job counts as ended, also when its report below panics.
+        struct Ended(bool);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = JOB_OPEN.try_with(|o| o.set(false));
+                if self.0 { burst_job_ended(); }
+            }
+        }
         let Some((scratch, start, label)) = self.open.take() else { return };
-        drop(scratch);
-        let _ = JOB_OPEN.try_with(|o| o.set(false));
-        let left = JOB_LIVE.try_with(|c| c.get()).unwrap_or(0) - start;
+        // the thread's chunks go back before the job counts as ended: the last job's trim takes them
+        let _ended = Ended(self.burst);
+        let _scratch = scratch;
+        let left = JOB_LIVE.try_with(|c| c.get()).unwrap_or(0).wrapping_sub(start);
         JOBS.fetch_add(1, Ordering::Relaxed);
-        if left > 0 {
+        // The chunks this thread carved leave it now, and the empty pages around survivors go back at
+        // once: the thread's next jobs never touch them. The chunks' own live counts tell of
+        // survivors: `left` nets them against the blocks of other threads that the job freed.
+        let (chunks, blocks, released, by_class) = burst::quarantine_thread_survivors();
+        if left > 0 || blocks != 0 {
             SURVIVOR_JOBS.fetch_add(1, Ordering::Relaxed);
-            SURVIVOR_BYTES.fetch_add(left as usize, Ordering::Relaxed);
-            // the chunks this thread carved the survivors in leave it now, and their empty pages
-            // go back at once: the thread's next jobs never touch the pages around a survivor
-            let (chunks, blocks, released, by_class) = burst::quarantine_thread_survivors();
+            SURVIVOR_BYTES.fetch_add(left.max(0) as usize, Ordering::Relaxed);
             if job_check_on() {
                 let _k = kept();
                 let t = std::thread::current();
-                eprintln!("relax job: {label} on {} left {left} bytes in its job arena (not copied out)", t.name().unwrap_or("?"));
+                eprintln!("relax job: {label} on {} left {left} net bytes in its job arena (not copied out)", t.name().unwrap_or("?"));
                 let classes: Vec<String> = by_class.iter().enumerate().filter(|(_, n)| **n != 0).map(|(c, n)| format!("{n} x {} B", burst::slot_size(c))).collect();
                 eprintln!("relax job: {label} quarantined {chunks} chunk(s) holding {blocks} live block(s) [{}], {} KB given back at once", classes.join(", "), released >> 10);
             }
@@ -404,7 +489,8 @@ impl Drop for JobScope {
     }
 }
 
-/// (jobs ended, jobs that left survivors in their job arena, survivor bytes).
+/// (jobs ended, jobs that left survivors in their job arena, survivor bytes: each job's, net of the
+/// blocks of other threads it freed).
 pub fn job_stats() -> (usize, usize, usize) {
     (JOBS.load(Ordering::Relaxed), SURVIVOR_JOBS.load(Ordering::Relaxed), SURVIVOR_BYTES.load(Ordering::Relaxed))
 }
@@ -606,13 +692,14 @@ fn decide() -> bool {
     let off = false;
     // the slot arena is reserved with the compiler arena: routing is on only with both
     let on = !off && compiler::init() && slots::init();
-    MODE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    // release: a thread that enters a phase sees the arenas `init` set up
+    MODE.store(if on { 1 } else { 2 }, Ordering::Release);
     on
 }
 
 #[inline]
 fn enabled() -> bool {
-    match MODE.load(Ordering::Relaxed) {
+    match MODE.load(Ordering::Acquire) {
         1 => true,
         2 => false,
         _ => decide(),
@@ -701,6 +788,18 @@ pub fn slots_owns(p: *const u8) -> bool {
 #[inline]
 pub fn burst_owns(p: *const u8) -> bool {
     burst::owns(p as *mut u8)
+}
+
+/// Is `p` a program domain's block (the run phase's, or its program's own)? It goes with the domain.
+#[inline]
+pub fn domain_owns(p: *const u8) -> bool {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+    return domain::owns(p);
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
+    {
+        let _ = p;
+        false
+    }
 }
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
@@ -938,25 +1037,27 @@ mod zone {
 }
 
 unsafe impl GlobalAlloc for RelaxAlloc {
-    #[inline]
+    // The compiler's small blocks take a path that calls nothing: its `alloc` and `dealloc` save no
+    // register and need no frame. The rest is a tail call away.
+    #[inline(always)]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = self.alloc_routed(l);
-        if p.is_null() {
-            jit_oom::refused(l.size());
-        }
-        p
+        let p = alloc_small::<true>(l);
+        if p.is_null() { alloc_general::<true>(l) } else { p }
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = self.alloc_zeroed_routed(l);
+        let p = alloc_small::<true>(l);
         if p.is_null() {
-            jit_oom::refused(l.size());
+            return alloc_zeroed_general(l);
         }
+        std::ptr::write_bytes(p, 0, l.size());
         p
     }
-    #[inline]
+    #[inline(always)]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        self.dealloc_routed(p, l)
+        if !dealloc_small(p, l) {
+            dealloc_general(p, l);
+        }
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
@@ -968,9 +1069,79 @@ unsafe impl GlobalAlloc for RelaxAlloc {
     }
 }
 
+/// A small block of a compiling thread from its own sub-chunk of the open job's arena (`BURST`) or
+/// the compiler arena, where `alloc_in_phase` would take it. Null, with nothing changed:
+/// `alloc_general` decides. It calls nothing.
+///
+/// SAFETY: as `GlobalAlloc::alloc`.
+#[inline(always)]
+unsafe fn alloc_small<const BURST: bool>(l: Layout) -> *mut u8 {
+    if l.size() > compiler::SMALL || l.align() > 16 || !in_compiler() {
+        return std::ptr::null_mut();
+    }
+    if !BURST || !burst::active() {
+        return compiler::alloc_small(l.size());
+    }
+    // (past the pass budget the general path records it)
+    let live = JOB_LIVE.try_with(|c| c.get()).unwrap_or(0).wrapping_add(l.size() as isize);
+    if JOB_MARK.try_with(|m| live > m.get()).unwrap_or(true) {
+        return std::ptr::null_mut();
+    }
+    let p = burst::alloc_small(l.size());
+    if !p.is_null() {
+        let _ = JOB_LIVE.try_with(|c| c.set(live));
+    }
+    p
+}
+
+/// Frees a small block of the compiler or job arena; false, with nothing changed, for any other.
+///
+/// SAFETY: as `GlobalAlloc::dealloc`.
+#[inline(always)]
+unsafe fn dealloc_small(p: *mut u8, l: Layout) -> bool {
+    // (`zap` is off for good once it says 2)
+    if l.size() > compiler::SMALL || l.align() > 16 || ZAP.load(Ordering::Relaxed) != 2 {
+        return false;
+    }
+    if compiler::owns(p) {
+        compiler::dealloc(p, l);
+        return true;
+    }
+    if burst::owns(p) {
+        job_count(-(l.size() as isize));
+        burst::dealloc(p, l);
+        return true;
+    }
+    false
+}
+
+#[inline(never)]
+unsafe fn alloc_general<const BURST: bool>(l: Layout) -> *mut u8 {
+    let p = RelaxAlloc.alloc_in_phase::<BURST>(l);
+    if p.is_null() {
+        jit_oom::refused(l.size());
+    }
+    p
+}
+
+#[inline(never)]
+unsafe fn alloc_zeroed_general(l: Layout) -> *mut u8 {
+    let p = RelaxAlloc.alloc_zeroed_routed(l);
+    if p.is_null() {
+        jit_oom::refused(l.size());
+    }
+    p
+}
+
+#[inline(never)]
+unsafe fn dealloc_general(p: *mut u8, l: Layout) {
+    RelaxAlloc.dealloc_routed(p, l)
+}
+
 impl RelaxAlloc {
+    /// The heap of the thread's phase; `BURST`: a compiler-phase block goes to an open job's arena.
     #[inline(always)]
-    unsafe fn alloc_routed(&self, l: Layout) -> *mut u8 {
+    unsafe fn alloc_in_phase<const BURST: bool>(&self, l: Layout) -> *mut u8 {
         if in_slots() {
             let p = slots::alloc(l);
             if !p.is_null() {
@@ -979,7 +1150,7 @@ impl RelaxAlloc {
         }
         // the job arena takes only compiler-phase blocks: kept state and JIT code's allocations
         // (kept phase) never land in it, whatever scope the thread is in
-        if burst::active() && in_compiler() {
+        if BURST && burst::active() && in_compiler() {
             let p = burst::alloc(l);
             if !p.is_null() {
                 job_count(l.size() as isize);
@@ -1045,17 +1216,17 @@ impl RelaxAlloc {
             zap(p, l);
             return compiler::dealloc(p, l);
         }
+        if burst::owns(p) {
+            zap(p, l);
+            job_count(-(l.size() as isize));
+            return burst::dealloc(p, l);
+        }
         if slots::owns(p) {
             zap(p, l);
             return slots::dealloc(p, l);
         }
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
         if domain::dealloc_layout(p, l) { return; }
-        if burst::owns(p) {
-            zap(p, l);
-            job_count(-(l.size() as isize));
-            return burst::dealloc(p, l);
-        }
         #[cfg(target_vendor = "apple")]
         if OWN_ZONE.load(Ordering::Relaxed) {
             return zone::dealloc(p);
@@ -1086,13 +1257,22 @@ impl RelaxAlloc {
             }
             return n;
         }
+        let (in_burst, in_compiler_arena) = (burst::owns(p), compiler::owns(p));
+        // (the arenas' ranges are disjoint; in a fork child the domains decide about every block)
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(q) = domain::realloc_layout(p, l, size) { return q; }
-        let in_burst = burst::owns(p);
-        // A job-arena block moves to wherever the scope and phase send it now. A block of another
+        if !(in_burst || in_compiler_arena) || arenas_closed() {
+            if let Some(q) = domain::realloc_layout(p, l, size) { return q; }
+        }
+        // A job-arena block stays where it is while the scope lasts and it fits, else it moves to
+        // wherever the scope and phase send it now. A block of another
         // heap never moves into the job arena: a container that outlives the job and grows in it
         // stays where it lives. On failure the old block stays valid.
         if in_burst {
+            // SAFETY: `p` is the caller's live burst block of layout `l`.
+            if burst::active() && in_compiler() && burst::resize_in_place(p, l, size) {
+                job_count(size as isize - l.size() as isize);
+                return p;
+            }
             let n = self.alloc(Layout::from_size_align_unchecked(size, l.align()));
             if !n.is_null() {
                 std::ptr::copy_nonoverlapping(p, n, l.size().min(size));
@@ -1100,12 +1280,15 @@ impl RelaxAlloc {
             }
             return n;
         }
-        if compiler::owns(p) {
+        if in_compiler_arena {
             if in_compiler() && compiler::resize_in_place(p, l, size) {
                 return p;
             }
-            // grows (or shrinks) into the heap of the current phase; the old block stays valid on failure
-            let n = copy_out(|| self.alloc(Layout::from_size_align_unchecked(size, l.align())));
+            // grows (or shrinks) into the heap of the current phase, never a job's arena; the old
+            // block stays valid on failure
+            let nl = Layout::from_size_align_unchecked(size, l.align());
+            let mut n = alloc_small::<false>(nl);
+            if n.is_null() { n = alloc_general::<false>(nl); }
             if !n.is_null() {
                 std::ptr::copy_nonoverlapping(p, n, l.size().min(size));
                 zap(p, l);
@@ -1465,6 +1648,7 @@ mod routing_tests {
             assert!(domain::heap_owns(heap.as_ptr(), base), "the static block belongs to its heap");
             assert!(!domain::heap_owns(heap.as_ptr(), kept), "a loader block outside both ranges is rejected");
             assert!(!domain::system_owned(base), "the first static address belongs to the registered PA heap");
+            assert!(domain_owns(base) && !domain_owns(kept), "a domain's block is told from a kept one, whoever asks");
             let outer = domain::current();
             domain::restore(std::ptr::null());
             assert!(domain::program_owns(kept), "outside a domain the program allocator may free any block");
@@ -1486,6 +1670,7 @@ mod routing_tests {
             assert_eq!(pa.counts(), (2, 0), "alloc and alloc_zeroed reach the PA once each");
             assert!(!p.is_null() && all_eq(p, l.size(), 0x5a) && p as usize % l.align() == 0, "alloc returns the aligned PA payload");
             assert!(!zero.is_null() && all_eq(zero, l.size(), 0), "alloc_zeroed forwards zeroing to the PA");
+            assert!(domain_owns(p) && domain_owns(zero), "a run op's blocks are the domain's");
             p.write_bytes(0x37, l.size());
             let q = {
                 let _run = relax_session::phase::run();
@@ -1585,7 +1770,7 @@ mod routing_tests {
         }
     }
 
-    mod mapped_pages {
+    pub(super) mod mapped_pages {
         pub const PAGE: usize = 64 << 10;
         pub const BUCKET: usize = 4 << 20;
 
@@ -1716,21 +1901,26 @@ mod routing_tests {
     }
 
     #[derive(Default)]
-    struct MappedProbe {
-        next: std::sync::atomic::AtomicPtr<u8>,
-        frees: std::sync::atomic::AtomicUsize,
+    pub(super) struct MappedProbe {
+        pub(super) next: std::sync::atomic::AtomicPtr<u8>,
+        pub(super) frees: std::sync::atomic::AtomicUsize,
+        /// Where a call stops: it has begun, and it may go on.
+        pub(super) hold: Option<[std::sync::Barrier; 2]>,
     }
 
     impl MappedProbe {
-        fn entries(&self) -> domain::ProgramAllocator {
+        fn stop(&self) { self.hold.iter().flatten().for_each(|b| { b.wait(); }); }
+        pub(super) fn entries(&self) -> domain::ProgramAllocator {
             use std::sync::atomic::Ordering::Relaxed;
             unsafe extern "C" fn alloc(ctx: usize, size: usize, _: usize, zero: bool, out: *mut *mut u8) -> bool {
+                (*(ctx as *const MappedProbe)).stop();
                 let p = (*(ctx as *const MappedProbe)).next.swap(std::ptr::null_mut(), Relaxed);
                 if !p.is_null() && zero { p.write_bytes(0, size); }
                 out.write(p);
                 true
             }
             unsafe extern "C" fn dealloc(ctx: usize, _: *mut u8, _: usize, _: usize) -> bool {
+                (*(ctx as *const MappedProbe)).stop();
                 (*(ctx as *const MappedProbe)).frees.fetch_add(1, Relaxed);
                 true
             }
@@ -2079,15 +2269,17 @@ mod routing_tests {
             register(&h_drop, p2, PAGE);
             let taken = removed(forget_map(p1, PAGE));
             assert_eq!(map_state().2, baseline.2 + 1);
+            let dropped = h_drop.as_ptr();
             let thread = std::thread::spawn(move || drop(h_drop));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while map_state().2 != baseline.2 {
-                assert!(Instant::now() < deadline, "heap drop did not unlink before draining its leases");
+            // (the token's lease keeps the heap alive for the look)
+            while !domain::is_retiring(dropped) {
+                assert!(Instant::now() < deadline, "the heap's drop did not start");
                 std::thread::yield_now();
             }
-            assert!(!unmapped(p1) && !unmapped(p2), "the token keeps the unlinked heap alive");
+            assert!(!unmapped(p1) && !unmapped(p2), "the token keeps the heap alive");
+            assert_eq!(map_state().2, baseline.2 + 1, "and registered, with the mapping it still has");
             taken.restore();
-            assert_eq!(map_state(), baseline, "restoring to an unlinked heap leaves global ownership alone");
             thread.join().unwrap();
             assert!(unmapped(p1) && unmapped(p2), "heap drop released the survivor and restored page");
             assert_eq!(map_state(), baseline);
@@ -2703,6 +2895,8 @@ mod routing_tests {
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
+    // (the count is back at zero once the open scopes have closed)
+    BURST_JOBS.fetch_and(!TRIM_OWED, Ordering::Relaxed);
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     web::reset_statics();
 }

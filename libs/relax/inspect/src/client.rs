@@ -133,6 +133,11 @@ fn inspect_app(app: &App, words: &[String], text: bool) -> i32 {
     if words.first().map(String::as_str) == Some("pf") {
         return super::pf::live_main(app, &words[1..]);
     }
+    // the tables are this side's: the request asks for the samples
+    if words.first().map(String::as_str) == Some("prof") && words.iter().any(|w| w == "hot=1") {
+        let options: Vec<String> = words[1..].iter().filter(|w| *w != "hot=1").cloned().collect();
+        return super::hotlist::main(app, &options);
+    }
     let line = makepad_remote::app::typed_line(words);
     let cmd = line.split_whitespace().next().unwrap_or("");
     let streaming = cmd == "watch" || (cmd == "events" && line.contains("follow=1"));

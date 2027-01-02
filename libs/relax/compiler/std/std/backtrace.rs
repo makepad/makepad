@@ -6,7 +6,7 @@
 //! symbol of its own, innermost first, as backtrace-rs resolves them; host fns by their symbol
 //! tables). Display and Debug print what real std prints: from the caller of the capture on,
 //! paths under the current directory as `./...`; `{:#}` every frame with its address. Where
-//! nothing walks the stack (a sandboxed module, the web) a capture is Unsupported, as real std's
+//! nothing walks the stack (a sandboxed module, the web, a standalone image) a capture is Unsupported, as real std's
 //! on a target without unwind info.
 //!
 //! The default panic hook's RUST_BACKTRACE output (library/std/src/sys/backtrace.rs `_print_fmt`)
@@ -38,7 +38,7 @@ enum Inner {
     Captured(Vec<u64>),
 }
 
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" {
     fn relax_backtrace_capture(out: *mut u64, cap: usize) -> usize;
     fn relax_backtrace_resolve(pcs: *const u64, n: usize, out: *mut u8, cap: usize) -> usize;
@@ -103,7 +103,7 @@ impl Backtrace {
 /// The calling thread's return addresses (none where nothing walks the stack).
 #[inline(never)]
 fn capture_pcs() -> Vec<u64> {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     {
         let mut v: Vec<u64> = Vec::with_capacity(64);
         loop {
@@ -115,7 +115,7 @@ fn capture_pcs() -> Vec<u64> {
             v.reserve(n + 16);
         }
     }
-    #[cfg(relax_web)]
+    #[cfg(any(relax_web, relax_standalone))]
     Vec::new()
 }
 
@@ -131,7 +131,7 @@ struct Symbol {
 fn resolve(pcs: &[u64]) -> Vec<Vec<Symbol>> {
     let mut frames: Vec<Vec<Symbol>> = Vec::new();
     frames.resize_with(pcs.len(), Vec::new);
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     {
         let mut buf: Vec<u8> = Vec::with_capacity(pcs.len() * 160);
         loop {

@@ -5,8 +5,7 @@ use relax_backend::passes;
 use relax_backend::rir::*;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn movs(f: &Func) -> Vec<(VReg, VReg)> {
@@ -18,7 +17,7 @@ fn repeats_past_the_bounded_table_merge() {
     // more distinct values than local CSE keeps, then each of them again
     let mut f = Func::new("gvn_many".into(), 0);
     let src = f.vreg(Cls::I);
-    f.params = vec![src];
+    f.set_params([src]);
     f.block();
     let v = f.vreg(Cls::V128);
     push(&mut f, 0, Inst::VLoad(v, src, 0));
@@ -32,7 +31,7 @@ fn repeats_past_the_bounded_table_merge() {
             }
         }
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     assert!(passes::gvn_pure(&mut f));
     let m = movs(&f);
@@ -46,7 +45,7 @@ fn repeats_past_the_bounded_table_merge() {
 fn dominance_classes_constants_and_multi_defs() {
     let mut f = Func::new("gvn_shape".into(), 0);
     let (src, c) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![src, c];
+    f.set_params([src, c]);
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let v = f.vreg(Cls::V128);
     let (e0, e_f, k0) = (f.vreg(Cls::I), f.vreg(Cls::F32), f.vreg(Cls::I));
@@ -72,7 +71,7 @@ fn dominance_classes_constants_and_multi_defs() {
     push(&mut f, b[3], Inst::IBinI(IOp::Add, IntTy { bits: 64, signed: true }, y1, x, 1));
     push(&mut f, b[3], Inst::Iconst(x, 2));
     push(&mut f, b[3], Inst::IBinI(IOp::Add, IntTy { bits: 64, signed: true }, y2, x, 1));
-    f.blocks[3].term = Term::Ret(vec![]);
+    f.blocks[3].term = Term::Ret0;
     f.verify().unwrap();
     assert!(passes::gvn_pure(&mut f));
     let mut m: Vec<(u32, u32)> = movs(&f).iter().map(|(d, s)| (d.0, s.0)).collect();

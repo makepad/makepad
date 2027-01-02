@@ -20,7 +20,7 @@
 
 use crate::jit::{self, FnKey, Unit};
 use crate::program::DefKind;
-use relax_backend::rir::{Callee, Func, Inst};
+use relax_backend::rir::{Callee, Func};
 
 /// Nanoseconds spent building twins' RIR (lowering and `steps`), for the run summary (`census`).
 static BUILD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -99,31 +99,31 @@ pub(crate) unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func,
 /// to the callees' twins; no sibling calls.
 pub(crate) fn steps(u: &Unit, f: &mut Func) {
     let tick = u.syms.intern(crate::syms::SymKind::Rt("const_fuel"), crate::lower::const_fuel_addr());
-    for b in f.blocks.iter_mut() {
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
         let mut k = 0;
-        while k < b.insts.len() {
-            let counted = match &mut b.insts[k] {
-                Inst::Call(Callee::Fn(id), ..) => {
-                    let glue = (*id as usize) < u.fns.len() && matches!(*u.fns[*id as usize].key(), FnKey::Glue(..));
+        while k < b.insts().len() {
+            let counted = match f.ops.as_call(&b.insts()[k]).map(|c| c.callee) {
+                Some(Callee::Fn(id)) => {
+                    let glue = (id as usize) < u.fns.len() && matches!(*u.fns[id as usize].key(), FnKey::Glue(..));
                     if !glue {
-                        *id = twin(u, *id);
+                        f.ops.set_callee(&mut *b.inst_mut(k), Callee::Fn(twin(u, id)));
                     }
                     !glue
                 }
-                Inst::Call(Callee::CFn(..) | Callee::Indirect(_) | Callee::CIndirect(..), ..) => true,
+                Some(Callee::CFn(..) | Callee::Indirect(_) | Callee::CIndirect(..)) => true,
                 _ => false,
             };
             if counted {
-                let pos = b.pos[k];
-                b.insts.insert(k, Inst::Call(Callee::Host(tick), Vec::new(), Vec::new()));
-                b.pos.insert(k, pos);
+                let pos = b.pos().at(k);
+                b.insert(k, f.ops.call(Callee::Host(tick), [], []), pos);
                 k += 1;
             }
             k += 1;
         }
     }
-    for c in f.sret_callees.iter_mut() {
+    for c in f.aux_if().into_iter().flat_map(|a| &mut a.sret_callees) {
         *c = twin(u, *c);
     }
-    f.keep_frames = true;
+    f.set_keep_frames(true);
 }

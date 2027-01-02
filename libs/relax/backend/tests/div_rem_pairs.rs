@@ -19,8 +19,7 @@ fn compile(f: &Func) -> Vec<u8> {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(a, b) = (a / b) * 1000 + a % b in `it`, the remainder first when `rem_first`; every value
@@ -29,8 +28,8 @@ fn build(it: IntTy, rem_first: bool) -> Func {
     let w = IntTy { bits: 64, signed: false };
     let mut f = Func::new("div_rem_pairs".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     let blk = f.block();
     let v: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, blk, Inst::Conv(Conv::IntToInt(it), v[0], a));
@@ -48,7 +47,7 @@ fn build(it: IntTy, rem_first: bool) -> Func {
     push(&mut f, blk, Inst::IBinI(IOp::Mul, w, v[5], v[2], 1000));
     push(&mut f, blk, Inst::IBin(IOp::Add, w, v[5], v[5], v[3]));
     push(&mut f, blk, Inst::IBin(IOp::Add, w, v[5], v[5], v[4]));
-    f.blocks[blk as usize].term = Term::Ret(vec![v[5]]);
+    f.blocks[blk as usize].term = Term::Ret1(v[5]);
     f.verify().unwrap();
     f
 }

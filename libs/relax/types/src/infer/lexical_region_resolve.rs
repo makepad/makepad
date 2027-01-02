@@ -150,10 +150,12 @@ impl LexicalResolver<'_> {
         match bound {
             VerifyBound::OutlivedBy(r) => self.sub_region_values(values.value(tys, min), values.value(tys, *r)),
             VerifyBound::IsEmpty => matches!(values.value(tys, min), VarValue::Empty(_)),
-            VerifyBound::AnyBound(bs) => { for b in bs { if self.bound_is_met(b, values, ty, min) { return true; } } false }
-            VerifyBound::AllBounds(bs) => { for b in bs { if !self.bound_is_met(b, values, ty, min) { return false; } } true }
-            VerifyBound::IfEq(predicate) => {
-                let predicate = crate::next_solver::fold::fold_predicate(tys, predicate, &mut values.clone());
+            VerifyBound::AnyBound(bs) => bs.any(|b| self.bound_is_met(b, values, ty, min)),
+            VerifyBound::AllBounds(bs) => bs.all(|b| self.bound_is_met(b, values, ty, min)),
+            VerifyBound::IfEq { ty: pattern, bound } => {
+                use crate::next_solver::{ClauseKind, Predicate, PredicateKind};
+                let predicate = Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(*pattern, *bound)));
+                let predicate = crate::next_solver::fold::fold_predicate(tys, &predicate, &mut values.clone());
                 match super::outlives::test_type_match::extract_verify_if_eq(self.region_rels.tcx, self.region_rels.prog, &predicate, ty) {
                     Some(r) => self.bound_is_met(&VerifyBound::OutlivedBy(r), values, ty, min), None => false,
                 }

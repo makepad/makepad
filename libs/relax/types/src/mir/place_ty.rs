@@ -61,10 +61,11 @@ impl PlaceTy {
             PlaceElem::Subslice { from, to, from_end } => match tcx.tys.kind(self.ty) {
                 TyKind::Slice(_) => self.ty,
                 TyKind::Array(inner, size) => {
+                    let from = from.get(*to);
                     let len = if *from_end {
                         let size = size.try_to_target_usize(&tcx.tys)?;
-                        size.checked_sub(*from)?.checked_sub(*to)?
-                    } else { to.checked_sub(*from)? };
+                        size.checked_sub(from)?.checked_sub(*to)?
+                    } else { to.checked_sub(from)? };
                     tcx.tys.intern(TyKind::Array(*inner, tcx.tys.const_usize(len)))
                 }
                 _ => return None,
@@ -80,14 +81,14 @@ impl Place {
     pub fn ty_normalized(&self, body: &Body, prog: &Program, tcx: &Tcx, env: TypingEnv) -> Option<PlaceTy> {
         let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
         if !tcx.tys.contains(ty.ty) { return None; }
-        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
+        for elem in body.arena.projs.elems(self.proj) { ty = ty.projection_ty_normalized(prog, tcx, env, elem)?; }
         Some(ty)
     }
 
     pub fn ty(&self, body: &Body, tcx: &Tcx) -> Option<PlaceTy> {
         let mut ty = PlaceTy::from_ty(body.local_decls.get_ty(self.local.0 as usize)?);
         if !tcx.tys.contains(ty.ty) { return None; }
-        for elem in body.projs.elems(self.proj) { ty = ty.projection_ty(tcx, elem)?; }
+        for elem in body.arena.projs.elems(self.proj) { ty = ty.projection_ty(tcx, elem)?; }
         Some(ty)
     }
 }

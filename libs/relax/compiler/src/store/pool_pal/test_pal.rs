@@ -208,7 +208,9 @@ fn pool_store_pins_mapped_files_across_fenced_publications() {
     assert!(collector.scan().unwrap().claims.contains(&orphan));
     assert_eq!(collector.remove(file), Err(PoolError::Exists));
     assert_eq!(collector.remove(orphan), Err(PoolError::Exists));
+    let ended = leases_ended();
     drop((stage, now, pinned));
+    assert_eq!(leases_ended(), ended + 1, "a claim is no lease, and a reader still has the first one");
     let scan = collector.scan().unwrap();
     assert_eq!(scan.leases, [first]);
     assert!(scan.claims.is_empty());
@@ -222,6 +224,7 @@ fn pool_store_pins_mapped_files_across_fenced_publications() {
     drop(read);
     assert!(collector.scan().unwrap().leases.is_empty());
     drop(collector);
+    assert_eq!(leases_ended(), ended + 2);
     assert!(KERNEL.lock().unwrap().holds.is_empty());
     assert_eq!(map.as_ref().as_ref(), bytes);
     drop(map);

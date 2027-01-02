@@ -531,7 +531,7 @@ impl fmt::Display for Literal {
 
 // ---------------------------------------------------------------- flat tokens -> token trees
 
-use crate::lexer::{LexToks, Tok, TokenRead, T};
+use crate::lexer::{Tok, TokenRead, T};
 
 /// The source range of an unmatched delimiter (or an unlexable raw macro body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,15 +568,17 @@ pub fn from_toks_no_docs(
 }
 
 /// Build token trees directly from the lexer's parallel columns.
+#[cfg(test)]
 pub fn from_toks_soa(
-    src: &[u8], toks: &LexToks, span_of: &dyn Fn(u32, u32) -> Span,
+    src: &[u8], toks: &crate::lexer::LexToks, span_of: &dyn Fn(u32, u32) -> Span,
 ) -> Result<TokenStream, Unbalanced> {
     from_toks_inner(src, &toks.columns(), span_of, true)
 }
 
 /// The columnar counterpart of `from_toks_no_docs`.
+#[cfg(test)]
 pub fn from_toks_no_docs_soa(
-    src: &[u8], toks: &LexToks, span_of: &dyn Fn(u32, u32) -> Span,
+    src: &[u8], toks: &crate::lexer::LexToks, span_of: &dyn Fn(u32, u32) -> Span,
 ) -> Result<TokenStream, Unbalanced> {
     from_toks_inner(src, &toks.columns(), span_of, false)
 }

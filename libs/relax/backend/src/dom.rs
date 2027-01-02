@@ -1,5 +1,6 @@
 //! Dominators and block layout order on RIR, shared by the emitters and the optimiser.
 
+use crate::analysis::PredGraph;
 use crate::regalloc::reachable;
 use crate::rir::*;
 
@@ -30,10 +31,10 @@ pub fn cold_blocks(f: &Func, reach: &[bool]) -> Vec<bool> {
             }
             let mut n = 0;
             let mut all = true;
-            for s in f.blocks[bi].term.succs() {
+            f.blocks[bi].term.for_succs(&f.ops, |s| {
                 n += 1;
                 all &= cold[s as usize];
-            }
+            });
             if n > 0 && all {
                 cold[bi] = true;
                 changed = true;
@@ -63,7 +64,7 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
             if std::mem::replace(&mut paths[b as usize], true) { continue; }
             match f.blocks[b as usize].term {
                 Term::Invoke(t, _) => st.push(t),
-                ref t => st.extend(t.succs()),
+                ref t => st.extend(t.succs(&f.ops)),
             }
         }
         &paths
@@ -72,9 +73,9 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
     // compare per element): the hit is the rare way out of the scan
     // (RELAX_OPT=-searchlayout: off, A/B)
     let eq_test = |b: usize| match f.blocks[b].term {
-        Term::Branch(c, ..) => f.blocks[b].insts.iter().rev().find(|i| {
+        Term::Branch(c, ..) => f.blocks.insts(b).iter().rev().find(|i| {
             let mut d = false;
-            i.defs(|v| d |= v == c);
+            i.defs(&f.ops, |v| d |= v == c);
             d
         }).is_some_and(|i| matches!(i, Inst::ICmp(Cond::Eq, _, _, x, y) if x != y)),
         _ => false,
@@ -138,12 +139,13 @@ pub(crate) fn reorder_blocks(f: &mut Func, order: &[u32]) {
         map[*b as usize] = i as u32;
     }
     let mut discarded = order.len() as u32;
-    for (i, b) in f.blocks.iter_mut().enumerate() {
+    for i in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(i);
         if map[i] == u32::MAX {
             map[i] = discarded;
             discarded += 1;
         } else {
-            b.term.map_succs(|t| map[t as usize]);
+            b.term.map_succs(&mut f.ops, |t| map[t as usize]);
         }
     }
     for i in 0..order.len() {
@@ -159,7 +161,7 @@ pub(crate) fn reorder_blocks(f: &mut Func, order: &[u32]) {
 /// A borrowed CFG, or a flat predecessor list built in the given block order.
 /// The caller can place both scratch arrays beside its other per-block data.
 pub(crate) enum Preds<'a> {
-    Cached(&'a [Vec<u32>]),
+    Cached(&'a PredGraph),
     Flat { off: &'a [u32], entries: Vec<u32> },
 }
 
@@ -168,7 +170,7 @@ impl<'a> Preds<'a> {
         let n = f.blocks.len();
         let (off, fill) = scratch.split_at_mut(n + 1);
         for b in order.clone() {
-            for t in f.blocks[b as usize].term.succs() {
+            for t in f.blocks[b as usize].term.succs(&f.ops) {
                 off[t as usize + 1] += 1;
                 edge(b, t);
             }
@@ -179,7 +181,7 @@ impl<'a> Preds<'a> {
         fill.copy_from_slice(off);
         let mut entries = vec![0u32; off[n] as usize];
         for b in order {
-            for t in f.blocks[b as usize].term.succs() {
+            for t in f.blocks[b as usize].term.succs(&f.ops) {
                 entries[fill[t as usize] as usize] = b;
                 fill[t as usize] += 1;
             }
@@ -204,70 +206,69 @@ pub fn idoms(f: &Func) -> Vec<u32> {
     idoms_with_preds(f, None)
 }
 
-/// Use the caller's reachable predecessors when it already needs them for a loop walk.
-pub(crate) fn idoms_with_preds(f: &Func, cached: Option<&[Vec<u32>]>) -> Vec<u32> {
-    let succs_of = |b: u32| f.blocks[b as usize].term.succs();
-    let n = f.blocks.len();
-    if n == 1 {
-        return vec![0];
-    }
-    // On a forward-only graph block order is already topological. Each
-    // successor accumulates the common ancestor of its predecessors, and
-    // all parents used by the intersection are final. A retreating edge
-    // falls back to the general reverse-postorder solver below.
-    let mut idom = vec![u32::MAX; n];
-    idom[0] = 0;
-    let mut forward = true;
-    'blocks: for bi in 0..n {
-        if idom[bi] == u32::MAX { continue; }
-        for t in f.blocks[bi].term.succs() {
-            if t as usize <= bi {
-                forward = false;
-                break 'blocks;
-            }
-            let (mut x, mut y) = (bi as u32, idom[t as usize]);
-            if y != u32::MAX {
+/// Accumulate each successor's common ancestor directly from outgoing edges.
+/// A processed block must keep its parent: a natural back edge satisfies this
+/// because the header dominates the latch. A newly reached or changed earlier
+/// block needs another order or the iterative solver.
+fn idoms_in_order(f: &Func, idom: &mut [u32], blocks: impl Iterator<Item = u32>, rank: impl Fn(u32) -> u32) -> bool {
+    let mut in_order = true;
+    for b in blocks {
+        if idom[b as usize] == u32::MAX { continue; }
+        f.blocks[b as usize].term.for_succs(&f.ops, |t| {
+            let old = idom[t as usize];
+            let (mut x, mut y) = (b, old);
+            if old != u32::MAX {
                 while x != y {
-                    if x > y { x = idom[x as usize]; }
+                    if rank(x) > rank(y) { x = idom[x as usize]; }
                     else { y = idom[y as usize]; }
                 }
             }
-            idom[t as usize] = x;
-        }
+            if x != old {
+                in_order &= rank(t) > rank(b);
+                if in_order { idom[t as usize] = x; }
+            }
+        });
+        if !in_order { return false; }
     }
-    if forward { return idom; }
-    idom[1..].fill(u32::MAX);
-    // reverse postorder
+    true
+}
+
+/// Use the caller's reachable predecessors when it already needs them for a loop walk.
+pub(crate) fn idoms_with_preds(f: &Func, cached: Option<&PredGraph>) -> Vec<u32> {
+    let n = f.blocks.len();
+    let mut idom = vec![u32::MAX; n];
+    idom[0] = 0;
+    if n == 1 || idoms_in_order(f, &mut idom, 0..n as u32, |b| b) { return idom; }
+    // Reverse postorder puts all but retreating edges in forward order.
     let mut rpo: Vec<u32> = Vec::with_capacity(n);
-    let mut seen = vec![false; n];
+    let mut order = vec![u32::MAX; n];
     let mut stack: Vec<(u32, bool)> = Vec::with_capacity(2 * n);
     stack.push((0, false));
     while let Some((b, done)) = stack.pop() {
         if done {
             rpo.push(b);
-        } else if !std::mem::replace(&mut seen[b as usize], true) {
+        } else if order[b as usize] == u32::MAX {
+            order[b as usize] = 0;
             stack.push((b, true));
-            // pushed, then reversed in place: the first successor is visited first
-            let at = stack.len();
-            stack.extend(succs_of(b).map(|t| (t, false)));
-            stack[at..].reverse();
+            for t in f.blocks[b as usize].term.succs(&f.ops).rev() {
+                if order[t as usize] == u32::MAX { stack.push((t, false)); }
+            }
         }
     }
     rpo.reverse();
-    // one table: per block its reverse-postorder number, then the predecessor offsets, then the
-    // fill cursors
-    let mut table = vec![0u32; if cached.is_some() { n } else { 3 * n + 2 }];
-    let (order, rest) = table.split_at_mut(n);
-    order.fill(u32::MAX);
     for (i, b) in rpo.iter().enumerate() {
         order[*b as usize] = i as u32;
     }
-    let mut retreats = false;
+    idom[1..].fill(u32::MAX);
+    if idoms_in_order(f, &mut idom, rpo.iter().copied(), |b| order[b as usize]) { return idom; }
+    // A retreating edge changed a parent. Solve all joins to a fixpoint.
+    idom[1..].fill(u32::MAX);
+    let mut scratch;
     let preds = if let Some(p) = cached {
-        retreats = rpo.iter().any(|&b| p[b as usize].iter().any(|&a| order[a as usize] >= order[b as usize]));
         Preds::Cached(p)
     } else {
-        Preds::build(f, rpo.iter().copied(), rest, |b, t| retreats |= order[t as usize] <= order[b as usize])
+        scratch = vec![0; 2 * n + 2];
+        Preds::build(f, rpo.iter().copied(), &mut scratch, |_, _| {})
     };
     let mut changed = true;
     while changed {
@@ -295,15 +296,39 @@ pub(crate) fn idoms_with_preds(f: &Func, cached: Option<&[Vec<u32>]>) -> Vec<u32
             }
             if new != u32::MAX && idom[b as usize] != new {
                 idom[b as usize] = new;
-                // without a retreating edge every predecessor was final when read
-                changed = retreats;
+                changed = true;
             }
         }
     }
     idom
 }
 
-/// Dominator-tree pre/post numbers: `a` dominates `b` iff pre[a] <= pre[b] && post[b] <= post[a].
+/// A block in the dominator tree, four to a cache line. An unreachable block has the numbers
+/// u32::MAX and `post` 0.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DomNode {
+    /// the entry's is itself
+    pub idom: u32,
+    /// when a walk of the tree enters the block
+    pub pre: u32,
+    /// when the walk leaves it
+    pub post: u32,
+    /// the number of blocks that dominate it, itself left out
+    pub depth: u32,
+}
+
+const _: () = assert!(size_of::<DomNode>() == 16 && !std::mem::needs_drop::<DomNode>());
+
+impl DomNode {
+    const UNREACHED: DomNode = DomNode { idom: u32::MAX, pre: u32::MAX, post: 0, depth: u32::MAX };
+    /// This block dominates `b` (both reachable).
+    #[inline]
+    pub fn dominates(&self, b: &DomNode) -> bool {
+        self.pre <= b.pre && b.post <= self.post
+    }
+}
+
 /// Dominator-tree children, flat: block b's children (ascending) are
 /// `child[off[b]..off[b + 1]]`.
 pub struct DomKids {
@@ -321,15 +346,12 @@ impl std::ops::Index<usize> for DomKids {
 
 /// Dominance over f's blocks (pre/post numbers of the dominator tree).
 pub struct Dom {
-    pre: Vec<u32>,
-    post: Vec<u32>,
+    nodes: Vec<DomNode>,
 }
 
 impl Dom {
     pub fn new(f: &Func) -> Dom {
-        let idom = idoms(f);
-        let (pre, post, _) = dom_numbers(&idom);
-        Dom { pre, post }
+        Dom { nodes: dom_nodes(&idoms(f)).0 }
     }
     /// instruction (a, i) runs before (b, j) on every path from the entry to (b, j)
     /// (j == usize::MAX: b's terminator)
@@ -337,74 +359,169 @@ impl Dom {
         if a.0 == b.0 {
             return a.1 < b.1;
         }
-        let (x, y) = (a.0 as usize, b.0 as usize);
-        self.pre[x] <= self.pre[y] && self.post[y] <= self.post[x]
+        self.nodes[a.0 as usize].dominates(&self.nodes[b.0 as usize])
     }
 }
 
+/// A function's `dom_numbers`: the dominator tree for a caller that reads the numbers alone.
+pub struct DomNumbers {
+    pub pre: Vec<u32>,
+    pub post: Vec<u32>,
+}
+
+impl DomNumbers {
+    pub fn build(f: &Func) -> DomNumbers {
+        let (pre, post, _) = dom_numbers(&idoms(f));
+        DomNumbers { pre, post }
+    }
+}
+
+/// `dom_nodes`, as the pre and the post numbers.
 pub fn dom_numbers(idom: &[u32]) -> (Vec<u32>, Vec<u32>, DomKids) {
+    let (nodes, children) = dom_nodes(idom);
+    (nodes.iter().map(|n| n.pre).collect(), nodes.iter().map(|n| n.post).collect(), children)
+}
+
+/// The numbers `dom_nodes`' walk gives, when every parent is in front of its children: a block's
+/// subtree of k blocks takes 2k ticks, right after those of the siblings in front of it.
+fn number_in_order(nodes: &mut [DomNode]) {
+    // `post` holds the subtree's ticks, then the next child's `pre`: past the last one, that is
+    // the tick on which the walk leaves the block
+    for b in (0..nodes.len()).rev() {
+        let DomNode { idom: p, post: below, .. } = nodes[b];
+        if p == u32::MAX { continue; }
+        nodes[b].post = below + 2;
+        if p as usize != b { nodes[p as usize].post += below + 2; }
+    }
+    for b in 0..nodes.len() {
+        let DomNode { idom: p, post: ticks, .. } = nodes[b];
+        if p == u32::MAX { continue; }
+        let (pre, depth) = if p as usize == b { (0, 0) } else {
+            let up = &mut nodes[p as usize];
+            let pre = up.post;
+            up.post += ticks;
+            (pre, up.depth + 1)
+        };
+        nodes[b] = DomNode { idom: p, pre, post: pre + 1, depth };
+    }
+}
+
+/// The dominator tree of the blocks with these immediate dominators.
+pub fn dom_nodes(idom: &[u32]) -> (Vec<DomNode>, DomKids) {
     let n = idom.len();
-    let mut off = vec![0u32; n + 1];
+    // (off[p + 2] counts p's children, then off[p + 1] is where its next one goes, and ends up
+    // where they end)
+    let mut off = vec![0u32; n + 2];
+    // every parent is in front of its children
+    let mut in_order = true;
     for b in 1..n {
         if idom[b] != u32::MAX && idom[b] as usize != b {
-            off[idom[b] as usize + 1] += 1;
+            off[idom[b] as usize + 2] += 1;
+            in_order &= (idom[b] as usize) < b;
         }
     }
-    for i in 0..n {
-        off[i + 1] += off[i];
+    for i in 2..n + 2 {
+        off[i] += off[i - 1];
     }
-    let mut fill = off.clone();
-    let mut child = vec![0u32; off[n] as usize];
+    let mut child = vec![0u32; off[n + 1] as usize];
     for b in 1..n {
         if idom[b] != u32::MAX && idom[b] as usize != b {
-            let p = idom[b] as usize;
-            child[fill[p] as usize] = b as u32;
-            fill[p] += 1;
+            let at = &mut off[idom[b] as usize + 1];
+            child[*at as usize] = b as u32;
+            *at += 1;
         }
     }
+    off.pop();
     let children = DomKids { off, child };
-    let mut pre = vec![u32::MAX; n];
-    let mut post = vec![0u32; n];
+    let mut nodes: Vec<DomNode> = idom.iter().map(|&idom| DomNode { idom, ..DomNode::UNREACHED }).collect();
+    if in_order {
+        number_in_order(&mut nodes);
+        return (nodes, children);
+    }
     let mut clock = 0u32;
     let mut stack: Vec<(u32, bool)> = Vec::with_capacity(2 * n);
     stack.push((0, false));
     while let Some((b, done)) = stack.pop() {
         if done {
-            post[b as usize] = clock;
+            nodes[b as usize].post = clock;
             clock += 1;
             continue;
         }
-        pre[b as usize] = clock;
+        let up = nodes[b as usize].idom;
+        nodes[b as usize].pre = clock;
+        nodes[b as usize].depth = if up == b { 0 } else { nodes[up as usize].depth + 1 };
         clock += 1;
         stack.push((b, true));
         for &c in children[b as usize].iter().rev() {
             stack.push((c, false));
         }
     }
-    (pre, post, children)
+    (nodes, children)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The two ways to number a tree agree: on random trees, some with blocks outside, whose
+    /// parents all come first, and on the same trees with the blocks renamed.
+    #[test]
+    fn both_numberings_of_a_tree_agree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..200 {
+            let n = 1 + next(40);
+            let mut idom = vec![0u32; n];
+            for b in 1..n {
+                let p = next(b);
+                idom[b] = if next(6) == 0 || idom[p] == u32::MAX { u32::MAX } else { p as u32 };
+            }
+            let (nodes, kids) = dom_nodes(&idom);
+            // the walk by hand
+            fn walk(b: u32, depth: u32, kids: &DomKids, clock: &mut u32, out: &mut [(u32, u32, u32)]) {
+                out[b as usize] = (*clock, 0, depth);
+                *clock += 1;
+                for &c in &kids[b as usize] { walk(c, depth + 1, kids, clock, out); }
+                out[b as usize].1 = *clock;
+                *clock += 1;
+            }
+            let mut want = vec![(u32::MAX, 0, u32::MAX); n];
+            walk(0, 0, &kids, &mut 0, &mut want);
+            assert!(nodes.iter().map(|x| (x.pre, x.post, x.depth)).eq(want), "{idom:?}");
+            for p in 0..n { assert!(kids[p].iter().copied().eq((1..n as u32).filter(|&b| idom[b as usize] == p as u32))); }
+            // blocks 1.. in reverse: the parents come last, the entry stays
+            let to = |b: u32| if b == 0 || b == u32::MAX { b } else { n as u32 - b };
+            let mut turned = vec![0u32; n];
+            for b in 0..n as u32 { turned[to(b) as usize] = to(idom[b as usize]); }
+            let (nodes, kids) = dom_nodes(&turned);
+            let mut want = vec![(u32::MAX, 0, u32::MAX); n];
+            walk(0, 0, &kids, &mut 0, &mut want);
+            assert!(nodes.iter().map(|x| (x.pre, x.post, x.depth)).eq(want), "{turned:?}");
+        }
+    }
+
     #[test]
     fn block_permutation_drops_holes_and_preserves_a_join() {
         let mut f = Func::new("join".into(), 0);
         let c = f.vreg(Cls::I);
-        f.params.push(c);
+        f.params.push(c.into());
         for i in 0..6 {
             f.block();
-            f.blocks[i].term_pos = i as u64;
+            f.blocks.set_term_pos(i, i as u64);
         }
         f.blocks[0].term = Term::Branch(c, 2, 4);
         f.blocks[1].term = Term::Jump(1);
         f.blocks[2].term = Term::Jump(5);
         f.blocks[4].term = Term::Jump(5);
-        f.blocks[5].term = Term::Ret(vec![]);
+        f.blocks[5].term = Term::Ret0;
         assert_eq!(idoms(&f), [0, u32::MAX, 0, u32::MAX, 0, 0]);
         reorder_blocks(&mut f, &[0, 4, 5, 2]);
-        assert_eq!(f.blocks.iter().map(|b| b.term_pos).collect::<Vec<_>>(), [0, 4, 5, 2]);
+        assert_eq!(f.blocks.iter().map(|b| b.term_pos()).collect::<Vec<_>>(), [0, 4, 5, 2]);
         assert_eq!(f.blocks[0].term, Term::Branch(c, 3, 1));
         assert_eq!(f.blocks[1].term, Term::Jump(2));
         assert_eq!(f.blocks[3].term, Term::Jump(2));

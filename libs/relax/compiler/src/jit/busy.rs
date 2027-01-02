@@ -6,11 +6,9 @@ pub const SPEC: usize = 1;
 /// an O3 queue push: + its reason (Q_*)
 pub const PUSH: usize = 2;
 /// O3 code installed
-pub const O3: usize = 7;
-/// an O2 or verified-O1 build finished (background: counted, but it does not restart the quiet)
-pub const O2: usize = 8;
-const KINDS: usize = 9;
-const NAMES: [&str; KINDS] = ["lazy", "spec", "push calls", "push loop", "push retier", "push marked", "push profiled", "O3 installed", "O2 built (no restart)"];
+pub const O3: usize = 4;
+const KINDS: usize = 5;
+const NAMES: [&str; KINDS] = ["lazy", "spec", "push retier", "push marked", "O3 installed"];
 const SECS: usize = 128;
 static AT: [[AtomicU32; KINDS]; SECS] = [const { [const { AtomicU32::new(0) }; KINDS] }; SECS];
 /// every event so far that restarts the quiet (the latch compares it tick to tick)

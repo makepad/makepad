@@ -1,4 +1,5 @@
 // std-os lane: std::sync (differential: agree.sh)
+#![cfg_attr(relax, feature(panic_internals, core_intrinsics))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, TryLockError};
@@ -242,6 +243,13 @@ mod held_locks {
             assert_eq!(held_lock().0, guards.len() as u32);
         }
         assert_eq!(held_lock(), (4, None));
+        // a forgotten site dropped under a newer lock, then the newer one
+        let newest = locks[11].lock().unwrap();
+        let site = held_lock().1;
+        drop(guards.remove(0));
+        assert_eq!(held_lock(), (4, site));
+        drop(newest);
+        assert_eq!(held_lock(), (3, None));
         drop(guards);
         assert_eq!(held_lock(), (0, None));
         thread::spawn(|| {
@@ -337,5 +345,58 @@ mod held_locks {
         assert_eq!(held_lock().1.unwrap().line(), second_line);
         drop(second);
         assert_eq!(held_lock(), (0, None));
+    }
+}
+
+#[cfg(relax)]
+mod poisoning {
+    use super::*;
+    use core::panicking::{UNWINDS, UNWINDS_NONE, UNWINDS_SEEN, UNWINDS_UNKNOWN};
+    use std::panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe};
+
+    /// Runs `fail` under a Mutex and an RwLock writer as the process's first panic would find them.
+    fn poisons(what: &str, fail: impl Fn(usize)) {
+        for start in [UNWINDS_UNKNOWN, UNWINDS_NONE, UNWINDS_SEEN] {
+            UNWINDS.store(start, Ordering::Relaxed);
+            let (m, w, r) = (Mutex::new(0), RwLock::new(0), RwLock::new(0));
+            let mut locked = UNWINDS_UNKNOWN;
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                let _guards = (m.lock().unwrap(), w.write().unwrap(), r.read().unwrap());
+                locked = UNWINDS.load(Ordering::Relaxed);
+                fail(std::hint::black_box(0));
+            })).is_err(), "{what}");
+            // (from UNKNOWN a lock learns whether this process has panicked before)
+            if start == UNWINDS_UNKNOWN { assert_ne!(locked, start, "{what}"); } else { assert_eq!(locked, start, "{what}"); }
+            assert_eq!((m.is_poisoned(), w.is_poisoned(), r.is_poisoned()), (true, true, false), "{what} from {start}");
+            assert_eq!(UNWINDS.load(Ordering::Relaxed), UNWINDS_SEEN, "{what}");
+            assert_eq!(std::relax::held_lock(), (0, None));
+        }
+    }
+
+    struct LocksInDrop<'a>(&'a Mutex<u32>);
+    impl Drop for LocksInDrop<'_> {
+        fn drop(&mut self) { *self.0.lock().unwrap() += 1; }
+    }
+
+    #[test]
+    fn every_first_panic_poisons() {
+        std::panic::set_hook(Box::new(|_| {}));
+        poisons("panic!", |_| panic!("static"));
+        poisons("formatted", |n| panic!("{n}"));
+        poisons("payload", |_| panic_any(7u8));
+        poisons("resumed", |_| resume_unwind(Box::new(7u8)));
+        poisons("index", |n| { std::hint::black_box([1u8; 4])[n + 4]; });
+        poisons("division", |n| { std::hint::black_box(1 / n); });
+        poisons("unwrap", |n| { std::hint::black_box((n > 0).then_some(n)).unwrap(); });
+        poisons("abort", |_| unsafe { core::intrinsics_rt::abort() });
+        poisons("panic_impl", |_| unsafe { core::intrinsics_rt::panic_impl(b"direct".as_ptr(), 6, b"here".as_ptr(), 4, 1, 1) });
+        poisons("borrow", |_| { let c = std::cell::RefCell::new(0); let _a = c.borrow_mut(); let _b = c.borrow_mut(); });
+
+        // a lock taken and released by a drop the panic runs is not poisoned
+        UNWINDS.store(UNWINDS_UNKNOWN, Ordering::Relaxed);
+        let m = Mutex::new(0);
+        assert!(catch_unwind(AssertUnwindSafe(|| { let _d = LocksInDrop(&m); panic!("in a frame without a guard"); })).is_err());
+        assert_eq!((m.is_poisoned(), *m.lock().unwrap()), (false, 1));
+        let _ = std::panic::take_hook();
     }
 }

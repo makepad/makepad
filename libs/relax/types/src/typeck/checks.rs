@@ -13,17 +13,14 @@ impl Fcx<'_> {
     /// needs sizedness and must not relate distinct late-bound lifetimes.
     pub(super) fn defer_fn_item_sized_obligations(&mut self, ty: TyId, lo: u32) {
         let TyKind::FnDef(def, args, regions) = self.tcx.tys.kind(ty).clone() else { return };
-        let Some(sig) = self.tcx.fn_item_sig(self.prog, def).cloned() else { return };
+        let Some(sig) = self.tcx.fn_item_sig(self.prog, def) else { return };
         let args = self.tcx.complete_args(self.prog, def, self.tcx.tys.list(args), regions);
         let unsized_fn_params = self.prog.crates[self.prog.def(self.b.def).krate as usize].features(self.prog).has("unsized_fn_params");
-        for i in 0..sig.params(&self.tcx.tys).len() + 1 {
-            if i < sig.params(&self.tcx.tys).len() && unsized_fn_params { continue; }
-            let ty = if i < sig.params(&self.tcx.tys).len() { sig.params(&self.tcx.tys)[i] } else { sig.ret };
-            let poly = self.tcx.tys.intern(TyKind::FnPtr(crate::types::List::EMPTY, ty, sig.header, sig.bound_regions));
-            let poly = self.tcx.instantiate_ty(self.prog, def, &args, poly);
-            let opened = self.infcx.instantiate_binder_with_infer(poly);
-            let TyKind::FnPtr(_, ty, _, _) = self.tcx.tys.kind(opened) else { unreachable!() };
-            self.require_type_is_sized_deferred(*ty, lo);
+        let params = if unsized_fn_params { &[][..] } else { sig.params(&self.tcx.tys) };
+        let (inputs, ret) = self.tcx.instantiate_sig_tys(self.prog, def, &args, params, sig.ret);
+        for ty in inputs.into_iter().chain([ret]) {
+            let ty = self.infcx.instantiate_fn_binder_parts(&mut [], ty, None);
+            self.require_type_is_sized_deferred(ty, lo);
         }
     }
 

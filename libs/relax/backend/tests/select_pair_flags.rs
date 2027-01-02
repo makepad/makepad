@@ -23,16 +23,15 @@ fn compile(f: &Func) -> Vec<u8> {
 const W: IntTy = IntTy { bits: 64, signed: true };
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(0);
+    f.blocks.at_mut(0).push(i, 0);
 }
 
 /// f(a, b, p) = max(min(a, b) - p, p - max(a, b)) + k: one compare for min and max
 fn box_gap(k: i64) -> Func {
     let mut f = Func::new("box_gap".into(), 0);
     let (a, b, p) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b, p];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b, p]);
+    f.set_rets([Cls::I]);
     f.block();
     let v: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, Inst::ICmp(Cond::Lt, true, v[0], a, b));
@@ -43,7 +42,7 @@ fn box_gap(k: i64) -> Func {
     push(&mut f, Inst::ICmp(Cond::Gt, true, v[5], v[2], v[4]));
     push(&mut f, Inst::Sel(v[6], v[5], v[2], v[4]));
     push(&mut f, Inst::IBinI(IOp::Add, W, v[7], v[6], k));
-    f.blocks[0].term = Term::Ret(vec![v[7]]);
+    f.blocks[0].term = Term::Ret1(v[7]);
     f.verify().unwrap();
     f
 }
@@ -54,8 +53,8 @@ fn min_and_max_of_one_compare_sit_together() {
     let mut g = std::borrow::Cow::Borrowed(&f);
     relax_backend::regalloc::pair_selects_cow(&mut g);
     assert!(matches!(g, std::borrow::Cow::Owned(_)), "the max select moves up");
-    let sels: Vec<usize> = g.blocks[0].insts.iter().enumerate().filter(|(_, i)| matches!(i, Inst::Sel(_, c, ..) if *c == VReg(3))).map(|(k, _)| k).collect();
-    assert_eq!(sels, vec![1, 2], "{:?}", g.blocks[0].insts);
+    let sels: Vec<usize> = g.blocks.insts(0).iter().enumerate().filter(|(_, i)| matches!(i, Inst::Sel(_, c, ..) if *c == VReg(3))).map(|(k, _)| k).collect();
+    assert_eq!(sels, vec![1, 2], "{:?}", g.blocks.insts(0));
     assert!(g.verify().is_ok());
 }
 

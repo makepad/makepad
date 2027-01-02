@@ -5,8 +5,7 @@
 use relax_backend::{exec::Code, rir::*, x64};
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(x) = (((x & 0x8000_0001) ^ 0xFFFF_0000) | 0x8000_0000) + 0x9000_0000 - 0xA000_0000) * 0x8000_0003,
@@ -16,8 +15,8 @@ fn build() -> Func {
     let w = IntTy { bits: 64, signed: false };
     let mut f = Func::new("u32_imm".into(), 0);
     let x = f.vreg(Cls::I);
-    f.params = vec![x];
-    f.rets = vec![Cls::I];
+    f.set_params([x]);
+    f.set_rets([Cls::I]);
     let bl: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let vs: Vec<VReg> = (0..8).map(|_| f.vreg(Cls::I)).collect();
     push(&mut f, bl[0], Inst::IBinI(IOp::And, u, vs[0], x, 0x8000_0001));
@@ -38,7 +37,7 @@ fn build() -> Func {
     f.blocks[bl[1] as usize].term = Term::Jump(bl[3]);
     push(&mut f, bl[2], Inst::Mov(r, vs[5]));
     f.blocks[bl[2] as usize].term = Term::Jump(bl[3]);
-    f.blocks[bl[3] as usize].term = Term::Ret(vec![r]);
+    f.blocks[bl[3] as usize].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }

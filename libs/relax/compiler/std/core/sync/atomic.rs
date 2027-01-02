@@ -20,18 +20,19 @@ pub enum Ordering {
     SeqCst,
 }
 
+// (the message alone: a caller with a constant order takes the check in, and it is gone)
 fn load_order(order: Ordering) -> u8 {
     match order {
-        Ordering::Release => panic!("there is no such thing as a release load"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release load"),
+        Ordering::Release => crate::panicking::panic_str("there is no such thing as a release load"),
+        Ordering::AcqRel => crate::panicking::panic_str("there is no such thing as an acquire-release load"),
         _ => order as u8,
     }
 }
 
 fn store_order(order: Ordering) -> u8 {
     match order {
-        Ordering::Acquire => panic!("there is no such thing as an acquire store"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release store"),
+        Ordering::Acquire => crate::panicking::panic_str("there is no such thing as an acquire store"),
+        Ordering::AcqRel => crate::panicking::panic_str("there is no such thing as an acquire-release store"),
         _ => order as u8,
     }
 }
@@ -49,8 +50,8 @@ fn strongest_failure_ordering(order: Ordering) -> Ordering {
 
 fn failure_order(order: Ordering) -> u8 {
     match order {
-        Ordering::Release => panic!("there is no such thing as a release failure ordering"),
-        Ordering::AcqRel => panic!("there is no such thing as an acquire-release failure ordering"),
+        Ordering::Release => crate::panicking::panic_str("there is no such thing as a release failure ordering"),
+        Ordering::AcqRel => crate::panicking::panic_str("there is no such thing as an acquire-release failure ordering"),
         _ => order as u8,
     }
 }

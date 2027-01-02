@@ -29,77 +29,10 @@ pub(super) fn note_native_steps(prog: &Program, d: DefId) {
     }
 }
 
-/// (Unit tests) slot `id`'s O2 build now, on this thread, as the O2 worker makes one. False:
-/// its front dropped it.
-#[cfg(test)]
-pub(crate) unsafe fn o2_build_now(up: *mut Unit, id: u32) -> bool {
-    // (a hot slot's, as realtime_top_tier queues it: o2_hot)
-    (&*up).fns[id as usize].set_hot_hint(true, Ordering::Relaxed);
-    let Some(w) = owner::call(owner::Class::Program, || o2_begin(up, id)) else { return false };
-    o2_build_install(up, w);
-    true
-}
-
 /// (tests) the upgrade of slot `id`'s baseline RIR to normal RIR that O3 starts from
 #[cfg(test)]
 pub(crate) unsafe fn build_normal(up: *mut Unit, id: u32) -> Result<(), String> {
     build_rir_mode(up, id, RirMode::Normal)
-}
-
-/// Tests: run-ahead O3 on this thread until it finds nothing more to do (the idle and memory
-/// gates are the threads'). Returns the candidates it took.
-#[cfg(test)]
-pub(crate) unsafe fn ahead_o3_drain(up: *mut Unit) -> usize {
-    ahead_o3_drain_mode(up, false)
-}
-
-/// Exercise held first code even if a candidate can take O3 directly.
-/// A full drain also retires any speculative code superseded by O3.
-#[cfg(all(test, unix))]
-pub(crate) unsafe fn ahead_o3_until_held(up: *mut Unit) -> usize {
-    ahead_o3_drain_mode(up, true)
-}
-
-unsafe fn ahead_o3_drain_mode(up: *mut Unit, hold_first: bool) -> usize {
-    let mut taken = 0;
-    let mut idle_scans = 0;
-    while idle_scans < 2 {
-        match ahead_o3_pop(up) {
-            Some((id, queue)) => {
-                taken += 1;
-                if hold_first && matches!(owner::publish(|| ahead_o3_step(up, id, queue)), AheadStep::Compile | AheadStep::First) {
-                    assert!(ahead_o3_work(up, id, &AheadStep::Compile));
-                    break;
-                }
-                ahead_o3_item(up, id, queue);
-                idle_scans = 0;
-            }
-            None => {
-                let before = ahead_o3_stats()[AO_QUEUED];
-                while owner::publish(|| with_ahead_o3(up, |a| (&*up).ahead_o3_scan(a))) {}
-                idle_scans = if ahead_o3_stats()[AO_QUEUED] == before { idle_scans + 1 } else { 0 };
-                if idle_scans == 1 {
-                    ahead_o3_retry(up);
-                }
-            }
-        }
-    }
-    taken
-}
-
-/// Tests: slot `id`'s stand-in, while no call has taken it.
-#[cfg(test)]
-pub(crate) unsafe fn ahead_o3_standin(up: *mut Unit, id: u32) -> Option<u64> {
-    with_ahead_o3(up, |a| a.standins.get(&id).map(|s| s.0))
-}
-
-/// Tests: whether anything will build a slot again because `id` or its caller `id` is built.
-#[cfg(test)]
-pub(crate) unsafe fn registered_for_rebuild(up: *mut Unit, id: u32) -> bool {
-    let u = &mut *up;
-    u.fold_linked_copies();
-    u.kept_users.contains_key(&id) || u.kept_users.values().any(|v| v.contains(&id))
-        || UNVERIFIED_LEFT.lock().unwrap().iter().any(|&(k, _, r)| k == up as usize && r == id)
 }
 
 /// Tests: a disk cache for the unit, as a run has one.
@@ -199,12 +132,6 @@ pub(crate) fn realtime_split_counts() -> [u64; 3] {
     [0, 2, 3].map(|i| RT_SPLIT[i].load(Ordering::Relaxed))
 }
 
-/// (unit tests) An O2 build of slot `id` of unit `unit` on this thread, as a worker runs one.
-#[cfg(test)]
-pub(crate) fn run_o2_now(unit: usize, id: u32) {
-    run_o2(unit, id, queue::O2Kind::Normal);
-}
-
 /// (unit tests) No build is queued or running: the next back end is the one a test starts.
 #[cfg(test)]
 pub(crate) fn builds_idle() -> bool {
@@ -225,4 +152,19 @@ pub(crate) fn wait_back_end_held() {
     while BACK_END_GATE.load(Ordering::SeqCst) != 2 {
         seen = BACK_END_STOPPED.1.wait(seen).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// (tests) Slot `id`'s first code, built ahead of any call as a speculative job builds it: staged in
+/// its `spec`, the cache record held for the first call.
+#[cfg(all(test, unix))]
+pub(crate) unsafe fn stage_first_code(up: *mut Unit, id: u32) {
+    let begin = owner::call(owner::Class::Program, || split_begin_as(up, id, SplitKind::Held));
+    let work = match begin {
+        Begin::Back(work) => work,
+        Begin::Done(Split::Failed(e)) => panic!("slot {id}: {e}"),
+        Begin::Done(_) => panic!("slot {id} needs no first build"),
+    };
+    let mut guard = FlightGuard::new(up, work.slots.clone());
+    let done = work.run();
+    assert!(matches!(owner::publish(|| split_finish(up, done, &mut guard)), Split::Spec));
 }

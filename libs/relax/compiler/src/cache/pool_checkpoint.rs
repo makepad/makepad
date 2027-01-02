@@ -3,6 +3,7 @@
 //! The journal opens with the seal and global compile digest it was written under, so a
 //! build over edited sources can take it as a candidate source like any image.
 use super::*;
+use std::borrow::Cow;
 use pool_pack::{IndexModel, NewPack, PackGoals, PoolOpError, WireSha};
 use relax_pool_wire::{FileId16, NeverCancel, PoolFile, PoolFileKind, PoolReader, WireReader, WireWriter,
     frame::PackLayout, index::{DataEntry, FunctionEntry, LiveKind, PackEntry}, page::{BlockPack, PageEntry, PageKind},
@@ -29,13 +30,15 @@ fn get<'a>(r: &mut WireReader<'a>) -> Result<&'a [u8], WireError> {
 
 type PackedChunk = (PackEntry, DataEntry);
 type StageChunk<'a> = dyn Fn(NewPack) -> Result<(), PoolOpError> + Sync + 'a;
-type Receipt = Result<(IndexModel, pool_index::InstallBase), String>;
 
-/// Once the dictionary closes, all remaining rows borrow immutable
-/// placements. A pack worker can encode them directly in its own chunk.
+/// The rows after the seal borrow the draft and immutable placements.
+/// A pack worker can encode them directly in its own chunk.
 enum Tail<'a> {
+    Keyed(u8, Id, Cow<'a, [u8]>),
+    Image(Cow<'a, [u8]>, Cow<'a, [u8]>),
+    Dict(usize, Vec<u8>),
     Pack(&'a BlockPack),
-    Body(&'a pool_stream::Packed, &'a [u8]),
+    Body(&'a pool_stream::Election, &'a [u8]),
 }
 
 // Each cut is forced by the first row of the next chunk. Even before its
@@ -52,17 +55,13 @@ struct Chunks<'scope, 'env> {
     tail_len: usize,
     pending: std::collections::VecDeque<crate::pool::ScopedJoinHandle<'scope, Result<PackedChunk, PoolOpError>>>,
     ready: Vec<PackedChunk>,
-    // At most the last packing batch travels to the stream writer.
-    // A single oversized row switches back to synchronous staging.
-    deferred: bool,
-    encoded: Vec<crate::pool::ScopedJoinHandle<'scope, Result<Vec<u8>, WireError>>>,
 }
 
 impl<'scope, 'env> Chunks<'scope, 'env> {
     fn new(scope: &'scope crate::pool::Scope<'scope, 'env>, goals: &'scope PackGoals, next: u64, workers: usize,
         stage: &'scope StageChunk<'scope>) -> Self {
         Self { scope, goals, stage, workers, next, buffer: Vec::new(), tail: Vec::new(), tail_len: 0,
-            pending: Default::default(), ready: Vec::new(), deferred: false, encoded: Vec::new() }
+            pending: Default::default(), ready: Vec::new() }
     }
 
     fn goal(&self) -> usize { self.goals.pack_raw as usize - DataRecord::FIXED_LEN }
@@ -88,7 +87,10 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
     }
 
     fn defer(&mut self, row: Tail<'scope>) -> Result<(), PoolOpError> {
-        let size = match row {
+        let size = match &row {
+            Tail::Keyed(_, _, bytes) => Id::LEN + 8 + bytes.len(),
+            Tail::Image(bytes, meta) => 16 + bytes.len() + meta.len(),
+            Tail::Dict(_, bytes) => 16 + bytes.len(),
             Tail::Pack(_) => BlockPack::LEN,
             Tail::Body(_, proof) => Id::LEN + FunctionEntry::LEN + 8 + proof.len(),
         };
@@ -101,6 +103,21 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
     fn fill(mut bytes: Vec<u8>, tail: Vec<Tail<'_>>) -> Result<Vec<u8>, WireError> {
         for row in tail {
             match row {
+                Tail::Keyed(kind, id, row) => {
+                    bytes.push(kind);
+                    bytes.put(&id.0)?;
+                    put(&mut bytes, &row);
+                }
+                Tail::Image(image, meta) => {
+                    bytes.push(IMAGE);
+                    put(&mut bytes, &image);
+                    put(&mut bytes, &meta);
+                }
+                Tail::Dict(start, rows) => {
+                    bytes.push(DICT);
+                    bytes.put_u64(start as u64)?;
+                    put(&mut bytes, &rows);
+                }
                 Tail::Pack(head) => { bytes.push(PACK); head.encode(&mut bytes)?; }
                 Tail::Body(f, proof) => {
                     bytes.push(BODY);
@@ -130,24 +147,6 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
             kind: relax_pool_wire::index::DataKind::Immutable }))
     }
 
-    fn stage_batch(raw: Vec<Vec<u8>>, goals: &PackGoals, stage: &StageChunk<'_>) -> Result<Vec<PackedChunk>, PoolOpError> {
-        let mut raw = raw.into_iter();
-        let Some(first) = raw.next() else { return Ok(Vec::new()) };
-        crate::pool::scope(|scope| {
-            let jobs: Vec<_> = raw.map(|bytes| scope.spawn(move || Self::build(bytes, goals, stage))).collect();
-            let mut ready = Vec::with_capacity(1 + jobs.len());
-            ready.push(Self::build(first, goals, stage)?);
-            for job in jobs {
-                ready.push(job.join().map_err(|_| invalid("checkpoint pack worker"))??);
-            }
-            Ok(ready)
-        })
-    }
-
-    fn encoded(&mut self) -> Result<Vec<Vec<u8>>, WireError> {
-        self.encoded.drain(..).map(|job| job.join().map_err(|_| invalid("checkpoint row worker"))?).collect()
-    }
-
     fn drain(&mut self, keep: usize) -> Result<(), PoolOpError> {
         while self.pending.len() > keep {
             let job = self.pending.pop_front().unwrap();
@@ -165,22 +164,10 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
         let tail = std::mem::take(&mut self.tail);
         let tail_len = std::mem::take(&mut self.tail_len);
         let large = bytes.len() + tail_len > self.goal();
-        let fill = move || {
+        let build = move || {
             bytes.reserve_exact(tail_len);
-            Self::fill(bytes, tail)
+            Self::build(Self::fill(bytes, tail)?, goals, stage)
         };
-        if self.deferred {
-            if large || self.encoded.len() == self.workers {
-                let raw = self.encoded()?;
-                self.ready.extend(Self::stage_batch(raw, goals, stage)?);
-            }
-            if !large {
-                self.encoded.push(self.scope.spawn(fill));
-                return Ok(());
-            }
-            self.deferred = false;
-        }
-        let build = move || Self::build(fill()?, goals, stage);
         if self.workers > 1 && !last && !large {
             self.drain(self.workers - 2)?;
             self.pending.push_back(self.scope.spawn(build));
@@ -193,10 +180,28 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
         Ok(())
     }
 
-    fn pack(mut self, model: &mut IndexModel) -> Result<(u64, Vec<Vec<u8>>), PoolOpError> {
+    fn bodies(&mut self, model: &mut IndexModel, heads: &'scope BTreeMap<FileId16, BlockPack>,
+        rows: impl Iterator<Item = &'scope pool_stream::Election>) -> Result<(), PoolOpError> {
+        let mut last_pack = None;
+        for f in rows {
+            let pack = f.entry.locator.pack_id;
+            if last_pack != Some(pack) {
+                if let std::collections::btree_map::Entry::Vacant(e) = model.packs.entry(pack) {
+                    let head = heads.get(&pack).ok_or(invalid("missing checkpoint pack"))?;
+                    self.defer(Tail::Pack(head))?;
+                    e.insert(head.entry);
+                }
+                last_pack = Some(pack);
+            }
+            self.defer(Tail::Body(f, f.shape.proof()?))?;
+        }
+        Ok(())
+    }
+
+    fn pack(mut self, model: &mut IndexModel) -> Result<u64, PoolOpError> {
         if !self.buffer.is_empty() { self.seal(true)?; }
-        let raw = self.encoded()?;
-        Ok((Self::record(model, self.ready)?, raw))
+        self.drain(0)?;
+        Self::record(model, self.ready)
     }
 
     fn record(model: &mut IndexModel, rows: Vec<PackedChunk>) -> Result<u64, PoolOpError> {
@@ -212,180 +217,337 @@ impl<'scope, 'env> Chunks<'scope, 'env> {
     }
 }
 
+/// The initializers, descriptors and definitions the journal already holds.
 #[derive(Default)]
-pub(super) struct Journal {
-    model: IndexModel,
-    pending: Option<std::sync::mpsc::Receiver<Receipt>>,
-    nodes: usize,
-    subset: Option<pool_symbols::DictSubset>,
-    completed: usize,
-    proofs: crate::pack::Scratch,
+struct Seen {
     descriptors: FxHashSet<Id>,
     defs: FxHashSet<Id>,
     images: FxHashSet<Id>,
 }
 
-impl Journal {
-    pub(super) fn join(&mut self, stream: &mut pool_stream::Stream) -> Result<(), String> {
-        if let Some(result) = self.pending.take() {
-            (self.model, stream.placed.base) = result.recv().map_err(|_| "checkpoint writer exited")??;
+#[derive(Clone, Copy)]
+enum Item { Symbol(Id), Def(Id), Image(Id) }
+
+impl Seen {
+    /// The new rows that `delta` reaches, in journal order. `link` gets the keys that name code.
+    /// Only initializers reachable from finished, packed bodies belong in the journal.
+    fn walk(&mut self, delta: &[(u32, pool_stream::Packed)], from: &SharedNames,
+        mut link: impl FnMut(Id) -> Result<(), WireError>) -> Result<Vec<Item>, WireError> {
+        let mut found = Vec::new();
+        // Walk references in stack order without copying every body's
+        // symbols. The stack only holds edges from the current initializer.
+        let mut refs = delta.iter().rev().filter(|(_, f)| f.journaled()).flat_map(|(_, f)| f.refs().rev());
+        let mut todo = Vec::new();
+        while let Some(key) = todo.pop().or_else(|| refs.next()) {
+            let Some(desc) = from.symbols.get(&key)? else { link(key)?; continue };
+            if !self.descriptors.insert(key) { continue; }
+            found.push(Item::Symbol(key));
+            let def = match desc.as_ref() {
+                Desc::Thunk(s) | Desc::TierRec { slot: s, .. } => { link(*s)?; None }
+                Desc::Static(id) | Desc::StaticAddr(id) => Some(*id),
+                Desc::ThreadLocal(t) => Some(t.def),
+                Desc::Foreign(i) | Desc::Missing(i) => Some(i.def),
+                _ => None,
+            };
+            if let Some(id) = def.filter(|&d| self.defs.insert(d)) { found.push(Item::Def(id)); }
+            let Some(id) = desc.storage() else { continue };
+            if !self.images.insert(id) { continue; }
+            found.push(Item::Image(id));
+            let (bytes, meta) = from.images.encoded(&id)?.ok_or(invalid("missing checkpoint initializer"))?;
+            let record = DataRecord::decode_hot(bytes)?;
+            todo.extend(record.syms.iter().filter(|s| *s != record::SELF_SYM));
+            if let Some(vtable) = &pool_data::DataMeta::decode(&meta, &record)?.vtable { todo.push(vtable.made); }
         }
+        Ok(found)
+    }
+}
+
+/// One save, taken from the recorder so that the next wave can go on beside the writer.
+struct Draft {
+    model: IndexModel,
+    seen: Seen,
+    seal: AppSeal,
+    global: Id,
+    from: SharedNames,
+    /// Found on the recorder's side already when the dictionary depends on it.
+    items: Option<Vec<Item>>,
+    nodes: Vec<(usize, Vec<u8>)>,
+    /// Every symbol of the journal's dictionary once `nodes` are in it. Empty with `items`,
+    /// whose walk put what it links to in the dictionary.
+    dictionary: Vec<Id>,
+}
+
+/// Whether each key that names code is in the dictionary, which names no symbol twice.
+fn resolves(links: &FxHashSet<Id>, dictionary: &[Id], workers: usize) -> Result<bool, WireError> {
+    let per = dictionary.len().div_ceil(workers.max(1)).max(4096);
+    let count = |part: &[Id]| part.iter().filter(|id| links.contains(id)).count();
+    crate::pool::scope(|scope| {
+        let count = &count;
+        let mut parts = dictionary.chunks(per);
+        let first = parts.next().unwrap_or_default();
+        let jobs: Vec<_> = parts.map(|part| scope.spawn(move || count(part))).collect();
+        let mut found = count(first);
+        for job in jobs { found += job.join().map_err(|_| invalid("checkpoint symbol worker"))?; }
+        Ok(found == links.len())
+    })
+}
+
+impl Draft {
+    /// Append the rows to the journal. Returns the bytes staged. Nothing is staged when a body
+    /// links to code outside the dictionary, which may since have been named for a later save.
+    fn write(&mut self, delta: &[(u32, pool_stream::Packed)], heads: &BTreeMap<FileId16, BlockPack>, goals: &PackGoals,
+        workers: usize, stage: &StageChunk<'_>) -> Result<u64, PoolOpError> {
+        let items = match self.items.take() {
+            Some(items) => items,
+            None => {
+                let mut links = FxHashSet::default();
+                let items = self.seen.walk(delta, &self.from, |id| { links.insert(id); Ok(()) })?;
+                if !resolves(&links, &std::mem::take(&mut self.dictionary), workers)? { return Err(invalid("checkpoint symbol").into()); }
+                items
+            }
+        };
+        let from = &self.from;
+        crate::pool::scope(|scope| {
+            let mut chunks = Chunks::new(scope, goals, self.model.live.len() as u64, workers, stage);
+            if self.model.live.is_empty() {
+                let out = chunks.row(SEAL, AppSeal::LEN + Id::LEN)?;
+                self.seal.encode(out)?;
+                out.put(&self.global.0)?;
+            }
+            for item in items {
+                chunks.defer(match item {
+                    Item::Symbol(key) => Tail::Keyed(SYMBOL, key, match from.symbols.spilled(&key) {
+                        Some(row) => Cow::Borrowed(row),
+                        None => {
+                            let mut row = Vec::new();
+                            from.symbols.get(&key)?.ok_or(invalid("checkpoint symbol"))?.encode(&mut row)?;
+                            Cow::Owned(row)
+                        }
+                    }),
+                    Item::Def(id) => Tail::Keyed(DEF, id, Cow::Borrowed(&from.defs.get(&id).ok_or(invalid("checkpoint definition"))?[..])),
+                    Item::Image(id) => {
+                        let (bytes, meta) = from.images.encoded(&id)?.ok_or(invalid("missing checkpoint initializer"))?;
+                        Tail::Image(Cow::Borrowed(bytes), meta)
+                    }
+                })?;
+            }
+            for (start, rows) in std::mem::take(&mut self.nodes) { chunks.defer(Tail::Dict(start, rows))?; }
+            chunks.bodies(&mut self.model, heads, delta.iter().map(|(_, f)| f).filter(|f| f.journaled()).map(|f| &**f))?;
+            chunks.pack(&mut self.model)
+        })
+    }
+}
+
+/// Encode a range of dictionary nodes in parts of a fixed size, so the rows never depend on the
+/// number of workers.
+fn encode_nodes(arena: &SymArena, subset: Option<&pool_symbols::DictSubset>, nodes: std::ops::Range<usize>) -> Result<Vec<(usize, Vec<u8>)>, WireError> {
+    const PART: usize = if cfg!(test) { 3 } else { 1 << 15 };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts = nodes.len().div_ceil(PART);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let part = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if part >= parts { return done; }
+            let mut start = nodes.start + part * PART;
+            let end = nodes.end.min(start + PART);
+            let mut goal = 256 << 10;
+            while start < end {
+                let mut rows = Vec::new();
+                let next = arena.append_dict_chunk(&mut rows, start, goal, subset);
+                // Rows end by size alone. Halve the goal until they stop at the part's end:
+                // a goal of nothing still takes one node.
+                if next > end { goal /= 2; continue; }
+                done.push((start, rows));
+                start = next;
+            }
+        }
+    };
+    let mut rows = crate::pool::scope(|scope| {
+        let work = &work;
+        let jobs: Vec<_> = (1..pool_pack::pack_workers().min(parts)).map(|_| scope.spawn(work)).collect();
+        let mut rows = work();
+        for job in jobs { rows.extend(job.join().map_err(|_| invalid("checkpoint dictionary worker"))?); }
+        Ok::<_, WireError>(rows)
+    })?;
+    rows.sort_unstable_by_key(|&(start, _)| start);
+    Ok(rows)
+}
+
+/// What the writer hands back once a save is durable.
+struct Saved {
+    model: IndexModel,
+    base: pool_index::InstallBase,
+    seen: Seen,
+    proofs: crate::pack::Scratch,
+    /// The bodies the save covered, moved to private mappings.
+    spill: Option<pool_stream::Spill>,
+}
+
+struct Since(std::time::Instant);
+
+impl Default for Since {
+    fn default() -> Self { Self(std::time::Instant::now()) }
+}
+
+#[derive(Default)]
+pub(super) struct Journal {
+    model: IndexModel,
+    pending: Option<(std::sync::mpsc::Receiver<Result<Saved, String>>, std::ops::Range<usize>)>,
+    #[cfg(test)]
+    pub(super) fail_stage: bool,
+    /// Lose the end of the next spill, and set this once that spill was refused.
+    #[cfg(test)]
+    pub(super) tear_spill: Option<Arc<std::sync::atomic::AtomicBool>>,
+    nodes: usize,
+    subset: Option<pool_symbols::DictSubset>,
+    completed: usize,
+    proofs: crate::pack::Scratch,
+    seen: Seen,
+    /// The last save, or the start of the walk.
+    since: Since,
+}
+
+fn automatic_save(age: std::time::Duration, defer_first: bool, fresh: usize, last: bool) -> bool {
+    if defer_first && age < std::time::Duration::from_secs(90) { return false; }
+    last || fresh >= CHECKPOINT_BODIES || fresh != 0 && age >= CHECKPOINT_AGE
+}
+
+impl Journal {
+    /// Short walks publish their image directly. Once a walk has saved, keep
+    /// protecting subsequent work at the usual cadence. Explicit saves bypass this.
+    pub(super) fn automatic(&self, first: bool, fresh: usize, last: bool) -> bool {
+        static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let early = cfg!(test) || *EARLY.get_or_init(|| std::env::var_os("RELAX_POOL_CHECKPOINT").is_some_and(|v| v == "1"));
+        automatic_save(self.since.0.elapsed(), first && !early, fresh, last)
+    }
+
+    /// Wait for the save in flight and take its result back. Whether there was one.
+    /// After an error the journal starts over: a failed save keeps no part of the state it took.
+    pub(super) fn join(&mut self, stream: &mut pool_stream::Stream) -> Result<bool, String> {
+        let Some((result, rows)) = self.pending.take() else { return Ok(false) };
+        let saved = {
+            let _budget = crate::pool::suspend();
+            result.recv().unwrap_or_else(|_| Err("checkpoint writer exited".into()))
+        };
+        let done = saved.and_then(|saved| self.accept(saved, rows, stream));
+        if done.is_err() { *self = Self::default(); }
+        done.map(|()| true)
+    }
+
+    fn accept(&mut self, saved: Saved, rows: std::ops::Range<usize>, stream: &mut pool_stream::Stream) -> Result<(), String> {
+        let Saved { model, base, seen, proofs, spill } = saved;
+        stream.placed.base = base;
+        if let Some(spill) = spill { spill.install(stream.placed.bodies.get_mut(rows).ok_or("checkpoint rows")?); }
+        (self.model, self.seen, self.proofs) = (model, seen, proofs);
         Ok(())
     }
 
+    /// Only what the next wave can change is read here. The rest runs on the writer when deferred.
+    /// `spill` moves the proofs of a deferred save out of memory, for a walk that goes on.
+    /// After an error the journal starts over, as after a failed `join`.
     pub(super) fn save(&mut self, names: &Names, stream: &mut pool_stream::Stream, seal: &AppSeal, global: Id,
-        deferred: bool, start: Option<std::time::Instant>,
+        deferred: bool, spill: bool, start: Option<std::time::Instant>,
+        publish: impl FnOnce(&IndexModel, &mut pool_index::InstallBase) -> Result<bool, String> + Send + 'static)
+        -> Result<(), String> {
+        let done = self.start(names, stream, seal, global, deferred, spill, start, publish);
+        if done.is_err() { *self = Self::default(); }
+        done
+    }
+
+    fn start(&mut self, names: &Names, stream: &mut pool_stream::Stream, seal: &AppSeal, global: Id,
+        deferred: bool, spill: bool, start: Option<std::time::Instant>,
         publish: impl FnOnce(&IndexModel, &mut pool_index::InstallBase) -> Result<bool, String> + Send + 'static)
         -> Result<(), String> {
         let stage = stream.checkpoint_stage()?;
-        let start_row = self.completed;
-        let (bytes, raw) = self.append(names, &stream.placed.bodies, &stream.placed.heads, seal, global, &stage, deferred)
-            .map_err(|e| e.to_string())?;
-        let mut model = std::mem::take(&mut self.model);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_stage) { return Err("checkpoint staging failed".into()); }
+        let rows = self.completed..stream.placed.bodies.len();
+        let delta = stream.placed.bodies.get(rows.clone()).ok_or("checkpoint cursor")?.to_vec();
+        let mut draft = self.draft(names, &delta, seal, global).map_err(|e| e.to_string())?;
+        let heads = stream.placed.heads.clone();
+        let workers = pool_pack::pack_workers();
+        let workers = if deferred { workers.div_ceil(2) } else { workers };
+        const SPILL: u64 = if cfg!(test) { 1 } else { PackGoals::PACK_RAW };
+        let spill = spill && deferred && delta.iter().map(|(_, f)| f.shape.certificate.len() as u64).sum::<u64>() >= SPILL;
+        let mut proofs = std::mem::take(&mut self.proofs);
+        #[cfg(test)]
+        let torn = self.tear_spill.take_if(|_| spill);
+        #[cfg(test)]
+        { proofs.tear = torn.is_some(); }
         let mut base = stream.placed.base;
         let emitted = stream.emitted;
-        let queued = !raw.is_empty();
-        let finish = move || -> Receipt {
-            let bytes = if queued {
-                let ready = Chunks::stage_batch(raw, &pool_publish::desktop_goals(), &stage).map_err(|e| e.to_string())?;
-                bytes + Chunks::record(&mut model, ready).map_err(|e| e.to_string())?
-            } else { bytes };
-            let published = publish(&model, &mut base)?;
+        let dir = crate::dirs::cache_dir();
+        let finish = move || -> Result<Saved, String> {
+            let (bytes, spill) = crate::pool::scope(|scope| {
+                let job = spill.then(|| scope.spawn(|| pool_stream::Placements::spill_proofs(&delta, &mut proofs, &dir)));
+                let bytes = draft.write(&delta, &heads, &pool_publish::desktop_goals(), workers, &stage)?;
+                let spill = match job.map(|job| job.join().map_err(|_| invalid("checkpoint spill worker"))).transpose()? {
+                    Some(Ok(spill)) => Some(spill),
+                    Some(Err(why)) => {
+                        eprintln!("relax precompile: retaining checkpoint proofs in memory: {why}");
+                        None
+                    }
+                    None => None,
+                };
+                Ok::<_, PoolOpError>((bytes, spill))
+            }).map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            if let Some(torn) = torn { torn.store(spill.is_none() && !proofs.tear, std::sync::atomic::Ordering::Release); }
+            let published = publish(&draft.model, &mut base)?;
             if let Some(start) = start.filter(|_| published) {
                 eprintln!("relax precompile: checkpoint {emitted} bodies, {bytes} metadata bytes in {:.1} ms",
                     start.elapsed().as_secs_f64() * 1e3);
             }
-            Ok((model, base))
+            let Draft { model, seen, .. } = draft;
+            Ok(Saved { model, base, seen, proofs, spill })
         };
-        if queued {
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            stream.submit_checkpoint(move || { let _ = send.send(finish()); })?;
-            self.pending = Some(receive);
-            if let Some(start) = start { eprintln!("relax precompile: queued checkpoint in {:.1} ms", start.elapsed().as_secs_f64() * 1e3); }
-        } else {
-            (self.model, stream.placed.base) = finish()?;
-        }
-        if deferred && stream.placed.bodies[start_row..].iter()
-            .map(|(_, f)| f.shape.certificate.len() as u64).sum::<u64>() >= PackGoals::PACK_RAW {
-            if let Err(why) = stream.placed.spill_proofs(start_row, &mut self.proofs, &crate::dirs::cache_dir()) {
-                eprintln!("relax precompile: retaining checkpoint proofs in memory: {why}");
-            }
-        }
+        self.since = Since::default();
+        if !deferred { return self.accept(finish()?, rows, stream); }
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        stream.submit_checkpoint(move || { let _ = send.send(finish()); })?;
+        self.pending = Some((receive, rows));
+        if let Some(start) = start { eprintln!("relax precompile: queued checkpoint in {:.1} ms", start.elapsed().as_secs_f64() * 1e3); }
         Ok(())
     }
 
-    fn append(&mut self, names: &Names, completed: &[(u32, pool_stream::Packed)], heads: &BTreeMap<FileId16, BlockPack>,
-        seal: &AppSeal, global: Id, stage: &StageChunk<'_>, deferred: bool) -> Result<(u64, Vec<Vec<u8>>), PoolOpError> {
-        // A worker can hold the input, compression scratch and final pack at
-        // once. Share the packing budget with the next wave of compilation.
-        let goals = pool_publish::desktop_goals();
-        let workers = pool_pack::pack_workers();
-        let workers = if deferred { workers.div_ceil(2) } else { workers };
-        crate::pool::scope(|scope| {
-            let mut chunks = Chunks::new(scope, &goals, self.model.live.len() as u64, workers, stage);
-            chunks.deferred = deferred;
-            self.encode(&mut chunks, names, completed, heads, seal, global)?;
-            chunks.pack(&mut self.model)
-        })
-    }
-
-    fn encode<'s>(&mut self, chunks: &mut Chunks<'s, '_>, names: &Names, completed: &'s [(u32, pool_stream::Packed)],
-        heads: &'s BTreeMap<FileId16, BlockPack>, seal: &AppSeal, global: Id) -> Result<(), PoolOpError> {
-        if self.model.live.is_empty() {
-            let out = chunks.row(SEAL, AppSeal::LEN + Id::LEN)?;
-            seal.encode(out)?;
-            out.put(&global.0)?;
-        }
-        let mut scratch = Vec::new();
-        let delta = completed.get(self.completed..).ok_or(invalid("checkpoint cursor"))?;
-        self.completed = completed.len();
-        let pending = || delta.iter().map(|(_, f)| f).filter(|f| f.journaled());
-        if self.nodes == 0 && delta.iter().any(|(_, f)| f.published) {
-            self.subset = Some(Default::default());
-        }
-        let sparse = self.subset.is_some();
-        let mut include = |id| -> Result<(), WireError> {
-            if let Some(subset) = &mut self.subset {
+    fn draft(&mut self, names: &Names, delta: &[(u32, pool_stream::Packed)], seal: &AppSeal, global: Id) -> Result<Draft, PoolOpError> {
+        let mut subset = self.subset.take();
+        if self.nodes == 0 && delta.iter().any(|(_, f)| f.published) { subset = Some(Default::default()); }
+        let from = names.share();
+        let mut seen = std::mem::take(&mut self.seen);
+        let items = if let Some(subset) = &mut subset {
+            let mut include = |id| -> Result<(), WireError> {
                 subset.add(&names.arena, names.arena.lookup(&id).ok_or(invalid("checkpoint dependency"))?);
-            }
-            Ok(())
-        };
-        if sparse {
-            for f in pending() {
+                Ok(())
+            };
+            for (_, f) in delta.iter().filter(|(_, f)| f.journaled()) {
                 include(f.shape.owner)?;
                 for key in f.inputs() { include(key)?; }
                 let proof = pool_cert::CertRecord::open(f.shape.proof()?, &f.entry.cert_digest)
                     .map_err(|_| invalid("checkpoint proof"))?;
                 for key in proof.reads().iter().filter_map(pool_cert::CertRead::proof_input) { include(key)?; }
             }
-        }
-        // Only initializers reachable from finished, packed bodies belong in the journal.
-        // Walk references in stack order without copying every body's
-        // symbols. The stack only holds edges from the current initializer.
-        let mut refs = pending().rev().flat_map(|f| f.refs().rev());
-        let mut todo = Vec::new();
-        while let Some(key) = todo.pop().or_else(|| refs.next()) {
-            let Some(desc) = names.symbols.get(&key)? else {
-                if names.arena.lookup(&key).is_none() { return Err(invalid("checkpoint symbol").into()); }
-                include(key)?;
-                continue;
-            };
-            if !self.descriptors.insert(key) { continue; }
-            let desc = desc.as_ref();
-            scratch.clear();
-            desc.encode(&mut scratch)?;
-            let out = chunks.row(SYMBOL, Id::LEN + 8 + scratch.len())?;
-            out.put(&key.0)?;
-            put(out, &scratch);
-            let def = match desc {
-                Desc::Thunk(s) | Desc::TierRec { slot: s, .. } => { include(*s)?; None }
-                Desc::Static(id) | Desc::StaticAddr(id) => Some(*id),
-                Desc::ThreadLocal(t) => Some(t.def),
-                Desc::Foreign(i) | Desc::Missing(i) => Some(i.def),
-                _ => None,
-            };
-            if let Some(id) = def.filter(|&d| self.defs.insert(d)) {
-                let bytes = names.defs.get(&id).ok_or(invalid("checkpoint definition"))?;
-                let out = chunks.row(DEF, Id::LEN + 8 + bytes.len())?;
-                out.put(&id.0)?;
-                put(out, bytes);
-            }
-            let Some(id) = desc.storage() else { continue };
-            if !self.images.insert(id) { continue; }
-            let image = names.images.get(&id)?.ok_or(invalid("missing checkpoint initializer"))?;
-            let record = DataRecord::decode_hot(&image.bytes)?;
-            todo.extend(record.syms.iter().filter(|s| *s != record::SELF_SYM));
-            if let Some(vtable) = &image.meta.vtable { todo.push(vtable.made); }
-            scratch.clear();
-            image.meta.encode(&mut scratch)?;
-            let out = chunks.row(IMAGE, 16 + image.bytes.len() + scratch.len())?;
-            put(out, &image.bytes);
-            put(out, &scratch);
-        }
-        let end = self.subset.as_mut().map_or(names.arena.len(), |s| s.order(self.nodes));
-        while self.nodes < end {
-            let start = self.nodes;
-            scratch.clear();
-            self.nodes = names.arena.append_dict_chunk(&mut scratch, start, chunks.goal() - MAGIC.len() - 8 - 1 - 16, self.subset.as_ref());
-            let out = chunks.row(DICT, 16 + scratch.len())?;
-            out.put_u64(start as u64)?;
-            put(out, &scratch);
-        }
-        drop(scratch);
-        let mut last_pack = None;
-        for f in pending() {
-            let pack = f.entry.locator.pack_id;
-            if last_pack != Some(pack) {
-                if let std::collections::btree_map::Entry::Vacant(e) = self.model.packs.entry(pack) {
-                    let head = heads.get(&pack).ok_or(invalid("missing checkpoint pack"))?;
-                    chunks.defer(Tail::Pack(head))?;
-                    e.insert(head.entry);
-                }
-                last_pack = Some(pack);
-            }
-            chunks.defer(Tail::Body(f, f.shape.proof()?))?;
-        }
-        Ok(())
+            Some(seen.walk(delta, &from, include)?)
+        } else { None };
+        let first = self.nodes;
+        let end = subset.as_mut().map_or(names.arena.len(), |s| s.order(first));
+        let nodes = encode_nodes(&names.arena, subset.as_ref(), first..end)?;
+        let dictionary = if items.is_none() { names.arena.syms(end) } else { Vec::new() };
+        // Nothing below fails.
+        (self.nodes, self.subset) = (end, subset);
+        self.completed += delta.len();
+        Ok(Draft { model: std::mem::take(&mut self.model), seen, seal: *seal, global, from, items, nodes, dictionary })
+    }
+
+    #[cfg(test)]
+    fn append(&mut self, names: &Names, completed: &[(u32, pool_stream::Packed)], heads: &BTreeMap<FileId16, BlockPack>,
+        seal: &AppSeal, global: Id, goals: &PackGoals, workers: usize, stage: &StageChunk<'_>) -> Result<u64, PoolOpError> {
+        let delta = &completed[self.completed..];
+        let mut draft = self.draft(names, delta, seal, global)?;
+        let bytes = draft.write(delta, heads, goals, workers, stage)?;
+        (self.model, self.seen) = (draft.model, draft.seen);
+        Ok(bytes)
     }
 }
 
@@ -563,6 +725,20 @@ mod tests {
     use relax_pool_wire::{PoolLease, SourceFence, TierRank, TierVerdict, page::Catalog, record::StampedFnRecord};
 
     #[test]
+    fn short_walk_skips_both_the_body_threshold_and_the_last_save() {
+        use std::time::Duration;
+        let short = Duration::from_secs(89);
+        assert!(!automatic_save(short, true, CHECKPOINT_BODIES, false));
+        assert!(!automatic_save(short, true, 0, true));
+        assert!(automatic_save(Duration::from_secs(90), true, 1, false));
+        assert!(automatic_save(Duration::from_secs(90), true, 0, true));
+        assert!(!automatic_save(Duration::from_secs(90), true, 0, false));
+        assert!(automatic_save(CHECKPOINT_AGE, false, 1, false));
+        assert!(automatic_save(Duration::ZERO, false, CHECKPOINT_BODIES, false));
+        assert!(automatic_save(Duration::ZERO, false, 0, true));
+    }
+
+    #[test]
     fn queued_checkpoint_receipts_return_only_after_publication() {
         use crate::cache::{Mode, pool_desktop::DesktopPool};
         let root = std::env::temp_dir().join(format!("relax-journal-{}", crate::pack::nonce()));
@@ -570,7 +746,7 @@ mod tests {
         let mut stream = pool_stream::Stream::new(&pool, &[]).unwrap();
         let caller = std::thread::current().id();
         let mut journal = Journal::default();
-        journal.save(&Names::default(), &mut stream, &seal(1), d(7), true, None, move |model, base| {
+        journal.save(&Names::default(), &mut stream, &seal(1), d(7), true, true, None, move |model, base| {
             assert_ne!(std::thread::current().id(), caller);
             assert_eq!(model.live.len(), 1);
             base.checkpoint = Some(41);
@@ -578,17 +754,107 @@ mod tests {
         }).unwrap();
         assert!(journal.pending.is_some() && journal.model.live.is_empty());
         assert_eq!(stream.placed.base.checkpoint, None);
-        journal.join(&mut stream).unwrap();
+        assert!(journal.join(&mut stream).unwrap());
         assert_eq!(journal.model.live.len(), 1);
         assert_eq!(stream.placed.base.checkpoint, Some(41));
         let mut next = Journal::default();
-        next.save(&Names::default(), &mut stream, &seal(1), d(7), true, None, |_, base| {
+        next.save(&Names::default(), &mut stream, &seal(1), d(7), true, true, None, |_, base| {
             base.checkpoint = Some(42);
             Err("moved source".into())
         }).unwrap();
         assert_eq!(next.join(&mut stream).unwrap_err(), "moved source");
         assert_eq!(stream.placed.base.checkpoint, Some(41));
         drop((stream, pool));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Saves run beside a walk that goes on naming and placing. The store on disk always holds the
+    /// last whole save: a link the dictionary of its own save lacks never reaches publication.
+    #[test]
+    fn deferred_checkpoints_reopen_beside_a_growing_walk_and_refuse_foreign_links() {
+        use crate::cache::{Mode, pool_desktop::DesktopPool, pool_runtime::desktop::Lease};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let seal = seal(1);
+        let app = TargetFacts::new(&seal, seal.abi).unwrap();
+        let root = std::env::temp_dir().join(format!("relax-journal-{}", crate::pack::nonce()));
+        let pool = Arc::new(pool_publish::PoolPublisher::new(DesktopPool::open(&root, Mode::On).unwrap()));
+        let mut stream = pool_stream::Stream::new(&pool, &[]).unwrap();
+        let mut names = Names::default();
+        let name = |names: &mut Names, n: u8| {
+            let r = names.arena.intern(d(1), Node::Instance { def: DefBytes(vec![n].into()), args: vec![] }).unwrap();
+            names.arena.sym(r)
+        };
+        // Body `n` calls the code that `link` names.
+        let place = |stream: &mut pool_stream::Stream, n: u32, sym: Id, link: Id| {
+            let mut cert = pool_cert::CertBuilder::new().seal(Some(d(4))).unwrap();
+            let stamp = cert.stamp(record::TargetArch::X86_64, 0).unwrap();
+            cert.project(sym, d(4), app.environment).unwrap();
+            let syms = [link];
+            let mut rec = StampedFnRecord { body: fn_record(&[1; 16], d(10 + n), cert.digest(), verdict(TierRank::O3Baseline)), stamp };
+            rec.body.syms = Table::new(&syms);
+            rec.body.object_id = rec.digest(&WireSha).unwrap();
+            let (code, locators) = pool_pack::build_packs(&[rec], &small_goals(), &pool_pack::FileIds::new()).unwrap();
+            let head = code[0].block_entry().unwrap();
+            for pack in code { stream.checkpoint_stage().unwrap()(pack).unwrap(); }
+            stream.retain(n, pool_stream::Packed::new(sym, &rec.body, &cert, locators[&rec.body.object_id]).unwrap(), head).unwrap();
+        };
+        let publish = || {
+            let (pool, called) = (pool.clone(), Arc::new(AtomicBool::new(false)));
+            let seen = called.clone();
+            let source = SourceFence { sequence: pool.source_sequence(), seal: seal.source_seal };
+            (called, move |model: &IndexModel, base: &mut pool_index::InstallBase| {
+                seen.store(true, Ordering::Release);
+                pool.checkpoint(pool_publish::PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel }, &seal, model, base)
+            })
+        };
+        // The bodies and symbols a later build finds.
+        let reopen = || {
+            let pin = Lease::pin(pool.clone()).unwrap().unwrap();
+            let tuple = pin.selector().current;
+            let root = pool_pack::read_root(&pin, &pin, tuple, &NeverCancel).unwrap();
+            let catalog = Catalog::decode(&root, tuple, &WireSha).unwrap();
+            let pages: Vec<_> = catalog.pages().map(|p| p.unwrap()).collect();
+            let [entry] = &pages[..] else { panic!("expected one store") };
+            let store = Resume::open(&pin, entry, |s, global| *s == seal && global == d(7)).unwrap().unwrap();
+            (store.len(), store.arena.len())
+        };
+        let mut journal = Journal::default();
+
+        let first = name(&mut names, 1);
+        place(&mut stream, 0, first, first);
+        let (called, save) = publish();
+        journal.save(&names, &mut stream, &seal, d(7), true, true, None, save).unwrap();
+        let second = name(&mut names, 2);
+        place(&mut stream, 1, second, first);
+        assert!(journal.join(&mut stream).unwrap() && called.load(Ordering::Acquire));
+        assert!(stream.placed.bodies[0].1.mapped() && !stream.placed.bodies[1].1.mapped());
+        assert_eq!((journal.completed, journal.nodes, reopen()), (1, 1, (1, 1)));
+
+        // The last save of a walk leaves its proofs to the image.
+        let (_, save) = publish();
+        journal.save(&names, &mut stream, &seal, d(7), true, false, None, save).unwrap();
+        name(&mut names, 3);
+        assert!(journal.join(&mut stream).unwrap());
+        assert!(!stream.placed.bodies[1].1.mapped());
+        assert_eq!((journal.completed, journal.nodes, reopen()), (2, 2, (2, 2)));
+
+        // A link nothing names, then one that the next wave names while the save is in flight.
+        let late = name(&mut Names::default(), 4);
+        let saved = stream.placed.base.checkpoint;
+        place(&mut stream, 2, name(&mut names, 3), late);
+        for named in [false, true] {
+            let (called, save) = publish();
+            journal.save(&names, &mut stream, &seal, d(7), true, true, None, save).unwrap();
+            if named { assert_eq!(name(&mut names, 4), late); }
+            assert!(journal.join(&mut stream).unwrap_err().contains("checkpoint symbol"));
+            assert!(!called.load(Ordering::Acquire), "published a link outside the dictionary");
+            assert_eq!((journal.completed, journal.nodes, journal.model.live.len()), (0, 0, 0));
+            assert_eq!((stream.placed.base.checkpoint, reopen()), (saved, (2, 2)));
+        }
+        let (_, save) = publish();
+        journal.save(&names, &mut stream, &seal, d(7), false, false, None, save).unwrap();
+        assert_eq!((journal.completed, reopen()), (3, (3, 4)));
+        drop((journal, stream, pool));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -612,22 +878,20 @@ mod tests {
         })).collect::<Vec<_>>();
         let (batch, placed) = pool_pack::build_packs(&records, &goals, &pool_pack::FileIds::seeded(71)).unwrap();
         assert_eq!(batch.len(), groups.len());
-        for (workers, deferred) in [(1, false), (3, false), (3, true), (8, true)] {
+        for workers in [1, 3, 8] {
             let mut model = IndexModel::default();
             let staged = std::sync::Mutex::new(BTreeMap::new());
             let stage = |pack: NewPack| {
                 assert!(staged.lock().unwrap().insert(pack.entry.pack_id, pack).is_none());
                 Ok(())
             };
-            let (bytes, deferred_rows) = crate::pool::scope(|scope| {
+            let bytes = crate::pool::scope(|scope| {
                 let mut chunks = Chunks::new(scope, &goals, 0, workers, &stage);
-                chunks.deferred = deferred;
                 for &size in groups.iter().copied().flatten() {
                     chunks.row(IMAGE, size).unwrap().extend_from_slice(&payload[..size]);
                 }
                 chunks.pack(&mut model).unwrap()
             });
-            assert!(deferred_rows.is_empty(), "oversized rows must drain the batch");
             let packs = staged.into_inner().unwrap();
             assert_eq!(packs.len(), batch.len());
             assert_eq!(bytes, batch.iter().map(|p| p.entry.file_len).sum::<u64>());
@@ -642,52 +906,6 @@ mod tests {
             }
         }
         let mut model = IndexModel::default();
-        let staged = std::sync::Mutex::new(BTreeMap::new());
-        let stage = |pack: NewPack| {
-            assert!(staged.lock().unwrap().insert(pack.entry.pack_id, pack).is_none());
-            Ok(())
-        };
-        let (bytes, deferred_rows) = crate::pool::scope(|scope| {
-            let mut chunks = Chunks::new(scope, &goals, 0, 3, &stage);
-            chunks.deferred = true;
-            for &size in groups[..3].iter().copied().flatten() {
-                chunks.row(IMAGE, size).unwrap().extend_from_slice(&payload[..size]);
-            }
-            chunks.pack(&mut model).unwrap()
-        });
-        assert_eq!(bytes, 0);
-        assert!(model.live.is_empty() && staged.lock().unwrap().is_empty());
-        assert_eq!(deferred_rows, raw[..3]);
-        let ready = Chunks::stage_batch(deferred_rows, &goals, &stage).unwrap();
-        Chunks::record(&mut model, ready).unwrap();
-        let packs = staged.into_inner().unwrap();
-        for (i, &(_, id)) in model.live.keys().enumerate() {
-            assert_eq!(id, records[i].id());
-            assert_eq!(packs[&model.data[&id].locator.pack_id].bytes, batch[i].bytes);
-        }
-        // A full first batch can be staged while the writer still owns
-        // the final partial batch. Both use a single ordinal space.
-        let mut model = IndexModel::default();
-        let staged = std::sync::Mutex::new(BTreeMap::new());
-        let stage = |pack: NewPack| {
-            assert!(staged.lock().unwrap().insert(pack.entry.pack_id, pack).is_none());
-            Ok(())
-        };
-        let (prefix, rest) = crate::pool::scope(|scope| {
-            let mut chunks = Chunks::new(scope, &goals, 0, 3, &stage);
-            chunks.deferred = true;
-            for &size in groups[..4].iter().copied().flatten() {
-                chunks.row(IMAGE, size).unwrap().extend_from_slice(&payload[..size]);
-            }
-            chunks.pack(&mut model).unwrap()
-        });
-        assert_eq!(rest, raw[3..4]);
-        assert_eq!(model.live.len(), 3);
-        let suffix = Chunks::record(&mut model, Chunks::stage_batch(rest, &goals, &stage).unwrap()).unwrap();
-        assert_eq!(prefix + suffix, batch[..4].iter().map(|p| p.entry.file_len).sum::<u64>());
-        assert_eq!(model.live.len(), 4);
-        for (i, &(_, id)) in model.live.keys().enumerate() { assert_eq!(id, records[i].id()); }
-        let mut model = IndexModel::default();
         let fail = |_: NewPack| Err(relax_pool_wire::PoolError::Io.into());
         let result = crate::pool::scope(|scope| {
             let mut chunks = Chunks::new(scope, &goals, 0, 3, &fail);
@@ -698,6 +916,103 @@ mod tests {
         });
         assert!(matches!(result, Err(PoolOpError::Pool(relax_pool_wire::PoolError::Io))));
         assert!(model.packs.is_empty() && model.live.is_empty() && model.data.is_empty());
+    }
+
+    #[test]
+    fn mixed_checkpoint_rows_reopen_in_serial_order_across_pack_batches() {
+        let seal = seal(1);
+        let app = TargetFacts::new(&seal, seal.abi).unwrap();
+        let goals = small_goals();
+        let dir = std::env::temp_dir().join(format!("relax-checkpoint-{}", crate::pack::nonce()));
+        let mut names = Names::default();
+        let mut rows = [d(70), d(71), d(72)].map(|id| (pool_capture::sym_desc_id(&Desc::Static(id)).unwrap(), id));
+        rows.sort_unstable_by_key(|&(key, _)| key);
+        let syms = rows.map(|(key, _)| key);
+        for (i, ((key, id), size)) in rows.into_iter().zip([8, 96 << 10, 8]).enumerate() {
+            names.symbols.pending.insert(key, Desc::Static(id));
+            names.defs.insert(id, Arc::from(vec![i as u8; 8]));
+            let meta = pool_data::DataMeta { data_id: id, layout: d(6), owner: pool_data::Owner::Static, name: None,
+                provenance: pool_data::Provenance::Bytes, initialized: vec![0..size], vtable: None };
+            let bytes = pool_data::encode_initializer(&meta, record::DataKind::Data, 8, size, &vec![7; size as usize], Some(&[])).unwrap();
+            names.store_image(id, Image { bytes, meta }).unwrap();
+            if i == 0 {
+                names.symbols.spill(&dir).unwrap();
+                names.images.spill(&dir).unwrap();
+            }
+        }
+        let owner = names.arena.intern(d(1), Node::Instance { def: DefBytes(vec![1].into()), args: vec![] }).unwrap();
+        let sym = names.arena.sym(owner);
+        let unused = names.arena.intern(d(1), Node::Instance { def: DefBytes(vec![2].into()), args: vec![] }).unwrap();
+        let mut cert = pool_cert::CertBuilder::new().seal(Some(d(4))).unwrap();
+        let stamp = cert.stamp(record::TargetArch::X86_64, 0).unwrap();
+        cert.project(sym, d(4), app.environment).unwrap();
+        let mut rec = StampedFnRecord { body: fn_record(&[1; 16], d(10), cert.digest(), verdict(TierRank::O3Baseline)), stamp };
+        rec.body.syms = Table::new(&syms);
+        rec.body.object_id = rec.digest(&WireSha).unwrap();
+        let ids = pool_pack::FileIds::seeded(500);
+        let (code, locators) = pool_pack::build_packs(&[rec], &goals, &ids).unwrap();
+        let head = code[0].block_entry().unwrap();
+        let heads = BTreeMap::from([(head.entry.pack_id, head)]);
+        let packed = || pool_stream::Packed::new(sym, &rec.body, &cert, locators[&rec.body.object_id]).unwrap();
+        for sparse in [false, true] {
+            let mut rows = vec![(0, packed())];
+            if sparse {
+                let mut prior = packed();
+                prior.published = true;
+                prior.shape.owner = names.arena.sym(unused);
+                rows.push((1, prior));
+            }
+            let mut expected = None;
+            for workers in [1, 3, 8] {
+                let mut journal = Journal::default();
+                let staged = Mutex::new(BTreeMap::new());
+                let stage = |p: NewPack| { staged.lock().unwrap().insert(p.entry.pack_id, p); Ok(()) };
+                journal.append(&names, &rows, &heads, &seal, d(7), &goals, workers, &stage).unwrap();
+                let packs = staged.into_inner().unwrap();
+                let ordered: Vec<_> = journal.model.live.keys().map(|&(_, id)| packs[&journal.model.data[&id].locator.pack_id].bytes.clone()).collect();
+                assert!(ordered.len() >= 3);
+                assert_eq!(&ordered, expected.get_or_insert_with(|| ordered.clone()));
+                let mut restored = Resume { seal, global: d(7), arena: Default::default(), descriptors: Default::default(),
+                    defs: Default::default(), images: Default::default(), heads: Default::default(), bodies: Default::default(), rows: Vec::new() };
+                for &(i, id) in journal.model.live.keys() {
+                    let loc = &journal.model.data[&id].locator;
+                    let p = &packs[&loc.pack_id];
+                    let stream = pool_pack::PackStream::open(&p.bytes, &p.entry).unwrap();
+                    let bytes = stream.record(loc, id).unwrap();
+                    restored.chunk(i as u64, DataRecord::decode(bytes).unwrap().init).unwrap();
+                }
+                assert_eq!(restored.arena.len(), if sparse { 1 } else { 2 });
+                assert_eq!(restored.function(sym).unwrap(), (rows[0].1.entry, head, rows[0].1.shape.proof().unwrap()));
+                assert_eq!((restored.images.len(), restored.descriptors.len(), restored.defs.len()), (3, 3, 3));
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn dictionary_parts_join_into_the_whole_dictionary() {
+        let mut arena = SymArena::default();
+        for i in 0..20u8 {
+            let base = arena.intern(d(1), Node::Instance { def: DefBytes(vec![i; 1 + usize::from(i) * 40].into()), args: vec![] }).unwrap();
+            if i % 3 == 0 { arena.intern(d(1), Node::Plain { base }).unwrap(); }
+        }
+        for first in [0, 5] {
+            let rows = encode_nodes(&arena, None, first..arena.len()).unwrap();
+            assert!(rows.len() > 1 && rows[0].0 == first);
+            let mut restored = SymArena::default();
+            let mut prefix = Vec::new();
+            let mut at = 0;
+            while at < first {
+                prefix.clear();
+                at = arena.append_dict_chunk(&mut prefix, at, 0, None);
+                restored.extend_dict(&prefix).unwrap();
+            }
+            for (start, bytes) in rows {
+                assert_eq!(start, restored.len());
+                restored.extend_dict(&bytes).unwrap();
+            }
+            assert_eq!(restored.encode_dict(), arena.encode_dict());
+        }
     }
 
     #[test]
@@ -755,7 +1070,7 @@ mod tests {
             let mut delta_only = Journal::default();
             let borrowed = names.arena.intern(d(2), Node::Instance { def: DefBytes(vec![2].into()), args: vec![] }).unwrap();
             installed.shape.owner = names.arena.sym(borrowed);
-            delta_only.append(&names, &[(10, installed), (11, packed())], &heads, &seal, d(7), &|_| Ok(()), false).unwrap();
+            delta_only.append(&names, &[(10, installed), (11, packed())], &heads, &seal, d(7), &pool_publish::desktop_goals(), 2, &|_| Ok(())).unwrap();
             assert_eq!(delta_only.nodes, n as usize + 1, "only new code and its structural parents");
             completed.push((u32::from(n), packed()));
             let mut lower = packed();
@@ -771,17 +1086,16 @@ mod tests {
             completed.push((u32::from(n) + 10, lower));
             let prior = journal.model.data.clone();
             let staged = std::sync::Mutex::new(Vec::new());
-            let (bytes, raw) = journal.append(&names, &completed, &heads, &seal, d(7), &|pack| {
+            let bytes = journal.append(&names, &completed, &heads, &seal, d(7), &pool_publish::desktop_goals(), 2, &|pack| {
                 staged.lock().unwrap().push(pack);
                 Ok(())
-            }, false).unwrap();
-            assert!(raw.is_empty());
+            }).unwrap();
             let delta = staged.into_inner().unwrap();
             assert_eq!(delta.len(), 1);
             assert_eq!(bytes, delta[0].entry.file_len);
             packs.extend(delta);
             for (id, row) in prior { assert_eq!(journal.model.data[&id], row); }
-            assert_eq!(journal.append(&names, &completed, &heads, &seal, d(7), &|_| panic!("duplicate pack"), false).unwrap().0, 0);
+            assert_eq!(journal.append(&names, &completed, &heads, &seal, d(7), &pool_publish::desktop_goals(), 2, &|_| panic!("duplicate pack")).unwrap(), 0);
         }
         assert_eq!(journal.model.live.len(), 2);
         let pool = MemPool::default();

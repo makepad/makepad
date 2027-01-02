@@ -45,7 +45,7 @@ script_mod! {
     }
 }
 
-const TRAY: LiveId = live_id!(tray_app_fixture);
+const TRAY: LiveId = id!(tray_app_fixture);
 
 /// A filled dot in a ring, 36x36 (the @2x menu bar size).
 fn glyph() -> TrayImage {
@@ -98,7 +98,7 @@ impl AppMain for App {
                     id: TRAY,
                     image: glyph(),
                     tooltip: "Tray app fixture".into(),
-                    menu: vec![TrayMenuItem::item(live_id!(open), "Open in window"), TrayMenuItem::Line, TrayMenuItem::item(live_id!(quit), "Quit")],
+                    menu: vec![TrayMenuItem::item(id!(open), "Open in window"), TrayMenuItem::Line, TrayMenuItem::item(id!(quit), "Quit")],
                     dropdown: false,
                 });
                 if cx.has_tray() {
@@ -121,8 +121,8 @@ impl AppMain for App {
             Event::Actions(actions) if self.ui.button(cx, ids!(notice_button)).clicked(actions) => {
                 log!("tray_app: notice pressed");
             }
-            Event::TrayMenu(e) if e.item == live_id!(open) => self.open_window(cx, "its tray menu"),
-            Event::TrayMenu(e) if e.item == live_id!(quit) => cx.quit(),
+            Event::TrayMenu(e) if e.item == id!(open) => self.open_window(cx, "its tray menu"),
+            Event::TrayMenu(e) if e.item == id!(quit) => cx.quit(),
             Event::Draw(_) if self.opened && !self.drew => {
                 self.drew = true;
                 log!("tray_app: its window drew");

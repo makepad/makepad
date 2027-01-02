@@ -587,10 +587,14 @@ unsafe fn drop_defs_held(up: *mut Unit, defs: &[DefId]) {
 
 /// Compiles `roots` and everything they reach, then installs it (nothing installs on an error
 /// in code `mine` claims).
-unsafe fn compile_all(up: *mut Unit, roots: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, own: &dyn Fn(&Unit, u32) -> bool) -> Result<(), Vec<String>> {
+pub(crate) unsafe fn compile_all(up: *mut Unit, roots: Vec<u32>, mine: &dyn Fn(&Unit, u32) -> bool, own: &dyn Fn(&Unit, u32) -> bool) -> Result<(), Vec<String>> {
     let built = crate::reload::compile_reachable(up, roots, mine, own)?;
     for (id, r) in built {
         match r {
+            // (final code, filed with its tier and what it inlined)
+            Ok(c) if jit::built_direct(&*up, id) => {
+                jit::install_direct(up, id, &c.0, c.1, &c.2, c.3);
+            }
             Ok(c) => {
                 jit::install_first(up, id, &c.0, c.1, &c.2, c.3);
             }
@@ -607,7 +611,7 @@ fn root_fns(u: &Unit, defs: &[DefId]) -> Vec<DefId> {
 }
 
 /// Loads a trusted module (`--allow-host-modules`; on the owner thread): it runs as host code.
-unsafe fn load(up: *mut Unit, name: &str, path: &str, deps: &[String], sandbox: bool) -> Result<(u32, u32, Vec<DefId>), Vec<String>> {
+pub(crate) unsafe fn load(up: *mut Unit, name: &str, path: &str, deps: &[String], sandbox: bool) -> Result<(u32, u32, Vec<DefId>), Vec<String>> {
     let (krate, root_file, defs) = front(up, name, path, deps, sandbox)?;
     note_module_crate(krate);
     let u = &mut *up;

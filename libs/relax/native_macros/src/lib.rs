@@ -3,8 +3,10 @@
 //! crate generates it with gen.rs). The compiler validates a set's packages against the loaded
 //! graph before using its functions; a different source version is a hard error.
 use relax_base::pm::{Span, TokenStream};
-#[cfg(test)]
-mod native_cfg;
+use relax_base::{toml, vfs};
+#[path = "../gen.rs"]
+mod gen;
+pub use gen::Generated;
 
 #[derive(Clone, Copy)]
 pub enum Function {
@@ -43,11 +45,13 @@ impl Entry {
 }
 
 /// A package a set runs natively (its proc macros, or a library of theirs): its crate name, its
-/// dependencies as its manifest declares them (crate name, and whether a graph may resolve without
-/// it: optional, or for some targets only), the features a graph may build it with, and its files
+/// folder and wrapper module (gen.rs `Row`), its dependencies as its manifest declares them (crate
+/// name, and whether a graph may resolve without it: optional, or for some targets only), the features a graph may build it with, and its files
 /// as the set's build read them (path in the package, bytes).
 pub struct Package {
     pub name: &'static str,
+    pub dir: &'static str,
+    pub module: Option<&'static str>,
     pub deps: &'static [(&'static str, bool)],
     pub features: &'static [&'static str],
     pub files: &'static [(&'static str, &'static [u8])],
@@ -60,6 +64,16 @@ pub struct Set {
     pub packages: &'static [Package],
     pub entries: &'static [Entry],
     pub stamp: u128,
+}
+
+impl Set {
+    /// What the build script of the crate in `manifest` gives it (gen.rs), without running it: this
+    /// set's rows over the sources there now. For a crate whose script and generator are the ones
+    /// this set was built with.
+    pub fn generate(&self, manifest: &std::path::Path) -> Result<Generated, String> {
+        let rows: Vec<_> = self.packages.iter().map(|p| gen::Row { name: p.name, dir: p.dir, module: p.module, features: p.features }).collect();
+        gen::generate(manifest, &rows)
+    }
 }
 
 mod bindings;

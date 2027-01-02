@@ -21,10 +21,9 @@ fn compile(o: &mut relax_session::Options, f: &Func) -> Vec<u8> {
 
 fn block(f: &mut Func, count: f32, insts: Vec<Inst>, term: Term) {
     let b = f.block() as usize;
-    f.blocks[b].pos = vec![0; insts.len()];
-    f.blocks[b].insts = insts;
+    f.blocks.at_mut(b).set_insts(insts, 0);
     f.blocks[b].term = term;
-    f.blocks[b].count = count;
+    f.blocks.set_count(b, count);
 }
 
 const ARMS: u64 = 8;
@@ -35,8 +34,8 @@ const ARMS: u64 = 8;
 fn build(entry: f32) -> Func {
     let mut f = Func::new("cold_arms".into(), 0);
     let (n, k) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![n, k];
-    f.rets = vec![Cls::I];
+    f.set_params([n, k]);
+    f.set_rets([Cls::I]);
     let (i, s, more, hit, zero, low, which) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let count = |c: f32| if entry < 0.0 { -1.0 } else { c };
     let u = IntTy { bits: 64, signed: false };
@@ -60,7 +59,7 @@ fn build(entry: f32) -> Func {
     block(&mut f, count(100.0), vec![Inst::IBin(IOp::Add, u, t, s, i), Inst::Mov(s, t)], Term::Jump(latch));
     let j = f.vreg(Cls::I);
     block(&mut f, count(100.0), vec![Inst::IBinI(IOp::Add, u, j, i, 1), Inst::Mov(i, j)], Term::Jump(1));
-    block(&mut f, count(1.0), vec![], Term::Ret(vec![s]));
+    block(&mut f, count(1.0), vec![], Term::Ret1(s));
     f.verify().unwrap();
     f
 }
@@ -73,10 +72,10 @@ fn model(n: u64, k: u64) -> u64 {
 fn never_run_blocks_go_behind_the_hot_ones() {
     let o = relax_session::Options::default();
     let f = build(1.0);
-    let freq: Vec<f32> = f.blocks.iter().map(|b| b.count / 101.0).collect();
+    let freq: Vec<f32> = f.blocks.iter().map(|b| b.count() / 101.0).collect();
     let (g, moved) = regalloc::sink_cold_blocks(&o, &f, Some(&freq)).expect("the arms move");
     g.verify().unwrap();
-    let counts: Vec<f32> = g.blocks.iter().map(|b| b.count).collect();
+    let counts: Vec<f32> = g.blocks.iter().map(|b| b.count()).collect();
     let cold = counts.iter().filter(|c| **c == 0.0).count();
     assert_eq!(cold, 1 + 2 * ARMS as usize);
     assert!(counts[counts.len() - cold..].iter().all(|c| *c == 0.0), "every never-run block is at the end: {counts:?}");
@@ -93,11 +92,11 @@ fn never_run_blocks_go_behind_the_hot_ones() {
     // a never-run loop exit and latch stay where they are
     let mut f = build(1.0);
     let ret = f.blocks.len() - 1;
-    f.blocks[ret].count = 0.0;
-    f.blocks[ret - 1].count = 0.0;
+    f.blocks.set_count(ret, 0.0);
+    f.blocks.set_count(ret - 1, 0.0);
     let (g, _) = regalloc::sink_cold_blocks(&o, &f, None).unwrap();
     let kept = g.blocks.len() - 1 - 2 * ARMS as usize;
-    assert!(matches!(g.blocks[kept - 1].term, Term::Ret(_)) && matches!(g.blocks[kept - 2].term, Term::Jump(1)), "the exit and the latch stay among the hot blocks");
+    assert!(matches!(g.blocks[kept - 1].term, any_ret!()) && matches!(g.blocks[kept - 2].term, Term::Jump(1)), "the exit and the latch stay among the hot blocks");
 }
 
 #[test]

@@ -73,6 +73,8 @@ pub struct Site {
 /// One piece of code to place.
 #[derive(Clone, Copy, Debug)]
 pub struct Item<'a> {
+    /// Bytes kept free right before its first one (an entry pad): no island or item is there.
+    pub lead: u64,
     pub len: u64,
     pub align: u64,
     /// The independently revocable group the item belongs to (None: never revoked on its own).
@@ -322,7 +324,7 @@ pub fn bound(arch: TargetArch, items: &[Item<'_>], separate_groups: Option<u64>,
     for (k, it) in items.iter().enumerate() {
         let far = it.sites.iter().filter(|s| is_branch(s.field)).count() as u64;
         need = add(need, 2 * (ISLAND_ALIGN - 1))?;
-        need = add(need, it.align - 1)?;
+        need = add(need, add(it.lead, it.align - 1)?)?;
         need = add(need, it.len)?;
         need = add(need, mul(far, ISLAND_SIZE)?)?;
         if let Some(page) = separate_groups {
@@ -419,7 +421,7 @@ impl<'r> Layout<'r> {
                     cur = add(cur, ISLAND_SIZE)?;
                 }
             }
-            cur = align_up(cur, it.align)?;
+            cur = align_up(add(cur, it.lead)?, it.align)?;
             self.at[k] = cur;
             cur = add(cur, it.len)?;
             if !self.after[k].is_empty() {
@@ -515,7 +517,7 @@ impl<'r> Layout<'r> {
             self.after[k].push(id);
         } else {
             let pool = mul(ISLAND_SIZE, self.before[k].len() as u64 + 1)?;
-            let behind = add(add(pc - self.at[k], pool)?, it.align.max(ISLAND_ALIGN))?;
+            let behind = add(add(add(pc - self.at[k], pool)?, it.lead)?, it.align.max(ISLAND_ALIGN))?;
             if behind > behind_max {
                 return Err(LayoutError::IslandUnreachable { item: k as u32, off: site.off, pc, target });
             }
@@ -705,7 +707,7 @@ mod tests {
     }
 
     fn item(len: u64, align: u64, sites: &[Site]) -> Item<'_> {
-        Item { len, align, group: None, sites }
+        Item { lead: 0, len, align, group: None, sites }
     }
 
     fn request<'a>(arch: TargetArch, base: u64, items: &'a [Item<'a>]) -> LayoutRequest<'a> {
@@ -725,7 +727,7 @@ mod tests {
         let end = p.base + p.len;
         let mut spans: Vec<(u64, u64)> = req.items.iter().zip(&p.at).map(|(it, &at)| {
             assert_eq!(at % it.align, 0, "item aligned");
-            (at, at + it.len)
+            (at - it.lead, at + it.len)
         }).collect();
         for i in &p.islands {
             assert_eq!(i.at % ISLAND_ALIGN, 0, "island aligned");
@@ -954,7 +956,7 @@ mod tests {
         let page = 16384;
         let far = Target::Abs(base + 8 * GIB);
         let s = [call(Arm64, 0, far), call(Arm64, 4, far)];
-        let grouped = |group, len| Item { len, align: 16, group, sites: &s };
+        let grouped = |group, len| Item { lead: 0, len, align: 16, group, sites: &s };
         let items = [grouped(Some(1), 100), grouped(Some(1), 5000), grouped(Some(2), 64), grouped(None, 64), grouped(Some(2), 20000)];
         let req = LayoutRequest { separate_groups: Some(page), ..request(Arm64, base + 64, &items) };
         let p = plan(&req);
@@ -984,7 +986,7 @@ mod tests {
         let base = 64 * GIB;
         let far = Target::Abs(base + 8 * GIB);
         let s = [call(Arm64, 0, far)];
-        let items: Vec<Item<'_>> = (0..9).map(|i| Item { len: 1000 + 3000 * i, align: 64, group: Some(i as u32 % 2), sites: &s }).collect();
+        let items: Vec<Item<'_>> = (0..9).map(|i| Item { lead: 8 * (i % 2), len: 1000 + 3000 * i, align: 64, group: Some(i as u32 % 2), sites: &s }).collect();
         let plans = [4096, 16384].map(|page| {
             let req = LayoutRequest { separate_groups: Some(page), ..request(Arm64, base + 8, &items) };
             let p = plan(&req);
@@ -1001,7 +1003,7 @@ mod tests {
             }
             for r in &ranges {
                 assert!(!r.items.is_empty());
-                for k in r.items.clone() { assert!(p.at[k as usize] >= r.rx && p.at[k as usize] + items[k as usize].len <= r.rx + r.len); }
+                for k in r.items.clone() { assert!(p.at[k as usize] - items[k as usize].lead >= r.rx && p.at[k as usize] + items[k as usize].len <= r.rx + r.len); }
                 for i in r.islands.clone() { let at = p.islands[i as usize].at; assert!(at >= r.rx && at + ISLAND_SIZE <= r.rx + r.len); }
             }
         }
@@ -1066,10 +1068,12 @@ mod tests {
         }
         assert_eq!(island_code(X64, far).len() as u64, ISLAND_SIZE);
         // The A1.9 immutable island links to the same bytes.
-        let (glue, fix) = relax_backend::arm64::immutable_veneer(relax_backend::rir::Reloc::Sym(relax_backend::rir::Sym { id: 0, off: 0 }));
-        let mut glue = glue;
-        relax_backend::rir::link(&mut glue, base, &fix, &|_: relax_backend::rir::Reloc| far).unwrap();
-        assert_eq!(glue, island_code(Arm64, far));
+        #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+        {
+            let (mut glue, fix) = relax_backend::arm64::immutable_veneer(relax_backend::rir::Reloc::Sym(relax_backend::rir::Sym { id: 0, off: 0 }));
+            relax_backend::rir::link(&mut glue, base, &fix, &|_: relax_backend::rir::Reloc| far).unwrap();
+            assert_eq!(glue, island_code(Arm64, far));
+        }
 
         let bad = |relocs: &[WireReloc], binds: &[Bind]| sites_of(Arm64, 3, relocs, binds, None, None).unwrap_err();
         assert_eq!(bad(&[r(0, RelocField::Pool64, RelocRole::Slot, 0, 0)], &[Bind::Item(1)]),

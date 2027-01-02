@@ -102,7 +102,7 @@ impl<'a> Lcx<'a> {
                 // region.rs resolve_expr): their temporaries drop right after the operand, so a
                 // skipped right-hand side never drops temporaries it did not create
                 let at = self.body_ty(a);
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 let av = self.lower_expr(a);
                 let av = self.to_leaves(av, at);
                 self.drop_stmt_temps_from(mark);
@@ -119,7 +119,7 @@ impl<'a> Lcx<'a> {
                 self.goto(join);
                 self.switch(rhs);
                 let bt = self.body_ty(b);
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 let bv = self.lower_expr(b);
                 let bv = self.to_leaves(bv, bt);
                 self.drop_stmt_temps_from(mark);
@@ -547,7 +547,8 @@ impl<'a> Lcx<'a> {
         let site = self.u.site_sym(self.b.file, self.pos, zmsg);
         let sv = self.sym_val(site);
         let rt = self.u.rs.panic_site;
-        self.emit(Inst::Call(Callee::Host(rt), vec![sv], Vec::new()));
+        let call = self.f.ops.call(Callee::Host(rt), [sv], []);
+        self.emit(call);
         self.term(Term::Unreachable);
         self.switch(ok);
         if signed {
@@ -567,7 +568,8 @@ impl<'a> Lcx<'a> {
             self.switch(bad2);
             let site = self.u.site_sym(self.b.file, self.pos, omsg);
             let sv = self.sym_val(site);
-            self.emit(Inst::Call(Callee::Host(rt), vec![sv], Vec::new()));
+            let call = self.f.ops.call(Callee::Host(rt), [sv], []);
+            self.emit(call);
             self.term(Term::Unreachable);
             self.switch(ok2);
         }
@@ -575,7 +577,8 @@ impl<'a> Lcx<'a> {
         let mode = self.iconst((rem as i64) | ((signed as i64) << 1));
         let (lo, hi) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
         let fs = self.u.syms.intern(crate::syms::SymKind::Rt("divrem128"), f as usize as u64);
-        self.emit(Inst::Call(Callee::Host(fs), vec![mode, a.0, a.1, b.0, b.1], vec![lo, hi]));
+        let call = self.f.ops.call(Callee::Host(fs), [mode, a.0, a.1, b.0, b.1], [lo, hi]);
+        self.emit(call);
         (lo, hi)
     }
 
@@ -747,7 +750,8 @@ impl<'a> Lcx<'a> {
                         let addr = wide_float_addrs()[f64_ as usize];
                         let fs = self.u.syms.intern(crate::syms::SymKind::Rt(name), addr);
                         let d = self.f.vreg(if f64_ { Cls::F64 } else { Cls::F32 });
-                        self.emit(Inst::Call(Callee::Host(fs), vec![mode, p.0, p.1], vec![d]));
+                        let call = self.f.ops.call(Callee::Host(fs), [mode, p.0, p.1], [d]);
+                        self.emit(call);
                         Val::L(SmallVRegs::single(d))
                     }
                     (_, TyKind::Int(_)) if self.is_wide(t) && matches!(self.kind_ref(xt), TyKind::Int(_) | TyKind::Bool | TyKind::Char) => {
@@ -939,7 +943,8 @@ impl<'a> Lcx<'a> {
                     BinOp::Rem => {
                         // a - trunc(a / b) * b is not exact; call the host fmod
                         let rt = if f64_ { self.u.rs.fmod } else { self.u.rs.fmodf };
-                        self.emit(Inst::Call(Callee::Host(rt), vec![a, b], vec![d]));
+                        let call = self.f.ops.call(Callee::Host(rt), [a, b], [d]);
+                        self.emit(call);
                         return d;
                     }
                     _ => FOp::Add,
@@ -1126,7 +1131,8 @@ impl<'a> Lcx<'a> {
         let site = self.u.site_sym(self.b.file, self.pos, if rem { "attempt to calculate the remainder with a divisor of zero" } else { "attempt to divide by zero" });
         let s = self.sym_val(site);
         let rt = self.u.rs.panic_site;
-        self.emit(Inst::Call(Callee::Host(rt), vec![s], Vec::new()));
+        let call = self.f.ops.call(Callee::Host(rt), [s], []);
+        self.emit(call);
         self.term(Term::Unreachable);
         self.switch(ok);
         if it.signed {
@@ -1146,7 +1152,8 @@ impl<'a> Lcx<'a> {
             let site = self.u.site_sym(self.b.file, self.pos, if rem { "attempt to calculate the remainder with overflow" } else { "attempt to divide with overflow" });
             let s = self.sym_val(site);
             let rt = self.u.rs.panic_site;
-            self.emit(Inst::Call(Callee::Host(rt), vec![s], Vec::new()));
+            let call = self.f.ops.call(Callee::Host(rt), [s], []);
+            self.emit(call);
             self.term(Term::Unreachable);
             self.switch(ok2);
         }

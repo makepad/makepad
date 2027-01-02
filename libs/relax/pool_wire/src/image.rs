@@ -323,6 +323,8 @@ pub struct LaunchTables<'a> {
     pub pack_heads: &'a [Digest32],
     /// Ascending by slot.
     pub profile_gens: &'a [ProfileGen],
+    /// The inputs certificates were proved against beside the image's own, ascending.
+    pub cert_scopes: &'a [Digest32],
     pub digest_hashes: &'a [Digest32],
     pub dict_hashes: &'a [Digest32],
     pub proof_hashes: &'a [Digest32],
@@ -345,6 +347,7 @@ pub struct ImageLaunch<'a> {
     pub feature_stamps: FastRows<'a, (TargetArch, BodyFeatureStamp)>,
     pub pack_heads: FastRows<'a, Digest32>,
     pub profile_gens: FastRows<'a, ProfileGen>,
+    pub cert_scopes: FastRows<'a, Digest32>,
     pub digest_hashes: FastRows<'a, Digest32>,
     pub dict_hashes: FastRows<'a, Digest32>,
     pub proof_hashes: FastRows<'a, Digest32>,
@@ -366,7 +369,7 @@ impl<'a> ImageLaunch<'a> {
         head.encode(w)?;
         let hashes = [t.digest_hashes, t.dict_hashes, t.proof_hashes, t.name_hashes, t.meta_hashes, t.slot_lookup_hashes,
             t.desc_lookup_hashes, t.desc_pool_hashes, t.data_image_hashes, t.data_map_hashes];
-        for n in [t.roots.len(), t.ctors.len(), t.callbacks.len(), t.feature_stamps.len(), t.pack_heads.len(), t.profile_gens.len()]
+        for n in [t.roots.len(), t.ctors.len(), t.callbacks.len(), t.feature_stamps.len(), t.pack_heads.len(), t.profile_gens.len(), t.cert_scopes.len()]
             .into_iter().chain(hashes.iter().map(|h| h.len())) {
             w.put_u32(count32(n)?)?;
         }
@@ -374,6 +377,7 @@ impl<'a> ImageLaunch<'a> {
         for stamp in t.feature_stamps { stamp.put(w)?; }
         for head in t.pack_heads { head.put(w)?; }
         for gen in t.profile_gens { gen.put(w)?; }
+        for scope in t.cert_scopes { scope.put(w)?; }
         for digest in hashes.into_iter().flatten() { digest.put(w)?; }
         Ok(())
     }
@@ -381,16 +385,17 @@ impl<'a> ImageLaunch<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes);
         let head = LaunchHead::decode(&mut r)?;
-        let mut n = [0u32; 16];
+        let mut n = [0u32; 17];
         for n in &mut n { *n = r.u32()?; }
         let launch = Self {
             head, roots: FastRows::take(&mut r, n[0])?, ctors: FastRows::take(&mut r, n[1])?, callbacks: FastRows::take(&mut r, n[2])?,
             feature_stamps: FastRows::take(&mut r, n[3])?, pack_heads: FastRows::take(&mut r, n[4])?, profile_gens: FastRows::take(&mut r, n[5])?,
-            digest_hashes: FastRows::take(&mut r, n[6])?, dict_hashes: FastRows::take(&mut r, n[7])?, proof_hashes: FastRows::take(&mut r, n[8])?,
-            name_hashes: FastRows::take(&mut r, n[9])?, meta_hashes: FastRows::take(&mut r, n[10])?,
-            slot_lookup_hashes: FastRows::take(&mut r, n[11])?, desc_lookup_hashes: FastRows::take(&mut r, n[12])?,
-            desc_pool_hashes: FastRows::take(&mut r, n[13])?, data_image_hashes: FastRows::take(&mut r, n[14])?,
-            data_map_hashes: FastRows::take(&mut r, n[15])?,
+            cert_scopes: FastRows::take(&mut r, n[6])?,
+            digest_hashes: FastRows::take(&mut r, n[7])?, dict_hashes: FastRows::take(&mut r, n[8])?, proof_hashes: FastRows::take(&mut r, n[9])?,
+            name_hashes: FastRows::take(&mut r, n[10])?, meta_hashes: FastRows::take(&mut r, n[11])?,
+            slot_lookup_hashes: FastRows::take(&mut r, n[12])?, desc_lookup_hashes: FastRows::take(&mut r, n[13])?,
+            desc_pool_hashes: FastRows::take(&mut r, n[14])?, data_image_hashes: FastRows::take(&mut r, n[15])?,
+            data_map_hashes: FastRows::take(&mut r, n[16])?,
         };
         r.finish()?;
         Ok(launch)
@@ -438,6 +443,12 @@ impl<'a> ImageLaunch<'a> {
             let gen = gen?;
             require(gen.slot_id < total && gen.generation != 0 && last.is_none_or(|l| l < gen.slot_id), "profile generation")?;
             last = Some(gen.slot_id);
+        }
+        let mut last = self.head.sealed_inputs;
+        for (i, scope) in self.cert_scopes.iter().enumerate() {
+            let scope = scope?;
+            require(!scope.is_zero() && scope != self.head.sealed_inputs && (i == 0 || last < scope), "certificate scope")?;
+            last = scope;
         }
         for (section, row) in head.rows() {
             if let Some(hashes) = self.hashes(section) {
@@ -593,7 +604,7 @@ impl ColdMeta {
             let tier = self.tier(profile_gen)?;
             require(tier.eligible(), "slot verdict")?;
             if self.raw_len != 0 { return Ok(SlotClass::Physical); }
-            require(tier.rank == crate::TierRank::O3Baseline, "shared slot verdict")?;
+            require(tier.rank.is_baseline_o3(), "shared slot verdict")?;
             return Ok(SlotClass::Shared);
         }
         require(profile_gen == 0 && digest.object_id.is_zero() && digest.cert_digest.is_zero(), "unplaced slot")?;

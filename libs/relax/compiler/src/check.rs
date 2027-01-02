@@ -87,17 +87,22 @@ fn bodies_refusal(met: &[(bool, &str)]) -> Option<String> {
 
 /// RELAX_CHECK_TIMES: one line per serial step of a check that took 50 ms or more
 /// (RELAX_CHECK_TIMES=ms: every step, in milliseconds: a resident check's steps are short).
-struct StepTimes { on: bool, all: bool, t: std::time::Instant, label: &'static str }
+/// `kept`: the steps' milliseconds, for a check whose budget is asked for (`CheckBudget`).
+struct StepTimes { on: bool, all: bool, t: std::time::Instant, label: &'static str, kept: Option<Vec<(&'static str, f64)>> }
 impl StepTimes {
     fn new(label: &'static str) -> Self {
         let v = std::env::var_os("RELAX_CHECK_TIMES");
-        StepTimes { all: v.as_deref() == Some("ms".as_ref()), on: v.is_some(), t: std::time::Instant::now(), label }
+        StepTimes { all: v.as_deref() == Some("ms".as_ref()), on: v.is_some(), t: std::time::Instant::now(), label, kept: None }
     }
-    fn mark(&mut self, step: &str) {
+    fn mark(&mut self, step: &'static str) {
         let dt = self.t.elapsed();
+        self.took(step, dt);
+        if let Some(kept) = &mut self.kept { kept.push((step, dt.as_secs_f64() * 1e3)); }
+        self.t = std::time::Instant::now();
+    }
+    fn took(&self, step: &str, dt: std::time::Duration) {
         if self.all { stderr_line!("relax check: step {} {} {:.3} ms", self.label, step, dt.as_secs_f64() * 1e3); }
         else if self.on && dt.as_millis() >= 50 { stderr_line!("relax check: {} {} {:.2} s", self.label, step, dt.as_secs_f64()); }
-        self.t = std::time::Instant::now();
     }
 }
 
@@ -207,6 +212,7 @@ pub(crate) fn body_owners(prog: &crate::program::Program, crates: &[u32]) -> Vec
     let mut own = vec![false; prog.crates.len()];
     for &k in crates { own[k as usize] = true; }
     (0..prog.defs.len()).filter(|&i| own[prog.defs[i].krate as usize]).map(|i| crate::program::DefId(i as u32))
+        .filter(|&d| prog.is_live_def(d))
         .filter_map(|d| crate::borrowck::body::CheckedBody::item(prog, d)).map(|b| b.owner).collect()
 }
 
@@ -717,10 +723,20 @@ pub fn run_check_crates(up: *mut Unit, crates: &[u32], check_items: bool) -> Vec
     }
 }
 
+/// The declarations a check settled, for the desktop write after it.
+pub(crate) struct Settled {
+    /// The collection they belong to.
+    pub epoch: u64,
+    /// The stored crates that were left out.
+    pub base: Option<crate::codedb::StdBase>,
+}
+
 /// The installer needs every declaration as well as the app's checks.
 /// Once no module can be loaded by a retry, both can run against the same
 /// collection. Return its epoch so a different front must settle again.
-pub(crate) fn check_desktop(u: &mut Unit, crates: &[u32]) -> (Vec<String>, Option<u64>) {
+/// A query reports its errors once, to the thread that asked first: the
+/// declarations of `crates` are settled only when their check has asked all of its own.
+pub(crate) fn check_desktop(u: &mut Unit, crates: &[u32]) -> (Vec<String>, Option<Settled>) {
     // A precompile retires its entire collection even on a source retry.
     // CodeDB records the program's inputs independently of query invalidation.
     u.tcx.queries.disable_incremental();
@@ -729,16 +745,24 @@ pub(crate) fn check_desktop(u: &mut Unit, crates: &[u32]) -> (Vec<String>, Optio
     let check = || check_prepared(up, p, None, CheckMode::Typeck).strings();
     if !u.prog.skipped_files.is_empty() { return (check(), None); }
     let front = u.front.clone();
-    crate::pool::scope(|scope| {
+    let (errors, settled) = crate::pool::scope(|scope| {
         let settling = scope.spawn(|| {
             let read = jit::front_read("desktop declarations");
             let (prog, tcx) = read.of(&front);
             let epoch = tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
-            crate::codedb::settle_declarations(prog, tcx);
-            epoch
+            let base = crate::codedb::settle_dependency_declarations(prog, tcx, Some(crate::codedb::StdBase::shared()), crates);
+            relax_base::test_point!("dependencies-settled");
+            Settled { epoch, base }
         });
-        (check(), Some(settling.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
-    })
+        relax_base::test_point!("desktop-check");
+        (check(), settling.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    });
+    // The caller ends on them, and needs no declaration.
+    if !errors.is_empty() { return (errors, None); }
+    let read = jit::front_read("app declarations");
+    let (prog, tcx) = read.of(&front);
+    crate::codedb::settle_crates(prog, tcx, settled.base.as_ref(), crates);
+    (errors, Some(settled))
 }
 
 /// The uncached body and item checks, with their verdict keys. The boot thread loads the skipped
@@ -919,11 +943,19 @@ struct BodyCheck {
     beside: bool,
     cpu: std::sync::atomic::AtomicU64,
     audit_reads: Option<std::sync::Arc<AuditReads>>,
-    item_diagnostics: relax_session::sync::Mutex<Vec<(u32, String)>>,
+    /// (definition, its crate, message), in the order the workers found them
+    item_diagnostics: relax_session::sync::Mutex<Vec<(DefId, u32, String)>>,
 }
 impl BodyCheck {
     fn stopped(&self) -> bool {
         crate::run_threads::run_ending() || (!self.strict && APP_CHECK_CUT.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// The session diagnostics the last pass found in its items, in definition order.
+    fn take_item_diagnostics(&self) -> Vec<(u32, String)> {
+        let mut told = std::mem::take(&mut *self.item_diagnostics.lock().unwrap_or_else(|e| e.into_inner()));
+        told.sort_by_key(|x| x.0.0);
+        told.into_iter().map(|(_, k, e)| (k, e)).collect()
     }
 
     fn check(&self, d: crate::program::DefId, kind: CheckKind) -> Option<Vec<String>> {
@@ -965,7 +997,7 @@ impl BodyCheck {
                         let result = if kind == CheckKind::Items { def_item_errors(prog, tcx, d) } else { def_wf_errors(prog, tcx, d) };
                         if !result.reported.is_empty() {
                             self.item_diagnostics.lock().unwrap_or_else(|e| e.into_inner())
-                                .extend(result.reported.into_iter().map(|e| (prog.def(d).krate, e)));
+                                .extend(result.reported.into_iter().map(|e| (d, prog.def(d).krate, e)));
                         }
                         return Some(result.errors);
                     }
@@ -974,7 +1006,7 @@ impl BodyCheck {
                 let _reads = self.audit_reads.as_deref().map(|reads| ReadBarrier::begin(prog, d, reads));
                 if !strict { return Some(tcx.typeck(prog, d).errors.to_vec()); }
                 let owner = crate::borrowck::body::CheckedBody::item(prog, d).expect("prepared body owner");
-                let (errors, events) = body_errors(prog, tcx, &prog.session.options, &owner, true, false, false);
+                let (errors, events) = body_errors(prog, tcx, &prog.session.options, &owner, true, false, None);
                 let mut errors: Vec<String> = errors.into_iter().map(|(_, e)| e).collect();
                 errors.extend(events.iter().map(|ev| ev.error.render()));
                 Some(errors)
@@ -1093,8 +1125,10 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
     let check_all = |defs: Vec<DefId>, kind: CheckKind| -> Vec<Option<Vec<String>>> {
         if defs.is_empty() { return Vec::new(); }
         if beside.is_some() { queued_map(ctx, defs, kind) }
-        else if unsafe { (*up).cache_target_only } { crate::lint::par_each(&defs, |&d| ctx.check(d, kind)) }
-        else { par_map(&defs, jobs(), |&d| ctx.check(d, kind)) }
+        else if unsafe { (*up).cache_target_only } {
+            // Adjacent definitions often need the same declarations and impls.
+            crate::lint::par_each_chunked(&defs, 128, |&d| ctx.check(d, kind))
+        } else { par_map(&defs, jobs(), |&d| ctx.check(d, kind)) }
     };
     let skipped_left = || {
         let r = beside.map(|_| jit::front_read("app check skipped"));
@@ -1109,6 +1143,7 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
         checked
     };
     let mut item_errors = Vec::new();
+    let mut st = StepTimes::new("app check");
     if !strict && !items.is_empty() {
         let mut defs: Vec<(u32, DefId)> = {
             let r = beside.map(|_| jit::front_read("app check item defs"));
@@ -1133,11 +1168,12 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
                     None => { items.remove(&k); keys.retain(|(c, _)| *c != k); }
                 }
             }
-            for (k, e) in std::mem::take(&mut *ctx.item_diagnostics.lock().unwrap_or_else(|e| e.into_inner())) {
+            for (k, e) in ctx.take_item_diagnostics() {
                 items.remove(&k);
                 item_errors.push((k, e));
             }
             if kind == CheckKind::Items { defs.retain(|(k, _)| items.contains_key(k)); }
+            st.mark(if kind == CheckKind::Items { "signatures" } else { "well-formedness" });
         }
         if ctx.stopped() { return None; }
     }
@@ -1165,6 +1201,7 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
             failed.extend(impls.iter().zip(parts).filter_map(|(&(_, d), e)| e.filter(|e| !e.is_empty()).map(|e| (d, e))));
         }
     }
+    st.mark("impls");
     let mut bodies: Vec<_> = owners.iter().zip(check_all(owners.clone(), CheckKind::Body))
         .filter_map(|(&d, e)| e.filter(|e| !e.is_empty()).map(|e| (d, e))).collect();
     if ctx.stopped() { return None; }
@@ -1178,6 +1215,7 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
             .filter_map(|(&d, e)| e.filter(|e| !e.is_empty()).map(|e| (d, e))).collect();
     }
     failed.extend(bodies);
+    st.mark("bodies");
     if ctx.stopped() { return None; }
     // The crate-level checks (crate_level_errors, a check's own): no def's check makes them, and
     // what they find, rustc refuses. The crates whose items or bodies are checked here: an edit
@@ -1197,8 +1235,9 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
             let entry = prog.crates.get(root as usize).is_some_and(|c| c.is_bin && !c.harness && all[root as usize]);
             // the imports rustc never binds (a check's are before its signatures: check_crate_impl)
             let strict = prog.strict_import_errors(&checked).into_iter().map(|(_, e)| e);
+            st.mark("strict_import_errors");
             strict.chain(crate_level_errors(prog, tcx, WholeCrates { own: &checked, all: &all, binaries: &binaries, entry: entry.then_some(root),
-                ranges: &CrateDefRanges::default(), attr_masks: None }, &mut st).0.into_iter().map(|(_, e)| e)).collect::<Vec<String>>()
+                ranges: &CrateDefRanges::default(), attr_masks: None }, beside.is_none(), &mut st).0.into_iter().map(|(_, e)| e)).collect::<Vec<String>>()
         };
         if !refused.is_empty() {
             // the crates' errors together: none of the crates checked here gets a clean verdict
@@ -2033,6 +2072,9 @@ pub fn check_crate(u: &mut Unit, root: u32, crates: &[u32], errors: Vec<String>,
 /// diagnostics replayed, the per-crate passes run on the other crates only; a passing check
 /// stores the others' verdicts.
 pub(crate) fn check_crate_reusing(u: &mut Unit, root: u32, crates: &[u32], errors: Vec<String>, reuse: &mut crate::check_reuse::Reuse) -> (i32, Vec<(String, usize)>) {
+    // This unit lives for one check. The next invocation reuses stored verdicts,
+    // so only resident checks need the query graph for a later revision.
+    u.tcx.queries.disable_incremental();
     let (code, _, foreign) = check_crate_impl(u, root, crates, errors, true, false, Some(reuse), None);
     (code, foreign)
 }
@@ -2049,12 +2091,7 @@ fn audit_contracts() -> bool {
 /// keeps O3 from using it: text on stderr, or with `--json` one object a contract on stdout.
 fn contract_audit(u: &Unit, own: &[bool], facts: &[(DefId, relax_types::body_facts::BodyFacts)]) -> Vec<relax_types::contracts::ContractAudit> {
     let proofs: HashMap<_, _> = facts.iter().filter_map(|(d, f)| Some((*d, f.contracts.as_deref()?))).collect();
-    let layouts = crate::layout::LayoutCx::new(&u.prog);
-    // (as lower's `ret_fits`: at most two integer and two float registers)
-    let in_registers = |ty| u.lay.of(&layouts, &u.tcx, ty).leaves.as_ref().is_some_and(|l| {
-        let ints = l.iter().filter(|x| x.cls == relax_backend::rir::Cls::I).count();
-        ints <= 2 && l.len() - ints <= 2
-    });
+    let in_registers = |ty| crate::lower::ret_parts(u, ty).is_some();
     relax_types::contracts::audit_contracts(&u.prog, &u.tcx, own, |d| proofs.get(&d).copied(), in_registers)
 }
 
@@ -2070,33 +2107,55 @@ pub(crate) fn reuse_allowed(options: &crate::options::Options) -> bool {
         && options.borrowck_all == crate::options::BorrowckAll::Default && !options.borrowck_instances
 }
 
-/// `makepad check --remarks[=<fn filter>] [--json] <package>` (serve_rpc `check`): the package
-/// checked in this process, then one `schema: 1` object (inspect/remarks.rs `json`) on stdout:
-/// every effect-contract violation of its own crates under the fn that owns it and, with a
-/// filter, the O3 remarks of each non-generic fn of its own crates whose path contains it, built
-/// now (`o3_remarks`). Diagnostics go to stderr. Exit 0: a clean check; 1: the check found
-/// errors (an object only when all of them are effect violations); 2: the package did not load.
-pub fn remarks(sess: &std::sync::Arc<crate::Session>, args: &[String], filter: Option<&str>) -> i32 {
-    use crate::inspect::remarks::{gather, json, FnRemarks, Kind};
+/// `makepad check --remarks <package>` (serve_rpc.rs `check`, `Remarks`): the package checked in
+/// this process, every body anew. Diagnostics go to stderr, the remarks to stdout.
+/// - With a fn filter, one `schema: 1` object (inspect/remarks.rs `json`): the O3 remarks of each
+///   non-generic fn of its own crates whose path contains it, built now (`o3_remarks`), and every
+///   effect-contract violation of those crates under the fn that owns it.
+/// - Without one, what the check cost and what an edit costs (serve.rs `Session::budget`): text,
+///   or as JSON the same object with the violations and that budget under `check`.
+/// Exit 0: a clean check; 1: the check found errors (`functions` only when all of them are effect
+/// violations); 2: the package did not load.
+pub(crate) fn remarks(sess: &std::sync::Arc<crate::Session>, args: &[String], ask: &crate::serve_rpc::Remarks) -> i32 {
     crate::diag::enable();
     let mut a = args.to_vec();
     if !a.iter().any(|x| x == "--json") { a.insert(0, "--json".into()); }
+    let t0 = std::time::Instant::now();
     let mut session = match crate::run::load_check_session_for(sess, &a, crate::run::CheckSession::Inspect) {
         Ok(s) => s,
         Err(e) => { eprintln!("relax check --remarks: {e}"); return 2; }
     };
+    session.load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    session.measure = ask.filter.is_none();
     session.check();
     let diags = session.diagnostics();
     for d in &diags { eprintln!("{}:{}:{}: {}", d.file, d.line, d.col, d.message); }
     let errors: Vec<_> = diags.iter().filter(|d| d.severity == crate::diag::Severity::Error).collect();
     let code = i32::from(!errors.is_empty());
-    if !session.query_ready() || errors.iter().any(|d| !matches!(d.code.as_str(), "E9001" | "E9002")) {
+    let checks = session.query_ready() && errors.iter().all(|d| matches!(d.code.as_str(), "E9001" | "E9002"));
+    if !session.query_ready() || (ask.filter.is_some() && !checks) {
         eprintln!("relax check --remarks: the package does not check: no remarks");
         return 1;
     }
+    let budget = session.measure.then(|| session.budget(ask.top));
+    match budget {
+        Some(b) if !ask.json => print!("{}", crate::serve_rpc::budget_text(&b)),
+        Some(b) if !checks => println!("{{\"schema\":1,\"check\":{b}}}"),
+        Some(b) => {
+            let doc = fn_remarks(&mut session, None);
+            println!("{},\"check\":{b}}}", doc.strip_suffix('}').expect("a JSON object"));
+        }
+        None => println!("{}", fn_remarks(&mut session, ask.filter.as_deref())),
+    }
+    code
+}
+
+/// The `schema: 1` object of the checked session's effect violations and, with a filter, O3 remarks.
+fn fn_remarks(session: &mut crate::serve::Session, filter: Option<&str>) -> String {
+    use crate::inspect::remarks::{gather, json, FnRemarks, Kind};
     let own_crates = session.own_crates.clone();
     let up: *mut Unit = &mut *session.unit;
-    let doc = crate::owner::call(crate::owner::Class::Program, || crate::zone_alloc::kept_with(|| {
+    crate::owner::call(crate::owner::Class::Program, || crate::zone_alloc::kept_with(|| {
         // SAFETY: the session's unit, on its owner; no code of it runs, and each borrow ends
         // before `o3_remarks` takes the unit
         let (effects, ids) = {
@@ -2132,9 +2191,7 @@ pub fn remarks(sess: &std::sync::Arc<crate::Session>, args: &[String], filter: O
         }
         fns.sort_by_key(|(d, _)| d.0);
         json(&fns.into_iter().map(|(_, r)| r).collect::<Vec<_>>(), Kind::All)
-    }));
-    println!("{doc}");
-    code
+    }))
 }
 
 /// Slot `id` built at O3 as `code asm --tier o3` builds it (code_view `lower`, `emit`): its O1
@@ -2185,8 +2242,8 @@ pub fn collect_deep(u: &mut Unit, root: u32) -> Vec<crate::diag::Diagnostic> {
 /// error comes with where rustc reports it (check_order.rs): library stability with the attribute
 /// checks, the type check's errors, then the MIR checks' (unsafety, patterns), privacy late.
 /// RELAX_CHECK_TIMES: the body checks' CPU by step, summed over the threads (BODY_STEPS).
-static BODY_NS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
-const BODY_STEPS: [&str; 9] = ["early lints", "typeck", "stability", "body lints", "unsafety", "privacy", "patterns", "borrowck", "borrow reports"];
+static BODY_NS: [std::sync::atomic::AtomicU64; BODY_STEPS.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; BODY_STEPS.len()];
+const BODY_STEPS: [&str; 10] = ["early lints", "typeck", "stability", "body lints", "unsafety", "privacy", "patterns", "borrowck", "borrow reports", "effects"];
 
 fn body_times_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2203,24 +2260,71 @@ static BODY_ROWS: relax_session::sync::Mutex<Vec<String>> = relax_session::sync:
 /// RELAX_MEM_REPORT: each body's peak and kept bytes, then its owner.
 static BODY_MEM_ROWS: relax_session::sync::Mutex<Vec<(i64, i64, crate::program::DefId)>> = relax_session::sync::Mutex::new(Vec::new());
 thread_local! {
-    static BODY_LOCAL: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
+    static BODY_LOCAL: std::cell::Cell<[u64; BODY_STEPS.len()]> = const { std::cell::Cell::new([0; BODY_STEPS.len()]) };
+    /// The body on this thread is timed for a `CheckBudget`, which reads `BODY_LOCAL` after it.
+    static BODY_TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a resident check cost (`makepad check --remarks`): measured only while the session asks
+/// (serve.rs `Session::measure`).
+#[derive(Default)]
+pub(crate) struct CheckBudget {
+    /// the check's serial phases, in order: wall milliseconds
+    pub(crate) phases: Vec<(&'static str, f64)>,
+    /// each body checked (a replayed one costs nothing), in definition order
+    pub(crate) bodies: Vec<BodyCost>,
+}
+
+/// The thread CPU (ns) of one body's check. A query the body is the first to ask (an opaque type,
+/// a constant another item defines) is in its cost.
+pub(crate) struct BodyCost { pub(crate) def: DefId, steps: [u64; BODY_STEPS.len()], eval: u64 }
+
+impl BodyCost {
+    pub(crate) fn typeck(&self) -> u64 { self.steps[1] }
+    /// the borrow check and its reports
+    pub(crate) fn borrowck(&self) -> u64 { self.steps[7] + self.steps[8] }
+    /// the initializer's evaluation beside the check
+    pub(crate) fn eval(&self) -> u64 { self.eval }
+    pub(crate) fn total(&self) -> u64 { self.steps.iter().sum::<u64>() + self.eval }
+}
+
+impl CheckBudget {
+    /// The `top` bodies that took longest; of two that took as long, the one defined first.
+    pub(crate) fn slowest(&self, top: usize) -> Vec<&BodyCost> {
+        let mut v: Vec<&BodyCost> = self.bodies.iter().collect();
+        v.sort_by_key(|b| (std::cmp::Reverse(b.total()), b.def));
+        v.truncate(top);
+        v
+    }
+    /// By crate, the dearest first: its checked bodies and their CPU (ns).
+    pub(crate) fn crates(&self, prog: &Program) -> Vec<(u32, usize, u64)> {
+        let mut by: std::collections::BTreeMap<u32, (usize, u64)> = Default::default();
+        for b in &self.bodies {
+            let c = by.entry(prog.def(b.def).krate).or_default();
+            c.0 += 1;
+            c.1 += b.total();
+        }
+        let mut v: Vec<_> = by.into_iter().map(|(k, (n, ns))| (k, n, ns)).collect();
+        v.sort_by_key(|&(k, _, ns)| (std::cmp::Reverse(ns), k));
+        v
+    }
 }
 
 /// `f`'s thread CPU added to body step `k` (when the times are on).
 fn body_step<R>(k: usize, f: impl FnOnce() -> R) -> R {
-    if !body_times_on() && body_rows_path().is_none() { return f(); }
+    if !body_times_on() && body_rows_path().is_none() && !BODY_TIMED.get() { return f(); }
     let t = relax_session::clock::cpu_ns();
     let r = f();
     let dt = relax_session::clock::cpu_ns() - t;
-    BODY_NS[k].fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+    if body_times_on() { BODY_NS[k].fetch_add(dt, std::sync::atomic::Ordering::Relaxed); }
     BODY_LOCAL.with(|c| { let mut v = c.get(); v[k] += dt; c.set(v); });
     r
 }
 
 /// The body's row (RELAX_CHECK_BODY_TIMES), its steps' CPU since the last row.
 fn body_row(prog: &crate::program::Program, d: crate::program::DefId, exprs: usize) {
-    let v = BODY_LOCAL.with(|c| c.replace([0; 9]));
     if body_rows_path().is_none() { return; }
+    let v = if BODY_TIMED.get() { BODY_LOCAL.get() } else { BODY_LOCAL.replace([0; BODY_STEPS.len()]) };
     let ns: Vec<String> = v.iter().map(|x| x.to_string()).collect();
     let row = format!("{}\t{}\t{}", ns.join("\t"), exprs, prog.def_path(d));
     let _k = crate::zone_alloc::kept();
@@ -2268,7 +2372,7 @@ fn body_mem_report(prog: &crate::program::Program) {
         buckets[0].0, mb(buckets[0].1), buckets[1].0, mb(buckets[1].1), buckets[2].0, mb(buckets[2].1), buckets[3].0, mb(buckets[3].1));
 }
 
-fn body_errors(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, options: &crate::options::Options, owner: &crate::borrowck::body::CheckedBody, generic: bool, lints: bool, effects: bool) -> (Vec<(crate::check_order::Stage, String)>, Vec<crate::borrowck::event::GandalfEvent>) {
+fn body_errors(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, options: &crate::options::Options, owner: &crate::borrowck::body::CheckedBody, generic: bool, lints: bool, demand: Option<&relax_types::effects::Demand>) -> (Vec<(crate::check_order::Stage, String)>, Vec<crate::borrowck::event::GandalfEvent>) {
     use crate::check_order::{Phase, Stage};
     use crate::memstat::Tag;
     let _quiet = (!lints).then(crate::lint::Suppress::new);
@@ -2315,12 +2419,15 @@ fn body_errors(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, options: &
                 return (vec![(patterns, def_ice(prog, d, "the patterns", p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("a panic")))], Vec::new());
             }
         };
-        if effects && owner.kind == crate::borrowck::body::BodyKind::Function {
+        if let Some(demand) = demand.filter(|_| owner.kind == crate::borrowck::body::BodyKind::Function) {
             // The release wave can evict typeck as soon as the crate finishes.
             // Keep only relocatable facts in the owner's ordinary verdict.
             let _keep = crate::zone_alloc::kept();
-            let (summary, mut contracts) = relax_types::effects::summarize_with_contracts(prog, tcx, &body);
-            contracts.finish(prog, d);
+            let (summary, contracts) = body_step(9, || if demand.asks(&body) {
+                let (summary, mut contracts) = relax_types::effects::summarize_with_contracts(prog, tcx, &body);
+                contracts.finish(prog, d);
+                (summary, contracts)
+            } else { (relax_types::effects::BodyEffectSummary::unasked(), Default::default()) });
             relax_types::body_facts::record(|facts| {
                 if relax_front::item_hints::has_effects(prog) { facts.effects = Some(std::sync::Arc::new(summary)); }
                 if relax_front::item_hints::has_contracts(prog) { facts.contracts = Some(std::sync::Arc::new(contracts)); }
@@ -2438,8 +2545,8 @@ struct WholeCrates<'a> {
 /// (check_order.rs), and the erroneous imports (each counts as used). A check's
 /// (check_crate_impl) and a run's app check (check_prepared): what rustc refuses here, a run
 /// refuses too.
-fn crate_level_errors(prog: &Program, tcx: &Tcx, whole: WholeCrates, st: &mut StepTimes) -> (Vec<(crate::check_order::Stage, String)>, Vec<usize>) {
-    crate_level(prog, tcx, relax_front::program::Judged::crates(whole.own), Some(whole), st)
+fn crate_level_errors(prog: &Program, tcx: &Tcx, whole: WholeCrates, parallel: bool, st: &mut StepTimes) -> (Vec<(crate::check_order::Stage, String)>, Vec<usize>) {
+    crate_level(prog, tcx, relax_front::program::Judged::crates(whole.own), Some(whole), parallel, st)
 }
 
 /// The crate-level checks a live edit's new texts `files` get, as a fresh build's
@@ -2450,7 +2557,7 @@ fn crate_level_errors(prog: &Program, tcx: &Tcx, whole: WholeCrates, st: &mut St
 pub(crate) fn edit_crate_level_errors(prog: &Program, tcx: &Tcx, files: &[u32]) -> Vec<String> {
     let own: Vec<bool> = prog.crates.iter().map(|c| c.validate).collect();
     let mut st = StepTimes::new("live edit crate level");
-    crate_level(prog, tcx, relax_front::program::Judged::files(&own, files), None, &mut st).0.into_iter().map(|(_, e)| e).collect()
+    crate_level(prog, tcx, relax_front::program::Judged::files(&own, files), None, false, &mut st).0.into_iter().map(|(_, e)| e).collect()
 }
 
 /// The crate-level checks of `judged`, and with `whole` those that need the whole crate or program.
@@ -2462,57 +2569,70 @@ pub(crate) fn edit_crate_level_errors(prog: &Program, tcx: &Tcx, files: &[u32]) 
 /// check finds a macro's file by its path, which an edited file's running and new versions share),
 /// duplicate_symbols and entry_symbol_conflict (every crate's symbols), the global allocators and
 /// lang items (one per binary, across the crates it links), proc_macro_harness (the crate's type
-/// and its root) and entry_point (the root crate's `main`).
-fn crate_level(prog: &Program, tcx: &Tcx, judged: relax_front::program::Judged, whole: Option<WholeCrates>, st: &mut StepTimes) -> (Vec<(crate::check_order::Stage, String)>, Vec<usize>) {
+/// and its root) and entry_point (the root crate's `main`). `parallel`: the steps on the pool's
+/// workers (an app check before its program starts), else on this thread.
+fn crate_level(prog: &Program, tcx: &Tcx, judged: relax_front::program::Judged, whole: Option<WholeCrates>, parallel: bool, st: &mut StepTimes) -> (Vec<(crate::check_order::Stage, String)>, Vec<usize>) {
     use crate::check_order::{Phase, Stage, LATE_PRIVATE_IN_PUBLIC};
+    use crate::check_reuse::CrateFacts;
     use relax_types::item_checks as ic;
-    let mut errors = Vec::new();
-    let mut add = |stage: Stage, found: Vec<String>, step: &str| {
-        errors.extend(staged(stage, found));
-        st.mark(step);
-    };
-    add(Stage::new(Phase::Resolve, 0), ic::duplicate_items(prog, judged), "duplicate_items");
+    type Step<'a> = (Stage, &'static str, Box<dyn Fn() -> Vec<String> + Sync + 'a>);
+    let refused_imports = std::sync::OnceLock::new();
+    let mut steps: Vec<Step> = vec![(Stage::new(Phase::Resolve, 0), "duplicate_items", Box::new(|| ic::duplicate_items(prog, judged)))];
     if let Some(w) = &whole {
-        add(Stage::new(Phase::Resolve, 0), ic::duplicate_exported_macros(prog, w.own), "duplicate_exported_macros");
+        steps.push((Stage::new(Phase::Resolve, 0), "duplicate_exported_macros", Box::new(move || ic::duplicate_exported_macros(prog, w.own))));
     }
-    add(Stage::new(Phase::Resolve, 3), ic::super_paths(prog, judged), "super_paths");
-    add(Stage::new(Phase::Late, LATE_PRIVATE_IN_PUBLIC), ic::impl_trait_path_privacy(prog, tcx, judged), "impl_trait_path_privacy");
-    add(Stage::new(Phase::Late, LATE_PRIVATE_IN_PUBLIC), ic::private_assoc_types(prog, tcx, judged), "private_assoc_types");
-    add(Stage::new(Phase::Early, 1), ic::gated_syntax(prog, judged), "gated_syntax");
-    add(Stage::new(Phase::Attrs, 0), ic::node_attribute_targets(prog, judged), "node_attribute_targets");
-    add(Stage::new(Phase::Early, 0), ic::param_attributes(prog, judged), "param_attributes");
-    add(Stage::new(Phase::Early, 0), ic::foreign_blocks(prog, judged), "foreign_blocks");
+    steps.push((Stage::new(Phase::Resolve, 3), "super_paths", Box::new(|| ic::super_paths(prog, judged))));
+    steps.push((Stage::new(Phase::Late, LATE_PRIVATE_IN_PUBLIC), "impl_trait_path_privacy", Box::new(|| ic::impl_trait_path_privacy(prog, tcx, judged))));
+    steps.push((Stage::new(Phase::Late, LATE_PRIVATE_IN_PUBLIC), "private_assoc_types", Box::new(|| ic::private_assoc_types(prog, tcx, judged))));
+    steps.push((Stage::new(Phase::Early, 1), "gated_syntax", Box::new(|| ic::gated_syntax(prog, judged))));
+    steps.push((Stage::new(Phase::Attrs, 0), "node_attribute_targets", Box::new(|| ic::node_attribute_targets(prog, judged))));
+    steps.push((Stage::new(Phase::Early, 0), "param_attributes", Box::new(|| ic::param_attributes(prog, judged))));
+    steps.push((Stage::new(Phase::Early, 0), "foreign_blocks", Box::new(|| ic::foreign_blocks(prog, judged))));
     if let Some(w) = &whole {
-        use crate::check_reuse::CrateFacts;
-        let mask = |k: usize| w.attr_masks.map_or(u8::MAX, |m| m[k]);
-        let exports = w.ranges.selected(prog, |k| w.all[k] && mask(k) & CrateFacts::HAS_EXPORT_SYM != 0);
-        let lang_items = w.ranges.selected(prog, |k| mask(k) & CrateFacts::HAS_GLOBAL_ALLOCATOR != 0
-            || (w.all[k] && mask(k) & CrateFacts::HAS_PANIC_HANDLER != 0));
-        add(Stage::new(Phase::Attrs, 0), ic::duplicate_symbols_in(prog, w.all, w.binaries, exports), "duplicate_symbols");
-        add(Stage::new(Phase::Attrs, 0), ic::global_allocators_and_lang_items_in(prog, w.all, w.binaries, lang_items), "global_allocators_and_lang_items");
-        add(Stage::new(Phase::Early, 0), relax_types::proc_macro_harness::check(prog, tcx, w.own), "proc_macro_harness");
+        let mask = move |k: usize| w.attr_masks.map_or(u8::MAX, |m| m[k]);
+        steps.push((Stage::new(Phase::Attrs, 0), "duplicate_symbols", Box::new(move || {
+            let exports = w.ranges.selected(prog, |k| w.all[k] && mask(k) & CrateFacts::HAS_EXPORT_SYM != 0);
+            ic::duplicate_symbols_in(prog, w.all, w.binaries, exports)
+        })));
+        steps.push((Stage::new(Phase::Attrs, 0), "global_allocators_and_lang_items", Box::new(move || {
+            let lang_items = w.ranges.selected(prog, |k| mask(k) & CrateFacts::HAS_GLOBAL_ALLOCATOR != 0
+                || (w.all[k] && mask(k) & CrateFacts::HAS_PANIC_HANDLER != 0));
+            ic::global_allocators_and_lang_items_in(prog, w.all, w.binaries, lang_items)
+        })));
+        steps.push((Stage::new(Phase::Early, 0), "proc_macro_harness", Box::new(move || relax_types::proc_macro_harness::check(prog, tcx, w.own))));
         if let Some(root) = w.entry {
-            add(Stage::new(Phase::Attrs, 0), ic::entry_point(prog, root), "entry_point");
-            add(Stage::new(Phase::Attrs, 0), ic::entry_symbol_conflict_in(prog, w.all, root, w.ranges.selected(prog, |k| k == root as usize)), "entry_symbol_conflict");
+            steps.push((Stage::new(Phase::Attrs, 0), "entry_point", Box::new(move || ic::entry_point(prog, root))));
+            steps.push((Stage::new(Phase::Attrs, 0), "entry_symbol_conflict", Box::new(move ||
+                ic::entry_symbol_conflict_in(prog, w.all, root, w.ranges.selected(prog, |k| k == root as usize)))));
         }
     }
-    let privacy = prog.import_privacy_errors(judged);
-    let refused_imports = privacy.iter().filter_map(|(_, i, _)| *i).collect();
-    add(Stage::new(Phase::Resolve, 6), privacy.into_iter().map(|(_, _, e)| e).collect(), "import_privacy");
-    add(Stage::new(Phase::Attrs, 0), prog.attribute_errors(judged), "attribute_errors");
-    add(Stage::new(Phase::Early, 0), prog.ast_validation_errors(judged), "ast_validation");
-    (errors, refused_imports)
+    steps.push((Stage::new(Phase::Resolve, 6), "import_privacy", Box::new(|| {
+        let privacy = prog.import_privacy_errors(judged);
+        let _ = refused_imports.set(privacy.iter().filter_map(|(_, i, _)| *i).collect());
+        privacy.into_iter().map(|(_, _, e)| e).collect()
+    })));
+    steps.push((Stage::new(Phase::Attrs, 0), "attribute_errors", Box::new(|| prog.attribute_errors(judged))));
+    steps.push((Stage::new(Phase::Early, 0), "ast_validation", Box::new(|| prog.ast_validation_errors(judged))));
+    let run = |step: &Step| { let t = std::time::Instant::now(); let found = step.2(); (found, t.elapsed()) };
+    // each step only reads the program: whichever ends first, the errors are in the steps' order
+    let found: Vec<_> = if parallel { crate::lint::par_each(&steps, run) } else { steps.iter().map(run).collect() };
+    let mut errors = Vec::new();
+    for ((stage, name, _), (found, took)) in steps.iter().zip(found) {
+        errors.extend(staged(*stage, found));
+        st.took(name, took);
+    }
+    drop(steps);
+    st.t = std::time::Instant::now();
+    (errors, refused_imports.into_inner().unwrap_or_default())
 }
 
 /// One definition's signature checks (typeck's item errors; an impl's unsafety).
 fn item_signature(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> Vec<String> {
-    let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
-    let t0 = std::time::Instant::now();
+    let t0 = body_times_on().then(std::time::Instant::now);
     let mut e = tcx.check_def_signature(prog, d);
-    let dt_sig = t0.elapsed();
+    let dt_sig = t0.map(|t| t.elapsed()).unwrap_or_default();
     if prog.def(d).kind == DefKind::Impl { e.extend(relax_types::unsafety::check_impl(prog, tcx, d)); }
-    let dt = t0.elapsed();
-    if check_times && dt.as_millis() >= 500 {
+    if let Some(dt) = t0.map(|t| t.elapsed()).filter(|dt| dt.as_millis() >= 500) {
         stderr_line!("relax check: slow sig {:.2} s (check_def_sig {:.2} s): {:?} {}", dt.as_secs_f64(), dt_sig.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
     }
     e
@@ -2521,13 +2641,11 @@ fn item_signature(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crat
 /// One definition's well-formedness checks, and rustc_privacy check_mod_privacy's of the types of
 /// its signature.
 fn item_well_formed(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> (Vec<String>, Vec<String>) {
-    let check_times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
-    let t0 = std::time::Instant::now();
+    let t0 = body_times_on().then(std::time::Instant::now);
     let v = relax_types::wfcheck::obligations::check_def(prog, tcx, d);
-    let dt_wf = t0.elapsed();
+    let dt_wf = t0.map(|t| t.elapsed()).unwrap_or_default();
     let privacy = relax_types::privacy_types::check_item(prog, tcx, d);
-    let dt = t0.elapsed();
-    if check_times && dt.as_millis() >= 500 {
+    if let Some(dt) = t0.map(|t| t.elapsed()).filter(|dt| dt.as_millis() >= 500) {
         stderr_line!("relax check: slow wf {:.2} s (check_def {:.2} s): {:?} {}", dt.as_secs_f64(), dt_wf.as_secs_f64(), prog.def(d).kind, prog.def_path(d));
     }
     (v, privacy)
@@ -2564,8 +2682,9 @@ fn body_constants_in(prog: &Program, tcx: &Tcx, krate: u32, files: &[u32], signa
     out
 }
 
-/// Verdicts and parser inputs belonging to one loaded package. DefIds stay stable
-/// across body edits. Recollection discards every verdict in the reverse dependency cone.
+/// Verdicts and parser inputs belonging to one loaded package. DefIds stay stable across body
+/// edits. A recollection keeps, of the verdicts in the reverse dependency cone, those no name the
+/// edit left dirty reaches (`Carry`), and discards every one when names do not tell.
 pub(crate) struct ResidentBank {
     crates: Vec<ResidentCrate>,
     pub(crate) macro_uses: HashMap<String, relax_front::macros::uses::MacroUsesSnapshot>,
@@ -2585,8 +2704,39 @@ pub(crate) struct ResidentBank {
     /// item cannot change what the whole-program ones (the symbols, the global allocators and
     /// lang items, the entry point, the proc macro harness, the exported macros) find.
     level_clean: bool,
+    /// The effect summaries the last checks' searches made themselves: of dependencies' bodies,
+    /// and of bodies no directive asks about.
+    searched: Searched,
     /// a file lint was found in no file of a crate that ran: no file lints are kept this check
     lints_foreign: bool,
+    /// The program's interfaces by node, for the next interface edit to be compared with.
+    ifaces: crate::check_reuse::ResidentIfaces,
+    /// What the collection's queries reported in the checked crates (conflicting impls): asked once,
+    /// they report to no later check, so every one is given them.
+    collected: Vec<relax_types::infer::diagnostics::Diagnostic>,
+    /// The next check measures what it costs in here (serve.rs `check_current`).
+    pub(crate) budget: Option<CheckBudget>,
+}
+
+/// What an interface edit's crates and the verdicts above them were before it is committed
+/// (`ResidentBank::before_edit`). After the recollection a stored verdict stands under the rules
+/// check_reuse.rs and check_bodies.rs hold a stored one to: a crate's while its text writes no
+/// dirty name, a body's while none of its names (`dep_names`) is dirty and its parse expands no
+/// macro, its definitions found again by their stable identities.
+pub(crate) struct Carry {
+    ifaces: crate::check_reuse::IfacesBefore,
+    keys: crate::check_bodies::CrateKeys,
+    /// each body that may stand, with its names
+    names: Vec<(DefId, Vec<u64>)>,
+}
+
+/// Effect summaries a search made (effects/solve.rs), with the ranked acquisitions they were made
+/// under. A summary stands while its body's file does and no declaration changes: an edit drops
+/// its file's, a recollection, an added item or another rank drops all.
+#[derive(Default)]
+struct Searched {
+    ranked: Vec<(DefId, u8)>,
+    made: HashMap<DefId, std::sync::Arc<relax_types::effects::BodyEffectSummary>>,
 }
 
 #[derive(Default)]
@@ -2850,7 +3000,19 @@ impl ResidentBank {
         }
         let mut macro_uses = HashMap::new();
         relax_front::macros::uses::take_snapshot().distribute(&mut macro_uses);
-        Self { crates, macro_uses, item_diagnostics: HashMap::new(), std_clean: false, bodies_checked: 0, fresh_crates: Vec::new(), iface_changed: false, dirty_files: Vec::new(), dirty_defs: HashSet::new(), items_added: false, level_clean: false, lints_foreign: false }
+        Self { crates, macro_uses, item_diagnostics: HashMap::new(), std_clean: false, bodies_checked: 0, fresh_crates: Vec::new(), iface_changed: false, dirty_files: Vec::new(), dirty_defs: HashSet::new(), items_added: false, level_clean: false, searched: Searched::default(), lints_foreign: false, ifaces: Default::default(), collected: Vec::new(), budget: None }
+    }
+
+    /// The queries' errors of a collection just made, its own diagnostics context's.
+    pub(crate) fn keep_collected(&mut self, prog: &Program, tcx: &Tcx, own: &[u32]) {
+        self.collected = tcx.dcx.drain_reported().0;
+        self.collected.retain(|e| e.cause.body_id == crate::program::NO_DEF || own.contains(&prog.def(e.cause.body_id).krate));
+    }
+
+    /// The crates a collection's error is in: they are collected again with any edit (the error's
+    /// place is the text's it was found in). None: one is of no definition.
+    pub(crate) fn collected_in(&self, prog: &Program) -> Option<HashSet<u32>> {
+        self.collected.iter().map(|e| (e.cause.body_id != crate::program::NO_DEF).then(|| prog.def(e.cause.body_id).krate)).collect()
     }
 
     pub(crate) fn interface_changed(&self, prog: &Program, old: u32, digest: &crate::cache::FileDigest) -> bool {
@@ -2868,7 +3030,9 @@ impl ResidentBank {
         }
         let before = (c.iface, c.text);
         c.replace_digest(prog, old, new, digest);
+        self.ifaces.forget(prog.file_crate[new as usize]);
         if before != (c.iface, c.text) { c.cached_entries = None; }
+        self.searched.made.retain(|&d, _| !matches!(prog.def(d).file, f if f == old || f == new));
         self.dirty_files.push(new);
     }
 
@@ -2885,19 +3049,108 @@ impl ResidentBank {
         prog.reset_import_uses_for_crates(&mask, &[]);
     }
 
-    pub(crate) fn recollected(&mut self, prog: &Program, affected: &[u32]) {
+    /// Before an edit of the interfaces of `crates` is committed, whose dependents and themselves
+    /// are `affected`: what decides which verdicts stand after it. `errored`: the crates whose
+    /// last check found an error, which the edit may settle (none of theirs stands).
+    pub(crate) fn before_edit(&mut self, prog: &Program, tcx: &Tcx, crates: &[u32], affected: &[u32], errored: &HashSet<u32>) -> Carry {
+        for &k in errored {
+            if let Some(c) = self.crates.get_mut(k as usize) { c.cached_entries = None; c.bodies.clear(); c.agg = None; }
+        }
+        let bodies = self.may_stand(prog, affected);
+        let names = crate::check_bodies::body_names(prog, affected, &bodies);
+        Carry {
+            names: bodies.iter().map(|x| x.0).zip(names).collect(),
+            keys: crate::check_bodies::CrateKeys::of(prog, tcx, crates),
+            ifaces: self.ifaces.before(prog, crates),
+        }
+    }
+
+    /// The stored bodies of `crates` whose verdicts can stand after an interface edit below them.
+    fn may_stand(&self, prog: &Program, crates: &[u32]) -> Vec<(DefId, &relax_types::body_facts::BodyFacts)> {
+        crates.iter().flat_map(|&k| &self.crates[k as usize].bodies)
+            .filter(|(&d, b)| matches!(b.key, ResidentBodyKey::Text(_)) && !b.needs_body_expand && prog.is_live_def(d))
+            .map(|(&d, b)| (d, &b.facts)).collect()
+    }
+
+    /// The `top` items whose interface edit checks the most bodies of `own` again, by the rules
+    /// that decide it for a real edit (`ResidentIfaces::widest`).
+    pub(crate) fn widest(&mut self, prog: &Program, own: &[u32], top: usize) -> Result<crate::check_reuse::Widest, String> {
+        let bodies = self.may_stand(prog, own);
+        let names = crate::check_bodies::body_names(prog, own, &bodies);
+        let bodies: Vec<(u32, Vec<u64>)> = bodies.iter().map(|x| prog.def(x.0).krate).zip(names).collect();
+        let mut always: HashMap<u32, usize> = own.iter().map(|&k| (k, 0)).collect();
+        for d in body_owners(prog, own) { *always.get_mut(&prog.def(d).krate).unwrap() += 1; }
+        for (k, _) in &bodies { if let Some(n) = always.get_mut(k) { *n = n.saturating_sub(1); } }
+        // (as `recollected` has a crate stand whole: its check kept, and nothing but warnings)
+        let whole: HashMap<u32, HashSet<u32>> = own.iter().filter_map(|&k| {
+            let mut into = HashSet::new();
+            for (e, _) in self.crates[k as usize].cached_entries.as_ref()? {
+                let crate::check_order::Out::Warning(text) = &e.out else { return None };
+                into.extend(crate::check_order::paths_named(text).iter().filter_map(|p| prog.current_file_by_path(p, None)).map(|f| prog.file_crate[f]));
+            }
+            Some((k, into))
+        }).collect();
+        self.ifaces.widest(prog, own, &bodies, &always, &whole, top)
+    }
+
+    /// `crates` were collected again (the program had `files` files before), and the declarations
+    /// of the rest of `affected`: the verdicts of `affected` go, but those that stand after `carry`.
+    /// The crates none of whose verdicts stand though names tell (`ResidentDirty::coarse`); Err:
+    /// none stands of any, and why where the interfaces said so.
+    pub(crate) fn recollected(&mut self, prog: &Program, tcx: &Tcx, own: &[u32], crates: &[u32], affected: &[u32], files: usize, carry: Option<Carry>) -> Result<Vec<u32>, Option<String>> {
         self.iface_changed = true;
         self.dirty_defs.clear();
-        for &k in affected {
-            self.crates[k as usize] = ResidentCrate {
-                base_import_uses: prog.snapshot_import_uses(k), ..Default::default()
-            };
+        self.searched = Searched::default();
+        self.ifaces.recollected(prog, crates, files);
+        let mut old: HashMap<u32, ResidentCrate> = affected.iter().map(|&k| (k, std::mem::take(&mut self.crates[k as usize]))).collect();
+        for &k in affected { self.crates[k as usize].base_import_uses = prog.snapshot_import_uses(k); }
+        let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some() || crate::reload::reload_trace();
+        let mut told = Err(None);
+        let carry = carry.and_then(|c| match self.ifaces.dirty(prog, &c.ifaces, own, affected) {
+            Ok(d) => Some((c, d)),
+            Err(why) => { if trace { eprintln!("relax check: no verdict stands: {why}"); } told = Err(Some(why)); None }
+        });
+        if let Some((carry, dirty)) = carry {
+            let coarse: HashSet<u32> = affected.iter().copied().filter(|&k| dirty.coarse(prog, k)).collect();
+            // (a verdict whose diagnostics point into a crate collected again holds its places)
+            let moved: HashSet<&str> = prog.file_paths.iter().zip(&prog.file_crate).filter(|(_, k)| crates.contains(k)).map(|(p, _)| p.as_str()).collect();
+            let whole: Vec<u32> = affected.iter().copied().filter(|k| !coarse.contains(k) && !crates.contains(k)
+                && old[k].cached_entries.as_ref().is_some_and(|rows| rows.iter().all(|(e, _)| matches!(&e.out,
+                    crate::check_order::Out::Warning(text) if !crate::check_order::paths_named(text).iter().any(|p| moved.contains(p)))))).collect();
+            for (&k, names) in whole.iter().zip(self.ifaces.text_names(prog, &whole)) {
+                if !dirty.writes(&names) { self.crates[k as usize].cached_entries = old.get_mut(&k).and_then(|c| c.cached_entries.take()); }
+            }
+            let after = crate::check_bodies::CrateKeys::of(prog, tcx, crates);
+            let to = crate::check_bodies::Moved::new(prog, crates, &carry.keys, &after);
+            let stand: Vec<(DefId, DefId, &ResidentBody)> = carry.names.iter().filter(|(_, names)| !dirty.writes(names)).filter_map(|(d, _)| {
+                let now = to.of(*d)?;
+                let k = prog.def(now).krate;
+                if coarse.contains(&k) { return None; }
+                Some((*d, now, old[&k].bodies.get(d)?))
+            }).collect();
+            let bodies = relax_types::lint::par_each(&stand, |(_, now, b)| Some((*now, ResidentBody { file: b.file, key: b.key, needs_body_expand: false, facts: to.moved(&b.facts)? })));
+            if trace {
+                let cached = affected.iter().filter(|&&k| self.crates[k as usize].cached_entries.is_some()).count();
+                eprintln!("relax check: {} of {} crates and {} of {} bodies stand", cached, affected.iter().filter(|k| own.contains(k)).count(),
+                    bodies.iter().flatten().count(), carry.names.len());
+            }
+            for (d, b) in bodies.into_iter().flatten() { self.crates[prog.def(d).krate as usize].bodies.insert(d, b); }
+            let mut coarse: Vec<u32> = coarse.into_iter().filter(|k| own.contains(k)).collect();
+            coarse.sort_unstable();
+            told = Ok(coarse);
+        }
+        // (a dependent's files are the ones it had)
+        for k in affected.iter().filter(|k| !crates.contains(k)) {
+            let was = old.remove(k).expect("an affected crate");
+            let c = &mut self.crates[*k as usize];
+            (c.iface, c.text, c.file_digests) = (was.iface, was.text, was.file_digests);
         }
         for (f, &k) in prog.file_crate.iter().enumerate() {
-            if affected.contains(&k) && prog.is_current_version(f as u32) {
+            if crates.contains(&k) && prog.is_current_version(f as u32) {
                 self.crates[k as usize].replace_digest(prog, f as u32, f as u32, crate::cache::file_digest(&prog.files[f]));
             }
         }
+        told
     }
 
     fn reset_check_pass_state(&mut self, u: &mut Unit, fresh: &[bool], ks: &[u32]) {
@@ -2912,6 +3165,7 @@ impl ResidentBank {
         crate::borrowck::clear_verdict_notes();
         u.errors.clear();
         u.tcx.dcx = Default::default();
+        for e in &self.collected { u.tcx.dcx.report_unowned(e.cause, e.message.clone()); }
         u.query_errors = u.tcx.dcx.clone();
         u.interp_ahead.clear();
 
@@ -3214,6 +3468,7 @@ impl ResidentBank {
         }
         self.dirty_files.clear();
         self.dirty_defs.clear();
+        if self.items_added { self.searched = Searched::default(); }
         self.items_added = false;
         if std::mem::take(&mut self.lints_foreign) {
             for &k in &self.fresh_crates { self.crates[k as usize].lint_cache = None; }
@@ -3264,7 +3519,9 @@ pub(crate) fn check_resident(u: &mut Unit, root: u32, crates: &[u32], front: Vec
     let (mut code, mut diagnostics, _) = check_crate_impl(u, root, crates, front, false, false, None, Some(bank));
     if !bank.std_clean {
         let std = std_crates(&u.prog);
+        let t0 = std::time::Instant::now();
         let errors = if std.is_empty() { Vec::new() } else { run_check_crates(u, &std, false) };
+        if let Some(b) = &mut bank.budget { b.phases.push(("std's own bodies", t0.elapsed().as_secs_f64() * 1e3)); }
         bank.std_clean = errors.is_empty();
         if !bank.std_clean {
             code = 1;
@@ -3278,6 +3535,10 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     use crate::check_order::{Phase, Stage};
     let t_check = std::time::Instant::now();
     let mut ph = StepTimes::new("phase");
+    // (`check --remarks`: this check is measured, body by body)
+    let timed = resident.as_ref().is_some_and(|b| b.budget.is_some());
+    if timed { ph.kept = Some(Vec::new()); }
+    let mut costs: Vec<BodyCost> = Vec::new();
     // every error with where rustc reports it (check_order.rs); the front end's come first
     let mut errors: Vec<(Stage, String)> = staged(Stage::new(Phase::Resolve, 0), front).collect();
     // a constant that cannot be evaluated is one reported failure, not the end of the check
@@ -3313,6 +3574,8 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     let effects = relax_front::item_hints::has_effects(&u.prog);
     let contracts = relax_front::item_hints::has_contracts(&u.prog);
     ph.mark("reset and import simulation");
+    let demand = (effects || contracts).then(|| relax_types::effects::Demand::of(&u.prog));
+    ph.mark("effect directives");
     let t_rsim0 = std::time::Instant::now();
     // the imports that never bind in rustc (each one's error is its report): no unused imports
     let (mut erroneous_imports, strict): (Vec<usize>, Vec<String>) = u.prog.strict_import_errors(&own).into_iter().unzip();
@@ -3357,8 +3620,8 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     let skip_whole = judged_files.is_some() && resident.as_deref().is_some_and(|b| !b.iface_changed && b.level_clean && !b.items_added
         && !b.dirty_defs.is_empty() && !u.prog.block_owner.iter().any(|(_, d)| b.dirty_defs.contains(d)));
     let check_level = |prog: &Program, tcx: &Tcx, st: &mut StepTimes| match &judged_files {
-        Some(files) => crate_level(prog, tcx, relax_front::program::Judged::files(own, files), (!skip_whole).then(|| whole(prog)), st),
-        None => crate_level_errors(prog, tcx, whole(prog), st),
+        Some(files) => crate_level(prog, tcx, relax_front::program::Judged::files(own, files), (!skip_whole).then(|| whole(prog)), false, st),
+        None => crate_level_errors(prog, tcx, whole(prog), false, st),
     };
     let mut crate_found = None;
     // a resident check's fresh crates: the file lints of every file, or of the files a body edit
@@ -3593,7 +3856,7 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     // every body owner type- and borrow-checked on RELAX_JOBS threads: typeck and the borrow
     // checker are queries over the shared program and type context (as the run's typeck-ahead
     // workers use them); results are merged in owner order
-    struct Outcome { errors: Vec<(Stage, String)>, diags: Vec<crate::diag::Diagnostic>, seed: Option<crate::program::DefId>, needs_load: bool, unchecked: bool }
+    struct Outcome { errors: Vec<(Stage, String)>, diags: Vec<crate::diag::Diagnostic>, seed: Option<crate::program::DefId>, needs_load: bool, unchecked: bool, cost: Option<Box<BodyCost>> }
     // body verdicts (check_bodies.rs): a fresh crate's body whose stored verdict stands is
     // replayed, not checked (Verify mode compares them instead): `replay`, opened above
     // (the owners replayed as the body round starts: a second round may check some after all)
@@ -3661,6 +3924,7 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
         }
     }
     ph.mark("anon consts and body keys");
+    let demand = demand.as_ref();
     let replayed = &replayed_set;
     let expand = &expand_set;
     // by crate: has bodies replayed, whose stored uses its import reports wait on (lint_imports::Judge)
@@ -3676,7 +3940,8 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
         let (prog, tcx) = (&uu.prog, &uu.tcx);
         let d = owner.owner;
         if check_trace() { stderr_line!("relax check: body {}", prog.def_path(d)); }
-        let mut out = Outcome { errors: Vec::new(), diags: Vec::new(), seed: None, needs_load: false, unchecked: false };
+        let mut out = Outcome { errors: Vec::new(), diags: Vec::new(), seed: None, needs_load: false, unchecked: false, cost: None };
+        if timed { BODY_LOCAL.set([0; BODY_STEPS.len()]); BODY_TIMED.set(true); }
         // (work that unwound with no result is asked again in there, until it has an answer)
         let r = def_work(|said| def_ice(prog, d, "the body", said), || {
             // a stored verdict stands: the body is parsed and its macros expanded as its check
@@ -3691,9 +3956,13 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
             }
             #[cfg(test)]
             forced_body_unwind(prog, d);
-            let (errors, events) = relax_types::body_facts::with_owner(prog, d, || body_errors(prog, tcx, options, owner, generic, true, effects || contracts));
+            let (errors, events) = relax_types::body_facts::with_owner(prog, d, || body_errors(prog, tcx, options, owner, generic, true, demand));
             (errors, events.iter().map(|ev| ev.error.to_diagnostic()).collect())
         });
+        if timed {
+            BODY_TIMED.set(false);
+            if !(replay && replayed.contains(&d)) { out.cost = Some(Box::new(BodyCost { def: d, steps: BODY_LOCAL.get(), eval: 0 })); }
+        }
         match r {
             DefWork::Done((errs, diags)) => {
                 if errs.is_empty() && owner.kind == crate::borrowck::body::BodyKind::Function && !generic {
@@ -3774,12 +4043,14 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
                         if k >= to { break; }
                         let i = order[k];
                         let (owner, generic) = &fns[i];
-                        let outcome = check_one(owner, *generic, true);
+                        let mut outcome = check_one(owner, *generic, true);
                         if k < first_evals && outcome.errors.is_empty() && outcome.diags.is_empty() && !outcome.needs_load {
                             let uu = unsafe { &*(upn as *const Unit) };
+                            let t0 = timed.then(relax_session::clock::cpu_ns);
                             if let Some(checked) = interpret_ahead(&uu.prog, &uu.tcx, owner.owner) {
                                 interpreted.lock().unwrap().push((owner.owner, checked));
                             }
+                            if let (Some(t0), Some(cost)) = (t0, &mut outcome.cost) { cost.eval = relax_session::clock::cpu_ns() - t0; }
                         }
                         local.push((i, outcome));
                         if let Some(release) = release {
@@ -3872,6 +4143,7 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
         if o.unchecked || !o.errors.is_empty() || !o.diags.is_empty() { unclean.insert(fns[i].0.owner); }
         errors.extend(o.errors);
         borrow_diagnostics.extend(o.diags);
+        costs.extend(o.cost.map(|c| *c));
         if let Some(d) = o.seed { seeds.push((i, d)); }
     }
     // (an owner replayed together is a clean replayed body: a seed as its replay would be)
@@ -3994,8 +4266,26 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
         for (d, f) in &facts {
             if let Some(summary) = &f.effects { summaries.insert(*d, summary.clone()); }
         }
-        let violations = relax_types::effects::verify_structured(&u.prog, &u.tcx, &own_all, summaries)
-            .into_iter().map(|v| record(v.to_string(), v.diagnostic(&u.prog)));
+        // (a file loaded since brought definitions: read again)
+        let again = demand.filter(|d| !d.stands(&u.prog)).map(|_| relax_types::effects::Demand::of(&u.prog));
+        let demand = again.as_ref().or(demand).expect("a program with effects has a demand");
+        if let Some(b) = resident.as_deref_mut().filter(|b| b.items_added) { b.searched = Searched::default(); }
+        let mut searched = resident.as_deref_mut().map(|b| std::mem::take(&mut b.searched))
+            .filter(|s| s.ranked == demand.ranked()).unwrap_or_else(|| Searched { ranked: demand.ranked().to_vec(), ..Default::default() });
+        let violations = relax_types::effects::verify_with(&u.prog, &u.tcx, &own_all, summaries, demand, &mut |defs, make| {
+            let missing: Vec<DefId> = defs.iter().copied().filter(|d| !searched.made.contains_key(d)).collect();
+            // (one a worker could not make -- it wants a file, or it fails -- is made here)
+            let made = def_round(&u.prog, &u.tcx, &missing, "the effects", &|_: &Program, _: &Tcx, d| make(d)).into_iter().zip(&missing)
+                .map(|(w, &d)| (d, if let DefWork::Done(s) = w { s } else { make(d) }));
+            let mut made: HashMap<_, _> = made.collect();
+            defs.iter().map(|d| {
+                let Some(s) = made.remove(d) else { return searched.made[d].clone() };
+                if !s.is_unasked() { searched.made.insert(*d, s.clone()); }
+                s
+            }).collect()
+        });
+        if let Some(b) = resident.as_deref_mut() { b.searched = searched; }
+        let violations = violations.into_iter().map(|v| record(v.to_string(), v.diagnostic(&u.prog)));
         errors.extend(staged(Stage::new(Phase::Post, 0), violations));
         st.mark("effects");
     }
@@ -4200,6 +4490,7 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
             if o.unchecked || !o.errors.is_empty() || !o.diags.is_empty() { again_unclean.insert(d); }
             errors.extend(o.errors);
             borrow_diagnostics.extend(o.diags);
+            costs.extend(o.cost.map(|c| *c));
         }
         body_anons(&|owner| again_set.contains(&owner), None, &mut errors, &mut again_unclean);
         relax_types::body_facts::close();
@@ -4533,6 +4824,11 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     let diagnostic = |s: &String| verified_diags.get(s).cloned().unwrap_or_else(|| crate::diag::from_legacy(s, "typeck"));
     let mut diagnostics: Vec<_> = errors.iter().map(diagnostic).collect();
     diagnostics.extend(borrow_diagnostics);
+    if let Some(budget) = resident.as_deref_mut().and_then(|b| b.budget.as_mut()) {
+        ph.mark("after the bodies: imports, constants, dead code, diagnostics");
+        costs.sort_by_key(|c| c.def);
+        *budget = CheckBudget { phases: ph.kept.take().unwrap_or_default(), bodies: costs };
+    }
     if !emit && !compile {
         diagnostics = entries.iter().map(|entry| match &entry.out {
             Out::Error(s) => diagnostic(s),
@@ -5029,9 +5325,9 @@ fn mono_check(up: *mut Unit, own: &[bool], root: u32) {
             let mut out = Vec::new();
             if let Some(f) = &(&*up).fns[id as usize].meta().rir {
                 for b in &f.blocks {
-                    for i in &b.insts {
+                    for i in b.insts {
                         match i {
-                            relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c) | relax_backend::rir::Callee::CFn(c, _), _, _) => out.push(*c),
+                            _ if let Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Fn(c) | relax_backend::rir::Callee::CFn(c, _), .. }) = f.ops.as_call(i) => out.push(c),
                             _ => {}
                         }
                     }
@@ -5144,22 +5440,23 @@ mod tests {
             #[relax::requires(i < s.len())] pub fn memory(s: &[u8], i: usize) -> [u64; 9] { [s[i] as u64; 9] }
             #[relax::requires(i < s.len())] pub fn signed(s: &[u8], i: usize, _x: i32) -> u8 { s[i] }
             #[relax::requires(i < s.len())] pub fn relies(s: &[u8], i: usize) -> u8 { slice(s, i) }
+            #[relax::requires(i < s.len())] pub fn small(s: &[u8], i: usize) -> Option<u64> { Some(s[i] as u64) }
             pub fn call_slice(s: &[u8], i: usize) -> u8 { if i < s.len() { slice(s, i) } else { 0 } }
             pub fn call_literal(i: usize) -> u8 { if i < 4 { literal(i) } else { 0 } }
             pub fn call_named(i: usize) -> u8 { if i < 4 { named(i) } else { 0 } }
             pub fn call_memory(s: &[u8], i: usize) -> u64 { if i < s.len() { memory(s, i)[1] } else { 0 } }
             pub fn call_signed(s: &[u8], i: usize) -> u8 { if i < s.len() { signed(s, i, 1) } else { 0 } }
             pub fn call_relies(s: &[u8], i: usize) -> u8 { if i < s.len() { relies(s, i) } else { 0 } }
+            pub fn call_small(s: &[u8], i: usize) -> u64 { if i < s.len() { small(s, i).unwrap_or(9) } else { 0 } }
             pub fn run() -> u64 {
                 let (s, i) = (std::hint::black_box(&[1u8, 2, 3][..]), std::hint::black_box(1));
-                (call_slice(s, i) ^ call_literal(i) ^ call_named(i) ^ call_signed(s, i) ^ call_relies(s, i)) as u64 ^ call_memory(s, i)
+                call_small(s, i) ^ (call_slice(s, i) ^ call_literal(i) ^ call_named(i) ^ call_signed(s, i) ^ call_relies(s, i)) as u64 ^ call_memory(s, i)
             }
         "#;
         let path = std::env::temp_dir().join(format!("relax-contract-audit-{}.rs", std::process::id()));
         std::fs::write(&path, source).unwrap();
         let mut session = crate::Session::default();
         session.runtime.settle_drop = true;
-        session.options.pgo = true;
         let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "contract_audit", false).unwrap();
         std::fs::remove_file(path).unwrap();
         let mut tcx = Tcx::new();
@@ -5197,7 +5494,7 @@ mod tests {
             assert_eq!(used, row.o3.is_ok(), "O3 used the contract: {used}\n{}", row.text());
             if used { usable.push(name); }
         }
-        assert_eq!((rows.len(), usable), (6, vec!["slice".to_string(), "literal".to_string()]));
+        assert_eq!((rows.len(), usable), (7, vec!["slice".to_string(), "literal".to_string(), "small".to_string()]));
     }
 
     /// The verdict keys' skipped files are the boot's whether its skipped modules are still in
@@ -5622,6 +5919,39 @@ mod item_diagnostics_tests {
         let messages = checked.messages();
         assert!(!messages.is_empty(), "a drained error must not leave the item clean (the drain showed {shown:?})");
         assert!(messages.iter().any(|m| m.contains("type checking failed due to previous errors: first error:") && m.contains("(already shown by the session)")), "{messages:?}");
+    }
+}
+
+#[cfg(test)]
+mod crate_level_tests {
+    use super::*;
+
+    /// A precompile runs the crate-level steps on the pool, a check on its own thread: both
+    /// report the same errors in the same order.
+    #[test]
+    fn parallel_crate_level_steps_report_in_step_order() {
+        let path = std::env::temp_dir().join(format!("relax-crate-level-{}.rs", std::process::id()));
+        std::fs::write(&path, "#![no_std]\n\
+            pub struct Twice;\npub struct Twice;\n\
+            #[no_mangle] pub extern \"C\" fn one_symbol() {}\n\
+            pub mod other { #[no_mangle] pub extern \"C\" fn one_symbol() {} }\n\
+            pub fn unnamed(#[inline] x: u32) -> u32 { x }\n").unwrap();
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = Program::new(&session);
+        prog.load_crate("crate_level", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        prog.resolve_imports();
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        let own = vec![true; prog.crates.len()];
+        let found = |parallel| {
+            let whole = WholeCrates { own: &own, all: &own, binaries: &[], entry: None, ranges: &CrateDefRanges::default(), attr_masks: None };
+            let (errors, imports) = crate_level_errors(&prog, &tcx, whole, parallel, &mut StepTimes::new("test"));
+            (errors.into_iter().map(|(stage, e)| format!("{stage:?} {e}")).collect::<Vec<_>>(), imports)
+        };
+        let serial = found(false);
+        assert_eq!(serial.0.len(), 3, "errors of three steps: {serial:#?}");
+        for _ in 0..8 { assert_eq!(found(true), serial); }
     }
 }
 

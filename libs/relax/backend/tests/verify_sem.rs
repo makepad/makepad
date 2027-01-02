@@ -19,8 +19,7 @@ fn budget() -> ProofBudget {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 fn konst(f: &mut Func, b: u32, k: i64) -> VReg {
@@ -33,11 +32,11 @@ fn konst(f: &mut Func, b: u32, k: i64) -> VReg {
 fn int_fn(name: &str, n: usize, body: impl FnOnce(&mut Func, &[VReg]) -> VReg) -> Func {
     let mut f = Func::new(name.into(), 0);
     let p: Vec<VReg> = (0..n).map(|_| f.vreg(Cls::I)).collect();
-    f.params = p.clone();
-    f.rets = vec![Cls::I];
+    f.set_params(p.clone());
+    f.set_rets([Cls::I]);
     f.block();
     let r = body(&mut f, &p);
-    f.blocks[0].term = Term::Ret(vec![r]);
+    f.blocks[0].term = Term::Ret1(r);
     f.verify().unwrap();
     f
 }
@@ -45,7 +44,7 @@ fn int_fn(name: &str, n: usize, body: impl FnOnce(&mut Func, &[VReg]) -> VReg) -
 #[track_caller]
 fn proved(before: &Func, after: &Func) {
     let (v, why) = verify_sem::explain_rir_equiv(before, after, budget());
-    assert_eq!(v, SemVerdict::Proved, "{}: {}\nbefore:\n{}after:\n{}", before.name, why, before.dump(), after.dump());
+    assert_eq!(v, SemVerdict::Proved, "{}: {}\nbefore:\n{}after:\n{}", before.name(), why, before.dump(), after.dump());
 }
 
 /// A counterexample the reference evaluator confirmed
@@ -53,10 +52,10 @@ fn proved(before: &Func, after: &Func) {
 fn refuted(before: &Func, after: &Func) -> String {
     match verify_sem::explain_rir_equiv(before, after, budget()) {
         (SemVerdict::Counterexample(c), _) => {
-            assert!(c.contains("the reference evaluator: before returns"), "{}: not confirmed: {}", before.name, c);
+            assert!(c.contains("the reference evaluator: before returns"), "{}: not confirmed: {}", before.name(), c);
             c
         }
-        other => panic!("{}: expected a counterexample, got {:?}\nbefore:\n{}after:\n{}", before.name, other, before.dump(), after.dump()),
+        other => panic!("{}: expected a counterexample, got {:?}\nbefore:\n{}after:\n{}", before.name(), other, before.dump(), after.dump()),
     }
 }
 
@@ -64,7 +63,7 @@ fn refuted(before: &Func, after: &Func) -> String {
 fn unknown(before: &Func, after: &Func, b: ProofBudget) -> &'static str {
     match verify_sem::verify_rir_equiv(before, after, b) {
         SemVerdict::Unknown(why) => why,
-        other => panic!("{}: expected Unknown, got {:?}", before.name, other),
+        other => panic!("{}: expected Unknown, got {:?}", before.name(), other),
     }
 }
 
@@ -82,14 +81,14 @@ fn bit_op_expansions_proven() {
         let f = bit_op(op);
         let mut g = f.clone();
         relax_backend::bitops::expand_bit_ops(&mut g, &|_| false);
-        assert!(!g.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBit(..))), "{op:?}: not expanded");
+        assert!(!g.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBit(..))), "{op:?}: not expanded");
         proved(&f, &g);
     }
     // a bit reverse keeps the byte swap a target has
     let f = bit_op(BitOp::Rev);
     let mut g = f.clone();
     relax_backend::bitops::expand_bit_ops(&mut g, &|o| o == BitOp::Bswap);
-    assert!(g.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBit(BitOp::Bswap, ..))));
+    assert!(g.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBit(BitOp::Bswap, ..))));
     proved(&f, &g);
 }
 
@@ -100,7 +99,7 @@ fn swar_mask_bug_refuted() {
     relax_backend::bitops::expand_bit_ops(&mut g, &|_| false);
     // one bit of the pair-sum mask lost
     let mut hit = false;
-    for i in &mut g.blocks[0].insts {
+    for i in &mut *g.blocks.insts_mut(0) {
         match i {
             Inst::Iconst(_, k) | Inst::IBinI(IOp::And, _, _, _, k) if *k as u64 == 0x5555_5555_5555_5555 && !hit => {
                 *k ^= 1 << 40;
@@ -300,7 +299,7 @@ fn low_bits_only_skipped_extensions_proven() {
     // fn(p, a, n): byte p[0] = a - n (u8), p[8..16] = n << (a + 1) (a u8 shift count)
     let mut f = Func::new("low_bits".into(), 0);
     let (p, a, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, a, n];
+    f.set_params([p, a, n]);
     f.block();
     let (d1, d2, d3) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, 0, Inst::IBin(IOp::Sub, U8, d1, a, n));
@@ -308,13 +307,13 @@ fn low_bits_only_skipped_extensions_proven() {
     push(&mut f, 0, Inst::IBinI(IOp::Add, U8, d2, a, 1));
     push(&mut f, 0, Inst::IBin(IOp::Shl, U64, d3, n, d2));
     push(&mut f, 0, Inst::Store(Mem::Int(8, false), p, 8, d3));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     let low = relax_backend::passes::low_bits_only(&relax_session::Options::default(), &f);
     assert!(low[d1.0 as usize] && low[d2.0 as usize], "{:?}", low);
     // what the back ends then emit: the narrow operations without their re-extension
     let mut g = f.clone();
-    for i in &mut g.blocks[0].insts {
+    for i in &mut *g.blocks.insts_mut(0) {
         if let Inst::IBin(_, it, d, ..) | Inst::IBinI(_, it, d, ..) = i {
             if low[d.0 as usize] {
                 *it = U64;
@@ -392,7 +391,7 @@ fn out_of_bounds_read_refuted() {
     // with 8 bytes declared dereferenceable it is proven
     let (mut f, mut g) = (load(false), load(true));
     for h in [&mut f, &mut g] {
-        h.deref = vec![(h.params[0], 8)];
+        h.set_deref(h.params[0].vreg, 8);
     }
     proved(&f, &g);
 }
@@ -404,8 +403,8 @@ fn simplify_inputs() -> Vec<Func> {
     // if a < b { b - a } else { a - b }, plus zero
     let mut f = Func::new("diamond".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     for _ in 0..4 {
         f.block();
     }
@@ -418,7 +417,7 @@ fn simplify_inputs() -> Vec<Func> {
     f.blocks[2].term = Term::Jump(3);
     push(&mut f, 3, Inst::Iconst(z, 0));
     push(&mut f, 3, Inst::IBin(IOp::Add, U64, s, r, z));
-    f.blocks[3].term = Term::Ret(vec![s]);
+    f.blocks[3].term = Term::Ret1(s);
     f.verify().unwrap();
     out.push(f);
     // ((a + 3) - 3) ^ (b ^ b), (a << 2) >> 2 (u64) and a select on a known compare
@@ -437,8 +436,8 @@ fn simplify_inputs() -> Vec<Func> {
     // a stack slot written and read back
     let mut f = Func::new("slot".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![a, b];
-    f.rets = vec![Cls::I];
+    f.set_params([a, b]);
+    f.set_rets([Cls::I]);
     f.block();
     let s = f.slot(16, 8);
     let (sa, x, y, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -448,7 +447,7 @@ fn simplify_inputs() -> Vec<Func> {
     push(&mut f, 0, Inst::Load(Mem::Int(8, false), x, sa, 0));
     push(&mut f, 0, Inst::Load(Mem::Int(4, true), y, sa, 8));
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, x, y));
-    f.blocks[0].term = Term::Ret(vec![r]);
+    f.blocks[0].term = Term::Ret1(r);
     f.verify().unwrap();
     out.push(f);
     out.push(div_rem(I32, false));
@@ -473,8 +472,8 @@ fn simplify_proven() {
 fn pair_binop(op: VX) -> Func {
     let mut f = Func::new("pair_op".into(), 0);
     let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd];
-    f.noalias = vec![pd];
+    f.set_params([pa, pb, pd]);
+    f.mark(pd, NOALIAS);
     f.block();
     let v: Vec<VReg> = (0..6).map(|_| f.vreg(Cls::V128)).collect();
     push(&mut f, 0, Inst::VLoad(v[0], pa, 0));
@@ -485,7 +484,7 @@ fn pair_binop(op: VX) -> Func {
     push(&mut f, 0, Inst::VX(op, v[5], v[1], v[3]));
     push(&mut f, 0, Inst::VStore(pd, 0, v[4]));
     push(&mut f, 0, Inst::VStore(pd, 16, v[5]));
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -506,19 +505,20 @@ fn pair256_proven() {
     for op in ops {
         let f = pair_binop(op);
         let mut g = f.clone();
-        assert!(relax_backend::pair256::pair256(&mut g, caps) && g.vregs.contains(&Cls::V256), "{op:?}: not fused");
+        assert!(relax_backend::pair256::pair256(&mut g, caps) && g.vregs.iter().any(|i| i.cls() == Cls::V256), "{op:?}: not fused");
         proved(&f, &g);
     }
     // halves crossed over: refuted
     let f = pair_binop(VX::FAdd(VW::S, NanBits::Host));
     let mut g = f.clone();
-    let insts = &mut g.blocks[0].insts;
+    let mut insts = g.blocks.insts_mut(0);
     let (Inst::VStore(_, o1, _), Inst::VStore(_, o2, _)) = (&insts[6], &insts[7]) else { panic!() };
     let (o1, o2) = (*o1, *o2);
     let Inst::VStore(_, o, _) = &mut insts[6] else { panic!() };
     *o = o2;
     let Inst::VStore(_, o, _) = &mut insts[7] else { panic!() };
     *o = o1;
+    drop(insts);
     let c = verify_sem::verify_rir_equiv(&f, &g, budget());
     assert!(matches!(c, SemVerdict::Counterexample(_)), "{:?}", c);
 }
@@ -528,8 +528,8 @@ fn pair256_proven() {
 fn lanes_fn(m: Mem, cls: Cls, lanes: i32, scalar: impl Fn(VReg, VReg, VReg) -> Inst, vector: Option<VX>) -> Func {
     let mut f = Func::new("slp".into(), 0);
     let (pa, pb, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pa, pb, pd];
-    f.noalias = vec![pd];
+    f.set_params([pa, pb, pd]);
+    f.mark(pd, NOALIAS);
     f.block();
     if let Some(op) = vector {
         let (x, y, z) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
@@ -547,7 +547,7 @@ fn lanes_fn(m: Mem, cls: Cls, lanes: i32, scalar: impl Fn(VReg, VReg, VReg) -> I
             push(&mut f, 0, Inst::Store(m, pd, size * i, z));
         }
     }
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     f.verify().unwrap();
     f
 }
@@ -575,8 +575,8 @@ fn slp_vector_forms_proven() {
 fn sum_loop(back: Option<i64>) -> Func {
     let mut f = Func::new("sum_loop".into(), 0);
     let n = f.vreg(Cls::I);
-    f.params = vec![n];
-    f.rets = vec![Cls::I];
+    f.set_params([n]);
+    f.set_rets([Cls::I]);
     for _ in 0..4 {
         f.block();
     }
@@ -595,7 +595,7 @@ fn sum_loop(back: Option<i64>) -> Func {
         }
     }
     f.blocks[2].term = Term::Jump(1);
-    f.blocks[3].term = Term::Ret(vec![s]);
+    f.blocks[3].term = Term::Ret1(s);
     f.verify().unwrap();
     f
 }
@@ -612,15 +612,15 @@ fn loops_checked_by_blocks() {
 fn touched(f: &Func) -> Func {
     let mut g = f.clone();
     let k = g.vreg(Cls::I);
-    g.blocks[0].insts.insert(0, Inst::Iconst(k, 0));
-    g.blocks[0].pos.insert(0, 0);
+    g.blocks.at_mut(0).insert(0, Inst::Iconst(k, 0), 0);
     g
 }
 
 fn calls() -> Func {
     int_fn("calls", 1, |f, p| {
         let r = f.vreg(Cls::I);
-        push(f, 0, Inst::Call(Callee::Fn(3), vec![p[0]], vec![r]));
+        let call = f.ops.call(Callee::Fn(3), [p[0]], [r]);
+        push(f, 0, call);
         r
     })
 }
@@ -631,7 +631,8 @@ fn unmodelled_code_is_unknown() {
     unknown(&call, &touched(&call), budget());
     let cpuid = int_fn("cpuid", 2, |f, p| {
         let r: [VReg; 4] = std::array::from_fn(|_| f.vreg(Cls::I));
-        push(f, 0, Inst::Cpuid(r, p[0], p[1]));
+        let cpuid = f.ops.cpuid(r, p[0], p[1]);
+        push(f, 0, cpuid);
         r[0]
     });
     unknown(&cpuid, &touched(&cpuid), budget());
@@ -671,7 +672,7 @@ fn verify_sem_pass_counts_and_panics() {
         d
     });
     let mut bad = cast.clone();
-    bad.blocks[0].insts[0] = Inst::Conv(Conv::IntToInt(U8), VReg(1), VReg(0));
+    bad.blocks.at_mut(0).set(0, Inst::Conv(Conv::IntToInt(U8), VReg(1), VReg(0)));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verify_sem::verify_sem_pass("narrow_casts", &cast, &bad)));
     let msg = *r.expect_err("a wrong pass panics").downcast::<String>().unwrap();
     assert!(msg.contains("pass `narrow_casts`") && msg.contains("v0 = ") && msg.contains("before:\n") && msg.contains("after:\n"), "{}", msg);
@@ -693,10 +694,12 @@ fn non_null_offsets_are_assumed_as_marked() {
             }
             push(f, 0, Inst::IBin(IOp::Add, U64, q, x, p[1]));
             push(f, 0, if fold { Inst::Iconst(r, 1) } else { Inst::ICmpI(Cond::Ne, false, r, q, 0) });
-            f.nonnull = [(base, x), (offset, q)].iter().filter(|m| m.0).map(|m| m.1).collect();
+            for (marked, v) in [(base, x), (offset, q)] {
+                if marked { f.mark(v, NONNULL); }
+            }
             r
         });
-        f.deref = vec![(f.params[0], 8)];
+        f.set_deref(f.params[0].vreg, 8);
         f
     };
     proved(&f(true, true, false, false), &f(true, true, false, true));
@@ -716,8 +719,8 @@ fn non_null_offsets_are_assumed_as_marked() {
     let never = int_fn("param", 1, |f, _| konst(f, 0, 0));
     refuted(&test, &never);
     let (mut marked, mut reference) = (test.clone(), test);
-    marked.nonnull = vec![VReg(0)];
-    reference.deref = vec![(VReg(0), 0)];
+    marked.mark(VReg(0), NONNULL);
+    reference.set_deref(VReg(0), 0);
     proved(&marked, &never);
     proved(&reference, &never);
 }
@@ -767,14 +770,14 @@ fn random_insts(f: &mut Func, b: u32, vals: &mut Vec<VReg>, rng: &mut Rng, n: us
 fn random_fn(rng: &mut Rng, k: usize) -> Func {
     let mut f = Func::new(format!("random{}", k), 0);
     let p: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
-    f.params = p.clone();
-    f.rets = vec![Cls::I];
+    f.set_params(p.clone());
+    f.set_rets([Cls::I]);
     f.block();
     let mut vals = p;
     random_insts(&mut f, 0, &mut vals, rng, 6);
     if rng.pick(2) == 0 {
         let r = *vals.last().unwrap();
-        f.blocks[0].term = Term::Ret(vec![r]);
+        f.blocks[0].term = Term::Ret1(r);
     } else {
         for _ in 0..3 {
             f.block();
@@ -790,7 +793,7 @@ fn random_fn(rng: &mut Rng, k: usize) -> Func {
         let mut tail = vals.clone();
         tail.push(r);
         random_insts(&mut f, 3, &mut tail, rng, 2);
-        f.blocks[3].term = Term::Ret(vec![*tail.last().unwrap()]);
+        f.blocks[3].term = Term::Ret1(*tail.last().unwrap());
     }
     f.verify().unwrap();
     f

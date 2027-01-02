@@ -4,8 +4,7 @@ use relax_backend::rir::*;
 use relax_codegen::opt::form_bzhi;
 
 fn push(f: &mut Func, i: Inst) {
-    f.blocks[0].insts.push(i);
-    f.blocks[0].pos.push(1);
+    f.blocks.at_mut(0).push(i, 1);
 }
 
 fn options() -> relax_session::Options {
@@ -18,8 +17,8 @@ fn options() -> relax_session::Options {
 fn idiom(not: bool, redef: bool) -> (Func, VReg) {
     let mut f = Func::new("mask".into(), 0);
     let (x, n0) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![x, n0];
-    f.rets = vec![Cls::I];
+    f.set_params([x, n0]);
+    f.set_rets([Cls::I]);
     f.block();
     let (n, one, s, m, d) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, Inst::Mov(n, n0));
@@ -34,13 +33,13 @@ fn idiom(not: bool, redef: bool) -> (Func, VReg) {
         push(&mut f, Inst::IBinI(IOp::Add, U64, n, n, 1));
     }
     push(&mut f, Inst::IBin(IOp::And, U64, d, m, x));
-    f.blocks[0].term = Term::Ret(vec![d, ]);
+    f.blocks[0].term = Term::Ret1(d);
     f.verify().unwrap();
     (f, d)
 }
 
 fn bzhi_of(f: &Func, d: VReg) -> bool {
-    f.blocks[0].insts.iter().any(|i| matches!(i, Inst::IBin(IOp::Bzhi, _, dd, _, _) if *dd == d))
+    f.blocks.insts(0).iter().any(|i| matches!(i, Inst::IBin(IOp::Bzhi, _, dd, _, _) if *dd == d))
 }
 
 #[test]
@@ -64,8 +63,8 @@ fn a_count_changed_in_between_is_left_alone() {
 fn a_mask_read_twice_is_left_alone() {
     let (mut f, d) = idiom(false, false);
     // the mask is also returned
-    let m = match f.blocks[0].insts[3] { Inst::IBinI(_, _, m, _, _) => m, _ => unreachable!() };
-    f.rets.push(Cls::I);
-    f.blocks[0].term = Term::Ret(vec![d, m]);
+    let m = match f.blocks.insts(0)[3] { Inst::IBinI(_, _, m, _, _) => m, _ => unreachable!() };
+    f.push_ret(Cls::I);
+    f.blocks[0].term = Term::Ret2([d, m]);
     assert!(!form_bzhi(&options(), &mut f));
 }

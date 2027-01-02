@@ -59,12 +59,12 @@ fn read_dir(root: &Path, census: &mut Census) -> Result<(), String> {
 fn tsv(pool: &Pool, path: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(err)?);
-    writeln!(w, "app\tstartup\ttier\tcode\tunwind\trelocs\trecord\tstored\texact\tshape\tname").map_err(err)?;
+    writeln!(w, "app\tstartup\ttier\tcode\tunwind\trelocs\trecord\tstored\texact\tshape\tsym\tfamily\tcert\trecord_id\tname").map_err(err)?;
     for a in &pool.apps {
         for s in &a.selected {
             let f = &pool.fns[s.fn_index as usize];
-            writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:032x}\t{:032x}\t{}", a.app.label, u8::from(s.startup), tier_label(f.rank), f.code,
-                f.unwind, f.relocs, f.record, f.stored, f.exact, f.shape, pool.name(f)).map_err(err)?;
+            writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:032x}\t{:032x}\t{:032x}\t{:032x}\t{:032x}\t{}\t{}", a.app.label, u8::from(s.startup), tier_label(f.rank), f.code,
+                f.unwind, f.relocs, f.record, f.stored, f.exact, f.shape, s.sym, s.family, s.cert, s.fn_index, pool.name(f)).map_err(err)?;
         }
     }
     w.flush().map_err(err)

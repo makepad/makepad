@@ -212,13 +212,13 @@ struct Extract<'a> {
 impl Extract<'_> {
     fn place_ty(&self, body: &Body, p: Place) -> Option<TyId> {
         let mut ty = PlaceTy::from_ty(body.local_decls.ty(p.local));
-        for elem in body.projs.elems(p.proj) { ty = ty.projection_ty(self.tcx, elem)?; }
+        for elem in body.arena.projs.elems(p.proj) { ty = ty.projection_ty(self.tcx, elem)?; }
         Some(ty.ty)
     }
 
     fn operand_ty(&self, body: &Body, op: &Operand) -> Option<TyId> {
         match op {
-            Operand::Constant(c) => Some(c.const_.ty(&self.tcx.tys)),
+            Operand::Constant(c) => Some(body.arena[*c].const_.ty(&self.tcx.tys)),
             Operand::Copy(p) | Operand::Move(p) => self.place_ty(body, *p),
             Operand::RuntimeChecks(_) => None,
         }
@@ -258,14 +258,14 @@ impl Extract<'_> {
                         node.site(E::GLOBAL_MUT, rel, self.prog.def_path(*def_id));
                     }
                 }
-                if matches!(value, Rvalue::ThreadLocalRef(_)) { node.site(E::GLOBAL_MUT, rel, "thread-local state"); }
+                if matches!(body.arena[*value], Rvalue::ThreadLocalRef(_)) { node.site(E::GLOBAL_MUT, rel, "thread-local state"); }
             }
             let Some(term) = &block.terminator else { continue };
             let rel = term.source_info.span.lo.saturating_sub(self.base);
             match &term.kind {
-                Term::Assert { msg: mir::AssertKind::OverflowNeg(_) | mir::AssertKind::Overflow(mir::BinOp::Add | mir::BinOp::Sub | mir::BinOp::Mul | mir::BinOp::Shl | mir::BinOp::Shr, ..), .. } if wraps => {}
-                Term::Assert { msg, .. } if !safe.contains(&i) && !proven.contains(&i) => {
-                    let kind = match msg {
+                Term::Assert(id) if wraps && matches!(body.arena[*id].msg, mir::AssertKind::OverflowNeg(_) | mir::AssertKind::Overflow(mir::BinOp::Add | mir::BinOp::Sub | mir::BinOp::Mul | mir::BinOp::Shl | mir::BinOp::Shr, ..)) => {}
+                Term::Assert(id) if !safe.contains(&i) && !proven.contains(&i) => {
+                    let kind = match body.arena[*id].msg {
                         mir::AssertKind::BoundsCheck { .. } => "bounds check",
                         mir::AssertKind::DivisionByZero(_) | mir::AssertKind::RemainderByZero(_) => "zero divisor",
                         mir::AssertKind::Overflow(..) => "arithmetic overflow",
@@ -276,8 +276,9 @@ impl Extract<'_> {
                 // (built MIR holds no operands of a block to audit: see `audited_leaf`)
                 Term::InlineAsm(_) => node.unknown(E::NONE, rel, "inline assembly"),
                 // a std call whose only effect was the panic
-                Term::Call { .. } if proven.contains(&i) => {}
-                Term::Call { func, args, .. } | Term::TailCall { func, args, .. } => {
+                Term::Call(_) if proven.contains(&i) => {}
+                Term::Call(_) | Term::TailCall(_) => {
+                    let Some((func, args)) = term.callee(&body.arena) else { continue };
                     let first = node.calls.len();
                     if let Some(rank) = self.call(node, nodes, body, func, args, rel) { ranked.insert(i, rank); }
                     ranges.push((i, first..node.calls.len()));
@@ -291,7 +292,7 @@ impl Extract<'_> {
                 for call in &mut node.calls[range] { call.held = held[i]; }
             }
         }
-        if !body.basic_blocks.iter().any(|b| matches!(b.terminator.as_ref().map(|t| &t.kind), Some(Term::Drop { .. }))) { return; }
+        if !body.basic_blocks.iter().any(|b| matches!(b.terminator.as_ref().map(|t| &t.kind), Some(Term::Drop(_)))) { return; }
         let provider = transform::QueryDrops { prog: self.prog, tcx: self.tcx, env: self.env };
         transform::cleanup_post_borrowck::cleanup_post_borrowck(body);
         body.phase = mir::MirPhase::Analysis(mir::AnalysisPhase::PostCleanup);
@@ -303,9 +304,9 @@ impl Extract<'_> {
             let block = &body.basic_blocks[bb.0 as usize];
             if block.is_cleanup { continue; }
             let Some(term) = &block.terminator else { continue };
-            if let Term::Drop { place, .. } = term.kind {
+            if let Term::Drop(id) = term.kind {
                 let rel = term.source_info.span.lo.saturating_sub(self.base);
-                if let Some(ty) = self.place_ty(body, place) { self.drops(node, ty, rel); }
+                if let Some(ty) = self.place_ty(body, body.arena[id].place) { self.drops(node, ty, rel); }
                 else { node.unknown(E::NONE, rel, "unresolved drop place"); }
             }
         }

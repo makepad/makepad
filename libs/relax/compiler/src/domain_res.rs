@@ -39,6 +39,21 @@ pub struct Released {
     pub children_left: u32,
 }
 
+impl std::ops::AddAssign for Released {
+    fn add_assign(&mut self, more: Released) {
+        let Released { files, sockets, mappings, mapped_bytes, callbacks, children_ended, children_detached, children_left } = more;
+        self.files += files;
+        self.sockets += sockets;
+        self.mappings += mappings;
+        self.mapped_bytes += mapped_bytes;
+        self.callbacks += callbacks;
+        self.children_ended += children_ended;
+        self.children_detached += children_detached;
+        // (each end tries all that are left again)
+        self.children_left = children_left;
+    }
+}
+
 impl Released {
     /// The part of the run's ledger line, empty when there was nothing.
     pub fn line(&self) -> String {
@@ -425,6 +440,9 @@ mod unix {
         Fd { fd: c_int, dev: u64, ino: u64, socket: bool },
         Dir(usize),
         Map { addr: usize, len: usize },
+        /// Code memory the kernel handed the program, in its two views, with the data behind it.
+        #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+        Unit { base: u64, code: usize, rest: usize },
         Key(KeyT),
         Child { pid: i32, told: bool, detached: bool },
     }
@@ -438,6 +456,8 @@ mod unix {
         Child,
         /// (`Table::maps`, keyed by address: named here only, for what a record was)
         Map,
+        #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+        Unit,
     }
 
     impl Kind {
@@ -448,6 +468,8 @@ mod unix {
                 Kind::Key => "thread-local key",
                 Kind::Child => "child process",
                 Kind::Map => "mapping",
+                #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+                Kind::Unit => "code unit",
             }
         }
     }
@@ -458,6 +480,8 @@ mod unix {
             Res::Dir(dir) => Place::Key(Kind::Dir, dir as u64),
             Res::Key(k) => Place::Key(Kind::Key, k as u64),
             Res::Map { addr, .. } => Place::Map(addr),
+            #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+            Res::Unit { base, .. } => Place::Key(Kind::Unit, base),
             Res::Child { pid, .. } => Place::Child(pid as u64),
         }
     }
@@ -476,6 +500,8 @@ mod unix {
                 (fd >= 0).then_some(fd as u64)
             }
             Res::Map { .. } | Res::Key(_) | Res::Child { .. } => None,
+            #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+            Res::Unit { .. } => None,
         }
     }
 
@@ -759,6 +785,23 @@ mod unix {
         }
         r
     }
+    /// The code memory a program's own JIT takes (relax-backend's `CodePool`, which finds these two
+    /// by `dlsym`): a run that ends without dropping its pool would leave the frames behind.
+    #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+    pub extern "C" fn wx_reserve_unit(at: u64, code: usize, rest: usize) -> u64 {
+        let base = crate::os::makepados::mem::reserve_at(at, code, rest);
+        if base != 0 {
+            note(Res::Unit { base, code, rest });
+        }
+        base
+    }
+    #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+    pub extern "C" fn wx_retire_unit(base: u64, code: usize, rest: usize) {
+        with_table(|t| {
+            t.remove(Kind::Unit, base);
+        });
+        crate::os::makepados::mem::release(base, code, rest);
+    }
     // the program's handler goes in a table and the kernel runs a trampoline for it (os/progsig.rs:
     // never inside a compile); the run's end gives back what its domain changed
     pub extern "C" fn signal(sig: c_int, handler: usize) -> usize {
@@ -943,6 +986,10 @@ mod unix {
             "closedir" => at!(closedir),
             "mmap" | "mmap64" => at!(mmap),
             "munmap" => at!(munmap),
+            #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+            "__mkp_wx_reserve_unit" => at!(wx_reserve_unit),
+            #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+            "__mkp_wx_retire_unit" => at!(wx_retire_unit),
             "signal" => at!(signal),
             "sigaction" => at!(sigaction),
             "pthread_key_create" => at!(pthread_key_create),
@@ -1058,6 +1105,12 @@ mod unix {
                 unsafe { sys::munmap(addr as *mut u8, len) };
                 out.mappings += 1;
                 out.mapped_bytes += len as u64;
+            }
+            #[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
+            Res::Unit { base, code, rest } => {
+                crate::os::makepados::mem::release(base, code, rest);
+                out.mappings += 1;
+                out.mapped_bytes += (code + rest) as u64;
             }
             Res::Key(_) | Res::Child { .. } => {}
         }

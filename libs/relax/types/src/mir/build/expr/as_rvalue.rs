@@ -4,12 +4,11 @@ use super::category::Category;
 use crate::mir::build::builder::{Builder, TempLifetime};
 use crate::mir::build::cfg::{BlockAnd, BlockAndExtension};
 use crate::mir::build::place::PlaceBase;
-use crate::mir::build::thir::{ClosureExpr, ClosureExprKind, ExprId, ExprKind};
+use crate::mir::build::thir::{ClosureExpr, ClosureExprKind, ExprId, ExprKind, FakeRead};
 use crate::mir::build::{BuildResult, UnsupportedReason};
 use crate::mir::{
-    AggregateKind, AssertKind, BasicBlock, BinOp, BorrowKind, CastKind, CoercionSource, Const, ConstOperand, ConstValue, FieldIdx,
-    LocalInfo, LocalKind, MutBorrowKind, Mutability, Operand, Place, PlaceElem, Region, Rvalue, Scalar, SourceInfo, Span,
-    TerminatorKind, UnOp, UnwindAction,
+    AggregateKind, AssertKind, BasicBlock, BinOp, BorrowKind, CastKind, CoercionSource, Const, ConstValue, DropTerm, FieldIdx,
+    LocalInfo, LocalKind, MutBorrowKind, Mutability, Operand, Place, PlaceElem, Region, Rvalue, Scalar, SourceInfo, Span, UnOp, UnwindAction,
 };
 use crate::program::Prim;
 use crate::region_scope::ScopeId;
@@ -26,7 +25,7 @@ impl Builder<'_> {
     /// as_rvalue.rs:`as_rvalue`. Compile `expr`, yielding an rvalue.
     pub fn as_rvalue(&mut self, mut block: BasicBlock, scope: TempLifetime, expr_id: ExprId) -> BuildResult<BlockAnd<Rvalue>> {
         let expr = &self.thir.thir[expr_id];
-        let (expr_span, expr_ty, kind) = (expr.span, expr.ty, expr.kind.clone());
+        let (expr_span, expr_ty, kind) = (expr.span, expr.ty, expr.kind);
         let source_info = self.source_info(expr_span);
         let tcx = self.root.cx.tcx;
 
@@ -44,10 +43,10 @@ impl Builder<'_> {
                     // The count as a scalar when it is known (the checker's array-length reader takes values and
                     // unevaluated constants); a generic count stays a type-level constant.
                     let count = match self.const_usize(count) {
-                        Some(n) => Const::Val(ConstValue::Scalar(Scalar::Int { bits: n, size: 8 }), tcx.tys.usize_),
+                        Some(n) => Const::Val(ConstValue::Scalar(Scalar::int(n, 8)), tcx.tys.usize_),
                         None => Const::Ty(tcx.tys.usize_, count),
                     };
-                    Ok(block.and(Rvalue::Repeat(value_operand, count)))
+                    Ok(block.and(self.cfg.arena.repeat(value_operand, count)))
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -65,7 +64,7 @@ impl Builder<'_> {
                     let bool_ty = tcx.tys.bool_;
                     let minval = self.minval_literal(expr_span, expr_ty);
                     let is_min = self.temp(bool_ty, expr_span);
-                    self.cfg.push_assign(block, source_info, is_min.clone(), Rvalue::BinaryOp(BinOp::Eq, Box::new((to_copy(&arg), minval))));
+                    self.cfg.push_assign(block, source_info, is_min.clone(), Rvalue::BinaryOp(BinOp::Eq, (to_copy(&arg), minval)));
                     block = self.assert(block, Operand::Move(is_min), false, AssertKind::OverflowNeg(to_copy(&arg)), expr_span)?;
                 }
                 Ok(block.and(Rvalue::UnaryOp(op, arg)))
@@ -120,30 +119,32 @@ impl Builder<'_> {
                     TyKind::Array(e, _) | TyKind::Slice(e) => *e,
                     _ => return Err(self.error(expr_span, UnsupportedReason::UnresolvedFact("array expression of a non-array type"))),
                 };
+                let fields = self.thir.thir.list(fields);
                 let mut operands = Vec::with_capacity(fields.len());
-                for &f in fields.iter() {
+                for &f in fields {
                     let BlockAnd(b, op) = self.as_operand(block, scope, f, LocalInfo::Boring, true)?;
                     block = b;
                     operands.push(op);
                 }
-                Ok(block.and(Rvalue::Aggregate(Box::new(AggregateKind::Array(el_ty)), operands)))
+                Ok(block.and(self.cfg.arena.aggregate(AggregateKind::Array(el_ty), operands)))
             }
             ExprKind::Tuple { fields } => {
                 // see (*) above
+                let fields = self.thir.thir.list(fields);
                 let mut operands = Vec::with_capacity(fields.len());
-                for &f in fields.iter() {
+                for &f in fields {
                     let BlockAnd(b, op) = self.as_operand(block, scope, f, LocalInfo::Boring, true)?;
                     block = b;
                     operands.push(op);
                 }
-                Ok(block.and(Rvalue::Aggregate(Box::new(AggregateKind::Tuple), operands)))
+                Ok(block.and(self.cfg.arena.aggregate(AggregateKind::Tuple, operands)))
             }
             ExprKind::Closure(closure) => {
-                let ClosureExpr { closure: closure_id, args, upvars, fake_reads, kind: closure_kind, .. } = *closure;
+                let ClosureExpr { closure: closure_id, args, upvars, fake_reads, kind: closure_kind, .. } = self.thir.thir[closure];
                 // Convert the closure fake reads, if any, from THIR places to MIR places and push them.
                 // This must come before creating the operands: a fake read and a borrow of the same
                 // path must not interfere (`&mut x; match x { _ => () }` inside the closure).
-                for (thir_place, cause, _) in fake_reads {
+                for &FakeRead { place: thir_place, cause, .. } in self.thir.thir.list(fake_reads) {
                     let BlockAnd(b, place_builder) = self.as_place_builder(block, thir_place)?;
                     block = b;
                     if let Some(mir_place) = place_builder.try_to_place(self) {
@@ -154,10 +155,11 @@ impl Builder<'_> {
                 }
 
                 // see (*) above
+                let upvars = self.thir.thir.list(upvars);
                 let mut operands = Vec::with_capacity(upvars.len());
-                for &upvar in upvars.iter() {
+                for &upvar in upvars {
                     let upvar_expr = &self.thir.thir[upvar];
-                    let (upvar_span, upvar_ty, upvar_kind) = (upvar_expr.span, upvar_expr.ty, upvar_expr.kind.clone());
+                    let (upvar_span, upvar_ty, upvar_kind) = (upvar_expr.span, upvar_expr.ty, upvar_expr.kind);
                     let operand = match Category::of(&upvar_kind) {
                         // Use as_place to avoid creating a temporary when moving a variable into a
                         // closure, so that borrowck knows which variables to mark as being used as
@@ -193,16 +195,12 @@ impl Builder<'_> {
                     ClosureExprKind::Closure => AggregateKind::Closure(closure_id, args),
                     ClosureExprKind::CoroutineClosure => AggregateKind::CoroutineClosure(closure_id, args),
                 };
-                Ok(block.and(Rvalue::Aggregate(Box::new(result), operands)))
+                Ok(block.and(self.cfg.arena.aggregate(result, operands)))
             }
             ExprKind::Assign { .. } | ExprKind::AssignOp { .. } => {
                 let BlockAnd(b, ()) = self.stmt_expr(block, expr_id, None)?;
                 block = b;
-                Ok(block.and(Rvalue::Use(Operand::Constant(Box::new(ConstOperand {
-                    span: expr_span,
-                    user_ty: None,
-                    const_: Const::Val(ConstValue::ZeroSized, tcx.tys.unit),
-                })))))
+                Ok(block.and(Rvalue::Use(self.literal_operand(expr_span, Const::Val(ConstValue::ZeroSized, tcx.tys.unit)))))
             }
 
             ExprKind::Literal { .. }
@@ -213,7 +211,7 @@ impl Builder<'_> {
             | ExprKind::ConstBlock { .. }
             | ExprKind::StaticRef { .. } => {
                 let constant = self.as_constant(expr_id)?;
-                Ok(block.and(Rvalue::Use(Operand::Constant(Box::new(constant)))))
+                Ok(block.and(Rvalue::Use(self.cfg.arena.constant(constant))))
             }
 
             ExprKind::Yield { .. }
@@ -246,7 +244,7 @@ impl Builder<'_> {
                 Ok(block.and(Rvalue::Use(operand)))
             }
 
-            ExprKind::ByUse { expr, span: _ } => {
+            ExprKind::ByUse { expr } => {
                 let BlockAnd(b, operand) = self.as_operand(block, scope, expr, LocalInfo::Boring, false)?;
                 block = b;
                 Ok(block.and(Rvalue::Use(operand)))
@@ -270,9 +268,9 @@ impl Builder<'_> {
                     BinOp::Sub => BinOp::SubWithOverflow,
                     _ => BinOp::MulWithOverflow,
                 };
-                self.cfg.push_assign(block, source_info, result_value.clone(), Rvalue::BinaryOp(op_with_overflow, Box::new((to_copy(&lhs), to_copy(&rhs)))));
-                let val = self.projs.project_place(result_value, PlaceElem::Field(FieldIdx(0), ty));
-                let of = self.projs.project_place(result_value, PlaceElem::Field(FieldIdx(1), bool_ty));
+                self.cfg.push_assign(block, source_info, result_value.clone(), Rvalue::BinaryOp(op_with_overflow, (to_copy(&lhs), to_copy(&rhs))));
+                let val = self.cfg.arena.projs.project_place(result_value, PlaceElem::Field(FieldIdx(0), ty));
+                let of = self.cfg.arena.projs.project_place(result_value, PlaceElem::Field(FieldIdx(1), bool_ty));
                 let err = AssertKind::Overflow(op, lhs, rhs);
                 block = self.assert(block, Operand::Move(of), false, err, span)?;
                 Rvalue::Use(Operand::Move(val))
@@ -287,7 +285,7 @@ impl Builder<'_> {
                 // `1 << &n`: the by-reference impls (`Shl<&T> for T`) read the amount through the reference.
                 // rustc keeps an overloaded call; here the amount is copied out of the reference.
                 if let (TyKind::Ref(_, inner, _), Operand::Copy(p) | Operand::Move(p)) = (tcx.tys.kind(rhs_ty).clone(), &rhs) {
-                    let q = self.projs.project_place(*p, PlaceElem::Deref);
+                    let q = self.cfg.arena.projs.project_place(*p, PlaceElem::Deref);
                     let amount = self.temp(inner, span);
                     self.cfg.push_assign(block, source_info, amount.clone(), Rvalue::Use(Operand::Copy(q)));
                     rhs = Operand::Move(amount);
@@ -307,12 +305,12 @@ impl Builder<'_> {
                     (Operand::Move(rhs_temp), uint_ty)
                 };
                 // This can't overflow because the largest shiftable types are 128-bit, which fits in `u8`.
-                let lhs_bits = const_from_scalar(unsigned_ty, (lhs_size * 8) as u128, rhs_size as u8, span);
+                let lhs_bits = self.const_from_scalar(unsigned_ty, (lhs_size * 8) as u128, rhs_size as u8, span);
                 let inbounds = self.temp(bool_ty, span);
-                self.cfg.push_assign(block, source_info, inbounds.clone(), Rvalue::BinaryOp(BinOp::Lt, Box::new((unsigned_rhs, lhs_bits))));
+                self.cfg.push_assign(block, source_info, inbounds.clone(), Rvalue::BinaryOp(BinOp::Lt, (unsigned_rhs, lhs_bits)));
                 let overflow_err = AssertKind::Overflow(op, to_copy(&lhs), to_copy(&rhs));
                 block = self.assert(block, Operand::Move(inbounds), true, overflow_err, span)?;
-                Rvalue::BinaryOp(op, Box::new((lhs, rhs)))
+                Rvalue::BinaryOp(op, (lhs, rhs))
             }
             BinOp::Div | BinOp::Rem if integral => {
                 // Checking division and remainder is more complex, since we always check and there are
@@ -323,7 +321,7 @@ impl Builder<'_> {
                 // Check for / 0
                 let is_zero = self.temp(bool_ty, span);
                 let zero = self.zero_literal(span, ty)?;
-                self.cfg.push_assign(block, source_info, is_zero.clone(), Rvalue::BinaryOp(BinOp::Eq, Box::new((to_copy(&rhs), zero))));
+                self.cfg.push_assign(block, source_info, is_zero.clone(), Rvalue::BinaryOp(BinOp::Eq, (to_copy(&rhs), zero)));
                 block = self.assert(block, Operand::Move(is_zero), false, zero_err, span)?;
 
                 // We only need to check for the overflow in one case: MIN / -1, and only for signed values.
@@ -334,14 +332,14 @@ impl Builder<'_> {
                     let is_min = self.temp(bool_ty, span);
                     let of = self.temp(bool_ty, span);
                     // this does (rhs == -1) & (lhs == MIN). It could short-circuit instead
-                    self.cfg.push_assign(block, source_info, is_neg_1.clone(), Rvalue::BinaryOp(BinOp::Eq, Box::new((to_copy(&rhs), neg_1))));
-                    self.cfg.push_assign(block, source_info, is_min.clone(), Rvalue::BinaryOp(BinOp::Eq, Box::new((to_copy(&lhs), min))));
-                    self.cfg.push_assign(block, source_info, of.clone(), Rvalue::BinaryOp(BinOp::BitAnd, Box::new((Operand::Move(is_neg_1), Operand::Move(is_min)))));
+                    self.cfg.push_assign(block, source_info, is_neg_1.clone(), Rvalue::BinaryOp(BinOp::Eq, (to_copy(&rhs), neg_1)));
+                    self.cfg.push_assign(block, source_info, is_min.clone(), Rvalue::BinaryOp(BinOp::Eq, (to_copy(&lhs), min)));
+                    self.cfg.push_assign(block, source_info, of.clone(), Rvalue::BinaryOp(BinOp::BitAnd, (Operand::Move(is_neg_1), Operand::Move(is_min))));
                     block = self.assert(block, Operand::Move(of), false, overflow_err, span)?;
                 }
-                Rvalue::BinaryOp(op, Box::new((lhs, rhs)))
+                Rvalue::BinaryOp(op, (lhs, rhs))
             }
-            _ => Rvalue::BinaryOp(op, Box::new((lhs, rhs))),
+            _ => Rvalue::BinaryOp(op, (lhs, rhs)),
         };
         Ok(block.and(rvalue))
     }
@@ -371,12 +369,13 @@ impl Builder<'_> {
             block = b;
             if let Operand::Move(to_drop) = value_operand {
                 let success = self.cfg.start_new_block();
-                self.cfg.terminate(block, outer_source_info, TerminatorKind::Drop { place: to_drop, target: success, unwind: UnwindAction::Continue, replace: false });
+                let kind = self.cfg.arena.drop_term(DropTerm { place: to_drop, target: success, unwind: UnwindAction::Continue, replace: false });
+                self.cfg.terminate(block, outer_source_info, kind);
                 self.diverge_from(block)?;
                 block = success;
             }
         }
-        Ok(block.and(Rvalue::Aggregate(Box::new(AggregateKind::Array(elem_ty)), Vec::new())))
+        Ok(block.and(self.cfg.arena.aggregate(AggregateKind::Array(elem_ty), [])))
     }
 
     fn limit_capture_mutability(&mut self, upvar_span: Span, upvar_ty: TyId, temp_lifetime: Option<ScopeId>, mut block: BasicBlock, arg: ExprId) -> BuildResult<BlockAnd<Operand>> {
@@ -395,7 +394,7 @@ impl Builder<'_> {
             // The mutability of the current capture is that of the capture in the parent closure.
             PlaceBase::Upvar { .. } => {
                 let resolved = arg_place_builder.to_place(self);
-                match self.projs.elems(resolved.proj) {
+                match self.cfg.arena.projs.elems(resolved.proj) {
                     [PlaceElem::Field(idx, _), ..] | [PlaceElem::Deref, PlaceElem::Field(idx, _), ..] => match self.upvars.get(idx.0 as usize) {
                         Some(upvar) => upvar.mutability,
                         None => return Err(self.error(upvar_span, UnsupportedReason::UnresolvedFact("capture of an unknown upvar"))),
@@ -424,7 +423,7 @@ impl Builder<'_> {
 
     fn const_usize(&self, count: crate::consts::Const) -> Option<u128> {
         match self.root.cx.tcx.tys.const_kind(count) {
-            crate::consts::ConstKind::Value(v) => v.valtree.try_to_leaf().map(|s| s.to_bits(s.size())),
+            crate::consts::ConstKind::Value(v) => v.valtree.try_to_leaf(&self.root.cx.tcx.tys).map(|s| s.to_bits(s.size())),
             _ => None,
         }
     }
@@ -441,9 +440,9 @@ impl Builder<'_> {
     fn operand_ty(&self, op: &Operand) -> TyId {
         let tcx = self.root.cx.tcx;
         match op {
-            Operand::Constant(c) => c.const_.ty(&tcx.tys),
+            Operand::Constant(c) => self.cfg.arena[*c].const_.ty(&tcx.tys),
             Operand::Copy(p) | Operand::Move(p) => {
-                self.projs.elems(p.proj).iter().fold(crate::mir::PlaceTy::from_ty(self.local_decls.ty(p.local)), |ty, e| ty.projection_ty(tcx, e).expect("invalid place")).ty
+                self.cfg.arena.projs.elems(p.proj).iter().fold(crate::mir::PlaceTy::from_ty(self.local_decls.ty(p.local)), |ty, e| ty.projection_ty(tcx, e).expect("invalid place")).ty
             }
             Operand::RuntimeChecks(_) => tcx.tys.bool_,
         }
@@ -454,23 +453,28 @@ impl Builder<'_> {
         let cx = &self.root.cx;
         Ok(if cx.tcx.type_is_copy_modulo_regions(cx.prog, cx.eval, self.owner.owner, ty) { Operand::Copy(place) } else { Operand::Move(place) })
     }
-    fn int_literal(&self, span: Span, ty: TyId, bits: u128) -> Operand {
+    fn int_literal(&mut self, span: Span, ty: TyId, bits: u128) -> Operand {
         let size = match self.root.cx.tcx.tys.kind(ty) { TyKind::Int(p) => self.root.cx.tcx.tys.int_info(*p).0 as u8, _ => 1 };
-        const_from_scalar(ty, bits, size, span)
+        self.const_from_scalar(ty, bits, size, span)
+    }
+    /// rustc `Operand::const_from_scalar`.
+    fn const_from_scalar(&mut self, ty: TyId, bits: u128, size: u8, span: Span) -> Operand {
+        let const_ = self.scalar_const(bits, size, ty);
+        self.literal_operand(span, const_)
     }
     /// A `0` value of the integer type.
-    fn zero_literal(&self, span: Span, ty: TyId) -> BuildResult<Operand> {
+    fn zero_literal(&mut self, span: Span, ty: TyId) -> BuildResult<Operand> {
         self.int_size(ty, span)?;
         Ok(self.int_literal(span, ty, 0))
     }
     /// A `-1` value of the integer type (all bits set).
-    fn neg_1_literal(&self, span: Span, ty: TyId) -> BuildResult<Operand> {
+    fn neg_1_literal(&mut self, span: Span, ty: TyId) -> BuildResult<Operand> {
         let size = self.int_size(ty, span)?;
         let bits = if size == 16 { u128::MAX } else { (1u128 << (size * 8)) - 1 };
         Ok(self.int_literal(span, ty, bits))
     }
     /// The minimum value of the signed integer type.
-    fn minval_literal(&self, span: Span, ty: TyId) -> Operand {
+    fn minval_literal(&mut self, span: Span, ty: TyId) -> Operand {
         let size = match self.root.cx.tcx.tys.kind(ty) { TyKind::Int(p) => self.root.cx.tcx.tys.int_info(*p).0, _ => 4 };
         self.int_literal(span, ty, 1u128 << (size * 8 - 1))
     }
@@ -524,8 +528,8 @@ impl Builder<'_> {
 
 fn to_copy(op: &Operand) -> Operand {
     match op {
-        Operand::Copy(p) | Operand::Move(p) => Operand::Copy(p.clone()),
-        c => c.clone(),
+        Operand::Copy(p) | Operand::Move(p) => Operand::Copy(*p),
+        c => *c,
     }
 }
 fn to_unsigned(p: Prim) -> Prim {
@@ -538,10 +542,6 @@ fn to_unsigned(p: Prim) -> Prim {
         Prim::Isize => Prim::Usize,
         other => other,
     }
-}
-/// rustc `Operand::const_from_scalar`.
-fn const_from_scalar(ty: TyId, bits: u128, size: u8, span: Span) -> Operand {
-    Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), ty) }))
 }
 
 impl Builder<'_> {
@@ -557,9 +557,9 @@ pub(super) mod tests {
     use crate::ast::{ExprId as AstExprId, ExprKind as AstKind};
     use crate::borrowck::body::{BodyKind as OwnerKind, CheckedBody};
     use crate::mir::build::scope::{Scope, Scopes};
-    use crate::mir::build::thir::{Expr, Thir, ThirBody};
+    use crate::mir::build::thir::{Expr, OptScope, OptUserTy, Thir, ThirBody};
     use crate::mir::build::{BuildCx, BuildRoot};
-    use crate::mir::{BodyKind, MirSource, SourceScope};
+    use crate::mir::{BodyKind, ConstOperand, MirSource, SourceScope, TerminatorKind};
     use crate::program::Program;
     use crate::tcx::{EvalCx, EvalState, Tcx, TypingEnv};
 
@@ -595,7 +595,7 @@ pub(super) mod tests {
     }
     pub(crate) fn lit(fx: &mut Fx, text: &str, ty: TyId, neg: bool) -> ExprId {
         let ast = fx.lits.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("no literal {text}")).1;
-        fx.thir.alloc_expr(Expr { kind: ExprKind::Literal { expr: ast, neg }, ty, temp_scope: None, bid: None, span: Span::default() })
+        fx.thir.alloc_expr(Expr { kind: ExprKind::Literal { expr: ast, neg }, ty, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: Span::default() })
     }
     pub(crate) fn builder(fx: Fx) -> (Builder<'static>, &'static Tcx) {
         let (_, tcx, root, owner) = fx.builder_parts;
@@ -606,13 +606,13 @@ pub(super) mod tests {
             root, thir, owner, source: MirSource { owner: owner.owner, kind: BodyKind::Fn }, body_span: Span::default(), arg_count: 0, coroutine: None,
             cfg: Default::default(), scopes, source_scopes: vec![crate::mir::SourceScopeData { span: Span::default(), parent_scope: None }],
             source_scope: SourceScope(0), guard_context: Vec::new(), fixed_temps: Default::default(), fixed_temps_scope: None, var_indices: Default::default(),
-            local_decls: crate::mir::LocalDecls::new(), canonical_user_type_annotations: Vec::new(), upvars: Vec::new(), upvar_env: None, var_debug_info: Vec::new(), projs: Default::default(), desugaring_let: false,
+            local_decls: crate::mir::LocalDecls::new(), canonical_user_type_annotations: Vec::new(), upvars: Vec::new(), upvar_env: None, var_debug_info: Vec::new(), desugaring_let: false,
             unit_temp: None, allocs: Default::default(), block_context: Vec::new(),
         };
         (b, tcx)
     }
     fn scalar(c: &ConstOperand) -> (u128, u8) {
-        match &c.const_ { Const::Val(ConstValue::Scalar(Scalar::Int { bits, size }), _) => (*bits, *size), other => panic!("not a scalar: {other:?}") }
+        match c.const_ { Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) => (int.bits(), int.size), other => panic!("not a scalar: {other:?}") }
     }
 
     #[test]
@@ -646,8 +646,8 @@ pub(super) mod tests {
         let (prog, tcx, _, _) = fx.builder_parts;
         let s = (0..prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| prog.name(d) == "S").unwrap();
         let c = (0..prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| prog.name(d) == "C").unwrap();
-        let sr = fx.thir.alloc_expr(Expr { kind: ExprKind::StaticRef { def: s, ty: tcx.tys.i32_ }, ty: tcx.tys.i32_, temp_scope: None, bid: None, span: Span::default() });
-        let nc = fx.thir.alloc_expr(Expr { kind: ExprKind::NamedConst { def: c, args: Vec::new(), user_ty: None }, ty: tcx.tys.i32_, temp_scope: None, bid: None, span: Span::default() });
+        let sr = fx.thir.alloc_expr(Expr { kind: ExprKind::StaticRef { def: s, ty: tcx.tys.i32_ }, ty: tcx.tys.i32_, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: Span::default() });
+        let nc = fx.thir.alloc_expr(Expr { kind: ExprKind::NamedConst { def: c, args: crate::types::List::EMPTY, user_ty: OptUserTy::NONE }, ty: tcx.tys.i32_, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: Span::default() });
         let (mut b, _) = builder(fx);
         let first = b.as_constant(sr).unwrap();
         let second = b.as_constant(sr).unwrap();
@@ -667,7 +667,7 @@ pub(super) mod tests {
         let (prog, tcx, _, _) = fx.builder_parts;
         let s = (0..prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| prog.name(d) == "S").unwrap();
         let i32_ = tcx.tys.i32_;
-        let mut expr = |kind| fx.thir.alloc_expr(Expr { kind, ty: i32_, temp_scope: None, bid: None, span: Span::default() });
+        let mut expr = |kind| fx.thir.alloc_expr(Expr { kind, ty: i32_, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: Span::default() });
         let (sr, sr_place, tl, tl_place) = (expr(ExprKind::StaticRef { def: s, ty: i32_ }), expr(ExprKind::StaticRef { def: s, ty: i32_ }), expr(ExprKind::ThreadLocalRef(s)), expr(ExprKind::ThreadLocalRef(s)));
         let (mut b, _) = builder(fx);
         assert_eq!(Category::of(&b.thir.thir[sr].kind), Some(Category::Constant));
@@ -675,7 +675,7 @@ pub(super) mod tests {
         let start = b.cfg.start_new_block();
 
         let BlockAnd(block, op) = b.as_operand(start, b.local_temp_lifetime(), sr, LocalInfo::Boring, true).unwrap();
-        assert!(matches!(op, Operand::Constant(ref c) if c.const_.check_static_ptr(&b.allocs) == Some(s)), "a static's address is a constant operand: {op:?}");
+        assert!(matches!(op, Operand::Constant(c) if b.cfg.arena[c].const_.check_static_ptr(&b.allocs) == Some(s)), "a static's address is a constant operand: {op:?}");
         let BlockAnd(block, place) = b.as_place(block, sr_place).unwrap();
         assert!(place.proj.is_empty() && matches!(b.local_decls.local_info(place.local), LocalInfo::StaticRef { def_id, is_thread_local: false } if *def_id == s), "a static's place is a temporary: {place:?}");
 
@@ -683,13 +683,13 @@ pub(super) mod tests {
         assert!(matches!(op, Operand::Move(_)), "a thread-local's address is computed into a temporary: {op:?}");
         let BlockAnd(_, place) = b.as_place(block, tl_place).unwrap();
         assert!(place.proj.is_empty(), "a thread-local's place is a temporary: {place:?}");
-        let reads = b.cfg.basic_blocks.iter().flat_map(|bb| &bb.statements).filter(|st| matches!(&st.kind, crate::mir::StatementKind::Assign(_, Rvalue::ThreadLocalRef(d)) if *d == s)).count();
+        let reads = b.cfg.basic_blocks.iter().flat_map(|bb| &bb.statements).filter(|st| matches!(st.kind, crate::mir::StatementKind::Assign(_, rv) if matches!(b.cfg.arena[rv], Rvalue::ThreadLocalRef(d) if d == s))).count();
         assert_eq!(reads, 2, "each takes the address with Rvalue::ThreadLocalRef");
     }
 
     fn binary(fx: &mut Fx, op: BinOp, ty: TyId, lhs: &str, rhs: &str, rhs_ty: TyId) -> ExprId {
         let (l, r) = (lit(fx, lhs, ty, false), lit(fx, rhs, rhs_ty, false));
-        fx.thir.alloc_expr(Expr { kind: ExprKind::Binary { op, lhs: l, rhs: r }, ty, temp_scope: None, bid: None, span: Span::default() })
+        fx.thir.alloc_expr(Expr { kind: ExprKind::Binary { op, lhs: l, rhs: r }, ty, temp_scope: OptScope::NONE, bid: OptScope::NONE, span: Span::default() })
     }
     fn terminators(b: &Builder<'_>) -> Vec<&'static str> {
         b.cfg.basic_blocks.iter().filter_map(|bb| bb.terminator.as_ref()).map(|t| match t.kind { TerminatorKind::Assert { .. } => "assert", _ => "other" }).collect()
@@ -708,11 +708,11 @@ pub(super) mod tests {
         let start = b.cfg.start_new_block();
 
         let BlockAnd(after, rv) = b.as_rvalue(start, b.local_temp_lifetime(), add).unwrap();
-        assert!(matches!(rv, Rvalue::Use(Operand::Move(ref p)) if b.projs.elems(p.proj) == [PlaceElem::Field(FieldIdx(0), t)]), "{rv:?}");
+        assert!(matches!(rv, Rvalue::Use(Operand::Move(ref p)) if b.cfg.arena.projs.elems(p.proj) == [PlaceElem::Field(FieldIdx(0), t)]), "{rv:?}");
         assert_eq!(terminators(&b), ["assert"]);
         assert_ne!(after, start);
         let first = &b.cfg.block_data(start).statements[0];
-        assert!(matches!(&first.kind, crate::mir::StatementKind::Assign(_, Rvalue::BinaryOp(BinOp::AddWithOverflow, _))));
+        assert!(matches!(first.kind, crate::mir::StatementKind::Assign(_, rv) if matches!(b.cfg.arena[rv], Rvalue::BinaryOp(BinOp::AddWithOverflow, _))));
 
         // a / b: the zero check and the MIN / -1 check
         let n = b.cfg.basic_blocks.len();

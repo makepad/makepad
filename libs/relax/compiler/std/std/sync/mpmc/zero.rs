@@ -2,42 +2,24 @@
 //! Zero-capacity channel.
 //!
 //! This kind of channel is also known as *rendezvous* channel.
-
-use alloc::boxed::Box;
+//!
+//! One body for every message type: a packet starts with its `ready` flag, and only the thread
+//! that moves the message in or out knows the type.
 
 use super::context::Context;
 use super::error::*;
-use super::select::{Operation, Selected, Token};
+use super::select::{Operation, Selected};
 use super::utils::Backoff;
 use super::waker::Waker;
 use core::cell::UnsafeCell;
-use core::marker::PhantomData;
-use crate::sync::Mutex;
+use crate::sync::{Mutex, PoisonError};
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::time::Instant;
-use core::{fmt, ptr};
 
-/// A pointer to a packet.
-pub(crate) struct ZeroToken(*mut ());
-
-impl Default for ZeroToken {
-    fn default() -> Self {
-        Self(ptr::null_mut())
-    }
-}
-
-impl fmt::Debug for ZeroToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&(self.0 as usize), f)
-    }
-}
-
-/// A slot for passing one message from a sender to a receiver.
+/// A slot on the waiting thread's stack for passing one message from a sender to a receiver.
+#[repr(C)]
 struct Packet<T> {
-    /// Equals `true` if the packet is allocated on the stack.
-    on_stack: bool,
-
-    /// Equals `true` once the packet is ready for reading or writing.
+    /// Equals `true` once the other thread is done with the packet.
     ready: AtomicBool,
 
     /// The message.
@@ -45,23 +27,63 @@ struct Packet<T> {
 }
 
 impl<T> Packet<T> {
-    /// Creates an empty packet on the stack.
-    fn empty_on_stack() -> Packet<T> {
-        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(None) }
+    fn new(msg: Option<T>) -> Packet<T> {
+        Packet { ready: AtomicBool::new(false), msg: UnsafeCell::new(msg) }
     }
 
-    /// Creates a packet on the stack, containing a message.
-    fn message_on_stack(msg: T) -> Packet<T> {
-        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(Some(msg)) }
+    /// The packet as the waiting threads' queue holds it.
+    fn erased(&self) -> *mut () {
+        self as *const Packet<T> as *mut ()
     }
 
-    /// Waits until the packet becomes ready for reading or writing.
-    fn wait_ready(&self) {
-        let backoff = Backoff::new();
-        while !self.ready.load(Ordering::Acquire) {
-            backoff.spin_heavy();
+    /// Moves `msg` into a waiting receiver's packet.
+    ///
+    /// # Safety: `packet` is the `Packet<T>` of a receiver this thread was paired with.
+    unsafe fn fill(packet: *mut (), msg: T) {
+        // SAFETY: the receiver keeps the packet, and leaves it alone, until `ready`.
+        unsafe {
+            let packet = &*(packet as *const Packet<T>);
+            packet.msg.get().write(Some(msg));
+            packet.ready.store(true, Ordering::Release);
         }
     }
+
+    /// Takes the message out of a waiting sender's packet.
+    ///
+    /// # Safety: `packet` is the `Packet<T>` of a sender this thread was paired with.
+    unsafe fn empty(packet: *mut ()) -> T {
+        // SAFETY: the sender keeps the packet, and leaves it alone, until `ready`.
+        unsafe {
+            let packet = &*(packet as *const Packet<T>);
+            // The message has been in the packet from the beginning, so there is no need to wait
+            // for it. However, after reading the message, we need to set `ready` to `true` in
+            // order to signal that the packet can be destroyed.
+            let msg = (*packet.msg.get()).take().unwrap();
+            packet.ready.store(true, Ordering::Release);
+            msg
+        }
+    }
+}
+
+/// Waits until the other thread is done with `packet`.
+///
+/// # Safety: `packet` is this thread's own.
+unsafe fn wait_ready(packet: *mut ()) {
+    // SAFETY: a packet starts with its flag.
+    let ready = unsafe { &*(packet as *const AtomicBool) };
+    let backoff = Backoff::new();
+    while !ready.load(Ordering::Acquire) {
+        backoff.spin_heavy();
+    }
+}
+
+/// How a blocking operation got its message across.
+enum Passed {
+    /// This thread is to use the packet of a thread that was waiting.
+    Theirs(*mut ()),
+
+    /// The other thread has used this thread's packet.
+    Ours,
 }
 
 /// Inner representation of a zero-capacity channel.
@@ -76,16 +98,38 @@ struct Inner {
     is_disconnected: bool,
 }
 
-/// Zero-capacity channel.
-pub(crate) struct Channel<T> {
-    /// Inner representation of the channel.
-    inner: Mutex<Inner>,
-
-    /// Indicates that dropping a `Channel<T>` may drop values of type `T`.
-    _marker: PhantomData<T>,
+/// A blocking operation whose packet, on this thread's stack, other threads can reach through a
+/// queue. Its drop, also when the wait unwinds, takes the packet back.
+struct Queued<'a> {
+    channel: &'a Channel,
+    queue: fn(&mut Inner) -> &mut Waker,
+    oper: Operation,
+    packet: *mut (),
+    cx: &'a Context,
 }
 
-impl<T> Channel<T> {
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        // After a finished wait this fails with what was selected; after an unwind it may be what
+        // keeps other threads from pairing up.
+        if let Err(Selected::Operation(_)) = self.cx.try_select(Selected::Aborted) {
+            // The other thread took the entry off the queue: wait until it is done with the packet.
+            // SAFETY: the packet is this thread's.
+            unsafe { wait_ready(self.packet) };
+        } else {
+            let mut inner = self.channel.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (self.queue)(&mut inner).unregister(self.oper);
+        }
+    }
+}
+
+/// Zero-capacity channel.
+pub(crate) struct Channel {
+    /// Inner representation of the channel.
+    inner: Mutex<Inner>,
+}
+
+impl Channel {
     /// Constructs a new zero-capacity channel.
     pub(crate) fn new() -> Self {
         Channel {
@@ -94,158 +138,132 @@ impl<T> Channel<T> {
                 receivers: Waker::new(),
                 is_disconnected: false,
             }),
-            _marker: PhantomData,
         }
     }
 
-    /// Writes a message into the packet.
-    pub(crate) unsafe fn write(&self, token: &mut Token, msg: T) -> Result<(), T> {
-        // If there is no packet, the channel is disconnected.
-        if token.zero.0.is_null() {
-            return Err(msg);
+    /// The packet of a waiting receiver, for `try_send`.
+    fn try_pair_receiver(&self) -> Result<*mut (), TryRecvError> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.receivers.try_select() {
+            Some(operation) => Ok(operation.packet),
+            None if inner.is_disconnected => Err(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
         }
-
-        unsafe {
-            let packet = &*(token.zero.0 as *const Packet<T>);
-            packet.msg.get().write(Some(msg));
-            packet.ready.store(true, Ordering::Release);
-        }
-        Ok(())
     }
 
-    /// Reads a message from the packet.
-    pub(crate) unsafe fn read(&self, token: &mut Token) -> Result<T, ()> {
-        // If there is no packet, the channel is disconnected.
-        if token.zero.0.is_null() {
-            return Err(());
-        }
-
-        let packet = unsafe { &*(token.zero.0 as *const Packet<T>) };
-
-        if packet.on_stack {
-            // The message has been in the packet from the beginning, so there is no need to wait
-            // for it. However, after reading the message, we need to set `ready` to `true` in
-            // order to signal that the packet can be destroyed.
-            let msg = unsafe { packet.msg.get().replace(None) }.unwrap();
-            packet.ready.store(true, Ordering::Release);
-            Ok(msg)
-        } else {
-            // Wait until the message becomes available, then read it and destroy the
-            // heap-allocated packet.
-            packet.wait_ready();
-            unsafe {
-                let msg = packet.msg.get().replace(None).unwrap();
-                drop(Box::from_raw(token.zero.0 as *mut Packet<T>));
-                Ok(msg)
-            }
+    /// The packet of a waiting sender, for `try_recv`.
+    fn try_pair_sender(&self) -> Result<*mut (), TryRecvError> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.senders.try_select() {
+            Some(operation) => Ok(operation.packet),
+            None if inner.is_disconnected => Err(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
         }
     }
 
     /// Attempts to send a message into the channel.
-    pub(crate) fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
-        let token = &mut Token::default();
-        let mut inner = self.inner.lock().unwrap();
-
-        // If there's a waiting receiver, pair up with it.
-        if let Some(operation) = inner.receivers.try_select() {
-            token.zero.0 = operation.packet;
-            drop(inner);
-            unsafe {
-                self.write(token, msg).ok().unwrap();
-            }
-            Ok(())
-        } else if inner.is_disconnected {
-            Err(TrySendError::Disconnected(msg))
-        } else {
-            Err(TrySendError::Full(msg))
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn try_send<T>(&self, msg: T) -> Result<(), TrySendError<T>> {
+        match self.try_pair_receiver() {
+            // SAFETY: the packet is of a receiver of this channel, just paired with this thread.
+            Ok(packet) => Ok(unsafe { Packet::fill(packet, msg) }),
+            Err(TryRecvError::Disconnected) => Err(TrySendError::Disconnected(msg)),
+            Err(TryRecvError::Empty) => Err(TrySendError::Full(msg)),
         }
     }
 
-    /// Sends a message into the channel.
-    pub(crate) fn send(
-        &self,
-        msg: T,
-        deadline: Option<Instant>,
-    ) -> Result<(), SendTimeoutError<T>> {
-        let token = &mut Token::default();
+    /// Sends a message into the channel; a disconnected one gives it back.
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn send<T>(&self, msg: T) -> Result<(), T> {
+        let mut packet = Packet::new(Some(msg));
+        // SAFETY: the packet stays here until pass_send is done with it, and so do the messages:
+        // a packet it hands over is of a receiver of this channel, paired with this thread.
+        match unsafe { self.pass_send(packet.erased()) } {
+            Some(Passed::Ours) => Ok(()),
+            Some(Passed::Theirs(other)) => Ok(unsafe { Packet::fill(other, packet.msg.get_mut().take().unwrap()) }),
+            None => Err(packet.msg.get_mut().take().unwrap()),
+        }
+    }
+
+    /// Pairs this sender with a receiver, waiting for one with `packet`; `None` when the channel is
+    /// disconnected.
+    ///
+    /// # Safety: `packet` is a `Packet` of the channel's message type, holding a message, that
+    /// outlives the call.
+    unsafe fn pass_send(&self, mut packet: *mut ()) -> Option<Passed> {
         let mut inner = self.inner.lock().unwrap();
 
         // If there's a waiting receiver, pair up with it.
         if let Some(operation) = inner.receivers.try_select() {
-            token.zero.0 = operation.packet;
-            drop(inner);
-            unsafe {
-                self.write(token, msg).ok().unwrap();
-            }
-            return Ok(());
+            return Some(Passed::Theirs(operation.packet));
         }
 
         if inner.is_disconnected {
-            return Err(SendTimeoutError::Disconnected(msg));
+            return None;
         }
 
         Context::with(|cx| {
             // Prepare for blocking until a receiver wakes us up.
-            let oper = Operation::hook(token);
-            let mut packet = Packet::<T>::message_on_stack(msg);
-            inner.senders.register_with_packet(oper, (&mut packet as *mut Packet<T>) as *mut (), cx);
+            let oper = Operation::hook(&mut packet);
+            let queued = Queued { channel: self, queue: |inner| &mut inner.senders, oper, packet, cx };
+            let mut inner = inner; // an unwind unlocks before `queued` locks
+            inner.senders.register_with_packet(oper, packet, cx);
             inner.receivers.notify();
             drop(inner);
 
             // Block the current thread.
             // SAFETY: the context belongs to the current thread.
-            let sel = unsafe { cx.wait_until(deadline) };
+            let sel = unsafe { cx.wait_until(None) };
+            // From here on no other thread has the packet.
+            drop(queued);
 
             match sel {
-                Selected::Waiting => unreachable!(),
-                Selected::Aborted => {
-                    self.inner.lock().unwrap().senders.unregister(oper).unwrap();
-                    let msg = unsafe { packet.msg.get().replace(None).unwrap() };
-                    Err(SendTimeoutError::Timeout(msg))
-                }
-                Selected::Disconnected => {
-                    self.inner.lock().unwrap().senders.unregister(oper).unwrap();
-                    let msg = unsafe { packet.msg.get().replace(None).unwrap() };
-                    Err(SendTimeoutError::Disconnected(msg))
-                }
-                Selected::Operation(_) => {
-                    // Wait until the message is read, then drop the packet.
-                    packet.wait_ready();
-                    Ok(())
-                }
+                // Without a deadline nothing aborts the wait.
+                Selected::Waiting | Selected::Aborted => unreachable!(),
+                Selected::Disconnected => None,
+                Selected::Operation(_) => Some(Passed::Ours),
             }
         })
     }
 
     /// Attempts to receive a message without blocking.
-    pub(crate) fn try_recv(&self) -> Result<T, TryRecvError> {
-        let token = &mut Token::default();
-        let mut inner = self.inner.lock().unwrap();
-
-        // If there's a waiting sender, pair up with it.
-        if let Some(operation) = inner.senders.try_select() {
-            token.zero.0 = operation.packet;
-            drop(inner);
-            unsafe { self.read(token).map_err(|_| TryRecvError::Disconnected) }
-        } else if inner.is_disconnected {
-            Err(TryRecvError::Disconnected)
-        } else {
-            Err(TryRecvError::Empty)
-        }
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn try_recv<T>(&self) -> Result<T, TryRecvError> {
+        let packet = self.try_pair_sender()?;
+        // SAFETY: the packet is of a sender of this channel, just paired with this thread.
+        Ok(unsafe { Packet::empty(packet) })
     }
 
     /// Receives a message from the channel.
-    pub(crate) fn recv(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
-        let token = &mut Token::default();
+    ///
+    /// # Safety: `T` is the channel's message type.
+    #[relax(hot)]
+    pub(crate) unsafe fn recv<T>(&self, deadline: Option<Instant>) -> Result<T, RecvTimeoutError> {
+        let mut packet = Packet::<T>::new(None);
+        // SAFETY: the packet stays here until pass_recv is done with it, and a packet it hands
+        // over is of a sender of this channel, paired with this thread.
+        match unsafe { self.pass_recv(packet.erased(), deadline) }? {
+            Passed::Ours => Ok(packet.msg.get_mut().take().unwrap()),
+            Passed::Theirs(other) => Ok(unsafe { Packet::empty(other) }),
+        }
+    }
+
+    /// Pairs this receiver with a sender, waiting for one with `packet`.
+    ///
+    /// # Safety: `packet` is an empty `Packet` of the channel's message type that outlives the
+    /// call.
+    unsafe fn pass_recv(&self, mut packet: *mut (), deadline: Option<Instant>) -> Result<Passed, RecvTimeoutError> {
         let mut inner = self.inner.lock().unwrap();
 
         // If there's a waiting sender, pair up with it.
         if let Some(operation) = inner.senders.try_select() {
-            token.zero.0 = operation.packet;
-            drop(inner);
-            unsafe {
-                return self.read(token).map_err(|_| RecvTimeoutError::Disconnected);
-            }
+            return Ok(Passed::Theirs(operation.packet));
         }
 
         if inner.is_disconnected {
@@ -254,31 +272,24 @@ impl<T> Channel<T> {
 
         Context::with(|cx| {
             // Prepare for blocking until a sender wakes us up.
-            let oper = Operation::hook(token);
-            let mut packet = Packet::<T>::empty_on_stack();
-            inner.receivers.register_with_packet(oper, (&mut packet as *mut Packet<T>) as *mut (), cx);
+            let oper = Operation::hook(&mut packet);
+            let queued = Queued { channel: self, queue: |inner| &mut inner.receivers, oper, packet, cx };
+            let mut inner = inner; // an unwind unlocks before `queued` locks
+            inner.receivers.register_with_packet(oper, packet, cx);
             inner.senders.notify();
             drop(inner);
 
             // Block the current thread.
             // SAFETY: the context belongs to the current thread.
             let sel = unsafe { cx.wait_until(deadline) };
+            // From here on no other thread has the packet.
+            drop(queued);
 
             match sel {
                 Selected::Waiting => unreachable!(),
-                Selected::Aborted => {
-                    self.inner.lock().unwrap().receivers.unregister(oper).unwrap();
-                    Err(RecvTimeoutError::Timeout)
-                }
-                Selected::Disconnected => {
-                    self.inner.lock().unwrap().receivers.unregister(oper).unwrap();
-                    Err(RecvTimeoutError::Disconnected)
-                }
-                Selected::Operation(_) => {
-                    // Wait until the message is provided, then read it.
-                    packet.wait_ready();
-                    unsafe { Ok(packet.msg.get().replace(None).unwrap()) }
-                }
+                Selected::Aborted => Err(RecvTimeoutError::Timeout),
+                Selected::Disconnected => Err(RecvTimeoutError::Disconnected),
+                Selected::Operation(_) => Ok(Passed::Ours),
             }
         })
     }

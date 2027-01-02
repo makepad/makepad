@@ -1,7 +1,7 @@
 //! The interners' hash index (types, lists, regions, solver inputs and results): open
 //! addressing with linear probing over a power-of-two table of slots, 0 being empty. Lookups
 //! read it without locks; claims and growth hold its lock. It doubles when a claim would make
-//! it more than 3/4 full, so its size follows the number of entries: a small app's few 10^5
+//! it more than 5/8 full (linear probes lengthen steeply past that), so its size follows the number of entries: a small app's few 10^5
 //! types take a table of a few MB, a check of a large app's dependencies (~10^7 types) a
 //! proportionally larger one. A replaced table stays allocated until the interner is dropped or
 //! mutably borrowed, since a lookup may still be probing it; every replaced table together is
@@ -10,14 +10,18 @@
 //! asks again under the lock, where the current table answers. A snapshot read off the lock
 //! pins its table (`pin`): nothing is given back while one is held.
 use relax_session::sync::{Mutex, MutexGuard};
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use crate::CachePadded;
 
 /// A slot: a nonzero value names an entry (how is the interner's business).
 pub(crate) trait Slot: Copy + Eq + 'static {
     type Atomic: Send + Sync;
     const EMPTY: Self;
     fn atomic(v: Self) -> Self::Atomic;
+    /// Acquire: what the slot names is complete.
     fn load(a: &Self::Atomic) -> Self;
+    /// The slot's value alone: an Acquire fence goes before reading what it names.
+    fn load_relaxed(a: &Self::Atomic) -> Self;
     fn store(a: &Self::Atomic, v: Self);
 }
 impl Slot for u32 {
@@ -27,6 +31,8 @@ impl Slot for u32 {
     // Acquire: a slot is stored (Release) after the entry it names is complete
     #[inline(always)]
     fn load(a: &AtomicU32) -> Self { a.load(Ordering::Acquire) }
+    #[inline(always)]
+    fn load_relaxed(a: &AtomicU32) -> Self { a.load(Ordering::Relaxed) }
     fn store(a: &AtomicU32, v: Self) { a.store(v, Ordering::Release) }
 }
 impl Slot for u64 {
@@ -35,6 +41,8 @@ impl Slot for u64 {
     fn atomic(v: Self) -> AtomicU64 { AtomicU64::new(v) }
     #[inline(always)]
     fn load(a: &AtomicU64) -> Self { a.load(Ordering::Acquire) }
+    #[inline(always)]
+    fn load_relaxed(a: &AtomicU64) -> Self { a.load(Ordering::Relaxed) }
     fn store(a: &AtomicU64, v: Self) { a.store(v, Ordering::Release) }
 }
 
@@ -195,7 +203,8 @@ pub(crate) struct Index<S: Slot> {
     base_bits: u32,
     base_count: usize,
     table: AtomicPtr<Table<S>>,
-    lock: Mutex<Claims<S>>,
+    /// on lines of its own: every lookup reads the fields above
+    lock: CachePadded<Mutex<Claims<S>>>,
 }
 
 impl<S: Slot> Drop for Index<S> {
@@ -210,7 +219,7 @@ impl<S: Slot> Index<S> {
     }
 
     fn of(t: Box<Table<S>>, count: usize) -> Self {
-        Index { base: None, base_bits: 0, base_count: 0, table: AtomicPtr::new(Box::into_raw(t)), lock: Mutex::new(Claims { count, retired: Vec::new(), pins: 0 }) }
+        Index { base: None, base_bits: 0, base_count: 0, table: AtomicPtr::new(Box::into_raw(t)), lock: CachePadded::new(Mutex::new(Claims { count, retired: Vec::new(), pins: 0 })) }
     }
 
     /// The current table. It lives while `self` is shared (a replaced one is retired, not freed;
@@ -222,9 +231,10 @@ impl<S: Slot> Index<S> {
     }
 
     /// The first slot from `h`'s home that `hit` accepts, before an empty one: in the mapped
-    /// base first, then in the delta (when it has slots).
+    /// base first, then in the delta (when it has slots). `maybe` rules slots out by their value
+    /// alone (the hash bits they hold); `hit` may read the entry a slot names.
     #[inline]
-    pub(crate) fn find(&self, h: u32, mut hit: impl FnMut(S) -> bool) -> Option<S> {
+    pub(crate) fn find(&self, h: u32, maybe: impl Fn(S) -> bool, mut hit: impl FnMut(S) -> bool) -> Option<S> {
         if let Some(base) = self.base {
             let mask = base.len() - 1;
             let mut i = (h >> (32 - self.base_bits)) as usize;
@@ -233,7 +243,7 @@ impl<S: Slot> Index<S> {
                 if s == S::EMPTY {
                     break;
                 }
-                if hit(s) {
+                if maybe(s) && hit(s) {
                     return Some(s);
                 }
                 i = (i + 1) & mask;
@@ -242,7 +252,7 @@ impl<S: Slot> Index<S> {
                 return None;
             }
         }
-        self.find_in_table(h, hit)
+        self.find_in_table(h, maybe, hit)
     }
 
     /// Whether the delta has no slots yet (a mapped index before its first claim).
@@ -253,17 +263,24 @@ impl<S: Slot> Index<S> {
 
     /// `find` in the current (delta) table alone.
     #[inline]
-    fn find_in_table(&self, h: u32, mut hit: impl FnMut(S) -> bool) -> Option<S> {
+    fn find_in_table(&self, h: u32, maybe: impl Fn(S) -> bool, mut hit: impl FnMut(S) -> bool) -> Option<S> {
         let t = self.table();
         let mask = t.slots.len() - 1;
         let mut i = t.home(h);
         loop {
-            let s = S::load(unsafe { t.slots.get_unchecked(i) });
+            // SAFETY: `i` is masked to the table's power-of-two size.
+            let slot = unsafe { t.slots.get_unchecked(i) };
+            let s = S::load_relaxed(slot);
             if s == S::EMPTY {
                 return None;
             }
-            if hit(s) {
-                return Some(s);
+            if maybe(s) {
+                // Acquire, for a candidate alone: pairs with the claim's Release store of the
+                // value read, so `hit` reads a complete entry.
+                fence(Ordering::Acquire);
+                if hit(s) {
+                    return Some(s);
+                }
             }
             i = (i + 1) & mask;
         }
@@ -283,7 +300,7 @@ impl<S: Slot> Index<S> {
     }
 
     /// Claims a slot for `s` (hash `h`), the caller holding the lock (`g`). When that would make
-    /// the table more than 3/4 full, the table doubles instead: `all` yields every (hash, slot)
+    /// the table more than 5/8 full, the table doubles instead: `all` yields every (hash, slot)
     /// the doubled table holds, `s` included. With a mapped base the table is the delta: it
     /// counts and holds the entries claimed since alone, and doubles from its own slots and
     /// their hashes (`all` is not asked: it would yield the base's entries too, each read from
@@ -291,7 +308,7 @@ impl<S: Slot> Index<S> {
     pub(crate) fn claim<I: Iterator<Item = (u32, S)>>(&self, g: &mut Claims<S>, h: u32, s: S, all: impl FnOnce() -> I) {
         g.count += 1;
         let t = self.table();
-        if g.count <= (t.slots.len() >> 2) * 3 {
+        if g.count <= (t.slots.len() >> 3) * 5 {
             t.put(h, s);
             return;
         }
@@ -325,8 +342,8 @@ impl<S: Slot> Index<S> {
         if self.base.is_none() || min_entries == 0 { return; }
         let mut g = self.lock();
         let t = self.table();
-        // (a claim doubles past 3/4 full; at least the first table's size, as restored_mapped's)
-        let need = (g.count + min_entries).saturating_mul(4).div_ceil(3).next_power_of_two().max(1 << MIN_BITS);
+        // (a claim doubles past 5/8 full; at least the first table's size, as restored_mapped's)
+        let need = (g.count + min_entries).saturating_mul(8).div_ceil(5).next_power_of_two().max(1 << MIN_BITS);
         if t.slots.len() >= need { return; }
         let bits = need.trailing_zeros().min(31);
         let new = Table::new_delta(bits);
@@ -368,7 +385,7 @@ impl<S: Slot> Index<S> {
         let delta: Vec<S> = table.snapshot(keep, stop)?.into_iter().filter(|&s| s != S::EMPTY).collect();
         let total = self.base_count + delta.len();
         let mut bits = self.base_bits;
-        while total > ((1usize << bits) >> 2) * 3 {
+        while total > ((1usize << bits) >> 3) * 5 {
             bits += 1;
         }
         let put = |out: &mut [S], h: u32, s: S| {
@@ -458,7 +475,7 @@ mod tests {
     /// An interner's lookup: off the lock, and again under it after a miss.
     fn found(t: &Index<u32>, i: u32) -> bool {
         let (h, s) = entry(i);
-        t.find(h, |x| x == s).is_some() || { let _g = t.lock(); t.find(h, |x| x == s).is_some() }
+        t.find(h, |x| x == s, |_| true).is_some() || { let _g = t.lock(); t.find(h, |x| x == s, |_| true).is_some() }
     }
 
     /// An index's image (its slots, as an image section maps them) restored in place: nothing is
@@ -468,7 +485,7 @@ mod tests {
     #[test]
     fn restored_mapped_zero_copy_lookup_and_delta_growth() {
         const N: u32 = 16_384;
-        const M: u32 = 5_000;
+        const M: u32 = 4_000;
         let hash = |s: u32| entry(s - 1).0;
         let image = |t: &Index<u32>| -> &'static [u32] {
             let (_, pinned) = t.pin(|| ());
@@ -512,23 +529,46 @@ mod tests {
         assert_eq!(m.table().slots.len(), 8_192, "the delta holds the 5000 new entries alone");
         assert_eq!(m.count(), (N + M) as usize);
         for i in 0..N + M { assert!(found(&m, i), "{i}"); }
-        // the delta fits the base's table: the base's slots stay where they are
+        // the delta fits the base's table (<= 5/8): the base's slots stay where they are
         let merged = image(&m);
         assert_eq!(merged.len(), slots.len());
         assert!(slots.iter().zip(merged).all(|(a, b)| *a == 0 || a == b), "the base verbatim");
         assert_eq!(merged.iter().filter(|&&s| s != 0).count(), (N + M) as usize);
         let again = Index::restored_mapped(merged, (N + M) as usize).unwrap();
         for i in 0..N + M { assert!(found(&again, i), "{i}"); }
-        // past 3/4 of it: one larger table of every entry
-        for i in N + M..N + M + 4_000 { add_new(i); }
+        // past 5/8 of it (20_480): one larger table of every entry
+        for i in N + M..N + M + 1_000 { add_new(i); }
         let grown = image(&m);
         assert_eq!(grown.len(), 65_536);
-        assert_eq!(grown.iter().filter(|&&s| s != 0).count(), (N + M + 4_000) as usize);
-        let again = Index::restored_mapped(grown, (N + M + 4_000) as usize).unwrap();
-        for i in 0..N + M + 4_000 { assert!(found(&again, i), "{i}"); }
-        assert!(!found(&again, N + M + 4_000));
+        assert_eq!(grown.iter().filter(|&&s| s != 0).count(), (N + M + 1_000) as usize);
+        let again = Index::restored_mapped(grown, (N + M + 1_000) as usize).unwrap();
+        for i in 0..N + M + 1_000 { assert!(found(&again, i), "{i}"); }
+        assert!(!found(&again, N + M + 1_000));
+        // older images up to 3/4 load remain accepted
+        assert!(Index::<u32>::restored_mapped(slots, 24_576).is_some(), "legacy 3/4 load accepted");
         assert!(Index::<u32>::restored_mapped(&slots[..1000], 10).is_none(), "not a table");
         assert!(Index::<u32>::restored_mapped(slots, 30_000).is_none(), "more entries than it holds");
+    }
+
+    /// A lookup asks `hit` only about slots `maybe` lets through, in probe order, and a table is
+    /// never more than 5/8 full.
+    #[test]
+    fn find_reads_entries_of_candidates_alone_and_tables_stay_five_eighths_full() {
+        let t: Index<u32> = Index::new();
+        // one home for all: a single probe run
+        for s in 1..=640u32 {
+            let mut g = t.lock();
+            t.claim(&mut g, 7, s, || -> std::iter::Empty<(u32, u32)> { panic!("doubled at {s} of 1024") });
+        }
+        let mut asked = Vec::new();
+        let found = t.find(7, |s| s % 100 == 0, |s| { asked.push(s); s == 300 });
+        assert_eq!((found, asked), (Some(300), vec![100, 200, 300]));
+        assert_eq!(t.find(7, |_| false, |_| panic!("not a candidate")), None);
+        let mut g = t.lock();
+        t.claim(&mut g, 7, 641, || (1..=641).map(|s| (7, s)));
+        drop(g);
+        assert_eq!(t.table().slots.len(), 2048);
+        for s in 1..=641 { assert_eq!(t.find(7, |x| x == s, |_| true), Some(s)); }
     }
 
     /// Large replaced tables give their pages back as the index grows, while lookups run: every

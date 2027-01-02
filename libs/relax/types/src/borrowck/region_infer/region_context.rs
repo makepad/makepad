@@ -136,8 +136,8 @@ impl RegionInferenceContext {
                 assert!((*r as usize) < nvars && (lower as usize) < nvars, "OutlivedBy verify bound: bound region {r} lower {lower} of {nvars} region variables; generic_ty {generic_ty:?}");
                 self.eval_outlives(*r, lower)
             }
-            VerifyBound::AnyBound(bs) => bs.iter().any(|b| self.eval_verify_bound(tcx,prog,generic_ty,lower,b)),
-            VerifyBound::AllBounds(bs) => bs.iter().all(|b| self.eval_verify_bound(tcx,prog,generic_ty,lower,b)),
+            VerifyBound::AnyBound(bs) => bs.any(|b| self.eval_verify_bound(tcx,prog,generic_ty,lower,b)),
+            VerifyBound::AllBounds(bs) => bs.all(|b| self.eval_verify_bound(tcx,prog,generic_ty,lower,b)),
         }
     }
     fn normalize_to_scc_representatives(&self, tys: &crate::types::Types, ty: TyId) -> TyId {
@@ -408,7 +408,7 @@ impl MatchAgainstHigherRankedOutlives<'_> {
                 }
                 true
             }
-            (ConstKind::Value(a),ConstKind::Value(b)) => match (a.valtree.kind(),b.valtree.kind()) {
+            (ConstKind::Value(a),ConstKind::Value(b)) => match (a.valtree.kind(tys),b.valtree.kind(tys)) {
                 (ValTreeKind::Leaf(a),ValTreeKind::Leaf(b)) => a == b,
                 (ValTreeKind::Branch(a),ValTreeKind::Branch(b)) => {
                     if a.len() != b.len() { return false; }

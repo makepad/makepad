@@ -117,7 +117,7 @@ impl<'a> Rec<'a> {
             if let Ok(inst) = self.tcx.resolve_instance_raw(self.prog, self.env, callee, &args_v) {
                 if let crate::instance::InstanceKind::Item(r) = inst.def {
                     callee = r;
-                    call_args = inst.args.iter().filter_map(|g| match g { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect();
+                    call_args = inst.args_slice(&self.tcx.tys).iter().filter_map(|g| match g { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect();
                 }
             }
         }

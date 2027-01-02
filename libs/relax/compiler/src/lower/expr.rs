@@ -14,12 +14,12 @@ impl<'a> Lcx<'a> {
                 // value dropped before the write (it leaked: app_main!'s `app_value = ..` kept
                 // every design re-run's app tree)
                 if let ExprKind::Path(_) = &self.ast().expr(strip_paren(self.ast(), a)).kind() {
-                    if let Some(Res::Local(li)) = self.b.res.get(&strip_paren(self.ast(), a).0).copied().filter(|r| !matches!(r, Res::Local(li) if self.scratch.foreign[*li as usize] && !self.capture_flag.contains_key(li))) {
+                    if let Some(Res::Local(li)) = self.b.res.get(&strip_paren(self.ast(), a).0).copied().filter(|r| !matches!(r, Res::Local(li) if self.scratch.foreign[*li as usize] && !self.rare.as_ref().is_some_and(|r| r.capture_flag.contains_key(li)))) {
                         let lt = self.monomorphize(self.b.locals[li as usize].ty);
                         if self.scratch.foreign[li as usize] {
                             // a by-value capture in a state with drop flags: the old value drops
                             // if its flag says it is there, and the state owns the new one
-                            let (env, off) = self.capture_flag[&li];
+                            let (env, off) = self.rare().capture_flag[&li];
                             let pl = self.local_place(li);
                             if self.needs_drop_glue(lt) && self.dead_blk != Some(self.cur) {
                                 let f = self.f.vreg(Cls::I);
@@ -51,7 +51,7 @@ impl<'a> Lcx<'a> {
                             let f = self.flag_of(li);
                             self.emit(Inst::Iconst(f, 1));
                             // the new value is whole: no part of it is moved out
-                            if let Some(es) = self.field_moved.get(&li).cloned() {
+                            if let Some(es) = self.rare.as_ref().and_then(|r| r.field_moved.get(&li)).cloned() {
                                 for (_, mf) in es {
                                     self.emit(Inst::Iconst(mf, 0));
                                 }
@@ -78,7 +78,7 @@ impl<'a> Lcx<'a> {
                     let addr = self.place_addr(&pl, pt);
                     // a field that was (partly) moved out: drop only what it still owns
                     let moved = self.field_move_path(a).and_then(|(li, path)| {
-                        let es: Vec<(Vec<(u32, u32)>, VReg)> = self.field_moved.get(&li)?.iter().filter(|x| x.0.starts_with(&path)).cloned().collect();
+                        let es: Vec<(Vec<(u32, u32)>, VReg)> = self.rare.as_ref().and_then(|r| r.field_moved.get(&li))?.iter().filter(|x| x.0.starts_with(&path)).cloned().collect();
                         if es.is_empty() {
                             None
                         } else {
@@ -124,7 +124,7 @@ impl<'a> Lcx<'a> {
     /// makepad inspect's field watch: after a write to the place of assignee `a`, the watch hit
     /// when `a` is a watched field (`x.field`, through any autoderef of references and boxes).
     pub(super) fn watch_write(&mut self, a: ExprId, pl: &Place, pt: TyId) {
-        if self.watch_fields.is_empty() {
+        if self.rare.as_ref().is_none_or(|r| r.watch_fields.is_empty()) {
             return;
         }
         let ae = strip_paren(self.ast(), a);
@@ -142,7 +142,7 @@ impl<'a> Lcx<'a> {
             };
         }
         let TyKind::Adt(def, _, _) = self.kind(t) else { return };
-        let Some(w) = self.watch_fields.iter().find(|w| w.adt == def && w.field == fi).cloned() else { return };
+        let Some(w) = self.rare().watch_fields.iter().find(|w| w.adt == def && w.field == fi).cloned() else { return };
         // what the hit reads at the address: 1 f32, 2 f64, 3 bool, 4 signed, 5 unsigned, 0 bytes
         let size = self.layout(pt).size as u64;
         let (kind, size) = match self.kind(pt) {
@@ -160,7 +160,8 @@ impl<'a> Lcx<'a> {
         self.emit(Inst::Iconst(iv, w.idx as i64));
         self.emit(Inst::Iconst(kv, ((kind << 32) | size) as i64));
         self.emit(Inst::Iconst(pv, pos as i64));
-        self.emit(Inst::Call(Callee::Host(sym), vec![iv, addr, kv, pv], Vec::new()));
+        let call = self.f.ops.call(Callee::Host(sym), [iv, addr, kv, pv], []);
+        self.emit(call);
         let _ = WATCH_RESULTS.try_with(|r| r.borrow_mut().push((w.slot, pos)));
     }
 
@@ -347,8 +348,11 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 // rustc's `a = lhs0`: the part coerces to the assignee's type (`&Box<T>` to `&T`)
-                let at = self.body_ty(a);
-                let v = self.apply_coercion_at(a.0 | crate::typeck::ASSIGN_VALUE_KEY, t, v, at);
+                let key = a.0 | crate::typeck::ASSIGN_VALUE_KEY;
+                let v = match self.b.coerce(key) {
+                    Some(c) => self.apply_coercion_at(key, c, t, v, self.body_ty(a)),
+                    None => v,
+                };
                 self.assign_to(a, v);
             }
         }
@@ -448,20 +452,24 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn lower_expr_coerced(&mut self, e: ExprId, target: TyId) -> Val {
         let v = self.lower_expr(e);
-        self.apply_coercion(e, v, target)
+        if self.coro.is_none() || self.b.coerce(e.0).is_none() { return self.apply_coercion(e, v, target); }
+        let outer = self.enter_expr(e);
+        let v = self.apply_coercion(e, v, target);
+        self.leave_expr(outer, &v, target);
+        v
     }
 
     pub(super) fn apply_coercion(&mut self, e: ExprId, v: Val, target: TyId) -> Val {
-        let src = self.body_ty(e);
-        self.apply_coercion_at(e.0, src, v, target)
+        let Some(c) = self.b.coerce(e.0) else { return v };
+        self.apply_coercion_at(e.0, c, self.body_ty(e), v, target)
     }
 
     /// The coercion typeck recorded under `key` (an expression's id, or a synthetic key such as
     /// `ASSIGN_VALUE_KEY`'s) applied to `v` of type `from`.
-    pub(super) fn apply_coercion_at(&mut self, key: u32, from: TyId, v: Val, target: TyId) -> Val {
-        match self.b.coerce(key) {
-            None | Some(Coerce::MutToConst | Coerce::RefToRaw(_)) => v,
-            Some(Coerce::Never) => {
+    fn apply_coercion_at(&mut self, key: u32, c: Coerce, from: TyId, v: Val, target: TyId) -> Val {
+        match c {
+            Coerce::MutToConst | Coerce::RefToRaw(_) => v,
+            Coerce::Never => {
                 // a `!` value used as another type (`fn f(x: !) -> T { x }`): control never gets
                 // here; the rest is emitted into a dead block with a placeholder of T's shape
                 // (the target may be unknown here -- a block tail passes its own type -- so the
@@ -481,7 +489,7 @@ impl<'a> Lcx<'a> {
                 }
                 v
             }
-            Some(Coerce::Unsize) => {
+            Coerce::Unsize => {
                 // [T; N] -> [T] behind a pointer (&, *const/*mut) or a smart pointer (Box, Rc, ..):
                 // the thin pointer gets the length N
                 let src = from;
@@ -511,7 +519,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
             }
-            Some(Coerce::ToDyn(src, dy)) => {
+            Coerce::ToDyn(src, dy) => {
                 let src = self.monomorphize(src);
                 let dy = self.monomorphize(dy);
                 // thin pointer -> (data, vtable); a smart pointer's other fields stay (a Box's
@@ -539,7 +547,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
             }
-            Some(Coerce::Upcast(sd, dd)) => {
+            Coerce::Upcast(sd, dd) => {
                 let sd = self.monomorphize(sd);
                 let dd = self.monomorphize(dd);
                 // The same principal trait (`dyn Any + 'static` to `dyn Any`, an auto trait
@@ -572,7 +580,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
             }
-            Some(Coerce::DerefRef(n)) => {
+            Coerce::DerefRef(n) => {
                 let st = from;
                 let (inner, m) = match self.kind(st) {
                     TyKind::Ref(m, i, _) => (i, m),
@@ -609,7 +617,7 @@ impl<'a> Lcx<'a> {
                     Val::L(SmallVRegs::single(a))
                 }
             }
-            Some(Coerce::ReifyFn) => {
+            Coerce::ReifyFn => {
                 let t = from;
                 if let TyKind::FnDef(d, args, _) = self.kind(t) {
                     // `<T as Trait>::method` as a value: the impl's method (or the default body)
@@ -618,8 +626,8 @@ impl<'a> Lcx<'a> {
                 }
                 v
             }
-            Some(Coerce::UnsafeFn) => v,
-            Some(Coerce::ClosureFn) => {
+            Coerce::UnsafeFn => v,
+            Coerce::ClosureFn => {
                 // rustc_codegen_ssa/src/mir/rvalue.rs:536-550.
                 let instance = Instance::resolve_closure(&self.u.tcx, &self.u.prog, from, relax_types::upvar::ClosureKind::FnOnce);
                 let id = self.u.instance_fn_id_for(instance, from);
@@ -682,7 +690,9 @@ impl<'a> Lcx<'a> {
         let save_pos = self.pos;
         self.pos = ex.lo;
         let t = self.body_ty(e);
+        let outer = self.enter_expr(e);
         let v = self.lower_expr_inner(e, t);
+        self.leave_expr(outer, &v, t);
         self.pos = save_pos;
         v
     }
@@ -694,35 +704,27 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_expr_inner(&mut self, e: ExprId, t: TyId) -> Val {
         let ast = self.ast();
         let ex = ast.expr(e);
-        // Two-word integer operations need both halves of every operand, an operand that is a
-        // reference to one too (`&a + &b` on i128: built in, with both operands loaded). An
-        // overloaded operator is the trait call whatever its operands' width (`w += 5u128` on a
-        // Wrapping<u128>, `x * 3i128` with `impl Mul<i128> for X`).
-        let wide = !self.b.binops.contains_key(&e.0) && match &ex.kind() {
-            ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => self.is_wide(self.prim_peeled(self.body_ty(*a))) || self.is_wide(self.prim_peeled(self.body_ty(*b))),
-            ExprKind::Unary(UnOp::Neg | UnOp::Not, x) | ExprKind::Cast(x, _) => self.is_wide(self.body_ty(*x)) || self.is_wide(t),
+        let kind = ex.kind();
+        // Overloaded operators go through their trait method even with a wide operand.
+        let wide = match &kind {
+            ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => !self.b.binops.contains_key(&e.0)
+                && (self.is_wide(self.prim_peeled(self.body_ty(*a))) || self.is_wide(self.prim_peeled(self.body_ty(*b)))),
+            ExprKind::Unary(UnOp::Neg | UnOp::Not, x) | ExprKind::Cast(x, _) => !self.b.binops.contains_key(&e.0)
+                && (self.is_wide(self.body_ty(*x)) || self.is_wide(t)),
             _ => false,
         };
-        // An operator the checker resolved to its trait's method is the built-in operation only
-        // between integers, which may be behind references (`T + T`, `&T + &T` at u128). With a
-        // struct for an operand (`W(a) + b`, `u128 == W(a)`, `-small` giving an i128) it is the
-        // call below, not the two-word arithmetic, which read the struct's words as an integer's
-        // halves.
-        let wide = wide
-            && !(self.b.binops.contains_key(&e.0)
-                && match &ex.kind() {
-                    ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => {
-                        !(self.is_prim_int(self.prim_peeled(self.body_ty(*a))) && self.is_prim_int(self.prim_peeled(self.body_ty(*b))))
-                    }
-                    ExprKind::Unary(_, x) => !self.is_prim_int(self.prim_peeled(self.body_ty(*x))),
-                    _ => false,
-                });
         if wide {
             return self.lower_wide(e, t);
         }
-        match &ex.kind() {
+        match &kind {
             ExprKind::Lit(k) => self.lower_lit(e, *k, t),
-            ExprKind::Paren(x) => self.lower_expr(*x),
+            // the parentheses are part of the expression's span (rustc_ast_lowering
+            // mirror `ExprKind::Paren`): a panic in `(a / b)` is at the `(`
+            ExprKind::Paren(x) => {
+                let x = strip_paren(ast, *x);
+                let t = self.body_ty(x);
+                self.lower_expr_inner(x, t)
+            }
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
                 Some(Res::Local(li)) => {
                     let pl = self.local_place(li);
@@ -747,7 +749,7 @@ impl<'a> Lcx<'a> {
                 let m = self.mono_method(self.b.binops[&e.0]);
                 let xt = self.body_ty(*x);
                 let v = self.lower_expr(*x);
-                let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), m.def, &m.args);
+                let instance = self.resolve_instance(m.def, &m.args);
 
                 self.emit_instance(instance, vec![(v, xt)], t)
             }
@@ -770,22 +772,29 @@ impl<'a> Lcx<'a> {
                         if let Some(free) = self.u.core_path(&["boxed", "box_free_after_move"]) {
                             let id = self.u.fn_id(FnKey::Inst(free, self.box_args(xt)));
                             self.nounwind += 1;
-                            self.emit(Inst::Call(Callee::Fn(id), b, Vec::new()));
+                            let call = self.f.ops.call(Callee::Fn(id), b, []);
+                            self.emit(call);
                             self.nounwind -= 1;
                         }
                         v
                     }
                     UnOp::Deref if self.b.ov_deref(e.0, 0).is_some() || self.box_inner(xt).is_some() => {
-                        let (pl, pt) = self.lower_place(e);
-                        let v = self.read_place(&pl, pt);
-                        // moving out of `*b` (a Box local): the box is freed without dropping
-                        // its contents again (rustc drop elaboration of the moved path)
-                        if self.needs_drop_glue(pt) {
+                        if self.needs_drop_glue(t) {
                             if self.scrut_read != Some(e) {
                                 if let Some(msg) = self.illegal_move(e) {
                                     self.err(self.pos, msg);
                                 }
                             }
+                            // out of a Box inside a temporary (`*pair().0`)
+                            if let Some(v) = self.move_out_of_temp(e) {
+                                return v;
+                            }
+                        }
+                        let (pl, pt) = self.lower_place(e);
+                        let v = self.read_place(&pl, pt);
+                        // moving out of `*b` (a Box local): the box is freed without dropping
+                        // its contents again (rustc drop elaboration of the moved path)
+                        if self.needs_drop_glue(pt) {
                             if let Some((li, path)) = self.field_move_path(e) {
                                 self.moved_field(li, &path);
                             }
@@ -857,7 +866,7 @@ impl<'a> Lcx<'a> {
                     // the right operand coerced to the impl's Rhs (`s + &string`)
                     let bt = m.args.get(1).copied().unwrap_or(bt);
                     let bv = self.lower_expr_coerced(*b, bt);
-                    let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), m.def, &m.args);
+                    let instance = self.resolve_instance(m.def, &m.args);
 
                     return self.emit_instance(instance, vec![(av, at), (bv, bt)], t);
                 }
@@ -900,7 +909,7 @@ impl<'a> Lcx<'a> {
                 let bt = self.body_ty(*b);
                 let bt = m.args.get(1).copied().unwrap_or(bt);
                 let bv = self.lower_expr_coerced(*b, bt);
-                let instance = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), m.def, &m.args);
+                let instance = self.resolve_instance(m.def, &m.args);
 
                 let rt = self.u.tcx.tys.intern(TyKind::Ref(true, pt, crate::types::RegionId::ERASED));
                 self.emit_instance(instance, vec![(Val::L(selfv), rt), (bv, bt)], t);
@@ -945,9 +954,9 @@ impl<'a> Lcx<'a> {
                     let brk = self.f.block();
                     let res = self.result_place(t);
                     let l = label.map(|x| self.lifetime_sym(x));
-                    self.loops.push(LoopCx { label: l, brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
+                    self.push_loop(LoopCx { label: l, brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scratch.scope_marks.len(), temps_depth: self.scratch.stmt_temps.len() });
                     let v = self.lower_block(*b);
-                    self.loops.pop();
+                    self.scratch.loops.pop();
                     if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                         self.write_place(&res, t, v);
                     }
@@ -1013,22 +1022,22 @@ impl<'a> Lcx<'a> {
                 let exit = self.f.block();
                 self.goto(head);
                 self.switch(head);
-                let outer = self.scope_marks.len();
+                let outer = self.scratch.scope_marks.len();
                 self.push_scope();
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 let l = label.map(|x| self.lifetime_sym(x));
-                self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: outer, temps_depth: mark });
+                self.push_loop(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: outer, temps_depth: mark });
                 self.lower_cond(*c, body, fail);
-                let ts = self.stmt_temps.split_off(mark);
-                if !self.scope_marks.is_empty() {
-                    let d = self.scope_marks.len() - 1;
+                let ts = self.scratch.stmt_temps.split_off(mark);
+                if !self.scratch.scope_marks.is_empty() {
+                    let d = self.scratch.scope_marks.len() - 1;
                     for x in ts {
                         self.push_scope_temp(d, x);
                     }
                 }
                 self.switch(body);
                 self.lower_block_tscope(*b);
-                self.loops.pop();
+                self.scratch.loops.pop();
                 self.drop_scopes_from(outer);
                 self.back_edge(head);
                 self.switch(fail);
@@ -1046,9 +1055,9 @@ impl<'a> Lcx<'a> {
                 self.switch(head);
 
                 let l = label.map(|x| self.lifetime_sym(x));
-                self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
+                self.push_loop(LoopCx { label: l, brk: exit, cont: head, result: Some((res.clone(), t)), scope_depth: self.scratch.scope_marks.len(), temps_depth: self.scratch.stmt_temps.len() });
                 self.lower_block_tscope(*b);
-                self.loops.pop();
+                self.scratch.loops.pop();
                 self.back_edge(head);
                 self.switch(exit);
                 if self.is_never(t) {
@@ -1069,14 +1078,14 @@ impl<'a> Lcx<'a> {
                 if let Some(i) = idx {
                     if let Some(v) = &x.get() {
                         let val = self.lower_expr(*v);
-                        if let Some((pl, pt)) = self.loops[i].result.clone() {
+                        if let Some((pl, pt)) = self.scratch.loops[i].result.clone() {
                             self.write_place(&pl, pt, val);
                         }
                     }
-                    let depth = self.loops[i].scope_depth;
-                    let td = self.loops[i].temps_depth;
+                    let depth = self.scratch.loops[i].scope_depth;
+                    let td = self.scratch.loops[i].temps_depth;
                     self.exit_scopes(depth, td);
-                    let brk = self.loops[i].brk;
+                    let brk = self.scratch.loops[i].brk;
                     self.goto(brk);
                 }
                 self.dead();
@@ -1085,10 +1094,10 @@ impl<'a> Lcx<'a> {
             ExprKind::Continue(label) => {
                 let l = label.map(|y| self.lifetime_sym(y));
                 if let Some(i) = self.loop_index(l) {
-                    let depth = self.loops[i].scope_depth;
-                    let td = self.loops[i].temps_depth;
+                    let depth = self.scratch.loops[i].scope_depth;
+                    let td = self.scratch.loops[i].temps_depth;
                     self.exit_scopes(depth, td);
-                    let c = self.loops[i].cont;
+                    let c = self.scratch.loops[i].cont;
                     self.back_edge(c);
                 }
                 self.dead();
@@ -1140,10 +1149,10 @@ impl<'a> Lcx<'a> {
                     // a stored element drops if a later one exits early
                     if self.needs_drop_glue(et) && ast.list(*v)[i + 1..].iter().any(|y| self.may_exit_or_unwind(*y)) {
                         let ea = self.addr_add(a, (i as u32 * stride) as i32);
-                        let f = self.f.vreg(Cls::I);
-                        self.entry_inits.push(Inst::Iconst(f, 0));
+                        let f = self.new_drop_flag(|| FlagOf::Guard(ea, et));
                         self.emit(Inst::Iconst(f, 1));
-                        self.stmt_temps.push((ea, et, Some(f)));
+                        self.scratch.stmt_temps.push((ea, et, Some(f)));
+                        self.scratch.guard_flags.push(f.0);
                         guards.push(f);
                     }
                 }
@@ -1199,7 +1208,8 @@ impl<'a> Lcx<'a> {
                     } else {
                         let len = self.iconst((n * stride as u64) as i64);
                         let rt = self.u.rs.memset;
-                        self.emit(Inst::Call(Callee::Host(rt), vec![a, byte, len], Vec::new()));
+                        let call = self.f.ops.call(Callee::Host(rt), [a, byte, len], []);
+                        self.emit(call);
                     }
                 } else {
                     // loop: i in 0..n
@@ -1234,10 +1244,7 @@ impl<'a> Lcx<'a> {
                         return self.lower_slice_range(e, *a, *i, t);
                     }
                 }
-                // moving a field out of a temporary (`make().a`, `(*tmp_box).a`): the temporary
-                // is owned by the statement; the rest of it drops at the statement's end
-                // (rustc: a move path for the field, the temporary's drop elaborated around it;
-                // `three().1.0` is one temporary, `three()`, and one move path in it)
+                // moving a field out of a temporary (`make().a`, `make_box().a`)
                 if self.needs_drop_glue(t) {
                     // out of a borrowed place, an index or a Drop type: refused (E0507/8/9)
                     // (a `let` initializer matched against a pattern is checked at the `let`)
@@ -1246,15 +1253,11 @@ impl<'a> Lcx<'a> {
                             self.err(self.pos, msg);
                         }
                     }
-                    if let Some((root, path)) = self.rvalue_proj(e) {
-                        let (a, rt, f, fp, ft) = self.lower_rvalue_proj(root, &path);
-                        let v = self.read_place(&fp, ft);
-                        self.moved_temp_part(f, &path);
-                        self.stmt_temps.push((a, rt, Some(f)));
+                    if let Some(v) = self.move_out_of_temp(e) {
                         return v;
                     }
                 }
-                let mark = self.stmt_temps.len();
+                let mark = self.scratch.stmt_temps.len();
                 let (pl, pt) = self.lower_place(e);
                 let v = self.read_place(&pl, pt);
                 // moving a field out of a local: only the rest of the local is dropped
@@ -1262,7 +1265,7 @@ impl<'a> Lcx<'a> {
                     match self.field_move_path(e) {
                         Some((li, path)) => self.moved_field(li, &path),
                         // out of a temporary (`make().field`): it is not dropped again
-                        None => self.stmt_temps.truncate(mark),
+                        None => self.scratch.stmt_temps.truncate(mark),
                     }
                 }
                 v
@@ -1413,18 +1416,18 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn loop_index(&self, label: Option<(u32, u32)>) -> Option<usize> {
-        let mut i = self.loops.len();
+        let mut i = self.scratch.loops.len();
         while i > 0 {
             i -= 1;
             match label {
                 None => {
                     // unlabeled break/continue skip labeled blocks (they have cont == brk)
-                    if self.loops[i].cont != self.loops[i].brk || self.loops[i].label.is_none() {
+                    if self.scratch.loops[i].cont != self.scratch.loops[i].brk || self.scratch.loops[i].label.is_none() {
                         return Some(i);
                     }
                 }
                 Some(l) => {
-                    if let Some(d) = self.loops[i].label {
+                    if let Some(d) = self.scratch.loops[i].label {
                         if d.0 == l.0 && self.u.prog.files[self.b.file as usize].hyg_visible(d.1, l.1) {
                             return Some(i);
                         }
@@ -1452,7 +1455,7 @@ impl<'a> Lcx<'a> {
         let (l, partial) = if storage {
             self.u.closure_storage_layout_served(t)
         } else {
-            (self.layout(t).clone(), self.partial_tys.get(&t).cloned().unwrap_or_default())
+            (self.layout(t).clone(), self.rare.as_ref().and_then(|r| r.partial_tys.get(&t)).cloned().unwrap_or_default())
         };
         match l.leaves {
             Some(_) => {
@@ -1467,11 +1470,12 @@ impl<'a> Lcx<'a> {
                 let a = if storage {
                     let slot = self.f.slot(l.size, l.align);
                     if !partial.is_empty() {
-                        self.partial_slots.insert(slot, partial);
+                        self.rare_mut().partial_slots.insert(slot, partial);
                     }
                     let address = self.f.vreg(Cls::I);
                     self.emit(Inst::SlotAddr(address, slot));
                     self.track_storage(slot, address, t);
+                    if let Some(c) = self.coro.as_mut() { c.origin.slot_ty(slot, t); }
                     address
                 } else {
                     self.new_slot_for(t)
@@ -1553,16 +1557,10 @@ impl<'a> Lcx<'a> {
             if let Some(fi) = self.field_index(t, vi, name) {
                 let (fp, ft) = self.project(&place, t, vi, fi);
                 let v = self.lower_expr_coerced(fe.expr, ft);
+                // the operand, not the field written, drops if a later one exits early: a packed
+                // struct's field may be misaligned
+                let v = self.guard_operand(&exprs[k + 1..], v, ft, &mut guards);
                 self.write_place(&fp, ft, v);
-                // a written field drops if a later field's expression exits early
-                if self.needs_drop_glue(ft) && exprs[k + 1..].iter().any(|y| self.may_exit_or_unwind(*y)) {
-                    let fa = self.place_addr(&fp, ft);
-                    let f = self.f.vreg(Cls::I);
-                    self.entry_inits.push(Inst::Iconst(f, 0));
-                    self.emit(Inst::Iconst(f, 1));
-                    self.stmt_temps.push((fa, ft, Some(f)));
-                    guards.push(f);
-                }
             }
         }
         // `S { a: 1, .. }`: the omitted fields from their declared defaults (typeck struct_defaults)
@@ -1584,7 +1582,10 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_struct_update(&mut self, _e: ExprId, fields: &[FieldExpr], bx: ExprId, t: TyId, vi: u32, a: VReg) -> Val {
         let place = Place::Mem(a, 0);
         let mut given: Vec<(u32, Val, TyId)> = Vec::new();
-        for fe in fields {
+        // a value given drops if a later one, or the base, exits early
+        let mut guards = Vec::new();
+        let exprs: Vec<ExprId> = fields.iter().map(|f| f.expr).chain([bx]).collect();
+        for (k, fe) in fields.iter().enumerate() {
             let txt = self.ident_text(fe.name);
             let name = if txt.as_bytes()[0].is_ascii_digit() {
                 txt.parse::<u32>().unwrap_or(0) | 0x8000_0000
@@ -1594,6 +1595,7 @@ impl<'a> Lcx<'a> {
             if let Some(fi) = self.field_index(t, vi, name) {
                 let (_, ft) = self.project(&place, t, vi, fi);
                 let v = self.lower_expr_coerced(fe.expr, ft);
+                let v = self.guard_operand(&exprs[k + 1..], v, ft, &mut guards);
                 given.push((fi, v, ft));
             }
         }
@@ -1602,16 +1604,16 @@ impl<'a> Lcx<'a> {
             _ => 0,
         };
         let root = self.field_move_path(bx);
-        let mark = self.stmt_temps.len();
-        // a field of a value expression (`..make().leaf`): the place lies in one temporary that
-        // owns the whole value (rustc expr_as_place: as_temp of the base). The update moves its
+        // a value expression or a part of one (`..make()`, `..make().leaf`, `..*pair().0`): the place lies in one
+        // temporary that owns the whole value (rustc expr_as_place: as_temp of the base). The update moves its
         // fields out of that temporary, which drops the rest (the given fields' old values, the
         // siblings) at its scope's end, as a field read out of it does (rvalue_proj).
         let mut temp = None;
-        let (bp, bt) = match self.rvalue_proj(bx) {
+        let owned = self.rvalue_proj(bx).or_else(|| (!self.is_place_expr(bx)).then(|| (bx, Vec::new())));
+        let (bp, bt) = match owned {
             Some((r, path)) if root.is_none() && self.needs_drop_glue(self.body_ty(r)) => {
                 let (ta, rt, f, pl, pt) = self.lower_rvalue_proj(r, &path);
-                self.stmt_temps.push((ta, rt, Some(f)));
+                self.scratch.stmt_temps.push((ta, rt, Some(f)));
                 temp = Some((f, path));
                 (pl, pt)
             }
@@ -1637,30 +1639,11 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        if root.is_none() && temp.is_none() && !self.base_is_borrowed_place(bx) {
-            // a temporary base: its fields that were not taken are dropped with it
-            // (the base temporary itself is not dropped as a whole: its taken fields moved)
-            let ba = self.place_addr(&bp, bt);
-            let mut k = mark;
-            while k < self.stmt_temps.len() {
-                if self.stmt_temps[k].0 == ba {
-                    self.stmt_temps.remove(k);
-                } else {
-                    k += 1;
-                }
-            }
-            for (fi, _, ft) in &given {
-                if self.needs_drop_glue(*ft) {
-                    let (src, _) = self.project(&bp, bt, vi, *fi);
-                    let fa = self.place_addr(&src, *ft);
-                    self.drop_at(fa, *ft);
-                }
-            }
-        }
         for (fi, v, ft) in given {
             let (dst, _) = self.project(&place, t, vi, fi);
             self.write_place(&dst, ft, v);
         }
+        self.unguard(&guards);
         self.load_val(a, 0, t)
     }
 }
@@ -1714,8 +1697,7 @@ fn repeat_byte_up_to_64_avoids_memset_call() {
             let rir = unsafe { crate::jit::source_rir(&mut *unit, id) }.unwrap_or_else(|e| panic!("{name} failed to lower: {e}"));
             (rir, unit.entry(id))
         });
-        let calls_memset = rir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
-            Inst::Call(Callee::Host(sym), ..) if *sym == unit.rs.memset
+        let calls_memset = rir.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(rir.ops.as_call(i), Some(CallRef { callee: Callee::Host(sym), .. }) if sym == unit.rs.memset
         ));
         assert_eq!(calls_memset, size > 64, "{name} ({size} bytes) host memset");
 

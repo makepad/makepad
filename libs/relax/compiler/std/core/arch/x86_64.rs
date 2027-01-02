@@ -64,20 +64,66 @@ pub unsafe fn _rdtsc() -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
-// Report unavailable RDRAND so callers use their entropy fallback. RDRAND
-// also clears its destination on failure.
+// The hardware random numbers (Intel SDM vol. 2, RDRAND and RDSEED). The carry flag says whether
+// there was one and is returned as 1 or 0; without one the instruction gives 0. Neither retries.
 #[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "rdrand"))]
-pub fn _rdrand32_step(val: &mut u32) -> i32 {
-    *val = 0;
-    0
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdrand")]
+pub fn _rdrand16_step(val: &mut u16) -> i32 {
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdrand {word:x}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
 }
 
 #[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "rdrand"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdrand")]
+pub fn _rdrand32_step(val: &mut u32) -> i32 {
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdrand {word:e}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
+}
+
+#[inline]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdrand")]
 pub fn _rdrand64_step(val: &mut u64) -> i32 {
-    *val = 0;
-    0
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdrand {word}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
+}
+
+#[inline]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdseed")]
+pub fn _rdseed16_step(val: &mut u16) -> i32 {
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdseed {word:x}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
+}
+
+#[inline]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdseed")]
+pub fn _rdseed32_step(val: &mut u32) -> i32 {
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdseed {word:e}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
+}
+
+#[inline]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "rdseed")]
+pub fn _rdseed64_step(val: &mut u64) -> i32 {
+    let ok: u8;
+    // SAFETY: the target feature provides the instruction, which writes a register and the flags.
+    unsafe { crate::arch::asm!("rdseed {word}", "setc {ok}", word = out(reg) *val, ok = out(reg_byte) ok, options(nomem, nostack)) };
+    ok as i32
 }
 
 // The ADX carry chain (stdarch x86/adx.rs and x86_64/adx.rs, Intel's pseudocode: a carry-in is
@@ -2186,15 +2232,35 @@ pub unsafe fn _mm_maskmoveu_si128(a: __m128i, mask: __m128i, mem_addr: *mut i8) 
     }
 }
 
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub fn _mm_add_ss(a: __m128, b: __m128) -> __m128 {
-    __m128([a.0[0] + b.0[0], a.0[1], a.0[2], a.0[3]])
+// Scalar arithmetic lowers to *ss. Updating just lane zero leaves the other
+// three lanes untouched, including signaling NaNs that must not be evaluated.
+macro_rules! x86_scalar_ss {
+    ($($name:ident $op:tt);* $(;)?) => {$(
+        #[inline(always)]
+        #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
+        pub const fn $name(a: __m128, b: __m128) -> __m128 {
+            let x = a.0[0];
+            let y = b.0[0];
+            let low = x $op y;
+            // The operator alone does not fix a NaN's bits: `x - 0.0` folds to an unquieted x,
+            // an add or multiply may swap its operands, and constants fold by the host's rules.
+            let low = if !low.is_nan() { low } else { sse_result_f32(x, y, low) };
+            with_low_ps(a, low)
+        }
+    )*};
+}
+
+x86_scalar_ss! {
+    _mm_add_ss +;
+    _mm_sub_ss -;
+    _mm_mul_ss *;
+    _mm_div_ss /;
 }
 
 #[inline(always)]
-const fn with_low_ps(a: __m128, low: f32) -> __m128 {
-    __m128([low, a.0[1], a.0[2], a.0[3]])
+const fn with_low_ps(mut a: __m128, low: f32) -> __m128 {
+    a.0[0] = low;
+    a
 }
 
 /// Keep the operand payload on a NaN result, or use Intel's indefinite NaN for invalid arithmetic.
@@ -2408,7 +2474,7 @@ pub fn _mm_cmpunord_ss(a: __m128, b: __m128) -> __m128 {
     compare_low_ps(a, b, 3)
 }
 
-#[inline]
+#[inline(always)]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub fn _mm_cvtss_f32(a: __m128) -> f32 {
     a.0[0]
@@ -2418,13 +2484,6 @@ pub fn _mm_cvtss_f32(a: __m128) -> f32 {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "avx"))]
 pub const fn _mm256_cvtss_f32(a: __m256) -> f32 {
     a.0[0]
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub const fn _mm_div_ss(a: __m128, b: __m128) -> __m128 {
-    let (x, y) = (a.0[0], b.0[0]);
-    with_low_ps(a, sse_result_f32(x, y, x / y))
 }
 
 #[inline]
@@ -2520,13 +2579,6 @@ pub fn _mm_movemask_ps(a: __m128) -> i32 {
     unsafe {
         vx::vx_mask(a, 32)
     }
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub const fn _mm_mul_ss(a: __m128, b: __m128) -> __m128 {
-    let (x, y) = (a.0[0], b.0[0]);
-    with_low_ps(a, sse_result_f32(x, y, x * y))
 }
 
 // RCP treats denormal inputs as zero and flushes tiny results to signed zero.
@@ -2665,7 +2717,7 @@ pub fn _mm_sha256rnds2_epu32(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 #[rustc_legacy_const_generics(2)]
 pub fn _mm_shuffle_ps<const MASK: i32>(a: __m128, b: __m128) -> __m128 {
@@ -2717,13 +2769,6 @@ pub const unsafe fn _mm_storer_ps(p: *mut f32, a: __m128) {
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
 pub unsafe fn _mm_stream_ps(mem_addr: *mut f32, a: __m128) {
     _mm_storeu_ps(mem_addr, a);
-}
-
-#[inline]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse"))]
-pub const fn _mm_sub_ss(a: __m128, b: __m128) -> __m128 {
-    let (x, y) = (a.0[0], b.0[0]);
-    with_low_ps(a, sse_result_f32(x, y, x - y))
 }
 
 // ---------------------------------------------------------------- SSE2 double precision (_pd / _sd)
@@ -7055,7 +7100,7 @@ x86_vx_bin! { "sha":
 
 macro_rules! x86_vx_bin_rev {
     ($($feat:literal: $name:ident $v:ident => $op:literal $bits:literal);* $(;)?) => {$(
-        #[inline]
+        #[inline(always)]
         #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = $feat))]
         pub fn $name(a: $v, b: $v) -> $v {
             unsafe { vx::vx_binary(b, a, $op, $bits) }

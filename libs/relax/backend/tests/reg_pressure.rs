@@ -18,14 +18,13 @@ fn options(target: &str) -> Options {
 
 fn param(f: &mut Func) -> VReg {
     let v = f.vreg(Cls::I);
-    f.params.push(v);
+    f.params.push(v.into());
     v
 }
 
 fn push(f: &mut Func, b: u32, inst: Inst) {
-    let b = &mut f.blocks[b as usize];
-    b.insts.push(inst);
-    b.pos.push(0);
+    let mut b = f.blocks.at_mut(b as usize);
+    b.push(inst, 0);
 }
 
 fn load_words(f: &mut Func, b: u32, ptr: VReg, n: usize) -> Vec<VReg> {
@@ -83,11 +82,12 @@ mod arm {
         f.blocks[entry as usize].term = Term::Branch(take_call, cold, join);
         let fp = f.vreg(Cls::I);
         push(&mut f, cold, Inst::Iconst(fp, overwrite_callers as *const () as usize as i64));
-        push(&mut f, cold, Inst::Call(Callee::Indirect(fp), vec![], vec![]));
+        let call = f.ops.call(Callee::Indirect(fp), [], []);
+        push(&mut f, cold, call);
         f.blocks[cold as usize].term = Term::Jump(join);
         let out = sum(&mut f, join, &words);
-        f.rets.push(Cls::I);
-        f.blocks[join as usize].term = Term::Ret(vec![out]);
+        f.push_ret(Cls::I);
+        f.blocks[join as usize].term = Term::Ret1(out);
 
         let freq = Some(&[1., 0.01, 1.][..]);
         let mut spills = Vec::new();
@@ -120,15 +120,16 @@ mod arm {
         let (dst, src, n, fp) = (param(&mut f), param(&mut f), param(&mut f), param(&mut f));
         let (before, old, found) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         let b = f.block();
-        push(&mut f, b, Inst::Call(Callee::Indirect(fp), vec![], vec![]));
+        let call = f.ops.call(Callee::Indirect(fp), [], []);
+        push(&mut f, b, call);
         push(&mut f, b, Inst::AtomicLoad(WORD, AtomOrd::Acquire, before, dst));
         push(&mut f, b, Inst::AtomicStore(WORD, AtomOrd::Release, dst, n));
         push(&mut f, b, Inst::AtomicRmw(RmwOp::Add, WORD, AtomOrd::AcqRel, old, dst, n));
         push(&mut f, b, Inst::AtomicCas(WORD, AtomOrd::SeqCst, AtomOrd::Acquire, found, dst, old, n));
         push(&mut f, b, Inst::Copy(dst, src, 512));
         let out = sum(&mut f, b, &[before, old, found]);
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![out]);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret1(out);
 
         f
     }
@@ -146,7 +147,7 @@ mod arm {
             o.cpu.arm_lse = requested;
             assert_eq!(arm64::target_lse_atomics(&o), lse);
             let clobbers = arm64::reg_config_for_func(&o, &f).clobbers.unwrap();
-            for inst in &f.blocks[0].insts {
+            for inst in f.blocks.insts(0) {
                 if matches!(inst, Inst::AtomicRmw(..) | Inst::AtomicCas(..)) {
                     assert_eq!(clobbers(&o, &f, inst) & (1 << 8) != 0, !lse, "{inst:?}");
                 }
@@ -176,7 +177,7 @@ mod arm {
         cfg.int_callee.clear();
         let al = checked_alloc(&o, &f, &cfg, None);
         let clobbers = cfg.clobbers.unwrap();
-        for (k, inst) in f.blocks[0].insts.iter().enumerate().skip(1).take(5) {
+        for (k, inst) in f.blocks.insts(0).iter().enumerate().skip(1).take(5) {
             let scratch = matches!(inst, Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Copy(..));
             assert_eq!(clobbers(&o, &f, inst) & (1 << 8) != 0, scratch, "{inst:?}");
             if scratch {
@@ -199,11 +200,13 @@ mod arm {
             let mut f = Func::new("forward_aggregate".into(), 0);
             let (out, fp, seed) = (param(&mut f), param(&mut f), param(&mut f));
             let ret = Some(aggregate(words));
-            f.cabi = Some(Box::new(signature(CConv::Aapcs64, vec![CArg::Scalar(WORD); 2], ret.clone())));
+            f.aux_mut().cabi = Some(Box::new(signature(CConv::Aapcs64, vec![CArg::Scalar(WORD); 2], ret.clone())));
             let callee = signature(CConv::Aapcs64, vec![CArg::Scalar(WORD)], ret);
             let b = f.block();
-            push(&mut f, b, Inst::Call(Callee::CIndirect(fp, Box::new(callee)), vec![out, seed], vec![]));
-            f.blocks[0].term = Term::Ret(vec![]);
+            let sig = f.ops.new_csig(callee);
+            let call = f.ops.call(Callee::CIndirect(fp, sig), [out, seed], []);
+            push(&mut f, b, call);
+            f.blocks[0].term = Term::Ret0;
             let cfg = arm64::reg_config_for_func(&o, &f);
             assert!(cfg.int_caller.contains(&8));
             for r in [0, 1] { assert_eq!(cfg.int_caller.contains(&r), words == 3); }
@@ -249,10 +252,11 @@ mod x86 {
         o.cpu.bmi2 = true;
         let mut f = Func::new("kernel_gpr_pressure".into(), 0);
         let (src, count, fp) = (param(&mut f), param(&mut f), param(&mut f));
-        f.cabi = Some(Box::new(signature(CConv::SysV64, vec![CArg::Scalar(WORD); 3], None)));
+        f.aux_mut().cabi = Some(Box::new(signature(CConv::SysV64, vec![CArg::Scalar(WORD); 3], None)));
         let b = f.block();
         let words = load_words(&mut f, b, src, 12);
-        push(&mut f, b, Inst::Call(Callee::Indirect(fp), vec![], vec![]));
+        let call = f.ops.call(Callee::Indirect(fp), [], []);
+        push(&mut f, b, call);
         let left = bin(&mut f, b, IOp::Shl, words[0], count);
         let right = bin(&mut f, b, IOp::Shr, words[1], count);
         let rot = bin(&mut f, b, IOp::Rotl, words[2], count);
@@ -260,8 +264,8 @@ mod x86 {
         let div = bin(&mut f, b, IOp::Div, left, count);
         let rem = bin(&mut f, b, IOp::Rem, right, count);
         let out = sum(&mut f, b, &[rest, div, rem, rot]);
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![out]);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret1(out);
         let cfg = x64::reg_config_for_func(&o, &f);
         let al = checked_alloc(&o, &f, &cfg, None);
         assert!(al.loc.contains(&Loc::Reg(RAX)), "C body left rax idle");
@@ -269,7 +273,7 @@ mod x86 {
         let mut off = o.clone();
         off.opt.extend(["-rax".into(), "-x64clobber".into()]);
         assert!(!x64::reg_config_for_func(&off, &f).int_caller.contains(&RAX));
-        for i in &f.blocks[0].insts {
+        for i in f.blocks.insts(0) {
             let gprs = cl(&o, &f, i) & u64::from(u32::MAX);
             match i {
                 Inst::IBin(IOp::Shl | IOp::Shr | IOp::Rotl, ..) => {
@@ -305,8 +309,8 @@ mod x86 {
             let (x, count) = (param(&mut leaf), param(&mut leaf));
             let b = leaf.block();
             let y = bin(&mut leaf, b, op, x, count);
-            leaf.rets.push(Cls::I);
-            leaf.blocks[0].term = Term::Ret(vec![y]);
+            leaf.push_ret(Cls::I);
+            leaf.blocks[0].term = Term::Ret1(y);
             let c = x64::compile(&o, &leaf, &env).unwrap();
             let text = &c.code[..c.text_len as usize];
             super::kernel_verify::scan_x86_64_text_no_simd(text, 0).unwrap();
@@ -320,10 +324,11 @@ mod x86 {
         let count = f.vreg(Cls::I);
         let b = f.block();
         push(&mut f, b, Inst::Iconst(count, 11));
-        push(&mut f, b, Inst::Call(Callee::Indirect(fp), vec![], vec![]));
+        let call = f.ops.call(Callee::Indirect(fp), [], []);
+        push(&mut f, b, call);
         let out = bin(&mut f, b, IOp::Bzhi, x, count);
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![out]);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret1(out);
         let al = checked_alloc(&o, &f, &x64::reg_config_for_func(&o, &f), None);
         assert_eq!(al.loc[count.0 as usize], Loc::None);
         let c = x64::compile(&o, &f, &env).unwrap();
@@ -345,9 +350,10 @@ mod x86 {
         let mut f = Func::new("call_result".into(), 0);
         let b = f.block();
         let r = f.vreg(Cls::I);
-        push(&mut f, b, Inst::Call(Callee::Fn(7), vec![], vec![r]));
-        f.rets.push(Cls::I);
-        f.blocks[0].term = Term::Ret(vec![r]);
+        let call1 = f.ops.call(Callee::Fn(7), [], [r]);
+        push(&mut f, b, call1);
+        f.push_ret(Cls::I);
+        f.blocks[0].term = Term::Ret1(r);
         let cfg = x64::reg_config_for_func(&o, &f);
         assert_eq!(checked_alloc(&o, &f, &cfg, None).loc[r.0 as usize], Loc::Reg(RAX));
         let c = x64::compile(&o, &f, &x64::Env::standalone(true)).unwrap();
@@ -366,16 +372,19 @@ mod x86 {
             (vec![], Some(pair.clone()), true),
         ] {
             let sig = signature(CConv::SysV64, args, ret);
-            let call = Inst::Call(Callee::CFn(7, Box::new(sig)), vec![], vec![]);
+            let sig = f.ops.new_csig(sig);
+            let call = f.ops.call(Callee::CFn(7, sig), [], []);
             assert_eq!(cl(&o, &f, &call) & (1 << RAX) != 0, uses_rax);
         }
         let mut f = Func::new("forward_parts".into(), 0);
         let (out, fp, input) = (param(&mut f), param(&mut f), param(&mut f));
-        f.cabi = Some(Box::new(signature(CConv::SysV64, vec![CArg::Scalar(WORD), arg.clone()], Some(pair.clone()))));
+        f.aux_mut().cabi = Some(Box::new(signature(CConv::SysV64, vec![CArg::Scalar(WORD), arg.clone()], Some(pair.clone()))));
         let sig = signature(CConv::SysV64, vec![arg], Some(pair));
         let b = f.block();
-        push(&mut f, b, Inst::Call(Callee::CIndirect(fp, Box::new(sig)), vec![out, input], vec![]));
-        f.blocks[0].term = Term::Ret(vec![]);
+        let sig = f.ops.new_csig(sig);
+        let call1 = f.ops.call(Callee::CIndirect(fp, sig), [out, input], []);
+        push(&mut f, b, call1);
+        f.blocks[0].term = Term::Ret0;
         let cfg = x64::reg_config_for_func(&o, &f);
         assert!(!cfg.int_caller.contains(&RAX), "integer parts return needs rax");
         checked_alloc(&o, &f, &cfg, None);
@@ -404,17 +413,18 @@ fn abi_hint_never_demotes_call_crossing_vreg() {
     let out = f.vreg(Cls::I);
     let b = f.block();
     push(&mut f, b, Inst::Store(WORD, ptr, 0, crossing));
-    push(&mut f, b, Inst::Call(Callee::Fn(7), vec![], vec![]));
+    let call = f.ops.call(Callee::Fn(7), [], []);
+    push(&mut f, b, call);
     push(&mut f, b, Inst::Load(WORD, out, crossing, 0));
-    f.rets.push(Cls::I);
-    f.blocks[0].term = Term::Ret(vec![out]);
+    f.push_ret(Cls::I);
+    f.blocks[0].term = Term::Ret1(out);
 
     let check = |o: &Options, cfg: RegConfig| {
         let al = checked_alloc(o, &f, &cfg, None);
         assert_eq!(al.loc[ptr.0 as usize], Loc::Reg(cfg.abi_arg_int[0]), "entry move");
         assert_eq!(al.loc[out.0 as usize], Loc::Reg(cfg.abi_ret_int[0]), "return move");
         assert!(matches!(al.loc[crossing.0 as usize], Loc::Reg(r) if cfg.int_callee.contains(&r)));
-        assert!(al.saves.values().all(|saves| saves.iter().all(|&(v, _)| v != crossing)));
+        assert!(al.saves.values_flat().iter().all(|&(v, _)| v != crossing));
         let mut off = o.clone();
         off.opt.push("-abihint".into());
         let base = checked_alloc(&off, &f, &cfg, None);

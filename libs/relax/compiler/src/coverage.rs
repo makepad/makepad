@@ -18,7 +18,7 @@
 //! pointers); functions are named by `jit::slot_key` (def path and type arguments).
 
 use crate::jit::Unit;
-use relax_backend::rir::{Func, Inst};
+use relax_backend::rir::{CoverageBit, Func, Inst};
 use relax_session::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -110,7 +110,7 @@ pub fn instrument(up: *const Unit, slot: u32, f: &mut Func) {
         return;
     }
     let _k = crate::zone_alloc::kept();
-    let pos: Vec<u64> = f.blocks.iter().map(|b| b.pos.first().copied().unwrap_or(b.term_pos)).collect();
+    let pos: Vec<u64> = f.blocks.iter().map(|b| b.pos().first().unwrap_or(b.term_pos())).collect();
     let mut record = RECORD.lock().unwrap_or_else(|e| e.into_inner());
     let key = (up as usize, slot);
     let found = record.by_slot.get(&key).and_then(|indices| indices.iter().copied().find(|&i| record.ranges[i].pos == pos));
@@ -127,18 +127,16 @@ pub fn instrument(up: *const Unit, slot: u32, f: &mut Func) {
         index
     });
     let range = &record.ranges[index];
-    for (bi, b) in f.blocks.iter_mut().enumerate() {
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
         let index = range.bit[bi];
         let bit = &range.bits[index / 64];
         let mask = 1u64 << (index % 64);
         if bit.load(Ordering::Relaxed) & mask != 0 {
             continue;
         }
-        let positioned = b.pos.len() == b.insts.len();
-        b.insts.insert(0, Inst::Coverage { word: bit as *const AtomicU64 as u64, mask, disabled: unsafe { &*up }.rs.coverage_disabled });
-        if positioned {
-            b.pos.insert(0, range.pos[bi]);
-        }
+        let probe = f.ops.new_coverage(bit as *const AtomicU64 as u64, mask, unsafe { &*up }.rs.coverage_disabled);
+        b.insert(0, Inst::Coverage(probe), range.pos[bi]);
     }
     drop(record);
     retire(f);
@@ -165,12 +163,13 @@ pub fn retire(f: &mut Func) {
     if !on() {
         return;
     }
-    for b in &mut f.blocks {
-        let positioned = b.pos.len() == b.insts.len();
+    for bi in 0..f.blocks.len() {
+        let mut b = f.blocks.at_mut(bi);
         let mut kept = 0;
-        for k in 0..b.insts.len() {
-            let covered = match b.insts[k] {
-                Inst::Coverage { word, mask, .. } => {
+        for k in 0..b.insts().len() {
+            let covered = match b.insts()[k] {
+                Inst::Coverage(c) => {
+                    let CoverageBit { word, mask, .. } = f.ops.coverage(c);
                     // Only instrument() makes these effects. RECORD owns the
                     // aligned atomic words for the lifetime of every JIT tier.
                     unsafe { (*(word as *const AtomicU64)).load(Ordering::Relaxed) & mask != 0 }
@@ -178,13 +177,11 @@ pub fn retire(f: &mut Func) {
                 _ => false,
             };
             if !covered {
-                b.insts.swap(kept, k);
-                if positioned { b.pos.swap(kept, k); }
+                b.swap(kept, k);
                 kept += 1;
             }
         }
-        b.insts.truncate(kept);
-        if positioned { b.pos.truncate(kept); }
+        b.truncate(kept);
     }
     // A source position often labels many lowering blocks (notably a macro
     // expansion and the comparison chain of a match). Once a dominating
@@ -192,7 +189,7 @@ pub fn retire(f: &mut Func) {
     // Remove it even in ahead-built code, before those probes obstruct
     // switch lowering or grow inline candidates. Branch siblings retain
     // their probes: neither necessarily runs before the other.
-    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Coverage { .. }))) { return; }
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Coverage(..)))) { return; }
     let (_, _, kids) = relax_backend::dom::dom_numbers(&relax_backend::dom::idoms(f));
     let mut active = HashSet::new();
     let mut undo = Vec::new();
@@ -203,20 +200,18 @@ pub fn retire(f: &mut Func) {
             continue;
         }
         work.push((bi, false, undo.len()));
-        let b = &mut f.blocks[bi];
-        let positioned = b.pos.len() == b.insts.len();
+        let mut b = f.blocks.at_mut(bi);
         let mut kept = 0;
-        for k in 0..b.insts.len() {
-            if let Inst::Coverage { word, mask, .. } = b.insts[k] {
+        for k in 0..b.insts().len() {
+            if let Inst::Coverage(c) = b.insts()[k] {
+                let CoverageBit { word, mask, .. } = f.ops.coverage(c);
                 if !active.insert((word, mask)) { continue; }
                 undo.push((word, mask));
             }
-            b.insts.swap(kept, k);
-            if positioned { b.pos.swap(kept, k); }
+            b.swap(kept, k);
             kept += 1;
         }
-        b.insts.truncate(kept);
-        if positioned { b.pos.truncate(kept); }
+        b.truncate(kept);
         for &child in kids[bi].iter().rev() { work.push((child as usize, true, 0)); }
     }
 }

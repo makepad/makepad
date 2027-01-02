@@ -47,6 +47,7 @@ pub mod client;
 mod eval;
 mod experiments;
 mod gpuprof;
+pub mod hotlist;
 pub mod natbin;
 mod pf;
 mod prof;

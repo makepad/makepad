@@ -11,13 +11,12 @@ use relax_backend::passes;
 fn zero_is_not_read_from_a_vreg_the_loop_redefines() {
     let mut f = Func::new("cse_loop_join".into(), 0);
     let (p, q, ptr) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, q, ptr];
-    f.rets = vec![Cls::I];
+    f.set_params([p, q, ptr]);
+    f.set_rets([Cls::I]);
     let b: Vec<u32> = (0..8).map(|_| f.block()).collect();
     let (v, z, y) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let push = |f: &mut Func, bi: u32, i: Inst| {
-        f.blocks[bi as usize].insts.push(i);
-        f.blocks[bi as usize].pos.push(0);
+        f.blocks.at_mut(bi as usize).push(i, 0);
     };
     // b0: v = 0; p ? loop entry : the other way into the join
     push(&mut f, b[0], Inst::Iconst(v, 0));
@@ -35,11 +34,11 @@ fn zero_is_not_read_from_a_vreg_the_loop_redefines() {
     push(&mut f, b[6], Inst::Load(Mem::Int(8, false), y, ptr, 8));
     push(&mut f, b[6], Inst::Mov(v, y));
     f.blocks[6].term = Term::Jump(b[2]);
-    f.blocks[7].term = Term::Ret(vec![v]);
+    f.blocks[7].term = Term::Ret1(v);
     f.verify().unwrap();
     passes::simplify(&relax_session::Options::default(), &mut f, None, true, true);
     for blk in &f.blocks {
-        for i in &blk.insts {
+        for i in blk.insts {
             match i {
                 Inst::Store(_, _, _, val) => assert_ne!(*val, v, "the zero store reads the redefined vreg"),
                 Inst::Mov(_, src) => assert_ne!(*src, v, "a zero was copied from the redefined vreg"),

@@ -11,7 +11,6 @@ use relax_session::Options;
 
 /// The interpreter takes the functions `RELAX_INTERP` names, read once per process: unless the
 /// runner chose a selection, it names the fixtures (by their prefix) before the first compile.
-/// The other lib tests that reach `interp::maybe_compile` (`patched`) sort after these.
 fn select_fixtures() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -25,15 +24,15 @@ fn select_fixtures() {
 /// (the function then stays machine code).
 fn interp_entry(o: &Options, f: &Func) -> Option<*const u8> {
     let (blob, relocs) = interp::maybe_compile(o, f, SlotsPtr::NONE, 0, 0, 0, 0)?;
-    assert!(relocs.is_empty(), "{}: interpreter code with relocations", f.name);
+    assert!(relocs.is_empty(), "{}: interpreter code with relocations", f.name());
     let thunk = interp::install_linked(&blob, 0, 0, 0).unwrap();
-    assert!(interp::is_entry(thunk), "{}: no interpreter entry", f.name);
+    assert!(interp::is_entry(thunk), "{}: no interpreter entry", f.name());
     Some(thunk as *const u8)
 }
 
 fn cross_check(fx: &Fixture) {
     select_fixtures();
-    let name = &fx.func.name;
+    let name = fx.func.name();
     assert!(interp::selected(name), "{}: RELAX_INTERP / RELAX_INTERP_SKIP exclude the oracle fixtures (select `{}`)", name, PREFIX);
     let o = Options::default();
     let expected = baseline(fx);

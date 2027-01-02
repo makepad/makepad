@@ -59,7 +59,7 @@ impl EvalCtxt<'_, '_> {
                         if !response_values_are_identity(&tcx.tys, &response, true) {
                             return Ok(ecx.make_ambiguous_response_no_constraints(MaybeInfo::AMBIGUOUS));
                         }
-                        if !response.value.external_constraints.opaque_types.is_empty() && matches!(ecx.delegate.typing_mode.get(),crate::tcx::TypingMode::Typeck { .. }) {
+                        if !tcx.queries.solver.external_constraints(response.value.external_constraints).opaque_types.is_empty() && matches!(ecx.delegate.typing_mode.get(),crate::tcx::TypingMode::Typeck { .. }) {
                             return Ok(ecx.make_ambiguous_response_no_constraints(MaybeInfo::AMBIGUOUS));
                         }
                         return Ok(response);

@@ -115,7 +115,7 @@ impl Linker {
             let target = self.external(&symbol)?;
             fixes.push(Fixup { at: fix.at as usize, kind: RelocKind::A64Branch26, target, addend });
         }
-        Ok(Code { target: Target::Runtime(name), bytes: block.sections.into_iter().next().unwrap().bytes, fixes })
+        Ok(Code { target: Target::Runtime(name), bytes: block.sections.into_iter().next().unwrap().bytes, align: 4, fixes })
     }
 }
 

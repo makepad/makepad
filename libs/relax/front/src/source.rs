@@ -40,6 +40,7 @@ impl TokenOrigin {
     pub fn shifted(self, base: u32) -> Self { Self { lo: self.lo + base, hi: self.hi + base, ..self } }
 }
 
+#[cfg(test)]
 pub fn origin_at(origins: &[TokenOrigin], pos: u32) -> Option<SourceSpan> {
     let i = origins.partition_point(|o| o.lo <= pos).checked_sub(1)?;
     let o = origins[i];
@@ -185,9 +186,13 @@ struct Registry {
     /// Image-local source IDs can be sparse; preserve them without allocating their gaps.
     imported: OnceLock<MemoMap<u32, Arc<Entry>>>,
     first: u32,
+    /// Texts of files as the running program has them, asked before the disk.
+    pinned: OnceLock<Pinned>,
     /// Serializes ID assignment and publication across both indexes.
     insert: Mutex<()>,
 }
+
+type Pinned = Box<dyn Fn(&str) -> Result<Option<Arc<[u8]>>, String> + Send + Sync>;
 
 const FIRST_ENTRIES: usize = 1 << 16;
 
@@ -198,6 +203,7 @@ impl Default for Registry {
             entries: AppendVec::with_capacity(FIRST_ENTRIES),
             more_entries: OnceLock::new(),
             imported: OnceLock::new(),
+            pinned: OnceLock::new(),
             first: 1,
             insert: Mutex::new(()),
         }
@@ -220,6 +226,25 @@ fn key(path: &str) -> String {
 pub struct SourceRegistry {
     identities: Arc<Registry>,
     overrides: crate::fxhash::HashMap<u32, Arc<Entry>>,
+    /// The threads loading the pinned generation through this handle. An overlay has its own.
+    replaying: Mutex<Vec<std::thread::ThreadId>>,
+}
+
+/// While it lives, the includes its thread expands through `SourceRegistry::replay`'s handle
+/// read the pinned texts. A parse of an edit has another handle, or runs after it: it reads
+/// the files as they are.
+#[must_use]
+pub struct Replaying<'a> {
+    sources: &'a SourceRegistry,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for Replaying<'_> {
+    fn drop(&mut self) {
+        let mut threads = self.sources.replaying.lock().unwrap_or_else(|e| e.into_inner());
+        let me = std::thread::current().id();
+        if let Some(i) = threads.iter().position(|t| *t == me) { threads.swap_remove(i); }
+    }
 }
 
 impl SourceRegistry {
@@ -255,7 +280,7 @@ impl SourceRegistry {
         let mut overrides = self.overrides.clone();
         let entry = Entry::new(path, Some(src.into()));
         overrides.insert(id, entry);
-        Self { identities: self.identities.clone(), overrides }
+        Self { identities: self.identities.clone(), overrides, replaying: Default::default() }
     }
     /// Reserve a stable, 1-based ID, including for sources whose module is not loaded yet.
     /// Reading the snapshot is deferred until `get`, or supplied explicitly by `register`.
@@ -327,7 +352,7 @@ impl SourceRegistry {
             r.paths.insert(k, id);
             imports.insert(id, Entry::new(&path, Some(SourceBytes::Mapped(src))));
         }
-        Some(Self { identities: Arc::new(r), overrides: Default::default() })
+        Some(Self { identities: Arc::new(r), overrides: Default::default(), replaying: Default::default() })
     }
 
     /// Publish an in-memory/VFS snapshot before parsing. A load never silently changes it.
@@ -339,6 +364,30 @@ impl SourceRegistry {
         let saved = st.snapshot.get_or_insert_with(|| SourceBytes::Shared(src.clone()));
         if **saved != *src { return Err(format!("source snapshot changed during load: {path}")); }
         Ok(id)
+    }
+
+    /// Sources not registered yet read as `pinned` says, whatever a save left on disk. Once per registry.
+    pub fn pin(&self, pinned: impl Fn(&str) -> Result<Option<Arc<[u8]>>, String> + Send + Sync + 'static) -> bool {
+        self.identities.pinned.set(Box::new(pinned)).is_ok()
+    }
+
+    /// Load the pinned generation on this thread: see [`Replaying`].
+    pub fn replay(&self) -> Replaying<'_> {
+        self.replaying.lock().unwrap_or_else(|e| e.into_inner()).push(std::thread::current().id());
+        Replaying { sources: self, _thread: std::marker::PhantomData }
+    }
+
+    /// Whether this thread is currently replaying the pinned generation.
+    pub(crate) fn is_replaying(&self) -> bool {
+        let me = std::thread::current().id();
+        self.replaying.lock().unwrap_or_else(|e| e.into_inner()).contains(&me)
+    }
+
+    /// The pinned text of an included file, for a thread that replays the generation.
+    pub(crate) fn replayed(&self, path: &str) -> Result<Option<Arc<[u8]>>, String> {
+        let Some(pinned) = self.identities.pinned.get() else { return Ok(None) };
+        if !self.is_replaying() { return Ok(None); }
+        pinned(path)
     }
 
     /// Restore an immutable snapshot from a pinned image. Diagnostics and macro consumers
@@ -362,7 +411,11 @@ impl SourceRegistry {
         let src = match &st.snapshot {
             Some(src) => src.clone(),
             None => {
-                let (read, direct) = crate::vfs::read_shared_with_origin(&entry.path).map_err(|e| format!("{}: {e}", entry.path))?;
+                let pinned = self.identities.pinned.get().map_or(Ok(None), |pinned| pinned(&entry.path))?;
+                let (read, direct) = match pinned {
+                    Some(src) => (src, false),
+                    None => crate::vfs::read_shared_with_origin(&entry.path).map_err(|e| format!("{}: {e}", entry.path))?,
+                };
                 st.from_disk = direct;
                 st.snapshot.insert(SourceBytes::Shared(read)).clone()
             }
@@ -399,6 +452,7 @@ impl SourceRegistry {
     /// Holders of an earlier `Arc<SourceFile>` keep that file's bytes only while they hold it.
     /// Returns true when the entry's authored bytes are now (or already were) backed by `src`:
     /// only then may the caller release the file's read snapshot.
+    #[cfg(test)]
     pub fn map_authored(&self, path: &str, src: &'static [u8]) -> bool {
         self.map_authored_bytes(path, SourceBytes::Mapped(src))
     }
@@ -544,6 +598,22 @@ mod tests {
         check(&r);
         crate::vfs::release_read(Some(&path));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_a_replaying_thread_reads_pinned_includes_and_no_overlay_does() {
+        let sources = SourceRegistry::default();
+        assert!(sources.pin(|path| Ok((path == "/fake/note.txt").then(|| Arc::from(&b"old"[..])))));
+        let old = |sources: &SourceRegistry| sources.replayed("/fake/note.txt").unwrap().is_some();
+        assert!(!old(&sources));
+        let outer = sources.replay();
+        drop(sources.replay());
+        assert!(old(&sources), "a nested load ends alone");
+        assert_eq!(sources.replayed("/fake/other.txt"), Ok(None));
+        assert!(!old(&sources.overlay("/fake/lib.rs", Arc::from(&b"edit"[..]))));
+        assert!(!std::thread::scope(|s| s.spawn(|| old(&sources)).join().unwrap()));
+        drop(outer);
+        assert!(!old(&sources));
     }
 
     #[test]

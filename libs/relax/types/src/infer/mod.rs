@@ -201,7 +201,15 @@ impl<'a> InferCtxt<'a> {
         let vid = self.inner.borrow_mut().float_unification_table().new_key(unify_key::FloatVarValue::Unknown);
         self.tcx.tys.intern(TyKind::FloatVar(vid))
     }
-    pub fn shallow_resolve(&self, mut ty: TyId) -> TyId {
+    /// `ty`, or what it stands for when it is an inference variable itself. Every variable kind
+    /// sets the flag `has_infer` reads, so a type without it is returned without reading its kind.
+    #[inline]
+    pub fn shallow_resolve(&self, ty: TyId) -> TyId {
+        if !self.tcx.tys.has_infer(ty) { return ty; }
+        self.shallow_resolve_var(ty)
+    }
+    #[cold]
+    fn shallow_resolve_var(&self, mut ty: TyId) -> TyId {
         let mut kind = *self.tcx.tys.kind(ty);
         if !matches!(kind, TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)) {
             return ty;
@@ -210,9 +218,8 @@ impl<'a> InferCtxt<'a> {
         loop {
             match kind {
                 TyKind::Infer(vid) => {
-                    let mut table = inner.type_variables();
-                    let root = table.root_var(vid);
-                    match table.probe(root).known() {
+                    let (root, value) = inner.type_variables().probe_root(vid);
+                    match value.known() {
                         Some(next) => {
                             ty = next;
                             kind = *self.tcx.tys.kind(ty);
@@ -233,7 +240,7 @@ impl<'a> InferCtxt<'a> {
                     return match value {
                         Unknown if root == vid => ty,
                         Unknown => self.tcx.tys.intern(TyKind::IntVar(root)),
-                        IntType(p) | UintType(p) => self.tcx.tys.intern(TyKind::Int(p)),
+                        IntType(p) | UintType(p) => self.tcx.tys.prim(p),
                     };
                 }
                 TyKind::FloatVar(vid) => {
@@ -245,7 +252,7 @@ impl<'a> InferCtxt<'a> {
                     return match value {
                         Unknown if root == vid => ty,
                         Unknown => self.tcx.tys.intern(TyKind::FloatVar(root)),
-                        Known(p) => self.tcx.tys.intern(TyKind::Float(p)),
+                        Known(p) => self.tcx.tys.prim(p),
                     };
                 }
                 _ => return ty,
@@ -329,6 +336,22 @@ mod shallow_resolve_tests {
             assert_eq!(infcx.shallow_resolve(tcx.tys.i32_), tcx.tys.i32_);
             assert_eq!(infcx.shallow_resolve(tuple), tuple);
         }
+        // the fast path's flag: on each variable kind, in a scratch frame too
+        let check_flags = || {
+            for var in [infcx.next_ty_var(), infcx.next_int_var(), infcx.next_float_var()] {
+                assert!(tcx.tys.has_infer(var));
+                assert_eq!(infcx.shallow_resolve(var), var);
+            }
+            assert!(!tcx.tys.has_infer(tcx.tys.i32_));
+        };
+        check_flags();
+        {
+            let _scope = tcx.tys.enter_scratch();
+            check_flags();
+            let wrapped = tcx.tys.intern(TyKind::Slice(infcx.next_int_var()));
+            assert!(wrapped.is_scratch() && tcx.tys.has_infer(wrapped));
+            assert_eq!(infcx.shallow_resolve(wrapped), wrapped);
+        }
         let TyKind::Infer(av) = *tcx.tys.kind(a) else { unreachable!() };
         let TyKind::Infer(bv) = *tcx.tys.kind(b) else { unreachable!() };
         let TyKind::IntVar(iv) = *tcx.tys.kind(int) else { unreachable!() };
@@ -336,7 +359,9 @@ mod shallow_resolve_tests {
         infcx.probe(|_| {
             infcx.inner.borrow_mut().type_variables().equate(av, bv);
             assert_eq!(infcx.shallow_resolve(b), a);
+            assert_eq!(infcx.deeply_resolve_ignoring_regions(b), a);
         });
+        assert_eq!(infcx.deeply_resolve_ignoring_regions(b), b);
         {
             let mut inner = infcx.inner.borrow_mut();
             inner.type_variables().instantiate(av, b);
@@ -354,5 +379,8 @@ mod shallow_resolve_tests {
         assert_eq!(infcx.shallow_resolve(child), root);
         infcx.inner.borrow_mut().float_unification_table().union_value(rv, unify_key::FloatVarValue::Known(Prim::F32));
         assert_eq!(infcx.shallow_resolve(child), tcx.tys.f32_);
+        assert!(!infcx.tainted_by_errors());
+        assert_eq!(infcx.deeply_resolve_ignoring_regions(tcx.tys.error), tcx.tys.error);
+        assert!(infcx.tainted_by_errors());
     }
 }

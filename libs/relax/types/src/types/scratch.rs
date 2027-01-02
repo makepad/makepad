@@ -1,5 +1,5 @@
 //! Thread-local per-body scratch interner overlay for transient `HAS_ANY_INFER` (`HAS_RE_INFER`
-//! and `HAS_NON_REGION_INFER`) types, lists, region argument lists, constants and parameter
+//! and `HAS_NON_REGION_INFER`) types, lists, region argument lists, constants, value trees and parameter
 //! environments.
 //!
 //! During `typeck`, `borrowck` (`renumber_mir` / NLL), and canonical trait-solver evaluations,
@@ -16,19 +16,21 @@
 //! - Chunks inside a `ScratchFrame` never move while the scope is alive, so `&Entry`, `&[T]`,
 //!   `&[RegionId]`, and `&ParamEnv` references remain valid across subsequent scratch internings
 //!   on the same thread.
-//! - No `RefCell` borrow is ever held across recursive calls into `Types` or across the return
-//!   of a reference.
+//! - `TOP` is the last frame of `STACK` or null: `push` and `pop` publish it, a `pop` before it
+//!   resets the frame, also on unwind (`ScratchGuard`). A reference to a frame itself lives only
+//!   inside `with_top` and `with_live`, whose closures never call back into `Types` or a scope.
 //! - No permanent (global) entry may contain a scratch ID; reading a scratch ID outside its
 //!   owning scope or with a mismatched generation panics immediately.
 
+use super::list::{same_words, Lists};
 use super::{Entry, RegionArgsId, RegionId, TyId, TyKind};
-use crate::consts::{Const, ConstKind};
-use crate::fxhash::{FxHasher, HashMap};
+use crate::consts::{Const, ConstKind, ValTree, ValTreeKind};
+use crate::fxhash::HashMap;
 use crate::next_solver::ParamEnv;
 use crate::tcx::ParamEnvId;
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::cell::{Cell, RefCell};
-use std::hash::{Hash, Hasher};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const SCRATCH_BIT: u32 = 1 << 31;
@@ -65,13 +67,6 @@ fn unpack(raw: u32) -> (u32, usize) {
     ((raw >> GEN_SHIFT) & GEN_MASK, (raw & IDX_MASK) as usize)
 }
 
-#[inline]
-fn hash_words(w: &[u32]) -> u32 {
-    let mut h = FxHasher::default();
-    w.hash(&mut h);
-    (h.finish() >> 32) as u32
-}
-
 /// Append-only arena of immovable fixed-size chunks.
 struct ChunkedArena<T, const CHUNK: usize> {
     chunks: Vec<*mut T>,
@@ -106,7 +101,8 @@ impl<T, const CHUNK: usize> ChunkedArena<T, CHUNK> {
     #[inline(always)]
     fn get_ptr(&self, idx: usize) -> *const T {
         assert!(idx < self.len, "relax: scratch index {idx} out of bounds (len {})", self.len);
-        unsafe { self.chunks[idx / CHUNK].add(idx % CHUNK) }
+        // SAFETY: `push` makes chunk `idx / CHUNK` before `len` passes `idx`.
+        unsafe { self.chunks.get_unchecked(idx / CHUNK).add(idx % CHUNK) }
     }
 
     fn drop_elements(&mut self) {
@@ -144,7 +140,9 @@ impl<T, const CHUNK: usize> Drop for ChunkedArena<T, CHUNK> {
 struct ScratchWords {
     chunks: Vec<*mut u32>,
     used: usize,
-    overflow: Vec<Box<[u32]>>,
+    /// Slices longer than a chunk, each a box of its own that `clear` frees: held by pointer,
+    /// since moving a `Box` ends the validity of every pointer taken from it.
+    overflow: Vec<NonNull<[u32]>>,
 }
 
 impl ScratchWords {
@@ -155,13 +153,12 @@ impl ScratchWords {
     fn push_slice(&mut self, words: &[u32]) -> *const u32 {
         let n = words.len();
         if n == 0 {
-            return std::ptr::NonNull::<u32>::dangling().as_ptr();
+            return NonNull::<u32>::dangling().as_ptr();
         }
         if n > WORD_CHUNK {
-            let boxed = crate::zone_alloc::kept_with(|| words.to_vec().into_boxed_slice());
-            let ptr = boxed.as_ptr();
-            crate::zone_alloc::kept_with(|| self.overflow.push(boxed));
-            return ptr;
+            let slice = crate::zone_alloc::kept_with(|| NonNull::new(Box::into_raw(Box::<[u32]>::from(words))).unwrap());
+            crate::zone_alloc::kept_with(|| self.overflow.push(slice));
+            return slice.as_ptr() as *const u32;
         }
         if self.chunks.is_empty() || self.used + n > WORD_CHUNK {
             let ptr = crate::zone_alloc::kept_with(|| {
@@ -183,8 +180,11 @@ impl ScratchWords {
 
     fn clear(&mut self, keep_first: bool) {
         self.used = 0;
-        self.overflow.clear();
-        self.overflow.shrink_to_fit();
+        for slice in std::mem::take(&mut self.overflow) {
+            // SAFETY: `push_slice` made this pointer from a box and recorded it once; taking the
+            // list drops that record, and a cleared scope's slices are not read again.
+            drop(unsafe { Box::from_raw(slice.as_ptr()) });
+        }
         let keep = if keep_first && !self.chunks.is_empty() { 1 } else { 0 };
         let layout = Layout::array::<u32>(WORD_CHUNK).unwrap();
         for p in self.chunks.drain(keep..) {
@@ -288,6 +288,9 @@ struct ScratchFrame {
     gen: u32,
     entries: ChunkedArena<Entry, ENTRY_CHUNK>,
     ty_table: ScratchTable,
+    /// A branch's elements are in `words`, so both are cleared and dropped before it.
+    valtrees: ChunkedArena<ValTreeKind<'static>, CONST_CHUNK>,
+    valtree_map: HashMap<ValTreeKind<'static>, u32>,
     words: ScratchWords,
     lists: Vec<(*const u32, u32, u32)>,
     list_table: ScratchTable,
@@ -306,6 +309,8 @@ impl ScratchFrame {
             gen,
             entries: ChunkedArena::new(),
             ty_table: ScratchTable::new(),
+            valtrees: ChunkedArena::new(),
+            valtree_map: HashMap::default(),
             words: ScratchWords::new(),
             lists: Vec::new(),
             list_table: ScratchTable::new(),
@@ -321,6 +326,10 @@ impl ScratchFrame {
     fn reset(&mut self, keep_small: bool) {
         self.entries.clear(keep_small);
         self.ty_table.clear(keep_small);
+        self.valtrees.clear(false);
+        if self.valtree_map.capacity() > 0 {
+            self.valtree_map = HashMap::default();
+        }
         self.words.clear(keep_small);
         self.lists.clear();
         if !keep_small || self.lists.capacity() > 512 {
@@ -367,7 +376,8 @@ impl ScratchFrame {
     fn find_list(&self, hash: u32, w: &[u32]) -> Option<u32> {
         let idx = self.list_table.find(hash, |idx| {
             let (ptr, len, h) = self.lists[idx];
-            h == hash && len as usize == w.len() && unsafe { std::slice::from_raw_parts(ptr, len as usize) } == w
+            // SAFETY: `ptr` names the `len` words `intern_list` wrote to `words`, whose chunks never move.
+            h == hash && same_words(unsafe { std::slice::from_raw_parts(ptr, len as usize) }, w)
         })?;
         Some(pack(self.gen, idx))
     }
@@ -386,10 +396,11 @@ impl ScratchFrame {
 
     fn intern_rargs(&mut self, args: &[RegionId]) -> RegionArgsId {
         let w = unsafe { std::slice::from_raw_parts(args.as_ptr() as *const u32, args.len()) };
-        let hash = hash_words(w);
+        let hash = Lists::hash_words(w);
         if let Some(idx) = self.rarg_table.find(hash, |idx| {
             let (ptr, len, h) = self.rargs[idx];
-            h == hash && len as usize == w.len() && unsafe { std::slice::from_raw_parts(ptr, len as usize) } == w
+            // SAFETY: as `find_list`, of the words `intern_rargs` wrote.
+            h == hash && same_words(unsafe { std::slice::from_raw_parts(ptr, len as usize) }, w)
         }) {
             return RegionArgsId(pack(self.gen, idx));
         }
@@ -405,10 +416,33 @@ impl ScratchFrame {
         if let Some(&idx) = self.const_map.get(&kind) {
             return Const(pack(self.gen, idx as usize));
         }
-        let kind_owned = crate::zone_alloc::kept_with(|| kind.clone());
-        let idx = self.consts.push(kind_owned);
+        let idx = self.consts.push(kind);
         crate::zone_alloc::kept_with(|| self.const_map.insert(kind, idx as u32));
         Const(pack(self.gen, idx))
+    }
+
+    fn find_valtree(&self, kind: ValTreeKind<'_>) -> Option<ValTree> {
+        let map: &HashMap<ValTreeKind<'_>, u32> = &self.valtree_map;
+        map.get(&kind).map(|&idx| ValTree(pack(self.gen, idx as usize)))
+    }
+
+    fn intern_valtree(&mut self, kind: ValTreeKind<'_>) -> ValTree {
+        if let Some(id) = self.find_valtree(kind) {
+            return id;
+        }
+        let kept: ValTreeKind<'static> = match kind {
+            ValTreeKind::Leaf(scalar) => ValTreeKind::Leaf(scalar),
+            ValTreeKind::Branch(b) => {
+                // SAFETY: a `Const` is one u32 word
+                let ptr = self.words.push_slice(unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len()) });
+                // SAFETY: the words stay in place until the frame's reset, which drops this entry
+                // too; `valtree_kind` hands them out only while the frame is live.
+                ValTreeKind::Branch(unsafe { std::slice::from_raw_parts(ptr as *const Const, b.len()) })
+            }
+        };
+        let idx = self.valtrees.push(kept);
+        crate::zone_alloc::kept_with(|| self.valtree_map.insert(kept, idx as u32));
+        ValTree(pack(self.gen, idx))
     }
 
     fn intern_env(&mut self, env: ParamEnv, flags: u32, meta_flags: u8, trait_bloom: u64) -> ParamEnvId {
@@ -423,9 +457,38 @@ impl ScratchFrame {
     }
 }
 
+/// A frame on the heap, owned by pointer: `TOP` points into it, and moving a `Box` ends the
+/// validity of every pointer taken from it.
+struct OwnedFrame(NonNull<ScratchFrame>);
+
+impl OwnedFrame {
+    fn new(owner: u64, gen: u32) -> Self {
+        // SAFETY: a box's pointer is never null.
+        Self(unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(ScratchFrame::new(owner, gen)))) })
+    }
+
+    fn get(&self) -> &ScratchFrame {
+        // SAFETY: the frame lives until this is dropped; `with_top` and `with_live` hold a
+        // reference to one only inside a call that reaches no frame another way.
+        unsafe { self.0.as_ref() }
+    }
+
+    fn get_mut(&mut self) -> &mut ScratchFrame {
+        // SAFETY: as `get`.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for OwnedFrame {
+    fn drop(&mut self) {
+        // SAFETY: `new` took it from a box and this owner is its only one.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
 struct ScratchStack {
-    frames: Vec<Box<ScratchFrame>>,
-    pool: Option<Box<ScratchFrame>>,
+    frames: Vec<OwnedFrame>,
+    pool: Option<OwnedFrame>,
     next_gen: u32,
 }
 
@@ -438,71 +501,105 @@ impl ScratchStack {
         loop {
             let g = self.next_gen;
             self.next_gen = if g >= GEN_MASK { 1 } else { g + 1 };
-            if !self.frames.iter().any(|f| f.gen == g) {
+            if !self.frames.iter().any(|f| f.get().gen == g) {
                 return g;
             }
         }
+    }
+
+    /// `TOP` names the last frame, or none.
+    fn publish_top(&self) {
+        TOP.with(|t| t.set(self.frames.last().map_or(std::ptr::null_mut(), |f| f.0.as_ptr())));
     }
 
     fn push(&mut self, owner: u64) -> u32 {
         let gen = self.alloc_gen();
         let frame = match self.pool.take() {
             Some(mut f) => {
-                f.owner = owner;
-                f.gen = gen;
+                let frame = f.get_mut();
+                frame.owner = owner;
+                frame.gen = gen;
                 f
             }
-            None => crate::zone_alloc::kept_with(|| Box::new(ScratchFrame::new(owner, gen))),
+            None => crate::zone_alloc::kept_with(|| OwnedFrame::new(owner, gen)),
         };
         crate::zone_alloc::kept_with(|| self.frames.push(frame));
+        self.publish_top();
         gen
     }
 
     fn pop(&mut self, expected_owner: u64, expected_gen: u32) {
-        let mut frame = self.frames.pop().expect("relax: scratch scope stack underflow");
+        let mut top = self.frames.pop().expect("relax: scratch scope stack underflow");
+        self.publish_top();
+        let frame = top.get_mut();
         debug_assert_eq!(frame.owner, expected_owner);
         debug_assert_eq!(frame.gen, expected_gen);
         if self.pool.is_none() {
             frame.reset(true);
-            self.pool = Some(frame);
+            self.pool = Some(top);
         } else {
             frame.reset(false);
         }
     }
+}
 
-    #[inline(always)]
-    fn top_for(&self, owner: u64) -> Option<&ScratchFrame> {
-        let top = self.frames.last()?;
-        if top.owner == owner {
-            return Some(top);
-        }
-        self.frames.iter().rev().skip(1).find(|f| f.owner == owner).map(|b| &**b)
-    }
-
-    #[inline(always)]
-    fn find_live(&self, owner: u64, gen: u32) -> Option<&ScratchFrame> {
-        let top = self.frames.last()?;
-        if top.owner == owner && top.gen == gen {
-            return Some(top);
-        }
-        self.frames.iter().rev().skip(1).find(|f| f.owner == owner && f.gen == gen).map(|b| &**b)
-    }
-
-    #[inline(always)]
-    fn top_for_mut(&mut self, owner: u64) -> Option<&mut ScratchFrame> {
-        if let Some(last) = self.frames.last() {
-            if last.owner == owner {
-                return self.frames.last_mut().map(|b| &mut **b);
-            }
-        }
-        self.frames.iter_mut().rev().skip(1).find(|f| f.owner == owner).map(|b| &mut **b)
+impl Drop for ScratchStack {
+    fn drop(&mut self) {
+        // A scope the thread's exit leaves open: nothing may read its frame any more.
+        TOP.with(|t| t.set(std::ptr::null_mut()));
     }
 }
 
 thread_local! {
     /// Owner `Types::instance_id` of the active top scratch frame (0 when none is active).
     static ACTIVE_OWNER: Cell<u64> = const { Cell::new(0) };
+    /// The top frame of `STACK` (null: none). Every read of a scratch id goes through it, so it
+    /// is a plain cell: no borrow flag and no destructor to register.
+    static TOP: Cell<*mut ScratchFrame> = const { Cell::new(std::ptr::null_mut()) };
     static STACK: RefCell<ScratchStack> = const { RefCell::new(ScratchStack::new()) };
+}
+
+/// The innermost frame of `owner`, below a top frame that is another's.
+#[cold]
+#[inline(never)]
+fn outer_top(owner: u64) -> Option<NonNull<ScratchFrame>> {
+    STACK.with(|s| s.borrow().frames.iter().rev().find(|f| f.get().owner == owner).map(|f| f.0))
+}
+
+/// The frame of `owner` and `gen`, below the top.
+#[cold]
+#[inline(never)]
+fn outer_live(owner: u64, gen: u32) -> Option<NonNull<ScratchFrame>> {
+    STACK.with(|s| s.borrow().frames.iter().rev().find(|f| f.get().owner == owner && f.get().gen == gen).map(|f| f.0))
+}
+
+#[inline(always)]
+fn top_ptr(owner: u64) -> Option<NonNull<ScratchFrame>> {
+    let top = NonNull::new(TOP.with(|t| t.get()))?;
+    // SAFETY: `TOP` is null or the last frame of this thread's stack, which `pop` unpublishes
+    // before it resets the frame.
+    if unsafe { top.as_ref() }.owner == owner { Some(top) } else { outer_top(owner) }
+}
+
+/// `f` on the innermost frame of `owner`, if one is open. `f` enters, leaves and reads no scope:
+/// its exclusive reference is the only one to the frame.
+#[inline(always)]
+fn with_top<R>(owner: u64, f: impl FnOnce(&mut ScratchFrame) -> R) -> Option<R> {
+    let mut frame = top_ptr(owner)?;
+    // SAFETY: the frame is on this thread's stack and stays there while `f` runs, which reaches
+    // no frame another way. What earlier calls handed out points into chunks, not the frame.
+    Some(f(unsafe { frame.as_mut() }))
+}
+
+/// `f` on the open frame that `gen` of `owner` names. `f` as in `with_top`.
+#[inline(always)]
+fn with_live<R>(owner: u64, gen: u32, f: impl FnOnce(&ScratchFrame) -> R) -> Option<R> {
+    let top = NonNull::new(TOP.with(|t| t.get()))?;
+    // SAFETY: as `top_ptr`.
+    let is_top = { let t = unsafe { top.as_ref() }; t.owner == owner && t.gen == gen };
+    let frame = if is_top { top } else { outer_live(owner, gen)? };
+    // SAFETY: as `with_top`.
+    Some(f(unsafe { frame.as_ref() }))
 }
 
 /// RAII guard for a thread-local scratch interning scope.
@@ -545,7 +642,7 @@ pub(crate) fn is_active(owner: u64) -> bool {
     if top == 0 {
         return false;
     }
-    STACK.with(|s| s.borrow().top_for(owner).is_some())
+    top_ptr(owner).is_some()
 }
 
 /// Decoding declarations must not capture the calling body's scratch frame.
@@ -570,124 +667,101 @@ pub(crate) fn trim_thread_pool() {
 
 #[inline(always)]
 pub(crate) fn find_ty(owner: u64, hash: u32, kind: &TyKind) -> Option<TyId> {
-    STACK.with(|s| s.borrow().top_for(owner)?.find_ty(hash, kind))
+    with_top(owner, |frame| frame.find_ty(hash, kind))?
 }
 
 #[inline]
 pub(super) fn insert_ty(owner: u64, entry: Entry, self_erased: bool) -> TyId {
-    STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        let frame = st.top_for_mut(owner).expect("relax: scratch type insert without active scope");
-        frame.insert_ty(entry, self_erased)
-    })
+    with_top(owner, |frame| frame.insert_ty(entry, self_erased)).expect("relax: scratch type insert without active scope")
 }
 
 #[inline(always)]
 pub(super) fn entry_ptr(owner: u64, t: TyId) -> *const Entry {
     let (gen, idx) = unpack(t.0);
-    STACK.with(|s| {
-        let st = s.borrow();
-        let frame = st.find_live(owner, gen).expect("relax: scratch TyId escaped its scope");
-        frame.entries.get_ptr(idx)
-    })
+    with_live(owner, gen, |frame| frame.entries.get_ptr(idx)).expect("relax: scratch TyId escaped its scope")
 }
 
 #[inline]
 pub(super) fn contains_ty(owner: u64, t: TyId) -> bool {
     let (gen, idx) = unpack(t.0);
-    STACK.with(|s| {
-        let st = s.borrow();
-        st.find_live(owner, gen).is_some_and(|frame| idx < frame.entries.len)
-    })
+    with_live(owner, gen, |frame| idx < frame.entries.len).unwrap_or(false)
 }
 
 /// The active frame's id for a list of these words, if it holds one.
 #[inline]
 pub(crate) fn find_list(owner: u64, hash: u32, w: &[u32]) -> Option<u32> {
-    STACK.with(|s| s.borrow().top_for(owner)?.find_list(hash, w))
+    with_top(owner, |frame| frame.find_list(hash, w))?
 }
 
 #[inline]
 pub(crate) fn intern_list(owner: u64, w: &[u32]) -> u32 {
-    intern_list_hashed(owner, hash_words(w), w)
+    intern_list_hashed(owner, Lists::hash_words(w), w)
 }
 
 #[inline]
 pub(crate) fn intern_list_hashed(owner: u64, hash: u32, w: &[u32]) -> u32 {
-    STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        let frame = st.top_for_mut(owner).expect("relax: scratch list intern without active scope");
-        frame.intern_list(hash, w)
-    })
+    with_top(owner, |frame| frame.intern_list(hash, w)).expect("relax: scratch list intern without active scope")
 }
 
 #[inline(always)]
 pub(crate) fn list_words(owner: u64, raw: u32) -> (*const u32, usize) {
     let (gen, idx) = unpack(raw);
-    STACK.with(|s| {
-        let st = s.borrow();
-        let frame = st.find_live(owner, gen).expect("relax: scratch List escaped its scope");
-        let (ptr, len, _) = frame.lists[idx];
-        (ptr, len as usize)
-    })
+    let (ptr, len, _) = with_live(owner, gen, |frame| frame.lists[idx]).expect("relax: scratch List escaped its scope");
+    (ptr, len as usize)
 }
 
 #[inline]
 pub(crate) fn intern_rargs(owner: u64, args: &[RegionId]) -> RegionArgsId {
-    STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        let frame = st.top_for_mut(owner).expect("relax: scratch region args intern without active scope");
-        frame.intern_rargs(args)
-    })
+    with_top(owner, |frame| frame.intern_rargs(args)).expect("relax: scratch region args intern without active scope")
 }
 
 #[inline(always)]
 pub(crate) fn rargs_slice(owner: u64, id: RegionArgsId) -> (*const RegionId, usize) {
     let (gen, idx) = unpack(id.0);
-    STACK.with(|s| {
-        let st = s.borrow();
-        let frame = st.find_live(owner, gen).expect("relax: scratch RegionArgsId escaped its scope");
-        let (ptr, len, _) = frame.rargs[idx];
-        (ptr as *const RegionId, len as usize)
-    })
+    let (ptr, len, _) = with_live(owner, gen, |frame| frame.rargs[idx]).expect("relax: scratch RegionArgsId escaped its scope");
+    (ptr as *const RegionId, len as usize)
 }
 
 #[inline]
 pub(crate) fn intern_const(owner: u64, kind: ConstKind) -> Const {
-    STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        let frame = st.top_for_mut(owner).expect("relax: scratch Const intern without active scope");
-        frame.intern_const(kind)
-    })
+    with_top(owner, |frame| frame.intern_const(kind)).expect("relax: scratch Const intern without active scope")
 }
 
 #[inline]
-pub(crate) fn const_kind_clone(owner: u64, ct: Const) -> ConstKind {
+pub(crate) fn const_kind(owner: u64, ct: Const) -> ConstKind {
     let (gen, idx) = unpack(ct.0);
-    STACK.with(|s| {
-        let st = s.borrow();
-        let frame = st.find_live(owner, gen).expect("relax: scratch Const escaped its scope");
-        unsafe { (&*frame.consts.get_ptr(idx)).clone() }
-    })
+    // SAFETY: `get_ptr` checked the index: the entry is written, and stays while its frame is open.
+    with_live(owner, gen, |frame| unsafe { *frame.consts.get_ptr(idx) }).expect("relax: scratch Const escaped its scope")
+}
+
+/// The active frame's id for this tree, if it holds one.
+#[inline]
+pub(crate) fn find_valtree(owner: u64, kind: ValTreeKind<'_>) -> Option<ValTree> {
+    with_top(owner, |frame| frame.find_valtree(kind))?
+}
+
+#[inline]
+pub(crate) fn intern_valtree(owner: u64, kind: ValTreeKind<'_>) -> ValTree {
+    with_top(owner, |frame| frame.intern_valtree(kind)).expect("relax: scratch ValTree intern without active scope")
+}
+
+/// The caller bounds the elements' lifetime by its borrow of the owning `Types`, as for lists.
+#[inline]
+pub(crate) fn valtree_kind(owner: u64, vt: ValTree) -> ValTreeKind<'static> {
+    let (gen, idx) = unpack(vt.0);
+    // SAFETY: as `const_kind`.
+    with_live(owner, gen, |frame| unsafe { *frame.valtrees.get_ptr(idx) }).expect("relax: scratch ValTree escaped its scope")
 }
 
 #[inline]
 pub(crate) fn intern_env(owner: u64, env: ParamEnv, flags: u32, meta_flags: u8, trait_bloom: u64) -> ParamEnvId {
-    STACK.with(|s| {
-        let mut st = s.borrow_mut();
-        let frame = st.top_for_mut(owner).expect("relax: scratch ParamEnv intern without active scope");
-        frame.intern_env(env, flags, meta_flags, trait_bloom)
-    })
+    with_top(owner, |frame| frame.intern_env(env, flags, meta_flags, trait_bloom)).expect("relax: scratch ParamEnv intern without active scope")
 }
 
 #[inline(always)]
 pub(crate) fn env_ptr(owner: u64, id: ParamEnvId) -> *const ScratchEnv {
     let (gen, idx) = unpack(id.raw());
-    STACK.with(|s| {
-        let st = s.borrow();
-        let frame = st.find_live(owner, gen).expect("relax: scratch ParamEnvId escaped its scope");
-        frame.envs.get_ptr(idx)
-    })
+    with_live(owner, gen, |frame| frame.envs.get_ptr(idx)).expect("relax: scratch ParamEnvId escaped its scope")
 }
 
 #[cfg(test)]
@@ -699,6 +773,28 @@ mod tests {
     use crate::program::DefId;
     use crate::tcx::{EvalCx, EvalState, Tcx, TypingEnv};
     use crate::types::{FnHeader, List, RegionArgsId, RegionId, RegionKind, TyId, TyKind, TypeFlags, Types};
+
+    /// Slices longer than a chunk keep their address and words while others are pushed, and a
+    /// cleared buffer takes new ones.
+    #[test]
+    fn overflow_slices_stay_put_until_the_buffer_is_cleared() {
+        use super::{ScratchWords, WORD_CHUNK};
+        let mut words = ScratchWords::new();
+        for keep_first in [true, false] {
+            let long: Vec<Vec<u32>> = (0..40).map(|i| (0..(WORD_CHUNK + 1 + i * 97) as u32).map(|w| w ^ i as u32).collect()).collect();
+            let at: Vec<*const u32> = long.iter().map(|w| { words.push_slice(&w[..3]); words.push_slice(w) }).collect();
+            assert_eq!(words.overflow.len(), long.len());
+            for (w, &p) in long.iter().zip(&at) {
+                // SAFETY: `p` holds `w.len()` words until the buffer is cleared.
+                assert_eq!(unsafe { std::slice::from_raw_parts(p, w.len()) }, &w[..]);
+            }
+            // a slice of exactly one chunk is no overflow
+            words.push_slice(&long[0][..WORD_CHUNK]);
+            assert_eq!(words.overflow.len(), long.len());
+            words.clear(keep_first);
+            assert_eq!((words.overflow.capacity(), words.used, words.chunks.len()), (0, 0, keep_first as usize));
+        }
+    }
 
     #[test]
     fn scratch_isolates_re_infer_types_lists_rargs_consts_and_envs() {
@@ -861,6 +957,37 @@ mod tests {
             tys.intern(TyKind::Ref(false, tys.u32_, r))
         };
         let _ = tys.kind(leaked_inner);
+    }
+
+    /// A panic in nested scopes, one of another interner, leaves the outer frame on top: its ids
+    /// read back, new ones land in it, and the inner scopes' ids are refused.
+    #[test]
+    fn unwinding_nested_scopes_restores_the_outer_frame() {
+        let (tys, other) = (Types::new(), Types::new());
+        let refs = |t: &Types, v: u32| t.intern(TyKind::Ref(false, t.i32_, t.intern_region(RegionKind::ReVar(v))));
+        let _outer = tys.enter_scratch();
+        let outer = refs(&tys, 1);
+        let mut inner = None;
+        let mut entered = false;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _a = tys.enter_scratch();
+            inner = Some(refs(&tys, 2));
+            let _b = other.enter_scratch();
+            let foreign = refs(&other, 3);
+            // below another interner's frame: read, found and interned in their own frames
+            assert!(tys.contains(outer) && tys.contains(inner.unwrap()) && other.contains(foreign));
+            assert_eq!(refs(&tys, 2), inner.unwrap());
+            assert!(*tys.kind(outer) == TyKind::Ref(false, tys.i32_, tys.intern_region(RegionKind::ReVar(1))));
+            entered = true;
+            std::panic::resume_unwind(Box::new(()));
+        })).unwrap_err();
+        assert!(entered && tys.scratch_active() && !other.scratch_active());
+        assert_eq!(refs(&tys, 1), outer);
+        assert!(!tys.contains(inner.unwrap()));
+        assert!(tys.contains(refs(&tys, 2)));
+        drop(_outer);
+        assert!(!tys.scratch_active() && !tys.contains(outer));
+        assert!(super::TOP.with(|t| t.get().is_null()));
     }
 
     #[test]

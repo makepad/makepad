@@ -558,24 +558,25 @@ impl Scan<'_> {
                 match &e.kind {
                     thir::ExprKind::Call { ty, .. } => self.call(*ty, at),
                     thir::ExprKind::Adt(a) => {
+                        let a = &t.thir[*a];
                         self.variant(a.adt_def, a.variant_index.0, Kind::Construct, at);
-                        for f in &a.fields {
+                        for f in t.thir.list(a.fields) {
                             if let Some(&d) = self.fields.get(&(a.adt_def, a.variant_index.0, f.name.0)) {
                                 self.facts.edge(d, Kind::Construct, self.offset(t.thir[f.expr].span), "");
                             }
                         }
                     }
-                    thir::ExprKind::Let { pat, .. } => self.pattern(pat, false),
+                    thir::ExprKind::Let { pat, .. } => self.pattern(&t.thir, *pat, false),
                     thir::ExprKind::NamedConst { def, .. } => self.facts.edge(*def, Kind::Read, at, ""),
                     _ => {}
                 }
             }
-            for arm in &t.thir.arms { self.pattern(&arm.pattern, true); }
+            for arm in &t.thir.arms { self.pattern(&t.thir, arm.pattern, true); }
             for s in &t.thir.stmts {
-                if let thir::StmtKind::Let { pattern, .. } = &s.kind { self.pattern(pattern, false); }
+                if let thir::StmtKind::Let(row) = s.kind { self.pattern(&t.thir, t.thir[row].pattern, false); }
             }
             for param in &t.thir.params {
-                if let Some(pat) = &param.pat { self.pattern(pat, false); }
+                if let Some(pat) = param.pat { self.pattern(&t.thir, pat, false); }
             }
             match build::build_mir(&root, child) {
                 Ok(m) => {
@@ -611,13 +612,13 @@ impl Scan<'_> {
         }
     }
 
-    fn pattern(&mut self, pat: &thir::Pat, arm: bool) {
-        pat.walk_always(|p| {
+    fn pattern(&mut self, thir: &thir::Thir, pat: thir::PatId, arm: bool) {
+        thir.walk_pat_always(pat, |id, p| {
             let at = self.offset(p.span);
             match &p.kind {
                 thir::PatKind::Variant { adt_def, variant_index, .. } => self.variant(*adt_def, variant_index.0, Kind::Match, at),
                 thir::PatKind::Leaf { .. } => if let Some(d) = adt(self.tcx, p.ty) { self.facts.edge(d, Kind::Match, at, ""); },
-                thir::PatKind::Wild if arm && std::ptr::eq(p, pat) => if let Some(d) = adt(self.tcx, p.ty) {
+                thir::PatKind::Wild if arm && id == pat => if let Some(d) = adt(self.tcx, p.ty) {
                     self.facts.edge(d, Kind::Match, at, "_");
                 },
                 _ => {}
@@ -685,8 +686,8 @@ impl Scan<'_> {
         let mut calls = HashMap::new();
         for (i, b) in m.basic_blocks.iter().enumerate() {
             let Some(t) = &b.terminator else { continue };
-            let Term::Call { func: mir::Operand::Constant(c), .. } = &t.kind else { continue };
-            let TyKind::FnDef(d, ..) = self.tcx.tys.kind(c.const_.ty(&self.tcx.tys)) else { continue };
+            let Some(mir::CallTerm { func: mir::Operand::Constant(c), .. }) = t.kind.as_call(&m.arena) else { continue };
+            let TyKind::FnDef(d, ..) = self.tcx.tys.kind(m.arena[*c].const_.ty(&self.tcx.tys)) else { continue };
             let path = crate::typeck::item_path(self.p, self.tcx, *d);
             let lock = lock_method(method_owner(self.p, self.tcx, *d), self.p.name(*d));
             let span = t.source_info.span;
@@ -699,7 +700,7 @@ impl Scan<'_> {
         for (&i, (lock, name)) in &calls {
             if !lock { continue; }
             let Some(t) = &m.basic_blocks[i].terminator else { continue };
-            let Term::Call { destination, target: Some(start), .. } = &t.kind else { continue };
+            let Some(mir::CallTerm { destination, target: Some(start), .. }) = t.kind.as_call(&m.arena) else { continue };
             let mut queue = VecDeque::from([(*start, destination.local)]);
             let mut seen = HashSet::new();
             'path: while let Some((bb, mut guard)) = queue.pop_front() {
@@ -709,16 +710,20 @@ impl Scan<'_> {
                 for st in &block.statements {
                     match &st.kind {
                         mir::StatementKind::StorageDead(l) if *l == guard => continue 'path,
-                        mir::StatementKind::Assign(dst, mir::Rvalue::Use(mir::Operand::Move(src))) if src.local == guard => guard = dst.local,
-                        mir::StatementKind::Assign(dst, _) if dst.is_local() && dst.local == guard => continue 'path,
+                        mir::StatementKind::Assign(dst, rv) => match &m.arena[*rv] {
+                            mir::Rvalue::Use(mir::Operand::Move(src)) if src.local == guard => guard = dst.local,
+                            _ if dst.is_local() && dst.local == guard => continue 'path,
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
                 let Some(t) = &block.terminator else { continue };
                 match &t.kind {
-                    Term::Drop { place, .. } if place.local == guard => continue,
-                    Term::Call { destination, target, args, .. } => {
-                        let moved = args.iter().any(|a| matches!(a, mir::Operand::Move(src) if src.local == guard));
+                    Term::Drop(id) if m.arena[*id].place.local == guard => continue,
+                    Term::Call(id) => {
+                        let mir::CallTerm { destination, target, args, .. } = &m.arena[*id];
+                        let moved = m.arena[*args].iter().any(|a| matches!(a, mir::Operand::Move(src) if src.local == guard));
                         if let Some((nested, path)) = calls.get(&(bb.0 as usize)) {
                             if moved && matches!(path.rsplit("::").next(), Some("unwrap" | "expect" | "unwrap_or_else")) {
                                 guard = destination.local;
@@ -735,7 +740,7 @@ impl Scan<'_> {
                     Term::FalseEdge { real_target, .. } => { queue.push_back((*real_target, guard)); continue; }
                     _ => {}
                 }
-                for next in mir::transform::simplify::successors(&t.kind) { queue.push_back((next, guard)); }
+                for next in mir::transform::simplify::successors(&m.arena, &t.kind) { queue.push_back((next, guard)); }
             }
         }
     }

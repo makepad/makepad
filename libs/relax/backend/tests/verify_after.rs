@@ -24,19 +24,19 @@ fn broken_rir_never_reaches_the_allocator() {
     // a function that returns one value but whose block returns none
     let mut f = Func::new("broken".into(), 0);
     let a = f.vreg(Cls::I);
-    f.params = vec![a];
-    f.rets = vec![Cls::I];
+    f.set_params([a]);
+    f.set_rets([Cls::I]);
     f.block();
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks[0].term = Term::Ret0;
     assert!(f.verify().is_err(), "the fixture must be broken");
     let e = compile(&f).expect_err("broken RIR was compiled");
     assert!(e.contains("RIR broken by"), "{e}");
     // and a sound one still compiles
     let mut g = Func::new("ok".into(), 0);
     let b = g.vreg(Cls::I);
-    g.params = vec![b];
-    g.rets = vec![Cls::I];
+    g.set_params([b]);
+    g.set_rets([Cls::I]);
     g.block();
-    g.blocks[0].term = Term::Ret(vec![b]);
+    g.blocks[0].term = Term::Ret1(b);
     compile(&g).unwrap();
 }

@@ -23,9 +23,9 @@ fn min_max_preserves_nan_fallback_and_zero_ties_at_operand_width() {
             let [lhs, rhs, max, two, zero, neg, sum, product, diff, root, signed_zero] =
                 std::array::from_fn(|_| f.vreg(cls));
             let output = f.vreg(Cls::I);
-            f.params.extend([output, lhs, rhs]);
+            f.set_params([output, lhs, rhs]);
             f.block();
-            f.blocks[0].insts.extend([
+            f.blocks.at_mut(0).extend([
                 Inst::Fconst(max, largest, wide),
                 Inst::Fconst(two, bits(2.0), wide),
                 Inst::Fconst(zero, bits(0.0), wide),
@@ -35,17 +35,16 @@ fn min_max_preserves_nan_fallback_and_zero_ties_at_operand_width() {
                 Inst::FBin(FOp::Sub, wide, diff, sum, product),
                 Inst::FUnary(FUn::Sqrt, wide, root, neg),
                 Inst::FBin(FOp::Mul, wide, signed_zero, rhs, zero),
-            ]);
+            ], 0);
             for (index, operand) in [diff, root, rhs, signed_zero].into_iter().enumerate() {
                 let result = f.vreg(cls);
-                f.blocks[0].insts.extend([
+                f.blocks.at_mut(0).extend([
                     Inst::FBin(op, wide, result, lhs, operand),
                     Inst::Store(mem, output, index as i32 * bytes, result),
-                ]);
+                ], 0);
             }
-            let block = &mut f.blocks[0];
-            block.term = Term::Ret(vec![]);
-            block.pos.resize(block.insts.len(), 0);
+            let mut block = f.blocks.at_mut(0);
+            block.term = Term::Ret0;
             min_max_non_nan(&options, &mut f);
             f.verify().unwrap();
             let code = emit(&options, &f, Alloc::Thorough, &|_| None).unwrap();
@@ -87,9 +86,9 @@ fn packed_trees_read_the_current_scalar_across_stores_and_backedges() {
     let mut f = Func::new("packed_loop".into(), 0);
     let [out, remaining] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [x, y, scale, next] = std::array::from_fn(|_| f.vreg(Cls::F64));
-    f.params.extend([out, x, y, scale, next]);
+    f.set_params([out, x, y, scale, next]);
     for _ in 0..3 { f.block(); }
-    f.blocks[0].insts.push(Inst::Iconst(remaining, 2));
+    f.blocks.at_mut(0).push(Inst::Iconst(remaining, 2), 0);
     f.blocks[0].term = Term::Jump(1);
     for offset in [0, 8] {
         let mut roots = [x, y];
@@ -97,27 +96,26 @@ fn packed_trees_read_the_current_scalar_across_stores_and_backedges() {
             // Eleven operations amortize the packer's two lane extracts and input broadcasts.
             for _ in 0..11 {
                 let dst = f.vreg(Cls::F64);
-                f.blocks[1].insts.push(Inst::FBin(FOp::Mul, true, dst, *root, scale));
+                f.blocks.at_mut(1).push(Inst::FBin(FOp::Mul, true, dst, *root, scale), 0);
                 *root = dst;
             }
         }
         let result = f.vreg(Cls::F64);
-        f.blocks[1].insts.extend([
+        f.blocks.at_mut(1).extend([
             Inst::FBin(FOp::Sub, true, result, roots[0], roots[1]),
             Inst::Store(Mem::F64, out, offset, result),
-        ]);
-        if offset == 0 { f.blocks[1].insts.push(Inst::Mov(scale, next)); }
+        ], 0);
+        if offset == 0 { f.blocks.at_mut(1).push(Inst::Mov(scale, next), 0); }
     }
-    f.blocks[1].insts.extend([
+    f.blocks.at_mut(1).extend([
         Inst::IBinI(IOp::Add, U64, out, out, 16),
         Inst::IBinI(IOp::Sub, U64, remaining, remaining, 1),
-    ]);
+    ], 0);
     f.blocks[1].term = Term::Branch(remaining, 1, 2);
-    f.blocks[2].term = Term::Ret(vec![]);
-    for block in &mut f.blocks { block.pos.resize(block.insts.len(), 0); }
+    f.blocks[2].term = Term::Ret0;
     vectorize_reductions(&options, &mut f);
     f.verify().unwrap();
-    assert!(f.blocks[1].insts.iter().any(|i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))));
+    assert!(f.blocks.insts(1).iter().any(|i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))));
     let code = emit(&options, &f, Alloc::Thorough, &|_| None).unwrap();
     let run: relax_backend::host_fn_ptr!(fn(*mut f64, f64, f64, f64, f64)) =
         unsafe { std::mem::transmute(code.code.ptr()) };
@@ -147,13 +145,13 @@ fn contract_only_with_permission_hardware_and_live_factors() {
             {
                 let mut f = Func::new("product".into(), 0);
                 if fast {
-                    f.hints = RelaxHints::SIMD_FAST;
+                    f.aux_mut().hints = RelaxHints::SIMD_FAST;
                 }
                 let [a, b, c, t, d] = std::array::from_fn(|_| f.vreg(cls));
-                f.params = vec![a, b, c];
-                f.rets = vec![cls];
+                f.set_params([a, b, c]);
+                f.set_rets([cls]);
                 f.block();
-                let block = &mut f.blocks[0];
+                let mut block = f.blocks.at_mut(0);
                 let bin = |op, d, x, y| {
                     if vector {
                         let v = match op {
@@ -166,25 +164,23 @@ fn contract_only_with_permission_hardware_and_live_factors() {
                         Inst::FBin(op, true, d, x, y)
                     }
                 };
-                block.insts.push(bin(FOp::Mul, t, a, b));
+                block.push(bin(FOp::Mul, t, a, b), 0);
                 if clobber {
-                    block.insts.push(Inst::Mov(a, c));
+                    block.push(Inst::Mov(a, c), 0);
                 }
                 let (x, y) = if reverse { (c, t) } else { (t, c) };
-                block.insts.push(bin(op, d, x, y));
-                block.pos.resize(block.insts.len(), 0);
-                block.term = Term::Ret(vec![d]);
+                block.push(bin(op, d, x, y), 0);
+                block.term = Term::Ret1(d);
                 vectorize_reductions(&opts, &mut f);
                 f.verify().unwrap();
-                let got = f.blocks[0].insts.iter().find_map(|i| match i {
+                let got = f.blocks.insts(0).iter().find_map(|i| match i {
                     Inst::VFma(np, na, false, true, _, _, _, _) if vector => Some((*np, *na)),
                     Inst::FMulAdd(np, na, true, _, _, _, _) if !vector => Some((*np, *na)),
                     _ => None,
                 });
                 if expect {
                     assert!(
-                        !f.blocks[0]
-                            .insts
+                        !f.blocks.insts(0)
                             .iter()
                             .any(|i| matches!(i, Inst::FBin(FOp::Mul, ..) | Inst::VX(VX::FMul(..), ..))),
                         "redundant multiply"
@@ -205,39 +201,38 @@ fn folds_require_hint_and_reciprocals_normal_at_operand_width() {
         for fast in [false, true] {
             let mut f = Func::new("folds".into(), 0);
             if fast {
-                f.hints = RelaxHints::SIMD_FAST;
+                f.aux_mut().hints = RelaxHints::SIMD_FAST;
             }
             let x = f.vreg(cls);
-            f.params.push(x);
+            f.params.push(x.into());
             f.block();
             let mut ret = Vec::new();
             for c in [-3.0, 0.0, f64::INFINITY, f64::NAN, largest] {
                 let k = f.vreg(cls);
                 let d = f.vreg(cls);
-                f.blocks[0].insts.extend([Inst::Fconst(k, bits(c), double), Inst::FBin(FOp::Div, double, d, x, k)]);
+                f.blocks.at_mut(0).extend([Inst::Fconst(k, bits(c), double), Inst::FBin(FOp::Div, double, d, x, k)], 0);
                 ret.push(d);
             }
             let zero = f.vreg(cls);
             let one = f.vreg(cls);
-            f.blocks[0].insts.extend([Inst::Fconst(zero, 0, double), Inst::Fconst(one, bits(1.0), double)]);
+            f.blocks.at_mut(0).extend([Inst::Fconst(zero, 0, double), Inst::Fconst(one, bits(1.0), double)], 0);
             for (op, l, r) in
                 [(FOp::Add, zero, x), (FOp::Sub, x, zero), (FOp::Sub, x, x), (FOp::Mul, x, zero), (FOp::Mul, one, x)]
             {
                 let d = f.vreg(cls);
-                f.blocks[0].insts.push(Inst::FBin(op, double, d, l, r));
+                f.blocks.at_mut(0).push(Inst::FBin(op, double, d, l, r), 0);
                 ret.push(d);
             }
-            f.rets = vec![cls; ret.len()];
-            let b = &mut f.blocks[0];
-            b.pos.resize(b.insts.len(), 0);
-            b.term = Term::Ret(ret.clone());
+            f.set_rets(vec![cls; ret.len()]);
+            let mut b = f.blocks.at_mut(0);
+            b.term = f.ops.ret(ret.clone());
             vectorize_reductions(&Options::default(), &mut f);
             f.verify().unwrap();
-            let mut ops = f.blocks[0].insts.iter().filter_map(|i| if let Inst::FBin(op, ..) = i { Some(*op) } else { None });
+            let mut ops = f.blocks.insts(0).iter().filter_map(|i| if let Inst::FBin(op, ..) = i { Some(*op) } else { None });
             assert_eq!(ops.next(), Some(if fast { FOp::Mul } else { FOp::Div }));
             assert_eq!(ops.filter(|op| *op == FOp::Div).count(), 4);
             for (j, &d) in ret[5..].iter().enumerate() {
-                assert!(f.blocks[0].insts.iter().any(|i| match i {
+                assert!(f.blocks.insts(0).iter().any(|i| match i {
                     Inst::FBin(_, _, to, ..) => !fast && d == *to,
                     Inst::Mov(to, from) => fast && d == *to && x == *from && matches!(j, 0 | 1 | 4),
                     Inst::Fconst(to, 0, _) => fast && d == *to && matches!(j, 2 | 3),
@@ -262,19 +257,19 @@ fn reduction_requires_independence_and_keeps_the_unfused_simd_fallback() {
             opts.cpu.fma = fma;
             let mut f = Func::new("sums".into(), 0);
             if fast {
-                f.hints = RelaxHints::SIMD_FAST;
+                f.aux_mut().hints = RelaxHints::SIMD_FAST;
             }
             let [base, n, i, off, addr, enter, more] = std::array::from_fn(|_| f.vreg(Cls::I));
             let [sum, energy, x, square] = std::array::from_fn(|_| f.vreg(float));
-            f.params = vec![base, n, sum, energy];
-            f.rets = vec![float, float];
+            f.set_params([base, n, sum, energy]);
+            f.set_rets([float, float]);
             for _ in 0..3 {
                 f.block();
             }
-            f.blocks[0].insts = vec![Inst::Iconst(i, 0), Inst::ICmp(Cond::Lt, false, enter, i, n)];
+            f.blocks.at_mut(0).set_insts(vec![Inst::Iconst(i, 0), Inst::ICmp(Cond::Lt, false, enter, i, n)], 0);
             f.blocks[0].term = Term::Branch(enter, 1, 2);
             let factor = if dependent { sum } else { x };
-            f.blocks[1].insts = vec![
+            f.blocks.at_mut(1).set_insts(vec![
                 Inst::IBinI(IOp::Shl, U64, off, i, if double { 3 } else { 2 }),
                 Inst::IBin(IOp::Add, U64, addr, base, off),
                 Inst::Load(if double { Mem::F64 } else { Mem::F32 }, x, addr, 0),
@@ -283,19 +278,15 @@ fn reduction_requires_independence_and_keeps_the_unfused_simd_fallback() {
                 Inst::FBin(FOp::Add, double, energy, energy, square),
                 Inst::IBinI(IOp::Add, U64, i, i, 1),
                 Inst::ICmp(Cond::Lt, false, more, i, n),
-            ];
+            ], 0);
             f.blocks[1].term = Term::Branch(more, 1, 2);
-            f.blocks[2].term = Term::Ret(vec![sum, energy]);
-            for b in &mut f.blocks {
-                b.pos.resize(b.insts.len(), 0);
-            }
+            f.blocks[2].term = Term::Ret2([sum, energy]);
             if fast && !dependent {
                 let mut single = f.clone();
-                single.blocks[1].insts.remove(3); // keep only the sum of squares
-                single.blocks[1].pos.pop();
+                single.blocks.at_mut(1).remove(3); // keep only the sum of squares
                 vectorize_reductions(&opts, &mut single);
                 single.verify().unwrap();
-                let updates = |b: &Block| {
+                let updates = |b: BlockRef<'_>| {
                     b.insts.iter().filter_map(|i| match i {
                         Inst::VFma(_, _, _, _, acc, _, _, old) if acc == old => Some(*acc),
                         Inst::VX(VX::FAdd(_, _), acc, old, _) if acc == old => Some(*acc),
@@ -303,12 +294,12 @@ fn reduction_requires_independence_and_keeps_the_unfused_simd_fallback() {
                     }).collect::<std::collections::HashSet<_>>().len()
                 };
                 assert!(single.blocks.iter().enumerate().any(|(j, b)| {
-                    b.term.succs().any(|t| t == j as u32) && updates(b) == 4
+                    b.term.succs(&single.ops).any(|t| t == j as u32) && updates(b) == 4
                 }), "single reduction needs four independent accumulators");
             }
             vectorize_reductions(&opts, &mut f);
             f.verify().unwrap();
-            let any = |test: fn(&Inst) -> bool| f.blocks.iter().flat_map(|b| &b.insts).any(test);
+            let any = |test: fn(&Inst) -> bool| f.blocks.iter().flat_map(|b| b.insts).any(test);
             let wide = fast && !dependent;
             assert_eq!(any(|i| matches!(i, Inst::VFma(..))), wide && fma);
             assert_eq!(any(|i| matches!(i, Inst::VX(VX::FMul(..), ..))), wide && !fma);
@@ -324,26 +315,25 @@ fn minmax_select_uses_the_values_compared_at_the_branch() {
             for clobber in [false, true] {
                 let mut f = Func::new("select".into(), 0);
                 if fast {
-                    f.hints = RelaxHints::SIMD_FAST;
+                    f.aux_mut().hints = RelaxHints::SIMD_FAST;
                 }
                 let [a, b, replacement, d] = std::array::from_fn(|_| f.vreg(Cls::F64));
                 let cond = f.vreg(Cls::I);
-                f.params = vec![a, b, replacement];
-                f.rets = vec![Cls::F64];
+                f.set_params([a, b, replacement]);
+                f.set_rets([Cls::F64]);
                 f.block();
-                let block = &mut f.blocks[0];
-                block.insts.push(Inst::FCmp(Cond::Lt, true, cond, a, b));
+                let mut block = f.blocks.at_mut(0);
+                block.push(Inst::FCmp(Cond::Lt, true, cond, a, b), 0);
                 if clobber {
-                    block.insts.push(Inst::Mov(a, replacement));
+                    block.push(Inst::Mov(a, replacement), 0);
                 }
                 let (t, e) = if reverse { (b, a) } else { (a, b) };
-                block.insts.push(Inst::Sel(d, cond, t, e));
-                block.pos.resize(block.insts.len(), 0);
-                block.term = Term::Ret(vec![d]);
+                block.push(Inst::Sel(d, cond, t, e), 0);
+                block.term = Term::Ret1(d);
                 vectorize_reductions(&Options::default(), &mut f);
                 f.verify().unwrap();
                 let op = if reverse { FOp::MaxGt } else { FOp::MinLt };
-                assert_eq!(f.blocks[0].insts.contains(&Inst::FBin(op, true, d, t, e)), fast && !clobber);
+                assert_eq!(f.blocks.insts(0).contains(&Inst::FBin(op, true, d, t, e)), fast && !clobber);
             }
         }
     }
@@ -359,41 +349,39 @@ fn two_trees_over_a_point(rewrite: bool) -> Func {
     let mut f = Func::new("two_trees".into(), 0);
     let [out, input, pa, na] = std::array::from_fn(|_| f.vreg(Cls::I));
     let [fresh, zero] = std::array::from_fn(|_| f.vreg(Cls::F64));
-    f.params.extend([out, input, fresh]);
+    f.set_params([out, input, fresh]);
     let (p, n) = (f.slot(24, 8), f.slot(24, 8));
     f.block();
-    f.blocks[0].insts.extend([Inst::SlotAddr(pa, p), Inst::SlotAddr(na, n), Inst::Fconst(zero, 0, true)]);
+    f.blocks.at_mut(0).extend([Inst::SlotAddr(pa, p), Inst::SlotAddr(na, n), Inst::Fconst(zero, 0, true)], 0);
     for k in 0..3 {
         let t = f.vreg(Cls::F64);
-        f.blocks[0].insts.extend([Inst::Load(Mem::F64, t, input, 8 * k), Inst::Store(Mem::F64, pa, 8 * k, t)]);
+        f.blocks.at_mut(0).extend([Inst::Load(Mem::F64, t, input, 8 * k), Inst::Store(Mem::F64, pa, 8 * k, t)], 0);
     }
     for j in 0..2 {
         let field: [VReg; 3] = std::array::from_fn(|_| f.vreg(Cls::F64));
         for (k, &d) in field.iter().enumerate() {
-            f.blocks[0].insts.push(Inst::Load(Mem::F64, d, pa, 8 * k as i32));
+            f.blocks.at_mut(0).push(Inst::Load(Mem::F64, d, pa, 8 * k as i32), 0);
         }
         let mut lanes = [field[0], field[2]];
         for lane in &mut lanes {
             for step in 0..16 {
                 let d = f.vreg(Cls::F64);
                 let (op, with) = [(FOp::Mul, field[1]), (FOp::Add, field[2]), (FOp::Mul, field[1]), (FOp::Add, zero)][step % 4];
-                f.blocks[0].insts.push(Inst::FBin(op, true, d, *lane, with));
+                f.blocks.at_mut(0).push(Inst::FBin(op, true, d, *lane, with), 0);
                 *lane = d;
             }
         }
         let result = f.vreg(Cls::F64);
-        f.blocks[0].insts.extend([Inst::FBin(FOp::Sub, true, result, lanes[0], lanes[1]), Inst::Store(Mem::F64, na, 8 * j, result)]);
+        f.blocks.at_mut(0).extend([Inst::FBin(FOp::Sub, true, result, lanes[0], lanes[1]), Inst::Store(Mem::F64, na, 8 * j, result)], 0);
         if rewrite && j == 0 {
-            f.blocks[0].insts.push(Inst::Store(Mem::F64, pa, 8, fresh));
+            f.blocks.at_mut(0).push(Inst::Store(Mem::F64, pa, 8, fresh), 0);
         }
     }
     for j in 0..2 {
         let t = f.vreg(Cls::F64);
-        f.blocks[0].insts.extend([Inst::Load(Mem::F64, t, na, 8 * j), Inst::Store(Mem::F64, out, 8 * j, t)]);
+        f.blocks.at_mut(0).extend([Inst::Load(Mem::F64, t, na, 8 * j), Inst::Store(Mem::F64, out, 8 * j, t)], 0);
     }
-    f.blocks[0].term = Term::Ret(vec![]);
-    let len = f.blocks[0].insts.len();
-    f.blocks[0].pos.resize(len, 0);
+    f.blocks[0].term = Term::Ret0;
     f
 }
 
@@ -411,7 +399,7 @@ fn chain_difference(p: [f64; 3]) -> f64 {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn count(f: &Func, test: fn(&Inst) -> bool) -> usize {
-    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| test(i)).count()
+    f.blocks.iter().flat_map(|b| b.insts).filter(|i| test(i)).count()
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -476,21 +464,21 @@ fn packed_trees_rematerialize_constants_and_scalar_splats_after_a_call() {
     for bits in [0, 1.5f64.to_bits()] {
         let mut f = two_trees_over_a_point(true);
         let scalar = f.params[2];
-        for i in &mut f.blocks[0].insts {
+        for i in &mut *f.blocks.at_mut(0).insts_mut() {
             match i {
                 Inst::Fconst(_, n, _) => *n = bits,
-                Inst::FBin(FOp::Mul, true, _, _, rhs) => *rhs = scalar,
-                Inst::Store(_, _, _, v) if *v == scalar => *i = Inst::Call(Callee::Fn(7), vec![], vec![]),
+                Inst::FBin(FOp::Mul, true, _, _, rhs) => *rhs = scalar.vreg,
+                Inst::Store(_, _, _, v) if *v == scalar.vreg => *i = f.ops.call(Callee::Fn(7), [], []),
                 _ => {}
             }
         }
         assert!(vectorize_reductions(&options, &mut f));
         f.verify().unwrap();
-        let insts = &f.blocks[0].insts;
-        let call = insts.iter().position(|i| matches!(i, Inst::Call(..))).unwrap();
+        let insts = f.blocks.insts(0);
+        let call = insts.iter().position(|i| matches!(i, any_call!())).unwrap();
         for region in [&insts[..call], &insts[call + 1..]] {
             assert!(region.iter().any(|i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))), "each tree was packed");
-            assert!(region.iter().any(|i| matches!(i, Inst::Conv(Conv::FToBits(true), _, s) if *s == scalar)), "each tree broadcasts the scalar");
+            assert!(region.iter().any(|i| matches!(i, Inst::Conv(Conv::FToBits(true), _, s) if *s == scalar.vreg)), "each tree broadcasts the scalar");
             assert!(region.iter().any(|i| match *i {
                 Inst::VConst(_, 0) => bits == 0,
                 Inst::Iconst(_, n) => n as u64 == bits && bits != 0,
@@ -510,11 +498,11 @@ fn pack_double_trees_hoists_const_splat_only_with_headroom_and_respects_toggle()
         let mut f = two_trees_over_a_point(false);
         let [ptr, left, bits] = std::array::from_fn(|_| f.vreg(Cls::I));
         let [zero, scale, a, m] = std::array::from_fn(|_| f.vreg(Cls::V128));
-        f.params.extend([ptr, left]);
+        f.set_params([ptr, left]);
         f.block();
         f.block();
         f.blocks[0].term = Term::Jump(1);
-        f.blocks[1].insts.extend([
+        f.blocks.at_mut(1).extend([
             Inst::VConst(zero, 0),
             Inst::Iconst(bits, 1.5f64.to_bits() as i64),
             Inst::VX(VX::Splat(VW::D), scale, bits, bits),
@@ -522,20 +510,19 @@ fn pack_double_trees_hoists_const_splat_only_with_headroom_and_respects_toggle()
             Inst::VX(VX::FMul(VW::D, NanBits::Host), m, a, scale),
             Inst::VX(VX::FAdd(VW::D, NanBits::Host), a, m, zero),
             Inst::VStore(ptr, 0, a),
-        ]);
+        ], 0);
         for k in 0..busy {
             let v = f.vreg(Cls::V128);
-            f.blocks[1].insts.extend([Inst::VLoad(v, ptr, 16 + 16 * k as i32), Inst::VStore(ptr, 16 + 16 * k as i32, v)]);
+            f.blocks.at_mut(1).extend([Inst::VLoad(v, ptr, 16 + 16 * k as i32), Inst::VStore(ptr, 16 + 16 * k as i32, v)], 0);
         }
-        f.blocks[1].insts.extend([Inst::IBinI(IOp::Add, U64, ptr, ptr, 16), Inst::IBinI(IOp::Sub, U64, left, left, 1)]);
+        f.blocks.at_mut(1).extend([Inst::IBinI(IOp::Add, U64, ptr, ptr, 16), Inst::IBinI(IOp::Sub, U64, left, left, 1)], 0);
         f.blocks[1].term = Term::Branch(left, 1, 2);
-        f.blocks[2].term = Term::Ret(vec![]);
-        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.blocks[2].term = Term::Ret0;
         f
     };
     // the constants of block `b`: (zero vectors, broadcasts of 1.5)
     let made = |f: &Func, b: usize| {
-        let insts = &f.blocks[b].insts;
+        let insts = f.blocks.insts(b);
         let literal = |r: VReg| insts.iter().any(|i| matches!(i, Inst::Iconst(d, n) if *d == r && *n as u64 == 1.5f64.to_bits()));
         (insts.iter().filter(|i| matches!(i, Inst::VConst(_, 0))).count(),
          insts.iter().filter(|i| matches!(i, Inst::VX(VX::Splat(VW::D), _, r, _) if literal(*r))).count())
@@ -552,22 +539,21 @@ fn pack_double_trees_hoists_const_splat_only_with_headroom_and_respects_toggle()
     roomy.verify().unwrap();
     assert_eq!(made(&roomy, 1), (0, 0), "{}", roomy.dump());
     assert_eq!(made(&roomy, 0).1, before.1 + 1, "the broadcast is in the block in front:\n{}", roomy.dump());
-    assert!(matches!(roomy.blocks[0].insts.last(), Some(Inst::VConst(_, 0) | Inst::VX(VX::Splat(VW::D), ..))));
+    assert!(matches!(roomy.blocks.insts(0).last(), Some(Inst::VConst(_, 0) | Inst::VX(VX::Splat(VW::D), ..))));
     let mut empty_pre = build(0);
     let pre = empty_pre.block();
     empty_pre.blocks[0].term = Term::Jump(pre);
     empty_pre.blocks[pre as usize].term = Term::Jump(1);
-    empty_pre.blocks[1].pos[..3].copy_from_slice(&[11, 12, 13]);
+    for k in 0..3 { empty_pre.blocks.at_mut(1).set_pos(k, 11 + k as u64); }
     assert!(vectorize_reductions(&Options::default(), &mut empty_pre));
-    let mut positions = empty_pre.blocks[pre as usize].pos.clone();
+    let mut positions = empty_pre.blocks.pos(pre as usize).to_vec();
     positions.sort_unstable();
     assert_eq!(positions, [11, 12, 13], "an empty preheader preserves each hoisted instruction's position");
     let mut calls = build(0);
     let latch = calls.block();
-    calls.blocks[latch as usize].insts.push(Inst::Call(Callee::Fn(7), vec![], vec![]));
-    calls.blocks[latch as usize].pos.push(0);
+    calls.blocks.at_mut(latch as usize).push(OpPool::default().call(Callee::Fn(7), [], []), 0);
     calls.blocks[latch as usize].term = Term::Jump(1);
-    calls.blocks[1].term.map_succs(|s| if s == 1 { latch } else { s });
+    calls.blocks[1].term.map_succs(&mut calls.ops, |s| if s == 1 { latch } else { s });
     assert!(vectorize_reductions(&Options::default(), &mut calls));
     assert_eq!(made(&calls, 1), (1, 1), "a call in another loop block keeps both constants local");
     // twenty more live in it: a constant held across the loop would cost a spill, none moves
@@ -590,21 +576,21 @@ fn min_max_non_nan_finite_bounds_ieee754_matrix() {
         let mut f = Func::new("bounds".into(), 0);
         let [n, m, again] = std::array::from_fn(|_| f.vreg(Cls::I));
         let [lhs, unknown, d] = std::array::from_fn(|_| f.vreg(cls));
-        f.params.extend([n, m, again, lhs, unknown]);
+        f.set_params([n, m, again, lhs, unknown]);
         for _ in 0..3 { f.block(); }
         let k = |f: &mut Func, v: f64| {
             let r = f.vreg(cls);
-            f.blocks[0].insts.push(Inst::Fconst(r, if wide { v.to_bits() } else { u64::from((v as f32).to_bits()) }, wide));
+            f.blocks.at_mut(0).push(Inst::Fconst(r, if wide { v.to_bits() } else { u64::from((v as f32).to_bits()) }, wide), 0);
             r
         };
         let bin = |f: &mut Func, b: usize, op, x, y| {
             let r = f.vreg(cls);
-            f.blocks[b].insts.push(Inst::FBin(op, wide, r, x, y));
+            f.blocks.at_mut(b).push(Inst::FBin(op, wide, r, x, y), 0);
             r
         };
         let int = |f: &mut Func, ty, v| {
             let r = f.vreg(cls);
-            f.blocks[0].insts.push(Inst::Conv(Conv::IntToF(ty, wide), r, v));
+            f.blocks.at_mut(0).push(Inst::Conv(Conv::IntToF(ty, wide), r, v), 0);
             r
         };
         let largest = if wide { f64::MAX } else { f64::from(f32::MAX) };
@@ -622,7 +608,7 @@ fn min_max_non_nan_finite_bounds_ieee754_matrix() {
                 let (xx, yy) = (bin(&mut f, 0, FOp::Mul, x, x), bin(&mut f, 0, FOp::Mul, y, y));
                 let sum = bin(&mut f, 0, FOp::Add, xx, yy);
                 let r = f.vreg(cls);
-                f.blocks[0].insts.push(Inst::FUnary(FUn::Sqrt, wide, r, sum));
+                f.blocks.at_mut(0).push(Inst::FUnary(FUn::Sqrt, wide, r, sum), 0);
                 r
             }
             Case::Overflow => {
@@ -645,7 +631,7 @@ fn min_max_non_nan_finite_bounds_ieee754_matrix() {
             Case::SqrtSigned => {
                 let x = int(&mut f, I32, n);
                 let r = f.vreg(cls);
-                f.blocks[0].insts.push(Inst::FUnary(FUn::Sqrt, wide, r, x));
+                f.blocks.at_mut(0).push(Inst::FUnary(FUn::Sqrt, wide, r, x), 0);
                 r
             }
             Case::CubeNarrow => {
@@ -659,7 +645,7 @@ fn min_max_non_nan_finite_bounds_ieee754_matrix() {
             Case::Recurrence => {
                 // `x = 0.0; loop { x = x + 1.0 }`: no bound holds for every iteration
                 let (x, one) = (k(&mut f, 0.0), k(&mut f, 1.0));
-                f.blocks[1].insts.push(Inst::FBin(FOp::Add, wide, x, x, one));
+                f.blocks.at_mut(1).push(Inst::FBin(FOp::Add, wide, x, x, one), 0);
                 block = 1;
                 x
             }
@@ -671,17 +657,16 @@ fn min_max_non_nan_finite_bounds_ieee754_matrix() {
             // one of the kinds known before bounds were: an integer conversion itself
             Case::Converted => int(&mut f, U64, n),
         };
-        f.blocks[block].insts.push(Inst::FBin(FOp::Max, wide, d, first, operand));
+        f.blocks.at_mut(block).push(Inst::FBin(FOp::Max, wide, d, first, operand), 0);
         f.blocks[0].term = Term::Jump(1);
         f.blocks[1].term = Term::Branch(again, 1, 2);
-        f.blocks[2].term = Term::Ret(vec![]);
-        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.blocks[2].term = Term::Ret0;
         let mut options = Options::default();
         options.target = target.into();
         options.opt = opt.iter().map(|t| t.to_string()).collect();
         let changed = min_max_non_nan(&options, &mut f);
         f.verify().unwrap();
-        let Some(&Inst::FBin(op, _, _, a, b)) = f.blocks[block].insts.last() else { panic!() };
+        let Some(&Inst::FBin(op, _, _, a, b)) = f.blocks.insts(block).last() else { panic!() };
         assert_eq!(changed, op != FOp::Max, "{case:?}");
         assert_eq!((a, b), (first, operand), "{case:?}: the operands keep their order");
         (op, changed)

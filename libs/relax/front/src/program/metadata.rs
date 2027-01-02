@@ -35,7 +35,8 @@ impl Program {
                 }
                 return Ok(Some(row));
             }
-            if !id.is_body_local() || !self.fn_is_lazy(id.body_owner()) { return Ok(None); }
+            // (also an owner an edit moved on: the id names its replaced body's definition)
+            if !id.is_body_local() || self.defs.get(id.body_owner().0 as usize).is_none_or(|o| self.lazy_body_item(id.body_owner(), self.first_version(o.file)).is_none()) { return Ok(None); }
             crate::def_collector::ensure_body_defs(self, id.body_owner())
                 .map_err(|_| ReadError::RecollectScope(id.body_owner()))?;
             if !self.has_def(id) { return Ok(None); }
@@ -119,9 +120,9 @@ impl Program {
     }
 
     fn metadata_binding(&self, id: u32, name: Sym, ns: Namespace, q: &mut GlobQuery) -> Result<Option<(DefId, BindVis)>, ReadError> {
-        if let Some(&answer) = q.memo.get(&id) { return Ok(answer); }
+        if let Some(&(answer, _)) = q.memo.get(&id) { return Ok(answer); }
         if q.open.contains(&id) {
-            let previous = q.prev.get(&id).copied().flatten();
+            let previous = q.prev.get(&id).and_then(|r| r.0);
             q.hits.push((id, previous));
             return Ok(previous);
         }
@@ -160,7 +161,7 @@ impl Program {
             if matches!(best, Some((_, None))) { break; }
         }
         q.open.pop();
-        q.memo.insert(id, best);
+        q.memo.insert(id, (best, false));
         Ok(best)
     }
 

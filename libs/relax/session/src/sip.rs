@@ -80,6 +80,17 @@ impl std::hash::Hasher for Sip128 {
     }
 }
 
+/// The 1 to 7 bytes of `b` as a little-endian number, from loads that overlap instead of one per byte.
+#[inline(always)]
+fn low_bytes(b: &[u8]) -> u64 {
+    let n = b.len();
+    if let (Some(lo), Some(hi)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+        u32::from_le_bytes(*lo) as u64 | (u32::from_le_bytes(*hi) as u64) << (8 * (n - 4))
+    } else {
+        b[0] as u64 | (b[n / 2] as u64) << (8 * (n / 2)) | (b[n - 1] as u64) << (8 * (n - 1))
+    }
+}
+
 impl Default for Sip128 {
     fn default() -> Self {
         Sip128::new()
@@ -121,30 +132,26 @@ impl Sip128 {
         self.ntail = t + n - 8;
     }
 
-    pub fn write(&mut self, mut b: &[u8]) {
-        self.len = self.len.wrapping_add(b.len() as u64);
-        if self.ntail > 0 {
-            while self.ntail < 8 && !b.is_empty() {
-                self.tail |= (b[0] as u64) << (8 * self.ntail);
-                self.ntail += 1;
-                b = &b[1..];
+    pub fn write(&mut self, b: &[u8]) {
+        let (words, rest) = b.as_chunks::<8>();
+        self.len = self.len.wrapping_add(8 * words.len() as u64);
+        let t = 8 * self.ntail as u32;
+        if t == 0 {
+            for w in words {
+                self.word(u64::from_le_bytes(*w));
             }
-            if self.ntail < 8 {
-                return;
+        } else {
+            // every word straddles two of the stream's: its low bytes end one, the others start the next
+            for w in words {
+                let x = u64::from_le_bytes(*w);
+                let m = self.tail | x << t;
+                self.word(m);
+                self.tail = x >> (64 - t);
             }
-            let m = self.tail;
-            self.word(m);
-            self.tail = 0;
-            self.ntail = 0;
         }
-        let mut chunks = b.chunks_exact(8);
-        for ch in &mut chunks {
-            self.word(u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]));
+        if !rest.is_empty() {
+            self.put(low_bytes(rest), rest.len());
         }
-        for (i, x) in chunks.remainder().iter().enumerate() {
-            self.tail |= (*x as u64) << (8 * i);
-        }
-        self.ntail = chunks.remainder().len();
     }
 
     pub fn u8(&mut self, x: u8) {
@@ -382,6 +389,31 @@ pub(crate) unsafe fn reset_statics() {
     reset(&LATE, crate::sync::Mutex::new(None));
     reset(&LATE_FIRST, crate::sync::Mutex::new(None));
     reset(&LATE_NODE, crate::sync::Mutex::new(None));
+}
+
+#[cfg(test)]
+mod sip_tests {
+    use super::*;
+
+    /// The hash depends on the bytes alone: every length, cut in two at every place, gives what
+    /// one byte at a time gives.
+    #[test]
+    fn writes_of_any_cut_hash_the_same() {
+        let bytes: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(151) ^ 0xa5).collect();
+        for n in 0..=bytes.len() {
+            let mut single = Sip128::new();
+            for b in &bytes[..n] {
+                single.u8(*b);
+            }
+            let want = single.finish128();
+            for cut in 0..=n {
+                let mut h = Sip128::new();
+                h.write(&bytes[..cut]);
+                h.write(&bytes[cut..n]);
+                assert_eq!(h.finish128(), want, "{n} bytes cut at {cut}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

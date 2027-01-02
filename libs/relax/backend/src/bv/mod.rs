@@ -1,5 +1,5 @@
 //! Bounded bitvector equivalence: the shared, dependency-free core of Relax's translation
-//! validation (pass checking, machine-code lifters and superoptimizer gating build on it). Two
+//! validation (pass checking, machine-code lifters build on it). Two
 //! computations are proven equal for every input, refuted with concrete inputs that tell them
 //! apart, or left unknown, which callers treat as "not proven":
 //! 1. [`dag`]: terms in a hash-consed DAG of bitvectors up to 128 bits, exact-IEEE float atoms

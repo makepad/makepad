@@ -607,7 +607,7 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
     pub(crate) fn operand_ty(&self, body: &Body, operand: &mir::Operand) -> TyId {
         match operand {
             mir::Operand::Copy(p) | mir::Operand::Move(p) => p.ty(body, self.tcx).expect("typed MIR place").ty,
-            mir::Operand::Constant(c) => match &c.const_ {
+            mir::Operand::Constant(c) => match &body.arena[*c].const_ {
                 mir::Const::Val(_, ty) | mir::Const::Ty(ty, _) | mir::Const::Unevaluated { ty, .. } => *ty,
             },
             mir::Operand::RuntimeChecks(_) => self.tcx.tys.bool_,
@@ -831,17 +831,24 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
             AggregateKind::Adt(def, variant, args, _, active) => {
                 let fields = &self.tcx.adts[def].variants[variant.0 as usize].fields;
                 let field = fields.get(active.unwrap_or(field).0 as usize).ok_or(fields.len())?;
-                let ty = self.tcx.instantiate_ty(self.prog, *def, args, field.ty);
+                let ty = self.tcx.instantiate_ty(self.prog, *def, self.tcx.tys.list(*args), field.ty);
                 Ok(BorrowckTypeOps::normalize(self, out, ty, Locations::Single(at)))
             }
             AggregateKind::Closure(id, args) | AggregateKind::Coroutine(id, args) | AggregateKind::CoroutineClosure(id, args) => {
-                let ty = self.closure_ty(*id, args);
+                let ty = self.closure_ty(*id, self.tcx.tys.list(*args));
                 let TyKind::Closure(_, _, args) = self.tcx.tys.kind(ty) else { unreachable!() };
                 let TyKind::Tuple(ts) = self.tcx.tys.kind(args.tupled_upvars_ty) else { panic!("resolved upvars") };
                 self.tcx.tys.list(*ts).get(field.0 as usize).copied().ok_or(self.tcx.tys.list(*ts).len())
             }
             AggregateKind::Array(ty) => Ok(*ty),
             AggregateKind::Tuple | AggregateKind::RawPtr(..) => unreachable!("checked without an aggregate-field query"),
+        }
+    }
+    fn aggregate_query_ty(&self, kind: &AggregateKind) -> TyId {
+        match kind {
+            AggregateKind::Adt(def, _, args, ..) => self.nominal_ty(*def, self.tcx.tys.list(*args)),
+            AggregateKind::Closure(id, args) | AggregateKind::Coroutine(id, args) | AggregateKind::CoroutineClosure(id, args) => self.closure_ty(*id, self.tcx.tys.list(*args)),
+            _ => unreachable!("structural aggregate does not require a query"),
         }
     }
     // rustc_middle/src/mir/statement.rs:821-877, ty/sty.rs:1710-1862.
@@ -856,11 +863,7 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
                 else if d.kind == crate::program::DefKind::ForeignStatic { tys.intern(TyKind::Ptr(false, ty)) }
                 else { tys.intern(TyKind::Ref(false, ty, tys.intern_region(RegionKind::ReStatic))) }
             },
-            Rvalue::Aggregate(kind, _) => match &**kind {
-                AggregateKind::Adt(def, _, args, ..) => self.nominal_ty(*def, args),
-                AggregateKind::Closure(id, args) | AggregateKind::Coroutine(id, args) | AggregateKind::CoroutineClosure(id, args) => self.closure_ty(*id, args),
-                _ => unreachable!("structural aggregate does not require a query"),
-            },
+            Rvalue::Aggregate(kind, _) => self.aggregate_query_ty(&body.arena[*kind]),
             Rvalue::Discriminant(place) => {
                 let ty = place.ty(body, self.tcx).expect("typed discriminant place").ty;
                 match tys.kind(ty) {
@@ -904,9 +907,9 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
             }
             Rvalue::BinaryOp(mir::BinOp::Cmp, _) => self.nominal_ty(match self.require_lang_item(LangItem::OrderingEnum) { Some(def) => def, None => return tys.error }, &[]),
             Rvalue::Repeat(op, count) => {
-                let ct = match count {
+                let ct = match &body.arena[*count] {
                     mir::Const::Ty(_, ct) => *ct,
-                    mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int { bits, .. }), _) => tys.const_usize(u64::try_from(*bits).expect("usize length")),
+                    mir::Const::Val(mir::ConstValue::Scalar(mir::Scalar::Int(int)), _) => tys.const_usize(u64::try_from(int.bits()).expect("usize length")),
                     mir::Const::Unevaluated { def, args, promoted, .. } => {
                         assert!(promoted.is_none(), "array length cannot be a promoted reference");
                         use crate::consts::{ConstKind, AliasConst, AliasConstKind, IsRigid};
@@ -917,7 +920,7 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
                             crate::program::DefKind::Const => AliasConstKind::Free { def_id: *def },
                             _ => panic!("array length constant definition"),
                         };
-                        tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst { kind, args: tys.mk_list(&args) }))
+                        tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst { kind, args: *args }))
                     },
                     _ => panic!("array length is not a scalar"),
                 };
@@ -927,7 +930,7 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
         }
     }
     fn is_privately_uninhabited(&mut self, ty: TyId) -> bool {
-        !super::type_check::inhabitedness::inhabited_predicate(self, ty, &mut Vec::new()).apply_ignore_module(self, &mut Vec::new())
+        !super::type_check::inhabitedness::inhabited_ignore_module(self, ty)
     }
     fn unevaluated_const_ty(&self, def: DefId, args: &[GenericArg]) -> TyId {
         let ty = self.tcx.type_of(self.prog, def).expect("constant declaration type");
@@ -1354,6 +1357,24 @@ mod chk1_tests {
         cx.normalize_and_prove_instantiated_clauses(&mut out, ClauseOwner::Def(def(&prog, "needs_copy")), &[t], everywhere());
         assert!(cx.type_op_failed.get());
         assert_eq!(cx.structural_hits.get().1, 1);
+    }
+
+    /// A goal without regions can still fail on regions, behind an impl's higher-ranked clause,
+    /// which the type check, blind to regions, accepts: every body that asks it is rejected here.
+    #[test]
+    fn a_region_free_goal_can_fail_on_regions() {
+        let (prog, tcx, user) = load(r#"
+            pub trait Tr {}
+            pub trait Stat {}
+            impl<'a> Stat for &'a u8 where 'a: 'static {}
+            pub struct W;
+            impl Tr for W where for<'x> &'x u8: Stat {}
+            pub fn needs<T: Tr>() {}
+            pub fn first() { needs::<W>() }
+            pub fn second() { needs::<W>() }
+        "#, None);
+        let checked = run(&prog, &tcx, user, false);
+        for name in ["first", "second"] { assert!(!checked.codes(name).is_empty(), "{name} is accepted"); }
     }
 
     #[test]

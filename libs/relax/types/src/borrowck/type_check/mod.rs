@@ -144,6 +144,8 @@ pub trait BorrowckTypeOps: liveness::LivenessOps {
     /// Rvalue::ty for forms typed by queries: ThreadLocalRef, Discriminant, PtrMetadata, Cmp,
     /// ShallowInitBox, Repeat with a non-literal length and ADT/closure/coroutine aggregates.
     fn rvalue_query_ty(&self, body: &Body, rvalue: &Rvalue) -> TyId;
+    /// The type an ADT, closure or coroutine aggregate makes.
+    fn aggregate_query_ty(&self, kind: &AggregateKind) -> TyId;
     /// The type of an unevaluated constant (`type_of(def)` instantiated with `args`).
     fn unevaluated_const_ty(&self, def: DefId, args: &[GenericArg]) -> TyId;
     /// `ConstOperand::check_static_ptr`: the static this constant points to.
@@ -339,9 +341,12 @@ impl<'a> TypeChecker<'a> {
     fn check_elided(&self, before: Effects, site: &str, ty: TyId, location: Location) {
         #[cfg(test)]
         ELIDE_VERIFIED.with(|n| n.set(n.get() + 1));
+        crate::borrowck::fast_path::ELIDE_SITES_VERIFIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let after = self.effects();
-        assert_eq!(before, after, "elide-ground divergence at {site} ({location:?}, {:?}) of `{}` (flags {:?}) in {}",
-            self.last_span, crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), self.tcx.tys.flags(ty), self.prog.def_path(self.body.source.owner));
+        if before == after { return; }
+        // (counted: a panic here only leaves the body unchecked)
+        crate::borrowck::fast_path::verify_fail(format!("elide-ground divergence at {site} ({location:?}, {:?}): {before:?} became {after:?}, of `{}` (flags {:?}) in {}",
+            self.last_span, crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), self.tcx.tys.flags(ty), self.prog.def_path(self.body.source.owner)));
     }
     fn is_user_variable(&self, l: Local) -> bool {
         let flags = self.body.local_decls.flags(l);
@@ -387,10 +392,14 @@ impl<'a> TypeChecker<'a> {
                 }
                 UserTypeProjectionElem::Deref => curr_projected_ty.projection_ty(self.tcx, &PlaceElem::Deref).ok_or(NoSolution)?,
                 UserTypeProjectionElem::Index => curr_projected_ty.projection_ty(self.tcx, &PlaceElem::Index(Local(0))).ok_or(NoSolution)?,
-                UserTypeProjectionElem::ConstantIndex { offset, min_length, from_end } =>
-                    curr_projected_ty.projection_ty(self.tcx, &PlaceElem::ConstantIndex { offset, min_length, from_end }).ok_or(NoSolution)?,
-                UserTypeProjectionElem::Subslice { from, to, from_end } =>
-                    curr_projected_ty.projection_ty(self.tcx, &PlaceElem::Subslice { from, to, from_end }).ok_or(NoSolution)?,
+                UserTypeProjectionElem::ConstantIndex { offset, min_length, from_end } => {
+                    let elem = PlaceElem::try_constant_index(offset, min_length, from_end).ok_or(NoSolution)?;
+                    curr_projected_ty.projection_ty(self.tcx, &elem).ok_or(NoSolution)?
+                }
+                UserTypeProjectionElem::Subslice { from, to, from_end } => {
+                    let elem = PlaceElem::try_subslice(from, to, from_end).ok_or(NoSolution)?;
+                    curr_projected_ty.projection_ty(self.tcx, &elem).ok_or(NoSolution)?
+                }
                 UserTypeProjectionElem::Downcast(name, variant) =>
                     curr_projected_ty.projection_ty(self.tcx, &PlaceElem::Downcast(name, variant)).ok_or(NoSolution)?,
                 // rustc: unreachable in a user type projection.
@@ -443,7 +452,7 @@ impl<'a> TypeChecker<'a> {
     fn operand_ty(&self, op: &Operand) -> TyId {
         match op {
             Operand::Copy(place) | Operand::Move(place) => self.place_ty(place).ty,
-            Operand::Constant(c) => self.const_ty(c),
+            Operand::Constant(c) => self.const_ty(&self.body.arena[*c]),
             Operand::RuntimeChecks(_) => self.tcx.tys.bool_,
         }
     }
@@ -458,7 +467,7 @@ impl<'a> TypeChecker<'a> {
         let tys = &self.tcx.tys;
         match rv {
             Rvalue::Use(op) | Rvalue::UnaryOp(UnOp::Not | UnOp::Neg, op) => self.operand_ty(op),
-            Rvalue::Repeat(op, len) => match try_to_target_usize(len) {
+            Rvalue::Repeat(op, len) => match try_to_target_usize(&self.body.arena[*len]) {
                 Some(n) => tys.intern(TyKind::Array(self.operand_ty(op), tys.const_usize(n))),
                 None => self.infcx.rvalue_query_ty(self.body, rv),
             },
@@ -478,10 +487,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Rvalue::CopyForDeref(place) => self.place_ty(place).ty,
-            Rvalue::Aggregate(kind, ops) => match &**kind {
+            Rvalue::Aggregate(kind, ops) => match &self.body.arena[*kind] {
                 AggregateKind::Array(ty) => tys.intern(TyKind::Array(*ty, tys.const_usize(ops.len() as u64))),
-                AggregateKind::Tuple => tys.intern(TyKind::Tuple(tys.mk_list(&ops.iter().map(|op| self.operand_ty(op)).collect::<Vec<_>>()))),
-                _ => self.infcx.rvalue_query_ty(self.body, rv),
+                AggregateKind::Tuple => tys.intern(TyKind::Tuple(tys.mk_list(&self.body.arena[*ops].iter().map(|op| self.operand_ty(op)).collect::<Vec<_>>()))),
+                kind => self.infcx.aggregate_query_ty(kind),
             },
             Rvalue::ThreadLocalRef(_) | Rvalue::Discriminant(_) | Rvalue::UnaryOp(UnOp::PtrMetadata, _) => self.infcx.rvalue_query_ty(self.body, rv),
         }
@@ -576,27 +585,36 @@ impl<'a> TypeChecker<'a> {
     fn check_iscleanup(&mut self, block_data: &BasicBlockData) {
         let is_cleanup = block_data.is_cleanup;
         let Some(term) = &block_data.terminator else { return };
+        let arena = &self.body.arena;
         match &term.kind {
             TerminatorKind::Goto { target } => self.assert_iscleanup(*target, is_cleanup),
             TerminatorKind::SwitchInt { targets, .. } => {
-                for &target in targets.targets.iter().chain([&targets.otherwise]) { self.assert_iscleanup(target, is_cleanup); }
+                let targets = &arena[*targets];
+                for &target in arena[targets.targets].iter().chain([&targets.otherwise]) { self.assert_iscleanup(target, is_cleanup); }
             }
             TerminatorKind::UnwindResume => if !is_cleanup { self.mirbug("resume on non-cleanup block!".into()) },
             TerminatorKind::UnwindTerminate(_) => if !is_cleanup { self.mirbug("terminate on non-cleanup block!".into()) },
             TerminatorKind::Return => if is_cleanup { self.mirbug("return on cleanup block".into()) },
-            TerminatorKind::TailCall { .. } => if is_cleanup { self.mirbug("tailcall on cleanup block".into()) },
+            TerminatorKind::TailCall(_) => if is_cleanup { self.mirbug("tailcall on cleanup block".into()) },
             TerminatorKind::CoroutineDrop => if is_cleanup { self.mirbug("coroutine_drop in cleanup block".into()) },
-            TerminatorKind::Yield { resume, drop, .. } => {
+            TerminatorKind::Yield(id) => {
+                let YieldTerm { resume, drop, .. } = &arena[*id];
                 if is_cleanup { self.mirbug("yield in cleanup block".into()) }
                 self.assert_iscleanup(*resume, is_cleanup);
                 if let Some(drop) = drop { self.assert_iscleanup(*drop, is_cleanup); }
             }
             TerminatorKind::Unreachable => {}
-            TerminatorKind::Drop { target, unwind, .. } | TerminatorKind::Assert { target, unwind, .. } => {
-                self.assert_iscleanup(*target, is_cleanup);
-                self.assert_iscleanup_unwind(*unwind, is_cleanup);
+            TerminatorKind::Drop(_) | TerminatorKind::Assert(_) => {
+                let (target, unwind) = match term.kind {
+                    TerminatorKind::Drop(id) => (arena[id].target, arena[id].unwind),
+                    TerminatorKind::Assert(id) => (arena[id].target, arena[id].unwind),
+                    _ => unreachable!(),
+                };
+                self.assert_iscleanup(target, is_cleanup);
+                self.assert_iscleanup_unwind(unwind, is_cleanup);
             }
-            TerminatorKind::Call { target, unwind, .. } => {
+            TerminatorKind::Call(id) => {
+                let CallTerm { target, unwind, .. } = &arena[*id];
                 if let Some(target) = target { self.assert_iscleanup(*target, is_cleanup); }
                 self.assert_iscleanup_unwind(*unwind, is_cleanup);
             }
@@ -641,7 +659,7 @@ impl<'a> TypeChecker<'a> {
     /// If this rvalue supports a user-given type annotation, return it.
     fn rvalue_user_ty(&self, rvalue: &Rvalue) -> Option<UserTypeAnnotationIndex> {
         match rvalue {
-            Rvalue::Aggregate(kind, _) => match &**kind {
+            Rvalue::Aggregate(kind, _) => match &self.body.arena[*kind] {
                 AggregateKind::Adt(_, _, _, user_ty, _) => *user_ty,
                 _ => None,
             },
@@ -696,9 +714,9 @@ impl<'a> TypeChecker<'a> {
         let point = self.location_map.point(location);
         let span = source_info(self.body, location).span;
         // (only a dereference constrains: the bases are typed up to the outermost one)
-        if !self.body.projs.is_indirect(borrowed_place.proj) { return; }
+        if !self.body.arena.projs.is_indirect(borrowed_place.proj) { return; }
         let body = self.body;
-        let elems = body.projs.elems(borrowed_place.proj);
+        let elems = body.arena.projs.elems(borrowed_place.proj);
         let Some(last_deref) = elems.iter().rposition(|elem| *elem == PlaceElem::Deref) else { return };
         let bases = self.projection_bases(borrowed_place, last_deref + 1);
         for i in (0..=last_deref).rev() {
@@ -729,7 +747,7 @@ impl<'a> TypeChecker<'a> {
         let mut ty = PlaceTy::from_ty(self.body.local_decls.ty(place.local));
         assert!(self.tcx.tys.contains(ty.ty), "ill-formed MIR place");
         let mut bases = if count <= 8 { ProjectionBases::Stack([ty; 8], count) } else { ProjectionBases::Heap(Vec::with_capacity(count)) };
-        for (i, elem) in self.body.projs.elems(place.proj)[..count].iter().enumerate() {
+        for (i, elem) in self.body.arena.projs.elems(place.proj)[..count].iter().enumerate() {
             match &mut bases { ProjectionBases::Stack(tys, _) => tys[i] = ty, ProjectionBases::Heap(tys) => tys.push(ty) }
             if i + 1 < count { ty = ty.projection_ty(self.tcx, elem).expect("ill-formed MIR place"); }
         }
@@ -741,14 +759,14 @@ impl<'a> TypeChecker<'a> {
             AggregateKind::Adt(def, _, args, _, _) => {
                 // (an ADT without where-clauses, the usual one, has nothing to instantiate or prove)
                 if !self.infcx.has_no_clauses(ClauseOwner::Def(*def)) {
-                    self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(*def), args, to_locations(location));
+                    self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(*def), self.tcx.tys.list(*args), to_locations(location));
                 }
                 return;
             }
             // Closures carry requirements on the free regions of their creator, like where
             // clauses on the closure struct; they are checked here where it is instantiated.
-            AggregateKind::Closure(id, args) | AggregateKind::CoroutineClosure(id, args) => (ClauseOwner::Closure(*id), self.prove_closure_bounds(ClauseOwner::Closure(*id), args, location)),
-            AggregateKind::Coroutine(id, args) => (ClauseOwner::Coroutine(*id), self.prove_closure_bounds(ClauseOwner::Coroutine(*id), args, location)),
+            AggregateKind::Closure(id, args) | AggregateKind::CoroutineClosure(id, args) => (ClauseOwner::Closure(*id), self.prove_closure_bounds(ClauseOwner::Closure(*id), self.tcx.tys.list(*args), location)),
+            AggregateKind::Coroutine(id, args) => (ClauseOwner::Coroutine(*id), self.prove_closure_bounds(ClauseOwner::Coroutine(*id), self.tcx.tys.list(*args), location)),
             AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::RawPtr(..) => return,
         };
         self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, owner, &args, to_locations(location));
@@ -972,9 +990,10 @@ impl<'a> TypeChecker<'a> {
 
     fn check_statement(&mut self, stmt: &Statement, location: Location) {
         let body = self.body;
-        self.super_statement(&body.projs, stmt, location);
+        self.super_statement(&body.arena, stmt, location);
         match &stmt.kind {
             StatementKind::Assign(place, rv) => {
+                let rv = &body.arena[*rv];
                 let place_ty = self.place_ty(place).ty;
                 let rv_ty = self.rvalue_ty(rv);
                 // A ground value assigned to a place of its own type: nothing to normalize or relate.
@@ -1008,6 +1027,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             StatementKind::AscribeUserType(place, projection, variance) => {
+                let projection = &body.arena[*projection];
                 let place_ty = self.place_ty(place).ty;
                 if let Err(terr) = self.relate_type_and_user_type(place_ty, mir_variance(*variance), projection,
                     Locations::All(stmt.source_info.span), ConstraintCategory::TypeAnnotation(AnnotationSource::Ascription)) {
@@ -1017,7 +1037,7 @@ impl<'a> TypeChecker<'a> {
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(..)) | StatementKind::FakeRead(..) | StatementKind::StorageLive(..)
             | StatementKind::StorageDead(..) | StatementKind::ConstEvalCounter | StatementKind::PlaceMention(..) | StatementKind::Nop
             | StatementKind::BackwardIncompatibleDropHint { .. } => {}
-            StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping { .. }) | StatementKind::SetDiscriminant { .. } => {
+            StatementKind::Intrinsic(NonDivergingIntrinsic::CopyNonOverlapping(_)) | StatementKind::SetDiscriminant { .. } => {
                 self.mirbug("Statement not allowed in this MIR phase".into());
             }
         }
@@ -1025,13 +1045,13 @@ impl<'a> TypeChecker<'a> {
 
     fn check_terminator(&mut self, term: &Terminator, term_location: Location) {
         let body = self.body;
-        self.super_terminator(&body.projs, term, term_location);
+        self.super_terminator(&body.arena, term, term_location);
         let tcx = self.tcx;
         let tys = &tcx.tys;
         match &term.kind {
             TerminatorKind::Goto { .. } | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_)
             | TerminatorKind::Return | TerminatorKind::CoroutineDrop | TerminatorKind::Unreachable
-            | TerminatorKind::Drop { .. } | TerminatorKind::FalseEdge { .. } | TerminatorKind::FalseUnwind { .. } => {}
+            | TerminatorKind::Drop(_) | TerminatorKind::FalseEdge { .. } | TerminatorKind::FalseUnwind { .. } => {}
             // Operands are not represented; nothing may be accepted unchecked.
             TerminatorKind::InlineAsm(_) => self.mirbug("inline assembly operands are not represented in MIR".into()),
             TerminatorKind::SwitchInt { discr, .. } => {
@@ -1040,11 +1060,11 @@ impl<'a> TypeChecker<'a> {
                     self.mirbug(format!("bad SwitchInt discr ty {switch_ty:?}"));
                 }
             }
-            TerminatorKind::Call { func, args, .. } | TerminatorKind::TailCall { func, args, .. } => {
-                let return_place;
-                let (call_source, destination, is_diverging) = match &term.kind {
-                    TerminatorKind::Call { call_source, destination, target, .. } => (*call_source, destination, target.is_none()),
-                    _ => { return_place = Place::local(Local(0)); (CallSource::Normal, &return_place, false) }
+            TerminatorKind::Call(_) | TerminatorKind::TailCall(_) => {
+                let (func, args) = term.callee(&body.arena).expect("a call");
+                let (call_source, destination, is_diverging) = match term.kind.as_call(&body.arena) {
+                    Some(call) => (call.call_source, call.destination, call.target.is_none()),
+                    None => (CallSource::Normal, Place::local(Local(0)), false),
                 };
                 let func_ty = self.operand_ty(func);
                 let Some(sig) = self.fn_sig(func_ty) else { return self.mirbug(format!("call to non-function {func_ty:?}")) };
@@ -1094,7 +1114,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     sig
                 };
-                self.check_call_dest(&sig, destination, is_diverging, term_location);
+                self.check_call_dest(&sig, &destination, is_diverging, term_location);
                 // The late-bound regions instantiated at the call must be live there.
                 let point = self.location_map.point(term_location);
                 for r in late_bound {
@@ -1103,7 +1123,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.check_call_inputs(func, &sig, args, term_location, call_source);
             }
-            TerminatorKind::Assert { cond, msg, .. } => {
+            TerminatorKind::Assert(id) => {
+                let AssertTerm { cond, msg, .. } = &body.arena[*id];
                 let cond_ty = self.operand_ty(cond);
                 if cond_ty != tys.bool_ { self.mirbug(format!("bad Assert ({cond_ty:?}, not bool")); }
                 if let AssertKind::BoundsCheck { len, index } = msg {
@@ -1111,7 +1132,8 @@ impl<'a> TypeChecker<'a> {
                     if self.operand_ty(index) != tys.usize_ { self.mirbug(format!("bounds-check index non-usize {index:?}")); }
                 }
             }
-            TerminatorKind::Yield { value, resume_arg, .. } => {
+            TerminatorKind::Yield(id) => {
+                let YieldTerm { value, resume_arg, .. } = &body.arena[*id];
                 match self.body.coroutine.as_ref().map(|c| (c.yield_ty, c.resume_ty)) {
                     None => self.mirbug("yield in non-coroutine".into()),
                     Some((yield_ty, resume_ty)) => {
@@ -1131,7 +1153,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_local_decl(&mut self, local: Local, decls: &LocalDecls) {
         let body = self.body;
-        self.visit_local_decl(&body.projs, local, decls);
+        self.visit_local_decl(&body.arena.projs, local, decls);
         let decl_ty = decls.ty(local);
         for user_ty in decls.user_tys_of(local) {
             let span = self.annotations[user_ty.base.0 as usize].span;
@@ -1177,12 +1199,12 @@ impl<'a> TypeChecker<'a> {
         let tys = &tcx.tys;
         let locations = to_locations(location);
         match rvalue {
-            Rvalue::Aggregate(kind, ops) => self.check_aggregate_rvalue(kind, ops, location),
+            Rvalue::Aggregate(kind, ops) => self.check_aggregate_rvalue(&self.body.arena[*kind], &self.body.arena[*ops], location),
             Rvalue::Repeat(operand, len) => {
                 let array_ty = self.rvalue_ty(rvalue);
                 self.infcx.prove_wf(&mut self.constraints, array_ty, locations, ConstraintCategory::Boring);
                 // A length that may exceed one copies the element.
-                if try_to_target_usize(len).is_none_or(|len| len > 1) {
+                if try_to_target_usize(&self.body.arena[*len]).is_none_or(|len| len > 1) {
                     if let Operand::Move(place) = operand {
                         let ty = self.place_ty(place).ty;
                         self.infcx.prove_trait_ref(&mut self.constraints, LangItem::Copy, &[GenericArg::Type(ty)], locations, ConstraintCategory::CopyBound);
@@ -1217,6 +1239,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_operand(&mut self, op: &Operand, location: Location) {
         let Operand::Constant(constant) = op else { return };
+        let constant = &self.body.arena[*constant];
         // mod.rs:1707: super_operand visits the constant (visit_const_operand) before the
         // inline-const bounds are proven.
         self.check_const_operand(constant, location);
@@ -1224,6 +1247,7 @@ impl<'a> TypeChecker<'a> {
             // Inline consts are closures of their parent: prove their bounds here.
             if self.infcx.is_inline_const(*def) {
                 // InlineConstArgs: the root's arguments, then the constant's type
+                let args = self.tcx.tys.list(*args);
                 let mut inline_args = args.to_vec();
                 inline_args.push(GenericArg::Type(self.const_ty(constant)));
                 self.prove_closure_bounds(ClauseOwner::Def(*def), &inline_args, location);
@@ -1263,7 +1287,7 @@ impl<'a> TypeChecker<'a> {
                 Const::Unevaluated { def, promoted: None, .. } if self.prog.def(*def).kind == crate::program::DefKind::AnonConst => {}
                 Const::Unevaluated { def, args, promoted: None, .. } => {
                     let span = locations.span(self.body);
-                    self.infcx.ascribe_user_type(&mut self.constraints, ty, UserType::new(UserTypeKind::TypeOf(*def, UserArgs { args: args.clone(), user_self_ty: None })), span);
+                    self.infcx.ascribe_user_type(&mut self.constraints, ty, UserType::new(UserTypeKind::TypeOf(*def, UserArgs { args: self.tcx.tys.list(*args).to_vec(), user_self_ty: None })), span);
                 }
                 // mod.rs:1761-1766: an unevaluated type-system constant is ascribed TypeOf(def, args);
                 // a const parameter or a value gets nothing.
@@ -1304,7 +1328,7 @@ impl<'a> TypeChecker<'a> {
         // super_projection: innermost base last.
         if !place.proj.is_empty() {
             let body = self.body;
-            let elems = body.projs.elems(place.proj);
+            let elems = body.arena.projs.elems(place.proj);
             let bases = self.projection_bases(place, elems.len());
             for i in (0..elems.len()).rev() {
                 self.check_projection_elem(bases.as_slice()[i], &elems[i], projected_context, location);
@@ -1373,12 +1397,12 @@ impl<'a> Visitor for TypeChecker<'a> {
         let body: &'a Body = self.body;
         self.visit_body_checked(body);
     }
-    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
-        self.super_rvalue(projs, rv, at);
+    fn visit_rvalue(&mut self, arena: &MirArena, rv: &Rvalue, at: Location) {
+        self.super_rvalue(arena, rv, at);
         self.check_rvalue(rv, at);
     }
-    fn visit_operand(&mut self, projs: &ProjTable, op: &Operand, at: Location) {
-        self.super_operand(projs, op, at);
+    fn visit_operand(&mut self, arena: &MirArena, op: &Operand, at: Location) {
+        self.super_operand(arena, op, at);
         self.check_operand(op, at);
     }
     fn visit_place(&mut self, projs: &ProjTable, place: &Place, context: PlaceContext, at: Location) {
@@ -1507,7 +1531,7 @@ struct Effects { counts: [usize; 9], flags: [bool; 3], rollback: Option<RegionRo
 fn from_hir_call(source: CallSource) -> bool { matches!(source, CallSource::Normal) }
 fn try_to_target_usize(c: &Const) -> Option<u64> {
     match c {
-        Const::Val(ConstValue::Scalar(Scalar::Int { bits, .. }), _) => u64::try_from(*bits).ok(),
+        Const::Val(ConstValue::Scalar(Scalar::Int(int)), _) => u64::try_from(int.bits()).ok(),
         Const::Val(..) | Const::Ty(..) | Const::Unevaluated { .. } => None,
     }
 }

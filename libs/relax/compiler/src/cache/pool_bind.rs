@@ -5,11 +5,12 @@
 use super::pool_cert::{self, Cert, FactEnv};
 use super::pool_data::{self, DomainRehomer, ImageRefs};
 use super::pool_identity::{CrateLogicalId, CrateRevId, DefPaths};
-use super::pool_symbols::{Arg, DefBytes, DictionaryHead, Node, OwnerPlace, SymArena, SymRef, TyBytes};
+use super::pool_symbols::{Arg, DefBytes, DictionaryHead, DropPlanNode, InFilePlace, Node, OwnerPlace, SymArena, SymRef, TyBytes};
 use super::{D, FnKey, IdentityDecoder, TyId, TyKind, Unit};
 use crate::jit::{HydrateDemand, HydrateState};
 use crate::program::{DefId, DefKind};
 use relax_pool_wire::{Digest32, GenTuple, LoweringMode, PoolLease, SourceFence, TierVerdict, WireError, index::FunctionEntry, recipe::AppSeal};
+use relax_types::instance::ShimKind;
 use relax_types::typeck::ThinVec;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -99,7 +100,6 @@ pub struct Links {
     pub nounwind: ThinVec<u32>,
     pub nocapture: ThinVec<u32>,
     pub summary_files: ThinVec<u64>,
-    pub guards: ThinVec<relax_backend::rir::Sym>,
     pub makes: Vec<u64>,
     /// Callees its hot sites reach through their body words, past their entries' reach marks.
     pub body_calls: Vec<u32>,
@@ -116,6 +116,9 @@ pub struct Object {
     batch: Option<(u64, std::num::NonZeroU64)>,
     /// Only the linker can mark a synchronized body ready for admission.
     linked: bool,
+    /// A slab's body whose record alone was read: `references`, `tls`, `imports`, `links.symbols` and
+    /// most of `data` are unknown, not empty (`Bridge::operands`).
+    pub(crate) slab_only: bool,
     /// Lazy reload fixtures publish synthetic bodies without a pool batch.
     #[cfg(test)]
     pub(crate) digest: Digest32,
@@ -140,7 +143,7 @@ impl Object {
             Some(_) => return Err(WireError::Invalid { field: "mapped entry mismatch" }),
             None => Selection::General(Box::new(entry)),
         };
-        Ok(Self { selection, batch: None, linked: false, #[cfg(test)] digest: Digest32::ZERO,
+        Ok(Self { selection, batch: None, linked: false, slab_only: false, #[cfg(test)] digest: Digest32::ZERO,
             proof, exec_flags, references: Vec::new(), data: ImageRefs::default(),
             tls: ThinVec::new(), imports: ThinVec::new(), domain: 0, links })
     }
@@ -151,6 +154,13 @@ impl Object {
         self.linked = len != 0 && at.checked_sub(batch.base).and_then(|offset| offset.checked_add(u64::from(len)))
             .is_some_and(|end| end <= batch.len);
         self.batch = std::num::NonZeroU64::new(batch.len).map(|size| (batch.base, size));
+        self.proof.release_reads();
+    }
+
+    /// A slab of the Unit, sealed and resident for its lifetime, holds this body.
+    pub(crate) fn linked_in_slab(&mut self) {
+        self.linked = true;
+        self.slab_only = true;
         self.proof.release_reads();
     }
 
@@ -251,8 +261,21 @@ impl BindingSlots {
         }
     }
 
+    /// Every slot. A mapped image's cold groups come into being on the way: `resident` for a
+    /// walk that wants installed bodies.
     fn iter(&self) -> impl Iterator<Item = &Slot> + Clone {
         (0..self.len()).map(|i| &self[i])
+    }
+
+    /// The slots that exist, with their ids. An installed slot is always one of them.
+    fn resident(&self) -> impl Iterator<Item = (usize, &Slot)> + Clone {
+        let (dense, groups) = match self {
+            Self::Dense(slots) => (&slots[..], &[][..]),
+            Self::Image { groups, .. } => (&[][..], &groups[..]),
+        };
+        let groups = groups.iter().enumerate().filter_map(|(g, cell)| Some((g * Self::GROUP, &cell.get()?[..])));
+        std::iter::once((0, dense)).chain(groups)
+            .flat_map(|(start, slots)| slots.iter().enumerate().map(move |(i, slot)| (start + i, slot)))
     }
 }
 
@@ -316,6 +339,11 @@ impl FrozenBindings {
         }
     }
 
+    /// An archive names a slot's function without the rest of its row.
+    fn archive(&self) -> Option<&super::pool_app::ArchiveApp> {
+        if let BySymbol::Mapped { page, .. } = &self.0 { page.image()?.archive() } else { None }
+    }
+
     /// The binding without its name.
     pub(crate) fn get(&self, i: usize) -> Option<Binding<()>> {
         match &self.0 {
@@ -326,8 +354,10 @@ impl FrozenBindings {
             BySymbol::Mapped { page, count } => {
                 if i >= *count { return None; }
                 let row = page.row(i as u32).ok()?;
-                let forward = if row.alias_target == u32::MAX { None } else { Some(page.row(row.alias_target).ok()?.sym) };
-                Some(Binding { sym: row.sym, family: row.family, name: (), prepared: true, forward })
+                // The rows of an archive have its launch's names.
+                let sym = |slot, row: relax_pool_wire::fast::FastColdRow| match self.archive() { Some(app) => app.sym(slot).ok(), None => Some(row.sym) };
+                let forward = if row.alias_target == u32::MAX { None } else { Some(sym(row.alias_target, page.row(row.alias_target).ok()?)?) };
+                Some(Binding { sym: sym(i as u32, row)?, family: row.family, name: (), prepared: true, forward })
             }
         }
     }
@@ -347,7 +377,7 @@ impl FrozenBindings {
                 id == Some(slot) && rows.get(i).is_some_and(|r| r.family == row.family)),
             BySymbol::Mapped { page: own, count } => Arc::ptr_eq(own, page)
                 && if let Some(image) = page.image() {
-                    image.head.total_syms() as usize == *count && image.slot(&row.sym) == Ok(Some(slot))
+                    image.total_syms() as usize == *count && image.slot(&row.sym) == Ok(Some(slot))
                 } else { page.direct_slots.get().is_some_and(|&n| n as usize == *count && slot < n) },
         }
     }
@@ -370,9 +400,28 @@ pub(crate) struct Admission<'a> {
     id: u32,
     object: Arc<Object>,
     name: Option<&'a Arc<str>>,
+    names: SlotNames,
 }
 
+/// The body a slab has for a physical slot, as the pool states it.
+pub(crate) struct SlabBody<'a> {
+    pub row: Admission<'a>,
+    pub code: u64,
+    pub len: u32,
+}
+
+/// The names of a slot and its aliases, read before the owner turn that installs them. None: unnamed.
+pub(crate) type SlotNames = Vec<(u32, Option<Arc<str>>)>;
+
+/// How often a publication read a name on the owner.
+#[cfg(test)]
+pub(crate) static OWNER_NAME_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Admission<'_> {
+    pub(crate) fn named(mut self, names: SlotNames) -> Self {
+        self.names = names;
+        self
+    }
     pub(crate) fn id(&self) -> u32 { self.id }
     pub(crate) fn object(&self) -> &Arc<Object> { &self.object }
 }
@@ -388,6 +437,8 @@ pub struct Bridge {
     pub(crate) complete_o3: bool,
     epoch: AtomicU8,
     rebound: RwLock<crate::fxhash::HashMap<u32, u32>>,
+    /// By slot: what the code of a `slab_only` body names, once real-time code reached it.
+    pub(crate) operands: std::sync::Mutex<HashMap<u32, Arc<Object>>>,
     pub(crate) sparse_storage: OnceLock<Box<SparseStorage>>,
     statics: HashMap<Arc<[u8]>, usize>,
     tls: HashMap<Arc<[u8]>, Digest32>,
@@ -415,9 +466,10 @@ pub(crate) fn owner_instance(arena: &SymArena, mut key: SymRef) -> Option<(&DefB
             Node::FnPtrShim { def, args, .. } | Node::FnPtrAsPtrShim { def, args, .. } | Node::FnPtrFromPtrShim { def, args, .. }
             | Node::ReifyShim { def, args, .. } | Node::VTableShim { def, args }
             | Node::ClosureOnceShim { closure: def, args, .. } => return Some((def, args, true)),
-            Node::Closure { owner, .. } | Node::Coroutine { owner, .. } => *owner,
+            Node::Closure { owner, .. } => *owner,
+            Node::Coroutine(c) => c.owner,
             Node::Plain { base } | Node::Ctfe { base } | Node::Sandbox { base, .. } => *base,
-            Node::DropGlue { .. } | Node::CloneGlue { .. } | Node::CtorGlue { .. } | Node::DropPlan { .. }
+            Node::DropGlue { .. } | Node::CloneGlue { .. } | Node::CtorGlue { .. } | Node::DropPlan(_)
             | Node::Symbolic { .. } => return None,
         };
     }
@@ -445,8 +497,8 @@ pub(crate) fn proof_keys(arena: &SymArena, key: SymRef) -> Option<BTreeSet<Diges
     let mut keys = Keys(BTreeSet::new());
     super::pool_dag::visit_symbol(arena, key, &mut keys, |keys, r| {
         match arena.node(r) {
-            Node::Closure { place, .. } | Node::Coroutine { place, .. } => {
-                if let OwnerPlace::InFile { file, .. } = place { keys.0.insert(*file); }
+            node @ (Node::Closure { .. } | Node::Coroutine(_)) => {
+                if let Some((_, OwnerPlace::InFile(p), _)) = node.closure() { keys.0.insert(p.file); }
             }
             Node::Plain { .. } | Node::Ctfe { .. } | Node::Sandbox { .. } => {}
             Node::ClosureOnceShim { call_once, closure, .. } => {
@@ -524,8 +576,8 @@ fn projected(node: &Node) -> Cow<'_, Node> {
     Cow::Owned(match node {
         Node::Alias { def, args, .. } | Node::Detached { def, args, .. } =>
             Node::Instance { def: def.clone(), args: args.clone() },
-        Node::Closure { owner, place, .. } | Node::Coroutine { owner, place, .. } =>
-            Node::Closure { owner: *owner, place: place.clone(), captures: Vec::new() },
+        Node::Closure { owner, place, .. } => Node::Closure { owner: *owner, place: place.clone(), captures: Vec::new() },
+        Node::Coroutine(c) => Node::Closure { owner: c.owner, place: c.place.clone(), captures: Vec::new() },
         Node::Sandbox { base, .. } => Node::Sandbox { base: *base, policy: Digest32::ZERO, transforms: 0 },
         _ => return Cow::Borrowed(node),
     })
@@ -579,8 +631,8 @@ impl LookupEncoder {
         use crate::lower::drop_plan::{self, DropCallee, DropPlan, EnumDropKind};
         use super::pool_symbols::{DropShape, DropStep, TagAt, UserDrop};
         if id.0 as usize >= u.drop_plans.len() { return None; }
-        let plan = u.drop_plans.get(id);
-        let (DropPlan::Flat { user_drop: user, .. } | DropPlan::Enum { user_drop: user, .. }) = &plan;
+        let plan = u.drop_plans.get_ref(id);
+        let (DropPlan::Flat { user_drop: user, .. } | DropPlan::Enum { user_drop: user, .. }) = plan;
         let user_drop = match user {
             Some(d) => Some(UserDrop { key: self.reference(b, u, &d.key)?, may_unwind: d.may_unwind }),
             None => None,
@@ -596,8 +648,8 @@ impl LookupEncoder {
         }).collect::<Option<Vec<_>>>();
         let tag = |off, bytes, signed| TagAt { off, bytes, signed };
         let shape = match plan {
-            DropPlan::Flat { steps: flat, .. } => DropShape::Flat(steps(&flat)?),
-            DropPlan::Enum { kind, .. } => match kind {
+            DropPlan::Flat { steps: flat, .. } => DropShape::Flat(steps(flat)?),
+            DropPlan::Enum { kind, .. } => match *kind {
                 EnumDropKind::Direct { tag_off, tag_bytes, tag_signed, ref variants } => DropShape::Direct {
                     tag: tag(tag_off, tag_bytes, tag_signed),
                     variants: variants.iter().map(|(v,s)| Some((*v, steps(s)?))).collect::<Option<_>>()?,
@@ -611,7 +663,7 @@ impl LookupEncoder {
                     },
             },
         };
-        Some(Node::DropPlan { user_drop, shape })
+        Some(Node::DropPlan(Box::new(DropPlanNode { user_drop, shape })))
     }
 
     fn node(&mut self, b: &Bridge, u: &Unit, key: &FnKey) -> Option<Node> {
@@ -648,9 +700,9 @@ impl LookupEncoder {
                     ShimKind::Reify(d, reason) => Node::ReifyShim { def: path(d)?, args, reason: match reason {
                         None => Reason::Absent, Some(ReifyReason::FnPtr) => Reason::FnPtr, Some(ReifyReason::Vtable) => Reason::Vtable,
                     }},
-                    ShimKind::FnPtr(d, t) => Node::FnPtrShim { def: path(d)?, fn_ptr: self.ty(u, t)?, args },
-                    ShimKind::FnPtrAsPtr(d, t) => Node::FnPtrAsPtrShim { def: path(d)?, fn_ptr: self.ty(u, t)?, args },
-                    ShimKind::FnPtrFromPtr(d, t) => Node::FnPtrFromPtrShim { def: path(d)?, fn_ptr: self.ty(u, t)?, args },
+                    ShimKind::FnPtr(d, t) => Node::FnPtrShim { def: path(d)?, fn_ptr: Box::new(self.ty(u, t)?), args },
+                    ShimKind::FnPtrAsPtr(d, t) => Node::FnPtrAsPtrShim { def: path(d)?, fn_ptr: Box::new(self.ty(u, t)?), args },
+                    ShimKind::FnPtrFromPtr(d, t) => Node::FnPtrFromPtrShim { def: path(d)?, fn_ptr: Box::new(self.ty(u, t)?), args },
                     ShimKind::ClosureOnce { call_once, closure, track_caller } => Node::ClosureOnceShim {
                         call_once: path(call_once)?, closure: path(closure)?, track_caller, args },
                 }
@@ -669,9 +721,13 @@ impl Structural {
             let row = rows.get(i).ok_or("missing pool binding")?;
             if !row.prepared { continue; }
             let key = arena.lookup(&row.sym).ok_or("missing prepared identity")?;
-            if let BySymbol::Mapped { page, .. } = &rows.0 {
-                let ordinal = page.row(i as u32).map_err(|_| "missing projected identity")?.flags;
-                if key.index() + 1 != ordinal as usize { return Err("wrong projected identity"); }
+            // An archive's row names its node in the archive, and its symbol was hashed from that node.
+            match &rows.0 {
+                BySymbol::Mapped { page, .. } if page.image().is_none_or(|image| image.archive().is_none()) => {
+                    let ordinal = page.row(i as u32).map_err(|_| "missing projected identity")?.flags;
+                    if key.index() + 1 != ordinal as usize { return Err("wrong projected identity"); }
+                }
+                _ => {}
             }
             let node = arena.node(key);
             if let Node::Alias { target, .. } = node {
@@ -699,14 +755,24 @@ impl Bridge {
     pub(crate) fn arena(&self) -> Result<&SymArena, &'static str> {
         let front = self.boot.arena.ready.get_or_init(|| {
             let BySymbol::Mapped { page, .. } = &self.boot.bindings.0 else { return Err("missing pool dictionary") };
-            let dictionary = page.checked_dictionary().map_err(|_| "invalid pool dictionary blocks")?;
             let _kept = crate::zone_alloc::kept();
-            let arena = SymArena::decode_dict(dictionary).map_err(|_| "invalid pool dictionary")?;
+            let arena = page.arena().map_err(|_| "invalid pool dictionary")?;
             let root = arena.lookup(&self.boot.launch.main).ok_or("missing pool root")?;
             if arena.krate(root) != self.boot.launch.root.0 { return Err("wrong pool root"); }
             Structural::new(arena, &self.boot.bindings, &self.boot.sharing)
         });
         front.as_ref().map(|f| &f.arena).map_err(|e| *e)
+    }
+
+    /// Until the guard drops, a pass over all installed bodies decodes each block of the image once.
+    pub(crate) fn decoded(&self) -> impl Drop + '_ {
+        struct Decoded<'a>(Option<&'a super::pool_index::MappedImage>);
+        impl Drop for Decoded<'_> {
+            fn drop(&mut self) { if let Some(image) = self.0 { image.release_decoded(); } }
+        }
+        let image = if let BySymbol::Mapped { page, .. } = &self.boot.bindings.0 { page.image() } else { None };
+        if let Some(image) = image { image.retain_decoded(); }
+        Decoded(image)
     }
 
     pub(super) fn mapped_dictionary(&self) -> Option<&[u8]> {
@@ -786,25 +852,31 @@ impl BindingPlan {
         let bindings = FrozenBindings(BySymbol::Mapped { page: page.clone(), count });
         if let Some(image) = page.image() {
             let boot = &image.boot;
-            if count != image.head.total_syms() as usize { return Err("wrong image slot count".into()); }
+            if count != image.total_syms() as usize { return Err("wrong image slot count".into()); }
             for root in launch.ctors.iter().chain([&launch.main]).chain(launch.lang.iter()) {
                 if bindings.lookup(root).is_none() { return Err("unprepared image root".into()); }
             }
             let mut forwards = HashMap::new();
             let mut aliases: HashMap<u32, Vec<u32>> = HashMap::new();
             for a in &boot.aliases {
-                let row = image.row(a.slot_id).map_err(|_| "image alias row")?;
-                let base = image.row(a.target).map_err(|_| "image alias target")?;
-                if row.alias_target != a.target || base.raw_len == 0 || base.family != row.family
-                    || page.slot(count, &base.sym) != Some(a.target) || page.slot(count, &row.sym) != Some(a.slot_id)
-                    || (boot.traits[a.slot_id as usize] ^ boot.traits[a.target as usize]) & relax_pool_wire::image::FastBootPlan::MODE != 0 {
+                let stands = if let Some(app) = image.archive() {
+                    // An alias shares its target's family by how an archive states it.
+                    image.check_tier(a.slot_id, None).map_err(|_| "image alias row")?;
+                    app.stands_for(a.slot_id, a.target).map_err(|_| "image alias row")?
+                } else {
+                    let row = image.row(a.slot_id).map_err(|_| "image alias row")?;
+                    let base = image.row(a.target).map_err(|_| "image alias target")?;
+                    row.alias_target == a.target && base.raw_len != 0 && base.family == row.family
+                        && page.slot(count, &base.sym) == Some(a.target) && page.slot(count, &row.sym) == Some(a.slot_id)
+                };
+                if !stands || (boot.traits[a.slot_id as usize] ^ boot.traits[a.target as usize]) & relax_pool_wire::image::FastBootPlan::MODE != 0 {
                     return Err("invalid image alias".into());
                 }
                 forwards.insert(a.slot_id, a.target);
                 aliases.entry(a.target).or_default().push(a.slot_id);
             }
             // The image attests that each body below O3 is its walk's deliberate cold decision.
-            let complete_o3 = count != 0 && image.head.optional & relax_pool_wire::image::OPT_BASELINE_O3_COMPLETE != 0;
+            let complete_o3 = count != 0 && image.complete_o3();
             let groups = (0..count.div_ceil(BindingSlots::GROUP)).map(|_| OnceLock::new()).collect();
             let slots = BindingSlots::Image { traits: boot.traits.clone(), forwards, groups };
             return Ok(Self { bindings, slots, aliases, complete_o3 });
@@ -814,10 +886,10 @@ impl BindingPlan {
                 .map(|f| f.verdict).filter(|v| v.mode == mode)
         };
         let winner = |v: Option<TierVerdict>| v.is_some_and(|v| v.rank >= relax_pool_wire::TierRank::O3Baseline);
-        // Only a desktop stream vouches that its O1 bodies are the walk's cold
+        // Only a settled page vouches that its O1 bodies are the walk's cold
         // decisions (desktop Candidate::is_complete_o3). They are final as well.
-        let streamed = page.tables().is_ok_and(|t| t.is_streamed_install());
-        let settled = |v: Option<TierVerdict>| winner(v) || streamed && v.is_some_and(super::pool_stream::cold_o1);
+        let cold = page.tables().is_ok_and(|t| t.is_settled());
+        let settled = |v: Option<TierVerdict>| winner(v) || cold && v.is_some_and(super::pool_stream::cold_o1);
         let Dictionary::Projected(dictionary, heads) = arena else {
             // Older pages lack a dictionary ordinal. Rebuild the ordinary
             // structural index from the same authenticated rows.
@@ -933,9 +1005,11 @@ impl Bridge {
             || launch.seal.source_seal != launch.source.seal || launch.source.seal.is_zero()
             || launch.root.0.is_zero() || launch.revision.0.is_zero() || launch.dispatch_abi.is_zero()
         { return Err("invalid pool launch or generation".into()); }
-        let current = boot.current.clone();
-        let fence = current.try_read().map_err(|_| "source edit in progress")?;
-        if *fence != launch.source { return Err("pool source changed before launch".into()); }
+        // Not held over the slots' publication: an edit must not wait for that, and the launch
+        // checks its source again before anything enters it.
+        if *boot.current.try_read().map_err(|_| "source edit in progress")? != launch.source {
+            return Err("pool source changed before launch".into());
+        }
         let BindingPlan { bindings, slots, aliases, complete_o3 } = match boot.bindings {
             BindingRows::Raw(rows) => BindingPlan::new(launch, &boot.arena, rows)?,
             BindingRows::Checked(plan) => plan,
@@ -966,7 +1040,7 @@ impl Bridge {
         };
         let boot = Boot { launch, lease, current, arena: PinnedDictionary { ready }, bindings, sharing, storage };
         let b = Arc::new(Self { boot, session: u.session.clone(), slots, aliases, complete_o3, statics, tls, foreign,
-            sparse_storage: OnceLock::new(), families: OnceLock::new(), epoch: AtomicU8::new(BOOT), rebound: RwLock::default() });
+            sparse_storage: OnceLock::new(), families: OnceLock::new(), epoch: AtomicU8::new(BOOT), rebound: RwLock::default(), operands: Default::default() });
         u.start_order.try_reserve(b.slots.len()).map_err(|e| e.to_string())?;
         match &b.boot.bindings.0 {
             BySymbol::Mapped { page, .. } if u.immutable_dispatch() => {
@@ -991,6 +1065,7 @@ impl Bridge {
     pub fn binding(&self, sym: Digest32) -> Option<Binding<Cow<'_, str>>> { self.boot.bindings.named(self.boot.bindings.lookup(&sym)?.0) }
     pub(crate) fn binding_row(&self, sym: Digest32) -> Option<Binding<()>> { self.boot.bindings.get(self.boot.bindings.lookup(&sym)?.0) }
     pub(crate) fn slot_count(&self) -> usize { self.slots.len() }
+    #[cfg(test)]
     pub(crate) fn mapped_o3(&self, id: u32) -> bool {
         self.slots.get(id as usize).is_some_and(|s| self.slots[s.physical as usize].mapped_o3)
     }
@@ -1028,7 +1103,27 @@ impl Bridge {
     pub(crate) fn mode(&self, id: u32) -> LoweringMode { self.slots[id as usize].mode }
     pub(crate) fn aliases(&self, id: u32) -> &[u32] { self.aliases.get(&id).map_or(&[], Vec::as_slice) }
     pub(crate) fn physical(&self, id: u32) -> u32 { self.slots[id as usize].physical }
-    pub fn symbol(&self, id: u32) -> Option<Digest32> { Some(self.slot_row(id)?.sym) }
+    /// The symbol of slot `id`. Until a front has the identities, a startup slot of an archive that
+    /// has no code yet answers with the name its row has (`ArchiveApp::launch_sym`), so that
+    /// linking it hashes none.
+    pub fn symbol(&self, id: u32) -> Option<Digest32> {
+        match self.boot.bindings.archive() {
+            Some(app) if self.ready_arena().is_none() && self.installed(id).is_none() => app.launch_sym(id).ok(),
+            Some(app) => app.sym(id).ok(),
+            None => Some(self.slot_row(id)?.sym),
+        }
+    }
+    /// The names `publish_group` gives physical `id` and its aliases, `own` the first if it is
+    /// known. Reads and checks name blocks: never on the owner.
+    pub(crate) fn slot_names(&self, id: u32, own: Option<Arc<str>>) -> Option<SlotNames> {
+        let _kept = crate::zone_alloc::kept();
+        let read = |id| {
+            let name = self.slot_name(id)?;
+            Some((id, (!name.is_empty()).then(|| crate::zone_alloc::slots_with(|| Arc::from(name)))))
+        };
+        let first = match own { Some(name) => (id, (!name.is_empty()).then_some(name)), None => read(id)? };
+        std::iter::once(Some(first)).chain(self.aliases(id).iter().map(|&a| read(a))).collect()
+    }
     pub(crate) fn installed_aliases(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         for (&phys, aliases) in &self.aliases {
@@ -1046,15 +1141,28 @@ impl Bridge {
         let links = &obj.links;
         if obj.references.iter().chain(&links.taken).chain(&links.inlined).chain(&links.kept).chain(&links.nounwind)
             .chain(&links.nocapture).any(|&id| id as usize >= self.slots.len()) { return false; }
-        let Some(row) = self.boot.bindings.get(slot.binding) else { return false };
         let Some(entry) = obj.entry() else { return false };
+        // An archive's name and family are at hand: only the flags its row was checked by are left.
+        // Its rows, so its proofs, have the launch's names. `sym` may be the symbol as well.
+        let stated = match (self.boot.bindings.archive(), &self.boot.bindings.0) {
+            (Some(app), BySymbol::Mapped { page, .. }) => page.image()
+                .filter(|image| image.check_tier(slot.physical, Some(entry.verdict)).is_ok())
+                .and_then(|_| {
+                    let name = app.launch_sym(slot.physical).ok()?;
+                    // Most callers give the launch's name: nothing else to read then.
+                    if name != sym && app.is_sym(slot.physical, &sym) != Ok(true) { return None; }
+                    Some((name, app.family(slot.physical).ok()?))
+                }),
+            _ => self.boot.bindings.get(slot.binding).filter(|row| row.sym == sym).map(|row| (row.sym, row.family)),
+        };
+        let Some((stated_sym, stated_family)) = stated else { return false };
         let linked = obj.linked;
         #[cfg(test)]
         let linked = linked || obj.batch.is_none() && !obj.digest.is_zero();
-        row.sym == sym && entry.fn_code_key == row.family && entry.verdict.verified && !entry.object_id.is_zero()
+        entry.fn_code_key == stated_family && entry.verdict.verified && !entry.object_id.is_zero()
             && linked && !entry.cert_digest.is_zero()
             && pool_cert::admit(slot.mode, &entry.verdict).is_ok()
-            && obj.proof.proves(&entry, &row.sym, env)
+            && obj.proof.proves(&entry, &stated_sym, env)
             && obj.data.valid(self.boot.storage.images.as_ref(), obj.domain)
     }
 
@@ -1065,16 +1173,15 @@ impl Bridge {
             BySymbol::Mapped { page, .. } => page.image().and_then(|i| i.startup.get(id as usize)).and_then(OnceLock::get),
             BySymbol::Selected { .. } => None,
         };
-        if winner.is_some_and(|w| w.row.sym != sym) { return None; }
-        Some(Admission { bridge: self, id, object, name: winner.map(|w| &w.name) })
+        // (`accepts` compared an archive's names)
+        if self.boot.bindings.archive().is_none() && winner.is_some_and(|w| w.row.sym != sym) { return None; }
+        Some(Admission { bridge: self, id, object, name: winner.map(|w| &w.name), names: Vec::new() })
     }
 
-    fn accepts_symbols(&self, u: &Unit, obj: &Object) -> bool {
+    pub(crate) fn accepts_symbols(&self, u: &Unit, obj: &Object) -> bool {
         let links = &obj.links;
         let storage = &self.boot.storage;
         links.symbols.iter().all(|&id| u.syms.kind_ref(id).is_some())
-            && links.guards.iter().all(|s| matches!(s.off, crate::jit::PATCH_FLAG_OFF | crate::jit::COPY_VER_OFF)
-                && matches!(u.syms.kind_ref(s.id), Some(crate::syms::SymKind::TierRec(id)) if (*id as usize) < self.slots.len()))
             && links.makes.iter().all(|&addr| u.syms.is_vtable(addr))
             && obj.tls.iter().all(|t| storage.tls.get(t).is_some_and(|place|
                 matches!(u.syms.kind_ref(place.unbound), Some(crate::syms::SymKind::ThreadLocal(crate::program::NO_DEF)))
@@ -1091,13 +1198,13 @@ impl Bridge {
         let gate = u.hydrate.clone();
         let Some(b) = gate.pool_bridge() else { return false };
         let Some(id) = b.slot(sym) else { gate.request(HydrateDemand::Host); return false };
-        Self::publish_at(u, id, sym, version, object, env, LinkCause::Demand, release)
+        Self::publish_at(u, id, sym, version, object, Vec::new(), env, LinkCause::Demand, release)
     }
 
     /// The demand linker already elected a physical slot. Verify its
     /// frozen symbol in the same row as the family and proof.
     pub(crate) fn publish_at(u: &mut Unit, id: u32, sym: Digest32, version: u32, object: Arc<Object>,
-        env: &dyn FactEnv, cause: LinkCause, release: impl FnOnce(&mut Unit, u32)) -> bool {
+        names: SlotNames, env: &dyn FactEnv, cause: LinkCause, release: impl FnOnce(&mut Unit, u32)) -> bool {
         let gate = u.hydrate.clone();
         let Some(b) = gate.pool_bridge() else { return false };
         let Some(row) = b.admit(id, sym, object, env) else {
@@ -1106,7 +1213,7 @@ impl Bridge {
             }
             return false;
         };
-        Self::publish_group(u, &[(row, version)], cause, &relax_pool_wire::NeverCancel, |_| {
+        Self::publish_group(u, &[(row.named(names), version)], cause, &relax_pool_wire::NeverCancel, |_| {
             let mut release = Some(release);
             Some(move |u: &mut Unit, id| release.take().unwrap()(u, id))
         })
@@ -1131,12 +1238,20 @@ impl Bridge {
             return false;
         }
         let mut last = None;
-        for (row, _) in rows {
+        // Each row's aliases: most have none, and every step below asks for them.
+        let aliases: Vec<&[u32]> = rows.iter().map(|(row, _)| b.aliases(row.id())).collect();
+        for ((row, _), aliases) in rows.iter().zip(&aliases) {
             let id = row.id();
             if last >= Some(id) || !std::ptr::eq(row.bridge, b.as_ref()) || !b.accepts_symbols(u, row.object()) {
                 return refuse(HydrateDemand::Slot(id));
             }
             last = Some(id);
+            for (slot, name) in &row.names {
+                let f = &mut u.fns[*slot as usize];
+                if !f.is_name_pending(Ordering::Acquire) { continue; }
+                f.name = name.clone();
+                f.set_name_pending(false, Ordering::Release);
+            }
             // A sealed winner owns its checked name. Only unresolved names
             // and aliases need the general page lookup.
             let f = &mut u.fns[id as usize];
@@ -1144,19 +1259,22 @@ impl Bridge {
                 if let Some(name) = row.name {
                     f.name = (!name.is_empty()).then(|| name.clone());
                     f.set_name_pending(false, Ordering::Release);
-                } else if u.name_pool_slots([id]).is_err() { return miss(); }
+                } else {
+                    #[cfg(test)]
+                    OWNER_NAME_READS.fetch_add(1, Ordering::Relaxed);
+                    if u.name_pool_slots([id]).is_err() { return miss(); }
+                }
             }
-            let aliases = b.aliases(id);
             if !aliases.is_empty() && u.name_pool_slots(aliases.iter().copied()).is_err() { return miss(); }
         }
         gate.try_publish(|| {
             let epoch = b.epoch.load(Ordering::Acquire);
             if (epoch == CLOSED) != gate.is_ready() || epoch == CLOSED && gate.runtime_missing() || u.pool_call_stopped() { return false; }
-            for &(ref row, version) in rows {
+            for (&(ref row, version), aliases) in rows.iter().zip(&aliases) {
                 let id = row.id();
                 let f = &u.fns[id as usize];
                 if b.installed(id).is_some() || f.is_compiled() || f.version != version || version == u32::MAX
-                    || b.aliases(id).iter().any(|&a| {
+                    || aliases.iter().any(|&a| {
                         let f = &u.fns[a as usize];
                         f.is_compiled() || f.alias_of().is_some() || f.version != 0
                     }) { return false; }
@@ -1165,7 +1283,7 @@ impl Bridge {
             // succeeds, releasing every dispatch word is infallible.
             if cancel.cancelled() { return false; }
             let Some(mut release) = register(u) else { return false };
-            for &(ref row, version) in rows {
+            for (&(ref row, version), aliases) in rows.iter().zip(&aliases) {
                 let (id, object) = (row.id(), row.object());
                 if u.pool_loop_idle(object.verdict()) && object.links.symbols.iter().any(|&s| u.syms.tier_slot(s) == Some(id)) {
                     u.reset_pool_loop(id, true);
@@ -1173,10 +1291,50 @@ impl Bridge {
                 release(u, id);
                 let record = Installed { epoch, version: version + 1, code: u.fns[id as usize].code, object: object.clone() };
                 b.slots[id as usize].installed.set(record).unwrap_or_else(|_| unreachable!());
-                for &alias in b.aliases(id) { u.attach_alias(alias, id); }
+                for &alias in *aliases { u.attach_alias(alias, id); }
             }
             true
         })
+    }
+
+    /// Enters bodies that their slots run from a slab already, as `publish_group` enters those it
+    /// releases. Nothing is linked and no dispatch word changes: an alias goes on by the body the
+    /// slab has for it (`slab_body`), and its entry pad stays its own. A slot that got another body
+    /// since its row was read keeps that one. False: another publication is under way.
+    pub(crate) fn adopt_slab_group(u: &mut Unit, rows: &[SlabBody<'_>], slab_body: impl Fn(u32) -> Option<u64>) -> Result<bool, String> {
+        let gate = u.hydrate.clone();
+        let b = gate.pool_bridge().ok_or("missing pool namespace")?;
+        let current = b.boot.current.try_read().map_err(|_| "source edit while slab bodies are adopted")?;
+        if *current != b.boot.launch.source || gate.state() == HydrateState::Failed || u.pool_stopped() {
+            return Err("pool source changed or app exited, restart required".into());
+        }
+        let stamp = Unit::first_code_timestamp();
+        let mut adopted = Ok(());
+        let open = gate.try_publish(|| {
+            adopted = (|| {
+                let epoch = b.epoch.load(Ordering::Acquire);
+                if epoch > STAGING { return Err("slab bodies adopted after the front".to_string()); }
+                for SlabBody { row, code, len } in rows {
+                    let (id, object) = (row.id(), row.object());
+                    if !std::ptr::eq(row.bridge, b.as_ref()) { return Err("slab body of another launch".into()); }
+                    if b.installed(id).is_some() || !u.runs_unlogged(id, *code) { continue; }
+                    if !b.accepts_symbols(u, object) { return Err(format!("slab body of slot {id} with unbound storage")); }
+                    u.adopt_slab_body(id, *code, *len, object.verdict(), stamp);
+                    b.slots[id as usize].installed.set(Installed { epoch, version: 1, code: *code, object: object.clone() })
+                        .unwrap_or_else(|_| unreachable!());
+                    for &alias in b.aliases(id) {
+                        match slab_body(alias).filter(|&at| u.runs_unlogged(alias, at)) {
+                            Some(at) => u.adopt_slab_alias(alias, id, at),
+                            None if u.runs_unlogged(alias, u.slots.stub(alias)) => u.attach_alias(alias, id),
+                            None => return Err(format!("alias {alias} of slab slot {id} runs other code")),
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            true
+        });
+        adopted.map(|()| open)
     }
 
     pub(crate) fn check_front(&self, ids: &FrontIds, session: &Arc<crate::Session>) -> Result<(), String> {
@@ -1239,7 +1397,7 @@ impl Bridge {
     }
 
     pub(crate) fn bodies(&self) -> impl Iterator<Item = (u32, &Installed)> + Clone {
-        self.slots.iter().enumerate().filter_map(|(id, slot)| Some((id as u32, slot.installed.get()?)))
+        self.slots.resident().filter_map(|(id, slot)| Some((id as u32, slot.installed.get()?)))
     }
 
     pub(crate) fn set_rebound(&self, map: crate::fxhash::HashMap<u32, u32>) {
@@ -1278,14 +1436,13 @@ impl Bridge {
 }
 
 /// Inputs rebuilt from the pinned front. Only referenced definitions need to be indexed.
-/// File keys include the file revision. Frame proofs describe the restored coroutine layout.
+/// File keys include the file revision.
 pub struct FrontIds {
     pub launch: Launch,
     pub crates: Vec<CrateLogicalId>,
     pub defs: Vec<DefId>,
     pub anchors: crate::dirs::Anchors,
     pub files: HashMap<Digest32, u32>,
-    pub frames: HashMap<(u32, u32), Digest32>,
 }
 
 /// A sparse front grows by appending files. Keep the validated reverse
@@ -1336,6 +1493,7 @@ pub(crate) struct Resolved {
     pub foreign: Vec<(u32, DefId)>,
     pub files: HashMap<u32, u32>,
     pub alias_deps: crate::fxhash::HashMap<u32, Box<[u32]>>,
+    pub frames: crate::fxhash::HashMap<u32, super::pool_symbols::CoroFrame>,
 }
 
 /// Two modules can share one source location but have distinct expression tables.
@@ -1475,10 +1633,11 @@ impl<'a> Decoder<'a> {
     }
 
     fn closure(&mut self, u: &Unit, def: DefId, place: &OwnerPlace, captures: &[TyBytes]) -> Result<(u32, u32), &'static str> {
-        let at = match *place {
-            OwnerPlace::Ordinal { ordinal, fingerprint } => self.closure_at(u, def, ordinal, fingerprint)
+        let at = match place {
+            &OwnerPlace::Ordinal { ordinal, fingerprint } => self.closure_at(u, def, ordinal, fingerprint)
                 .ok_or("closure ordinal changed")?,
-            OwnerPlace::InFile { file, expr, fingerprint } => {
+            OwnerPlace::InFile(p) => {
+                let InFilePlace { file, expr, fingerprint } = **p;
                 let file = self.file(file).ok_or("missing closure file")?;
                 if !self.closure_fp_agrees(u, file, expr, fingerprint) { return Err("closure changed"); }
                 (file, expr)
@@ -1548,7 +1707,7 @@ impl<'a> Decoder<'a> {
                 if !matches!(u.tcx.tys.kind(t), TyKind::FnPtr(..)) { return None; }
                 FnKey::Glue(GLUE_CTOR + variant, t)
             }
-            Node::DropPlan { user_drop, shape } => drop_key(u, keys, user_drop.as_ref(), shape)?,
+            Node::DropPlan(p) => drop_key(u, keys, p.user_drop.as_ref(), &p.shape)?,
             _ => return None,
         })
     }
@@ -1587,6 +1746,16 @@ fn drop_key(u: &Unit, keys: &HashMap<SymRef, FnKey>, user: Option<&super::pool_s
     Some(drop_plan::plan_key(u, u.drop_plans.intern(plan)))
 }
 
+/// All that a drop plan is made of.
+fn plan_parts(arena: &SymArena, plan: SymRef) -> BTreeSet<SymRef> {
+    let mut work = arena.node(plan).children();
+    let mut parts = BTreeSet::new();
+    while let Some(k) = work.pop() {
+        if parts.insert(k) { work.extend(arena.node(k).children()); }
+    }
+    parts
+}
+
 // Decoding can intern owner slots before the receiving graph has
 // re-encoded them. Only a successful round trip confirms a binding.
 #[derive(Clone, Copy)]
@@ -1605,11 +1774,31 @@ impl SlotMatch {
     }
 }
 
+/// What a worker decodes of a symbol. The owner still checks and installs it.
+pub(super) enum Prepared {
+    /// As slots are keyed, but for the folding of drop glue and of core's instances.
+    Key(FnKey),
+    Closure(ClosureSite),
+}
+
+/// A closure with the ordinal and text its symbol names, in this program.
+#[derive(Clone, Copy)]
+pub(super) struct ClosureSite {
+    pub item: DefId,
+    /// (file, expression)
+    pub at: (u32, u32),
+    /// (ordinal, fingerprint)
+    pub place: (u32, u64),
+}
+
 /// Reverse identities for one immutable compiler front. A sibling dictionary's
 /// ordinals are local to that page. Only full symbol digests cross pages.
 pub(super) struct PrecompileBindings {
     decoder: Decoder<'static>,
     slots: super::FxHashMap<Digest32, SlotMatch>,
+    /// What the owner had to decode itself.
+    #[cfg(test)]
+    pub(super) decoded: Vec<super::pool_symbols::SymTag>,
 }
 
 impl PrecompileBindings {
@@ -1627,12 +1816,17 @@ impl PrecompileBindings {
         }
         let index = Arc::new(Receiver { crates: crates.to_vec(), files, paths, ..Default::default() });
         let from = DecodeFrom::Precompile { index, missing_coroutine: false, worker: false };
-        Ok(Self { decoder: Decoder::new(from), slots: Default::default() })
+        Ok(Self { decoder: Decoder::new(from), slots: Default::default(), #[cfg(test)] decoded: Vec::new() })
     }
 
     pub(super) fn site_file(&self, id: Digest32) -> Option<u32> {
         let DecodeFrom::Precompile { index, .. } = &self.decoder.from else { return None };
         Some(index.files.get(&id)?.first)
+    }
+
+    /// The text of a definition another image names. One this program lacks is unknown.
+    pub(super) fn text(&self, texts: &super::pool_dag::Texts, prog: &crate::program::Program, path: &[u8]) -> super::items::ItemText {
+        self.decoder.paths().resolve(path).map_or(super::items::ItemText::Unknown, |d| texts.of(prog, d))
     }
 
     /// An interned external name can refer to a declaration in another
@@ -1647,9 +1841,15 @@ impl PrecompileBindings {
             && u.pool_import(d, &import.name).is_some_and(|(k, _)| k == kind)
     }
 
+    pub(super) fn reserve(&mut self, symbols: usize) { self.slots.reserve(symbols); }
+
     pub(super) fn confirm(&mut self, sym: Digest32, slot: u32) {
         self.slots.insert(sym, SlotMatch::Confirmed(slot));
     }
+
+    /// As if the receiver had no slot for `sym`.
+    #[cfg(all(test, unix))]
+    pub(super) fn refuse(&mut self, sym: Digest32) { self.slots.insert(sym, SlotMatch::Missing); }
 
     pub(super) fn confirmed(&self, sym: &Digest32) -> Option<u32> {
         match self.slots.get(sym) {
@@ -1660,37 +1860,85 @@ impl PrecompileBindings {
 
     /// Read definitions and intern generic arguments without installing
     /// slots or doing layout queries. Normalization stays on the owner.
-    pub(super) fn worker(&self) -> impl FnMut(&Unit, &SymArena, SymRef) -> Option<FnKey> {
+    pub(super) fn worker(&self) -> impl FnMut(&Unit, &SymArena, SymRef) -> Option<Prepared> {
         let DecodeFrom::Precompile { index, .. } = &self.decoder.from else { unreachable!() };
         let mut decoder = Decoder::new(DecodeFrom::Precompile { index: index.clone(), missing_coroutine: false, worker: true });
         move |u, arena, r| {
-            let Node::Instance { .. } = arena.node(r) else { return None };
-            let DecodeFrom::Precompile { missing_coroutine, .. } = &mut decoder.from else { unreachable!() };
-            *missing_coroutine = false;
-            let key = decoder.independent(u, arena, r, &HashMap::new())?;
-            let FnKey::Inst(d, ref args) = key else { return None };
-            (matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn)
-                && args.iter().all(|t| !t.is_scratch())).then_some(key)
+            let reset = |decoder: &mut Decoder<'_>| {
+                let DecodeFrom::Precompile { missing_coroutine, .. } = &mut decoder.from else { unreachable!() };
+                *missing_coroutine = false;
+            };
+            reset(&mut decoder);
+            match arena.node(r) {
+                Node::Instance { .. } | Node::VTableShim { .. } | Node::ReifyShim { .. } | Node::FnPtrShim { .. }
+                | Node::FnPtrAsPtrShim { .. } | Node::FnPtrFromPtrShim { .. } | Node::ClosureOnceShim { .. }
+                | Node::DropGlue { .. } | Node::CloneGlue { .. } | Node::CtorGlue { .. } => {
+                    let key = decoder.independent(u, arena, r, &HashMap::new())?;
+                    let shared = match &key {
+                        FnKey::Inst(d, args) => matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn)
+                            && args.iter().all(|t| !t.is_scratch()),
+                        FnKey::Shim(s) => s.args.iter().all(|t| !t.is_scratch()) && match s.kind {
+                            ShimKind::FnPtr(_, t) | ShimKind::FnPtrAsPtr(_, t) | ShimKind::FnPtrFromPtr(_, t) => !t.is_scratch(),
+                            _ => true,
+                        },
+                        FnKey::Glue(_, t) => !t.is_scratch(),
+                        _ => false,
+                    };
+                    shared.then(|| Prepared::Key(u.slot_key_form(key)))
+                }
+                // The receiver names a closure by its ordinal and lists no captures.
+                Node::Closure { owner, place, captures } => {
+                    let &OwnerPlace::Ordinal { ordinal, fingerprint } = place else { return None };
+                    if !captures.is_empty() || arena.krate(*owner) != arena.krate(r) { return None; }
+                    let def = decoder.paths().resolve(&owner_def(arena, *owner)?.0)?;
+                    let at = decoder.closure_at(u, def, ordinal, fingerprint)?;
+                    Some(Prepared::Closure(ClosureSite { item: super::closure_item(u, def), at, place: (ordinal, fingerprint) }))
+                }
+                // The owner numbers drop plans in the order it meets them. Reading the parts of
+                // this one leaves their types in the shared table for it.
+                Node::DropPlan(_) => {
+                    for k in plan_parts(arena, r) {
+                        if matches!(arena.node(k), Node::DropPlan(_)) { continue; }
+                        reset(&mut decoder);
+                        decoder.independent(u, arena, k, &HashMap::new())?;
+                    }
+                    None
+                }
+                _ => None,
+            }
         }
+    }
+
+    /// The place in its item of a closure that a type of the pass named. None if no decoder read it.
+    pub(super) fn site(&self, u: &Unit, owner: DefId, at: (u32, u32)) -> Option<ClosureSite> {
+        let DecodeFrom::Precompile { index, .. } = &self.decoder.from else { return None };
+        let item = super::closure_item(u, owner);
+        if u.prog.def(item).file != at.0 { return None; }
+        let ordinal = index.ordinals.get(&(item, at.0))?.iter().position(|&expr| expr == at.1)?;
+        Some(ClosureSite { item, at, place: (ordinal as u32, index.fingerprints.get(&at)?) })
     }
 
     /// Match ordinary function instances without asking the Unit to install
     /// a dispatch slot. Aliases and constructor rewrites use the slot path.
-    pub(super) fn proof_instance(&mut self, u: &Unit, arena: &SymArena, r: SymRef, prepared: Option<FnKey>) -> Option<(DefId, Vec<TyId>)> {
+    pub(super) fn proof_instance<'k>(&mut self, u: &Unit, arena: &SymArena, r: SymRef, prepared: Option<&'k FnKey>) -> Option<Cow<'k, FnKey>> {
         let Node::Instance { .. } = arena.node(r) else { return None };
         let DecodeFrom::Precompile { missing_coroutine, .. } = &mut self.decoder.from else { return None };
         *missing_coroutine = false;
-        let key = u.fn_lookup_key(match prepared {
-            Some(key) => key,
-            None => self.decoder.independent(u, arena, r, &HashMap::new())?,
-        });
-        if let Some(slot) = u.fn_map.get(&key) {
-            if slot as usize >= u.fns.len() { return None; }
-            let f = &u.fns[slot as usize];
-            if f.alias_of().is_some() || f.key() != &key { return None; }
+        let key = match prepared {
+            Some(key) => Cow::Borrowed(key),
+            None => Cow::Owned(u.fn_lookup_key(self.decoder.independent(u, arena, r, &HashMap::new())?)),
+        };
+        let FnKey::Inst(d, _) = &*key else { return None };
+        if !matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) { return None; }
+        // A function's key leads to a slot of another key only by an alias.
+        if !u.aliased_by.is_empty() {
+            if let Some(slot) = u.fn_map.get(&*key) {
+                if slot as usize >= u.fns.len() { return None; }
+                let f = &u.fns[slot as usize];
+                if f.alias_of().is_some() || f.key() != &*key { return None; }
+            }
         }
-        let FnKey::Inst(d, args) = key else { return None };
-        matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn).then_some((d, args))
+        Some(key)
     }
 
     pub(super) fn candidate(&mut self, u: &Unit, sym: Digest32, key: FnKey) -> Option<u32> {
@@ -1699,18 +1947,23 @@ impl PrecompileBindings {
 
     /// Called by the owner after proving the source record. The recorder also
     /// re-encodes each chosen slot in the destination before adopting its edge.
-    pub(super) fn slot(&mut self, u: &Unit, arena: &SymArena, sym: Digest32) -> Option<u32> {
-        let r = arena.lookup(&sym)?;
-        if !arena.node(r).has_code() && !matches!(arena.node(r), Node::Alias { .. }) { return None; }
+    pub(super) fn slot(&mut self, u: &Unit, arena: &SymArena, sym: Digest32, prepared: Option<Prepared>) -> Option<u32> {
+        self.slot_of(u, arena, arena.lookup(&sym)?, prepared)
+    }
+
+    pub(super) fn slot_of(&mut self, u: &Unit, arena: &SymArena, r: SymRef, prepared: Option<Prepared>) -> Option<u32> {
+        let sym = arena.sym(r);
+        if !arena.has_code(r) && arena.alias(r).is_none() { return None; }
         if let Some(found) = self.slots.get(&sym) { return found.slot(); }
         let DecodeFrom::Precompile { missing_coroutine, .. } = &mut self.decoder.from else { return None };
         *missing_coroutine = false;
-        let id = self.resolve(u, arena, r);
+        let id = self.resolve(u, arena, r, prepared);
         if id.is_none() { self.slots.insert(sym, SlotMatch::Missing); }
         id
     }
 
-    fn resolve(&mut self, u: &Unit, arena: &SymArena, mut r: SymRef) -> Option<u32> {
+    /// `prepared` is what a worker decoded of `r` itself.
+    fn resolve(&mut self, u: &Unit, arena: &SymArena, mut r: SymRef, mut prepared: Option<Prepared>) -> Option<u32> {
         // Check the whole owner chain before interning its first slot.
         let mut chain = Vec::new();
         let mut id = loop {
@@ -1719,13 +1972,18 @@ impl PrecompileBindings {
             match arena.node(r) {
                 Node::Closure { owner, place, captures } => {
                     if arena.krate(*owner) != arena.krate(r) { return None; }
-                    let def = self.decoder.paths().resolve(&owner_def(arena, *owner)?.0)?;
-                    let at = self.decoder.closure(u, def, place, captures).ok()?;
+                    let at = if let Some(Prepared::Closure(site)) = prepared.take() { site.at } else {
+                        #[cfg(test)]
+                        self.decoded.push(arena.node(r).tag());
+                        let def = self.decoder.paths().resolve(&owner_def(arena, *owner)?.0)?;
+                        self.decoder.closure(u, def, place, captures).ok()?
+                    };
                     if u.tcx.coroutines.contains(&at) { return None; }
                     chain.push((sym, Some(at)));
                     r = *owner;
                 }
                 Node::Plain { base } => {
+                    prepared = None;
                     chain.push((sym, None));
                     r = *base;
                 }
@@ -1737,13 +1995,17 @@ impl PrecompileBindings {
                     if logical as usize >= u.fns.len() { return None; }
                     let physical = u.fns[logical as usize].alias_of()?;
                     if physical == logical || !u.aliased_by.get(&physical)?.contains(&logical)
-                        || self.slot(u, arena, arena.sym(*target))? != physical { return None; }
+                        || self.slot(u, arena, arena.sym(*target), None)? != physical { return None; }
                     self.slots.insert(sym, SlotMatch::Candidate(logical));
                     return Some(logical);
                 }
-                Node::Coroutine { .. } | Node::Symbolic { .. } | Node::Sandbox { .. } | Node::Ctfe { .. } => return None,
+                Node::Coroutine(_) | Node::Symbolic { .. } | Node::Sandbox { .. } | Node::Ctfe { .. } => return None,
                 _ => {
-                    let key = self.independent(u, arena, r)?;
+                    let key = if let Some(Prepared::Key(key)) = prepared.take() { key } else {
+                        #[cfg(test)]
+                        self.decoded.push(arena.node(r).tag());
+                        self.independent(u, arena, r)?
+                    };
                     break self.candidate(u, sym, key)?;
                 }
             }
@@ -1760,15 +2022,10 @@ impl PrecompileBindings {
 
     fn independent(&mut self, u: &Unit, arena: &SymArena, r: SymRef) -> Option<FnKey> {
         let mut keys = HashMap::new();
-        if let Node::DropPlan { .. } = arena.node(r) {
+        if let Node::DropPlan(_) = arena.node(r) {
             // A drop plan embeds structural keys. Its steps do not by
             // themselves require dispatch slots. Arena order is topological.
-            let mut work = arena.node(r).children();
-            let mut needed = BTreeSet::new();
-            while let Some(k) = work.pop() {
-                if needed.insert(k) { work.extend(arena.node(k).children()); }
-            }
-            for k in needed {
+            for k in plan_parts(arena, r) {
                 let key = self.decoder.independent(u, arena, k, &keys)?;
                 keys.insert(k, u.slot_key_form(key));
             }
@@ -1882,7 +2139,7 @@ impl Bridge {
             if !needed.insert(r) { continue; }
             if let Some(id) = self.slot(a.sym(r)) { slots.insert(r, id); }
             let children = a.node(r).children();
-            if !matches!(a.node(r), Node::DropPlan { .. }) { parents.extend(children.iter().copied()); }
+            if !matches!(a.node(r), Node::DropPlan(_)) { parents.extend(children.iter().copied()); }
             todo.extend(children);
         }
         crate::jit::jit_obs().inc_dict_rows_visited(needed.len() as u64);
@@ -1898,15 +2155,15 @@ impl Bridge {
                 Node::Plain { base } => FnKey::Plain(slots[base]),
                 Node::Sandbox { base, .. } => FnKey::Sandbox(slots[base]),
                 Node::Ctfe { base } => FnKey::Ctfe(slots[base]),
-                Node::Closure { owner, place, captures } | Node::Coroutine { owner, place, captures, .. } => {
-                    let &def = owners.get(owner).ok_or("missing closure parent")?;
+                Node::Closure { .. } | Node::Coroutine(_) => {
+                    let (owner, place, captures) = node.closure().ok_or("missing closure")?;
+                    let &def = owners.get(&owner).ok_or("missing closure parent")?;
                     let (file, expr) = decoder.closure(u, def, place, captures)?;
-                    if let Node::Coroutine { frame, .. } = node {
-                        if ids.frames.get(&(file, expr)) != Some(frame) { return Err("coroutine frame changed".into()); }
+                    if let Node::Coroutine(_) = node {
                         decoder.note_coroutine(u, file, expr);
                     }
                     owners.insert(r, def);
-                    FnKey::Closure(file, expr, slots[owner])
+                    FnKey::Closure(file, expr, slots[&owner])
                 }
                 _ => {
                     let key = decoder.independent(u, a, r, &keys).ok_or_else(|| format!("invalid pool identity {}", r.index()))?;
@@ -1922,6 +2179,7 @@ impl Bridge {
                 };
                 slots.insert(r, id);
             }
+            if let (Node::Coroutine(c), Some(&id)) = (node, slots.get(&r)) { out.frames.insert(id, c.frame); }
             keys.insert(r, key);
         }
 
@@ -2036,6 +2294,8 @@ mod tests {
         object
     }
 
+    fn frame(size: u32) -> super::super::pool_symbols::CoroFrame { super::super::pool_symbols::CoroFrame { size, align: 8, shape: hash(9), ty: hash(10) } }
+
     fn row(sym: Digest32) -> Binding {
         Binding { sym, family: hash(2), name: "permanent fault name".into(), prepared: true, forward: None }
     }
@@ -2067,6 +2327,10 @@ mod tests {
             extern "C" {
                 #[link_name = "abs"] fn first_abs(n: i32) -> i32;
                 #[link_name = "abs"] fn second_abs(n: i32) -> i32;
+                #[link_name = "sinf"] fn pool_sinf(x: f32) -> f32;
+                #[link_name = "cosf"] fn pool_cosf(x: f32) -> f32;
+                #[link_name = "sin"] fn pool_sin(x: f64) -> f64;
+                #[link_name = "cos"] fn new_cos(x: f64) -> f64;
             }
         "#;
         prog.sources = Arc::new(prog.sources.overlay("src/lib.rs", Arc::from(&src[..])));
@@ -2110,7 +2374,7 @@ mod tests {
             value: tls, fixed: false, init: Some(8) });
         let boot = Boot { launch: launch.clone(), lease: Arc::new(Lease(SelectorV2::new(index, None).unwrap())),
             current: Arc::new(RwLock::new(source)), arena, sharing: Default::default(), bindings: vec![row(sym)], storage };
-        let ids = FrontIds { launch, crates: vec![root], defs, anchors, files: HashMap::new(), frames: HashMap::new() };
+        let ids = FrontIds { launch, crates: vec![root], defs, anchors, files: HashMap::new() };
         Fixture { live, prog, tcx, boot, ids, value, main }
     }
 
@@ -2227,7 +2491,7 @@ mod tests {
         assert!(!b.accepts(&b.slots[0], hash(9), &object(20), &Proof));
         let missing = Arc::new(missing);
         for cause in [LinkCause::Observed, LinkCause::Predicted, LinkCause::Pending] {
-            let try_link = |u: &mut Unit, obj| Bridge::publish_at(u, 0, main, 0, obj, &Proof, cause, release);
+            let try_link = |u: &mut Unit, obj| Bridge::publish_at(u, 0, main, 0, obj, Vec::new(), &Proof, cause, release);
             assert!(!try_link(&mut live, missing.clone()));
             let mut fence = b.boot.current.write().unwrap();
             assert!(!try_link(&mut live, Arc::new(object(20))));
@@ -2264,6 +2528,7 @@ mod tests {
             assert!(bridge.mapped_o3(out.main) && !bridge.mapped_o3(slow), "the walk leaves the cold body at O1");
             assert!(boot.is_complete_o3().unwrap().is_some());
             assert!(bridge.complete_o3, "the stream's cold O1 body is final, as the precompile counts it");
+            assert!(bridge.bodies().any(|(id, _)| id == out.main));
             let main = bridge.installed(out.main).unwrap();
             assert!(main.object.linked);
             let (base, len) = main.object.batch_extent().unwrap();
@@ -2277,6 +2542,55 @@ mod tests {
                 assert_eq!(slot.mapped_o3, projected.mapped_o3);
             }
         });
+    }
+
+    #[test]
+    fn an_archives_aliases_bind_by_their_rows() {
+        use super::super::{pool_app::tests::sample, pool_cert::{ProjectionPage, ProofMap}, pool_index::MappedImage};
+        let (file, seal, syms, _) = sample();
+        let launch = Launch { index: Default::default(), seal, source: SourceFence { sequence: 0, seal: seal.source_seal }, root: pool_identity::CrateLogicalId(hash(1)),
+            revision: pool_identity::CrateRevId(hash(1)), dispatch_abi: hash(1), routes_allocator: false, ctors: vec![], main: syms[0], lang: None };
+        let page = |change: &dyn Fn(&mut MappedImage)| {
+            let mut image = MappedImage::from_archive(&file, &seal, hash(6), 1).unwrap().unwrap();
+            change(&mut image);
+            Arc::new(ProofMap { count: image.total_syms(), page: ProjectionPage::Image(image), inputs: hash(6), map: file.map(), index: 0..0, proofs: 0..0, cold: 0..0,
+                dictionary: 0..0, pack_ids: vec![], stamps: vec![], direct_slots: OnceLock::new() })
+        };
+        let arena = Dictionary::Owned(SymArena::new());
+        let good = page(&|_| {});
+        let derived = file.derived.load(std::sync::atomic::Ordering::Relaxed);
+        let plan = BindingPlan::for_page(&launch, &arena, good.clone(), syms.len()).unwrap();
+        assert_eq!(file.derived.load(std::sync::atomic::Ordering::Relaxed), derived, "an alias was checked by its symbol");
+        assert_eq!(plan.aliases[&1], [2]);
+        // The launch links a startup function under its handle. A binding states its symbol.
+        assert_ne!(good.row(1).unwrap().sym, syms[1]);
+        assert_eq!(plan.bindings.get(1).unwrap().sym, syms[1]);
+        assert_eq!((plan.bindings.get(2).unwrap().sym, plan.bindings.get(2).unwrap().forward), (syms[2], Some(syms[1])));
+        for wrong in [0, 2, 3] {
+            let page = page(&|image| image.boot.aliases[0].target = wrong);
+            assert!(BindingPlan::for_page(&launch, &arena, page, syms.len()).is_err(), "slot 2 took slot {wrong}'s code");
+        }
+    }
+
+    #[test]
+    fn a_walk_over_installed_bodies_leaves_cold_groups_unmade() {
+        const GROUP: usize = BindingSlots::GROUP;
+        let count = GROUP * 3 + 5;
+        let slots = BindingSlots::Image { traits: vec![0; count].into(), forwards: HashMap::new(),
+            groups: (0..count.div_ceil(GROUP)).map(|_| OnceLock::new()).collect() };
+        let made = || {
+            let BindingSlots::Image { groups, .. } = &slots else { unreachable!() };
+            groups.iter().map(|g| g.get().is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(slots.resident().count(), 0);
+        assert_eq!(made(), [false; 4]);
+        for id in [GROUP + 1, count - 1] { assert_eq!(slots[id].binding, id); }
+        let ids: Vec<_> = slots.resident().map(|(id, slot)| { assert_eq!(slot.binding, id); id }).collect();
+        assert_eq!(ids, (GROUP..GROUP * 2).chain(GROUP * 3..count).collect::<Vec<_>>());
+        assert_eq!(made(), [false, true, false, true]);
+        assert_eq!(slots.iter().count(), count);
+        let BindingSlots::Image { traits, .. } = &slots else { unreachable!() };
+        assert_eq!(traits.len(), slots.len());
     }
 
     #[test]
@@ -2411,8 +2725,8 @@ mod tests {
         let owner = a.intern(hash(1), Node::Instance { def: def(b"drop"), args: vec![Arg::Ty(ty(b"wrapper"))] }).unwrap();
         let callee = a.intern(hash(1), Node::DropGlue { ty: ty(b"field") }).unwrap();
         let step = DropStep { off: 0, callee, may_unwind: false, packed_copy: None, count: 1, stride: 8 };
-        let plan = a.intern(hash(1), Node::DropPlan { user_drop: Some(UserDrop { key: owner, may_unwind: false }),
-            shape: DropShape::Flat(vec![step]) }).unwrap();
+        let plan = a.intern(hash(1), Node::DropPlan(Box::new(DropPlanNode { user_drop: Some(UserDrop { key: owner, may_unwind: false }),
+            shape: DropShape::Flat(vec![step]) }))).unwrap();
         assert_eq!(proof_keys(&a, plan).unwrap(), BTreeSet::from([digest(b"drop"), digest(b"wrapper"), digest(b"field")]));
         let broken = a.intern(hash(1), Node::DropGlue { ty: TyBytes(vec![12].into()) }).unwrap();
         assert!(proof_keys(&a, broken).is_none());
@@ -2436,7 +2750,7 @@ mod tests {
         let twin = a.intern(root.0, Node::Plain { base: closure }).unwrap();
         let before = u.fns.len();
         let mut copied = SymArena::new();
-        let prepared = bindings.worker()(&u, a, owner).unwrap();
+        let Some(Prepared::Key(prepared)) = bindings.worker()(&u, a, owner) else { panic!("an instance is ready") };
         assert_eq!(prepared, FnKey::Inst(parent, vec![]));
         assert!(bindings.worker()(&u, a, twin).is_none());
         let wrong = a.intern(root.0, Node::Instance { def: def(parent), args: vec![Arg::Ty(TyBytes(vec![1].into()))] }).unwrap();
@@ -2446,31 +2760,60 @@ mod tests {
         assert_eq!(changed, DefPathId::of(&u.prog, other_crate, parent, &ids.anchors).unwrap());
         let wrong = a.intern(other_crate.0, Node::Instance { def: def(parent), args: vec![] }).unwrap();
         assert!(bindings.worker()(&u, a, wrong).is_none());
-        assert_eq!(bindings.proof_instance(&u, a, owner, Some(prepared)), Some((parent, Vec::new())));
-        assert_eq!(bindings.proof_instance(&u, a, owner, None), Some((parent, Vec::new())));
-        let proof = copied.share_instance(a, owner).unwrap();
+        for prepared in [Some(&prepared), None] {
+            assert_eq!(bindings.proof_instance(&u, a, owner, prepared).as_deref(), Some(&FnKey::Inst(parent, Vec::new())));
+        }
+        let proof = copied.share_leaf(a, owner).unwrap();
         assert_eq!(copied.sym(proof), a.sym(owner));
         assert_eq!(proof_keys(a, twin).unwrap(), BTreeSet::from([super::super::pool_pack::digest(&def(parent).0)]));
-        assert!(copied.share_instance(a, twin).is_err());
-        assert_eq!(u.fns.len(), before, "proof-only adoption must not allocate a slot");
-        let twin_id = bindings.slot(&u, a, a.sym(twin)).unwrap();
-        let child_id = bindings.slot(&u, a, a.sym(closure)).unwrap();
-        let parent_id = bindings.slot(&u, a, a.sym(owner)).unwrap();
+        assert!(copied.share_leaf(a, twin).is_err());
+        // A worker reads glue, shims and closures as the owner would.
+        let ty = |bytes: &[u8]| TyBytes(bytes.to_vec().into());
+        let fn_ptr = {
+            let mut out = super::super::E::default();
+            out.u8(super::super::TY_FN_PTR);
+            out.u32(0);
+            for b in [1, 0, 0, 0] { out.u8(b); } // `fn() -> bool`
+            out.u32(0);
+            ty(&out.0)
+        };
+        let args = || vec![Arg::Ty(ty(&[1]))];
+        let nodes = [
+            Node::DropGlue { ty: ty(&[1]) }, Node::CloneGlue { ty: ty(&[2]) }, Node::CtorGlue { variant: 3, fn_ptr: fn_ptr.clone() },
+            Node::VTableShim { def: def(main), args: args() }, Node::ReifyShim { def: def(main), reason: ReifyReason::Vtable, args: args() },
+            Node::FnPtrShim { def: def(main), fn_ptr: Box::new(fn_ptr.clone()), args: args() },
+            Node::FnPtrAsPtrShim { def: def(main), fn_ptr: Box::new(fn_ptr.clone()), args: args() },
+            Node::FnPtrFromPtrShim { def: def(main), fn_ptr: Box::new(fn_ptr), args: args() },
+            Node::ClosureOnceShim { call_once: def(main), closure: def(parent), track_caller: true, args: args() },
+        ].map(|node| a.intern(root.0, node).unwrap());
+        for r in nodes {
+            let Some(Prepared::Key(key)) = bindings.worker()(&u, a, r) else { panic!("{:?}", a.node(r)) };
+            assert_eq!(Some(key), bindings.independent(&u, a, r));
+        }
+        let Some(Prepared::Closure(site)) = bindings.worker()(&u, a, closure) else { panic!("a closure is ready") };
+        let Node::Closure { place: OwnerPlace::Ordinal { ordinal, fingerprint }, .. } = *a.node(closure) else { unreachable!() };
+        assert_eq!((site.item, site.place), (parent, (ordinal, fingerprint)));
+        let stale = a.intern(root.0, Node::Closure { owner, place: OwnerPlace::Ordinal { ordinal, fingerprint: !fingerprint }, captures: vec![] }).unwrap();
+        assert!(bindings.worker()(&u, a, stale).is_none());
+        assert_eq!(u.fns.len(), before, "neither proofs nor workers allocate a slot");
+        let twin_id = bindings.slot(&u, a, a.sym(twin), None).unwrap();
+        let child_id = bindings.slot(&u, a, a.sym(closure), None).unwrap();
+        let parent_id = bindings.slot(&u, a, a.sym(owner), None).unwrap();
         assert_eq!(u.fns[twin_id as usize].key(), &FnKey::Plain(child_id));
-        assert!(matches!(u.fns[child_id as usize].key(), FnKey::Closure(_, _, id) if *id == parent_id));
+        assert_eq!(u.fns[child_id as usize].key(), &FnKey::Closure(site.at.0, site.at.1, parent_id));
         assert_eq!(u.fns[parent_id as usize].key(), &FnKey::Inst(parent, vec![]));
         let mut other = SymArena::new();
         let again = other.intern_expanded(&a.expanded(twin)).unwrap();
         assert_ne!(again, twin);
-        assert_eq!(bindings.slot(&u, &other, other.sym(again)), Some(twin_id));
+        assert_eq!(bindings.slot(&u, &other, other.sym(again), None), Some(twin_id));
         let shim = a.intern(root.0, Node::ReifyShim { def: def(main), reason: ReifyReason::Absent, args: vec![] }).unwrap();
-        let shim_id = bindings.slot(&u, a, a.sym(shim)).unwrap();
+        let shim_id = bindings.slot(&u, a, a.sym(shim), None).unwrap();
         assert!(matches!(u.fns[shim_id as usize].key(), FnKey::Shim(_)));
-        let inner = a.intern(root.0, Node::DropPlan { user_drop: None, shape: DropShape::Flat(vec![]) }).unwrap();
+        let inner = a.intern(root.0, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Flat(vec![]) }))).unwrap();
         let step = DropStep { off: 0, callee: inner, may_unwind: false, packed_copy: None, count: 1, stride: 8 };
-        let plan = a.intern(root.0, Node::DropPlan { user_drop: None, shape: DropShape::Flat(vec![step]) }).unwrap();
+        let plan = a.intern(root.0, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: DropShape::Flat(vec![step]) }))).unwrap();
         let before = u.fns.len();
-        let plan_id = bindings.slot(&u, a, a.sym(plan)).unwrap();
+        let plan_id = bindings.slot(&u, a, a.sym(plan), None).unwrap();
         assert!(matches!(u.fns[plan_id as usize].key(), FnKey::Glue(g, _) if jit::is_drop_plan_glue(*g)));
         assert_eq!(u.fns.len(), before + 1, "embedded plans do not allocate dispatch slots");
         assert!(u.fns.iter().all(|f| !f.is_compiled() && f.code_len == 0));
@@ -2499,6 +2842,38 @@ mod tests {
             assert_eq!(live.syms.foreign_def(sym.id), Some(d));
         }
         assert_eq!(bridge.boot.storage.imports.len(), 2);
+    }
+
+    /// A live edit pairs a sin and a cos whose symbols the pool bound, also when only one is the pool's.
+    #[test]
+    fn pool_imports_pair_sin_and_cos() {
+        isolated_test!(pool_imports_pair_sin_and_cos);
+        use relax_backend::passes::SINCOS;
+        if !jit::SINCOS_TARGET { return; }
+        let Fixture { mut live, prog, tcx, mut boot, ids, .. } = fixture();
+        let [sinf, cosf, sin, cos] = ["pool_sinf", "pool_cosf", "pool_sin", "new_cos"]
+            .map(|name| *ids.defs.iter().find(|&&d| prog.name(d) == name).unwrap());
+        for (d, name) in [(sinf, "sinf"), (cosf, "cosf"), (sin, "sin")] {
+            // an alias, as a pool names them: no lookup by name finds it
+            let first = live.syms.intern(crate::syms::SymKind::Foreign(name.into()), 1);
+            let path = DefPathId::of(&prog, ids.crates[0], d, &ids.anchors).unwrap();
+            boot.storage.imports.insert(path.digest(), Import { name: name.into(), sym_id: live.syms.import_alias(first.id).unwrap().id,
+                def: Some(DefBytes(path.shared_bytes())) });
+        }
+        let _bridge = Bridge::freeze(&mut live, boot).unwrap();
+        let staged = stage(&live, prog, tcx, ids);
+        // SAFETY: this test is the only owner of the pinned live Unit.
+        unsafe { Unit::attach_pool_front(&mut *live, staged, |_| {}) }.unwrap();
+        for (wide, s, c) in [(0, sinf, cosf), (1, sin, cos)] {
+            for order in [[s, c], [c, s]] {
+                *SINCOS.lock().unwrap() = [None, None];
+                let [a, b] = order.map(|d| live.foreign_sym(d).unwrap().id);
+                let want = if order[0] == s { (a, b) } else { (b, a) };
+                let (sn, cs, both) = SINCOS.lock().unwrap()[wide].unwrap();
+                assert_eq!((sn, cs), want);
+                assert!(matches!(live.syms.kind_ref(both.id), Some(crate::syms::SymKind::Rt(_))));
+            }
+        }
     }
 
     #[test]
@@ -2629,7 +3004,7 @@ mod tests {
         let OwnerPlace::Ordinal { ordinal, fingerprint } = place else { unreachable!() };
         let changed = OwnerPlace::Ordinal { ordinal, fingerprint: fingerprint ^ 1 };
         let bad = a.intern(root.0, Node::Closure { owner, place: changed, captures: vec![] }).unwrap();
-        let frame = a.intern(root.0, Node::Coroutine { owner, place: place.clone(), captures: vec![], frame: hash(9) }).unwrap();
+        let frame = a.intern(root.0, Node::Coroutine(Box::new(super::super::pool_symbols::CoroutineNode { owner, place: place.clone(), captures: vec![], frame: frame(24) }))).unwrap();
         // A coroutine argument requests a marker while decoding the type.
         // An offline miss cannot make the receiver interpret a closure as async.
         let mut arg = super::super::E::default();
@@ -2643,12 +3018,12 @@ mod tests {
         let malformed = a.intern(root.0, Node::Closure { owner, place: place.clone(), captures: vec![TyBytes(arg.0.into())] }).unwrap();
         for key in [main, alias, bad, frame, malformed] {
             assert!(bindings.worker()(&u, a, key).is_none());
-            assert_eq!(bindings.slot(&u, a, a.sym(key)), None);
+            assert_eq!(bindings.slot(&u, a, a.sym(key), None), None);
         }
         assert_eq!(u.fns.len(), before);
         assert!(u.aliased_by.is_empty());
         let valid = a.intern(root.0, Node::Closure { owner, place, captures: vec![] }).unwrap();
-        let id = bindings.slot(&u, a, a.sym(valid)).unwrap();
+        let id = bindings.slot(&u, a, a.sym(valid), None).unwrap();
         assert_eq!(bindings.confirmed(&a.sym(valid)), None);
         bindings.confirm(a.sym(valid), id);
         assert_eq!(bindings.confirmed(&a.sym(valid)), Some(id));
@@ -2676,7 +3051,7 @@ mod tests {
         let closure = a.intern(root.0, Node::Closure { owner, place: OwnerPlace::Ordinal { ordinal: 0, fingerprint },
             captures: vec![] }).unwrap();
         let twin = a.intern(root.0, Node::Plain { base: closure }).unwrap();
-        let plan = a.intern(root.0, Node::DropPlan { user_drop: None, shape: super::super::pool_symbols::DropShape::Flat(vec![]) }).unwrap();
+        let plan = a.intern(root.0, Node::DropPlan(Box::new(DropPlanNode { user_drop: None, shape: super::super::pool_symbols::DropShape::Flat(vec![]) }))).unwrap();
         for r in [twin, closure, plan] { boot.bindings.push(row(a.sym(r))); }
         Bridge::freeze(&mut live, boot).unwrap();
         let staged = stage(&live, prog, tcx, ids);
@@ -2694,6 +3069,51 @@ mod tests {
         let key = crate::lower::drop_plan::plan_key(&live, plan);
         assert_eq!(live.hydrate.pool_bridge().unwrap().prepared_key(&live, &key), Some(3));
         assert_eq!(live.published_slot_key(3), Some(key));
+    }
+
+    #[test]
+    fn a_whole_front_takes_a_running_coroutines_frame_from_its_pool() {
+        isolated_test!(a_whole_front_takes_a_running_coroutines_frame_from_its_pool);
+        use crate::types::{ClosureArgs, FnHeader, List, RegionArgsId, TyKind};
+        let Fixture { mut live, prog, tcx, mut boot, ids, .. } = fixture();
+        let d = *ids.defs.iter().find(|&&d| prog.name(d) == "parent").unwrap();
+        let file = prog.def(d).file;
+        let expr = crate::program::closure_exprs_at(&prog, file, crate::program::item_in_version(&prog, d, file).unwrap())[0];
+        let root = ids.launch.root;
+        let def = DefBytes(DefPathId::of(&prog, root, d, &ids.anchors).unwrap().bytes().into());
+        let mut source = Unit::new(prog, tcx, 0);
+        let place = first_closure_place(&source, d);
+        let prog = std::mem::replace(&mut source.prog, Program::new(&live.session));
+        let tcx = std::mem::replace(&mut source.tcx, Tcx::new());
+        let a = &mut boot.arena;
+        let owner = a.intern(root.0, Node::Instance { def, args: vec![] }).unwrap();
+        let poll = a.intern(root.0, Node::Coroutine(Box::new(super::super::pool_symbols::CoroutineNode { owner, place, captures: vec![], frame: frame(24) }))).unwrap();
+        boot.bindings.push(row(a.sym(poll)));
+        Bridge::freeze(&mut live, boot).unwrap();
+        let staged = stage(&live, prog, tcx, ids);
+        // SAFETY: the sole owner pins this unit and its gate.
+        unsafe { Unit::attach_pool_front(&mut *live, staged, |_| {}) }.unwrap();
+        crate::owner::call(crate::owner::Class::Program, || {
+            let tys = &live.tcx.tys;
+            let ty = tys.intern(TyKind::Closure(file, expr, ClosureArgs {
+                parent_args: tys.intern(TyKind::FnDef(d, List::EMPTY, RegionArgsId::EMPTY)),
+                closure_kind_ty: tys.prim(crate::program::Prim::I8),
+                closure_sig_as_fn_ptr_ty: tys.intern(TyKind::FnPtr(List::EMPTY, tys.u32_, FnHeader::RUST, 0)),
+                tupled_upvars_ty: tys.unit,
+            }));
+            assert_eq!(live.closure_fn_id(ty), Some(1));
+            let layout = live.layout_of(ty);
+            assert_eq!((layout.size, layout.align), (24, 8));
+            assert!(live.tcx.coro_shapes.get(&ty).is_none(), "its body is not lowered for a layout");
+        });
+        // An app that replaces this one takes the front's memory.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: the fixture owns the live unit.
+        while let Err(why) = unsafe { jit::release_pool_front(&mut *live, "replaced") } {
+            assert!(std::time::Instant::now() < end, "{why}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(live.prog.files.is_empty() && !live.hydrate.is_ready());
     }
 
     fn rejected_join(edit: bool) {

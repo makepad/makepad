@@ -10,7 +10,7 @@ use super::region_infer::opaque_types::{self, DeferredOpaqueTypeError, HiddenTyp
 use super::region_infer::ClosureTypeRequirement;
 use super::type_check::{ClauseOwner, DeferredClosureRequirement};
 use super::universal_regions::UniversalRegions;
-use crate::mir::{AggregateKind, Body, Rvalue, Span};
+use crate::mir::{AggregateKind, Body, Span};
 use crate::mir::move_paths::MoveData;
 use crate::next_solver::type_op::{QueryRegionConstraint, QueryRegionConstraints, RegionConstraint};
 use crate::program::Program;
@@ -262,8 +262,9 @@ impl BorrowCheckRootCtxt<'_> {
         // The parent's instantiation of the closure type, one region per position.
         let instantiated: Vec<RegionVid> = match use_.def {
             ClauseOwner::Closure(id) | ClauseOwner::Coroutine(id) => {
-                let kind = if matches!(use_.def, ClauseOwner::Closure(_)) { AggregateKind::Closure(id, use_.args.clone()) } else { AggregateKind::Coroutine(id, use_.args.clone()) };
-                let ty = parent.infcx.rvalue_query_ty(parent.body, &Rvalue::Aggregate(Box::new(kind), vec![]));
+                let args = tys.mk_list(&use_.args);
+                let kind = if matches!(use_.def, ClauseOwner::Closure(_)) { AggregateKind::Closure(id, args) } else { AggregateKind::Coroutine(id, args) };
+                let ty = parent.infcx.aggregate_query_ty(&kind);
                 free_regions_in_order(self.tcx, ty).into_iter().map(|r| parent.infcx.to_region_vid(r)).collect()
             }
             // an inline constant: its type, the last of its arguments (InlineConstArgs)

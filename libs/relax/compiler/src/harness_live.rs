@@ -264,6 +264,37 @@ fn publish(v: Verdict, ms: f64) -> std::sync::MutexGuard<'static, State> {
     s
 }
 
+/// A warm test server's session (test_serve.rs): its runs start on this thread.
+#[cfg(unix)]
+pub(super) fn serve_begin() {
+    LIVE.get().unwrap().0.lock().unwrap().harness_thread = crate::inspect::threads::self_os_id();
+}
+
+/// The session loaded and answers requests.
+#[cfg(unix)]
+pub(crate) fn serving() -> bool {
+    LIVE.get().is_some_and(|(state, _)| state.lock().unwrap().harness_thread != 0)
+}
+
+/// One of its runs ended: what `publish` does for the session besides its verdict.
+#[cfg(unix)]
+pub(super) fn serve_ran() {
+    let runs = {
+        let mut s = LIVE.get().unwrap().0.lock().unwrap();
+        s.runs += 1;
+        s.runs
+    };
+    crate::run::domain_present(format!("served test run {runs}"));
+    if runs == 1 { crate::jit::first_test_pass_done(); }
+}
+
+/// The program's threads besides the harness's own.
+#[cfg(unix)]
+pub(crate) fn leftover_threads(up: *mut crate::jit::Unit) -> Vec<String> {
+    let harness = LIVE.get().unwrap().0.lock().unwrap().harness_thread;
+    crate::owner::call(crate::owner::Class::Program, || unsafe { crate::domain::threads_besides((&*up).syms.dom0(), harness) })
+}
+
 /// Park outside the compiler owner until the next verified edit.
 pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
     let ready = &LIVE.get().unwrap().1;
@@ -276,6 +307,7 @@ pub(super) fn complete(v: Verdict, ms: f64) -> Edit {
 
 /// A return from main or an exit from any program thread ends one plain test run.
 pub(crate) fn plain_ended(code: i32) {
+    crate::test_serve::exited(code);
     if let Some(run) = PLAIN_TEST.get() {
         if crate::owner::in_fork_child() { return; }
         // A detached thread may exit as main returns. Only the first thread runs exit handlers,
@@ -392,11 +424,18 @@ thread_local! {
     static FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A hardware fault was contained in this process: what it left half-done is no fresh run's state.
+static FAULTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+pub(crate) fn faulted() -> bool { FAULTED.load(std::sync::atomic::Ordering::Acquire) }
+
 /// Contained hardware faults fail even `should_panic` tests; normal panics remain libtest's.
 pub(crate) fn fault(up: *mut crate::jit::Unit, p: &crate::jit::PanicInfo) {
     let Some((state, _)) = LIVE.get() else { return };
     if up != crate::run::running_unit() { return; }
     FAULT.with(|f| f.set(true));
+    FAULTED.store(true, std::sync::atomic::Ordering::Release);
     super::reach::fault();
     let group = crate::owner::call(crate::owner::Class::Program, || unsafe {
         let u = &*up;
@@ -445,6 +484,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&HELD_BY, OnceLock::new());
     reset(&PLAIN_TEST, OnceLock::new());
     reset(&LIVE, OnceLock::new());
+    reset(&FAULTED, std::sync::atomic::AtomicBool::new(false));
 }
 
 #[cfg(test)]

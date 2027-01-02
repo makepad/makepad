@@ -274,6 +274,8 @@ pub struct CodeTables {
     /// the code starts of twins' bodies (a sandboxed module's code, `FnKey::Sandbox`): an unwind
     /// cut at a module's edge walks past their landings (unwind_walk)
     pub(super) twins: crate::fxhash::HashSet<u64>,
+    /// The slabs the unit was started from. Their bodies are in none of the lists above.
+    pub(super) slab: Option<super::slab_load::Hold>,
 }
 
 impl CodeTables {
@@ -374,7 +376,7 @@ impl CodeTables {
             let base = start + self.parts[k].1 as u64;
             if pc >= base { return base; }
         }
-        start
+        self.slab.as_ref().and_then(|s| s.frame_range_at(pc)).map_or(start, |f| f.start)
     }
 
     /// The small second install should fit after the first without doubling the kept arrays.
@@ -539,7 +541,7 @@ impl CodeTables {
         let k = self.index.partition_point(|x| x.0 < start);
         match self.index.get(k) {
             Some(e) if e.0 == start => self.kinds.get(k).map_or(CodeKind::default(), |v| CodeKind::unpack(*v)),
-            _ => CodeKind::default(),
+            _ => self.slab.as_ref().and_then(|s| s.kind_at(start)).unwrap_or_default(),
         }
     }
 
@@ -553,7 +555,7 @@ impl CodeTables {
         self.inlined_unindexed.get(&start).map(|b| &b[..])
     }
 
-    pub(super) fn note_inlined<T: Copy + Into<Callee>>(&mut self, start: u64, inlined: &[T]) {
+    pub(crate) fn note_inlined<T: Copy + Into<Callee>>(&mut self, start: u64, inlined: &[T]) {
         let _k = crate::zone_alloc::kept();
         if let Some(k) = self.index_of(start) {
             self.set_inlined(k, start, inlined);
@@ -781,16 +783,28 @@ impl CodeTables {
     /// The code body holding `pc`: (start, len, slot).
     pub fn entry_at(&self, pc: u64) -> Option<(u64, u32, u32)> {
         let k = self.index.partition_point(|x| x.0 <= pc);
-        let e = *self.index.get(k.checked_sub(1)?)?;
-        (pc < e.0 + e.1 as u64).then_some(e)
+        k.checked_sub(1).map(|k| self.index[k]).filter(|e| pc < e.0 + e.1 as u64)
+            .or_else(|| self.slab.as_ref()?.entry_at(pc))
     }
 
     pub fn slot_at(&self, pc: u64) -> Option<u32> {
         self.entry_at(pc).map(|e| e.2)
     }
 
+    /// The slot whose entry pad (`EntryPad`) holds `pc`.
+    pub fn entry_pad_at(&self, pc: u64) -> Option<u32> { self.padded_at(pc).map(|e| e.2) }
+
+    /// The code body whose entry pad holds `pc`, as `entry_at` gives it.
+    pub(crate) fn padded_at(&self, pc: u64) -> Option<(u64, u32, u32)> {
+        if let Some(body) = self.slab.as_ref().and_then(|s| { let id = s.entry_pad_at(pc)?; s.body_with_len(id).map(|(at, len)| (at, len, id)) }) { return Some(body); }
+        let k = self.index.partition_point(|x| x.0 <= pc);
+        let &(body, len, id) = self.index.get(k)?;
+        (body - pc <= heads::SIZE && EntryPad::of(body, id).is_some()).then_some((body, len, id))
+    }
+
     /// The bounds [lo, hi) of the function or glue holding `pc` (a joined body's part on its own).
     pub(crate) fn code_bounds(&self, pc: u64) -> Option<(u64, u64)> {
+        if let Some(f) = self.slab.as_ref().and_then(|s| s.frame_range_at(pc)) { return Some((f.start, f.end)); }
         if let Some((start, len, _)) = self.entry_at(pc) {
             let (lo, end) = (self.function_base(start, pc), start + len as u64);
             let part = self.parts.binary_search_by_key(&start, |p| p.0).ok().map(|k| start + self.parts[k].1 as u64);
@@ -816,21 +830,35 @@ impl CodeTables {
             let off = (ret - base) as u32;
             let info = match self.unwind_at(base) {
                 Some(i) => i.fp_from_sp(off, sp),
-                None => self.image_unwind_at(base).ok_or("its code has no unwind info")?.fp_from_sp(off, sp),
+                None => self.slab_frame_at(pc).or_else(|| self.image_unwind_at(base)).ok_or("its code has no unwind info")?.fp_from_sp(off, sp),
             };
             return Ok(info);
         }
         self.glue_at(pc).map(|(frame, _)| sp + frame as u64).ok_or("its code has no frame size (glue without a frame record)")
     }
 
+    /// How far the frame pointer of the slab frame whose call returns to `ret` is above its stack
+    /// pointer there. It allocates nothing: a signal handler asks.
+    pub(super) fn slab_frame_distance(&self, ret: u64) -> Option<u64> { self.slab.as_ref()?.frame_distance(ret) }
+
     pub(super) fn saved_regs_at(&self, pc: u64) -> Option<(u64, Vec<u32>)> {
         let (start, _, _) = self.entry_at(pc)?;
         let base = self.function_base(start, pc);
         match self.unwind_at(base) {
             Some(i) => Some((base, i.saved.to_vec())),
-            None => self.image_unwind_at(base).map(|i| (base, i.saved.into_vec())),
+            None => self.slab_frame_at(pc).or_else(|| self.image_unwind_at(base)).map(|i| (base, i.saved.into_vec())),
         }
     }
+
+    /// Where the slab body of slot `id` is, with its entry pad, and the body's length.
+    pub(super) fn slab_extent(&self, id: u32) -> Option<(u64, u64, u32)> {
+        let slab = self.slab.as_ref()?;
+        let (at, len) = slab.body_with_len(id)?;
+        Some((slab.pad(id).unwrap_or(at), at, len))
+    }
+
+    /// The unwind info of the slab frame whose call `pc` is in.
+    pub(super) fn slab_frame_at(&self, pc: u64) -> Option<UnwindInfo> { Some(self.slab.as_ref()?.frame_at(pc)?.1) }
 
     /// The unwind info of the startup image code at `start` (its trailer, parsed now).
     pub(super) fn image_unwind_at(&self, start: u64) -> Option<relax_backend::rir::UnwindInfo> {
@@ -902,7 +930,7 @@ impl CodeTables {
                 self.part_unwind.insert(b.at + u64::from(off), part);
                 self.parts.push((b.at, off));
             }
-            let digest = self.digests_unindexed.remove(&b.at);
+            let digest = if self.digests_unindexed.is_empty() { None } else { self.digests_unindexed.remove(&b.at) };
             self.digests.push(digest);
             self.index.push((b.at, b.len, b.id));
             self.kinds.push(b.kind.pack());
@@ -1015,6 +1043,406 @@ pub struct PoolBatch<'a> {
     pub strict_wx: bool,
     /// Validation and fill workers: each writes its own disjoint range.
     pub workers: usize,
+}
+
+impl PoolBatch<'_> {
+    /// Bytes of the entry pad before each piece (`EntryPad`): sealed batches have them.
+    fn entry_pads(&self) -> u64 {
+        if matches!(self.target, PoolTarget::Window { seal: true, .. }) { heads::PAD_LEAD } else { 0 }
+    }
+}
+
+/// The code words the runtime turns while cores run them: thunk heads and entry pads. Each is one
+/// aligned word that one store replaces, so a core runs the old or the new instruction.
+#[cfg(target_arch = "aarch64")]
+pub(super) mod heads {
+    use super::*;
+
+    pub(crate) type Word = u32;
+    /// The field of a direct call or tail call.
+    pub(crate) const CALL: relax_pool_wire::RelocField = relax_pool_wire::RelocField::A64Branch26;
+    /// Bytes of an entry pad's instruction, right before the body.
+    pub(crate) const SIZE: u64 = 4;
+    /// ... and with the slot that owns it, in the word before it.
+    pub(crate) const PAD_LEAD: u64 = x64::ENTRY_PAD_SIZE;
+    pub(crate) const OPEN: Word = x64::ENTRY_PAD_OPEN;
+
+    pub(crate) fn entry_pad(owner: u32) -> [u8; PAD_LEAD as usize] { x64::entry_pad(owner) }
+
+    /// # Safety
+    /// `at` is an aligned word of published code.
+    pub(crate) unsafe fn read(at: u64) -> Word { std::ptr::read_volatile(at as *const Word) }
+
+    /// # Safety
+    /// `at` is a thunk's head or an entry pad of live code memory, and `w` one of its words.
+    pub(crate) unsafe fn patch(at: u64, w: Word) { os::mem::patch_code_u32(at, w) }
+
+    /// `patch`, the instruction cache not told.
+    ///
+    /// # Safety
+    /// As for `patch`.
+    pub(crate) unsafe fn store(at: u64, w: Word) {
+        (*(os::mem::code_alias(at, 4) as *const std::sync::atomic::AtomicU32)).store(w, Ordering::Release)
+    }
+
+    pub(crate) fn may_be_direct(_head: Word) -> bool { true }
+
+    /// The table-word head of slot `id`'s thunk. None: the thunk has no head to turn (an entry
+    /// wrapper, `immutable_thunk`).
+    pub(crate) fn table(slots: &relax_backend::rir::SlotTable, id: u32) -> Option<Word> {
+        // SAFETY: a published thunk is readable code for the Unit's lifetime.
+        x64::is_thunk_head(unsafe { read(slots.thunk(id)) }).then_some(x64::THUNK_HEAD_TABLE)
+    }
+
+    /// A branch at `at` to `target`, if in reach.
+    pub(crate) fn jump(at: u64, target: u64) -> Option<Word> {
+        Some(x64::thunk_head(at, target)).filter(|&w| w != x64::THUNK_HEAD_TABLE)
+    }
+
+    /// The head of the thunk at `at` straight to `target`, if in reach.
+    pub(crate) fn direct(at: u64, target: u64, _table: Word) -> Option<Word> { jump(at, target) }
+
+    pub(crate) fn is_jump(w: Word) -> bool { x64::is_thunk_head(w) }
+}
+
+/// The code words the runtime turns while cores run them: thunk heads and entry pads. Each is one
+/// aligned quadword that one store replaces, so a core fetches the old or the new one.
+///
+/// A pool thunk is `x64::immutable_thunk`: a load of the body word's address into r11, then a jump
+/// through it. Its head is its first quadword. `direct` replaces the first five bytes with `jmp
+/// rel32` and keeps the other three: the load is longer than five bytes, so no instruction starts in
+/// them, and a core that ran the load finds the same jump behind it whichever head is there now.
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) mod heads {
+    use super::*;
+
+    pub(crate) type Word = u64;
+    /// The field of a direct call or tail call.
+    pub(crate) const CALL: relax_pool_wire::RelocField = relax_pool_wire::RelocField::X64Branch32;
+    /// Bytes of an entry pad's instruction, right before the body.
+    pub(crate) const SIZE: u64 = 8;
+    /// ... and with the slot that owns it, in the 4 bytes before it.
+    pub(crate) const PAD_LEAD: u64 = 12;
+    /// `nop dword [rax + rax + 0]`
+    pub(crate) const OPEN: Word = u64::from_le_bytes([0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]);
+    /// What a `jmp rel32` takes of a word.
+    const JUMP: Word = (1 << 40) - 1;
+
+    /// The `PAD_LEAD` bytes before a body of slot `owner`, its pad open.
+    pub(crate) fn entry_pad(owner: u32) -> [u8; PAD_LEAD as usize] {
+        let mut b = [0; PAD_LEAD as usize];
+        b[..4].copy_from_slice(&owner.to_le_bytes());
+        b[4..].copy_from_slice(&OPEN.to_le_bytes());
+        b
+    }
+
+    /// # Safety
+    /// `at` is an aligned word of published code.
+    pub(crate) unsafe fn read(at: u64) -> Word { std::ptr::read_volatile(at as *const Word) }
+
+    /// # Safety
+    /// `at` is a thunk's head or an entry pad of live code memory, and `w` one of its words.
+    pub(crate) unsafe fn patch(at: u64, w: Word) { os::mem::patch_code_u64(at, w) }
+
+    /// `patch`: x86-64 has no instruction cache to tell.
+    ///
+    /// # Safety
+    /// As for `patch`.
+    pub(crate) unsafe fn store(at: u64, w: Word) { patch(at, w) }
+
+    pub(crate) fn may_be_direct(head: Word) -> bool { is_jump(head) }
+
+    /// The table-word head of slot `id`'s thunk. None: the thunk is not one that loads the slot's
+    /// body word (it goes to an entry wrapper that marks the slot), or loads it with an
+    /// instruction this does not know to be longer than a jump, and is never turned.
+    pub(crate) fn table(slots: &relax_backend::rir::SlotTable, id: u32) -> Option<Word> {
+        const WORDS: usize = THUNK_SIZE / 8;
+        static BUILT: std::sync::OnceLock<Option<([u8; THUNK_SIZE], usize)>> = std::sync::OnceLock::new();
+        let (mut built, word) = (*BUILT.get_or_init(|| {
+            use relax_backend::rir::{Reloc, RelocKind};
+            let (code, field) = x64::immutable_thunk(Reloc::Body(0), x64::DispatchForm::Pool);
+            // mov r11, [rip + disp32] (7 bytes) or movabs r11, imm64 (10)
+            let known = code.starts_with(&[0x4c, 0x8b, 0x1d]) || code.starts_with(&[0x49, 0xbb]);
+            (known && field.kind == RelocKind::Pool64).then_some((code, field.at as usize))
+        }))?;
+        built[word..word + 8].copy_from_slice(&slots.body(id).to_le_bytes());
+        let built: [Word; WORDS] = std::array::from_fn(|i| Word::from_le_bytes(built[i * 8..i * 8 + 8].try_into().unwrap()));
+        let at = slots.thunk(id);
+        // SAFETY: a published thunk is `THUNK_SIZE` aligned, readable bytes for the Unit's lifetime.
+        let now: [Word; WORDS] = std::array::from_fn(|i| unsafe { read(at + i as u64 * 8) });
+        let head = now[0] == built[0] || is_jump(now[0]) && now[0] & !JUMP == built[0] & !JUMP;
+        (head && now[1..] == built[1..]).then_some(built[0])
+    }
+
+    /// `jmp rel32` at `at` to `target` and three `int3`, if in reach.
+    pub(crate) fn jump(at: u64, target: u64) -> Option<Word> {
+        let d = target.wrapping_sub(at.wrapping_add(5)) as i64;
+        (target != 0 && i32::try_from(d).is_ok()).then(|| x64::thunk_head(at, target))
+    }
+
+    /// The head of the thunk at `at` straight to `target`, if in reach.
+    pub(crate) fn direct(at: u64, target: u64, table: Word) -> Option<Word> {
+        jump(at, target).map(|w| w & JUMP | table & !JUMP)
+    }
+
+    pub(crate) fn is_jump(w: Word) -> bool { w as u8 == 0xe9 }
+}
+
+/// The entry pad of a sealed body: the word before it, which direct calls linked by `DirectCalls`
+/// target. Open (`nop`), it falls into the body; else it branches to its slot's thunk, so those
+/// calls go wherever the slot does. The 4 bytes before the pad name that slot, the only one that
+/// may turn it: a body several slots share has one pad, and calls of the others keep their
+/// thunks. Thunks name the body, never the pad, so the two never form a loop.
+/// Pads lie outside their body's range: the code tables and a trap fill leave them alone, and a
+/// retired body's pad goes on forwarding.
+#[derive(Clone, Copy)]
+pub(super) struct EntryPad(u64);
+
+/// Pads turned away from their body so far. While 0, every pad is open as it was written.
+static PADS_TURNED: AtomicU64 = AtomicU64::new(0);
+
+impl EntryPad {
+    /// The pad of the sealed body at `body`, if it is slot `owner`'s.
+    fn of(body: u64, owner: u32) -> Option<Self> {
+        let at = body.wrapping_sub(heads::PAD_LEAD);
+        if body % heads::SIZE != 0 || !os::mem::sealed_code(body) || !os::mem::sealed_code(at) || super::slab_load::holds(body) { return None; }
+        // SAFETY: a slot names only published sealed code, whose batch wrote the owner and the pad before it.
+        let named = unsafe { std::ptr::read_volatile(at as *const u32) };
+        let pad = Self(body - heads::SIZE);
+        (named == owner && (pad.word() == heads::OPEN || heads::is_jump(pad.word()))).then_some(pad)
+    }
+
+    fn word(self) -> heads::Word {
+        // SAFETY: published, readable code for the Unit's lifetime.
+        unsafe { heads::read(self.0) }
+    }
+
+    fn set(self, w: heads::Word) {
+        if self.word() != w {
+            // SAFETY: one aligned word of the Unit's code memory, one instruction in both states.
+            // The `nop` and the branch may replace each other while cores execute them.
+            unsafe { heads::patch(self.0, w) };
+        }
+    }
+
+    /// Keeps slot `owner`'s pads in step with its target. The caller holds the slot's claim and
+    /// has already turned `thunk` to `to`.
+    pub(super) fn follow(owner: u32, thunk: u64, from: u64, to: u64) {
+        if from == to { return; }
+        super::slab_load::follow(owner, thunk, to);
+        if let Some(pad) = Self::of(from, owner) {
+            // Out of the thunk's reach no call was linked to it (`DirectCalls::link`).
+            if let Some(w) = heads::jump(pad.0, thunk) {
+                PADS_TURNED.fetch_add(1, Ordering::Relaxed);
+                pad.set(w);
+            }
+        }
+        if PADS_TURNED.load(Ordering::Relaxed) != 0 {
+            if let Some(pad) = Self::of(to, owner) { pad.set(heads::OPEN); }
+        }
+    }
+}
+
+/// The direct calls of a prelink and the sealed bodies it installed. Once both are known, each
+/// call of an installed body's slot is turned from the slot's thunk to the body's entry pad.
+/// Any thread may run a call meanwhile: it goes through the thunk or the pad, both live.
+#[derive(Default)]
+pub(super) struct DirectCalls {
+    /// Per batch: its first address and the offsets of its calls.
+    calls: std::sync::Mutex<Vec<(u64, Box<[u32]>)>>,
+    /// (slot, body)
+    bodies: std::sync::Mutex<Vec<(u32, u64)>>,
+}
+
+impl DirectCalls {
+    /// The calls in `code`, published as `batch`.
+    pub(super) fn note_calls(&self, code: &[PoolCode<'_>], batch: &PublishedPoolBatch) {
+        use crate::cache::pool_reloc::Local;
+        if !batch.sealed { return; }
+        let calls: Box<[u32]> = code.iter().zip(&batch.at).flat_map(|(c, at)| {
+            let start = at - batch.base;
+            c.relocs.iter().filter(|r| r.role == relax_pool_wire::RelocRole::Call && r.field == heads::CALL
+                && matches!(c.binds.get(r.local as usize), Some(pool_layout::Bind::Fixed(Local::Function { .. }))))
+                .filter_map(move |r| u32::try_from(start + u64::from(r.off)).ok())
+        }).collect();
+        if !calls.is_empty() { self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((batch.base, calls)); }
+    }
+
+    /// Slot `id` was committed to `body`, code of its own.
+    pub(super) fn note_body(&self, id: u32, body: u64) {
+        if os::mem::sealed_code(body) {
+            self.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((id, body));
+        }
+    }
+
+    /// Links the calls on up to `workers` threads: (to pads, left on their thunks).
+    pub(super) fn link(self, slots: &relax_backend::rir::SlotTable, workers: usize) -> (usize, usize) {
+        let calls = self.calls.into_inner().unwrap_or_else(|e| e.into_inner());
+        let bodies = self.bodies.into_inner().unwrap_or_else(|e| e.into_inner());
+        let share = |n: usize| n.div_ceil(workers.max(1) * 4).max(1);
+        let pads: Vec<AtomicU64> = (0..bodies.iter().map(|b| b.0 as usize + 1).max().unwrap_or(0)).map(|_| AtomicU64::new(0)).collect();
+        crate::pool::scope(|scope| for part in bodies.chunks(share(bodies.len())) {
+            let pads = &pads;
+            scope.spawn(move || for &(id, body) in part {
+                let pad = body - heads::SIZE;
+                // A thunk without a head marks its slot's entries or jumps through the table word
+                // alone: every call must pass through it.
+                if heads::table(slots, id).is_some() && heads::jump(pad, slots.thunk(id)).is_some() && EntryPad::of(body, id).is_some() {
+                    pads[id as usize].store(pad, Ordering::Relaxed);
+                }
+            });
+        });
+        // (a call that goes through an island names no thunk)
+        let pad_of = |to: u64| slots.find(0, to).filter(|&(_, off)| off == 0)
+            .and_then(|(id, _)| Some(pads.get(id as usize)?.load(Ordering::Relaxed))).filter(|&pad| pad != 0);
+        let run = |part: &[(u64, Box<[u32]>)]| {
+            let (mut linked, mut kept, mut split) = (0, 0, Vec::<SplitCall>::new());
+            for (base, calls) in part {
+                let Some((lo, len)) = Self::span(*base, calls) else { continue };
+                let rw = os::mem::code_alias(lo, len);
+                let before = (linked, split.len());
+                for &off in calls {
+                    let at = base + u64::from(off);
+                    // SAFETY: a checked call field of a published batch, and its place in the
+                    // code's writable view.
+                    match unsafe { Self::turn(at, rw.wrapping_add(at.wrapping_sub(lo)), &pad_of) } {
+                        Ok(true) => linked += 1,
+                        Ok(false) => kept += 1,
+                        Err(call) => split.push(call),
+                    }
+                }
+                if (linked, split.len()) != before {
+                    // SAFETY: published code of one batch, readable.
+                    unsafe { os::mem::flush_code(lo, len) };
+                    if cfg!(target_arch = "aarch64") { os::mem::release_rw_alias(lo, len); }
+                }
+            }
+            (linked, kept, split)
+        };
+        let (linked, kept, split) = crate::pool::scope(|scope| {
+            let run = &run;
+            let jobs: Vec<_> = calls.chunks(share(calls.len())).map(|part| scope.spawn(move || run(part))).collect();
+            jobs.into_iter().map(|j| j.join().expect("a call linker panicked")).fold((0, 0, Vec::new()), |mut a, b| {
+                a.2.extend(b.2);
+                (a.0 + b.0, a.1 + b.1, a.2)
+            })
+        });
+        #[cfg(target_arch = "aarch64")]
+        let _ = split;
+        #[cfg(not(target_arch = "aarch64"))]
+        let (linked, kept) = {
+            // SAFETY: every worker has joined, and each call is one `turn` left to do.
+            let done = unsafe { SplitCall::link(&split) };
+            // The batches lie side by side in the code window: one call for their whole span.
+            let spans = || calls.iter().filter_map(|(base, calls)| Self::span(*base, calls));
+            if let (Some(lo), Some(hi)) = (spans().map(|s| s.0).min(), spans().map(|s| s.0 + s.1 as u64).max()) {
+                os::mem::release_rw_alias(lo, (hi - lo) as usize);
+            }
+            if done { (linked + split.len(), kept) } else { (linked, kept + split.len()) }
+        };
+        (linked, kept)
+    }
+
+    /// From the first call field of a batch to the end of the last: (address, length).
+    fn span(base: u64, calls: &[u32]) -> Option<(u64, usize)> {
+        let (&lo, &hi) = (calls.iter().min()?, calls.iter().max()?);
+        Some((base + u64::from(lo), (hi - lo) as usize + 4))
+    }
+
+    /// Turns the call at `at`, written at `rw`, to `pad_of` the thunk it names: whether it did.
+    ///
+    /// # Safety
+    /// `at` is a direct branch of published code and `rw` its place in the code's writable view.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn turn(at: u64, rw: u64, pad_of: &impl Fn(u64) -> Option<u64>) -> Result<bool, SplitCall> {
+        let w = std::ptr::read_volatile(at as *const u32);
+        let to = at.wrapping_add_signed(((w << 6) as i32 >> 4) as i64);
+        let Some(head) = pad_of(to).and_then(|pad| heads::jump(at, pad)) else { return Ok(false) };
+        // A direct branch may replace another while cores execute it.
+        (*(rw as *const std::sync::atomic::AtomicU32)).store(w & 0xFC00_0000 | head & 0x03FF_FFFF, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Turns the `call` / `jmp rel32` whose displacement is at `at`, written at `rw`, to `pad_of` the
+    /// thunk it names. A displacement inside one aligned quadword changes with one store of it: a
+    /// core runs the old or the new call. One across two quadwords could be fetched half changed:
+    /// `SplitCall`.
+    ///
+    /// # Safety
+    /// `at` is a direct branch's displacement in published code and `rw` its place in the code's
+    /// writable view. No one else writes the quadwords it is in.
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe fn turn(at: u64, rw: u64, pad_of: &impl Fn(u64) -> Option<u64>) -> Result<bool, SplitCall> {
+        let end = at + 4;
+        let to = end.wrapping_add_signed(std::ptr::read_unaligned(at as *const i32).into());
+        let Some(disp) = pad_of(to).and_then(|pad| i32::try_from(pad.wrapping_sub(end) as i64).ok()) else { return Ok(false) };
+        if at % 8 > 4 { return Err(SplitCall { rw, disp }); }
+        store_in_quad(rw, &disp.to_le_bytes());
+        Ok(true)
+    }
+}
+
+/// Every arm64 branch is one aligned word: none is left to `SplitCall`.
+#[cfg(target_arch = "aarch64")]
+type SplitCall = ();
+
+/// Replaces `b` at `rw` with one store of the aligned quadword that holds all of it.
+///
+/// # Safety
+/// [rw, rw + len) lies in one aligned quadword of the code's writable view that no one else writes.
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn store_in_quad(rw: u64, b: &[u8]) {
+    let k = (rw % 8) as usize;
+    debug_assert!(k + b.len() <= 8, "a store across quadwords at {rw:#x}");
+    let quad = &*((rw - k as u64) as *const AtomicU64);
+    let mut w = quad.load(Ordering::Relaxed).to_le_bytes();
+    w[k..k + b.len()].copy_from_slice(b);
+    quad.store(u64::from_le_bytes(w), Ordering::Release);
+}
+
+/// A call whose displacement (written at `rw`) lies in two aligned quadwords, to become `disp`.
+/// Its opcode is then in the first one, with at least the displacement's first byte.
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+struct SplitCall { rw: u64, disp: i32 }
+
+#[cfg(not(target_arch = "aarch64"))]
+impl SplitCall {
+    /// `jmp $`: a core that reaches the call meanwhile waits on it.
+    const WAIT: [u8; 2] = [0xeb, 0xfe];
+
+    /// Links `calls`, all at once, in the steps the Intel SDM asks of cross-modifying code:
+    /// 1. one store makes each call's first two bytes a jump to itself, and every core
+    ///    context-synchronises: none runs, or has fetched, the old call;
+    /// 2. the rest of each displacement is written, and every core context-synchronises: none
+    ///    keeps the old bytes;
+    /// 3. one store puts the opcode and the displacement's first byte back.
+    /// The waiting holds up no step: this thread runs none of the calls, takes no lock and waits
+    /// for no other (one of the pool's could be at such a call). False: the cores could not be synchronised, and every call is as it was.
+    ///
+    /// # Safety
+    /// As for `DirectCalls::turn`, for every call.
+    unsafe fn link(calls: &[Self]) -> bool {
+        if calls.is_empty() { return true; }
+        let old: Vec<[u8; 2]> = calls.iter().map(|c| std::ptr::read_volatile((c.rw - 1) as *const [u8; 2])).collect();
+        for c in calls { store_in_quad(c.rw - 1, &Self::WAIT); }
+        if os::mem::sync_cores().is_err() {
+            for (c, first) in calls.iter().zip(&old) { store_in_quad(c.rw - 1, first); }
+            return false;
+        }
+        for c in calls {
+            for (i, &b) in c.disp.to_le_bytes().iter().enumerate().skip(1) {
+                (*((c.rw + i as u64) as *const AtomicU8)).store(b, Ordering::Relaxed);
+            }
+        }
+        if let Err(e) = os::mem::sync_cores() {
+            // The old displacements are gone: neither call may run.
+            eprintln!("relax run: {} direct calls could not be linked: {e}", calls.len());
+            std::process::abort();
+        }
+        for (c, first) in calls.iter().zip(&old) { store_in_quad(c.rw - 1, &[first[0], c.disp.to_le_bytes()[0]]); }
+        true
+    }
 }
 
 /// A published batch. The code tables name its memory, and frames may still run it after a newer
@@ -1165,8 +1593,9 @@ impl CheckedPoolCode {
     }
 
     fn items<'a>(&'a self, batch: &PoolBatch<'_>) -> Vec<pool_layout::Item<'a>> {
+        let lead = batch.entry_pads();
         batch.code.iter().zip(&self.texts).zip(&self.sites)
-            .map(|((c, &text), sites)| pool_layout::Item { len: text as u64, align: c.align, group: c.group, sites }).collect()
+            .map(|((c, &text), sites)| pool_layout::Item { lead, len: text as u64, align: c.align, group: c.group, sites }).collect()
     }
 }
 
@@ -1245,6 +1674,19 @@ fn place_and_fill(batch: &PoolBatch<'_>, checked: &CheckedPoolCode, items: &[poo
     Ok((plan, spans))
 }
 
+/// The filled `spans` with those that touch as one: each span synced ends in an invalidation of
+/// every core's instruction cache, however short it is.
+pub(super) fn joined_spans(spans: &[(u64, usize)]) -> Vec<(u64, usize)> {
+    let mut sorted = spans.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup_by(|next, last| {
+        let touch = last.0.checked_add(last.1 as u64) == Some(next.0);
+        if touch { last.1 += next.1; }
+        touch
+    });
+    sorted
+}
+
 fn sync_pool_code(base: u64, size: u64, sealed: bool, spans: &[(u64, usize)], cancel: &dyn relax_pool_wire::Cancel)
     -> Result<(), PoolPublishError> {
     let synced = if sealed {
@@ -1256,7 +1698,7 @@ fn sync_pool_code(base: u64, size: u64, sealed: bool, spans: &[(u64, usize)], ca
         unsafe { os::mem::seal_and_sync_code_pages(base, size as usize) }
     } else {
         // SAFETY: every span is filled code of this unpublished batch.
-        unsafe { os::mem::try_sync_icache_all(spans, cancel) }
+        unsafe { os::mem::try_sync_icache_all(&joined_spans(spans), cancel) }
     };
     synced.map_err(|err| match err {
         os::mem::CodeMemError::Cancelled => PoolPublishError::Cancelled,
@@ -1476,6 +1918,12 @@ fn fill_pool_range(
         }
         let off = (at - r.rx) as usize;
         rw[cur..off].fill(trap);
+        if batch.entry_pads() != 0 {
+            // Only a body has a slot: no slot turns the pad of another piece.
+            let owner = if let PoolCodeKind::Body { id, .. } = c.kind { id } else { u32::MAX };
+            let pad = heads::entry_pad(owner);
+            rw[off - pad.len()..off].copy_from_slice(&pad);
+        }
         let dest = &mut rw[off..off + text];
         dest.copy_from_slice(&c.code[..text]);
         plan.link_inputs_into(k, c.relocs, c.binds, &sites[k as usize], &mut relocs, &mut locals).map_err(layout_err)?;
@@ -1580,7 +2028,7 @@ impl Unit {
     pub(super) fn default_code_kind(&self, id: u32) -> CodeKind {
         // (not the O3 mark: it stays set over later installs; O3 installs say what they are)
         let f = &self.fns[id as usize];
-        let t = if f.meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
+        let t = if f.meta().rir.as_ref().is_some_and(|r| r.baseline()) { tier::BASELINE } else { tier::O1 };
         CodeKind::new(t, origin::FRESH)
     }
 
@@ -1647,7 +2095,7 @@ impl Unit {
 
     /// O3 code (GAPX6, x64 front-end stalls): fresh O3 installs bump in their own chunks of the
     /// code area (HOT_CHUNK each, taken from the shared bump), so the hot code lies together, not
-    /// between lazy first compiles, glue, count stubs and lower tiers. RELAX_OPT=-hotcode:
+    /// between lazy first compiles, glue and lower tiers. RELAX_OPT=-hotcode:
     /// shared bump.
     pub(crate) fn emit_hot(&self, code: &[u8], relocs: &[relax_backend::rir::RelocAt]) -> Result<u64, String> {
         if relax_backend::stats::opt_env_off("-hotcode") {
@@ -1714,12 +2162,9 @@ impl Unit {
         }
     }
 
-    /// Slot `id`'s code is in invalidated memory (invalid.rs): it goes back to its lazy stub and
-    /// builds again from the source it runs now (a rollback restoring a version a layout patch
-    /// invalidated, a lazily built twin of a rolled-back generation).
     /// SPEC-V: slot `id`, a body with no code of its own whose unverified-mode twin has code,
     /// runs the twin's code (its slot word holds it) until its own build is installed; that build
-    /// is queued in the background (borrow_build_enqueue). The twin is the same body built for
+    /// is queued in the background (run_spec). The twin is the same body built for
     /// unverified callers (no noalias, aliasing-prone calls to twins): sound for every caller. So
     /// a verified rebuild of a caller that ran calling the twin (sweep_verdicts) never sends the
     /// hot path to lazy first compiles of the base slots under it on the program's threads (a
@@ -1751,7 +2196,9 @@ impl Unit {
         if specv_trace() {
             eprintln!("specv @{:.3} #{} {} borrows its twin's code (#{})", wall_ns() as f64 / 1e9, id, short_name(&self.fns[id as usize].name()), t);
         }
-        unsafe { borrow_build_enqueue(self as *mut Unit, id) };
+        let up = self as *mut Unit;
+        SPEC_UNIT.store(up, Ordering::Release);
+        queue::spec(up as usize, id);
         Some(at)
     }
 
@@ -1795,11 +2242,20 @@ impl Unit {
         self.propagate_aliases(b, at);
     }
 
+    /// Slot `id`'s code is in invalidated memory (invalid.rs): it goes back to its lazy stub and
+    /// builds again from the source it runs now (a rollback restoring a version a layout patch
+    /// invalidated, a lazily built twin of a rolled-back generation).
     pub(crate) fn stub_if_invalidated(&mut self, id: u32) {
         let f = &self.fns[id as usize];
         if !f.is_compiled() || f.code_len == 0 || crate::stale::lookup(f.code).is_none() {
             return;
         }
+        self.back_to_stub(id);
+    }
+
+    /// The compiled slot `id` runs its lazy stub again: its next call builds it from the text of
+    /// then. Its code stays where it is, for the frames in it. Owner thread.
+    pub(crate) fn back_to_stub(&mut self, id: u32) {
         let stub = self.slots.stub(id);
         let f = &mut self.fns[id as usize];
         let old_map = std::mem::take(&mut f.meta_mut().pc_map);
@@ -1897,12 +2353,21 @@ impl Unit {
     /// Once the thunks exist, a large prelink can use the positive half too.
     /// Reserve whole, as yet unused pages through the ordinary window cursor.
     /// The normal slot-word path remains available if a seal or a branch fails.
-    pub(super) fn upper_window(&self, size: u64) -> Option<PoolTarget<'_>> {
+    /// The band starts at a multiple of `align`, so `size` bytes there fit.
+    pub(super) fn upper_window(&self, size: u64, align: u64) -> Option<PoolTarget<'_>> { self.upper_band(size, align, false) }
+
+    /// `upper_window` with room for `size` even where that ends past the reach of a branch to the
+    /// thunks. The caller's code gets there in another way.
+    pub(super) fn upper_window_past_reach(&self, size: u64, align: u64) -> Option<PoolTarget<'_>> { self.upper_band(size, align, true) }
+
+    fn upper_band(&self, size: u64, align: u64, past_reach: bool) -> Option<PoolTarget<'_>> {
         if self.sealed_end == 0 || !self.slots.has_seg(0) || self.code_ended.load(Ordering::Acquire) { return None; }
         let page = os::mem::page_size();
-        let start = self.code_next.load(Ordering::Acquire).checked_next_multiple_of(page)?;
-        let (forward, _) = pool_layout::branch_reach(relax_pool_wire::RelocField::A64Branch26);
-        let top = self.slots.thunk(0).checked_add(forward + 4)?;
+        let align = align.max(page);
+        let start = self.code_next.load(Ordering::Acquire).checked_next_multiple_of(align)?;
+        let (forward, _) = pool_layout::branch_reach(heads::CALL);
+        let mut top = self.slots.thunk(0).checked_add(forward + 4)?;
+        if past_reach { top = top.max(start.checked_add(size)?.checked_next_multiple_of(page)?); }
         // As for a plain prelink reservation, keep the first-code margin
         // plus at least as much space as this new band takes.
         let left = self.code_end.saturating_sub(self.first_room()).saturating_sub(start);
@@ -1910,9 +2375,9 @@ impl Unit {
         if self.sealed_upper.get().is_none() && size > end.saturating_sub(start) { return None; }
         let (next, end) = self.sealed_upper.get_or_init(|| {
             let at = self.code_next.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                (cur.checked_next_multiple_of(page)?.checked_add(size)? <= end).then_some(end)
+                (cur.checked_next_multiple_of(align)?.checked_add(size)? <= end).then_some(end)
             }).ok()?;
-            let base = at.next_multiple_of(page);
+            let base = at.next_multiple_of(align);
             if !os::mem::reserve_sealed_band(base, (end - base) as usize) {
                 let _ = self.code_next.compare_exchange(end, at, Ordering::AcqRel, Ordering::Relaxed);
                 return None;
@@ -1930,7 +2395,7 @@ impl Unit {
 
     /// Takes the sealed band (`os::mem::reserve_sealed_band`) from the code window right after the
     /// entry glue, before anything is written past it: the thunks reserved after it reach all of
-    /// it with a direct branch (+-128 MiB).
+    /// it with a direct branch (arm64: +-128 MiB; an x86-64 `rel32` reaches the whole window).
     pub(super) fn reserve_sealed_band(&mut self) {
         let at = self.code_next.load(Ordering::Relaxed);
         let len = SEALED_BAND.min(self.code_end.saturating_sub(at) / 4) & !(os::mem::page_size() - 1);
@@ -2134,13 +2599,34 @@ impl Unit {
     /// unresolved target pointers.
     pub(crate) fn foreign_code_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
         if !self.cache_target_only { return self.foreign_sym(d); }
-        Some(self.syms.target_import(d, crate::global_asm::foreign_link_name(&self.prog, d)))
+        let name = self.link_name(d);
+        let s = self.syms.target_import(d, name.clone());
+        // Only a desktop cache runs with this host's libm, and only core's own declarations are
+        // the float methods' (CSig::math).
+        if self.prog.session.options.check_target == relax_session::options::CheckTarget::Host && self.prog.def(d).krate == self.core_crate {
+            self.note_sincos(&name, |name| self.core_import(name));
+        }
+        Some(s)
+    }
+
+    /// The symbol bound to core's own declaration of the C function `name` (a target cache's or
+    /// a pool's import).
+    fn core_import(&self, name: &str) -> Option<relax_backend::rir::Sym> {
+        let g = self.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_declaration.iter().find(|&(&d, _)| self.prog.def(d).krate == self.core_crate && self.link_name(d) == name).map(|(_, &id)| relax_backend::rir::Sym::new(id))
     }
 
     /// A C symbol (function or foreign static) as a symbol; a fn this host lacks is its
     /// panicking stand-in.
     pub fn foreign_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
-        if let Some(sym) = self.bind_pool_foreign_if_known(d) { return Some(sym); }
+        // one of the two may be the pool's and the other new in a live edit
+        let find = |name: &str| self.core_import(name).or_else(|| self.syms.find_foreign(name));
+        if let Some(sym) = self.bind_pool_foreign_if_known(d) {
+            if self.prog.def(d).krate == self.core_crate {
+                self.note_sincos(&self.link_name(d), find);
+            }
+            return Some(sym);
+        }
         if self.aot_target {
             return Some(self.aot_foreign_sym(d));
         }
@@ -2153,7 +2639,7 @@ impl Unit {
             self.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).by_symbol.entry(s.id).or_insert(d);
         });
         if !missing {
-            self.note_sincos(&self.link_name(d));
+            self.note_sincos(&self.link_name(d), find);
         }
         Some(s)
     }
@@ -2163,17 +2649,19 @@ impl Unit {
     /// sin and a cos of the same value in one block (passes::fuse_sincos). Darwin arm64:
     /// `__sincos_stret` / `__sincosf_stret` (two floats in d0/s0, d1/s1). x86-64 glibc: `sincos` /
     /// `sincosf` (results through pointers), called through `sincos_pair` / `sincosf_pair`, which
-    /// return the two results in xmm0 and xmm1 as the combined call expects.
-    pub(super) fn note_sincos(&self, name: &str) {
+    /// return the two results in xmm0 and xmm1 as the combined call expects. `find`: the symbol of a
+    /// C function the program named so far (a process symbol, or a target cache's import).
+    pub(super) fn note_sincos(&self, name: &str, find: impl Fn(&str) -> Option<relax_backend::rir::Sym>) {
         if !SINCOS_TARGET {
             return;
         }
-        let (sin, cos, both, wide) = match name {
-            "sinf" | "cosf" => ("sinf", "cosf", if cfg!(target_vendor = "apple") { "__sincosf_stret" } else { "relax_sincosf_pair" }, false),
-            "sin" | "cos" => ("sin", "cos", if cfg!(target_vendor = "apple") { "__sincos_stret" } else { "relax_sincos_pair" }, true),
+        let (sin, cos, wide) = match name {
+            "sinf" | "cosf" => ("sinf", "cosf", false),
+            "sin" | "cos" => ("sin", "cos", true),
             _ => return,
         };
-        let (Some(sn), Some(cs)) = (self.syms.find_foreign(sin), self.syms.find_foreign(cos)) else { return };
+        let both = sincos_name(wide);
+        let (Some(sn), Some(cs)) = (find(sin), find(cos)) else { return };
         let Some(p) = sincos_addr(both) else { return };
         // a runtime symbol, named in the disk cache by its name (a foreign one is named by its
         // declaration, which this routine has none of: code calling it was never stored)
@@ -2189,12 +2677,12 @@ impl Unit {
         }
         let (mut sin, mut cos) = (false, false);
         for b in &func.blocks {
-            for i in &b.insts {
-                let relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), a, r) = i else { continue };
+            for i in b.insts {
+                let Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Fn(c), args: a, rets: r, .. }) = func.ops.as_call(i) else { continue };
                 if a.len() != 1 || r.len() != 1 {
                     continue;
                 }
-                let FnKey::Inst(d, _) = self.fns[*c as usize].key() else { continue };
+                let FnKey::Inst(d, _) = self.fns[c as usize].key() else { continue };
                 if self.prog.def(*d).krate != self.core_crate {
                     continue;
                 }
@@ -2257,7 +2745,11 @@ impl Unit {
     /// holds, when lowering made it (a block linked from the disk cache is untyped): a constant
     /// value pointing into it can then store the block's bytes (syms.rs promoted_copy).
     pub fn rw_sym(&self, size: u64, align: u64, ty: Option<TyId>) -> relax_backend::rir::Sym {
-        let a = self.rw_data(size, align);
+        self.rw_sym_in(self.rw_data(size, align), size, align, ty)
+    }
+
+    /// [`Unit::rw_sym`] for storage at `a` that the caller has reserved.
+    pub(super) fn rw_sym_in(&self, a: u64, size: u64, align: u64, ty: Option<TyId>) -> relax_backend::rir::Sym {
         let _k = crate::zone_alloc::kept();
         let k = {
             let mut b = self.syms.rw_blocks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2318,7 +2810,7 @@ impl Unit {
 
     /// The code window is lean: less of it is left than the slots' first code has taken so far
     /// (`first_room`), so from now on only slots that have no code get code (a lazy compile, a
-    /// module's twins, a slot an edit or an invalidation left without code): no O2 or O3 build, no
+    /// module's twins, a slot an edit or an invalidation left without code): no O3 build, no
     /// rebuild of a slot that has code, and a live edit waits for a restart. Code is never freed:
     /// a loop that builds slots again and again stops here instead of filling the window, and the
     /// program runs on with the code it has. Said once, loudly: the window by kind, and on the
@@ -2336,7 +2828,7 @@ impl Unit {
             return true;
         }
         let mb = |b: u64| b as f64 / 1048576.0;
-        let head = format!("the JIT code window is lean: {:.1} MB of it is left, less than the {:.1} MB the slots' first code has taken (with their thunks, the glue and the startup image). From now on only slots without code get code: no O2 or O3 builds, no rebuilds of slots that have code, and live edits wait for a restart. Code is never freed: slots built again and again filled it.", mb(left), mb(first));
+        let head = format!("the JIT code window is lean: {:.1} MB of it is left, less than the {:.1} MB the slots' first code has taken (with their thunks, the glue and the startup image). From now on only slots without code get code: no O3 builds, no rebuilds of slots that have code, and live edits wait for a restart. Code is never freed: slots built again and again filled it.", mb(left), mb(first));
         let mut report = format!("{}\n{}\n{}", head, self.window_line(), crate::invalid::stats_line());
         if crate::owner::is_owner() {
             report += &format!("\n{}", self.versions_line(8));
@@ -2421,7 +2913,7 @@ pub(super) fn code_full(size: u64) -> ! {
 
 /// What the code window's bytes went to (`Unit::code_bump`, `Unit::window_use`), beside the installs by source: a
 /// slot's code, the O3 code chunks (HOT_CHUNK each), the invalidatable groups' own pages
-/// (invalid.rs), the slots' thunks (a segment at a time), the tier-up count stubs, and glue (veneers,
+/// (invalid.rs), the slots' thunks (a segment at a time), and glue (veneers,
 /// trampolines, entries), global_asm blocks and the startup image.
 pub(super) const WIN_CODE: usize = 0;
 
@@ -2431,16 +2923,14 @@ pub(super) const WIN_GROUPS: usize = 2;
 
 pub(super) const WIN_THUNKS: usize = 3;
 
-pub(super) const WIN_COUNTERS: usize = 4;
-
-pub(super) const WIN_GLUE: usize = 5;
+pub(super) const WIN_GLUE: usize = 4;
 
 /// pool code published sealed, in the sealed band (`Unit::sealed_window`)
-pub(super) const WIN_SEALED: usize = 6;
+pub(super) const WIN_SEALED: usize = 5;
 
-pub(super) const WIN_KINDS: usize = 7;
+pub(super) const WIN_KINDS: usize = 6;
 
-pub(super) const WIN_NAMES: [&str; WIN_KINDS] = ["slot code", "O3 chunks", "group pages", "thunks", "count stubs", "glue and the startup image", "sealed pool code"];
+pub(super) const WIN_NAMES: [&str; WIN_KINDS] = ["slot code", "O3 chunks", "group pages", "thunks", "glue and the startup image", "sealed pool code"];
 
 /// The sealed band's size (`Unit::reserve_sealed_band`): with the thunks after it, within a
 /// direct branch's reach.
@@ -2577,6 +3067,20 @@ pub(crate) unsafe fn preserve_closure_bodies(up: *mut Unit, files: &[u32]) -> Re
         }
     }
     let mut seen_tys: std::collections::HashSet<TyId> = Default::default();
+    // A mapped launch names few of its slots: a closure type's owner need not have one yet.
+    if (&*up).hydrate.pool_bridge().is_some() {
+        let u = &*up;
+        let mut found = Vec::new();
+        for &t in files.iter().filter_map(|f| u.closure_owners.types.get(f)).flatten() {
+            if !concrete(&u.tcx, t) { continue; }
+            let t = u.tcx.normalize_erasing_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), t);
+            closures_named(&u.tcx, t, files, &mut seen_tys, &mut found);
+        }
+        for (file, d, args) in found {
+            let owner = u.fn_id(FnKey::Inst(d, args));
+            if done.insert((owner, file)) { owners.push((owner, file)); }
+        }
+    }
     let mut log: Vec<(u32, PreserveLog)> = files.iter().map(|&f| (f, PreserveLog::default())).collect();
     crate::reload::trace_sub("preserve_scan");
     crate::reload::trace_count("preserve_slotted", n_slotted);
@@ -2634,9 +3138,7 @@ pub(crate) unsafe fn preserve_closure_bodies(up: *mut Unit, files: &[u32]) -> Re
         let mut found = Vec::new();
         let tys = body.expr_ty.iter().chain(body.pat_ty.iter()).copied().chain(body.locals.iter().map(|l| l.ty));
         for t in tys {
-            if u.tcx.tys.flags(t).intersects(crate::types::TypeFlags::HAS_PARAM | crate::types::TypeFlags::HAS_INFER | crate::types::TypeFlags::HAS_ERROR | crate::types::TypeFlags::HAS_BOUND_VARS) {
-                continue;
-            }
+            if !concrete(&u.tcx, t) { continue; }
             let t = u.tcx.normalize_erasing_regions(&u.prog, env, t);
             closures_named(&u.tcx, t, files, &mut seen_tys, &mut found);
         }
@@ -2699,6 +3201,13 @@ pub(super) unsafe fn missing_owner_facts(up: *mut Unit, id: u32, file: u32) -> S
     let version = if path(file) == path(now) { format!("v{file}, replaced by v{now}") } else { format!("{} v{file}, replaced by {} v{now}", path(file), path(now)) };
     format!("owner `{}` (slot {id}, {at}); the closure's version {version}; owner bodies held: {held}; {edit}; owner code {} {}, compiled {}, patched {}, patch gen {}, inlined into {} slot(s), RIR {}",
         f.name(), code.tier_name(), code.origin_name(), f.is_compiled(), f.is_patched(Ordering::Relaxed), f.patch_gen(), u.copies_of(id).len(), if f.meta().rir.is_some() { "held" } else { "none" })
+}
+
+/// `t` names no parameter, variable or error: a type running code can have. A lifetime its own
+/// signatures bind (a closure that takes a reference) is part of such a type.
+fn concrete(tcx: &Tcx, t: TyId) -> bool {
+    use crate::types::TypeFlags as F;
+    !tcx.tys.flags(t).intersects(F::HAS_PARAM | F::HAS_INFER | F::HAS_ERROR) && !tcx.tys.has_escaping_bound_vars(t)
 }
 
 /// The owners (file, def, args) of the closure types of `files` that type `t` names (closure
@@ -2791,47 +3300,6 @@ pub(crate) unsafe fn ensure_parent_body(up: *mut Unit, id: u32, file: u32, depth
     }
     (&mut *up).put_body(id, body);
     Ok(())
-}
-
-/// Queues the cached callees of code linked from the disk cache for speculative linking at
-/// depth + 1 (linking is cheap: callees without an entry are left to their first call).
-pub(super) unsafe fn spec_enqueue_cached(up: *mut Unit, ids: &[u32], depth: u8) {
-    if startup_phase() && pipelined() {
-        let mut q = STARTUP_CACHED.lock().unwrap();
-        if startup_phase() {
-            crate::zone_alloc::kept_with(|| q.push((up as usize, ids.to_vec(), depth)));
-            return;
-        }
-    }
-    let session = unsafe { crate::jit::unit_session(up) };
-    let options = &session.options;
-    if !pipelined() || ids.is_empty() || depth >= spec_depth_max(options) || !ahead_policy().spec_cached {
-        return;
-    }
-    let u = &mut *up;
-    let mut c = match u.cache.take() {
-        Some(c) => c,
-        None => return,
-    };
-    let mut add = Vec::new();
-    for &id in ids {
-        let f = &u.fns[id as usize];
-        if f.is_compiled() || f.meta().spec.is_some() || f.is_inflight(Ordering::Acquire) || f.is_building() || f.meta().build_err.is_some() || f.meta().spec_depth <= depth + 1 {
-            continue;
-        }
-        if matches!(*f.key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) || add.contains(&id) || !c.has(u, id) {
-            continue;
-        }
-        u.fns[id as usize].meta_mut().spec_depth = depth + 1;
-        u.spec_cached.insert(id, ());
-        add.push(id);
-    }
-    u.cache = Some(c);
-    if add.is_empty() {
-        return;
-    }
-    SPEC_UNIT.store(up, Ordering::Release);
-    for id in add { queue::spec(up as usize, id); }
 }
 
 /// Zeroed read-write memory (`n` bytes, page granular).
@@ -3226,10 +3694,111 @@ pub(super) fn nc_window_of(g: u32) -> (usize, u32) {
 /// bytes per precompiled slot thunk / stub (no-codegen mode)
 pub(super) const NC_STRIDE: usize = 8;
 
+/// The combined routine for f64 (`wide`) or f32, by its runtime symbol's name (`sincos_addr`).
+fn sincos_name(wide: bool) -> &'static str {
+    match (cfg!(target_vendor = "apple"), wide) {
+        (true, false) => "__sincosf_stret",
+        (true, true) => "__sincos_stret",
+        (false, false) => "relax_sincosf_pair",
+        (false, true) => "relax_sincos_pair",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gate::{CodeDigest, Dg, DigestOrigin};
+
+    #[test]
+    fn spans_that_touch_sync_as_one() {
+        assert_eq!(joined_spans(&[(64, 8), (0, 16), (16, 16), (80, 4), (72, 8)]), [(0, 32), (64, 20)]);
+        assert_eq!(joined_spans(&[(u64::MAX - 3, 4), (0, 4)]), [(0, 4), (u64::MAX - 3, 4)]);
+        assert_eq!(joined_spans(&[]), []);
+    }
+
+    /// A span that the first band has no room for goes past the thunks: within a branch of them if it
+    /// fits there, else only where its code can do without. One larger than half the window is refused.
+    #[test]
+    fn a_large_sealed_span_gets_a_band_past_the_thunks() {
+        isolated_test!(a_large_sealed_span_gets_a_band_past_the_thunks);
+        let (forward, _) = pool_layout::branch_reach(heads::CALL);
+        for (mb, near) in [(100u64, true), (260, forward > 260 << 20), (3 << 10, false)] {
+            let (u, _) = crate::jit::tests::unit_of("core", "#![no_std]\npub fn f() -> u64 { 1 }", &["f"], false);
+            if u.sealed_end == 0 || !u.slots.has_seg(0) { return; }
+            // Slabs may have larger pages than the system.
+            let (len, align) = (mb << 20, 4 * os::mem::page_size());
+            u.code_next.store(u.code_next.load(Ordering::Acquire).next_multiple_of(align) + os::mem::page_size(), Ordering::Release);
+            let take = |to: PoolTarget<'_>| {
+                let PoolTarget::Window { next, end, seal, .. } = to else { panic!() };
+                assert!(seal);
+                try_bump(next, len, align, end)
+            };
+            assert!(u.sealed_window().and_then(take).is_none(), "{mb} MB in the first band");
+            let before = u.code_next.load(Ordering::Acquire);
+            let at = u.upper_window(len, align).and_then(take);
+            assert_eq!(at.is_some(), near, "{mb} MB");
+            let at = at.or_else(|| {
+                assert_eq!(u.code_next.load(Ordering::Acquire), before, "a refusal takes nothing");
+                u.upper_window_past_reach(len, align).and_then(take)
+            });
+            assert_eq!(at.is_some(), mb < 1024, "{mb} MB");
+            let Some(at) = at else { continue };
+            let thunk = u.slots.thunk(0);
+            assert!(at > thunk && at + len <= u.code_next.load(Ordering::Acquire));
+            assert!([at, at + len - 1].into_iter().all(os::mem::sealed_code));
+            assert_eq!(heads::jump((at + len - 8) & !7, thunk).is_some(), near);
+        }
+    }
+
+    /// A target cache's sin and cos have no address, but the optimiser pairs them as a run's do.
+    #[test]
+    fn target_cache_pairs_sin_and_cos() {
+        isolated_test!(target_cache_pairs_sin_and_cos);
+        use relax_backend::{passes, rir::{CallRef, Callee}};
+        if !SINCOS_TARGET { return; }
+        crate::borrowck::lazy::disable_gandalf();
+        let source = r#"#![no_std]
+            pub mod libm { extern "C" { pub fn sinf(x: f32) -> f32; pub fn cosf(x: f32) -> f32; pub fn sin(x: f64) -> f64; pub fn cos(x: f64) -> f64; } }
+            pub unsafe fn single(p: *mut [f32; 3]) { let x = (*p)[0]; let c = libm::cosf(x); let s = libm::sinf(x); *p = [x, s, c]; }
+            pub unsafe fn double(p: *mut [f64; 3]) { let x = (*p)[0]; let s = libm::sin(x); let c = libm::cos(x); *p = [x, s, c]; }
+        "#;
+        let (mut u, ids) = crate::jit::tests::unit_of("core", source, &["single", "double"], false);
+        u.cache_target_only = true;
+        // SAFETY: the isolated process has this one unit, which outlives its use.
+        unsafe { UNIT = &mut *u; }
+        let bodies = ids.iter().zip([sincos_name(false), sincos_name(true)]).map(|(&id, both)| {
+            assert!(prefront_slot(&u.front, id));
+            let read = front_read("test sincos");
+            let mut f = take_desktop_lowered(read.unit_of(&u.front), id, false, None).unwrap();
+            passes::simplify(&u.session.options, &mut f, None, true, true);
+            let calls: Vec<_> = f.blocks.iter().flat_map(|b| b.insts).filter_map(|i| f.ops.as_call(i)).map(|c: CallRef| c.callee).collect();
+            let paired = calls.iter().filter(|c| matches!(c, Callee::Host(s) if u.syms.kind_ref(s.id) == Some(&crate::syms::SymKind::Rt(both)))).count();
+            assert!(paired == 1 && !calls.iter().any(|c| matches!(c, Callee::CHost(..))), "{both}: {calls:?}");
+            f
+        }).collect::<Vec<_>>();
+        u.cache_target_only = false;
+        owner::call(owner::Class::Program, || {
+            let entries: Vec<u64> = ids.iter().zip(&bodies).map(|(&id, f)| {
+                let env = x64::Env { syms: u.syms.vals, sym_class: u.syms.classes, ..x64::Env::standalone(true) };
+                let c = relax_codegen::native::compile(&u.session.options, f, &env).unwrap();
+                u.install(id, &c.code, &c.relocs, vec![], 0).unwrap()
+            }).collect();
+            for i in -40..40 {
+                let x = i as f64 * 0.37;
+                let (mut single, mut double) = ([x as f32, 0.0, 0.0], [x, 0.0, 0.0]);
+                // SAFETY: each body takes the address of its three floats.
+                unsafe {
+                    call_jit(&mut *u, entries[0], &mut single as *mut _ as u64).map_err(|p| p.message).unwrap();
+                    call_jit(&mut *u, entries[1], &mut double as *mut _ as u64).map_err(|p| p.message).unwrap();
+                }
+                let near = |got: f64, want: f64, e: f64| assert!((got - want).abs() <= e, "{x}: {got} for {want}");
+                near(single[1] as f64, (x as f32 as f64).sin(), f32::EPSILON as f64);
+                near(single[2] as f64, (x as f32 as f64).cos(), f32::EPSILON as f64);
+                near(double[1], x.sin(), f64::EPSILON);
+                near(double[2], x.cos(), f64::EPSILON);
+            }
+        });
+    }
 
     #[test]
     fn owned_cache_text_matches_borrowed_install() {
@@ -3344,15 +3913,15 @@ mod tests {
 
     #[test]
     fn install_prelinked_batch_o3_hot_first_partition_matches_sorted() {
-        use crate::cache::{PrelinkBatch, PrelinkedSlot, TierVerdict};
+        use crate::cache::{PrelinkBatch, PrelinkedSlot};
         use relax_backend::rir::{part_trailer_words, unwind_info_words};
         use std::sync::{Arc, OnceLock};
 
         fn slot(id: u32, at: u64, o3: bool) -> PrelinkedSlot {
             PrelinkedSlot {
                 id, at, len: 48, trailer: &[], part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc: PcMap::default(), refs_meta: RefsMeta::EMPTY,
-                inlined: (0, 0), kept: (0, 0), guards: Vec::new(), o3, o2: false, base: false,
-                provisional: None, kind: None, verdict: TierVerdict::None, digest: None,
+                inlined: (0, 0), kept: (0, 0), o3, o2: false, base: false,
+                kind: None, digest: None,
             }
         }
         let mut fns = crate::conc::AppendVec::with_capacity(8);
@@ -3549,6 +4118,20 @@ mod tests {
         } else {
             (pc + 4).wrapping_add_signed(word(pc) as i32 as i64)
         }
+    }
+
+    /// Code that is not sealed (MakepadOS, a demand's own batch) has no pads. A pad keeps the room
+    /// `prelink_size` leaves an entry for alignment.
+    #[test]
+    fn only_sealed_batches_have_entry_pads() {
+        let (next, used) = (AtomicU64::new(0), AtomicU64::new(0));
+        let pads = |target| PoolBatch { target, ..pool_batch(&[], 1) }.entry_pads();
+        let window = |seal| PoolTarget::Window { next: &next, end: 0, used: &used, seal };
+        assert_eq!(pads(PoolTarget::Reserve), 0);
+        assert_eq!(pads(window(false)), 0);
+        assert_eq!(pads(window(true)), if cfg!(target_arch = "aarch64") { 8 } else { 12 });
+        assert!(heads::PAD_LEAD < pool_layout::ISLAND_ALIGN);
+        assert_eq!(heads::entry_pad(7).len() as u64, heads::PAD_LEAD);
     }
 
     #[test]

@@ -1716,6 +1716,7 @@ pub(super) const SYSREGS: &[(&str, u32, u32, u32, u32, u32)] = &[
     ("mair_el1", 3, 0, 10, 2, 0),
     ("amair_el1", 3, 0, 10, 3, 0),
     ("vbar_el1", 3, 0, 12, 0, 0),
+    ("isr_el1", 3, 0, 12, 1, 0),
     ("contextidr_el1", 3, 0, 13, 0, 1),
     ("sctlr_el2", 3, 4, 1, 0, 0),
     ("hcr_el2", 3, 4, 1, 1, 0),
@@ -1884,7 +1885,7 @@ fn sys_insn(ctx: &mut Ctx, mn: &str, o: &[Op]) -> Res<bool> {
             let (reg, sysop, l) = if mn == "mrs" { (gp_k(o.first(), K::X)?, o.get(1), 1) } else { (gp_k(o.get(1), K::X)?, o.first(), 0) };
             let n = name(sysop)?;
             let (op0, op1, crn, crm, op2) = sysreg(&n).ok_or_else(|| format!("unknown system register `{}`", n))?;
-            let read_only = n.starts_with("id_") || matches!(n.as_str(), "ctr_el0" | "dczid_el0" | "cntvct_el0" | "cntpct_el0" | "midr_el1" | "mpidr_el1" | "revidr_el1" | "ccsidr_el1" | "clidr_el1" | "aidr_el1" | "currentel" | "rndr" | "rndrrs");
+            let read_only = n.starts_with("id_") || matches!(n.as_str(), "ctr_el0" | "dczid_el0" | "cntvct_el0" | "cntpct_el0" | "midr_el1" | "mpidr_el1" | "revidr_el1" | "isr_el1" | "ccsidr_el1" | "clidr_el1" | "aidr_el1" | "currentel" | "rndr" | "rndrrs");
             if (l == 0 && read_only) || (l == 1 && n == "oslar_el1") {
                 return msg(format!("system register `{}` is {}", n, if l == 0 { "read-only" } else { "write-only" }));
             }

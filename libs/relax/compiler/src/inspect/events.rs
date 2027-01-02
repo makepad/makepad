@@ -429,6 +429,7 @@ pub fn release_domain(domain: crate::domain::DomainId) {
 pub fn on_panic(info: &crate::jit::PanicInfo, regs: *const u64) {
     let unwinds = !regs.is_null();
     let _k = crate::zone_alloc::kept();
+    crate::domain::note_panic(info);
     // (a new panic: no rethrow continues the one before)
     let _ = CAUGHT_UNPARKED.try_with(|c| c.borrow_mut().take());
     if !super::STARTED.load(Relaxed) || super::TEST_RUN.load(Relaxed) || UNATTENDED.load(Relaxed) || crate::owner::is_owner() || super::probes::in_probe() || super::eval::in_eval() {

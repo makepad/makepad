@@ -180,7 +180,7 @@ fn default_field_values() {
 }
 
 /// A program of `source` linked against the real `core`, for the desugarings that need lang items.
-fn core_program(source: &str) -> (crate::program::Program, crate::tcx::Tcx) {
+pub(crate) fn core_program(source: &str) -> (crate::program::Program, crate::tcx::Tcx) {
     let sess = &std::sync::Arc::new(crate::Session::default());
     let mut prog = crate::program::Program::new(sess);
     let core_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../compiler/std/core/lib.rs");
@@ -286,8 +286,8 @@ fn async_fn_is_a_wrapper_building_its_body_coroutine() {
     core_thir("pub async fn thir_cx_probe(x: u8, y: u8) -> u8 { let z = x + y; z }", "thir_cx_probe", |_, _| BodyKind::Function, |r| {
         let t = r.unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(t.params.len(), 2);
-        let ExprKind::Closure(c) = &t.thir.exprs[t.expr.0 as usize].kind else { panic!("{:?}", t.thir.exprs[t.expr.0 as usize].kind) };
-        assert_eq!(c.upvars.len(), 2);
+        let ExprKind::Closure(c) = t.thir.exprs[t.expr.0 as usize].kind else { panic!("{:?}", t.thir.exprs[t.expr.0 as usize].kind) };
+        assert_eq!(t.thir[c].upvars.len(), 2);
         assert!(t.coroutine.is_none());
     });
 }

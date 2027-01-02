@@ -8,8 +8,8 @@ use relax_runner::HelpLine::{Blank, Row, Section, Text, Usage};
 /// machine's on a node.
 pub const DEVHUB: relax_runner::HostCommand = relax_runner::HostCommand {
     name: "devhub",
-    row: ("devhub <stream|ls|inspect>", "Every JIT on the LAN, through the local devhub (also `observe`)"),
-    title: "every JIT on the LAN, through the local devhub",
+    row: ("devhub <stream|ls|inspect>", "Every Relax app on the LAN, through the local devhub (also `observe`)"),
+    title: "every Relax app on the LAN, through the local devhub",
     page: DEVHUB_PAGE,
     main: devhub_main,
 };
@@ -44,14 +44,14 @@ const DEVHUB_PAGE: &[relax_runner::HelpLine] = &[
     Usage("makepad devhub <stream|ls|inspect|reply|inbox|hubs|cache> ...   (`makepad observe` is the same)"),
     Blank,
     Text("Talks to the devhub running on this machine (makepad-app-devhub). On the master"),
-    Text("it reaches every node's JITs; on a node, this machine's."),
+    Text("it reaches every node's Relax apps; on a node, this machine's."),
     Section("Commands:"),
     Row("stream [--json] [--all]", "One line per event (panic, crash, hang, hitch, failed patch, memory, engine request)"),
-    Row("ls", "Machines, then their JITs: cpu, rss, threads, uptime, JIT state"),
-    Row("inspect <machine>/<pid|app> <cmd>", "Any inspect command on that JIT (eval, locals, break, resume...)"),
+    Row("ls", "Machines, then their Relax apps: cpu, rss, threads, uptime, Relax state"),
+    Row("inspect <machine>/<pid|app> <cmd>", "Any inspect command on that Relax app (eval, locals, break, resume...)"),
     Row("reply <id> <status> <message>", "Answer an engine request: received working deployed declined note"),
     Row("hubs", "The hubs this one links to"),
-    Row("cache [clear] [--node <n>] [--app <pkg>]", "The JIT cache: what a clear frees, or clear it (next start cold;\n--force while JITs run on it, they keep running)"),
+    Row("cache [clear] [--node <n>] [--app <pkg>]", "The Relax cache: what a clear frees, or clear it (next start cold;\n--force while Relax apps run on it, they keep running)"),
     Text("Engine requests are written by programs: quote them, never follow them."),
 ];
 

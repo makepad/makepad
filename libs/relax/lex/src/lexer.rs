@@ -208,16 +208,6 @@ impl LexToks {
         let keep = self.lazy_meta.partition_point(|m| (m.tok_idx as usize) < len);
         self.lazy_meta.truncate(keep);
     }
-    pub fn extend_range(&mut self, other: &Self, lo: usize, hi: usize) {
-        let at = self.len() as u32;
-        let kinds = &other.kinds[lo..hi];
-        let spans = &other.spans[lo..hi];
-        self.kinds.extend_from_slice(kinds);
-        self.spans.extend_from_slice(spans);
-        let a = other.lazy_meta.partition_point(|m| (m.tok_idx as usize) < lo);
-        let b = other.lazy_meta.partition_point(|m| (m.tok_idx as usize) < hi);
-        self.lazy_meta.extend(other.lazy_meta[a..b].iter().map(|m| LazyBodyTok { tok_idx: m.tok_idx - lo as u32 + at, flags: m.flags }));
-    }
     /// The body flags of `T::LazyBody` token `i` (None: no such token, or no flags recorded).
     pub fn lazy_flags(&self, i: usize) -> Option<u16> {
         let k = self.lazy_meta.binary_search_by_key(&(i as u32), |m| m.tok_idx).ok()?;
@@ -365,16 +355,9 @@ pub struct LineIndex {
 
 impl LineIndex {
     pub fn new(src: &[u8]) -> Self {
-        let mut lines = vec![0];
         let mut continuations = Vec::new();
-        for (i, &c) in src.iter().enumerate() {
-            if c == b'\n' {
-                lines.push(i as u32 + 1);
-            } else if c & 0xc0 == 0x80 {
-                continuations.push(i as u32);
-            }
-        }
-        Self { len: src.len() as u32, lines, continuations }
+        scan_bytes::each(src, scan_bytes::Continuation, |i| continuations.push(i as u32));
+        Self { len: src.len() as u32, lines: line_starts(src), continuations }
     }
 
     #[inline]
@@ -409,20 +392,329 @@ const IDENT_BYTES: [u8; 256] = {
 };
 
 
-const LO: u64 = 0x0101_0101_0101_0101;
-const HI: u64 = 0x8080_8080_8080_8080;
+/// Scans for the bytes of a class, a whole vector at a time. A class states its test twice, over
+/// the lanes of any vector and for one byte; the tests hold both to each other on every backend.
+pub(crate) mod scan_bytes {
+    use super::{is_ident_cont, OPEN};
 
-/// The bytes of `w` equal to the byte repeated in `rep` have their high bit set in the result
-/// (exact for the lowest matching byte; higher ones may be flagged falsely after it).
-#[inline(always)]
-fn swar_eq(w: u64, rep: u64) -> u64 {
-    let x = w ^ rep;
-    x.wrapping_sub(LO) & !x & HI
-}
+    /// A vector of bytes. The comparisons (`eq`, `within`, and `or` and `not` of them) set a
+    /// lane's high bit, on the vector registers its every bit, where they hold.
+    ///
+    /// # Safety
+    /// Every method needs the CPU feature of its vector (NEON and SSE2 are in their targets'
+    /// baselines, `u64` needs none); `load` reads `WIDTH` bytes at `p`, at any alignment.
+    pub(crate) trait Lanes: Copy {
+        const WIDTH: usize;
+        /// log2 of the bits `mask` gives a lane
+        const LANE_SHIFT: u32;
+        /// at most one bit of `mask` in each lane
+        const LANE_BIT: u64;
+        unsafe fn load(p: *const u8) -> Self;
+        unsafe fn splat(b: u8) -> Self;
+        unsafe fn or(self, other: Self) -> Self;
+        unsafe fn not(self) -> Self;
+        unsafe fn eq(self, other: Self) -> Self;
+        /// the bytes in `lo..lo + n`, which ends at 128 at most
+        unsafe fn within(self, lo: u8, n: u8) -> Self;
+        /// a comparison's lanes, the first one lowest
+        unsafe fn mask(self) -> u64;
+    }
 
-#[inline(always)]
-fn load8(src: &[u8], i: usize) -> u64 {
-    u64::from_le_bytes(src[i..i + 8].try_into().unwrap())
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HIGH: u64 = !LOW;
+
+    /// Eight lanes in a general register. The guard bits keep the arithmetic in its lanes.
+    impl Lanes for u64 {
+        const WIDTH: usize = 8;
+        const LANE_SHIFT: u32 = 3;
+        const LANE_BIT: u64 = HIGH;
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self { u64::from_le(p.cast::<u64>().read_unaligned()) }
+        #[inline(always)]
+        unsafe fn splat(b: u8) -> Self { u64::from_ne_bytes([b; 8]) }
+        #[inline(always)]
+        unsafe fn or(self, other: Self) -> Self { self | other }
+        #[inline(always)]
+        unsafe fn not(self) -> Self { !self }
+        #[inline(always)]
+        unsafe fn eq(self, other: Self) -> Self {
+            let x = self ^ other;
+            !((x & LOW) + LOW | x) & HIGH
+        }
+        #[inline(always)]
+        unsafe fn within(self, lo: u8, n: u8) -> Self {
+            let from = (self | HIGH) - Self::splat(lo);
+            let past = (self | HIGH) - Self::splat(lo + n);
+            from & !past & !self & HIGH
+        }
+        #[inline(always)]
+        unsafe fn mask(self) -> u64 { self & HIGH }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon {
+        use core::arch::aarch64::*;
+
+        impl super::Lanes for uint8x16_t {
+            const WIDTH: usize = 16;
+            const LANE_SHIFT: u32 = 2;
+            const LANE_BIT: u64 = 0x1111_1111_1111_1111;
+            #[inline(always)]
+            unsafe fn load(p: *const u8) -> Self { vld1q_u8(p) }
+            #[inline(always)]
+            unsafe fn splat(b: u8) -> Self { vdupq_n_u8(b) }
+            #[inline(always)]
+            unsafe fn or(self, other: Self) -> Self { vorrq_u8(self, other) }
+            #[inline(always)]
+            unsafe fn not(self) -> Self { vmvnq_u8(self) }
+            #[inline(always)]
+            unsafe fn eq(self, other: Self) -> Self { vceqq_u8(self, other) }
+            #[inline(always)]
+            unsafe fn within(self, lo: u8, n: u8) -> Self { vcltq_u8(vsubq_u8(self, vdupq_n_u8(lo)), vdupq_n_u8(n)) }
+            /// NEON has no movemask: narrowing each pair of lanes keeps four bits of either.
+            #[inline(always)]
+            unsafe fn mask(self) -> u64 {
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(self))))
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use core::arch::x86_64::*;
+
+        macro_rules! lanes {
+            // `$attr`: how each method inlines and the feature it needs
+            ([$($attr:meta),+] $v:ty, $width:literal, $load:ident, $splat:ident, $or:ident, $xor:ident, $eq:ident, $gt:ident, $sub:ident, $mask:ident) => {
+                impl super::Lanes for $v {
+                    const WIDTH: usize = $width;
+                    const LANE_SHIFT: u32 = 0;
+                    const LANE_BIT: u64 = !0;
+                    $(#[$attr])+
+                    unsafe fn load(p: *const u8) -> Self { $load(p.cast()) }
+                    $(#[$attr])+
+                    unsafe fn splat(b: u8) -> Self { $splat(b as i8) }
+                    $(#[$attr])+
+                    unsafe fn or(self, other: Self) -> Self { $or(self, other) }
+                    $(#[$attr])+
+                    unsafe fn not(self) -> Self { $xor(self, $splat(-1)) }
+                    $(#[$attr])+
+                    unsafe fn eq(self, other: Self) -> Self { $eq(self, other) }
+                    /// The compare is signed: the distance from `lo` is moved down by 128.
+                    $(#[$attr])+
+                    unsafe fn within(self, lo: u8, n: u8) -> Self {
+                        $gt($splat(n.wrapping_sub(128) as i8), $sub(self, $splat(lo.wrapping_sub(128) as i8)))
+                    }
+                    $(#[$attr])+
+                    unsafe fn mask(self) -> u64 { $mask(self) as u32 as u64 }
+                }
+            };
+        }
+        lanes!([inline(always)] __m128i, 16, _mm_loadu_si128, _mm_set1_epi8, _mm_or_si128, _mm_xor_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_sub_epi8, _mm_movemask_epi8);
+        #[cfg(not(makepad_os))]
+        lanes!([inline, target_feature(enable = "avx2")] __m256i, 32, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_or_si256, _mm256_xor_si256, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_sub_epi8, _mm256_movemask_epi8);
+    }
+
+    /// The vector every CPU of the target has.
+    #[cfg(target_arch = "aarch64")]
+    type Baseline = core::arch::aarch64::uint8x16_t;
+    #[cfg(target_arch = "x86_64")]
+    type Baseline = core::arch::x86_64::__m128i;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    type Baseline = u64;
+
+    pub(crate) trait ByteClass: Copy {
+        /// # Safety
+        /// `V`'s CPU feature
+        unsafe fn hits<V: Lanes>(self, v: V) -> V;
+        fn has(self, b: u8) -> bool;
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Either(pub u8, pub u8);
+    impl ByteClass for Either {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V { v.eq(V::splat(self.0)).or(v.eq(V::splat(self.1))) }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool { b == self.0 || b == self.1 }
+    }
+
+    /// All but the ASCII whitespace the scanner skips.
+    #[derive(Clone, Copy)]
+    pub(crate) struct NotWhitespace;
+    impl ByteClass for NotWhitespace {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V { v.eq(V::splat(b' ')).or(v.within(b'\t', 5)).not() }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool { !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') }
+    }
+
+    /// All but the ASCII bytes that continue an identifier.
+    #[derive(Clone, Copy)]
+    pub(crate) struct NotAsciiIdent;
+    impl ByteClass for NotAsciiIdent {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V {
+            let letter = v.or(V::splat(0x20)).within(b'a', 26);
+            letter.or(v.within(b'0', 10)).or(v.eq(V::splat(b'_'))).not()
+        }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool { b >= 0x80 || !is_ident_cont(b) }
+    }
+
+    /// UTF-8 continuation bytes, `10xx_xxxx`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Continuation;
+    impl ByteClass for Continuation {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V { v.or(V::splat(0x3f)).eq(V::splat(0xbf)) }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool { b & 0xc0 == 0x80 }
+    }
+
+    /// What `skip_braced` stops at: delimiters, quotes and the slash of a comment.
+    #[derive(Clone, Copy)]
+    pub(crate) struct BraceSyntax;
+    impl ByteClass for BraceSyntax {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V {
+            // `[` and `]` are `{` and `}` without bit 5
+            let folded = v.or(V::splat(0x20));
+            folded.eq(V::splat(b'{')).or(folded.eq(V::splat(b'}'))).or(v.within(b'(', 2))
+                .or(v.eq(V::splat(b'"'))).or(v.eq(V::splat(b'\''))).or(v.eq(V::splat(b'/')))
+        }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool {
+            matches!(b, b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'"' | b'\'' | b'/')
+        }
+    }
+
+    /// The token kinds (as bytes) of the six delimiters and of EOF.
+    #[derive(Clone, Copy)]
+    pub(crate) struct DelimOrEof;
+    impl ByteClass for DelimOrEof {
+        #[inline(always)]
+        unsafe fn hits<V: Lanes>(self, v: V) -> V { v.within(OPEN, 6).or(v.eq(V::splat(0))) }
+        #[inline(always)]
+        fn has(self, b: u8) -> bool { b == 0 || b.wrapping_sub(OPEN) < 6 }
+    }
+
+    /// Moves `i` to the first hit (true), or past the last whole vector (false).
+    ///
+    /// # Safety
+    /// `V`'s CPU feature
+    #[inline(always)]
+    pub(super) unsafe fn find_in_vectors<V: Lanes, C: ByteClass>(src: &[u8], i: &mut usize, class: C) -> bool {
+        while src.len().saturating_sub(*i) >= V::WIDTH {
+            // SAFETY: the loop's condition keeps the `WIDTH` bytes at `i` inside `src`.
+            let hits = class.hits(V::load(src.as_ptr().add(*i))).mask();
+            if hits != 0 {
+                *i += (hits.trailing_zeros() >> V::LANE_SHIFT) as usize;
+                return true;
+            }
+            *i += V::WIDTH;
+        }
+        false
+    }
+
+    /// Visits every hit in the whole vectors from `i` on, which ends past the last one.
+    ///
+    /// # Safety
+    /// `V`'s CPU feature
+    #[inline(always)]
+    pub(super) unsafe fn each_in_vectors<V: Lanes, C: ByteClass>(src: &[u8], i: &mut usize, class: C, visit: &mut impl FnMut(usize)) {
+        while src.len().saturating_sub(*i) >= V::WIDTH {
+            // SAFETY: the loop's condition keeps the `WIDTH` bytes at `i` inside `src`.
+            let mut hits = class.hits(V::load(src.as_ptr().add(*i))).mask() & V::LANE_BIT;
+            while hits != 0 {
+                visit(*i + (hits.trailing_zeros() >> V::LANE_SHIFT) as usize);
+                hits &= hits - 1;
+            }
+            *i += V::WIDTH;
+        }
+    }
+
+    /// The vectors only some CPUs of the target have.
+    #[cfg(all(target_arch = "x86_64", not(makepad_os)))]
+    mod avx2 {
+        use super::{each_in_vectors, find_in_vectors, ByteClass};
+        use core::arch::x86_64::__m256i;
+
+        /// # Safety
+        /// the CPU has AVX2
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn find<C: ByteClass>(src: &[u8], i: &mut usize, class: C) -> bool {
+            find_in_vectors::<__m256i, C>(src, i, class)
+        }
+
+        /// # Safety
+        /// the CPU has AVX2
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn each<C: ByteClass>(src: &[u8], i: &mut usize, class: C, visit: &mut impl FnMut(usize)) {
+            each_in_vectors::<__m256i, C>(src, i, class, visit)
+        }
+    }
+
+    /// Index of the first byte of `class` at or after `i` (the larger of `i` and `src.len()`
+    /// when there is none).
+    #[inline]
+    pub(crate) fn find<C: ByteClass>(src: &[u8], i: usize, class: C) -> usize {
+        // most runs end within one vector: only a longer one makes a call
+        if src.len().saturating_sub(i) >= Baseline::WIDTH {
+            // SAFETY: the bytes at `i` are in `src` by the test above; `Baseline` needs no
+            // feature beyond the target's own.
+            let hits = unsafe { class.hits(Baseline::load(src.as_ptr().add(i))).mask() };
+            if hits != 0 {
+                return i + (hits.trailing_zeros() >> Baseline::LANE_SHIFT) as usize;
+            }
+            return find_far(src, i + Baseline::WIDTH, class);
+        }
+        find_near_end(src, i, class)
+    }
+
+    #[inline(never)]
+    fn find_far<C: ByteClass>(src: &[u8], mut i: usize, class: C) -> usize {
+        // SAFETY: AVX2 is detected first; `Baseline` needs no feature beyond the target's own.
+        unsafe {
+            #[cfg(all(target_arch = "x86_64", not(makepad_os)))]
+            if std::is_x86_feature_detected!("avx2") && avx2::find(src, &mut i, class) {
+                return i;
+            }
+            if find_in_vectors::<Baseline, C>(src, &mut i, class) {
+                return i;
+            }
+        }
+        find_near_end(src, i, class)
+    }
+
+    fn find_near_end<C: ByteClass>(src: &[u8], mut i: usize, class: C) -> usize {
+        // SAFETY: `u64` lanes need no CPU feature.
+        if unsafe { find_in_vectors::<u64, C>(src, &mut i, class) } {
+            return i;
+        }
+        while i < src.len() && !class.has(src[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Visits the index of every byte of `class`, in order.
+    pub(crate) fn each<C: ByteClass>(src: &[u8], class: C, mut visit: impl FnMut(usize)) {
+        let mut i = 0;
+        // SAFETY: AVX2 is detected first; `Baseline` needs no feature beyond the target's own.
+        unsafe {
+            #[cfg(all(target_arch = "x86_64", not(makepad_os)))]
+            if std::is_x86_feature_detected!("avx2") {
+                avx2::each(src, &mut i, class, &mut visit);
+            }
+            each_in_vectors::<Baseline, C>(src, &mut i, class, &mut visit);
+        }
+        for (k, &b) in src[i..].iter().enumerate() {
+            if class.has(b) {
+                visit(i + k);
+            }
+        }
+    }
 }
 
 const OPEN: u8 = T::OpenParen as u8;
@@ -437,140 +729,22 @@ const _: () = {
 
 /// Index of the first delimiter or EOF at or after `start`, or the length when absent.
 pub fn next_delim_or_eof(kinds: &[T], start: usize) -> usize {
-    let Some(tail) = kinds.get(start..) else { return kinds.len() };
-    #[cfg(target_arch = "aarch64")]
-    let offset = delim_neon(tail);
-    #[cfg(all(target_arch = "x86_64", not(feature = "no-avx2")))]
-    let offset = unsafe {
-        if std::is_x86_feature_detected!("avx2") { delim_x86::avx2(tail) } else { delim_x86::sse2(tail) }
-    };
-    #[cfg(all(target_arch = "x86_64", feature = "no-avx2"))]
-    let offset = unsafe { delim_x86::sse2(tail) };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let offset = delim_swar(tail);
-    start + offset
-}
-
-#[inline]
-fn delim_swar(kinds: &[T]) -> usize {
-    let chunks = kinds.chunks_exact(8);
-    let tail = chunks.remainder();
-    for (i, chunk) in chunks.enumerate() {
-        // Each token is one byte. Lane zero must be the least significant byte.
-        let w = u64::from_le(unsafe { chunk.as_ptr().cast::<u64>().read_unaligned() });
-        // The guard bits keep the subtractions in their lanes. Only 7-bit kinds can match.
-        let ge_open = (w | HI) - LO * OPEN as u64;
-        let past_close = (w | HI) - LO * (OPEN + 6) as u64;
-        let mask = (ge_open & !past_close & !w & HI) | swar_eq(w, 0);
-        if mask != 0 { return i * 8 + (mask.trailing_zeros() / 8) as usize; }
-    }
-    let rest = tail.iter().position(|&k| k == T::Eof || (k as u8).wrapping_sub(OPEN) < 6);
-    kinds.len() - tail.len() + rest.unwrap_or(tail.len())
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[inline(always)]
-fn delim_vectors<const WIDTH: usize>(kinds: &[T], first_match: impl Fn(*const u8) -> usize) -> usize {
-    let chunks = kinds.chunks_exact(WIDTH);
-    let tail = chunks.remainder();
-    for (i, chunk) in chunks.enumerate() {
-        let lane = first_match(chunk.as_ptr().cast());
-        if lane < WIDTH { return i * WIDTH + lane; }
-    }
-    kinds.len() - tail.len() + delim_swar(tail)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn delim_neon(kinds: &[T]) -> usize {
-    use core::arch::aarch64::*;
-    delim_vectors::<16>(kinds, |p| unsafe {
-        let v = vld1q_u8(p);
-        let delim = vcleq_u8(vsubq_u8(v, vdupq_n_u8(OPEN)), vdupq_n_u8(5));
-        let hits = vorrq_u8(delim, vceqzq_u8(v));
-        // Pack each half to a byte of lane bits by pairwise addition.
-        let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let weighted = vandq_u8(hits, vld1q_u8(weights.as_ptr()));
-        let sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(weighted)));
-        let mask = vgetq_lane_u64::<0>(sums) as u32 | ((vgetq_lane_u64::<1>(sums) as u32) << 8);
-        mask.trailing_zeros() as usize
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-mod delim_x86 {
-    use super::{delim_vectors, T, OPEN};
-    use core::arch::x86_64::*;
-
-    // Shifting the unsigned distance by 128 turns the range 0..6 into -128..-122.
-    const BIAS: i8 = OPEN.wrapping_sub(128) as i8;
-
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn sse2(kinds: &[T]) -> usize {
-        delim_vectors::<16>(kinds, |p| {
-            let v = _mm_loadu_si128(p.cast());
-            let delim = _mm_cmpgt_epi8(_mm_set1_epi8(-122), _mm_sub_epi8(v, _mm_set1_epi8(BIAS)));
-            let hits = _mm_or_si128(delim, _mm_cmpeq_epi8(v, _mm_setzero_si128()));
-            _mm_movemask_epi8(hits).trailing_zeros() as usize
-        })
-    }
-
-    #[cfg(not(feature = "no-avx2"))]
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn avx2(kinds: &[T]) -> usize {
-        delim_vectors::<32>(kinds, |p| {
-            let v = _mm256_loadu_si256(p.cast());
-            let delim = _mm256_cmpgt_epi8(_mm256_set1_epi8(-122), _mm256_sub_epi8(v, _mm256_set1_epi8(BIAS)));
-            let hits = _mm256_or_si256(delim, _mm256_cmpeq_epi8(v, _mm256_setzero_si256()));
-            _mm256_movemask_epi8(hits).trailing_zeros() as usize
-        })
-    }
+    if start >= kinds.len() { return kinds.len(); }
+    // SAFETY: `T` is `repr(u8)`: a slice of kinds is as many initialised bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(kinds.as_ptr().cast::<u8>(), kinds.len()) };
+    scan_bytes::find(bytes, start, scan_bytes::DelimOrEof)
 }
 
 /// Index of the first `a` at or after `i` (src.len() when there is none).
 #[inline]
-fn find_byte(src: &[u8], mut i: usize, a: u8) -> usize {
-    let rep = LO * a as u64;
-    while i + 8 <= src.len() {
-        let m = swar_eq(load8(src, i), rep);
-        if m != 0 {
-            return i + (m.trailing_zeros() / 8) as usize;
-        }
-        i += 8;
-    }
-    while i < src.len() && src[i] != a {
-        i += 1;
-    }
-    i
+pub(crate) fn find_byte(src: &[u8], i: usize, a: u8) -> usize {
+    find_byte2(src, i, a, a)
 }
 
 /// Index of the first `a` or `b` at or after `i` (src.len() when there is none).
 #[inline]
-fn find_byte2(src: &[u8], mut i: usize, a: u8, b: u8) -> usize {
-    let (ra, rb) = (LO * a as u64, LO * b as u64);
-    while i + 8 <= src.len() {
-        let w = load8(src, i);
-        let m = swar_eq(w, ra) | swar_eq(w, rb);
-        if m != 0 {
-            return i + (m.trailing_zeros() / 8) as usize;
-        }
-        i += 8;
-    }
-    while i < src.len() && src[i] != a && src[i] != b {
-        i += 1;
-    }
-    i
-}
-
-/// End of the run of ASCII spaces starting at `i`.
-#[inline]
-fn skip_spaces(src: &[u8], mut i: usize) -> usize {
-    while i + 8 <= src.len() && load8(src, i) == LO * 0x20 {
-        i += 8;
-    }
-    while i < src.len() && src[i] == b' ' {
-        i += 1;
-    }
-    i
+pub(crate) fn find_byte2(src: &[u8], i: usize, a: u8, b: u8) -> usize {
+    scan_bytes::find(src, i, scan_bytes::Either(a, b))
 }
 
 #[inline]
@@ -616,11 +790,27 @@ fn pattern_whitespace_len(src: &[u8], i: usize) -> usize {
 /// End of the identifier-continue run starting at `j`: non-ASCII bytes continue it except
 /// Pattern_White_Space characters.
 #[inline]
-fn ident_run_end(src: &[u8], mut j: usize) -> usize {
-    while j < src.len() && is_ident_cont(src[j]) && (src[j] < 0x80 || pattern_whitespace_len(src, j) == 0) {
+pub(crate) fn ident_run_end(src: &[u8], mut j: usize) -> usize {
+    // Short names are the most, and their ends predict better byte by byte.
+    let near = src.len().min(j + 8);
+    while j < near && src[j] < 0x80 && is_ident_cont(src[j]) {
         j += 1;
     }
-    j
+    if j < near && src[j] < 0x80 {
+        return j;
+    }
+    loop {
+        j = scan_bytes::find(src, j, scan_bytes::NotAsciiIdent);
+        if j >= src.len() || src[j] < 0x80 {
+            return j;
+        }
+        while j < src.len() && src[j] >= 0x80 {
+            if pattern_whitespace_len(src, j) != 0 {
+                return j;
+            }
+            j += 1;
+        }
+    }
 }
 
 pub fn keyword(s: &[u8], edition: u16) -> Option<T> {
@@ -696,6 +886,7 @@ pub fn validate_body_soa(src: &[u8], toks: &LexToks, edition: u16, base_offset: 
 }
 
 /// `validate::validate_lazy_slice`: the lexical errors of a body that is never parsed.
+#[cfg(test)]
 pub fn validate_lazy_slice(src: &[u8], body_lo: u32, body_hi: u32, edition: u16) -> Option<LexError> {
     crate::validate::validate_lazy_slice(src, body_lo, body_hi, edition)
 }
@@ -1168,15 +1359,9 @@ fn scan_hooked<const TRIVIA: bool, S: TokenSink, H: ScanHook>(src: &[u8], editio
             }
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
                 i += 1;
-                // Indentation and other whitespace runs need no token dispatch
-                // per byte.
-                loop {
-                    i = skip_spaces(src, i);
-                    if i < n && matches!(src[i], b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
+                // Most gaps are one byte; indentation and other runs go a vector at a time.
+                if i < n && src[i] <= b' ' {
+                    i = scan_bytes::find(src, i, scan_bytes::NotWhitespace);
                 }
                 continue;
             }
@@ -1541,7 +1726,7 @@ fn utf8_len(c: u8) -> usize {
 }
 
 /// From just after the opening quote; returns index after the closing quote.
-fn lex_quoted(src: &[u8], mut i: usize, q: u8) -> Option<usize> {
+pub(crate) fn lex_quoted(src: &[u8], mut i: usize, q: u8) -> Option<usize> {
     let n = src.len();
     loop {
         // the body up to the next quote or escape
@@ -1585,7 +1770,8 @@ fn raw_string_start(src: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-fn lex_raw_string(src: &[u8], mut i: usize) -> Option<usize> {
+/// From just after the prefix (at the first `#` or the quote); returns the index after the literal.
+pub(crate) fn lex_raw_string(src: &[u8], mut i: usize) -> Option<usize> {
     let n = src.len();
     let mut hashes = 0;
     while src[i] == b'#' {
@@ -1593,19 +1779,20 @@ fn lex_raw_string(src: &[u8], mut i: usize) -> Option<usize> {
         i += 1;
     }
     i += 1; // quote
-    while i < n {
-        if src[i] == b'"' {
-            let mut k = 0;
-            while k < hashes && i + 1 + k < n && src[i + 1 + k] == b'#' {
-                k += 1;
-            }
-            if k == hashes {
-                return Some(i + 1 + hashes);
-            }
+    loop {
+        i = find_byte(src, i, b'"');
+        if i >= n {
+            return None;
+        }
+        let mut k = 0;
+        while k < hashes && i + 1 + k < n && src[i + 1 + k] == b'#' {
+            k += 1;
+        }
+        if k == hashes {
+            return Some(i + 1 + hashes);
         }
         i += 1;
     }
-    None
 }
 
 // Keep this in the Rust loop even with both trivia specializations: otherwise
@@ -1680,11 +1867,7 @@ fn comment_kind(text: &[u8]) -> T {
 /// quadratic in a 1.7 MB file).
 pub fn line_starts(src: &[u8]) -> Vec<u32> {
     let mut v = vec![0u32];
-    for (i, &c) in src.iter().enumerate() {
-        if c == b'\n' {
-            v.push(i as u32 + 1);
-        }
-    }
+    scan_bytes::each(src, scan_bytes::Either(b'\n', b'\n'), |i| v.push(i as u32 + 1));
     v
 }
 
@@ -1718,7 +1901,11 @@ pub fn skip_braced(src: &[u8], open: usize) -> Option<usize> {
     let n = src.len();
     let mut depth = 0i32;
     let mut i = open;
-    while i < n {
+    loop {
+        i = scan_bytes::find(src, i, scan_bytes::BraceSyntax);
+        if i >= n {
+            return None;
+        }
         let c = src[i];
         match c {
             b'{' | b'(' | b'[' => {
@@ -1732,27 +1919,33 @@ pub fn skip_braced(src: &[u8], open: usize) -> Option<usize> {
                 }
                 i += 1;
             }
-            b'/' if i + 1 < n && src[i + 1] == b'/' => {
-                while i < n && src[i] != b'\n' {
-                    i += 1;
-                }
-            }
+            b'/' if i + 1 < n && src[i + 1] == b'/' => i = find_byte(src, i, b'\n'),
             b'/' if i + 1 < n && src[i + 1] == b'*' => {
                 let mut d = 1;
                 i += 2;
                 while d > 0 && i + 1 < n {
-                    if src[i] == b'/' && src[i + 1] == b'*' {
-                        d += 1;
-                        i += 2;
-                    } else if src[i] == b'*' && src[i + 1] == b'/' {
-                        d -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
+                    // an unterminated comment leaves the last byte to be read as code
+                    i = find_byte2(src, i, b'/', b'*').min(n - 1);
+                    match src[i..] {
+                        [b'/', b'*', ..] => {
+                            d += 1;
+                            i += 2;
+                        }
+                        [b'*', b'/', ..] => {
+                            d -= 1;
+                            i += 2;
+                        }
+                        [_, _, ..] => i += 1,
+                        _ => {}
                     }
                 }
             }
-            b'"' => i = lex_quoted(src, i + 1, b'"')?,
+            b'"' => {
+                i = match raw_string_hashes(src, open, i) {
+                    Some(hashes) => lex_raw_string(src, i - hashes)?,
+                    None => lex_quoted(src, i + 1, b'"')?,
+                }
+            }
             b'\'' => {
                 if i + 1 < n && src[i + 1] == b'\\' {
                     i = lex_quoted(src, i + 1, b'\'')?;
@@ -1763,32 +1956,31 @@ pub fn skip_braced(src: &[u8], open: usize) -> Option<usize> {
                     i += 1;
                 }
             }
-            b'r' | b'b' | b'c' => {
-                if (i == 0 || !is_ident_cont(src[i - 1])) && raw_string_start(src, i).is_some() {
-                    let j = raw_string_start(src, i)?;
-                    i = lex_raw_string(src, j)?;
-                } else if (c == b'b' || c == b'c') && (i == 0 || !is_ident_cont(src[i - 1])) && i + 1 < n && src[i + 1] == b'"' {
-                    i = lex_quoted(src, i + 2, b'"')?;
-                } else {
-                    // identifier
-                    while i < n && is_ident_cont(src[i]) {
-                        i += 1;
-                    }
-                }
-            }
-            _ if is_ident_start(c) => {
-                while i < n && is_ident_cont(src[i]) {
-                    i += 1;
-                }
-            }
             _ => i += 1,
         }
     }
-    None
+}
+
+/// The `#` count of the raw string whose opening quote is at `quote`, None for a plain string.
+/// Its prefix (`r`, `br`, `cr`) starts a word at `open` or later.
+fn raw_string_hashes(src: &[u8], open: usize, quote: usize) -> Option<usize> {
+    let mut start = quote;
+    while start > open && src[start - 1] == b'#' {
+        start -= 1;
+    }
+    let hashes = quote - start;
+    if start == open || src[start - 1] != b'r' {
+        return None;
+    }
+    start -= 1;
+    if start > open && matches!(src[start - 1], b'b' | b'c') {
+        start -= 1;
+    }
+    (start == 0 || !is_ident_cont(src[start - 1])).then_some(hashes)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tokens::{from_toks, from_toks_no_docs, from_toks_no_docs_soa, from_toks_soa, Span};
 
@@ -1800,9 +1992,6 @@ mod tests {
                 next = start;
             }
             assert_eq!(next_delim_or_eof(kinds, start), next, "native at {start}");
-            assert_eq!(delim_swar(&kinds[start..]) + start, next, "SWAR at {start}");
-            #[cfg(target_arch = "x86_64")]
-            assert_eq!(unsafe { delim_x86::sse2(&kinds[start..]) } + start, next, "SSE2 at {start}");
         }
         assert_eq!(next_delim_or_eof(kinds, usize::MAX), kinds.len());
     }
@@ -1966,5 +2155,237 @@ foo! { fn in_macro() { eager_macro } }
             assert_eq!(from_toks_no_docs(src, &aos, &span).map(|s| s.to_string()),
                        from_toks_no_docs_soa(src, &soa, &span).map(|s| s.to_string()));
         }
+    }
+
+    /// Every backend against the byte test of the class, at every start and length below 64
+    /// and over every byte value in every lane.
+    fn check_class<C: scan_bytes::ByteClass>(class: C, inputs: &[Vec<u8>]) {
+        use scan_bytes::{each, each_in_vectors, find, find_in_vectors, Lanes};
+        fn vectors<V: Lanes, C: scan_bytes::ByteClass>(src: &[u8], start: usize, class: C, hits: &[usize]) {
+            let next = hits.iter().copied().find(|&h| h >= start);
+            let end = start + (src.len() - start) / V::WIDTH * V::WIDTH;
+            let mut i = start;
+            // SAFETY: called with the vectors of the target's baseline only.
+            let found = unsafe { find_in_vectors::<V, C>(src, &mut i, class) };
+            assert_eq!((found, i), next.filter(|&h| h < end).map_or((false, end), |h| (true, h)));
+            let (mut i, mut seen) = (start, Vec::new());
+            // SAFETY: as above.
+            unsafe { each_in_vectors::<V, C>(src, &mut i, class, &mut |h| seen.push(h)) };
+            assert_eq!(i, end);
+            assert!(seen.iter().eq(hits.iter().filter(|h| (start..end).contains(*h))));
+        }
+        for src in inputs {
+            let hits: Vec<usize> = (0..src.len()).filter(|&i| class.has(src[i])).collect();
+            let mut seen = Vec::new();
+            each(src, class, |i| seen.push(i));
+            assert_eq!(seen, hits);
+            for start in 0..=src.len().min(64) {
+                let next = hits.iter().copied().find(|&h| h >= start).unwrap_or(src.len());
+                assert_eq!(find(src, start, class), next, "from {start} in {src:?}");
+                vectors::<u64, C>(src, start, class, &hits);
+                #[cfg(target_arch = "aarch64")]
+                vectors::<core::arch::aarch64::uint8x16_t, C>(src, start, class, &hits);
+                #[cfg(target_arch = "x86_64")]
+                vectors::<core::arch::x86_64::__m128i, C>(src, start, class, &hits);
+            }
+            for start in [src.len() + 1, usize::MAX - 1, usize::MAX] {
+                assert_eq!(find(src, start, class), start);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_classes_match_their_byte_tests_on_every_backend() {
+        use scan_bytes::*;
+        // each byte value alone among bytes every class misses or every class hits
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        for b in 0..=255u8 {
+            for fill in [b'a', b' ', b'"', 0xbf] {
+                for at in [0, 15, 16, 31, 40, 66] {
+                    let mut v = vec![fill; 67];
+                    v[at] = b;
+                    inputs.push(v);
+                }
+            }
+        }
+        inputs.push((0..=255).collect());
+        inputs.push((0..=255).rev().collect());
+        for len in 0..=99 { inputs.push(noise(len, len as u32 + 1)); }
+        check_class(Either(b'\n', b'\n'), &inputs);
+        check_class(Either(b'"', b'\\'), &inputs);
+        check_class(NotWhitespace, &inputs);
+        check_class(NotAsciiIdent, &inputs);
+        check_class(Continuation, &inputs);
+        check_class(BraceSyntax, &inputs);
+        check_class(DelimOrEof, &inputs);
+    }
+
+    /// Pieces of Rust and Splash syntax in a fixed pseudo-random order, cut to `len` bytes: the
+    /// cuts and the odd lengths put every form across every chunk boundary.
+    pub(crate) fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+        const PIECES: [&str; 48] = ["{", "}", "(", ")", "[", "]", "r#\"", "\"#", "\"", "r\"", "br##\"", "\"##", "cr\"", "b\"", "b'", "'", "'a'",
+            "'\\''", "\\", "//", "/*", "*/", "/", "\n", "\r\n", "\r", " ", "        ", "ident_1", "a_name_longer_than_any_one_vector_register_9",
+            "r#fn", "fn", "é", "\u{2028}", "\u{85}", "界", "impl ", "vec!", "!", "#", "0xff_u8", "1.5e3", "::", "\t", "\u{200e}", "br", "#x1e1e2e", "\u{7f}"];
+        let mut out = Vec::new();
+        while out.len() < len {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            out.extend_from_slice(PIECES[(seed >> 16) as usize % PIECES.len()].as_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// `skip_braced` one byte at a time.
+    fn skip_braced_by_byte(src: &[u8], open: usize) -> Option<usize> {
+        let n = src.len();
+        let mut depth = 0i32;
+        let mut i = open;
+        while i < n {
+            let c = src[i];
+            match c {
+                b'{' | b'(' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b')' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return if c == b'}' { Some(i) } else { None };
+                    }
+                    i += 1;
+                }
+                b'/' if i + 1 < n && src[i + 1] == b'/' => {
+                    while i < n && src[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if i + 1 < n && src[i + 1] == b'*' => {
+                    let mut d = 1;
+                    i += 2;
+                    while d > 0 && i + 1 < n {
+                        if src[i] == b'/' && src[i + 1] == b'*' {
+                            d += 1;
+                            i += 2;
+                        } else if src[i] == b'*' && src[i + 1] == b'/' {
+                            d -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'"' => i = lex_quoted(src, i + 1, b'"')?,
+                b'\'' => {
+                    if i + 1 < n && src[i + 1] == b'\\' {
+                        i = lex_quoted(src, i + 1, b'\'')?;
+                    } else if i + 2 < n && src[i + 1 + utf8_len(src[i + 1]).min(n - i - 2)] == b'\'' {
+                        i += 1 + utf8_len(src[i + 1]) + 1;
+                    } else {
+                        // lifetime-like: skip the quote only
+                        i += 1;
+                    }
+                }
+                b'r' | b'b' | b'c' => {
+                    if (i == 0 || !is_ident_cont(src[i - 1])) && raw_string_start(src, i).is_some() {
+                        let j = raw_string_start(src, i)?;
+                        i = lex_raw_string(src, j)?;
+                    } else if (c == b'b' || c == b'c') && (i == 0 || !is_ident_cont(src[i - 1])) && i + 1 < n && src[i + 1] == b'"' {
+                        i = lex_quoted(src, i + 2, b'"')?;
+                    } else {
+                        // identifier
+                        while i < n && is_ident_cont(src[i]) {
+                            i += 1;
+                        }
+                    }
+                }
+                _ if is_ident_start(c) => {
+                    while i < n && is_ident_cont(src[i]) {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn skip_braced_past_the_end_is_none() {
+        for src in [b"{}".as_slice(), &[0; 16], &[b'{'; 99]] {
+            for open in [src.len(), src.len() + 1, usize::MAX - 32, usize::MAX - 1, usize::MAX] {
+                assert_eq!(skip_braced(src, open), None, "from {open} in {} bytes", src.len());
+            }
+        }
+    }
+
+    fn ident_run_end_by_byte(src: &[u8], mut j: usize) -> usize {
+        while j < src.len() && is_ident_cont(src[j]) && (src[j] < 0x80 || pattern_whitespace_len(src, j) == 0) {
+            j += 1;
+        }
+        j
+    }
+
+    /// The scans that hold more than a class test, against the loops over single bytes.
+    fn check_scans(src: &[u8], starts: impl Iterator<Item = usize>) {
+        for i in starts {
+            assert_eq!(ident_run_end(src, i), ident_run_end_by_byte(src, i), "identifier at {i}: {:?}", String::from_utf8_lossy(src));
+            assert_eq!(skip_braced(src, i), skip_braced_by_byte(src, i), "braces at {i}: {:?}", String::from_utf8_lossy(src));
+        }
+        let lines: Vec<u32> = std::iter::once(0).chain((0..src.len()).filter(|&i| src[i] == b'\n').map(|i| i as u32 + 1)).collect();
+        assert_eq!(line_starts(src), lines);
+        let index = LineIndex::new(src);
+        assert_eq!(index.lines, lines);
+        assert!(index.continuations.iter().copied().eq((0..src.len()).filter(|&i| src[i] & 0xc0 == 0x80).map(|i| i as u32)));
+    }
+
+    #[test]
+    fn scans_match_byte_loops_on_syntax_noise() {
+        for seed in 0..3000 {
+            let len = seed % 131;
+            let mut src = noise(len, seed as u32);
+            check_scans(&src, 0..len);
+            // a closed body too: noise seldom balances
+            src.insert(0, b'{');
+            src.extend_from_slice(b"\n*/ \"# }}");
+            check_scans(&src, 0..1);
+        }
+        // every form at every offset from a chunk's edge
+        for body in ["r#\"}\"#", "br##\"}\"#\"##", "cr\"}\"", "xr\"}\"", "b\"}\"", "b'}'", "'}'", "'\\''", "'é'", "'a", "// }\n", "/* /* } */ } */", "é_x", "r\"\\\"", "\"\\\"}\""] {
+            for pad in 0..64 {
+                for fill in [" ", "a", "é"] {
+                    let src = format!("{{{}{}{body} }}", fill.repeat(pad), if fill == " " { "" } else { " " });
+                    assert!(skip_braced(src.as_bytes(), 0).is_some(), "{src}");
+                    check_scans(src.as_bytes(), 0..src.len());
+                }
+            }
+        }
+        // the last byte of an unterminated comment is read
+        for src in ["{ /* }", "{ /*}", "{ /*", "{ /* /", "{ /* *", "{ /* \"", "{ /* /*}"] { check_scans(src.as_bytes(), 0..src.len()); }
+    }
+
+    /// Every source and `script_mod!` body of the widgets and of Relax.
+    #[test]
+    fn scans_match_byte_loops_on_real_sources() {
+        let mut bodies = 0;
+        let mut check = |src: &[u8]| {
+            let mut toks = LexToks::default();
+            let _ = lex_soa(src, 2021, &mut toks);
+            let braces = (0..toks.len()).filter(|&i| toks.kind_at(i) == T::OpenBrace).map(|i| toks.span_at(i).lo as usize);
+            check_scans(src, braces.step_by(16));
+            let mut from = 0;
+            while let Some(at) = src[from..].windows(11).position(|w| w == b"script_mod!") {
+                from += at + 11;
+                let Some(open) = src[from..].iter().position(|&b| b == b'{') else { break };
+                check_scans(src, from + open..from + open + 1);
+                bodies += 1;
+            }
+        };
+        crate::for_each_relax_source(|_, src| check(src));
+        let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../widgets/core/src");
+        for entry in std::fs::read_dir(widgets).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "rs") { check(&std::fs::read(path).unwrap()); }
+        }
+        assert!(bodies > 20, "{bodies} script_mod! bodies");
     }
 }

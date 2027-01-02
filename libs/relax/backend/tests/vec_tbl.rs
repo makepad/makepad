@@ -40,13 +40,12 @@ fn compile(f: &Func, opt_regs: bool) -> Code {
 fn tbl(n: u8, opt_regs: bool) -> Code {
     let mut f = Func::new("vtbl".into(), 0);
     let (pt, pi, pd) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![pt, pi, pd];
+    f.set_params([pt, pi, pd]);
     f.block();
     let (i, d) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
     let insts = vec![Inst::VLoad(i, pi, 0), Inst::VTbl(d, pt, i, n), Inst::VStore(pd, 0, d)];
-    f.blocks[0].pos = vec![0; insts.len()];
-    f.blocks[0].insts = insts;
-    f.blocks[0].term = Term::Ret(vec![]);
+    f.blocks.at_mut(0).set_insts(insts, 0);
+    f.blocks[0].term = Term::Ret0;
     compile(&f, opt_regs)
 }
 

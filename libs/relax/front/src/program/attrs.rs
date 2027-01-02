@@ -356,7 +356,9 @@ impl Program {
                     let n = segs[0];
                     if is_builtin_attr(n) || std_helpers.contains(&n) || retained_helpers.contains(&a.toks.lo) || crate::macro_reg::has_attr(n)
                         // The parser's rewrites of hints and contracts, never written code.
-                        || matches!(n, crate::item_hints::MARKER | crate::item_hints::EFFECT_MARKER | crate::item_hints::CONTRACT_MARKER) && pos >= f.src_len {
+                        || matches!(n, crate::item_hints::MARKER | crate::item_hints::EFFECT_MARKER | crate::item_hints::CONTRACT_MARKER) && pos >= f.src_len
+                        // Relax reads its own levels, with no crate that exports the macro.
+                        || n == "relax" && crate::builtins::relax_level_toks(&|k| f.tok_text(k as u32).to_string(), &f.toks, i as usize, hi as usize).is_some() {
                         continue;
                     }
                     // rustc_resolve smart_resolve_macro_path: an unresolved `rustc*` attribute is also reserved

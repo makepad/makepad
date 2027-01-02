@@ -25,9 +25,6 @@ pub mod jit {
     pub fn grow_names() -> &'static [&'static str; 5] {
         &crate::jit::GROW_NAMES
     }
-    pub fn pgo_min_work() -> u64 {
-        crate::jit::PGO_MIN_WORK
-    }
     pub fn slot_word(u: &Unit, id: u32) -> u64 {
         crate::jit::slot_word(u, id)
     }
@@ -42,9 +39,6 @@ pub mod jit {
     }
     pub fn tier_stuck_reasons(stuck: &[(u32, String)]) -> Vec<(String, Vec<u32>)> {
         crate::jit::tier_stuck_reasons(stuck)
-    }
-    pub fn tier_uncounted(u: &Unit) -> Vec<(u32, bool)> {
-        crate::jit::tier_uncounted(u)
     }
     /// the slot's key in the code cache (None: no cache)
     pub fn inspect_key(c: &mut crate::cache::CacheCell, u: &Unit, id: u32) -> Option<u128> {
@@ -80,12 +74,6 @@ pub mod jit {
     pub fn queue_spent(n: usize) -> Vec<String> {
         crate::jit::queue_spent(n)
     }
-    pub fn profiled_left_counts() -> (u64, usize, usize) {
-        crate::jit::profiled_left_counts()
-    }
-    pub fn tier_parked(now: u64) -> Vec<(u32, u64, u64, u64)> {
-        crate::jit::tier_parked(now)
-    }
     /// the front end's read holders: (thread, site, since)
     pub fn front_holders() -> Vec<(u64, &'static str, u64)> {
         crate::jit::front_holders::snapshot()
@@ -94,18 +82,12 @@ pub mod jit {
     pub fn front_reads_unlisted() -> u64 {
         crate::jit::front_holders::UNLISTED.load(std::sync::atomic::Ordering::Relaxed)
     }
-    pub fn pgo_counts(u: &Unit, id: u32) -> Option<Vec<(u64, u64)>> {
-        u.pgo_counts(id)
-    }
     /// the branch veneers in the code area: (veneer, target)
     pub fn veneers(u: &Unit) -> Vec<(u64, u64)> {
         u.veneers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(t, v)| (*v, *t)).collect()
     }
     pub fn lazy_entry(u: &Unit) -> u64 {
         u.lazy_entry
-    }
-    pub fn hot_entry(u: &Unit) -> u64 {
-        u.hot_entry
     }
 }
 

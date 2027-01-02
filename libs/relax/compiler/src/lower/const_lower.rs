@@ -177,6 +177,80 @@ impl<'a> Lcx<'a> {
         Some(if it.signed { ((v << sh) as i128) >> sh } else { v as i128 })
     }
 
+    /// Queue literal promotions together. A missing value has already
+    /// invalidated this pass in lower_checked_body. The retry still reads
+    /// every address and its dependencies at the normal use site.
+    pub(super) fn missing_literal_borrows(&self) -> bool {
+        let u = self.u;
+        if !u.cache_target_only || self.const_init || !crate::jit::want_consts_active()
+            || u.session.options.check_target != crate::options::CheckTarget::Host { return false; }
+        let mut missing = false;
+        self.each_borrowed_literal(&mut |x| {
+            let t = self.body_ty(x);
+            let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+            if u.tcx.tys.is_concrete(t) && u.layout_of(t).size != 0
+                && u.tcx.is_freeze(&u.prog, env, t) && !u.tcx.needs_drop(&u.prog, env, t)
+            {
+                missing |= crate::jit::want_promoted_literal(u, self.b, x, t, self.cur_fn);
+            }
+        });
+        missing
+    }
+
+    /// The checked tables include nested functions. Only this slot's
+    /// borrows belong in its request, and inline consts run in another mode.
+    pub(super) fn each_borrowed_literal(&self, visit: &mut dyn FnMut(ExprId)) {
+        use relax_types::ast_visit::{walk_expr, Visitor};
+        struct Sites<'a, 'v> {
+            ast: &'a Ast,
+            body: &'a Body,
+            visit: &'v mut dyn FnMut(ExprId),
+        }
+        impl<'a> Visitor<'a> for Sites<'a, '_> {
+            fn ast(&self) -> &'a Ast { self.ast }
+
+            fn expr(&mut self, e: ExprId) {
+                let b = self.body;
+                let (x, method_args) = match self.ast.expr(e).kind() {
+                    ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_) => return,
+                    ExprKind::AddrOf(false, false, x) => (Some(x), None),
+                    ExprKind::MethodCall(x, row) if b.methods.get(&e.0).is_some_and(|m| m.autoref == 1) => {
+                        (Some(x), Some(self.ast.row(row).args))
+                    }
+                    _ => (None, None),
+                };
+                if let Some(x) = x {
+                    let literal = match self.ast.expr(x).kind() {
+                        ExprKind::Lit(_) => true,
+                        ExprKind::Array(xs) | ExprKind::Tuple(xs) => !self.ast.list(xs).is_empty()
+                            && self.ast.list(xs).iter().all(|&a| matches!(self.ast.expr(a).kind(), ExprKind::Lit(_))),
+                        _ => false,
+                    };
+                    if literal {
+                        let typed = |id| b.has_expr(id) && b.expr_typed.get(b.expr_ix(id));
+                        if typed(e) && typed(x) { (self.visit)(x); }
+                        if let Some(args) = method_args {
+                            for &a in self.ast.list(args) { self.expr(a); }
+                        }
+                        return;
+                    }
+                }
+                walk_expr(self, e);
+            }
+        }
+        let Some(block) = self.b.body else { return };
+        let ast = self.ast();
+        let mut sites = Sites { ast, body: self.b, visit };
+        match *self.u.fns[self.cur_fn as usize].key() {
+            FnKey::Inst(d, _) if matches!(self.u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn)
+                && !self.b.closures.contains(&(crate::tcx::ASYNC_FN_BODY | block.0)) => sites.block(block),
+            FnKey::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY == 0 => {
+                if let ExprKind::Closure(row) = ast.expr(ExprId(ce)).kind() { sites.expr(ast.row(row).body); }
+            }
+            _ => {}
+        }
+    }
+
     /// Constant promotion: the rvalue `x` stored in static memory, its address (None for an
     /// unsized type).
     pub(super) fn promote_rvalue(&mut self, x: ExprId, shared: bool) -> Option<VReg> {
@@ -233,7 +307,7 @@ impl<'a> Lcx<'a> {
             self.in_promoted = true;
             self.promoted_steps(true);
         }
-        let (blk0, at0) = (self.cur, self.f.blocks[self.cur as usize].insts.len());
+        let (blk0, at0) = (self.cur, self.f.blocks.insts(self.cur as usize).len());
         let v = self.lower_expr(x);
         if own {
             self.promoted_steps(false);
@@ -274,7 +348,7 @@ impl<'a> Lcx<'a> {
     /// constants include addresses of data objects (string literals, constant allocations):
     /// the flag says whether a pointer-sized word holds one (the bytes then hold the address).
     pub(super) fn const_bytes(&self, v: &Val, l: &Layout, blk: u32, at: usize) -> Option<(Vec<u8>, bool)> {
-        let insts = &self.f.blocks[blk as usize].insts[at..];
+        let insts = &self.f.blocks.insts(blk as usize)[at..];
         let mut consts: HashMap<VReg, u64> = HashMap::default();
         // vregs holding a data object's address (+ offset): constants only as whole pointer words
         let mut ptr_regs: Vec<VReg> = Vec::new();
@@ -527,6 +601,14 @@ impl<'a> Lcx<'a> {
         let ast = &self.u.prog.files[def.file as usize].ast;
         let no_threads = self.u.web_target && !self.u.prog.crates[def.krate as usize].cfg.set.iter().any(|s| s == "target_feature=atomics");
         if !no_threads && crate::lang_items::has_attr(&self.u.prog, def.file, ast.list(ast.item(def.item).attrs), "thread_local") {
+            if self.u.aot_target && !self.u.web_target {
+                // The image's PT_TLS template initializes every thread's copy. Its linker assigns
+                // the offset from the thread pointer.
+                self.static_addr(d);
+                let place = self.u.syms.intern(crate::syms::SymKind::ThreadLocal(d), 0);
+                self.emit(Inst::TlsStatic(p, place));
+                return p;
+            }
             let Some(pl) = self.u.thread_local_place_shared(d) else {
                 self.err(self.pos, format!("could not evaluate static {} -- see its own error", self.u.prog.def_path(d)));
                 self.emit(Inst::Iconst(p, 0));

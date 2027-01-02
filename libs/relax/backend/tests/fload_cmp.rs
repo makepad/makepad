@@ -7,16 +7,15 @@ use relax_backend::rir::*;
 use relax_backend::x64;
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// f(p) = if (a = load(p), t = load(p + 8); cond on (a, t) or (t, a)) { 1 } else { 2 }
 fn cmp_fn(f64_: bool, cond: Cond, t_first: bool) -> Func {
     let mut f = Func::new("fload_cmp".to_string(), 0);
     let p = f.vreg(Cls::I);
-    f.params = vec![p];
-    f.rets = vec![Cls::I];
+    f.set_params([p]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2) = (f.block(), f.block(), f.block());
     let fc = if f64_ { Cls::F64 } else { Cls::F32 };
     let (a, t, c, one, two) = (f.vreg(fc), f.vreg(fc), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -27,9 +26,9 @@ fn cmp_fn(f64_: bool, cond: Cond, t_first: bool) -> Func {
     push(&mut f, b0, Inst::FCmp(cond, f64_, c, x, y));
     f.blocks[b0 as usize].term = Term::Branch(c, b1, b2);
     push(&mut f, b1, Inst::Iconst(one, 1));
-    f.blocks[b1 as usize].term = Term::Ret(vec![one]);
+    f.blocks[b1 as usize].term = Term::Ret1(one);
     push(&mut f, b2, Inst::Iconst(two, 2));
-    f.blocks[b2 as usize].term = Term::Ret(vec![two]);
+    f.blocks[b2 as usize].term = Term::Ret1(two);
     f.verify().unwrap();
     f
 }

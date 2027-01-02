@@ -4,7 +4,7 @@
 //! rules out a read in between, but for a two-phase borrow, whose one use comes after such reads.
 use crate::fxhash::{HashMap, HashSet};
 use crate::mir::visit::{MutatingUseContext as Write, NonMutatingUseContext as Read, PlaceContext, Visitor};
-use crate::mir::{BasicBlock, BasicBlockData, Body, BorrowKind, Local, Location, Place, PlaceElem, ProjTable, RawPtrKind, Rvalue, StatementKind};
+use crate::mir::{BasicBlock, BasicBlockData, Body, BorrowKind, Local, Location, MirArena, Place, PlaceElem, ProjTable, RawPtrKind, Rvalue, StatementKind};
 
 #[derive(Default)]
 pub(super) struct Unique {
@@ -22,9 +22,9 @@ impl Unique {
     /// `candidates` are the locals of type `&mut struct` that are never borrowed themselves.
     pub(super) fn new(body: &Body, mut candidates: HashSet<Local>) -> Self {
         if candidates.is_empty() { return Self::default(); }
-        let through = |p: &Place| matches!(p.elems(&body.projs).first(), Some(PlaceElem::Deref));
+        let through = |p: &Place| matches!(p.elems(&body.arena.projs).first(), Some(PlaceElem::Deref));
         let assigns = || body.basic_blocks.iter().flat_map(|b| &b.statements).filter_map(|s| match &s.kind {
-            StatementKind::Assign(p, rv) => Some((p, rv)),
+            StatementKind::Assign(p, rv) => Some((p, &body.arena[*rv])),
             _ => None,
         });
         let mut loans: HashMap<Local, Vec<Place>> = HashMap::default();
@@ -44,7 +44,7 @@ impl Unique {
         }
         loans.retain(|_, places| { places.retain(|p| candidates.contains(&p.local)); !places.is_empty() });
         let mut found = Uses { roots: &candidates, loans: &loans, at: HashMap::default(), count: HashMap::default() };
-        for (i, b) in body.basic_blocks.iter().enumerate() { found.block(&body.projs, BasicBlock(i as u32), b); }
+        for (i, b) in body.basic_blocks.iter().enumerate() { found.block(&body.arena, BasicBlock(i as u32), b); }
         let Uses { at: uses, count, .. } = found;
         let once = loans.iter().filter(|(l, places)| places.len() == 1 && count.get(l) == Some(&1)).map(|(&l, _)| l).collect();
         Self { roots: candidates, loans, once, uses }
@@ -68,7 +68,7 @@ struct Uses<'a> {
 }
 
 impl Uses<'_> {
-    fn block(&mut self, projs: &ProjTable, i: BasicBlock, b: &BasicBlockData) { self.visit_basic_block_data(projs, i, b); }
+    fn block(&mut self, arena: &MirArena, i: BasicBlock, b: &BasicBlockData) { self.visit_basic_block_data(arena, i, b); }
 }
 
 impl Visitor for Uses<'_> {

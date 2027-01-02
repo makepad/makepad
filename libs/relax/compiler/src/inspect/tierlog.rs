@@ -1,12 +1,10 @@
 //! The tier-up decision log: what the JIT decided about each slot's way to O3, so `why-tier <fn>`
-//! can say why a hot fn is not at O3 (its decayed cost stays under the threshold, a dropped build with
-//! no retier budget left, a queue entry counted again, a refused build, ...).
+//! can say why a fn is not at O3 (a dropped build with no retier budget left, a refused build, ...).
 //!
-//! Decision points (jit.rs: count stubs, the O3 queue, counted builds, O3 builds) record an event:
-//! program threads (rt_hot, rt_loop_hot: rule I-CALL, atomics only) push into a lock-free ring;
-//! the O3 workers and `why-tier` fold the ring into per-slot histories (counts per kind, the
-//! cost checks per code version, the last events). Only slots with a decision beyond being armed get
-//! a history; a count stub being armed (every O1 install) only updates an existing one.
+//! Decision points (jit.rs: the O3 queue, O3 builds) record an event into a lock-free ring; the O3
+//! workers and `why-tier` fold the ring into per-slot histories (counts per kind, the last events).
+//! Only slots with a decision beyond being armed get a history; a tier record being armed (every
+//! O1 install) only updates an existing one.
 
 use super::flightrec::Slots;
 use relax_session::sync::Mutex;
@@ -14,58 +12,32 @@ use std::collections::HashMap;
 
 /// Event kinds (`Ev::ev`).
 pub mod ev {
-    /// a count stub went into the slot: `why` = ARM_* , `b` = the code it counts
+    /// the slot's tier record started for new code: `why` = ARM_* , `b` = the code
     pub const ARM: u8 = 1;
-    /// a cost check stayed under the threshold (the budget ran out, the decayed cost is short of
-    /// it): `a` = the decayed cost, `b` = the code counted
-    pub const CHECK: u8 = 2;
-    /// queued for O3: `why` = the queue reason (Q_*), `a` = rate (calls/s), `b` = the code
-    pub const QUEUE: u8 = 3;
-    /// an O3 queue entry left at its pick, its code under the threshold's rate (o3_pick_cold): `why` =
-    /// the queue reason, `a` = ns it waited, `b` = its cost then
-    pub const LEFT: u8 = 4;
-    /// ... but other code was installed meanwhile: it stays queued (built)
-    pub const KEPT: u8 = 5;
+    /// queued for O3: `why` = the queue reason (Q_*)
+    pub const QUEUE: u8 = 2;
     /// a worker took it from the queue: `why` = queue reason, `a` = ns it waited
-    pub const POP: u8 = 6;
-    /// its counted (PGO) build was installed: `why` = 1 lukewarm
-    pub const COUNTED: u8 = 7;
-    /// its counted window ended: `why` = WIN_*, `a` = entries per second
-    pub const WINDOW_END: u8 = 8;
-    /// a lukewarm counted slot showed too little work: parked in counted code
-    pub const PARKED: u8 = 9;
+    pub const POP: u8 = 3;
     /// O3 code installed: `a` = build ns (cpu)
-    pub const O3_INSTALLED: u8 = 10;
+    pub const O3_INSTALLED: u8 = 4;
     /// an O3 build was dropped: `why` = DROP_*
-    pub const O3_DROPPED: u8 = 11;
+    pub const O3_DROPPED: u8 = 5;
     /// an O3 build was not even started: `why` = REFUSE_*
-    pub const O3_REFUSED: u8 = 12;
+    pub const O3_REFUSED: u8 = 6;
     /// queued to be built again (retier): `a` = retiers used
-    pub const RETIER: u8 = 13;
+    pub const RETIER: u8 = 7;
     /// a retier was refused: the budget (RETIERS) is used up
-    pub const RETIER_SPENT: u8 = 14;
-    /// its O2 build was queued: `why` = 0 slow baseline, 1 hot (with its O3 build)
-    pub const O2_QUEUED: u8 = 15;
+    pub const RETIER_SPENT: u8 = 8;
     /// an O3 build panicked (dropped for it)
-    pub const O3_PANIC: u8 = 16;
-    pub const N: usize = 17;
-    pub const NAMES: [&str; N] = [
-        "?", "armed", "cost check", "queued", "counted again", "kept queued", "taken", "counted build", "counted window ended", "parked",
-        "O3 installed", "O3 dropped", "O3 refused", "retier", "retier refused", "O2 queued", "O3 panicked",
-    ];
+    pub const O3_PANIC: u8 = 9;
+    pub const N: usize = 10;
+    pub const NAMES: [&str; N] = ["?", "armed", "queued", "taken", "O3 installed", "O3 dropped", "O3 refused", "retier", "retier refused", "O3 panicked"];
 }
 
 pub const ARM_NEW: u8 = 0;
 pub const ARM_REARM: u8 = 1;
-pub const ARM_LEFT: u8 = 2;
-pub const ARM_SANDBOX: u8 = 3;
-pub const ARM_IMAGE: u8 = 4;
-pub const ARM_WHY: [&str; 5] = ["new code", "new code under the open window", "counted again (cold at its O3 pick)", "sandbox twin", "startup image"];
-
-pub const WIN_DONE: u8 = 0;
-pub const WIN_IDLE: u8 = 1;
-pub const WIN_WORK: u8 = 2;
-pub const WIN_WHY: [&str; 3] = ["entries/blocks/time reached", "went idle (built with what it has)", "lukewarm code showed work"];
+pub const ARM_IMAGE: u8 = 2;
+pub const ARM_WHY: [&str; 3] = ["new code", "new code in place of the old", "startup image"];
 
 pub const DROP_PANIC: u8 = 0;
 pub const DROP_CODEGEN: u8 = 1;
@@ -73,19 +45,16 @@ pub const DROP_PATCH: u8 = 2;
 pub const DROP_SLOT_CHANGED: u8 = 3;
 pub const DROP_LINK: u8 = 4;
 pub const DROP_LEAN: u8 = 5;
-pub const DROP_WHY: [&str; 6] = ["build panicked", "codegen error", "a patch changed meanwhile", "the slot changed meanwhile (other code installed, e.g. its O2 build)", "link check failed", "the code window is lean (only slots without code get code)"];
+pub const DROP_WHY: [&str; 6] = ["build panicked", "codegen error", "a patch changed meanwhile", "the slot changed meanwhile (other code installed)", "link check failed", "the code window is lean (only slots without code get code)"];
 
 pub const REFUSE_VERDICT: u8 = 0;
 pub const REFUSE_TAKE: u8 = 1;
-pub const REFUSE_PROFILE_GONE: u8 = 2;
 /// its take gave way again with nothing changed since its last one (jit::count_again_after_bail)
-pub const REFUSE_UNCHANGED: u8 = 3;
-/// its code is O3 already and only a profile improves it: PGO is off, or it is not hot enough for
-/// a counted window at O3 (jit::PGO_O3_RISE)
-pub const REFUSE_O3_KEPT: u8 = 4;
-pub const REFUSE_WHY: [&str; 5] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its counted profile is gone (patched or rebuilt)", "its take gave way again with nothing changed since the last one: it waits for a build on the owner or an edit", "its code is O3 already: PGO is off (RELAX_PGO=1 opts in), or it is not hot enough to be counted at O3"];
+pub const REFUSE_UNCHANGED: u8 = 2;
+pub const REFUSE_WHY: [&str; 3] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its take gave way again with nothing changed since the last one: it waits for a build on the owner or an edit"];
 
-pub const Q_WHY: [&str; 5] = ["calls", "loop", "retier", "marked", "profiled"];
+/// Queue reasons (jit Q_*)
+pub const Q_WHY: [&str; 2] = ["retier", "marked"];
 
 /// One decision.
 #[derive(Clone, Copy, Default)]
@@ -111,7 +80,7 @@ pub fn init() {
     }
 }
 
-/// Records a decision (any thread; atomics only: program threads call it from rt_hot).
+/// Records a decision (any thread; atomics only).
 #[inline]
 pub fn note(slot: u32, ev: u8, why: u8, a: u64, b: u64) {
     if let Some(r) = RING.get() {
@@ -137,7 +106,7 @@ fn describe_take_bail(e: &Ev) -> String {
     format!("its snapshot bailed on {what}{needs} after {rounds} rounds (the last front made nothing for: {front})")
 }
 
-/// A count stub went in (unit lock held, never a program thread's hot path): only a slot that
+/// A tier record was armed (unit lock held, never a program thread's hot path): only a slot that
 /// already has a history records it (every O1 install arms its slot: through the ring that flooded
 /// it at startup).
 pub fn note_arm(slot: u32, why: u8, code: u64) {
@@ -161,8 +130,6 @@ pub struct Hist {
     /// first and last time (ms of the run) per kind
     pub first_ms: [u32; ev::N],
     pub last_ms: [u32; ev::N],
-    /// cost checks per code version: (code, queued, checks under the threshold)
-    pub windows: Vec<(u64, u32, u32)>,
     /// the last events, oldest first
     pub recent: Vec<Ev>,
 }
@@ -211,23 +178,6 @@ fn fold(h: &mut Hist, e: Ev) {
     }
     h.n[k] = h.n[k].saturating_add(1);
     h.last_ms[k] = ms;
-    if e.ev == ev::CHECK || (e.ev == ev::QUEUE && e.why == 0) {
-        let w = match h.windows.iter_mut().position(|w| w.0 == e.b) {
-            Some(i) => &mut h.windows[i],
-            None => {
-                if h.windows.len() >= 4 {
-                    h.windows.remove(0);
-                }
-                h.windows.push((e.b, 0, 0));
-                h.windows.last_mut().unwrap()
-            }
-        };
-        if e.ev == ev::CHECK {
-            w.2 += 1;
-        } else {
-            w.1 += 1;
-        }
-    }
     if h.recent.len() >= RECENT {
         h.recent.remove(0);
     }
@@ -257,18 +207,13 @@ pub fn queued_after(after_ms: u32) -> Vec<(u32, Hist)> {
     v
 }
 
-/// What became of a queued slot, in a word: its O3 code installed, parked in counted code, counting
-/// (its counted window open), its build dropped or refused, taken by a worker, or still queued.
+/// What became of a queued slot, in a word: its O3 code installed, its build dropped or refused, taken by a worker, or still queued.
 pub fn outcome(h: &Hist) -> &'static str {
     let n = |e: u8| h.n[e as usize] > 0;
     if n(ev::O3_INSTALLED) {
         "O3"
-    } else if n(ev::PARKED) {
-        "parked"
     } else if n(ev::O3_DROPPED) || n(ev::O3_REFUSED) || n(ev::O3_PANIC) {
         "dropped"
-    } else if n(ev::COUNTED) {
-        "counting"
     } else if n(ev::POP) {
         "taken"
     } else {
@@ -276,17 +221,11 @@ pub fn outcome(h: &Hist) -> &'static str {
     }
 }
 
-/// The code a slot was first queued on (its count stub's code), when its history still has it.
-pub fn queued_on(h: &Hist) -> Option<u64> {
-    h.recent.iter().find(|e| e.ev == ev::QUEUE && e.b != 0).map(|e| e.b).or_else(|| h.windows.iter().find(|w| w.1 > 0).map(|w| w.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Armed alone makes no history; a cost check does, and arming then counts; checks are kept
-    /// per code version.
+    /// Armed alone makes no history; being queued does, and arming then counts.
     #[test]
     fn histories_start_at_a_decision() {
         init();
@@ -297,16 +236,14 @@ mod tests {
         note_arm(slot, ARM_NEW, 0x1000);
         drain();
         assert!(history(slot).0.is_none());
-        note(slot, ev::CHECK, 0, 15_000, 0x1000);
-        note(slot, ev::CHECK, 0, 27_000, 0x1000);
+        note(slot, ev::QUEUE, 0, 0, 0);
         drain();
         note_arm(slot, ARM_REARM, 0x2000);
-        note(slot, ev::QUEUE, 0, 9000, 0x2000);
+        note(slot, ev::POP, 0, 9000, 0);
         let h = history(slot).0.unwrap();
-        assert_eq!(h.n[ev::CHECK as usize], 2);
+        assert_eq!(h.n[ev::QUEUE as usize], 1);
         assert_eq!(h.n[ev::ARM as usize], 1);
-        assert_eq!(h.windows, vec![(0x1000, 0, 2), (0x2000, 1, 0)]);
-        assert_eq!(h.recent.len(), 4);
+        assert_eq!(h.recent.len(), 3);
     }
 }
 
@@ -314,17 +251,9 @@ mod tests {
 pub fn describe(e: &Ev, code: &dyn Fn(u64) -> String) -> String {
     let ms = |ns: u64| format!("{:.1} ms", ns as f64 / 1e6);
     match e.ev {
-        ev::ARM => format!("count stub armed on {} ({})", code(e.b), ARM_WHY.get(e.why as usize).unwrap_or(&"?")),
-        ev::CHECK => format!("cost check on {}: decayed cost {} under the threshold", code(e.b), e.a),
-        ev::QUEUE => format!("queued for O3 by {}{}{}", Q_WHY.get(e.why as usize).unwrap_or(&"?"), if e.a > 0 { format!(" at {} cost/s", e.a) } else { String::new() }, if e.b != 0 { format!(" on {}", code(e.b)) } else { String::new() }),
-        // (a profiled entry's pick reads its counts: jit.rs profiled_pick_cold)
-        ev::LEFT if e.why == 4 => format!("left the O3 queue at its pick (profiled) after {}: {} instructions a second of its own work since it was queued, under {}", ms(e.a), e.b, crate::jit::PGO_MIN_WORK),
-        ev::LEFT => format!("left the O3 queue at its pick ({}) after {}: cost {} under the threshold", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a), e.b),
-        ev::KEPT => "O3 queue entry stays queued (other code was installed meanwhile)".into(),
+        ev::ARM => format!("armed on {} ({})", code(e.b), ARM_WHY.get(e.why as usize).unwrap_or(&"?")),
+        ev::QUEUE => format!("queued for O3 by {}", Q_WHY.get(e.why as usize).unwrap_or(&"?")),
         ev::POP => format!("taken by an O3 worker ({}) after {} in the queue", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a)),
-        ev::COUNTED => format!("counted (PGO) build installed{}", match e.why { 1 => " (lukewarm: O3 once its counts show work)", 2 => " at O3 (its code was O3 already)", _ => "" }),
-        ev::WINDOW_END => format!("counted window ended: {} ({} entries/s)", WIN_WHY.get(e.why as usize).unwrap_or(&"?"), e.a),
-        ev::PARKED => "parked in counted code: too little work for O3".into(),
         ev::O3_INSTALLED => format!("O3 code installed ({} build)", ms(e.a)),
         ev::O3_DROPPED => {
             // (the slot changed: the kind of the code that went in, + 1)
@@ -335,7 +264,6 @@ pub fn describe(e: &Ev, code: &dyn Fn(u64) -> String) -> String {
         ev::O3_REFUSED => format!("O3 build not started: {}", REFUSE_WHY.get(e.why as usize).unwrap_or(&"?")),
         ev::RETIER => format!("queued to be built again (retier {} of 4)", e.a),
         ev::RETIER_SPENT => "retier refused: its 4 retiers are used up".into(),
-        ev::O2_QUEUED => format!("O2 build queued ({})", if e.why == 0 { "baseline code ran slowly but long" } else { "with its O3 build" }),
         ev::O3_PANIC => "O3 build panicked: O3 dropped for it".into(),
         _ => "?".into(),
     }

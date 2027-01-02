@@ -67,6 +67,7 @@ impl<'a, P: Pattern<'a>> SplitInternal<'a, P> {
         None
     }
 
+    #[relax(hot)]
     fn next(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
@@ -82,6 +83,7 @@ impl<'a, P: Pattern<'a>> SplitInternal<'a, P> {
         }
     }
 
+    #[relax(hot)]
     fn next_inclusive(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
@@ -109,6 +111,7 @@ impl<'a, P: Pattern<'a>> SplitInternal<'a, P>
 where
     P::Searcher: ReverseSearcher<'a>,
 {
+    #[relax(hot)]
     fn next_back(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
@@ -138,6 +141,7 @@ where
         }
     }
 
+    #[relax(hot)]
     fn next_back_inclusive(&mut self) -> Option<&'a str> {
         if self.finished {
             return None;
@@ -178,6 +182,7 @@ pub struct SplitInclusive<'a, P: Pattern<'a>>(pub(crate) SplitInternal<'a, P>);
 
 impl<'a, P: Pattern<'a>> Iterator for Split<'a, P> {
     type Item = &'a str;
+    #[inline(always)]
     fn next(&mut self) -> Option<&'a str> {
         self.0.next()
     }
@@ -294,6 +299,7 @@ where
 
 impl<'a, P: Pattern<'a>> Iterator for SplitInclusive<'a, P> {
     type Item = &'a str;
+    #[inline(always)]
     fn next(&mut self) -> Option<&'a str> {
         self.0.next_inclusive()
     }
@@ -576,6 +582,7 @@ impl<'a> DoubleEndedIterator for LinesAny<'a> {
 #[allow(deprecated)]
 impl<'a> FusedIterator for LinesAny<'a> {}
 
+#[inline]
 fn strip_line_end(line: &str) -> &str {
     let b = line.as_bytes();
     let n = b.len();
@@ -591,6 +598,7 @@ fn strip_line_end(line: &str) -> &str {
 
 impl<'a> Iterator for Lines<'a> {
     type Item = &'a str;
+    #[relax(hot)]
     fn next(&mut self) -> Option<&'a str> {
         match self.0.next() {
             Some(l) => Some(strip_line_end(l)),
@@ -606,6 +614,7 @@ impl<'a> Iterator for Lines<'a> {
     }
 }
 impl<'a> DoubleEndedIterator for Lines<'a> {
+    #[relax(hot)]
     fn next_back(&mut self) -> Option<&'a str> {
         match self.0.next_back() {
             Some(l) => Some(strip_line_end(l)),
@@ -628,6 +637,7 @@ pub struct SplitWhitespace<'a> {
 
 impl<'a> Iterator for SplitWhitespace<'a> {
     type Item = &'a str;
+    #[relax(hot)]
     fn next(&mut self) -> Option<&'a str> {
         loop {
             match self.inner.next() {
@@ -645,6 +655,7 @@ impl<'a> Iterator for SplitWhitespace<'a> {
     }
 }
 impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
+    #[relax(hot)]
     fn next_back(&mut self) -> Option<&'a str> {
         loop {
             match self.inner.next_back() {
@@ -679,6 +690,7 @@ fn is_ascii_ws(b: u8) -> bool {
 
 impl<'a> Iterator for SplitAsciiWhitespace<'a> {
     type Item = &'a str;
+    #[relax(hot)]
     fn next(&mut self) -> Option<&'a str> {
         let b = self.s.as_bytes();
         while self.front < self.back && is_ascii_ws(b[self.front]) {
@@ -698,6 +710,7 @@ impl<'a> Iterator for SplitAsciiWhitespace<'a> {
     }
 }
 impl<'a> DoubleEndedIterator for SplitAsciiWhitespace<'a> {
+    #[relax(hot)]
     fn next_back(&mut self) -> Option<&'a str> {
         let b = self.s.as_bytes();
         while self.back > self.front && is_ascii_ws(b[self.back - 1]) {

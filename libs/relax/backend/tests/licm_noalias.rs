@@ -25,8 +25,7 @@ enum Body {
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 /// `fn(p: &mut S (16 bytes, noalias), q: *mut u64, n: u64) -> u64`:
@@ -35,10 +34,10 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 fn build(body: Body, capture: bool) -> (Func, VReg) {
     let mut f = Func::new("licm_noalias".into(), 0);
     let (p, q, n) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![p, q, n];
-    f.rets = vec![Cls::I];
-    f.noalias = vec![p];
-    f.deref = vec![(p, 16)];
+    f.set_params([p, q, n]);
+    f.set_rets([Cls::I]);
+    f.mark(p, NOALIAS);
+    f.set_deref(p, 16);
     let b: Vec<u32> = (0..4).map(|_| f.block()).collect();
     let (i, acc, c, x, one) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, b[0], Inst::Iconst(i, 0));
@@ -55,8 +54,14 @@ fn build(body: Body, capture: bool) -> (Func, VReg) {
             push(&mut f, b[2], Inst::IBinI(IOp::Add, U64, d, p, 8));
             push(&mut f, b[2], Inst::Store(Mem::Int(8, false), d, 0, i));
         }
-        Body::CallWithParam => push(&mut f, b[2], Inst::Call(Callee::Fn(0), vec![p, q], vec![])),
-        Body::CallWithoutParam => push(&mut f, b[2], Inst::Call(Callee::Fn(0), vec![q], vec![])),
+        Body::CallWithParam => {
+            let call = f.ops.call(Callee::Fn(0), [p, q], []);
+            push(&mut f, b[2], call);
+        }
+        Body::CallWithoutParam => {
+            let call = f.ops.call(Callee::Fn(0), [q], []);
+            push(&mut f, b[2], call);
+        }
         Body::UnknownStore => {
             // `r` has two defs (q, then q + 8): no single root
             let r = f.vreg(Cls::I);
@@ -73,7 +78,7 @@ fn build(body: Body, capture: bool) -> (Func, VReg) {
     push(&mut f, b[2], Inst::Iconst(one, 1));
     push(&mut f, b[2], Inst::IBin(IOp::Add, U64, i, i, one));
     f.blocks[b[2] as usize].term = Term::Jump(b[1]);
-    f.blocks[b[3] as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b[3] as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
     (f, x)
 }
@@ -81,7 +86,7 @@ fn build(body: Body, capture: bool) -> (Func, VReg) {
 /// The block holding the instruction that defines `x`.
 fn load_block(f: &Func, x: VReg) -> usize {
     for (bi, b) in f.blocks.iter().enumerate() {
-        for i in &b.insts {
+        for i in b.insts {
             if let Inst::Load(_, d, ..) = i {
                 if *d == x {
                     return bi;
@@ -93,7 +98,7 @@ fn load_block(f: &Func, x: VReg) -> usize {
 }
 
 fn run(f: &mut Func, options: &relax_session::Options) -> usize {
-    let x = f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| if let Inst::Load(_, d, ..) = i { Some(*d) } else { None }).unwrap();
+    let x = f.blocks.iter().flat_map(|b| b.insts).find_map(|i| if let Inst::Load(_, d, ..) = i { Some(*d) } else { None }).unwrap();
     passes::licm(options, f);
     f.verify().unwrap();
     load_block(f, x)
@@ -140,11 +145,11 @@ fn load_stays_when_the_param_is_captured() {
 #[test]
 fn load_stays_without_dereferenceable() {
     let (mut f, _) = build(Body::OtherStore, false);
-    f.deref.clear();
+    f.clear_derefs();
     assert_eq!(run(&mut f, &relax_session::Options::default()), 2);
     // and beyond the dereferenceable size
     let (mut f, _) = build(Body::OtherStore, false);
-    f.deref = vec![(f.params[0], 12)];
+    f.set_deref(f.params[0].vreg, 12);
     assert_eq!(run(&mut f, &relax_session::Options::default()), 2);
 }
 
@@ -152,7 +157,7 @@ fn load_stays_without_dereferenceable() {
 fn withheld_noalias_hoists_nothing() {
     // code that runs before its borrow-check verdict: noalias is withheld
     let (mut f, _) = build(Body::OtherStore, false);
-    f.withheld_noalias = std::mem::take(&mut f.noalias);
+    f.swap_withheld();
     assert_eq!(run(&mut f, &relax_session::Options::default()), 2);
 }
 
@@ -169,15 +174,15 @@ fn no_noalias_option_hoists_nothing() {
 #[test]
 fn load_stays_when_a_call_before_the_loop_is_handed_the_param() {
     let (mut f, _) = build(Body::OtherStore, false);
-    let at = f.blocks[0].insts.len();
+    let at = f.blocks.insts(0).len();
     let p = p_of(&f);
-    f.blocks[0].insts.insert(at, Inst::Call(Callee::Fn(0), vec![p], vec![]));
-    f.blocks[0].pos.insert(at, 0);
+    let call = f.ops.call(Callee::Fn(0), [p], []);
+    f.blocks.at_mut(0).insert(at, call, 0);
     assert_eq!(run(&mut f, &relax_session::Options::default()), 2);
 }
 
 fn p_of(f: &Func) -> VReg {
-    f.params[0]
+    f.params[0].vreg
 }
 
 /// The same call when the callee provably keeps no pointer it is handed there (O3's
@@ -188,11 +193,11 @@ fn p_of(f: &Func) -> VReg {
 fn load_is_hoisted_past_a_call_before_the_loop_that_keeps_nothing() {
     for (kept_by_callee, hoisted) in [(false, true), (true, false)] {
         let (mut f, _) = build(Body::OtherStore, false);
-        let at = f.blocks[0].insts.len();
+        let at = f.blocks.insts(0).len();
         let p = p_of(&f);
-        f.blocks[0].insts.insert(at, Inst::Call(Callee::Fn(7), vec![p], vec![]));
-        f.blocks[0].pos.insert(at, 0);
-        passes::set_sroa_nocapture(Some(Box::new(move |c: &Callee, k: usize| matches!(c, Callee::Fn(7)) && k == 0 && !kept_by_callee)));
+        let call1 = f.ops.call(Callee::Fn(7), [p], []);
+        f.blocks.at_mut(0).insert(at, call1, 0);
+        passes::set_sroa_nocapture(Some(Box::new(move |c: Callee, k: usize| matches!(c, Callee::Fn(7)) && k == 0 && !kept_by_callee)));
         let b = run(&mut f, &relax_session::Options::default());
         passes::set_sroa_nocapture(None);
         assert_eq!(b == 0, hoisted, "kept_by_callee {kept_by_callee}: load in b{b}");
@@ -206,11 +211,11 @@ fn load_is_hoisted_past_a_call_before_the_loop_that_keeps_nothing() {
 fn load_is_hoisted_past_a_call_before_the_loop_the_builds_facts_clear() {
     for (returned, hoisted) in [(false, true), (true, false)] {
         let (mut f, _) = build(Body::OtherStore, false);
-        let at = f.blocks[0].insts.len();
+        let at = f.blocks.insts(0).len();
         let p = p_of(&f);
-        f.blocks[0].insts.insert(at, Inst::Call(Callee::Fn(7), vec![p], vec![]));
-        f.blocks[0].pos.insert(at, 0);
-        f.nocapture = vec![(Callee::Fn(7), 0, returned, None)];
+        let call = f.ops.call(Callee::Fn(7), [p], []);
+        f.blocks.at_mut(0).insert(at, call, 0);
+        f.aux_mut().nocapture = vec![(Callee::Fn(7), 0, returned, None)];
         let b = run(&mut f, &relax_session::Options::default());
         assert_eq!(b == 0, hoisted, "returned {returned}: load in b{b}");
     }

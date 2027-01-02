@@ -41,11 +41,20 @@ impl CfgSet {
     /// another target called that target's OS (Windows' FlsAlloc on Linux): every JIT derive
     /// failed, and `makepad host-gen` wrote a short Windows table.
     pub fn machine(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
+        CfgSet::machine_on(sess, features, cfg!(makepad_os))
+    }
+
+    /// `machine`, where `makepad_os` says whether that machine runs MakepadOS. It is the machine's
+    /// own cfg, as its architecture is: the session's cfgs are its target's.
+    fn machine_on(sess: &std::sync::Arc<crate::Session>, features: &[String], makepad_os: bool) -> CfgSet {
         let mut cs = CfgSet::machine_base(sess, features);
         // cargo without `--target` (what a Host check target stands for) applies RUSTFLAGS
         // `--cfg` to everything it builds, proc macros and build scripts included
         if sess.options.check_target == crate::options::CheckTarget::Host {
             cs.set.extend(sess.options.cfgs.iter().cloned());
+        }
+        if makepad_os && !cs.has("makepad_os") {
+            cs.set.push("makepad_os".to_string());
         }
         cs
     }
@@ -637,11 +646,27 @@ mod tests {
         session.options.cfgs.push("makepad_os".to_string());
         let sess = std::sync::Arc::new(session);
         let app = CfgSet::host(&sess, &[]);
-        let macros = CfgSet::machine(&sess, &[]);
+        let macros = CfgSet::machine_on(&sess, &[], false);
         assert_eq!(app.triple(), target.triple());
         assert_eq!(macros.triple(), CheckTarget::Host.triple());
         assert!(app.has("makepad_os") && app.has("target_arch=aarch64") && app.has("target_os=linux"));
         assert!(!macros.has("makepad_os"));
+    }
+
+    /// On MakepadOS a proc macro's world has the system's cfg for every target of the session, once.
+    #[test]
+    fn proc_macros_built_on_makepad_os_keep_its_cfg() {
+        use crate::options::CheckTarget;
+        for target in [CheckTarget::Host, CheckTarget::LinuxX64, CheckTarget::LinuxArm64] {
+            for cfgs in [vec![], vec!["makepad_os".to_string()]] {
+                let mut session = crate::Session::default();
+                session.options.check_target = target;
+                session.options.cfgs = cfgs;
+                let macros = CfgSet::machine_on(&std::sync::Arc::new(session), &[], true);
+                assert_eq!(macros.set.iter().filter(|c| *c == "makepad_os").count(), 1);
+                assert_eq!(macros.triple(), CheckTarget::Host.triple());
+            }
+        }
     }
 
     #[test]

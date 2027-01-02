@@ -925,7 +925,7 @@ pub fn values(out: &mut [usize; 2]) {
 #[test]
 fn a_constants_code_counts_its_steps_and_the_programs_does_not() {
     isolated_test!(a_constants_code_counts_its_steps_and_the_programs_does_not);
-    use relax_backend::rir::{Callee, Inst};
+    use relax_backend::rir::Callee;
     let mut session = crate::Session::default();
     session.options.ctfe = crate::options::Ctfe::Off;
     let (mut u, krate) = unit_in(session, CTFE_TWINS, "ctfe_twins", RELEASE);
@@ -933,7 +933,7 @@ fn a_constants_code_counts_its_steps_and_the_programs_does_not() {
     u.keep_compile_state = true;
     assert_eq!(run::<2>(&mut u, krate), [5, 7], "the constant's value and the run-time call's");
     let tick = u.syms.intern(crate::syms::SymKind::Rt("const_fuel"), crate::lower::const_fuel_addr());
-    let ticks = |f: &relax_backend::rir::Func| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(Callee::Host(s), ..) if *s == tick)).count();
+    let ticks = |f: &relax_backend::rir::Func| f.blocks.iter().flat_map(|b| b.insts).filter(|i| matches!(f.ops.as_call(i), Some(relax_backend::rir::CallRef { callee: Callee::Host(s), .. }) if s == tick)).count();
     let (mut twins, mut built) = (Vec::new(), 0);
     for s in u.fns.iter() {
         let Some(rir) = &s.meta().rir else { continue };
@@ -1145,4 +1145,67 @@ fn an_asm_functions_own_unwind_info_walks_its_frame_and_calls_its_handler() {
     assert_eq!(walked, 4, "a walk from below the asm frame goes on through its caller as the caller's own walk does");
     assert_eq!(handled, 1, "an exception raised below the asm frame reaches its handler, which resumes it");
     assert_eq!(done, 7, "the program goes on after the asm function returns");
+}
+
+/// The destructors of `std` that run code of their user's: 9 is the panic, 1 the frame's guard.
+const STD_DROPS: &str = r#"
+use std::alloc::{AllocError, Allocator, Global, Layout};
+use std::cell::Cell;
+use std::io::{self, BufWriter, LineWriter, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::task::{RawWaker, RawWakerVTable, Waker};
+thread_local! { static LOG: Cell<usize> = Cell::new(0); }
+fn note(d: usize) { LOG.with(|l| l.set(l.get() * 10 + d)); }
+struct Log(usize);
+impl Drop for Log { fn drop(&mut self) { note(self.0); } }
+struct Sink;
+impl Write for Sink {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> { note(9); panic!("write"); }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+struct Last(bool);
+impl Iterator for Last { type Item = u8; fn next(&mut self) -> Option<u8> { note(9); panic!("next"); } }
+#[derive(PartialEq, Eq)]
+struct Key(u32);
+impl PartialOrd for Key { fn partial_cmp(&self, o: &Key) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }
+impl Ord for Key { fn cmp(&self, o: &Key) -> std::cmp::Ordering { if self.0 == 0 || o.0 == 0 { note(9); panic!("cmp"); } self.0.cmp(&o.0) } }
+static VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| { note(9); panic!("waker"); });
+#[derive(Debug)]
+struct Failure;
+impl std::fmt::Display for Failure { fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) } }
+impl std::error::Error for Failure {}
+impl Drop for Failure { fn drop(&mut self) { note(9); panic!("error"); } }
+struct Heap;
+// SAFETY: its blocks are Global's; `deallocate` leaks them.
+unsafe impl Allocator for Heap {
+    fn allocate(&self, l: Layout) -> Result<std::ptr::NonNull<[u8]>, AllocError> { Global.allocate(l) }
+    unsafe fn deallocate(&self, _: std::ptr::NonNull<u8>, _: Layout) { note(9); panic!("deallocate"); }
+}
+fn caught(f: impl FnOnce()) -> usize {
+    let r = catch_unwind(AssertUnwindSafe(f));
+    LOG.with(|l| l.replace(0)) * 10 + r.is_err() as usize
+}
+pub fn values(out: &mut [usize; 9]) {
+    out[0] = caught(|| { let _g = Log(1); let mut w = BufWriter::new(Sink); let _ = w.write(b"a"); });
+    out[1] = caught(|| { let _g = Log(1); let mut w = LineWriter::new(Sink); let _ = w.write(b"a"); });
+    out[2] = caught(|| { let _g = Log(1); let mut v = vec![1u8, 2]; v.splice(0..1, Last(true)); });
+    out[3] = caught(|| {
+        let _g = Log(1);
+        let mut h: std::collections::BinaryHeap<Key> = [3, 2, 1].into_iter().map(Key).collect();
+        h.peek_mut().unwrap().0 = 0;
+    });
+    out[4] = caught(|| { let _g = Log(1); let _w = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }; });
+    out[5] = caught(|| { let _g = Log(1); let _e = io::Error::new(io::ErrorKind::Other, Failure); });
+    out[6] = caught(|| { let _g = Log(1); let mut w = BufWriter::new(Vec::new()); let _ = w.write(b"a"); });
+    out[7] = caught(|| { let _g = Log(1); let _v: Vec<u8, Heap> = Vec::with_capacity_in(4, Heap); });
+    out[8] = caught(|| { let _g = Log(1); let _b = Box::new_in(1u8, Heap); });
+}
+"#;
+
+#[test]
+fn a_std_destructor_that_calls_user_code_unwinds_through_its_frame() {
+    isolated_test!(a_std_destructor_that_calls_user_code_unwinds_through_its_frame);
+    let (first, o3, _) = values_at_o3::<9>(STD_DROPS, "std_drops", RELEASE);
+    assert_eq!(first, [911, 911, 911, 911, 911, 911, 10, 911, 911]);
+    assert_eq!(o3, first);
 }

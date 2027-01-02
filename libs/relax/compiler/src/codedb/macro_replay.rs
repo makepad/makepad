@@ -358,11 +358,21 @@ pub(super) fn output(pf: &ParsedFile) -> Result<Option<Digest32>, Error> {
     }
     let first = if pf.token_input { 0 } else { pf.toks.partition_point(|t| t.lo < pf.src_len) };
     hash.update(&((pf.toks.len() - first) as u64).to_le_bytes());
+    // Feed whole SHA blocks without allocating the transcribed token stream.
+    let mut batch = [0u8; 64 * 9];
+    let mut used = 0;
     for token in pf.toks.iter_from(first) {
-        hash.update(&[token.kind as u8]);
-        hash.update(&token.lo.to_le_bytes());
-        hash.update(&token.hi.to_le_bytes());
+        let row = &mut batch[used..used + 9];
+        row[0] = token.kind as u8;
+        row[1..5].copy_from_slice(&token.lo.to_le_bytes());
+        row[5..].copy_from_slice(&token.hi.to_le_bytes());
+        used += 9;
+        if used == batch.len() {
+            hash.update(&batch);
+            used = 0;
+        }
     }
+    hash.update(&batch[..used]);
     // Source registry IDs depend on worker arrival order. Number the origins
     // by first use here and bind each new number to its immutable snapshot.
     let mut ids = BTreeMap::new();
@@ -371,7 +381,11 @@ pub(super) fn output(pf: &ParsedFile) -> Result<Option<Digest32>, Error> {
         let source = row.source;
         let next = u32::try_from(ids.len() + 1).map_err(|_| Error::Overflow)?;
         let id = if source.file == 0 { 0 } else { *ids.entry(source.file).or_insert(next) };
-        for value in [row.lo, row.hi, id, source.lo, source.hi] { hash.update(&value.to_le_bytes()); }
+        let mut bytes = [0u8; 20];
+        for (field, value) in bytes.chunks_exact_mut(4).zip([row.lo, row.hi, id, source.lo, source.hi]) {
+            field.copy_from_slice(&value.to_le_bytes());
+        }
+        hash.update(&bytes);
         if id == next {
             let file = pf.sources().ok_or(Error::Stale)?.get(source.file).map_err(|_| Error::Stale)?;
             let anchors = relax_base::dirs::Anchors::current(&crate::std_dir());

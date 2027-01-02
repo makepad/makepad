@@ -19,7 +19,7 @@ use crate::program::{DefKind, Program};
 use crate::tcx::Tcx;
 use crate::typeck::{Body, Res};
 use crate::types::TyKind;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap, HashSet};
 
 const NONE: u32 = u32::MAX;
 
@@ -135,15 +135,15 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, params: &[(PatId, List<Attr
         if lint::is_automatically_derived(prog, owner) { return; }
     }
     let ast = &prog.files[body.file as usize].ast;
-    let mut fmt_named: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut fmt_named: HashMap<u32, Vec<u32>> = HashMap::default();
     for ((e, _), r) in body.fmt_named.iter() {
         if let Res::Local(l) = r { fmt_named.entry(*e).or_default().push(*l); }
     }
-    let mut locals_by_name: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut locals_by_name: HashMap<String, Vec<u32>> = HashMap::default();
     for (i, l) in body.locals.iter().enumerate() {
         locals_by_name.entry(prog.syms.str(l.name).to_string()).or_default().push(i as u32);
     }
-    let mut cx = Cx { prog, tcx, body, ast, fmt_named, locals_by_name, scopes: vec![Vec::new()], reports: Vec::new(), units: Vec::new(), closure_memo: HashMap::new(), pcx: None };
+    let mut cx = Cx { prog, tcx, body, ast, fmt_named, locals_by_name, scopes: vec![Vec::new()], reports: Vec::new(), units: Vec::new(), closure_memo: HashMap::default(), pcx: None };
     {
         let mut u = Unit::new(&mut cx, None);
         for &(p, attrs) in params {
@@ -194,8 +194,8 @@ impl<'c, 'a> Unit<'c, 'a> {
         let id = cx.units.len() as u32;
         cx.units.push((NONE, 0));
         let mut u = Unit { id,
-            cx, vars: Vec::new(), var_of: HashMap::new(), declared: HashSet::new(), nodes: Vec::new(), accesses: Vec::new(),
-            cur: None, entry: 0, exit: 0, loops: Vec::new(), scope_stack: vec![0], cur_scope: 0, closure, decl_scopes: HashMap::new(), pos0: 0,
+            cx, vars: Vec::new(), var_of: HashMap::default(), declared: HashSet::default(), nodes: Vec::new(), accesses: Vec::new(),
+            cur: None, entry: 0, exit: 0, loops: Vec::new(), scope_stack: vec![0], cur_scope: 0, closure, decl_scopes: HashMap::default(), pos0: 0,
         };
         let entry = u.new_node();
         u.entry = entry;
@@ -991,7 +991,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         if let Some(m) = self.cx.closure_memo.get(&e.0) { return m.clone(); }
         let info = match self.cx.body.min_captures.get(&e.0) {
             Some(mc) => {
-                let mut by_ref: HashMap<u32, bool> = HashMap::new();
+                let mut by_ref: HashMap<u32, bool> = HashMap::default();
                 for cap in &mc.captures {
                     let r = matches!(cap.info.kind, crate::upvar::CaptureKind::ByRef(_));
                     let ent = by_ref.entry(cap.place.root).or_insert(true);
@@ -999,7 +999,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
                 ClosureInfo { by_ref, fn_mut: mc.kind == crate::upvar::ClosureKind::FnMut }
             }
-            None => ClosureInfo { by_ref: HashMap::new(), fn_mut: false },
+            None => ClosureInfo { by_ref: HashMap::default(), fn_mut: false },
         };
         let scope = self.cur_scope;
         let pos0 = self.cx.ast.expr(e).lo;

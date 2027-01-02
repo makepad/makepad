@@ -1,11 +1,10 @@
+use crate::mir::transform::fixtures::{assert_to, assign_kind, call_to, drop_to, konst, switch_to, yield_to};
 use super::*;
 
 fn place(i: u32) -> Place { Place::local(Local(i)) }
 fn copy(i: u32) -> Operand { Operand::Copy(place(i)) }
 fn constant() -> Operand {
-    Operand::Constant(Box::new(ConstOperand {
-        span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, TyId(0)),
-    }))
+    konst(Const::Val(ConstValue::ZeroSized, TyId(0)))
 }
 fn stmt(kind: StatementKind) -> Statement { Statement { source_info: SourceInfo::default(), kind } }
 fn block(statements: Vec<StatementKind>, kind: TerminatorKind) -> BasicBlockData {
@@ -26,20 +25,15 @@ fn body(locals: u32, blocks: Vec<BasicBlockData>) -> Body {
         basic_blocks: blocks, local_decls: decls,
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 0,
-        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: crate::mir::place_table::fixture::projs(),
+        spread_arg: None, promoted: Vec::new(), coroutine: None, arena: crate::mir::place_table::fixture::arena(),
     }
 }
 fn goto(target: u32) -> TerminatorKind { TerminatorKind::Goto { target: BasicBlock(target) } }
 fn switch(target: u32, otherwise: u32) -> TerminatorKind {
-    TerminatorKind::SwitchInt {
-        discr: constant(), targets: SwitchTargets { values: vec![0], targets: vec![BasicBlock(target)], otherwise: BasicBlock(otherwise) },
-    }
+    switch_to(constant(), vec![0], vec![BasicBlock(target)], BasicBlock(otherwise))
 }
 fn call(destination: Place, target: Option<u32>, unwind: UnwindAction) -> TerminatorKind {
-    TerminatorKind::Call {
-        func: constant(), args: vec![Operand::Move(place(1))], destination, target: target.map(BasicBlock), unwind,
-        call_source: CallSource::Normal, fn_span: Span::default(), arg_spans: vec![Span::default()],
-    }
+    call_to(constant(), vec![Operand::Move(place(1))], destination, target.map(BasicBlock), unwind, CallSource::Normal, Span::default(), vec![Span::default()])
 }
 fn at(block: u32, statement_index: usize) -> Location { Location { block: BasicBlock(block), statement_index } }
 fn set_row(bits: BitRow<'_>, expected: &[usize]) { assert_eq!(bits.iter().collect::<Vec<_>>(), expected); }
@@ -117,9 +111,9 @@ impl Analysis for OrderedEffects {
     fn apply_early_statement_effect(&self, state: &mut BitSet, _: &Statement, at: Location) { state.insert(at.statement_index * 2); }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, _: &Statement, at: Location) { state.insert(at.statement_index * 2 + 1); }
     fn apply_early_terminator_effect(&self, state: &mut BitSet, _: &Terminator, at: Location) { state.insert(at.statement_index * 2); }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, at: Location) -> TerminatorEdges {
         state.insert(at.statement_index * 2 + 1);
-        TerminatorEdges::for_terminator(term)
+        TerminatorEdges::for_terminator(arena, term)
     }
 }
 
@@ -239,9 +233,7 @@ impl Analysis for ToySwitch {
 #[test]
 fn switch_edge_effects_keep_duplicate_targets_and_otherwise_separate() {
     let b = body(1, vec![
-        block(vec![], TerminatorKind::SwitchInt { discr: constant(), targets: SwitchTargets {
-            values: vec![10, 20, 30], targets: vec![BasicBlock(1), BasicBlock(1), BasicBlock(2)], otherwise: BasicBlock(3),
-        }}),
+        block(vec![], switch_to(constant(), vec![10, 20, 30], vec![BasicBlock(1), BasicBlock(1), BasicBlock(2)], BasicBlock(3))),
         block(vec![], goto(4)), block(vec![], goto(4)), block(vec![], goto(4)), block(vec![], TerminatorKind::Return),
     ]);
     let analysis = ToySwitch(Direction::Forward);
@@ -261,15 +253,15 @@ struct ToyCalls;
 impl Analysis for ToyCalls {
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
     fn initialize_start_block(&self, _: &Body, state: &mut BitSet) { state.insert(1); }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, _: Location) -> TerminatorEdges<'a> {
-        if let TerminatorKind::Call { args, .. } = &term.kind {
-            for arg in args {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, _: Location) -> TerminatorEdges {
+        if let Some(call) = term.kind.as_call(arena) {
+            for arg in &arena[call.args] {
                 if let Operand::Move(place) = arg { state.remove(place.local.0 as usize); }
             }
         }
-        TerminatorEdges::for_terminator(term)
+        TerminatorEdges::for_terminator(arena, term)
     }
-    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces<'_>) {
+    fn apply_call_return_effect(&self, state: &mut BitSet, _: BasicBlock, places: CallReturnPlaces) {
         let place = match places { CallReturnPlaces::Call(p) | CallReturnPlaces::Yield(p) => p };
         state.insert(place.local.0 as usize);
     }
@@ -288,6 +280,7 @@ fn call_return_assignment_does_not_reach_cleanup_or_cursor_end() {
     let mut v = Recorder(Vec::new()); visit_results(&r, &[BasicBlock(0)], &mut v);
     assert_eq!(v.0.last().unwrap(), &('E', 0, vec![]));
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = call(place(2), None, UnwindAction::Cleanup(BasicBlock(2)));
+    b.arena = crate::mir::place_table::fixture::arena();
     let r = iterate_to_fixpoint(&b, &ToyCalls);
     assert!(!r.is_reachable(BasicBlock(1)));
     set_row(r.entry_state(BasicBlock(2)), &[]);
@@ -306,6 +299,7 @@ fn backward_liveness_keeps_call_destination_on_cleanup_only() {
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[0, 1, 2]);
     let mut b = b;
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = call(place(2), Some(1), UnwindAction::Continue);
+    b.arena = crate::mir::place_table::fixture::arena();
     let r_analysis = MaybeLiveLocals::new(&b);
     let r = iterate_to_fixpoint(&b, &r_analysis);
     set_row(r.entry_state(BasicBlock(0)), &[0]);
@@ -315,9 +309,9 @@ fn backward_liveness_keeps_call_destination_on_cleanup_only() {
 #[test]
 fn backward_liveness_propagates_exit_use_around_loop() {
     let b = body(3, vec![
-        block(vec![StatementKind::Assign(place(1), Rvalue::Use(copy(2)))], goto(1)),
+        block(vec![assign_kind(place(1), Rvalue::Use(copy(2)))], goto(1)),
         block(vec![], switch(1, 2)),
-        block(vec![StatementKind::Assign(place(0), Rvalue::Use(copy(1)))], TerminatorKind::Return),
+        block(vec![assign_kind(place(0), Rvalue::Use(copy(1)))], TerminatorKind::Return),
     ]);
     let r_analysis = MaybeLiveLocals::new(&b);
     let r = iterate_to_fixpoint(&b, &r_analysis);
@@ -333,12 +327,12 @@ fn liveness_projected_writes_indices_self_assign_and_nonuses() {
     let indexed = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Index(Local(2))]);
     let indirect = crate::mir::place_table::fixture::place(Local(3), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), TyId(0))]);
     let b = body(6, vec![block(vec![
-        StatementKind::Assign(place(4), Rvalue::Use(copy(4))),
-        StatementKind::Assign(indexed, Rvalue::Use(constant())),
-        StatementKind::Assign(indirect, Rvalue::Use(constant())),
+        assign_kind(place(4), Rvalue::Use(copy(4))),
+        assign_kind(indexed, Rvalue::Use(constant())),
+        assign_kind(indirect, Rvalue::Use(constant())),
         StatementKind::SetDiscriminant { place: place(5), variant_index: VariantIdx(0) },
         StatementKind::StorageDead(Local(2)),
-        StatementKind::AscribeUserType(place(5), UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![UserTypeProjectionElem::Index] }, Variance::Invariant),
+        StatementKind::AscribeUserType(place(5), crate::mir::place_table::fixture::with(|a| a.alloc(UserTypeProjection { base: UserTypeAnnotationIndex(0), projection: vec![UserTypeProjectionElem::Index] })), Variance::Invariant),
     ], TerminatorKind::Unreachable)]);
     let r_analysis = MaybeLiveLocals::new(&b);
     let r = iterate_to_fixpoint(&b, &r_analysis);
@@ -351,13 +345,13 @@ fn borrowed_raw_pointers_fake_borrows_storage_dead_and_drop() {
     let field = crate::mir::place_table::fixture::place(Local(5), &[PlaceElem::Field(FieldIdx(0), TyId(0))]);
     let b = body(6, vec![
         block(vec![
-            StatementKind::Assign(place(2), Rvalue::RawPtr(RawPtrKind::Mut, place(1))),
-            StatementKind::Assign(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Shared, indirect)),
-            StatementKind::Assign(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Fake(FakeBorrowKind::Deep), place(4))),
-            StatementKind::Assign(place(3), Rvalue::RawPtr(RawPtrKind::FakeForPtrMetadata, place(4))),
-            StatementKind::Assign(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, field)),
+            assign_kind(place(2), Rvalue::RawPtr(RawPtrKind::Mut, place(1))),
+            assign_kind(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Shared, indirect)),
+            assign_kind(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Fake(FakeBorrowKind::Deep), place(4))),
+            assign_kind(place(3), Rvalue::RawPtr(RawPtrKind::FakeForPtrMetadata, place(4))),
+            assign_kind(place(3), Rvalue::Ref(Region::ERASED, BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow }, field)),
             StatementKind::StorageDead(Local(1)),
-        ], TerminatorKind::Drop { place: place(3), target: BasicBlock(1), unwind: UnwindAction::Cleanup(BasicBlock(2)), replace: false }),
+        ], drop_to(place(3), BasicBlock(1), UnwindAction::Cleanup(BasicBlock(2)), false)),
         block(vec![], TerminatorKind::Return), block(vec![], TerminatorKind::UnwindResume),
     ]);
     let r_analysis = MaybeBorrowedLocals::new(&b);
@@ -374,12 +368,9 @@ fn borrowed_raw_pointers_fake_borrows_storage_dead_and_drop() {
 fn borrowed_join_and_indirect_drop() {
     let b = body(4, vec![
         block(vec![], switch(1, 2)),
-        block(vec![StatementKind::Assign(place(2), Rvalue::RawPtr(RawPtrKind::Const, place(1)))], goto(3)),
+        block(vec![assign_kind(place(2), Rvalue::RawPtr(RawPtrKind::Const, place(1)))], goto(3)),
         block(vec![], goto(3)),
-        block(vec![], TerminatorKind::Drop {
-            place: crate::mir::place_table::fixture::place(Local(3), &[PlaceElem::Deref]),
-            target: BasicBlock(4), unwind: UnwindAction::Continue, replace: false,
-        }),
+        block(vec![], drop_to(crate::mir::place_table::fixture::place(Local(3), &[PlaceElem::Deref]), BasicBlock(4), UnwindAction::Continue, false)),
         block(vec![], TerminatorKind::Return),
     ]);
     let r_analysis = MaybeBorrowedLocals::new(&b);
@@ -390,24 +381,20 @@ fn borrowed_join_and_indirect_drop() {
 #[test]
 fn yield_resume_assignment_and_projection_are_edge_local() {
     let mut b = body(5, vec![
-        block(vec![], TerminatorKind::Yield { value: copy(3), resume: BasicBlock(1), resume_arg: place(4), drop: Some(BasicBlock(2)) }),
+        block(vec![], yield_to(copy(3), BasicBlock(1), place(4), Some(BasicBlock(2)))),
         block(vec![], TerminatorKind::Unreachable), block(vec![], TerminatorKind::CoroutineDrop),
     ]);
     let r = iterate_to_fixpoint(&b, &ToyCalls);
     entries(&r, &[&[1], &[1, 4], &[1]]);
     let mut c = r.cursor(); c.seek_to_block_end(BasicBlock(0)); set(c.get(), &[1]);
-    b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Yield {
-        value: copy(3), resume: BasicBlock(1),
-        resume_arg: b.projs.place_from_slice(Local(1), &[PlaceElem::Deref, PlaceElem::Index(Local(2))]),
-        drop: Some(BasicBlock(2)),
-    };
+    b.basic_blocks[0].terminator.as_mut().unwrap().kind = yield_to(copy(3), BasicBlock(1), crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Index(Local(2))]), Some(BasicBlock(2)));
+    b.arena = crate::mir::place_table::fixture::arena();
     let r_analysis = MaybeLiveLocals::new(&b);
     let r = iterate_to_fixpoint(&b, &r_analysis);
     entries(&r, &[&[1, 2], &[], &[]]);
     let mut c = r.cursor(); c.seek_to_block_start(BasicBlock(0)); set(c.get(), &[1, 2, 3]);
-    b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Yield {
-        value: copy(3), resume: BasicBlock(1), resume_arg: place(1), drop: Some(BasicBlock(2)),
-    };
+    b.basic_blocks[0].terminator.as_mut().unwrap().kind = yield_to(copy(3), BasicBlock(1), place(1), Some(BasicBlock(2)));
+    b.arena = crate::mir::place_table::fixture::arena();
     b.basic_blocks[1].statements.push(stmt(StatementKind::PlaceMention(place(1))));
     b.basic_blocks[2].statements.push(stmt(StatementKind::PlaceMention(place(1))));
     let r_analysis = MaybeLiveLocals::new(&b);
@@ -419,12 +406,12 @@ fn yield_resume_assignment_and_projection_are_edge_local() {
 #[test]
 fn false_edges_assert_and_drop_cleanup_all_propagate() {
     let b = body(4, vec![
-        block(vec![StatementKind::Assign(place(3), Rvalue::RawPtr(RawPtrKind::Mut, place(1)))],
+        block(vec![assign_kind(place(3), Rvalue::RawPtr(RawPtrKind::Mut, place(1)))],
             TerminatorKind::FalseEdge { real_target: BasicBlock(1), imaginary_target: BasicBlock(2) }),
-        block(vec![], TerminatorKind::Assert { cond: constant(), expected: true, msg: AssertKind::NullPointerDereference,
-            target: BasicBlock(3), unwind: UnwindAction::Cleanup(BasicBlock(4)) }),
+        block(vec![], assert_to(AssertTerm { cond: constant(), expected: true, msg: AssertKind::NullPointerDereference,
+            target: BasicBlock(3), unwind: UnwindAction::Cleanup(BasicBlock(4)) })),
         block(vec![], TerminatorKind::FalseUnwind { real_target: BasicBlock(3), unwind: UnwindAction::Cleanup(BasicBlock(4)) }),
-        block(vec![], TerminatorKind::Drop { place: place(2), target: BasicBlock(5), unwind: UnwindAction::Cleanup(BasicBlock(4)), replace: false }),
+        block(vec![], drop_to(place(2), BasicBlock(5), UnwindAction::Cleanup(BasicBlock(4)), false)),
         block(vec![], TerminatorKind::UnwindResume), block(vec![], TerminatorKind::Return),
     ]);
     let r_analysis = MaybeBorrowedLocals::new(&b);
@@ -471,10 +458,10 @@ fn bitmatrix_dataflow_entry_states_and_cursor_parity() {
     impl Analysis for PruneExit {
         fn bottom_is_unreachable(&self) -> bool { true }
         fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
-        fn apply_primary_terminator_effect<'a>(&self, _: &mut BitSet, term: &'a Terminator, _: Location) -> TerminatorEdges<'a> {
-            match &term.kind {
-                TerminatorKind::SwitchInt { targets, .. } => TerminatorEdges::Single(targets.targets[0]),
-                _ => TerminatorEdges::for_terminator(term),
+        fn apply_primary_terminator_effect(&self, _: &mut BitSet, arena: &MirArena, term: &Terminator, _: Location) -> TerminatorEdges {
+            match term.kind {
+                TerminatorKind::SwitchInt { targets, .. } => TerminatorEdges::Single(arena[arena[targets].targets][0]),
+                _ => TerminatorEdges::for_terminator(arena, term),
             }
         }
     }
@@ -527,11 +514,11 @@ fn bitmatrix_dataflow_entry_states_and_cursor_parity() {
 struct Prune;
 impl Analysis for Prune {
     fn bottom_value(&self, _: &Body) -> BitSet { BitSet::new_empty(1) }
-    fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, _: Location) -> TerminatorEdges<'a> {
+    fn apply_primary_terminator_effect(&self, state: &mut BitSet, arena: &MirArena, term: &Terminator, _: Location) -> TerminatorEdges {
         state.insert(0);
         match term.kind {
             TerminatorKind::SwitchInt { .. } => TerminatorEdges::Single(BasicBlock(1)),
-            _ => TerminatorEdges::for_terminator(term),
+            _ => TerminatorEdges::for_terminator(arena, term),
         }
     }
 }

@@ -1956,9 +1956,9 @@ pub fn raw_stderr(b: &[u8]) {
 /// rustc's `__rust_alloc_error_handler` with std's default hook (library/std/src/alloc.rs
 /// default_alloc_error_hook and rust_oom @1.100.0): std's message on the program's stderr, then
 /// the process ends with SIGABRT, as a rustc build's does; its cause is said, so no crash report
-/// follows. No allocation and no lock: the text is built on the stack. A second failure (two
-/// threads at once) skips the backtrace note, as std skips its backtrace. A sandboxed module's
-/// call of it is the fault its abort is (sandbox.rs c_policy).
+/// follows. No allocation and no lock before that message: its text is built on the stack. A second
+/// failure (two threads at once) skips the backtrace note, as std skips its backtrace. A sandboxed
+/// module's call of it is the fault its abort is (sandbox.rs c_policy).
 pub(crate) extern "C" fn relax_alloc_error(size: usize) -> ! {
     let mut out = [0u8; 160];
     let mut k = 0;
@@ -2007,6 +2007,9 @@ pub(crate) extern "C" fn relax_alloc_error(size: usize) -> ! {
     }
     #[cfg(windows)]
     raw_stderr(&out[..k]);
+    // an app beside its host ends alone (domain.rs), and the next one's failure is a first one
+    PREV_ALLOC_FAILURE.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::domain::abort_current("out of memory");
     // SIGABRT (6 on Linux and macOS) by its default action
     die_by(6)
 }

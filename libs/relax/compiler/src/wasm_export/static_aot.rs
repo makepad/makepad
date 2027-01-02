@@ -599,24 +599,28 @@ impl CompactDiagnostics {
         use relax_backend::rir::Callee;
         if self.helpers.iter().any(|&(_, short)| short == id) { return; }
         let mut removed_args = false;
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-            match inst {
-                Inst::Addr(_, s) => {
-                    // lower::location_const gives only Location objects this identity.
-                    if let Some(crate::syms::SymKind::Data(i)) = u.syms.kind(s.id) {
-                        if u.syms.obj_name(i).is_some_and(|n| n.starts_with("loc:")) {
-                            *s = self.unknown.plus(s.off);
+        for bi in 0..f.blocks.len() {
+            for inst in &mut *f.blocks.insts_mut(bi) {
+                match inst {
+                    Inst::Addr(_, s) => {
+                        // lower::location_const gives only Location objects this identity.
+                        if let Some(crate::syms::SymKind::Data(i)) = u.syms.kind(s.id) {
+                            if u.syms.obj_name(i).is_some_and(|n| n.starts_with("loc:")) {
+                                *s = self.unknown.plus(s.off);
+                            }
                         }
                     }
-                }
-                Inst::Call(Callee::Fn(target), args, _) if args.len() == 6 => {
-                    if let Some(&(_, short)) = self.helpers.iter().find(|&&(full, _)| full == *target) {
-                        *target = short;
-                        args.truncate(2);
-                        removed_args = true;
+                    _ if let Some(relax_backend::rir::CallRef { callee: Callee::Fn(target), args, .. }) = f.ops.as_call(inst) && args.len() == 6 => {
+                        if let Some(&(_, short)) = self.helpers.iter().find(|&&(full, _)| full == target) {
+                            f.ops.edit_call(inst, |callee, args, _| {
+                                *callee = Callee::Fn(short);
+                                args.truncate(2);
+                            });
+                            removed_args = true;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         if removed_args { passes::dce(f); }
@@ -626,7 +630,7 @@ impl CompactDiagnostics {
 /// A trace can only call previously captured bodies. File literals
 /// can also be used by the program, so only rewrite the diagnostic operands.
 pub(super) fn strip_locations(u: &Unit, funcs: &mut BTreeMap<u32, Func>) {
-    use relax_backend::rir::{Callee, Cls};
+    use relax_backend::rir::{CallRef, Callee, Cls};
     let locations: HashSet<_> = u.locations.lock().unwrap_or_else(|e| e.into_inner())
         .values().map(|&a| u.data_sym(a).id).collect();
     let unknown = crate::lower::location_const(u, "", 0, 0);
@@ -641,25 +645,23 @@ pub(super) fn strip_locations(u: &Unit, funcs: &mut BTreeMap<u32, Func>) {
         let mut changed = false;
         for bi in 0..f.blocks.len() {
             let mut panic = false;
-            for inst in &mut f.blocks[bi].insts {
+            for inst in &mut *f.blocks.at_mut(bi).insts_mut() {
                 match inst {
                     Inst::Addr(_, s) if locations.contains(&s.id) => *s = unknown.plus(s.off),
-                    Inst::Call(Callee::Fn(id), _, _) if sites.contains(id) => panic = true,
+                    _ if let Some(CallRef { callee: Callee::Fn(id), .. }) = f.ops.as_call(inst) && sites.contains(&id) => panic = true,
                     _ => {}
                 }
             }
             if !panic { continue; }
             // Location::file_as_c_str requires the trailing nul, even for "".
             let (ptr, len, zero) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-            let b = &mut f.blocks[bi];
-            for inst in &mut b.insts {
-                let Inst::Call(Callee::Fn(id), args, _) = inst else { continue };
-                if sites.contains(id) && args.len() == 6 {
-                    args[2..].copy_from_slice(&[ptr, len, zero, zero]);
+            let mut b = f.blocks.at_mut(bi);
+            for inst in &mut *b.insts_mut() {
+                if matches!(f.ops.as_call(inst), Some(CallRef { callee: Callee::Fn(id), args, .. }) if sites.contains(&id) && args.len() == 6) {
+                    f.ops.edit_call(inst, |_, args, _| args[2..].copy_from_slice(&[ptr, len, zero, zero]));
                 }
             }
-            b.insts.splice(..0, [Inst::Addr(ptr, file), Inst::Iconst(len, 1), Inst::Iconst(zero, 0)]);
-            b.pos.splice(..0, [0; 3]);
+            b.splice(..0, [Inst::Addr(ptr, file), Inst::Iconst(len, 1), Inst::Iconst(zero, 0)], 0);
             changed = true;
         }
         if changed { passes::dce(f); }
@@ -760,7 +762,7 @@ fn lower_checked(u: &Unit, p: &mut Pending, opts: &StaticWasmOptions, diagnostic
     } else { return };
     // Fold monomorphic branches before selecting the smaller
     // size-oriented pass sequence for the remaining graph.
-    if !f.naked {
+    if !f.naked() {
         if opts.optimize_loops() { loop_opt::divide(&u.prog.session.options, &mut f); }
         passes::simplify(&u.prog.session.options, &mut f, None, true, true);
         passes::dce(&mut f);
@@ -794,14 +796,16 @@ fn prepare(u: &Unit, id: u32, mut f: Func, opts: &StaticWasmOptions, diagnostics
     // hosts. Fold it before the size passes choose locals.
     let options = &u.prog.session.options;
     let mut rebased = false;
-    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-        if matches!(inst, Inst::Call(relax_backend::rir::Callee::Asm(a), ..) if !a.is_empty()) {
-            return Err("inline assembly (asm!) has no wasm form".into());
-        }
-        if let Inst::Addr(result, s) = *inst {
-            if matches!(u.syms.kind(s.id), Some(crate::syms::SymKind::Rt("web_memory_base"))) {
-                *inst = Inst::Iconst(result, s.off);
-                rebased = true;
+    for bi in 0..f.blocks.len() {
+        for inst in &mut *f.blocks.insts_mut(bi) {
+            if matches!(f.ops.as_call(inst), Some(relax_backend::rir::CallRef { callee: relax_backend::rir::Callee::Asm(a), .. }) if !f.ops.asm(a).is_empty()) {
+                return Err("inline assembly (asm!) has no wasm form".into());
+            }
+            if let Inst::Addr(result, s) = *inst {
+                if matches!(u.syms.kind(s.id), Some(crate::syms::SymKind::Rt("web_memory_base"))) {
+                    *inst = Inst::Iconst(result, s.off);
+                    rebased = true;
+                }
             }
         }
     }
@@ -809,8 +813,8 @@ fn prepare(u: &Unit, id: u32, mut f: Func, opts: &StaticWasmOptions, diagnostics
         passes::simplify(options, &mut f, None, true, true);
         passes::dce(&mut f);
     }
-    f.baseline = false;
-    f.full = true;
+    f.set_baseline(false);
+    f.set_full(true);
     prepare_body(u, &mut f, opts.wasm.panic_abort, opts.wasm.shared_max_pages.is_none());
     f.verify()?;
     if let Some(d) = diagnostics { d.rewrite(u, id, &mut f); }
@@ -849,7 +853,7 @@ fn optimize_with(options: &crate::options::Options, reader: passes::RoReader, f:
         if f.blocks.len() > 1 && opt::inst_count(f) < 120 && opt::fold_small_sets(f) {
             passes::simplify(options, f, Some(reader), true, true);
         }
-        if f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBin(relax_backend::rir::IOp::Or, ..))) {
+        if f.blocks.iter().flat_map(|b| b.insts).any(|i| matches!(i, Inst::IBin(relax_backend::rir::IOp::Or, ..))) {
             passes::combine_rotates(f);
         }
     }

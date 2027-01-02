@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"MKPCDBP1";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 type Time = (i64, u32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,12 +96,48 @@ impl EnvProbe {
     }
 }
 
+/// What a change of an input's content means to the running program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileRole {
+    /// Rust text of the program: a save patches it.
+    Source,
+    /// Data its code reads with an include macro: a save patches the includer.
+    Include,
+    /// A package's `build.rs`: the program runs on, and a restart runs the script again.
+    Script,
+    /// Anything else the program was built from: only a restart takes its change.
+    Build,
+}
+
+impl FileRole {
+    pub(crate) fn of(kind: &InputKind, path: &str, present: bool) -> Self {
+        match kind {
+            _ if !present => Self::Build,
+            InputKind::Source | InputKind::Module | InputKind::Include | InputKind::LateSource if path.ends_with(".rs") => Self::Source,
+            InputKind::Include | InputKind::IncludeStr | InputKind::IncludeBytes => Self::Include,
+            // Other files of this kind can be macro sources, whose expansions the program holds.
+            InputKind::BuildScript if path.ends_with("/build.rs") => Self::Script,
+            _ => Self::Build,
+        }
+    }
+
+    /// The role of a file several crates or inputs name.
+    pub(crate) fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (a, b) if a == b => a,
+            // The watcher lists every script among the root's sources too.
+            (Self::Script, Self::Source) | (Self::Source, Self::Script) => Self::Script,
+            _ => Self::Build,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProbeFile {
     pub anchored_name: String,
     pub directory: bool,
     pub confined_depth: u32,
-    pub source: bool,
+    pub role: FileRole,
     pub content: Option<Digest32>,
     pub late_hash: Option<u128>,
     pub stamp: Option<StatStamp>,
@@ -113,6 +149,8 @@ const CONTENT: u8 = 4;
 const LATE: u8 = 8;
 const STAMP: u8 = 16;
 const CONFINED: u8 = 32;
+const SCRIPT: u8 = 64;
+const INCLUDE: u8 = 128;
 
 impl Wire for ProbeFile {
     // Unframed strings have a u64 byte count.
@@ -120,7 +158,8 @@ impl Wire for ProbeFile {
 
     fn write(&self, out: &mut Vec<u8>, dict: &mut Pack) -> Result<(), Error> {
         self.anchored_name.write(out, dict)?;
-        out.push(self.directory as u8 * DIRECTORY | self.source as u8 * SOURCE | self.content.is_some() as u8 * CONTENT
+        let role = match self.role { FileRole::Source => SOURCE, FileRole::Script => SCRIPT, FileRole::Include => INCLUDE, FileRole::Build => 0 };
+        out.push(self.directory as u8 * DIRECTORY | role | self.content.is_some() as u8 * CONTENT
             | self.late_hash.is_some() as u8 * LATE | self.stamp.is_some() as u8 * STAMP | (self.confined_depth != 0) as u8 * CONFINED);
         if self.confined_depth != 0 { self.confined_depth.write(out, dict)?; }
         self.content.unwrap_or(Digest32::ZERO).write(out, dict)?;
@@ -137,12 +176,17 @@ impl Wire for ProbeFile {
         let anchored_name = String::read(r, dict)?;
         let flags = r.u8()?;
         let directory = flags & DIRECTORY != 0;
-        let source = flags & SOURCE != 0;
+        let role = match flags & (SOURCE | SCRIPT | INCLUDE) {
+            0 => FileRole::Build,
+            SOURCE => FileRole::Source,
+            SCRIPT => FileRole::Script,
+            INCLUDE => FileRole::Include,
+            _ => return Err(Error::Corrupt("probe flags")),
+        };
         let confined_depth = if flags & CONFINED != 0 { r.u32()? } else { 0 };
         let hash = Digest32::read(r, dict)?;
         let late = u128::read(r, dict)?;
-        if flags & !(DIRECTORY | SOURCE | CONTENT | LATE | STAMP | CONFINED) != 0
-            || flags & CONFINED != 0 && confined_depth == 0
+        if flags & CONFINED != 0 && confined_depth == 0
             || (flags & CONTENT != 0) == hash.is_zero() || flags & LATE == 0 && late != 0 {
             return Err(Error::Corrupt("probe flags"));
         }
@@ -150,7 +194,7 @@ impl Wire for ProbeFile {
             Some(StatStamp { dev: r.u64()?, ino: r.u64()?, len: r.u64()?,
                 mtime: Time::read(r, dict)?, ctime: Time::read(r, dict)?, directory })
         } else { None };
-        Ok(Self { anchored_name, directory, confined_depth, source, stamp,
+        Ok(Self { anchored_name, directory, confined_depth, role, stamp,
             content: (flags & CONTENT != 0).then_some(hash), late_hash: (flags & LATE != 0).then_some(late) })
     }
 }
@@ -229,15 +273,14 @@ impl ProbeIndex {
                 if name == UNTRACKED_CALL { return Err(Error::Incompatible); }
                 let path = vfs::normalize_path(&anchors.unanchored(name).ok_or(Error::Incompatible)?);
                 let directory = kind.is_directory();
-                let source = content.is_some() && path.ends_with(".rs")
-                    && matches!(kind, InputKind::Source | InputKind::Module | InputKind::Include | InputKind::LateSource);
+                let role = FileRole::of(kind, &path, content.is_some());
                 let file = files.entry(path).or_insert_with_key(|path| ProbeFile {
                     anchored_name: anchors.anchored(path).unwrap_or_else(|| path.clone()),
-                    directory, confined_depth: 0, source, content, late_hash: None, stamp: None,
+                    directory, confined_depth: 0, role, content, late_hash: None, stamp: None,
                 });
                 if (directory, content) != (file.directory, file.content) { return Err(Error::Stale); }
                 file.confined_depth = file.confined_depth.max(kind.confined_depth());
-                file.source &= source;
+                file.role = file.role.join(role);
                 merge_late(&mut file.late_hash, late)?;
             }
         }
@@ -275,7 +318,7 @@ impl ProbeIndex {
             if previous.is_some_and(|p| p >= &file.anchored_name) { return Err(Error::DuplicateKey); }
             previous = Some(&file.anchored_name);
             if file.anchored_name.is_empty() || file.anchored_name == UNTRACKED_CALL
-                || file.content.is_some_and(|d| d.is_zero()) || file.source && (file.directory || file.confined_depth != 0 || file.content.is_none())
+                || file.content.is_some_and(|d| d.is_zero()) || file.role != FileRole::Build && (file.directory || file.confined_depth != 0 || file.content.is_none())
                 || file.content.is_none() && (file.stamp.is_some() || file.late_hash.is_some_and(|h| h != late_hash(None)))
                 || file.stamp.is_some_and(|s| s.directory != file.directory || s.mtime.1 >= 1_000_000_000 || s.ctime.1 >= 1_000_000_000) {
                 return Err(Error::Corrupt("probe file"));
@@ -516,6 +559,15 @@ mod tests {
         index.verify_parallel(".", &[], 4, || 4)
     }
 
+    /// The shared library of the native dependencies is an input of the build receipt's kind
+    /// (graph_inputs): no Rust file includes it, so its change needs a restart.
+    #[test]
+    fn a_native_library_is_a_build_input_and_included_data_is_not() {
+        let role = |kind| FileRole::of(&kind, "/app/target/native/libdeps.dylib", true);
+        assert_eq!(role(InputKind::BuildScript), FileRole::Build);
+        assert_eq!(role(InputKind::IncludeBytes), FileRole::Include);
+    }
+
     #[test]
     fn probe_roundtrip_deduplicates_crates_and_checks_every_byte() {
         let tree = Tree::new();
@@ -529,7 +581,7 @@ mod tests {
         root.recipe.crates[0].script.env.push(("CARGO_MANIFEST_DIR".into(), Some(tree.name("app"))));
         let (mut index, v) = ProbeIndex::from_recipe(root.seal, &root.recipe, 123, ".", &[], 4, || 4).unwrap();
         assert_eq!((index.files.len(), v.hashed_files), (1, 1));
-        assert!(index.files[0].source);
+        assert_eq!(index.files[0].role, FileRole::Source);
         assert_eq!(index.files[0].late_hash, Some(late_hash(Some(b"old"))));
         assert_eq!(index.manifest_dir, tree.name("app"));
         let mut bytes = index.encode().unwrap();
@@ -541,12 +593,15 @@ mod tests {
             assert!(ProbeIndex::decode(&bytes).is_err());
             bytes[i] ^= 1;
         }
-        let mut wrong_root = bytes.clone();
-        wrong_root[12..20].copy_from_slice(b"MKPCDBR4");
-        let end = wrong_root.len() - 32;
-        let wrong_sum = digest(&wrong_root[..end]);
-        wrong_root[end..].copy_from_slice(&wrong_sum.0);
-        assert_eq!(ProbeIndex::decode(&wrong_root), Err(Error::BadMagic));
+        // An index beside a root of an older version starts nothing.
+        for old in [b"MKPCDBR4", b"MKPCDBR6"] {
+            let mut wrong_root = bytes.clone();
+            wrong_root[12..20].copy_from_slice(old);
+            let end = wrong_root.len() - 32;
+            let wrong_sum = digest(&wrong_root[..end]);
+            wrong_root[end..].copy_from_slice(&wrong_sum.0);
+            assert_eq!(ProbeIndex::decode(&wrong_root), Err(Error::BadMagic));
+        }
         let count = 12 + ROOT_MAGIC.len() + AppSeal::LEN + 4 + 64 + 8 + 12 + 32;
         bytes[count..count + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         let end = bytes.len() - 32;

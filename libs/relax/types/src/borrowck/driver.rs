@@ -71,12 +71,12 @@ fn closure_extent(ast: &crate::ast::Ast, c: u32) -> (u32, u32) {
 
 /// The inline constants a body (and its promoted bodies) uses: constant operands of their definitions.
 fn created_inline_consts(prog: &Program, mir: &Body, out: &mut Vec<u32>) {
-    use crate::mir::{Const, Location, Operand, ProjTable};
+    use crate::mir::{Const, Location, MirArena, Operand};
     struct V<'a> { prog: &'a Program, out: &'a mut Vec<u32> }
     impl crate::mir::visit::Visitor for V<'_> {
-        fn visit_operand(&mut self, _: &ProjTable, op: &Operand, _: Location) {
+        fn visit_operand(&mut self, arena: &MirArena, op: &Operand, _: Location) {
             if let Operand::Constant(c) = op {
-                if let Const::Unevaluated { def, promoted: None, .. } = &c.const_ {
+                if let Const::Unevaluated { def, promoted: None, .. } = &arena[*c].const_ {
                     if let Some((_, relax_front::def_collector::NodeId::InlineConst(e))) = self.prog.def_node(*def) { self.out.push(e.0); }
                 }
             }
@@ -89,11 +89,11 @@ fn created_inline_consts(prog: &Program, mir: &Body, out: &mut Vec<u32>) {
 
 /// The closures a body (and its promoted bodies) creates.
 fn created_closures(mir: &Body, out: &mut Vec<u32>) {
-    use crate::mir::{AggregateKind, Rvalue, StatementKind};
+    use crate::mir::{AggregateKind, Rvalue};
     for block in &mir.basic_blocks {
         for s in &block.statements {
-            if let StatementKind::Assign(_, Rvalue::Aggregate(k, _)) = &s.kind {
-                if let AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) | AggregateKind::CoroutineClosure(id, _) = &**k { out.push(id.expr); }
+            if let Some((_, Rvalue::Aggregate(k, _))) = s.kind.as_assign(&mir.arena) {
+                if let AggregateKind::Closure(id, _) | AggregateKind::Coroutine(id, _) | AggregateKind::CoroutineClosure(id, _) = &mir.arena[*k] { out.push(id.expr); }
             }
         }
     }
@@ -960,5 +960,5 @@ pub(super) fn emit_unused_mut(prog: &Program, owner: DefId, span: Span, pat_span
 /// Whether the body takes a reference anywhere: every loan of its borrow set is one of these statements.
 fn body_has_borrows(body: &Body) -> bool {
     body.basic_blocks.iter().flat_map(|b| &b.statements)
-        .any(|s| matches!(&s.kind, crate::mir::StatementKind::Assign(_, crate::mir::Rvalue::Ref(..))))
+        .any(|s| matches!(s.kind.as_assign(&body.arena), Some((_, crate::mir::Rvalue::Ref(..)))))
 }

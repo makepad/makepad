@@ -594,6 +594,9 @@ pub fn cmd_prof(req: &Req, out: &mut Out) {
     if matches!(req.get("view"), Some("tree" | "callers" | "flame")) {
         return super::calltree::report(&run, req, out);
     }
+    if req.get("view") == Some("hot") {
+        return report_hot(&run, out);
+    }
     report(&run, n, req.get("save") == Some("1"), out);
 }
 
@@ -602,6 +605,34 @@ pub fn cmd_prof(req: &Req, out: &mut Out) {
 fn names(run: &Run, partial: &mut Vec<String>) -> Vec<Vec<super::Frame>> {
     let raw: Vec<Vec<u64>> = run.samples.iter().map(|s| s.frames.clone()).collect();
     super::symbolise_within(&raw, partial, 3000)
+}
+
+/// `view=hot`: samples per fn whose code they are in, and whether a `#[relax(hot)]` covers it. A
+/// sample in a host function (a memcpy, a compiled-in crate) counts for the program fn that called it.
+fn report_hot(run: &Run, out: &mut Out) {
+    let mut partial = run.notes.clone();
+    let syms = names(run, &mut partial);
+    out.measured(&format!("{:.1} s: samples per compiled fn, its inlined copies included", run.secs), "perf_event / thread suspend + owner names", &partial);
+    let mut hot: std::collections::BTreeMap<String, (usize, u32)> = std::collections::BTreeMap::new();
+    for (_, frames) in run.samples.iter().zip(&syms).filter(|(s, _)| s.on_cpu) {
+        if let Some((name, slot)) = hot_owner(frames) {
+            hot.entry(name).or_insert((0, slot)).0 += 1;
+        }
+    }
+    let mut hot: Vec<_> = hot.into_iter().collect();
+    hot.sort_by(|a, b| b.1.cmp(&a.1));
+    let classes = relax_compiler::inspect::hot_classes(hot.iter().map(|h| h.1 .1).collect());
+    for (name, (samples, slot)) in hot {
+        let mark = match classes.get(&slot) { Some((true, _)) => ",\"marked\":true", Some((_, true)) => ",\"full\":true", _ => "" };
+        out.line(&format!("{{\"hot\":{},\"samples\":{}{mark}}}", json_str(&name), samples));
+    }
+}
+
+/// The compiled fn a stack runs in, and its slot. Glue and code whose name the owner did not give have none.
+fn hot_owner(frames: &[super::Frame]) -> Option<(String, u32)> {
+    let (f, slot) = frames.iter().find_map(|f| Some((f, f.slot?)))?;
+    let name = relax_compiler::inspect::hot_name(f.levels.last().map_or(&f.name, |l| &l.0));
+    (!name.is_empty() && !name.starts_with("slot#") && !name.starts_with("jit 0x")).then_some((name, slot))
 }
 
 fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
@@ -879,4 +910,23 @@ pub fn cmd_why_slow(req: &Req, out: &mut Out) {
         out.line(&format!("{{\"ui_frames_drew\":{},\"wakes_drew_nothing\":{},\"woken_by\":[{}],\"s\":{:.1}}}", drew, quiet, woke.join(","), run.secs));
     }
     out.line("{\"more\":[\"prof threads=main s=5\",\"prof save=1\",\"why-hung\",\"stacks thread=main\"]}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sample counts for the fn whose code it is in: past a memcpy and glue, and past what was inlined.
+    #[test]
+    fn a_hot_sample_belongs_to_the_compiled_fn() {
+        let frame = |name: &str, slot, levels: &[&str]| crate::Frame { pc: 0, name: name.into(), at: String::new(), module: "jit/O3 cache".into(),
+            code: String::new(), slot, levels: levels.iter().map(|l| (l.to_string(), String::new())).collect() };
+        let owner = |frames: &[crate::Frame]| hot_owner(frames).map(|x| x.0);
+        assert_eq!(owner(&[frame("memcpy", None, &[]), frame("[thunk]", None, &[]), frame("a::Vec<u8>::push", Some(1), &[]), frame("main", Some(2), &[])]).as_deref(), Some("a::Vec::push"));
+        assert_eq!(owner(&[frame("leaf", Some(3), &["leaf", "mid", "<b::T as b::Run>::go"])]).as_deref(), Some("b::T::go"));
+        assert_eq!(owner(&[frame("{closure} in a::f", Some(4), &[])]).as_deref(), Some("a::f::{closure}"));
+        assert_eq!(owner(&[frame("glue0<b::T<u8>>", Some(4), &[])]).as_deref(), Some("glue0<b::T<u8>>"));
+        for none in ["slot#7+0x10", "jit 0x1000"] { assert_eq!(owner(&[frame(none, Some(7), &[])]), None); }
+        assert_eq!(owner(&[frame("memcpy", None, &[])]), None);
+    }
 }

@@ -8,7 +8,7 @@ use UnwindError::*;
 
 /// Link-time input. Saved registers and staged calls use rir::UnwindInfo's
 /// numbering and order. The linker can add catch and ABI boundaries to sites.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Function {
     pub fn_start_off: u32,
     pub fn_len: u32,
@@ -40,10 +40,16 @@ impl Function {
             } else {
                 &[0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91] // stp fp,lr,[sp,#-16]!; mov fp,sp
             };
-            // (arm64 makes a frame late, on the way into the blocks that call: arm64/late.rs)
-            let frameless = if x64 { !code.starts_with(prologue) } else { !code.chunks_exact(4).any(|w| w == &prologue[..4]) };
-            if frameless && (info.sp_off != 0 || !info.saved.is_empty() || !info.pads.is_empty() || !info.staged.is_empty()) {
-                return Err(Trailer);
+            // (a frame may be made late, on the way into the blocks that call: arm64/late.rs, x64/late.rs)
+            let frameless = if x64 { !code.windows(4).any(|w| w == prologue) } else { !code.chunks_exact(4).any(|w| w == &prologue[..4]) };
+            if frameless {
+                // (malformed, all of them: the emitters give a body without a frame an empty trailer)
+                // bl or blr: a call needs a frame, whether or not it has a pad
+                let calls = !x64 && code.chunks_exact(4).any(|w| {
+                    let op = u32::from_le_bytes(w.try_into().unwrap());
+                    op & 0xfc00_0000 == 0x9400_0000 || op & 0xffff_fc1f == 0xd63f_0000
+                });
+                if calls || info.sp_off != 0 || !info.saved.is_empty() || !info.pads.is_empty() || !info.staged.is_empty() { return Err(Trailer); }
             }
             let kind = if off != 0 {
                 FrameKind::OutlinedCold { frameless }

@@ -95,25 +95,25 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
     let mut f = Func::new(name, 0);
     rt_host_notes(u, ps, RtBoundary::Provided(krate), |name| {
         let sym = u.syms.note(name);
-        if !f.notes.contains(&sym) { f.notes.push(sym); }
+        if !f.aux().notes.contains(&sym) { f.aux_mut().notes.push(sym); }
     });
     let b = f.block();
     let rl = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, ret);
     let mut rets = Vec::new();
     let mut ret_leaves = Vec::new();
     let ret_addr = f.vreg(Cls::I);
-    match &rl.leaves {
-        Some(l) if ret_fits(l) => {
+    match ret_parts(u, ret) {
+        Some(l) => {
             for lf in l {
-                f.rets.push(lf.cls);
+                f.push_ret(lf.cls);
                 rets.push(f.vreg(lf.cls));
-                ret_leaves.push(*lf);
+                ret_leaves.push(lf);
             }
             let slot = f.slot(rl.size.max(1), rl.align.max(1));
             push(&mut f, b, Inst::SlotAddr(ret_addr, slot));
         }
         _ => {
-            f.params.push(ret_addr);
+            f.params.push(ret_addr.into());
         }
     }
     let mut addrs = Vec::new();
@@ -126,7 +126,7 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
                 let a = f.vreg(Cls::I);
                 for lf in leaves {
                     let r = f.vreg(lf.cls);
-                    f.params.push(r);
+                    f.params.push(r.into());
                     stores.push((a, *lf, r));
                 }
                 push(&mut f, b, Inst::SlotAddr(a, slot));
@@ -134,7 +134,7 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
             }
             None => {
                 let r = f.vreg(Cls::I);
-                f.params.push(r);
+                f.params.push(r.into());
                 addrs.push(r);
             }
         }
@@ -151,14 +151,16 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
     let usize_ = u.tcx.tys.usize_;
     let status = f.vreg(Cls::I);
     let sig = crate::cabi::c_sig(u, &[usize_, usize_], u.tcx.tys.u32_, None, crate::types::Abi::C);
-    push(&mut f, b, Inst::Call(Callee::CHost(shim, Box::new(sig)), vec![arr, ret_addr], vec![status]));
+    let sig = f.ops.new_csig(sig);
+    let call = f.ops.call(Callee::CHost(shim, sig), [arr, ret_addr], [status]);
+    push(&mut f, b, call);
     let ok = f.block();
     let bad = f.block();
     f.blocks[b as usize].term = Term::Branch(status, bad, ok);
     for (lf, r) in ret_leaves.iter().zip(&rets) {
         push(&mut f, ok, Inst::Load(lf.mem, *r, ret_addr, lf.off as i32));
     }
-    f.blocks[ok as usize].term = Term::Ret(rets);
+    f.blocks[ok as usize].term = f.ops.ret(rets);
     // 2: this thread's own panic, which unwound through the op's frames (unwind_walk's native
     // raise) to the shim's catch, goes on from this frame as a pad's Term::Resume does
     let ours = f.vreg(Cls::I);
@@ -174,14 +176,18 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
     push(&mut f, bad, Inst::SlotAddr(out, out_slot));
     push(&mut f, bad, Inst::IBinI(IOp::Add, relax_backend::rir::I64, out_len, out, 8));
     let lp_sig = crate::cabi::c_sig(u, &[usize_, usize_], u.tcx.tys.unit, None, crate::types::Abi::C);
-    push(&mut f, bad, Inst::Call(Callee::CHost(last_panic, Box::new(lp_sig)), vec![out, out_len], Vec::new()));
+    let lp_sig = f.ops.new_csig(lp_sig);
+    let call1 = f.ops.call(Callee::CHost(last_panic, lp_sig), [out, out_len], []);
+    push(&mut f, bad, call1);
     let (mp, ml, z, site) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     push(&mut f, bad, Inst::Load(Mem::Int(8, false), mp, out, 0));
     push(&mut f, bad, Inst::Load(Mem::Int(8, false), ml, out, 8));
     push(&mut f, bad, Inst::Iconst(z, 0));
-    push(&mut f, bad, Inst::Call(Callee::Host(u.rs.fmt_str), vec![mp, ml, z], Vec::new()));
+    let call = f.ops.call(Callee::Host(u.rs.fmt_str), [mp, ml, z], []);
+    push(&mut f, bad, call);
     push(&mut f, bad, Inst::Iconst(site, u64::MAX as i64));
-    push(&mut f, bad, Inst::Call(Callee::Host(u.rs.panic_site), vec![site], Vec::new()));
+    let call2 = f.ops.call(Callee::Host(u.rs.panic_site), [site], []);
+    push(&mut f, bad, call2);
     f.blocks[bad as usize].term = Term::Unreachable;
     f
 }
@@ -193,19 +199,18 @@ pub fn bridge_func_sig(u: &Unit, krate: u32, ps: &[TyId], ret: TyId, name: Strin
 pub fn forward_func(u: &Unit, ps: &[TyId], ret: TyId, name: String, callee: u32) -> Func {
     let mut f = Func::new(name, 0);
     let b = f.block();
-    let rl = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, ret);
     let mut args = Vec::new();
     let mut rets = Vec::new();
-    match &rl.leaves {
-        Some(l) if ret_fits(l) => {
+    match ret_parts(u, ret) {
+        Some(l) => {
             for lf in l {
-                f.rets.push(lf.cls);
+                f.push_ret(lf.cls);
                 rets.push(f.vreg(lf.cls));
             }
         }
         _ => {
             let r = f.vreg(Cls::I);
-            f.params.push(r);
+            f.params.push(r.into());
             args.push(r);
         }
     }
@@ -215,19 +220,20 @@ pub fn forward_func(u: &Unit, ps: &[TyId], ret: TyId, name: String, callee: u32)
             Some(leaves) => {
                 for lf in leaves {
                     let r = f.vreg(lf.cls);
-                    f.params.push(r);
+                    f.params.push(r.into());
                     args.push(r);
                 }
             }
             None => {
                 let r = f.vreg(Cls::I);
-                f.params.push(r);
+                f.params.push(r.into());
                 args.push(r);
             }
         }
     }
-    push(&mut f, b, Inst::Call(Callee::Fn(callee), args, rets.clone()));
-    f.blocks[b as usize].term = Term::Ret(rets);
+    let call = f.ops.call(Callee::Fn(callee), args, rets.clone());
+    push(&mut f, b, call);
+    f.blocks[b as usize].term = f.ops.ret(rets);
     f
 }
 
@@ -236,6 +242,24 @@ pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
     if crate::jit::is_drop_plan_glue(kind) {
         return super::drop_plan::plan_func(u, kind);
     }
+    type_glue(u, kind, t, None)
+}
+
+impl Unit {
+    /// The body of a shim or type glue, made from its key alone: any thread can make it under a
+    /// front read. None: a key whose body comes from elsewhere, or that only the owner lowers.
+    pub(crate) fn made_body(&self, id: u32) -> Option<Result<Func, String>> {
+        match *self.fns[id as usize].key() {
+            FnKey::Shim(ref shim) => Some(shim_func(self, shim, id)),
+            FnKey::Glue(kind, t) if !matches!(kind, crate::jit::GLUE_CLONE | crate::jit::GLUE_UNNAMED) && !crate::jit::is_drop_plan_glue(kind) =>
+                Some(Ok(type_glue(self, kind, t, Some(id)))),
+            _ => None,
+        }
+    }
+}
+
+/// `glue_func` of a kind that is no drop plan.
+fn type_glue(u: &Unit, kind: u32, t: TyId, id: Option<u32>) -> Func {
     if kind >= crate::jit::GLUE_CTOR {
         return ctor_fn(u, kind - crate::jit::GLUE_CTOR, t);
     }
@@ -247,13 +271,13 @@ pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
         // intrinsic; the sized glue below only accepts a data pointer.
         let def = u.tcx.lang_items.get(LangItem::DropGlue).expect("drop glue lang item");
         let body = Body::empty(def, vec![t], u.prog.def(def).file, u.tcx.tys.unit);
-        let id = u.fn_id(FnKey::Glue(kind, t));
+        let id = id.unwrap_or_else(|| u.fn_id(FnKey::Glue(kind, t)));
         let mut l = Lcx::new(u, &body, fn_name(u, &FnKey::Glue(kind, t)), id);
         let p = l.f.vreg(Cls::I);
         let metadata = l.f.vreg(Cls::I);
-        l.f.params.extend([p, metadata]);
+        l.f.set_params([p, metadata]);
         l.drop_unsized(p, metadata, t);
-        l.term(Term::Ret(Vec::new()));
+        l.term(Term::Ret0);
         l.finish();
         assert!(l.errors.is_empty(), "unsized drop glue: {:?}", l.errors);
         return l.f;
@@ -262,8 +286,8 @@ pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
     let mut f = Func::new(name, 0);
     let entry = f.block();
     let p = f.vreg(Cls::I);
-    f.params.push(p);
-    f.param_ints.push((p, u.ptr_bytes() as u8, false));
+    f.params.push(p.into());
+    f.set_param_int(p, u.ptr_bytes() as u8, false);
     let mut cur = entry;
     // a provided crate's opaque type: rustc's drop_in_place, through its drop shim
     let opaque_drop = match u.tcx.tys.kind(t) {
@@ -280,7 +304,9 @@ pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
                 };
                 let addr = u.syms.intern(crate::syms::SymKind::Provided(format!("drop:{}", u.prog.def_path(d))), addr);
                 let sig = crate::cabi::c_sig(u, &[u.tcx.tys.usize_], u.tcx.tys.unit, None, crate::types::Abi::C);
-                push(&mut f, cur, Inst::Call(Callee::CHost(addr, Box::new(sig)), vec![p], Vec::new()));
+                let sig = f.ops.new_csig(sig);
+                let call = f.ops.call(Callee::CHost(addr, sig), [p], []);
+                push(&mut f, cur, call);
             }
             // Like rustc's DropGlue(_, None), even an explicitly requested shim is
             // empty when no cleanup is needed. In particular, do not read an empty enum's tag.
@@ -288,17 +314,12 @@ pub fn glue_func(u: &mut Unit, kind: u32, t: TyId) -> Func {
             None => {}
         }
     }
-    f.blocks[cur as usize].term = Term::Ret(Vec::new());
-    for b in f.blocks.iter_mut() {
-        while b.pos.len() < b.insts.len() {
-            b.pos.push(0);
-        }
-    }
+    f.blocks[cur as usize].term = Term::Ret0;
     f
 }
 
 /// `fn(fields..) -> Adt` building variant `vi` (tuple structs: 0) of the fn type's return ADT.
-pub(super) fn ctor_fn(u: &mut Unit, vi: u32, t: TyId) -> Func {
+pub(super) fn ctor_fn(u: &Unit, vi: u32, t: TyId) -> Func {
     let name = fn_name(u, &FnKey::Glue(crate::jit::GLUE_CTOR + vi, t));
     let mut f = Func::new(name, 0);
     let b = f.block();
@@ -307,12 +328,12 @@ pub(super) fn ctor_fn(u: &mut Unit, vi: u32, t: TyId) -> Func {
         _ => (Vec::new(), u.tcx.tys.unit),
     };
     let rl = u.layout_of(ret);
-    let fits = matches!(&rl.leaves, Some(l) if ret_fits(l));
-    let sret = if fits {
+    let parts = ret_parts(u, ret);
+    let sret = if parts.is_some() {
         None
     } else {
         let p = f.vreg(Cls::I);
-        f.params.push(p);
+        f.params.push(p.into());
         Some(p)
     };
     let slot = f.slot(rl.size, rl.align);
@@ -334,13 +355,13 @@ pub(super) fn ctor_fn(u: &mut Unit, vi: u32, t: TyId) -> Func {
             Some(leaves) => {
                 for lf in leaves {
                     let r = f.vreg(lf.cls);
-                    f.params.push(r);
+                    f.params.push(r.into());
                     push(&mut f, b, Inst::Store(lf.mem, base, off + lf.off as i32, r));
                 }
             }
             None => {
                 let r = f.vreg(Cls::I);
-                f.params.push(r);
+                f.params.push(r.into());
                 let dst = addr_off(&mut f, b, base, off as u32);
                 if pl.size > 0 {
                     push(&mut f, b, Inst::Copy(dst, r, pl.size));
@@ -356,26 +377,30 @@ pub(super) fn ctor_fn(u: &mut Unit, vi: u32, t: TyId) -> Func {
             }
         }
         None => {
-            for lf in rl.leaves.clone().unwrap_or_default() {
-                f.rets.push(lf.cls);
+            for lf in parts.unwrap_or_default() {
+                f.push_ret(lf.cls);
                 let r = f.vreg(lf.cls);
                 push(&mut f, b, Inst::Load(lf.mem, r, base, lf.off as i32));
                 rets.push(r);
             }
         }
     }
-    f.blocks[b as usize].term = Term::Ret(rets);
+    f.blocks[b as usize].term = f.ops.ret(rets);
     f
 }
 
 pub(super) fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
+}
+
+/// A call without results.
+pub(super) fn push_call(f: &mut Func, b: u32, callee: Callee, args: &[VReg]) {
+    let call = f.ops.call(callee, args, []);
+    push(f, b, call);
 }
 
 pub(super) fn push_at(f: &mut Func, b: u32, pos: u64, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(pos);
+    f.blocks.at_mut(b as usize).push(i, pos);
 }
 
 /// Variant `vi`'s discriminant value.
@@ -691,11 +716,13 @@ pub(super) fn addr_off(f: &mut Func, b: u32, base: VReg, off: u32) -> VReg {
     d
 }
 
-pub(super) fn call_drop(u: &mut Unit, f: &mut Func, b: u32, addr: VReg, t: TyId) {
-    if u.needs_drop_glue(t) {
-        let id = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, t));
-        push(f, b, Inst::Call(Callee::Fn(id), vec![addr], Vec::new()));
-    }
+/// Moves the `size` bytes at `from` to `slot`: its address. A value inside a packed struct may be
+/// misaligned and is dropped in such an aligned temporary (rustc add_moves_for_packed_drops).
+fn move_to_slot(f: &mut Func, b: u32, from: VReg, slot: u32, size: u32) -> VReg {
+    let tmp = f.vreg(Cls::I);
+    push(f, b, Inst::SlotAddr(tmp, slot));
+    push(f, b, Inst::Copy(tmp, from, size));
+    tmp
 }
 
 /// rustc_mir_transform/src/elaborate_drop.rs: drop_ladder. A call that may unwind gets
@@ -703,16 +730,55 @@ pub(super) fn call_drop(u: &mut Unit, f: &mut Func, b: u32, addr: VReg, t: TyId)
 pub(super) fn glue_drop_seq(f: &mut Func, cur: &mut u32, items: &[(Callee, VReg, bool)]) {
     for k in 0..items.len() {
         let (c, a, may) = (&items[k].0, items[k].1, items[k].2);
-        push(f, *cur, Inst::Call(c.clone(), vec![a], Vec::new()));
+        push_call(f, *cur, *c, &[a]);
         if may && k + 1 < items.len() {
             let pad = f.block();
             for (c2, a2, _) in &items[k + 1..] {
-                push(f, pad, Inst::Call(c2.clone(), vec![*a2], Vec::new()));
+                push_call(f, pad, *c2, &[*a2]);
             }
             f.blocks[pad as usize].term = Term::Resume;
             let next = f.block();
             f.blocks[*cur as usize].term = Term::Invoke(next, pad);
             *cur = next;
+        }
+    }
+}
+
+/// What a closure's drop glue drops of a capture: the value at `off`, while the byte at `flag`
+/// (an `FnOnce` closure's) is set, with the glue `drop`. `packed`: it lies in a packed struct, so
+/// it may be misaligned and moves to this slot (of this size) first.
+struct CaptureDrop { flag: Option<u32>, off: u32, packed: Option<(u32, u32)>, drop: u32, may: bool }
+
+/// glue_drop_seq over the captures of the closure state at `p`.
+fn glue_drop_captures(f: &mut Func, cur: &mut u32, p: VReg, items: &[CaptureDrop]) {
+    for (k, x) in items.iter().enumerate() {
+        let join = x.flag.map(|at| {
+            let flag = f.vreg(Cls::I);
+            push(f, *cur, Inst::Load(Mem::Int(1, false), flag, p, at as i32));
+            let (yes, join) = (f.block(), f.block());
+            f.blocks[*cur as usize].term = Term::Branch(flag, yes, join);
+            *cur = yes;
+            join
+        });
+        let mut a = addr_off(f, *cur, p, x.off);
+        if let Some((slot, size)) = x.packed {
+            a = move_to_slot(f, *cur, a, slot, size);
+        }
+        push_call(f, *cur, Callee::Fn(x.drop), &[a]);
+        let rest = &items[k + 1..];
+        if x.may && !rest.is_empty() {
+            let (next, pad) = (f.block(), f.block());
+            f.blocks[*cur as usize].term = Term::Invoke(next, pad);
+            let mut end = pad;
+            // (a second panic in a cleanup ends the program: its calls get no pads)
+            let calm: Vec<_> = rest.iter().map(|x| CaptureDrop { may: false, ..*x }).collect();
+            glue_drop_captures(f, &mut end, p, &calm);
+            f.blocks[end as usize].term = Term::Resume;
+            *cur = next;
+        }
+        if let Some(join) = join {
+            f.blocks[*cur as usize].term = Term::Jump(join);
+            *cur = join;
         }
     }
 }
@@ -731,7 +797,7 @@ fn glue_drop_loop(f: &mut Func, cur: &mut u32, p: VReg, i: VReg, n: i64, stride:
     let a = f.vreg(Cls::I);
     push(f, body, Inst::IBin(IOp::Add, U64, a, p, off));
     push(f, body, Inst::IBinI(IOp::Add, U64, i, i, 1));
-    push(f, body, Inst::Call(Callee::Fn(drop), vec![a], Vec::new()));
+    push_call(f, body, Callee::Fn(drop), &[a]);
     f.blocks[body as usize].term = if may {
         let pad = f.block();
         let mut rest = pad;
@@ -746,7 +812,7 @@ fn glue_drop_loop(f: &mut Func, cur: &mut u32, p: VReg, i: VReg, n: i64, stride:
 
 /// rustc_mir_transform/src/elaborate_drop.rs: open_drop_for_multivariant builds a
 /// field ladder for the active variant on both normal and destructor-unwind paths.
-pub(super) fn glue_drop_enum(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg, t: TyId, unwind: bool) {
+pub(super) fn glue_drop_enum(u: &Unit, f: &mut Func, cur: &mut u32, p: VReg, t: TyId, unwind: bool) {
     let TyKind::Adt(d, args, _) = u.tcx.tys.kind(t).clone() else { return; };
     let adt = u.tcx.adts[&d].clone();
     let l = u.layout_of(t);
@@ -791,14 +857,14 @@ pub(super) fn glue_drop_enum(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
 }
 
 /// Destructor identity: rustc_middle/src/ty/util.rs:376; call selection: rustc_mir_transform/src/elaborate_drop.rs:973.
-pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg, t: TyId) {
+pub(super) fn drop_glue_body(u: &Unit, f: &mut Func, cur: &mut u32, p: VReg, t: TyId) {
     let options = &u.prog.session.clone().options;
     let k = u.tcx.tys.kind(t).clone();
     match k {
         TyKind::Shape(_) => {
             let key = super::drop_plan::canonicalize_drop_glue(u, t);
             let id = u.fn_id(key);
-            push(f, *cur, Inst::Call(Callee::Fn(id), vec![p], Vec::new()));
+            push_call(f, *cur, Callee::Fn(id), &[p]);
         }
         TyKind::Adt(d, args, _) => {
             let unwind = options.unwind;
@@ -811,7 +877,7 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                     let selected = u.tcx.codegen_select_candidate(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), trait_ref.clone()).unwrap_or_else(|error| panic!("established destructor dispatch failed for {trait_ref:?}: {error:?}"));
                     let relax_types::next_solver::select::ImplSource::UserDefined { args, .. } = selected else { panic!("destructor without impl") };
                     let mut iargs = Vec::new();
-                    for arg in args { match arg {
+                    for &arg in u.tcx.tys.list(args) { match arg {
                         relax_types::consts::GenericArg::Type(t) => iargs.push(t),
                         relax_types::consts::GenericArg::Const(c) => iargs.push(u.tcx.tys.intern(TyKind::Const(c))),
                         relax_types::consts::GenericArg::Lifetime(_) => {},
@@ -828,7 +894,7 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
             };
             if adt.is_union {
                 if let Some((c, _)) = user_drop.take() {
-                    push(f, *cur, Inst::Call(c, vec![p], Vec::new()));
+                    push_call(f, *cur, c, &[p]);
                 }
                 return;
             }
@@ -843,14 +909,9 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                     if u.needs_drop_glue(ft) {
                         let mut a = addr_off(f, *cur, p, l.fields[fi]);
                         if adt.repr_packed != 0 {
-                            // a field of a packed struct may be misaligned: it is moved to an
-                            // aligned temporary and dropped there (rustc add_moves_for_packed_drops)
                             let fl = u.layout_of(ft);
                             let s = f.slot(fl.size, fl.align);
-                            let tmp = f.vreg(Cls::I);
-                            push(f, *cur, Inst::SlotAddr(tmp, s));
-                            push(f, *cur, Inst::Copy(tmp, a, fl.size));
-                            a = tmp;
+                            a = move_to_slot(f, *cur, a, s, fl.size);
                         }
                         let id = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, ft));
                         let may = unwind && u.drop_may_unwind(ft);
@@ -861,7 +922,7 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                 return;
             }
             if let Some((c, may)) = user_drop.take() {
-                push(f, *cur, Inst::Call(c, vec![p], Vec::new()));
+                push_call(f, *cur, c, &[p]);
                 if may {
                     let next = f.block();
                     let mut pad = f.block();
@@ -902,9 +963,9 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                 let w = f.vreg(Cls::I);
                 let fo = l.fields.get(nf).copied().unwrap_or(0) as i32;
                 let tag = Mem::Int(u.layout_of(fields[nf]).size as u8, false);
-                f.blocks[*cur as usize].insts.push(Inst::Load(tag, w, p, fo));
+                f.blocks.at_mut(*cur as usize).push(Inst::Load(tag, w, p, fo), 0);
                 let c = f.vreg(Cls::I);
-                f.blocks[*cur as usize].insts.push(Inst::ICmpI(Cond::Gt, false, c, w, 2));
+                f.blocks.at_mut(*cur as usize).push(Inst::ICmpI(Cond::Gt, false, c, w, 2), 0);
                 let yes = f.block();
                 let join = f.block();
                 f.blocks[*cur as usize].term = Term::Branch(c, yes, join);
@@ -920,11 +981,11 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                     };
                     let pl = u.layout_of(pr);
                     let z = f.vreg(Cls::I);
-                    f.blocks[*cur as usize].insts.push(Inst::Iconst(z, 0));
+                    f.blocks.at_mut(*cur as usize).push(Inst::Iconst(z, 0), 0);
                     let mut args = Vec::new();
                     let mut rets = Vec::new();
-                    match &pl.leaves {
-                        Some(lv) if ret_fits(lv) => {
+                    match ret_parts(u, pr) {
+                        Some(lv) => {
                             for lf in lv {
                                 rets.push(f.vreg(lf.cls));
                             }
@@ -932,63 +993,60 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
                         _ => {
                             let sl = f.slot(pl.size, pl.align);
                             let a = f.vreg(Cls::I);
-                            f.blocks[*cur as usize].insts.push(Inst::SlotAddr(a, sl));
+                            f.blocks.at_mut(*cur as usize).push(Inst::SlotAddr(a, sl), 0);
                             args.push(a);
                         }
                     }
                     args.push(p);
                     args.push(z);
-                    f.blocks[*cur as usize].insts.push(Inst::Call(Callee::Fn(id), args, rets));
+                    let call = f.ops.call(Callee::Fn(id), args, rets);
+                    f.blocks.at_mut(*cur as usize).push(call, 0);
                 }
                 f.blocks[*cur as usize].term = Term::Jump(join);
                 *cur = join;
             }
             let n = if once { nf / 2 } else { nf };
             let precise = &storage.owned_paths;
+            let mut items = Vec::new();
             for i in 0..n {
                 let ft = fields[i];
                 if !u.needs_drop_glue(ft) {
                     continue;
                 }
-                let a = addr_off(f, *cur, p, l.fields[i]);
                 // a precise capture owns only the fields it took (the rest stayed with the
-                // enclosing body): (address, type) of what this state drops
-                let parts: Vec<(VReg, TyId)> = match precise.get(i).cloned().flatten() {
+                // enclosing body): (offset, type, in a packed struct) of what this state drops
+                let parts: Vec<(u32, TyId, bool)> = match precise.get(i).cloned().flatten() {
                     Some(paths) => paths.iter().filter_map(|path| {
                         let mut ty = ft;
-                        let mut offset = 0;
+                        let mut offset = l.fields[i];
+                        let mut packed = false;
                         for &fi in path {
                             offset += *u.layout_of(ty).fields.get(fi as usize)?;
                             ty = match u.tcx.tys.kind(ty) {
                                 TyKind::Tuple(args) => *u.tcx.tys.list(*args).get(fi as usize)?,
-                                TyKind::Adt(d, args, _) => u.tcx.field_ty(&u.prog,
-                                    crate::tcx::TypingEnv::fully_monomorphized(&u.prog),
-                                    *d, 0, fi, u.tcx.tys.list(*args)),
+                                TyKind::Adt(d, args, _) => {
+                                    packed |= u.tcx.adts.get(d).is_some_and(|a| a.repr_packed != 0);
+                                    u.tcx.field_ty(&u.prog,
+                                        crate::tcx::TypingEnv::fully_monomorphized(&u.prog),
+                                        *d, 0, fi, u.tcx.tys.list(*args))
+                                }
                                 _ => return None,
                             };
                         }
-                        u.needs_drop_glue(ty).then(|| (addr_off(f, *cur, a, offset), ty))
+                        u.needs_drop_glue(ty).then_some((offset, ty, packed))
                     }).collect(),
-                    None => vec![(a, ft)],
+                    None => vec![(l.fields[i], ft, false)],
                 };
-                if once {
-                    let flag = f.vreg(Cls::I);
-                    f.blocks[*cur as usize].insts.push(Inst::Load(Mem::Int(1, false), flag, p, l.fields[n + i] as i32));
-                    let yes = f.block();
-                    let join = f.block();
-                    f.blocks[*cur as usize].term = Term::Branch(flag, yes, join);
-                    *cur = yes;
-                    for (pa, pt) in &parts {
-                        call_drop(u, f, *cur, *pa, *pt);
-                    }
-                    f.blocks[*cur as usize].term = Term::Jump(join);
-                    *cur = join;
-                } else {
-                    for (pa, pt) in &parts {
-                        call_drop(u, f, *cur, *pa, *pt);
-                    }
+                for (off, ty, packed) in parts {
+                    let packed = packed.then(|| {
+                        let fl = u.layout_of(ty);
+                        (f.slot(fl.size, fl.align), fl.size)
+                    });
+                    let id = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, ty));
+                    items.push(CaptureDrop { flag: once.then(|| l.fields[n + i]), off, packed, drop: id, may: options.unwind && u.drop_may_unwind(ty) });
                 }
             }
+            glue_drop_captures(f, cur, p, &items);
         }
         TyKind::Array(e, n) => {
             let n = n.try_to_target_usize(&u.tcx.tys).expect("normalized array length");
@@ -1052,19 +1110,19 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
     // shim.rs:773-785: synthesized calls use the shim definition span.
     let definition = u.prog.def(def);
     l.pos = u.prog.files[definition.file as usize].ast.item(definition.item).lo;
-    let layout = l.layout(ret);
-    match &layout.leaves {
-        Some(leaves) if ret_fits(leaves) => { for leaf in leaves { l.f.rets.push(leaf.cls); } }
-        _ => { let p = l.f.vreg(Cls::I); l.f.params.push(p); l.f.sret = Some(p); l.sret = Some(p); }
-    }
+    // A method's own shim (`<dyn T>::m` as a fn pointer, a vtable entry) has the method's C ABI.
+    let c_abi = signature.header.abi.is_c_like() && matches!(shim.kind, ShimKind::Reify(..) | ShimKind::VTable(_));
+    if c_abi { l.f.aux_mut().cabi = Some(Box::new(crate::cabi::c_sig(u, &ps, ret, None, signature.header.abi))); }
+    let c_agg_ret = l.f.aux().cabi.as_ref().map(|cs| cs.ret.is_some());
+    l.declare_ret(ret, c_agg_ret);
     let mut vals = Vec::new();
     for (index, &p) in ps.iter().enumerate() {
-        let (regs, by_ptr) = if signature.header.abi == crate::types::Abi::RustCall && index + 1 == ps.len() { l.abi_tuple_param(p) } else { l.abi_param(p) };
+        let (regs, by_ptr) = if signature.header.abi == crate::types::Abi::RustCall && index + 1 == ps.len() { l.abi_tuple_param(p) } else { l.abi_param_c(p, c_abi) };
         vals.push((if by_ptr { Val::M(regs[0], 0) } else { Val::L(regs) }, p));
     }
     if matches!(shim.kind, ShimKind::ClosureOnce { track_caller: true, .. })
         || matches!(shim.kind, ShimKind::VTable(_)) && signature.track_caller() {
-        let p = l.f.vreg(Cls::I); l.f.params.push(p); l.caller_loc = Some(p);
+        let p = l.f.vreg(Cls::I); l.f.params.push(p.into()); l.caller_loc = Some(p);
     }
     let result = match shim.kind {
         ShimKind::FnPtrAsPtr(_, ty) | ShimKind::FnPtrFromPtr(_, ty) => {
@@ -1097,7 +1155,7 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
                     let result = l.emit_instance(instance, call_args, ret);
                     l.ret_val(result, ret);
                     l.finish();
-                    l.f.verify().map_err(|e| format!("shim RIR: {e}"))?;
+                    if crate::jit::verify_lowering() { l.f.verify().map_err(|e| format!("shim RIR: {e}"))?; }
                     return if let Some(error) = l.errors.first() { Err(error.clone()) } else { Ok(l.f) };
                 }
                 _ => panic!("FnPtr shim callable type"),
@@ -1143,6 +1201,6 @@ pub fn shim_func(u: &Unit, shim: &ShimInstance, id: u32) -> Result<Func, String>
     l.ret_val(result, ret);
     l.finish();
     if let Some(error) = l.errors.first() { return Err(error.clone()); }
-    l.f.verify().map_err(|e| format!("shim RIR: {e}"))?;
+    if crate::jit::verify_lowering() { l.f.verify().map_err(|e| format!("shim RIR: {e}"))?; }
     Ok(l.f)
 }

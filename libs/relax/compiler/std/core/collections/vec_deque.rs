@@ -536,14 +536,32 @@ impl<T> VecDeque<T> {
     }
 
     pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, generator: F) {
-        let mut generator = generator;
         if new_len > self.len {
-            self.reserve(new_len - self.len);
-            while self.len < new_len {
-                self.push_back(generator());
-            }
+            let n = new_len - self.len;
+            self.reserve(n);
+            // SAFETY: the reserve left n free slots.
+            unsafe { self.append_with(n, generator) };
         } else {
             self.truncate(new_len);
+        }
+    }
+
+    /// Writes `n` values of `make` behind the back; if one panics, those written stay.
+    /// # Safety: the ring has at least `n` free slots.
+    unsafe fn append_with<F: FnMut() -> T>(&mut self, n: usize, make: F) {
+        let mut make = make;
+        let cap = self.capacity();
+        let buf = self.buf_or_dangling();
+        let mut at = self.phys(self.len);
+        let mut guard = vec::SetLenOnDrop { len: &mut self.len, local_len: 0 };
+        while guard.local_len < n {
+            let v = make();
+            ptr::write(buf.add(at), v);
+            guard.local_len += 1;
+            at += 1;
+            if at == cap {
+                at = 0;
+            }
         }
     }
 
@@ -607,10 +625,11 @@ impl<T> VecDeque<T> {
 impl<T: Clone> VecDeque<T> {
     pub fn resize(&mut self, new_len: usize, value: T) {
         if new_len > self.len {
-            self.reserve(new_len - self.len);
-            while self.len < new_len {
-                self.push_back(value.clone());
-            }
+            let n = new_len - self.len;
+            self.reserve(n);
+            // SAFETY: the reserve left n free slots.
+            unsafe { self.append_with(n - 1, || value.clone()) };
+            self.push_back(value);
         } else {
             self.truncate(new_len);
         }
@@ -1074,18 +1093,30 @@ impl<'a, T> FusedIterator for Drain<'a, T> {}
 
 impl<'a, T> Drop for Drain<'a, T> {
     fn drop(&mut self) {
+        // SAFETY: the drain holds the deque exclusively until Drop returns.
         let d = unsafe { &mut *self.deque };
-        // drop what was not yielded
-        while self.front < self.back {
-            unsafe { ptr::drop_in_place(d.slot(self.front)) };
-            self.front += 1;
+        if self.start == self.end {
+            d.len = self.orig_len;
+            return;
         }
-        // move the tail down over the gap
+        if crate::mem::needs_drop::<T>() {
+            while self.front < self.back {
+                // SAFETY: only the unyielded interval still contains live elements.
+                unsafe { ptr::drop_in_place(d.slot(self.front)) };
+                self.front += 1;
+            }
+        }
         let tail = self.orig_len - self.end;
-        let mut i = 0;
-        while i < tail {
-            unsafe { ptr::copy_nonoverlapping(d.slot(self.end + i), d.slot(self.start + i), 1) };
-            i += 1;
+        if self.start == 0 {
+            // A prefix leaves every surviving element in its original slot.
+            d.head = if tail == 0 { 0 } else { d.phys(self.end) };
+        } else if !VecDeque::<T>::is_zst() {
+            let mut i = 0;
+            while i < tail {
+                // SAFETY: the gap is nonempty and each source precedes its reuse.
+                unsafe { ptr::copy_nonoverlapping(d.slot(self.end + i), d.slot(self.start + i), 1) };
+                i += 1;
+            }
         }
         d.len = self.start + tail;
     }

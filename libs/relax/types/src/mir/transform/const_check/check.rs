@@ -152,7 +152,7 @@ impl<'a> Checker<'a> {
             if block.is_cleanup {
                 continue;
             }
-            self.visit_basic_block_data(&self.ccx.body.projs, bb, block);
+            self.visit_basic_block_data(&self.ccx.body.arena, bb, block);
         }
     }
 
@@ -213,7 +213,7 @@ impl<'a> Checker<'a> {
                 // the final value of the constant.
                 // Note: This is only sound if every local that has a `StorageDead` has a
                 // `StorageDead` in every control flow path leading to a `return` terminator.
-                super::super::qualifs::is_indirect(&self.ccx.body.projs, place) || self.local_is_transient(place.local)
+                super::super::qualifs::is_indirect(&self.ccx.body.arena.projs, place) || self.local_is_transient(place.local)
             }
         };
         // Transient places cannot possibly escape because the place doesn't exist any more at the
@@ -259,8 +259,8 @@ impl<'a> Checker<'a> {
 }
 
 impl Visitor for Checker<'_> {
-    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(projs, rvalue, location);
+    fn visit_rvalue(&mut self, arena: &MirArena, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(arena, rvalue, location);
         let ccx = self.ccx;
 
         match rvalue {
@@ -327,18 +327,19 @@ impl Visitor for Checker<'_> {
         self.span = source_info.span;
     }
 
-    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, location: Location) {
+    fn visit_statement(&mut self, arena: &MirArena, statement: &Statement, location: Location) {
         self.visit_source_info(&statement.source_info);
-        self.super_statement(projs, statement, location);
+        self.super_statement(arena, statement, location);
     }
 
-    fn visit_terminator(&mut self, projs: &ProjTable, terminator: &Terminator, location: Location) {
+    fn visit_terminator(&mut self, arena: &MirArena, terminator: &Terminator, location: Location) {
         self.visit_source_info(&terminator.source_info);
-        self.super_terminator(projs, terminator, location);
+        self.super_terminator(arena, terminator, location);
         let ccx = self.ccx;
 
         match &terminator.kind {
-            TerminatorKind::Call { func, fn_span, call_source, args, .. } => {
+            TerminatorKind::Call(call) => {
+                let CallTerm { func, fn_span, call_source, args, .. } = &arena[*call];
                 let fn_ty = super::super::qualifs::operand_ty(ccx, func);
                 let fn_span = if fn_span.lo == 0 && fn_span.hi == 0 { self.span } else { *fn_span };
 
@@ -350,21 +351,21 @@ impl Visitor for Checker<'_> {
                     }
                     _ => return,
                 };
-                self.check_call(callee, args, fn_span, *call_source);
+                self.check_call(callee, &arena[*args], fn_span, *call_source);
             }
 
             // Forbid all `Drop` terminators unless the place being dropped is a local with no
             // projections that cannot be `NeedsNonConstDrop`.
-            TerminatorKind::Drop { place: dropped_place, .. } => {
-                self.check_drop_terminator(dropped_place, location, terminator.source_info.span);
+            TerminatorKind::Drop(id) => {
+                self.check_drop_terminator(&arena[*id].place, location, terminator.source_info.span);
             }
 
-            TerminatorKind::TailCall { .. }
+            TerminatorKind::TailCall(_)
             | TerminatorKind::InlineAsm(_)
-            | TerminatorKind::Yield { .. }
+            | TerminatorKind::Yield(_)
             | TerminatorKind::CoroutineDrop
             | TerminatorKind::UnwindTerminate(_)
-            | TerminatorKind::Assert { .. }
+            | TerminatorKind::Assert(_)
             | TerminatorKind::FalseEdge { .. }
             | TerminatorKind::FalseUnwind { .. }
             | TerminatorKind::Goto { .. }

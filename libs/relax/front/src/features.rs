@@ -2,7 +2,7 @@
 //! feature tables of rustc_feature (feature_tables.rs, generated from rustc 1.97.1).
 //! Gating is a check-time diagnostic: nothing here runs for a crate the check does not report.
 
-pub use crate::feature_tables::{ACCEPTED, GATED_ATTRS, GATED_CFGS, REMOVED, UNSTABLE};
+pub use crate::feature_tables::{GATED_ATTRS, GATED_CFGS, REMOVED, UNSTABLE};
 
 /// One name in a crate's `#![feature(..)]` attributes.
 #[derive(Debug, Clone)]

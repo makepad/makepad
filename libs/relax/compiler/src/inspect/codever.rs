@@ -11,7 +11,6 @@
 
 use super::{json_str, short};
 use crate::jit::{Callee, CodeKind, FnKey, PcMap, Unit};
-use std::sync::atomic::Ordering::Relaxed;
 
 /// Source lines a slot's own fn spans: (file, first line, last line). Closures and twins are
 /// their parent's / base's fn (a closure's source lies inside its parent fn).
@@ -280,9 +279,6 @@ pub struct PcCode {
     pub at: String,
     /// the inlined fn, when the pc's position lies outside the slot's own fn
     pub inlined: Option<Inlined>,
-    /// the pc lies in a split body's patched path (relax_codegen::patched): its frame left the
-    /// fast code at an exit after a patch of a fn the build inlined
-    pub patched: bool,
 }
 
 /// The fn an inlined copy comes from.
@@ -581,10 +577,10 @@ impl Resolver {
 
 /// What JIT pc `pc` is in (on the owner or with the unit otherwise stable: reads slots).
 pub fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
-    let (start, len, id, kind, part) = {
+    let (start, len, id, kind) = {
         let t = u.code.read().unwrap_or_else(|e| e.into_inner());
         let (start, len, id) = t.entry_at(pc)?;
-        (start, len, id, t.kind_of(start), t.function_base(start, pc) != start)
+        (start, len, id, t.kind_of(start))
     };
     let all = bodies(u, id);
     let b = all.iter().find(|b| b.start == start);
@@ -593,24 +589,19 @@ pub fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
         None => ("replaced", 0, None),
     };
     let pos = map.and_then(|m| m.lookup((pc - start) as u32));
+    // A pooled body has no pc map in memory: its pack has its lines.
+    let pooled = if pos.is_none() { crate::jit::pool_demand::source_lines(u, id, start, len) } else { None };
+    let mut levels: Vec<(String, Option<crate::program::DefId>, String)> = pooled.iter().flat_map(|l| l.resolve((pc - start) as u32))
+        .map(|f| (f.function.map_or_else(|| super::display_name(u, id, 0), str::to_string), None, crate::jit::pool_demand::line_str(&f))).collect();
     let at = match pos {
         Some(p) => u.pos_str(relax_backend::rir::pos_file(p), p as u32),
+        None if !levels.is_empty() => levels[0].2.clone(),
         None => u.prog.file_paths.get(u.fns[id as usize].file as usize).cloned().unwrap_or_default(),
     };
     // the line table's inline stack, else (older code) the fn whose span holds the position
-    let inlined = pos.and_then(|p| map.and_then(|m| r.inline_stack(u, id, start, m, p)).or_else(|| r.inlined_fn(u, id, start, p)));
-    let patched = part || pos.is_some_and(relax_backend::rir::pos_patched);
-    Some(PcCode { slot: id, start, len, kind, state, gen, at, inlined, patched })
-}
-
-/// Whether pc `pc` of slot `id`'s code body at `start` lies in a split body's patched path.
-pub fn in_patched_path(u: &Unit, id: u32, start: u64, pc: u64) -> bool {
-    {
-        let t = u.code.read().unwrap_or_else(|e| e.into_inner());
-        if !t.entry_at(pc).is_some_and(|(s, _, slot)| s == start && slot == id) { return false; }
-        if t.function_base(start, pc) != start { return true; }
-    }
-    bodies(u, id).iter().find(|b| b.start == start).and_then(|b| b.map.lookup((pc - start) as u32)).is_some_and(relax_backend::rir::pos_patched)
+    let inlined = pos.and_then(|p| map.and_then(|m| r.inline_stack(u, id, start, m, p)).or_else(|| r.inlined_fn(u, id, start, p)))
+        .or_else(|| (levels.len() > 1).then(|| Inlined { slot: None, name: levels[0].0.clone(), stack: std::mem::take(&mut levels), lost: false }));
+    Some(PcCode { slot: id, start, len, kind, state, gen, at, inlined })
 }
 
 /// The frame fields of a described pc: (fn name, file:line:col, module label, code JSON).
@@ -642,10 +633,6 @@ pub fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
     if let Some(r) = crate::stale::lookup(c.start) {
         module.push_str(" INVALIDATED");
         code.push_str(&format!(",\"invalidated\":{}", json_str(&r.reason)));
-    }
-    if c.patched {
-        module.push_str(&format!(" patched path of {}", short(&slot_name, 80)));
-        code.push_str(&format!(",\"patched_path\":{}", json_str(&format!("runs the patched path of `{}`: it left the fast code at an exit after a patch of a fn the build inlined, and its copies call their fns", short(&slot_name, 140)))));
     }
     let name = match &c.inlined {
         Some(i) => {
@@ -709,6 +696,10 @@ pub fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
         if let Some((_, name)) = code.glue_at(pc) {
             return Some((name.to_string(), "jit/glue"));
         }
+        if let Some(id) = code.entry_pad_at(pc).filter(|&id| (id as usize) < u.fns.len()) {
+            drop(code);
+            return Some((format!("[entry pad of {}]", super::display_name(u, id, 0)), "jit/glue entry pad"));
+        }
     }
     // the hop between a slot's table word and its body word: the live harness's entry mark, or
     // an aux unit's plain thunk
@@ -719,20 +710,6 @@ pub fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
     for (kind, what, module) in [(0usize, "thunk of", "jit/glue thunk"), (1, "lazy stub of", "jit/glue stub")] {
         if let Some((id, _)) = u.slots.find(kind, pc).filter(|(id, _)| (*id as usize) < u.fns.len()) {
             return Some((format!("[{} {}]", what, super::display_name(u, id, 0)), module));
-        }
-    }
-    // a call counter's stub (tier record word 2: where the slot's counting stub is)
-    #[cfg(target_arch = "aarch64")]
-    let cs = relax_backend::arm64::COUNT_STUB_SIZE as u64;
-    #[cfg(not(target_arch = "aarch64"))]
-    let cs = relax_backend::x64::COUNT_STUB_SIZE as u64;
-    for id in 0..u.fns.len() as u32 {
-        if !u.slots.has_seg(relax_backend::rir::SlotTable::locate(id).0) {
-            break;
-        }
-        let stub = unsafe { (*(u.slots.tier(id) as *const std::sync::atomic::AtomicU64).add(2)).load(Relaxed) };
-        if stub != 0 && pc >= stub && pc < stub + cs {
-            return Some((format!("[count stub of {}]", super::display_name(u, id, 0)), "jit/glue count"));
         }
     }
     let v = u.veneers.try_lock().ok()?;
@@ -876,8 +853,6 @@ pub struct CopyCheck {
     pub copies: u64,
     /// copies no edit of their fn rebuilds: an edit leaves them running the old text
     pub untracked: u64,
-    /// of those, the ones no patch flag of the fn guards
-    pub unguarded: u64,
     /// of those, the ones the inputs the code was recorded with miss (a later session's edit
     /// leaves the entry valid)
     pub unrecorded: u64,
@@ -891,8 +866,8 @@ pub struct CopyCheck {
     pub no_table: u64,
     /// untracked copies by the host code's tier and origin
     pub by_code: std::collections::BTreeMap<String, u64>,
-    /// the first `n` untracked copies: (host slot, the inlined fn items, guarded, recorded)
-    pub rows: Vec<(u32, Vec<crate::program::DefId>, bool, bool)>,
+    /// the first `n` untracked copies: (host slot, the inlined fn items, recorded)
+    pub rows: Vec<(u32, Vec<crate::program::DefId>, bool)>,
 }
 
 /// The inlined copies in the installed code of `targets` that no edit of the inlined fn
@@ -1011,13 +986,11 @@ pub fn check_copies(u: &mut Unit, targets: &[u32], n: usize) -> CopyCheck {
                 continue;
             }
             out.untracked += 1;
-            let guarded = inputs.iter().filter_map(|c| c.as_slot()).any(|s| u.copy_hosts_of(s).binary_search(&x).is_ok());
             let recorded = inputs.iter().any(|c| rec.contains(c));
-            out.unguarded += !guarded as u64;
             out.unrecorded += !recorded as u64;
             *out.by_code.entry(label(kind)).or_default() += 1;
             if out.rows.len() < n {
-                out.rows.push((x, ds, guarded, recorded));
+                out.rows.push((x, ds, recorded));
             }
         }
     }

@@ -87,9 +87,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("fn sigs ({})", u.tcx.signature_count()), u.tcx.signature_bytes() as u64));
     let (mut n_rir, mut rir, mut spec, mut pcm, mut names) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut history = 0u64;
-    let (a, b) = u.copy_index_bytes();
-    let (mut copies, mut copy_hosts) = (a as u64, b as u64);
-    history += copies + copy_hosts;
+    let mut copies = u.copy_index_bytes() as u64;
+    history += copies;
     let (mut n_fns, mut n_meta, mut n_build) = (0u64, 0u64, 0u64);
     let (mut rir_by, mut rir_n) = ([0u64; 3], [0u64; 3]);
     let mut parts = [0u64; 4];
@@ -105,10 +104,9 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
         names += f.name().len() as u64;
         pcm += f.meta().pc_map.bytes() as u64;
         if let Some(h) = &f.meta().history {
-            let [(_, a), (_, b)] = h.copy_storage();
-            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + (a + b) as u64;
+            let (_, a) = h.copy_storage();
+            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + a as u64;
             copies += a as u64;
-            copy_hosts += b as u64;
             pcm += h.prev.iter().map(|p| p.2.bytes() as u64).sum::<u64>() + h.retired.iter().map(|p| p.2.bytes() as u64).sum::<u64>();
         }
         if let Some(r) = &f.meta().rir {
@@ -145,7 +143,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
                 put(2, (&**h as *const crate::jit::SlotHistory).cast(), std::mem::size_of::<crate::jit::SlotHistory>());
                 put(2, h.prev.as_ptr().cast(), h.prev.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
                 put(2, h.retired.as_ptr().cast(), h.retired.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
-                for (p, bytes) in h.copy_storage() { put(2, p, bytes); }
+                let (p, bytes) = h.copy_storage();
+                put(2, p, bytes);
                 for x in h.prev.iter() {
                     if let Some(p) = x.2.own_ptr() { put(1, p, x.2.bytes()); }
                 }
@@ -199,7 +198,6 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push(("slot names".to_string(), names));
     out.push(("slot histories".to_string(), history));
     out.push(("slot histories: of which copy records (inlined_into)".to_string(), copies));
-    out.push(("slot histories: of which copy hosts (copy_hosts)".to_string(), copy_hosts));
     out.push(("slot pc maps".to_string(), pcm));
     // the variable tables in the installed bodies' pc maps (makepad inspect `locals`) and the
     // debug tables the retained RIR carries
@@ -219,7 +217,7 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
             });
         }
         if let Some(r) = &f.meta().rir {
-            dbg_bytes += vbytes(&r.dbg) + r.dbg.iter().map(|d| vbytes(&d.k) + match &d.loc { relax_backend::rir::DbgLoc::Regs(v) => vbytes(v), _ => 0 }).sum::<u64>();
+            dbg_bytes += vbytes(&r.aux().dbg) + r.aux().dbg.iter().map(|d| vbytes(&d.k) + match &d.loc { relax_backend::rir::DbgLoc::Regs(v) => vbytes(v), _ => 0 }).sum::<u64>();
         }
     }
     out.push((format!("slot pc maps: of which variable tables ({} bodies)", n_vars), var_bytes));
@@ -341,14 +339,7 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
 /// Shallow bytes of one RIR function (blocks, insts, positions, vregs, slots).
 /// (insts bytes used, insts capacity, pos used, pos capacity) of one RIR function
 pub fn rir_parts(f: &relax_backend::rir::Func) -> [u64; 4] {
-    let mut r = [0u64; 4];
-    for blk in &f.blocks {
-        r[0] += (blk.insts.len() * std::mem::size_of::<relax_backend::rir::Inst>()) as u64;
-        r[1] += vbytes(&blk.insts);
-        r[2] += (blk.pos.len() * 8) as u64;
-        r[3] += vbytes(&blk.pos);
-    }
-    r
+    f.blocks.part_bytes()
 }
 
 pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
@@ -358,64 +349,25 @@ pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
 /// A cache entry can become the last owner of a shared digest. Charge
 /// it at admission so other workers dropping their copies costs no space.
 pub(crate) fn rir_storage(f: &relax_backend::rir::Func, charge_shared: bool) -> u64 {
-    use relax_backend::rir::{Callee, CArg, CSig, DbgLoc, Inst, Term};
-    fn signature(s: &CSig) -> u64 {
-        let mut bytes = std::mem::size_of_val(s) as u64 + vbytes(&s.args);
-        for arg in &s.args {
-            if let CArg::Agg(agg) = arg { bytes += vbytes(&agg.fields); }
-        }
-        if let Some(ret) = &s.ret { bytes += vbytes(&ret.fields); }
-        bytes
-    }
-    // a callee's own boxes (a foreign signature, an assembly block)
-    fn callee(c: &Callee) -> u64 {
-        match c {
-            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => signature(s),
-            Callee::Asm(a) => std::mem::size_of_val(&**a) as u64 + vbytes(&a.code) + vbytes(&a.fixups) + vbytes(&a.ins) + vbytes(&a.outs),
-            _ => 0,
-        }
-    }
-    // the struct itself (the Arc's payload) and every array it owns
-    let mut b = std::mem::size_of::<relax_backend::rir::Func>() as u64 + f.name.capacity() as u64;
-    b += vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + vbytes(&f.rets);
-    b += vbytes(&f.noalias) + vbytes(&f.withheld_noalias) + vbytes(&f.deref) + vbytes(&f.sret_callees) + vbytes(&f.notes);
-    b += vbytes(&f.nocapture) + vbytes(&f.nounwind_inputs) + vbytes(&f.call_summaries) + vbytes(&f.pending) + vbytes(&f.owned) + vbytes(&f.nonnull);
-    b += vbytes(&f.param_ints) + vbytes(&f.ranged) + vbytes(&f.inl) + vbytes(&f.inl_slots) + vbytes(&f.dbg) + vbytes(&f.halves);
-    b += vbytes(&f.guard_calls) + vbytes(&f.unguarded_flags) + vbytes(&f.inl_digest) + vbytes(&f.inl_waits);
-    if let Some(s) = &f.cabi {
-        b += signature(s);
-    }
-    for (c, ..) in &f.nocapture {
-        b += callee(c);
-    }
-    for d in &f.dbg {
-        b += vbytes(&d.k);
-        if let DbgLoc::Regs(v) = &d.loc {
-            b += vbytes(v);
-        }
-    }
+    // the struct itself (the Arc's payload), its pools and side record, and every array it owns
+    let mut b = std::mem::size_of::<relax_backend::rir::Func>() as u64 + f.name().len() as u64;
+    b += f.blocks.heap_bytes() + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + f.ops.heap_bytes() + f.aux_bytes();
     if let Some(d) = f.digest.as_ref().filter(|d| charge_shared || std::sync::Arc::strong_count(d) == 1) {
         b += std::mem::size_of_val(&**d) as u64 + vbytes(&d.slots) + vbytes(&d.syms);
     }
-    for blk in &f.blocks {
-        b += vbytes(&blk.insts) + vbytes(&blk.pos);
-        for i in &blk.insts {
-            if let Inst::Call(c, args, rets) = i {
-                b += vbytes(args) + vbytes(rets) + callee(c);
-            }
-        }
-        match &blk.term {
-            Term::Ret(v) => b += vbytes(v),
-            Term::Switch(_, table) => {
-                b += std::mem::size_of_val(&**table) as u64 + vbytes(&table.targets) + vbytes(&table.succ);
-            }
-            _ => {}
-        }
-    }
-    if let Some(l) = &f.lowering {
+    if let Some(l) = &f.aux().lowering {
         b += rir_storage(l, charge_shared);
     }
     b
+}
+
+/// `rir_storage` of a packed body, a shared digest charged.
+pub(crate) fn packed_storage(p: &relax_backend::rir::PackedFunc) -> u64 {
+    let mut b = std::mem::size_of_val(p) as u64 + p.name.as_ref().map_or(0, |n| n.len() as u64) + p.heap_bytes();
+    if let Some(d) = &p.digest {
+        b += std::mem::size_of_val(&**d) as u64 + vbytes(&d.slots) + vbytes(&d.syms);
+    }
+    b + p.aux().lowering.as_ref().map_or(0, |l| rir_storage(l, true))
 }
 
 /// RELAX_AST_STATS=1: heap bytes the trees' nested vectors and boxes hold, by node kind
@@ -474,7 +426,7 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relax_backend::rir::{Callee, Cls, Func, Inst, Term};
+    use relax_backend::rir::{CallData, Callee, Cls, Func, Term};
 
     #[test]
     fn a_bodys_bytes_count_its_struct_and_nested_arrays() {
@@ -483,21 +435,20 @@ mod tests {
         assert!(empty >= std::mem::size_of::<Func>() as u64, "the struct itself");
         let b = f.block() as usize;
         let v = f.vreg(Cls::I);
-        f.blocks[b].insts = vec![Inst::Call(Callee::Fn(1), Vec::new(), Vec::new())];
-        f.blocks[b].pos = vec![0];
-        f.blocks[b].term = Term::Ret(Vec::new());
+        f.blocks.at_mut(b).set_insts(vec![f.ops.call(Callee::Fn(1), [], [])], 0);
+        f.blocks[b].term = Term::Ret0;
         let bare = rir_bytes(&f);
-        f.blocks[b].insts[0] = Inst::Call(Callee::Fn(1), vec![v; 8], vec![v; 4]);
-        f.blocks[b].term = Term::Ret(vec![v; 2]);
-        let operands = 14 * std::mem::size_of_val(&v) as u64;
-        assert_eq!(rir_bytes(&f) - bare, operands, "call and return operands");
+        f.blocks.at_mut(b).set(0, f.ops.call(Callee::Fn(1), [v; 8], [v; 4]));
+        f.blocks[b].term = f.ops.ret([v; 5]);
+        f.ops.shrink_to_fit();
+        let operands = 17 * std::mem::size_of_val(&v) + std::mem::size_of::<CallData>();
+        assert_eq!(rir_bytes(&f) - bare, operands as u64, "call and return operands");
         let before = rir_bytes(&f);
-        f.inl = vec![(0, 0); 3];
-        f.nonnull = vec![v; 5];
-        f.param_ints = vec![(v, 4, false); 2];
-        assert!(rir_bytes(&f) >= before + 3 * 16 + 5 * 4 + 2 * 8, "the side arrays");
+        f.aux_mut().inl = vec![(0, 0); 3];
+        f.set_deref(v, 1 << 20);
+        assert!(rir_bytes(&f) >= before + 3 * 16 + 8, "the side arrays");
         let before = rir_bytes(&f);
-        f.lowering = Some(std::sync::Arc::new(Func::new(String::new(), 0)));
+        f.aux_mut().lowering = Some(std::sync::Arc::new(Func::new(String::new(), 0)));
         assert_eq!(rir_bytes(&f) - before, empty, "a carried lowering");
         let before = rir_bytes(&f);
         let digest = std::sync::Arc::new(relax_backend::rir::BodyDigest { raw: 0, slots: vec![1; 16], syms: vec![2; 4] });
@@ -507,5 +458,22 @@ mod tests {
         assert_eq!(rir_bytes(&f), before);
         drop(digest);
         assert_eq!(rir_bytes(&f), charged);
+    }
+
+    #[test]
+    fn a_packed_body_is_charged_for_what_it_holds() {
+        let mut f = Func::new("f".into(), 0);
+        let b = f.block() as usize;
+        let v = f.vreg(Cls::I);
+        f.blocks.at_mut(b).set_insts(vec![relax_backend::rir::Inst::VConst(v, 1); 40], 7);
+        f.blocks[b].term = Term::Ret1(v);
+        f.digest = Some(std::sync::Arc::new(relax_backend::rir::BodyDigest { raw: 0, slots: vec![1; 16], syms: vec![2; 4] }));
+        let insts = 40 * std::mem::size_of::<relax_backend::rir::Inst>() as u64;
+        let bare = packed_storage(&f.freeze());
+        assert!(bare >= insts + 20 * 4 && bare < rir_storage(&f, true), "{bare}");
+        let lowering = Func::new(String::new(), 0);
+        let carried = rir_storage(&lowering, true);
+        f.aux_mut().lowering = Some(std::sync::Arc::new(lowering));
+        assert!(packed_storage(&f.freeze()) >= bare + carried, "a carried lowering");
     }
 }

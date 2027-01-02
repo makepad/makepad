@@ -447,5 +447,4 @@ strings::fields!(Item, module, names, kind, range, header, members, head, global
 impl Pack for Kind {
     fn pack(&self, w: &mut Vec<u8>, _: &mut strings::Strings) { self.put(w); }
     fn unpack(r: &mut Decode<'_>, _: &[String]) -> Option<Self> { Self::get(r) }
-    fn plain_size(&self) -> usize { 1 }
 }

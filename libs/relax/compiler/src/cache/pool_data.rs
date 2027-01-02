@@ -12,6 +12,7 @@ use crate::syms::{self, SymKind, SymShape};
 use relax_backend::asm::TargetArch;
 use relax_backend::rir::{Sym, SymClass};
 use relax_pool_wire::blocks::{VerifiedBlocks, STREAM_BLOCK};
+use relax_pool_wire::fast::FastTag;
 use relax_pool_wire::image::{DataHead, FastDataImage, FastDataMap, FastDataReloc, LaunchHead};
 use relax_pool_wire::record::{DataKind, DataRecord, DiagTail, Table, SELF_SYM};
 use relax_pool_wire::{to_usize, Digest32 as Id, RelocField, RelocRole, WireError, WireReader, WireReloc, WireWriter};
@@ -43,9 +44,9 @@ fn put_text(w: &mut impl WireWriter, s: &str) -> Result<()> {
     w.put(s.as_bytes())
 }
 
-fn text(r: &mut WireReader<'_>) -> Result<String> {
+fn text<'a, T: From<&'a str>>(r: &mut WireReader<'a>) -> Result<T> {
     let n = to_usize(r.u64()?, "string length")?;
-    Ok(std::str::from_utf8(r.take(n)?).map_err(|_| invalid("string encoding"))?.to_owned())
+    Ok(std::str::from_utf8(r.take(n)?).map_err(|_| invalid("string encoding"))?.into())
 }
 
 fn flag(r: &mut WireReader<'_>) -> Result<bool> {
@@ -73,18 +74,19 @@ macro_rules! tags {
     }
 }
 
-tags!(TierField { Loop = 1, Patch = 2, CopyVersion = 3 });
+tags!(TierField { Loop = 1 });
+
 tags!(ImportKind { Function = 1, Static = 2 });
 tags!(ImportPolicy { Required = 1, Optional = 2 });
 tags!(TlsForm { FixedTp = 1, Block = 2 });
 tags!(KeyShape { TwoLoad = 1, X64Disp = 2, Arm64Signed = 3, Arm64Scaled = 4 });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Import {
+pub struct Import<T = String> {
     pub kind: ImportKind,
     pub abi: Id,
     pub def: Id,
-    pub name: String,
+    pub name: T,
     pub policy: ImportPolicy,
 }
 
@@ -119,13 +121,14 @@ impl Tls {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Sandbox {
-    SbThunk(Id), SbPlace(Id), SbTls(Id), SbTable, SbHost(String),
+pub enum Sandbox<T = String> {
+    SbThunk(Id), SbPlace(Id), SbTls(Id), SbTable, SbHost(T),
 }
 
+/// Projection borrows text from the same validated descriptor codec.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PoolSymDesc {
-    Rt { entry: String, abi: Id },
+pub enum PoolSymDesc<T = String> {
+    Rt { entry: T, abi: Id },
     Data(Id),
     /// Definition identity names storage. The receiver supplies its domain offset.
     Static(Id),
@@ -133,17 +136,25 @@ pub enum PoolSymDesc {
     /// Allocation site, or the original object for a domain copy of a constant.
     Rw(Id),
     ThreadLocal(Tls),
-    Site { file: Id, pos: u32, line: u32, col: u32, msg: String },
+    Site { file: Id, pos: u32, line: u32, col: u32, msg: T },
     Thunk(Id),
     TierRec { slot: Id, field: TierField },
     Made(Id),
-    Note(String),
-    Provided { binding: Id, name: String },
+    Note(T),
+    Provided { binding: Id, name: T },
     /// Available at capture. Missing records the near stand-in separately.
-    Foreign(Import),
-    Missing(Import),
-    Sandbox { domain: Id, target: Sandbox },
+    Foreign(Import<T>),
+    Missing(Import<T>),
+    Sandbox { domain: Id, target: Sandbox<T> },
 }
+
+/// Keep only the route until every binding has a slot. Consume the
+/// definition or site dependency while walking the descriptor table.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FastRoute { External(FastTag), Thunk(Id), Tier(Id, u16) }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RouteRef { None, Tls(Tls), Import(Id), Site(Id) }
 
 /// Interface to the producer's stable identity dictionary. Local indices
 /// appear only in requests, never in the serialized answer.
@@ -188,7 +199,11 @@ impl PoolSymDesc {
                     let sites = u.sites.lock().unwrap_or_else(|e| e.into_inner());
                     let site = sites.get(*i as usize).ok_or(invalid("site"))?;
                     let (_, line, col) = site.location();
-                    (site.file, site.pos, line, col, site.msg.clone())
+                    // An expansion's own offset moves with the bodies before it.
+                    // The call it is reported at has the same line and column.
+                    let pos = u.prog.files.get(site.file as usize).filter(|f| !f.token_input)
+                        .map_or(site.pos, |f| f.diagnostic_pos(site.pos));
+                    (site.file, pos, line, col, site.msg.clone())
                 };
                 Self::Site { file: ids.stable(File(f))?, pos, line, col, msg }
             }
@@ -196,8 +211,6 @@ impl PoolSymDesc {
             SymKind::TierRec(i) => {
                 let field = match s.off {
                     0 => TierField::Loop,
-                    crate::jit::PATCH_FLAG_OFF => TierField::Patch,
-                    crate::jit::COPY_VER_OFF => TierField::CopyVersion,
                     _ => return Err(invalid("tier field")),
                 };
                 addend = 0;
@@ -245,9 +258,40 @@ impl PoolSymDesc {
         Ok((desc, addend))
     }
 
+    pub fn decode(bytes: &[u8]) -> Result<Self> { Self::read(bytes) }
+
+    pub(super) fn is_self_thunk(namespace: Id, bytes: &[u8]) -> Result<bool> {
+        Ok(matches!(PoolSymDesc::<&str>::read(bytes)?, PoolSymDesc::Thunk(s) if s == namespace))
+    }
+
+    pub(super) fn fast_route(namespace: Id, bytes: &[u8]) -> Result<Option<(FastRoute, RouteRef)>> {
+        use PoolSymDesc::*;
+        let desc = PoolSymDesc::<&str>::read(bytes)?;
+        let tag = match desc {
+            Thunk(s) if s == namespace => return Ok(None),
+            Thunk(s) => return Ok(Some((FastRoute::Thunk(s), RouteRef::None))),
+            TierRec { slot, field } => return Ok(Some((FastRoute::Tier(slot, field as u16), RouteRef::None))),
+            ThreadLocal(t) => return Ok(Some((FastRoute::External(FastTag::Tls), RouteRef::Tls(t)))),
+            Foreign(i) => return Ok(Some((FastRoute::External(FastTag::Foreign), RouteRef::Import(i.def)))),
+            Missing(i) => return Ok(Some((FastRoute::External(FastTag::Missing), RouteRef::Import(i.def)))),
+            Site { file, .. } => return Ok(Some((FastRoute::External(FastTag::Site), RouteRef::Site(file)))),
+            Data(_) => FastTag::RoData,
+            Static(_) | Rw(_) => FastTag::RwData,
+            StaticAddr(_) => FastTag::StaticAddr,
+            Made(_) => FastTag::Made,
+            Rt { .. } => FastTag::Rt,
+            Note(_) => FastTag::Note,
+            Provided { .. } => FastTag::Provided,
+            Sandbox { .. } => return Err(invalid("sandbox desktop binding")),
+        };
+        Ok(Some((FastRoute::External(tag), RouteRef::None)))
+    }
+}
+
+impl<T: AsRef<str>> PoolSymDesc<T> {
     pub fn class(&self) -> SymClass {
         match self {
-            Self::Rt { entry, .. } => SymShape::Rt(entry),
+            Self::Rt { entry, .. } => SymShape::Rt(entry.as_ref()),
             Self::Data(_) => SymShape::Data,
             Self::Static(_) => SymShape::Static,
             Self::StaticAddr(_) => SymShape::StaticAddr,
@@ -271,30 +315,32 @@ impl PoolSymDesc {
             Self::Data(i) | Self::Static(i) | Self::StaticAddr(i) | Self::Rw(i)
             | Self::Thunk(i) | Self::Made(i) | Self::TierRec { slot: i, .. }
             | Self::Site { file: i, .. } => require(!i.is_zero(), "symbol identity"),
-            Self::Rt { entry, abi } => require(named(entry) && !abi.is_zero(), "runtime entry"),
-            Self::Note(n) => require(named(n), "reach key"),
+            Self::Rt { entry, abi } => require(named(entry.as_ref()) && !abi.is_zero(), "runtime entry"),
+            Self::Note(n) => require(named(n.as_ref()), "reach key"),
             Self::ThreadLocal(t) => require(!t.def.is_zero() && !t.initializer.is_zero() && !t.slow.is_zero()
                 && (t.order < Tls::DEFINITION || t.order == Tls::definition_order(t.def))
                 && t.size != 0 && t.align.is_power_of_two() && t.size % t.align == 0
                 && t.first_use.is_none_or(|f| f == t.size && f < u32::MAX), "TLS layout"),
-            Self::Provided { name, binding } => require(!binding.is_zero() && named(name) && matches!(name.split_once(':'),
+            Self::Provided { name, binding } => require(!binding.is_zero() && named(name.as_ref()) && matches!(name.as_ref().split_once(':'),
                 Some(("static" | "shim" | "last_panic" | "drop", key)) if !key.is_empty()), "provided binding"),
             Self::Sandbox { domain, target } => require(!domain.is_zero() && match target {
-                Sandbox::SbHost(name) => named(name) && matches!(name.split_once(':'), Some(("rt" | "c", key)) if !key.is_empty()),
+                Sandbox::SbHost(name) => named(name.as_ref()) && matches!(name.as_ref().split_once(':'), Some(("rt" | "c", key)) if !key.is_empty()),
                 Sandbox::SbTable => true,
                 Sandbox::SbThunk(i) | Sandbox::SbPlace(i) | Sandbox::SbTls(i) => !i.is_zero(),
             }, "sandbox binding"),
             Self::Foreign(i) | Self::Missing(i) => {
-                require(named(&i.name) && !i.abi.is_zero() && !i.def.is_zero(), "import identity")?;
+                require(named(i.name.as_ref()) && !i.abi.is_zero() && !i.def.is_zero(), "import identity")?;
                 if matches!(self, Self::Missing(_)) || i.policy == ImportPolicy::Optional {
                     require(i.kind == ImportKind::Function && i.policy == ImportPolicy::Optional
-                        && !i.name.starts_with("__relax_"), "optional foreign function")?;
+                        && !i.name.as_ref().starts_with("__relax_"), "optional foreign function")?;
                 }
                 Ok(())
             }
         }
     }
+}
 
+impl PoolSymDesc {
     pub fn encode(&self, w: &mut impl WireWriter) -> Result<()> {
         self.validate()?;
         w.put_u8(1)?;
@@ -352,8 +398,10 @@ impl PoolSymDesc {
             }
         }
     }
+}
 
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+impl<T: AsRef<str>> PoolSymDesc<T> {
+    fn read<'a>(bytes: &'a [u8]) -> Result<Self> where T: From<&'a str> {
         let r = &mut WireReader::new(bytes);
         require(r.u8()? == 1, "symbol version")?;
         let class = r.u8()?;
@@ -819,37 +867,50 @@ impl<'a> DataGraph<'a> {
         Self::from_tables(checked, Self::symbol_table(symbols)?, |_| false)
     }
 
-    pub(super) fn symbol_table(symbols: impl IntoIterator<Item = (Id, PoolSymDesc)>) -> Result<BTreeMap<Id, PoolSymDesc>> {
+    fn symbol_table(symbols: impl IntoIterator<Item = (Id, PoolSymDesc)>) -> Result<BTreeMap<Id, PoolSymDesc>> {
         let mut count = 0;
         let table: BTreeMap<_, _> = symbols.into_iter().inspect(|_| count += 1).collect();
         require(table.len() == count, "duplicate symbol")?;
         Ok(table)
     }
 
-    fn prepare(mut objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>, prior: &BakedRefs)
-        -> Result<(Self, BTreeSet<Id>)> {
-        use PoolSymDesc::*;
-        if !objects.is_sorted_by_key(|o| o.record.data_id) { objects.sort_unstable_by_key(|o| o.record.data_id); }
-        let count = objects.len();
-        let mut graph = Self { objects, symbols, positions: crate::fxhash::HashMap::with_capacity_and_hasher(count, Default::default()),
-            private: Vec::with_capacity(count), tls: BTreeMap::new() };
-        for (i, (rec, _)) in graph.objects.iter().map(CheckedData::parts).enumerate() {
-            graph.private.push(!matches!(rec.kind, DataKind::Rodata | DataKind::Vtable));
-            require(graph.positions.insert(rec.data_id, i).is_none(), "duplicate object")?;
-        }
-        let object = |id: &Id| graph.positions.get(id).map(|&i| graph.objects[i].parts());
+    fn prepare<'s>(objects: &[CheckedData<'a>], symbols: impl Iterator<Item = (Id, &'s PoolSymDesc)>, prior: &BakedRefs)
+        -> Result<(crate::fxhash::HashMap<Id, usize>, Vec<bool>, TlsBindings)> {
+        let (positions, mut private) = Self::positions(objects)?;
         let mut tls = TlsBindings::default();
-        for (&key, desc) in &graph.symbols {
+        Self::check_symbols(objects, &positions, symbols, prior, |i| private[i] = true, |key, t| tls.insert(key, t))?;
+        Ok((positions, private, tls))
+    }
+
+    /// Where each object is, and whether its own kind makes it private.
+    fn positions(objects: &[CheckedData<'a>]) -> Result<(crate::fxhash::HashMap<Id, usize>, Vec<bool>)> {
+        let count = objects.len();
+        let mut positions = crate::fxhash::HashMap::with_capacity_and_hasher(count, Default::default());
+        let mut private = Vec::with_capacity(count);
+        for (i, (rec, _)) in objects.iter().map(CheckedData::parts).enumerate() {
+            private.push(!matches!(rec.kind, DataKind::Rodata | DataKind::Vtable));
+            require(positions.insert(rec.data_id, i).is_none(), "duplicate object")?;
+        }
+        Ok((positions, private))
+    }
+
+    /// Checks each descriptor against the storage it names. Gives `copied` the objects a domain
+    /// copies and `tls` the thread-locals, whose order only all the symbols together decide.
+    fn check_symbols<'s>(objects: &[CheckedData<'a>], positions: &crate::fxhash::HashMap<Id, usize>,
+        symbols: impl Iterator<Item = (Id, &'s PoolSymDesc)>, prior: &BakedRefs, mut copied: impl FnMut(usize),
+        mut tls: impl FnMut(Id, &'s Tls) -> Result<()>) -> Result<()> {
+        use PoolSymDesc::*;
+        let object = |id: &Id| positions.get(id).map(|&i| objects[i].parts());
+        for (key, desc) in symbols {
             require(!key.is_zero(), "reserved symbol")?;
-            desc.validate()?;
             if let Some(old) = desc.storage().and_then(|id| prior.get(&id)) {
                 let row = old.row;
-                require(!graph.positions.contains_key(&row.data_id), "resubmitted baked data")?;
+                require(!positions.contains_key(&row.data_id), "resubmitted baked data")?;
                 let rw = row.slab == FastDataReloc::RW;
                 match desc {
                     ThreadLocal(t) => {
                         require(rw && row.size == u64::from(t.size) && row.align == t.align, "baked TLS initializer")?;
-                        tls.insert(key, t)?;
+                        tls(key, t)?;
                     }
                     Made(_) => require(old.vtable, "baked vtable")?,
                     Rw(_) | Static(_) | StaticAddr(_) => require(rw, "baked domain storage")?,
@@ -864,7 +925,7 @@ impl<'a> DataGraph<'a> {
                     (Data(_), Owner::Content | Owner::Named | Owner::MadeVtable | Owner::Allocation)
                     | (Static(_) | StaticAddr(_), Owner::Static)
                     | (Rw(_), Owner::Allocation)) || meta.const_copy(desc), "storage identity")?;
-                if matches!(desc, Rw(_)) { graph.private[graph.positions[&target]] = true; }
+                if matches!(desc, Rw(_)) { copied(positions[&target]); }
             }
             match desc {
                 ThreadLocal(t) => {
@@ -872,15 +933,14 @@ impl<'a> DataGraph<'a> {
                     require(matches!(rec.kind, DataKind::Tls | DataKind::TlsBss)
                         && rec.size == u64::from(t.size) && rec.align == t.align
                         && rec.kind.zero_filled() == t.first_use.is_none(), "TLS initializer")?;
-                    tls.insert(key, t)?;
+                    tls(key, t)?;
                 }
                 Made(v) => require(object(v).and_then(|(_, m)| m.vtable.as_ref())
                     .is_some_and(|vt| vt.made == key), "made cell association")?,
                 _ => {}
             }
         }
-        graph.tls = tls.order;
-        Ok((graph, tls.templates))
+        Ok(())
     }
 
     fn check_edges(rec: &DataRecord<'_>, meta: &DataMeta, templates: &BTreeSet<Id>, used: &mut Vec<bool>,
@@ -901,26 +961,36 @@ impl<'a> DataGraph<'a> {
         require(used.iter().all(|v| *v), "unused initializer symbol")
     }
 
-    /// Publication has a complete descriptor table. Check every edge
-    /// independently without constructing the receiver's domain closure.
-    pub(super) fn check_publication(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>, prior: &BakedRefs) -> Result<()> {
-        let (graph, templates) = Self::prepare(objects, symbols, prior)?;
+    /// Publication has just validated each descriptor in PoolSymDesc::encode.
+    /// Use that same sorted slice for edge checks without building a receiver table.
+    pub(super) fn check_publication(objects: &[CheckedData<'a>], symbols: &[(Id, PoolSymDesc)], prior: &BakedRefs) -> Result<()> {
+        require(symbols.windows(2).all(|p| p[0].0 < p[1].0), "duplicate symbol")?;
+        let (positions, _) = Self::positions(objects)?;
+        let found = super::pool_pack::map_chunks(symbols, |part| {
+            let mut found = Vec::new();
+            Self::check_symbols(objects, &positions, part.iter().map(|(key, desc)| (*key, desc)), prior, |_| {},
+                |key, t| { found.push((key, t)); Ok(()) })?;
+            Ok::<_, WireError>(found)
+        })?;
+        let mut tls = TlsBindings::default();
+        for (key, t) in found.into_iter().flatten() { tls.insert(key, t)?; }
+        let symbol = |key: &Id| symbols.binary_search_by(|s| s.0.cmp(key)).ok().map(|i| &symbols[i].1);
         let check = |part: &[CheckedData<'_>]| {
             let mut used = Vec::new();
             for (rec, meta) in part.iter().map(CheckedData::parts) {
-                Self::check_edges(rec, meta, &templates, &mut used, |key, role, _| {
-                    graph.symbols.get(&key).ok_or(invalid("missing data symbol"))?.check_role(role)
+                Self::check_edges(rec, meta, &tls.templates, &mut used, |key, role, _| {
+                    symbol(&key).ok_or(invalid("missing data symbol"))?.check_role(role)
                 })?;
-                graph.check_vtable(rec, meta, prior)?;
+                Self::check_vtable(rec, meta, prior, symbol, |id| objects[positions[id]].record.kind)?;
             }
             Ok::<_, WireError>(())
         };
-        if std::mem::size_of_val(graph.objects.as_slice()) <= relax_pool_wire::fast::BLOCK_SIZE {
-            return check(&graph.objects);
+        if std::mem::size_of_val(objects) <= relax_pool_wire::fast::BLOCK_SIZE {
+            return check(objects);
         }
-        let per = graph.objects.len().div_ceil(super::pool_pack::pack_workers());
+        let per = objects.len().div_ceil(super::pool_pack::pack_workers());
         crate::pool::scope(|scope| {
-            let mut parts = graph.objects.chunks(per);
+            let mut parts = objects.chunks(per);
             let first = parts.next().unwrap_or_default();
             let jobs: Vec<_> = parts.map(|part| scope.spawn(move || check(part))).collect();
             check(first)?;
@@ -936,16 +1006,19 @@ impl<'a> DataGraph<'a> {
         Self::with_prior(objects, symbols, direct_slot, &BakedRefs::default())
     }
 
-    fn with_prior(objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>,
+    fn with_prior(mut objects: Vec<CheckedData<'a>>, symbols: BTreeMap<Id, PoolSymDesc>,
         direct_slot: impl Fn(&Id) -> bool, prior: &BakedRefs) -> Result<Self> {
         use std::collections::btree_map::Entry;
         use PoolSymDesc::*;
-        let (mut graph, templates) = Self::prepare(objects, symbols, prior)?;
+        if !objects.is_sorted_by_key(|o| o.record.data_id) { objects.sort_unstable_by_key(|o| o.record.data_id); }
+        for desc in symbols.values() { desc.validate()?; }
+        let (positions, private, tls) = Self::prepare(&objects, symbols.iter().map(|(&key, desc)| (key, desc)), prior)?;
+        let mut graph = Self { objects, symbols, positions, private, tls: tls.order };
         let count = graph.objects.len();
         let mut parents = vec![Vec::new(); count];
         let mut used = Vec::new();
         for (i, (rec, meta)) in graph.objects.iter().map(CheckedData::parts).enumerate() {
-            Self::check_edges(rec, meta, &templates, &mut used, |key, role, first| {
+            Self::check_edges(rec, meta, &tls.templates, &mut used, |key, role, first| {
                 // Fast images omit a self thunk's descriptor. Resolve it
                 // only at a callable patch with a checked direct binding.
                 let desc = match graph.symbols.entry(key) {
@@ -964,7 +1037,7 @@ impl<'a> DataGraph<'a> {
                 }
                 Ok(())
             })?;
-            graph.check_vtable(rec, meta, prior)?;
+            Self::check_vtable(rec, meta, prior, |key| graph.symbols.get(key), |id| graph.objects[graph.positions[id]].record.kind)?;
         }
         let mut work: Vec<_> = (0..count).filter(|&i| graph.private[i]).collect();
         while let Some(target) = work.pop() {
@@ -984,9 +1057,10 @@ impl<'a> DataGraph<'a> {
 
     /// The word index is the slot ordinal. The same patches that produce
     /// the pointers identify drop, methods and supertables, including holes.
-    fn check_vtable(&self, rec: &DataRecord<'_>, meta: &DataMeta, prior: &BakedRefs) -> Result<()> {
+    fn check_vtable<'s>(rec: &DataRecord<'_>, meta: &DataMeta, prior: &BakedRefs, symbol: impl Fn(&Id) -> Option<&'s PoolSymDesc>,
+        kind: impl Fn(&Id) -> DataKind) -> Result<()> {
         let Some(v) = &meta.vtable else { return Ok(()) };
-        require(self.symbols.get(&v.made) == Some(&PoolSymDesc::Made(rec.data_id)), "vtable made cell")?;
+        require(symbol(&v.made) == Some(&PoolSymDesc::Made(rec.data_id)), "vtable made cell")?;
         let word = |at| u64::from_le_bytes(rec.init[at..at + 8].try_into().unwrap());
         let align = word(16);
         require(align.is_power_of_two() && word(8) % align == 0, "concrete layout")?;
@@ -999,10 +1073,10 @@ impl<'a> DataGraph<'a> {
             };
             require(p.field == RelocField::Pool64 && p.addend == 0, "vtable pointer")?;
             let key = rec.syms.get(p.local as usize).ok_or(invalid("vtable symbol"))?;
-            match self.symbols.get(&key) {
+            match symbol(&key) {
                 Some(PoolSymDesc::Thunk(_)) if p.role == RelocRole::Thunk => {}
                 Some(PoolSymDesc::Data(target)) if at > 16 && p.role == RelocRole::Sym
-                    && prior.get(target).map_or_else(|| self.objects[self.positions[target]].record.kind == DataKind::Vtable, |r| r.vtable) => {}
+                    && prior.get(target).map_or_else(|| kind(target) == DataKind::Vtable, |r| r.vtable) => {}
                 _ => return Err(invalid("vtable target")),
             }
         }
@@ -1039,6 +1113,8 @@ enum ImageTable {
         dom0: u64,
         read: Box<dyn Fn(usize) -> Result<FastDataMap> + Send + Sync>,
         groups: Box<[OnceLock<Box<[OnceLock<ImageRow>]>>]>,
+        /// By row, the addresses of a launch from slabs, whose objects are not in the image's order.
+        at: Box<[u64]>,
     },
 }
 
@@ -1054,7 +1130,7 @@ impl ImageTable {
 
     fn row(&self, idx: usize) -> Result<&ImageRow> {
         if let Some(row) = self.cached(idx) { return Ok(row); }
-        let Self::Mapped { head, bases, groups, read, .. } = self else {
+        let Self::Mapped { head, bases, groups, read, at, .. } = self else {
             return Err(invalid("image index"));
         };
         require(idx < self.len(), "image index")?;
@@ -1068,7 +1144,10 @@ impl ImageTable {
         if let Some(row) = cell.get() { return Ok(row); }
         let row = read(idx)?;
         row.validate(head)?;
-        let address = bases[row.slab as usize].checked_add(row.offset.into()).ok_or(invalid("image address"))?;
+        let address = match at.get(idx) {
+            Some(&at) => at,
+            None => bases[row.slab as usize].checked_add(row.offset.into()).ok_or(invalid("image address"))?,
+        };
         let domain = (row.slab == FastDataReloc::RW).then_some(0);
         let provenance = Provenance::read(&mut WireReader::new(&[row.provenance as u8]))?;
         let image = Image { address, size: row.size, align: row.align, provenance, bytes: Vec::new() };
@@ -1297,9 +1376,9 @@ impl BakedData {
     fn inherit(&mut self, prior: &super::pool_index::MappedImage,
         slot: impl Fn(&Id) -> Option<u32>, import: impl Fn(&Id) -> Option<u32>) -> Result<()> {
         use relax_pool_wire::fast::FastRows;
-        let map_len = prior.data_map.stored_len();
-        let head = DataSlabs::open(&prior.data, &prior.launch()?.head, map_len)?.head;
-        let bytes = prior.data.read(0, prior.data.table(&WireSha)?.head.raw_len, &WireSha)?;
+        let map_len = prior.columns()?.data_map.stored_len();
+        let head = DataSlabs::open(&prior.columns()?.data, &prior.launch()?.head, map_len)?.head;
+        let bytes = prior.columns()?.data.read(0, prior.columns()?.data.table(&WireSha)?.head.raw_len, &WireSha)?;
         let mut r = WireReader::new(&bytes);
         r.take(DataHead::LEN)?;
         let ro = r.take(to_usize(head.ro_len, "image ro")?)?;
@@ -1307,7 +1386,7 @@ impl BakedData {
         let padding = to_usize(head.relocs_off()?, "image relocation offset")? - r.position();
         require(r.take(padding)?.iter().all(|&b| b == 0), "image padding")?;
         let patches = FastRows::<FastDataReloc>::decode(r.take(r.remaining())?)?;
-        let rows = FastRows::<FastDataMap>::decode(prior.data_map.range(0..map_len, &WireSha)?)?;
+        let rows = FastRows::<FastDataMap>::decode(prior.columns()?.data_map.range(0..map_len, &WireSha)?)?;
 
         // Join in identity order. Keep the inverse address indexes separate:
         // the same address can refer to unrelated objects in the two inputs.
@@ -1373,7 +1452,7 @@ impl BakedData {
         for (i, patch) in inputs {
             let mut p = patch?;
             if i == 0 {
-                p.validate(&head, prior.head.total_syms(), imports)?;
+                p.validate(&head, prior.total_syms(), imports)?;
                 require(last_patch.is_none_or(|end| end <= (p.dst_slab, u64::from(p.dst_off))), "image patch order")?;
                 last_patch = Some((p.dst_slab, u64::from(p.dst_off) + 8));
             }
@@ -1412,6 +1491,59 @@ impl BakedData {
     }
 }
 
+/// An image's data as separate objects, for a writer that places them again.
+pub(super) struct ImageObjects {
+    /// By identity.
+    pub rows: Vec<FastDataMap>,
+    slabs: [Vec<u8>; 2],
+    /// Ascending by destination.
+    patches: Vec<FastDataReloc>,
+    /// Slab and offset of each row, ascending, with its index.
+    starts: Vec<(u32, u32, u32)>,
+}
+
+impl ImageObjects {
+    pub(super) fn read(image: &super::pool_index::MappedImage) -> Result<Self> {
+        use relax_pool_wire::fast::FastRows;
+        let map_len = image.columns()?.data_map.stored_len();
+        let head = DataSlabs::open(&image.columns()?.data, &image.launch()?.head, map_len)?.head;
+        let bytes = image.columns()?.data.read(0, image.columns()?.data.table(&WireSha)?.head.raw_len, &WireSha)?;
+        let mut r = WireReader::new(&bytes);
+        r.take(DataHead::LEN)?;
+        let ro = r.take(to_usize(head.ro_len, "image ro")?)?.to_vec();
+        let rw = r.take(to_usize(head.rw_init_len, "image rw")?)?.to_vec();
+        r.take(to_usize(head.relocs_off()?, "image relocation offset")?.checked_sub(r.position()).ok_or(invalid("image relocation offset"))?)?;
+        let patches = FastRows::<FastDataReloc>::decode(r.take(r.remaining())?)?.iter().collect::<Result<Vec<_>>>()?;
+        require(patches.is_sorted_by_key(|p| (p.dst_slab, p.dst_off)), "image patch order")?;
+        let rows = FastRows::<FastDataMap>::decode(image.columns()?.data_map.range(0..map_len, &WireSha)?)?.iter().collect::<Result<Vec<_>>>()?;
+        for row in &rows { row.validate(&head)?; }
+        let mut starts: Vec<_> = rows.iter().enumerate().map(|(i, r)| (r.slab, r.offset, i as u32)).collect();
+        starts.sort_unstable();
+        Ok(Self { rows, slabs: [ro, rw], patches, starts })
+    }
+
+    /// The object's initial bytes, None for one that starts as zeros.
+    pub(super) fn init(&self, row: &FastDataMap) -> Result<Option<&[u8]>> {
+        let slab = &self.slabs[row.slab as usize];
+        if row.slab == FastDataReloc::RW && row.offset as usize >= slab.len() { return Ok(None); }
+        let end = to_usize(u64::from(row.offset) + row.size, "image data extent")?;
+        slab.get(row.offset as usize..end).map(Some).ok_or(invalid("image data extent"))
+    }
+
+    /// The object a pointer into a slab belongs to. Its end counts as inside.
+    pub(super) fn at(&self, slab: u32, off: u32) -> Result<&FastDataMap> {
+        let n = self.starts.partition_point(|s| (s.0, s.1) <= (slab, off));
+        let row = n.checked_sub(1).map(|n| &self.rows[self.starts[n].2 as usize]).filter(|r| r.slab == slab && u64::from(off - r.offset) <= r.size);
+        row.ok_or(invalid("image pointer object"))
+    }
+
+    /// The pointers in an object.
+    pub(super) fn patches(&self, row: &FastDataMap) -> &[FastDataReloc] {
+        let from = |off: u64| self.patches.partition_point(|p| (p.dst_slab, u64::from(p.dst_off)) < (row.slab, off));
+        &self.patches[from(row.offset.into())..from(u64::from(row.offset) + row.size)]
+    }
+}
+
 pub(crate) fn data_map_row(map: &VerifiedBlocks<'_>, index: usize) -> Result<FastDataMap> {
     let at = index.checked_mul(FastDataMap::LEN).ok_or(invalid("data map index"))?;
     let end = at.checked_add(FastDataMap::LEN).ok_or(invalid("data map row"))?;
@@ -1426,6 +1558,29 @@ pub(crate) struct DataSlabs {
 }
 
 impl DataSlabs {
+    /// The slabs of a page or of an app of a release archive.
+    pub(crate) fn of(image: &super::pool_index::MappedImage) -> Result<Self> {
+        if let Some(app) = image.archive() { return Ok(Self { head: app.data_head(), bases: None }); }
+        let c = image.columns()?;
+        Self::open(&c.data, &image.launch()?.head, c.data_map.stored_len())
+    }
+
+    /// Writes both slabs, with every pointer in them final.
+    pub(crate) fn fill(&mut self, image: &super::pool_index::MappedImage, ro: &mut [u8], rw: &mut [u8],
+        callable: impl Fn(u32) -> u64 + Sync, imports: &[u64], workers: usize) -> Result<()> {
+        let Some(app) = image.archive() else {
+            return self.materialize(&image.columns()?.data, ro, rw, image.total_syms(), callable, imports, workers);
+        };
+        self.bases = None;
+        let bases = [ro.as_ptr() as u64, rw.as_ptr() as u64];
+        for (addr, len) in bases.into_iter().zip([ro.len(), rw.len()]) {
+            require(len == 0 || addr % u64::from(self.head.align) == 0, "data image address")?;
+        }
+        app.fill(ro, rw, bases, callable, imports, workers)?;
+        self.bases = Some(bases);
+        Ok(())
+    }
+
     pub(crate) fn open(image: &VerifiedBlocks<'_>, launch: &LaunchHead, map_len: usize) -> Result<Self> {
         let table = image.table(&WireSha)?;
         require(table.head.block_raw == STREAM_BLOCK, "data image block size")?;
@@ -1566,10 +1721,20 @@ impl DataSlabs {
             let off = bases[1].checked_sub(dom0).ok_or(invalid("image domain"))?;
             require(off != 0 && off.checked_add(self.head.rw_total_len).is_some_and(|n| n <= 1 << 32), "image domain extent")?;
         }
+        Ok(self.layout(bases, Box::default(), row, dom0))
+    }
+
+    /// As [`DataSlabs::into_layout`], of objects that are at the addresses `at`, by row.
+    pub(crate) fn into_layout_at(self, at: Box<[u64]>, row: impl Fn(usize) -> Result<FastDataMap> + Send + Sync + 'static, dom0: u64) -> Result<DomainRehomer> {
+        require(at.len() == self.head.data_map_count as usize && !at.contains(&0), "image places")?;
+        Ok(self.layout([0; 2], at, row, dom0))
+    }
+
+    fn layout(self, bases: [u64; 2], at: Box<[u64]>, row: impl Fn(usize) -> Result<FastDataMap> + Send + Sync + 'static, dom0: u64) -> DomainRehomer {
         let count = (self.head.data_map_count as usize).div_ceil(ImageTable::GROUP);
         let groups = (0..count).map(|_| OnceLock::new()).collect();
-        let map = ImageTable::Mapped { head: self.head, bases, dom0, read: Box::new(row), groups };
-        Ok(DomainRehomer { images: Arc::new(map), bindings: Default::default(), private: Default::default() })
+        let map = ImageTable::Mapped { head: self.head, bases, dom0, read: Box::new(row), groups, at };
+        DomainRehomer { images: Arc::new(map), bindings: Default::default(), private: Default::default() }
     }
 }
 
@@ -1596,6 +1761,14 @@ impl DomainRehomer {
     pub fn image(&self, domain: u32, object: Id) -> Option<&Image> {
         let idx = self.images.index(domain, object).ok()?;
         Some(&self.images.cached(idx)?.2)
+    }
+
+    /// The image of an object, and whether it is in the writable slab, each domain's own. Its row says
+    /// so: where it is tells nothing, as a Base that units share may be on either side of this unit.
+    pub(crate) fn placed(&self, domain: u32, object: Id) -> Option<(bool, &Image)> {
+        let idx = self.images.index(domain, object).ok()?;
+        let (private, _, image) = self.images.cached(idx)?;
+        Some((private.is_some(), image))
     }
 
     pub fn images(&self) -> impl Iterator<Item = (Option<u32>, Id, &Image)> {
@@ -1847,13 +2020,44 @@ mod tests {
     fn round_trip(desc: &D) {
         let mut bytes = Vec::new();
         desc.encode(&mut bytes).unwrap();
-        assert_eq!(&D::decode(&bytes).unwrap(), desc);
+        let decoded = D::decode(&bytes).unwrap();
+        assert_eq!(&decoded, desc);
+        for namespace in [key(5), key(63)] {
+            let own = matches!(&decoded, D::Thunk(slot) if *slot == namespace);
+            assert_eq!(D::is_self_thunk(namespace, &bytes), Ok(own));
+            let route = D::fast_route(namespace, &bytes);
+            let external = |tag| Some((FastRoute::External(tag), RouteRef::None));
+            let expected = match &decoded {
+                D::Rt { .. } => external(FastTag::Rt),
+                D::Data(_) => external(FastTag::RoData),
+                D::Static(_) | D::Rw(_) => external(FastTag::RwData),
+                D::StaticAddr(_) => external(FastTag::StaticAddr),
+                D::ThreadLocal(t) => Some((FastRoute::External(FastTag::Tls), RouteRef::Tls(t.clone()))),
+                D::Site { file, .. } => Some((FastRoute::External(FastTag::Site), RouteRef::Site(*file))),
+                D::Thunk(slot) => (!own).then_some((FastRoute::Thunk(*slot), RouteRef::None)),
+                D::TierRec { slot, field } => Some((FastRoute::Tier(*slot, *field as u16), RouteRef::None)),
+                D::Made(_) => external(FastTag::Made),
+                D::Note(_) => external(FastTag::Note),
+                D::Provided { .. } => external(FastTag::Provided),
+                D::Foreign(i) => Some((FastRoute::External(FastTag::Foreign), RouteRef::Import(i.def))),
+                D::Missing(i) => Some((FastRoute::External(FastTag::Missing), RouteRef::Import(i.def))),
+                D::Sandbox { .. } => {
+                    assert_eq!(route, Err(invalid("sandbox desktop binding")));
+                    continue;
+                }
+            };
+            assert_eq!(route, Ok(expected));
+        }
         assert!(D::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(D::fast_route(key(5), &bytes[..bytes.len() - 1]).is_err());
         bytes[1] ^= 1;
         assert!(D::decode(&bytes).is_err());
+        assert!(D::is_self_thunk(key(5), &bytes).is_err());
+        assert!(D::fast_route(key(5), &bytes).is_err());
         bytes[1] ^= 1;
         bytes.push(0);
         assert!(D::decode(&bytes).is_err());
+        assert!(D::is_self_thunk(key(5), &bytes).is_err());
     }
 
     #[test]
@@ -1909,10 +2113,7 @@ mod tests {
             assert_eq!(off, 0);
             round_trip(&desc);
         }
-        for (off, field) in [(crate::jit::PATCH_FLAG_OFF, TierField::Patch), (crate::jit::COPY_VER_OFF, TierField::CopyVersion)] {
-            let sym = u.syms.intern(TierRec(slot), 0).plus(off);
-            assert_eq!(D::capture(&u, sym, &Ids).unwrap(), (D::TierRec { slot: key(5), field }, 0));
-        }
+        assert!(D::capture(&u, u.syms.intern(TierRec(slot), 0).plus(8), &Ids).is_err(), "only the loop counter is named");
         u.syms.set_data_name(start, "constant".into());
         let copied = crate::domain::const_copy(&u, start);
         let copy = u.syms.rw_sym_at(copied).unwrap();
@@ -2074,7 +2275,7 @@ mod tests {
         plan.extend(descriptor);
         plan.put_zeros(1 + 5 * 4).unwrap(); // slot traits and five empty lists
         let bytes = encode_image(&ImageInput { generation: 1, launch, roots: &[0, 0], ctors: &[], callbacks: &[],
-            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], startup: &[], slots: &[slot], descriptors: &[],
+            feature_stamps: &[], packs: &[], pack_heads: &[], profile_gens: &[], cert_scopes: &[], startup: &[], slots: &[slot], descriptors: &[],
             desc_pool: &[], data, import_count: 1, plan: &plan, dict: &[], proofs: &[], names: &[] }, &WireSha).unwrap();
         (launch, bytes)
     }
@@ -2407,17 +2608,21 @@ mod tests {
             DataGraph::from_tables(vec![CheckedData::new(r, meta)?], symbols,
                 |k| direct && k == &key(11)).map(|graph| graph.into_tables().1)
         };
-        let publish = |packed: &Packed, symbols| {
+        let publish = |packed: &Packed, symbols: &[(Id, D)]| {
             let (r, meta) = packed.read();
-            DataGraph::check_publication(vec![CheckedData::new(r, meta)?], symbols, &BakedRefs::default())
+            DataGraph::check_publication(&[CheckedData::new(r, meta)?], symbols, &BakedRefs::default())
         };
         assert_eq!(graph(&callable, BTreeMap::new(), true).unwrap()[&key(11)], D::Thunk(key(11)));
         let named = BTreeMap::from([(key(11), D::Thunk(key(7)))]);
         for body in [&address, &callable] {
             for table in [named.clone(), BTreeMap::new()] {
-                assert_eq!(publish(body, table.clone()), graph(body, table, false).map(drop));
+                let sorted: Vec<_> = table.clone().into_iter().collect();
+                assert_eq!(publish(body, &sorted), graph(body, table, false).map(drop));
             }
         }
+        let thunk = (key(11), D::Thunk(key(7)));
+        assert!(publish(&callable, &[thunk.clone(), thunk.clone()]).is_err());
+        assert!(publish(&callable, &[(key(12), D::Thunk(key(7))), thunk]).is_err());
         assert_eq!(graph(&callable, named.clone(), true).unwrap(), named);
         assert!(graph(&callable, BTreeMap::new(), false).is_err());
         assert!(graph(&address, BTreeMap::new(), true).is_err());

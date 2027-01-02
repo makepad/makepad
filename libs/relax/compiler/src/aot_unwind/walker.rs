@@ -88,68 +88,103 @@ impl RegState {
     }
 }
 
-/// A Rust catch handles Rust panics only. A catch-all also intercepts foreign
-/// exceptions. At a handler the caller resumes with the returned register
-/// state. Later panics start a fresh search at the new PC.
+/// Where one leg of a walk ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Run the pad at `landing`. Its frame's caller is where the walk goes on.
+    Cleanup { landing: RegState, caller: Option<RegState> },
+    Done(UnwindOutcome),
+}
+
+/// Which stops a walk makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Validates the path to its handler and passes every cleanup. `cleaning` is the FP of the
+    /// frame whose cleanup is running, if one is: a panic that would leave it aborts.
+    Search { cleaning: Option<u64> },
+    Execute,
+}
+
+/// Walks from `regs` to the next stop of `phase`. A Rust catch handles Rust panics only. A
+/// catch-all also intercepts foreign exceptions.
+pub fn walk(
+    table: &UnwindTable<'_>, text_base: u64, stack: &impl StackMemory, mut regs: RegState,
+    panic: PanicKind, phase: Phase,
+) -> Stop {
+    use UnwindOutcome::*;
+    let arch = table.arch();
+    loop {
+        let pc = match regs.pc {
+            Pc::Instruction(pc) => pc,
+            Pc::ReturnAddress(0) => return Stop::Done(AbortCorruptFrame),
+            Pc::ReturnAddress(ret) => ret - 1,
+        };
+        let Some(frame) = pc.checked_sub(text_base)
+            .and_then(|off| u32::try_from(off).ok())
+            .and_then(|off| table.lookup(off))
+        else {
+            return Stop::Done(HostBoundary(regs));
+        };
+        let sp_alignment = if frame.kind.frameless() && arch == Arch::X64SysV { 8 } else { 0 };
+        if regs.sp == 0 || regs.sp % 16 != sp_alignment { return Stop::Done(AbortCorruptFrame); }
+        if arch != Arch::X64SysV {
+            let address = match regs.pc { Pc::Instruction(a) | Pc::ReturnAddress(a) => a };
+            if (address | text_base) & 3 != 0 { return Stop::Done(AbortCorruptFrame); }
+        }
+        if !frame.kind.frameless() {
+            // On every step caller SP is the old FP + 16. This also proves
+            // strict FP growth, with no arbitrary stack-depth limit.
+            let distance = u64::from(frame.fp_offset) + u64::from(frame.staged_bytes);
+            if regs.fp.checked_add(16).is_none() || regs.sp.checked_add(distance) != Some(regs.fp) {
+                return Stop::Done(AbortCorruptFrame);
+            }
+            if phase == (Phase::Search { cleaning: Some(regs.fp) }) { return Stop::Done(AbortDoublePanic); }
+        }
+        let caller = regs.caller(stack, arch, frame);
+        if let Some(site) = frame.site {
+            let (off, catches) = match site.action {
+                Action::Nounwind => return Stop::Done(AbortNounwind),
+                Action::Cleanup(p) => (p, false),
+                Action::Catch(p) => (p, panic == PanicKind::Rust),
+                Action::CatchAll(p) => (p, true),
+            };
+            let Some(target) = text_base.checked_add(u64::from(frame.fn_start_off) + u64::from(off)) else {
+                return Stop::Done(AbortCorruptFrame);
+            };
+            let landing = RegState {
+                pc: Pc::Instruction(target), sp: regs.fp - u64::from(frame.fp_offset), ..regs
+            };
+            if catches { return Stop::Done(Caught(landing)); }
+            if phase == Phase::Execute && matches!(site.action, Action::Cleanup(_)) {
+                return Stop::Cleanup { landing, caller };
+            }
+        }
+        let Some(caller) = caller else { return Stop::Done(AbortCorruptFrame) };
+        regs = caller;
+    }
+}
+
+/// Both passes, with cleanups that return. At a handler the caller resumes with the returned
+/// register state. Later panics start a fresh search at the new PC.
 pub fn unwind(
     table: &UnwindTable<'_>, text_base: u64, stack: &impl StackMemory, initial: RegState,
     panic: PanicKind, mut cleanup: impl FnMut(RegState) -> CleanupResult,
 ) -> UnwindOutcome {
     use UnwindOutcome::*;
-    let arch = table.arch();
-    for execute in [false, true] {
-        let mut regs = initial;
-        loop {
-            let pc = match regs.pc {
-                Pc::Instruction(pc) => pc,
-                Pc::ReturnAddress(0) => return AbortCorruptFrame,
-                Pc::ReturnAddress(ret) => ret - 1,
-            };
-            let Some(frame) = pc.checked_sub(text_base)
-                .and_then(|off| u32::try_from(off).ok())
-                .and_then(|off| table.lookup(off))
-            else {
-                if execute { return HostBoundary(regs); }
-                break;
-            };
-            let sp_alignment = if frame.kind.frameless() && arch == Arch::X64SysV { 8 } else { 0 };
-            if regs.sp == 0 || regs.sp % 16 != sp_alignment { return AbortCorruptFrame; }
-            if arch != Arch::X64SysV {
-                let address = match regs.pc { Pc::Instruction(a) | Pc::ReturnAddress(a) => a };
-                if (address | text_base) & 3 != 0 { return AbortCorruptFrame; }
+    match walk(table, text_base, stack, initial, panic, Phase::Search { cleaning: None }) {
+        Stop::Done(Caught(_) | HostBoundary(_)) => {}
+        Stop::Done(abort) => return abort,
+        Stop::Cleanup { .. } => return AbortCorruptFrame,
+    }
+    let mut regs = initial;
+    loop {
+        match walk(table, text_base, stack, regs, panic, Phase::Execute) {
+            Stop::Done(outcome) => return outcome,
+            Stop::Cleanup { landing, caller } => {
+                if cleanup(landing) == CleanupResult::Panicked { return AbortDoublePanic; }
+                let Some(caller) = caller else { return AbortCorruptFrame };
+                regs = caller;
             }
-            if !frame.kind.frameless() {
-                // On every step caller SP is the old FP + 16. This also proves
-                // strict FP growth, with no arbitrary stack-depth limit.
-                let distance = u64::from(frame.fp_offset) + u64::from(frame.staged_bytes);
-                if regs.fp.checked_add(16).is_none() || regs.sp.checked_add(distance) != Some(regs.fp) {
-                    return AbortCorruptFrame;
-                }
-            }
-            if let Some(site) = frame.site {
-                let (off, catches) = match site.action {
-                    Action::Nounwind => return AbortNounwind,
-                    Action::Cleanup(p) => (p, false),
-                    Action::Catch(p) | Action::CatchAll(p) => (p, true),
-                };
-                let Some(target) = text_base.checked_add(u64::from(frame.fn_start_off) + u64::from(off)) else {
-                    return AbortCorruptFrame;
-                };
-                let landing = RegState {
-                    pc: Pc::Instruction(target), sp: regs.fp - u64::from(frame.fp_offset), ..regs
-                };
-                if catches {
-                    if panic == PanicKind::Rust || matches!(site.action, Action::CatchAll(_)) {
-                        if execute { return Caught(landing); }
-                        break;
-                    }
-                } else if execute && cleanup(landing) == CleanupResult::Panicked {
-                    return AbortDoublePanic;
-                }
-            }
-            let Some(caller) = regs.caller(stack, arch, frame) else { return AbortCorruptFrame };
-            regs = caller;
         }
     }
-    AbortCorruptFrame
 }

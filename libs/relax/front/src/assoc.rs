@@ -45,11 +45,8 @@ pub fn collect_in(prog: &mut Program, visible: Option<&[bool]>) {
         if visible.is_some() && prog.traits[ti].first().is_none_or(|&m| !sees(prog, m)) { continue; }
         link_trait(prog, ti, &previous);
     }
-    let mut indexes = TraitIndexes::default();
-    for ii in 0..prog.impls.len() {
-        if !sees(prog, prog.impls[ii].def) { continue; }
-        link_impl(prog, ii, &previous, &mut indexes);
-    }
+    let impls: Vec<usize> = (0..prog.impls.len()).filter(|&ii| sees(prog, prog.impls[ii].def)).collect();
+    link_impls(prog, &impls, &previous);
 }
 
 /// collect_in for a deferred module load (Program::link_deferred_modules): the traits and impls
@@ -113,8 +110,7 @@ pub fn collect_loaded_with(prog: &mut Program, first_def: usize, visible: &[bool
         }
     }
     for &ti in &traits { link_trait(prog, ti, &previous); }
-    let mut indexes = TraitIndexes::default();
-    for &ii in &impls { link_impl(prog, ii, &previous, &mut indexes); }
+    link_impls(prog, &impls, &previous);
 }
 
 /// The items of each trait with many, by (name, in the type namespace): the first one in
@@ -162,49 +158,72 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
     prog.traits[ti] = items;
 }
 
-fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>, indexes: &mut TraitIndexes) {
-    prog.impls[ii].items.retain(|d| !previous.contains_key(d));
-    let imp = prog.impls[ii].def;
-    let def = prog.def(imp);
-    let Some(path) = ({ let ast = &prog.files[def.file as usize].ast; ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_.get()) }) else { return; };
+/// Links `impls` (indices into `prog.impls`) in order. Linking adds definitions and items of impls,
+/// which no trait path and no trait item lookup reads: the lookups run ahead, on the workers.
+fn link_impls(prog: &mut Program, impls: &[usize], previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>) {
+    let mut looked = crate::preload::par_lookups(impls, |indexes, &ii| Some(find_trait_items(prog, ii, previous, indexes)));
+    let mut indexes = TraitIndexes::default();
+    for &ii in impls {
+        let found = looked.next(prog).unwrap_or_else(|| find_trait_items(prog, ii, previous, &mut indexes));
+        prog.impls[ii].items.retain(|d| !previous.contains_key(d));
+        if let Some(found) = found { link_impl(prog, ii, &found); }
+    }
+}
+
+/// The path of the trait impl `ii` implements, with the impl's definition.
+fn impl_trait_path(prog: &Program, ii: usize) -> Option<(&Def, crate::ast::Path)> {
+    let def = prog.def(prog.impls[ii].def);
+    let ast = &prog.files[def.file as usize].ast;
+    Some((def, ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_.get())?))
+}
+
+/// The trait item of each written item of impl `ii`; None when the impl names no trait.
+fn find_trait_items(prog: &Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>, indexes: &mut TraitIndexes) -> Option<Vec<Option<DefId>>> {
+    let (def, path) = impl_trait_path(prog, ii)?;
     let segs = path_segs(prog, def.file, &path);
-    let Some(trait_def) = prog.resolve_mod_path(def.scope, path.global(), &segs, false, false) else { return; };
-    if prog.def(trait_def).kind != DefKind::Trait { return; }
-    // (linking adds impl items only: the impl's list is put back whole at the end)
-    let impl_items = std::mem::take(&mut prog.impls[ii].items);
+    let trait_def = prog.resolve_mod_path(def.scope, path.global(), &segs, false, false)?;
+    if prog.def(trait_def).kind != DefKind::Trait { return None; }
     // rustc_resolve late.rs:3837-3960 check_trait_item: each impl item's trait item, the item's
     // namespace first, then the other one
-    let found: Vec<Option<DefId>> = {
-        let trait_items = &prog.traits[prog.def(trait_def).sub as usize];
-        let index = indexes.of(prog, trait_def, trait_items);
-        let type_ns = |k: DefKind| k == DefKind::AssocTy;
-        impl_items.iter().map(|&item| {
-            let def = prog.def(item);
-            let lookup = |ty: bool| match index {
-                Some(index) => index.get(&(def.name, ty)).copied(),
-                None => trait_items.iter().copied().find(|&td| {
-                    !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
-                }),
-            };
-            lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)))
-        }).collect()
-    };
+    let trait_items = &prog.traits[prog.def(trait_def).sub as usize];
+    let index = indexes.of(prog, trait_def, trait_items);
+    let type_ns = |k: DefKind| k == DefKind::AssocTy;
+    Some(prog.impls[ii].items.iter().filter(|d| !previous.contains_key(d)).map(|&item| {
+        let def = prog.def(item);
+        let lookup = |ty: bool| match index {
+            Some(index) => index.get(&(def.name, ty)).copied(),
+            None => trait_items.iter().copied().find(|&td| {
+                !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
+            }),
+        };
+        lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)))
+    }).collect())
+}
+
+/// Links the items of impl `ii` to the trait items `found` for them.
+fn link_impl(prog: &mut Program, ii: usize, found: &[Option<DefId>]) {
+    // (linking adds impl items only: the impl's list is put back whole at the end)
+    let impl_items = std::mem::take(&mut prog.impls[ii].items);
     // (named in an error only)
-    let trait_path = |prog: &Program| segs.iter().map(|s| prog.syms.str(s.1)).collect::<Vec<_>>().join("::");
-    let mut seen: Vec<(DefId, DefId)> = Vec::new();
-    let mut items = Vec::with_capacity(impl_items.len());
-    for (item, found) in impl_items.into_iter().zip(found) {
-        items.push(item);
+    let trait_path = |prog: &Program| {
+        let (def, path) = impl_trait_path(prog, ii).expect("a linked impl names its trait");
+        path_segs(prog, def.file, &path).iter().map(|s| prog.syms.str(s.1)).collect::<Vec<_>>().join("::")
+    };
+    // Only synthesis changes the item list. The resolved prefix includes even a
+    // kind mismatch, which counts as a previous definition for E0201.
+    let mut items = Vec::new();
+    for (i, &item) in impl_items.iter().enumerate() {
+        if !items.is_empty() { items.push(item); }
         let def = prog.def(item);
         // missing -> E0407/E0437/E0438, a second impl item for one trait item -> E0201, another
         // kind -> E0323/E0324/E0325
-        let error = match found {
+        let error = match found[i] {
             None => Some(match def.kind {
                 DefKind::AssocTy => format!("E0437: type `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
                 DefKind::AssocConst => format!("E0438: const `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
                 _ => format!("E0407: method `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
             }),
-            Some(td) if seen.iter().any(|&(t, _)| t == td) => Some(format!("E0201: duplicate definitions with name `{}`:", prog.syms.str(def.name))),
+            Some(td) if found[..i].contains(&Some(td)) => Some(format!("E0201: duplicate definitions with name `{}`:", prog.syms.str(def.name))),
             Some(td) if prog.def(td).kind != def.kind => Some(match def.kind {
                 DefKind::AssocConst => format!("E0323: item `{}` is an associated const, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
                 DefKind::AssocTy => format!("E0325: item `{}` is an associated type, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
@@ -212,14 +231,13 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             }),
             Some(_) => None,
         };
-        if let Some(td) = found { if !seen.iter().any(|&(t, _)| t == td) { seen.push((td, item)); } }
         if let Some(message) = error {
             let (file, pos) = (def.file, prog.files[def.file as usize].ast.item(def.item).lo);
             let e = prog.record_error(file, pos, "resolve", message);
             if !prog.errors.contains(&e) { prog.errors.push(e); }
             continue;
         }
-        let Some(trait_item) = found else { continue };
+        let Some(trait_item) = found[i] else { continue };
         let kind = def.kind;
         prog.trait_item_def_id.insert(item, trait_item);
         if kind != DefKind::AssocFn { continue; }
@@ -227,6 +245,7 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
         let mut synthetics = Vec::new();
         for (index, trait_assoc) in trait_assocs.into_iter().enumerate() {
             let assoc = associated_type_for_impl_trait_in_impl(prog, item, trait_assoc, index as u32);
+            if items.is_empty() { items.extend_from_slice(&impl_items[..=i]); }
             items.push(assoc);
             synthetics.push(assoc);
         }
@@ -236,7 +255,7 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             prog.associated_types_for_impl_traits.remove(&item);
         }
     }
-    prog.impls[ii].items = items;
+    prog.impls[ii].items = if items.is_empty() { impl_items } else { items };
 }
 
 struct RPITVisitor<'a> { prog: &'a Program, file: u32, synthetics: Vec<DefId> }

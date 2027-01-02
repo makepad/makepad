@@ -32,7 +32,7 @@ use pool_symbols::{Arg, DefBytes, Node, SymArena, SymRef, TyBytes};
 use relax_pool_wire::{Digest32 as Id, LoweringMode, WireError, recipe::AppSeal, record};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[path = "pool_adopt.rs"]
 mod adopt;
@@ -73,7 +73,8 @@ struct Names {
     // The arena already indexes digests. Most symbols share one of a
     // handful of dependency scopes, even across different substitutions.
     scopes: Vec<Option<Arc<pool_dag::Scope>>>,
-    shared_scopes: FxHashSet<Arc<pool_dag::Scope>>,
+    /// By `env`, the digest of the other fields.
+    shared_scopes: FxHashMap<Id, Arc<pool_dag::Scope>>,
     index: Option<pool_identity::DefPathIndex>,
     /// Lowest structural slot by symbol. The arena also holds non-slot nodes.
     first_slot: Vec<u32>,
@@ -84,6 +85,9 @@ struct Names {
     types: FxHashMap<TyId, TyBytes>,
     compacted: usize,
     objects: FxHashMap<u32, Id>,
+    /// Data objects, by index, that a front capture could not name. The owner's
+    /// entry in `objects`, if it makes one, overrules this.
+    owner_only: FxHashSet<u32>,
     /// Origin and pointer offsets of a writable site reached through immutable tables.
     origin: Option<StorageOrigin>,
     visiting: Vec<Visit>,
@@ -99,6 +103,7 @@ struct Names {
     images: Images,
     /// Function symbols needed by measured reads or captured initializers.
     pending_bindings: FxHashSet<Id>,
+    vtables: FxHashMap<Id, VtableMakers>,
     symbols: Descriptors,
     /// Resident captures can bind a cold slot before it has any body.
     unkeyed: Vec<u32>,
@@ -112,6 +117,60 @@ struct Names {
     closure_labels: FxHashMap<u32, Arc<str>>,
     writes: Vec<TyTree>,
     spare: Vec<TyTree>,
+    /// Set during `TypeEncoder::ty` when a non-coroutine closure is encoded; such types can switch
+    /// to coroutine encoding later in the same wave and must not stay memoized in `types`.
+    saw_non_coroutine: bool,
+    encoding: TypeBuffers,
+}
+
+/// What `TypeEncoder::ty` writes a type in, under the dictionary's lock, before it has its size.
+#[derive(Default)]
+struct TypeBuffers {
+    bytes: E,
+    crates: Vec<u32>,
+}
+
+impl TypeBuffers {
+    /// A larger buffer, one giant type's, goes.
+    const KEEP_BYTES: usize = 64 << 10;
+
+    /// Empty, with their first storage in the slot arena: they live as long as the names.
+    fn take(&mut self) -> Self {
+        let mut own = std::mem::take(self);
+        if own.bytes.0.capacity() == 0 { crate::zone_alloc::slots_with(|| own.bytes.0.reserve(256)); }
+        if own.crates.capacity() == 0 { crate::zone_alloc::slots_with(|| own.crates.reserve(16)); }
+        own
+    }
+
+    fn keep(&mut self, mut bytes: E, mut crates: Vec<u32>) {
+        bytes.0.clear();
+        crates.clear();
+        if bytes.0.capacity() <= Self::KEEP_BYTES { self.bytes = bytes; }
+        if crates.capacity() * size_of::<u32>() <= Self::KEEP_BYTES { self.crates = crates; }
+    }
+}
+
+/// A captured vtable's makers. The image names those lowered before its capture, which depends
+/// on the order of the builds: the walk asks for the rest.
+#[derive(Default)]
+struct VtableMakers {
+    /// The unit's tables with this content, and how many makers of each are named.
+    tables: Vec<(u64, usize)>,
+    /// A captured body or initializer reaches the table.
+    reached: bool,
+    /// The makers the image does not name.
+    late: Vec<Id>,
+}
+
+impl VtableMakers {
+    fn made_by(&self, u: &Unit, slot: u32) -> bool {
+        let makers = u.vtable_makers.lock().unwrap_or_else(|e| e.into_inner());
+        self.tables.iter().any(|(addr, _)| makes_vtable(&makers, *addr, slot))
+    }
+}
+
+fn makes_vtable(makers: &FxHashMap<u64, Vec<u32>>, addr: u64, slot: u32) -> bool {
+    makers.get(&addr).is_some_and(|slots| slots.contains(&slot))
 }
 
 /// The desktop walk keeps only the current wave of decoded descriptors.
@@ -119,15 +178,24 @@ struct Names {
 #[derive(Default)]
 struct Descriptors {
     pending: FxHashMap<Id, Desc>,
-    mapped: FxHashMap<Id, (Arc<crate::pack::Bytes>, std::ops::Range<usize>)>,
+    /// Shared with the checkpoint writer. A wave that finds it still held copies the index.
+    mapped: Arc<FxHashMap<Id, (Arc<crate::pack::Bytes>, std::ops::Range<usize>)>>,
     scratch: crate::pack::Scratch,
 }
 
 impl Descriptors {
+    fn share(&self) -> Self { Self { pending: self.pending.clone(), mapped: self.mapped.clone(), scratch: Default::default() } }
+
     fn get(&self, id: &Id) -> Result<Option<std::borrow::Cow<'_, Desc>>, WireError> {
         if let Some(desc) = self.pending.get(id) { return Ok(Some(std::borrow::Cow::Borrowed(desc))); }
         let Some((file, range)) = self.mapped.get(id) else { return Ok(None) };
         Desc::decode(&file[range.clone()]).map(|d| Some(std::borrow::Cow::Owned(d)))
+    }
+
+    /// The encoded descriptor of an earlier wave.
+    fn spilled(&self, id: &Id) -> Option<&[u8]> {
+        if self.pending.contains_key(id) { return None; }
+        self.mapped.get(id).map(|(file, range)| &file[range.clone()])
     }
 
     fn spill(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
@@ -147,7 +215,9 @@ impl Descriptors {
             Ok(())
         })?);
         self.pending = Default::default();
-        for (id, range) in offsets { self.mapped.insert(id, (file.clone(), range)); }
+        let mapped = Arc::make_mut(&mut self.mapped);
+        mapped.reserve(offsets.len());
+        for (id, range) in offsets { mapped.insert(id, (file.clone(), range)); }
         Ok(())
     }
 }
@@ -164,10 +234,12 @@ struct Image {
 #[derive(Default)]
 struct Images {
     pending: FxHashMap<Id, Image>,
-    mapped: FxHashMap<Id, MappedImage>,
+    /// Shared as [`Descriptors::mapped`] is.
+    mapped: Arc<FxHashMap<Id, MappedImage>>,
     scratch: crate::pack::Scratch,
 }
 
+#[derive(Clone)]
 struct MappedImage {
     file: Arc<crate::pack::Bytes>,
     start: usize,
@@ -186,8 +258,21 @@ impl MappedImage {
 }
 
 impl Images {
+    fn share(&self) -> Self { Self { pending: self.pending.clone(), mapped: self.mapped.clone(), scratch: Default::default() } }
+
     fn bytes(&self, id: &Id) -> Option<&[u8]> {
         self.pending.get(id).map(|v| v.bytes.as_slice()).or_else(|| self.mapped.get(id).map(MappedImage::bytes))
+    }
+
+    /// The record and its metadata as the journal stores them.
+    fn encoded(&self, id: &Id) -> Result<Option<(&[u8], std::borrow::Cow<'_, [u8]>)>, WireError> {
+        use std::borrow::Cow;
+        if let Some(image) = self.pending.get(id) {
+            let mut meta = Vec::new();
+            image.meta.encode(&mut meta)?;
+            return Ok(Some((&image.bytes, Cow::Owned(meta))));
+        }
+        Ok(self.mapped.get(id).map(|row| (row.bytes(), Cow::Borrowed(&row.file[row.meta..row.end]))))
     }
 
     fn records(&self) -> impl Iterator<Item = (Id, &[u8])> {
@@ -220,24 +305,37 @@ impl Images {
         })?);
         // Only move the index once the entire wave is readable.
         self.pending = Default::default();
+        let mapped = Arc::make_mut(&mut self.mapped);
+        mapped.reserve(offsets.len());
         for (id, start, meta, end) in offsets {
-            self.mapped.insert(id, MappedImage { file: file.clone(), start, meta, end });
+            mapped.insert(id, MappedImage { file: file.clone(), start, meta, end });
         }
         Ok(())
     }
 }
 
+/// What a checkpoint reads of the names, while the walk goes on adding to them.
+struct SharedNames {
+    symbols: Descriptors,
+    images: Images,
+    defs: FxHashMap<Id, Arc<[u8]>>,
+}
+
 impl Names {
+    fn share(&self) -> SharedNames {
+        SharedNames { symbols: self.symbols.share(), images: self.images.share(), defs: self.defs.clone() }
+    }
+
     fn scope(&self, sym: &Id) -> Option<pool_dag::Scope> {
         self.scopes.get(self.arena.lookup(sym)?.index())?.as_deref().copied()
     }
 
     fn note_scope(&mut self, r: SymRef, scope: pool_dag::Scope) {
-        let scope = self.shared_scopes.get(&scope).cloned().unwrap_or_else(|| {
-            let shared = Arc::new(scope);
-            self.shared_scopes.insert(shared.clone());
-            shared
-        });
+        let scope = self.shared_scopes.entry(scope.env).or_insert_with(|| Arc::new(scope)).clone();
+        self.share_scope(r, scope);
+    }
+
+    fn share_scope(&mut self, r: SymRef, scope: Arc<pool_dag::Scope>) {
         if self.scopes.len() <= r.index() { self.scopes.resize(r.index() + 1, None); }
         self.scopes[r.index()] = Some(scope);
     }
@@ -251,6 +349,25 @@ impl Names {
 
     fn first(&self, r: SymRef) -> Option<u32> {
         self.first_slot.get(r.index()).copied().filter(|&id| id != u32::MAX)
+    }
+
+    /// The live name of a closure contains a process-local parent slot. Use the
+    /// same owner and ordinal as the structural key, even in inline frames.
+    fn label_closure(&mut self, u: &Unit, slot: u32, owner: u32, ordinal: u32) {
+        let label = format!("{}::{{closure#{ordinal}}}", u.display_name(owner));
+        self.closure_labels.insert(slot, label.into());
+    }
+
+    /// Whether a front capture is known to fail on symbol `sym`.
+    fn needs_owner(&self, u: &Unit, sym: u32) -> bool {
+        match u.syms.kind_ref(sym) {
+            Some(SymKind::Rt(_) | SymKind::Provided(_) | SymKind::Site(_) | SymKind::Thunk(_) | SymKind::TierRec(_)
+                | SymKind::Note(_) | SymKind::Foreign(_) | SymKind::Missing(_)) => false,
+            Some(&SymKind::Data(i)) => self.owner_only.contains(&i) && !u.syms.is_pure_ro_bytes(i, |sym| self.objects.contains_key(&sym)),
+            Some(&SymKind::Made(inner)) => self.needs_owner(u, inner),
+            Some(&SymKind::Static(d)) => !self.statics.contains_key(&(d, false)),
+            _ => true,
+        }
     }
 
     fn slot_for(&self, sym: &Id) -> Option<u32> {
@@ -314,7 +431,7 @@ impl Names {
     fn store_image(&mut self, id: Id, image: Image) -> Result<(), WireError> {
         if let Some(row) = self.images.mapped.get(&id) {
             self.images.pending.insert(id, row.read()?);
-            self.images.mapped.remove(&id);
+            Arc::make_mut(&mut self.images.mapped).remove(&id);
         }
         let Some(old) = self.images.pending.get_mut(&id) else {
             self.images.pending.insert(id, image);
@@ -416,7 +533,9 @@ impl IdentityEncoder for TypeEncoder<'_> {
     /// The type codec records a coroutine tag, owner, signature and upvars.
     /// The poll slot additionally binds its lowered state layout.
     fn closure_place(&mut self, u: &Unit, owner: Option<DefId>, file: u32, expr: u32) -> Option<ClosurePlace> {
-        if u.tcx.coroutines.contains(&(file, expr)) && !u.cache_target_only { return None; }
+        let coroutine = u.tcx.coroutines.contains(&(file, expr));
+        if coroutine && !u.cache_target_only { return None; }
+        if !coroutine { self.names.saw_non_coroutine = true; }
         let (ordinal, fingerprint) = self.ordinal(u, owner?, file, expr)?;
         Some(ClosurePlace::Ordinal(ordinal, fingerprint))
     }
@@ -475,10 +594,14 @@ impl TypeEncoder<'_> {
         if share {
             if let Some(bytes) = self.names.types.get(&ty) { return Some(bytes.clone()); }
         }
-        let mut out = E::default();
-        self.enc_ty(u, ty, &mut out, &mut Vec::new(), 0)?;
-        let bytes = TyBytes(out.0.into());
-        if share { self.names.types.insert(ty, bytes.clone()); }
+        self.names.saw_non_coroutine = false;
+        // (out of the names meanwhile: a type encoded inside this one finds none and makes its own)
+        let TypeBuffers { bytes: mut out, mut crates } = self.names.encoding.take();
+        let done = self.enc_ty(u, ty, &mut out, &mut crates, 0);
+        let bytes = done.map(|()| TyBytes(out.0.as_slice().into()));
+        self.names.encoding.keep(out, crates);
+        let bytes = bytes?;
+        if share && !self.names.saw_non_coroutine { self.names.types.insert(ty, bytes.clone()); }
         Some(bytes)
     }
 
@@ -522,12 +645,13 @@ impl TypeEncoder<'_> {
                 let arena = &self.names.arena;
                 let base = match arena.node(r) {
                     Node::Plain { base } => Some(*base),
-                    Node::Closure { owner, captures, .. } | Node::Coroutine { owner, captures, .. }
-                        if captures.is_empty() && arena.krate(*owner) == arena.krate(r) => Some(*owner),
-                    _ => None,
+                    node => node.closure().filter(|(owner, _, captures)| captures.is_empty() && arena.krate(*owner) == arena.krate(r)).map(|c| c.0),
                 };
                 let inherited = base.and_then(|b| self.names.scopes.get(b.index())?.as_deref().copied());
-                self.names.note_scope(r, inherited.or_else(|| graph.symbol(arena, r))?);
+                let paths = &self.names.paths;
+                let texts = |path: &[u8]| paths.resolve(path).map_or(items::ItemText::Unknown, |d| self.recorder.texts.of(&u.prog, d));
+                let scope = inherited.or_else(|| graph.symbol(arena, r, &texts))?;
+                self.names.note_scope(r, scope);
             }
         }
         self.names.note_slot(slot, r);
@@ -554,9 +678,9 @@ impl TypeEncoder<'_> {
                             Some(ReifyReason::FnPtr) => pool_symbols::ReifyReason::FnPtr,
                             Some(ReifyReason::Vtable) => pool_symbols::ReifyReason::Vtable,
                         } }),
-                    ShimKind::FnPtr(d, t) => (krate(d)?, Node::FnPtrShim { def: self.def(u, d)?, fn_ptr: self.ty(u, t)?, args }),
-                    ShimKind::FnPtrAsPtr(d, t) => (krate(d)?, Node::FnPtrAsPtrShim { def: self.def(u, d)?, fn_ptr: self.ty(u, t)?, args }),
-                    ShimKind::FnPtrFromPtr(d, t) => (krate(d)?, Node::FnPtrFromPtrShim { def: self.def(u, d)?, fn_ptr: self.ty(u, t)?, args }),
+                    ShimKind::FnPtr(d, t) => (krate(d)?, Node::FnPtrShim { def: self.def(u, d)?, fn_ptr: Box::new(self.ty(u, t)?), args }),
+                    ShimKind::FnPtrAsPtr(d, t) => (krate(d)?, Node::FnPtrAsPtrShim { def: self.def(u, d)?, fn_ptr: Box::new(self.ty(u, t)?), args }),
+                    ShimKind::FnPtrFromPtr(d, t) => (krate(d)?, Node::FnPtrFromPtrShim { def: self.def(u, d)?, fn_ptr: Box::new(self.ty(u, t)?), args }),
                     ShimKind::ClosureOnce { call_once, closure, track_caller } => (krate(call_once)?, Node::ClosureOnceShim {
                         call_once: self.def(u, call_once)?, closure: self.def(u, closure)?, track_caller, args }),
                 }
@@ -573,10 +697,7 @@ impl TypeEncoder<'_> {
                 let (at, def) = super::closure_owner(u, *parent)?;
                 let owner = self.slot(u, *parent)?;
                 let (ordinal, fingerprint) = self.ordinal(u, def, *file, *expr)?;
-                // The live name contains a process-local parent slot. Use the
-                // same owner and ordinal as the structural key, even in inline frames.
-                let label = format!("{}::{{closure#{ordinal}}}", u.display_name(at));
-                self.names.closure_labels.insert(slot, label.into());
+                self.names.label_closure(u, slot, at, ordinal);
                 let place = pool_symbols::OwnerPlace::Ordinal { ordinal, fingerprint };
                 // Its captures follow from its owner's arguments and the sealed source. The type check
                 // that lists them is dropped once the owner has its code.
@@ -586,12 +707,10 @@ impl TypeEncoder<'_> {
                     if !u.cache_target_only { return None; }
                     let ty = u.tcx.coro_slot_ty.get(&slot)?;
                     if !matches!(u.tcx.tys.kind(ty), TyKind::Closure(f, e, _) if (*f, *e) == (*file, *expr)) { return None; }
-                    let shape = u.tcx.coro_shapes.get(&ty)?;
-                    let mut frame = E::default();
-                    frame.bytes(b"relax-coroutine-frame-v1");
-                    frame.bytes(&shape);
-                    frame.bytes(&self.ty(u, ty)?.0);
-                    Node::Coroutine { owner, place, captures: Vec::new(), frame: pool_pack::digest(&frame.0) }
+                    let shape = relax_pool_wire::Digest32(u.tcx.coro_shapes.get(&ty).filter(|s| *s != crate::lower::UNNAMED_STATE)?);
+                    let (size, align) = u.tcx.coro_frames.get(&ty)?;
+                    let ty = pool_pack::digest(&self.ty(u, ty)?.0);
+                    Node::Coroutine(Box::new(pool_symbols::CoroutineNode { owner, place, captures: Vec::new(), frame: pool_symbols::CoroFrame { size, align, shape, ty } }))
                 } else {
                     Node::Closure { owner, place, captures: Vec::new() }
                 };
@@ -612,8 +731,8 @@ impl TypeEncoder<'_> {
         use crate::lower::drop_plan::{self, DropCallee, DropPlan, EnumDropKind};
         use pool_symbols::{DropShape, DropStep, TagAt, UserDrop};
         if id.0 as usize >= u.drop_plans.len() { return None; }
-        let plan = u.drop_plans.get(id);
-        let user_drop = match &plan {
+        let plan = u.drop_plans.get_ref(id);
+        let user_drop = match plan {
             DropPlan::Flat { user_drop, .. } | DropPlan::Enum { user_drop, .. } => match user_drop {
                 Some(d) => Some(UserDrop { key: self.key(u, &d.key, slot)?, may_unwind: d.may_unwind }),
                 None => None,
@@ -630,32 +749,41 @@ impl TypeEncoder<'_> {
         }).collect::<Option<Vec<_>>>();
         let tag = |off, bytes, signed| TagAt { off, bytes, signed };
         let shape = match plan {
-            DropPlan::Flat { steps: s, .. } => DropShape::Flat(steps(&s)?),
-            DropPlan::Enum { kind, .. } => match kind {
-                EnumDropKind::Direct { tag_off, tag_bytes, tag_signed, variants } => DropShape::Direct {
+            DropPlan::Flat { steps: s, .. } => DropShape::Flat(steps(s)?),
+            DropPlan::Enum { kind, .. } => match *kind {
+                EnumDropKind::Direct { tag_off, tag_bytes, tag_signed, ref variants } => DropShape::Direct {
                     tag: tag(tag_off, tag_bytes, tag_signed),
                     variants: variants.iter().map(|(v,s)| Some((*v, steps(s)?))).collect::<Option<_>>()?,
                 },
-                EnumDropKind::NicheUntaggedOnly { tag_off, tag_bytes, tag_signed, start, span, steps: s } =>
-                    DropShape::NicheUntaggedOnly { tag: tag(tag_off, tag_bytes, tag_signed), start, span, steps: steps(&s)? },
-                EnumDropKind::NicheGeneral { tag_off, tag_bytes, tag_signed, start, span, untagged_steps, niche_variants } =>
+                EnumDropKind::NicheUntaggedOnly { tag_off, tag_bytes, tag_signed, start, span, steps: ref s } =>
+                    DropShape::NicheUntaggedOnly { tag: tag(tag_off, tag_bytes, tag_signed), start, span, steps: steps(s)? },
+                EnumDropKind::NicheGeneral { tag_off, tag_bytes, tag_signed, start, span, ref untagged_steps, ref niche_variants } =>
                     DropShape::NicheGeneral { tag: tag(tag_off, tag_bytes, tag_signed), start, span,
-                        untagged: steps(&untagged_steps)?,
+                        untagged: steps(untagged_steps)?,
                         niche: niche_variants.iter().map(|(v,s)| Some((*v, steps(s)?))).collect::<Option<_>>()?,
                     },
             },
         };
-        Some(Node::DropPlan { user_drop, shape })
+        Some(Node::DropPlan(Box::new(pool_symbols::DropPlanNode { user_drop, shape })))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Burst { FirstCalls(Option<u32>), Pending }
 
+/// One lock for the dictionary and the stream, as a body's names and its place in the stream
+/// go together. Every worker of a walk wants it for every body. Under it, look up and insert:
+/// `capture_facts` comes before it, and `Encode::run` after it.
+///
+/// It is the outer lock. A holder may take a `Receipt`, and for a moment one of the Unit's tables
+/// (`vtable_makers`, `syms.*`, `code`), whose holders never ask for this one. A worker that holds
+/// the front for reading only tries it (`try_captures`).
 #[derive(Default)]
 struct Captures {
     names: Names,
     stream: Option<Box<pool_stream::Stream>>,
+    /// Opened ahead for `reuse`.
+    first: Option<adopt::FirstImage>,
     reuse: Option<Box<adopt::Reuse>>,
     pin: Option<pool_runtime::desktop::Lease>,
     journal: Option<Box<Checkpoints>>,
@@ -675,28 +803,44 @@ struct Captures {
     committed: FxHashMap<u32, Id>,
 }
 
+/// Bodies between two checkpoints of a walk, unless [`CHECKPOINT_AGE`] passes first.
+const CHECKPOINT_BODIES: usize = 262_144;
+/// Time between saves after the first checkpoint.
+const CHECKPOINT_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+
 struct Checkpoints {
     session: std::sync::Weak<pool_runtime::LivePoolSession>,
     saved: usize,
-    resume_count: usize,
+    attempted: usize,
+    resume_count: Option<usize>,
     journal: checkpoint::Journal,
 }
 
 impl Checkpoints {
-    fn save(&mut self, names: &Names, stream: &mut pool_stream::Stream, seal: &AppSeal, global: Option<Id>, u: &Unit,
-        deferred: bool) -> Result<(), String> {
-        let start = u.session.options.verbose.then(std::time::Instant::now);
+    /// Take back what the writer made of the last save. Whether there was one.
+    fn settle(&mut self, stream: &mut pool_stream::Stream) -> Result<bool, String> {
         // The journal can advance only from its last acknowledged prefix.
         // A failed asynchronous stage leaves the immutable code intact.
-        if let Err(why) = self.journal.join(stream) {
+        self.journal.join(stream).or_else(|why| {
             if self.sources_moved() { return Err(why); }
             eprintln!("relax precompile: retrying checkpoint: {why}");
-            self.journal = checkpoint::Journal::default();
-            self.saved = 0;
-        }
+            self.reset();
+            Ok(false)
+        })
+    }
+
+    fn reset(&mut self) {
+        self.journal = checkpoint::Journal::default();
+        self.saved = 0;
+    }
+
+    fn save(&mut self, names: &Names, stream: &mut pool_stream::Stream, seal: &AppSeal, global: Option<Id>, u: &Unit,
+        deferred: bool, spill: bool) -> Result<(), String> {
+        let start = u.session.options.verbose.then(std::time::Instant::now);
+        self.settle(stream)?;
         // A second interruption early in a resumed walk must not replace
         // the prior journal with a shorter prefix.
-        if stream.emitted <= self.saved || stream.placed.unpublished <= self.resume_count { return Ok(()); }
+        if stream.emitted <= self.saved || self.resume_count.is_none_or(|n| stream.placed.unpublished <= n) { return Ok(()); }
         // An adopted body skips its original frontend queries. Do not
         // checkpoint a wave whose diagnostics still need to be reported.
         if !u.tcx.errors.is_empty() || !u.errors.is_empty() || u.query_errors.err_count() != 0 {
@@ -704,7 +848,7 @@ impl Checkpoints {
         }
         let session = self.session.upgrade().ok_or("retired precompile session")?;
         let publish = session.prepare_checkpoint(u, *seal)?;
-        self.journal.save(names, stream, seal, global.ok_or("unmeasured checkpoint graph")?, deferred, start, publish)?;
+        self.journal.save(names, stream, seal, global.ok_or("unmeasured checkpoint graph")?, deferred, spill, start, publish)?;
         self.saved = stream.emitted;
         Ok(())
     }
@@ -723,11 +867,157 @@ fn try_captures(captured: &Mutex<Captures>) -> Option<std::sync::MutexGuard<'_, 
     }
 }
 
+/// `try_captures` for a body already built: most holders name one body, in microseconds. The
+/// wait is bounded, since a holder can itself wait for this thread's front read.
+fn spin_captures(captured: &Mutex<Captures>) -> Option<std::sync::MutexGuard<'_, Captures>> {
+    for _ in 0..SPIN_ROUNDS {
+        if let Some(c) = try_captures(captured) { return Some(c); }
+        for _ in 0..SPIN_PAUSES { std::hint::spin_loop(); }
+    }
+    try_captures(captured)
+}
+
+const SPIN_ROUNDS: usize = 32;
+const SPIN_PAUSES: usize = 32;
+
+/// The ordinal after each bound identity's own, zero where nothing binds it.
+enum Ordinals {
+    Dense(Vec<u32>),
+    /// An update binds few of the arena's symbols.
+    Sparse(FxHashMap<SymRef, u32>),
+}
+
+impl Ordinals {
+    /// For at most `bound` identities of an arena of `symbols`.
+    fn new(bound: usize, symbols: usize) -> Self {
+        if bound.saturating_mul(8) >= symbols { return Self::Dense(vec![0; symbols]); }
+        Self::Sparse(FxHashMap::with_capacity_and_hasher(bound, Default::default()))
+    }
+
+    fn after(&mut self, r: SymRef) -> &mut u32 {
+        match self { Self::Dense(rows) => &mut rows[r.index()], Self::Sparse(rows) => rows.entry(r).or_default() }
+    }
+
+    fn get(&self, r: SymRef) -> Option<u32> {
+        match self { Self::Dense(rows) => rows.get(r.index()), Self::Sparse(rows) => rows.get(&r) }?.checked_sub(1)
+    }
+}
+
 struct LaunchRoots<'a> {
     main: u32,
     lang: Option<u32>,
     ctors: &'a [u32],
     observed: &'a [u32],
+}
+
+/// All that the packed bodies of a complete install name. The caller puts every table in its own
+/// order, so the worker that reaches a row first leaves no trace.
+struct Reached {
+    slots: Vec<bool>,
+    symbols: Vec<(Id, Desc)>,
+    images: Vec<(Id, Image)>,
+    makers: FxHashMap<Id, BTreeSet<Id>>,
+}
+
+/// Gives each identity to the one worker that follows it.
+struct Claims(Vec<Mutex<FxHashSet<Id>>>);
+
+impl Claims {
+    fn new() -> Self { Self((0..256).map(|_| Mutex::default()).collect()) }
+
+    fn first(&self, id: Id) -> bool {
+        self.0[usize::from(id.0[Id::LEN - 1])].lock().unwrap_or_else(|e| e.into_inner()).insert(id)
+    }
+}
+
+impl Names {
+    fn reach(&self, bodies: &[(u32, pool_stream::Packed)], extent: usize) -> Result<Reached, String> {
+        let workers = crate::cache::image_workers();
+        match self.reach_with(bodies, extent, workers) {
+            // Dynamic ownership of shared symbols cannot decide which error wins.
+            Err(_) if workers > 1 => self.reach_with(bodies, extent, 1),
+            result => result,
+        }
+    }
+
+    fn reach_with(&self, bodies: &[(u32, pool_stream::Packed)], extent: usize, workers: usize) -> Result<Reached, String> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        const CHUNK: usize = 256;
+        let next = AtomicUsize::new(0);
+        let (claimed, stored) = (Claims::new(), Claims::new());
+        let slots: Vec<_> = (0..extent).map(|_| AtomicBool::new(false)).collect();
+        let include = |sym: &Id| {
+            let slot = self.slot_for(sym).and_then(|id| slots.get(id as usize)).ok_or("pool symbol without a slot")?;
+            slot.store(true, Ordering::Relaxed);
+            Ok::<_, String>(())
+        };
+        let work = || {
+            let (mut symbols, mut images, mut makers) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut seen, mut todo) = (FxHashSet::default(), Vec::new());
+            while let Some(part) = bodies.chunks(CHUNK).nth(next.fetch_add(1, Ordering::Relaxed)) {
+                for (_, f) in part {
+                    for id in f.inputs() { include(&id)?; }
+                    makers.extend(f.makers().map(|table| (table, Id(*f.owner()))));
+                    todo.extend(f.refs());
+                    while let Some(sym) = todo.pop() {
+                        if !seen.insert(sym) || !claimed.first(sym) { continue; }
+                        let Some(desc) = self.symbols.get(&sym).map_err(|_| "invalid spilled pool descriptor")? else {
+                            include(&sym)?;
+                            continue;
+                        };
+                        let desc = desc.into_owned();
+                        if let Some(slot) = code_slot(&desc) { include(slot)?; }
+                        if let Some(id) = desc.storage() {
+                            if self.baked.contains_key(&id) { return Err("baked reference requires its launch image".into()); }
+                            if stored.first(id) {
+                                let image = self.images.get(&id).map_err(|e| e.to_string())?.ok_or("pool data without an image")?.into_owned();
+                                let record = record::DataRecord::decode_hot(&image.bytes).map_err(|e| e.to_string())?;
+                                todo.extend(record.syms.iter().filter(|id| *id != record::SELF_SYM));
+                                todo.extend(image.meta.vtable.iter().map(|v| v.made));
+                                images.push((id, image));
+                            }
+                        }
+                        symbols.push((sym, desc));
+                    }
+                }
+            }
+            Ok::<_, String>((symbols, images, makers))
+        };
+        let workers = workers.min(bodies.len().div_ceil(CHUNK)).max(1);
+        let parts = crate::pool::scope(|scope| {
+            let work = &work;
+            let jobs: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+            let mut parts = vec![work()?];
+            for job in jobs { parts.push(job.join().map_err(|_| "pool reference worker failed")??); }
+            Ok::<_, String>(parts)
+        })?;
+        let mut symbols = Vec::with_capacity(parts.iter().map(|(s, ..)| s.len()).sum());
+        let mut images = Vec::with_capacity(parts.iter().map(|(_, i, _)| i.len()).sum());
+        let mut owners = Vec::with_capacity(parts.len());
+        let makers = crate::pool::scope(|scope| {
+            let mut found = Vec::with_capacity(parts.len());
+            for (s, i, m) in parts {
+                found.push(s);
+                images.extend(i);
+                owners.push(m);
+            }
+            let symbols = &mut symbols;
+            let merged = scope.spawn(move || found.into_iter().for_each(|s| symbols.extend(s)));
+            // Only a table the image holds needs its makers.
+            let mut makers: FxHashMap<Id, BTreeSet<Id>> = images.iter()
+                .filter_map(|(id, image)| {
+                    let late = self.vtables.get(id).map_or(&[][..], |v| &v.late);
+                    Some((*id, image.meta.vtable.as_ref()?.makers.iter().chain(late).copied().collect()))
+                }).collect();
+            for (table, owner) in owners.iter().flatten() {
+                if let Some(all) = makers.get_mut(table) { all.insert(*owner); }
+            }
+            for maker in makers.values().flatten() { include(maker)?; }
+            merged.join().map_err(|_| "pool reference worker failed")?;
+            Ok::<_, String>(makers)
+        })?;
+        Ok(Reached { slots: slots.into_iter().map(AtomicBool::into_inner).collect(), symbols, images, makers })
+    }
 }
 
 /// One observation of the running unit. The owner resolved the live
@@ -823,13 +1113,18 @@ fn metadata(identity: pool_pack::BindingBytes) -> pool_pack::BindingSpec {
 /// in private scratch mappings so the next wave can reclaim their pages.
 /// A failed spill leaves the original certificates available for publication.
 fn spill_certificates(bodies: &mut [(u32, pool_stream::Packed)]) -> std::io::Result<()> {
-    let first = bodies.partition_point(|(_, b)| b.mapped());
-    let fresh = &mut bodies[first..];
-    if fresh.is_empty() { return Ok(()); }
-    let mut rows: Vec<_> = fresh.iter().map(|(_, b)| metadata(b.shape.certificate.clone())).collect();
+    let mut indices = Vec::new();
+    let mut rows = Vec::new();
+    for (i, (_, b)) in bodies.iter().enumerate() {
+        if !b.mapped() {
+            indices.push(i);
+            rows.push(metadata(b.shape.certificate.clone()));
+        }
+    }
+    if rows.is_empty() { return Ok(()); }
     pool_pack::BindingSpec::spill(&mut rows, &crate::dirs::cache_dir())?;
-    for ((_, body), row) in fresh.iter_mut().zip(rows) {
-        body.shape.certificate = row.identity;
+    for (i, row) in indices.into_iter().zip(rows) {
+        bodies[i].1.shape.certificate = row.identity;
     }
     Ok(())
 }
@@ -841,8 +1136,10 @@ impl FrozenImage {
     pub(super) fn take_dictionary(&mut self, recorder: &PoolRecorder) -> impl FnOnce() + Send + 'static {
         let mut captured = recorder.captured.lock().unwrap_or_else(|e| e.into_inner());
         let reuse = captured.reuse.take();
-        let Captures { stream, names, .. } = &mut *captured;
+        let Captures { stream, names, journal, .. } = &mut *captured;
         if let Some(stream) = stream {
+            // The placements leave the recorder below. Certification refuses moved sources itself.
+            if let Some(Err(why)) = journal.as_mut().map(|j| j.settle(stream)) { eprintln!("relax precompile: checkpoint lost: {why}"); }
             if let Some(reuse) = &reuse { reuse.retain_initializers(names, stream); }
         }
         captured.pin = reuse.as_ref().map(|r| r.pin());
@@ -868,8 +1165,13 @@ impl FrozenImage {
             });
             Some(Arc::new(placed))
         } else { None };
-        self.image.checked.arena = std::mem::take(&mut names.arena);
+        self.image.checked.arena = std::mem::take(&mut names.arena).into();
         self.image.checked.placed = placements;
+        // The labels already have the final slot order and family keys.
+        let (seal, image) = (self.image.recipe.seal, &mut self.image);
+        if image.checked.placed.is_some() && seal.key.profile_digest != pool_publish::release_profile() {
+            image.checked.proofs = pool_publish::ProofJob::start(&image.checked, &seal, image.abi, self.labels.iter().map(|&(r, family, _)| (r, family)).collect());
+        }
         move || drop((names, journal, reuse))
     }
 
@@ -881,11 +1183,13 @@ impl FrozenImage {
         let n = labels.len();
         let extra = image.functions.len() + symbols.len() + objects.len() + other.len();
         let install = image.checked.is_install();
-        let projected = image.checked.placed.is_some() && image.recipe.seal.key.profile_digest != pool_publish::release_profile();
+        let placed = image.checked.placed.as_deref();
+        let projection = placed.filter(|_| image.recipe.seal.key.profile_digest != pool_publish::release_profile());
+        let projected = projection.is_some();
         let capacity = n + extra + if projected { image.checked.packed_count() } else { n + image.checked.packed_count() };
         // Initializers and their descriptors form a closed data graph.
         // Its validation and encoding need no slot or certificate rows.
-        let streamed = image.checked.placed.is_some();
+        let streamed = placed.is_some();
         let initializers = &image.data;
         let baked = &image.checked.baked;
         let data_rows = move || {
@@ -894,7 +1198,8 @@ impl FrozenImage {
             let mut rows = other;
             rows.reserve(objects.len() + symbols.len());
             let mut records = Vec::with_capacity(objects.len());
-            let symbols = crate::pool::scope(|scope| {
+            let mut digests = Vec::with_capacity(if projected { objects.len() } else { 0 });
+            crate::pool::scope(|scope| {
                 let descriptors = scope.spawn(move || {
                     let mut symbols = symbols;
                     pool_pack::sort_rows(&mut symbols, pool_pack::pack_workers(), |a, b| a.0.cmp(&b.0));
@@ -908,8 +1213,7 @@ impl FrozenImage {
                         })).collect();
                         jobs.into_iter().map(|job| job.join().map_err(|_| "pool symbol worker failed")?).collect::<Result<Vec<_>, String>>()
                     })?;
-                    let table = pool_data::DataGraph::symbol_table(symbols).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((table, rows))
+                    Ok::<_, String>((symbols, rows))
                 });
                 // Initializers already follow identity order. Verify and
                 // encode disjoint slices, retaining that order for the graph.
@@ -919,31 +1223,37 @@ impl FrozenImage {
                     let metadata: Vec<_> = objects.by_ref().take(part.len()).collect();
                     scope.spawn(move || {
                         let mut records = Vec::with_capacity(part.len());
+                        let mut digests = Vec::with_capacity(if projected { part.len() } else { 0 });
                         let rows = dictionary_rows(dictionary::DATA, streamed, metadata.into_iter().zip(part), |((id, meta), (bytes, _)), payload| {
                             let (checked, digest) = pool_data::CheckedData::for_publication(bytes, meta).map_err(|e| e.to_string())?;
                             let (record, meta) = checked.parts();
                             if record.data_id != id { return Err("pool data changed identity".into()); }
                             payload.extend_from_slice(&digest.0);
                             meta.encode(payload).map_err(|e| e.to_string())?;
+                            if projected { digests.push((id, digest)); }
                             records.push(checked);
                             Ok(id)
                         })?;
-                        Ok::<_, String>((rows, records))
+                        Ok::<_, String>((rows, records, digests))
                     })
                 }).collect();
                 for job in jobs {
-                    let (data, verified) = job.join().map_err(|_| "pool initializer worker failed")??;
+                    let (data, verified, hashes) = job.join().map_err(|_| "pool initializer worker failed")??;
                     rows.extend(data);
                     records.extend(verified);
+                    digests.extend(hashes);
                 }
-                let (table, descriptors) = descriptors.join().map_err(|_| "pool descriptor worker failed")??;
+                let records = records.as_slice();
+                let packs = projection.map(|placed| scope.spawn(move ||
+                    pool_pack::PreparedData::new(initializers, records, digests, placed, &pool_publish::desktop_goals())));
+                let (symbols, descriptors) = descriptors.join().map_err(|_| "pool descriptor worker failed")??;
                 for part in descriptors { rows.extend(part); }
-                Ok::<_, String>(table)
-            })?;
-            let metadata_ms = lap_ms(&mut start);
-            pool_data::DataGraph::check_publication(records, symbols, baked).map_err(|e| e.to_string())?;
-            let graph_ms = lap_ms(&mut start);
-            Ok::<_, String>((rows, metadata_ms, graph_ms))
+                let metadata_ms = lap_ms(&mut start);
+                pool_data::DataGraph::check_publication(records, &symbols, baked).map_err(|e| e.to_string())?;
+                let graph_ms = lap_ms(&mut start);
+                let packs = packs.map(|job| job.join().map_err(|_| "pool initializer pack worker failed")?.map_err(|e| e.to_string())).transpose()?;
+                Ok::<_, String>((rows, packs, symbols, metadata_ms, graph_ms))
+            }).map(|(rows, packs, symbols, metadata_ms, graph_ms)| (rows, packs, (symbols, records), metadata_ms, graph_ms))
         };
         let installed = &image.checked.arena;
         let encode = |part: std::ops::Range<usize>| {
@@ -979,8 +1289,9 @@ impl FrozenImage {
             Ok::<_, String>((bindings, rows, checked))
         };
         let per = n.div_ceil(crate::cache::image_workers()).max(1);
-        let placed = image.checked.placed.as_ref();
-        let (bindings, bound, mut rows, checked, metadata_ms, graph_ms) = crate::pool::scope(|scope| {
+        let (bindings, bound, mut rows, checked, prepared, graph, metadata_ms, graph_ms) = crate::pool::scope(|scope| {
+            // The frozen labels already have the final slot order and family keys.
+            let dict = projected.then(|| scope.spawn(|| image.checked.dictionary()));
             let data = scope.spawn(data_rows);
             let encode = &encode;
             let jobs: Vec<_> = (per..n).step_by(per).map(|start| {
@@ -1005,15 +1316,18 @@ impl FrozenImage {
                     bindings.push(metadata(body.shape.certificate.clone()));
                 }
             }
-            let (rest, metadata_ms, graph_ms) = data.join().map_err(|_| "pool data worker failed")??;
+            let (rest, packs, graph, metadata_ms, graph_ms) = data.join().map_err(|_| "pool data worker failed")??;
             if duplicate { return Err("duplicate packed certificate".into()); }
             if streamed { rows = rest; } else { rows.extend(rest); }
-            Ok::<_, String>((bindings, bound, rows, checked, metadata_ms, graph_ms))
+            let prepared = if let Some(dict) = dict {
+                let dict = dict.join().map_err(|_| "pool dictionary worker failed")?.map_err(|e| e.to_string())?;
+                Some((dict, packs.ok_or("missing initializer packs")?))
+            } else { None };
+            Ok::<_, String>((bindings, bound, rows, checked, prepared, graph, metadata_ms, graph_ms))
         })?;
-        image.checked.bind(checked, projected);
+        let (graph, records) = graph;
+        image.checked.bind(checked, prepared);
         image.bindings = bindings;
-        drop(labels);
-        drop(arena);
         let identities_ms = lap_ms(&mut start);
         // A later slot's build of a bound symbol is another candidate for its binding.
         visit_captures(image.functions.iter(), image.checked.is_install(), |f| {
@@ -1021,7 +1335,13 @@ impl FrozenImage {
             rows.push(dictionary_row(dictionary::CERT, key, &f.bytes.proof())?);
             Ok(())
         })?;
-        pool_pack::sort_rows(&mut rows, pool_pack::pack_workers(), |a, b| a.0.cmp(&b.0));
+        // Nothing reads the graph again. Free it beside the sort.
+        crate::pool::scope(|scope| {
+            scope.spawn(move || drop(graph));
+            scope.spawn(move || drop(records));
+            scope.spawn(move || drop((labels, arena)));
+            pool_pack::sort_rows(&mut rows, pool_pack::pack_workers(), |a, b| a.0.cmp(&b.0));
+        });
         if rows.windows(2).any(|p| p[0].0 == p[1].0 && p[0].1 != p[1].1) {
             return Err("conflicting pool dictionary rows".into());
         }
@@ -1707,6 +2027,7 @@ pub struct PoolRecorder {
     seal: AppSeal,
     facts: TargetFacts,
     graph: Option<pool_dag::Graph>,
+    texts: pool_dag::Texts,
     policy: Id,
     target: Option<MakepadOsTarget>,
     /// what the target defines beside its runtime entries, and the functions a launch may lack
@@ -1783,14 +2104,23 @@ impl CaptureDict for Dictionary<'_> {
         pool_cert::OwnInputProof::new(parts).ok()
     }
 
-    fn known_family(&self, slot: u32) -> Option<Id> { self.names.borrow().families.get(&slot).copied() }
+    /// An embedded resident has no crate graph. Its image already names the
+    /// families of its slots; only a slot it lacks is keyed by the app here.
+    fn known_family(&self, slot: u32) -> Option<Id> {
+        if let Some(&key) = self.names.borrow().families.get(&slot) { return Some(key); }
+        if self.recorder.target.is_none() || self.recorder.graph.is_some() || self.u.fns[slot as usize].alias_of().is_some() { return None; }
+        let row = self.u.hydrate.pool_bridge()?.slot_row(slot)?;
+        if row.family.is_zero() || row.sym != self.slot_sym(slot)?.0 { return None; }
+        self.note_family(slot, row.family);
+        Some(row.family)
+    }
 
     fn note_family(&self, slot: u32, key: Id) {
         self.names.borrow_mut().note_family(self.u, slot, key);
     }
 
     fn note_fn_sym(&self, fn_sym: Id, tier: u8, ordinal: u64, sym: u32) {
-        // Front capture admits no writable storage or new pointer graphs.
+        // Front capture admits immutable pointer graphs, but no writable storage.
         if self.front { return; }
         // Equal initial bytes cannot establish aliasing. A block already
         // placed for this function keeps its site in every later tier.
@@ -1804,6 +2134,10 @@ impl CaptureDict for Dictionary<'_> {
     /// A thread-local's own static is what a thread's first use copies: an object beside the template.
     fn describe(&self, u: &Unit, s: Sym) -> Result<(Desc, i64), WireError> {
         match u.syms.kind_ref(s.id) {
+            // The placement tables are the owner's. What it named holds for every later body.
+            Some(SymKind::Static(d)) if self.front => self.names.borrow().statics.get(&(*d, false))
+                .map(|&id| (Desc::Static(id), s.off)).ok_or(invalid("static needs owner")),
+            Some(SymKind::StaticAddr(_) | SymKind::ThreadLocal(_)) if self.front => Err(invalid("placement needs owner")),
             Some(SymKind::Foreign(_) | SymKind::Missing(_)) if u.cache_target_only => Ok((self.descriptor(s.id)?, s.off)),
             Some(SymKind::Static(d)) if u.tls_places.contains_key(d) => Ok((Desc::Static(self.static_image(*d, false)?), s.off)),
             _ => Desc::capture(u, s, self),
@@ -1812,10 +2146,7 @@ impl CaptureDict for Dictionary<'_> {
     fn graph_env(&self) -> Option<Id> { Some(self.recorder.facts.environment) }
 
     fn body_env(&self, owner: Id, reads: &pool_cert::CertBuilder, features: u64) -> Option<Id> {
-        // A sparse repair keeps the slot namespace, but the live
-        // compiler can vouch only for this one pinned application.
-        if !self.u.cache_target_only { return self.graph_env(); }
-        let Some(graph) = &self.recorder.graph else { return self.graph_env() };
+        let Some(graph) = self.recorder.body_graph(self.u) else { return self.graph_env() };
         let names = self.names.borrow();
         graph.body(owner, reads.reads(), features, |id| names.scope(&id))
     }
@@ -1831,13 +2162,13 @@ impl CaptureDict for Dictionary<'_> {
 
     fn storage_symbol(&self, desc: &Desc) -> bool { desc.storage().is_some() }
 
-    fn storage_reads(&self, owner: Id, symbols: &[(Id, Desc)], reads: &mut pool_cert::CertBuilder)
+    fn storage_reads(&self, owner: Id, slot: u32, symbols: &[(Id, Desc)], reads: &mut pool_cert::CertBuilder)
         -> Result<(), pool_capture::CaptureError> {
         use pool_cert::{Fact, ReadKind, Subject};
         use pool_capture::CaptureError;
         self.take_images().map_err(CaptureError::Initializer)?;
         let mut names = self.names.borrow_mut();
-        let Names { images, symbols: descriptors, pending_bindings, baked, .. } = &mut **names;
+        let Names { images, symbols: descriptors, pending_bindings, vtables, baked, queued, .. } = &mut **names;
         let desktop = self.u.cache_target_only && self.recorder.target.is_none();
         let mut todo: Vec<_> = symbols.iter().map(|(key, desc)| (*key, std::borrow::Cow::Borrowed(desc), true)).collect();
         let mut seen = FxHashSet::default();
@@ -1855,10 +2186,15 @@ impl CaptureDict for Dictionary<'_> {
             if let Some(old) = baked.get(&id) {
                 let row = old.row;
                 let layout = pool_cert::key_of(b"relax-layout-v1", &[&id.0, &row.size.to_le_bytes(), &row.align.to_le_bytes()]);
-                if direct && old.vtable {
+                let first = seen.insert(id);
+                // (a fresh constant can hold a table of the launch image, as below)
+                if old.vtable && (direct || first && queued.get(&id).is_some_and(|&s| {
+                    let makers = self.u.vtable_makers.lock().unwrap_or_else(|e| e.into_inner());
+                    makes_vtable(&makers, self.u.syms.addr(Sym::new(s)), slot)
+                })) {
                     reads.read(ReadKind::VtableMaker, Subject::Code(owner), id, Fact::Digest(layout));
                 }
-                if seen.insert(id) {
+                if first {
                     reads.read(ReadKind::Layout, Subject::Key(id), Id::ZERO, Fact::Digest(layout));
                     reads.read(ReadKind::ConstReader, Subject::Key(id), key, Fact::Digest(row.init_digest));
                 }
@@ -1872,8 +2208,14 @@ impl CaptureDict for Dictionary<'_> {
                 reads.read(ReadKind::VtableMaker, Subject::Code(owner), id, Fact::Digest(image.meta.layout));
             }
             if !seen.insert(id) { continue; }
+            // A constant can hold the trait object, and no instruction names its table. The proof
+            // says so too: it goes with the body to a checkpoint and to another build's image.
+            if !direct && image.meta.vtable.is_some() && vtables.get(&id).is_some_and(|v| v.made_by(self.u, slot)) {
+                reads.read(ReadKind::VtableMaker, Subject::Code(owner), id, Fact::Digest(image.meta.layout));
+            }
             if desktop {
                 if let Some(table) = &image.meta.vtable { pending_bindings.extend(table.makers.iter().copied()); }
+                if let Some(table) = vtables.get_mut(&id) { table.reached = true; }
             }
             reads.read(ReadKind::Layout, Subject::Key(id), Id::ZERO, Fact::Digest(image.meta.layout));
             let record = record::DataRecord::decode(&image.bytes).map_err(CaptureError::Wire)?;
@@ -1886,8 +2228,9 @@ impl CaptureDict for Dictionary<'_> {
 }
 
 impl Dictionary<'_> {
+    /// Where a function's or initializer's writable allocations are named.
     fn scope(&self, owner: Id) -> Id {
-        match &self.recorder.graph {
+        match self.recorder.storage_graph() {
             // A nested initializer already carries its root's storage identity.
             Some(graph) => self.names.borrow().scope(&owner).map_or(graph.global, |s| s.env),
             None => self.recorder.facts.environment,
@@ -1939,10 +2282,10 @@ impl Dictionary<'_> {
         let start = *self.u.statics.get(&d).ok_or(invalid("unplaced static"))?;
         let s = self.u.static_sym_at(start).ok_or(invalid("static storage"))?;
         let def = self.definition(d)?;
-        let scope = match &self.recorder.graph {
+        let scope = match self.recorder.storage_graph() {
             Some(graph) => {
                 let logical = self.recorder.logical(self.u, self.u.prog.def(d).krate).ok_or(invalid("static crate"))?;
-                graph.definition(logical.0).ok_or(invalid("static inputs"))?.env
+                graph.storage(logical.0, self.recorder.texts.of(&self.u.prog, d)).ok_or(invalid("static inputs"))?.env
             }
             None => self.recorder.facts.environment,
         };
@@ -2153,7 +2496,10 @@ impl Dictionary<'_> {
         let (start, _, _, mutable) = syms.obj_info(i).ok_or(invalid("object"))?;
         let sym = syms.data_at(start).ok_or(invalid("unregistered object"))?.id;
         if mutable {
-            if self.front { return Err(invalid("mutable object on front")); }
+            if self.front {
+                self.names.borrow_mut().owner_only.insert(i);
+                return Err(invalid("mutable object on front"));
+            }
             return self.allocation(Writable::Object(sym));
         }
         if let Some(&id) = self.names.borrow().objects.get(&sym) { return Ok(id); }
@@ -2167,15 +2513,13 @@ impl Dictionary<'_> {
                 }
             }
         }
-        // A front can encode initialized literals. Traversing an unknown
-        // pointer graph may require the owner's writable storage identities.
-        if self.front && !syms.is_pure_ro_bytes(i, |_| false) {
-            return Err(invalid("object needs owner"));
-        }
         if self.names.borrow().visiting.iter().any(|v| v.sym == sym) { return self.cycle_id(sym); }
         self.names.borrow_mut().visiting.push(Visit { sym, ..Visit::default() });
         let content = crate::stack::ensure_sufficient_stack(|| self.rodata(sym, None));
         let visit = self.names.borrow_mut().visiting.pop().ok_or(invalid("object path"))?;
+        // A front names immutable graphs only. What reaches writable storage or an
+        // identity the owner has yet to register fails before it is memoized.
+        if self.front && content.is_err() { self.names.borrow_mut().owner_only.insert(i); }
         let Image { bytes, mut meta } = content?;
         // encode_initializer zeroes every pointer field and sorts both tables.
         // Its output binds the kind, alignment, addends and resolved descriptors.
@@ -2193,7 +2537,10 @@ impl Dictionary<'_> {
         meta.layout = pool_cert::key_of(b"relax-layout-v1", &[&id.0, &len.to_le_bytes(), &record.align.to_le_bytes()]);
         if let Some(vtable) = &mut meta.vtable {
             vtable.made = pool_capture::sym_desc_id(&Desc::Made(id))?;
-            self.names.borrow_mut().symbols.pending.insert(vtable.made, Desc::Made(id));
+            let mut names = self.names.borrow_mut();
+            names.symbols.pending.insert(vtable.made, Desc::Made(id));
+            let tables = &mut names.vtables.entry(id).or_default().tables;
+            if tables.iter().all(|t| t.0 != start) { tables.push((start, vtable.makers.len())); }
         }
         // Only canonical immutable records may coalesce across local symbols.
         let mut names = self.names.borrow_mut();
@@ -2234,6 +2581,8 @@ impl Dictionary<'_> {
         };
         let mut names = self.names.borrow_mut();
         for v in &mut names.visiting { v.scoped = true; }
+        // The origin is the last owner capture's, not this body's.
+        if self.front { return; }
         let Some(StorageOrigin { root, parent, ordinal, lowering }) = names.origin else { return };
         if names.places.contains_key(&(root, key)) { return; }
         drop(names);
@@ -2252,6 +2601,7 @@ impl Dictionary<'_> {
 
     fn allocation(&self, key: Writable) -> Result<Id, WireError> {
         use record::DataKind as Kind;
+        if self.front { return Err(invalid("allocation needs owner")); }
         let u = self.u;
         let root = self.names.borrow().origin.ok_or(invalid("allocation origin"))?.root;
         let &Place { sym, site } = self.names.borrow().places.get(&(root, key)).ok_or(invalid("unknown allocation site"))?;
@@ -2322,8 +2672,10 @@ impl SymbolIds for Dictionary<'_> {
         let PoolRecorder { exports, optional, .. } = self.recorder;
         let policy = pool_dag::import_policy(exports, optional, &name, function)
             .ok_or(invalid(if function { "missing required function" } else { "missing required data" }))?;
-        let abi = if self.recorder.target.is_none() { self.abi() } else { self.recorder.facts.environment };
-        Ok((pool_import_abi(abi, self.definition(d)?, &name, function), policy))
+        if policy == ImportPolicy::Optional && self.recorder.graph.as_ref().is_some_and(|g| !g.holds_optional(self.u.prog.def(d).krate, &name)) {
+            return Err(invalid("unmeasured optional import"));
+        }
+        Ok((pool_import_abi(self.abi(), self.definition(d)?, &name, function), policy))
     }
 
     fn tls(&self, d: DefId) -> Result<(u64, Id, pool_data::KeyShape, Id), WireError> {
@@ -2352,6 +2704,12 @@ impl Cache {
     /// producer. A private target walk feeds the same recorder directly.
     pub fn target_recorder(&self, u: &Unit, target: MakepadOsTarget, seal: AppSeal,
         exports: &BTreeSet<String>, optional: &[&str]) -> Result<Arc<TargetRecorder>, String> {
+        self.target_capture(u, target, seal, exports, optional, None)
+    }
+
+    /// A producer that measured the app's crates in `recipe` keys every body by them.
+    pub(crate) fn target_capture(&self, u: &Unit, target: MakepadOsTarget, seal: AppSeal, exports: &BTreeSet<String>,
+        optional: &[&str], recipe: Option<&crate::codedb::AppRecipe>) -> Result<Arc<TargetRecorder>, String> {
         let arch = crate::codegen_id::target_arch();
         let abi = crate::codegen_id::pool_abi_for(crate::codegen_id::id(), target.tag(), arch,
             Some(crate::cache_epoch::MAKEPADOS_PAL_VERSION)).0;
@@ -2362,7 +2720,9 @@ impl Cache {
         if u.prog.session.options.cpu != target.cpu() {
             return Err(format!("{} pool capture needs code built for its CPU class", target.tag()));
         }
-        self.recorder(u, Some(target), seal, exports, optional).map(Arc::new)
+        let mut recorder = self.recorder(u, Some(target), seal, exports, optional)?;
+        if let Some(recipe) = recipe { recorder.measure(&u.prog, &u.tcx, recipe)?; }
+        Ok(Arc::new(recorder))
     }
 
     /// Desktop and native resident builds, including deferred tier promotions, use
@@ -2400,15 +2760,14 @@ impl Cache {
     }
 
     pub(crate) fn capture_target_baseline(&mut self, u: &Unit, recorder: &TargetRecorder, body: &TargetBaseline) -> Result<(), String> {
-        let (encode, code) = {
-            let mut captured = recorder.captured.lock().unwrap_or_else(|e| e.into_inner());
-            Self::prepare_target(Some(self), u, recorder, body, true, &mut captured)?
-        };
+        let (encode, code) = Self::prepare_target(Some(self), u, recorder, body, true, || Some(recorder.captures()))?.ok_or("no dictionary")?;
         let candidate = encode.run(&code)?;
         recorder.captured.lock().unwrap_or_else(|e| e.into_inner()).admit(u.aux, body.slot, &candidate)
     }
 
-    fn prepare_target<'a>(cache: Option<&mut Self>, u: &Unit, recorder: &PoolRecorder, body: &'a TargetBaseline, o3: bool, captured: &mut Captures) -> Result<(Encode, Cow<'a, [u8]>), String> {
+    /// None if `lock` gives no dictionary. It is asked last: what needs no name comes before it.
+    fn prepare_target<'a, 'r>(cache: Option<&mut Self>, u: &Unit, recorder: &'r PoolRecorder, body: &'a TargetBaseline, o3: bool,
+        lock: impl FnOnce() -> Option<MutexGuard<'r, Captures>>) -> Result<Option<(Encode, Cow<'a, [u8]>)>, String> {
         let c = &body.compiled;
         let slot = body.slot;
         if !u.cache_target_only || slot as usize >= u.fns.len() || u.fns[slot as usize].is_compiled()
@@ -2429,8 +2788,11 @@ impl Cache {
             pc_map: &c.pc_map, used_features: c.used_features, kept: &[], facts: Some(&body.facts),
             relocs: &c.relocs, nounwind: &body.nounwind, nocapture: Some(&[]), inlined: &body.inlined, deps: &[], built_unverified: false,
             digest: Some(body.digest.clone()) };
-        let encode = recorder.prepare(cache, u, &build, captured)?;
-        Ok((encode, code))
+        let facts = capture_facts(u, &build, cache.is_none());
+        let Some(mut captured) = lock() else { return Ok(None) };
+        let encode = recorder.prepare(cache, u, &build, facts, &mut captured)?;
+        drop(captured);
+        Ok(Some((encode, code)))
     }
 }
 
@@ -2484,6 +2846,8 @@ impl UnlinkedEncoding {
 }
 
 impl PoolRecorder {
+    fn captures(&self) -> MutexGuard<'_, Captures> { self.captured.lock().unwrap_or_else(|e| e.into_inner()) }
+
     pub(crate) fn has_reuse(&self) -> bool {
         self.captured.lock().unwrap_or_else(|e| e.into_inner()).reuse.is_some()
     }
@@ -2492,6 +2856,7 @@ impl PoolRecorder {
     /// instruction-level reference was optimized away.
     pub(crate) fn follow_initializers(&self, u: &Unit, mut add: impl FnMut(u32)) -> Result<(), String> {
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+        self.late_makers(u, &mut captured.names)?;
         let names = &mut captured.names;
         for sym in std::mem::take(&mut names.pending_bindings) {
             let slot = names.slot_for(&sym).filter(|&id| (id as usize) < u.fns.len()).ok_or("pool symbol without a slot")?;
@@ -2502,11 +2867,35 @@ impl PoolRecorder {
         Ok(())
     }
 
+    /// Binds the makers of the reached vtables that were lowered after the table's capture.
+    fn late_makers(&self, u: &Unit, names: &mut Names) -> Result<(), String> {
+        let mut late = Vec::new();
+        {
+            let makers = u.vtable_makers.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, vtable) in names.vtables.iter_mut().filter(|(_, v)| v.reached) {
+                for (addr, known) in &mut vtable.tables {
+                    let Some(slots) = makers.get(addr).filter(|slots| slots.len() > *known) else { continue };
+                    late.extend(slots[*known..].iter().map(|&slot| (slot, id)));
+                    *known = slots.len();
+                }
+            }
+        }
+        late.sort_unstable();
+        late.dedup();
+        for (slot, id) in late {
+            let dict = Dictionary { front: false, u, recorder: self, names: RefCell::new(&mut *names) };
+            let sym = dict.stable(Identity::Slot(slot)).map_err(|e| e.to_string())?;
+            drop(dict);
+            names.vtables.get_mut(&id).expect("a captured vtable").late.push(sym);
+            names.pending_bindings.insert(sym);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_unlinked(&self, u: &Unit, body: TargetBaseline, o3: bool) -> Result<UnlinkedEncoding, String> {
         // SAFETY: this is the only access to the cache in this owner turn.
         let cache = unsafe { &mut *u.cache.as_ref().ok_or("missing pool cache")?.get() };
-        let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        let (encode, code) = Cache::prepare_target(Some(cache), u, self, &body, o3, &mut captured)?;
+        let (encode, code) = Cache::prepare_target(Some(cache), u, self, &body, o3, || Some(self.captures()))?.ok_or("no dictionary")?;
         let code = match code { Cow::Owned(code) => code, Cow::Borrowed(_) => body.compiled.code };
         Ok(UnlinkedEncoding { slot: body.slot, aux: u.aux, encode, code })
     }
@@ -2517,20 +2906,27 @@ impl PoolRecorder {
         if self.target.is_some() || self.graph.is_none() || !u.cache_target_only || body.digest.holds_taken()
             || matches!(*u.fns[body.slot as usize].key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn)
         { return FrontRecord::Owner; }
-        let Some(mut captured) = try_captures(&self.captured) else { return FrontRecord::Busy };
-        let names = &captured.names;
-        if !names.pending.is_empty() || !names.unkeyed.is_empty()
-            || body.compiled.relocs.iter().any(|r| match r.target {
-                Reloc::Sym(s) => match u.syms.kind_ref(s.id) {
-                    Some(SymKind::Rt(_) | SymKind::Provided(_) | SymKind::Site(_) | SymKind::Thunk(_) | SymKind::TierRec(_)) => false,
-                    Some(SymKind::Data(i)) => !u.syms.is_pure_ro_bytes(*i, |sym| names.objects.contains_key(&sym)),
-                    _ => true,
-                },
-                Reloc::TlsKey | Reloc::TlsSlow => true,
-                _ => false,
-            }) { return FrontRecord::Owner; }
-        match Cache::prepare_target(None, u, self, body, !body.cold, &mut captured) {
-            Ok((encode, Cow::Borrowed(_))) => FrontRecord::Ready(encode),
+        // Only the owner names these, and it can be placing one now.
+        if body.compiled.relocs.iter().any(|r| matches!(r.target, Reloc::Sym(s)
+            if matches!(u.syms.kind_ref(s.id), Some(SymKind::ThreadLocal(_) | SymKind::StaticAddr(_) | SymKind::Rw(_)))))
+        { return FrontRecord::Owner; }
+        let mut refused = FrontRecord::Busy;
+        let lock = || {
+            let captured = spin_captures(&self.captured)?;
+            let names = &captured.names;
+            if !names.pending.is_empty() || !names.unkeyed.is_empty()
+                || body.compiled.relocs.iter().any(|r| match r.target {
+                    Reloc::Sym(s) => names.needs_owner(u, s.id),
+                    _ => false,
+                }) {
+                refused = FrontRecord::Owner;
+                return None;
+            }
+            Some(captured)
+        };
+        match Cache::prepare_target(None, u, self, body, !body.cold, lock) {
+            Ok(None) => refused,
+            Ok(Some((encode, Cow::Borrowed(_)))) => FrontRecord::Ready(encode),
             _ => FrontRecord::Owner,
         }
     }
@@ -2569,30 +2965,47 @@ impl PoolRecorder {
     pub(crate) fn compact_wave(&self) {
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
         if captured.stream.is_none() { return; }
-        let names = &mut captured.names;
-        names.types.clear();
-        if let Err(why) = names.arena.spill_wave(names.compacted, &crate::dirs::cache_dir()) {
-            eprintln!("relax precompile: keeping unspilled symbols in memory: {why}");
-            names.arena.compact_types(names.compacted, &names.paths);
-        }
-        names.compacted = names.arena.len();
-        if let Err(why) = names.symbols.spill(&crate::dirs::cache_dir()) {
-            eprintln!("relax precompile: keeping unspilled descriptors in memory: {why}");
-        }
-        if let Err(why) = names.images.spill(&crate::dirs::cache_dir()) {
-            eprintln!("relax precompile: keeping unspilled initializers in memory: {why}");
-        }
+        let Names { types, arena, compacted, paths, symbols, images, .. } = &mut captured.names;
+        types.clear();
+        // Each store owns its spill file. Join all three before a checkpoint
+        // or another wave can see the new mappings.
+        let dir = crate::dirs::cache_dir();
+        crate::pool::scope(|scope| {
+            scope.spawn(|| {
+                if let Err(why) = symbols.spill(&dir) {
+                    eprintln!("relax precompile: keeping unspilled descriptors in memory: {why}");
+                }
+            });
+            scope.spawn(|| {
+                if let Err(why) = images.spill(&dir) {
+                    eprintln!("relax precompile: keeping unspilled initializers in memory: {why}");
+                }
+            });
+            if let Err(why) = arena.spill_wave(*compacted, &dir) {
+                eprintln!("relax precompile: keeping unspilled symbols in memory: {why}");
+                arena.compact_types(*compacted, paths);
+            }
+            *compacted = arena.len();
+        });
     }
 
     pub(crate) fn pack_wave(&self, u: &Unit, slots: &[u32], outputs: &mut Vec<UnlinkedOutput>, flush: bool) -> Result<WaveBytes, String> {
         if crate::codegen_id::pool_abi().0 != self.facts.abi { return Err("pool ABI mismatch".into()); }
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        let Captures { stream, names, reuse, .. } = &mut *captured;
+        let Captures { stream, names, reuse, journal, .. } = &mut *captured;
         let Some(stream) = stream else {
             drop(captured);
             self.admit_unlinked(u, outputs)?;
             return self.spill(slots).map(WaveBytes::Spilled);
         };
+        if let Some(checkpoints) = journal {
+            // Before this wave's bodies join those the save covered.
+            if checkpoints.settle(stream)? {
+                if let Err(why) = spill_certificates(&mut stream.placed.bodies) {
+                    eprintln!("relax precompile: keeping certificates in memory: {why}");
+                }
+            }
+        }
         let mut bytes = 0;
         let staged = std::mem::take(&mut stream.staged_prefix);
         if staged > outputs.len() { return Err("incomplete staged wave".into()); }
@@ -2621,24 +3034,25 @@ impl PoolRecorder {
         let global = self.graph.as_ref().map(|g| g.global);
         let Captures { stream, journal, names, .. } = &mut *captured;
         if let (Some(stream), Some(checkpoints)) = (stream, journal) {
-            // The last wave of a walk saves every body packed since the last checkpoint, so an
-            // edit during publication costs none of them.
-            let due = stream.emitted.saturating_sub(checkpoints.saved) >= 65_536;
-            if flush || due && stream.placed.unpublished > checkpoints.resume_count {
+            // Protect a long first walk against edits during publication unless
+            // a checkpoint or the installed images already hold most of it.
+            let last = flush && checkpoints.saved == 0 && stream.placed.unpublished >= stream.placed.bodies.len().div_ceil(8);
+            let fresh = if flush { 0 } else { stream.emitted.saturating_sub(checkpoints.attempted) };
+            if checkpoints.journal.automatic(checkpoints.attempted == 0 && checkpoints.saved == 0, fresh, last)
+                && (last || checkpoints.resume_count.is_some_and(|n| stream.emitted > n || stream.placed.unpublished > n)) {
                 stream.finish_wave(u, true)?;
-                if let Err(why) = checkpoints.save(names, stream, &self.seal, global, u, !flush) {
+                checkpoints.attempted = stream.emitted;
+                // A large last save runs beside the freeze, which joins it. Its proofs stay in
+                // memory: the image takes them next.
+                let deferred = !flush || stream.placed.bodies.iter().map(|(_, f)| f.shape.certificate.len() as u64).sum::<u64>() >= pool_pack::PackGoals::PACK_RAW;
+                if let Err(why) = checkpoints.save(names, stream, &self.seal, global, u, deferred, !flush) {
                     // The pass cannot publish over moved sources. End it now and
                     // keep the checkpoints saved before the move.
                     if checkpoints.sources_moved() { return Err(why); }
                     // A checkpoint is optional. Its journal delta may have
                     // been only partially staged, so rebuild it on retry.
                     eprintln!("relax precompile: checkpoint deferred: {why}");
-                    checkpoints.journal = checkpoint::Journal::default();
-                    checkpoints.saved = stream.emitted;
-                } else if !flush {
-                    if let Err(why) = spill_certificates(&mut stream.placed.bodies) {
-                        eprintln!("relax precompile: keeping certificates in memory: {why}");
-                    }
+                    checkpoints.reset();
                 }
             }
         }
@@ -2655,7 +3069,7 @@ impl PoolRecorder {
         let Captures { names, stream, journal, .. } = &mut *captured;
         if let (Some(stream), Some(checkpoints)) = (stream, journal) {
             stream.finish_wave(u, true)?;
-            checkpoints.save(names, stream, &self.seal, global, u, false)?;
+            checkpoints.save(names, stream, &self.seal, global, u, false, false)?;
         }
         Ok(())
     }
@@ -2704,10 +3118,14 @@ impl Captures {
         if let Some(old) = self.bodies.get(&slot) {
             let prior = record::StampedFnRecord::decode_hot(&old.bytes).map_err(|e| e.to_string())?.body.verdict;
             if old.family != got.family { return Err("pool slot changed family".into()); }
-            // Exactly the order of index::select_candidate, including ties.
+            // Exactly the order of index::select_candidate, including ties. The same body again
+            // can have moved in its source: the later one's lines are right.
+            let moved = || -> Result<bool, WireError> {
+                Ok(got.object_id == old.object_id && got.stamped()?.body.diag.lines() != old.stamped()?.body.diag.lines())
+            };
             match verdict.preference(&prior) {
                 Some(std::cmp::Ordering::Greater) => {}
-                Some(std::cmp::Ordering::Equal) if got.object_id < old.object_id => {}
+                Some(std::cmp::Ordering::Equal) if got.object_id < old.object_id || moved().map_err(|e| e.to_string())? => {}
                 _ => return Ok(()),
             }
         }
@@ -2720,7 +3138,7 @@ impl Captures {
 
 pub(crate) struct Encode {
     input: pool_capture::Prepared,
-    facts: TargetFacts,
+    abi: Id,
     project: Option<Id>,
     feature_flags: u64,
 }
@@ -2730,8 +3148,9 @@ impl Encode {
         UnlinkedEncoding { slot: body.slot, aux, encode: self, code: body.compiled.code }.finish(output)
     }
 
-    fn run(self, code: &[u8]) -> Result<Candidate, String> {
+    fn run(mut self, code: &[u8]) -> Result<Candidate, String> {
         let _mem = crate::memstat::tag(crate::memstat::Tag::CacheStore);
+        let facts = TargetFacts { abi: self.abi, environment: self.input.environment().ok_or("missing pool inputs")? };
         let mut got = pool_capture::encode_fn(self.input, code).map_err(|e| format!("{e:?}"))?;
         // The sealed walk just hashed and encoded these owned bytes. Read
         // the verdict and ABI without rehashing the body and diagnostics.
@@ -2741,15 +3160,18 @@ impl Encode {
         } else { got.verified().map_err(|e| e.to_string())? };
         let rec = stamped.body;
         // (the processor features the code uses: within the target's)
-        if !rec.verdict.eligible() || rec.verdict.provisional || (u64::from(rec.abi_flags) & !self.feature_flags) != 0
-            || !cert.validate(&got.sym, &self.facts).is_hit() {
+        // AppFactEnv attests the same scope for every read. For a fresh
+        // projection, project checks that scope (including exact replay)
+        // below, so only the feature epoch still needs a separate check.
+        let valid = if self.project.is_some() { !cert.retired() } else { cert.validate(&got.sym, &facts).is_hit() };
+        if !rec.verdict.eligible() || rec.verdict.provisional || (u64::from(rec.abi_flags) & !self.feature_flags) != 0 || !valid {
             return Err("incompatible target record".into());
         }
         let verdict = rec.verdict;
         drop(cert);
         if let Some(app) = self.project {
             let CapturedBytes::Owned(_, cert) = &mut got.bytes else { return Err("unowned body".into()) };
-            cert.project(got.sym, self.facts.environment, app).map_err(|e| format!("pool app proof: {e:?}"))?;
+            cert.project(got.sym, facts.environment, app).map_err(|e| format!("pool app proof: {e:?}"))?;
         }
         Ok((crate::zone_alloc::slots_with(|| Arc::new(got)), verdict))
     }
@@ -2804,6 +3226,7 @@ pub(super) enum Transfer<'a> {
 
 impl Transfer<'_> {
     pub(super) fn capture(mut self, recorder: &PoolRecorder, cache: &mut Cache, u: &Unit, b: &UnlinkedBuild<'_>) {
+        let facts = if matches!(self, Self::Queue { .. }) { capture_facts(u, b, false) } else { Err(String::new()) };
         // A writer may be retiring an earlier snapshot. Keep the queue
         // position intact and let the drain wait for it outside the owner.
         let batch = match &mut self {
@@ -2821,7 +3244,7 @@ impl Transfer<'_> {
         };
         let admitting = matches!(self, Self::Admit { .. });
         let result = match self {
-            Self::Queue { input, batch, next } => recorder.prepare(Some(cache), u, b, &mut captured).map(|encode| {
+            Self::Queue { input, batch, next } => recorder.prepare(Some(cache), u, b, facts, &mut captured).map(|encode| {
                 let output = Output::default();
                 let hook = Arc::downgrade(cache.pool_capture.as_ref().unwrap());
                 batch.jobs.push(Job { input: input.clone(), encode: Some(encode), output: output.clone() });
@@ -2955,7 +3378,7 @@ impl StartupUnit<'_> {
     /// immutable write. Reclaim between turns, before reserving any seeds.
     fn room(&self) -> Result<(), &'static str> {
         let Self::Background(up) = self else { return Ok(()) };
-        let spare = || crate::jit::o3_baseline::available_ram().unwrap_or(0);
+        let spare = || crate::jit::available_ram().unwrap_or(0);
         if spare() != 0 { return Ok(()); }
         // SAFETY: the writer pins this resident and owns no turn or reservation.
         unsafe { crate::jit::reclaim_for_prewarm(*up); }
@@ -3055,6 +3478,19 @@ impl<'a> ImageSource<'a> {
         }
         Ok(())
     }
+
+    /// `step` of each item with what `read` finds for it, in order. Nothing else runs beside an
+    /// `offline` walk's snapshot, so the workers can read its rows first.
+    fn rows<T: Sync, R: Send>(&mut self, items: &[T], offline: bool, read: impl Fn(&Unit, &Names, &T) -> Result<R, String> + Sync,
+        mut step: impl FnMut(&Unit, &mut Names, &T, R) -> Result<(), String>) -> Result<(), String> {
+        let Self::Borrowed(u, names, _) = self else {
+            return self.each(items.iter(), |u, names, item| { let row = read(u, names, item)?; step(u, names, item, row) });
+        };
+        if !offline { return items.iter().try_for_each(|item| { let row = read(u, names, item)?; step(u, names, item, row) }); }
+        let (unit, known): (&Unit, &Names) = (u, names);
+        let rows = pool_pack::map_data(items, |_, item| read(unit, known, item).map_err(Failed)).map_err(|Failed(why)| why)?;
+        items.iter().zip(rows).try_for_each(|(item, row)| step(u, names, item, row))
+    }
 }
 
 impl PoolRecorder {
@@ -3081,15 +3517,33 @@ impl PoolRecorder {
         let anchors = crate::dirs::Anchors::current(&crate::std_dir());
         let optional = optional.iter().map(|s| s.to_string()).collect();
         let policy = pool_dag::imports(exports, &optional);
-        Ok(Self { seal, facts, crates: crate_logical_ids(prog, &anchors)?, anchors, target, graph: None, policy,
+        Ok(Self { seal, facts, crates: crate_logical_ids(prog, &anchors)?, anchors, target, graph: None, texts: pool_dag::Texts::new(prog), policy,
             exports: exports.clone(), optional, tls, captured: Mutex::default(), published: Mutex::default() })
     }
 
     pub(super) fn measure(&mut self, prog: &crate::program::Program, tcx: &crate::tcx::Tcx,
         recipe: &crate::codedb::AppRecipe) -> Result<(), String> {
-        self.graph = Some(pool_dag::Graph::measure(prog, tcx, recipe, &self.seal, self.policy)?);
+        self.graph = Some(pool_dag::Graph::measure(prog, tcx, recipe, &self.seal, &self.exports, &self.optional)?);
         Ok(())
     }
+
+    /// The definitions of `prog` by path, for the stream this recorder begins.
+    pub(super) fn index_paths(prog: &crate::program::Program) -> Result<impl FnOnce(&Self) + use<>, String> {
+        let anchors = crate::dirs::Anchors::current(&crate::std_dir());
+        let index = pool_identity::DefPathIndex::reversed(prog, &anchors, &crate_logical_ids(prog, &anchors)?)?;
+        Ok(move |recorder: &Self| recorder.captured.lock().unwrap_or_else(|e| e.into_inner()).names.index = Some(index))
+    }
+
+    /// The crate scopes that certify `u`'s bodies. A sparse desktop repair keeps its
+    /// page's slot namespace, but the live compiler can vouch only for this one app.
+    fn body_graph(&self, u: &Unit) -> Option<&pool_dag::Graph> {
+        self.graph.as_ref().filter(|_| u.cache_target_only || self.target.is_some())
+    }
+
+    /// The crate scopes that name storage. An embedded image proves its statics,
+    /// thread locals and writable allocations by the app's own inputs, so none of
+    /// their ids can name another app's address or TLS place.
+    fn storage_graph(&self) -> Option<&pool_dag::Graph> { self.graph.as_ref().filter(|_| self.target.is_none()) }
 
     fn logical(&self, u: &Unit, krate: u32) -> Option<CrateLogicalId> {
         // Sparse attachment can materialize another crate after the recorder opens.
@@ -3097,10 +3551,8 @@ impl PoolRecorder {
     }
 
     fn record(&self, cache: &mut Cache, u: &Unit, build: &UnlinkedBuild<'_>) -> Result<(), String> {
-        let encode = {
-            let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-            self.prepare(Some(cache), u, build, &mut captured)?
-        };
+        let facts = capture_facts(u, build, false);
+        let encode = self.prepare(Some(cache), u, build, facts, &mut self.captures())?;
         let candidate = encode.run(build.code)?;
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
         captured.admit(u.aux, build.slot, &candidate)?;
@@ -3132,21 +3584,22 @@ impl PoolRecorder {
         Ok(())
     }
 
-    fn prepare(&self, mut cache: Option<&mut Cache>, u: &Unit, build: &UnlinkedBuild<'_>, captured: &mut Captures) -> Result<Encode, String> {
+    /// `facts` can be an error. A stale build says so first, and asks for its rebuild.
+    fn prepare(&self, mut cache: Option<&mut Cache>, u: &Unit, build: &UnlinkedBuild<'_>, facts: Result<pool_capture::Facts, String>,
+        captured: &mut Captures) -> Result<Encode, String> {
         self.check(u, build, captured)?;
         let slot = build.slot;
         let dict = Dictionary { front: cache.is_none(), u, recorder: self, names: RefCell::new(&mut captured.names) };
-        let got = dict.prepare(cache.as_deref_mut(), build);
+        let got = facts.and_then(|facts| dict.prepare(cache.as_deref_mut(), build, facts));
         if let Some(cache) = cache {
             // A refused build can have named data before failing its checks.
             if got.is_err() { dict.take_images()?; }
             dict.key_slots(cache)?;
         }
         let input = got.map_err(|why| format!("pool slot {slot} {}: {why}", u.fns[slot as usize].name()))?;
-        let environment = input.env.ok_or("missing pool inputs")?;
+        if !input.has_environment() { return Err("missing pool inputs".into()); }
         Ok(Encode { input, feature_flags: self.seal.feature_flags,
-            project: (u.cache_target_only && self.graph.is_some()).then_some(self.facts.environment),
-            facts: TargetFacts { abi: self.facts.abi, environment } })
+            project: self.body_graph(u).map(|_| self.facts.environment), abi: self.facts.abi })
     }
 
     fn prepare_call(u: &mut Unit, slot: u32) {
@@ -3542,9 +3995,42 @@ impl PoolRecorder {
 
     fn freeze(&self, u: &Unit, main: u32, lang: Option<u32>, ctors: &[u32], startup: &[u32]) -> Result<FrozenImage, String> {
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        let Captures { names, bodies, stream, .. } = &mut *captured;
+        let Captures { names, bodies, stream, journal, .. } = &mut *captured;
         let launch = LaunchRoots { main, lang, ctors, observed: startup };
-        self.image(ImageSource::Borrowed(u, names, stream.as_deref()), bodies, Some(launch))
+        let image = self.image(ImageSource::Borrowed(u, names, stream.as_deref()), bodies, Some(launch));
+        // `take_dictionary` joins the last save. No image reaches it after an error.
+        if let (Err(_), Some(stream), Some(checkpoints)) = (&image, stream, journal) {
+            if let Err(why) = checkpoints.settle(stream) { eprintln!("relax precompile: checkpoint lost: {why}"); }
+        }
+        image
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn fail_next_checkpoint(&self) {
+        let mut captured = self.captured.lock().unwrap();
+        captured.stream.as_mut().unwrap().emitted = CHECKPOINT_BODIES - 1;
+        captured.journal.as_mut().unwrap().journal.fail_stage = true;
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn tear_next_checkpoint(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let mut captured = self.captured.lock().unwrap();
+        captured.stream.as_mut().unwrap().emitted = CHECKPOINT_BODIES - 1;
+        captured.journal.as_mut().unwrap().journal.tear_spill.insert(Default::default()).clone()
+    }
+
+    /// Whether the stream this recorder begins has an earlier image and the definitions by path.
+    #[cfg(test)]
+    pub(super) fn begins_ahead(&self) -> bool {
+        let captured = self.captured.lock().unwrap();
+        captured.first.is_some() && captured.names.index.is_some()
+    }
+
+    /// Whether a spill is still to be torn. Only a wave that is not a walk's last one spills.
+    #[cfg(test)]
+    pub(crate) fn tears_checkpoint(&self) -> bool {
+        let captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+        captured.journal.as_ref().is_some_and(|c| c.journal.tear_spill.is_some())
     }
 
     #[cfg(all(unix, test))]
@@ -3915,7 +4401,7 @@ impl PoolRecorder {
 
     // A first call can take a different branch next time and a new tier
     // can expose a previously inlined helper. Follow only direct calls of
-    // observed parents, using the proposed code even for a parked profile.
+    // observed parents, using the proposed code even where another tier runs.
     unsafe fn upgrade_calls(&self, up: *mut Unit, batch: &mut BTreeMap<u32, Arc<CapturedFn>>, burst: Burst, limit: usize,
         promote: &dyn Fn(Id, relax_pool_wire::TierVerdict) -> bool) -> Result<(), String> {
         use relax_pool_wire::RelocRole;
@@ -4087,11 +4573,13 @@ impl PoolRecorder {
             None => LaunchRoots { main: *bodies.keys().next().ok_or("no eligible pool builds")?, lang: None, ctors: &[], observed: &[] },
         };
         let stream = source.stream();
-        let (extent, verbose, offline) = source.turn(|u, _| {
+        let (extent, verbose, offline, gate) = source.turn(|u, _| {
             if u.prog.has_edit_versions() { return Err("unobserved or stale target launch".to_string()); }
-            Ok((u.fns.len(), u.session.options.verbose, u.cache_target_only))
+            Ok((u.fns.len(), u.session.options.verbose, u.cache_target_only, u.hydrate.clone()))
         })?;
         let precompile = offline && desktop;
+        // What a body only copied from needs no slot where the image's dictionary names it.
+        let stored = gate.pool_bridge().filter(|_| delta && desktop).and_then(|b| b.ready_arena());
         let mut start = verbose.then(std::time::Instant::now);
         let mut lap = || lap_ms(&mut start);
         // Everything the bodies name, and what that names. A full install
@@ -4140,12 +4628,27 @@ impl PoolRecorder {
             None => slot_of(id).map(Err),
         };
         let mut symbols = FxHashMap::default();
-        let mut used = BTreeMap::new();
+        let mut used = FxHashSet::default();
+        let mut images = Vec::new();
+        // A complete streamed install closes its graph on the workers.
+        let closed = stream.filter(|_| precompile && !delta && bodies.is_empty()).map(|s| s.placed.bodies.as_slice());
+        if stream.is_some() && closed.is_none() {
+            let count = source.read(|names| names.images.mapped.len() + names.images.pending.len());
+            used.reserve(count);
+            images.reserve(count);
+        }
         let mut baked = pool_data::BakedRefs::default();
         let mut todo = Vec::new();
         let mut makers: FxHashMap<Id, BTreeSet<Id>> = FxHashMap::default();
         let (mut baseline, mut pgo) = (0, 0);
-        for (_, f) in packed {
+        let mut found = Vec::new();
+        if let Some(bodies) = closed {
+            let reached = source.read(|names| names.reach(bodies, extent))?;
+            for (slot, _) in reached.slots.iter().enumerate().filter(|(_, &used)| used) { include(slot as u32); }
+            baseline = bodies.len();
+            (found, images, makers) = (reached.symbols, reached.images, reached.makers);
+        }
+        for (_, f) in packed.filter(|_| closed.is_none()) {
             baseline += 1;
             for id in f.refs() {
                 if symbols.contains_key(&id) { continue; }
@@ -4171,7 +4674,7 @@ impl PoolRecorder {
             }
             let rec = record::StampedFnRecord::decode_hot(&f.bytes).map_err(|e| e.to_string())?.body;
             match rec.verdict.rank {
-                relax_pool_wire::TierRank::O3Baseline => baseline += 1,
+                relax_pool_wire::TierRank::O3Baseline | relax_pool_wire::TierRank::O3Full => baseline += 1,
                 relax_pool_wire::TierRank::O3Pgo => pgo += 1,
                 _ => {}
             }
@@ -4188,7 +4691,7 @@ impl PoolRecorder {
             for read in f.certificate().map_err(|e| e.to_string())?.reads() {
                 if let pool_cert::Subject::Code(sym) | pool_cert::Subject::InlineOnly(sym) = read.subject {
                     let id = slot_of(&sym)?;
-                    if !precompile || read.proof_input().is_none() { include(id); }
+                    if read.proof_input().is_none_or(|id| !precompile && stored.is_none_or(|a| a.lookup(&id).is_none())) { include(id); }
                     if read.kind == pool_cert::ReadKind::VtableMaker {
                         makers.entry(read.context).or_default().insert(sym);
                     }
@@ -4203,15 +4706,20 @@ impl PoolRecorder {
             let Some(id) = desc.storage() else { continue };
             if let Some(old) = source.read(|names| names.baked.get(&id).copied()) {
                 if !delta { return Err("baked reference requires its launch image".into()); }
-                baked.insert(id, old);
+                if baked.insert(id, old).is_none() && old.vtable {
+                    let all = makers.entry(id).or_default();
+                    source.read(|names| all.extend(names.vtables.get(&id).into_iter().flat_map(|v| &v.late)));
+                    for maker in all.iter() { include(slot_of(maker)?); }
+                }
                 continue;
             }
-            let std::collections::btree_map::Entry::Vacant(entry) = used.entry(id) else { continue };
+            if !used.insert(id) { continue; }
             let image = source.read(|names| names.images.get(&id).map(|image| image.map(|v| v.into_owned())))
                 .map_err(|e| e.to_string())?.ok_or("pool data without an image")?;
             if let Some(vtable) = &image.meta.vtable {
                 let all = makers.entry(id).or_default();
                 all.extend(vtable.makers.iter().copied());
+                source.read(|names| all.extend(names.vtables.get(&id).into_iter().flat_map(|v| &v.late)));
                 for maker in all.iter() { include(slot_of(maker)?); }
             }
             let record = record::DataRecord::decode_hot(&image.bytes).map_err(|e| e.to_string())?;
@@ -4225,8 +4733,9 @@ impl PoolRecorder {
                     Err(slot) => include(slot),
                 }
             }
-            entry.insert(image);
+            images.push((id, image));
         }
+        drop(used);
         let data_ms = lap();
         // An unresolved cold function has a structural key and a thunk. It may
         // never stand in for the actual executable of a compulsory root.
@@ -4245,8 +4754,8 @@ impl PoolRecorder {
             slots.iter().enumerate().filter_map(|(slot, &used)| used.then_some(slot as u32)).collect()
         };
         let mut targets = Vec::new();
-        source.each(used_slots.iter().copied(), |u, _, slot| {
-            if let Some(physical) = u.fns[slot as usize].alias_of() {
+        source.rows(&used_slots, precompile, |u, _, &slot| Ok(u.fns[slot as usize].alias_of()), |_, _, _, physical| {
+            if let Some(physical) = physical {
                 if physical as usize >= extent { return Err("pool alias changed after capture".into()); }
                 if delta || !std::mem::replace(&mut slots[physical as usize], true) { targets.push(physical); }
             }
@@ -4258,9 +4767,8 @@ impl PoolRecorder {
             used_slots.dedup();
         }
         let mut bound = Vec::with_capacity(used_slots.len());
-        let mut canonical = FxHashMap::default();
-        canonical.reserve(used_slots.len());
-        source.each(used_slots.into_iter(), |u, names, slot| {
+        let mut canonical = Ordinals::new(used_slots.len(), n);
+        source.rows(&used_slots, precompile, |u, names, &slot| {
             let r = *names.slots.get(&slot).ok_or("unnamed pool slot")?;
             let f = &u.fns[slot as usize];
             let unchanged = match names.arena.alias(r) {
@@ -4271,16 +4779,20 @@ impl PoolRecorder {
                 return Err("changed pool binding".into());
             }
             if r.index() >= n { return Err("pool slot changed identity".into()); }
+            Ok(r)
+        }, |u, names, &slot, r| {
+            let f = &u.fns[slot as usize];
             // Only a missing executable can require a second walk. A
             // complete installation already has every selected family.
-            if precompile && self.graph.is_some() && f.alias_of().is_none() && executable_of(slot).is_none() {
+            if precompile && self.graph.is_some() && executable_of(slot).is_none() && f.alias_of().is_none() {
                 names.measured_family(u, slot, names.arena.sym(r), names.arena.mode(r), self.facts.abi)?;
             }
-            let ordinal = *canonical.entry(r).or_insert_with(|| {
+            let next = canonical.after(r);
+            if *next == 0 {
                 bound.push((slot, r));
-                bound.len() as u64 - 1
-            });
-            let first = bound[ordinal as usize].0;
+                *next = bound.len() as u32;
+            }
+            let first = bound[*next as usize - 1].0;
             // The measured stream already owns the family of every emitted body.
             let family = |id| executable_of(id).map(|(_, key)| key).or_else(|| names.families.get(&id).copied());
             if first != slot && (family(first) != family(slot)
@@ -4293,12 +4805,13 @@ impl PoolRecorder {
         // physical rows before deriving any recipe ordinal. This keeps
         // unchanged code, labels and proofs in runs across edited walks.
         if precompile && stream.is_some() {
-            source.read(|names| {
-                bound.sort_by_cached_key(|&(_, r)| (names.arena.alias(r).is_some(), names.arena.sym(r)));
-            });
-            for (i, &(_, r)) in bound.iter().enumerate() { canonical.insert(r, i as u64); }
+            let mut keyed = source.read(|names| pool_pack::map_data(&bound, |_, &(slot, r)|
+                Ok::<_, WireError>((names.arena.alias(r).is_some(), names.arena.sym(r), slot, r)))).map_err(|e| e.to_string())?;
+            pool_pack::sort_rows(&mut keyed, pool_pack::pack_workers(), |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            bound = keyed.into_iter().map(|(.., slot, r)| (slot, r)).collect();
+            for (next, &(_, r)) in (1..).zip(&bound) { *canonical.after(r) = next; }
         }
-        let ordinal_in = |names: &Names, id: u32| names.slots.get(&id).and_then(|r| canonical.get(r).copied())
+        let ordinal_in = |names: &Names, id: u32| names.slots.get(&id).and_then(|r| canonical.get(*r)).map(u64::from)
             .ok_or_else(|| format!("unbound target slot {id}"));
         let ordinal = |id: u32| source.read(|names| ordinal_in(names, id));
         let stream = |ids: &[u32]| ids.iter().copied().map(ordinal).collect::<Result<Vec<_>, _>>();
@@ -4346,34 +4859,52 @@ impl PoolRecorder {
         // A separate definition row is needed when a descriptor or native
         // entry names a path by digest.
         let mut defs = FxHashSet::default();
-        let mut files = FxHashSet::default();
         let mut labels = Vec::with_capacity(bound.len());
         let mut unbuilt = Vec::new();
-        source.each(bound.into_iter(), |u, names, (slot, r)| {
-            if !target_install {
-                if let FnKey::Inst(d, _) = u.fns[slot as usize].key() {
-                    if native_entry(u, *d) {
-                        defs.insert(*names.by_def.get(d).ok_or("unnamed native entry")?);
-                    }
-                }
-            }
-            // An alias keeps its own identity and ordinal, but election and
-            // UpgradeExact must prove the same executable as its physical slot.
-            let physical = u.resolve_alias(slot);
-            if physical as usize >= extent { return Err("pool alias changed after capture".into()); }
-            let family = match executable_of(physical) {
-                Some((sym, family)) if sym == names.arena.sym(names.arena.resolve(r)) => family,
-                Some(_) => return Err("pool slot changed identity".into()),
-                None => {
-                    // The dense table already knows which physical bindings
-                    // have no code. Only those need another installer wave.
-                    if precompile { unbuilt.push(physical); }
-                    *names.families.get(&physical).ok_or("pool slot without a family")?
-                }
-            };
-            labels.push((r, family, names.label(u, slot)));
+        source.each(images.iter_mut().filter(|(_, image)| image.meta.vtable.is_some()), |u, names, (id, image)| {
+            if names.queued.get(id).is_some_and(|&s| u.syms.is_made(Sym::new(s))) { image.meta.owner = pool_data::Owner::MadeVtable; }
             Ok(())
         })?;
+        let rebind = desktop.then_some((self.facts.abi, self.facts.environment));
+        // The launch image keeps the rows of its own vtables. The delta only adds makers to them.
+        let added = baked.iter().filter(|(_, old)| old.vtable)
+            .filter_map(|(id, _)| Some((*id, makers.remove(id)?.into_iter().collect()))).collect();
+        // The data tables need neither the owner nor the recorder.
+        let (labeled, tables) = crate::pool::scope(|scope| {
+            let tables = scope.spawn(move || {
+                found.extend(symbols);
+                Tables::new(images, found, makers, rebind)
+            });
+            let row = |u: &Unit, names: &Names, (slot, r): (u32, SymRef)| {
+                let mut entry = None;
+                if !target_install {
+                    if let FnKey::Inst(d, _) = u.fns[slot as usize].key() {
+                        if native_entry(u, *d) { entry = Some(*names.by_def.get(d).ok_or("unnamed native entry")?); }
+                    }
+                }
+                // An alias keeps its own identity and ordinal, but election and
+                // UpgradeExact must prove the same executable as its physical slot.
+                let physical = u.resolve_alias(slot);
+                if physical as usize >= extent { return Err("pool alias changed after capture".into()); }
+                let (family, missing) = match executable_of(physical) {
+                    Some((sym, family)) if sym == names.arena.sym(names.arena.resolve(r)) => (family, None),
+                    Some(_) => return Err("pool slot changed identity".into()),
+                    // The dense table already knows which physical bindings
+                    // have no code. Only those need another installer wave.
+                    None => (*names.families.get(&physical).ok_or("pool slot without a family")?, Some(physical)),
+                };
+                Ok::<_, String>(((r, family, names.label(u, slot)), missing, entry))
+            };
+            let mut add = |(label, missing, entry)| {
+                labels.push(label);
+                if precompile { unbuilt.extend(missing); }
+                defs.extend(entry);
+            };
+            let labeled = source.rows(&bound, precompile, |u, names, &slot| row(u, names, slot), |_, _, _, found| { add(found); Ok(()) });
+            (labeled, tables.join())
+        });
+        labeled?;
+        let tables = tables.map_err(|_| "pool table worker failed")??;
         // Copy a full install's prefix in slices: further interning between
         // them cannot change its child indices. A delta pins only its closure.
         let arena = if precompile && source.stream().is_some() && self.seal.key.profile_digest != pool_publish::release_profile() {
@@ -4391,36 +4922,9 @@ impl PoolRecorder {
         };
         let mut rows = Vec::new();
         let identities_ms = lap();
-        let mut data = Vec::with_capacity(used.len());
-        let mut objects = Vec::with_capacity(used.len());
-        source.each(used.iter_mut().filter(|(_, image)| image.meta.vtable.is_some()), |u, names, (&id, image)| {
-            if names.queued.get(&id).is_some_and(|&s| u.syms.is_made(Sym::new(s))) { image.meta.owner = pool_data::Owner::MadeVtable; }
-            Ok(())
-        })?;
-        for (id, Image { bytes, mut meta }) in used {
-            if let Some(vtable) = &mut meta.vtable {
-                vtable.makers = makers.remove(&id).unwrap_or_default().into_iter().collect();
-            }
-            let static_item = meta.owner == pool_data::Owner::Static;
-            if static_item { recipe.statics.push(id); defs.insert(id); }
-            else if meta.vtable.is_some() { recipe.vtables.push(id); }
-            else { recipe.data.push(id); }
-            objects.push((id, meta));
-            data.push((bytes, static_item));
-        }
-        let mut descriptors = Vec::with_capacity(symbols.len());
-        for (id, mut desc) in symbols {
-            match &mut desc {
-                Desc::ThreadLocal(t) => { defs.insert(t.def); }
-                Desc::Foreign(i) | Desc::Missing(i) => {
-                    defs.insert(i.def);
-                    if desktop { i.rebind(self.facts.abi, self.facts.environment)?; }
-                }
-                Desc::Site { file, .. } => { files.insert(*file); }
-                _ => {}
-            }
-            descriptors.push((id, desc));
-        }
+        let Tables { data, objects, descriptors, defs: named, files, statics, vtables, plain } = tables;
+        (recipe.statics, recipe.vtables, recipe.data) = (statics, vtables, plain);
+        defs.extend(named);
         if target_install {
             // Build the set outside the recorder lock.
             defs.extend(source.read(|names| names.defs.keys().copied().collect::<Vec<_>>()));
@@ -4444,7 +4948,8 @@ impl PoolRecorder {
         let mut image = TargetPool { abi: self.facts.abi, recipe, bindings: Vec::new(), checked: Default::default(),
             functions: bodies.values().cloned().collect(), data };
         image.checked.baked = baked;
-        image.checked.global = self.graph.as_ref().map(|g| g.global);
+        image.checked.makers = added;
+        image.checked.global = self.graph.as_ref().filter(|_| desktop).map(|g| g.global);
         if verbose {
             eprintln!("relax pool: freeze ms bodies {bodies_ms:.1}, data {data_ms:.1}, roots {roots_ms:.1}, labels {identities_ms:.1}, symbols {:.1}", lap());
         }
@@ -4452,6 +4957,66 @@ impl PoolRecorder {
         unbuilt.sort_unstable();
         unbuilt.dedup();
         Ok(FrozenImage { image, arena, labels, unbuilt, rows, objects, symbols: descriptors, counts })
+    }
+}
+
+/// Why a worker of a snapshot stopped.
+struct Failed(String);
+
+impl From<WireError> for Failed {
+    fn from(e: WireError) -> Self { Self(e.to_string()) }
+}
+
+/// The initializers and descriptors of an image in wire order, with the names they need.
+struct Tables {
+    data: Vec<(Vec<u8>, bool)>,
+    objects: Vec<(Id, pool_data::DataMeta)>,
+    descriptors: Vec<(Id, Desc)>,
+    defs: FxHashSet<Id>,
+    files: FxHashSet<Id>,
+    statics: Vec<Id>,
+    vtables: Vec<Id>,
+    plain: Vec<Id>,
+}
+
+impl Tables {
+    fn new(mut images: Vec<(Id, Image)>, mut descriptors: Vec<(Id, Desc)>, mut makers: FxHashMap<Id, BTreeSet<Id>>,
+        rebind: Option<(Id, Id)>) -> Result<Self, String> {
+        crate::pool::scope(|scope| {
+            let described = scope.spawn(move || {
+                let (mut defs, mut files) = (FxHashSet::default(), FxHashSet::default());
+                for (_, desc) in &mut descriptors {
+                    match desc {
+                        Desc::ThreadLocal(t) => { defs.insert(t.def); }
+                        Desc::Foreign(i) | Desc::Missing(i) => {
+                            defs.insert(i.def);
+                            if let Some((abi, environment)) = rebind { i.rebind(abi, environment)?; }
+                        }
+                        Desc::Site { file, .. } => { files.insert(*file); }
+                        _ => {}
+                    }
+                }
+                Ok::<_, String>((descriptors, defs, files))
+            });
+            // Walk references by identity, then put the closed graph in wire order once.
+            pool_pack::sort_rows(&mut images, pool_pack::pack_workers(), |a, b| a.0.cmp(&b.0));
+            let (mut data, mut objects) = (Vec::with_capacity(images.len()), Vec::with_capacity(images.len()));
+            let (mut statics, mut vtables, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+            for (id, Image { bytes, mut meta }) in images {
+                if let Some(vtable) = &mut meta.vtable {
+                    vtable.makers = makers.remove(&id).unwrap_or_default().into_iter().collect();
+                }
+                let static_item = meta.owner == pool_data::Owner::Static;
+                if static_item { statics.push(id); }
+                else if meta.vtable.is_some() { vtables.push(id); }
+                else { plain.push(id); }
+                objects.push((id, meta));
+                data.push((bytes, static_item));
+            }
+            let (descriptors, mut defs, files) = described.join().map_err(|_| "pool descriptor worker failed")??;
+            defs.extend(&statics);
+            Ok(Self { data, objects, descriptors, defs, files, statics, vtables, plain })
+        })
     }
 }
 
@@ -4494,11 +5059,50 @@ impl Dictionary<'_> {
     }
 }
 
+/// What a capture needs of `build` and no name for. Before the dictionary's lock.
+fn capture_facts(u: &Unit, build: &UnlinkedBuild<'_>, front: bool) -> Result<pool_capture::Facts, String> {
+    check_relocs(u, build, front)?;
+    pool_capture::Facts::take(u, build).map_err(|e| format!("{e:?}"))
+}
+
+/// `front`: on a worker, beside an owner that may be placing a thread-local.
+fn check_relocs(u: &Unit, build: &UnlinkedBuild<'_>, front: bool) -> Result<(), String> {
+    let mut tls = TlsRelocs::default();
+    for r in build.relocs {
+        match r.target {
+            Reloc::TlsKey => tls.key = true,
+            Reloc::TlsSlow => tls.slow = true,
+            Reloc::Body(_) if u.cache_target_only => return Err("target dispatch bypass".into()),
+            _ => {}
+        }
+        if let Reloc::Sym(s) = r.target {
+            match u.syms.kind_ref(s.id) {
+                // TlsAddr adds this zero offset to the block obtained via TlsKey and TlsSlow.
+                Some(SymKind::Rt("tls_base")) => {
+                    if s != u.rs.tls_base || r.kind != RelocKind::Pool64 || u.syms.value(s) != 0 {
+                        return Err("invalid TLS base offset".into());
+                    }
+                    tls.block = true;
+                }
+                Some(SymKind::Rt(_)) if !u.cache_target_only && u.syms.value(Sym::new(s.id)) == 0 => return Err("runtime symbol without an address".into()),
+                Some(SymKind::Static(_) | SymKind::Rw(_)) => tls.block = true,
+                Some(SymKind::ThreadLocal(d)) => {
+                    let place = if front { u.front.tls.get(d) } else { u.tls_places.get(d).copied() }.ok_or("unplaced TLS")?;
+                    if place.sym != s { return Err("TLS symbol mismatch".into()); }
+                    tls.block |= !place.fixed;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !tls.complete(true) { return Err("incomplete TLS relocation set".into()); }
+    Ok(())
+}
+
 impl Dictionary<'_> {
-    fn prepare(&self, cache: Option<&mut Cache>, build: &UnlinkedBuild<'_>) -> Result<pool_capture::Prepared, String> {
+    fn prepare(&self, cache: Option<&mut Cache>, build: &UnlinkedBuild<'_>, facts: pool_capture::Facts) -> Result<pool_capture::Prepared, String> {
         let u = self.u;
-        let mut tls = TlsRelocs::default();
-        self.slot_sym(build.slot).ok_or_else(|| format!("unsupported target function identity: {}", match u.fns[build.slot as usize].key() {
+        let owner = self.slot_sym(build.slot).ok_or_else(|| format!("unsupported target function identity: {}", match u.fns[build.slot as usize].key() {
             FnKey::Inst(..) => "instance",
             FnKey::Shim(_) => "shim",
             FnKey::Closure(file, expr, _) if u.tcx.coroutines.contains(&(*file, *expr)) => "coroutine",
@@ -4509,38 +5113,17 @@ impl Dictionary<'_> {
             FnKey::Ctfe(_) => "constant evaluation twin",
             FnKey::Sandbox(_) => "sandboxed twin",
         }))?;
-        for r in build.relocs {
-            match r.target {
-                Reloc::TlsKey => tls.key = true,
-                Reloc::TlsSlow => tls.slow = true,
-                Reloc::Body(_) if u.cache_target_only => return Err("target dispatch bypass".into()),
-                _ => {}
-            }
-            if let Reloc::Sym(s) = r.target {
-                match u.syms.kind_ref(s.id) {
-                    // TlsAddr adds this zero offset to the block obtained via TlsKey and TlsSlow.
-                    Some(SymKind::Rt("tls_base")) => {
-                        if s != u.rs.tls_base || r.kind != RelocKind::Pool64 || u.syms.value(s) != 0 {
-                            return Err("invalid TLS base offset".into());
-                        }
-                        tls.block = true;
-                    }
-                    Some(SymKind::Rt(_)) if !u.cache_target_only && u.syms.value(Sym::new(s.id)) == 0 => return Err("runtime symbol without an address".into()),
-                    Some(SymKind::Static(_) | SymKind::Rw(_)) => tls.block = true,
-                    Some(SymKind::ThreadLocal(d)) => {
-                        let place = u.tls_places.get(d).ok_or("unplaced TLS")?;
-                        if place.sym != s { return Err("TLS symbol mismatch".into()); }
-                        tls.block |= !place.fixed;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !tls.complete(true) { return Err("incomplete TLS relocation set".into()); }
-        let scope = |sym| self.names.borrow().scope(&sym);
+        // The owner has just been interned. Both its family and its DAG
+        // ask for the same scope, already indexed by the dense slot table.
+        let scope = |sym| {
+            let names = self.names.borrow();
+            if sym != owner.0 { return names.scope(&sym); }
+            let r = names.slots.get(&build.slot)?;
+            names.scopes.get(r.index())?.as_deref().copied()
+        };
         let measured = self.recorder.graph.as_ref().filter(|_| u.cache_target_only && self.recorder.target.is_none())
             .map(|graph| pool_capture::Measured { graph, scope: &scope });
-        pool_capture::prepare_fn(cache, u, build, self, measured).map_err(|e| format!("{e:?}"))
+        pool_capture::prepare_fn(cache, u, build, facts, self, owner, measured).map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -4645,6 +5228,23 @@ mod pool_tests {
     use crate::codegen_id::{self, TargetKeyOverride};
     use crate::owner::{call, Class};
     use relax_pool_wire::NeverCancel;
+
+    #[test]
+    fn ordinals_take_a_dense_table_only_for_a_good_part_of_the_arena() {
+        let mut arena = SymArena::default();
+        let rows: Vec<_> = (0..64u8).map(|i|
+            arena.intern(Id([1; 32]), Node::Instance { def: DefBytes(vec![i].into()), args: vec![] }).unwrap()).collect();
+        for (bound, dense) in [(1, false), (7, false), (8, true), (64, true)] {
+            let mut ordinals = Ordinals::new(bound, arena.len());
+            assert_eq!(matches!(ordinals, Ordinals::Dense(_)), dense);
+            for (next, &r) in (1..).zip(rows.iter().rev().take(bound)) {
+                assert_eq!(std::mem::replace(ordinals.after(r), next), 0);
+            }
+            let found: Vec<_> = rows.iter().rev().map_while(|&r| ordinals.get(r)).collect();
+            assert_eq!(found, (0..bound as u32).collect::<Vec<_>>());
+            assert_eq!(rows.iter().filter(|&&r| ordinals.get(r).is_some()).count(), bound);
+        }
+    }
 
     #[test]
     fn desktop_pool_prepares_drops_of_escaping_values_only() {
@@ -4800,9 +5400,26 @@ mod pool_tests {
             let mut enc = TypeEncoder { front: false, names: &mut names, recorder: &hook };
             assert!(enc.slot(u, slot).is_none());
             u.tcx.coro_shapes.insert(ty, [7; 32]);
+            u.tcx.coro_frames.insert(ty, (24, 8));
             let key = enc.slot(u, slot).unwrap();
-            assert!(matches!(enc.names.arena.node(key), Node::Coroutine { frame, .. } if !frame.is_zero()));
+            assert!(matches!(enc.names.arena.node(key), Node::Coroutine(c) if (c.frame.size, c.frame.align) == (24, 8)));
             assert_eq!(enc.names.label(u, slot).as_deref(), Some("main::{closure#0}"));
+            // A type's bytes say nothing of the buffer's last one, and the next type reuses it.
+            let alone = |ty| TypeEncoder { front: false, names: &mut Names::default(), recorder: &hook }.ty(u, ty).unwrap();
+            let long = tys.intern(TyKind::FnPtr(tys.mk_list(&[ty, tys.u32_, ty]), tys.unit, FnHeader::RUST, 0));
+            let at = |names: &Names| (names.encoding.bytes.0.as_ptr(), names.encoding.bytes.0.capacity(), names.encoding.crates.as_ptr());
+            enc.names.types.clear();
+            assert_eq!(*enc.ty(u, long).unwrap().0, *alone(long).0);
+            let warm = at(enc.names);
+            for next in [tys.u32_, ty, long] {
+                enc.names.types.clear();
+                assert_eq!(*enc.ty(u, next).unwrap().0, *alone(next).0);
+                assert_eq!(at(enc.names), warm);
+            }
+            let TypeBuffers { mut bytes, crates } = enc.names.encoding.take();
+            bytes.0.reserve(TypeBuffers::KEEP_BYTES + 1);
+            enc.names.encoding.keep(bytes, crates);
+            assert_eq!(enc.names.encoding.bytes.0.capacity(), 0, "a giant type's buffer goes");
 
             // A restored closure and its plain twin can precede an owner
             // that wasn't a launch binding. Its slot is appended at attach.
@@ -4830,8 +5447,8 @@ mod pool_tests {
         let anchors = crate::dirs::Anchors::of(&[("ws", std::env::temp_dir().to_str().unwrap())], &crate::std_dir());
         let old = crate::dirs::set_target_anchors_override(Some(anchors));
         let (mut u, slots) = crate::jit::tests::unit_of("pool_makers",
-            "#![no_std] pub fn make() {} pub fn alias() {} pub fn unused() {} pub fn method() {} pub fn tier() {} pub fn guard() {}",
-            &["make", "alias", "unused", "method", "tier", "guard"], false);
+            "#![no_std] pub fn make() {} pub fn alias() {} pub fn unused() {} pub fn method() {} pub fn tier() {} pub fn guard() {} pub fn late() {} pub fn apart() {}",
+            &["make", "alias", "unused", "method", "tier", "guard", "late", "apart"], false);
         u.cache_target_only = true;
         call(Class::Program, || {
             let (maker, alias, unused) = (slots[0], slots[1], slots[2]);
@@ -4869,7 +5486,7 @@ mod pool_tests {
                     reads.read(ReadKind::Nounwind, Subject::InlineOnly(pure), Id::ZERO, Fact::Bool(true));
                     reads.read(ReadKind::GuardedTarget, Subject::Code(guarded), Id::ZERO, Fact::Digest(owner));
                     reads.read(ReadKind::VtableMaker, Subject::Code(owner), Id::ZERO, Fact::Digest(owner));
-                    dict.storage_reads(owner, &storage, &mut reads).unwrap();
+                    dict.storage_reads(owner, unused, &storage, &mut reads).unwrap();
                     for read in reads.reads() { dict.note_input(owner, read); }
                 }
             }
@@ -4878,6 +5495,13 @@ mod pool_tests {
             hook.follow_initializers(&u, |slot| found.push(slot)).unwrap();
             found.sort_unstable();
             assert_eq!(found, [maker, slots[3], slots[4], slots[5]]);
+            // a maker lowered after the capture is followed as one lowered before it
+            u.note_vtable_maker(reached, slots[6]);
+            u.note_vtable_maker(other, slots[7]);
+            let mut found = Vec::new();
+            hook.follow_initializers(&u, |slot| found.push(slot)).unwrap();
+            hook.follow_initializers(&u, |slot| found.push(slot)).unwrap();
+            assert_eq!(found, [slots[6]]);
         });
         crate::dirs::set_target_anchors_override(old);
     }
@@ -4889,6 +5513,7 @@ mod pool_tests {
         let anchors = crate::dirs::Anchors::of(&[("ws", std::env::temp_dir().to_str().unwrap())], &crate::std_dir());
         let old = crate::dirs::set_target_anchors_override(Some(anchors));
         let (mut u, _) = crate::jit::tests::unit_of("pool_order", r#"#![no_std] #![feature(thread_local)]
+            pub static SHARED: u64 = 9;
             #[thread_local] pub static LEFT: u64 = 3;
             #[thread_local] pub static RIGHT: u64 = 0;
         "#, &[], false);
@@ -4897,6 +5522,9 @@ mod pool_tests {
                 let def = snapshot_def(&u, 0, name);
                 u.thread_local_place(def).unwrap().sym
             });
+            let shared = snapshot_def(&u, 0, "SHARED");
+            let at = u.static_addr(shared);
+            let shared = u.static_sym_at(at).unwrap();
             let links = [1u64, 2].map(|n| u.data(&[n.to_le_bytes(), n.to_le_bytes()].concat(), 8, DataKind::Bytes));
             for i in 0..2 {
                 u.syms.set_data_kind(links[i], DataKind::Relocs(vec![(0, u.data_sym(links[1 - i]))]));
@@ -4907,28 +5535,41 @@ mod pool_tests {
             let hook = PoolRecorder::new(&u.prog, None, seal, &BTreeSet::new(), &[], Default::default()).unwrap();
             let mut names = Names::default();
             let mut dict = Dictionary { front: true, u: &u, recorder: &hook, names: RefCell::new(&mut names) };
-            let front_data = |dict: &Dictionary<'_>, s: Sym| {
-                let Some(SymKind::Data(i)) = u.syms.kind_ref(s.id) else { return false };
-                u.syms.is_pure_ro_bytes(*i, |sym| dict.names.borrow().objects.contains_key(&sym))
-            };
-            assert!(front_data(&dict, literal));
-            let bytes = dict.describe(&u, literal).unwrap();
-            let ring = u.data_sym(links[0]);
-            assert!(!front_data(&dict, ring));
-            assert!(dict.describe(&u, ring).is_err());
-            dict.front = false;
-            let pointer = dict.describe(&u, ring).unwrap();
-            dict.front = true;
-            assert!(front_data(&dict, ring));
-            assert_eq!(dict.describe(&u, ring).unwrap(), pointer);
-            let writable = u.data_sym(u.rw_data_obj(8, 8, DataKind::Bytes));
-            assert!(!front_data(&dict, writable));
-            assert!(dict.describe(&u, writable).is_err());
+            let needs_owner = |dict: &Dictionary<'_>, s: Sym| dict.names.borrow().needs_owner(&u, s.id);
             let mut owned = Names::default();
             let owner = Dictionary { front: false, u: &u, recorder: &hook, names: RefCell::new(&mut owned) };
-            assert_eq!(owner.describe(&u, literal).unwrap(), bytes);
-            let Desc::Data(id) = bytes.0 else { unreachable!() };
-            assert_eq!(dict.names.borrow().images.bytes(&id).unwrap(), owner.names.borrow().images.bytes(&id).unwrap());
+            // Literals and immutable pointer graphs, cycles too, get the owner's names and records.
+            let ring = u.data_sym(links[0]);
+            for sym in [literal, ring] {
+                assert!(!needs_owner(&dict, sym));
+                let named = dict.describe(&u, sym).unwrap();
+                assert_eq!(owner.describe(&u, sym).unwrap(), named);
+                let Desc::Data(id) = named.0 else { unreachable!() };
+                assert_eq!(dict.names.borrow().images.bytes(&id).unwrap(), owner.names.borrow().images.bytes(&id).unwrap());
+            }
+            // Writable storage is the owner's, however deep, and a refusal is remembered.
+            let writable = u.data_sym(u.rw_data_obj(8, 8, DataKind::Bytes));
+            let table = |target| u.data_sym(u.data(&u.syms.addr(target).to_le_bytes(), 8, DataKind::Relocs(vec![(0, target)])));
+            let (private, public) = (table(writable), table(shared));
+            for sym in [writable, private, public] {
+                assert!(!needs_owner(&dict, sym));
+                assert!(dict.describe(&u, sym).is_err());
+                assert!(needs_owner(&dict, sym));
+            }
+            assert!(needs_owner(&dict, shared) && dict.describe(&u, shared).is_err());
+            {
+                let names = dict.names.borrow();
+                assert!(names.pending.is_empty() && names.places.is_empty() && names.statics.is_empty());
+            }
+            // Once the owner has named a static, every table of it is a front's again.
+            dict.front = false;
+            let named = [shared, public].map(|s| dict.describe(&u, s).unwrap());
+            dict.take_images().unwrap();
+            dict.front = true;
+            for (sym, named) in [shared, public].into_iter().zip(named) {
+                assert!(!needs_owner(&dict, sym));
+                assert_eq!(dict.describe(&u, sym).unwrap(), named);
+            }
             let capture = |order: [usize; 2], placed| {
                 let mut seal = pool_pack::tests::seal(1);
                 seal.abi = codegen_id::pool_abi().0;
@@ -5091,12 +5732,11 @@ mod pool_tests {
             let mut f = Func::new("main".into(), 0);
             let (src, dst) = (f.vreg(Cls::I), f.vreg(Cls::I));
             let tls = f.vreg(Cls::I);
-            f.rets.push(Cls::I);
+            f.push_ret(Cls::I);
             f.block();
-            f.blocks[0].insts = vec![Inst::Addr(src, alias.plus(8)), Inst::Addr(dst, rw),
-                Inst::Store(Mem::Int(8, false), dst, 0, src), Inst::TlsAddr(tls, u.rs.tls_base)];
-            f.blocks[0].pos = vec![0; 4];
-            f.blocks[0].term = Term::Ret(vec![tls]);
+            f.blocks.at_mut(0).set_insts([Inst::Addr(src, alias.plus(8)), Inst::Addr(dst, rw),
+                Inst::Store(Mem::Int(8, false), dst, 0, src), Inst::TlsAddr(tls, u.rs.tls_base)], 0);
+            f.blocks[0].term = Term::Ret1(tls);
             let mut c = relax_codegen::native::compile(&u.prog.session.options, &f, &u.env)?;
             let mut cache = Cache::open_in(u, Mode::ReadOnly, dir.join("rows"))?;
             {
@@ -5177,7 +5817,7 @@ mod pool_tests {
             let mut capture = |relocs: &[RelocAt], order: [u32; 2]| {
                 let hook = cache.target_recorder(u, target, target.test_seal(), &BTreeSet::new(), &[])?;
                 let facts = pool_capture::BuildFacts::lowered(&f);
-                let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false };
+                let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false, full: false };
                 let mut build = UnlinkedBuild { slot: 0, stage: pool_capture::BuildStage::Normal, tier, code: &c.code,
                     relocs, pc_map: &[], used_features: c.used_features, kept: &[], facts: Some(&facts), nounwind: &[],
                     nocapture: Some(&[]), inlined: &[], deps: &[], built_unverified: false, digest: Some(crate::gate::of_func(&f)) };
@@ -5260,11 +5900,11 @@ mod pool_tests {
             let pos = |text: &str| u64::from(file) << 32 | source.find(text).unwrap() as u64;
             let pc = [(0, relax_backend::rir::pos_with_ctx(pos("x^7"), 1)),
                 (u32::MAX, pos("leaf(9)")), (u32::MAX, pos("fn leaf"))];
-            let digest = CodeDigest { own: Dg::Resolved(1), ctx: Box::new([(Callee::from_slot(1), Dg::Resolved(2), true)]) };
+            let digest = CodeDigest { own: Dg::Resolved(1), ctx: Box::new([(Callee::from_slot(1), Dg::Resolved(2))]) };
             let summary = crate::jit::DepGraph::file_path_hash(&u.prog.file_paths[file as usize]);
             u.fact_deps.record_summary_files(0, [summary]);
             let facts = pool_capture::BuildFacts::installed(&u, 0, false);
-            let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false };
+            let tier = RecordTier { level: TIER_O1, unverified: false, pending: false, stand_in: false, full: false };
             let mut b = UnlinkedBuild { slot: 0, pc_map: &pc, used_features: used, kept: &[1], facts: Some(&facts),
                 stage: pool_capture::BuildStage::Normal, tier, code: &code, relocs: &relocs,
                 nounwind: &[(1, true)], nocapture: Some(&[1]), inlined: &[1], deps: &[1], built_unverified: false,
@@ -5272,23 +5912,19 @@ mod pool_tests {
             hook.record(&mut cache, &u, &b)?;
             let captured = hook.captured.lock().unwrap().bodies[&0].clone();
             assert_eq!(captured.stamped().unwrap().stamp.ir_feature_mask, used | crate::cache_epoch::IrFeature::CoreAbi.bit());
-            // Same tier, different diagnostics. Pending builds elect the
-            // smaller digest in either arrival order, just like the wire.
+            // Lines are no part of a body's identity. The last build's stay.
             let mut alternate_pc = pc;
             alternate_pc[0].1 = relax_backend::rir::pos_with_ctx(pos("x:u64"), 1);
             b.pc_map = &alternate_pc;
             hook.captured.lock().unwrap().bodies.clear();
             hook.record(&mut cache, &u, &b)?;
             let other = hook.captured.lock().unwrap().bodies[&0].clone();
-            assert_ne!(other.object_id, captured.object_id);
-            let winner = other.object_id.min(captured.object_id);
+            assert_eq!(other.object_id, captured.object_id);
+            let lines = |body: &CapturedFn| body.record().unwrap().diag.lines().to_vec();
+            assert_ne!(lines(&other), lines(&captured));
             b.pc_map = &pc;
             hook.record(&mut cache, &u, &b)?;
-            assert_eq!(hook.captured.lock().unwrap().bodies[&0].object_id, winner);
-            hook.captured.lock().unwrap().bodies.insert(0, captured.clone());
-            b.pc_map = &alternate_pc;
-            hook.record(&mut cache, &u, &b)?;
-            assert_eq!(hook.captured.lock().unwrap().bodies[&0].object_id, winner);
+            assert_eq!(lines(&hook.captured.lock().unwrap().bodies[&0]), lines(&captured));
             b.pc_map = &pc;
             hook.captured.lock().unwrap().bodies.insert(0, captured.clone());
             b.nocapture = None;
@@ -5362,20 +5998,18 @@ mod pool_tests {
         let body = captured.record().unwrap();
         let entries = body.diag_entries().unwrap().collect::<Vec<_>>();
         assert_eq!(entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            [DiagKind::PcSource, DiagKind::InlineFrames], "the page has the name, the certificate the edges");
-        let mut rows = Vec::new();
-        for entry in &entries { entry.visit_sources(&body, |row| rows.push(row)).unwrap(); }
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].path.ends_with(".rs"));
-        assert_eq!(rows[0].path, rows[1].path);
-        assert_eq!((rows[0].line, rows[1].line), (2, 4));
-        assert_eq!(rows[1].inline.unwrap().name.0, "leaf");
-        let file = pool_file_id(&anchors, rows[0].path).unwrap();
+            [DiagKind::Lines], "the page has the name, the certificate the edges");
+        let lines = relax_pool_wire::lines::FunctionLines::decode(body.diag.lines(), body.target_arch, body.text_len).unwrap();
+        let rows: Vec<_> = lines.resolve(0).collect();
+        assert_eq!(rows.iter().map(|r| (r.function, r.line)).collect::<Vec<_>>(), [(Some("leaf"), 2), (None, 4)]);
+        assert!(rows[0].file.ends_with(".rs"));
+        assert_eq!(rows[0].file, rows[1].file);
+        let file = pool_file_id(&anchors, rows[0].file).unwrap();
         assert!(pool.functions.iter().flat_map(|f| &f.symbols).any(|(_, desc)|
             matches!(desc, Desc::Site { file: id, .. } if *id == file)));
         let paths: Vec<_> = pool.bindings.iter().map(|b| relax_pool_wire::index::Identity::decode(&b.identity).unwrap())
             .filter(|row| row.tag == dictionary::FILE).map(|row| (row.namespace, row.payload)).collect();
-        assert_eq!(paths, [(file, crate::vfs::normalize_path(rows[0].path).as_bytes())]);
+        assert_eq!(paths, [(file, crate::vfs::normalize_path(rows[0].file).as_bytes())]);
         let deps = captured.certificate().unwrap().reload_deps(captured.sym);
         for kind in [ReloadKind::Inlined, ReloadKind::RetainedCopy, ReloadKind::Nounwind, ReloadKind::Nocapture, ReloadKind::SummaryFile, ReloadKind::IpSummary] {
             assert!(deps.iter().any(|d| d.kind == kind), "{kind:?}");
@@ -5383,6 +6017,9 @@ mod pool_tests {
         let mut corrupt = captured.bytes.to_vec();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(StampedFnRecord::decode_hot(&corrupt).unwrap().body.diag_entries().is_err());
+        assert!(StampedFnRecord::decode_verified(&corrupt, captured.object_id, &pool_pack::WireSha).is_ok(), "lines are no part of a body");
+        let code = body.code.as_ptr() as usize - captured.bytes.as_ptr() as usize;
+        corrupt[code] ^= 1;
         assert!(StampedFnRecord::decode_verified(&corrupt, captured.object_id, &pool_pack::WireSha).is_err());
         let publisher = crate::store::desktop_pool(&dir.join("published")).unwrap();
         let source = relax_pool_wire::SourceFence { sequence: publisher.source_sequence(), seal: pool.recipe.seal.source_seal };
@@ -5409,13 +6046,14 @@ mod pool_tests {
             let stamped = captured.stamped().unwrap();
             let proof = captured.certificate().unwrap();
             let packed = || pool_stream::Packed::new(captured.sym, &stamped.body, &proof, locator).unwrap();
-            let mut rows = vec![(0, packed())];
+            let mut rows = vec![(1, packed())];
             let bytes = rows[0].1.shape.certificate.to_vec();
             spill_certificates(&mut rows).unwrap();
-            let first = rows[0].1.shape.certificate.as_ptr();
-            rows.push((1, packed()));
+            let middle = rows[0].1.shape.certificate.as_ptr();
+            rows.insert(0, (0, packed()));
+            rows.push((2, packed()));
             spill_certificates(&mut rows).unwrap();
-            assert_eq!(rows[0].1.shape.certificate.as_ptr(), first);
+            assert_eq!(rows[1].1.shape.certificate.as_ptr(), middle);
             crate::pack::release_scratch();
             for (_, row) in rows {
                 assert!(matches!(row.shape.certificate, pool_pack::BindingBytes::Mapped(..)));
@@ -5428,6 +6066,26 @@ mod pool_tests {
         hook.stage_ready(&outputs).unwrap();
         assert!(matches!(hook.pack_wave(&u, &[0, 1], &mut outputs, false).unwrap(), WaveBytes::Streamed(n) if n == len + next_len));
         assert!(outputs.is_empty());
+        // A freeze that fails still takes back the save beside it.
+        {
+            let mut state = hook.captured.lock().unwrap();
+            let Captures { stream: Some(stream), names, journal, .. } = &mut *state else { panic!("no stream") };
+            stream.finish_wave(&u, true).unwrap();
+            let mut queued = checkpoint::Journal::default();
+            queued.save(names, stream, &hook.seal, Id([7; 32]), true, false, None, |_, base| {
+                base.checkpoint = Some(41);
+                Ok(true)
+            }).unwrap();
+            assert_eq!(stream.placed.base.checkpoint, None);
+            *journal = Some(Box::new(Checkpoints { session: Default::default(), saved: 0, attempted: 0, resume_count: None, journal: queued }));
+        }
+        assert!(hook.finish(&u, u32::MAX, None, &[], &[]).is_err());
+        {
+            let mut state = hook.captured.lock().unwrap();
+            let Captures { stream: Some(stream), journal: Some(checkpoints), .. } = &mut *state else { panic!("no stream") };
+            assert_eq!(stream.placed.base.checkpoint, Some(41));
+            assert!(!checkpoints.journal.join(stream).unwrap(), "the save is still pending");
+        }
         hook.end_stream();
         {
             let mut state = hook.captured.lock().unwrap();
@@ -5547,12 +6205,12 @@ mod pool_tests {
                 (ids, [route, outer].map(|id| jit::slot_word(u, id)))
             });
             // A refused pass must leave the recorder ready for a complete retry.
-            jit::set_o3_baseline_probes(|| false, || 0);
+            jit::set_upgrade_probes(|| false, || 0);
             // SAFETY: this isolated worker keeps the resident alive through every turn.
             let refusal = unsafe { recording.snapshot(u) };
             assert_eq!(refusal.err().as_deref(), Some("insufficient free RAM for cold pool capture"));
             assert!(recording.recorder().missing(ids[1]));
-            jit::set_o3_baseline_probes(|| false, || u64::MAX);
+            jit::set_upgrade_probes(|| false, || u64::MAX);
             // SAFETY: the same resident is still pinned.
             let image = unsafe { recording.snapshot(u) }.unwrap();
             let [_, route, _, outer, inner] = ids;
@@ -5638,9 +6296,7 @@ mod pool_tests {
                 |key, id| image.functions.iter().any(|f| f.family == key && f.object_id == id).then_some(id));
             assert_eq!(receipt(&initial), initial.functions.len());
             assert!(recorder.missing(helper));
-            jit::set_o3_baseline_config(jit::O3BaselineConfig {
-                enabled: true, min_o1_code_len: 1, min_free_ram_bytes: 0, ..Default::default()
-            });
+            jit::set_upgrade_limits(jit::UpgradeLimits { min_free_ram_bytes: 0, ..Default::default() });
             // SAFETY: no other program runs in this process. All workers join.
             unsafe {
                 jit::set_runtime_unit(u);
@@ -5733,7 +6389,7 @@ mod pool_tests {
         let source = "#![no_std] #[inline(never)] fn leaf(x:u64)->u64{x^7} pub fn main(){let _x=leaf(9);}";
         let seal = target.test_seal();
         let mut loaded = target.test_graph(&dir, source);
-        let prewarm = target.prepare_target_pool(&mut loaded, dir.join("cross"), seal, &BTreeSet::new(), &[]).unwrap();
+        let prewarm = target.prepare_target_pool(&mut loaded, &Default::default(), dir.join("cross"), seal, &BTreeSet::new(), &[]).unwrap();
         let mut resident_graph = target.test_graph(&dir, source);
         let u = &mut resident_graph.unit;
         u.cache_target_only = false;
@@ -5746,9 +6402,10 @@ mod pool_tests {
                 let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
                 assert!(u.name_slot_as(slot as u32, FnKey::Inst(d, vec![]), Some(name)));
             }
+            let recipe = crate::codedb::AppRecipe::of_program(&u.prog, &Default::default()).unwrap();
             let mut cache = Cache::open_in(&u, Mode::ReadOnly, dir.join("resident"))?;
             cache.mode = Mode::On;
-            let hook = cache.target_recorder(&u, target, seal, &BTreeSet::new(), &[])?;
+            let hook = cache.target_capture(&u, target, seal, &BTreeSet::new(), &[], Some(&recipe))?;
             cache.set_pool_capture(hook.clone())?;
             for id in 0..2 {
                 // SAFETY: the owner has exclusive access to this fresh unit. No entry is invoked.
@@ -5757,7 +6414,7 @@ mod pool_tests {
                 installs.push(Arc::new(cache.defer_record(u, id, code, relocs, pc, features, None).unwrap()));
             }
             let got = hook.finish(&u, 0, None, &[], &[])?;
-            let tier = RecordTier { level: TIER_O1, unverified: false, pending: true, stand_in: false };
+            let tier = RecordTier { level: TIER_O1, unverified: false, pending: true, stand_in: false, full: false };
             let b = UnlinkedBuild { slot: 0, pc_map: &[], used_features: 0, kept: &[], facts: None, stage: pool_capture::BuildStage::Normal, tier, code: &[], relocs: &[],
                 nounwind: &[], nocapture: Some(&[]), inlined: &[], deps: &[], built_unverified: false, digest: None };
             assert!(hook.record(&mut cache, &u, &b).unwrap_err().contains("provisional"));
@@ -5773,7 +6430,8 @@ mod pool_tests {
         let hook = call(Class::Program, || {
             let mut cache = Cache::open_in(u, Mode::ReadOnly, dir.join("deferred")).unwrap();
             cache.mode = Mode::On;
-            let hook = cache.target_recorder(u, target, seal, &BTreeSet::new(), &[]).unwrap();
+            let recipe = crate::codedb::AppRecipe::of_program(&u.prog, &Default::default()).unwrap();
+            let hook = cache.target_capture(u, target, seal, &BTreeSet::new(), &[], Some(&recipe)).unwrap();
             cache.set_pool_capture(hook.clone()).unwrap();
             u.cache = Some(Box::new(CacheCell::new(cache)));
             hook

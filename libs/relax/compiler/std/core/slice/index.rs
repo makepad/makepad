@@ -442,6 +442,7 @@ impl<T> SliceIndex<[T]> for crate::range::RangeToInclusive<usize> {
 
 /// The range a bound pair names in a slice of `len`, or the (start, end) its failure reports
 /// (core slice/index.rs try_into_slice_range): the end first, then the start against it.
+#[inline]
 pub(crate) fn try_into_slice_range(len: usize, (start, end): (Bound<usize>, Bound<usize>)) -> Result<Range<usize>, (usize, usize)> {
     let end = match end {
         Bound::Included(end) if end >= len => return Err((0, end)),
@@ -463,6 +464,7 @@ pub(crate) fn try_into_slice_range(len: usize, (start, end): (Bound<usize>, Boun
 }
 
 /// `try_into_slice_range`'s range, or its failure's panic (core into_slice_range).
+#[inline]
 #[track_caller]
 pub(crate) fn into_slice_range(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> Range<usize> {
     match try_into_slice_range(len, bounds) {

@@ -18,13 +18,13 @@ fn response_replay_preserves_native_const_alias_and_external_constraints() {
     }));
     let ty = tys.mk_array(tys.u8_, alias);
     let opaque = OpaqueTypeKey { def_id: DefId(2), args: tys.mk_list(&[GenericArg::Lifetime(region)]) };
-    let response = Response { certainty: Certainty::Yes, var_values: vec![GenericArg::Type(ty), GenericArg::Const(alias), GenericArg::Lifetime(region)],
+    let response = ResponseData { certainty: Certainty::Yes, var_values: vec![GenericArg::Type(ty), GenericArg::Const(alias), GenericArg::Lifetime(region)],
         external_constraints: ExternalConstraintsData {
             region_constraints: vec![(RegionConstraint::RegionOutlives(tys.intern_region(RegionKind::ReStatic), region), true), (RegionConstraint::TypeOutlives(ty, region), true)],
             opaque_types: vec![(opaque, ty)], normalization_nested_goals: Vec::new(),
         },
     };
-    let canonical = canonicalize_query_response(&query, UniverseIndex::ROOT, &response);
+    let canonical = canonicalize_query_response(&query, UniverseIndex::ROOT, response.view());
     let snapshot = caller.start_snapshot();
     let (_, certainty) = instantiate_and_apply_query_response(&caller, &prog, &original, &canonical);
     assert_eq!(certainty, Certainty::Yes);
@@ -61,8 +61,8 @@ fn response_replay_preserves_subtype_components_and_returns_input_placeholders()
         CanonicalVarKind::Ty { ui: UniverseIndex::ROOT, sub_root: BoundVar(0) },
         CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: UniverseIndex::ROOT, bound: BoundVar(2) }),
     ].map(PackedCanonicalVarKind::pack));
-    let response = canonicalize_query_response(&query, UniverseIndex::ROOT, &Response {
-        certainty: Certainty::AMBIGUOUS, var_values: values, external_constraints: ExternalConstraintsData::default(),
+    let response = canonicalize_query_response(&query, UniverseIndex::ROOT, ResponseRef {
+        certainty: Certainty::AMBIGUOUS, var_values: &values, external_constraints: &ExternalConstraintsData::default(),
     });
     instantiate_and_apply_query_response(&caller, &prog, &[GenericArg::Type(a), GenericArg::Type(b), GenericArg::Type(param)], &response);
     let (TyKind::Infer(av), TyKind::Infer(bv)) = (tcx.tys.kind(a), tcx.tys.kind(b)) else { panic!() };
@@ -149,6 +149,28 @@ fn fresh_instantiation_restores_subtype_components_without_equating_them() {
     let mut table = inner.type_variables();
     assert_eq!(table.sub_unification_table_root_var(*av), table.sub_unification_table_root_var(*bv));
     assert_ne!(table.root_var(*av), table.root_var(*bv));
+}
+
+#[test]
+fn canonical_subtype_roots_follow_first_use_across_spill_and_reuse() {
+    let tcx = Tcx::new();
+    let tys = &tcx.tys;
+    let infcx = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
+    let mut vars: Vec<_> = (0..20).map(|_| infcx.next_ty_var()).collect();
+    infcx.inner.borrow_mut().type_variables().sub_unify(5, 19);
+    for (first, last) in [(5, 19), (0, 14)] {
+        let ty = tys.intern(TyKind::Tuple(tys.mk_list(&vars)));
+        let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Subtype(
+            SubtypePredicate { a_is_expected: true, a: ty, b: vars[last] })) };
+        let (original, input) = canonicalize_goal(&infcx, &goal, &[], TypingMode::PostAnalysis);
+        assert_eq!(original.len(), vars.len());
+        for (i, kind) in tys.list(input.canonical.var_kinds).iter().enumerate() {
+            let root = if i == last { first } else { i };
+            assert_eq!(kind.unpack(), CanonicalVarKind::Ty { ui: UniverseIndex::ROOT, sub_root: BoundVar(root as u32) });
+        }
+        assert_eq!(instantiate_query_input(&tcx, &input.canonical.value, &original).goal, goal);
+        vars.reverse();
+    }
 }
 
 #[test]

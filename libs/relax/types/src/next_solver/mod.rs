@@ -267,7 +267,7 @@ mod goals;
 pub type QueryResult = Result<canonical::Canonical<Response>, NoSolution>;
 
 pub(crate) fn response_values_are_identity(tys: &crate::types::Types, response: &canonical::Canonical<Response>, ignore_regions: bool) -> bool {
-    for (index, value) in response.value.var_values.iter().enumerate() {
+    for (index, value) in response.value.var_values(tys).iter().enumerate() {
         let identity = match value {
             GenericArg::Lifetime(r) => ignore_regions || matches!(tys.region_kind(*r), crate::types::RegionKind::ReBound(0, var) if var.0 == index as u32),
             GenericArg::Type(ty) => matches!(tys.kind(*ty), crate::types::TyKind::Bound(0, bound) if bound.var.0 == index as u32),
@@ -277,9 +277,10 @@ pub(crate) fn response_values_are_identity(tys: &crate::types::Types, response: 
     }
     true
 }
-pub fn has_only_region_constraints(tys: &crate::types::Types, response: &canonical::Canonical<Response>) -> bool {
-    response_values_are_identity(tys, response, true) && response.value.external_constraints.opaque_types.is_empty()
-        && response.value.external_constraints.normalization_nested_goals.is_empty()
+pub fn has_only_region_constraints(tcx: &crate::tcx::Tcx, response: &canonical::Canonical<Response>) -> bool {
+    if !response_values_are_identity(&tcx.tys, response, true) { return false; }
+    let constraints = tcx.queries.solver.external_constraints(response.value.external_constraints);
+    constraints.opaque_types.is_empty() && constraints.normalization_nested_goals.is_empty()
 }
 pub fn has_no_inference_or_external_constraints(tys: &crate::types::Types, response: &canonical::Canonical<Response>) -> bool {
     response_values_are_identity(tys, response, false) && response.value.external_constraints.is_empty()
@@ -323,6 +324,7 @@ pub mod coherence;
 
 pub mod sizedness;
 mod normalize_at;
+pub(crate) use normalize_at::norm_bail_flags;
 
 pub mod inspect;
 pub(crate) mod diagnostics;

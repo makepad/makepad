@@ -17,11 +17,13 @@ mod reader;
 mod bridge;
 mod projection;
 mod demand;
+mod base;
 mod writer;
 
 pub use codec::Error;
 pub use identity::*;
 pub use recipe::*;
+pub(crate) use recipe::PoolRevision;
 pub use trait_index::*;
 pub use macro_replay::*;
 pub use schema::*;
@@ -31,6 +33,7 @@ pub use bridge::*;
 pub use projection::*;
 pub use demand::*;
 pub use writer::*;
+pub(crate) use base::StdBase;
 
 #[cfg(test)]
 mod tests;

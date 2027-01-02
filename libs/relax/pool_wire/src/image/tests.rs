@@ -1,7 +1,7 @@
 use super::*;
 use crate::fast::FastTag;
 use crate::index::sha256;
-use crate::proofs::{cert_digest, encode_proofs, key_of, ProofCert, OWN_LOWERING};
+use crate::proofs::{cert_digest, cert_scopes, encode_proofs, key_of, ProofCert, ProofInputs, OWN_LOWERING};
 use crate::recipe::AppKey;
 use crate::{FileId16, LoweringMode, NeverCancel, TierRank};
 use alloc::string::String;
@@ -94,6 +94,7 @@ struct Fixture {
     packs: Vec<PackEntry>,
     pack_heads: Vec<Digest32>,
     profile_gens: Vec<ProfileGen>,
+    scopes: Vec<Digest32>,
     startup: Vec<FastStartupFn>,
     slots: Vec<Slot>,
     descriptors: Vec<(Digest32, FastTarget)>,
@@ -153,7 +154,8 @@ fn fixture(n: u32, data_items: u32) -> Fixture {
     let stamps = vec![stamp(1), stamp(2)];
     let slot_of = |sym: &Digest32| syms.iter().position(|s| s == sym).map(|p| p as u32);
     let input: Vec<ProofCert<'_>> = certs.iter().zip(&owners).map(|(c, &o)| ProofCert { canonical: c, owner: syms[o as usize] }).collect();
-    let (proofs, spans) = encode_proofs(&input, &stamps, INPUTS, &slot_of, &sha).unwrap();
+    let scopes = cert_scopes(&input).unwrap();
+    let (proofs, spans) = encode_proofs(&input, &ProofInputs { stamps: &stamps, scopes: &scopes, sealed_inputs: INPUTS }, &slot_of, &sha).unwrap();
     for (&slot, (off, len)) in owners.iter().zip(spans) {
         let meta = &mut slots[slot as usize].meta;
         (meta.proof_off, meta.proof_len) = (off, len);
@@ -226,7 +228,7 @@ fn fixture(n: u32, data_items: u32) -> Fixture {
         launch: LaunchHead { seal: seal(), sealed_inputs: INPUTS, root_crate: d(12), ro_len: ro.len() as u64, rw_len, exec_len: exec,
             mapped_o1: (physical.len() - profile_gens.len()) as u32, mapped_o3_pgo: profile_gens.len() as u32,
             mapped_o3_baseline: 0, startup_slot_count: 0 },
-        roots: vec![0, 1], ctors: vec![2, 2], callbacks: vec![UNSELECTED], stamps, packs, pack_heads: vec![d(0xb1), d(0xb2)], profile_gens,
+        roots: vec![0, 1], ctors: vec![2, 2], callbacks: vec![UNSELECTED], stamps, packs, pack_heads: vec![d(0xb1), d(0xb2)], profile_gens, scopes,
         startup, slots, descriptors, data, ro, rw_init, relocs, desc_pool, plan, dict: (0..70_000u32).map(|i| (i % 251) as u8).collect(), proofs, names: names.into_bytes(),
     }
 }
@@ -234,7 +236,7 @@ fn fixture(n: u32, data_items: u32) -> Fixture {
 impl Fixture {
     fn input(&self) -> ImageInput<'_> {
         ImageInput { generation: 7, launch: self.launch, roots: &self.roots, ctors: &self.ctors, callbacks: &self.callbacks,
-            feature_stamps: &self.stamps, packs: &self.packs, pack_heads: &self.pack_heads, profile_gens: &self.profile_gens,
+            feature_stamps: &self.stamps, packs: &self.packs, pack_heads: &self.pack_heads, profile_gens: &self.profile_gens, cert_scopes: &self.scopes,
             startup: &self.startup, slots: &self.slots, descriptors: &self.descriptors, desc_pool: &self.desc_pool,
             data: FastDataImage { ro: &self.ro, rw_init: &self.rw_init, rw_total_len: self.launch.rw_len, align: 8,
                 relocs: &self.relocs, map: &self.data }, import_count: 1, plan: &self.plan, dict: &self.dict,

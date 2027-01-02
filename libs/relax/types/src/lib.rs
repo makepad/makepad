@@ -12,6 +12,9 @@ mod _print;
 
 pub use relax_front::*;
 
+#[cfg(test)]
+#[path = "../../../../platform/src/test_alloc.rs"]
+mod test_alloc;
 /// The test binary's children (tests run alone in their own process), a few at once.
 #[cfg(test)]
 mod test_child;

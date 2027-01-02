@@ -43,6 +43,7 @@ impl<T, A: Allocator> IntoIter<T, A> {
 
 impl<T, A: Allocator> Iterator for IntoIter<T, A> {
     type Item = T;
+    #[inline(always)]
     fn next(&mut self) -> Option<T> {
         if self.start == self.end {
             None

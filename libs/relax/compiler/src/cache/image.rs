@@ -193,7 +193,7 @@ impl IdentityDecoder for CalleeDecoder<'_> {
             None => *c.def_maps.get(&krate)?.get(&key)?,
         };
         if !local { return Some(def); }
-        let body = body_local_def(def, d.u32()?)?;
+        let body = body_local_def(&u.prog, def, d.u32()?)?;
         u.prog.has_def(body).then_some(body)
     }
 
@@ -482,7 +482,7 @@ impl FrontMemo {
                 Some(KeyKind::Glue | KeyKind::Shim) => match unique_body_local(bytes) {
                     Ok(Some((ci, k, ord))) => {
                         let Some(owner) = c.dec_def_key(u, ci, k) else { continue };
-                        let Some(d) = body_local_def(owner, ord) else { continue };
+                        let Some(d) = body_local_def(&u.prog, owner, ord) else { continue };
                         name_files.clear();
                         impl_files(u, owner, &mut name_files);
                         Some(d)
@@ -2889,29 +2889,21 @@ pub(crate) struct PrelinkedSlot {
     pub part_trailer_crc32: Option<u32>,
     pub pc: crate::jit::PcMap,
     /// the slots its code took in, at every tier: a live patch of one builds this code again
-    /// (reload: `inlined_into`), which a copy inlined unguarded relies on (opt::unguard_prefix)
+    /// (reload: `inlined_into`)
     pub inlined: (u32, u32),
     /// O3 code: the callees its build kept as calls for lack of a body (jit cached_tier1)
     pub kept: (u32, u32),
     /// tier-1 (O3) code (cache.rs TIER_O3)
     pub o3: bool,
-    /// a live session: the patch flags and copy versions its code reads (jit note_guard_reads)
-    pub guards: Vec<relax_backend::rir::Sym>,
     /// what its code references, as linked here (jit CodeTables::refs: the real-time walk)
     pub refs_meta: crate::jit::RefsMeta,
     /// O2 code (cache.rs TIER_O2): no O2 build for it this run
     pub o2: bool,
     /// baseline code (cache.rs TIER_BASE): built again at O2 after the first present
     pub base: bool,
-    /// provisional code (cache.rs TIER_PROVISIONAL): its level (baseline 0, O1 1, O2 2), for the
-    /// run summary's count of builds started for such slots (jit note_linked_provisional)
-    pub provisional: Option<u8>,
     /// the kind of its key (its encoding's first byte), for what the install decides by it before
     /// the identity is decoded
     pub kind: Option<KeyKind>,
-    /// the tier decision an earlier run stored for its code below O3 (Cache::tier_verdict_key; O3
-    /// code: None, unused)
-    pub verdict: TierVerdict,
     /// what its code was built from (gate.rs: its entry's digests)
     pub digest: Option<std::sync::Arc<crate::gate::CodeDigest>>,
 }
@@ -4114,7 +4106,7 @@ impl IdentityDecoder for WorkerDecoder<'_> {
             let key = d.u128()?;
             let ord = d.u32()?;
             let owner = self.dec_def_key(ci, key)?;
-            let def = super::body_local_def(owner, ord)?;
+            let def = super::body_local_def(&u.prog, owner, ord)?;
             if self.closed_body.is_none() && !u.prog.has_def(def) { self.closed_body = Some(def); }
             return Some(def);
         }
@@ -4262,12 +4254,11 @@ pub(crate) fn image_workers() -> usize {
 struct RelocPart<'a> {
     /// per slot (layout position in the part): what img_place's bookkeeping takes of it, worked
     /// out here (read-only): its pc map, its digest (gate keeping), its inlined and kept slots
-    /// (spans of `pool`, part-local), its tier verdict and key kind
+    /// (spans of `pool`, part-local) and its key kind
     books: Vec<SlotBooks>,
     pool: Vec<u32>,
     resolved: ResolvedFields,
     patches: Vec<ImagePatch<'a>>,
-    guards: Vec<Vec<relax_backend::rir::Sym>>,
     makes: Vec<Vec<u64>>,
     refs_pool: Vec<u32>,
     bypassed: Vec<u32>,
@@ -4280,7 +4271,6 @@ struct SlotBooks {
     digest: Option<std::sync::Arc<crate::gate::CodeDigest>>,
     inlined: (u32, u32),
     kept: (u32, u32),
-    verdict: TierVerdict,
     kind: Option<KeyKind>,
 }
 
@@ -4301,23 +4291,23 @@ fn f0_overflow<'a>(patches: &mut Vec<ImagePatch<'a>>, part: Vec<ImagePatch<'a>>,
 /// first relocation that does not resolve (as the serial linker), and its refs are dropped.
 /// Also each slot's bookkeeping (SlotBooks): its pc map with `files` (a worker's own handle of
 /// the image's file table: the maps of tens of thousands of slots share it without one refcount
-/// for all workers), its digest when `keeping`, its inlined and kept slots, its tier verdict
-/// (`cache`'s, read-only) and its key's kind.
-fn img_resolve_part<'a>(u: &Unit, im: &Img<'a>, layout: &[(usize, u32, usize, usize, &'static [u8])], at: u64, live: bool, is_vt: &[bool],
-    cache: &Cache, files: &std::sync::Arc<crate::jit::PcFiles>, keeping: bool) -> RelocPart<'a> {
+/// for all workers), its digest when `keeping`, its inlined and kept slots, and
+/// its key's kind.
+fn img_resolve_part<'a>(u: &Unit, im: &Img<'a>, layout: &[(usize, u32, usize, usize, &'static [u8])], at: u64, is_vt: &[bool],
+    files: &std::sync::Arc<crate::jit::PcFiles>, keeping: bool) -> RelocPart<'a> {
     // parse_image checked these disjoint record ranges against the boot buffer.
     let fields = layout.iter().map(|e| {
         let (lo, hi) = im.slots[e.0].rel;
         (hi - lo) / REL_SIZE
     }).sum();
     let mut part = RelocPart { books: Vec::with_capacity(layout.len()), pool: Vec::new(), resolved: Vec::with_capacity(fields), patches: Vec::with_capacity(layout.len()),
-        guards: vec![Vec::new(); if live { layout.len() } else { 0 }], makes: vec![Vec::new(); if is_vt.is_empty() { 0 } else { layout.len() }],
+        makes: vec![Vec::new(); if is_vt.is_empty() { 0 } else { layout.len() }],
         refs_pool: Vec::new(), bypassed: Vec::new(), veneers: Vec::new() };
     let mut refs = crate::jit::RefList::default();
     let syms = &u.syms;
     for (k, &(si, id, off, n, _)) in layout.iter().enumerate() {
         let s = &im.slots[si];
-        part.books.push(slot_books(im, s, id, cache, files, keeping, &mut part.pool));
+        part.books.push(slot_books(im, s, id, files, keeping, &mut part.pool));
         let lo = part.resolved.len();
         let bypassed_start = part.bypassed.len();
         let base = at + off as u64;
@@ -4334,9 +4324,6 @@ fn img_resolve_part<'a>(u: &Unit, im: &Img<'a>, layout: &[(usize, u32, usize, us
                     match t { IMG_SLOT => Reloc::Slot(x), IMG_CALL => Reloc::Call(x), IMG_BODY => Reloc::Body(x), _ => Reloc::Thunk(x) }
                 }),
                 IMG_SYM => im.fresh.get(&ri).copied().or_else(|| im.sym_sym.get(ix as usize).copied().flatten().flatten()).map(|s| {
-                    if live && (s.off == crate::jit::PATCH_FLAG_OFF || s.off == crate::jit::COPY_VER_OFF) {
-                        part.guards[k].push(s);
-                    }
                     refs.sym_ref(s.id, syms);
                     if is_vt.get(ix as usize).copied().unwrap_or(false) && !im.fresh.contains_key(&ri) {
                         part.makes[k].push(syms.value(s));
@@ -4380,8 +4367,8 @@ fn img_resolve_part<'a>(u: &Unit, im: &Img<'a>, layout: &[(usize, u32, usize, us
 
 /// Slot `s`'s (`id`'s) bookkeeping for img_place (SlotBooks), its inlined and kept slots appended
 /// to `pool`.
-fn slot_books(im: &Img<'_>, s: &ImgSlot, id: u32, cache: &Cache, files: &std::sync::Arc<crate::jit::PcFiles>, keeping: bool, pool: &mut Vec<u32>) -> SlotBooks {
-    let (pcs, tier, inl, kept, entry, key, gate) = (s.pc, s.tier, s.inl, s.kept, s.entry, s.key, s.gate);
+fn slot_books(im: &Img<'_>, s: &ImgSlot, id: u32, files: &std::sync::Arc<crate::jit::PcFiles>, keeping: bool, pool: &mut Vec<u32>) -> SlotBooks {
+    let (pcs, inl, kept, key, gate) = (s.pc, s.inl, s.kept, s.key, s.gate);
     let pc = Some(crate::jit::PcMap::mapped(&im.mapped_tail[pcs.0..pcs.1], files.clone()));
     let digest = if keeping {
         crate::gate::decode(&im.bytes[gate.0..gate.1], id, &|i| im.flat[inl.0..inl.1].get(i as usize).and_then(|&k| im.slot_of(k)))
@@ -4393,21 +4380,8 @@ fn slot_books(im: &Img<'_>, s: &ImgSlot, id: u32, cache: &Cache, files: &std::sy
     };
     let inlined = append(inl);
     let kept = append(kept);
-    let is_standin_o3 = tier == (TIER_O3 | super::TIER_PROVISIONAL);
-    let verdict = if tier == TIER_O3 {
-        TierVerdict::None
-    } else if is_standin_o3 {
-        // Provisional stand-in O3 keeps its call counter armed unless an earlier run
-        // explicitly parked it, so hot calls still promote to full PGO O3.
-        match cache.tier_verdict_key(entry) {
-            TierVerdict::None => TierVerdict::Queued(0),
-            v => v,
-        }
-    } else {
-        cache.tier_verdict_key(entry)
-    };
     let kind = im.keys.key(key as usize).unwrap().first().copied().and_then(KeyKind::of);
-    SlotBooks { pc, digest, inlined, kept, verdict, kind }
+    SlotBooks { pc, digest, inlined, kept, kind }
 }
 
 /// `o3_bytes`: where img_place's hot (O3) pass ended (0 when it placed in image order): the
@@ -4980,7 +4954,6 @@ impl Linker {
         }
         let at = u.code_block(total as u64);
         let t_layout = crate::jit::wall_ns();
-        let live = u.prog.session.options.live;
         // the image's symbols that are vtables: a slot naming one makes trait objects with it
         // (Unit::vtable_makers, what an impl's removal checks)
         let vt_starts = u.syms.vtable_starts();
@@ -4988,7 +4961,7 @@ impl Linker {
             im.sym_sym.iter().map(|s| s.flatten().is_some_and(|s| s.off == 0 && matches!(u.syms.kind_ref(s.id), Some(SymKind::Data(_))) && vt_starts.contains(&u.syms.value(s)))).collect()
         };
         // Pass 1 (on workers for a large image, read-only): every slot's relocations resolved,
-        // what its code references, its guards and vtable uses; a branch out of direct reach is
+        // what its code references, its vtable uses; a branch out of direct reach is
         // left for pass 2. Pass 2 (the owner, in layout order, as the serial linker): those
         // branches' veneers, allocated in the order the serial linker allocates them.
         // (the bookkeeping's pc maps share the image's file table: each worker its own handle of it)
@@ -4997,12 +4970,11 @@ impl Linker {
         let parts = {
             let (imr, lay, isv) = (&*im, &layout[..], &is_vt[..]);
             let me = SyncRef(&*u);
-            let cache = SyncRef(&*self.cache());
             let n = layout.len();
             let workers = if n >= 4096 { image_workers() } else { 1 };
             let resolve = |lo: usize, hi: usize, files: &std::sync::Arc<crate::jit::PcFiles>| {
-                let (me, cache) = (me, cache);
-                img_resolve_part(me.0, imr, &lay[lo..hi], at, live, isv, cache.0, files, keeping)
+                let me = me;
+                img_resolve_part(me.0, imr, &lay[lo..hi], at, isv, files, keeping)
             };
             if workers > 1 {
                 let per = n.div_ceil(workers);
@@ -5024,7 +4996,6 @@ impl Linker {
         // Keep the worker allocations through fill. The owner only fixes far
         // branches and records each patch's part, avoiding a full relocation copy.
         let mut resolved = Vec::with_capacity(parts.len());
-        let mut guards: Vec<Vec<relax_backend::rir::Sym>> = Vec::with_capacity(if live { layout.len() } else { 0 });
         let mut makes: Vec<Vec<u64>> = Vec::with_capacity(if is_vt.is_empty() { 0 } else { layout.len() });
         let mut bypassed = Vec::new();
         let mut books: Vec<SlotBooks> = Vec::with_capacity(layout.len());
@@ -5032,7 +5003,7 @@ impl Linker {
         batch.refs_pool.reserve(parts.iter().map(|p| p.refs_pool.len()).sum());
         let mut resolve_far = u.far_branch_resolver();
         for mut part in parts {
-            // (indexed by layout position, as the guards: the spans moved to `pool`'s offsets)
+            // (indexed by layout position: the spans moved to `pool`'s offsets)
             let p0 = pool.len() as u32;
             pool.append(&mut part.pool);
             books.extend(part.books.drain(..).map(|mut b| {
@@ -5052,7 +5023,6 @@ impl Linker {
             }
             let b0 = bypassed.len();
             // (indexed by layout position: every part's, whatever becomes of its slots)
-            guards.append(&mut part.guards);
             makes.append(&mut part.makes);
             let Ok(f0) = u32::try_from(batch.refs_pool.len()) else {
                 f0_overflow(&mut patches, part.patches, b0);
@@ -5106,7 +5076,7 @@ impl Linker {
             }
             let s = &im.slots[si];
             let (tier, entry) = (s.tier, s.entry);
-            let SlotBooks { pc, digest, inlined: inl, kept, verdict, kind } = book;
+            let SlotBooks { pc, digest, inlined: inl, kept, kind } = book;
             let pc = pc.expect("pass 1 maps every slot's pcs");
             let append_keys = |(lo, hi): (u32, u32), to: &mut Vec<u32>| -> Option<(u32, u32)> {
                 let start = u32::try_from(to.len()).ok()?;
@@ -5155,7 +5125,7 @@ impl Linker {
             set_bit(&mut c.prelinked_bits, id);
             if is_standin_o3 {
                 c.note_standin_o3(id);
-                crate::jit::o3_baseline::note_linked(&u.fns[id as usize]);
+                crate::jit::note_linked(&u.fns[id as usize]);
                 u.restore_twin_inputs(id, &batch.inlined_pool[inlined.0 as usize..inlined.1 as usize]);
             }
             // the entry it was linked from only while that entry is still the image's payload: a
@@ -5173,12 +5143,11 @@ impl Linker {
                     }
                 }
             }
-            let provisional = (!is_standin_o3 && tier & super::TIER_PROVISIONAL != 0).then(|| super::tier_level(tier));
             let level = tier & !super::TIER_PROVISIONAL;
             if kind.is_none_or(|k| matches!(k, KeyKind::Sandbox)) && matches!(*u.fns[id as usize].key(), crate::jit::FnKey::Sandbox(_)) {
                 batch.sandbox_free = false;
             }
-            batch.slots.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc, inlined, kept, o3: tier == TIER_O3, guards: if live { std::mem::take(&mut guards[k]) } else { Vec::new() }, refs_meta, o2: level == TIER_O2 || is_standin_o3, base: level == TIER_BASE, provisional, kind, verdict, digest });
+            batch.slots.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc, inlined, kept, o3: tier == TIER_O3, refs_meta, o2: level == TIER_O2 || is_standin_o3, base: level == TIER_BASE, kind, digest });
         }
         batch.refs_pool.truncate(refs_end);
         let st = &mut self.cache().stats.img_place_ns;
@@ -5224,7 +5193,7 @@ impl Linker {
         // SPCS aliases of exemplars the image places, every crate they hold by unchanged: their
         // slots are made and decoded with the others, and attached after the install below
         let mut live_aliases = Vec::new();
-        if !im.aliases.is_empty() && crate::lower::shape::enabled() && !crate::lower::shape::verify_on() && !u.aux && u.reload_rir.is_none() && self.cache().mode != Mode::Verify {
+        if !im.aliases.is_empty() && crate::lower::shape::takes_stored_aliases() && !u.aux && u.reload_rir.is_none() && self.cache().mode != Mode::Verify {
             // Relocations can need a stale exemplar's identity without placing its code.
             let mut phys_live = vec![false; nk];
             for (s, &placed) in im.slots.iter().zip(&live) {
@@ -6189,8 +6158,8 @@ pub(crate) unsafe fn prelink_unit(up: *mut Unit, install: &mut dyn FnMut(&mut Un
 #[cfg(test)]
 impl super::Cache {
     pub(crate) fn corrupt_recorded_part(&mut self, u: &Unit, id: u32) {
-        let key = self.slot_key(u, id).expect("the split host has a cache key");
-        let (pack, _) = self.index_at(key).expect("the split host was recorded on disk");
+        let key = self.slot_key(u, id).expect("the joined body has a cache key");
+        let (pack, _) = self.index_at(key).expect("the joined body was recorded on disk");
         let store = &self.stores[pack as usize];
         let (kind, entry) = store.get_payload_checked(key).expect("intact entry before corruption");
         let unpacked = expand_code(&entry, &self.ident_views[pack as usize]).unwrap();
@@ -6200,12 +6169,12 @@ impl super::Cache {
         d.str().unwrap();
         skip_build_inputs(&mut d).unwrap();
         let code = d.bytes().unwrap();
-        assert!(relax_backend::rir::split_unwind_info(code).part.is_some(), "the recorded O3 body has a part");
+        assert!(relax_backend::rir::split_unwind_info(code).part.is_some(), "the recorded body has a part");
 
-        let image = self.image.as_ref().expect("the split host has a mapped image");
+        let image = self.image.as_ref().expect("the joined body has a mapped image");
         let boot = image_boot(image.bytes()).expect("the image's boot part decodes");
         let im = parse_image(image.bytes(), &boot, image._store.clone(), |_, _| true).unwrap();
-        let slot = im.slots.iter().find(|s| s.entry == key).expect("the image contains the split host");
+        let slot = im.slots.iter().find(|s| s.entry == key).expect("the image contains the joined body");
         let manifest_key = self.manifest_key(self.manifest_root.unwrap()).unwrap();
         let (manifest_kind, manifest) = image._store.get_mapped_checked(manifest_key).unwrap();
         // the host's text is in the boot part's code blob; its trailer, with the part, is in the
@@ -6788,7 +6757,7 @@ pub fn wide<T>() {}
             let (resumed, fresh, restarts) = crate::owner::call(crate::owner::Class::Program, || {
                 let caller = if phase == 1 { roots[0] } else { roots[15] };
                 for id in [helper, leaf] {
-                    crate::jit::insert_inlined_into(&mut u, id, caller);
+                    crate::jit::note_inlined_copy(&mut u, id, caller);
                 }
                 let mut c = open_test_cache(&u, &dir);
                 for &id in roots { c.record(&u, id, &[0; 8], &[], &[], 1); }
@@ -6831,7 +6800,7 @@ pub fn wide<T>() {}
             let glue = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, u.tcx.tys.unit));
             let cold_glue = u.fn_id(FnKey::Glue(crate::jit::GLUE_CLONE, u.tcx.tys.bool_));
             assert_ne!(glue, cold_glue, "the call and slot reference name distinct glue slots");
-            crate::jit::insert_inlined_into(&mut u, helper, caller);
+            crate::jit::note_inlined_copy(&mut u, helper, caller);
             let mut c = open_test_cache(&u, &root);
             let targets = [Reloc::Body(helper), Reloc::Call(glue), Reloc::Slot(cold_glue), Reloc::Call(cold)];
             let edges: Vec<_> = targets.iter().enumerate().map(|(i, &target)| RelocAt {
@@ -6880,12 +6849,12 @@ pub fn wide<T>() {}
             u.cache = Some(Box::new(CacheCell::new(c)));
             assert_eq!(unsafe { prelink_unit(&mut *u, &mut |_, _| {}) }, 3, "the prior image prelinks caller, helper and glue");
             let mut c = u.cache.take().unwrap();
-            // The prelinked glue first ran after present. Cold was first compiled then.
+            // Cold was first compiled after the present.
             // Both are now compiled, and the caller has a relocation to each.
             for id in [caller, helper, glue, cold] { u.fns[id as usize].set_compiled(true); }
             u.start_order = vec![caller, glue, helper, cold];
-            crate::jit::with_test_present(&u, 3, &[caller, glue, helper], &[glue], |order, present| {
-                assert_eq!((&order[..], present), (&[caller, helper, glue, cold][..], 2), "the two late calls enter the tail in order");
+            crate::jit::with_test_present(&u, 3, &[caller, glue, helper], |order, present| {
+                assert_eq!((&order[..], present), (&[caller, glue, helper, cold][..], 3), "the late call enters the tail");
                 // (the steady-state set stays whole: a slot first called after the present is
                 // reach evidence too, so the next start links it ahead instead of lazily on main)
                 let (_, _, reached) = c.build_image(&u, &[caller], &|| false).unwrap().0.unwrap();
@@ -6898,8 +6867,8 @@ pub fn wide<T>() {}
                 c.flush().unwrap();
                 let mut loaded = open_test_cache(&u, &root);
                 loaded.load_manifest(0);
-                let tail: Vec<_> = [glue, cold].map(|id| c.slot_bytes(&u, id).unwrap()).into();
-                assert_eq!(loaded.manifest.iter().skip(loaded.manifest_present).collect::<Vec<_>>(), tail, "both late identities survive on disk for post-present seeding");
+                let tail = [c.slot_bytes(&u, cold).unwrap()];
+                assert_eq!(loaded.manifest.iter().skip(loaded.manifest_present).collect::<Vec<_>>(), tail, "the late identity survives on disk for post-present seeding");
             });
         });
         std::fs::remove_dir_all(root).unwrap();
@@ -7632,23 +7601,21 @@ pub fn wide<T>() {}
         assert_eq!(serial_keys, parallel_keys, "worker placement must record identical linked keys");
         let body = |s: &PrelinkedSlot| s.digest.as_ref().map(|d| {
             let resolved = |v: &crate::gate::Dg| match v { crate::gate::Dg::Resolved(x) => Some(*x), _ => None };
-            (resolved(&d.own), d.ctx.iter().map(|(id, v, waits)| (id.as_slot().unwrap(), resolved(v), *waits)).collect::<Vec<_>>())
+            (resolved(&d.own), d.ctx.iter().map(|(id, v)| (id.as_slot().unwrap(), resolved(v))).collect::<Vec<_>>())
         });
         for (i, (a, b)) in serial.slots.iter().zip(&parallel.slots).enumerate() {
             let pcs = |s: &PrelinkedSlot| [s.pc.lookup(0), s.pc.lookup(8)];
             assert!(pcs(a)[0].is_some() && pcs(a)[0] != pcs(a)[1], "slot {i} must have distinct mapped source positions");
-            assert_eq!((a.id, pcs(a), a.verdict), (b.id, pcs(b), b.verdict), "slot {i} changed identity, pc map or verdict on a worker");
+            assert_eq!((a.id, pcs(a)), (b.id, pcs(b)), "slot {i} changed identity or pc map on a worker");
             let inlined = &serial.inlined_pool[a.inlined.0 as usize..a.inlined.1 as usize];
             let kept = &serial.kept_pool[a.kept.0 as usize..a.kept.1 as usize];
             assert_eq!(inlined, &parallel.inlined_pool[b.inlined.0 as usize..b.inlined.1 as usize], "worker inlined span for slot {i}");
             assert_eq!(kept, &parallel.kept_pool[b.kept.0 as usize..b.kept.1 as usize], "worker kept span for slot {i}");
             let digest = body(a);
             assert_eq!(digest, body(b), "worker digest and ordered context for slot {i}");
-            if i % 2 == 0 {
-                assert_eq!(a.verdict, TierVerdict::Parked, "probe must recover its stored tier decision");
-            } else {
+            if i % 2 == 1 {
                 assert_eq!((inlined.len(), kept.len()), (1, 1), "hot probe must preserve its inlined and kept callees");
-                assert_eq!(digest, Some((Some(37), vec![(inlined[0], Some(19), true)])), "hot probe must recover its own and callee digests");
+                assert_eq!(digest, Some((Some(37), vec![(inlined[0], Some(19))])), "hot probe must recover its own and callee digests");
             }
         }
     }
@@ -7754,9 +7721,8 @@ pub fn wide<T>() {}
         let symbol = crate::jit::loop_counter_sym(u, order[0]);
         let rel = [RelocAt { at: 0, kind: RelocKind::Pool64, target: Reloc::Sym(symbol) }];
         cache.record(u, probe, &[0; 16], &rel, &pc_map(0)[..2], 1);
-        cache.record_tier_parked(u, probe);
         let digest = crate::gate::CodeDigest { own: crate::gate::Dg::Resolved(37),
-            ctx: vec![(crate::jit::Callee::from_slot(order[1]), crate::gate::Dg::Resolved(19), true)].into() };
+            ctx: vec![(crate::jit::Callee::from_slot(order[1]), crate::gate::Dg::Resolved(19))].into() };
         let hot_record = cache.defer_record_o3(u, hot, &code(1), &[], &pc_map(1), 1, &[order[1]], &[], std::sync::Arc::new(digest))
             .unwrap().with_kept(vec![order[2]]);
         cache.record_pending(u, &hot_record);

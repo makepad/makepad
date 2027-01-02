@@ -7,7 +7,7 @@
 use super::constructor::{ConstructorSet, Ctor, IntRange};
 use super::{Cx, PIx};
 use crate::types::TyId;
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 
 /// A small growable bit set over row indices.
 #[derive(Clone, Default)]
@@ -303,14 +303,14 @@ impl WitnessStack {
         let fields: Vec<WitnessPat> = self.0.drain((len - arity)..).rev().collect();
         if matches!(ctor, Ctor::UnionField) && fields.iter().filter(|p| !matches!(p.ctor, Ctor::Wildcard)).count() >= 2 {
             // a union value has one field: one witness per non-wildcard field
-            self.0.push(WitnessPat::wild_from_ctor(cx, ctor.clone(), ty));
+            self.0.push(WitnessPat::wild_from_ctor(cx, *ctor, ty));
             fields.into_iter().enumerate().filter(|(_, p)| !matches!(p.ctor, Ctor::Wildcard)).map(|(i, p)| {
                 let mut ret = self.clone();
                 ret.0.last_mut().unwrap().fields[i] = p;
                 ret
             }).collect()
         } else {
-            self.0.push(WitnessPat { ctor: ctor.clone(), fields, ty });
+            self.0.push(WitnessPat { ctor: *ctor, fields, ty });
             vec![self]
         }
     }
@@ -343,7 +343,7 @@ impl WitnessMatrix {
             // a witness for each missing constructor
             let mut ret = Self::empty();
             for c in missing_ctors {
-                let pat = WitnessPat::wild_from_ctor(cx, c.clone(), ty);
+                let pat = WitnessPat::wild_from_ctor(cx, *c, ty);
                 let mut m = self.clone();
                 m.push_pattern(pat);
                 ret.0.extend(m.0);
@@ -447,7 +447,7 @@ fn compute_exhaustiveness_and_usefulness(mcx: &mut UsefulnessCtxt, matrix: &mut 
         }
         return Some(if useful && matrix.wildcard_row_is_relevant { WitnessMatrix::unit_witness() } else { WitnessMatrix::empty() });
     };
-    let heads: Vec<Ctor> = matrix.rows.iter().map(|r| r.head().map_or(Ctor::Wildcard, |p| cx.pat(p).ctor.clone())).collect();
+    let heads: Vec<Ctor> = matrix.rows.iter().map(|r| r.head().map_or(Ctor::Wildcard, |p| cx.pat(p).ctor)).collect();
     let (split_ctors, missing_ctors) = place.split_column_ctors(cx, heads.iter())?;
     let ty = place.ty;
     let mut ret = WitnessMatrix::empty();
@@ -502,7 +502,7 @@ pub struct UsefulnessReport {
 }
 
 pub fn compute_match_usefulness(cx: &Cx, arms: &[MatchArm], scrut_ty: TyId, scrut_validity: PlaceValidity) -> Option<UsefulnessReport> {
-    let mut mcx = UsefulnessCtxt { cx, range_lints: Vec::new(), branch_usefulness: HashMap::new(), complexity_limit: 10_000_000, complexity_level: 0 };
+    let mut mcx = UsefulnessCtxt { cx, range_lints: Vec::new(), branch_usefulness: HashMap::default(), complexity_limit: 10_000_000, complexity_level: 0 };
     let place_info = PlaceInfo { ty: scrut_ty, private_uninhabited: false, validity: scrut_validity, is_scrutinee: true };
     let mut matrix = Matrix { rows: Vec::with_capacity(arms.len()), place_info: vec![place_info], wildcard_row_is_relevant: true };
     for (arm_id, arm) in arms.iter().enumerate() {

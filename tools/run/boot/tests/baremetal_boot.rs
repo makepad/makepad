@@ -5,7 +5,7 @@ use relax_base::boot_stats as stats;
 use relax_boot::baremetal::{
     BootProgressChannel, BootStage, GalaxyStarField, STATUS_TEXT_CAP,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -31,10 +31,12 @@ fn boot_progress_channel_seqlock_concurrent_stress() {
 
     // 4 concurrent writer threads updating stages, UTF-8 status lines (including multi-byte
     // UTF-8 characters), and lock-free `boot_stats::fn_installed`.
+    let started = Arc::new(AtomicUsize::new(0));
     let mut writers = Vec::new();
     for tid in 0..4u32 {
         let ch = Arc::clone(&ch);
         let done_flag = Arc::clone(&done_flag);
+        let started = Arc::clone(&started);
         writers.push(thread::spawn(move || {
             let mut i = 0u32;
             while !done_flag.load(Ordering::Relaxed) && i < 20_000 {
@@ -44,6 +46,9 @@ fn boot_progress_channel_seqlock_concurrent_stress() {
                     stage as u32
                 );
                 ch.set_stage(stage, i, 20_000, &msg);
+                if i == 0 {
+                    started.fetch_add(1, Ordering::Release);
+                }
                 if i % 16 == 0 {
                     stats::fn_installed(
                         tid * 100_000 + i,
@@ -54,6 +59,12 @@ fn boot_progress_channel_seqlock_concurrent_stress() {
                 i += 1;
             }
         }));
+    }
+
+    // Wait until all writers have published at least once so a fast reader loop exercises
+    // live multi-writer seqlock contention rather than draining before OS thread startup.
+    while started.load(Ordering::Acquire) < 4 {
+        thread::yield_now();
     }
 
     // 1 foreground reader thread sampling 100,000 lock-free snapshots.

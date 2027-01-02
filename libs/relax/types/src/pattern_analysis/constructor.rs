@@ -4,6 +4,7 @@
 //! ones missing.
 
 use std::cmp::{max, min, Ordering};
+use crate::program::Sym;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Presence {
@@ -232,7 +233,7 @@ impl Slice {
 }
 
 /// The head of a pattern, or of a value's shape.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ctor {
     /// a struct, tuple, or a union's single field set
     Struct,
@@ -248,8 +249,8 @@ pub enum Ctor {
     IntRange(IntRange),
     /// f32 / f64 values and ranges, compared as f64 (every f32 is exact in it)
     FloatRange(f64, f64, RangeEnd),
-    /// a string literal (the `str` under the pattern's `&`)
-    Str(String),
+    /// a string literal (the `str` under the pattern's `&`), interned in the program's symbols
+    Str(Sym),
     /// a constant the analysis cannot look into (matches nothing else, nothing covers it)
     Opaque(u32),
     /// an or-pattern; its fields are the alternatives
@@ -266,6 +267,9 @@ pub enum Ctor {
     /// a private field of an uninhabited type: skipped
     PrivateUninhabited,
 }
+
+// (an integer range holds two u128 bounds: no other constructor is larger)
+const _: () = assert!(std::mem::size_of::<Ctor>() <= std::mem::size_of::<IntRange>());
 
 impl Ctor {
     pub fn is_non_exhaustive(&self) -> bool {
@@ -368,7 +372,7 @@ impl ConstructorSet {
         let mut missing_empty = Vec::new();
         let mut missing = Vec::new();
         let mut seen = Vec::new();
-        for ctor in ctors.cloned() {
+        for ctor in ctors.copied() {
             match ctor {
                 Ctor::Opaque(..) => present.push(ctor),
                 Ctor::Wildcard => {}

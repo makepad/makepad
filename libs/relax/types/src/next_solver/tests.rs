@@ -49,6 +49,37 @@ fn round11_param_env_projection_is_rigid_without_equality_bound() {
     assert!(matches!(t.tys.kind(value), TyKind::Alias(crate::consts::IsRigid::Yes,_)));
 }
 #[test]
+fn concrete_projection_in_closure_parent_respects_caller_equality() {
+    let (p, t) = program("trait Tr { type Out; } impl Tr for u32 { type Out = bool; }", "parent_projection");
+    let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+    let tys = &t.tys;
+    let args = [GenericArg::Type(tys.u32_)];
+    let alias = t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p, "Out") }, &args);
+    let equality = ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(tys.u32_) };
+    let caller = t.intern_param_env(ParamEnv { clauses: vec![
+        collect::trait_predicate(tys, named(&p, "Tr"), &args),
+        Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(equality))),
+    ].into() });
+    let sig = tys.intern(TyKind::FnPtr(tys.mk_list(&[]), tys.unit, crate::types::FnHeader::RUST, 0));
+    let closure = |ty| tys.intern(TyKind::Closure(0, 0, crate::types::ClosureArgs {
+        parent_args: tys.intern(TyKind::Tuple(tys.mk_list(&[ty]))),
+        closure_kind_ty: tys.prim(crate::program::Prim::I8),
+        closure_sig_as_fn_ptr_ty: sig,
+        tupled_upvars_ty: tys.unit,
+    }));
+    let input = closure(alias);
+    assert!(tys.flags(input).intersects(crate::types::TypeFlags::HAS_ALIAS));
+    for (env, expected) in [(ParamEnvId::EMPTY, tys.bool_), (caller, tys.u32_), (ParamEnvId::EMPTY, tys.bool_)] {
+        let (ty, goals) = infcx.normalize_ty(&p, &env, input);
+        assert!(goals.is_empty());
+        assert_eq!(ty, closure(expected));
+        assert_eq!(crate::test_alloc::measured(|| {
+            assert_eq!(infcx.normalize_ty(&p, &env, ty), (ty, Vec::new()));
+        }), 0);
+    }
+}
+
+#[test]
 fn round11_implied_wf_bounds_supply_generic_outlives() {
     let (p,t) = program("", "implied");
     let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
@@ -438,6 +469,79 @@ fn round15_normalization_defers_failed_projections_to_fulfillment() {
 }
 
 #[test]
+fn normalization_checks_for_projections_revealed_by_inference() {
+    let (p, t) = program("trait Tr { type Out; } impl Tr for u32 { type Out = bool; }", "inferred_projection");
+    let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+    let alias = t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p, "Out") }, &[GenericArg::Type(t.tys.u32_)]);
+    let region = infcx.next_region_var();
+    let other_region = infcx.next_region_var();
+    infcx.inner.borrow_mut().unwrap_region_constraints().make_eqregion(
+        &t.tys,
+        crate::infer::region_constraints::SubregionOrigin::Misc,
+        region,
+        other_region,
+        true,
+    );
+    let reference = |ty| t.tys.intern(TyKind::Ref(false, ty, region));
+    for (value, expected) in [(t.tys.u32_, t.tys.u32_), (alias, t.tys.bool_)] {
+        let var = infcx.next_ty_var();
+        let TyKind::Infer(vid) = *t.tys.kind(var) else { unreachable!() };
+        infcx.inner.borrow_mut().type_variables().instantiate(vid, value);
+        let input = reference(var);
+        let (ty, goals) = infcx.normalize_ty(&p, &ParamEnvId::EMPTY, input);
+        assert_eq!(ty, reference(expected));
+        assert!(goals.is_empty());
+        let outlives = |ty| Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(ty, region)));
+        let (predicate, goals) = infcx.normalize_predicate(&p, &ParamEnvId::EMPTY, &outlives(var));
+        assert_eq!(predicate, outlives(expected));
+        assert!(goals.is_empty());
+        if value == expected {
+            assert_eq!(crate::test_alloc::measured(|| {
+                assert_eq!(infcx.normalize_ty(&p, &ParamEnvId::EMPTY, input), (ty, Vec::new()));
+                assert_eq!(infcx.normalize_predicate(&p, &ParamEnvId::EMPTY, &outlives(var)), (predicate, Vec::new()));
+            }), 0);
+        }
+    }
+
+    // Shared DAG tuples (depth 30 = 2^30 paths) must resolve in O(depth), not exponentially.
+    let dag_var = infcx.next_ty_var();
+    let TyKind::Infer(vid) = *t.tys.kind(dag_var) else { unreachable!() };
+    infcx.inner.borrow_mut().type_variables().instantiate(vid, t.tys.u32_);
+    let (mut dag_in, mut dag_out) = (dag_var, t.tys.u32_);
+    for _ in 0..30 {
+        dag_in = t.tys.intern(TyKind::Tuple(t.tys.mk_list(&[dag_in, dag_in])));
+        dag_out = t.tys.intern(TyKind::Tuple(t.tys.mk_list(&[dag_out, dag_out])));
+    }
+    assert_eq!(infcx.normalize_ty(&p, &ParamEnvId::EMPTY, dag_in), (dag_out, Vec::new()));
+
+    // Failed projection hidden inside Closure::parent_args must still emit a pending obligation.
+    let (p2, t2) = program("trait Tr { type Out; }", "failed_closure_parent_proj");
+    let infcx2 = InferCtxt::new(&t2, TypingMode::PostAnalysis, Default::default());
+    let bad_alias = t2.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p2, "Out") }, &[GenericArg::Type(t2.tys.u32_)]);
+    let pvar = infcx2.next_ty_var();
+    let TyKind::Infer(pvid) = *t2.tys.kind(pvar) else { unreachable!() };
+    infcx2.inner.borrow_mut().type_variables().instantiate(pvid, bad_alias);
+    let closure_sig = t2.tys.intern(TyKind::FnPtr(
+        t2.tys.mk_list(&[]),
+        t2.tys.unit,
+        crate::types::FnHeader::RUST,
+        0,
+    ));
+    let closure = t2.tys.intern(TyKind::Closure(7, 1, crate::types::ClosureArgs {
+        parent_args: pvar,
+        closure_kind_ty: t2.tys.prim(crate::program::Prim::I8),
+        closure_sig_as_fn_ptr_ty: closure_sig,
+        tupled_upvars_ty: t2.tys.unit,
+    }));
+    let (_, ty_goals) = infcx2.normalize_ty(&p2, &ParamEnvId::EMPTY, closure);
+    assert_eq!(ty_goals.len(), 1);
+    let r2 = infcx2.next_region_var();
+    let pred = Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(closure, r2)));
+    let (_, pred_goals) = infcx2.normalize_predicate(&p2, &ParamEnvId::EMPTY, &pred);
+    assert_eq!(pred_goals.len(), 1);
+}
+
+#[test]
 fn round15_failed_higher_ranked_normalization_keeps_bound_alias() {
     let (p,t) = program("trait Tr<'a> { type Out; }", "deferred_hr_normalization");
     let infcx = InferCtxt::new(&t,TypingMode::PostAnalysis, Default::default());
@@ -448,6 +552,23 @@ fn round15_failed_higher_ranked_normalization_keeps_bound_alias() {
     assert_eq!(ocx.normalize_ty(&ParamEnvId::EMPTY,sig),sig);
     assert_eq!(ocx.engine.pending_obligations().len(),1);
     assert!(ocx.evaluate_obligations_error_on_ambiguity().is_err());
+
+    // Two occurrences inside one binder share their placeholder. Sibling
+    // binders at the same depth must get different universes.
+    let pair = t.tys.intern(TyKind::FnPtr(t.tys.mk_list(&[alias]),alias,crate::types::FnHeader::RUST,1));
+    let siblings = t.tys.intern(TyKind::Tuple(t.tys.mk_list(&[pair, sig])));
+    let (result, goals) = infcx.normalize_ty(&p, &ParamEnvId::EMPTY, siblings);
+    assert_eq!(result, siblings);
+    assert_eq!(goals.len(), 3);
+    let placeholder = |goal: &Goal| {
+        let PredicateKind::Clause(ClauseKind::Projection(projection)) = goal.predicate.kind else { panic!() };
+        let AliasTerm::Ty(ty) = projection.projection_term else { panic!() };
+        let TyKind::Alias(_, a) = t.tys.kind(ty) else { panic!() };
+        let RegionKind::RePlaceholder { universe, .. } = t.tys.region_kind(t.tys.region_args(a.regions)[0]) else { panic!() };
+        universe
+    };
+    assert_eq!(placeholder(&goals[0]), placeholder(&goals[1]));
+    assert_ne!(placeholder(&goals[0]), placeholder(&goals[2]));
 }
 
 
@@ -462,7 +583,7 @@ fn round16_selection_replays_impl_args_after_cached_evaluation() {
         let selected = infcx.select_in_new_trait_solver(&p, goal.clone()).unwrap().unwrap();
         let select::ImplSource::UserDefined { impl_def_id, args, nested } = selected else { panic!("impl candidate expected") };
         assert_eq!(t.impl_trait(&p, impl_def_id).expect("collected impl"), named(&p, "Trait"));
-        assert_eq!(args, vec![GenericArg::Type(t.tys.bool_)]); assert!(nested.is_empty());
+        assert_eq!(t.tys.list(args), [GenericArg::Type(t.tys.bool_)]); assert!(nested.is_empty());
     }
     assert_eq!(infcx.num_open_snapshots(), 0);
 }
@@ -476,7 +597,7 @@ fn round16_selection_preserves_lifetime_and_const_impl_args() {
     let ty = t.tys.intern(TyKind::Adt(named(&p, "Wrap"), t.tys.mk_list(&[t.tys.bool_, t.tys.intern(TyKind::Const(ct))]), t.tys.intern_region_args(&[lifetime])));
     let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(ty)]) };
     let select::ImplSource::UserDefined { args, .. } = infcx.select_in_new_trait_solver(&p, goal).unwrap().unwrap() else { panic!("impl candidate expected") };
-    assert_eq!(args, vec![GenericArg::Lifetime(lifetime), GenericArg::Type(t.tys.bool_), GenericArg::Const(ct)]);
+    assert_eq!(t.tys.list(args), [GenericArg::Lifetime(lifetime), GenericArg::Type(t.tys.bool_), GenericArg::Const(ct)]);
 }
 
 #[test]
@@ -487,7 +608,7 @@ fn round16_selection_retains_nested_ambiguity_and_rejects_failed_candidate() {
     let ty = t.tys.intern(TyKind::Adt(named(&p, "Wrap"), t.tys.mk_list(&[var]), crate::types::RegionArgsId::EMPTY));
     let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&infcx.tcx.tys, named(&p, "Trait"), &[GenericArg::Type(ty)]) };
     let select::ImplSource::UserDefined { args, nested, .. } = infcx.select_in_new_trait_solver(&p, goal.clone()).unwrap().unwrap() else { panic!("impl candidate expected") };
-    assert_eq!(args.len(), 1); assert!(!nested.is_empty());
+    assert_eq!(t.tys.list(args).len(), 1); assert!(!nested.is_empty());
     infcx.at(&p, ParamEnvId::EMPTY).eq(var, t.tys.u32_).unwrap();
     assert!(infcx.select_in_new_trait_solver(&p, goal).is_err());
     assert_eq!(infcx.num_open_snapshots(), 0);
@@ -574,8 +695,9 @@ fn round16_codegen_erasure_preserves_generic_arity_and_bound_regions() {
         let erased = t.tys.erase_regions(self_ty);
         let selected = t.codegen_select_candidate(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), TraitRef { def_id: named(&p, "Tr"), args: t.tys.mk_list(&[GenericArg::Type(erased)]) }).unwrap();
         let select::ImplSource::UserDefined { args, nested, .. } = selected else { panic!("expected impl") };
+        let args = t.tys.list(args);
         assert!(nested.is_empty());
-        assert_eq!(args, vec![GenericArg::Type(t.tys.erase_regions(argument))]);
+        assert_eq!(args, [GenericArg::Type(t.tys.erase_regions(argument))]);
         if argument == inner {
             let GenericArg::Type(ty) = args[0] else { unreachable!() };
             let TyKind::Adt(def, compact, regions) = t.tys.kind(ty) else { unreachable!() };
@@ -588,7 +710,7 @@ fn round16_codegen_erasure_preserves_generic_arity_and_bound_regions() {
 
 #[test]
 fn round17_codegen_instance_const_and_lifetime_arguments() {
-    let (p, t) = program("trait Trait { fn call(&self); } impl<'a, const N: usize> Trait for &'a [u8; N] { fn call(&self) {} }", "instance_args");
+    let (p, mut t) = program("trait Trait { fn call(&self); } impl<'a, const N: usize> Trait for &'a [u8; N] { fn call(&self) {} }", "instance_args");
     let trait_def = named(&p, "Trait");
     let method = p.traits[p.def(trait_def).sub as usize][0];
     let array = t.tys.intern(TyKind::Array(t.tys.u8_, t.tys.const_usize(3)));
@@ -598,6 +720,13 @@ fn round17_codegen_instance_const_and_lifetime_arguments() {
     assert_ne!(instance.def, crate::instance::InstanceKind::Item(method));
     let args = instance.compact_args(&t);
     assert_eq!(args, vec![t.tys.intern(TyKind::Const(t.tys.const_usize(3)))]);
+    t.queries.disable_incremental();
+    let erased = t.tys.erase_regions(receiver);
+    assert_eq!(t.resolve_instance_raw(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), method, &[erased]).unwrap(), instance);
+    let indices = t.generic_indices_of(&p, instance.def.def_id());
+    let full = instance.args_slice(&t.tys);
+    assert!(indices.matches_args(full));
+    assert!(!indices.matches_args(&[full[1], full[0]]));
 }
 
 #[test]
@@ -733,7 +862,7 @@ fn round19_body(t: &Tcx, p: &Program) -> crate::mir::Body {
             terminator: Some(Terminator { kind: TerminatorKind::Return, source_info }), is_cleanup: false }],
         local_decls: vec![LocalDecl { ty: t.tys.unit, mutability: Mutability::Mut, source_info, user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }].into(),
         source_scopes: vec![SourceScopeData { span: source_info.span, parent_scope: None }], user_type_annotations: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        var_debug_info: vec![], arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
+        var_debug_info: vec![], arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, arena: crate::mir::place_table::fixture::arena() }
 }
 fn round19_owner<'a>(p: &'a Program, t: &'a Tcx, body: &'a crate::mir::Body) -> crate::borrowck::infer_ctxt::BorrowckInferCtxt<'a> {
     use crate::borrowck::{region_infer::NllRegionVariableOrigin as Origin, renumber::RegionCtxt, universal_regions::{UniversalRegions, RegionClassification}};
@@ -805,7 +934,7 @@ fn round19_borrowck_type_ops_full_args_fields_and_clauses() {
     let d = named(&p,"S"); let adt = t.tys.intern(TyKind::Adt(d,t.tys.mk_list(&[t.tys.intern(TyKind::Const(t.tys.const_usize(4)))]),t.tys.intern_region_args(&[a])));
     assert_eq!(cx.field_ty(PlaceTy { ty:adt, variant_index:None },FieldIdx(0)),Some(expected));
     let mut out = MirTypeckRegionConstraints::new(2); let at = Location { block:BasicBlock(0),statement_index:0 };
-    assert_eq!(cx.aggregate_field_ty(&mut out,&AggregateKind::Adt(d,VariantIdx(0),args,None,None),FieldIdx(0),at),Ok(expected));
+    assert_eq!(cx.aggregate_field_ty(&mut out,&AggregateKind::Adt(d,VariantIdx(0),t.tys.mk_list(&args),None,None),FieldIdx(0),at),Ok(expected));
     let b = cx.infcx.next_region_var();
     cx.normalize_and_prove_instantiated_clauses(&mut out,ClauseOwner::Def(named(&p,"bound")),&[GenericArg::Lifetime(a),GenericArg::Lifetime(b)],Locations::Single(at));
     assert!(!cx.tainted_by_errors.get());
@@ -834,12 +963,23 @@ fn round19_borrowck_type_ops_opaque_storage_and_failure_rollback() {
 #[test]
 fn round19_borrowck_type_ops_inhabitedness_and_static_pointer_types() {
     use crate::borrowck::type_check::BorrowckTypeOps;
-    let (p,t) = round19_program("enum Void {} struct Wrap { field: Void } union U { field: u32 } static S: u32 = 0; static mut M: u32 = 0; extern \"C\" { static F: u32; }", "seam_properties");
+    let (p,t) = round19_program("enum Void {} struct Wrap { field: Void } enum Two<T> { A(T), B(u32, T) } enum Unit<T> { A(T), B } trait Get { type Out; } impl Get for u8 { type Out = Void; } impl Get for u32 { type Out = [Void; 0]; } union U { field: u32 } static S: u32 = 0; static mut M: u32 = 0; extern \"C\" { static F: u32; }", "seam_properties");
     let body = round19_body(&t, &p); let mut cx = round19_owner(&p,&t,&body);
     let ty = |name| t.tys.intern(TyKind::Adt(named(&p,name),t.tys.mk_list(&[]),crate::types::RegionArgsId::EMPTY));
     assert!(cx.is_privately_uninhabited(ty("Void"))); assert!(cx.is_privately_uninhabited(ty("Wrap"))); assert!(!cx.is_privately_uninhabited(ty("U")));
     assert!(!cx.is_privately_uninhabited(t.tys.mk_array(ty("Void"),t.tys.const_usize(0))));
     assert!(cx.is_privately_uninhabited(t.tys.mk_array(ty("Void"),t.tys.const_usize(1))));
+    // (type, uninhabited): every variant, field and tuple member decides, and a generic type by its normal form
+    let of = |name,arg| t.tys.intern(TyKind::Adt(named(&p,name),t.tys.mk_list(&[arg]),crate::types::RegionArgsId::EMPTY));
+    let out = |arg| t.alias_ty_with_args(AliasTyKind::Projection { def_id: named(&p,"Out") },&[GenericArg::Type(arg)]);
+    let tuple = |ts: &[TyId]| t.tys.intern(TyKind::Tuple(t.tys.mk_list(ts)));
+    let (void,param) = (ty("Void"),t.tys.intern(TyKind::Param(0)));
+    for (i,(ty,uninhabited)) in [(of("Two",void),true),(of("Two",t.tys.u32_),false),(of("Unit",void),false),(of("Two",of("Two",void)),true),
+        (tuple(&[t.tys.u32_,void]),true),(tuple(&[t.tys.u32_,of("Unit",void)]),false),(tuple(&[]),false),
+        (param,false),(of("Two",param),false),(t.tys.mk_array(param,t.tys.const_usize(2)),false),(tuple(&[param,void]),true),
+        (out(t.tys.u8_),true),(of("Two",out(t.tys.u8_)),true),(out(t.tys.u32_),false),(out(param),false)].into_iter().enumerate() {
+        assert_eq!(cx.is_privately_uninhabited(ty),uninhabited,"case {i}");
+    }
     for (name,expected) in [("S",t.tys.intern(TyKind::Ref(false,t.tys.u32_,t.tys.intern_region(RegionKind::ReStatic)))),("M",t.tys.intern(TyKind::Ptr(true,t.tys.u32_))),("F",t.tys.intern(TyKind::Ptr(false,t.tys.u32_)))] {
         assert_eq!(cx.rvalue_query_ty(&body,&crate::mir::Rvalue::ThreadLocalRef(named(&p,name))),expected);
     }
@@ -866,12 +1006,14 @@ fn round19_mir_renumber_keeps_native_const_and_lifetime_arguments() {
     let reference = t.tys.intern(TyKind::Ref(false,t.tys.u32_,region));
     let ct = t.tys.intern_const(ConstKind::Alias(IsRigid::No,AliasConst { kind:AliasConstKind::Free { def_id:named(&p,"N") },args:t.tys.mk_list(&[GenericArg::Lifetime(region),GenericArg::Type(reference)]) }));
     let mut body = round19_body(&t, &p);
-    body.basic_blocks[0].statements[0].kind = StatementKind::Assign(Place::local(Local(0)),Rvalue::Aggregate(Box::new(AggregateKind::Closure(ClosureId { file:0,expr:0 },vec![GenericArg::Lifetime(region),GenericArg::Const(ct)])),vec![]));
+    let closure = body.arena.aggregate(AggregateKind::Closure(ClosureId { file:0,expr:0 },t.tys.mk_list(&[GenericArg::Lifetime(region),GenericArg::Const(ct)])), []);
+    body.basic_blocks[0].statements[0].kind = body.arena.assign(Place::local(Local(0)),closure);
     let owner = named(&p,"seam_test_body");
     let cx = crate::borrowck::infer_ctxt::BorrowckInferCtxt::new(&t,&p,owner,owner,&[]);
     crate::borrowck::renumber::renumber_mir(&cx,&mut body,&mut []);
-    let StatementKind::Assign(_,Rvalue::Aggregate(kind,_)) = &body.basic_blocks[0].statements[0].kind else { unreachable!() };
-    let AggregateKind::Closure(_,args) = &**kind else { unreachable!() };
+    let Some((_,Rvalue::Aggregate(kind,_))) = body.basic_blocks[0].statements[0].kind.as_assign(&body.arena) else { unreachable!() };
+    let AggregateKind::Closure(_,args) = body.arena[*kind] else { unreachable!() };
+    let args = t.tys.list(args);
     let GenericArg::Lifetime(r) = args[0] else { unreachable!() };
     assert!(matches!(t.tys.region_kind(r),RegionKind::ReVar(_)));
     let GenericArg::Const(c) = args[1] else { unreachable!() };
@@ -908,6 +1050,43 @@ fn round22_foreign_types_are_unsized_with_thin_pointers() {
     for &ptr in sig.params(&t.tys) { assert_eq!(lay.of(&cx, &t, ptr).size, 8); }
     assert_eq!(t.adt_sizedness_constraint(&p,named(&p,"Tail"),sizedness::SizedTraitKind::Sized).unwrap(),Some(ty));
     assert_eq!(t.adt_sizedness_constraint(&p,named(&p,"Tail"),sizedness::SizedTraitKind::MetaSized).unwrap(),Some(ty));
+}
+
+/// A hit copies the cached instance out: no allocation, and no misses to share a count of.
+#[test]
+fn a_resolved_instance_is_answered_without_allocating() {
+    let (p, mut t) = program("trait Trait<A> { fn call<B>(&self, _: A, _: B); } impl<'a, T> Trait<T> for &'a [T; 2] { fn call<B>(&self, _: T, _: B) {} } fn plain<'a: 'a, T>(_: &'a T) {}", "instance_hits");
+    let env = crate::tcx::TypingEnv::fully_monomorphized(&p);
+    let array = t.tys.mk_array(t.tys.u8_, t.tys.const_usize(2));
+    let receiver = t.tys.intern(TyKind::Ref(false, array, crate::types::RegionId::ERASED));
+    let (method, plain) = (named(&p, "call"), named(&p, "plain"));
+    let args = [receiver, t.tys.u8_, t.tys.bool_];
+    let first = t.resolve_instance_raw(&p, env, method, &args).unwrap();
+    assert_eq!(first.compact_args(&t), [t.tys.u8_, t.tys.bool_]);
+    assert_eq!(first.args_slice(&t.tys).len(), 3, "the impl's lifetime and type, the method's type");
+    let mut hit = None;
+    assert_eq!(crate::test_alloc::measured(|| hit = Some(t.resolve_instance_raw(&p, env, method, &args))), 0);
+    assert_eq!(hit, Some(Ok(first)));
+    let (_, misses) = crate::type_queries::with_misses(|| t.resolve_instance_raw(&p, env, method, &args));
+    assert!(misses.is_none());
+
+    // An offline walk resolves a plain fn with no query; its arguments are built on the stack.
+    t.queries.disable_incremental();
+    let first = t.resolve_instance_raw(&p, env, plain, &args[1..2]).unwrap();
+    assert_eq!(first.args_slice(&t.tys).len(), 2);
+    assert_eq!(crate::test_alloc::measured(|| hit = Some(t.resolve_instance_raw(&p, env, plain, &args[1..2]))), 0);
+    assert_eq!(hit, Some(Ok(first)));
+}
+
+/// More arguments than the stack buffer holds.
+#[test]
+fn an_instance_of_many_arguments_keeps_their_order() {
+    let names: Vec<String> = (0..20).map(|i| format!("T{i}")).collect();
+    let (p, t) = program(&format!("fn many<'a: 'a, {}>() {{}}", names.join(", ")), "instance_many");
+    let args: Vec<TyId> = (0..20).map(|i| t.tys.mk_array(t.tys.u8_, t.tys.const_usize(i))).collect();
+    let instance = t.resolve_instance_raw(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), named(&p, "many"), &args).unwrap();
+    assert_eq!(instance.args_slice(&t.tys).len(), 21);
+    assert_eq!(instance.compact_args(&t), args);
 }
 
 #[test]
@@ -1016,7 +1195,8 @@ fn round28_identity_response_preserves_kinds_and_subroots() {
     assert_eq!(t.tys.list(response.var_kinds).iter().map(|k| k.unpack()).collect::<Vec<_>>(), kinds);
     assert_eq!(response.max_universe, U(2));
     assert!(has_no_inference_or_external_constraints(&t.tys, &response));
-    assert_ne!(response.value.var_values[0], response.value.var_values[1]);
+    let values = response.value.var_values(&t.tys);
+    assert_ne!(values[0], values[1]);
 }
 
 #[test]
@@ -1723,13 +1903,12 @@ fn s6_unevaluated_constants_use_their_own_type_and_statics_their_alloc_identity(
     let (p, t) = round19_program("static S: u32 = 1; const C: u8 = 2;", "s6_consts");
     let mut body = round19_body(&t, &p);
     let alloc = body.allocs.static_alloc(named(&p, "S"));
+    let unevaluated = body.arena.constant(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Unevaluated { def: named(&p, "C"), args: List::EMPTY, promoted: None, ty: t.tys.intern(TyKind::Int(crate::program::Prim::U16)) } });
     let cx = round19_owner(&p, &t, &body);
     let ptr = ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Ptr { provenance: CtfeProvenance::new(alloc), offset: 0 }), t.tys.intern(TyKind::Ptr(false, t.tys.u32_))) };
     assert_eq!(cx.static_ptr(&ptr), Some(named(&p, "S")));
-    let int = ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits: 1, size: 4 }), t.tys.u32_) };
+    let int = ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::int(1, 4)), t.tys.u32_) };
     assert_eq!(cx.static_ptr(&int), None);
-    let unevaluated = Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
-        const_: Const::Unevaluated { def: named(&p, "C"), args: vec![], promoted: None, ty: t.tys.intern(TyKind::Int(crate::program::Prim::U16)) } }));
     assert_eq!(cx.operand_ty(&body, &unevaluated), t.tys.intern(TyKind::Int(crate::program::Prim::U16)), "the constant carries its type; the declaration's u8 is not asked");
 }
 
@@ -1797,7 +1976,7 @@ fn s12_alias_outlives_uses_the_environment_bound_as_a_verify() {
     assert_eq!(test.lower_bound, s6_vid(&t, x));
     fn mentions(b: &VerifyBound, vid: crate::borrowck::constraints::RegionVid) -> bool { match b {
         VerifyBound::OutlivedBy(v) => *v == vid,
-        VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.iter().any(|b| mentions(b, vid)),
+        VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => bs.any(|b| mentions(b, vid)),
         _ => false } }
     assert!(mentions(&test.verify_bound, s6_vid(&t, r)), "{:?} for {:?} (item {:?}) param={:?} vids r={} x={}", test.verify_bound, test.generic_kind, item, t.tys.intern(TyKind::Param(0)), s6_vid(&t, r), s6_vid(&t, x));
 }
@@ -2033,7 +2212,7 @@ fn codegen_select_fast_matches_slow_and_allocates_zero_proof_trees() {
     for _ in 0..6 { deep = adt("Wrap", &[deep]); }
     let env = crate::tcx::TypingEnv::fully_monomorphized(&p);
     let shallow = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit(4), ..env };
-    let user = |imp: DefId, args: Vec<GenericArg>| Ok(select::ImplSource::UserDefined { impl_def_id: imp, args, nested: Vec::new() });
+    let user = |imp: DefId, args: Vec<GenericArg>| Ok(select::ImplSource::UserDefined { impl_def_id: imp, args: tys.mk_list(&args), nested: Vec::new() });
     let clone_wrap = impl_with(&p, &t, "Clone", |s, _| has_head(&p, &t, s, "Wrap"));
     // (goal, typing env, the fast path decides, expected selection)
     let fast_cases = [

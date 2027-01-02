@@ -7,8 +7,7 @@ const U64: IntTy = IntTy { bits: 64, signed: false };
 const U32: IntTy = IntTy { bits: 32, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
-    f.blocks[b as usize].insts.push(i);
-    f.blocks[b as usize].pos.push(0);
+    f.blocks.at_mut(b as usize).push(i, 0);
 }
 
 #[cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
@@ -34,8 +33,8 @@ fn combine_rotates_handles_loop_carried_vreg_and_rejects_redef() {
     // 1. Positive: loop carrying `e` (`ndef[e] == 2`) with `e << 26 | e >> 6` XORed into `acc`.
     let mut f = Func::new("loop_rot_e".into(), 0);
     let (e0, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
-    f.params = vec![e0, n];
-    f.rets = vec![Cls::I];
+    f.set_params([e0, n]);
+    f.set_rets([Cls::I]);
     let (b0, b1, b2, b3) = (f.block(), f.block(), f.block(), f.block());
     let (e, i, acc, cond) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
     let (s1, s2, rot, nx) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -57,14 +56,14 @@ fn combine_rotates_handles_loop_carried_vreg_and_rejects_redef() {
     push(&mut f, b2, Inst::IBinI(IOp::Add, U64, i, i, 1));
     f.blocks[b2 as usize].term = Term::Jump(b1);
 
-    f.blocks[b3 as usize].term = Term::Ret(vec![acc]);
+    f.blocks[b3 as usize].term = Term::Ret1(acc);
     f.verify().unwrap();
 
     let orig = f.clone();
     assert!(passes::combine_rotates(&mut f), "expected rotate for loop-carried e:\n{}", f.dump());
     passes::dce(&mut f);
     f.verify().unwrap();
-    let has_rotl = f.blocks[2].insts.iter().any(|i| matches!(*i, Inst::IBinI(IOp::Rotl, U32, _, x, 26) if x == e));
+    let has_rotl = f.blocks.insts(2).iter().any(|i| matches!(*i, Inst::IBinI(IOp::Rotl, U32, _, x, 26) if x == e));
     assert!(has_rotl, "missing IOp::Rotl(U32, _, e, 26):\n{}", f.dump());
 
     #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
@@ -111,8 +110,8 @@ fn combine_rotates_handles_loop_carried_vreg_and_rejects_redef() {
     // 2. Negative: `t1 = e << 26; e = e + 1; t2 = e >> 6; d = t1 | t2` must NOT transform.
     let mut neg = Func::new("reject_rot_redef".into(), 0);
     let e_in = neg.vreg(Cls::I);
-    neg.params = vec![e_in];
-    neg.rets = vec![Cls::I];
+    neg.set_params([e_in]);
+    neg.set_rets([Cls::I]);
     let b0 = neg.block();
     let (e, t1, t2, d) = (neg.vreg(Cls::I), neg.vreg(Cls::I), neg.vreg(Cls::I), neg.vreg(Cls::I));
     push(&mut neg, b0, Inst::Conv(Conv::IntToInt(U32), e, e_in));
@@ -120,7 +119,7 @@ fn combine_rotates_handles_loop_carried_vreg_and_rejects_redef() {
     push(&mut neg, b0, Inst::IBinI(IOp::Add, U32, e, e, 1));
     push(&mut neg, b0, Inst::IBinI(IOp::Shr, U32, t2, e, 6));
     push(&mut neg, b0, Inst::IBin(IOp::Or, U32, d, t1, t2));
-    neg.blocks[b0 as usize].term = Term::Ret(vec![d]);
+    neg.blocks[b0 as usize].term = Term::Ret1(d);
     neg.verify().unwrap();
 
     assert!(!passes::combine_rotates(&mut neg), "must reject rotate across redef of e:\n{}", neg.dump());
@@ -144,14 +143,14 @@ fn arm64_bit_not_op_emits_bic_orn_eon_and_rejects_i32() {
     let build_pair = |ty: IntTy, op: IOp, swap: bool| -> Func {
         let mut f = Func::new("bit_not_op".into(), 0);
         let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![a, b];
-        f.rets = vec![Cls::I];
+        f.set_params([a, b]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
         let (t, d) = (f.vreg(Cls::I), f.vreg(Cls::I));
         push(&mut f, b0, Inst::INot(ty, t, a));
         let (x, y) = if swap { (b, t) } else { (t, b) };
         push(&mut f, b0, Inst::IBin(op, ty, d, x, y));
-        f.blocks[b0 as usize].term = Term::Ret(vec![d]);
+        f.blocks[b0 as usize].term = Term::Ret1(d);
         f.verify().unwrap();
         f
     };
@@ -248,14 +247,14 @@ fn x64_bmi1_andn_and_kernel_no_vex() {
     let build_andn = |ty: IntTy, swap: bool| -> Func {
         let mut f = Func::new("bmi1_andn".into(), 0);
         let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
-        f.params = vec![a, b];
-        f.rets = vec![Cls::I];
+        f.set_params([a, b]);
+        f.set_rets([Cls::I]);
         let b0 = f.block();
         let (t, d) = (f.vreg(Cls::I), f.vreg(Cls::I));
         push(&mut f, b0, Inst::INot(ty, t, a));
         let (x, y) = if swap { (b, t) } else { (t, b) };
         push(&mut f, b0, Inst::IBin(IOp::And, ty, d, x, y));
-        f.blocks[b0 as usize].term = Term::Ret(vec![d]);
+        f.blocks[b0 as usize].term = Term::Ret1(d);
         f.verify().unwrap();
         f
     };
