@@ -679,6 +679,8 @@ impl Syms {
         debug_assert_eq!(relocs.len(), objs.len());
         d.by_start.reserve(objs.len());
         let mut rt_vtables = Vec::new();
+        let mut prev_start = d.by_start.last().map(|e| e.0);
+        let mut needs_sort = false;
         for ((i, (start, len, align, name)), r) in objs.into_iter().enumerate().zip(relocs) {
             let kind = DataKind::Relocs(r);
             let vtable = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME));
@@ -687,7 +689,30 @@ impl Syms {
                 rt_vtables.push((start, n.to_owned()));
             }
             d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, is_vtable: vtable.is_some(), shadowed: false, name, mutable: false, ptrs: None, opaque: false });
-            d.insert_start(start, len, first + i as u32);
+            d.max_end = d.max_end.max(start.saturating_add(len));
+            if prev_start.is_some_and(|p| p >= start) {
+                needs_sort = true;
+            }
+            prev_start = Some(start);
+            d.by_start.push((start, first + i as u32));
+        }
+        if needs_sort {
+            // Stable sort preserves insertion order for duplicate start addresses so the latest
+            // entry wins and earlier duplicates are marked shadowed, matching `insert_start`.
+            d.by_start.sort_by_key(|e| e.0);
+            let mut write = 0usize;
+            for read in 0..d.by_start.len() {
+                let cur = d.by_start[read];
+                if write > 0 && d.by_start[write - 1].0 == cur.0 {
+                    let prev_idx = d.by_start[write - 1].1 as usize;
+                    d.objs[prev_idx].shadowed = true;
+                    d.by_start[write - 1].1 = cur.1;
+                } else {
+                    d.by_start[write] = cur;
+                    write += 1;
+                }
+            }
+            d.by_start.truncate(write);
         }
         if !rt_vtables.is_empty() { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
         // a placed object that is no vtable and points at one (a constant holding a `&dyn`): the
