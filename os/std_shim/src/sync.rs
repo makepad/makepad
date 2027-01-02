@@ -513,7 +513,7 @@ impl Drop for DrainGuard<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     use crate::fs_store::test_env::{await_parked, futex_eintrs, kick, pal_counts, signals_delivered, TEST_SERIAL};
@@ -580,22 +580,33 @@ mod tests {
         const OPS_PER_THREAD: u64 = 50_000 / (READERS + WRITERS) as u64;
         let _serial = TEST_SERIAL.lock().unwrap();
         // `(lock, a, b)`: a writer moves both halves together, so `a != b` is a torn read.
-        let shared = Arc::new((RawFutexRwLock::new(), AtomicU64::new(0), AtomicU64::new(0)));
+        let shared = Arc::new((
+            RawFutexRwLock::new(),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            std::sync::Barrier::new(READERS + WRITERS),
+        ));
         let before = pal_counts();
         let (done_tx, done) = mpsc::channel();
         for t in 0..READERS + WRITERS {
             let (shared, done_tx) = (shared.clone(), done_tx.clone());
             std::thread::spawn(move || {
-                let (lock, a, b) = &*shared;
+                let (lock, a, b, start) = &*shared;
                 let writer = t < WRITERS;
                 let mut torn = 0u64;
-                for _ in 0..OPS_PER_THREAD {
+                start.wait();
+                for i in 0..OPS_PER_THREAD {
                     if writer {
                         lock.write_lock_raw();
                         let now = a.load(Ordering::Relaxed);
                         torn += u64::from(now != b.load(Ordering::Relaxed));
                         a.store(now + 1, Ordering::Relaxed);
-                        core::hint::spin_loop();
+                        // Hold past LOCK_SPIN_LIMIT periodically so contenders deterministically
+                        // park in futex_wait/futex_wake even under fast O3 codegen.
+                        let spins = if i & 127 == 0 { LOCK_SPIN_LIMIT * 8 } else { 1 };
+                        for _ in 0..spins {
+                            core::hint::spin_loop();
+                        }
                         b.store(now + 1, Ordering::Relaxed);
                     } else {
                         lock.read_lock_raw();
@@ -611,7 +622,7 @@ mod tests {
             // A lost wake-up leaves a thread asleep for good: report it instead of hanging.
             torn += done.recv_timeout(Duration::from_secs(20)).expect("a thread hung in the rwlock: lost wake-up");
         }
-        let (lock, a, b) = &*shared;
+        let (lock, a, b, _) = &*shared;
         let [waits, wakes, yields] = pal_counts();
         assert!(waits > before[0] && wakes > before[1], "the hammer must take the sleep and wake-up paths");
         assert_eq!(torn, 0, "a reader or writer saw a half-written pair");

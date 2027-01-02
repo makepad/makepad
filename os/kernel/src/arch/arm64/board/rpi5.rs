@@ -3,13 +3,13 @@
 use super::{Arm64Board, FramebufferInfo, HalError, PteFlags, VirtioInputEvent};
 use super::super::{boot_prof, boot_store, irq, jit_image_load, mm_heap, mmu, pal_arm64,
     psci, sched_arm64, store_mmap, timer, update, Arm64, MAX_CPUS};
-use core::{arch::asm, ptr, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
+use core::{arch::asm, ptr, sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use makepad_os_core::{
     abi::{reboot_mode_check, BOOT_FLAG_SAFE_MODE, BOOT_FLAG_TRIAL_BOOT, DMA_FLAG_BELOW_4G, REBOOT_NORMAL, REBOOT_RETRY_NORMAL},
     arm64::BLOCK_2M, drv::PhysMmio as Registers, dtb::{DtbMemRegion as Region, DtbView},
-    hal::Arch, lockdep::rank, ota::DEFAULT_JIT_KEY, sync::IrqSpinLock,
+    hal::Arch, lockdep::rank, sync::IrqSpinLock,
 };
-use mailbox::{Mailbox, Reply, Tag};
+use mailbox::{ArmClock, Mailbox, Reply, Tag, ARM_CLOCK};
 use memory::{GIB, AXI};
 use pm_wdog::Watchdog;
 
@@ -20,6 +20,7 @@ mod mailbox;
 mod memory;
 pub mod peripherals;
 mod pm_wdog;
+mod rp1;
 pub mod sdhci;
 mod uart_pl011;
 
@@ -98,7 +99,7 @@ impl Arm64Board for Board {
             mm_heap::free_frames(pa, order);
             return -12;
         }
-        list.push((va, pa, order));
+        list.push(pal_arm64::DmaBuf { va, pa, order, pins: 0 });
         // SAFETY: PAL supplies aligned kernel temporaries. RP1 adds its
         // inbound offset when creating its own device descriptors.
         unsafe { out_va.write(va); out_dma.write(pa); }
@@ -114,22 +115,58 @@ static PM: IrqSpinLock<Option<Watchdog<Registers>>, Arm64> = IrqSpinLock::new(No
 static MAIL: sched_arm64::KMutex<Option<Mailbox<Registers>>, { rank::KMUTEX_HW_BUS }> = sched_arm64::KMutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_KICK: AtomicU64 = AtomicU64::new(0);
+/// When the resident image began to load.
+static LAUNCHED: AtomicU64 = AtomicU64::new(0);
 const WINDOW_MS: u32 = 15_000;
 
 fn property(tag: Tag) -> Option<Reply> {
     MAIL.lock().as_mut()?.call(tag, timer::monotonic_ns).ok()
 }
 
+fn property_value(tag: Tag) -> Option<u32> { property(tag)?.value() }
+
+/// Raises the ARM clock to the firmware's maximum unless something throttles.
+/// `None`: there is nothing to raise, so nothing to watch.
+fn init_arm_clock() -> Option<ArmClock> {
+    let current = property_value(Tag::ClockRate(ARM_CLOCK));
+    let measured = property_value(Tag::MeasuredClockRate(ARM_CLOCK));
+    let max = property_value(Tag::MaxClockRate(ARM_CLOCK));
+    let throttled = property_value(Tag::Throttled);
+    kprintln!("[clocks] ARM current {:?} measured {:?} max {:?} Hz, throttled {:x?}", current, measured, max, throttled);
+    let mut clock = ArmClock::new(current, max)?;
+    if !poll_arm_clock(&mut clock) { kprintln!("[clocks] ARM stays at the boot rate"); }
+    Some(clock)
+}
+
+fn poll_arm_clock(clock: &mut ArmClock) -> bool {
+    let Some(change) = clock.poll(property_value) else { return false };
+    kprintln!("[clocks] ARM asked {} set {:?} measured {:?} Hz, throttled {:#x}",
+        change.asked_hz, change.set_hz, change.measured_hz, change.throttled.0);
+    true
+}
+
+/// A mailbox call can take 100 ms, so the throttle bits get a thread of their own.
+extern "C" fn watch_arm_clock(arg: *mut u8) {
+    const PERIOD_NS: i64 = 1_000_000_000;
+    // SAFETY: start transferred the clock to this thread.
+    let mut clock = unsafe { alloc::boxed::Box::from_raw(arg.cast::<ArmClock>()) };
+    let never = AtomicU32::new(0);
+    loop {
+        sched_arm64::futex_wait(never.as_ptr(), 0, PERIOD_NS);
+        poll_arm_clock(&mut clock);
+    }
+}
+
 pub fn soc_temp_mc() -> Option<i32> {
     property(Tag::Temperature(0))?.value()?.try_into().ok()
 }
 
-/// BSP physical timer only. A wedged probe, missing resident image or
-/// failed trial never transitions to the periodic reload state.
+/// BSP physical timer only. A wedged probe or missing resident image never gets here, and a
+/// launch without a first frame is kept alive for `pm_wdog::LAUNCH_NS` only.
 pub fn heartbeat() {
     if !RUNNING.load(Ordering::Acquire) { return; }
     let now = timer::monotonic_ns();
-    if !pm_wdog::reload_due(now, LAST_KICK.load(Ordering::Relaxed), pal_arm64::app_first_frame_seen(),
+    if !pm_wdog::reload_due(now, LAST_KICK.load(Ordering::Relaxed), LAUNCHED.load(Ordering::Relaxed), pal_arm64::app_first_frame_seen(),
         pal_arm64::app_verified(), pal_arm64::app_unhealthy()) { return; }
     if let Some(slot) = PM.try_lock() {
         if let Some(wd) = slot.as_ref().filter(|_| RUNNING.load(Ordering::Acquire) && !console::faulted()) {
@@ -270,7 +307,8 @@ fn install_memory(dtb: &DtbView, dtb_pa: u64) -> Result<(u64, Region), HalError>
     Ok((banks.total_bytes(), initrd))
 }
 
-fn init_mailbox(dtb: &DtbView) -> Result<u32, HalError> {
+/// The eMMC2 rate, and the ARM clock if it needs watching.
+fn init_mailbox(dtb: &DtbView) -> Result<(u32, Option<ArmClock>), HalError> {
     let (pa, size) = dtb.find_node(|n| n.is_compatible("brcm,bcm2835-mbox") && n.is_enabled())
         .and_then(|n| n.reg_translated(0)).ok_or(HalError::NotFound)?;
     if size < 0x40 || pa != mailbox::BASE { return Err(HalError::InvalidArg); }
@@ -283,11 +321,16 @@ fn init_mailbox(dtb: &DtbView) -> Result<u32, HalError> {
     for query in [Tag::BoardRevision, Tag::FirmwareRevision, Tag::ArmMemory, Tag::MacAddress] {
         kprintln!("[mailbox] {:?} {:?}", query, property(query));
     }
-    let clock = |id| property(Tag::ClockRate(id)).and_then(Reply::value).unwrap_or(0);
+    // First: raising the ARM clock may move the others.
+    let arm = init_arm_clock();
+    let clock = |id| property_value(Tag::ClockRate(id)).unwrap_or(0);
     let emmc = clock(12);
-    kprintln!("[clocks] ARM {} UART {} V3D {} eMMC2 {} Hz", clock(3), clock(2), clock(5), emmc);
-    Ok(emmc)
+    kprintln!("[clocks] UART {} V3D {} eMMC2 {} Hz", clock(2), clock(5), emmc);
+    Ok((emmc, arm))
 }
+
+/// The trigger cell of a GIC interrupt specifier.
+const LEVEL_HIGH: u32 = 4;
 
 fn mount_sd(dtb: &DtbView, hz: u32) -> Result<(), HalError> {
     let host = dtb.find_node(|n| n.is_compatible("brcm,bcm2712-sdhci") && n.is_enabled()
@@ -302,8 +345,10 @@ fn mount_sd(dtb: &DtbView, hz: u32) -> Result<(), HalError> {
     mmu::map_mmio(pa, 0x260)?;
     kprintln!("[sdhci] probing {pa:#x}, cfg {:?}", host.reg_translated(1));
     // SAFETY: the boot CPU owns the enabled controller. Its page is mapped Device.
-    let sd = unsafe { sdhci::probe(pa, hz)? };
-    kprintln!("[sdhci] Store LBA {} writable={}", sd.first_lba(), sd.is_writable());
+    let sd = unsafe { sdhci::probe(hz)? };
+    let line = dtb.interrupts(&host).next().filter(|irq| irq.gic_flags() == Some(LEVEL_HIGH)).and_then(|irq| irq.gic_intid());
+    let line = line.filter(|&id| sdhci::attach_irq(id));
+    kprintln!("[sdhci] Store LBA {} writable={} {} MHz, interrupt {:?}", sd.first_lba(), sd.is_writable(), sd.clock_mhz(), line);
     boot_store::mount(sd)
 }
 
@@ -355,7 +400,7 @@ fn start(dtb_pa: u64, kernel_pa: u64) -> Result<(), HalError> {
         }
         false
     });
-    let hz = init_mailbox(&dtb).unwrap_or_else(|e| { kprintln!("[mailbox] {:?}", e); 0 });
+    let (hz, arm_clock) = init_mailbox(&dtb).unwrap_or_else(|e| { kprintln!("[mailbox] {:?}", e); (0, None) });
     // SAFETY: VBAR is installed, interrupts remain masked and the boot CPU owns setup.
     let lines = unsafe { irq::init_gic400(&dtb)? };
     kprintln!("[GIC-400] {} lines", lines);
@@ -395,7 +440,7 @@ fn start(dtb_pa: u64, kernel_pa: u64) -> Result<(), HalError> {
     boot_progress();
     let launch_source = match resident {
         Some(elf) => Launch::Initrd(elf),
-        None => Launch::Store(jit_image_load::spawn_preload(DEFAULT_JIT_KEY.as_bytes())),
+        None => stored_launch(),
     };
     if let Err(e) = peripherals::init(&dtb) {
         jit_image_load::abort_preload();
@@ -410,6 +455,14 @@ fn start(dtb_pa: u64, kernel_pa: u64) -> Result<(), HalError> {
         }
     }
     mmu::tlbi_all_el1is();
+    if let Some(clock) = arm_clock {
+        let arg = alloc::boxed::Box::into_raw(mm_heap::try_box(clock).map_err(|_| HalError::OutOfMemory)?);
+        if sched_arm64::spawn_kernel_thread(watch_arm_clock, arg.cast(), None).is_none() {
+            // SAFETY: no thread took ownership.
+            unsafe { drop(alloc::boxed::Box::from_raw(arg)); }
+            return Err(HalError::OutOfMemory);
+        }
+    }
     let context = mm_heap::try_box(launch_source).map_err(|_| HalError::OutOfMemory)?;
     let arg = alloc::boxed::Box::into_raw(context);
     if sched_arm64::spawn_kernel_thread(launch, arg.cast(), sched_arm64::off_boot_core()).is_none() {
@@ -422,23 +475,30 @@ fn start(dtb_pa: u64, kernel_pa: u64) -> Result<(), HalError> {
 
 enum Launch {
     Initrd(&'static [u8]),
-    Store(Option<jit_image_load::Preload>),
+    /// The resident's key, and its image on the way in.
+    Store(&'static [u8], Option<jit_image_load::Preload>),
+}
+
+fn stored_launch() -> Launch {
+    let key = jit_image_load::stored_resident();
+    Launch::Store(key, jit_image_load::spawn_preload(key))
 }
 
 extern "C" fn launch(arg: *mut u8) {
     // SAFETY: start transferred one boot descriptor to this thread.
     let source = unsafe { alloc::boxed::Box::from_raw(arg.cast::<Launch>()) };
+    LAUNCHED.store(timer::monotonic_ns(), Ordering::Relaxed);
+    RUNNING.store(true, Ordering::Release);
     let splash = jit_image_load::Splash::Boot;
     let result = match *source {
         Launch::Initrd(elf) => jit_image_load::start_jit_host_from_bytes(elf, [0; 32], "initrd", splash),
-        Launch::Store(Some(loader)) => loader.finish()
-            .and_then(|elf| jit_image_load::start_jit_host(&elf, DEFAULT_JIT_KEY, splash)),
-        Launch::Store(None) => pal_arm64::start_jit_host_from_store(DEFAULT_JIT_KEY.as_bytes(), splash),
+        Launch::Store(key, Some(loader)) => loader.finish()
+            .and_then(|elf| jit_image_load::start_jit_host(&elf, core::str::from_utf8(key).unwrap_or("the store"), splash)),
+        Launch::Store(key, None) => pal_arm64::start_jit_host_from_store(key, splash),
     };
     if let Err(e) = result { panic!("resident image: {}", e); }
     kprintln!("[rpi5] resident running, heap {} bytes, frames {}/{} free, waiting for first frame",
         mm_heap::heap_bytes(), mm_heap::free_frame_count(), mm_heap::total_frame_count());
-    RUNNING.store(true, Ordering::Release);
 }
 
 pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {

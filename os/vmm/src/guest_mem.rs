@@ -185,6 +185,10 @@ impl GuestMemory {
         Ok(())
     }
 
+    pub fn ram_bytes(&self) -> u64 {
+        self.slots.iter().map(|s| s.len).sum()
+    }
+
     /// Whether `[gpa, gpa + len)` is RAM, all in one slot.
     pub fn contains(&self, gpa: u64, len: u64) -> bool {
         self.slots.iter().any(|s| s.range(gpa, len).is_some())

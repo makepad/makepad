@@ -7,16 +7,16 @@
 //! standard library is an `MKPBDL01` bundle, the git packs have valid extent headers, the
 //! recovery image starts with an Android boot header (the full loader check is
 //! `dho900-img`'s `bootimg::verify`), the kernel carries the arm64 `Image` magic, and the warm
-//! JIT cache is a compressed v1 table or a raw LL/SC MKPJCP02 archive, and the web clients are
-//! an `MKPBDL01` bundle of whole client folders.
+//! JIT cache is an LL/SC `MKPPOOL3` archive or a CodeDB bundle, and the web clients are an
+//! `MKPBDL01` bundle of whole client folders.
 
-use crate::pkg::{names, Compression, VerifiedFile};
-use crate::jit_cache::{ArchiveError, V2Kind, V2Reader, V2_MAGIC};
+use crate::pkg::{names, VerifiedFile};
+use crate::jit_cache::{inspect_archive, ArchiveInfo, CodeDb, ARCHIVE_MAGIC};
 use makepad_os_core::{
-    jit_manifest::{overlay_hasher, pool_app_digest, pool_o3_coverage, pristine_pool_source_seal, PackIdentity, SourcePacks,
-        PoolApp, PoolSealInputs, PoolTarget, ReleaseQualification},
-    ota::{pool, Sha256},
-    pool_wire::{index::{AppEntry, FunctionEntry, Section}, recipe::AppSeal, Digest32, FileId16, NeverCancel, WireReader},
+    jit_manifest::{overlay_hasher, pool_app_digest, PackIdentity, SourcePacks, PoolApp, PoolSealInputs, PoolTarget,
+        ReleaseQualification, POOL_PROFILE},
+    ota::Sha256,
+    pool_wire::{Digest32, NeverCancel},
 };
 
 #[path = "../../src/sha1.rs"]
@@ -74,80 +74,61 @@ pub fn check_jit(bytes: &[u8]) -> Result<(), String> {
 
 pub const RIGOL_TARGET: PoolTarget = PoolTarget::Aarch64LinuxLlsc;
 
-/// A checked, immutable archive. Its optional MKPREL02 records live in the
-/// archive's meta entry, covered by the same signed digest as the code.
+/// A checked, immutable `MKPPOOL3` archive for the scope, with the launches observed of it.
 #[derive(Debug)]
 pub struct PoolArchive<B = Vec<u8>> {
     bytes: B,
-    seals: Vec<AppSeal>,
-    receipts: u64,
-    payload_blocks: u64,
+    info: ArchiveInfo,
+    receipts: usize,
+}
+
+/// Whole `MKPREL03` records, one after the other.
+pub fn qualifications(bytes: &[u8]) -> Result<Vec<ReleaseQualification>, String> {
+    let (records, rest) = bytes.as_chunks::<{ ReleaseQualification::LEN }>();
+    if records.is_empty() || !rest.is_empty() { return Err("expected whole MKPREL03 records".into()); }
+    records.iter().map(|r| ReleaseQualification::decode(r).map_err(|e| e.to_string())).collect()
 }
 
 impl<B: AsRef<[u8]>> PoolArchive<B> {
-    pub fn open(bytes: B, strict: bool) -> Result<Self, String> {
-        // The OTA verifier checks LL/SC, all cold references, and a strictly
-        // ordered subset of unique, seal- and closure-bound observations.
-        let mut buf = vec![0; 64 << 10];
-        let mut seals = Vec::new();
-        let mut complete = true;
-        let mut rows = FunctionRows::new();
-        let payload_blocks = pool::preflight_each(bytes.as_ref(), &mut buf, |index| {
-            for row in index.bytes(Section::Apps).chunks_exact(AppEntry::LEN) {
-                let app = AppEntry::decode(&mut WireReader::new(row))?;
-                let seal = index.recipe(&app)?.seal;
-                if strict {
-                    complete &= seal.key.profile_digest == sealed(b"MKPPRF02", b"release")
-                        && pool_o3_coverage(index, &seal, &NeverCancel)?.complete();
-                }
-                seals.push(seal);
-            }
-            for i in 0..index.count(Section::Functions) {
-                add_function(&mut rows, index.function(i)?)?;
-            }
-            Ok(())
-        }).map_err(|e| format!("MKPJCP02: {e}"))?;
-        let mut reader = V2Reader::open(bytes.as_ref()).map_err(|e| e.to_string())?;
-        let receipts = reader.entries().last().filter(|entry| entry.kind == V2Kind::Meta)
-            .map_or(0, |entry| entry.len / ReleaseQualification::LEN as u64);
-        // Given the subset check above, equality proves coverage of every app.
-        if strict && receipts != seals.len() as u64 {
-            return Err("strict release requires an MKPREL02 qualification for every app".into());
+    /// Checks every block of the archive, its apps' seals and CPU partition, and that each receipt
+    /// observed this archive. A `strict` release is O3 throughout and has a receipt for every app.
+    pub fn open(bytes: B, receipts: &[ReleaseQualification], strict: bool) -> Result<Self, String> {
+        let info = inspect_archive(bytes.as_ref(), RIGOL_TARGET, None, &mut vec![0; 64 << 10], &NeverCancel)
+            .map_err(|e| format!("MKPPOOL3: {e}"))?;
+        for (i, q) in receipts.iter().enumerate() {
+            q.covers(&info).map_err(|e| format!("MKPREL03: {e}"))?;
+            if receipts[..i].iter().any(|p| p.seal.key == q.seal.key) { return Err("MKPREL03: two receipts for one app".into()); }
         }
-        if !complete {
-            return Err("strict release requires complete O3 coverage of the release profile".into());
-        }
-        // The root and pages were checked in preflight. Stream past them
-        // without keeping another copy alongside the function rows.
-        reader.read_with(&mut buf, |_| Ok(())).map_err(|e| e.to_string())?;
-        reader.end_entry().map_err(|e| e.to_string())?;
-        check_functions(&mut reader, rows).map_err(|e| format!("MKPJCP02: {e}"))?;
         if strict {
-            while reader.current().is_some_and(|e| e.kind == V2Kind::Page) {
-                reader.read_with(&mut buf, |_| Ok(())).map_err(|e| e.to_string())?;
-                reader.end_entry().map_err(|e| e.to_string())?;
+            let release = sealed(b"MKPPRF02", POOL_PROFILE.as_bytes());
+            if info.apps.iter().any(|app| !app.complete_o3 || app.seal.key.profile_digest != release) {
+                return Err("strict release requires complete O3 coverage of the release profile".into());
             }
-            for _ in 0..receipts {
-                let mut record = [0; ReleaseQualification::LEN];
-                reader.read(&mut record).map_err(|e| e.to_string())?;
-                let q = ReleaseQualification::decode(&record).map_err(|e| e.to_string())?;
-                if q.verdict.required == 0 || q.verdict.first_present_us.is_none() {
-                    return Err("strict release requires observed startup roots and first present".into());
-                }
+            // Distinct receipts of this archive's apps: equality covers every app.
+            if receipts.len() != info.apps.len() {
+                return Err("strict release requires an MKPREL03 qualification for every app".into());
+            }
+            if receipts.iter().any(|q| q.verdict.required == 0 || q.verdict.first_present_us.is_none()) {
+                return Err("strict release requires observed startup roots and first present".into());
             }
         }
-        Ok(Self { bytes, seals, receipts, payload_blocks })
+        Ok(Self { bytes, info, receipts: receipts.len() })
     }
 
     pub fn bytes(&self) -> &[u8] { self.bytes.as_ref() }
     pub fn into_bytes(self) -> B { self.bytes }
-    pub fn payload_blocks(&self) -> u64 { self.payload_blocks }
+    /// What the receiver must find: the archive's root covers every byte of it.
+    pub fn root(&self) -> Digest32 { self.info.root() }
+    pub fn info(&self) -> &ArchiveInfo { &self.info }
+    /// The blocks its file takes in a store.
+    pub fn payload_blocks(&self) -> u64 { self.info.store_blocks().unwrap_or(u64::MAX) }
     pub fn summary(&self) -> String {
-        format!("MKPJCP02 LL/SC, {} apps, {} MKPREL02 receipts, {} bytes", self.seals.len(), self.receipts, self.bytes().len())
+        format!("MKPPOOL3 LL/SC, {} apps, {} MKPREL03 receipts, {} bytes, root {}", self.info.apps.len(), self.receipts,
+            self.bytes().len(), crate::hex(&self.root().0))
     }
 
     pub fn has_app(&self, app: PoolApp) -> bool {
-        self.seals.iter().any(|seal| seal.key.app_id_digest == pool_app_digest(app.id()))
+        self.info.app(&pool_app_digest(app.id())).is_some()
     }
 
     pub fn primary(&self, commercial: bool) -> Result<PoolApp, String> {
@@ -163,7 +144,7 @@ impl<B: AsRef<[u8]>> PoolArchive<B> {
     /// `jit` is the resident image as an ELF file or in its `MKPLZ401` container.
     pub fn check_inputs(&self, jit: &[u8], std: &[u8], base: &[u8], commercial: Option<&[u8]>) -> Result<(), String> {
         let primary = self.primary(commercial.is_some())?;
-        if !makepad_os_core::jit_manifest::fits_store_put(b"/sys/makepad-jit.elf", jit.len() as u64) {
+        if !makepad_os_core::jit_manifest::fits_store_put(makepad_os_core::self_update::RESIDENT_KEY, jit.len() as u64) {
             return Err("JIT image exceeds one Store put".into());
         }
         let elf = if lz4_boot::is_mkplz4(jit) { std::borrow::Cow::Owned(unpack_jit(jit)?) } else { std::borrow::Cow::Borrowed(jit) };
@@ -182,119 +163,13 @@ impl<B: AsRef<[u8]>> PoolArchive<B> {
         let std_digest = crate::hex(&hash.finalize());
         // Only the pack identities and overlay enter pristine_pool_source_seal.
         let inputs = PoolSealInputs {
-            app: primary.id(), target: RIGOL_TARGET, profile: "release", cpu_features: 0,
+            app: primary.id(), target: RIGOL_TARGET, profile: POOL_PROFILE, cpu_features: 0,
             packs: SourcePacks { base: pack_identity(base)?, commercial: commercial.map(pack_identity).transpose()?, apps: None },
             overlay_diff_sha256: overlay_hasher().finalize(), std_digest: &std_digest, binary,
             cfgs: &[], codegen_id: [0; 16], front_id: [0; 16], codegen_opts_hash: 0, host_abi: [0; 32],
         };
-        let source = pristine_pool_source_seal(&inputs).map_err(|e| e.to_string())?;
-        for seal in &self.seals {
-            if seal.source_seal != source.digest || seal.build_env_digest != sealed(b"MKPBIN02", &binary)
-                || seal.std_digest != sealed(b"MKPSTD02", std_digest.as_bytes()) {
-                return Err("pool has different JIT, std or source packs, or local edits".into());
-            }
-        }
-        Ok(())
+        self.info.apps.iter().try_for_each(|app| inputs.check_pristine_seal(&app.seal)).map_err(|e| e.to_string())
     }
-}
-
-// Packs and their frames arrive in order. Shared app pages can refer to
-// the same record, including one that continues across several frames.
-type FunctionRows = std::collections::BTreeMap<(FileId16, u64, u64), FunctionEntry>;
-
-fn add_function(rows: &mut FunctionRows, f: FunctionEntry) -> Result<(), ArchiveError> {
-    let loc = f.locator;
-    if let Some(prev) = rows.insert((loc.pack_id, loc.frame_id, loc.raw_offset), f) {
-        // Detached certificates have their own checked locators. Every
-        // field we compare to the physical function must agree here.
-        if (prev.locator.raw_len, prev.object_id, prev.fn_code_key, prev.cert_digest, prev.verdict)
-            != (loc.raw_len, f.object_id, f.fn_code_key, f.cert_digest, f.verdict) {
-            return Err(ArchiveError::Conflict("LL/SC function record"));
-        }
-    }
-    Ok(())
-}
-
-/// Transport admission checks seals and frame spans. Also bind every function
-/// row to the actual body before signing or installing. Decode each referenced
-/// frame once, including frames outside the startup set.
-fn check_functions(reader: &mut V2Reader<&[u8]>, rows: FunctionRows) -> Result<(), ArchiveError> {
-    use makepad_os_core::pool_wire::{frame::{PackDirectory, PackLayout}, record::RecordKind, to_usize, WireError};
-    let sha = |b: &[u8]| Digest32(crate::sha256(b));
-    let mut rows = rows.into_values().peekable();
-    let (mut stored, mut raw, mut split) = (Vec::new(), Vec::new(), Vec::new());
-    while let Some(entry) = reader.current().copied().filter(|e| e.kind == V2Kind::Pack) {
-        let mut head = [0; PackLayout::HEAD_LEN];
-        reader.read(&mut head)?;
-        let layout = PackLayout::parse(&head, entry.len)?;
-        let (start, end) = layout.tables_range();
-        let mut bytes = vec![0; to_usize(end - start, "pack tables")?];
-        reader.read(&mut bytes)?;
-        let directory = PackDirectory::open(&layout, bytes, &sha)?;
-        let tables = directory.tables();
-        // The record directory tiles the stream. Only one function can
-        // straddle each boundary.
-        let mut pending: Option<FunctionEntry> = None;
-        for frame in tables.frames() {
-            stored.resize(to_usize(frame.stored_len, "stored frame")?, 0);
-            reader.read(&mut stored)?;
-            let in_frame = |f: &FunctionEntry| f.locator.pack_id == entry.id && f.locator.frame_id == frame.frame_id;
-            if pending.is_none() && !rows.peek().is_some_and(in_frame) { continue; }
-            raw.resize(to_usize(frame.raw_len, "raw frame")?, 0);
-            tables.decode_frame(frame.frame_id, &stored, &sha, &mut raw)?;
-            if let Some(f) = pending {
-                let len = to_usize(f.locator.raw_len, "function length")?;
-                split.extend_from_slice(&raw[..raw.len().min(len - split.len())]);
-                if split.len() == len {
-                    check_function(&f, &split)?;
-                    pending = None;
-                }
-            }
-            while let Some(f) = rows.next_if(in_frame) {
-                let first = directory.record_spans(f.object_id, RecordKind::Fn, &f.locator)?
-                    .next().ok_or(ArchiveError::Conflict("missing function record"))?;
-                let span = &raw[first.raw_offset as usize..first.raw_end(frame.raw_len)? as usize];
-                if first.raw_len == f.locator.raw_len {
-                    check_function(&f, span)?;
-                } else {
-                    if pending.replace(f).is_some() { return Err(ArchiveError::Conflict("overlapping function records")); }
-                    let len = to_usize(f.locator.raw_len, "function length")?;
-                    split.clear();
-                    split.try_reserve_exact(len).map_err(|_| WireError::NoRoom { at: 0, need: len })?;
-                    split.extend_from_slice(span);
-                }
-            }
-        }
-        if pending.is_some() { return Err(ArchiveError::Conflict("incomplete function record")); }
-        reader.end_entry()?;
-    }
-    if rows.next().is_some() { return Err(ArchiveError::Conflict("missing function frame")); }
-    Ok(())
-}
-
-fn check_function(f: &FunctionEntry, span: &[u8]) -> Result<(), ArchiveError> {
-    use makepad_os_core::pool_wire::{record::{FnRecord, StampedFnRecord}, WireError};
-    let body = match StampedFnRecord::decode_verified_parts(span, f.object_id, |parts| {
-        let mut hash = Sha256::new();
-        for part in parts { hash.update(part); }
-        Digest32(hash.finalize())
-    }) {
-        Ok(rec) => rec.body,
-        Err(WireError::BadVersion { found: 1 }) => {
-            let body = FnRecord::decode_hot(span)?;
-            if body.digest(&|b: &[u8]| Digest32(crate::sha256(b)))? != f.object_id {
-                return Err(ArchiveError::Conflict("LL/SC function record"));
-            }
-            body
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if body.target_arch != RIGOL_TARGET.arch() || RIGOL_TARGET.check_cpu_features(body.abi_flags).is_err()
-        || body.object_id != f.object_id || body.fn_code_key != f.fn_code_key || body.cert_digest != f.cert_digest
-        || body.verdict != f.verdict {
-        return Err(ArchiveError::Conflict("LL/SC function record"));
-    }
-    Ok(())
 }
 
 fn sealed(domain: &[u8], value: &[u8]) -> Digest32 {
@@ -322,17 +197,22 @@ fn pack_identity(bytes: &[u8]) -> Result<PackIdentity, String> {
     Ok(id)
 }
 
-/// Validate a raw pool only after signature and entry hashes were verified.
-/// Compressed legacy entries retain their own content check at install time.
+/// The archive a package carries, once its signature and entry hashes were verified: None for one
+/// without a cache or with a CodeDB bundle, which is checked at install time.
 pub fn verified_pool(v: &VerifiedFile, strict: bool) -> Result<Option<PoolArchive>, String> {
-    if !v.manifest().entry(names::JIT_CACHE).is_some_and(|e| e.compression == Compression::None) {
-        return if strict { Err("strict release requires MKPJCP02".into()) } else { Ok(None) };
-    }
+    let Some(cache) = v.read_entry(names::JIT_CACHE)?.filter(|bytes| bytes.starts_with(&ARCHIVE_MAGIC)) else {
+        return if strict { Err("strict release requires an MKPPOOL3 archive".into()) } else { Ok(None) };
+    };
     let read = |name| v.read_entry(name)?.ok_or_else(|| format!("package has no {name}"));
-    let pool = PoolArchive::open(read(names::JIT_CACHE)?, strict)?;
+    let pool = PoolArchive::open(cache, &verified_receipts(v)?, strict)?;
     pool.check_inputs(&read(names::JIT_ELF)?, &read(names::STD_BUNDLE)?, &read(names::GIT_PACK)?,
         v.read_entry(names::COMMERCIAL_PACK)?.as_deref())?;
     Ok(Some(pool))
+}
+
+/// The observed launches a package carries.
+pub fn verified_receipts(v: &VerifiedFile) -> Result<Vec<ReleaseQualification>, String> {
+    v.read_entry(names::QUALIFICATION)?.map_or(Ok(Vec::new()), |bytes| qualifications(&bytes))
 }
 
 /// The store keys of a web client bundle and their values: `<app>/<file>` in it is
@@ -362,15 +242,11 @@ pub fn web_client_files(bytes: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
 /// What can be checked offline about one entry's content. Unknown names pass.
 pub fn check_entry(name: &str, bytes: &[u8]) -> Result<(), String> {
     let result = match name {
-        names::JIT_CACHE if bytes.starts_with(&V2_MAGIC) => PoolArchive::open(bytes, false).map(drop),
-        names::JIT_ELF | names::JIT_CACHE if !lz4_boot::is_mkplz4(bytes) => Err("not an MKPLZ401 container".into()),
+        names::JIT_CACHE if bytes.starts_with(&ARCHIVE_MAGIC) => PoolArchive::open(bytes, &[], false).map(drop),
+        names::JIT_CACHE => CodeDb::open(bytes.to_vec()).map(drop),
+        names::QUALIFICATION => qualifications(bytes).map(drop),
+        names::JIT_ELF if !lz4_boot::is_mkplz4(bytes) => Err("not an MKPLZ401 container".into()),
         names::JIT_ELF => check_jit(bytes),
-        names::JIT_CACHE => crate::jit_cache::JitCache::unpack(bytes).and_then(|cache| {
-            match cache.iter().find(|(key, _)| !crate::jit_cache::is_warm_key(key)) {
-                Some((key, _)) => Err(format!("{key} is not a JIT cache key")),
-                None => Ok(()),
-            }
-        }),
         names::STD_BUNDLE => Bundle::parse(bytes).map(|_| ()).map_err(|e| format!("not an MKPBDL01 bundle ({e:?})")),
         names::WEB_CLIENTS => web_client_files(bytes).map(drop),
         names::GIT_PACK | names::COMMERCIAL_PACK => GitPackExtentHeader::decode(bytes, bytes.len() as u64)
@@ -432,24 +308,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_page_functions_require_one_body_per_location() {
-        use makepad_os_core::pool_wire::{FrameLocator, LoweringMode, TierRank, TierVerdict};
-        let d = Digest32([2; 32]);
-        let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true,
-            provisional: false, counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
-        let locator = FrameLocator { pack_id: FileId16([3; 16]), frame_id: 7, raw_offset: 0, raw_len: 320 };
-        let f = FunctionEntry { fn_code_key: d, cert_digest: d, object_id: d, verdict, locator,
-            cert_locator: None, dep_summary_digest: d };
-        let next = FunctionEntry { locator: FrameLocator { raw_offset: locator.raw_len, ..locator },
-            object_id: Digest32([4; 32]), ..f };
-        let mut rows = FunctionRows::new();
-        for row in [next, f, f, next] { add_function(&mut rows, row).unwrap(); }
-        assert_eq!(rows.values().copied().collect::<Vec<_>>(), [f, next]);
-        let conflict = FunctionEntry { cert_digest: Digest32([5; 32]), ..f };
-        assert!(matches!(add_function(&mut rows, conflict), Err(ArchiveError::Conflict("LL/SC function record"))));
-    }
-
-    #[test]
     fn entries_are_checked_by_content() {
         let elf = test_elf(&[7; 40_000]);
         check_jit(&elf).unwrap();
@@ -473,17 +331,20 @@ mod tests {
         assert!(check_entry(names::RECOVERY, &[0; 4096]).unwrap_err().contains("Android"));
         assert!(check_entry(names::KERNEL, &[0; 4096]).unwrap_err().contains("arm64"));
         check_entry(names::HOTLOAD_DOC, b"# any text").unwrap();
-        let mut cache = crate::jit_cache::TableWriter::default();
-        cache.push(&format!("/cache/codedb/{0}/{0}.meta", "ab".repeat(32)), &[3; 100]).unwrap();
-        let cache = cache.finish().unwrap();
-        check_entry(names::JIT_CACHE, &test_mkplz4(&cache)).unwrap();
-        for retired in ["/cache/jit_code_snap.bin", "/cache/jit_boot_manifest.bin", "/cache/jit_baseline.seed", "/cache/relax/app.rcs"] {
-            let mut table = crate::jit_cache::TableWriter::default();
-            table.push(retired, &[3; 100]).unwrap();
-            let err = check_entry(names::JIT_CACHE, &test_mkplz4(&table.finish().unwrap())).unwrap_err();
-            assert!(err.contains(retired) && err.contains("not a JIT cache key"), "{err}");
+        let seal = "ab".repeat(32);
+        let bundle = |files: &[(&str, &[u8])]| {
+            let files: Vec<_> = files.iter().map(|&(path, data)| (path.as_bytes(), data)).collect();
+            let mut out = vec![0; makepad_os_core::store::bundle_len(files.iter().map(|(p, d)| (p.len(), d.len())))];
+            makepad_os_core::store::bundle_encode(&files, &mut out).unwrap();
+            out
+        };
+        let (meta, root) = (format!("{seal}/{seal}.meta"), format!("{seal}/root"));
+        check_entry(names::JIT_CACHE, &bundle(&[(&meta, &[3; 100]), (&root, &[4; 20])])).unwrap();
+        assert!(check_entry(names::JIT_CACHE, &bundle(&[(&meta, &[3; 100])])).unwrap_err().contains("has no root"));
+        assert!(check_entry(names::JIT_CACHE, &bundle(&[("jit_code_snap.bin", &[3; 100])])).unwrap_err().contains("not a CodeDB file"));
+        for retired in [&b"MKPJCP01"[..], b"MKPJCP02", b"not a cache"] {
+            assert!(check_entry(names::JIT_CACHE, &[retired, &[0; 400]].concat()).unwrap_err().contains("jit-cache.pack: not a CodeDB bundle"));
         }
-        assert!(check_entry(names::JIT_CACHE, &cache).unwrap_err().contains("MKPLZ401"), "stored compressed");
-        assert!(check_entry(names::JIT_CACHE, &test_mkplz4(b"not a table")).unwrap_err().contains("jit-cache.pack: not a JIT cache table"));
+        assert!(check_entry(names::QUALIFICATION, b"MKPREL02").unwrap_err().contains("whole MKPREL03 records"));
     }
 }

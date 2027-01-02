@@ -1,8 +1,10 @@
-//! BCM2712 eMMC2, 3.3 V SD default speed. See docs/hw-specs/rpi5-bcm2712-soc.md §4.4.
+//! BCM2712 eMMC2, 3.3 V SD at high speed (50 MHz) or default speed (25 MHz).
+//! See docs/hw-specs/rpi5-bcm2712-soc.md §4.4.
 //! The firmware's adjacent CFG/PHY settings are preserved. The only public write
 //! interface is a Store-relative block device obtained by read-only discovery.
 #![cfg(any(test, target_os = "none"))]
 
+use core::cell::Cell;
 use makepad_os_core::{
     drv::{Clock, Mmio},
     gpt::{self, LbaRead},
@@ -14,7 +16,7 @@ use makepad_os_core::{
 #[path = "sdhci/hardware.rs"]
 mod hardware;
 #[cfg(target_os = "none")]
-pub use hardware::{probe, SdStore};
+pub use hardware::{attach_irq, handle_irq, probe, SdStore};
 #[cfg(test)]
 #[path = "sdhci/tests.rs"]
 mod tests;
@@ -48,6 +50,43 @@ const READ_READY: u32 = 1 << 5;
 const ERROR: u32 = 0xffff_8000;
 const CMD_TIMEOUT: u32 = 1 << 16;
 const COMMAND_NS: u64 = 100_000_000;
+/// The longest sleep between two looks at the status register, should an interrupt get lost.
+const SLEEP_NS: u64 = 10_000_000;
+/// Completions in a row without their interrupt before the waits go back to polling.
+const MAX_MISSED: u8 = 3;
+
+// HOST_CONTROL_1
+const BUS_4BIT: u8 = 1 << 1;
+const HIGH_SPEED: u8 = 1 << 2;
+const ADMA2_64BIT: u8 = 3 << 3;
+/// CAPABILITIES_0, SD Host Controller Simplified Specification §2.2.25.
+const CAN_HIGH_SPEED: u32 = 1 << 21;
+
+// CMD6 arguments, SD Physical Layer Simplified Specification §4.3.10: bit 31 switches rather
+// than asks, and each of the six function groups has a nibble, 0xf leaving it as it is.
+const ASK_HIGH_SPEED: u32 = 0x00ff_fff1;
+const SET_HIGH_SPEED: u32 = 0x80ff_fff1;
+const ASK_CURRENT: u32 = 0x00ff_ffff;
+
+/// The 512-bit answer to CMD6, most significant byte first.
+struct SwitchStatus([u8; 64]);
+
+impl SwitchStatus {
+    /// Bit 401: function group 1 has high speed.
+    fn offers_high_speed(&self) -> bool { self.0[13] & 2 != 0 }
+    /// Bits 379:376: the group 1 function selected, or that would be.
+    fn is_high_speed(&self) -> bool { self.0[16] & 15 == 1 }
+    /// Bit 273: high speed is busy. Structure version 0 (bits 375:368) does not report it.
+    fn is_busy(&self) -> bool { self.0[17] != 0 && self.0[29] & 2 != 0 }
+}
+
+/// The interrupt handler's part: takes the level-triggered line down. The events stay in
+/// STATUS for the waiting thread, which alone clears them.
+fn silence(io: &impl Mmio) {
+    io.w32(SIGNAL_ENABLE, 0);
+    // The write must reach the controller before the end of interrupt.
+    io.r32(SIGNAL_ENABLE);
+}
 const DATA_NS: u64 = 1_500_000_000;
 const SECTOR: usize = 512;
 const PER_BLOCK: u64 = (STORE_BLOCK_SIZE / SECTOR) as u64;
@@ -87,6 +126,20 @@ pub(crate) trait Platform: Clock {
     fn publish(&mut self, table: &[u8], data: &Data<'_>);
     fn receive(&mut self, dst: &mut [u8]);
     fn quarantine(&mut self);
+    /// Interrupts taken so far. None where a wait has to poll: no line attached yet, no thread
+    /// to put to sleep, or interrupts masked (early boot, a panic).
+    fn interrupts(&self) -> Option<u32>;
+    /// Sleeps while the interrupt count is `seen`, at most `ns`.
+    fn sleep(&self, seen: u32, ns: u64) -> Wake;
+    /// Completions arrive without interrupts: `interrupts` is None from now on.
+    fn detach_irq(&self);
+}
+
+pub(crate) enum Wake {
+    Interrupt,
+    Timeout,
+    /// Somebody else wants the thread's attention: finish this wait without sleeping.
+    Cancelled,
 }
 
 struct Adma {
@@ -142,6 +195,13 @@ pub(crate) struct Card<M, P> {
     block_addressed: bool,
     adma: Option<Adma>,
     failed: bool,
+    /// The transfer that failed was a write: what the card holds is unknown.
+    write_failed: bool,
+    base_hz: u32,
+    /// The CSD has command class 10, the one with CMD6.
+    can_switch: bool,
+    high_speed: bool,
+    missed: Cell<u8>,
 }
 
 impl<M, P> Card<M, P> {
@@ -172,16 +232,45 @@ impl<M: Mmio, P: Platform> Card<M, P> {
         Ok(())
     }
 
+    /// Waits for an event and clears it. Command completions take microseconds and are polled.
     fn status(&self, bit: u32) -> Result<(), HalError> {
         let ns = if bit == CMD_COMPLETE { COMMAND_NS } else { DATA_NS };
-        self.wait(ns, || {
+        let mut may_sleep = bit != CMD_COMPLETE;
+        let mut armed = false;
+        let start = self.platform.now_ns();
+        let result = loop {
+            // Counted before the look at STATUS, so an interrupt in between ends the sleep.
+            let seen = if may_sleep { self.platform.interrupts() } else { None };
             let status = self.io.r32(STATUS);
-            if status & ERROR != 0 { return Err(HalError::Io); }
-            Ok(status & bit != 0)
-        })?;
+            if status & ERROR != 0 { break Err(HalError::Io); }
+            if status & bit != 0 { break Ok(()); }
+            let elapsed = self.platform.now_ns().wrapping_sub(start);
+            if elapsed >= ns { break Err(HalError::Io); }
+            let Some(seen) = seen else {
+                core::hint::spin_loop();
+                continue;
+            };
+            // An event that is already in STATUS raises the line at once.
+            self.io.w32(SIGNAL_ENABLE, bit | ERROR);
+            armed = true;
+            match self.platform.sleep(seen, (ns - elapsed).min(SLEEP_NS)) {
+                Wake::Interrupt => self.missed.set(0),
+                Wake::Timeout => self.note_timeout(bit),
+                Wake::Cancelled => may_sleep = false,
+            }
+        };
+        if armed { self.io.w32(SIGNAL_ENABLE, 0); }
+        result?;
         // Do not discard another event that arrived with this one.
         self.io.w32(STATUS, bit);
         Ok(())
+    }
+
+    /// The handler clears SIGNAL_ENABLE. An event with its signal still enabled never got there.
+    fn note_timeout(&self, bit: u32) {
+        if self.io.r32(STATUS) & (bit | ERROR) == 0 || self.io.r32(SIGNAL_ENABLE) == 0 { return; }
+        self.missed.set(self.missed.get() + 1);
+        if self.missed.get() == MAX_MISSED { self.platform.detach_irq(); }
     }
 
     fn command(&self, index: u16, arg: u32, mode: u16) -> Result<u32, HalError> {
@@ -235,48 +324,122 @@ impl<M: Mmio, P: Platform> Card<M, P> {
             csd |= u128::from(self.io.r32(RESPONSE + 4 * i)) << (32 * i);
         }
         // SDHCI drops the CRC and end bit, shifting the R2 response right by eight.
-        self.sectors = capacity(csd << 8, self.block_addressed)?;
+        csd <<= 8;
+        self.sectors = capacity(csd, self.block_addressed)?;
+        self.can_switch = csd & (1 << 94) != 0;
         self.command(7, rca, 0)?;
         if !self.block_addressed { self.command(16, SECTOR as u32, 0)?; }
         self.command(55, rca, 0)?;
         self.command(6, 2, 0)?;
-        self.io.w8(CONTROL, 1 << 1);
+        self.io.w8(CONTROL, BUS_4BIT);
         Ok(())
     }
 
     fn init(io: M, platform: P, emmc2_hz: u32) -> Result<Self, HalError> {
-        let mut card = Self { io, platform, sectors: 0, block_addressed: false, adma: None, failed: false };
-        card.reset(1)?;
-        let version = card.io.r16(VERSION) & 255;
-        let caps = card.io.r32(CAPABILITIES);
+        let mut card = Self {
+            io, platform, sectors: 0, block_addressed: false, adma: None, failed: false, write_failed: false,
+            base_hz: emmc2_hz, can_switch: false, high_speed: false, missed: Cell::new(0),
+        };
+        card.start_default_speed()?;
+        let host_can = card.io.r32(CAPABILITIES) & CAN_HIGH_SPEED != 0;
+        if host_can && card.can_switch && card.raise_speed().is_err() {
+            // The two sides may disagree about the timing. CMD0 takes the card back.
+            card.start_default_speed()?;
+        }
+        card.select_dma();
+        Ok(card)
+    }
+
+    /// From a controller in any state to a selected card on a 4-bit bus at 25 MHz.
+    fn start_default_speed(&mut self) -> Result<(), HalError> {
+        self.high_speed = false;
+        self.reset(1)?;
+        let version = self.io.r16(VERSION) & 255;
+        let caps = self.io.r32(CAPABILITIES);
         if version < 2 || version == 255 || caps & (1 << 24) == 0 { return Err(HalError::Unsupported); }
-        if card.io.r32(STATE) & (1 << 16) == 0 { return Err(HalError::NotFound); }
-        let base = emmc2_hz.max(((caps >> 8) & 255) * 1_000_000);
-        card.io.w8(POWER, 15);
-        card.platform.wait(1_000_000);
-        card.clock(base, 400_000)?;
-        card.io.w32(SIGNAL_ENABLE, 0);
-        card.io.w32(STATUS_ENABLE, u32::MAX);
-        card.io.w8(TIMEOUT, 14);
-        card.platform.wait(1_000_000);
-        card.identify()?;
-        card.clock(base, 25_000_000)?;
+        if self.io.r32(STATE) & (1 << 16) == 0 { return Err(HalError::NotFound); }
+        self.base_hz = self.base_hz.max(((caps >> 8) & 255) * 1_000_000);
+        self.io.w8(POWER, 15);
+        self.platform.wait(1_000_000);
+        self.clock(self.base_hz, 400_000)?;
+        self.io.w32(SIGNAL_ENABLE, 0);
+        self.io.w32(STATUS_ENABLE, u32::MAX);
+        self.io.w8(TIMEOUT, 14);
+        self.platform.wait(1_000_000);
+        self.identify()?;
+        self.clock(self.base_hz, 25_000_000)
+    }
+
+    /// Identifies the card again and goes on at 25 MHz after a transfer failed.
+    fn fall_back(&mut self) -> Result<(), HalError> {
+        self.start_default_speed()?;
+        self.select_dma();
+        self.failed = false;
+        Ok(())
+    }
+
+    fn switch(&self, arg: u32) -> Result<SwitchStatus, HalError> {
+        let mut status = [0; 64];
+        self.begin_data(status.len(), 1)?;
+        self.command(6, arg, 1 << 4)?;
+        self.read_fifo(&mut status, 64)?;
+        self.status(TRANSFER_COMPLETE)?;
+        Ok(SwitchStatus(status))
+    }
+
+    /// Goes to 50 MHz if the card offers it. After an error the card's timing is unknown.
+    fn raise_speed(&mut self) -> Result<(), HalError> {
+        let offer = self.switch(ASK_HIGH_SPEED)?;
+        if !offer.offers_high_speed() || !offer.is_high_speed() || offer.is_busy() { return Ok(()); }
+        if !self.switch(SET_HIGH_SPEED)?.is_high_speed() { return Ok(()); }
+        // The card changes its timing within eight clocks of the status block.
+        self.platform.wait(1_000);
+        self.io.w16(CLOCK, 0);
+        self.io.w8(CONTROL, self.io.r8(CONTROL) | HIGH_SPEED);
+        self.clock(self.base_hz, 50_000_000)?;
+        // A CRC-protected block over all four lines proves the new timing.
+        if !self.switch(ASK_CURRENT)?.is_high_speed() { return Err(HalError::Io); }
+        self.high_speed = true;
+        Ok(())
+    }
+
+    fn select_dma(&mut self) {
         let dma_caps = (1 << 19) | (1 << 28);
-        if caps & dma_caps == dma_caps {
-            if let Some(table_pa) = card.platform.reserve() {
-                let v4 = (1 << 12) | (1 << 13);
-                if version >= 3 {
-                    card.io.w16(CONTROL2, card.io.r16(CONTROL2) | v4);
-                }
-                let mode = card.io.r16(CONTROL2) & v4;
-                // Controllers retaining v3 mode use packed 12-byte descriptors.
-                if mode == 0 || mode == v4 {
-                    card.io.w8(CONTROL, card.io.r8(CONTROL) | (3 << 3));
-                    card.adma = Some(Adma { table_pa, stride: if mode == v4 { 16 } else { 12 } });
-                }
+        if self.io.r32(CAPABILITIES) & dma_caps != dma_caps { return; }
+        let reserved = self.adma.take().map(|dma| dma.table_pa);
+        let Some(table_pa) = reserved.or_else(|| self.platform.reserve()) else { return };
+        let v4 = (1 << 12) | (1 << 13);
+        if self.io.r16(VERSION) & 255 >= 3 {
+            self.io.w16(CONTROL2, self.io.r16(CONTROL2) | v4);
+        }
+        let mode = self.io.r16(CONTROL2) & v4;
+        // Controllers retaining v3 mode use packed 12-byte descriptors.
+        if mode == 0 || mode == v4 {
+            self.io.w8(CONTROL, self.io.r8(CONTROL) | ADMA2_64BIT);
+            self.adma = Some(Adma { table_pa, stride: if mode == v4 { 16 } else { 12 } });
+        }
+    }
+
+    /// Waits for idle lines and programs the block registers of the next data command.
+    fn begin_data(&self, block: usize, count: usize) -> Result<(), HalError> {
+        self.wait(DATA_NS, || {
+            let state = self.io.r32(STATE);
+            if state & (1 << 16) == 0 { return Err(HalError::NotFound); }
+            Ok(state & 3 == 0)
+        })?;
+        self.io.w16(BLOCK_SIZE, block as u16);
+        self.io.w16(BLOCK_COUNT, count as u16);
+        Ok(())
+    }
+
+    fn read_fifo(&self, dst: &mut [u8], block: usize) -> Result<(), HalError> {
+        for block in dst.chunks_exact_mut(block) {
+            self.status(READ_READY)?;
+            for word in block.chunks_exact_mut(4) {
+                word.copy_from_slice(&self.io.r32(FIFO).to_le_bytes());
             }
         }
-        Ok(card)
+        Ok(())
     }
 
     fn transfer_chunk(&mut self, arg: u32, data: Data<'_>) -> Result<(), HalError> {
@@ -288,13 +451,7 @@ impl<M: Mmio, P: Platform> Card<M, P> {
             (false, false) => 24,
             (false, true) => 25,
         };
-        self.wait(DATA_NS, || {
-            let state = self.io.r32(STATE);
-            if state & (1 << 16) == 0 { return Err(HalError::NotFound); }
-            Ok(state & 3 == 0)
-        })?;
-        self.io.w16(BLOCK_SIZE, SECTOR as u16);
-        self.io.w16(BLOCK_COUNT, count as u16);
+        self.begin_data(SECTOR, count)?;
         let mut mode = 1 << 1;
         if read { mode |= 1 << 4; }
         if count > 1 { mode |= (1 << 5) | (1 << 2); } // Auto-CMD12
@@ -309,14 +466,7 @@ impl<M: Mmio, P: Platform> Card<M, P> {
             if let Data::Read(dst) = data { self.platform.receive(dst); }
         } else {
             match data {
-                Data::Read(dst) => {
-                    for sector in dst.chunks_exact_mut(SECTOR) {
-                        self.status(READ_READY)?;
-                        for word in sector.chunks_exact_mut(4) {
-                            word.copy_from_slice(&self.io.r32(FIFO).to_le_bytes());
-                        }
-                    }
-                }
+                Data::Read(dst) => self.read_fifo(dst, SECTOR)?,
                 Data::Write(src) => {
                     for sector in src.chunks_exact(SECTOR) {
                         self.status(WRITE_READY)?;
@@ -343,9 +493,10 @@ impl<M: Mmio, P: Platform> Card<M, P> {
             let arg = u32::try_from(addr).map_err(|_| HalError::InvalidArg)?;
             if let Err(e) = self.transfer_chunk(arg, data.chunk(at..at + len)) {
                 // A failed command may still own the descriptor table or have
-                // partially written the card. Do not retry or continue this mount.
+                // partially written the card. Only `Partition::recover` goes on from here.
                 self.failed = true;
-                if self.reset(1).is_err() && self.adma.is_some() { self.platform.quarantine(); }
+                self.write_failed |= matches!(data, Data::Write(_));
+                if self.reset(1).is_err() && self.adma.take().is_some() { self.platform.quarantine(); }
                 return Err(e);
             }
             lba += (len / SECTOR) as u64;
@@ -447,9 +598,38 @@ pub struct Partition<M, P> {
     window: Window,
 }
 
+/// Finds the Store. The partition tables and superblocks are the first real traffic at 50 MHz:
+/// a card or socket that cannot keep it up gets a second chance at 25 MHz.
+fn open<M: Mmio, P: Platform>(io: M, platform: P, emmc2_hz: u32) -> Result<Partition<M, P>, HalError> {
+    let mut host = Card::init(io, platform, emmc2_hz)?;
+    let sectors = host.sectors;
+    let mut window = discover(&mut host, sectors);
+    if host.failed && host.high_speed {
+        host.fall_back()?;
+        let sectors = host.sectors;
+        window = discover(&mut host, sectors);
+    }
+    Ok(Partition { host, window: window? })
+}
+
 impl<M, P> Partition<M, P> {
     pub fn first_lba(&self) -> u64 { self.window.first_lba() }
     pub fn is_writable(&self) -> bool { !self.host.failed }
+    pub fn clock_mhz(&self) -> u32 { if self.host.high_speed { 50 } else { 25 } }
+
+    /// Takes the card up again, at 25 MHz, after a failed read. A failed write is final, and so
+    /// is another card in the socket.
+    pub(crate) fn recover(&mut self) -> Result<(), HalError> where M: Mmio, P: Platform {
+        if !self.host.failed { return Ok(()); }
+        if self.host.write_failed { return Err(HalError::Io); }
+        let sectors = self.host.sectors;
+        self.host.fall_back()?;
+        if self.host.sectors != sectors {
+            self.host.failed = true;
+            return Err(HalError::Io);
+        }
+        Ok(())
+    }
 }
 
 impl<M: Mmio, P: Platform> BlockDevice for Partition<M, P> {

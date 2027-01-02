@@ -21,7 +21,8 @@
 #     mouse come up, and the scripted input arrives at the far end of the input ring: keys,
 #     six keys at once with a roll-over report, the mouse, keys held while the hub is pulled
 #     (released, no slot or DMA buffer leaked), the hub plugged in again, and in epoch 1 keys
-#     held while the controller fails (released, every DMA buffer back);
+#     held while the controller fails (released, controller resets and restarts itself, all
+#     devices restored with zero leaked DMA buffers);
 #   - NIC: the link comes up 1.5 s after the driver started and is reported by the chip's link
 #     interrupt (frames that come earlier are lost, as on a cable); the gateway answers ARP
 #     and ping in both epochs; UDP Pings sent by the host for the whole run are answered in
@@ -166,9 +167,9 @@ need "$LOG" '^\[makepad-kvm\] mock-nvme: .* writes=[1-9][0-9]* flushes=[1-9][0-9
 # xHCI.
 need "$LOG" '^MAKEPADOS_XHCI_MOCK_GATE_PASS: epoch=0 hub_children=2 kbd=ok rollover=ok mouse=ok unplug_releases=ok replug=ok dma_leak=0 stop_releases=not_run$' "pass 1: the USB input script did not pass in epoch 0"
 need "$LOG" '^MAKEPADOS_XHCI_MOCK_GATE_PASS: epoch=1 hub_children=2 kbd=ok rollover=ok mouse=ok unplug_releases=ok replug=ok dma_leak=0 stop_releases=ok$' "pass 1: the USB input script did not pass in epoch 1"
-count "$LOG" '^\[xhci\] controller 0 is out of use, 0 of its DMA buffers kept$' 1 "pass 1: the failed controller did not give every DMA buffer back"
+count "$LOG" '^\[xhci\] mock selftest: host error recovered with keys released, 4 slots and [0-9]+ DMA buffers restored$' 1 "pass 1: the failed controller did not recover with keys released and DMA buffers restored"
 count "$LOG" '^\[PASS\] dev_xhci_selftest_ok$' 2 "pass 1: [PASS] dev_xhci_selftest_ok not in both epochs"
-need "$LOG" '^\[makepad-kvm\] mock-xhci: resets=4 handoffs=1 addressed=16 slots_disabled=8 slots_in_use=0 reports=25 .* host_errors=1 script_left=0 dma_writes_while_off=0 driver_faults=0 ' "pass 1: the mock controller's counts are not those of two kernels playing the script"
+need "$LOG" '^\[makepad-kvm\] mock-xhci: resets=5 handoffs=1 addressed=20 slots_disabled=8 slots_in_use=4 reports=25 .* host_errors=1 script_left=0 dma_writes_while_off=0 driver_faults=0 ' "pass 1: the mock controller's counts are not those of two kernels playing the script with host-error recovery"
 # The NIC.
 need "$LOG" '^\[r8125\] link down$' "pass 1: the NIC's link was up before its PHY had negotiated"
 count "$LOG" '^\[r8125\] self-test: the gateway answered ARP and ping$' 2 "pass 1: the gateway did not answer ARP and ping in both epochs"

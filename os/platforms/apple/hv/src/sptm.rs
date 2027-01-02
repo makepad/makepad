@@ -632,9 +632,9 @@ pub fn prepare_xnu_boot(
     let virt_base = hdr.kernel_vmin.wrapping_sub(extradata_span);
 
     // 1. Place pruned guest ADT in a fixed 512 KiB 16 KiB-aligned EXTRADATA slot at `managed_start`,
-    //    and place `TrustCache` IMMEDIATELY at `extradata_pa + ADT_SLOT_LEN` so XNU's
-    //    `arm_init_sptm.c` invariant `phystokv(TrustCache) == bootargs->devtree + bootargs->devtree_size`
-    //    holds to the exact byte!
+    //    and place `TrustCache` immediately at `extradata_pa + ADT_SLOT_LEN`: its VA must equal
+    //    `boot_args.devtree + boot_args.devtree_size` to the byte, inside the EXTRADATA window
+    //    (`docs/hw-specs/apple-m4-el2-gxf-sptm.md` section 9.8.4).
     const ADT_SLOT_LEN: u64 = 0x8_0000; // 512 KiB (plenty for ~410 KiB pruned ADT + trailing zero pad)
     let extradata_pa = managed_start;
     let tc_pa = extradata_pa + ADT_SLOT_LEN;

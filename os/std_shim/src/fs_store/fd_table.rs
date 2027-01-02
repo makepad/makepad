@@ -26,6 +26,8 @@ pub(super) enum Node {
     Socket(SocketHandle),
     /// One end of a `socketpair` (`local_pair`).
     LocalStream(LocalEnd),
+    EventFd(Arc<eventfd::EventFd>),
+    Epoll(Arc<epoll::Epoll>),
 }
 
 pub(super) struct MountedOpenFile {
@@ -53,9 +55,18 @@ impl Drop for MountedOpenFile {
     }
 }
 
-/// A socket's id in the network domain. The socket is closed when the last descriptor that
+/// Names a socket of the network domain for good. A provider gives an id out again, and so does
+/// the one that takes its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketId {
+    pub(crate) id: u32,
+    /// Whose it is: `net_sock::provider` when it was opened.
+    pub(crate) provider: u64,
+}
+
+/// A descriptor's socket. The socket is closed when the last descriptor that
 /// names it goes: `dup` and `close` move descriptors, the last `Arc<OpenFile>` drops this.
-pub(super) struct SocketHandle(pub(super) u32);
+pub(super) struct SocketHandle(pub(super) SocketId);
 
 impl Drop for SocketHandle {
     fn drop(&mut self) {
@@ -65,6 +76,8 @@ impl Drop for SocketHandle {
 
 pub(crate) struct OpenFile {
     pub(super) node: Node,
+    /// Names this open file to an epoll, never another one after it.
+    pub(super) file_id: u64,
     /// Mappings and in-flight calls can retain the Arc beyond the last close.
     pub(super) descriptors: AtomicU32,
     /// The status flags (`O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`): `fcntl(F_SETFL)` and
@@ -102,12 +115,11 @@ impl OpenFile {
         }
     }
 
-    /// The socket's id and whether its descriptor does not block.
-    pub(super) fn socket(&self) -> Option<(u32, bool)> {
-        match &self.node {
-            Node::Socket(handle) => Some((handle.0, self.flags() & O_NONBLOCK != 0)),
-            _ => None,
-        }
+    /// The socket and whether its descriptor does not block; `EBADF` when its network went.
+    pub(super) fn socket(&self) -> Option<Result<(SocketId, bool), i32>> {
+        let Node::Socket(SocketHandle(socket)) = &self.node else { return None };
+        if socket.provider != crate::net_sock::provider() { return Some(Err(EBADF)); }
+        Some(Ok((*socket, self.flags() & O_NONBLOCK != 0)))
     }
 }
 
@@ -128,31 +140,34 @@ pub(super) struct Fs {
 pub(super) static FS: Lock<Fs> = Lock::new(Fs { fds: Vec::new(), ram: BTreeMap::new(), dir_mtimes: BTreeMap::new(), cwd: Vec::new() });
 
 pub(super) fn open_file(node: Node, flags: c_int, path: &[u8]) -> Arc<OpenFile> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     Arc::new(OpenFile {
+        file_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         node, descriptors: AtomicU32::new(1), flags: AtomicI32::new(flags), pos: Lock::new(0), path: path.to_vec(),
     })
 }
 
 /// Gives the network domain's socket `sock_id` a descriptor. On failure (`-1`, `errno` set)
 /// the socket is closed again.
-pub(crate) fn install_socket(sock_id: u32, nonblock: bool) -> c_int {
-    let file = open_file(Node::Socket(SocketHandle(sock_id)), O_RDWR | if nonblock { O_NONBLOCK } else { 0 }, b"socket:");
+pub(crate) fn install_socket(id: u32, nonblock: bool) -> c_int {
+    let handle = SocketHandle(SocketId { id, provider: crate::net_sock::provider() });
+    let file = open_file(Node::Socket(handle), O_RDWR | if nonblock { O_NONBLOCK } else { 0 }, b"socket:");
     let fd = FS.lock().install(file.clone(), 0);
     drop(file); // on failure the last reference: the socket goes with it
     fd
 }
 
 /// The socket behind `fd` and whether the descriptor does not block. `Err`: the errno for a
-/// descriptor that is not open (`EBADF`) or is not a socket (`ENOTSOCK`).
-pub(crate) fn socket_id(fd: c_int) -> Result<(u32, bool), i32> {
-    file(fd).ok_or(EBADF)?.socket().ok_or(crate::ENOTSOCK)
+/// descriptor that is not open or whose network went (`EBADF`), or that is not a socket (`ENOTSOCK`).
+pub(crate) fn socket_id(fd: c_int) -> Result<(SocketId, bool), i32> {
+    file(fd).ok_or(EBADF)?.socket().ok_or(crate::ENOTSOCK)?
 }
 
 impl Fs {
     pub(super) fn namespace_changed(&mut self, path: &[u8]) {
-        if is_home(path) { return; } // touch_parent persists the timestamp outside this lock.
+        if is_home(path) { return; } // `touch_parent` stamps the folder outside this lock.
         self.dir_mtimes.insert(parent(path).to_vec(), next_ram_mtime());
-        if source_path(path) { source_changed(); }
+        content_changed(path);
     }
 
     pub(super) fn ram_file(&mut self, path: &[u8], file: Arc<RamFile>) -> Result<Arc<RamFile>, i32> {

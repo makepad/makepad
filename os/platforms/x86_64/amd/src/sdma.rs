@@ -7,7 +7,7 @@ use makepad_os_core::drv::{Clock, Mmio};
 use crate::mmu::AmdVmSpace;
 use crate::pci::AmdGpuFamily;
 use crate::regs::{sdma0, RegBases};
-use crate::{poll, AmdError, GpuAlloc, GpuBuf};
+use crate::{wait_done, AmdError, GpuAlloc, GpuBuf};
 
 /// SDMA packet opcodes (low byte of header dword).
 pub mod op {
@@ -157,6 +157,14 @@ impl SdmaRing {
             | ((rb_size_log2 & 0x3F) << sdma0::RB_SIZE_SHIFT)
             | sdma0::RPTR_WRITEBACK_ENABLE;
         mmio.w32(RegBases::reg(base, sdma0::GFX_RB_CNTL_DW), cntl);
+    }
+
+    /// Empty again, for an engine that was reset: what it had not finished counts as retired,
+    /// without its timeline value.
+    pub(crate) fn rewind(&mut self, alloc: &mut impl GpuAlloc) {
+        (self.wptr_bytes, self.submitted_bytes) = (0, 0);
+        alloc.write_u64(&self.wb, 0, 0);
+        alloc.write_u32(&self.wb, 64, self.next_fence.wrapping_sub(1));
     }
 
     /// GPU VA of the 32-bit SDMA completion fence slot inside `wb`.
@@ -385,7 +393,7 @@ impl SdmaRing {
         seq: u32,
         timeout_ns: u64,
     ) -> Result<(), AmdError> {
-        let ok = poll(clock, timeout_ns, 1_000, || {
+        let ok = wait_done(clock, timeout_ns, || {
             self.completed_fence(alloc).wrapping_sub(seq) < 0x8000_0000
         });
         if !ok {

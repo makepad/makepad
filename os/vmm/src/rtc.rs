@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::guest_mem::RamLayout;
 use crate::snapshot::state_fields;
 use makepad_os_core::wall_clock::{decode_cmos_rtc, encode_cmos_rtc, CmosRtcRaw, WALL_CLOCK_MAX_VALID_SECS, WALL_CLOCK_MIN_VALID_SECS};
 
@@ -45,6 +46,15 @@ impl CmosRtc {
         ram[STATUS_A] = 0x26; // a running 32.768 kHz oscillator
         ram[STATUS_B] = HOURS_24;
         Self { source, ahead: 0, shown: 0, index: 0, ram }
+    }
+
+    /// Puts the size of the RAM where a PC's firmware looks for it: below 4 GiB from 16 MiB on
+    /// in units of 64 KiB, and above 4 GiB in the same units, as much as three bytes can say.
+    pub fn set_memory_size(&mut self, layout: &RamLayout) {
+        let low = (layout.low_end.saturating_sub(16 << 20) >> 16) as u16;
+        self.ram[0x34..0x36].copy_from_slice(&low.to_le_bytes());
+        let high = (layout.high_len >> 16).min(0xFF_FFFF);
+        self.ram[0x5B..0x5E].copy_from_slice(&high.to_le_bytes()[..3]);
     }
 
     pub fn handles_port(port: u16) -> bool {
@@ -196,5 +206,14 @@ mod tests {
         crate::snapshot::round_trip(&saved, &mut restored);
         assert_eq!(date(&mut restored), [0x30, 0, 0x13, 1, 0x17, 0x01, 0x27, 0x20]);
         assert_eq!(get(&mut restored, 0x40), 0xA5);
+    }
+
+    #[test]
+    fn more_ram_than_the_registers_can_say_reads_as_the_most_they_can() {
+        let mut rtc = CmosRtc::new(Arc::new(|| NOON));
+        for (high_len, shown) in [(5 << 30, [0, 0x40, 0x01]), (1 << 40, [0xFF; 3]), (3 << 40, [0xFF; 3])] {
+            rtc.set_memory_size(&RamLayout { high_len, ..RamLayout::for_ram_bytes(4 << 30) });
+            assert_eq!([0x5B, 0x5C, 0x5D].map(|at| get(&mut rtc, at)), shown, "{high_len:#x}");
+        }
     }
 }

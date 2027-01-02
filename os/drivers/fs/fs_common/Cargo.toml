@@ -12,7 +12,9 @@ path = "src/lib.rs"
 
 # The sandbox loads the read-only driver API standalone, without Cargo features.
 [features]
-default = ["mpfs"]
+default = ["mpfs", "self-tests"]
+# `tests/vfs.rs` runs the shim's own suite too: os/std_shim is outside this workspace.
+self-tests = []
 mpfs = ["dep:makepad-os-fs-mpfs"]
 
 [dependencies]
@@ -28,5 +30,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
 
 [dev-dependencies]
 makepad-os-core = { path = "../../../core" }
+makepad-os-net = { path = "../../../net" }
 makepad-git = { path = "../../../../libs/git" }
 makepad-sqlite = { path = "../../../../libs/sqlite_query" }

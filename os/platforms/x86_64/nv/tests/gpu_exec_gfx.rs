@@ -124,20 +124,21 @@ fn host_buffer(vm: &mut Exec<'_>, usage: BufferUsage, data: &[u8]) -> (Handle, H
 fn image(vm: &mut Exec<'_>, usage: ImageUsage) -> (u64, Handle) {
     let mem = vm.allocate_memory(32 * 256, 256, Placement::Device).unwrap();
     let color = vm.create_image(ImageCreateInfo {
-        width: 32, height: 32, format: ImageFormat::Rgba8, row_pitch: None, usage,
+        width: 32, height: 32, format: ImageFormat::Rgba8, row_pitch: None, usage, samples: Samples::One,
     }).unwrap();
     vm.bind_image_memory(color, mem, 0).unwrap();
     (vm.memory_info(mem).unwrap().va, color)
 }
 
-fn graphics(vertex_module: Handle, fragment_module: Handle, layout: Handle, blend: bool) -> GraphicsPipelineDesc {
+fn graphics(vertex_module: Handle, fragment_module: Handle, layout: Handle, blend: Blend) -> GraphicsPipelineDesc {
     GraphicsPipelineDesc {
         vertex_module, vertex_entry: "main".into(), fragment_module, fragment_entry: "main".into(), layout,
         vertex_layout: DrawVertexLayout { vertex_words: 8, instance_words: 0, attrs: vec![
             VertexAttr { location: 0, step: VertexStep::Vertex, word_offset: 0, words: 4 },
             VertexAttr { location: 1, step: VertexStep::Vertex, word_offset: 4, words: 4 },
         ] },
-        cull: Cull::None, front_ccw: true, depth_test: false, depth_write: false, blend,
+        cull: Cull::None, front_ccw: true, depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend,
+        samples: Samples::One, alpha_to_coverage: false,
     }
 }
 
@@ -152,7 +153,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(vm: &mut Exec<'_>, vertices: &[[f32; 8]], tints: [[f32; 4]; 2], blend: bool) -> Self {
+    fn new(vm: &mut Exec<'_>, vertices: &[[f32; 8]], tints: [[f32; 4]; 2], blend: Blend) -> Self {
         let (target_va, color) = image(vm, ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC);
         let (pixels, readback) = host_buffer(vm, BufferUsage::TRANSFER_DST, &[0xa5; 32 * 32 * 4]);
         let (_, vertices) = host_buffer(vm, BufferUsage::VERTEX, &f32_bytes(vertices.as_flattened()));
@@ -224,7 +225,7 @@ fn tier2_spirv_clear_and_triangle_pixels() {
     let tx = SimNvTransport::default();
     let dev = device(&tx);
     let mut vm = executor(&dev);
-    let scene = Scene::new(&mut vm, &TRIANGLE, TINTS, false);
+    let scene = Scene::new(&mut vm, &TRIANGLE, TINTS, Blend::Replace);
     let cmd = scene.triangle(&mut vm, 0);
     let before = tx.with_hw(|hw, _| hw.stats);
     {
@@ -255,7 +256,7 @@ fn tier2_spirv_indexed_quad_scissor_and_blend() {
     let mut vm = executor(&dev);
     let quad = [[-1., 1.], [1., 1.], [1., -1.], [-1., -1.]].map(|[x, y]| [x, y, 0.5, 1., 1., 1., 1., 1.]);
     let tints = [[0.25, 0.125, 0.5, 0.5], [0.125, 0.25, 0., 0.25]];
-    let scene = Scene::new(&mut vm, &quad, tints, true);
+    let scene = Scene::new(&mut vm, &quad, tints, Blend::Over);
     let cmd = scene.begin(&mut vm);
     // The two draws in one submission have different index widths and
     // different banks. Each draws the full quad through its own scissor.
@@ -325,8 +326,8 @@ fn tier2_graphics_multi_vm_fault_isolation_and_teardown() {
     let initial = dev.lock().unwrap().free_vram_bytes();
     let (mut a, mut b) = (executor(&dev), executor(&dev));
     let (id_a, id_b) = (a.context().domain_id(), b.context().domain_id());
-    let sa = Scene::new(&mut a, &TRIANGLE, TINTS, false);
-    let sb = Scene::new(&mut b, &TRIANGLE, TINTS, false);
+    let sa = Scene::new(&mut a, &TRIANGLE, TINTS, Blend::Replace);
+    let sb = Scene::new(&mut b, &TRIANGLE, TINTS, Blend::Replace);
     let first = sa.triangle(&mut a, 0);
     let bad = sb.triangle(&mut b, 0);
     let seq = complete(&mut a, first);
@@ -425,7 +426,7 @@ fn texture_fragment() -> Vec<u32> {
 }
 
 const TEXTURE: ImageCreateInfo = ImageCreateInfo {
-    width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: Some(64),
+    width: 4, height: 4, format: ImageFormat::Rgba8, row_pitch: Some(64), samples: Samples::One,
     usage: ImageUsage::SAMPLED,
 };
 const NEAREST: SamplerCreateInfo = SamplerCreateInfo {
@@ -437,7 +438,7 @@ const FRAME: usize = 16 * 16 * 4;
 
 fn frame_info() -> ImageCreateInfo {
     ImageCreateInfo {
-        width: 16, height: 16, format: ImageFormat::Rgba8, row_pitch: None,
+        width: 16, height: 16, format: ImageFormat::Rgba8, row_pitch: None, samples: Samples::One,
         usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
     }
 }
@@ -479,7 +480,7 @@ fn tier2_spirv_textured_quad_and_tex_size_pixels() {
     let layout = vm.create_pipeline_layout(&[sets], None).unwrap();
     let vs = vm.create_shader_module(&shader(Stage::Vertex)).unwrap();
     let fs = vm.create_shader_module(&texture_fragment()).unwrap();
-    let pipeline = vm.create_graphics_pipeline(graphics(vs, fs, layout, false)).unwrap();
+    let pipeline = vm.create_graphics_pipeline(graphics(vs, fs, layout, Blend::Replace)).unwrap();
     let cmd = vm.create_command_buffer().unwrap();
     vm.begin(cmd).unwrap();
     vm.copy_buffer_to_image(cmd, upload, 0, 16, rgba, [0, 0, 4, 4]).unwrap();
@@ -648,11 +649,11 @@ fn tier2_gpu_worker_nv_compute_and_graphics_roundtrip() {
         let fs = vm.handle(CreateShaderModule(texture_fragment().into()));
         let duplicate = vm.handle(CreateShaderModule(texture_fragment().into()));
         vm.done(DestroyShaderModule(duplicate));
-        let pipeline = vm.handle(CreateGraphicsPipeline(graphics(vs, fs, layout, false)));
+        let pipeline = vm.handle(CreateGraphicsPipeline(graphics(vs, fs, layout, Blend::Replace)));
         commands.extend([
             RecordCmd::BufferToImage { src: upload, offset: 0, row_pitch: 16, dst: image, rect: [0, 0, 4, 4] },
             RecordCmd::Barrier,
-            RecordCmd::BeginRenderPass { color, depth: None, clear: Clear { color: Some(CLEAR), depth: None } },
+            RecordCmd::BeginRenderPass { color, depth: None, clear: Clear { color: Some(CLEAR), depth: None }, resolve: None },
             RecordCmd::BindPipeline(pipeline),
             RecordCmd::BindDescriptorSets { first: 0, sets: Arc::from([set]), dynamic: Arc::from([]) },
             RecordCmd::BindVertexBuffers { first: 0, bindings: Arc::from([(vertices, 0, 32)]) },

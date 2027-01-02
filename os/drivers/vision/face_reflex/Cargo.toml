@@ -1,0 +1,17 @@
+[package]
+name = "makepad-os-driver-face-reflex"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS face reflex: finds faces, sees whose lips move with the sound, and turns a head to them"
+publish = false
+
+[lib]
+name = "face_reflex"
+
+# Zero dependencies, by rule: pictures, sound and time come in as plain values. Allocates only while a model is read.
+[dependencies]
+
+[lints.rust]
+# Set by Relax: `relax` for a program it runs, `relax_standalone` for a kernel.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(relax_standalone)"] }

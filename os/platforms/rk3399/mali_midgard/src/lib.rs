@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod binary;
+pub mod clip_probes;
 pub mod f16_probes;
 pub mod isa;
 pub mod lower;
@@ -23,4 +24,4 @@ pub use isa::{
     SrcMod, Swizzle, TexBundle, TexOp, VaryInterp, VectorAlu, WriteMask,
 };
 pub use lower::{compile_draw, compile_stage, lower_stage, CompiledMidgardDraw, Stage};
-pub use pack::{pack_program, Label, MirOp, MirPrecision, MirProg, PackedStage, PhysLane, VReg};
+pub use pack::{pack_program, Label, MirOp, MirPrecision, MirProg, PackedAttribute, PackedFormat, PackedStage, PhysLane, VReg};

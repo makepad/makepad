@@ -29,7 +29,7 @@ pub(super) enum Pending {
 
 pub(super) struct InFlight {
     outcome: Arc<OnceLock<SubmitOutcome>>,
-    changes: HashMap<u64, Semaphore>,
+    changes: FastMap<u64, Semaphore>,
 }
 
 impl Pending {
@@ -58,7 +58,7 @@ fn values(r: &mut Reader<'_>) -> Result<Vec<u64>> {
 
 struct Submission {
     commands: Vec<Handle>,
-    changes: HashMap<u64, Semaphore>,
+    changes: FastMap<u64, Semaphore>,
     runnable: bool,
     remaining: u64,
 }
@@ -68,7 +68,7 @@ impl Submission {
         -> Result<()> {
         let n = r.count()?;
         ensure(values.is_empty() || values.len() == n)?;
-        let mut unique = HashSet::new();
+        let mut unique = FastSet::default();
         for i in 0..n {
             if v2 { r.header(1000314005)?; }
             let id = r.u64()?;
@@ -147,7 +147,7 @@ impl Vulkan {
         let before = r.remaining();
         self.check(r.u64()?, Kind::Queue)?;
         let mut batch = Submission {
-            commands: Vec::new(), changes: HashMap::new(), runnable: true, remaining: self.budget,
+            commands: Vec::new(), changes: FastMap::default(), runnable: true, remaining: self.budget,
         };
         for _ in 0..r.count()? { batch.read(self, r, v2)?; }
         let id = r.u64()?;
@@ -217,7 +217,7 @@ impl Vulkan {
                 let all = r.u32()?;
                 ensure(all <= 1)?;
                 let mut ready = all != 0;
-                let mut seen = HashSet::new();
+                let mut seen = FastSet::default();
                 for id in fences {
                     if !seen.insert(id) { continue }
                     if ready == (all != 0) { ready = self.fence_ready(id, true)?; }

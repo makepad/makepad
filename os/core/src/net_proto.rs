@@ -145,6 +145,28 @@ fn arr<const N: usize>(b: &[u8]) -> [u8; N] {
     a
 }
 
+/// Inspect only traffic the maintenance responder can answer. The raw bridge
+/// forwards everything else unchanged, including malformed packets, for the
+/// network domain to validate. Never answer from the unchecked header peek.
+pub fn parse_maintenance_frame(frame: &[u8]) -> Option<Packet<'_>> {
+    let body = frame.get(ETH_HDR_LEN..)?;
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        ETHERTYPE_ARP => {}
+        ETHERTYPE_IPV4 => match *body.get(9)? {
+            IP_PROTO_ICMP => {}
+            IP_PROTO_UDP => {
+                let ihl = usize::from(body[0] & 15) * 4;
+                if body.get(ihl + 2..ihl + 4)? != crate::abi::NET_SAFE_UDP_PORT.to_be_bytes() {
+                    return None;
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    }
+    parse_frame(frame).ok()
+}
+
 /// Parses one Ethernet frame. Every checksum present is verified (a UDP checksum of 0 means
 /// "not computed" and passes); trailing padding is ignored.
 pub fn parse_frame(frame: &[u8]) -> Result<Packet<'_>, NetError> {
@@ -599,20 +621,57 @@ pub const fn next_hop_ip(dst_ip: [u8; 4], local_ip: [u8; 4], prefix: u8, gateway
     }
 }
 
+/// Whether the IPv4 packet of an Ethernet frame from the wire claims an address no other
+/// machine has: a source that is one of `own`, loopback, multicast or broadcast, or a loopback
+/// destination.
+pub fn forged_ipv4_address(frame: &[u8], own: &[[u8; 4]]) -> bool {
+    let Some(ip) = frame.get(ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN).filter(|_| frame[12..14] == ETHERTYPE_IPV4.to_be_bytes()) else {
+        return false;
+    };
+    ip[12] == 127 || ip[12] >= 224 || ip[16] == 127 || own.iter().any(|a| ip[12..16] == a[..])
+}
+
 /// Fixed-capacity allocation-free IPv4 -> Ethernet MAC neighbor cache for bare-metal L2 egress.
 #[derive(Clone, Copy, Debug)]
 pub struct NeighborCache<const N: usize> {
     entries: [([u8; 4], [u8; 6], bool); N],
     next_evict: usize,
+    /// The gateway has a place of its own, which no other neighbor takes.
+    gateway: [u8; 4],
+    gateway_mac: Option<[u8; 6]>,
 }
 
 impl<const N: usize> NeighborCache<N> {
     pub const fn new() -> Self {
-        Self { entries: [([0; 4], [0; 6], false); N], next_evict: 0 }
+        Self { entries: [([0; 4], [0; 6], false); N], next_evict: 0, gateway: [0; 4], gateway_mac: None }
     }
 
+    pub fn set_gateway(&mut self, ip: [u8; 4]) {
+        if self.gateway != ip {
+            (self.gateway, self.gateway_mac) = (ip, None);
+        }
+    }
+
+    /// The source of an IPv4 frame, which nobody asked for: it fills a free place at most. A
+    /// known neighbor with another MAC is forgotten, so the next frame to it asks by ARP.
+    pub fn note(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+        if ip == self.gateway {
+            return;
+        }
+        if let Some(known) = self.entries.iter_mut().find(|e| e.2 && e.0 == ip) {
+            known.2 = known.1 == mac;
+        } else if self.entries.iter().any(|e| !e.2) {
+            self.learn(ip, mac);
+        }
+    }
+
+    /// What ARP says.
     pub fn learn(&mut self, ip: [u8; 4], mac: [u8; 6]) {
         if N == 0 || ip == [0; 4] || mac == [0; 6] || mac[0] & 1 != 0 {
+            return;
+        }
+        if ip == self.gateway {
+            self.gateway_mac = Some(mac);
             return;
         }
         for entry in &mut self.entries {
@@ -633,7 +692,73 @@ impl<const N: usize> NeighborCache<N> {
     }
 
     pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        if ip == self.gateway {
+            return self.gateway_mac;
+        }
         self.entries.iter().find(|e| e.2 && e.0 == ip).map(|e| e.1)
+    }
+}
+
+/// How long a frame waits for its next hop's MAC.
+const HOLD_NS: u64 = 1_000_000_000;
+/// Between two ARP requests for one next hop.
+const ASK_NS: u64 = 200_000_000;
+
+#[derive(Clone, Copy)]
+struct HeldFrame {
+    hop: [u8; 4],
+    since_ns: u64,
+    asked: bool,
+    /// 0: a free place.
+    len: usize,
+    bytes: [u8; ETH_MAX_FRAME],
+}
+
+/// The last `N` frames whose next hop has not answered ARP yet, oldest first.
+pub struct HeldFrames<const N: usize> {
+    frames: [HeldFrame; N],
+    next: usize,
+}
+
+impl<const N: usize> HeldFrames<N> {
+    pub const fn new() -> Self {
+        Self { frames: [HeldFrame { hop: [0; 4], since_ns: 0, asked: false, len: 0, bytes: [0; ETH_MAX_FRAME] }; N], next: 0 }
+    }
+
+    /// Keeps `frame` until `hop` is known. Returns whether to ask for `hop` now, and whether
+    /// an older frame made room.
+    pub fn hold(&mut self, hop: [u8; 4], frame: &[u8], now_ns: u64) -> (bool, bool) {
+        let ask = !self.frames.iter().any(|f| f.len != 0 && f.hop == hop && f.asked && now_ns.saturating_sub(f.since_ns) < ASK_NS);
+        let slot = &mut self.frames[self.next];
+        self.next = (self.next + 1) % N;
+        let lost = slot.len != 0;
+        let len = frame.len().min(ETH_MAX_FRAME);
+        (slot.hop, slot.since_ns, slot.asked, slot.len) = (hop, now_ns, ask, len);
+        slot.bytes[..len].copy_from_slice(&frame[..len]);
+        (ask, lost)
+    }
+
+    /// Sends the frames whose next hop is known, until `send` takes no more, and drops those
+    /// that waited too long. Returns how many it dropped.
+    pub fn release<const M: usize>(&mut self, neighbors: &NeighborCache<M>, now_ns: u64, mut send: impl FnMut(&[u8]) -> bool) -> u32 {
+        let mut lost = 0;
+        for i in 0..N {
+            let frame = &mut self.frames[(self.next + i) % N];
+            if frame.len == 0 {
+                continue;
+            }
+            if let Some(mac) = neighbors.lookup(frame.hop) {
+                frame.bytes[..6].copy_from_slice(&mac);
+                if !send(&frame.bytes[..frame.len]) {
+                    break;
+                }
+                frame.len = 0;
+            } else if now_ns.saturating_sub(frame.since_ns) >= HOLD_NS {
+                frame.len = 0;
+                lost += 1;
+            }
+        }
+        lost
     }
 }
 
@@ -667,6 +792,7 @@ mod tests {
         let n = build_arp(&mut frame, ARP_OP_REQUEST, &guest, &Endpoint::new([0; 6], NET_HOST_IP, 0)).unwrap();
         assert_eq!((n, &frame[0..6], &frame[12..14]), (ETH_MIN_FRAME, &MAC_BROADCAST[..], &[0x08, 0x06][..]), "a padded broadcast");
         let request = parse_frame(&frame[..n]).unwrap();
+        assert_eq!(parse_maintenance_frame(&frame[..n]), Some(request));
         assert_eq!(request, Packet::Arp { op: ARP_OP_REQUEST, sender_mac: NET_GUEST_MAC, sender_ip: NET_GUEST_IP, target_ip: NET_HOST_IP });
         let n = auto_reply(&host, &request, 1, &mut reply).expect("the owner of the address answers");
         assert_eq!(&reply[0..6], &NET_GUEST_MAC, "the reply goes to the asker, not to everyone");
@@ -679,6 +805,7 @@ mod tests {
         let n = build_icmp(&mut frame, ICMP_ECHO_REQUEST, &guest, &host, 9, &echo).unwrap();
         assert_eq!(internet_checksum(&frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]), 0, "IPv4 header checksum");
         let ping = parse_frame(&frame[..n]).unwrap();
+        assert_eq!(parse_maintenance_frame(&frame[..n]), Some(ping));
         assert!(matches!(ping, Packet::Icmp { kind: ICMP_ECHO_REQUEST, body, src, .. } if body == echo && src.ip == NET_GUEST_IP));
         let n = auto_reply(&host, &ping, 2, &mut reply).expect("a ping is answered");
         assert!(matches!(parse_frame(&reply[..n]).unwrap(), Packet::Icmp { kind: ICMP_ECHO_REPLY, body, src, dst } if body == echo && src.ip == NET_HOST_IP && dst.mac == NET_GUEST_MAC));
@@ -690,6 +817,7 @@ mod tests {
             let n = build_udp(&mut frame, &host, &guest, 77, payload).unwrap();
             assert_eq!(n, (ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN + payload.len()).max(ETH_MIN_FRAME));
             assert_eq!(parse_frame(&frame[..n]).unwrap(), Packet::Udp { src: host, dst: guest, payload }, "{} bytes", payload.len());
+            assert_eq!(parse_maintenance_frame(&frame[..n]), Some(Packet::Udp { src: host, dst: guest, payload }));
         }
         let n = build_udp(&mut frame, &host, &guest, 77, b"checksum").unwrap();
         assert_ne!(&frame[40..42], &[0, 0], "the UDP checksum is computed");
@@ -697,6 +825,7 @@ mod tests {
         for bit in [(ETH_HDR_LEN + 8) * 8, (ETH_HDR_LEN + 12) * 8, (ETH_HDR_LEN + IPV4_HDR_LEN + 1) * 8, last_payload_byte * 8 + 7] {
             frame[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(parse_frame(&frame[..n]), Err(NetError::BadChecksum), "bit {bit}");
+            assert_eq!(parse_maintenance_frame(&frame[..n]), None);
             frame[bit / 8] ^= 1 << (bit % 8);
         }
         frame[40..42].fill(0);
@@ -757,6 +886,34 @@ mod tests {
         assert_eq!(parse_chunk(b"MKPU"), None);
         assert_eq!(parse_chunk(&[0u8; 64]), None, "not a chunk without the magic");
         assert_eq!(build_chunk(&mut small, ChunkHeader { seq: 0, offset: 0, total_len: 9999 }, &[0; CHUNK_MAX_DATA + 1]), None);
+    }
+
+    #[test]
+    fn maintenance_leaves_bulk_traffic_to_the_domain_and_honors_ipv4_options() {
+        let server = Endpoint::new(NET_GUEST_MAC, NET_GUEST_IP, NET_SAFE_UDP_PORT);
+        let client = Endpoint::new(NET_HOST_MAC, NET_HOST_IP, 40000);
+        let mut frame = [0; ETH_MAX_FRAME];
+        let n = build_tcp(&mut frame, &client, &server, 1, &TcpHeader::default(), &[1; TCP_MAX_PAYLOAD]).unwrap();
+        assert_eq!(parse_maintenance_frame(&frame[..n]), None);
+        let n = build_udp(&mut frame, &server, &client, 2, &[2; UDP_MAX_PAYLOAD]).unwrap();
+        assert_eq!(parse_maintenance_frame(&frame[..n]), None);
+
+        let n = build_udp(&mut frame, &client, &server, 3, b"maintenance probe!").unwrap();
+        let ip = &mut frame[ETH_HDR_LEN..n + 4];
+        ip.copy_within(IPV4_HDR_LEN..ip.len() - 4, IPV4_HDR_LEN + 4);
+        ip[IPV4_HDR_LEN..IPV4_HDR_LEN + 4].fill(0);
+        ip[0] = 0x46;
+        let total = ip.len() as u16;
+        ip[2..4].copy_from_slice(&total.to_be_bytes());
+        ip[10..12].fill(0);
+        let sum = internet_checksum(&ip[..IPV4_HDR_LEN + 4]);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        for end in 0..n + 4 {
+            assert_eq!(parse_maintenance_frame(&frame[..end]), None);
+        }
+        assert_eq!(parse_maintenance_frame(&frame[..n + 4]), Some(Packet::Udp {
+            src: client, dst: server, payload: b"maintenance probe!",
+        }));
     }
 
     #[test]
@@ -869,5 +1026,59 @@ mod tests {
         // Multicast MACs are ignored.
         cache.learn([192, 0, 2, 4], [0xFF; 6]);
         assert_eq!(cache.lookup([192, 0, 2, 4]), None);
+    }
+
+    #[test]
+    fn neighbors_keep_the_gateway_and_frames_wait_for_arp() {
+        let (gateway, router) = ([192, 0, 2, 1], [2, 0, 0, 0, 0, 1]);
+        let mut cache = NeighborCache::<16>::new();
+        cache.set_gateway(gateway);
+        cache.note(gateway, [2, 0, 0, 0, 0, 0x66]);
+        assert_eq!(cache.lookup(gateway), None, "only ARP names the gateway");
+        cache.learn(gateway, router);
+        for n in 2..=255 {
+            cache.note([192, 0, 2, n], [2, 0, 0, 0, 1, n]);
+        }
+        cache.note(gateway, [2, 0, 0, 0, 0, 0x66]);
+        assert_eq!(cache.lookup(gateway), Some(router));
+        assert_eq!(cache.lookup([192, 0, 2, 2]), Some([2, 0, 0, 0, 1, 2]), "a flood of sources evicts nobody");
+        for n in 100..200 {
+            cache.learn([192, 0, 2, n], [2, 0, 0, 0, 2, n]);
+        }
+        assert_eq!(cache.lookup(gateway), Some(router), "nor do ARP answers the gateway");
+        cache.note([192, 0, 2, 199], [2, 0, 0, 0, 3, 3]);
+        assert_eq!(cache.lookup([192, 0, 2, 199]), None, "a contradiction is settled by ARP");
+
+        let hop = [192, 0, 2, 9];
+        let mut held = HeldFrames::<3>::new();
+        assert_eq!(held.hold(hop, &[1; 60], 0), (true, false));
+        assert_eq!(held.hold(hop, &[2; 60], 1), (false, false));
+        assert_eq!(held.hold(gateway, &[3; 60], 2), (true, false));
+        assert_eq!(held.hold(hop, &[4; 60], 3), (false, true), "the oldest makes room");
+        let mut sent = Vec::new();
+        assert_eq!(held.release(&cache, 4, |f| { sent.push((f[..6].to_vec(), f[6])); true }), 0);
+        assert_eq!(sent, [(router.to_vec(), 3)]);
+        cache.learn(hop, [2, 0, 0, 0, 0, 9]);
+        assert_eq!(held.release(&cache, 5, |_| false), 0, "a full device: later");
+        sent.clear();
+        held.release(&cache, 6, |f| { sent.push((f[..6].to_vec(), f[6])); true });
+        assert_eq!(sent.iter().map(|s| s.1).collect::<Vec<_>>(), [2, 4], "in their order");
+        let silent = [192, 0, 2, 77];
+        assert_eq!(held.hold(silent, &[5; 60], 10), (true, false));
+        assert_eq!(held.hold(silent, &[6; 60], 9 + ASK_NS), (false, false));
+        assert_eq!(held.hold(silent, &[7; 60], 10 + ASK_NS), (true, false), "asked again after a while");
+        assert_eq!(held.release(&cache, 10 + ASK_NS + HOLD_NS, |_| panic!("nobody answered")), 3);
+
+        let own = [[192, 0, 2, 5], NET_GUEST_IP];
+        let mut frame = [0u8; ETH_MAX_FRAME];
+        for (src, dst, forged) in [
+            ([192, 0, 2, 7], own[0], false), (own[0], own[0], true), (NET_GUEST_IP, own[0], true), ([127, 0, 0, 1], own[0], true),
+            ([192, 0, 2, 7], [127, 0, 0, 1], true), ([224, 0, 0, 1], own[0], true), ([255; 4], own[0], true),
+        ] {
+            let (from, to) = (Endpoint::new([2; 6], src, 1), Endpoint::new([4; 6], dst, 2));
+            let n = build_udp(&mut frame, &from, &to, 1, b"x").unwrap();
+            assert_eq!(forged_ipv4_address(&frame[..n], &own), forged, "{src:?} to {dst:?}");
+        }
+        assert!(!forged_ipv4_address(&frame[..20], &own));
     }
 }

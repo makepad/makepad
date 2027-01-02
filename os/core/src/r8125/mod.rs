@@ -692,11 +692,13 @@ impl<M: Mmio, B: DmaMem> Nic<M, B> {
     }
 
     /// Stops the chip (kexec): after this it sends nothing, raises nothing and touches none of
-    /// its memory. The driver sends and receives nothing afterwards either.
-    pub fn stop(&mut self, clock: &impl Clock) {
-        let _ = halt(&self.mmio, clock);
+    /// its memory. The driver sends and receives nothing afterwards either. After an error the
+    /// chip did not confirm that: its memory must not be used again.
+    pub fn stop(&mut self, clock: &impl Clock) -> Result<(), HalError> {
+        let halted = halt(&self.mmio, clock);
         self.tx_dirty = self.tx_cur;
         self.moderated_mask = None;
+        halted
     }
 }
 

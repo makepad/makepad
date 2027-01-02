@@ -14,7 +14,7 @@
 //!           [--ram-store <image>] [--smt-off]
 //! makepad-kvm run-image <file.mkpos.img> [--arch x86_64|aarch64] [--cpus N] [--mem-mb N]
 //!           [--jit-cache <pack>] [--timeout SECS] [--serial-log <file>] [--headless]
-//!           [--expect-boot-secs SECS] [--expect-zero-misses]
+//!           [--expect-boot-secs SECS] [--expect-warm | --expect-zero-misses]
 //! makepad-kvm make-image --arch x86_64|aarch64 --kernel FILE --out FILE.mkpos.img
 //!           [--owner-key FILE] [--jit-cache PACK] [other installer make-image options]
 //! makepad-kvm owner-pk --owner-key FILE                  print the trusted loader build pin

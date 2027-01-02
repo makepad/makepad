@@ -34,7 +34,7 @@ fn persist_put_inner(path: &[u8], bytes: &[u8], ident: Option<&mut u64>) -> Resu
         None => (pal().store_put)(path.as_ptr(), path.len(), bytes.as_ptr(), bytes.len()),
     };
     if put >= 0 {
-        if source_path(path) { source_changed(); }
+        content_changed(path);
         return Ok(());
     }
     let raw = -put;
@@ -224,7 +224,7 @@ pub(super) fn persist_delete(path: &[u8]) -> Result<(), i32> {
         let _ = writeln!(crate::Console, "[fs] store delete {} failed: errno {}", String::from_utf8_lossy(path), raw);
         Err(persist_errno(raw))
     } else {
-        if deleted >= 0 && source_path(path) { source_changed(); }
+        if deleted >= 0 { content_changed(path); }
         Ok(())
     }
 }
@@ -309,7 +309,7 @@ pub fn format_boot_io_prof(tag: &str) -> String {
 }
 
 fn io_class(key: &[u8]) -> usize {
-    if key.starts_with(b"/cache/code/") { 0 }
+    if key.starts_with(b"/cache/code/") || key.starts_with(b"/cache/release/") { 0 }
     else if key.starts_with(b"/cache/codedb/") { 1 }
     else { 2 }
 }
@@ -367,11 +367,13 @@ pub(super) struct KeyMirror {
     // On a list error this caller falls back to individual probes. Only complete
     // snapshots are shared with other readers.
     pub(super) complete: bool,
+    /// Taken while the source edits were hidden: it has none of them.
+    pub(super) hidden: bool,
 }
 
 impl KeyMirror {
     pub(super) fn has(&self, key: &[u8]) -> bool {
-        if self.complete { self.keys.contains(key) } else { stored_len(key).is_some() }
+        if self.complete { self.keys.contains(key) } else { !hidden_edit(key) && stored_len(key).is_some() }
     }
 
     pub(super) fn below<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
@@ -382,6 +384,7 @@ impl KeyMirror {
 
     pub(super) fn has_below(&self, prefix: &[u8]) -> bool {
         if self.complete { return self.below(prefix).next().is_some(); }
+        if hidden_edit(prefix) { return false; }
         (pal().store_list)(prefix.as_ptr(), prefix.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0) > 0
     }
 }
@@ -391,22 +394,23 @@ pub(super) static MIRROR: FutexRwLock<Option<Arc<KeyMirror>>> = FutexRwLock::new
 
 pub(super) fn mirror() -> Arc<KeyMirror> {
     loop {
-        let seq = {
+        let (seq, hidden) = {
             let current = MIRROR.read();
             let seq = (pal().store_source_seq)();
-            if let Some(m) = current.as_ref().filter(|m| m.seq == seq) { return m.clone(); }
-            seq
+            let hidden = source_edits_hidden();
+            if let Some(m) = current.as_ref().filter(|m| m.seq == seq && m.hidden == hidden) { return m.clone(); }
+            (seq, hidden)
         };
         let overlay = try_stored_keys(b"/overlay/");
         let src = try_stored_keys(b"/src/");
         let (keys, complete) = match (overlay, src) {
-            (Some(overlay), Some(src)) => (overlay.into_iter().chain(src).collect(), true),
+            (Some(overlay), Some(src)) => (overlay.into_iter().filter(|key| !(hidden && edit_key(key))).chain(src).collect(), true),
             _ => (BTreeSet::new(), false),
         };
-        let snapshot = Arc::new(KeyMirror { seq, keys, complete });
+        let snapshot = Arc::new(KeyMirror { seq, keys, complete, hidden });
         let mut current = MIRROR.write();
-        if (pal().store_source_seq)() != seq { continue; }
-        if let Some(m) = current.as_ref().filter(|m| m.seq == seq) { return m.clone(); }
+        if (pal().store_source_seq)() != seq || source_edits_hidden() != hidden { continue; }
+        if let Some(m) = current.as_ref().filter(|m| m.seq == seq && m.hidden == hidden) { return m.clone(); }
         // A transient list failure must not cache a negative result until the next commit.
         if complete {
             let old = current.replace(snapshot.clone());
@@ -421,7 +425,7 @@ pub(super) fn visit_stored_keys(m: Option<&KeyMirror>, prefix: &[u8], mut visit:
     if let Some(m) = m.filter(|m| m.complete) {
         m.below(prefix).for_each(visit);
     } else {
-        for key in stored_keys(prefix) { visit(&key); }
+        for key in stored_keys(prefix) { if !hidden_edit(&key) { visit(&key); } }
     }
 }
 
@@ -465,7 +469,7 @@ pub fn store_free_bytes() -> Option<(u64, u64)> {
     Some((free_bytes, total_bytes))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
 
@@ -473,6 +477,7 @@ mod tests {
     fn boot_reads_are_grouped_by_store_prefix() {
         assert_eq!(IO_CLASSES[io_class(b"/cache/code/selector.bin")], "code");
         assert_eq!(IO_CLASSES[io_class(b"/cache/code/packs/example.pack")], "code");
+        assert_eq!(IO_CLASSES[io_class(b"/cache/release/example.v3")], "code");
         assert_eq!(IO_CLASSES[io_class(b"/cache/codedb/example/root")], "codedb");
         assert_eq!(IO_CLASSES[io_class(b"/cache/codedb-extra/root")], "other");
         assert_eq!(IO_CLASSES[io_class(b"/src/cache/code/selector.bin")], "other");

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::apple_silicon::{BLOCK_SIZE_32M, ENTRIES_PER_16K_TABLE, PAGE_SIZE_16K};
+use core::sync::atomic::{fence, Ordering};
 
 const PAGE_U64: u64 = PAGE_SIZE_16K as u64;
 const PAGE_MASK: u64 = !(PAGE_U64 - 1);
@@ -150,6 +151,12 @@ pub trait S2PagePool {
     fn pa_to_idx(&self, pa: u64) -> Option<usize>;
     fn table(&self, idx: usize) -> &[u64; ENTRIES_PER_16K_TABLE];
     fn table_mut(&mut self, idx: usize) -> &mut [u64; ENTRIES_PER_16K_TABLE];
+    /// Writes entry `slot` of table `idx`, which another core may be walking. A core that sees
+    /// `desc` must also see every store before it: the entries of the table `desc` points to.
+    fn publish(&mut self, idx: usize, slot: usize, desc: u64) {
+        fence(Ordering::Release);
+        self.table_mut(idx)[slot] = desc;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +203,7 @@ impl Stage2Tables {
         }
         let l2_idx = pool.alloc_zeroed().ok_or(S2Error::PoolExhausted)?;
         let l2_pa = pool.table_pa(l2_idx);
-        pool.table_mut(self.root_idx)[l1_idx] = s2_table_desc(l2_pa);
+        pool.publish(self.root_idx, l1_idx, s2_table_desc(l2_pa));
         Ok(l2_idx)
     }
 
@@ -217,7 +224,7 @@ impl Stage2Tables {
             return Err(S2Error::OutOfRange);
         }
         let l2_idx = self.ensure_l2(pool, s2_l1_index(ipa))?;
-        pool.table_mut(l2_idx)[s2_l2_index(ipa)] = s2_l2_block_desc(pa, attr, perm, exec);
+        pool.publish(l2_idx, s2_l2_index(ipa), s2_l2_block_desc(pa, attr, perm, exec));
         Ok(())
     }
 
@@ -252,6 +259,16 @@ impl Stage2Tables {
         Ok(blocks)
     }
 
+    /// The L3 table covering `ipa`, if there is one. Changes nothing.
+    pub fn l3_table(&self, pool: &impl S2PagePool, ipa: u64) -> Option<usize> {
+        if ipa >= self.ipa_limit() {
+            return None;
+        }
+        let next = |desc: u64| if desc & 0b11 == 0b11 { pool.pa_to_idx(desc & OA_MASK_16K) } else { None };
+        let l2_idx = next(pool.table(self.root_idx)[s2_l1_index(ipa)])?;
+        next(pool.table(l2_idx)[s2_l2_index(ipa)])
+    }
+
     /// Ensures the L2 entry covering `ipa` points to an L3 16 KiB page table.
     /// If it is currently a 32 MiB L2 block, splits it losslessly into 2048 × 16 KiB pages.
     pub fn split_block_to_pages(&self, pool: &mut impl S2PagePool, ipa: u64) -> Result<usize, S2Error> {
@@ -274,14 +291,14 @@ impl Stage2Tables {
                     *slot = (page_pa & OA_MASK_16K) | attrs | DESC_TABLE_OR_PAGE | DESC_VALID;
                 }
                 let l3_pa = pool.table_pa(l3_idx);
-                pool.table_mut(l2_idx)[l2_slot] = s2_table_desc(l3_pa);
+                pool.publish(l2_idx, l2_slot, s2_table_desc(l3_pa));
                 Ok(l3_idx)
             }
             _ => {
                 // Empty L2 slot -> allocate an empty L3 table.
                 let l3_idx = pool.alloc_zeroed().ok_or(S2Error::PoolExhausted)?;
                 let l3_pa = pool.table_pa(l3_idx);
-                pool.table_mut(l2_idx)[l2_slot] = s2_table_desc(l3_pa);
+                pool.publish(l2_idx, l2_slot, s2_table_desc(l3_pa));
                 Ok(l3_idx)
             }
         }
@@ -758,11 +775,13 @@ mod tests {
     struct VecPool {
         base_pa: u64,
         tables: Vec<[u64; ENTRIES_PER_16K_TABLE]>,
+        /// Each table as it was when an entry first pointed to it.
+        published: Vec<(usize, [u64; ENTRIES_PER_16K_TABLE])>,
     }
 
     impl VecPool {
         fn new(base_pa: u64) -> Self {
-            Self { base_pa, tables: Vec::new() }
+            Self { base_pa, tables: Vec::new(), published: Vec::new() }
         }
     }
 
@@ -789,6 +808,27 @@ mod tests {
         fn table_mut(&mut self, idx: usize) -> &mut [u64; ENTRIES_PER_16K_TABLE] {
             &mut self.tables[idx]
         }
+        fn publish(&mut self, idx: usize, slot: usize, desc: u64) {
+            if let Some(next) = self.pa_to_idx(desc & OA_MASK_16K).filter(|_| desc & 0b11 == 0b11) {
+                self.published.push((next, self.tables[next]));
+            }
+            self.tables[idx][slot] = desc;
+        }
+    }
+
+    #[test]
+    fn a_table_is_complete_before_an_entry_points_to_it() {
+        let mut pool = VecPool::new(0x100_1000_0000);
+        let s2 = Stage2Tables::new(&mut pool, 42).unwrap();
+        s2.map_block_32m(&mut pool, 0, BLOCK_SIZE_32M, S2MemAttr::NormalWb, S2Perm::ReadWrite, true).unwrap();
+        assert_eq!((s2.l3_table(&pool, 0), s2.l3_table(&pool, 1 << 36), s2.l3_table(&pool, 1 << 42)), (None, None, None));
+        let l3 = s2.split_block_to_pages(&mut pool, PAGE_U64).unwrap();
+        let empty = s2.split_block_to_pages(&mut pool, BLOCK_SIZE_32M).unwrap();
+        assert_eq!((s2.l3_table(&pool, 0), s2.l3_table(&pool, 2 * BLOCK_SIZE_32M - 1)), (Some(l3), Some(empty)));
+        // An empty L2, the split block's L3 with all its pages, an empty L3. The root has no entry.
+        let zero = [0; ENTRIES_PER_16K_TABLE];
+        assert!(pool.published == [(1, zero), (l3, pool.tables[l3]), (empty, zero)]);
+        assert!(pool.tables[l3].iter().all(|leaf| leaf & 0b11 == 0b11));
     }
 
     #[test]

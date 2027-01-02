@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 
 use crate::vm_runner::VmArch;
-use makepad_os_core::jit_cache_pack::{import_v2, ArchiveError, ImportMode, ImportOutcome, JitCache, V2_MAGIC};
+use makepad_os_core::hal::HalError;
+use makepad_os_core::jit_cache_pack::{inspect_archive, install, prune_slabs, ArchiveError, CodeDb, Install, InstallOutcome, SlabsBundle, ARCHIVE_MAGIC};
 use makepad_os_core::jit_manifest::{PoolApp, PoolTarget, ReleaseQualification};
-use makepad_os_core::mkpos_img::{inspect_pool_store, PoolState};
+use makepad_os_core::mkpos_img::{inspect_pool_store, put_slabs, PoolState};
 use makepad_os_core::pool_wire::{NeverCancel, SelectorV2};
 use makepad_os_core::store::{BlockDevice, Store, STORE_BLOCK_SIZE};
 use makepad_shared_bytes::HostBuf;
@@ -18,54 +19,68 @@ pub fn vm_target(arch: VmArch) -> PoolTarget {
 }
 
 pub enum VmCache {
-    CodeDb(JitCache),
+    CodeDb(CodeDb),
     Pool(HostBuf),
 }
 
 impl VmCache {
-    /// Keep a v2 stream mapped until import. Never retry a damaged pool as a CodeDB table.
+    /// A pool archive stays mapped until its install. A damaged one is never retried as a CodeDB.
     pub fn read(path: &Path, _arch: VmArch) -> Result<Self, String> {
         let error = |e| format!("--jit-cache {}: {e}", path.display());
         let packed = HostBuf::from_file_mmap_or_read(path).map_err(|e| error(e.to_string()))?;
-        if packed.starts_with(&V2_MAGIC) { return Ok(Self::Pool(packed)); }
-        JitCache::unpack_codedb(&packed).map(Self::CodeDb).map_err(error)
+        if packed.starts_with(&ARCHIVE_MAGIC) { return Ok(Self::Pool(packed)); }
+        CodeDb::open(packed.to_vec()).map(Self::CodeDb).map_err(error)
     }
 }
 
-pub fn read_cache(path: &Path, arch: VmArch) -> Result<JitCache, String> {
+pub fn read_cache(path: &Path, arch: VmArch) -> Result<CodeDb, String> {
     match VmCache::read(path, arch)? {
         VmCache::CodeDb(cache) => Ok(cache),
-        VmCache::Pool(_) => Err("expected an MKPJCP01 CodeDB table".into()),
+        VmCache::Pool(_) => Err("expected a CodeDB bundle, not a pool archive".into()),
     }
 }
 
-/// Import into a private image or staged device. Publish only after inspection,
-/// including the CPU partition and (for strict prewarm) the observed O3 closure.
+/// The prelinked slabs of a pool archive (`jit-prewarm --out-slabs`).
+pub fn read_slabs(path: &Path) -> Result<SlabsBundle, String> {
+    std::fs::read(path).map_err(|e| e.to_string()).and_then(SlabsBundle::open).map_err(|e| format!("--jit-slabs {}: {e}", path.display()))
+}
+
+/// Installs into a private image or a staged device, which the caller publishes only after this
+/// read the stored archive back. `strict` is the observed launch of the window manager from it.
+/// `slabs` must be of this archive, which is checked before the first write. They replace those the
+/// archive had. A store with an open transaction is refused, its edits still staged.
 pub fn stage_vm_pool<D: BlockDevice>(
-    store: &mut Store<'_, D>, archive: &[u8], arch: VmArch, strict: Option<&ReleaseQualification>,
+    store: &mut Store<'_, D>, archive: &[u8], arch: VmArch, slabs: Option<&SlabsBundle>, strict: Option<&ReleaseQualification>,
 ) -> Result<SelectorV2, ArchiveError> {
+    // (the first slab put would commit the caller's edits)
+    if store.in_transaction() { return Err(ArchiveError::Store(HalError::InvalidArg)); }
     let target = vm_target(arch);
-    let result = import_v2(store, archive, target, ImportMode::Merge, &mut vec![0; 16 * STORE_BLOCK_SIZE], &NeverCancel)?;
-    let selector = match result {
-        ImportOutcome::Committed { selector, qualifications } => {
-            if strict.is_some_and(|q| qualifications.as_slice() != [*q]) {
-                return Err(ArchiveError::Conflict("expected matching MKPREL02 qualification"));
-            }
+    let mut bounce = vec![0; 16 * STORE_BLOCK_SIZE];
+    if let Some(slabs) = slabs {
+        let info = inspect_archive(archive, target, None, &mut bounce, &NeverCancel)?;
+        slabs.check_archive(&info).map_err(|_| ArchiveError::Digest("prelinked slabs and pool archive"))?;
+        // The install drops the slabs of archives the store no longer selects, so these come first.
+        put_slabs(store, slabs)?;
+    }
+    let selector = match install(store, archive, Install::new(target), &mut bounce, &NeverCancel)? {
+        InstallOutcome::Committed { selector, info } => {
+            if strict.is_some_and(|q| q.covers(&info).is_err()) { return Err(ArchiveError::Digest("release qualification (MKPREL03)")); }
             selector
         }
-        ImportOutcome::AlreadySelected { selector } if strict.is_none() => selector,
-        ImportOutcome::AlreadySelected { .. } | ImportOutcome::Unchanged { .. } => return Err(ArchiveError::Stale),
-        ImportOutcome::Unknown => return Err(ArchiveError::Io),
+        InstallOutcome::AlreadySelected { selector, .. } if strict.is_none() => {
+            if slabs.is_some() { prune_slabs(store)?; }
+            selector
+        }
+        InstallOutcome::AlreadySelected { .. } => return Err(ArchiveError::Stale),
+        InstallOutcome::Unknown => return Err(ArchiveError::Io),
     };
     let PoolState::Warm { current, .. } = inspect_pool_store(store, target.tag(), PoolApp::Wm.id())? else {
-        return Err(ArchiveError::Conflict("missing VM selector"));
+        return Err(ArchiveError::Stale);
     };
     if current.tuple != selector.current { return Err(ArchiveError::Stale); }
-    let app = current.app.ok_or(ArchiveError::Conflict("missing VM startup app"))?;
-    if let Some(q) = strict {
-        if app.seal != q.seal || !app.o3.complete() {
-            return Err(ArchiveError::Conflict("unqualified VM startup"));
-        }
+    let app = current.app.ok_or(ArchiveError::Digest("VM startup app"))?;
+    if strict.is_some_and(|q| app.seal != q.seal || !app.complete_o3) {
+        return Err(ArchiveError::Digest("VM startup qualification"));
     }
     Ok(selector)
 }
@@ -73,28 +88,22 @@ pub fn stage_vm_pool<D: BlockDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_os_core::jit_cache_pack::{TableWriter, CODEDB_DIR};
-
-    fn pack(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut table = TableWriter::default();
-        for (key, value) in entries { table.push(key, value).unwrap(); }
-        crate::esp_image::encode_mkplz4(&table.finish().unwrap(), 0, 1)
-    }
+    use makepad_os_core::jit_cache_pack::CODEDB_DIR;
 
     #[test]
-    fn installer_tables_carry_only_codedb() {
-        use makepad_os_core::jit_manifest::POOL_SELECTOR_KEY;
-        let seal = "ab".repeat(32);
-        let root = format!("{CODEDB_DIR}{seal}/root");
-        for (key, why) in [
-            ("/cache/jit_boot_manifest.bin", "not a JIT cache key"), ("/cache/jit_code_snap.bin", "not a JIT cache key"),
-            ("/cache/jit_baseline.seed", "not a JIT cache key"), ("/cache/jit_provided.bin", "not a JIT cache key"),
-            ("/cache/relax/dso-0123456789abcdef.rcs", "not a JIT cache key"), ("/cache/unrelated", "not a JIT cache key"),
-        ] {
-            assert!(JitCache::unpack_codedb(&pack(&[(key, b"x")])).unwrap_err().contains(why), "{key}");
-        }
-        let db = JitCache::unpack_codedb(&pack(&[(&root, b"root")])).unwrap();
+    fn a_codedb_file_and_a_pool_archive_are_told_apart_by_their_first_bytes() {
+        let path = std::env::temp_dir().join(format!("makepad-vm-cache-{}", std::process::id()));
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            VmCache::read(&path, VmArch::X86_64)
+        };
+        let root = format!("{CODEDB_DIR}{}/root", "ab".repeat(32));
+        let bundle = CodeDb::encode(&[(root.clone(), b"root".to_vec())]).unwrap();
+        let Ok(VmCache::CodeDb(db)) = read(&bundle) else { panic!("a CodeDB bundle") };
         assert_eq!(db.get(&root), Some(&b"root"[..]));
-        assert!(JitCache::unpack_codedb(&pack(&[(POOL_SELECTOR_KEY, b"bad"), (&root, b"root")])).is_err());
+        assert!(matches!(read(&ARCHIVE_MAGIC), Ok(VmCache::Pool(_))));
+        assert!(read_cache(&path, VmArch::X86_64).is_err());
+        for retired in [&b"MKPJCP01"[..], b"MKPJCP02", &bundle[..bundle.len() - 1]] { assert!(read(retired).is_err()); }
+        std::fs::remove_file(&path).unwrap();
     }
 }

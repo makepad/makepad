@@ -370,6 +370,57 @@ fn vector_math_and_half_rounding_compile() {
     assert!(bin.textures.is_empty());
 }
 
+// Thirteen independent taps around one coordinate, the shape of a Gauss pyramid downsample.
+const BLUR: &str = r#"{
+    geom: shader.vertex_buffer(vec2f, nil)
+    vertex_pos: shader.vertex_position(vec4f)
+    fb0: shader.fragment_output(0, vec4f)
+    image: shader.texture_2d(float)
+    texel: shader.uniform(vec2f)
+    uv: shader.varying(vec2f)
+    vertex: fn() {
+        self.uv = self.geom
+        self.vertex_pos = vec4f(self.geom, 0.0, 1.0)
+    }
+    fragment: fn() {
+        let p = self.uv
+        let t = self.texel
+        var c = self.image.sample(p) * 0.125
+        c = c + self.image.sample(p + t * vec2f(-1.0, -1.0)) * 0.125
+        c = c + self.image.sample(p + t * vec2f(1.0, -1.0)) * 0.125
+        c = c + self.image.sample(p + t * vec2f(-1.0, 1.0)) * 0.125
+        c = c + self.image.sample(p + t * vec2f(1.0, 1.0)) * 0.125
+        c = c + self.image.sample(p + t * vec2f(-2.0, -2.0)) * 0.03125
+        c = c + self.image.sample(p + t * vec2f(0.0, -2.0)) * 0.0625
+        c = c + self.image.sample(p + t * vec2f(2.0, -2.0)) * 0.03125
+        c = c + self.image.sample(p + t * vec2f(-2.0, 0.0)) * 0.0625
+        c = c + self.image.sample(p + t * vec2f(2.0, 0.0)) * 0.0625
+        c = c + self.image.sample(p + t * vec2f(-2.0, 2.0)) * 0.03125
+        c = c + self.image.sample(p + t * vec2f(0.0, 2.0)) * 0.0625
+        c = c + self.image.sample(p + t * vec2f(2.0, 2.0)) * 0.03125
+        self.fb0 = c
+    }
+}"#;
+
+// Half-typed colour math: every f16 result keeps its own rounding point.
+const HALF: &str = r#"{
+    geom: shader.vertex_buffer(vec2f, nil)
+    vertex_pos: shader.vertex_position(vec4f)
+    fb0: shader.fragment_output(0, vec4f)
+    uv: shader.varying(vec2f)
+    vertex: fn() {
+        self.uv = self.geom
+        self.vertex_pos = vec4f(self.geom, 0.0, 1.0)
+    }
+    fragment: fn() {
+        let a = f16(self.uv.x)
+        let b = f16(self.uv.y)
+        let c = a * b + a
+        let d = max(-c, abs(b))
+        self.fb0 = vec4f(f32(c), f32(d), f32(d * a), 1.0)
+    }
+}"#;
+
 const SWAP: &str = r#"{
     geom: shader.vertex_buffer(vec2f, nil)
     vertex_pos: shader.vertex_position(vec4f)
@@ -427,6 +478,8 @@ fn agx2_and_apple9_both_compile_all_conformance_shaders() {
         ("TEXTURE", TEXTURE, None, TileFormat::Unorm8),
         ("MATH", MATH, None, TileFormat::Unorm8),
         ("SWAP", SWAP, None, TileFormat::Unorm8),
+        ("BLUR", BLUR, None, TileFormat::Unorm8),
+        ("HALF", HALF, None, TileFormat::Unorm8),
     ] {
         with_splash_ir(src, |output, vm| {
             let a9 = AgxDrawBinary::compile(
@@ -441,6 +494,14 @@ fn agx2_and_apple9_both_compile_all_conformance_shaders() {
                 vm,
                 DrawOptions { blend, format, arch: AgxArch::Agx2 },
             )?;
+            let stats = apple_agx::apple9::isa::apple9_stage_stats(&a9.fragment.code).unwrap();
+            match name {
+                // The uniform and sample mask, then per four samples their coordinates and per
+                // eight their results, not a pair of waits per tap.
+                "BLUR" => assert!(stats.texture_samples == 13 && stats.waits <= 9, "{name}: {stats:?}"),
+                "HALF" => assert!(stats.instructions <= 40, "{name}: {stats:?}"),
+                _ => {}
+            }
             assert_eq!(a9.options.arch, AgxArch::Apple9, "{name}");
             assert_eq!(a2.options.arch, AgxArch::Agx2, "{name}");
             assert_eq!(a2.vertex.publication_count, 0, "{name}");

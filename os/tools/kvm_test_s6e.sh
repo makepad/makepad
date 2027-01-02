@@ -10,7 +10,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 SRC="$(mktemp -d /tmp/s6e_gate.XXXXXXXX)"
 # Standalone Cargo workspaces generate lockfiles in their manifest directories.
 new_locks=()
-for crate in kernel jit_host kvm_run platforms/x86_64/nv platforms/x86_64/nv/tests/cx_reference; do
+for crate in kernel relax_host kvm_run platforms/x86_64/nv platforms/x86_64/nv/tests/cx_reference; do
     if [[ ! -e "$OS/$crate/Cargo.lock" ]]; then new_locks+=("$OS/$crate/Cargo.lock"); fi
 done
 finish() {
@@ -31,15 +31,15 @@ if [[ ! -x "$COMPILER" ]]; then COMPILER="$BUILD/reference/x86_64-unknown-linux-
 MAKEPAD_REMOTE=0 "$COMPILER" "$SRC/references"
 # Append the warning gate to the image's configured freestanding target flags.
 (cd "$OS/kernel" && cargo --config 'target.x86_64-unknown-none.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-none --target-dir "$BUILD/kernel")
-(cd "$OS/jit_host" && cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$BUILD/jit")
+(cd "$OS/relax_host" && cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$BUILD/jit")
 (cd "$OS/kvm_run" && RUSTFLAGS="-D warnings" cargo build --offline --release --target-dir "$BUILD/vmm")
 
 KERNEL="$BUILD/kernel/x86_64-unknown-none/release/makepados"
-JIT="$BUILD/jit/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$BUILD/jit/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$BUILD/vmm/release/makepad-kvm"
 if [[ ! -x "$VMM" ]]; then VMM="$BUILD/vmm/x86_64-unknown-linux-gnu/release/makepad-kvm"; fi
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
   /^ *[0-9a-f]+:/ {
@@ -52,11 +52,11 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     plain = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
     if (line ~ /[yz]mm[0-9]/ || (m ~ /^v/ && !plain)) print "AVX " fn " " line
   }' > "$AVX"
-test ! -s "$AVX" || fail "makepad-jit holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
+test ! -s "$AVX" || fail "makepad-relax holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
 test -z "$(grep -rnE '^[[:space:]]*#!\[feature\(' --include='*.rs' "$OS" || true)" || fail "nightly feature"
 bash "$TOOLS/check_no_simd.sh" "$KERNEL"
 
-(cd "$OS/jit_host" && cargo tree --offline --target x86_64-unknown-linux-gnu --prefix none) | sed 's/ (.*//' | sort -u > "$SRC/tree"
+(cd "$OS/relax_host" && cargo tree --offline --target x86_64-unknown-linux-gnu --prefix none) | sed 's/ (.*//' | sort -u > "$SRC/tree"
 for crate in makepad-platform makepad-draw makepad-widgets; do
     grep -q "^$crate " "$SRC/tree" || fail "missing $crate in image tree"
 done

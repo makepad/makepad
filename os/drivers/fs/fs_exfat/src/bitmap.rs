@@ -1,6 +1,7 @@
-//! In-memory copy of the Allocation Bitmap and the cluster placement policy.
-use alloc::vec::Vec;
-use fs_common::FsError;
+//! The on-disk Allocation Bitmap, read a window at a time, and the cluster placement policy.
+//! A volume may declare half a GiB of bitmap, so no copy of it is kept in memory.
+use alloc::{vec, vec::Vec};
+use fs_common::{cache::BlockCache, BlockReader, FsError};
 
 /// Consecutive clusters `first .. first + len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,107 +28,213 @@ pub fn push_run(runs: &mut Vec<Run>, run: Run) {
     }
 }
 
+/// Bitmap bytes held at once.
+const WINDOW: u64 = 4096;
+
 pub struct Bitmap {
-    bytes: Vec<u8>,
+    /// Device byte runs with the bitmap offset each starts at, in order.
+    extents: Vec<(u64, u64)>,
     clusters: u32,
-    free: u32,
     /// Every cluster below this one is allocated.
     low: u32,
+    window: Vec<u8>,
+    /// Bitmap offset of the window, once it holds one.
+    at: Option<u64>,
 }
 
 impl Bitmap {
-    pub fn new(mut bytes: Vec<u8>, clusters: u32) -> Self {
-        // Padding bits of the last byte never count as free space.
-        if clusters % 8 != 0 {
-            if let Some(last) = bytes.last_mut() {
-                *last &= (1 << (clusters % 8)) - 1;
-            }
-        }
-        let used: u32 = bytes.iter().map(|b| b.count_ones()).sum();
+    /// `runs` are the device byte runs (address, length) of the bitmap in order.
+    pub fn new(runs: &[(u64, u64)], clusters: u32) -> Self {
+        let mut start = 0;
+        let extents = runs
+            .iter()
+            .map(|&(at, len)| {
+                start += len;
+                (start - len, at)
+            })
+            .collect();
         Self {
-            bytes,
+            extents,
             clusters,
-            free: clusters - used,
             low: 2,
+            window: vec![0; WINDOW as usize],
+            at: None,
         }
-    }
-
-    pub fn free(&self) -> u32 {
-        self.free
     }
 
     fn end(&self) -> u32 {
         self.clusters + 2
     }
 
-    fn used(&self, cluster: u32) -> bool {
-        let bit = cluster - 2;
-        self.bytes[(bit / 8) as usize] & (1 << (bit % 8)) != 0
+    fn bytes(&self) -> u64 {
+        u64::from(self.clusters).div_ceil(8)
     }
 
-    pub fn all_used(&self, run: Run) -> bool {
-        run.first >= 2
-            && run
-                .first
-                .checked_add(run.len)
-                .is_some_and(|end| end <= self.end())
-            && (run.first..run.end()).all(|c| self.used(c))
+    /// Device address of bitmap byte `offset`, and how many bytes follow it there.
+    fn locate(&self, offset: u64) -> Result<(u64, u64), FsError> {
+        let next = self.extents.partition_point(|e| e.0 <= offset);
+        let &(start, at) = next
+            .checked_sub(1)
+            .and_then(|i| self.extents.get(i))
+            .ok_or(FsError::Corrupt)?;
+        let end = self.extents.get(next).map_or(self.bytes(), |e| e.0);
+        let left = end.checked_sub(offset).filter(|&n| n != 0).ok_or(FsError::Corrupt)?;
+        Ok((at + offset - start, left))
     }
 
-    /// Marks `run` and returns the byte offset and new contents of the changed range.
-    pub fn set(&mut self, run: Run, used: bool) -> (u64, &[u8]) {
-        for cluster in run.first..run.end() {
-            if self.used(cluster) != used {
-                let bit = cluster - 2;
-                self.bytes[(bit / 8) as usize] ^= 1 << (bit % 8);
-                self.free = if used { self.free - 1 } else { self.free + 1 };
+    /// Moves the window over bitmap byte `offset` and returns that byte's index in it.
+    fn load<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        offset: u64,
+    ) -> Result<usize, FsError> {
+        let base = offset / WINDOW * WINDOW;
+        if self.at != Some(base) {
+            self.at = None;
+            let end = (base + WINDOW).min(self.bytes());
+            let mut pos = base;
+            while pos < end {
+                let (at, left) = self.locate(pos)?;
+                let n = left.min(end - pos);
+                let from = (pos - base) as usize;
+                cache.read_meta_at(at, &mut self.window[from..from + n as usize])?;
+                pos += n;
+            }
+            self.at = Some(base);
+        }
+        Ok((offset - base) as usize)
+    }
+
+    /// The first cluster in `from..end` that is allocated, or free, as `used` asks; else `end`.
+    fn find<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        from: u32,
+        end: u32,
+        used: bool,
+    ) -> Result<u32, FsError> {
+        let mut cluster = from;
+        while cluster < end {
+            let bit = cluster - 2;
+            let index = self.load(cache, u64::from(bit / 8))?;
+            let byte = self.window[index];
+            let hits = if used { byte } else { !byte } >> (bit % 8);
+            if hits != 0 {
+                return Ok((cluster + hits.trailing_zeros()).min(end));
+            }
+            cluster = cluster.saturating_add(8 - bit % 8);
+        }
+        Ok(end)
+    }
+
+    /// Allocated clusters on the volume. This reads the whole bitmap.
+    pub fn count_used<B: BlockReader>(&mut self, cache: &mut BlockCache<B>) -> Result<u32, FsError> {
+        let mut used = 0;
+        let mut offset = 0;
+        while offset < self.bytes() {
+            self.load(cache, offset)?;
+            let n = (self.bytes() - offset).min(WINDOW);
+            let window = &self.window[..n as usize];
+            used += window.iter().map(|b| b.count_ones()).sum::<u32>();
+            offset += n;
+            // Padding bits of the last byte are no clusters.
+            if offset == self.bytes() && self.clusters % 8 != 0 {
+                used -= (window[n as usize - 1] >> (self.clusters % 8)).count_ones();
+            }
+        }
+        Ok(used)
+    }
+
+    pub fn all_used<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        run: Run,
+    ) -> Result<bool, FsError> {
+        match run.first.checked_add(run.len) {
+            Some(end) if run.first >= 2 && end <= self.end() => {
+                Ok(self.find(cache, run.first, end, false)? == end)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Marks the clusters at the start of `run` whose bits lie together on the device.
+    /// Returns how many that is, how many of them changed, and the bytes to write where.
+    pub fn set<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        run: Run,
+        used: bool,
+    ) -> Result<(u32, u32, u64, &[u8]), FsError> {
+        let first = run.first - 2;
+        let offset = u64::from(first / 8);
+        let from = self.load(cache, offset)?;
+        let (at, left) = self.locate(offset)?;
+        let room = left.min(WINDOW - from as u64) * 8 - u64::from(first % 8);
+        let len = u64::from(run.len).min(room) as u32;
+        let mut changed = 0;
+        for bit in first % 8..first % 8 + len {
+            let (index, mask) = (from + (bit / 8) as usize, 1 << (bit % 8));
+            if (self.window[index] & mask != 0) != used {
+                self.window[index] ^= mask;
+                changed += 1;
             }
         }
         if !used {
             self.low = self.low.min(run.first);
         }
-        let from = ((run.first - 2) / 8) as usize;
-        let to = ((run.end() - 2).div_ceil(8)) as usize;
-        (from as u64, &self.bytes[from..to])
+        let to = from + (first % 8 + len).div_ceil(8) as usize;
+        Ok((len, changed, at, &self.window[from..to]))
+    }
+
+    /// Forgets the window after a failed write: the device decides what the bits are.
+    pub fn forget(&mut self) {
+        self.at = None;
     }
 
     /// The next free run at or after `from`, no longer than `max`.
-    fn next_free(&self, mut from: u32, max: u32) -> Option<Run> {
-        while from < self.end() {
-            let bit = from - 2;
-            if bit % 8 == 0 && self.bytes[(bit / 8) as usize] == 0xff {
-                from = from.saturating_add(8);
-            } else if self.used(from) {
-                from += 1;
-            } else {
-                let mut len = 1;
-                while len < max && from + len < self.end() && !self.used(from + len) {
-                    len += 1;
-                }
-                return Some(Run { first: from, len });
-            }
+    fn next_free<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        from: u32,
+        max: u32,
+    ) -> Result<Option<Run>, FsError> {
+        let end = self.end();
+        let first = self.find(cache, from, end, false)?;
+        if first >= end {
+            return Ok(None);
         }
-        None
+        let len = self.find(cache, first, first.saturating_add(max).min(end), true)? - first;
+        Ok(Some(Run { first, len }))
     }
 
     /// The free run starting exactly at `at`, to extend a chain in place.
-    pub fn run_at(&self, at: u32, max: u32) -> Option<Run> {
-        (at >= 2 && at < self.end() && !self.used(at))
-            .then(|| self.next_free(at, max))
-            .flatten()
+    pub fn run_at<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        at: u32,
+        max: u32,
+    ) -> Result<Option<Run>, FsError> {
+        if at < 2 || at >= self.end() {
+            return Ok(None);
+        }
+        let end = at.saturating_add(max).min(self.end());
+        let len = self.find(cache, at, end, true)? - at;
+        Ok((len != 0).then_some(Run { first: at, len }))
     }
 
     /// Chooses `count` free clusters without marking them: one contiguous run
     /// if there is one, otherwise the lowest free clusters.
-    pub fn plan(&mut self, count: u32) -> Result<Vec<Run>, FsError> {
-        if count > self.free {
-            return Err(FsError::NoSpace);
-        }
-        self.low = self.next_free(self.low, 1).map_or(self.end(), |r| r.first);
+    pub fn plan<B: BlockReader>(
+        &mut self,
+        cache: &mut BlockCache<B>,
+        count: u32,
+    ) -> Result<Vec<Run>, FsError> {
+        self.low = self.next_free(cache, self.low, 1)?.map_or(self.end(), |r| r.first);
         let mut from = self.low;
-        while let Some(run) = self.next_free(from, count) {
+        while let Some(run) = self.next_free(cache, from, count)? {
             if run.len == count {
-                return Ok(alloc::vec![run]);
+                return Ok(vec![run]);
             }
             from = run.end();
         }
@@ -135,7 +242,7 @@ impl Bitmap {
         let mut need = count;
         from = self.low;
         while need > 0 {
-            let run = self.next_free(from, need).ok_or(FsError::NoSpace)?;
+            let run = self.next_free(cache, from, need)?.ok_or(FsError::NoSpace)?;
             from = run.end();
             need -= run.len;
             runs.push(run);

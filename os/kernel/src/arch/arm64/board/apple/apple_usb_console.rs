@@ -141,6 +141,13 @@ pub struct UsbConsole {
     pub reboot: bool,
     /// A host `Ping` arrived since the boot loop last took it.
     host_ota_contact: bool,
+    dwc3_base: u64,
+    /// The port's interrupt lines, for its owner under the scheduler. Empty: it stays polled.
+    pub irq_lines: Vec<u32>,
+    /// The event buffer raises the interrupt.
+    irq_open: bool,
+    /// Controller events taken so far. Wraps.
+    events: u32,
 }
 impl UsbConsole {
     /// Brings the port named by the FDT up in device mode. Stage-1 left it powered and halted.
@@ -180,6 +187,7 @@ impl UsbConsole {
             ram: info.memory, reserved: info.reserved_memory, fb: info.simplefb.map(|f| DtbMemRegion { base: f.phys_base, size: f.size }),
             epoch: now as u32, capability: super::stage2_ping(chip, kexec_allowed),
             fault_check: now, fault: None, reboot: false, host_ota_contact: false,
+            dwc3_base, irq_lines: Vec::new(), irq_open: false, events: 0,
         };
         let started = (|| {
             warm_reset(regs)?;
@@ -265,8 +273,33 @@ impl UsbConsole {
         r.wait_ms(usb::DSTS, DSTS_HALTED, 0, 500, "USB run/PHY timeout").map(|_| ())
     }
 
+    /// Reads the port's interrupt lines from the firmware's device tree, before the scheduler.
+    pub fn find_irq_lines(&mut self, reserved: &[DtbMemRegion]) {
+        self.irq_lines = super::apple_usb_host::adt_usb_host_lines(reserved, self.dwc3_base);
+    }
+
+    /// Lets the event buffer raise its interrupt, or masks it as [`Self::start_events`] left it.
+    /// Only `apple-house` opens it, once it runs: everybody before and after it polls.
+    pub fn set_irq(&mut self, on: bool) -> Result<()> {
+        if self.irq_open == on { return Ok(()); }
+        // A failed write leaves the mask unknown, which the next closing has to settle.
+        self.irq_open = true;
+        self.regs.write(usb::GEVNTSIZ, EVENT_BYTES as u32 | u32::from(!on) << 31)?;
+        self.regs.read(usb::GEVNTSIZ)?;
+        self.irq_open = on;
+        Ok(())
+    }
+
+    pub fn events(&self) -> u32 { self.events }
+
+    /// The port is at rest, and only new log text gives it something to send.
+    pub fn awaits_log(&self) -> bool {
+        self.terminal_open() && matches!(self.tx, Tx::Idle) && self.pending_reply.is_none() && self.discard == 0 && self.parser.payload_remaining() == 0
+    }
+
     /// Consumes the device. Frames can return to the allocator only after DMA has stopped.
     pub fn quiesce(mut self) -> Result<()> {
+        let closed = self.set_irq(false);
         self.kexec_rx = None;
         self.flash_store = None;
         self.refresh_system = None;
@@ -294,7 +327,7 @@ impl UsbConsole {
         if halted.is_err() || off.is_err() { return Err("USB DMA stop unconfirmed; frames retained"); }
         mm_heap::free_frames(self.slab, DMA_ORDER);
         mm_heap::free_frames(self.tables, DMA_ORDER);
-        mask.and(cancel).and(stop).and(drain)
+        closed.and(mask).and(cancel).and(stop).and(drain)
     }
 
     fn command(&self, c: DepCommand) -> Result<u32> {
@@ -715,6 +748,7 @@ impl UsbConsole {
     /// Terminal TX only. Never parse new uploads or drop a pending handoff while
     /// the faulting thread may hold the heap, page tables or store.
     pub fn flush_fatal_log(&mut self, cursor: Option<usize>) {
+        let _ = self.set_irq(false);
         if !self.terminal_open() { return; }
         if matches!(self.tx, Tx::Text(..) | Tx::Ack(After::Text(_))) {
             // The log replaces an unfinished reply; leaked, not freed, as the heap may be held.
@@ -733,8 +767,31 @@ impl UsbConsole {
         }, core::hint::spin_loop);
     }
 
-    /// Handles every pending controller event, then moves console and OTA bytes.
+    /// Handles every pending controller event, then moves console and OTA bytes. An upload is
+    /// followed for a slice of 50 ms.
     pub fn poll(&mut self) -> Result<()> {
+        self.check_faults()?;
+        // Expiring a service slice leaves the upload intact for the next dispatch.
+        poll_bounded(timer::monotonic_ns, 50_000_000, 5_000_000, || {
+            if let Err(e) = self.pass() { return Ok(Some(Err(e))); }
+            Ok((self.handoff_ready() || self.kexec_rx.is_none()).then_some(Ok(())))
+        }, core::hint::spin_loop).unwrap_or(Ok(()))
+    }
+
+    /// [`Self::poll`] for a caller that sleeps until the port's interrupt: one pass. Whatever the
+    /// pass started ends in an event.
+    pub fn poll_once(&mut self) -> Result<()> {
+        self.check_faults()?;
+        self.pass()
+    }
+
+    fn pass(&mut self) -> Result<()> {
+        self.drain_events()?;
+        if self.handoff_ready() { return Ok(()); }
+        self.pump()
+    }
+
+    fn check_faults(&mut self) -> Result<()> {
         let now = timer::counter();
         if now.wrapping_sub(self.fault_check) >= timer::freq_hz() {
             self.fault_check = now;
@@ -750,13 +807,7 @@ impl UsbConsole {
                 r.write(dart::ERROR, status)?;
             }
         }
-        // Expiring a service slice leaves the upload intact for the next dispatch.
-        poll_bounded(timer::monotonic_ns, 50_000_000, 5_000_000, || {
-            if let Err(e) = self.drain_events() { return Ok(Some(Err(e))); }
-            if self.handoff_ready() { return Ok(Some(Ok(()))); }
-            if let Err(e) = self.pump() { return Ok(Some(Err(e))); }
-            Ok(self.kexec_rx.is_none().then_some(Ok(())))
-        }, core::hint::spin_loop).unwrap_or(Ok(()))
+        Ok(())
     }
 
     fn drain_events(&mut self) -> Result<()> {
@@ -779,6 +830,7 @@ impl UsbConsole {
         let word = unsafe { core::ptr::read_volatile(self.ptr(EVENT_OFF + pos).cast::<u32>()) };
         self.event = (pos + 4) % EVENT_BYTES;
         self.regs.write(usb::GEVNTCOUNT, 4)?;
+        self.events = self.events.wrapping_add(1);
         Ok(Some(Dwc3Event::decode(u32::from_le(word))))
     }
 }

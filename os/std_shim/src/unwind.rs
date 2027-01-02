@@ -3,8 +3,9 @@
 //! The image is one static executable. libgcc's unwinder asks where its unwind table is
 //! (`_dl_find_object`, `dl_iterate_phdr`); code the JIT compiles finds the C library's
 //! functions by name (`dlsym`), which is `HOST_SYMBOLS` here: every C name this library
-//! exports. Being in that table is also what keeps a function in the image when nothing in
-//! the image itself calls it.
+//! exports, but for what only an image that Relax compiles calls (`relax_alloc`, `__mkp_args`,
+//! `__mkp_unwind_abort` and the like). Being in that table is also what keeps a function in the
+//! image when nothing in the image itself calls it.
 
 use crate::{cstr, pal, Lock, Racy};
 use alloc::vec::Vec;
@@ -345,6 +346,14 @@ pub extern "C" fn __mkp_code_publish_sync(addr: u64, len: usize) -> i32 {
     (pal().code_publish_sync)(addr, len)
 }
 
+/// The protection of the execute view of whole code pages `[addr, addr + len)`: 0 none, 1 read-only,
+/// 2 read and execute. Every core that runs JIT code sees it when this returns, and the write view
+/// stays. 0, or a negative errno. (`mprotect` manages anonymous memory and refuses code.)
+#[no_mangle]
+pub extern "C" fn __mkp_wx_protect_rx(addr: u64, len: usize, prot: u8) -> i32 {
+    (pal().wx_protect_rx)(addr, len, prot)
+}
+
 /// The `PAL_CODE_SYNC_*` bits `__mkp_code_publish_sync` provides on this kernel.
 #[no_mangle]
 pub extern "C" fn __mkp_code_publish_caps() -> u32 {
@@ -355,6 +364,8 @@ pub extern "C" fn __mkp_code_publish_caps() -> u32 {
 // The C names
 // ---------------------------------------------------------------------------------------------
 
+/// A row of the section a reader of the image's file finds the names in (os/core's jit_identity).
+#[repr(C)]
 pub struct Symbol {
     name: &'static str,
     addr: *const (),
@@ -368,9 +379,10 @@ macro_rules! sym {
     };
 }
 
-/// Every C function this library exports, sorted by name.
+/// Every C function this library exports to code the JIT compiles, sorted by name.
 #[used]
-pub static HOST_SYMBOLS: [Symbol; 330] = [
+#[link_section = "mkp_jit_symbols"]
+pub static HOST_SYMBOLS: [Symbol; 337] = [
     sym!("__cxa_thread_atexit_impl", crate::pthread::__cxa_thread_atexit_impl),
     sym!("__errno", crate::__errno),
     sym!("__errno_location", crate::__errno_location),
@@ -386,6 +398,7 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("__mkp_store_hold", crate::fs_store::__mkp_store_hold),
     sym!("__mkp_store_list_holds", crate::fs_store::__mkp_store_list_holds),
     sym!("__mkp_store_release", crate::fs_store::__mkp_store_release),
+    sym!("__mkp_wx_protect_rx", __mkp_wx_protect_rx),
     sym!("__mkp_wx_reserve_unit", __mkp_wx_reserve_unit),
     sym!("__mkp_wx_retire_unit", __mkp_wx_retire_unit),
     sym!("__res_init", crate::net_sock::__res_init),
@@ -442,8 +455,14 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("dup", crate::fs_store::dup),
     sym!("dup2", crate::fs_store::dup2),
     sym!("dup3", crate::fs_store::dup3),
-    sym!("epoll_create1", crate::net_stub::epoll_create1),
-    sym!("eventfd", crate::net_stub::eventfd),
+    sym!("epoll_create", crate::fs_store::epoll_create),
+    sym!("epoll_create1", crate::fs_store::epoll_create1),
+    sym!("epoll_ctl", crate::fs_store::epoll_ctl),
+    sym!("epoll_pwait", crate::fs_store::epoll_pwait),
+    sym!("epoll_wait", crate::fs_store::epoll_wait),
+    sym!("eventfd", crate::fs_store::eventfd),
+    sym!("eventfd_read", crate::fs_store::eventfd_read),
+    sym!("eventfd_write", crate::fs_store::eventfd_write),
     sym!("execvp", crate::net_stub::execvp),
     sym!("exit", crate::c_exit),
     sym!("exp", crate::math::exp),
@@ -470,11 +489,11 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("fprintf", crate::fprintf),
     sym!("free", crate::heap::free),
     sym!("freeaddrinfo", crate::net_sock::freeaddrinfo),
-    sym!("fstat", crate::fs_store::fstat64),
+    sym!("fstat", crate::fs_store::fstat),
     sym!("fstat64", crate::fs_store::fstat64),
     sym!("fstatat64", crate::fs_store::fstatat64),
     sym!("fsync", crate::fs_store::fsync),
-    sym!("ftruncate", crate::fs_store::ftruncate64),
+    sym!("ftruncate", crate::fs_store::ftruncate),
     sym!("ftruncate64", crate::fs_store::ftruncate64),
     sym!("futimens", crate::fs_store::futimens),
     sym!("fwrite", crate::fwrite),
@@ -524,9 +543,9 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("log2", crate::math::log2),
     sym!("log2f", crate::math::log2f),
     sym!("logf", crate::math::logf),
-    sym!("lseek", crate::fs_store::lseek64),
+    sym!("lseek", crate::fs_store::lseek),
     sym!("lseek64", crate::fs_store::lseek64),
-    sym!("lstat", crate::fs_store::lstat64),
+    sym!("lstat", crate::fs_store::lstat),
     sym!("lstat64", crate::fs_store::lstat64),
     sym!("madvise", crate::heap::madvise),
     sym!("makepad_os_git_head_oid", crate::fs_store::makepad_os_git_head_oid),
@@ -587,7 +606,7 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("pow", crate::math::pow),
     sym!("powf", crate::math::powf),
     sym!("prctl", crate::syscall::prctl),
-    sym!("pread", crate::fs_store::pread64),
+    sym!("pread", crate::fs_store::pread),
     sym!("pread64", crate::fs_store::pread64),
     sym!("process_vm_readv", crate::syscall::process_vm_readv),
     sym!("pthread_attr_destroy", crate::pthread::pthread_attr_destroy),
@@ -620,11 +639,11 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("pthread_setspecific", crate::pthread::pthread_setspecific),
     sym!("pthread_sigmask", crate::pthread::pthread_sigmask),
     sym!("putenv", crate::putenv),
-    sym!("pwrite", crate::fs_store::pwrite64),
+    sym!("pwrite", crate::fs_store::pwrite),
     sym!("pwrite64", crate::fs_store::pwrite64),
     sym!("raise", crate::pthread::raise),
     sym!("read", crate::fs_store::read),
-    sym!("readdir", crate::fs_store::readdir64),
+    sym!("readdir", crate::fs_store::readdir),
     sym!("readdir64", crate::fs_store::readdir64),
     sym!("readlink", crate::fs_store::readlink),
     sym!("readv", crate::fs_store::readv),
@@ -676,7 +695,7 @@ pub static HOST_SYMBOLS: [Symbol; 330] = [
     sym!("socket", crate::net_sock::socket),
     sym!("socketpair", crate::fs_store::socketpair),
     sym!("splice", crate::fs_store::splice),
-    sym!("stat", crate::fs_store::stat64),
+    sym!("stat", crate::fs_store::stat),
     sym!("stat64", crate::fs_store::stat64),
     sym!("statvfs", crate::fs_store::statvfs),
     sym!("statx", crate::fs_store::statx),

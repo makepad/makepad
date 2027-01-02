@@ -11,8 +11,11 @@
 //! message (a 5 or 7 byte write, a plain 11 byte read) does not fit it and is refused with
 //! `DdcError::BusIo` rather than split into transactions a monitor would misread.
 //!
-//! The PHY's analog settings (charge pump, PLL divider, current, termination, swing) depend on the
+//! The PHY's PLL settings follow the pixel clock, its driver settings (termination, swing) the
 //! board's routing; they come in as a [`TmdsPhyConfig`] the board supplies for each pixel clock.
+//! [`RK3399_TMDS_PHY`] has the SoC's PLL settings with a driver for a 50 ohm board.
+//!
+//! The link runs in DVI mode: RGB pixels alone, no data islands, so no InfoFrame is owed.
 
 use crate::board::{Pin, Timing};
 use crate::mmio::poll;
@@ -27,6 +30,8 @@ pub mod reg {
     pub const REVISION_ID: u32 = 0x0001;
     pub const PRODUCT_ID0: u32 = 0x0002;
     pub const PRODUCT_ID1: u32 = 0x0003;
+    /// The PHY generation: 0xf2 / 0xe2 HDMI 3D TX, 0xf3 / 0xe3 HDMI 2.0 TX.
+    pub const CONFIG2_ID: u32 = 0x0006;
     pub const IH_PHY_STAT0: u32 = 0x0104;
     pub const IH_I2CM_STAT0: u32 = 0x0105;
     pub const IH_I2CMPHY_STAT0: u32 = 0x0108;
@@ -77,6 +82,7 @@ pub mod reg {
     pub const MC_SWRSTZ: u32 = 0x4002;
     pub const MC_FLOWCTRL: u32 = 0x4004;
     pub const MC_PHYRSTZ: u32 = 0x4005;
+    pub const MC_LOCKONCLOCK: u32 = 0x4006;
     pub const MC_HEACPHY_RST: u32 = 0x4007;
     pub const I2CM_SLAVE: u32 = 0x7e00;
     pub const I2CM_ADDRESS: u32 = 0x7e01;
@@ -95,6 +101,7 @@ pub mod bits {
     pub const PHY_HPD: u32 = 1 << 1;
     pub const PHY_TX_LOCK: u32 = 1 << 0;
     /// IH_PHY_STAT0 / IH_MUTE_PHY_STAT0: HPD change.
+    pub const IH_MUTE_ALL: u32 = 0x03;
     pub const IH_PHY_HPD: u32 = 1 << 0;
     pub const I2CM_ERROR: u32 = 1 << 0;
     pub const I2CM_DONE: u32 = 1 << 1;
@@ -109,10 +116,20 @@ pub mod bits {
     pub const CONF0_TXPWRON: u32 = 1 << 3;
     pub const CONF0_ENHPDRXSENSE: u32 = 1 << 2;
     pub const CONF0_PDDQ: u32 = 1 << 4;
+    /// SVSRET_MODEZ, active low: 0 belongs to the powered-down PHY (TRM part 2, 5.6.5 step 1),
+    /// so it is 1 from before the PHY leaves reset for as long as the transmitter is on.
+    pub const CONF0_SVSRET: u32 = 1 << 5;
     pub const CONF0_SELDATAENPOL: u32 = 1 << 1;
-    pub const PHY_TST0_TESTCLR: u32 = 1 << 5;
+    /// PHY_CONF0 with the transmitter off: the PHY out of power-down, so its registers answer,
+    /// and its HPD comparator on, without which PHY_STAT0's HPD reads 0 (TRM part 2, 5.6.2).
+    pub const CONF0_IDLE: u32 = CONF0_SELDATAENPOL | CONF0_ENHPDRXSENSE;
+    /// MC_PHYRSTZ is active high on this PHY generation, and set out of reset.
+    pub const PHY_RESET: u32 = 1;
     /// MC_CLKDIS: audio, CSC, CEC and HDCP clocks off; pixel and TMDS on.
     pub const CLKDIS_VIDEO_ONLY: u32 = 0x78;
+    /// MC_LOCKONCLOCK: a clock was seen since its bit was last cleared (write 1 to clear).
+    pub const CLOCK_PIXEL: u32 = 1 << 6;
+    pub const CLOCK_TMDS: u32 = 1 << 5;
 }
 
 pub const DDC_ADDR: u32 = 0x50;
@@ -142,6 +159,34 @@ pub struct TmdsPhyConfig {
     pub vlev_ctrl: u16,
 }
 
+/// PLL settings: RK3399 TRM part 2, table 5-6, the 8-bit rows without pixel repetition. The rows
+/// fall in four bands; a clock between two bands takes the upper one's.
+const fn tmds_phy(cpce_ctrl: u16, curr_ctrl: u16, gmp_ctrl: u16, driver: (u16, u16)) -> TmdsPhyConfig {
+    let (txterm, level) = driver;
+    TmdsPhyConfig { cpce_ctrl, gmp_ctrl, curr_ctrl, txterm, cksymtx_ctrl: CKSYMTX_NO_PREEMPHASIS, vlev_ctrl: level << 5 | level }
+}
+
+/// CKSYMTXCTRL: override (15), data (3) and clock (0) symbols driven, no pre-emphasis (2, 1).
+const CKSYMTX_NO_PREEMPHASIS: u16 = 1 << 15 | 1 << 3 | 1;
+/// (TXTERM, supply level) for a 0.5 V swing on 50 ohm lines. Up to 165 MHz HDMI wants the high
+/// level at 3.3 V, so the source is unterminated (7) and the low level is 2.8 V (level 19).
+const DRIVER_OPEN: (u16, u16) = (7, 19);
+/// Above 165 MHz: 100 ohm source termination (4), low level 2.675 V (level 10).
+const DRIVER_100_OHM: (u16, u16) = (4, 10);
+
+/// The RK3399's TMDS PHY settings by pixel clock. Derivation and sources:
+/// `os/docs/hw/dho900/rk3399-soc-io-map.md`, "HDMI transmitter bring-up".
+pub static RK3399_TMDS_PHY: [(u64, TmdsPhyConfig); 5] = [
+    (44_900_000, tmds_phy(0x00b3, 0x0018, 0, DRIVER_OPEN)),
+    (90_000_000, tmds_phy(0x0072, 0x0028, 1, DRIVER_OPEN)),
+    (165_000_000, tmds_phy(0x0051, 0x0038, 2, DRIVER_OPEN)),
+    (182_750_000, tmds_phy(0x0051, 0x0038, 2, DRIVER_100_OHM)),
+    (340_000_000, tmds_phy(0x0040, 0x0038, 3, DRIVER_100_OHM)),
+];
+
+/// The slowest TMDS clock; slower modes need pixel repetition, which is not set up here.
+pub const TMDS_MIN_PIXEL_HZ: u64 = 25_000_000;
+
 pub mod phy_reg {
     pub const CKCALCTRL: u8 = 0x05;
     pub const CPCE_CTRL: u8 = 0x06;
@@ -155,16 +200,39 @@ pub mod phy_reg {
 
 /// The board's PHY settings by pixel clock: each entry serves clocks up to its bound.
 pub fn tmds_phy_for(table: &[(u64, TmdsPhyConfig)], pixel_hz: u64) -> Option<TmdsPhyConfig> {
+    if pixel_hz < TMDS_MIN_PIXEL_HZ { return None; }
     table.iter().filter(|(max, _)| pixel_hz <= *max).min_by_key(|(max, _)| *max).map(|(_, c)| *c)
 }
 
 impl TmdsPhyConfig {
     /// PHY I2C writes in order.
-    pub fn writes(&self) -> [(u8, u16); 7] {
+    pub fn writes(&self) -> [(u8, u16); 6] {
         use phy_reg::*;
-        [(PLLPHBYCTRL, 0), (CPCE_CTRL, self.cpce_ctrl), (GMPCTRL, self.gmp_ctrl), (CURRCTRL, self.curr_ctrl), (TXTERM, self.txterm), (CKSYMTXCTRL, self.cksymtx_ctrl), (VLEVCTRL, self.vlev_ctrl)]
+        [(CPCE_CTRL, self.cpce_ctrl), (GMPCTRL, self.gmp_ctrl), (CURRCTRL, self.curr_ctrl), (TXTERM, self.txterm), (CKSYMTXCTRL, self.cksymtx_ctrl), (VLEVCTRL, self.vlev_ctrl)]
     }
 }
+
+/// How many PHY registers a [`PhySnapshot`] holds, from register 0.
+pub const PHY_SNAPSHOT_REGS: usize = 0x20;
+
+/// The transmitter as it stood, still powered, when the PHY's PLL did not lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhySnapshot {
+    pub phy_type: u8,
+    pub phy_stat0: u8,
+    pub phy_conf0: u8,
+    pub phy_tst0: u8,
+    pub phyrstz: u8,
+    pub clkdis: u8,
+    /// MC_LOCKONCLOCK, cleared just before the power-on: the clocks that ran since.
+    pub clocks: u8,
+    /// PHY registers 0x00.. over its I2C master; `None` where the read failed.
+    pub regs: [Option<u16>; PHY_SNAPSHOT_REGS],
+}
+
+/// How long the PHY's PLL gets to lock. The i.MX 6 data sheet gives the same PHY family 3.35 ms at
+/// its slowest pixel clock.
+const PHY_LOCK_NS: u64 = 20 * MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdmiError {
@@ -174,7 +242,7 @@ pub enum HdmiError {
     PhyI2cTimeout,
     /// The PHY's I2C master reported an error (no ACK) for this PHY register.
     PhyI2cNack { reg: u8 },
-    PhyNoLock,
+    PhyNoLock(PhySnapshot),
     Edid(EdidError),
 }
 
@@ -214,8 +282,10 @@ impl<M: Mmio> Hdmi<M> {
         u32::from(self.rd(reg::PHY_STAT0)) & bits::PHY_HPD != 0
     }
 
-    /// All interrupt sources muted except the PHY's HPD change.
+    /// The PHY idle with its HPD comparator on, all interrupt sources muted except the PHY's
+    /// HPD change.
     pub fn init_irqs(&mut self) {
+        self.phy_idle();
         for r in reg::IH_MUTE_FIRST..=reg::IH_MUTE_LAST {
             self.wr(r, 0xff);
         }
@@ -227,10 +297,20 @@ impl<M: Mmio> Hdmi<M> {
         self.wr(reg::IH_MUTE, 0);
     }
 
+    /// Mutes every interrupt of the transmitter, or lets a waiting one raise its line again.
+    pub fn mute_irqs(&self, muted: bool) {
+        self.wr(reg::IH_MUTE, if muted { bits::IH_MUTE_ALL } else { 0 });
+    }
+
+    /// A hot-plug change waits for [`Self::take_hotplug`].
+    pub fn hotplug_pending(&self) -> bool {
+        u32::from(self.rd(reg::IH_PHY_STAT0)) & bits::IH_PHY_HPD != 0
+    }
+
     /// Takes a pending hot-plug change; returns the new state. The polarity flips so the next
     /// edge raises the interrupt again.
     pub fn take_hotplug(&mut self) -> Option<bool> {
-        if u32::from(self.rd(reg::IH_PHY_STAT0)) & bits::IH_PHY_HPD == 0 {
+        if !self.hotplug_pending() {
             return None;
         }
         let now = self.connected();
@@ -330,9 +410,9 @@ impl<M: Mmio> Hdmi<M> {
         HdmiDdc { hdmi: self, clock, segment: 0 }
     }
 
-    /// Frame composer input timing (HDMI mode, DE active high).
+    /// Frame composer input timing (DVI mode, DE active high).
     pub fn set_frame_composer(&self, t: &Timing) {
-        let conf = (t.vsync_high as u32) << 6 | (t.hsync_high as u32) << 5 | 1 << 4 | 1 << 3;
+        let conf = (t.vsync_high as u32) << 6 | (t.hsync_high as u32) << 5 | 1 << 4;
         self.wr(reg::FC_INVIDCONF, conf);
         let hblank = t.htotal() - t.hactive;
         let vblank = t.vtotal() - t.vactive;
@@ -386,8 +466,7 @@ impl<M: Mmio> Hdmi<M> {
     }
 
     /// Reads TMDS PHY register `r` back over the PHY's I2C master: the 16-bit value, high byte
-    /// from `PHY_I2CM_DATAI_1`, low byte from `PHY_I2CM_DATAI_0`. Used to capture a board's
-    /// live PHY settings (see `phy_reg`) before choosing its [`TmdsPhyConfig`] table.
+    /// from `PHY_I2CM_DATAI_1`, low byte from `PHY_I2CM_DATAI_0`.
     pub fn phy_i2c_read(&self, clock: &impl Clock, r: u8) -> Result<u16, HdmiError> {
         self.wr(reg::IH_I2CMPHY_STAT0, 0xff);
         self.wr(reg::PHY_I2CM_SLAVE, PHY_I2C_ADDR);
@@ -396,14 +475,31 @@ impl<M: Mmio> Hdmi<M> {
         Ok(u16::from(self.rd(reg::PHY_I2CM_DATAI_1)) << 8 | u16::from(self.rd(reg::PHY_I2CM_DATAI_0)))
     }
 
-    /// TMDS PHY off: transmitter powered down, PHY in power-down (PDDQ). `set_mode` powers it
-    /// up again.
-    pub fn phy_power_down(&self) {
-        self.wr(reg::PHY_CONF0, bits::CONF0_SELDATAENPOL | bits::CONF0_PDDQ);
+    /// TMDS transmitter off, PHY out of reset with its HPD comparator on: a plugged sink is
+    /// seen. `set_mode` powers the transmitter up again.
+    pub fn phy_idle(&self) {
+        self.wr(reg::MC_PHYRSTZ, 0);
+        self.wr(reg::PHY_CONF0, bits::CONF0_IDLE);
     }
 
-    /// Video path for `t` (RGB 4:4:4 8-bit, no colour conversion) and the TMDS PHY.
+    fn phy_snapshot(&self, clock: &impl Clock) -> PhySnapshot {
+        PhySnapshot {
+            phy_type: self.rd(reg::CONFIG2_ID),
+            phy_stat0: self.rd(reg::PHY_STAT0),
+            phy_conf0: self.rd(reg::PHY_CONF0),
+            phy_tst0: self.rd(reg::PHY_TST0),
+            phyrstz: self.rd(reg::MC_PHYRSTZ),
+            clkdis: self.rd(reg::MC_CLKDIS),
+            clocks: self.rd(reg::MC_LOCKONCLOCK),
+            regs: core::array::from_fn(|r| self.phy_i2c_read(clock, r as u8).ok()),
+        }
+    }
+
+    /// Video path for `t` (RGB 4:4:4 8-bit, no colour conversion) and the TMDS PHY, in the order
+    /// of TRM part 2, 5.6.5. The PHY's PLL locks to the pixel clock, so the VOP must be running.
     pub fn set_mode(&self, clock: &impl Clock, t: &Timing, phy: &TmdsPhyConfig) -> Result<(), HdmiError> {
+        self.wr(reg::MC_PHYRSTZ, bits::PHY_RESET);
+        self.wr(reg::PHY_CONF0, bits::CONF0_IDLE | bits::CONF0_PDDQ);
         self.set_frame_composer(t);
         // Video packetizer in bypass, 24 bit, no pixel repetition.
         self.wr(reg::VP_PR_CD, 0x40);
@@ -415,24 +511,28 @@ impl<M: Mmio> Hdmi<M> {
         self.wr(reg::TX_INSTUFFING, 0x07);
         self.wr(reg::MC_FLOWCTRL, 0);
 
-        // PHY: power down, reset, configure, power up, wait for the PLL.
-        let base = bits::CONF0_SELDATAENPOL;
-        self.wr(reg::PHY_CONF0, base | bits::CONF0_PDDQ);
-        self.wr(reg::MC_PHYRSTZ, 1);
-        self.wr(reg::MC_PHYRSTZ, 0);
+        // Out of retention first, so the PHY resets in normal operation. Its registers answer only
+        // out of reset and power-down.
         self.wr(reg::MC_HEACPHY_RST, 1);
-        self.wr(reg::PHY_TST0, bits::PHY_TST0_TESTCLR);
-        self.wr(reg::PHY_TST0, 0);
+        let ready = bits::CONF0_IDLE | bits::CONF0_SVSRET;
+        self.wr(reg::PHY_CONF0, ready | bits::CONF0_PDDQ);
+        clock.wait(MS);
+        self.wr(reg::MC_PHYRSTZ, 0);
+        self.wr(reg::PHY_CONF0, ready);
+        clock.wait(MS);
         for (r, v) in phy.writes() {
             self.phy_i2c_write(clock, r, v)?;
         }
-        self.wr(reg::PHY_CONF0, base | bits::CONF0_TXPWRON | bits::CONF0_ENHPDRXSENSE);
-        if !poll(clock, 5 * MS, 100_000, || u32::from(self.rd(reg::PHY_STAT0)) & bits::PHY_TX_LOCK != 0) {
-            return Err(HdmiError::PhyNoLock);
+        self.wr(reg::MC_LOCKONCLOCK, 0xff);
+        self.wr(reg::PHY_CONF0, ready | bits::CONF0_TXPWRON);
+        if !poll(clock, PHY_LOCK_NS, 100_000, || u32::from(self.rd(reg::PHY_STAT0)) & bits::PHY_TX_LOCK != 0) {
+            return Err(HdmiError::PhyNoLock(self.phy_snapshot(clock)));
         }
         self.wr(reg::MC_CLKDIS, bits::CLKDIS_VIDEO_ONLY);
         // Soft-reset the TMDS clock domain so the new timing starts clean.
         self.wr(reg::MC_SWRSTZ, !0x02);
+        // The frame composer takes its timing over with a write after the TMDS clock is on.
+        self.wr(reg::FC_VSYNCINWIDTH, t.vsync);
         Ok(())
     }
 }
@@ -533,7 +633,8 @@ pub(crate) mod tests {
 
     /// A DW-HDMI register model: DDC reads from an EDID ROM of `rom.len()` blocks, two to an
     /// E-DDC segment (a read past its end NACKs), DDC writes complete, PHY I2C completes at
-    /// once (a read returns the register's last written value), the PHY locks when powered.
+    /// once (a read returns the register's last written value), the PHY locks when powered, out of
+    /// retention and out of reset.
     pub(crate) fn sim_rom(rom: Vec<[u8; 128]>, connected: bool) -> (RegSim, Rc<RefCell<Vec<(u8, u16)>>>) {
         let s = RegSim::new();
         let phy_log = Rc::new(RefCell::new(Vec::new()));
@@ -563,7 +664,7 @@ pub(crate) mod tests {
                     }
                     r.set(reg::IH_I2CM_STAT0 * 4, status);
                 }
-                reg::IH_I2CM_STAT0 | reg::IH_I2CMPHY_STAT0 | reg::IH_PHY_STAT0 => {
+                reg::IH_I2CM_STAT0 | reg::IH_I2CMPHY_STAT0 | reg::IH_PHY_STAT0 | reg::MC_LOCKONCLOCK => {
                     r.set(off, r.get(off) & !v);
                     return true;
                 }
@@ -581,7 +682,8 @@ pub(crate) mod tests {
                     r.set(reg::IH_I2CMPHY_STAT0 * 4, bits::I2CM_DONE);
                 }
                 reg::PHY_CONF0 => {
-                    let lock = v & bits::CONF0_TXPWRON != 0 && v & bits::CONF0_PDDQ == 0;
+                    let on = bits::CONF0_TXPWRON | bits::CONF0_SVSRET;
+                    let lock = v & (on | bits::CONF0_PDDQ) == on && r.get(reg::MC_PHYRSTZ * 4) == 0;
                     let s0 = r.get(reg::PHY_STAT0 * 4) & !bits::PHY_TX_LOCK;
                     r.set(reg::PHY_STAT0 * 4, s0 | lock as u32);
                 }
@@ -708,7 +810,10 @@ pub(crate) mod tests {
     fn edid_over_ddc_and_hotplug() {
         let (s, _) = sim(edid_1080p(), true);
         let mut h = Hdmi::new(s.clone());
+        s.set(reg::MC_PHYRSTZ * 4, bits::PHY_RESET);
+        s.set(reg::PHY_CONF0 * 4, bits::CONF0_PDDQ);
         h.init_irqs();
+        assert_eq!((s.get(reg::PHY_CONF0 * 4), s.get(reg::MC_PHYRSTZ * 4)), (0x06, 0), "HPD comparator on, PHY out of reset, before any sink is seen");
         assert_eq!(s.get(reg::IH_MUTE * 4), 0, "global interrupt unmuted");
         assert_eq!(s.get(reg::IH_MUTE_PHY_STAT0 * 4), 0xfe, "only HPD unmuted");
         let clock = FakeClock::default();
@@ -737,27 +842,53 @@ pub(crate) mod tests {
         let phy = TmdsPhyConfig { cpce_ctrl: 0x1, gmp_ctrl: 0x2, curr_ctrl: 0x3, txterm: 0x4, cksymtx_ctrl: 0x5, vlev_ctrl: 0x6 };
         h.set_mode(&clock, &Timing::CEA_1080P60, &phy).unwrap();
         let g = |r: u32| s.get(r * 4);
-        assert_eq!(g(reg::FC_INVIDCONF), 0x78, "+hsync +vsync, DE high, HDMI, progressive");
+        assert_eq!(g(reg::FC_INVIDCONF), 0x70, "+hsync +vsync, DE high, DVI, progressive");
         assert_eq!([g(reg::FC_INHACTV0), g(reg::FC_INHACTV1), g(reg::FC_INHBLANK0), g(reg::FC_INHBLANK1)], [0x80, 0x07, 0x18, 0x01], "1920 / 280");
         assert_eq!([g(reg::FC_INVACTV0), g(reg::FC_INVACTV1), g(reg::FC_INVBLANK)], [0x38, 0x04, 45]);
         assert_eq!([g(reg::FC_HSYNCINDELAY0), g(reg::FC_HSYNCINWIDTH0), g(reg::FC_VSYNCINDELAY), g(reg::FC_VSYNCINWIDTH)], [88, 44, 4, 5]);
         assert_eq!(*phy_log.borrow(), phy.writes().to_vec(), "PHY configured over its I2C master");
         assert_eq!(g(reg::MC_CLKDIS), 0x78);
-        assert_eq!(g(reg::PHY_CONF0), 0x0e, "powered: TXPWRON, HPD sense, data-enable polarity");
+        assert_eq!((g(reg::PHY_CONF0), g(reg::MC_PHYRSTZ)), (0x2e, 0), "powered: out of retention, TXPWRON, HPD sense, data-enable polarity");
+        let w = s.writes();
+        let conf: Vec<u32> = w.iter().filter(|(r, _)| *r == reg::PHY_CONF0 * 4).map(|&(_, v)| v).collect();
+        assert!(conf.iter().all(|v| v & bits::CONF0_ENHPDRXSENSE != 0), "the HPD comparator stays on: {conf:x?}");
+        let at = |r: u32, v: u32| w.iter().rposition(|&x| x == (r * 4, v)).unwrap();
+        let first_i2c = w.iter().position(|(r, _)| *r == reg::PHY_I2CM_OPERATION * 4).unwrap();
+        assert!(at(reg::MC_PHYRSTZ, 1) < at(reg::MC_PHYRSTZ, 0) && at(reg::MC_PHYRSTZ, 0) < first_i2c, "reset, then released before the PHY's registers");
+        assert_eq!(conf, [0x16, 0x36, 0x26, 0x2e], "powered down, out of retention, out of power-down, transmitter on");
+        assert!(at(reg::PHY_CONF0, 0x36) < at(reg::MC_PHYRSTZ, 0) && at(reg::PHY_CONF0, 0x26) < first_i2c, "out of retention before reset ends, out of power-down before the PHY's registers");
+        assert!(at(reg::MC_CLKDIS, 0x78) < at(reg::FC_VSYNCINWIDTH, 5), "a frame composer write after the TMDS clock is on");
 
-        // A PHY that never locks.
-        let s2 = RegSim::new();
-        s2.on_write(|r, off, _| {
-            if off / 4 == reg::PHY_I2CM_OPERATION {
-                r.set(reg::IH_I2CMPHY_STAT0 * 4, bits::I2CM_DONE);
-            }
-            false
-        });
-        assert_eq!(Hdmi::new(s2).set_mode(&clock, &Timing::CEA_1080P60, &phy), Err(HdmiError::PhyNoLock));
+        // A PHY that never locks: the error holds the powered state, before anything resets it.
+        let s2 = phy_master(bits::I2CM_DONE);
+        s2.set(reg::CONFIG2_ID * 4, 0xf3);
+        s2.set(reg::PHY_STAT0 * 4, 0xf2);
+        s2.set(reg::PHY_I2CM_DATAI_0 * 4, 0x51);
+        let Err(HdmiError::PhyNoLock(snap)) = Hdmi::new(s2).set_mode(&clock, &Timing::CEA_1080P60, &phy) else { panic!("locked") };
+        assert_eq!((snap.phy_type, snap.phy_stat0, snap.phy_conf0, snap.phyrstz), (0xf3, 0xf2, 0x2e, 0));
+        assert_eq!(snap.regs, [Some(0x51); PHY_SNAPSHOT_REGS]);
         // A PHY I2C master that never reports done.
         assert_eq!(Hdmi::new(phy_master(0)).set_mode(&clock, &Timing::CEA_1080P60, &phy), Err(HdmiError::PhyI2cTimeout));
-        h.phy_power_down();
-        assert_eq!(g(reg::PHY_CONF0), bits::CONF0_SELDATAENPOL | bits::CONF0_PDDQ, "transmitter off, PHY in PDDQ");
+        h.phy_idle();
+        assert_eq!(g(reg::PHY_CONF0), 0x06, "transmitter off, HPD comparator on");
+    }
+
+    #[test]
+    fn tmds_phy_table_follows_the_documented_bands() {
+        let at = |khz: u64| tmds_phy_for(&RK3399_TMDS_PHY, khz * 1000).map(|c| (c.cpce_ctrl, c.curr_ctrl, c.gmp_ctrl));
+        // TRM table 5-6: the first and last 8-bit row of each band.
+        for (rows, want) in [([25_175, 44_900], (0xb3, 0x18, 0)), ([49_500, 90_000], (0x72, 0x28, 1)), ([94_500, 182_750], (0x51, 0x38, 2)), ([185_625, 340_000], (0x40, 0x38, 3))] {
+            assert_eq!(rows.map(at), [Some(want); 2], "{rows:?} kHz");
+        }
+        assert_eq!((at(13_500), at(594_000)), (None, None), "below the TMDS minimum, past HDMI 1.4");
+        // The driver changes at 165 MHz. The low level is 3.3 V less the swing and its drop in
+        // the source termination, 50 / (1 - n / 8) ohm.
+        for (hz, term, millivolts, level) in [(148_500_000, 7, 2800, 19), (185_625_000, 4, 2675, 10)] {
+            let c = tmds_phy_for(&RK3399_TMDS_PHY, hz).unwrap();
+            assert_eq!((c.txterm, c.vlev_ctrl, c.cksymtx_ctrl), (term, level << 5 | level, 0x8009));
+            let drop = if term == 7 { 0 } else { 500 * (8 - u32::from(term)) / 8 / 2 };
+            assert_eq!(3300 - 500 - drop, millivolts);
+        }
     }
 
     /// A PHY I2C master that answers every operation with `status` (the status register is
@@ -783,10 +914,10 @@ pub(crate) mod tests {
         let (s, phy_log) = sim(edid_1080p(), true);
         let h = Hdmi::new(s.clone());
         let clock = FakeClock::default();
-        h.phy_i2c_write(&clock, phy_reg::CKSYMTXCTRL, 0x802b).unwrap();
+        h.phy_i2c_write(&clock, phy_reg::CKSYMTXCTRL, 0x1234).unwrap();
         s.clear_log();
-        assert_eq!(h.phy_i2c_read(&clock, phy_reg::CKSYMTXCTRL), Ok(0x802b), "high byte from DATAI_1, low from DATAI_0");
-        assert_eq!((s.get(reg::PHY_I2CM_DATAI_1 * 4), s.get(reg::PHY_I2CM_DATAI_0 * 4)), (0x80, 0x2b));
+        assert_eq!(h.phy_i2c_read(&clock, phy_reg::CKSYMTXCTRL), Ok(0x1234), "high byte from DATAI_1, low from DATAI_0");
+        assert_eq!((s.get(reg::PHY_I2CM_DATAI_1 * 4), s.get(reg::PHY_I2CM_DATAI_0 * 4)), (0x12, 0x34));
         let w = s.writes();
         for (r, v) in [(reg::PHY_I2CM_SLAVE, PHY_I2C_ADDR), (reg::PHY_I2CM_ADDRESS, 0x09), (reg::PHY_I2CM_OPERATION, bits::PHY_I2CM_OP_READ)] {
             assert!(w.contains(&(r * 4, v)), "register {r:#x} = {v:#x}");

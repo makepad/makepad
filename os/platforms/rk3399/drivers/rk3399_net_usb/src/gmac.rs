@@ -55,6 +55,8 @@ pub mod bits {
     pub const CFG_FES: u32 = 1 << 14;
     pub const CFG_PS: u32 = 1 << 15;
     pub const FILTER_PR: u32 = 1 << 0;
+    /// Pass all multicast.
+    pub const FILTER_PM: u32 = 1 << 4;
     pub const MII_BUSY: u32 = 1 << 0;
     pub const MII_WRITE: u32 = 1 << 1;
     pub const ADDR_AE: u32 = 1 << 31;
@@ -281,7 +283,7 @@ impl<M: Mmio, G: Mmio, D: DmaMem> Gmac<M, G, D> {
         let a = self.cfg.mac;
         self.m.w32(reg::ADDR0_HIGH, bits::ADDR_AE | u32::from(a[5]) << 8 | u32::from(a[4]));
         self.m.w32(reg::ADDR0_LOW, u32::from_le_bytes([a[0], a[1], a[2], a[3]]));
-        self.m.w32(reg::MAC_FRAME_FILTER, if self.cfg.promiscuous { bits::FILTER_PR } else { 0 });
+        self.m.w32(reg::MAC_FRAME_FILTER, if self.cfg.promiscuous { bits::FILTER_PR } else { bits::FILTER_PM });
         self.m.w32(reg::FLOW_CTRL, 0);
         self.m.w32(reg::INT_MASK, 0xffff_ffff);
         self.m.w32(reg::DMA_OP_MODE, bits::OP_TSF | bits::OP_RSF);
@@ -563,6 +565,7 @@ mod tests {
         let gw: Vec<u32> = grf.writes().into_iter().map(|w| w.1).collect();
         assert_eq!(gw, vec![0x0e00_0800, 0x0040_0040, 0x0030_0030, 0xffff_161e], "RMII, 100M clock, delay values");
         assert_eq!((b.regs.get(reg::ADDR0_HIGH), b.regs.get(reg::ADDR0_LOW)), (0x8000_5634, 0x125e_0002));
+        assert_eq!(b.regs.get(reg::MAC_FRAME_FILTER), bits::FILTER_PM, "every group, no other machine's unicast");
         assert_eq!((b.regs.get(reg::DMA_TX_BASE), b.regs.get(reg::DMA_RX_BASE)), (0x1000_0000, 0x1000_0040));
         assert_eq!(b.phy.borrow()[mii::ANAR as usize], mii::ADV_ALL);
         assert_eq!(b.phy.borrow()[mii::BMCR as usize], mii::BMCR_ANENABLE | mii::BMCR_ANRESTART);

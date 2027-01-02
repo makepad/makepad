@@ -45,7 +45,9 @@ fn check_scratch() {
     use std::io::{Read, Write};
     use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
-    let directory = env::temp_dir().join("scratch");
+    // One file system throughout: a rename out of the lease share would fail with EXDEV.
+    let share = Path::new("/lease/tmp");
+    let directory = share.join("scratch");
     fs::create_dir(&directory).unwrap();
     let socket = directory.join("control");
     let server = UnixListener::bind(&socket).unwrap();
@@ -75,7 +77,7 @@ fn check_scratch() {
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("text"));
     assert_eq!(fs::read(directory.join("absolute")).unwrap(), b"test");
-    let moved = env::temp_dir().join("moved");
+    let moved = share.join("moved");
     fs::rename(&directory, &moved).unwrap();
     assert_eq!(fs::read(moved.join("relative")).unwrap(), b"test");
     fs::remove_dir_all(&moved).unwrap();
@@ -115,7 +117,7 @@ fn main() {
     assert_eq!(env::var("DEVHUB_SOURCE_ID").unwrap(), *source);
     assert_eq!(env::var("CARGO_NET_OFFLINE").unwrap(), "true");
     assert_eq!(env::current_dir().unwrap(), Path::new("/src"));
-    assert_eq!(env::temp_dir(), Path::new("/lease/tmp"));
+    assert_eq!(env::temp_dir(), Path::new("/target/tmp"));
     assert_eq!(env::var("CARGO_HOME").unwrap(), "/target/cargo-home");
     assert_eq!(env::var("CARGO_TARGET_DIR").unwrap(), "/target/build");
     let cpus = fs::read_to_string("/proc/cpuinfo").unwrap().lines().filter(|l| l.starts_with("processor")).count();
@@ -142,9 +144,9 @@ fn main() {
     assert!(!marker.try_exists().unwrap(), "private disk leaked a previous build");
     fs::write(&marker, id).unwrap();
     assert_eq!(fs::read_to_string(marker).unwrap(), *id);
-    for key in ["DEVHUB_KEEP", "MAKEPAD_TEST_ARTIFACTS", "TMPDIR"] {
-        let dir = env::var_os(key).unwrap();
-        let dir = Path::new(&dir);
+    // The host reads the ones in the lease share. `TMPDIR` is the guest's own disk.
+    let named = ["DEVHUB_KEEP", "MAKEPAD_TEST_ARTIFACTS", "TMPDIR"].map(|key| env::var_os(key).unwrap());
+    for dir in named.iter().map(Path::new).chain([Path::new("/lease/tmp")]) {
         let temp = dir.join("writing");
         let done = dir.join("receipt");
         assert!(!done.try_exists().unwrap());

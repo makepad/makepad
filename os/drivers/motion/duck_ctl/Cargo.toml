@@ -1,0 +1,19 @@
+[package]
+name = "makepad-os-driver-duck-ctl"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS MicroDuck controller: 50 Hz policy loop, safety governor and DuckLinkV2 codec"
+publish = false
+
+[lib]
+name = "duck_ctl"
+
+# The two device drivers and nothing else, by rule: no_std without alloc.
+[dependencies]
+makepad-os-driver-dxl2 = { path = "../dxl2", version = "0.1.0" }
+makepad-os-driver-lsm6dsv16x = { path = "../../sensors/lsm6dsv16x", version = "0.1.0" }
+
+[lints.rust]
+# Set by Relax: `relax` for a program it runs, `relax_standalone` for a kernel.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(relax_standalone)"] }

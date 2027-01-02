@@ -2098,7 +2098,7 @@ refresh_max_hz = 60
 promotion = false
 hdr = false
 notch = false
-external_displays_max = "unknown"
+external_displays_max = 2
 wireless = "Wi-Fi 7 (Apple N1), Bluetooth 6.0, Thread"
 touch_id = "Magic Keyboard"
 adt_versions = ["27.2", "27.3"]
@@ -2116,7 +2116,7 @@ display_nits_sdr = 500
 display_diagonal_tenths_inch = 240
 thread_radio = true
 confidence = "PROVISIONAL"
-last_verified = "2026-12-06"
+last_verified = "2026-12-24"
 
 [[board]]
 id = "j700"

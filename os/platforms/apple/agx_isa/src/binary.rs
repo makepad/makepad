@@ -5,13 +5,19 @@
 use crate::{apple9_lower::frag_coord_z_coefficient, encode::TileFormat, lower};
 use makepad_os_core::abi::crc32_ieee;
 use makepad_shader::{
-    makepad_live_id::LiveId, shader_ids::ShaderTypeId, shader_ir::{IrGlobalKind, IrIo, IrModule},
+    makepad_live_id::LiveId, shader_ids::ShaderTypeId, shader_backend::ShaderBackend, shader_ir::{ir_uniform_layout, IrGlobalKind, IrIo, IrModule},
     shader_ir_draw::{build_sass_entries, SassDrawInfo, SassField, SassInterp, SASS_ATTR_GENERIC, SASS_ATTR_POSITION},
     shader_output::{SamplerAddress, SamplerCoord, SamplerFilter, ShaderIoKind, ShaderOutput, ShaderSampler},
     shader_schema::{ShaderTypeData, ShaderTypeKind}, shader_types::ShaderTypes, uniform_packing::UniformPacking,
 };
 
-pub use makepad_os_amd_isa::binary::block;
+/// The uniform blocks of a draw. A SPIR-V program reads any of the HAL's custom buffers, a
+/// `ShaderOutput` only the first [`block::UBUFS`].
+pub mod block {
+    pub use makepad_os_amd_isa::binary::block::{DRAW_CALL, DRAW_LIST, DYN, PASS, SCOPE, UBUF0, UBUFS};
+    /// The five blocks of every draw and `pipeline_binding::MAX_CUSTOM_BUFFERS` custom ones.
+    pub const COUNT: usize = UBUF0 as usize + 32;
+}
 
 /// Word indices of the three 64-bit USC pointers (AGX2).
 pub const GEOMETRY_BASE: u8 = 0;
@@ -25,7 +31,7 @@ pub const MAGIC: [u8; 8] = *b"MKPAGX1\0";
 pub const VERSION: u16 = 1;
 pub const VERSION_APPLE9: u16 = 4;
 pub const G16G: u16 = 0x8132;
-pub const COMPILER_ABI_VERSION: u32 = 7;
+pub const COMPILER_ABI_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -194,6 +200,17 @@ pub struct AgxDrawBinary {
     /// Apple9 CF slot the fragment shader iterates for `FragCoord.z`; the driver binds
     /// `FragCoord.z` there and sets the PPP `reads_z` bit.
     pub frag_coord_z: Option<u8>,
+    /// What `textures` read, slot by slot, in a program that came as SPIR-V. Its samplers come
+    /// with each draw. `None` for a compiled binary, whose slots are the draw's texture indices.
+    pub spirv: Option<Vec<SpirvTexture>>,
+}
+
+/// The draw's texture and sampler that one slot of a SPIR-V program reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpirvTexture {
+    pub texture: u8,
+    /// `None` for a texture whose size or texels alone are read.
+    pub sampler: Option<u8>,
 }
 
 struct Types<'a>(&'a dyn ShaderTypes);
@@ -205,6 +222,8 @@ impl ShaderTypes for Types<'_> {
 pub(crate) enum DrawSource<'a> {
     Hal(&'a ShaderOutput, &'a dyn ShaderTypes),
     Vulkan,
+    /// Globals carry their HAL bindings (see [`crate::spirv_draw`]).
+    Spirv,
 }
 
 impl AgxDrawBinary {
@@ -226,7 +245,7 @@ impl AgxDrawBinary {
         let fields = |list: &[SassField]| list.iter().map(|f| Field {
             name: match source {
                 DrawSource::Hal(output, _) => output.io[f.io].name,
-                DrawSource::Vulkan => LiveId::from_str_num("_mp_attr", f.io as u64),
+                DrawSource::Vulkan | DrawSource::Spirv => LiveId::from_str_num("_mp_attr", f.io as u64),
             },
             offset: f.offset as u32, words: f.words as u32,
         }).collect();
@@ -297,8 +316,8 @@ impl AgxDrawBinary {
                     Some(index) => *output.samplers.get(index as usize).ok_or("missing AGX sampler")?,
                     None => ShaderSampler::default(),
                 }),
-                // Vulkan supplies the actual sampler at descriptor bind time.
-                DrawSource::Vulkan => (ir.globals[t.global as usize].name, ShaderSampler::default()),
+                // The actual sampler comes when a draw binds it.
+                DrawSource::Vulkan | DrawSource::Spirv => (ir.globals[t.global as usize].name, ShaderSampler::default()),
             };
             if sampler.is_video || sampler.compare { return Err("AGX draw requires a color sampler".into()); }
             textures.push(Texture { name, slot: u8::try_from(i).map_err(|_| "too many AGX textures")?,
@@ -308,43 +327,54 @@ impl AgxDrawBinary {
         let (mut dyn_cursor, mut scope_cursor, mut custom) = (0, 0, block::UBUF0);
         let mut uniforms = Vec::new();
         for u in &info.uniforms {
-            let DrawSource::Hal(output, types) = source else {
-                // VkExec has already packed UBOs and push constants into one tight bank.
-                let offset = u.offset / 4;
-                let field = Field { name: ir.globals[u.global as usize].name, offset, words: u.words };
-                uniforms.push(Uniform { field, block: block::DYN, source: offset });
-                continue;
-            };
-            let io = &output.io[u.io];
-            let ty = types.type_data(io.ty);
-            let (block, source) = match io.kind {
-                ShaderIoKind::Uniform => (block::DYN, UniformPacking::Std140.place(&mut dyn_cursor, ty.ty.slots())),
-                ShaderIoKind::ScopeUniform => (block::SCOPE, UniformPacking::Std140.place(&mut scope_cursor, ty.ty.slots())),
-                ShaderIoKind::UniformBuffer => {
-                    let block = [("DrawPassUniforms", "draw_pass"), ("DrawCallUniforms", "draw_call"), ("DrawListUniforms", "draw_list")]
-                        .iter().position(|(t,f)| ty.name == Some(LiveId::from_str(t)) || io.name == LiveId::from_str(f));
-                    let index = if let Some(i) = block { i as u16 } else {
-                        let i = custom;
-                        if custom >= block::UBUF0 + block::UBUFS { return Err("draw exceeds the HAL custom uniform block table".into()); }
-                        custom += 1;
-                        i
-                    };
-                    (index, 0)
+            let (name, block, offsets) = match source {
+                DrawSource::Vulkan => {
+                    // VkExec has already packed UBOs and push constants into one tight bank.
+                    let offset = u.offset / 4;
+                    let field = Field { name: ir.globals[u.global as usize].name, offset, words: u.words };
+                    uniforms.push(Uniform { field, block: block::DYN, source: offset });
+                    continue;
                 }
-                _ => return Err("invalid uniform source".into()),
+                DrawSource::Spirv => {
+                    let g = &ir.globals[u.global as usize];
+                    let block = g.binding.and_then(|b| u16::try_from(b).ok()).ok_or("uniform block without a binding")?;
+                    let lanes = ir_uniform_layout(ir, g.ty, ShaderBackend::Wgsl).lanes;
+                    (g.name, block, lanes.into_iter().map(|l| l as u32).collect::<Vec<_>>())
+                }
+                DrawSource::Hal(output, types) => {
+                    let io = &output.io[u.io];
+                    let ty = types.type_data(io.ty);
+                    let (block, source) = match io.kind {
+                        ShaderIoKind::Uniform => (block::DYN, UniformPacking::Std140.place(&mut dyn_cursor, ty.ty.slots())),
+                        ShaderIoKind::ScopeUniform => (block::SCOPE, UniformPacking::Std140.place(&mut scope_cursor, ty.ty.slots())),
+                        ShaderIoKind::UniformBuffer => {
+                            let block = [("DrawPassUniforms", "draw_pass"), ("DrawCallUniforms", "draw_call"), ("DrawListUniforms", "draw_list")]
+                                .iter().position(|(t,f)| ty.name == Some(LiveId::from_str(t)) || io.name == LiveId::from_str(f));
+                            let index = if let Some(i) = block { i as u16 } else {
+                                let i = custom;
+                                if custom >= block::UBUF0 + block::UBUFS { return Err("draw exceeds the HAL custom uniform block table".into()); }
+                                custom += 1;
+                                i
+                            };
+                            (index, 0)
+                        }
+                        _ => return Err("invalid uniform source".into()),
+                    };
+                    let mut offsets = Vec::new();
+                    host_words(&ty.ty, 4 * source, &mut offsets)?;
+                    (io.name, block, offsets)
+                }
             };
-            let mut offsets = Vec::new();
-            host_words(&ty.ty, 4 * source, &mut offsets)?;
-            if offsets.len() != u.words as usize { return Err(format!("uniform {} has inconsistent host and IR layouts", io.name)); }
+            if offsets.len() != u.words as usize { return Err(format!("uniform {name} has inconsistent host and IR layouts")); }
             for (i, source) in offsets.into_iter().enumerate() {
                 let offset = u.offset / 4 + i as u32;
                 if let Some(Uniform { field, block: prev, source: src }) = uniforms.last_mut() {
-                    if *prev == block && field.name == io.name && *src + field.words == source && field.offset + field.words == offset {
+                    if *prev == block && field.name == name && *src + field.words == source && field.offset + field.words == offset {
                         field.words += 1;
                         continue;
                     }
                 }
-                uniforms.push(Uniform { field: Field { name: io.name, offset, words: 1 }, block, source });
+                uniforms.push(Uniform { field: Field { name, offset, words: 1 }, block, source });
             }
         }
         let vertex = lower::stage(ir, info, true, options, &apple9_varyings)
@@ -353,7 +383,7 @@ impl AgxDrawBinary {
             .map_err(|e| format!("AGX fragment: {e}"))?;
         let bin = Self { vertex, fragment, options, geometry_words: info.geometry_words as u32,
             instance_words: info.instance_words as u32, uniform_words: info.cbuf0_bytes / 4,
-            geometry: fields(&info.geometry), instances: fields(&info.instance), uniforms, coefficients, textures, frag_coord_z };
+            geometry: fields(&info.geometry), instances: fields(&info.instance), uniforms, coefficients, textures, frag_coord_z, spirv: None };
         bin.validate()?;
         Ok(bin)
     }
@@ -544,6 +574,7 @@ impl AgxDrawBinary {
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
+        if self.spirv.is_some() { return Err("MKPAGX1 has no draw-time samplers".into()); }
         let mut b = Vec::new();
         b.extend(MAGIC);
         let version = match self.options.arch {
@@ -598,7 +629,9 @@ impl AgxDrawBinary {
         Ok(b)
     }
 
+    /// The program in `bytes`: an MKPAGX1 binary, or a SPIR-V payload to compile.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if crate::spirv_draw::is_payload(bytes) { return crate::spirv_draw::compile(bytes); }
         let mut r = Reader(bytes);
         if r.take(8)? != MAGIC { return Err("unknown MKPAGX1 header".into()); }
         let version = r.u16()?;
@@ -671,7 +704,7 @@ impl AgxDrawBinary {
         let fragment = AgxStage { registers: fs_regs, uses_discard: flags & 1 != 0, uses_derivatives: flags & 2 != 0, publication_count: fs_pub, scratch_bytes: fs_scratch, code: r.take(fs)?.to_vec(), exports };
         if !r.0.is_empty() { return Err("trailing MKPAGX1 bytes".into()); }
         let bin = Self { options: DrawOptions { blend, format, arch }, vertex, fragment, geometry_words, instance_words,
-            uniform_words, geometry, instances, uniforms, textures, coefficients, frag_coord_z };
+            uniform_words, geometry, instances, uniforms, textures, coefficients, frag_coord_z, spirv: None };
         bin.validate()?;
         Ok(bin)
     }

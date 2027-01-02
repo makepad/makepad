@@ -974,6 +974,26 @@ impl UatTableManager {
         Ok(())
     }
 
+    /// Frees every table and page of a manager whose GPU has slept since: the roots that reached
+    /// them are gone, and so may be the tables of others it wrote into, which it leaves alone.
+    pub fn forget(&mut self, mem: &mut impl UatMemory) -> Result<(), UatError> {
+        for sets in [&mut self.owned_tables, &mut self.buffers] {
+            for pages in sets.values_mut() {
+                while let Some(&pa) = pages.first() {
+                    mem.free_page_16k(pa)?;
+                    pages.remove(&pa);
+                }
+            }
+            sets.clear();
+        }
+        self.inherited_undo.clear();
+        self.firmware_edits.clear();
+        self.firmware_leaves.clear();
+        self.context_users = [0; TTBAT_SLOTS];
+        self.stale_slots.set(0);
+        Ok(())
+    }
+
     /// Frees tables only after all contexts have been cleared/restored via `clear_context` or `restore_and_release`.
     pub fn free_all_tables(&mut self, mem: &mut impl UatMemory) -> Result<(), UatError> {
         if let Some(id) = self.context_users.iter().position(|&n| n != 0) {

@@ -268,8 +268,11 @@ impl Walker {
                 *dst = s;
             }
             if complete {
-                if let Some(entry) = parse(boot, ino, &p, &slots[..count])? {
-                    return Ok(Some(entry));
+                match parse(boot, ino, &p, &slots[..count]) {
+                    Ok(Some(entry)) => return Ok(Some(entry)),
+                    // Like any malformed set, one impossible stream hides only itself.
+                    Ok(None) | Err(FsError::Corrupt) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }

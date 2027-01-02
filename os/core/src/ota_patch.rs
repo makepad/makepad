@@ -8,7 +8,7 @@
 
 use crate::abi::OTA_PATCH_REPLY_TEXT_MAX;
 use crate::net_proto::Endpoint;
-use crate::ota::{split_patch_payload, OtaHeader, OtaPatchMeta, OtaStatus};
+use crate::ota::{split_patch_payload, OtaHeader, OtaPatchMeta, OtaStatus, PushKind};
 use crate::store::STORE_MAX_KEY_LEN;
 use alloc::vec::Vec;
 
@@ -29,6 +29,60 @@ pub fn edit_path(path: &str) -> Result<&str, &'static str> {
         return Err("the path is too long for the store");
     }
     Ok(rel)
+}
+
+/// What a `PushKind::AppControl` asks of the edited app. It travels as a patch does, under a name
+/// no source file can have (`edit_path`), so the service tells the two apart by the name alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppControl {
+    /// Which generation of the app runs, and how it came up.
+    Status,
+    /// Ends the running app and launches it again in place, without a reboot.
+    Restart {
+        /// Launch the image's own app: the saved edits stay in the store and do not run.
+        pristine: bool,
+        /// Remove the saved edits first.
+        clear_overlay: bool,
+    },
+}
+
+impl AppControl {
+    const PREFIX: &'static str = "app/";
+    const STATUS: &'static str = "app/status";
+    const RESTART: &'static str = "app/restart";
+    const PRISTINE: u8 = 1;
+    const CLEAR_OVERLAY: u8 = 2;
+
+    /// The payload that asks for it, as `split_patch_payload` splits it.
+    pub fn payload(self) -> Vec<u8> {
+        let (name, args) = match self {
+            AppControl::Status => (Self::STATUS, None),
+            AppControl::Restart { pristine, clear_overlay } =>
+                (Self::RESTART, Some(u8::from(pristine) * Self::PRISTINE | u8::from(clear_overlay) * Self::CLEAR_OVERLAY)),
+        };
+        let mut payload = Vec::from((name.len() as u16).to_le_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend(args);
+        payload
+    }
+
+    /// The control `name` asks for with `args`; `None` when `name` is a file's.
+    pub fn decode(name: &str, args: &[u8]) -> Option<Result<Self, &'static str>> {
+        if !name.starts_with(Self::PREFIX) { return None; }
+        Some(match (name, args) {
+            (Self::STATUS, []) => Ok(AppControl::Status),
+            (Self::RESTART, &[flags]) if flags & !(Self::PRISTINE | Self::CLEAR_OVERLAY) == 0 => Ok(AppControl::Restart {
+                pristine: flags & Self::PRISTINE != 0,
+                clear_overlay: flags & Self::CLEAR_OVERLAY != 0,
+            }),
+            _ => Err("this image does not know that app control"),
+        })
+    }
+}
+
+/// Whether the patch service answers `kind`, with text after the ack.
+pub fn served(kind: Option<PushKind>) -> bool {
+    matches!(kind, Some(PushKind::JitSourcePatch | PushKind::AppControl))
 }
 
 /// An answer record: the patch's `OtaPatchMeta`, the status (`u16` LE), the ack's detail
@@ -106,7 +160,11 @@ impl PatchDesk {
         if self.repeat(peer, header).is_some() {
             return Ok(self.repeat(peer, header).expect("the patch in hand"));
         }
-        split_patch_payload(payload).ok_or(OtaStatus::BadPayload)?;
+        let (name, _) = split_patch_payload(payload).ok_or(OtaStatus::BadPayload)?;
+        // The queue carries no kind: the name must say the same as the header.
+        if name.starts_with(AppControl::PREFIX.as_bytes()) != (header.push_kind() == Some(PushKind::AppControl)) {
+            return Err(OtaStatus::BadPayload);
+        }
         let meta = OtaPatchMeta { seq: header.seq, peer_ip: peer.ip, peer_mac: peer.mac, peer_port: peer.port };
         queue(&meta.to_bytes(), payload)?;
         self.last = Some(Receipt { peer, header: *header, answer: None });
@@ -141,7 +199,6 @@ impl PatchDesk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ota::PushKind;
 
     fn header(seq: u32) -> OtaHeader {
         OtaHeader::for_payload(PushKind::JitSourcePatch, 0, seq, b"")
@@ -214,6 +271,28 @@ mod tests {
         assert_eq!(desk.receive(elsewhere, &header(1), &body, &queue), Ok(Received::Queued));
         assert_eq!(desk.receive(PEER, &header(2), &body, &queue), Ok(Received::Queued));
         assert_eq!(queued.borrow().len(), 3);
+    }
+
+    #[test]
+    fn app_controls_round_trip_under_their_own_kind() {
+        let restart = |pristine, clear_overlay| AppControl::Restart { pristine, clear_overlay };
+        for control in [AppControl::Status, restart(false, false), restart(true, false), restart(false, true), restart(true, true)] {
+            let body = control.payload();
+            let (name, args) = split_patch_payload(&body).unwrap();
+            let name = core::str::from_utf8(name).unwrap();
+            assert_eq!(AppControl::decode(name, args), Some(Ok(control)));
+            assert!(edit_path(name).is_err());
+            let asked = OtaHeader::for_payload(PushKind::AppControl, 0, 1, b"");
+            assert_eq!(PatchDesk::default().receive(PEER, &asked, &body, |_, _| Ok(())), Ok(Received::Queued));
+            // Neither kind passes for the other.
+            assert_eq!(PatchDesk::default().receive(PEER, &header(1), &body, |_, _| unreachable!()), Err(OtaStatus::BadPayload));
+            let file = payload(b"/src/a.rs", b"x");
+            assert_eq!(PatchDesk::default().receive(PEER, &asked, &file, |_, _| unreachable!()), Err(OtaStatus::BadPayload));
+        }
+        assert_eq!(AppControl::decode("/src/a.rs", b"x"), None);
+        for (name, args) in [("app/status", &b"x"[..]), ("app/restart", b""), ("app/restart", &[4]), ("app/restart", &[0, 0]), ("app/stop", b"")] {
+            assert!(matches!(AppControl::decode(name, args), Some(Err(_))), "{name} {args:?}");
+        }
     }
 
     #[test]

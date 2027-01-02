@@ -142,7 +142,7 @@ fn arena_alloc(order: usize) -> (*mut u8, bool) {
     }
     // The reservation covers exactly what was handed out: a stray pointer past it faults.
     let grown = if arena.bump == 0 {
-        vmm::vma_reserve(base, size, vmm::VmaKind::AnonRw, PageFlags::READ.union(PageFlags::WRITE))
+        vmm::vma_reserve(base, size, vmm::VmaKind::KernelHeap, PageFlags::READ.union(PageFlags::WRITE))
     } else {
         vmm::vma_set_len(base, arena.bump + size)
     };

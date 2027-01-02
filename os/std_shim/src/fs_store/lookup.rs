@@ -425,7 +425,7 @@ pub(super) fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
     Some(entries)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     use makepad_os_core::store::{bundle_encode, EXTENT_KIND_STD_BUNDLE};

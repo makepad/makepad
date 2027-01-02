@@ -24,6 +24,10 @@ mod hardware;
 #[cfg(test)]
 #[path = "iommu/tests.rs"]
 mod tests;
+// The vector map and steering that remapping entries carry, for the host tests.
+#[cfg(test)]
+#[path = "interrupt_policy.rs"]
+mod interrupt_policy;
 
 #[cfg(not(test))]
 pub(crate) use hardware::{dma_usable, init};

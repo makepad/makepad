@@ -18,7 +18,13 @@
 //! then writes the superblock of generation G+1 into the slot the committed generation does not
 //! use, and flushes again. A power cut at any write leaves the committed generation and every
 //! block it names intact. Mount reads blocks 0 and 1 and takes the valid one with the higher
-//! generation: no scan, no repair pass.
+//! generation; a copy the device cannot read counts as an invalid one.
+//!
+//! The superblock carries a checksum of the bitmap. The bitmap only repeats what the tables say,
+//! so a mount that finds it damaged rebuilds it from them, and the next commit writes it.
+//! [`Store::mount_salvage`] reads a store whose tables cannot be reconciled with any bitmap.
+//!
+//! Payloads leave a few blocks free ([`Store::reserve`]): deleting works on a full store.
 //!
 //! Costs, in block transfers (n = keys, e = extents):
 //! * `get_kv` / `stat_kv`: n/18 table reads worst case (the directory is one chain of blocks),
@@ -30,6 +36,7 @@
 //!   and 1 superblock, 2 flushes. The first commit of a mount writes the whole bitmap.
 //! * RAM: two bitmaps and one block, supplied by the caller (`workspace_len`).
 
+use crate::abi::time_zone::TIME_ZONE_PATH;
 use crate::abi::{crc32_ieee, Crc32, BootSlotConfig, STORE_MAGIC};
 use crate::hal::HalError;
 use crate::pool_wire::{PoolError, PublishOutcome, SelectorV2, SourceFence, WireError, SELECTOR_LEN};
@@ -114,6 +121,28 @@ pub const EXTENT_KIND_VM_DISK: u8 = 7;
 /// The read-only Linux root filesystem and the base for private build disks.
 pub const VM_ROOTFS_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMRT1");
 pub const VM_TARGET_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVMTG1");
+/// A VM's private writable disk (`vmm::cow_block::VolumeDisk`). Its blocks are no source of
+/// anything the host compiles, so neither they nor the extent advance `source_generation`.
+pub const EXTENT_KIND_VM_VOLUME: u8 = 9;
+/// The ids such extents take: `"MKPVOL"` and a number below [`VM_VOLUMES`].
+pub const VM_VOLUME_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPVOL\0\0");
+pub const VM_VOLUMES: u64 = 64;
+/// A VM's swap disk. It is worth nothing after its guest: whoever starts the VMs frees all there are.
+/// What holds for the space and the blocks of an [`EXTENT_KIND_VM_VOLUME`] holds for it.
+pub const EXTENT_KIND_VM_SWAP: u8 = 10;
+/// The ids such extents take: `"MKPSWP"` and a number below [`VM_SWAPS`].
+pub const VM_SWAP_EXTENT_ID: u64 = u64::from_be_bytes(*b"MKPSWP\0\0");
+pub const VM_SWAPS: u64 = 64;
+/// The writable disks of VMs: each kind, its first id and how many there can be.
+const VM_DISKS: [(u8, u64, u64); 2] = [(EXTENT_KIND_VM_VOLUME, VM_VOLUME_EXTENT_ID, VM_VOLUMES), (EXTENT_KIND_VM_SWAP, VM_SWAP_EXTENT_ID, VM_SWAPS)];
+const fn vm_writable(kind: u8) -> bool { matches!(kind, EXTENT_KIND_VM_VOLUME | EXTENT_KIND_VM_SWAP) }
+/// What VM volumes leave free of a store of `total` bytes, for updates and everything else.
+pub const fn vm_volume_floor(total: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let share = total / 10;
+    let floor = if share < 4 * GIB { 4 * GIB } else if share > 32 * GIB { 32 * GIB } else { share };
+    if floor < total / 2 { floor } else { total / 2 }
+}
 /// Fixed extent id (`"MKPGIT01"`) for the read-only base sparse git pack shipped in `store.img`.
 pub const STORE_EXTENT_ID_GIT_PACK: u64 = 0x4D4B_5047_4954_3031;
 /// Fixed extent id (`"MKPGIT02"`) for the optional second read-only sparse git pack, the
@@ -227,8 +256,10 @@ pub struct StoreSuperblock {
     pub total_blocks: u64,
     pub bitmap_block: u64,      // first block of the free-block bitmap (1 block covers 128 MiB)
     pub bitmap_blocks: u32,
+    pub bitmap_sum: u32,        // checksum of the bitmap, if `bitmap_check` is its complement
     pub kv_root_block: u64,     // head of the KV directory chain (0 = empty)
     pub kv_count: u32,
+    pub bitmap_check: u32,      // both 0 in a store written before it had one
     pub extent_root_block: u64, // head of the extent table chain (0 = empty)
     pub extent_count: u32,
     pub flags: u32,
@@ -259,15 +290,28 @@ impl StoreSuperblock {
         }
         let device_blocks = dev.block_count();
         let mut best: Option<StoreSuperblock> = None;
+        let mut unread = None;
         for slot in [STORE_SUPERBLOCK_A, STORE_SUPERBLOCK_B] {
-            dev.read_blocks(slot, &mut scratch[..B])?;
+            if let Err(e) = dev.read_blocks(slot, &mut scratch[..B]) {
+                unread = Some(e);
+                continue;
+            }
             if let Some(sb) = StoreSuperblock::decode(&scratch[..B], slot, device_blocks) {
                 if best.is_none_or(|b| sb.generation > b.generation) {
                     best = Some(sb);
                 }
             }
         }
-        best.ok_or(HalError::NotFound)
+        // Without a valid copy, one that could not be read may still be a store's.
+        best.ok_or(unread.unwrap_or(HalError::NotFound))
+    }
+
+    fn with_bitmap_sum(self, sum: Option<u32>) -> Self {
+        Self { bitmap_sum: sum.unwrap_or(0), bitmap_check: sum.map_or(0, |sum| !sum), ..self }
+    }
+
+    fn bitmap_sum(&self) -> Option<u32> {
+        (self.bitmap_check == !self.bitmap_sum).then_some(self.bitmap_sum)
     }
 
     /// Writes the superblock into a zeroed block, CRC in place.
@@ -280,8 +324,10 @@ impl StoreSuperblock {
         wr64(block, 24, self.total_blocks);
         wr64(block, 32, self.bitmap_block);
         wr32(block, 40, self.bitmap_blocks);
+        wr32(block, 44, self.bitmap_sum);
         wr64(block, 48, self.kv_root_block);
         wr32(block, 56, self.kv_count);
+        wr32(block, 60, self.bitmap_check);
         wr64(block, 64, self.extent_root_block);
         wr32(block, 72, self.extent_count);
         wr32(block, 76, self.flags);
@@ -303,8 +349,10 @@ impl StoreSuperblock {
             total_blocks: rd64(block, 24),
             bitmap_block: rd64(block, 32),
             bitmap_blocks: rd32(block, 40),
+            bitmap_sum: rd32(block, 44),
             kv_root_block: rd64(block, 48),
             kv_count: rd32(block, 56),
+            bitmap_check: rd32(block, 60),
             extent_root_block: rd64(block, 64),
             extent_count: rd32(block, 72),
             flags: rd32(block, 76),
@@ -564,6 +612,9 @@ pub struct Store<'a, D: BlockDevice> {
     /// Block runs of unfinished [`KvStream`]s, `(start, count)` (count 0: unused). Neither
     /// bitmap marks them: a crash or an abort leaves them free, and no allocation takes them.
     reserved: [(u64, u64); STORE_MAX_STREAMS],
+    bitmap_rebuilt: bool,
+    /// Mounted by [`Store::mount_salvage`]: the bitmaps say nothing.
+    salvage: bool,
 }
 
 /// A value written chunk by chunk with no transaction open in between, so its writer never
@@ -648,13 +699,24 @@ fn count_free(map: &[u8]) -> u64 {
     map.iter().map(|b| u64::from(b.count_zeros())).sum()
 }
 
-/// Safe mode clears source edits and disposable caches. The lease and OTA journal
-/// must survive both a cache clear and a local reset.
+/// What `blocks`, the bitmap's blocks from the `first`th on, add to its checksum. The checksum is
+/// the sum over all blocks, so a commit updates it from the blocks it changed.
+fn sum_bitmap(blocks: &[u8], first: usize) -> u32 {
+    blocks.chunks(B).enumerate().fold(0, |sum, (i, block)| {
+        let mut crc = Crc32::new();
+        crc.update(&((first + i) as u32).to_le_bytes());
+        crc.update(block);
+        sum.wrapping_add(crc.finish())
+    })
+}
+
+/// Safe mode clears source edits and disposable caches. The lease, the OTA journal and the
+/// chosen time zone must survive both a cache clear and a local reset.
 pub const LOCAL_STATE_PREFIXES: [&[u8]; 2] = [b"/overlay/", b"/cache/"];
 
 fn matches_deletion(prefix: &[u8], key: &[u8]) -> bool {
     key.starts_with(prefix) && !(prefix == b"/cache/"
-        && (key == b"/cache/devhub/lease.conf" || key.starts_with(b"/cache/ota/")))
+        && (key == b"/cache/devhub/lease.conf" || key == TIME_ZONE_PATH.as_bytes() || key.starts_with(b"/cache/ota/")))
 }
 
 /// What the OTA "clear overlay sources" request deletes: the `/src` edits and deletion marks the
@@ -711,35 +773,55 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             total_blocks,
             bitmap_block: STORE_FIRST_DATA_BLOCK,
             bitmap_blocks: bitmap_blocks as u32,
+            bitmap_sum: 0,
             kv_root_block: 0,
             kv_count: 0,
+            bitmap_check: 0,
             extent_root_block: 0,
             extent_count: 0,
             flags: 0,
             crc32: 0,
-        };
+        }
+        .with_bitmap_sum(Some(sum_bitmap(committed, 0)));
         sb.encode(scratch);
         dev.write_blocks(sb.generation & 1, scratch)?;
         dev.flush()?;
         let sb = StoreSuperblock { crc32: rd32(scratch, SUPERBLOCK_CRC_AT), ..sb };
         working.copy_from_slice(committed);
         let free = count_free(committed);
-        Ok(Self {
+        let mut store = Self {
             dev, pins: None, allocation_failure: None, sb, kv_root: 0, kv_count: 0, extent_root: 0, extent_count: 0, committed, working, scratch,
             changed: GroupSet::NONE, standby: None, stale: GroupSet::ALL,
             hint: STORE_FIRST_DATA_BLOCK, free, committed_free: free, dirty: false, non_cache_commits: 0, pending_non_cache: false, uncertain: None,
-            mounted_generation: sb.generation, reserved: [(0, 0); STORE_MAX_STREAMS],
+            mounted_generation: sb.generation, reserved: [(0, 0); STORE_MAX_STREAMS], bitmap_rebuilt: false, salvage: false,
             #[cfg(any(test, feature = "alloc"))]
             index: Default::default(),
-        })
+        };
+        store.pick_standby();
+        Ok(store)
     }
 
     /// Opens the store on `dev`: the valid superblock with the higher generation, then its
-    /// bitmap. `NotFound` when neither superblock is one (an unformatted device); `InvalidArg`
+    /// bitmap, rebuilt from the tables if it is damaged. `Corrupt` when the tables are damaged
+    /// too or name a block twice. `NotFound` when neither superblock is one (an unformatted device); `InvalidArg`
     /// when `workspace` is shorter than `workspace_len` of the store.
     pub fn mount(mut dev: D, workspace: &'a mut [u8]) -> Result<Self, HalError> {
         let sb = StoreSuperblock::read(&mut dev, workspace)?;
         Self::open(dev, workspace, sb, sb.total_blocks)
+    }
+
+    /// Opens a store to read what is left of it: any bitmap will do, as long as the superblock
+    /// and every table block pass their checksums. Every change is refused.
+    pub fn mount_salvage(mut dev: D, workspace: &'a mut [u8]) -> Result<Self, HalError> {
+        let sb = StoreSuperblock::read(&mut dev, workspace)?;
+        let mut store = Self::with_maps(dev, workspace, sb, sb.total_blocks)?;
+        store.committed.fill(u8::MAX);
+        store.working.fill(u8::MAX);
+        (store.free, store.committed_free, store.salvage) = (0, 0, true);
+        for (table, root) in [(&KV_TABLE, sb.kv_root_block), (&EXTENT_TABLE, sb.extent_root_block)] {
+            store.table_find(table, root, |_| false)?;
+        }
+        Ok(store)
     }
 
     /// Mounts a store and extends it to at least `target` blocks. Only call with a verified
@@ -750,32 +832,16 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         Ok((store, sb.total_blocks))
     }
 
-    fn open(mut dev: D, workspace: &'a mut [u8], sb: StoreSuperblock, total: u64) -> Result<Self, HalError> {
-        let bitmap_blocks = u32::try_from(total.div_ceil(BITS_PER_BLOCK)).map_err(|_| HalError::InvalidArg)?;
-        let map_len = (bitmap_blocks as usize).checked_mul(B).ok_or(HalError::InvalidArg)?;
+    /// The store of `sb` over a workspace with room for `total` blocks, its bitmaps unread.
+    fn with_maps(dev: D, workspace: &'a mut [u8], sb: StoreSuperblock, total: u64) -> Result<Self, HalError> {
+        let map_len = usize::try_from(total.div_ceil(BITS_PER_BLOCK)).ok().and_then(|n| n.checked_mul(B)).ok_or(HalError::InvalidArg)?;
         if total > dev.block_count() || map_len > workspace.len().saturating_sub(B) / 2 {
             return Err(HalError::InvalidArg);
         }
         let (committed, rest) = workspace.split_at_mut(map_len);
         let (working, rest) = rest.split_at_mut(map_len);
         let scratch = &mut rest[..B];
-        let old_len = sb.bitmap_blocks as usize * B;
-        dev.read_blocks(sb.bitmap_block, &mut committed[..old_len])?;
-        // The bitmap has no checksum of its own: at least what must be in use has to be.
-        let fixed = (0..STORE_FIRST_DATA_BLOCK).chain(sb.bitmap_block..sb.bitmap_block + u64::from(sb.bitmap_blocks));
-        let roots = [sb.kv_root_block, sb.extent_root_block];
-        if !fixed.chain(roots.into_iter().filter(|&r| r != 0)).all(|block| block < sb.total_blocks && bit(committed, block)) {
-            return Err(HalError::Corrupt);
-        }
-        if total > sb.total_blocks {
-            committed[old_len..].fill(0);
-            let old_end = u64::from(sb.bitmap_blocks) * BITS_PER_BLOCK;
-            set_bits(committed, sb.total_blocks, old_end - sb.total_blocks, false);
-            set_bits(committed, total, u64::from(bitmap_blocks) * BITS_PER_BLOCK - total, true);
-        }
-        working.copy_from_slice(committed);
-        let free = count_free(committed);
-        let mut store = Self {
+        Ok(Self {
             dev,
             pins: None,
             allocation_failure: None,
@@ -793,15 +859,41 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             stale: GroupSet::ALL,
             scratch,
             hint: STORE_FIRST_DATA_BLOCK,
-            free,
-            committed_free: free,
+            free: 0,
+            committed_free: 0,
             dirty: false,
             non_cache_commits: 0,
             pending_non_cache: false,
             uncertain: None,
             mounted_generation: sb.generation,
             reserved: [(0, 0); STORE_MAX_STREAMS],
-        };
+            bitmap_rebuilt: false,
+            salvage: false,
+        })
+    }
+
+    fn open(dev: D, workspace: &'a mut [u8], sb: StoreSuperblock, total: u64) -> Result<Self, HalError> {
+        let bitmap_blocks = u32::try_from(total.div_ceil(BITS_PER_BLOCK)).map_err(|_| HalError::InvalidArg)?;
+        let mut store = Self::with_maps(dev, workspace, sb, total)?;
+        let old_len = sb.bitmap_blocks as usize * B;
+        let read = store.dev.read_blocks(sb.bitmap_block, &mut store.committed[..old_len]);
+        // Without a checksum: at least what must be in use has to be.
+        let fixed = (0..STORE_FIRST_DATA_BLOCK).chain(sb.bitmap_block..sb.bitmap_block + u64::from(sb.bitmap_blocks));
+        let roots = [sb.kv_root_block, sb.extent_root_block];
+        let sound = read.is_ok()
+            && fixed.chain(roots.into_iter().filter(|&r| r != 0)).all(|block| block < sb.total_blocks && bit(store.committed, block))
+            && sb.bitmap_sum().is_none_or(|sum| sum == sum_bitmap(&store.committed[..old_len], 0));
+        if !sound { store.rebuild_bitmap(old_len)?; }
+        if total > sb.total_blocks {
+            store.committed[old_len..].fill(0);
+            let old_end = u64::from(sb.bitmap_blocks) * BITS_PER_BLOCK;
+            set_bits(store.committed, sb.total_blocks, old_end - sb.total_blocks, false);
+            set_bits(store.committed, total, u64::from(bitmap_blocks) * BITS_PER_BLOCK - total, true);
+            store.sb = store.sb.with_bitmap_sum(None);
+        }
+        store.working.copy_from_slice(store.committed);
+        store.free = count_free(store.committed);
+        store.committed_free = store.free;
         if total > sb.total_blocks {
             // Search the appended tail first. For tiny extensions alloc_run can also use free
             // space in the old geometry. The old bitmap is protected until the superblock flip.
@@ -809,11 +901,53 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             store.hint = sb.total_blocks;
             let bitmap_block = store.alloc_from(u64::from(bitmap_blocks), 1, false)?;
             store.free_run(sb.bitmap_block, u64::from(sb.bitmap_blocks));
-            let next = StoreSuperblock { total_blocks: total, bitmap_block, bitmap_blocks, ..sb };
+            let next = StoreSuperblock { bitmap_block, bitmap_blocks, ..store.sb };
             store.publish_bitmap(next)?;
             store.hint = STORE_FIRST_DATA_BLOCK;
         }
+        store.pick_standby();
         Ok(store)
+    }
+
+    /// Makes `committed` say what the superblock and the tables do. They must agree on every
+    /// block: one in use twice would be freed under its other owner.
+    fn rebuild_bitmap(&mut self, map_len: usize) -> Result<(), HalError> {
+        let (total, bitmap, blocks) = (self.sb.total_blocks, self.sb.bitmap_block, u64::from(self.sb.bitmap_blocks));
+        self.committed[..map_len].fill(0);
+        set_bits(self.committed, total, map_len as u64 * 8 - total, true);
+        self.claim(0, STORE_FIRST_DATA_BLOCK)?;
+        self.claim(bitmap, blocks)?;
+        for (table, root) in [(&KV_TABLE, self.sb.kv_root_block), (&EXTENT_TABLE, self.sb.extent_root_block)] {
+            let mut block = root;
+            while block != 0 {
+                self.load_table(block)?;
+                self.claim(block, 1)?;
+                for slot in 0..table.per_block {
+                    let rec = self.record(table, slot);
+                    if (table.is_free)(rec) { continue; }
+                    let (start, count) = match table.kind {
+                        TableKind::Kv => self.checked_kv(KvRecord::decode(rec)).map(|rec| (rec.start_block, u64::from(rec.block_count)))?,
+                        TableKind::Extent => self.checked_extent(ExtentEntry::decode(rec)).map(|e| (e.start_block, e.block_count))?,
+                    };
+                    self.claim(start, count)?;
+                }
+                block = rd64(self.scratch, 0);
+            }
+        }
+        self.sb = self.sb.with_bitmap_sum(None);
+        self.bitmap_rebuilt = true;
+        Ok(())
+    }
+
+    fn claim(&mut self, start: u64, count: u64) -> Result<(), HalError> {
+        if (start..start + count).any(|block| bit(self.committed, block)) { return Err(HalError::Corrupt); }
+        set_bits(self.committed, start, count, true);
+        Ok(())
+    }
+
+    /// The bitmap on the device was damaged when this store was mounted.
+    pub fn bitmap_rebuilt(&self) -> bool {
+        self.bitmap_rebuilt
     }
 
     /// The committed generation's superblock.
@@ -940,10 +1074,36 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         (run < start + count && start < end).then_some(run..end)
     }
 
+    /// Keeps a run for the next commit's bitmap while there is still one.
+    fn pick_standby(&mut self) {
+        let hint = core::mem::replace(&mut self.hint, STORE_FIRST_DATA_BLOCK);
+        self.standby = self.find_run(u64::from(self.sb.bitmap_blocks), 1, false).ok();
+        self.hint = hint;
+    }
+
+    /// Free blocks that payloads leave to deletes and commits: a copy of the tables as they are
+    /// when packed, a new head for each, and the bitmap's next run.
+    fn reserve(&self) -> u64 {
+        2 + (self.kv_count as usize).div_ceil(KV_TABLE.per_block) as u64
+            + (self.extent_count as usize).div_ceil(EXTENT_TABLE.per_block) as u64
+            + u64::from(self.sb.bitmap_blocks)
+    }
+
+    /// A run for `count` payload blocks, unmarked, that leaves [`Self::reserve`] and the standby.
     /// Pack large payloads down from the high end to leave their holes free
     /// of small writes. Both searches can use the entire device.
+    fn payload_run(&mut self, count: u64, align: u64) -> Result<u64, HalError> {
+        if count.saturating_add(self.reserve()) > self.free_blocks() {
+            return Err(self.no_space(count, align, false));
+        }
+        self.find_run(count, align, count >= STORE_EXTENT_2M_BLOCKS).map_err(|pin_conflict| self.no_space(count, align, pin_conflict))
+    }
+
     fn alloc_run(&mut self, count: u64, align: u64) -> Result<u64, HalError> {
-        self.alloc_from(count, align, count >= STORE_EXTENT_2M_BLOCKS)
+        let start = self.payload_run(count, align)?;
+        self.mark(start, count, true);
+        if count < STORE_EXTENT_2M_BLOCKS { self.hint = start + count; }
+        Ok(start)
     }
 
     fn alloc_from(&mut self, count: u64, align: u64, high: bool) -> Result<u64, HalError> {
@@ -963,7 +1123,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
                 Ok(start) => return Ok(start),
                 Err(pin_conflict) => pin_conflict,
             };
-            // The standby is a convenience: data that needs its blocks gets them.
+            // The standby is a convenience: a table that needs its blocks gets them.
             if self.standby.take().is_none() {
                 return Err(self.no_space(count, align, pin_conflict));
             }
@@ -1051,6 +1211,24 @@ impl<'a, D: BlockDevice> Store<'a, D> {
 
     fn record(&self, t: &Table, slot: usize) -> &[u8] {
         &self.scratch[TABLE_HDR_LEN + slot * t.rec_len..][..t.rec_len]
+    }
+
+    /// Whether a record may own these blocks: in the data area and none of the bitmap's. What
+    /// passes here can be read, freed and reused without touching another structure.
+    fn may_own(&self, start: u64, count: u64) -> bool {
+        let (bitmap, end) = (self.sb.bitmap_block, start.saturating_add(count));
+        start >= STORE_FIRST_DATA_BLOCK && end <= self.sb.total_blocks && (end <= bitmap || start >= bitmap + u64::from(self.sb.bitmap_blocks))
+    }
+
+    fn checked_kv(&self, rec: KvRecord) -> Result<KvRecord, HalError> {
+        let blocks = u64::from(rec.block_count);
+        let ok = blocks == u64::from(rec.byte_len).div_ceil(B as u64) && (blocks == 0 || self.may_own(rec.start_block, blocks));
+        ok.then_some(rec).ok_or(HalError::Corrupt)
+    }
+
+    fn checked_extent(&self, e: ExtentEntry) -> Result<ExtentEntry, HalError> {
+        let ok = e.byte_len.div_ceil(B as u64) <= e.block_count && self.may_own(e.start_block, e.block_count);
+        ok.then_some(e).ok_or(HalError::Corrupt)
     }
 
     fn free_slot(&self, t: &Table) -> Option<usize> {
@@ -1149,7 +1327,8 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         check_key(key)?;
         #[cfg(any(test, feature = "alloc"))]
         if self.index_ready() {
-            return Ok(self.index.index.as_ref().unwrap().find_kv(key));
+            let found = self.index.index.as_ref().unwrap().find_kv(key);
+            return found.map(|(hit, rec)| Ok((hit, self.checked_kv(rec)?))).transpose();
         }
         self.walk_kv(key)
     }
@@ -1158,7 +1337,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         let hash = fnv1a64(key);
         let root = self.kv_root;
         let hit = self.table_find(&KV_TABLE, root, |rec| rd64(rec, 0) == hash && usize::from(rd16(rec, 8)) == key.len() && &rec[32..32 + key.len()] == key)?;
-        Ok(hit.map(|hit| (hit, KvRecord::decode(self.record(&KV_TABLE, hit.slot)))))
+        hit.map(|hit| Ok((hit, self.checked_kv(KvRecord::decode(self.record(&KV_TABLE, hit.slot)))?))).transpose()
     }
 
     #[cfg(not(any(test, feature = "alloc")))]
@@ -1202,13 +1381,6 @@ impl<'a, D: BlockDevice> Store<'a, D> {
 
     pub fn open_kv_read(&mut self, key: &[u8]) -> Result<KvReadCursor, HalError> {
         let rec = self.lookup_kv(key)?.ok_or(HalError::NotFound)?;
-        let len = rec.byte_len as usize;
-        // A record that names blocks outside the data area (the superblocks, the boot-slot
-        // record, past the device) is damage, never a read.
-        let in_data_area = rec.start_block >= STORE_FIRST_DATA_BLOCK && rec.start_block.checked_add(u64::from(rec.block_count)).is_some_and(|end| end <= self.sb.total_blocks);
-        if u64::from(rec.block_count) != (len as u64).div_ceil(B as u64) || (len != 0 && !in_data_area) {
-            return Err(HalError::Corrupt);
-        }
         Ok(KvReadCursor { rec, generation: self.sb.generation, off: 0, crc: Crc32::new() })
     }
 
@@ -1256,6 +1428,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     }
 
     fn staged<R>(&mut self, op: impl FnOnce(&mut Self) -> Result<R, HalError>) -> Result<R, HalError> {
+        if self.salvage { return Err(HalError::Unsupported); }
         if self.uncertain.is_some() {
             return Err(HalError::Io);
         }
@@ -1334,12 +1507,13 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     pub fn begin_kv_stream(&mut self, key: &[u8], len: u64) -> Result<KvStream, HalError> {
         check_key(key)?;
         if len > u64::from(u32::MAX) { return Err(HalError::InvalidArg); }
+        if self.salvage { return Err(HalError::Unsupported); }
         if self.uncertain.is_some() { return Err(HalError::Io); }
         let blocks = len.div_ceil(B as u64);
         let start = if blocks == 0 { 0 } else {
             let slot = self.reserved.iter().position(|&(_, n)| n == 0).ok_or(HalError::OutOfMemory)?;
             self.allocation_failure = None;
-            let start = self.take_run(blocks, 1, blocks >= STORE_EXTENT_2M_BLOCKS)?;
+            let start = self.payload_run(blocks, 1)?;
             self.reserved[slot] = (start, blocks);
             start
         };
@@ -1412,7 +1586,11 @@ impl<'a, D: BlockDevice> Store<'a, D> {
         if len > u32::MAX as usize { return Err(HalError::InvalidArg); }
         self.staged(|s| {
             let blocks = (len as u64).div_ceil(B as u64);
-            let (start, crc) = if blocks == 0 { (0, 0) } else {
+            let (start, crc) = if blocks == 0 {
+                // An empty value is only a record, but enough of them fill the store as well.
+                if s.reserve() > s.free_blocks() && s.find_kv(key)?.is_none() { return Err(s.no_space(1, 1, false)); }
+                (0, 0)
+            } else {
                 let start = s.alloc_run(blocks, 1)?;
                 (start, write(s, start)?)
             };
@@ -1590,7 +1768,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     }
 
     /// Deletes every key that starts with `prefix` (itself a non-empty key) in one transaction
-    /// and returns how many. Clearing `/cache/` preserves the DevHub lease and OTA state.
+    /// and returns how many. Clearing `/cache/` preserves the DevHub lease, OTA state and the time zone.
     /// Explicit deletion of a narrower prefix still works.
     pub fn delete_prefix(&mut self, prefix: &[u8]) -> Result<u32, HalError> {
         self.delete_prefix_with(prefix, || {})
@@ -1655,6 +1833,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
                     keeps = true;
                     continue;
                 }
+                self.checked_kv(rec)?;
                 self.free_run(rec.start_block, u64::from(rec.block_count));
                 self.scratch[TABLE_HDR_LEN + slot * KV_LEN..][..KV_LEN].copy_from_slice(&rec.tombstone().encode());
                 self.kv_count -= 1;
@@ -1703,11 +1882,12 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     fn find_extent_hit(&mut self, id: u64) -> Result<Option<(Hit, ExtentEntry)>, HalError> {
         #[cfg(any(test, feature = "alloc"))]
         if self.index_ready() {
-            return Ok(self.index.index.as_ref().unwrap().find_extent(id));
+            let found = self.index.index.as_ref().unwrap().find_extent(id);
+            return found.map(|(hit, e)| Ok((hit, self.checked_extent(e)?))).transpose();
         }
         let root = self.extent_root;
         let hit = self.table_find(&EXTENT_TABLE, root, |rec| rd64(rec, 0) == id)?;
-        Ok(hit.map(|hit| (hit, ExtentEntry::decode(self.record(&EXTENT_TABLE, hit.slot)))))
+        hit.map(|hit| Ok((hit, self.checked_extent(ExtentEntry::decode(self.record(&EXTENT_TABLE, hit.slot)))?))).transpose()
     }
 
     pub fn find_extent(&mut self, id: u64) -> Result<Option<ExtentEntry>, HalError> {
@@ -1751,6 +1931,9 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     /// Reserves a contiguous run for `byte_len` bytes under `id`, in the open transaction. With
     /// `align_2m` the run starts on a 512-block boundary and is a whole number of 2 MiB long.
     /// Its contents are whatever the blocks held. `AlreadyMapped` if `id` exists.
+    ///
+    /// A VM's volume or swap has to leave [`vm_volume_floor`] free, and its first block is zeroed: its blocks
+    /// may be an older volume's, whose head would make this one that volume again after a power cut.
     pub fn stage_alloc_extent(&mut self, id: u64, byte_len: u64, align_2m: bool, kind: u8) -> Result<ExtentEntry, HalError> {
         if byte_len == 0 {
             return Err(HalError::InvalidArg);
@@ -1761,11 +1944,25 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             }
             let align = if align_2m { STORE_EXTENT_2M_BLOCKS } else { 1 };
             let block_count = byte_len.div_ceil(B as u64).next_multiple_of(align);
-            let entry = ExtentEntry { id, start_block: s.alloc_run(block_count, align)?, block_count, byte_len, align_2m: u8::from(align_2m), kind, _pad: [0; 6] };
+            let volume = vm_writable(kind);
+            let floor = vm_volume_floor(s.sb.total_blocks * B as u64).div_ceil(B as u64);
+            if volume && block_count.saturating_add(floor) > s.free_blocks() {
+                return Err(s.no_space(block_count, align, false));
+            }
+            let start_block = s.alloc_run(block_count, align)?;
+            if volume {
+                s.scratch.fill(0);
+                s.dev.write_blocks(start_block, s.scratch)?;
+            }
+            let entry = ExtentEntry { id, start_block, block_count, byte_len, align_2m: u8::from(align_2m), kind, _pad: [0; 6] };
             let root = s.extent_root;
             s.extent_root = s.table_insert(&EXTENT_TABLE, root, &entry.encode())?;
+            // Its record may have taken a new table block. The commit itself takes none for good.
+            if volume && s.free_blocks() < floor {
+                return Err(s.no_space(block_count, align, false));
+            }
             s.extent_count += 1;
-            s.pending_non_cache = true;
+            s.pending_non_cache |= !volume;
             Ok(entry)
         })
     }
@@ -1788,7 +1985,7 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             let root = s.extent_root;
             s.extent_root = s.table_rewrite(&EXTENT_TABLE, root, hit, &[0; EXTENT_LEN])?;
             s.extent_count -= 1;
-            s.pending_non_cache = true;
+            s.pending_non_cache |= !vm_writable(entry.kind);
             Ok(())
         })
     }
@@ -1804,6 +2001,22 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     pub fn free_extent(&mut self, id: u64) -> Result<(), HalError> {
         self.stage_free_extent(id)?;
         self.commit()
+    }
+
+    /// The PAL's `store_alloc_ext`: [`Self::alloc_extent`], and for a VM volume or swap of 0
+    /// bytes the way to free it (`NotFound` if there is none). Their ids hold nothing else, so
+    /// the image can free no extent but those. The id after the last one never exists: freeing it
+    /// is `NotFound` here and `InvalidArg` from a kernel that frees none. Returns the first
+    /// block, 0 for a freed one.
+    pub fn alloc_or_free_extent(&mut self, id: u64, byte_len: u64, align_2m: bool, kind: u8) -> Result<u64, HalError> {
+        let of = VM_DISKS.iter().find(|(_, first, count)| id.checked_sub(*first).is_some_and(|n| n < *count)).map(|d| d.0);
+        if byte_len == 0 && VM_DISKS.iter().any(|(k, first, count)| (*k, first + count) == (kind, id)) { return Err(HalError::NotFound); }
+        if of != vm_writable(kind).then_some(kind) { return Err(HalError::InvalidArg); }
+        if of.is_some() && byte_len == 0 {
+            if self.find_extent(id)?.is_some_and(|e| e.kind != kind) { return Err(HalError::InvalidArg); }
+            return self.free_extent(id).map(|()| 0);
+        }
+        self.alloc_extent(id, byte_len, align_2m, kind).map(|e| e.start_block)
     }
 
     /// The crash extent, made on first use on any mounted store, formatted long ago or not.
@@ -1858,9 +2071,10 @@ impl<'a, D: BlockDevice> Store<'a, D> {
     /// `flush` makes them durable.
     pub fn write_extent(&mut self, extent: &ExtentEntry, block_offset: u64, data: &[u8]) -> Result<(), HalError> {
         let start = Self::extent_span(extent, block_offset, data.len())?;
+        if self.salvage { return Err(HalError::Unsupported); }
         // Advance before issuing a validated nonempty in-place write so a partial multi-chunk
         // device failure still invalidates source fences.
-        if !data.is_empty() {
+        if !data.is_empty() && !vm_writable(extent.kind) {
             self.non_cache_commits = self.non_cache_commits.wrapping_add(1);
         }
         self.dev.write_blocks(start, data)
@@ -1945,6 +2159,14 @@ impl<'a, D: BlockDevice> Store<'a, D> {
             self.dev.write_blocks(next.bitmap_block + (bytes.start / B) as u64, &self.working[bytes])?;
         }
         self.dev.flush()?;
+        let sum = match self.sb.bitmap_sum() {
+            None => sum_bitmap(self.working, 0),
+            Some(sum) => self.changed.ranges(self.working.len()).fold(sum, |sum, bytes| {
+                let first = bytes.start / B;
+                sum.wrapping_sub(sum_bitmap(&self.committed[bytes.clone()], first)).wrapping_add(sum_bitmap(&self.working[bytes], first))
+            }),
+        };
+        next = next.with_bitmap_sum(Some(sum));
         next.encode(self.scratch);
         self.uncertain = Some(UncertainCommit { prior_generation: self.sb.generation, attempted_generation: next.generation });
         self.dev.write_blocks(next.generation & 1, self.scratch)?;
@@ -2005,19 +2227,27 @@ pub fn decode_boot_slot(bytes: &[u8], block: u64) -> Option<BootSlotRecord> {
 }
 
 /// The current boot-slot record: the valid copy with the higher sequence number, or `None` on
-/// a disk that has none. `buf` is one block of scratch.
+/// a disk that has none. A copy the device cannot read counts as an invalid one. `buf` is one block of scratch.
 pub fn read_boot_slot<D: BlockDevice>(dev: &mut D, buf: &mut [u8]) -> Result<Option<BootSlotRecord>, HalError> {
     let buf = buf.get_mut(..B).ok_or(HalError::InvalidArg)?;
     let mut best: Option<BootSlotRecord> = None;
+    let mut unread = None;
     for block in [STORE_BOOT_SLOT_A, STORE_BOOT_SLOT_B] {
-        dev.read_blocks(block, buf)?;
+        if let Err(e) = dev.read_blocks(block, buf) {
+            unread = Some(e);
+            continue;
+        }
         if let Some(rec) = decode_boot_slot(buf, block) {
             if best.is_none_or(|b| rec.seq > b.seq) {
                 best = Some(rec);
             }
         }
     }
-    Ok(best)
+    match (best, unread) {
+        // Without a valid copy, the one that could not be read may still hold the record.
+        (None, Some(e)) => Err(e),
+        _ => Ok(best),
+    }
 }
 
 /// Commits `config` as the new boot-slot record: written to the copy that is not the current
@@ -2533,7 +2763,7 @@ pub fn decode_overlay_manifest_entry(bytes: &[u8], index: usize) -> Result<Overl
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::abi::{SLOT_B, SLOT_FLAG_CONFIRMED};
     use std::collections::BTreeMap;
@@ -2662,6 +2892,146 @@ mod tests {
         }
     }
 
+    /// Makes two keys own the same blocks, under valid checksums.
+    pub(crate) fn share_blocks(disk: &mut [u8]) {
+        let slot = usize::from(rd64(disk, B + 16) > rd64(disk, 16));
+        let root = rd64(disk, slot * B + 48) as usize;
+        let table = &mut disk[root * B..][..B];
+        let used: Vec<usize> = (0..KV_TABLE.per_block).map(|slot| TABLE_HDR_LEN + slot * KV_LEN).filter(|&at| !(KV_TABLE.is_free)(&table[at..])).collect();
+        let first = table[used[0] + 12..used[0] + 32].to_vec();
+        table[used[1] + 12..used[1] + 32].copy_from_slice(&first);
+        reseal(table);
+    }
+
+    fn reseal(table: &mut [u8]) {
+        wr32(table, TABLE_CRC_AT, 0);
+        let crc = crc32_ieee(table);
+        wr32(table, TABLE_CRC_AT, crc);
+    }
+
+    #[test]
+    fn a_damaged_bitmap_is_rebuilt_from_the_tables_and_an_old_store_gains_its_checksum() {
+        let mut disk = vec![0; 64 * B];
+        let mut ws = vec![0; workspace_len(64)];
+        let (sb, map, free) = {
+            let mut s = Store::format(&mut disk[..], &mut ws).unwrap();
+            for i in 0..30usize { s.put_kv(std::format!("/k{i}").as_bytes(), &value(i, 1 + i * 100)).unwrap(); }
+            s.alloc_extent(7, 3 * B as u64, false, EXTENT_KIND_MEDIA_BLOB).unwrap();
+            for i in 0..5 { s.delete_kv(std::format!("/k{i}").as_bytes()).unwrap(); }
+            (s.sb, s.committed.to_vec(), s.free_blocks())
+        };
+        assert!(sb.bitmap_sum().is_some());
+        for at in [0, 5, B - 1] {
+            let mut damaged = disk.clone();
+            damaged[sb.bitmap_block as usize * B + at] ^= 0x10;
+            let mut s = Store::mount(&mut damaged[..], &mut ws).unwrap();
+            assert!(s.bitmap_rebuilt());
+            assert_eq!((&*s.committed, s.free_blocks()), (&map[..], free));
+            s.put_kv(b"/after", b"x").unwrap();
+            assert!(!Store::mount(&mut damaged[..], &mut ws).unwrap().bitmap_rebuilt(), "the next commit writes it");
+        }
+        // As a writer without the checksum leaves it.
+        let old = sb.with_bitmap_sum(None);
+        old.encode(&mut disk[(sb.generation & 1) as usize * B..][..B]);
+        let mut s = Store::mount(&mut disk[..], &mut ws).unwrap();
+        assert!(!s.bitmap_rebuilt() && s.sb.bitmap_sum().is_none());
+        s.put_kv(b"/after", b"x").unwrap();
+        assert_eq!(s.sb.bitmap_sum(), Some(sum_bitmap(s.committed, 0)));
+    }
+
+    #[test]
+    fn a_record_that_names_blocks_it_cannot_own_is_never_read_or_freed() {
+        for (start, count) in [(0u64, 1u32), (2, 1), (3, 2), (31, 2), (u64::MAX, 1), (STORE_FIRST_DATA_BLOCK, 1), (9, 2)] {
+            let mut disk = vec![0; 32 * B];
+            let mut ws = vec![0; workspace_len(32)];
+            let mut s = Store::format(&mut disk[..], &mut ws).unwrap();
+            s.put_kv(b"/cache/a", b"x").unwrap();
+            // The bitmap lies at the first data block again.
+            while s.sb.bitmap_block != STORE_FIRST_DATA_BLOCK { s.put_kv(b"/b", b"y").unwrap(); }
+            let table = s.sb.kv_root_block;
+            let mut block = [0; B];
+            s.dev.read_blocks(table, &mut block).unwrap();
+            let at = (0..KV_TABLE.per_block).map(|slot| TABLE_HDR_LEN + slot * KV_LEN).find(|&at| block[at + 32..].starts_with(b"/cache/a")).unwrap();
+            wr64(&mut block, at + 16, start);
+            wr32(&mut block, at + 24, count);
+            reseal(&mut block);
+            s.dev.write_blocks(table, &block).unwrap();
+            for index in [false, true] {
+                if index { s.enable_index(); }
+                let before = (s.sb, s.free_blocks());
+                assert_eq!(s.get_kv(b"/cache/a", &mut [0; 8]), Err(HalError::Corrupt), "{start}+{count}");
+                assert_eq!(s.put_kv(b"/cache/a", b"z"), Err(HalError::Corrupt));
+                assert_eq!(s.delete_kv(b"/cache/a"), Err(HalError::Corrupt));
+                assert_eq!(s.delete_prefix(b"/cache/"), Err(HalError::Corrupt));
+                assert_eq!((s.sb, s.free_blocks()), before);
+            }
+        }
+    }
+
+    /// Fails every read that touches `bad`.
+    struct BadBlock<'a> { disk: &'a mut [u8], bad: u64 }
+    impl BlockDevice for BadBlock<'_> {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+            if (start..start + (buf.len() / B) as u64).contains(&self.bad) { return Err(HalError::Io); }
+            self.disk.read_blocks(start, buf)
+        }
+        fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), HalError> { self.disk.write_blocks(start, buf) }
+        fn flush(&mut self) -> Result<(), HalError> { Ok(()) }
+    }
+
+    #[test]
+    fn one_unreadable_copy_of_a_pair_leaves_the_other_in_charge() {
+        let mut disk = vec![0; 32 * B];
+        let mut ws = vec![0; workspace_len(32)];
+        let mut scratch = [0; B];
+        Store::format(&mut disk[..], &mut ws).unwrap().put_kv(b"/k", b"v").unwrap();
+        for bad in [STORE_SUPERBLOCK_A, STORE_SUPERBLOCK_B] {
+            let mut disk = disk.clone();
+            let mut s = Store::mount(BadBlock { disk: &mut disk, bad }, &mut ws).unwrap();
+            // Generation 2 is in slot A: without it the store is the one before the put.
+            assert_eq!(s.stat_kv(b"/k").unwrap().is_some(), bad == STORE_SUPERBLOCK_B);
+            s.put_kv(b"/next", b"w").unwrap();
+        }
+        let mut config = BootSlotConfig::new_default();
+        let first = write_boot_slot(&mut &mut disk[..], &config, &mut scratch).unwrap();
+        config.confirm_boot_healthy(1);
+        let second = write_boot_slot(&mut &mut disk[..], &config, &mut scratch).unwrap();
+        for (bad, current) in [(first.block, second), (second.block, first)] {
+            let mut dev = BadBlock { disk: &mut disk.clone(), bad };
+            assert_eq!(read_boot_slot(&mut dev, &mut scratch), Ok(Some(current)));
+            assert_eq!(write_boot_slot(&mut dev, &config, &mut scratch).map(|rec| (rec.block, rec.seq)), Ok((bad, current.seq + 1)));
+        }
+        // With no valid copy, the unreadable one may be the record: that is no empty disk.
+        let mut blank = vec![0; 32 * B];
+        let mut dev = BadBlock { disk: &mut blank, bad: STORE_SUPERBLOCK_A };
+        assert_eq!(StoreSuperblock::read(&mut dev, &mut scratch), Err(HalError::Io));
+        dev.bad = STORE_BOOT_SLOT_B;
+        assert_eq!(write_boot_slot(&mut dev, &config, &mut scratch), Err(HalError::Io));
+    }
+
+    #[test]
+    fn a_full_store_still_deletes_every_key() {
+        let mut disk = vec![0; 256 * B];
+        let mut ws = vec![0; workspace_len(256)];
+        let mut s = Store::format(&mut disk[..], &mut ws).unwrap();
+        let mut keys = 0;
+        while s.put_kv(std::format!("/cache/{keys}").as_bytes(), &value(keys, 1 + keys * 700)).is_ok() { keys += 1; }
+        while s.put_kv(std::format!("/cache/{keys}").as_bytes(), b"x").is_ok() { keys += 1; }
+        // Empty values take no payload block, but their records fill the directory.
+        while s.put_kv(std::format!("/cache/{keys}").as_bytes(), b"").is_ok() { keys += 1; }
+        assert!(matches!(s.begin_kv_stream(b"/s", 1), Err(HalError::NoSpace)));
+        drop(s);
+        let full = disk.clone();
+        let mut s = Store::mount(&mut disk[..], &mut ws).unwrap();
+        for key in 0..keys { s.delete_kv(std::format!("/cache/{key}").as_bytes()).unwrap(); }
+        assert_eq!(s.kv_count(), 0);
+        disk = full;
+        let mut s = Store::mount(&mut disk[..], &mut ws).unwrap();
+        assert_eq!(s.delete_prefix(b"/cache/"), Ok(keys as u32));
+        s.put_kv(b"/fits", &value(1, 200 * B)).unwrap();
+    }
+
     #[test]
     fn commit_rewrites_only_the_bitmap_blocks_two_generations_changed() {
         const BITMAP: u64 = 40;
@@ -2691,7 +3061,8 @@ mod tests {
             assert!(mounted.committed == s.committed, "the run on disk is the whole bitmap");
             assert_eq!(mounted.free_blocks(), s.free_blocks());
         }
-        // Data that fits only over the standby run gets its blocks, and the next commit makes do.
+        // A table that fits only over the standby run gets its blocks, and the next commit makes do.
+        // Data does not.
         let free = s.free_blocks();
         assert!(s.standby.is_some());
         s.stage_put_kv(b"/staged", b"x").unwrap();
@@ -2701,7 +3072,8 @@ mod tests {
         for block in STORE_FIRST_DATA_BLOCK..total {
             if !(held..held + BITMAP).contains(&block) && !s.used(block) { s.mark(block, 1, true); }
         }
-        assert!((held..held + BITMAP).contains(&s.alloc_run(BITMAP / 2, 1).unwrap()));
+        assert_eq!(s.find_run(BITMAP / 2, 1, false), Err(false));
+        assert!((held..held + BITMAP).contains(&s.alloc_meta(BITMAP / 2).unwrap()));
         assert_eq!(s.standby, None);
         s.abort();
         assert_eq!(s.free_blocks(), free);
@@ -2945,22 +3317,22 @@ mod tests {
     }
 
     #[test]
-    fn cache_clear_and_local_reset_keep_the_lease_and_staged_update() {
+    fn cache_clear_and_local_reset_keep_the_lease_time_zone_and_staged_update() {
         for indexed in [false, true] {
             for reset in [false, true] {
                 let mut ws = vec![0; workspace_len(128)];
                 let mut store = Store::format(Disk::new(128), &mut ws).unwrap();
                 if indexed { store.enable_index(); }
-                let keep = [&b"/cache/devhub/lease.conf"[..], b"/cache/ota/apply", b"/cache/ota/staged", b"/cache/ota/stage/vm/os"];
+                let keep = [&b"/cache/devhub/lease.conf"[..], b"/cache/etc/tz", b"/cache/ota/apply", b"/cache/ota/staged", b"/cache/ota/stage/vm/os"];
                 for key in keep { store.put_kv(key, key).unwrap(); }
-                for key in [&b"/cache/ota-old"[..], b"/cache/devhub/lease.conf.bak", b"/cache/code/x"] {
+                for key in [&b"/cache/ota-old"[..], b"/cache/devhub/lease.conf.bak", b"/cache/etc/tz.old", b"/cache/code/x"] {
                     store.put_kv(key, b"discard").unwrap();
                 }
                 store.put_kv(b"/overlay/edit", b"edit").unwrap();
                 if reset {
-                    assert_eq!(store.reset_local_state_with(|| {}), Ok(4));
+                    assert_eq!(store.reset_local_state_with(|| {}), Ok(5));
                 } else {
-                    assert_eq!(store.delete_prefix_with(b"/cache/", || {}), Ok(3));
+                    assert_eq!(store.delete_prefix_with(b"/cache/", || {}), Ok(4));
                 }
                 assert_eq!(store.stat_kv(b"/overlay/edit").unwrap().is_none(), reset);
                 let generation = store.superblock().generation;
@@ -3174,6 +3546,66 @@ mod tests {
         store.device().dead = true;
         assert!(store.write_extent(&ext, 0, &[1u8; B]).is_err());
         assert_eq!(store.source_generation(), 5);
+    }
+
+    #[test]
+    fn vm_volumes_come_and_go_without_touching_the_source_fence_or_other_extents() {
+        let mut ws = vec![0; workspace_len(64)];
+        let mut s = Store::format(Disk::new(64), &mut ws).unwrap();
+        let git = s.alloc_or_free_extent(STORE_EXTENT_ID_GIT_PACK, B as u64, false, EXTENT_KIND_GIT_PACK).unwrap();
+        let (generation, free) = (s.source_generation(), s.free_blocks());
+        for (kind, first, count) in VM_DISKS {
+            let id = first + count - 1;
+            assert_eq!(s.alloc_or_free_extent(id, 0, false, kind), Err(HalError::NotFound));
+            let start = s.alloc_or_free_extent(id, 8 * B as u64, false, kind).unwrap();
+            assert_ne!(start, git);
+            assert_eq!(s.alloc_or_free_extent(id, B as u64, false, kind), Err(HalError::AlreadyMapped));
+            assert_eq!(s.alloc_or_free_extent(id - 1, 1 << 30, false, kind), Err(HalError::NoSpace));
+            let extent = s.extent_containing(start).unwrap().unwrap();
+            s.write_extent(&extent, 1, &[7; B]).unwrap();
+            assert_eq!(s.alloc_or_free_extent(id, 0, false, kind), Ok(0));
+            assert_eq!((s.source_generation(), s.free_blocks()), (generation, free));
+            assert_eq!(s.alloc_or_free_extent(id + 1, 0, false, kind), Err(HalError::NotFound), "tells that volumes can be freed");
+            // Neither the kind nor the id alone frees or makes anything.
+            let other = VM_DISKS.iter().find(|d| d.0 != kind).unwrap();
+            for (id, bytes, kind) in [(STORE_EXTENT_ID_GIT_PACK, 0, kind), (STORE_EXTENT_ID_GIT_PACK, 0, EXTENT_KIND_GIT_PACK),
+                (id + 1, 4096, kind), (id, 4096, EXTENT_KIND_JIT_CACHE), (id, 4096, other.0), (id, 0, other.0), (other.1, 4096, kind)] {
+                assert_eq!(s.alloc_or_free_extent(id, bytes, false, kind), Err(HalError::InvalidArg));
+            }
+        }
+        assert!(s.find_extent(STORE_EXTENT_ID_GIT_PACK).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_vm_volume_leaves_the_floor_free_and_never_shows_an_older_ones_head() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!([6, 10, 100, 1000].map(|gib| vm_volume_floor(gib * GIB) / GIB), [3, 4, 10, 32]);
+        let mut ws = vec![0; workspace_len(64)];
+        let mut disk = Disk::new(64);
+        let mut s = Store::format(&mut disk, &mut ws).unwrap();
+        let (id, kind) = (VM_VOLUME_EXTENT_ID, EXTENT_KIND_VM_VOLUME);
+        // Whatever else is in the open transaction counts, and other extents may use the floor.
+        // The first record takes a table block as well.
+        let most = s.free_blocks() - 32 - 1;
+        s.stage_put_kv(b"/a", &[1; B]).unwrap();
+        assert_eq!(s.alloc_or_free_extent(id, most * B as u64, false, kind), Err(HalError::NoSpace));
+        assert_eq!(s.alloc_or_free_extent(id, (most + 1) * B as u64, false, kind), Err(HalError::NoSpace));
+        s.alloc_or_free_extent(id, most * B as u64, false, kind).unwrap();
+        assert_eq!(s.free_blocks(), 32);
+        s.alloc_extent(1, B as u64, false, EXTENT_KIND_JIT_CACHE).unwrap();
+        s.alloc_or_free_extent(id, 0, false, kind).unwrap();
+        // Older volumes were everywhere.
+        for block in 0..64 {
+            if !s.used(block) { s.device().write_blocks(block, &[7; B]).unwrap(); }
+        }
+        s.alloc_or_free_extent(id + 1, 8 * B as u64, false, kind).unwrap();
+        drop(s);
+        // The power goes right after the commit.
+        let mut s = Store::mount(&mut disk, &mut ws).unwrap();
+        let extent = s.find_extent(id + 1).unwrap().unwrap();
+        let mut blocks = [1; 2 * B];
+        s.read_extent(&extent, 0, &mut blocks).unwrap();
+        assert!(blocks[..B] == [0; B] && blocks[B..] == [7; B]);
     }
 
     #[test]
@@ -3853,7 +4285,7 @@ mod tests {
         // 64 blocks less the 4 fixed ones, the 10 of /keep and a few table and bitmap blocks:
         // the 3-block fillers must use what is left nearly to the last block.
         assert!(filled >= 12, "only {filled} fillers of 3 blocks fit beside 10 blocks on a 64-block device");
-        assert!(store.free_blocks() < 2 * 3, "the store stopped with {} blocks left: fragmented, not full", store.free_blocks());
+        assert!(store.free_blocks() < store.reserve() + 3, "the store stopped with {} blocks left: fragmented, not full", store.free_blocks());
         let mut out = vec![0u8; 10 * B];
         assert_eq!(store.get_kv(b"/keep", &mut out), Ok(10 * B), "a full store still reads");
         assert_eq!(out, value(1, 10 * B));

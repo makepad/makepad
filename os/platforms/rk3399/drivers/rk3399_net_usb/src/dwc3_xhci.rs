@@ -21,6 +21,7 @@ pub mod g {
     pub const GSBUSCFG0: u32 = 0xc100;
     pub const GCTL: u32 = 0xc110;
     pub const GSTS: u32 = 0xc118;
+    pub const GUCTL1: u32 = 0xc11c;
     pub const GSNPSID: u32 = 0xc120;
     pub const GUSB2PHYCFG: u32 = 0xc200;
     pub const GUSB3PIPECTL: u32 = 0xc2c0;
@@ -46,9 +47,19 @@ pub mod bits {
     pub const GUSB2_USBTRDTIM_MASK: u32 = 0xf << 10;
     /// Turnaround time for a 16-bit UTMI+ interface.
     pub const GUSB2_USBTRDTIM_16: u32 = 5 << 10;
+    /// The USB 2 PHY has a clock that never stops, for the core's own timing. The RK3399's device
+    /// tree says its PHY has none.
+    pub const GUSB2_U2_FREECLK_EXISTS: u32 = 1 << 30;
     pub const GUSB2_PHYSOFTRST: u32 = 1 << 31;
     pub const GUSB3_SUSPHY: u32 = 1 << 17;
+    /// Holds a change of the PIPE's power state back until the link leaves U0.
+    pub const GUSB3_DELAYP1P2P3: u32 = 1 << 18;
     pub const GUSB3_PHYSOFTRST: u32 = 1 << 31;
+    /// A transfer that keeps answering NAK stays parked in the core's cache.
+    pub const GUCTL1_PARKMODE_DISABLE_HS: u32 = 1 << 16;
+    pub const GUCTL1_PARKMODE_DISABLE_SS: u32 = 1 << 17;
+    /// Leaves out the check of the line state in the gap between two packets sent.
+    pub const GUCTL1_TX_IPGAP_LINECHECK_DIS: u32 = 1 << 28;
 }
 
 /// GSNPSID's upper half on a DWC_usb3 core ("U3").
@@ -156,9 +167,11 @@ impl<M: Mmio> Dwc3<M> {
         clock.wait(100 * MS);
         self.rmw(g::GCTL, |v| v & !bits::GCTL_CORESOFTRESET);
 
-        // UTMI+ 16 bit, no USB2 PHY suspend or L1 sleep.
-        self.rmw(g::GUSB2PHYCFG, |v| (v & !(bits::GUSB2_SUSPHY | bits::GUSB2_ENBLSLPM | bits::GUSB2_USBTRDTIM_MASK)) | bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16);
+        // UTMI+ 16 bit, no USB2 PHY suspend or L1 sleep, no free-running PHY clock.
+        self.rmw(g::GUSB2PHYCFG, |v| (v & !(bits::GUSB2_U2_FREECLK_EXISTS | bits::GUSB2_SUSPHY | bits::GUSB2_ENBLSLPM | bits::GUSB2_USBTRDTIM_MASK)) | bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16);
         self.rmw(g::GUSB3PIPECTL, |v| if opts.keep_u3_susphy { v | bits::GUSB3_SUSPHY } else { v & !bits::GUSB3_SUSPHY });
+        self.rmw(g::GUSB3PIPECTL, |v| v & !bits::GUSB3_DELAYP1P2P3);
+        self.rmw(g::GUCTL1, |v| v | bits::GUCTL1_PARKMODE_DISABLE_HS | bits::GUCTL1_PARKMODE_DISABLE_SS | bits::GUCTL1_TX_IPGAP_LINECHECK_DIS);
         self.rmw(g::GCTL, |v| (v & !(bits::GCTL_PRTCAPDIR_MASK | bits::GCTL_DSBLCLKGTNG)) | bits::GCTL_PRTCAP_HOST);
         self.configure_axi_bursts();
 
@@ -296,14 +309,18 @@ mod tests {
     #[test]
     fn host_mode_bring_up() {
         let s = dwc3();
+        // What the RK3399's controller holds after its reset.
+        s.set(g::GUSB2PHYCFG, 0x4010_2400);
+        s.set(g::GUSB3PIPECTL, 0x010c_0002);
         let mut d = Dwc3::new(s.clone());
         let clock = FakeClock::default();
         let info = d.init_host(&clock).unwrap();
         assert_eq!(info, HostInfo { snpsid: 0x5533_310a, release: 0x310a, caplength: 0x20, hci_version: 0x0110, max_slots: 0x40, max_ports: 2 });
         assert_eq!(s.get(g::GCTL) & bits::GCTL_PRTCAPDIR_MASK, bits::GCTL_PRTCAP_HOST);
         assert_eq!(s.get(g::GCTL) & bits::GCTL_CORESOFTRESET, 0, "out of reset");
-        assert_eq!(s.get(g::GUSB2PHYCFG), bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16);
-        assert_eq!(s.get(g::GUSB3PIPECTL), 0);
+        assert_eq!(s.get(g::GUSB2PHYCFG), 1 << 20 | bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16, "no free-running PHY clock");
+        assert_eq!(s.get(g::GUSB3PIPECTL), 0x0108_0002);
+        assert_eq!(s.get(g::GUCTL1), 0x1003_0000);
         let resets: Vec<u32> = s.writes().into_iter().filter(|w| w.0 == g::GCTL).map(|w| w.1 & bits::GCTL_CORESOFTRESET).collect();
         assert_eq!(&resets[..2], &[bits::GCTL_CORESOFTRESET, 0], "core reset pulsed");
         assert!(s.writes().contains(&(CAPLEN + op::USBCMD, CMD_HCRST)), "xHCI reset");

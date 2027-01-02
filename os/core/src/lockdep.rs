@@ -91,6 +91,15 @@ impl LockCheckState {
         self.wait_start_ticks.store(0, Ordering::Relaxed);
     }
 
+    /// With local IRQs masked, a thread can leave this CPU only outside
+    /// traps and spin guards. Sleepable mutex ownership moves with it.
+    #[inline]
+    pub fn outside_irq_and_spinlocks(&self) -> bool {
+        self.held_spin_mask.load(Ordering::Relaxed) == 0
+            && self.legacy_spin_depth.load(Ordering::Relaxed) == 0
+            && self.irq_depth.load(Ordering::Relaxed) == 0
+    }
+
     /// Exchanges the CPU-local mirror of the running thread's held mutexes at a
     /// context switch. The caller must have local IRQs disabled.
     #[inline(always)]
@@ -458,11 +467,7 @@ pub fn can_acquire_mutex_now<A: Arch>(mutex_rank: u8) -> bool {
 #[inline(always)]
 pub fn can_drain_console_now<A: Arch>() -> bool {
     let saved = A::disable_irqs();
-    let ok = !A::in_rt_mode() && A::lock_state().is_none_or(|st| {
-        st.held_spin_mask.load(Ordering::Relaxed) == 0
-            && st.legacy_spin_depth.load(Ordering::Relaxed) == 0
-            && st.irq_depth.load(Ordering::Relaxed) == 0
-    });
+    let ok = !A::in_rt_mode() && A::lock_state().is_none_or(LockCheckState::outside_irq_and_spinlocks);
     A::restore_irqs(saved);
     ok
 }
@@ -630,6 +635,22 @@ mod tests {
         assert_eq!(state.irq_depth.load(Ordering::Relaxed), 0);
         assert_eq!(state.observe().waiting_spin, None);
         assert_eq!(state.wait_start_ticks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn local_rescheduling_requires_thread_context_outside_spin_guards() {
+        let state = LockCheckState::new();
+        state.held_mutex_mask.store(1, Ordering::Relaxed);
+        assert!(state.outside_irq_and_spinlocks());
+        state.held_spin_mask.store(4, Ordering::Relaxed);
+        assert!(!state.outside_irq_and_spinlocks());
+        state.held_spin_mask.store(0, Ordering::Relaxed);
+        for depth in [&state.legacy_spin_depth, &state.irq_depth] {
+            depth.store(1, Ordering::Relaxed);
+            assert!(!state.outside_irq_and_spinlocks());
+            depth.store(0, Ordering::Relaxed);
+        }
+        assert!(state.outside_irq_and_spinlocks());
     }
 
     #[test]

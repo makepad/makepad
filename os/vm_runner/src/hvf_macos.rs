@@ -286,7 +286,8 @@ mod native {
             let mut line = false;
             while !self.stopped.load(Ordering::Acquire) {
                 let pending = self.gic.lock().unwrap().pending(id).is_some();
-                if line != pending {
+                // The line falls with every `hv_vcpu_run`, whether or not the guest took it.
+                if line || pending {
                     // SAFETY: owner sets the virtual IRQ line (type 0) between guest entries.
                     check(unsafe { hv_vcpu_set_pending_interrupt(cpu.handle, 0, pending) }, "inject IRQ")?;
                     line = pending;

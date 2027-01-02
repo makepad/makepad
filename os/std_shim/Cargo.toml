@@ -1,6 +1,6 @@
 # Standalone workspace: the C library layer of MakepadOS's resident JIT image. It defines the
 # C symbols the prebuilt Linux std, the Relax compiler and JIT-compiled programs call, on top
-# of the kernel's KernelPalTable. Linked only into os/jit_host.
+# of the kernel's KernelPalTable. Linked only into os/relax_host.
 [workspace]
 
 [package]
@@ -18,15 +18,26 @@ test = false
 bench = false
 doctest = false
 
+[features]
+default = ["self-tests"]
+# This crate's own unit tests. A crate that takes `src/fs_store.rs` in by path for its mock PAL
+# runs them only if it has a feature of this name.
+self-tests = []
+
 [dependencies]
 makepad-os-core = { path = "../core" }
 
 [dev-dependencies]
+makepad-os-net = { path = "../net" }
 makepad-git = { path = "../../libs/git" }
 
 [[test]]
 name = "fs_store_git_mount"
 path = "src/fs_store.rs"
+
+[[test]]
+name = "math"
+path = "src/math.rs"
 
 [[test]]
 name = "hwcap"

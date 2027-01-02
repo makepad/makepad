@@ -140,9 +140,60 @@ impl<const N: usize> Default for FlightRing<N> {
     fn default() -> Self { Self::new() }
 }
 
+/// Upper bounds of the bins of [`LatencyBins`], in microseconds. One more bin counts the rest.
+pub const LATENCY_BOUNDS_US: [u64; 6] = [30, 60, 100, 200, 1_000, 4_000];
+const LATENCY_BINS: usize = LATENCY_BOUNDS_US.len() + 1;
+
+/// How often one CPU saw a latency within each bound, since boot. Only that CPU writes, outside
+/// nested interrupts, so a count is a load and a store. Any CPU may read.
+pub struct LatencyBins([AtomicU64; LATENCY_BINS]);
+
+impl LatencyBins {
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; LATENCY_BINS])
+    }
+
+    pub fn record(&self, ns: u64) {
+        let bin = &self.0[LATENCY_BOUNDS_US.partition_point(|&us| us * 1_000 <= ns)];
+        bin.store(bin.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// The bins summed over CPUs, separated by commas.
+    pub fn write_sum<'a>(cpus: impl Iterator<Item = &'a Self>, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        let mut sum = [0u64; LATENCY_BINS];
+        for cpu in cpus {
+            for (sum, bin) in sum.iter_mut().zip(&cpu.0) {
+                *sum = sum.wrapping_add(bin.load(Ordering::Relaxed));
+            }
+        }
+        for (i, n) in sum.iter().enumerate() {
+            write!(out, "{}{n}", if i == 0 { "" } else { "," })?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for LatencyBins {
+    fn default() -> Self { Self::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_bins_split_at_their_bounds_and_sum_over_cpus() {
+        let cpus = [LatencyBins::new(), LatencyBins::new()];
+        cpus[0].record(0);
+        for (i, us) in LATENCY_BOUNDS_US.into_iter().enumerate() {
+            cpus[i % 2].record(us * 1_000 - 1);
+            cpus[(i + 1) % 2].record(us * 1_000);
+        }
+        cpus[1].record(u64::MAX);
+        let mut out = std::string::String::new();
+        LatencyBins::write_sum(cpus.iter(), &mut out).unwrap();
+        assert_eq!(out, "2,2,2,2,2,2,2");
+    }
 
     fn event(id: u64) -> FlightEvent {
         FlightEvent { tsc_ns: id, tag: !id, arg0: id * 3, arg1: id ^ 0x55aa }

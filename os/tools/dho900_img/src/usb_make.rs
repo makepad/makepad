@@ -1,9 +1,10 @@
 //! A sparse two-partition image for the front USB-A port.
-use crate::{image, lz4_pack::sha256_hex, put_le32, store_img, Result};
+use crate::{image, lz4_pack::sha256_hex, put_le32, store_img, wifi_fw::WifiFirmware, Result};
 use dho900_pkg::entries;
 use store_img::CacheSeed;
 use makepad_os_core::{
-    arm64::parse_ota_key,
+    self_update::resident_key_for,
+    arm64::canonicalize_ota_key_text,
     gpt::{self, GptEntry, LbaWrite, NsGeometry},
     hal::HalError,
     jit_manifest::{auto_cache_budget_bytes, JIT_CACHE_BUDGET_MAX, JIT_CACHE_COW_HEADROOM_LARGE},
@@ -37,10 +38,14 @@ pub struct UsbInputs {
     pub kernel: Option<Vec<u8>>,
     pub ota_key: Option<String>,
     pub compress_jit: bool,
-    /// The warm JIT cache (`jit-cache.pack`), seeded as the store's `/cache/*`.
+    /// The warm JIT cache, seeded as the store's `/cache/*`.
     pub jit_cache: Option<CacheSeed>,
+    /// The slabs of that cache's archive (`slabs.bundle`), as `/cache/slabs/*`.
+    pub slabs: Option<Vec<u8>>,
     /// The apps' web clients (`web-clients.bundle`), as the store's `/cache/wasm/*`.
     pub web_clients: Option<Vec<u8>>,
+    /// The RTL8822BU adapter's files, as `/firmware/rtw88/*`.
+    pub wifi_fw: Option<WifiFirmware>,
 }
 
 impl UsbInputs {
@@ -54,6 +59,8 @@ impl UsbInputs {
             .chain(self.commercial_pack.as_ref().map(Vec::len))
             .chain(self.kernel.as_ref().map(Vec::len))
             .chain(self.web_clients.as_ref().map(Vec::len))
+            .chain(self.slabs.as_ref().map(Vec::len))
+            .chain(self.wifi_fw.as_ref().map(WifiFirmware::len))
             .map(|n| n as u64)
             .sum::<u64>();
         match &self.jit_cache {
@@ -61,7 +68,7 @@ impl UsbInputs {
                 let payload = u128::from(pool.payload_blocks()) * STORE_BLOCK_SIZE as u128;
                 ((u128::from(other + SLACK) + payload).div_ceil(256 * MIB as u128) * 256) as u64
             }
-            Some(CacheSeed::Legacy(cache)) => store_mib_for_cache(other + SLACK, cache.value_bytes()),
+            Some(CacheSeed::CodeDb(cache)) => store_mib_for_cache(other + SLACK, cache.value_bytes()),
             None => store_mib_for_cache(other + SLACK, 0),
         }
     }
@@ -77,8 +84,13 @@ impl UsbInputs {
             // builds, let the allocator count the JIT or kernel after conversion.
             let jit = (!self.compress_jit || makepad_os_core::lz4_boot::is_mkplz4(&self.jit_elf)).then_some(&self.jit_elf);
             let kernel = self.kernel.as_ref().filter(|k| !k.starts_with(b"\x7fELF"));
-            for data in [Some(&self.std_bundle), Some(&self.git_pack), self.commercial_pack.as_ref(), jit, kernel, self.web_clients.as_ref()].into_iter().flatten() {
+            for data in [Some(&self.std_bundle), Some(&self.git_pack), self.commercial_pack.as_ref(), jit, kernel, self.web_clients.as_ref(), self.slabs.as_ref()].into_iter().flatten() {
                 blocks = blocks.checked_add(data.len().div_ceil(STORE_BLOCK_SIZE) as u64).ok_or("store size overflow")?;
+            }
+            if let Some(wifi) = &self.wifi_fw {
+                for (_, data) in wifi.clone().files() {
+                    blocks = blocks.checked_add(data.len().div_ceil(STORE_BLOCK_SIZE) as u64).ok_or("store size overflow")?;
+                }
             }
             if blocks > self.store_mib * 256 { return Err("pool and boot inputs exceed store capacity".into()); }
         }
@@ -185,24 +197,25 @@ fn fat32(file: &mut File, version: &str, serial: u32) -> std::io::Result<()> {
     write(7, &fsinfo)
 }
 
-/// Formats `device` as a MakepadOS boot store of `inputs.store_mib` and fills it: the JIT at
-/// `/sys/makepad-jit.elf`, the kernel, the OTA key, the source packs and the warm JIT cache, which
-/// must fit in full. Only v1 is subject to the legacy pruning budget. Returns the device and the
+/// Formats `device` as a MakepadOS boot store of `inputs.store_mib` and fills it: the resident at
+/// the name `kernel` reads (`resident_key_for`), the kernel, the OTA key, the source packs and the warm JIT cache, which
+/// must fit in full. Only CodeDB generations are subject to the JIT's pruning budget. Returns the device and the
 /// manifest of what it holds (a stick's VERSION.TXT).
 pub fn populate_boot_store<D: BlockDevice>(device: D, inputs: UsbInputs) -> Result<(D, String)> {
-    let UsbInputs { store_mib, jit_elf, std_bundle, git_pack, commercial_pack, kernel, ota_key, compress_jit, jit_cache, web_clients } = inputs;
+    let UsbInputs { store_mib, jit_elf, std_bundle, git_pack, commercial_pack, kernel, ota_key, compress_jit, jit_cache, slabs, web_clients, wifi_fw } = inputs;
     let total = store_mib.checked_mul(MIB).ok_or("store size overflow")?;
     if device.block_count() != total / STORE_BLOCK_SIZE as u64 {
         return Err(format!("a {store_mib} MiB store does not fill a device of {} blocks", device.block_count()));
     }
     let jit = store_img::maybe_compress_jit(jit_elf, compress_jit)?;
+    let kernel = kernel.map(image::load_kernel).transpose()?;
+    let resident_key = String::from_utf8_lossy(resident_key_for(kernel.as_deref().unwrap_or_default())).into_owned();
     let mut version = format!(
-        "MakepadOS DHO USB image 1\r\nstore_mib={store_mib}\r\n/sys/makepad-jit.elf sha256={}\r\n",
+        "MakepadOS DHO USB image 1\r\nstore_mib={store_mib}\r\n{resident_key} sha256={}\r\n",
         sha256_hex(&jit)
     );
-    let mut kv = vec![("/sys/makepad-jit.elf".into(), jit)];
+    let mut kv = vec![(resident_key, jit)];
     if let Some(kernel) = kernel {
-        let kernel = image::load_kernel(kernel)?;
         image::verify_image(&kernel)?;
         let digest = sha256_hex(&kernel);
         version.push_str(&format!("/boot/kernel.Image sha256={digest}\r\n"));
@@ -210,21 +223,31 @@ pub fn populate_boot_store<D: BlockDevice>(device: D, inputs: UsbInputs) -> Resu
         kv.push(("/boot/kernel.sha256".into(), digest.into_bytes()));
     }
     match &jit_cache {
-        Some(CacheSeed::Legacy(cache)) =>
+        Some(CacheSeed::CodeDb(cache)) =>
             version.push_str(&format!("/cache keys={} bytes={}\r\n", cache.len(), cache.value_bytes())),
         Some(CacheSeed::Pool(pool)) => {
             let primary = pool.primary(commercial_pack.is_some())?;
-            version.push_str(&format!("/cache/code MKPJIT02 primary={}\r\n", primary.id()));
+            version.push_str(&format!("/cache/release MKPPOOL3 primary={} root={}\r\n", primary.id(), dho900_pkg::hex(&pool.root().0)));
         }
         None => {}
+    }
+    if let Some(slabs) = slabs {
+        let files = store_img::slab_entries(slabs, jit_cache.as_ref())?;
+        version.push_str(&format!("/cache/slabs keys={} bytes={}\r\n", files.len(), files.iter().map(|(_, data)| data.len()).sum::<usize>()));
+        kv.extend(files);
     }
     if let Some(clients) = &web_clients {
         let files = entries::web_client_files(clients)?;
         version.push_str(&format!("/cache/wasm keys={} bytes={}\r\n", files.len(), files.iter().map(|(_, data)| data.len()).sum::<usize>()));
         kv.extend(files.into_iter().map(|(key, data)| (key, data.to_vec())));
     }
+    for (key, data) in wifi_fw.into_iter().flat_map(WifiFirmware::files) {
+        version.push_str(&format!("{key} sha256={}\r\n", sha256_hex(&data)));
+        kv.push((key.into(), data));
+    }
     if let Some(key) = ota_key {
-        kv.push(("/sys/ota_key".into(), parse_ota_key(&key).ok_or("invalid 64-hex OTA key")?.to_vec()));
+        let key = canonicalize_ota_key_text(&key).ok_or_else(|| format!("the OTA key must be {}", crate::ota_key::EXPECTED))?;
+        kv.push(("/etc/ota.key".into(), key.as_str().into()));
     }
     let (device, summary) =
         store_img::populate_store(device, Some(std_bundle), &[], &kv, Some(git_pack), commercial_pack, jit_cache.as_ref())
@@ -232,7 +255,7 @@ pub fn populate_boot_store<D: BlockDevice>(device: D, inputs: UsbInputs) -> Resu
                 Some(_) => format!("{e} (a {store_mib} MiB store with the warm JIT cache)"),
                 None => e,
             })?;
-    if let Some(CacheSeed::Legacy(cache)) = &jit_cache {
+    if let Some(CacheSeed::CodeDb(cache)) = &jit_cache {
         check_cache_budget(cache.value_bytes(), summary.free_bytes, total)?;
     }
     Ok((device, version))
@@ -282,8 +305,9 @@ pub fn build(out: &Path, inputs: UsbInputs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{le32, test_kernel};
-    use dho900_pkg::jit_cache::{JitCache, TableWriter};
+    use dho900_pkg::jit_cache::CodeDb;
     use makepad_os_core::{
+        self_update::RESIDENT_KEY_MARKER,
         gpt::GptHeader,
         lz4_boot,
         store::{
@@ -300,12 +324,11 @@ mod tests {
         let jit = b"\x7fELF\r\n\0\xff".repeat(300);
         let (seal, other) = ("ab".repeat(32), "cd".repeat(32));
         let (meta, root) = (format!("/cache/codedb/{seal}/{seal}.meta"), format!("/cache/codedb/{seal}/root"));
-        let mut cache = TableWriter::default();
-        cache.push(&meta, &[8; 70_000]).unwrap();
-        cache.push(&format!("/cache/codedb/{seal}/{other}.meta"), &[9; 9000]).unwrap();
-        cache.push(&root, &[7; 192]).unwrap();
-        let cache = cache.finish().unwrap();
-        let kernel = test_kernel(4096);
+        let cache = CodeDb::encode(&[(meta.clone(), vec![8; 70_000]), (format!("/cache/codedb/{seal}/{other}.meta"), vec![9; 9000]),
+            (root, vec![7; 192])]).unwrap();
+        let mut kernel = test_kernel(4096);
+        // A kernel that updates the newer name.
+        kernel[2048..][..RESIDENT_KEY_MARKER.len()].copy_from_slice(&RESIDENT_KEY_MARKER);
         let std = store_img::encode_std_bundle(&[("core/lib.rs".into(), vec![3; 777])]).unwrap();
         let h = GitPackExtentHeader::new([1; 20], [2; 20], 0, 32, 1072, "refs/heads/work").unwrap();
         let mut pack = vec![0; h.total_len().unwrap() as usize];
@@ -320,14 +343,16 @@ mod tests {
                 git_pack: pack.clone(),
                 commercial_pack: None,
                 kernel: Some(kernel.clone()),
-                ota_key: None,
+                ota_key: Some("Abacus ability above absorb zoology zucchini".into()),
                 compress_jit: true,
                 web_clients: Some(clients.clone()),
-                jit_cache: Some(CacheSeed::Legacy(JitCache::decode(cache.clone()).unwrap())),
+                wifi_fw: Some(crate::wifi_fw::tests::test_firmware()),
+                jit_cache: Some(CacheSeed::CodeDb(CodeDb::open(cache.clone()).unwrap())),
+                slabs: None,
             },
         )
         .unwrap();
-        assert_eq!(store_img::export_warm_cache(&path).unwrap(), cache, "the stick's /cache exports as the table it was seeded from");
+        assert_eq!(store_img::export_codedb(&path, None).unwrap().bytes(), cache, "the stick's /cache exports as the bundle it was seeded from");
         let mut file = File::open(&path).unwrap();
         let len = file.metadata().unwrap().len();
         assert_eq!(len, 54 * MIB);
@@ -366,8 +391,10 @@ mod tests {
         assert_eq!((le32(&info, 0), le32(&info, 484), le32(&info, 508)), (0x41615252, 0x61417272, 0xaa550000));
         let root = read(data, 512);
         assert_eq!((&root[..11], root[11]), (&LABEL[..], 8));
-        let manifest = format!("MakepadOS DHO USB image 1\r\nstore_mib=16\r\n/sys/makepad-jit.elf sha256={}\r\n/boot/kernel.Image sha256={}\r\n/cache keys=3 bytes=79192\r\n/cache/wasm keys=2 bytes=9002\r\n",
-            sha256_hex(&store_img::maybe_compress_jit(jit.clone(),true).unwrap()), sha256_hex(&kernel));
+        let wifi = crate::wifi_fw::tests::test_firmware().files();
+        let manifest = format!("MakepadOS DHO USB image 1\r\nstore_mib=16\r\n/sys/makepad-relax.elf sha256={}\r\n/boot/kernel.Image sha256={}\r\n/cache keys=3 bytes=79192\r\n/cache/wasm keys=2 bytes=9002\r\n{}",
+            sha256_hex(&store_img::maybe_compress_jit(jit.clone(),true).unwrap()), sha256_hex(&kernel),
+            wifi.iter().map(|(key, data)| format!("{key} sha256={}\r\n", sha256_hex(data))).collect::<String>());
         for (i, (name, expected)) in
             [(b"README  TXT", README), (b"VERSION TXT", manifest.as_str())].into_iter().enumerate()
         {
@@ -388,13 +415,19 @@ mod tests {
         let mut buf = vec![0; 70_000];
         assert_eq!(store.get_kv(meta.as_bytes(), &mut buf), Ok(70_000));
         assert_eq!(buf, [8; 70_000]);
-        let n = store.get_kv(b"/sys/makepad-jit.elf", &mut buf).unwrap();
+        let n = store.get_kv(b"/etc/ota.key", &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"abacus-ability-above-absorb-zoology-zucchini");
+        let n = store.get_kv(b"/sys/makepad-relax.elf", &mut buf).unwrap();
         assert_eq!(&buf[..8], b"MKPLZ401");
         let mut decoded = vec![0; jit.len()];
         lz4_boot::decompress_image(&buf[..n], &mut decoded, jit.len() as u64).unwrap();
         assert_eq!(decoded, jit);
         let n = store.get_kv(b"/boot/kernel.Image", &mut buf).unwrap();
         assert_eq!(&buf[..n], kernel);
+        for (key, data) in wifi {
+            let n = store.get_kv(key.as_bytes(), &mut buf).unwrap();
+            assert_eq!(&buf[..n], data, "{key}");
+        }
         for (id, expected) in [(STORE_EXTENT_ID_STD_BUNDLE, std), (STORE_EXTENT_ID_GIT_PACK, pack)] {
             let ext = store.find_extent(id).unwrap().unwrap();
             let mut bytes = vec![0; ext.block_count as usize * STORE_BLOCK_SIZE];
@@ -417,7 +450,7 @@ mod tests {
         assert_eq!(store_mib_for_cache(200 * MIB, 400 * MIB), 1280);
         check_cache_budget(400 * MIB, 680 * MIB, 1280 * MIB).unwrap();
         assert!(check_cache_budget(JIT_CACHE_BUDGET_MAX + 1, 8 << 30, 16 << 30).unwrap_err().contains("on any store"));
-        let inputs = |cache: Option<JitCache>| UsbInputs {
+        let inputs = |cache: Option<CodeDb>| UsbInputs {
             store_mib: 0,
             jit_elf: vec![0; 1 << 20],
             std_bundle: Vec::new(),
@@ -427,12 +460,13 @@ mod tests {
             ota_key: None,
             compress_jit: false,
             web_clients: None,
-            jit_cache: cache.map(CacheSeed::Legacy),
+            wifi_fw: None,
+            jit_cache: cache.map(CacheSeed::CodeDb),
+            slabs: None,
         };
         assert_eq!(inputs(None).min_store_mib(), 256);
-        let mut table = TableWriter::default();
-        table.push(&format!("/cache/codedb/{0}/root", "ab".repeat(32)), &[1; 192]).unwrap();
-        assert_eq!(inputs(Some(JitCache::decode(table.finish().unwrap()).unwrap())).min_store_mib(), 256);
+        let db = CodeDb::encode(&[(format!("/cache/codedb/{0}/root", "ab".repeat(32)), vec![1; 192])]).unwrap();
+        assert_eq!(inputs(Some(CodeDb::open(db).unwrap())).min_store_mib(), 256);
         // 1 + 64 MiB of slack + 2 * 300 MiB + 128 MiB of headroom, in 256 MiB steps.
         assert_eq!(store_mib_for_cache(65 * MIB, 300 * MIB), 1024);
     }

@@ -4,6 +4,7 @@
 use super::BLK_BLOCK;
 use alloc::vec::Vec;
 use makepad_os_core::abi::*;
+use makepad_os_core::usb::{walk_config, ConfigItem};
 use makepad_os_core::xhci::client::AttachedDevice;
 use usb_audio::desc::AudioFunction;
 use usb_midi::desc::MidiStreaming;
@@ -45,6 +46,20 @@ pub fn summary(id: u32, controller: u8, dev: &AttachedDevice<'_>) -> UsbDeviceSu
         name: id_name(b"usb", dev.desc.vendor, dev.desc.product),
         ..UsbDeviceSummary::default()
     }
+}
+
+/// Class, subclass and protocol of a device; of its first interface where the device descriptor
+/// leaves them to the interfaces (0) or groups them (0xEF).
+pub fn kind(dev: &AttachedDevice<'_>) -> [u8; 3] {
+    let mut kind = [dev.desc.class, 0, 0];
+    if matches!(dev.desc.class, 0 | 0xEF) {
+        let mut first = true;
+        walk_config(dev.config_desc, |item| if let (true, ConfigItem::Interface(i)) = (first, item) {
+            first = false;
+            kind = [i.class, i.subclass, i.protocol];
+        });
+    }
+    kind
 }
 
 pub fn audio_info(id: u32, dev: &AttachedDevice<'_>, f: &AudioFunction) -> UsbAudioDeviceInfo {

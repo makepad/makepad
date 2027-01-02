@@ -22,7 +22,7 @@ pub mod image;
 mod prewarm;
 
 use makepad_os_core::{
-    abi::{VA_JIT_HOST_BASE, VA_JIT_HOST_END}, ota::{DEFAULT_JIT_KEY, MAX_JIT_IMAGE_BYTES},
+    abi::{VA_JIT_HOST_BASE, VA_JIT_HOST_END}, ota::MAX_JIT_IMAGE_BYTES,
     arm64::{ImageHeader, IMAGE_HEADER_LEN, IMAGE_FLAGS_4K_ANYWHERE},
     dtb::DtbView, elf::{ParsedElf64, EM_AARCH64},
 };
@@ -77,6 +77,7 @@ impl Build {
         };
         let kernel = arm_image(&path)?;
         let bytes = kernel.len() as u64;
+        let resident_key = String::from_utf8_lossy(makepad_os_core::self_update::resident_key_for(&kernel)).into_owned();
         fs::write(dir.join("makepados.img"), kernel).map_err(|e| e.to_string())?;
         progress(step(1, bytes));
         let mut files = Vec::new();
@@ -87,7 +88,7 @@ impl Build {
             progress(step(0, 0));
             let path = match &self.jit_elf {
                 Some(path) => path.clone(),
-                None => build_binary(&repo, "jit_host", "makepad-jit", "aarch64-unknown-linux-gnu", "relax")?,
+                None => build_binary(&repo, "relax_host", "makepad-relax", "aarch64-unknown-linux-gnu", "relax")?,
             };
             let elf = read_input(&path)?;
             let parsed = ParsedElf64::parse_in_range(&elf, EM_AARCH64, VA_JIT_HOST_BASE, VA_JIT_HOST_END)
@@ -95,9 +96,9 @@ impl Build {
             if parsed.entry_va & 3 != 0 || elf.len() as u64 > MAX_JIT_IMAGE_BYTES {
                 return Err("Invalid entry or size for the MakepadOS resident".into());
             }
-            let path = dir.join("makepad-jit.elf");
+            let path = dir.join("makepad-relax.elf");
             fs::write(&path, &elf).map_err(|e| e.to_string())?;
-            files.push(StoreFile { key: DEFAULT_JIT_KEY.into(), path });
+            files.push(StoreFile { key: resident_key, path });
             progress(step(1, elf.len() as u64));
         }
         pack::pack_repo(&repo, dir, progress)?;

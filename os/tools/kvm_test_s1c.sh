@@ -7,8 +7,8 @@
 # knows where libgcc_eh.a is, and binutils (nm, objdump).
 #
 # Static audits:
-#   - makepad-jit has no undefined symbol and not one AVX instruction, without exception
-#     (relax-lex is built with its `no-avx2` feature there);
+#   - makepad-relax has no undefined symbol and not one AVX instruction, without exception
+#     (relax-lex leaves its AVX2 scans out under `cfg(makepad_os)`);
 #   - nothing under os depends on a crate outside this repository or turns on a
 #     nightly feature; the production kernel holds no SIMD or x87 instruction.
 #
@@ -40,13 +40,13 @@ done
 # Each crate builds into its own target directory, whatever CARGO_TARGET_DIR the caller has.
 PROD_TARGET="$ROOT/os/kernel/target/production"
 VMM_TARGET="$ROOT/os/kvm_run/target"
-JIT_TARGET="$ROOT/os/jit_host/target"
+JIT_TARGET="$ROOT/os/relax_host/target"
 (cd "$ROOT/os/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$ROOT/os/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$ROOT/os/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$ROOT/os/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 # A caller that names a default build target gets the host binary one level down.
 if [ ! -x "$VMM" ]; then
@@ -54,7 +54,7 @@ if [ ! -x "$VMM" ]; then
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$KERNEL" || { echo "ERROR: the kernel was not built under $PROD_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 DISK="/tmp/makepados_slice1c_disk.img"
 SRC="/tmp/makepados_slice1c_src"
@@ -90,11 +90,11 @@ need() { grep -Eq -- "$2" "$1" || fail "$3"; }
 # --- static audits -----------------------------------------------------------------------
 
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 
 # AVX: a ymm or zmm register, or a VEX-encoded mnemonic (they start with v; the few
-# non-vector instructions that do are named). The kernel never turns AVX state on, so an AVX
-# instruction would trap wherever it ran: the image holds none, in no function.
+# non-vector instructions that do are named). The kernel turns AVX state on only where the
+# CPU has it, so an AVX instruction would trap on the others: the image holds none, in no function.
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
   /^ *[0-9a-f]+:/ {
@@ -107,7 +107,7 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     plain = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
     if (line ~ /[yz]mm[0-9]/ || (m ~ /^v/ && !plain)) print "AVX " fn " " line
   }' > "$AVX"
-test ! -s "$AVX" || fail "makepad-jit holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
+test ! -s "$AVX" || fail "makepad-relax holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
 
 # Every dependency under os is a path into this repository, and no file turns on
 # a nightly feature.

@@ -21,6 +21,7 @@ pub mod ota;
 pub mod pci;
 pub mod rt;
 pub mod services;
+pub mod time_zone;
 pub mod virtio;
 pub mod wall_clock;
 pub mod wm;
@@ -127,6 +128,9 @@ pub const BOOT_FLAG_HW_CSPRNG: u32 = 1 << 9;
 pub const BOOT_FLAG_EXTERNAL_MEDIA: u32 = 1 << 10;
 /// The owner did not sign this boot. Either trust flag independently forbids Vault auto-unseal.
 pub const BOOT_FLAG_UNSIGNED_BOOT: u32 = 1 << 11;
+/// The PAL table has `h264_encoder_id` and `h264_encode_dma`, and the board has the encoder. Only
+/// then may a resident read those two entries: a kernel without this flag has a shorter table.
+pub const BOOT_FLAG_H264_ENCODER: u32 = 1 << 12;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,7 +753,7 @@ impl<'a> Pstore<'a> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The kernel's table for the resident JIT image (`makepad-jit.elf`)
+// The kernel's table for the resident image (`makepad-relax.elf`)
 // ---------------------------------------------------------------------------------------------
 
 pub const KERNEL_PAL_MAGIC: u64 = 0x4D4B_5050_414C_3031; // "MKPPAL01"
@@ -778,7 +782,11 @@ pub const KERNEL_PAL_MAGIC: u64 = 0x4D4B_5050_414C_3031; // "MKPPAL01"
 /// 23: streamed create-only pool files (`store_stage_open`, `store_stage_write`, `store_stage_close`).
 /// 24: the network card's link speed (`net_link_mbps`).
 /// 25: a source patch answered with text (`ota_patch_reply`).
-pub const KERNEL_PAL_VERSION: u32 = 25;
+/// 26: platform interrupts, lent pool slots, the shared clock page and Hard-RT channels, eight
+/// entries after `h264_encode_dma`. A kernel without one of them answers `-ENODEV`
+/// ([`pal_absent`]).
+/// 27: `FaultContext` ends with the link register. The table is that of 26.
+pub const KERNEL_PAL_VERSION: u32 = 27;
 
 /// Bytes one `store_stage_write` takes at most.
 pub const PAL_STAGE_CHUNK_MAX: usize = 2 << 20;
@@ -861,7 +869,10 @@ pub struct PalCoreStat {
     pub current_tid: u64,
 }
 
-/// One thread of the resident image.
+/// Set in the tid of a thread of the kernel's own, on kernels that list those too.
+pub const PAL_TID_KERNEL_BIT: u64 = 1 << 62;
+
+/// One thread of the resident image, or of the kernel (`PAL_TID_KERNEL_BIT`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PalThreadStat {
@@ -900,6 +911,15 @@ impl PalThreadStat {
     pub fn name_bytes(&self) -> &[u8] {
         &self.name[..usize::from(self.name_len).min(PAL_THREAD_NAME_MAX)]
     }
+}
+
+/// The CPU time the image's threads used between two `thread_list_stats` lists, each in tid order.
+/// A thread that ended meanwhile counts nothing, one that started its whole time.
+pub fn image_threads_ran_ns(before: &[PalThreadStat], now: &[PalThreadStat]) -> u64 {
+    now.iter().filter(|t| t.tid & PAL_TID_KERNEL_BIT == 0).fold(0, |ran: u64, t| {
+        let had = before.binary_search_by_key(&t.tid, |b| b.tid).map_or(0, |i| before[i].cpu_ns);
+        ran.saturating_add(t.cpu_ns.saturating_sub(had))
+    })
 }
 
 const _: () = assert!(core::mem::size_of::<PalSysTelemetry>() == 96);
@@ -958,6 +978,10 @@ pub const BOOT_NOTIFY_APP_FIRST_FRAME: u32 = 1;
 pub const BOOT_NOTIFY_APP_EXITED: u32 = 2;
 pub const BOOT_NOTIFY_APP_FAILED: u32 = 3;
 pub const BOOT_NOTIFY_APP_VERIFIED: u32 = 4;
+/// The image builds an update that no app can run beside, and the build got on since the last one:
+/// renews the boot's watchdog where `update_build_feeds_watchdog` allows it. A kernel that does not
+/// know the event answers -EINVAL and changes nothing.
+pub const BOOT_NOTIFY_UPDATE_BUILDING: u32 = 5;
 
 /// Whether `reboot_mode(mode)` may run on a boot with `boot_flags`: the recovery modes only from
 /// safe mode, and the rollback only when the boot found one. Otherwise a negative errno.
@@ -974,6 +998,12 @@ pub const fn reboot_mode_check(mode: u32, boot_flags: u32) -> Result<(), i32> {
 /// Application boots may clear the strike counter only after both notifications, in either order.
 pub const fn boot_can_commit_stable(app_required: bool, first_frame: bool, verified: bool, failed: bool) -> bool {
     !failed && (!app_required || (first_frame && verified))
+}
+
+/// Whether `BOOT_NOTIFY_UPDATE_BUILDING` renews the watchdog. Never during a trial: only its commit
+/// ends that deadline. Nor once an app drew, exited or failed: the watch that follows is on the app.
+pub const fn update_build_feeds_watchdog(trial: bool, first_frame: bool, failed: bool) -> bool {
+    !trial && !first_frame && !failed
 }
 
 pub const SCHED_CLASS_UI: u32 = 0;
@@ -1619,6 +1649,8 @@ pub const USB_BOUND_MIDI: u32 = 8;
 pub const USB_BOUND_VIDEO: u32 = 16;
 pub const USB_BOUND_SERIAL: u32 = 32;
 pub const USB_BOUND_NET: u32 = 64;
+/// Forwarded out of the device port; no driver of the system has it.
+pub const USB_BOUND_PASSTHROUGH: u32 = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1651,6 +1683,21 @@ pub struct UsbDeviceSummary {
 pub const USB_XFER_CONTROL: u32 = 0;
 pub const USB_XFER_BULK: u32 = 2;
 pub const USB_XFER_INTERRUPT: u32 = 3;
+/// Not a transfer to a host port's device but one operation on the machine's own device port:
+/// `setup` holds the operation and its argument as little-endian words, `data` its bytes, and
+/// `actual` the answer. The device id is `USB_DEV_GADGET`. A kernel without the port answers
+/// an error, as for any unknown kind.
+pub const USB_XFER_GADGET: u32 = 4;
+pub const USB_DEV_GADGET: u32 = u32::MAX;
+/// The device id of the USB topology: ids of devices start at 1. A `USB_XFER_CONTROL` with
+/// `USB_TOPOLOGY_SETUP` as the first two bytes of its SETUP packet, the sequence last seen as
+/// the next four (little-endian) and a data length of 0 sleeps until a device came, went or
+/// changed hands since, at most `timeout_ms` (0: one look, `u32::MAX`: no limit), and answers
+/// the sequence in `actual`. A kernel without it answers -ENODEV, as for any device it does not
+/// have.
+pub const USB_DEV_TOPOLOGY: u32 = 0;
+/// Reads as a vendor request that sends the device no data.
+pub const USB_TOPOLOGY_SETUP: [u8; 2] = [0x40, 0x54];
 
 /// One transfer on a device no kernel class driver claimed (`bound == 0`); any other device
 /// answers -EBUSY. SET_ADDRESS and SET_CONFIGURATION are the kernel's and answer -EPERM.
@@ -1816,6 +1863,8 @@ pub struct FaultContext {
     pub rbp: u64,
     pub rdi: u64,
     pub rsi: u64,
+    /// ARM64's x30, 0 on x86-64. Only read: a function that made no frame returns by it.
+    pub lr: u64,
 }
 
 /// Reason for a page fault in a PAL upcall.
@@ -2220,6 +2269,122 @@ pub struct KernelPalTable {
     /// chunks, as a `ReadPstore` answer does. A repeat of the patch gets this answer again.
     /// At most [`OTA_PATCH_REPLY_TEXT_MAX`] bytes; 0, or a negative errno.
     pub ota_patch_reply: extern "C" fn(meta: *const OtaPatchMeta, status: u16, text: *const u8, text_len: usize) -> i32,
+    // Present with `BOOT_FLAG_H264_ENCODER`, whatever the version.
+    /// The SoC's hardware H.264 encoder's identity word, or 0 without a working one. The first
+    /// call powers the encoder up and checks it, which can sleep for some milliseconds.
+    pub h264_encoder_id: extern "C" fn() -> u32,
+    /// Codes the picture `req` names, in place, into `out[..cap]` as one Annex-B access unit
+    /// (SPS and PPS before an IDR) and writes 1 to `*out_key` for an IDR, else 0. Sleeps until
+    /// the hardware is done; the picture must stay as it is until this returns. The length, or a
+    /// negative errno: -EINVAL for a picture outside `dma_alloc` memory or the encoder's limits,
+    /// -EAGAIN while another call encodes, -EPERM from a Hard-RT thread, -ENOSPC when the picture
+    /// does not fit, -ENODEV without a working encoder, -EIO when the hardware failed. After an
+    /// error the next picture is an IDR.
+    pub h264_encode_dma: extern "C" fn(req: *const H264EncodeRequest, out: *mut u8, cap: usize, out_key: *mut u32) -> i64,
+    // Version 26. Each one is -ENODEV where the kernel or its board does not have it.
+    /// Attaches the caller to the interrupt controller's line `source` (its native number)
+    /// under `trigger` (`PLATFORM_IRQ_*`) and gives the handle the next two take. The kernel
+    /// owns the word it counts in. 0, -EBUSY for a line with an owner, or a negative errno.
+    pub platform_irq_attach: extern "C" fn(source: u32, trigger: u32, out_handle: *mut u32) -> i32,
+    /// Sleeps until the interrupt count of `handle` differs from `last_seq` (or `timeout_ns`
+    /// passes; -1: no limit) and returns the count, or a negative errno (-ETIMEDOUT, -EINTR).
+    /// One waiter per handle.
+    pub platform_irq_wait: extern "C" fn(handle: u32, last_seq: u32, timeout_ns: i64) -> i64,
+    /// The device was serviced up to the count `seq`: a level line is enabled again, and that
+    /// write has reached the controller when this returns. Look at the device once more before
+    /// waiting. 0 or a negative errno.
+    pub platform_irq_ack: extern "C" fn(handle: u32, seq: u32) -> i32,
+    /// Posts part of a transmit slot the caller holds. The slot stays the device's until every
+    /// post of it completed and it was returned. 0, -EAGAIN without room in the ring, -ESTALE
+    /// for a loan that is over or a pool being reset, or a negative errno.
+    pub lease_submit: extern "C" fn(req: *const PalLeaseSubmit) -> i32,
+    /// Ends the caller's part in a loan (`LEASE_RETURN_*`). The caller no longer touches the
+    /// slot. 0, -EAGAIN while the return ring is full, -ESTALE for a loan that is over.
+    pub lease_return: extern "C" fn(token: *const PalLeaseToken, op: u32) -> i32,
+    /// The read-only page that converts the CPU's counter to monotonic and wall time without a
+    /// call. 0 or a negative errno.
+    pub clock_page_info: extern "C" fn(out: *mut PalClockPageInfo) -> i32,
+    /// Copies one message into a Hard-RT channel. Never waits, locks or allocates, so a Hard-RT
+    /// thread may call it. 0, -EAGAIN when the channel is full, -EMSGSIZE, or -EBADF.
+    pub rt_channel_try_submit: extern "C" fn(channel: u32, msg: *const u8, len: usize) -> i32,
+    /// Copies the oldest message of a Hard-RT channel to `out` and returns its length; 0 when
+    /// there is none. As `rt_channel_try_submit`, it never waits.
+    pub rt_channel_poll: extern "C" fn(channel: u32, out: *mut u8, cap: usize) -> i64,
+}
+
+pub const PLATFORM_IRQ_EDGE: u32 = 0;
+pub const PLATFORM_IRQ_LEVEL: u32 = 1;
+
+/// Done with a slot lent for reading or writing.
+pub const LEASE_RETURN_GIVE_BACK: u32 = 0;
+/// Done reading a frozen slot.
+pub const LEASE_RETURN_UNPIN: u32 = 1;
+/// The bytes of a transmit slot need no further transmission.
+pub const LEASE_RETURN_TX_DONE: u32 = 2;
+
+/// One loan of one pool slot. The kernel's table alone says whether it still holds, and for
+/// whom: the caller's domain is the kernel's to know, never an argument.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PalLeaseToken {
+    pub loan_serial: u64,
+    pub pool: u32,
+    pub pool_incarnation: u32,
+    pub slot: u32,
+    pub borrower_gen: u32,
+}
+
+/// `len` bytes from `offset` inside the slot, for `lease_submit`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PalLeaseSubmit {
+    pub token: PalLeaseToken,
+    pub offset: u32,
+    pub len: u32,
+    /// Zero.
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PalClockPageInfo {
+    pub va: u64,
+    pub len: u32,
+    /// The page's own layout version.
+    pub layout: u32,
+}
+
+/// The version 26 entries of a kernel that has none of them: they touch no argument.
+pub mod pal_absent {
+    use super::{PalClockPageInfo, PalLeaseSubmit, PalLeaseToken};
+
+    const ENODEV: i32 = 19;
+
+    pub extern "C" fn platform_irq_attach(_: u32, _: u32, _: *mut u32) -> i32 { -ENODEV }
+    pub extern "C" fn platform_irq_wait(_: u32, _: u32, _: i64) -> i64 { -(ENODEV as i64) }
+    pub extern "C" fn platform_irq_ack(_: u32, _: u32) -> i32 { -ENODEV }
+    pub extern "C" fn lease_submit(_: *const PalLeaseSubmit) -> i32 { -ENODEV }
+    pub extern "C" fn lease_return(_: *const PalLeaseToken, _: u32) -> i32 { -ENODEV }
+    pub extern "C" fn clock_page_info(_: *mut PalClockPageInfo) -> i32 { -ENODEV }
+    pub extern "C" fn rt_channel_try_submit(_: u32, _: *const u8, _: usize) -> i32 { -ENODEV }
+    pub extern "C" fn rt_channel_poll(_: u32, _: *mut u8, _: usize) -> i64 { -(ENODEV as i64) }
+}
+
+/// A BGRA8888 picture in `dma_alloc` memory for `h264_encode_dma`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H264EncodeRequest {
+    /// The device address of the first pixel.
+    pub dma: u64,
+    pub stride_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    /// The rate to aim at; 0 for the encoder's own.
+    pub kbps: u32,
+    /// Nonzero for an IDR.
+    pub force_key: u32,
+    pub reserved: u32,
 }
 
 /// The text `ota_patch_reply` sends at most.
@@ -2271,6 +2436,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_update_build_renews_the_boot_watchdog_but_never_a_trials() {
+        assert!(update_build_feeds_watchdog(false, false, false), "a normal boot that builds before any app");
+        for (first_frame, failed) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(!update_build_feeds_watchdog(true, first_frame, failed), "a trial's deadline stays");
+            assert_eq!(update_build_feeds_watchdog(false, first_frame, failed), !first_frame && !failed);
+        }
+    }
+
+    #[test]
+    fn a_thread_that_ends_takes_no_cpu_time_back_and_kernel_threads_do_not_count() {
+        let list = |rows: &[(u64, u64)]| -> std::vec::Vec<PalThreadStat> { rows.iter().map(|&(tid, cpu_ns)| PalThreadStat { tid, cpu_ns, ..Default::default() }).collect() };
+        let kernel = PAL_TID_KERNEL_BIT | 1;
+        let before = list(&[(1, 100), (2, 9_000), (4, 50), (kernel, 10)]);
+        assert_eq!(image_threads_ran_ns(&before, &list(&[(1, 130), (4, 50), (7, 5), (kernel, 8_000)])), 35, "2 ended, 7 started");
+        assert_eq!(image_threads_ran_ns(&before, &list(&[(1, 100), (4, 50), (kernel, 8_000)])), 0, "only the kernel ran");
+        assert_eq!(image_threads_ran_ns(&before, &list(&[(1, 90)])), 0, "a clock that reads back");
+        assert_eq!(image_threads_ran_ns(&[], &list(&[(1, u64::MAX), (2, u64::MAX)])), u64::MAX);
     }
 
     fn valid_boot_info(page_size: u32) -> BootInfo {
@@ -2335,7 +2520,7 @@ mod tests {
 
         // The JIT image's table: the kernel and the image are built apart and meet here.
         assert_eq!(&KERNEL_PAL_MAGIC.to_be_bytes(), b"MKPPAL01");
-        assert_eq!(core::mem::size_of::<FaultContext>(), 64);
+        assert_eq!(core::mem::size_of::<FaultContext>(), 72);
         assert!(VA_MMAP_END <= 0x0000_8000_0000_0000 && JIT_TCB_STACK_HI + 8 <= JIT_TCB_SIZE);
 
         // The crash-log ring: formats itself, keeps the baton, wraps without losing the tail.
@@ -2715,9 +2900,51 @@ mod tests {
     #[test]
     fn kernel_pal_v25_layout_ok() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(KERNEL_PAL_VERSION, 25);
+        assert!(KERNEL_PAL_VERSION >= 25, "later PAL versions only append");
         assert_eq!(offset_of!(KernelPalTable, ota_patch_reply), 1272);
-        assert_eq!(size_of::<KernelPalTable>(), 1280);
+        assert!(size_of::<KernelPalTable>() >= 1280);
+    }
+
+    #[test]
+    fn h264_encoder_entries_follow_the_v25_table() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!([offset_of!(KernelPalTable, h264_encoder_id), offset_of!(KernelPalTable, h264_encode_dma)], [1280, 1288]);
+        assert!(size_of::<KernelPalTable>() >= 1296);
+        assert_eq!((size_of::<H264EncodeRequest>(), offset_of!(H264EncodeRequest, reserved)), (32, 28));
+    }
+
+    #[test]
+    fn kernel_pal_v26_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(KERNEL_PAL_VERSION, 27, "27 appends nothing to the table");
+        assert_eq!([
+            offset_of!(KernelPalTable, platform_irq_attach),
+            offset_of!(KernelPalTable, platform_irq_wait),
+            offset_of!(KernelPalTable, platform_irq_ack),
+            offset_of!(KernelPalTable, lease_submit),
+            offset_of!(KernelPalTable, lease_return),
+            offset_of!(KernelPalTable, clock_page_info),
+            offset_of!(KernelPalTable, rt_channel_try_submit),
+            offset_of!(KernelPalTable, rt_channel_poll),
+        ], [1296, 1304, 1312, 1320, 1328, 1336, 1344, 1352]);
+        assert_eq!(size_of::<KernelPalTable>(), 1360);
+        assert_eq!([size_of::<PalLeaseToken>(), offset_of!(PalLeaseToken, pool), offset_of!(PalLeaseToken, slot)], [24, 8, 16]);
+        assert_eq!([size_of::<PalLeaseSubmit>(), offset_of!(PalLeaseSubmit, offset), offset_of!(PalLeaseSubmit, reserved)], [40, 24, 36]);
+        assert_eq!([size_of::<PalClockPageInfo>(), offset_of!(PalClockPageInfo, layout)], [16, 12]);
+    }
+
+    #[test]
+    fn absent_v26_entries_answer_enodev_and_touch_nothing() {
+        use pal_absent::*;
+        let (null, wild) = (core::ptr::null_mut::<u8>(), 1usize as *mut u8);
+        for p in [null, wild] {
+            assert_eq!([
+                platform_irq_attach(33, PLATFORM_IRQ_LEVEL, p.cast()), platform_irq_ack(0, 0),
+                lease_submit(p.cast()), lease_return(p.cast(), LEASE_RETURN_UNPIN),
+                clock_page_info(p.cast()), rt_channel_try_submit(0, p, usize::MAX),
+            ], [-19; 6]);
+            assert_eq!([platform_irq_wait(0, 0, -1), rt_channel_poll(0, p, usize::MAX)], [-19; 2]);
+        }
     }
 
     #[test]

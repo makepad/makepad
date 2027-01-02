@@ -13,6 +13,9 @@
 //! host freezes the delta beside the guest's RAM and gives each clone a private view, for
 //! which a clone of a [`RamDelta`], a clone of a file or a further `CowDisk` over it all serve.
 //! An `Arc<Mutex<RamDelta>>` as the delta leaves the host a handle to clone it by.
+//!
+//! [`VolumeDisk`] keeps the writes in a store that holds the whole disk instead, and so costs the
+//! host next to no RAM and can outlive the machine that wrote it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -589,6 +592,344 @@ impl BlockBackend for RamDelta {
     }
 }
 
+/// The unit a [`VolumeDisk`] copies up and keeps two bits for: 64 KiB of index for 16 GiB.
+const UNIT: u64 = BLOCK_64K as u64;
+const UNIT_BASE: u64 = 0;
+const UNIT_ZERO: u64 = 1;
+const UNIT_OWN: u64 = 2;
+const VOLUME_MAGIC: [u8; 8] = *b"MKPVOL01";
+const VOLUME_HEAD: usize = BLOCK_4K as usize;
+/// The longest name a volume keeps.
+pub const VOLUME_NAME_MAX: usize = 128;
+
+/// What a volume's store says about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeHead {
+    /// Whose volume it is; empty for a disposable one.
+    pub name: String,
+    /// The disk's length.
+    pub len: u64,
+    /// The base image it was made over. Over another one its blocks mean nothing.
+    pub base: u64,
+    /// Set by [`VolumeDisk::close`] alone: the guest had let go of it, so its file system is whole.
+    pub clean: bool,
+    /// The host's own notes: when it was last used, and what for.
+    pub used_ms: u64,
+    pub note: [u64; 2],
+}
+
+/// A copy-on-write disk with a store of its own: an extent or a file that holds a whole disk.
+///
+/// A block lies at the same place in the store as on the disk, so the index is two bits a block
+/// (the base's, zeros or the store's own) and the store can never run out of room. The first
+/// write to a block copies the rest of it from the base.
+///
+/// The store starts with two copies of a head and the index, written in turn. A flush makes the
+/// data durable before the index that names it, so after a power cut the disk reads as at some
+/// moment since its last flush, as a disk with a write cache does. A volume in use is never
+/// `clean` in its store: whoever finds it so after a crash makes a new one.
+pub struct VolumeDisk<B, S> {
+    base: B,
+    store: S,
+    head: VolumeHead,
+    generation: u64,
+    index: Vec<u64>,
+    /// The index in RAM is not the one in the store.
+    stale: bool,
+    /// A read, write or flush went wrong: what the guest thinks is on the disk may not be. For good,
+    /// as a later one that works does not bring back what was lost.
+    failed: bool,
+    scratch: Vec<u8>,
+}
+
+/// Bytes of one copy of the head and the index, and where the data starts.
+fn volume_layout(len: u64) -> (u64, u64) {
+    let index = len.div_ceil(UNIT).div_ceil(32) * 8;
+    let copy = VOLUME_HEAD as u64 + index.next_multiple_of(u64::from(BLOCK_4K));
+    (copy, (2 * copy).next_multiple_of(UNIT))
+}
+
+fn volume_len(len: u64) -> Option<u64> {
+    len.checked_next_multiple_of(UNIT)?.checked_add(volume_layout(len).1)
+}
+
+/// The length a volume's first sector states, if `store` can hold a volume of it.
+fn stated_len(first: &[u8], store: &impl BlockBackend) -> Option<u64> {
+    let len = u64::from_le_bytes(first[24..32].try_into().unwrap());
+    let fits = first[..8] == VOLUME_MAGIC && len != 0 && volume_len(len).is_some_and(|need| need <= store.len());
+    fits.then_some(len)
+}
+
+/// FNV-1a over little-endian words: tells a torn copy from a whole one, and images apart.
+pub fn word_hash(mut hash: u64, bytes: &[u8]) -> u64 {
+    for chunk in bytes.chunks(8) {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(0x0000_0100_0000_01B3);
+        hash ^= hash >> 32;
+    }
+    hash
+}
+pub const WORD_HASH: u64 = 0xCBF2_9CE4_8422_2325;
+
+const HEAD_SUM: usize = 8;
+const HEAD_NAME: usize = 80;
+
+fn encode_volume(head: &VolumeHead, generation: u64, index: &[u64]) -> Vec<u8> {
+    let mut out = vec![0; volume_layout(head.len).0 as usize];
+    out[..8].copy_from_slice(&VOLUME_MAGIC);
+    let words = [generation, head.len, head.base, u64::from(head.clean), head.used_ms, head.note[0], head.note[1], head.name.len() as u64];
+    for (at, word) in out[16..].chunks_exact_mut(8).zip(words) { at.copy_from_slice(&word.to_le_bytes()); }
+    out[HEAD_NAME..HEAD_NAME + head.name.len()].copy_from_slice(head.name.as_bytes());
+    for (at, word) in out[VOLUME_HEAD..].chunks_exact_mut(8).zip(index) { at.copy_from_slice(&word.to_le_bytes()); }
+    let sum = word_hash(WORD_HASH, &out);
+    out[HEAD_SUM..16].copy_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn decode_volume(bytes: &mut [u8]) -> Option<(VolumeHead, u64, Vec<u64>)> {
+    let word = |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let sum = word(bytes, HEAD_SUM);
+    bytes[HEAD_SUM..16].fill(0);
+    if bytes[..8] != VOLUME_MAGIC || word_hash(WORD_HASH, bytes) != sum { return None; }
+    let field = |i: usize| word(bytes, 16 + i * 8);
+    let name = bytes[HEAD_NAME..].get(..usize::try_from(field(7)).ok().filter(|&n| n <= VOLUME_NAME_MAX)?)?;
+    let head = VolumeHead {
+        name: String::from_utf8(name.to_vec()).ok()?, len: field(1), base: field(2), clean: field(3) == 1,
+        used_ms: field(4), note: [field(5), field(6)],
+    };
+    let words = head.len.div_ceil(UNIT).div_ceil(32) as usize;
+    let index = bytes[VOLUME_HEAD..].chunks_exact(8).take(words).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    Some((head, field(0), index))
+}
+
+/// The newest whole copy in `store`. The length it states has to be the one the store was made for.
+fn read_volume(store: &mut impl BlockBackend) -> Option<(VolumeHead, u64, Vec<u64>)> {
+    let mut first = [0; VOLUME_HEAD];
+    let mut best: Option<(VolumeHead, u64, Vec<u64>)> = None;
+    // The second copy's place follows from the length. A torn first copy still states it: every
+    // copy of a volume has the same one, in a sector that is never written with another.
+    if !store.read_at(0, &mut first) { return None; }
+    let len = stated_len(&first, store)?;
+    let (copy, _) = volume_layout(len);
+    for at in [0, copy] {
+        let mut bytes = vec![0; copy as usize];
+        if !store.read_at(at, &mut bytes) { continue; }
+        let Some(found) = decode_volume(&mut bytes).filter(|(head, ..)| head.len == len) else { continue };
+        if best.as_ref().is_none_or(|(_, generation, _)| found.1 > *generation) { best = Some(found); }
+    }
+    best
+}
+
+/// The head of the volume in `store`, if there is a whole one.
+pub fn volume_head(store: &mut impl BlockBackend) -> Option<VolumeHead> {
+    read_volume(store).map(|(head, ..)| head)
+}
+
+/// Makes `store` hold no volume, before its blocks go back to a pool.
+pub fn erase_volume(store: &mut impl BlockBackend) -> bool {
+    let zeros = [0; VOLUME_HEAD];
+    let mut first = [0; VOLUME_HEAD];
+    if !store.read_at(0, &mut first) { return false; }
+    let second = stated_len(&first, store).map(|len| volume_layout(len).0);
+    second.is_none_or(|at| store.write_at(at, &zeros)) && store.write_at(0, &zeros) && store.flush()
+}
+
+impl<B: BlockBackend, S: BlockBackend> VolumeDisk<B, S> {
+    /// The bytes a store needs for a disk of `len`.
+    pub fn store_len(len: u64) -> Option<u64> {
+        volume_len(len)
+    }
+
+    /// The host RAM an open volume of `len` takes: its index, the copy a flush writes, one block
+    /// and the staging of a base or store that moves whole blocks.
+    pub fn ram(len: u64) -> u64 {
+        2 * heap_block(volume_layout(len).0) + 3 * heap_block(UNIT)
+    }
+
+    /// A new volume over `base`, whatever `store` held. `None` if it does not fit or cannot be written.
+    pub fn create(base: B, mut store: S, head: VolumeHead) -> Option<Self> {
+        if head.len == 0 || head.len != base.len() || head.name.len() > VOLUME_NAME_MAX || store.len() < Self::store_len(head.len)? { return None; }
+        if !erase_volume(&mut store) { return None; }
+        let index = vec![0; head.len.div_ceil(UNIT).div_ceil(32) as usize];
+        let mut disk = Self { base, store, head, generation: 0, index, stale: true, failed: false, scratch: vec![0; UNIT as usize] };
+        disk.head.clean = false;
+        // Both copies, so that neither place holds what an older volume left there.
+        (disk.persist() && disk.persist()).then_some(disk)
+    }
+
+    /// The volume in `store` again, if it was closed over the same base. It is in use from here on.
+    pub fn open(base: B, mut store: S, image: u64) -> Option<Self> {
+        let (head, generation, index) = read_volume(&mut store)?;
+        if !head.clean || head.base != image || head.len != base.len() { return None; }
+        let mut disk = Self { base, store, head, generation, index, stale: true, failed: false, scratch: vec![0; UNIT as usize] };
+        disk.head.clean = false;
+        // Both copies: with one unreadable the other must not call it clean.
+        (disk.persist() && disk.persist()).then_some(disk)
+    }
+
+    pub fn head(&self) -> &VolumeHead { &self.head }
+
+    /// Bytes of the disk that lie in the store.
+    pub fn own_bytes(&self) -> u64 {
+        self.index.iter().map(|w| (w & 0xAAAA_AAAA_AAAA_AAAA).count_ones() as u64).sum::<u64>() * UNIT
+    }
+
+    /// The guest has let go of the disk: keeps it for a later [`Self::open`]. After a `false`
+    /// the store holds a volume in use, or one closed whole. One that ever failed is not kept.
+    pub fn close(mut self, used_ms: u64, note: [u64; 2]) -> bool {
+        // A copy that calls it clean goes out only when every byte it names is durable.
+        if self.failed || !self.flush() { return false; }
+        (self.head.clean, self.head.used_ms, self.head.note, self.stale) = (true, used_ms, note, true);
+        self.persist()
+    }
+
+    fn persist(&mut self) -> bool {
+        let (copy, _) = volume_layout(self.head.len);
+        self.generation += 1;
+        let bytes = encode_volume(&self.head, self.generation, &self.index);
+        let ok = self.store.write_at(self.generation % 2 * copy, &bytes) && self.store.flush();
+        self.stale = !ok;
+        ok
+    }
+
+    fn unit(&self, unit: u64) -> u64 { self.index[(unit / 32) as usize] >> (unit % 32 * 2) & 3 }
+
+    fn set_unit(&mut self, unit: u64, to: u64) {
+        if self.unit(unit) == to { return; }
+        let (word, shift) = ((unit / 32) as usize, unit % 32 * 2);
+        self.index[word] = self.index[word] & !(3 << shift) | to << shift;
+        self.stale = true;
+    }
+
+    fn contains(&self, offset: u64, len: u64) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.head.len)
+    }
+
+    fn data(&self) -> u64 { volume_layout(self.head.len).1 }
+
+    /// Bytes from `offset` on, up to `len`, whose units pass `same` as the first one does.
+    fn stretch(&self, offset: u64, len: u64, same: impl Fn(u64) -> bool) -> u64 {
+        let mut end = (offset / UNIT + 1) * UNIT;
+        while end < offset + len && same(self.unit(end / UNIT)) { end += UNIT; }
+        end.min(offset + len) - offset
+    }
+
+    /// Gives a unit that is not the store's own a whole block there, with `data` at `within`.
+    fn copy_up(&mut self, unit: u64, within: usize, data: &[u8]) -> bool {
+        let start = unit * UNIT;
+        let valid = (self.head.len - start).min(UNIT) as usize;
+        let mut block = std::mem::take(&mut self.scratch);
+        let ok = if data.len() == valid || self.unit(unit) == UNIT_ZERO {
+            block.fill(0);
+            true
+        } else {
+            block[valid..].fill(0);
+            self.base.read_at(start, &mut block[..valid])
+        };
+        let ok = ok && {
+            block[within..within + data.len()].copy_from_slice(data);
+            self.store.write_at(self.data() + start, &block)
+        };
+        self.scratch = block;
+        if ok { self.set_unit(unit, UNIT_OWN); }
+        ok
+    }
+
+    /// Remembers that the base or the store let the guest down.
+    fn track(&mut self, ok: bool) -> bool {
+        self.failed |= !ok;
+        ok
+    }
+}
+
+impl<B: BlockBackend, S: BlockBackend> BlockBackend for VolumeDisk<B, S> {
+    fn len(&self) -> u64 { self.head.len }
+
+    fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> bool {
+        if !self.contains(offset, buf.len() as u64) { return false; }
+        while !buf.is_empty() {
+            let kind = self.unit(offset / UNIT);
+            let n = self.stretch(offset, buf.len() as u64, |unit| unit == kind);
+            let (now, rest) = buf.split_at_mut(n as usize);
+            let ok = match kind {
+                UNIT_OWN => self.store.read_at(self.data() + offset, now),
+                UNIT_BASE => self.base.read_at(offset, now),
+                _ => { now.fill(0); true }
+            };
+            if !self.track(ok) { return false; }
+            offset += n;
+            buf = rest;
+        }
+        true
+    }
+
+    fn write_at(&mut self, mut offset: u64, mut data: &[u8]) -> bool {
+        if !self.contains(offset, data.len() as u64) { return false; }
+        while !data.is_empty() {
+            let unit = offset / UNIT;
+            let own = self.unit(unit) == UNIT_OWN;
+            let n = if own {
+                self.stretch(offset, data.len() as u64, |unit| unit == UNIT_OWN)
+            } else {
+                (UNIT - offset % UNIT).min(data.len() as u64)
+            };
+            let (now, rest) = data.split_at(n as usize);
+            let ok = if own { self.store.write_at(self.data() + offset, now) } else { self.copy_up(unit, (offset % UNIT) as usize, now) };
+            if !self.track(ok) { return false; }
+            offset += n;
+            data = rest;
+        }
+        true
+    }
+
+    fn flush(&mut self) -> bool {
+        let ok = self.store.flush() && (!self.stale || self.persist());
+        self.track(ok)
+    }
+
+    /// Whole units of the store read as zeros from now on. The base's are left alone.
+    fn discard(&mut self, offset: u64, len: u64) -> bool {
+        if !self.contains(offset, len) { return false; }
+        let end = if offset + len == self.head.len { (offset + len).div_ceil(UNIT) } else { (offset + len) / UNIT };
+        for unit in offset.div_ceil(UNIT)..end {
+            if self.unit(unit) == UNIT_OWN { self.set_unit(unit, UNIT_ZERO); }
+        }
+        true
+    }
+}
+
+/// A file as a disk or as the store of one.
+#[cfg(unix)]
+pub struct FileDisk {
+    file: std::fs::File,
+    len: u64,
+}
+
+#[cfg(unix)]
+impl FileDisk {
+    pub fn new(file: std::fs::File) -> std::io::Result<Self> {
+        Ok(Self { len: file.metadata()?.len(), file })
+    }
+}
+
+#[cfg(unix)]
+impl BlockBackend for FileDisk {
+    fn len(&self) -> u64 { self.len }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset).is_ok()
+    }
+
+    // A disk never grows by a write past its end.
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+        offset.checked_add(data.len() as u64).is_some_and(|end| end <= self.len)
+            && std::os::unix::fs::FileExt::write_all_at(&self.file, data, offset).is_ok()
+    }
+
+    fn flush(&mut self) -> bool { self.file.sync_data().is_ok() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +1175,198 @@ mod tests {
         assert_eq!([edit(17 + 7, 0x80), edit(25, 1), edit(33 + 7, 0x80)], [Some(SnapError::Invalid), Some(SnapError::Invalid), Some(SnapError::Layout)]);
         assert_eq!(restore(&saved, RamDelta::new(B)).err(), Some(SnapError::Layout), "delta too small");
         assert_eq!(VecBlockBackend::default().load_state(&mut StateReader::new(&saved)), Err(SnapError::Layout));
+    }
+
+    /// A store that can lose what was not flushed: any of it, as a power cut does.
+    #[derive(Clone, Default)]
+    struct Cached {
+        durable: Vec<u8>,
+        pending: Vec<(u64, Vec<u8>)>,
+        /// Writes left before the power goes.
+        left: usize,
+    }
+
+    impl Cached {
+        fn new(len: u64) -> Self { Self { durable: vec![0xA5; len as usize], pending: Vec::new(), left: usize::MAX } }
+
+        fn cut(mut self, keep: impl Fn(usize) -> bool) -> VecBlockBackend {
+            for (i, (at, data)) in self.pending.iter().enumerate() {
+                if keep(i) { self.durable[*at as usize..*at as usize + data.len()].copy_from_slice(data); }
+            }
+            VecBlockBackend::new(self.durable)
+        }
+    }
+
+    impl BlockBackend for Arc<std::sync::Mutex<Cached>> {
+        fn len(&self) -> u64 { self.lock().unwrap().durable.len() as u64 }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+            let store = self.lock().unwrap();
+            buf.copy_from_slice(&store.durable[offset as usize..][..buf.len()]);
+            for (at, data) in &store.pending {
+                let (from, to) = (offset.max(*at), (offset + buf.len() as u64).min(at + data.len() as u64));
+                if from < to { buf[(from - offset) as usize..(to - offset) as usize].copy_from_slice(&data[(from - at) as usize..(to - at) as usize]); }
+            }
+            true
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+            let mut store = self.lock().unwrap();
+            if store.left == 0 { return false; }
+            store.left -= 1;
+            store.pending.push((offset, data.to_vec()));
+            true
+        }
+        fn flush(&mut self) -> bool {
+            let mut store = self.lock().unwrap();
+            if store.left == 0 { return false; }
+            for (at, data) in std::mem::take(&mut store.pending) { store.durable[at as usize..at as usize + data.len()].copy_from_slice(&data); }
+            true
+        }
+    }
+
+    type Volume<S> = VolumeDisk<Golden, S>;
+
+    fn named(len: u64) -> VolumeHead { VolumeHead { name: "lane".into(), len, base: 7, ..VolumeHead::default() } }
+
+    #[cfg(unix)]
+    #[test]
+    fn volume_matches_a_flat_disk_and_reopens_only_after_a_close() {
+        let len = 5 * UNIT + 512;
+        let image = pattern(len as usize, 3);
+        let mut flat = image.clone();
+        let path = std::env::temp_dir().join(format!("vmm-volume-{}", std::process::id()));
+        let file = || FileDisk::new(std::fs::File::options().read(true).write(true).open(&path).unwrap()).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(Volume::<FileDisk>::store_len(len).unwrap()).unwrap();
+        let mut disk = Volume::create(Golden(image.clone()), file(), named(len)).unwrap();
+        assert_eq!(disk.own_bytes(), 0);
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        for step in 0..300usize {
+            random = random.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+            let offset = (random >> 20) % (len / 512) * 512;
+            let n = (((random >> 40) % 300 + 1) * 512).min(len - offset);
+            let range = offset as usize..(offset + n) as usize;
+            if step % 7 == 6 {
+                assert!(disk.discard(offset, n));
+                for (old, new) in flat[range].iter_mut().zip(read(&mut disk, offset, n as usize)) {
+                    assert!(new == *old || new == 0);
+                    *old = new;
+                }
+            } else {
+                let data = pattern(n as usize, step);
+                assert!(disk.write_at(offset, &data));
+                flat[range].copy_from_slice(&data);
+            }
+            if step % 50 == 0 { assert!(disk.flush()); }
+            assert_eq!(read(&mut disk, 0, len as usize), flat, "step {step}");
+        }
+        assert!(!disk.write_at(len - 511, &[0; 512]) && !disk.read_at(len, &mut [0]) && !file().write_at(1 << 40, &[0]));
+        // In use, its store is not one to open again.
+        assert!(disk.flush() && !volume_head(&mut file()).unwrap().clean);
+        assert!(Volume::open(Golden(image.clone()), file(), 7).is_none());
+        assert!(disk.close(99, [4, 5]));
+        assert_eq!(volume_head(&mut file()).unwrap(), VolumeHead { clean: true, used_ms: 99, note: [4, 5], ..named(len) });
+        assert!(Volume::open(Golden(image.clone()), file(), 8).is_none(), "made over another image");
+        assert!(Volume::open(Golden(pattern(len as usize - 512, 3)), file(), 7).is_none(), "another length");
+        let mut again = Volume::open(Golden(image.clone()), file(), 7).unwrap();
+        assert_eq!(read(&mut again, 0, len as usize), flat);
+        assert!(Volume::open(Golden(image.clone()), file(), 7).is_none(), "one user at a time");
+        // A new volume in the same store shows nothing of the old one, and an erased store holds none.
+        drop(again);
+        let mut fresh = Volume::create(Golden(image.clone()), file(), named(len)).unwrap();
+        assert_eq!(read(&mut fresh, 0, len as usize), image);
+        assert!(erase_volume(&mut file()) && volume_head(&mut file()).is_none());
+        // The head of a larger volume in a store cut from its blocks: its second copy lies past the end.
+        for stale in [file().len(), 1 << 40, u64::MAX] {
+            let mut head = encode_volume(&named(len), 1, &[]);
+            head[24..32].copy_from_slice(&stale.to_le_bytes());
+            assert!(file().write_at(0, &head) && volume_head(&mut file()).is_none());
+            assert!(Volume::create(Golden(image.clone()), file(), named(len)).is_some(), "{stale}");
+        }
+        let mut short = VecBlockBackend::new(encode_volume(&named(2 * UNIT), 1, &[0])[..BLOCK_4K as usize].to_vec());
+        assert!(erase_volume(&mut short) && volume_head(&mut short).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_volume_keeps_every_flushed_write_through_a_power_cut() {
+        let len = 4 * UNIT;
+        let image = pattern(len as usize, 1);
+        let (first, second) = (pattern(9000, 40), pattern(70_000, 41));
+        for left in 0..24 {
+            for lose in 0..3 {
+                let store = Arc::new(std::sync::Mutex::new(Cached::new(Volume::<VecBlockBackend>::store_len(len).unwrap())));
+                let mut disk = Volume::create(Golden(image.clone()), store.clone(), named(len)).unwrap();
+                store.lock().unwrap().left = left;
+                let one = disk.write_at(4000, &first) && disk.flush();
+                let two = one && disk.write_at(UNIT + 100, &second) && disk.flush();
+                let closed = two && disk.close(1, [0; 2]);
+                let mut cut = store.lock().unwrap().clone().cut(|i| lose != 0 && (lose == 2 || i % 2 == 0));
+                // Either copy of the head may be the one that was being written.
+                let head = volume_head(&mut cut).unwrap();
+                assert!(head.clean || !closed, "{left} {lose}");
+                if head.clean { assert!(two, "{left}: a volume is clean only after its last flush"); }
+                let (_, generation, index) = read_volume(&mut cut).unwrap();
+                let mut back = VolumeDisk { base: Golden(image.clone()), store: cut, head, generation, index, stale: false, failed: false, scratch: vec![0; UNIT as usize] };
+                if one { assert_eq!(read(&mut back, 4000, first.len()), first, "{left} {lose}"); }
+                if two { assert_eq!(read(&mut back, UNIT + 100, second.len()), second, "{left} {lose}"); }
+                assert_eq!(read(&mut back, 3 * UNIT, UNIT as usize), image[3 * UNIT as usize..], "{left} {lose}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_that_failed_once_is_never_closed_clean() {
+        #[derive(PartialEq, Debug, Clone, Copy)]
+        enum Op { Read, Write, Flush }
+        /// Fails one kind of call while told to; a write leaves its first half behind, as a torn one does.
+        struct Faulty(Arc<std::sync::Mutex<(VecBlockBackend, Option<Op>)>>);
+        impl BlockBackend for Faulty {
+            fn len(&self) -> u64 { self.0.lock().unwrap().0.len() }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+                let (store, fail) = &mut *self.0.lock().unwrap();
+                *fail != Some(Op::Read) && store.read_at(offset, buf)
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+                let (store, fail) = &mut *self.0.lock().unwrap();
+                let torn = *fail == Some(Op::Write);
+                store.write_at(offset, &data[..if torn { data.len() / 2 } else { data.len() }]) && !torn
+            }
+            fn flush(&mut self) -> bool {
+                let (store, fail) = &mut *self.0.lock().unwrap();
+                *fail != Some(Op::Flush) && store.flush()
+            }
+        }
+        let len = 4 * UNIT;
+        // The first unit is the store's own by then, the second is copied up.
+        for (fail, at) in [(None, 0), (Some(Op::Read), 0), (Some(Op::Write), 0), (Some(Op::Write), UNIT), (Some(Op::Flush), 0)] {
+            let store = Arc::new(std::sync::Mutex::new((VecBlockBackend::new(vec![0; Volume::<Faulty>::store_len(len).unwrap() as usize]), None)));
+            let mut disk = Volume::create(Golden(pattern(len as usize, 1)), Faulty(store.clone()), named(len)).unwrap();
+            assert!(disk.write_at(0, &[1; 4096]) && disk.flush());
+            // The guest's own mistake is no fault of the disk.
+            assert!(!disk.write_at(len, &[1]) && !disk.read_at(len, &mut [0]));
+            store.lock().unwrap().1 = fail;
+            let ok = match fail {
+                Some(Op::Read) => disk.read_at(at, &mut [0; 512]),
+                Some(Op::Flush) => disk.flush(),
+                _ => disk.write_at(at, &[2; 4096]),
+            };
+            assert_eq!(ok, fail.is_none(), "{fail:?} {at}");
+            // All works again, and the guest's retry too.
+            store.lock().unwrap().1 = None;
+            assert!(disk.write_at(at, &[3; 4096]) && disk.flush());
+            assert_eq!(disk.close(1, [0; 2]), fail.is_none(), "{fail:?} {at}");
+            assert_eq!(volume_head(&mut Faulty(store.clone())).unwrap().clean, fail.is_none(), "{fail:?} {at}");
+            assert_eq!(Volume::open(Golden(pattern(len as usize, 1)), Faulty(store), 7).is_some(), fail.is_none(), "{fail:?} {at}");
+        }
+    }
+
+    #[test]
+    fn a_large_volume_costs_its_index_in_ram() {
+        const GIB: u64 = 1 << 30;
+        for (gib, most) in [(2, 300 << 10), (16, 420 << 10), (32, 600 << 10), (64, 1 << 20)] {
+            assert!(VolumeDisk::<Golden, Golden>::ram(gib * GIB) <= most, "{gib} GiB");
+            let store = VolumeDisk::<Golden, Golden>::store_len(gib * GIB).unwrap();
+            assert!(store - gib * GIB <= 1 << 20, "{gib} GiB");
+        }
+        assert_eq!(VolumeDisk::<Golden, Golden>::store_len(u64::MAX), None);
     }
 }

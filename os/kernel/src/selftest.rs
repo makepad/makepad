@@ -83,6 +83,8 @@ macro_rules! check {
     };
 }
 
+mod xsave;
+
 /// Under `makepad-kvm` the machine is known exactly (4 cores, a framebuffer); any other boot
 /// (UEFI: QEMU+OVMF headless, or real hardware) checks whatever machine it finds.
 fn exact_machine() -> bool {
@@ -1393,6 +1395,15 @@ fn vmm_sparse_reservations_grow_and_merge(_bi: &BootInfo) -> TestResult {
     check!(vmm::vma_lookup(mid).is_some_and(|v| v.base == base && v.len == len), "fragmented run did not coalesce");
     vmm::vma_unmap(base, len)?;
     check!(vmm::demand_frames() == demand, "a metadata change committed data");
+    // The heap and the stacks' window are the kernel's, whatever operation names them.
+    let heap = try_vec(4 << 20)?;
+    for va in [heap.as_ptr() as u64, makepad_os_core::abi::VA_STACK_BASE] {
+        let page = va & !(PAGE - 1);
+        check!(vmm::vma_unmap(page, PAGE).is_err(), "unmapped the kernel's {:#x}", va);
+        check!(vmm::vma_protect(page, PAGE, PageFlags::READ).is_err(), "protected the kernel's {:#x}", va);
+        check!(vmm::vma_decommit_range(page, PAGE).is_err(), "decommitted the kernel's {:#x}", va);
+        check!(vmm::vma_reserve_anon(page, PAGE, rw, true, false).is_err(), "mapped over the kernel's {:#x}", va);
+    }
     Ok(())
 }
 
@@ -2682,10 +2693,9 @@ fn hv_selftest_microguest_svm_or_vmx(_bi: &BootInfo) -> TestResult {
         let mut regs = VcpuRegs { rip: 0x1_0000, rsp: 0x2_0000, rflags: 0x2, ..VcpuRegs::default() };
         hv::vm_vcpu_ctl(vm_id, 0, VCPU_CTL_SET_REGS, (&raw mut regs).cast::<u8>(), core::mem::size_of::<VcpuRegs>())?;
 
-        // Plant an XMM0 canary in host FPU state using strictly whitelisted fpu_save/fpu_restore.
+        // Plant a canary in the host's vector registers with fpu_save/fpu_restore alone.
         let mut orig_fpu = FpuState::INIT;
-        let mut canary_fpu = FpuState::INIT;
-        canary_fpu.0[160..176].fill(0x5A); // XMM0 slot in FXSAVE64 image
+        let canary_fpu = FpuState::with_vectors(|i| 0x5A ^ i as u8);
         let mut after_fpu = FpuState::INIT;
         unsafe {
             fpu_save(&mut orig_fpu);
@@ -2757,7 +2767,8 @@ fn hv_selftest_microguest_svm_or_vmx(_bi: &BootInfo) -> TestResult {
             fpu_restore(&orig_fpu);
         }
         step_result?;
-        check!(after_fpu.0[160..176].iter().all(|&b| b == 0x5A), "host XMM0 canary corrupted across VMRUN/VMRESUME");
+        let bad = after_fpu.vector_mismatch(&canary_fpu);
+        check!(bad.is_none(), "host vector state corrupted across VMRUN/VMRESUME at byte {:?}", bad);
         Ok(())
     };
 
@@ -3108,6 +3119,238 @@ fn hv_snapshot_cow(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+/// Demand RAM costs page tables until it is written, and a discard gives back what a VM wrote,
+/// under a sibling vCPU that keeps writing.
+fn hv_demand_ram(_bi: &BootInfo) -> TestResult {
+    use hv_guest::{ctl, step, word};
+    use crate::arch::x86_64::vmm as hv;
+    use makepad_os_core::hv::{
+        HvMemRange, HvRamStats, VcpuExitReason, VcpuRegs, VcpuRunState, HV_FEAT_DEMAND_RAM, VCPU_CTL_CREATE, VCPU_CTL_DISCARD_RAM,
+        VCPU_CTL_KICK, VCPU_CTL_RAM_STATS, VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS, VM_MEM_DEMAND, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE,
+    };
+    const SIZE: u64 = 32 << 20;
+    const RAM: u32 = VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC;
+    const CODE: u64 = 0x1_0000;
+    const BURST: u64 = 0x8_0000;
+    const PAGES: u64 = 64;
+    const VALUE: u32 = 0x1122_3344;
+    const FAR: u64 = SIZE - mm::PAGE_SIZE;
+    const HOLE: u64 = 4 << 20;
+    const HALT: u64 = 6 << 20;
+
+    static WRITER: AtomicU32 = AtomicU32::new(0);
+    fn run_writer(vm: usize) {
+        let mut run = VcpuRunState::default();
+        while WRITER.load(Ordering::Acquire) == 0 {
+            if hv::vm_vcpu_run(vm as u32, 1, &mut run).is_err() || run.exit_reason != VcpuExitReason::Interrupted as u32 {
+                WRITER.store(u32::MAX, Ordering::Release);
+            }
+        }
+    }
+    fn resident(vm: u32) -> Result<u64, HalError> {
+        let mut stats = HvRamStats::default();
+        ctl(vm, 0, VCPU_CTL_RAM_STATS, &mut stats)?;
+        if stats.configured_bytes != SIZE { return Err(HalError::InvalidArg); }
+        Ok(stats.resident_bytes / mm::PAGE_SIZE)
+    }
+    fn mapped(flags: u32) -> Result<(u32, u64, u64), HalError> {
+        let vm = hv::vm_create(0)?;
+        let free = mm::free_frames();
+        let start = monotonic_ns();
+        let result = hv::vm_map_mem(vm, 0, SIZE, flags);
+        let ns = monotonic_ns() - start;
+        let frames = free - mm::free_frames();
+        if let Err(e) = result {
+            hv::vm_destroy(vm)?;
+            return Err(e);
+        }
+        Ok((vm, frames as u64, ns))
+    }
+
+    if hv::query_caps().features & HV_FEAT_DEMAND_RAM == 0 {
+        kprintln!("[hv] hv_demand_ram: skip (no nested paging)");
+        return Ok(());
+    }
+    hv::ensure_current_cpu_ready()?;
+    let me = sched::current_core();
+    let other = (0..percpu::cpu_count()).find(|&c| c != me && cpu(c).online.load(Ordering::Acquire) && cpu(c).role() == CoreRole::OsJit);
+    // The zero block is permanent, so it must precede the leak baseline.
+    hv::vm_destroy(mapped(RAM | VM_MEM_DEMAND)?.0)?;
+    let frames = mm::free_frames();
+    let (vm, eager_frames, eager_ns) = mapped(RAM)?;
+    let eager_resident = resident(vm);
+    hv::vm_destroy(vm)?;
+    let (vm, demand_frames, demand_ns) = mapped(RAM | VM_MEM_DEMAND)?;
+    let mut template = None;
+    let mut clone = None;
+    let result = (|| -> TestResult {
+        check!(eager_resident? == SIZE / mm::PAGE_SIZE && eager_frames >= SIZE / mm::PAGE_SIZE, "eager RAM is not resident");
+        check!(resident(vm)? == 0 && demand_frames < 16, "untouched demand RAM took {} frames", demand_frames);
+        let free = mm::free_frames();
+        check!(word(vm, BURST)? == 0 && word(vm, FAR)? == 0 && mm::free_frames() == free, "a host read allocated");
+        // The second and third 2 MiB of the guest's addresses are its RAM at 4 and 6 MiB.
+        for (off, entry) in [(0x1000, 0x2023u64), (0x2000, 0x3023), (0x3000, 0xe3), (0x3008, HOLE | 0xe3), (0x3010, HALT | 0xe3)] {
+            hv::vm_mem_write(vm, off, &entry.to_le_bytes())?;
+        }
+        hv::vm_mem_write(vm, CODE, &[
+            0x89, 0x07, 0x48, 0x81, 0xc7, 0, 0x10, 0, 0, 0xe2, 0xf5, 0xf4, // store, add 4096, loop, hlt
+        ])?;
+        hv::vm_mem_write(vm, CODE + 16, &[0x89, 0x07, 0xeb, 0xfc])?; // store forever
+        check!(resident(vm)? == 4, "host writes to 4 pages made {} resident", resident(vm)?);
+        let mut sregs = hv_long_mode_sregs();
+        let mut regs = VcpuRegs { rdi: BURST, rcx: PAGES, rax: u64::from(VALUE), rip: CODE, rsp: 0x1_f000, rflags: 2, ..VcpuRegs::default() };
+        let start_cpu = |vm: u32, id: u32, regs: &mut VcpuRegs, sregs: &mut _| -> Result<(), HalError> {
+            hv::vm_vcpu_ctl(vm, id, VCPU_CTL_CREATE, core::ptr::null_mut(), 0)?;
+            ctl(vm, id, VCPU_CTL_SET_SREGS, sregs)?;
+            ctl(vm, id, VCPU_CTL_SET_REGS, regs)
+        };
+        start_cpu(vm, 0, &mut regs, &mut sregs)?;
+        let start = monotonic_ns();
+        step(vm, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+        let touch_ns = monotonic_ns() - start;
+        check!(resident(vm)? == 4 + PAGES, "guest writes made {} pages resident", resident(vm)?);
+
+        // Untouched RAM executes, though no huge view of it may: zeroes are `add [rax], al`, up to
+        // the HLT behind them.
+        hv::vm_mem_write(vm, HALT, &[0xf4])?;
+        ctl(vm, 0, VCPU_CTL_SET_REGS, &mut VcpuRegs { rip: HOLE - 16, rax: CODE + 0x800, ..regs })?;
+        step(vm, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+        ctl(vm, 0, VCPU_CTL_DISCARD_RAM, &mut HvMemRange { gpa: HALT, len: mm::PAGE_SIZE })?;
+        check!(resident(vm)? == 4 + PAGES, "a fetch from untouched RAM made {} pages resident", resident(vm)?);
+
+        let burst = HvMemRange { gpa: BURST, len: PAGES * mm::PAGE_SIZE };
+        for bad in [
+            HvMemRange { len: 0, ..burst }, HvMemRange { gpa: BURST + 8, ..burst }, HvMemRange { len: 12, ..burst },
+            HvMemRange { gpa: FAR, ..burst }, HvMemRange { gpa: SIZE, ..burst }, HvMemRange { gpa: u64::MAX & !0xfff, ..burst },
+        ] {
+            // A good range before a bad one must not be discarded either.
+            check!(ctl(vm, 0, VCPU_CTL_DISCARD_RAM, &mut [burst, bad]) == Err(HalError::InvalidArg), "discarded {:#x}+{:#x}", bad.gpa, bad.len);
+        }
+        check!(word(vm, BURST)? == VALUE && resident(vm)? == 4 + PAGES, "a refused discard took pages");
+
+        if let Some(core) = other {
+            let mut writer = VcpuRegs { rip: CODE + 16, ..regs };
+            start_cpu(vm, 1, &mut writer, &mut sregs)?;
+            WRITER.store(0, Ordering::Release);
+            let worker = sched::spawn(run_writer, vm as usize, Some(core)).ok_or_else(|| Reason::new(format_args!("cannot start guest writer")))?;
+            let mut result = Ok(());
+            let mut back = true;
+            for _ in 0..32 {
+                result = ctl(vm, 0, VCPU_CTL_DISCARD_RAM, &mut { burst });
+                back = result.is_ok() && wait_until_ns(2_000_000_000, || word(vm, BURST) == Ok(VALUE));
+                if !back { break; }
+            }
+            let alive = WRITER.swap(1, Ordering::AcqRel) == 0;
+            let _ = hv::vm_vcpu_ctl(vm, 1, VCPU_CTL_KICK, core::ptr::null_mut(), 0);
+            worker.join();
+            result?;
+            check!(back && alive, "a running vCPU lost its RAM to a discard");
+            check!(resident(vm)? == 5, "discard under a writer left {} pages", resident(vm)?);
+        }
+        ctl(vm, 0, VCPU_CTL_DISCARD_RAM, &mut { burst })?;
+        check!(resident(vm)? == 4 && word(vm, BURST)? == 0, "discard left pages or data");
+
+        hv::vm_mem_write(vm, BURST, &VALUE.to_le_bytes())?;
+        template = Some(hv::vm_freeze(vm)?);
+        let free = mm::free_frames();
+        let id = hv::vm_clone(vm)?;
+        clone = Some(id);
+        check!(resident(id)? == 0 && free - mm::free_frames() < 32, "a clone paid for holes");
+        check!(word(id, BURST)? == VALUE && word(id, FAR)? == 0, "a clone lost RAM or a hole");
+        start_cpu(id, 0, &mut regs, &mut sregs)?;
+        step(id, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+        // AMD-V counts the guest's page walks as writes, so its three tables may be copied too.
+        let tables = resident(id)?.wrapping_sub(PAGES);
+        check!(tables == 0 || tables == 3, "a clone's writes made {} pages resident", resident(id)?);
+        ctl(id, 0, VCPU_CTL_DISCARD_RAM, &mut { burst })?;
+        check!(resident(id)? == tables && word(id, BURST)? == 0 && word(vm, BURST)? == VALUE, "a clone's discard reached the template");
+        kprintln!("[hv] demand_ram: {} MiB eager frames={} ns={} demand frames={} ns={} guest_first_touch pages={} ns={}",
+            SIZE >> 20, eager_frames, eager_ns, demand_frames, demand_ns, PAGES, touch_ns);
+        Ok(())
+    })();
+    if let Some(id) = clone { hv::vm_destroy(id)?; }
+    match template {
+        Some(id) => hv::vm_template_drop(id)?,
+        None => hv::vm_destroy(vm)?,
+    }
+    result?;
+    let after = mm::free_frames();
+    check!(after == frames, "demand RAM frames {} -> {}", frames, after);
+    Ok(())
+}
+
+/// Every cached VMCB group that a caller can change between two runs reaches the guest, a CR8 the
+/// guest wrote survives the exit, and a record in an unknown layout is refused.
+fn hv_vmcb_clean_and_xstate_format_ok(_bi: &BootInfo) -> TestResult {
+    use crate::arch::x86_64::vmm as hv;
+    use hv_guest::{ctl, step};
+    use makepad_os_core::hv::{
+        HvBackendKind, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuSregs, VcpuXstate, VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_GET_SREGS,
+        VCPU_CTL_GET_XSTATE, VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS, VCPU_CTL_SET_XSTATE, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE, XSTATE_FORMAT_FXSAVE,
+    };
+    const CODE: u64 = 0x1_0000;
+    const DATA: u64 = 0x2_0000;
+
+    if hv::query_caps().backend != HvBackendKind::AmdSvm as u32 { return Ok(()); }
+    hv::ensure_current_cpu_ready()?;
+    let vm = hv::vm_create(0)?;
+    let result = (|| -> TestResult {
+        hv::vm_map_mem(vm, 0, 2 << 20, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC)?;
+        // Two roots over the same tables: identity, one 2 MiB page.
+        for (at, entry) in [(0x1000, 0x2023u64), (0x6000, 0x2023), (0x2000, 0x3023), (0x3000, 0xe3)] {
+            hv::vm_mem_write(vm, at, &entry.to_le_bytes())?;
+        }
+        hv::vm_mem_write(vm, CODE, &[
+            0x0f, 0x20, 0xd0, 0x0f, 0x20, 0xe3, 0x0f, 0x20, 0xd9, // mov rax,cr2 / rbx,cr4 / rcx,cr3
+            0x0f, 0x21, 0xfa, 0x8c, 0xde, 0x44, 0x0f, 0x20, 0xc7, // mov rdx,dr7 / esi,ds / rdi,cr8
+            0x0f, 0x01, 0x0c, 0x25, 0, 0, 2, 0, 0xf4, // sidt [DATA] / hlt
+        ])?;
+        hv::vm_mem_write(vm, CODE + 0x100, &[0x44, 0x0f, 0x22, 0xc0, 0xf4])?; // mov cr8,rax / hlt
+        hv::vm_vcpu_ctl(vm, 0, VCPU_CTL_CREATE, core::ptr::null_mut(), 0)?;
+        let mut state = VcpuXstate::default();
+        ctl(vm, 0, VCPU_CTL_GET_XSTATE, &mut state)?;
+        let look = |sregs: &VcpuSregs, dr7: u64| -> TestResult {
+            let mut regs = VcpuRegs { rip: CODE, rsp: 0x1_f000, rflags: 2, ..VcpuRegs::default() };
+            ctl(vm, 0, VCPU_CTL_SET_REGS, &mut regs)?;
+            step(vm, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+            ctl(vm, 0, VCPU_CTL_GET_REGS, &mut regs)?;
+            let mut idt = [0u8; 10];
+            hv::vm_mem_read(vm, DATA, &mut idt)?;
+            let idt = (u16::from_le_bytes(idt[..2].try_into().unwrap()), u64::from_le_bytes(idt[2..].try_into().unwrap()));
+            check!((regs.rax, regs.rbx, regs.rcx, regs.rdx) == (sregs.cr2, sregs.cr4, sregs.cr3, dr7), "guest saw cr2 {:#x} cr4 {:#x} cr3 {:#x} dr7 {:#x}", regs.rax, regs.rbx, regs.rcx, regs.rdx);
+            check!((regs.rsi as u16, regs.rdi, idt) == (sregs.ds.selector, sregs.cr8, (sregs.idt.limit, sregs.idt.base)), "guest saw ds {:#x} cr8 {:#x} idt {:#x?}", regs.rsi, regs.rdi, idt);
+            Ok(())
+        };
+        let mut a = hv_long_mode_sregs();
+        ctl(vm, 0, VCPU_CTL_SET_SREGS, &mut a)?;
+        look(&a, state.dr7)?;
+        look(&a, state.dr7)?;
+        let mut b = VcpuSregs { cr2: 0x1234, cr3: 0x6000, cr4: a.cr4 | 8, cr8: 5, ..a };
+        b.ds.selector = 0x20;
+        (b.idt.base, b.idt.limit) = (0x7000, 0xff);
+        ctl(vm, 0, VCPU_CTL_SET_SREGS, &mut b)?;
+        state.dr7 |= 1 << 8;
+        ctl(vm, 0, VCPU_CTL_SET_XSTATE, &mut state)?;
+        look(&b, state.dr7)?;
+
+        let mut regs = VcpuRegs { rip: CODE + 0x100, rax: 9, rsp: 0x1_f000, rflags: 2, ..VcpuRegs::default() };
+        ctl(vm, 0, VCPU_CTL_SET_REGS, &mut regs)?;
+        step(vm, 0, &mut VcpuRunState::default(), VcpuExitReason::Hlt)?;
+        let mut seen = VcpuSregs::default();
+        ctl(vm, 0, VCPU_CTL_GET_SREGS, &mut seen)?;
+        check!(seen.cr8 == 9, "CR8 written by the guest reads back as {}", seen.cr8);
+        b.cr8 = 9;
+        look(&b, state.dr7)?;
+
+        let mut future = state;
+        future._pad[0] = XSTATE_FORMAT_FXSAVE + 1;
+        check!(ctl(vm, 0, VCPU_CTL_SET_XSTATE, &mut future) == Err(HalError::InvalidArg), "an unknown xstate layout was accepted");
+        Ok(())
+    })();
+    hv::vm_destroy(vm)?;
+    result
+}
+
 /// Two fresh nested guests exercise a single monitor-owned endpoint. The
 /// BAR is accessed by guest instructions. The monitor walks the actual
 /// guest-built VT-d and interrupt tables for every device transaction.
@@ -3223,6 +3466,8 @@ pub fn hv_smoke_test(bi: &BootInfo) -> bool {
     run_one("hv_guest_ram_vma_unmappable_guard", hv_guest_ram_vma_unmappable_guard, bi)
         && run_one("hv_selftest_microguest_svm_or_vmx", hv_selftest_microguest_svm_or_vmx, bi)
         && run_one("hv_snapshot_cow", hv_snapshot_cow, bi)
+        && run_one("hv_demand_ram", hv_demand_ram, bi)
+        && run_one("hv_vmcb_clean_and_xstate_format_ok", hv_vmcb_clean_and_xstate_format_ok, bi)
         && run_one("hv_pci_assignment", hv_pci_assignment, bi)
 }
 
@@ -3233,7 +3478,7 @@ const RT_TESTS: [(&str, fn(&BootInfo) -> TestResult); 3] = [
     ("smt_disable_global_ok", smt_disable_global_ok),
 ];
 
-const TESTS: [(&str, fn(&BootInfo) -> TestResult); 19] = [
+const TESTS: [(&str, fn(&BootInfo) -> TestResult); 20] = [
     ("boot_gdt_idt_ok", boot_gdt_idt_ok),
     ("mm_buddy_and_slab_ok", mm_buddy_and_slab_ok),
     ("vmm_sparse_reservations_grow_and_merge", vmm_sparse_reservations_grow_and_merge),
@@ -3241,6 +3486,7 @@ const TESTS: [(&str, fn(&BootInfo) -> TestResult); 19] = [
     ("wx_write_to_rx_page_faults_cleanly", wx_write_to_rx_page_faults_cleanly),
     ("smp_4_cores_online_ok", smp_4_cores_online_ok),
     ("futex_wake_cross_core_ok", futex_wake_cross_core_ok),
+    ("xstate_switch_and_handover_ok", xsave::xstate_switch_and_handover_ok),
     ("test_x86_tlb_shootdown_under_klock_contention_no_deadlock", test_x86_tlb_shootdown_under_klock_contention_no_deadlock),
     ("test_x86_3core_arena_free_shootdown_cross_klock", test_x86_3core_arena_free_shootdown_cross_klock),
     ("test_futex_wait_unmapped_addr_returns_efault_no_panic", test_futex_wait_unmapped_addr_returns_efault_no_panic),

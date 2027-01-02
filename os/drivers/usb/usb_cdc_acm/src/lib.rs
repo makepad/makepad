@@ -7,8 +7,8 @@ pub mod desc;
 pub mod bridge;
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    fence, AtomicBool, AtomicU8, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 use desc::AcmDescriptor;
 use makepad_os_core::{
@@ -130,6 +130,8 @@ impl Ring {
 }
 struct Queues {
     rx: Option<Ring>,
+    /// The driver left the IN endpoint alone for want of room: the reader is to wake it.
+    rx_blocked: AtomicBool,
     tx: Ring,
     connected: AtomicBool,
     configured: AtomicBool,
@@ -137,7 +139,7 @@ struct Queues {
 impl Queues {
     fn new(rx: Option<Ring>, configured: bool) -> Arc<Self> {
         Arc::new(Self {
-            rx, tx: Ring::new(), connected: AtomicBool::new(true), configured: AtomicBool::new(configured),
+            rx, rx_blocked: AtomicBool::new(false), tx: Ring::new(), connected: AtomicBool::new(true), configured: AtomicBool::new(configured),
         })
     }
 }
@@ -156,6 +158,11 @@ impl TtyPort {
             return Err(UsbError::PermissionDenied);
         }
         Ok(self.0.tx.write(bytes))
+    }
+    /// True once after a read made room the driver waits for: the caller has it poll again.
+    pub fn take_unblocked(&mut self) -> bool {
+        fence(SeqCst);
+        self.0.rx_blocked.load(Relaxed) && self.0.rx_blocked.swap(false, Relaxed)
     }
     pub fn read(&mut self, dst: &mut [u8]) -> Result<usize, UsbError> {
         let Some(rx) = &self.0.rx else {
@@ -176,6 +183,9 @@ pub struct UsbCdcAcmDriver {
     rx: Vec<u8>,
     tx: Vec<u8>,
     zlp: bool,
+    /// No read stays armed on the data and the notification endpoint: each poll is a timed one.
+    rx_timed: bool,
+    notify_timed: bool,
     notify: Vec<u8>,
     fragment: [u8; 10],
     filled: usize,
@@ -206,6 +216,8 @@ pub fn driver_probe(cap: &mut dyn UsbDeviceCap, control: u8) -> Result<(UsbCdcAc
             tx: vec![0; usize::from(d.bulk_out.0.max_packet_size())],
             notify: vec![0; d.notification.map_or(0, |(ep, _)| usize::from(ep.max_packet_size()))],
             zlp: false,
+            rx_timed: true,
+            notify_timed: d.notification.is_some(),
             fragment: [0; 10],
             filled: 0,
             skip: 0,
@@ -284,15 +296,38 @@ impl UsbCdcAcmDriver {
         self.control(cap, SetupPacket::class_interface_out(0x23, duration_ms, self.desc.control.into(), 0), &mut [], ms)
     }
 
-    /// Leave the IN endpoint untouched until a whole incoming packet will fit.
+    /// The driver needs its polls on a timer: an input's reads are timed ones, or output
+    /// waits. Otherwise a read stays armed on each input, and a poll has nothing to do until
+    /// one completes or the port is written to.
+    pub fn needs_polling(&self) -> bool {
+        self.rx_timed || self.notify_timed || self.zlp || self.queues.tx.available() != 0
+    }
+
+    /// Leave the IN endpoint untouched until a whole incoming packet will fit: the reader that
+    /// makes room says so (`TtyPort::take_unblocked`). `ms` is for a host that cannot keep a
+    /// read armed.
     pub fn poll_rx(&mut self, cap: &mut dyn UsbDeviceCap, ms: u32) -> Result<usize, UsbError> {
         self.connected(cap)?;
         let rx = self.queues.rx.as_ref().ok_or(UsbError::PermissionDenied)?;
         if rx.room() < self.rx.len() {
-            return Ok(0);
+            self.queues.rx_blocked.store(true, Relaxed);
+            // Either the reader sees the flag, or its read is seen here.
+            fence(SeqCst);
+            if rx.room() < self.rx.len() {
+                return Ok(0);
+            }
+            self.queues.rx_blocked.store(false, Relaxed);
         }
-        let result = cap.bulk_in(self.desc.bulk_in.0.address, &mut self.rx, ms);
-        let n = self.result(result)?;
+        let ep = self.desc.bulk_in.0.address;
+        let polled = cap.poll_interrupt_in(ep, &mut self.rx);
+        self.rx_timed = matches!(polled, Err(UsbError::PermissionDenied | UsbError::InvalidArg));
+        let n = if self.rx_timed {
+            let result = cap.bulk_in(ep, &mut self.rx, ms);
+            self.result(result)?
+        } else {
+            let Some(n) = self.result(polled)? else { return Ok(0) };
+            n
+        };
         let bytes = self.rx.get(..n).ok_or(UsbError::Overflow)?;
         Ok(rx.write(bytes))
     }
@@ -330,8 +365,15 @@ impl UsbCdcAcmDriver {
     ) -> Result<(), UsbError> {
         self.connected(cap)?;
         let ep = self.desc.notification.ok_or(UsbError::InvalidArg)?.0;
-        let result = cap.interrupt_in(ep.address, &mut self.notify, ms);
-        let n = self.result(result)?;
+        let polled = cap.poll_interrupt_in(ep.address, &mut self.notify);
+        self.notify_timed = matches!(polled, Err(UsbError::PermissionDenied | UsbError::InvalidArg));
+        let n = if self.notify_timed {
+            let result = cap.interrupt_in(ep.address, &mut self.notify, ms);
+            self.result(result)?
+        } else {
+            let Some(n) = self.result(polled)? else { return Ok(()) };
+            n
+        };
         for &b in self.notify.get(..n).ok_or(UsbError::Overflow)? {
             if self.skip != 0 {
                 self.skip -= 1;

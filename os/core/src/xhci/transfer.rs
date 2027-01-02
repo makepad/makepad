@@ -29,9 +29,9 @@ const ISOCH_SCRATCH_BYTES: usize = 4096;
 pub(crate) enum PipeState {
     Running,
     Halted,
-    /// One packet is owned by the controller at this ring index.
+    /// One polled transfer, in or out, is owned by the controller at this ring index.
     InterruptPending(u16),
-    /// The packet stays in the pipe's DMA buffer until its caller consumes it.
+    /// The data stays in the pipe's DMA buffer until its caller consumes it.
     InterruptReady { code: u8, residual: u16 },
 }
 
@@ -43,6 +43,8 @@ pub(crate) struct Pipe<B: DmaMem> {
     pub(crate) interface: u8,
     pub(crate) transfer_type: TransferType,
     pub(crate) state: PipeState,
+    /// Bytes of the last read `poll_interrupt_in` armed.
+    pub(crate) armed: u16,
     pub(crate) dir_in: bool,
     pub(crate) isoch_active: bool,
     /// `true` if `open_isoch_stream` itself added the endpoint to xHCI (so `close_isoch_stream` drops it).
@@ -425,7 +427,10 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         self.pipe_in_xfer(env, slot, ep, TransferType::Interrupt, buf, timeout_ns)
     }
 
-    /// A single full packet fits the page-aligned interrupt buffer and one TRB.
+    /// Arms one read and answers at a later call, once it completed: one packet, or on a bulk
+    /// pipe whose caller has room for several a whole transfer of as many packets, which a
+    /// short packet or a full buffer ends. It takes one TRB, so it is refused where the pipe's
+    /// buffer crosses a 64 KiB boundary.
     /// The controller pump collects the event even while another pipe is busy.
     pub(crate) fn poll_interrupt_in(&mut self, slot: u8, ep: u8, buf: &mut [u8]) -> Result<Option<usize>, Fault> {
         if !self.running {
@@ -436,13 +441,15 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         }
         let idx = self.find_pipe_index(slot, ep).ok_or(Fault::InvalidArg)?;
         let pipe = self.pipes[idx].as_mut().ok_or(Fault::InvalidArg)?;
-        let len = usize::from(pipe.max_packet);
-        if pipe.address != ep || !pipe.dir_in || pipe.transfer_type != TransferType::Interrupt
-            || len > buf.len() || len > pipe.buf.len()
+        let packet = usize::from(pipe.max_packet);
+        let room = buf.len().min(pipe.buf.len()).min(0x8000);
+        let len = if pipe.transfer_type == TransferType::Bulk { (room / packet).max(1) * packet } else { packet };
+        if pipe.address != ep || !pipe.dir_in || !matches!(pipe.transfer_type, TransferType::Interrupt | TransferType::Bulk)
+            || len > room || (pipe.buf.bus() & 0xFFFF) as usize + len > 0x1_0000
         {
             return Err(Fault::InvalidArg);
         }
-        let packet = match pipe.state {
+        let done = match pipe.state {
             PipeState::Running => None,
             PipeState::Halted => return Err(Fault::Stall),
             PipeState::InterruptPending(_) => return Ok(None),
@@ -451,18 +458,99 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
                     pipe.state = PipeState::Halted;
                     return Err(if code == CC_STALL { Fault::Stall } else { Fault::Code(code) });
                 }
-                let Some(n) = len.checked_sub(usize::from(residual)) else {
+                let Some(data) = pipe.armed.checked_sub(residual).and_then(|n| buf.get_mut(..usize::from(n))) else {
                     pipe.state = PipeState::Halted;
                     return Err(Fault::Code(CC_DATA_BUFFER));
                 };
-                pipe.buf.read(0, &mut buf[..n]);
-                Some(n)
+                pipe.buf.read(0, data);
+                Some(data.len())
             }
         };
+        pipe.armed = len as u16;
         pipe.state = PipeState::InterruptPending(pipe.ring.enqueue_index());
-        pipe.ring.push(Trb { param: pipe.buf.bus(), status: u32::from(pipe.max_packet), control: trb::NORMAL << 10 | TRB_IOC | TRB_ISP });
+        pipe.ring.push(Trb { param: pipe.buf.bus(), status: len as u32, control: trb::NORMAL << 10 | TRB_IOC | TRB_ISP });
         self.mmio.w32(self.db + 4 * u32::from(slot), u32::from(pipe.dci));
-        Ok(packet)
+        Ok(done)
+    }
+
+    /// The OUT counterpart: queues the packet at the first call, and answers at a later one,
+    /// once the device took it.
+    pub(crate) fn poll_out(&mut self, slot: u8, ep: u8, data: &[u8]) -> Result<Option<usize>, Fault> {
+        if !self.running {
+            return Err(Fault::Stopped);
+        }
+        if self.device(slot).is_none() {
+            return Err(Fault::Disconnected);
+        }
+        let idx = self.find_pipe_index(slot, ep).ok_or(Fault::InvalidArg)?;
+        let pipe = self.pipes[idx].as_mut().ok_or(Fault::InvalidArg)?;
+        if pipe.address != ep || pipe.dir_in || !matches!(pipe.transfer_type, TransferType::Interrupt | TransferType::Bulk)
+            || data.len() > usize::from(pipe.max_packet)
+        {
+            return Err(Fault::InvalidArg);
+        }
+        match pipe.state {
+            PipeState::Halted => Err(Fault::Stall),
+            PipeState::InterruptPending(_) => Ok(None),
+            PipeState::InterruptReady { code: CC_SUCCESS, .. } => {
+                pipe.state = PipeState::Running;
+                Ok(Some(data.len()))
+            }
+            PipeState::InterruptReady { code, .. } => {
+                pipe.state = PipeState::Halted;
+                Err(if code == CC_STALL { Fault::Stall } else { Fault::Code(code) })
+            }
+            PipeState::Running => {
+                pipe.buf.write(0, data);
+                pipe.state = PipeState::InterruptPending(pipe.ring.enqueue_index());
+                pipe.ring.push(Trb { param: pipe.buf.bus(), status: data.len() as u32, control: trb::NORMAL << 10 | TRB_IOC });
+                self.mmio.w32(self.db + 4 * u32::from(slot), u32::from(pipe.dci));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Takes every endpoint but the control one of `slot` out of the controller: client pipes,
+    /// and the boot keyboards and mice this driver serves itself.
+    pub(crate) fn drop_endpoints<C: Clock, F: FnMut(VirtioInputEvent), H: UsbHostClient>(
+        &mut self,
+        env: &mut Env<'_, A, C, F, H>,
+        slot: u8,
+    ) -> Result<(), Fault> {
+        if !self.running {
+            return Err(Fault::Stopped);
+        }
+        let device = self.device(slot).ok_or(Fault::Disconnected)?;
+        if device.hub.is_some() {
+            return Err(Fault::InvalidArg);
+        }
+        let drop_mask = device.active_ep_mask & !3;
+        if drop_mask == 0 {
+            return Ok(());
+        }
+        for dci in (2..32u8).filter(|dci| drop_mask >> dci & 1 != 0) {
+            let target = u32::from(slot) << 24 | u32::from(dci) << 16;
+            match self.command(env, 0, trb::STOP_ENDPOINT << 10 | target) {
+                Ok(_) | Err(Fault::Code(CC_CONTEXT_STATE)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.write_configure_input(slot, drop_mask, 0, 1, &[]);
+        self.command(env, self.input_ctx.bus(), trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)?;
+        if let Some(device) = self.devices[usize::from(slot) - 1].as_mut() {
+            device.active_ep_mask &= !drop_mask;
+        }
+        self.owe_releases(Some(slot));
+        for int in self.ints.iter_mut().filter_map(|i| i.take_if(|i| i.slot == slot)) {
+            env.dma.free(int.ring.into_buf());
+            env.dma.free(int.buf);
+        }
+        self.drop_slot_isoch_events(slot);
+        for pipe in self.pipes.iter_mut().filter_map(|p| p.take_if(|p| p.slot == slot)) {
+            Self::free_pipe(env.dma, pipe);
+        }
+        self.flush_debt(env);
+        Ok(())
     }
 
     pub(crate) fn interrupt_out_xfer<C: Clock, F: FnMut(VirtioInputEvent), H: UsbHostClient>(
@@ -790,6 +878,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             interface,
             transfer_type: ep.transfer_type(),
             state: PipeState::Running,
+            armed: 0,
             dir_in: ep.is_in(),
             isoch_active: false,
             owned_by_stream,
@@ -1144,6 +1233,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
                 interface,
                 transfer_type: TransferType::Isochronous,
                 state: PipeState::Running,
+                armed: 0,
                 dir_in: cfg.dir_in,
                 isoch_active: false,
                 owned_by_stream: true,

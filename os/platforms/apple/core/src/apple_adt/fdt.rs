@@ -6,6 +6,7 @@
 
 use super::hw::cpu_impl_reg;
 use super::*;
+use crate::apple_silicon::soc_for_chip;
 use core::fmt::{self, Write};
 
 const STRINGS: &[u8] = b"compatible\0#address-cells\0#size-cells\0device_type\0reg\0ranges\0no-map\0model\0format\0width\0height\0stride\0reg-names\0apple,die-count\0apple,cluster-type\0interrupt-controller\0#interrupt-cells\0apple,dart-sid\0apple,dart-sid-mask\0apple,dart-vm-base\0apple,pmgr-ps-reg\0apple,sart-version\0apple,sart-exclusive-bounds\0apple,asc-v6\0apple,nvme-tl-wa\0apple,msi-range\0apple,port-macs\0apple,cpu-impl-reg\0apple,pmgr-cpu-start\0apple,dart-vm-size\0apple,pt-region\0apple,ufp\0apple,pmgr-ps-chain\0apple,port-perst-gpio\0apple,dart-tunables\0apple,lane-cfg\0apple,port-timing\0apple,apcie-common-tunables\0apple,apcie-phy-tunables\0apple,apcie-phy-ip-pll-tunables\0apple,apcie-phy-ip-auspma-tunables\0apple,apcie-axi2af-tunables\0apple,apcie-cio3pllcore-tunables\0apple,apcie-pcieclkgen-tunables\0apple,apcie-config-tunables\0apple,pcie-rc-tunables\0apple,pcie-rc-gen3-shadow-tunables\0apple,pcie-rc-gen4-shadow-tunables\0apple,clkreq-wait-time\0apple,bt-mac\0apple,bt-board\0apple,bt-reg-on\0makepad,stage1-secondary-entry-pa\0makepad,stage1-secondary-park-pa\0makepad,usb-hotload\0";
@@ -170,9 +171,12 @@ pub fn synthesize_apple_fdt_for_stage1(
     w.tag(2)?;
     w.node("cpus", None)?;
     w.cells(0)?;
-    let t8132_misc_cores = (hw.chip_id == 0x8132).then(|| adt.pmgr_reg0()).flatten()
-        .filter(|r| r.size >= hw::T8132_PMGR_MISC_CORES_OFF + 0x20)
-        .map(|r| r.base + hw::T8132_PMGR_MISC_CORES_OFF);
+    // Without this node property a CPU stays where firmware left it, so only a chip whose
+    // secondary start is proven gets one.
+    let cpu_start = u16::try_from(hw.chip_id).ok().and_then(soc_for_chip)
+        .filter(|s| s.support.smp.allows_writes())
+        .and_then(|s| s.cpu_start_offset)
+        .and_then(|off| adt.pmgr_reg0().filter(|r| r.size >= off + 0x20).map(|r| r.base + off));
     let mut boot_cpu = 0;
     traverse(adt.bytes, |n, p| {
         if is_cpu(n, p) {
@@ -190,8 +194,14 @@ pub fn synthesize_apple_fdt_for_stage1(
                     Ok(())
                 })?;
             }
-            if let Some(c @ ("E" | "M" | "P")) = n.text("cluster-type") { w.prop("apple,cluster-type", &[c.as_bytes()[0], 0])?; }
-            if let (Some(base), Some(bit), Some(cluster)) = (t8132_misc_cores, hw::cpu_enable_core_bit(n), hw::cpu_cluster_id(n, id)) {
+            // Verbatim: an unfamiliar class must reach the kernel as one, not as an absent property.
+            if let Some(c) = n.text("cluster-type") {
+                w.value("apple,cluster-type", |w| {
+                    w.put(c.as_bytes())?;
+                    w.put(&[0])
+                })?;
+            }
+            if let (Some(base), Some(bit), Some(cluster)) = (cpu_start, hw::cpu_enable_core_bit(n), hw::cpu_cluster_id(n, id)) {
                 let start = base + 8 + 4 * u64::from(cluster);
                 w.value("apple,pmgr-cpu-start", |w| {
                     w.put(&start.to_be_bytes())?;

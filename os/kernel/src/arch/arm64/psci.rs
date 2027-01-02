@@ -66,7 +66,6 @@ const ONLINE_TIMEOUT_US: u64 = 200_000;
 /// One core of the machine, by kernel slot.
 pub struct CpuSlot {
     pub mpidr: AtomicU64,
-    pub online: AtomicBool,
     pub role: AtomicU8,
     pub is_big: AtomicBool,
 }
@@ -74,7 +73,6 @@ pub struct CpuSlot {
 pub static CPUS: [CpuSlot; MAX_CPUS] = [const {
     CpuSlot {
         mpidr: AtomicU64::new(u64::MAX),
-        online: AtomicBool::new(false),
         role: AtomicU8::new(0),
         is_big: AtomicBool::new(false),
     }
@@ -193,15 +191,37 @@ pub fn is_big(slot: usize) -> bool {
     CPUS.get(slot).is_some_and(|c| c.is_big.load(Ordering::Relaxed))
 }
 
-pub fn online_count() -> usize {
-    CPUS.iter().filter(|c| c.online.load(Ordering::Acquire)).count()
+// Publish the slot metadata with the bit. One acquire snapshots all
+// online slots without probing the whole array with interrupts masked.
+const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
+static ONLINE: AtomicU64 = AtomicU64::new(0);
+
+fn set_online(slot: usize, online: bool) {
+    if online {
+        super::sched_arm64::prepare_core(slot);
+        ONLINE.fetch_or(1 << slot, Ordering::Release);
+    } else {
+        ONLINE.fetch_and(!(1 << slot), Ordering::Release);
+    }
 }
 
-/// The A76s are interchangeable OS cores. Only the RK3399 reserves its big
+pub fn is_online(slot: usize) -> bool {
+    slot < MAX_CPUS && ONLINE.load(Ordering::Acquire) & (1 << slot) != 0
+}
+
+pub fn online_cpus() -> impl Iterator<Item = usize> {
+    super::run_queue::cpu_indices(ONLINE.load(Ordering::Acquire))
+}
+
+pub fn online_count() -> usize {
+    ONLINE.load(Ordering::Acquire).count_ones() as usize
+}
+
+/// The A76s, and the RK3566's A55s, are interchangeable OS cores. Only the RK3399 reserves its big
 /// cluster for hard real-time work.
 #[cfg(not(feature = "board-apple"))]
 fn register_core(slot: usize, mpidr: u64) {
-    #[cfg(all(feature = "board-rpi5", not(feature = "board-rk3399")))]
+    #[cfg(any(feature = "board-rk3566", all(feature = "board-rpi5", not(feature = "board-rk3399"))))]
     let (role, big) = (CoreRole::OsJit, true);
     #[cfg(feature = "board-rk3399")]
     let (role, big) = {
@@ -218,7 +238,7 @@ fn register_core(slot: usize, mpidr: u64) {
 #[cfg(not(feature = "board-apple"))]
 pub fn register_boot_core() {
     register_core(0, irq::read_mpidr());
-    CPUS[0].online.store(true, Ordering::Release);
+    set_online(0, true);
 }
 
 /// Registers an Apple Silicon core slot directly (no PSCI firmware on Apple Silicon).
@@ -228,7 +248,7 @@ pub fn register_apple_core(slot: usize, mpidr: u64, role: CoreRole, is_big: bool
     CPUS[slot].mpidr.store(mpidr, Ordering::Relaxed);
     CPUS[slot].role.store(role as u8, Ordering::Relaxed);
     CPUS[slot].is_big.store(is_big, Ordering::Relaxed);
-    CPUS[slot].online.store(online, Ordering::Release);
+    set_online(slot, online);
 }
 
 /// What happened to one secondary core.
@@ -247,12 +267,14 @@ pub struct BringUp {
 pub fn start_secondaries(dtb: &DtbView, out: &mut [Option<BringUp>; MAX_CPUS]) -> usize {
     let mut mpidrs = [0u64; MAX_CPUS];
     let mut n = dtb.collect_cpu_mpidrs(&mut mpidrs);
-    #[cfg(all(feature = "board-rpi5", not(feature = "board-rk3399")))]
+    #[cfg(any(feature = "board-rk3566", all(feature = "board-rpi5", not(feature = "board-rk3399"))))]
     {
         // A disabled CPU list is an explicit choice, unlike an absent list.
         if n == 0 && dtb.find_node(|node| node.parent_name() == "cpus" && node.name == "cpu").is_some() {
             return 0;
         }
+        #[cfg(feature = "board-rk3566")]
+        use super::board::rk3566::gic as affinity;
         n = affinity::cpu_list(&mut mpidrs, n);
     }
     #[cfg(feature = "board-rk3399")]
@@ -276,7 +298,7 @@ pub fn start_secondaries(dtb: &DtbView, out: &mut [Option<BringUp>; MAX_CPUS]) -
         if result.is_ok() {
             let start = timer::monotonic_ns();
             while timer::monotonic_ns() - start < ONLINE_TIMEOUT_US * 1000 {
-                if CPUS[slot].online.load(Ordering::Acquire) {
+                if is_online(slot) {
                     online = true;
                     break;
                 }
@@ -293,15 +315,15 @@ pub fn start_secondaries(dtb: &DtbView, out: &mut [Option<BringUp>; MAX_CPUS]) -
 /// interface, then it reports in and idles with interrupts on (it takes SGIs).
 pub extern "C" fn arm64_secondary_main(slot: u64) -> ! {
     let slot = slot as usize;
-    #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+    #[cfg(feature = "gic-v3")]
     use makepad_os_core::hal::IrqController;
     let Some(gic) = irq::gic() else { park_offline(); };
     if unsafe { gic.init_cpu() }.is_err() { park_offline(); }
     let rt = role(slot) == CoreRole::HardRt;
-    #[cfg(any(feature = "board-apple", feature = "board-rk3399"))]
+    #[cfg(feature = "gic-v3")]
     gic.enable(irq::TIMER_PPI_INTID);
     timer::arm_tick_ms(4);
-    CPUS[slot].online.store(true, Ordering::Release);
+    set_online(slot, true);
     unsafe { asm!("msr daifclr, #2", options(nostack)) };
     if rt { super::sched_arm64::rt_worker_loop(slot) }
     super::sched_arm64::idle_loop()
@@ -320,7 +342,8 @@ pub fn kexec_park_requested() -> bool { KEXEC_PARK_REQUESTED.load(Ordering::Acqu
 pub fn park_if_requested() {
     let c = super::core_index();
     if c != 0 && kexec_park_requested() {
-        CPUS[c].online.store(false, Ordering::Release);
+        set_online(c, false);
+        super::sched_arm64::leave_timer(c);
         park_offline();
     }
 }

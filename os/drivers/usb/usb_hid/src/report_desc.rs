@@ -3,9 +3,10 @@ use alloc::vec::Vec;
 
 pub const MAX_DESC_BYTES: usize = 4096;
 pub const MAX_STACK: usize = 8;
-pub const MAX_COLLECTIONS: usize = 32;
+// A force feedback descriptor nests a collection for each report, selector and axis set.
+pub const MAX_COLLECTIONS: usize = 128;
 pub const MAX_FIELDS: usize = 256;
-pub const MAX_REPORT_IDS: usize = 32;
+pub const MAX_REPORT_IDS: usize = 64;
 pub const MAX_REPORT_BITS: u16 = 8192;
 pub const MAX_USAGES_LOCAL: usize = 64;
 
@@ -55,6 +56,10 @@ pub struct HidField {
     pub logical_max: i32,
     pub physical_min: i32,
     pub physical_max: i32,
+    /// The HID Unit item: the system in the low nibble, then one exponent nibble per dimension.
+    pub unit: u32,
+    /// Power of ten applied to physical values.
+    pub unit_exponent: i8,
     pub usage_page: u16,
     pub usage_min: u16,
     pub usage_max: u16,
@@ -89,6 +94,18 @@ pub(crate) struct Layout {
 }
 
 impl HidReportMap {
+    /// The wire length of a report, with its ID byte when the device uses IDs.
+    pub fn report_bytes(&self, kind: FieldKind, id: u8) -> Option<usize> {
+        let layout = self.layouts.iter().find(|l| l.id == id)?;
+        let bits = layout.bits[kind as usize];
+        (bits != 0).then(|| usize::from(bits.div_ceil(8)) + usize::from(self.uses_report_ids))
+    }
+
+    /// Whether `field` sits inside a collection with this usage, at any depth.
+    pub fn is_within(&self, field: &HidField, collection: u32) -> bool {
+        self.ancestors(field.collection_idx).any(|i| self.collections[usize::from(i)].usage == collection)
+    }
+
     pub(crate) fn ancestors(&self, start: u8) -> impl Iterator<Item = u8> + '_ {
         let first = self.collections.get(usize::from(start)).map(|_| start);
         core::iter::successors(first, |&i| self.collections[usize::from(i)].parent)
@@ -138,6 +155,8 @@ struct Globals {
     logical_max: i32,
     physical_min: i32,
     physical_max: i32,
+    unit: u32,
+    unit_exponent: i8,
 }
 
 #[derive(Default)]
@@ -189,6 +208,26 @@ pub fn extract_bits(buf: &[u8], bit_off: u16, bit_size: u8, signed: bool) -> Opt
     Some(if signed { (packed as i32) >> (32 - bit_size) } else { (packed >> (32 - bit_size)) as i32 })
 }
 
+/// Writes the low `bit_size` bits of `value`, the inverse of `extract_bits`. Other bits stay.
+/// False, with nothing written, when the field does not fit in `buf`.
+#[must_use]
+pub fn insert_bits(buf: &mut [u8], bit_off: u16, bit_size: u8, value: i32) -> bool {
+    if !(1..=32).contains(&bit_size) {
+        return false;
+    }
+    let off = usize::from(bit_off / 8);
+    let shift = usize::from(bit_off % 8);
+    let Some(bytes) = buf.get_mut(off..off + (shift + usize::from(bit_size)).div_ceil(8)) else {
+        return false;
+    };
+    let mask = (u64::MAX >> (64 - u32::from(bit_size))) << shift;
+    let word = (u64::from(value as u32) << shift) & mask;
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = *b & !((mask >> (i * 8)) as u8) | (word >> (i * 8)) as u8;
+    }
+    true
+}
+
 pub fn parse_report_descriptor(bytes: &[u8]) -> Result<HidReportMap, HidParseError> {
     if bytes.len() > MAX_DESC_BYTES {
         return Err(Limit);
@@ -232,7 +271,10 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> Result<HidReportMap, HidParseErr
             0x24 => g.logical_max = maximum(g.logical_min)?,
             0x34 => g.physical_min = s,
             0x44 => g.physical_max = maximum(g.physical_min)?,
-            0x74 if u <= 32 => g.size = u as u8,
+            // A four-bit two's complement power of ten; some devices send it sign extended.
+            0x54 => g.unit_exponent = ((u as u8) << 4) as i8 >> 4,
+            0x64 => g.unit = u,
+            0x74 if u <= 255 => g.size = u as u8,
             0x94 if u <= 512 => g.count = u as u16,
             0x74 | 0x94 => return Err(Limit),
             0x84 => {
@@ -309,13 +351,19 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> Result<HidReportMap, HidParseErr
                         }
                         let layout = map.layouts.iter_mut().find(|r| r.id == g.id).ok_or(ReportId)?;
                         let offset = layout.bits[kind as usize];
-                        let end = offset + u16::from(g.size) * g.count;
-                        if end > MAX_REPORT_BITS {
+                        let end = u32::from(offset) + u32::from(g.size) * u32::from(g.count);
+                        if end > u32::from(MAX_REPORT_BITS) {
                             return Err(Limit);
                         }
+                        let end = end as u16;
                         layout.bits[kind as usize] = end;
                         if kind == FieldKind::Input {
                             map.max_input_bytes = map.max_input_bytes.max(end.div_ceil(8) + u16::from(g.id != 0));
+                        }
+                        // Vendor reports hold wider items, which are no values. They only take room.
+                        if g.size > 32 {
+                            local.spans.clear();
+                            continue;
                         }
                         let (usage_page, usage_min, usage_max, usage_idx, usage_len) = local.save(&mut map, g.page)?;
                         map.fields.push(HidField {
@@ -329,6 +377,8 @@ pub fn parse_report_descriptor(bytes: &[u8]) -> Result<HidReportMap, HidParseErr
                             logical_max: g.logical_max,
                             physical_min: g.physical_min,
                             physical_max: g.physical_max,
+                            unit: g.unit,
+                            unit_exponent: g.unit_exponent,
                             usage_page,
                             usage_min,
                             usage_max,
@@ -402,13 +452,45 @@ mod tests {
         assert_eq!(extract_bits(&[255; 4], 7, 32, true), None);
     }
     #[test]
+    fn hid_report_desc_passes_over_items_wider_than_a_value() {
+        // A 64-bit vendor item between two bytes.
+        let raw = [6, 0, 255, 0x75, 8, 0x95, 1, 9, 1, 0x81, 2, 9, 2, 0x75, 64, 0x81, 2, 9, 3, 0x75, 8, 0x81, 2];
+        let map = parse_report_descriptor(&raw).unwrap();
+        let fields: Vec<_> = map.fields.iter().map(|f| (f.bit_offset, f.bit_size, f.usage_min)).collect();
+        assert_eq!(fields, [(0, 8, 1), (72, 8, 3)]);
+        assert_eq!(map.max_input_bytes, 10);
+    }
+    #[test]
+    fn hid_insert_bits_round_trips_and_keeps_its_neighbours() {
+        for fill in [0x00, 0xff] {
+            for size in 1..=32u8 {
+                for off in 0..16u16 {
+                    let mut buf = [fill; 7];
+                    for value in [0i32, 1, -1, 0x5a5a_5a5a, i32::MIN] {
+                        assert!(insert_bits(&mut buf, off, size, value));
+                        let want = ((value as u32) << (32 - size)) as i32 >> (32 - size);
+                        assert_eq!(extract_bits(&buf, off, size, true), Some(want));
+                    }
+                    for bit in (0..off).chain(off + u16::from(size)..56) {
+                        assert_eq!(extract_bits(&buf, bit, 1, false), Some(i32::from(fill & 1)));
+                    }
+                }
+            }
+        }
+        let mut buf = [0x5a; 4];
+        for (off, size) in [(0, 0), (0, 33), (1, 32), (32, 1)] {
+            assert!(!insert_bits(&mut buf, off, size, -1));
+        }
+        assert_eq!(buf, [0x5a; 4]);
+    }
+    #[test]
     fn hid_report_desc_rejects_hostile_fuzz_inputs_without_panic() {
         let mut collections = vec![];
         for _ in 0..=MAX_COLLECTIONS {
             collections.extend([0xa1, 1]);
         }
         let mut ids = vec![0x75, 8, 0x95, 1];
-        for id in 1..=33 {
+        for id in 1..=MAX_REPORT_IDS as u8 + 1 {
             ids.extend([0x85, id, 0x81, 2]);
         }
         let mut fields = vec![0x75, 1, 0x95, 1];
@@ -420,7 +502,8 @@ mod tests {
             (vec![0xa4; 9], Stack),
             (vec![0xc0], Collection),
             (collections, Collection),
-            (vec![0x75, 33], Limit),
+            (vec![0x76, 0, 1], Limit),
+            (vec![0x75, 255, 0x96, 0, 2, 0x81, 2], Limit),
             (vec![0x75, 32, 0x96, 0, 2, 0x81, 2], Limit),
             (vec![0x97, 255, 255, 255, 255], Limit),
             (vec![0xfe, 2, 1, 0], Truncated),

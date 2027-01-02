@@ -1,4 +1,4 @@
-//! Safe capability API offered to source drivers compiled by MakepadOS (`jit_host`'s
+//! Safe capability API offered to source drivers compiled by MakepadOS (`relax_host`'s
 //! `driver_pal`). The driver manager compiles this trusted host-bridge crate from the store
 //! alongside safe-Rust (`#![forbid(unsafe_code)]`) boot, hotplug, and USB drivers; a driver
 //! names `makepados_driver_api` in its manifest's `deps`.

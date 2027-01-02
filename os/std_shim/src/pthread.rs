@@ -25,7 +25,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{
     FaultContext, PageFaultKind, PalFaultAction, FAULT_VEC_BREAKPOINT, FAULT_VEC_DIVIDE, FAULT_VEC_GENERAL_PROTECTION, FAULT_VEC_INVALID_OPCODE, FAULT_VEC_KICK, FAULT_VEC_PAGE_FAULT,
-    FAULT_VEC_SIMD, JIT_STACK_DEFAULT, JIT_TCB_STACK_HI, JIT_TCB_STACK_LO, JIT_TCB_TID, JIT_TCB_USER,
+    FAULT_VEC_SIMD, JIT_STACK_DEFAULT, JIT_TCB_RT_STOP, JIT_TCB_SIZE, JIT_TCB_STACK_HI, JIT_TCB_STACK_LO, JIT_TCB_TID, JIT_TCB_USER,
 };
 
 pub(crate) const SIGILL: c_int = 4;
@@ -35,6 +35,12 @@ pub(crate) const SIGFPE: c_int = 8;
 pub(crate) const SIGSEGV: c_int = 11;
 const SIGRTMIN: c_int = 34;
 const SIGMAX: c_int = 64;
+
+/// The control block's word where Relax keeps the running thread's thread-local block, which its
+/// compiled code reads at one offset from the thread pointer in every build of the image. The
+/// kernel zeroes it with the rest of the block when it makes the thread, and never reads it.
+pub const JIT_TCB_TLS_BLOCK: usize = JIT_TCB_RT_STOP + 8;
+const _: () = assert!(JIT_TCB_TLS_BLOCK % 8 == 0 && JIT_TCB_TLS_BLOCK + 8 <= JIT_TCB_SIZE);
 
 const KEYS: usize = 128;
 /// What the kernel puts below a thread's stack.
@@ -81,10 +87,14 @@ pub(crate) struct ThreadRec {
     /// Signal masks, bit `signal - 1`: blocked on this thread, and raised for it.
     blocked: Cell<u64>,
     pending: AtomicU64,
+    /// How many signal handlers ran on the thread, and the word each of them bumps (`SignalWatch`).
+    handled: Cell<u32>,
+    signal_word: Cell<*const AtomicU32>,
     /// `sigaltstack` as last set: sp, flags, size. Kept and reported; handlers run on the
     /// kernel's fault stack.
     alt_stack: Cell<(usize, c_int, usize)>,
-    /// Where a guarded copy continues when it faults (`copy_guarded`); 0 outside one.
+    /// Where a guarded copy continues when it faults (`copy_guarded`); 0 outside one, and in a
+    /// signal handler that interrupted one.
     guard_resume: Cell<usize>,
     values: UnsafeCell<[*mut c_void; KEYS]>,
     exit_calls: Cell<*mut ExitCall>,
@@ -118,6 +128,8 @@ impl ThreadRec {
             kick_deferred: Cell::new(false),
             blocked: Cell::new(0),
             pending: AtomicU64::new(0),
+            handled: Cell::new(0),
+            signal_word: Cell::new(core::ptr::null()),
             alt_stack: Cell::new((0, SS_DISABLE, 0)),
             guard_resume: Cell::new(0),
             values: UnsafeCell::new([core::ptr::null_mut(); KEYS]),
@@ -551,6 +563,17 @@ pub unsafe extern "C" fn pthread_create(out: *mut u64, attr: *const Attr, start:
     0
 }
 
+/// Waits for `thread`'s end in the kernel: 0, or a negative errno. A kick's handlers run and the
+/// wait goes on: a join never ends early.
+fn join_in_kernel(thread: u64) -> c_int {
+    loop {
+        match (pal().thread_join)(thread) {
+            e if e == -EINTR => run_pending_now(),
+            done => return done,
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pthread_join(thread: u64, result: *mut *mut c_void) -> c_int {
     let rec = find_thread(thread);
@@ -560,7 +583,7 @@ pub unsafe extern "C" fn pthread_join(thread: u64, result: *mut *mut c_void) -> 
     if ((*rec).state.load(Ordering::Acquire) & STATE_MASK) == DETACHED || thread == pthread_self() {
         return EINVAL;
     }
-    let joined = (pal().thread_join)(thread);
+    let joined = join_in_kernel(thread);
     if joined != 0 {
         return -joined;
     }
@@ -579,13 +602,18 @@ pub unsafe extern "C" fn pthread_detach(thread: u64) -> c_int {
     }
     match transition_joinable(&(*rec).state, DETACHED) {
         Ok(_) => {
-            (pal().thread_detach)(thread);
+            let detached = (pal().thread_detach)(thread);
+            if detached != 0 && thread == pthread_self() {
+                // Another thread waits to join this one and frees the record.
+                (*rec).state.fetch_and(!STATE_MASK, Ordering::AcqRel);
+                return -detached;
+            }
             0
         }
         // Its code has ended already: once the kernel's thread is gone too (a join that does
         // not wait long), nothing reads the record any more.
         Err(FINISHED) => {
-            (pal().thread_join)(thread);
+            join_in_kernel(thread);
             forget_thread(rec);
             0
         }
@@ -737,6 +765,42 @@ pub(crate) fn futex_wait(word: *const u32, expected: u32, timeout_ns: i64) -> i3
 
 pub(crate) fn futex_wake(word: *const u32, count: u32) -> u32 {
     (pal().futex_wake)(word, count)
+}
+
+/// While it lives a signal handler ends the calling thread's wait on `word`, also one that runs on
+/// the way to the sleep: it bumps `word`, so a `futex_wait` on the value read before it returns at
+/// once. A signal the mask holds back, or one without a handler, ends nothing. They nest: a
+/// handler may wait too.
+pub(crate) struct SignalWatch<'a> {
+    rec: *const ThreadRec,
+    outer: *const AtomicU32,
+    handled: u32,
+    _word: core::marker::PhantomData<&'a AtomicU32>,
+}
+
+impl<'a> SignalWatch<'a> {
+    pub(crate) fn new(word: &'a AtomicU32) -> Self {
+        let rec = rec();
+        // SAFETY: a thread's record lives as long as the thread runs.
+        let (outer, handled) = match unsafe { rec.as_ref() } {
+            Some(rec) => (rec.signal_word.replace(word), rec.handled.get()),
+            None => (core::ptr::null(), 0),
+        };
+        Self { rec, outer, handled, _word: core::marker::PhantomData }
+    }
+
+    /// Whether a handler ran since `new`.
+    pub(crate) fn interrupted(&self) -> bool {
+        // SAFETY: as in `new`; the raw pointer keeps the watch on its thread.
+        unsafe { self.rec.as_ref() }.is_some_and(|rec| rec.handled.get() != self.handled)
+    }
+}
+
+impl Drop for SignalWatch<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as in `new`.
+        if let Some(rec) = unsafe { self.rec.as_ref() } { rec.signal_word.set(self.outer); }
+    }
 }
 
 /// `nanosleep`: a relative sleep on the monotonic clock. It always sleeps the whole time, so
@@ -1100,7 +1164,7 @@ fn here() -> FaultContext {
     unsafe {
         core::arch::asm!("mov {s}, sp", "mov {f}, x29", s = out(reg) rsp, f = out(reg) rbp, options(nomem, nostack, preserves_flags));
     }
-    FaultContext { vector: FAULT_VEC_KICK, error_code: 0, cr2: 0, rip: here as *const () as u64, rsp, rbp, rdi: 0, rsi: 0 }
+    FaultContext { vector: FAULT_VEC_KICK, error_code: 0, cr2: 0, rip: here as *const () as u64, rsp, rbp, rdi: 0, rsi: 0, lr: 0 }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1143,6 +1207,8 @@ const UC_X1: usize = UC_MCONTEXT + 16;
 #[cfg(target_arch = "aarch64")]
 const UC_FP: usize = UC_MCONTEXT + 8 + 29 * 8;
 #[cfg(target_arch = "aarch64")]
+const UC_LR: usize = UC_FP + 8;
+#[cfg(target_arch = "aarch64")]
 const UC_SP: usize = 432;
 #[cfg(target_arch = "aarch64")]
 const UC_PC: usize = 440;
@@ -1182,6 +1248,8 @@ unsafe fn deliver(rec: &ThreadRec, signal: c_int, context: &mut FaultContext, co
     }
 
     let before = rec.blocked.get();
+    // The handler may interrupt a guarded copy. Its own copies and faults are not that one's.
+    let guard = rec.guard_resume.replace(0);
     let mut uc = UContext([0; UC_LEN]);
     let uc_ptr = uc.0.as_mut_ptr();
     let (alt_sp, alt_flags, alt_size) = rec.alt_stack.get();
@@ -1207,6 +1275,7 @@ unsafe fn deliver(rec: &ThreadRec, signal: c_int, context: &mut FaultContext, co
         (uc_ptr.add(UC_X0) as *mut u64).write(context.rdi);
         (uc_ptr.add(UC_X1) as *mut u64).write(context.rsi);
         (uc_ptr.add(UC_FP) as *mut u64).write(context.rbp);
+        (uc_ptr.add(UC_LR) as *mut u64).write(context.lr);
         (uc_ptr.add(UC_SP) as *mut u64).write(context.rsp);
         (uc_ptr.add(UC_PC) as *mut u64).write(context.rip);
     }
@@ -1221,6 +1290,10 @@ unsafe fn deliver(rec: &ThreadRec, signal: c_int, context: &mut FaultContext, co
         let handler: extern "C" fn(c_int) = core::mem::transmute(handler);
         handler(signal);
     }
+    rec.handled.set(rec.handled.get().wrapping_add(1));
+    // SAFETY: a `SignalWatch` on this thread borrows the word.
+    if let Some(word) = rec.signal_word.get().as_ref() { word.fetch_add(1, Ordering::SeqCst); }
+    let interrupted_at = context.rip;
     // As a return from a Linux handler does: the mask and the registers come from the context.
     rec.blocked.set((uc_ptr.add(UC_SIGMASK) as *const u64).read());
     #[cfg(target_arch = "x86_64")]
@@ -1239,6 +1312,12 @@ unsafe fn deliver(rec: &ThreadRec, signal: c_int, context: &mut FaultContext, co
         context.rbp = (uc_ptr.add(UC_FP) as *const u64).read();
         context.rsp = (uc_ptr.add(UC_SP) as *const u64).read();
         context.rip = (uc_ptr.add(UC_PC) as *const u64).read();
+    }
+    if context.rip == interrupted_at {
+        rec.guard_resume.set(guard);
+    } else {
+        // The thread goes on elsewhere: a wait it was in is never dropped, a copy never ends.
+        rec.signal_word.set(core::ptr::null());
     }
     true
 }

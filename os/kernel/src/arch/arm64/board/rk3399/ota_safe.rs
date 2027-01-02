@@ -1,21 +1,26 @@
-//! Single-owner polled responder. A retransmitted last upload chunk repeats the verdict.
-//! The final verdict is enqueued before DMA, timers or other cores are stopped.
+//! Single-owner responder: it polls the card while there is work and sleeps on its interrupt
+//! while there is none. A retransmitted last upload chunk repeats the verdict.
+//! The final verdict is enqueued before DMA, timers or other cores are stopped. A verdict that
+//! cannot be sent, a stalled store and a stalled worker all still let an authenticated reboot out.
 use super::update::*;
-use super::{gmac_safe::Gmac, jit_image_load, kexec, pstore_console, rk3399_boot::PhysMmio, timer};
+use super::{gmac_safe::{self, Gmac, RxPoll, StallClock}, jit_image_load, kexec, pstore_console, rk3399_boot::PhysMmio, timer};
 use alloc::vec::Vec;
 use makepad_os_core::{
     abi::NET_SAFE_UDP_PORT,
-    arm64::{authorize_ota_header, BootNetwork, KEXEC_MAX_BYTES},
+    arm64::{authorize_ota_header, format_snapshot, BootNetwork, KEXEC_MAX_BYTES},
     dtb::DtbMemRegion,
     net_proto::{self as net, ChunkAssembler, ChunkHeader, ChunkStep, Endpoint, Packet, CHUNK_HDR_LEN, CHUNK_MAX_DATA, ETH_MAX_FRAME},
     ota::{self, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_FLAG_DRY_RUN, OTA_HEADER_LEN},
-    ota_patch::{Answer, PatchDesk, Received, ANSWER_MAX_LEN},
+    ota_patch::{served, Answer, PatchDesk, Received, ANSWER_MAX_LEN},
     pool_wire::Cancel,
-    store::OVERLAY_SOURCE_PREFIXES,
+    store::{KV_FLAG_TOMBSTONE, OVERLAY_SOURCE_PREFIXES},
+    lockdep::rank,
+    sync::RankedIrqSpinLock,
 };
+use super::Arm64;
 use makepad_os_rk3399_soc::tsadc_pwm_wdt::Watchdog;
 use makepad_os_rk3399_soc::{boot_control::{self, BootReason}, dwmmc::{DwMmc, ParmTable}, SocError, SocResult};
-use super::rk3399_boot::{chirp, store_is_persistent, store_stage2_src, try_with_sd_boot_control, with_sd_boot_control_kicking, Stage2Policy};
+use super::rk3399_boot::{chirp, store_is_persistent, store_stage2_src, try_with_sd_boot_control, with_sd_boot_control_kicking, Stage2Policy, STORE_RETRY_US};
 
 fn with_installed_stage1<T>(f: impl FnOnce(&mut DwMmc<PhysMmio>, &ParmTable) -> SocResult<T>) -> SocResult<T> {
     // Refuse a stock card before flushing. Check again under the lock held for the mutation.
@@ -30,6 +35,27 @@ fn with_installed_stage1<T>(f: impl FnOnce(&mut DwMmc<PhysMmio>, &ParmTable) -> 
     })
 }
 
+/// The most frames moved each way before servicing the diagnostic UI and watchdog.
+const BRIDGE_BURST: usize = 32;
+/// At 100 Mbit/s the 64 RX descriptors hold 430 µs of minimum-sized
+/// frames including preamble and gap. Leave half for wake and dispatch.
+const RX_RECHECK_NS: i64 = 200_000;
+/// The longest sleep with the card's interrupt to end it: the watchdog's period is 25 s, and a
+/// trial kernel asked for through the PAL waits 30 s to be taken.
+const IDLE_NS: u64 = 1_000_000_000;
+/// How often a boot that is not confirmed yet is looked at for its first good frame.
+const HEALTH_LOOK_NS: u64 = 250_000_000;
+/// The same for the answer to a source patch, which the image leaves without a word.
+const ANSWER_LOOK_NS: u64 = 5_000_000;
+/// A transfer without progress for this long is given up.
+const TRANSFER_STALL_NS: u64 = 3_000_000_000;
+
+enum LinkPoll<'a> {
+    Maintenance(Endpoint, &'a [u8]),
+    Progress,
+    Idle,
+}
+
 struct Link {
     nic: Gmac,
     me: Endpoint,
@@ -38,6 +64,8 @@ struct Link {
     heard_peer: bool,
     tx: [u8; ETH_MAX_FRAME],
     tx_len: Option<usize>,
+    /// Frames `poll` still takes before it serves the bridge's sends and the diagnostic UI again.
+    rx_burst: usize,
     reply: [u8; ETH_MAX_FRAME],
     rx_overruns: u64,
 }
@@ -54,36 +82,85 @@ impl Link {
         kprintln!("[net] polling {}.{}.{}.{}:{}", me.ip[0], me.ip[1], me.ip[2], me.ip[3], me.port);
         Self {
             nic, me, ident: 0, epoch: epoch as u32, heard_peer: false,
-            tx: [0; ETH_MAX_FRAME], tx_len: None, reply: [0; ETH_MAX_FRAME], rx_overruns: 0,
+            tx: [0; ETH_MAX_FRAME], tx_len: None, rx_burst: 0, reply: [0; ETH_MAX_FRAME], rx_overruns: 0,
         }
     }
 
     /// Keep the raw bridge and the diagnostic UI moving between maintenance
     /// packets, including while the pool decoder pulls its next bytes.
-    fn poll<'a>(&mut self, rx: &'a mut [u8; ETH_MAX_FRAME]) -> Option<(Endpoint, &'a [u8])> {
-        if self.tx_len.is_none() { self.tx_len = raw_net::pop_raw_tx(&mut self.tx); }
-        if self.tx_len.is_some_and(|n| self.nic.tx_frame(&self.tx[..n])) { self.tx_len = None; }
-        super::dho900_hw::poll();
-        super::dho900_display::tick_frame();
-        let n = self.nic.poll_rx(rx)?;
-        if let Ok(packet) = net::parse_frame(&rx[..n]) {
+    fn poll<'a>(&mut self, rx: &'a mut [u8; ETH_MAX_FRAME]) -> LinkPoll<'a> {
+        // A partial pass resumes after a maintenance datagram. Always
+        // revisit TX before declaring the bridge idle.
+        let mut progress = self.rx_burst != 0;
+        if self.rx_burst == 0 {
+            progress = self.drain_bridge_tx();
+            super::dho900_display::tick_frame();
+            self.rx_burst = BRIDGE_BURST;
+        }
+        while self.rx_burst != 0 {
+            self.rx_burst -= 1;
+            match self.nic.poll_rx(rx) {
+                RxPoll::Empty => self.rx_burst = 0,
+                RxPoll::Discarded => progress = true,
+                RxPoll::Frame(n) if self.route_frame(&rx[..n]) => return match net::parse_frame(&rx[..n]) {
+                    Ok(Packet::Udp { src, payload, .. }) => LinkPoll::Maintenance(src, payload),
+                    _ => LinkPoll::Progress,
+                },
+                RxPoll::Frame(_) => progress = true,
+            }
+        }
+        if progress { LinkPoll::Progress } else { LinkPoll::Idle }
+    }
+
+    /// Sleeps until the card or the image has a frame, another thread wants the responder
+    /// (`raw_net::wake_service`), or `until`.
+    fn wait_idle(&mut self, until: u64) {
+        let line = &gmac_safe::LINE;
+        if !line.can_park() { return raw_net::wait_service(RX_RECHECK_NS); }
+        let blocked = self.tx_len.is_some();
+        let (fired, start) = (line.fired(), timer::monotonic_ns());
+        let mut wait = until.saturating_sub(start).min(IDLE_NS).min(self.nic.next_look_ns()).min(line.idle_ns());
+        if super::dho900_display::draws_frames() { wait = wait.min(super::dho900_display::FRAME_NS); }
+        if wait == 0 || !self.nic.arm_irq(blocked) { return; }
+        raw_net::wait_service(wait as i64);
+        let timed_out = timer::monotonic_ns().saturating_sub(start) >= wait;
+        // Without a link nothing is armed, and nothing is missed.
+        line.waited(fired, timed_out, self.nic.has_work(blocked));
+    }
+
+    /// Hands the card the frames the image queued, as many as it has room for.
+    fn drain_bridge_tx(&mut self) -> bool {
+        let mut queued = false;
+        for _ in 0..BRIDGE_BURST {
+            if self.tx_len.is_none() { self.tx_len = raw_net::pop_raw_tx(&mut self.tx); }
+            let Some(n) = self.tx_len else { break };
+            // A full ring keeps the frame here for the next pass.
+            if !self.nic.tx_queue(&self.tx[..n]) { break; }
+            self.tx_len = None;
+            queued = true;
+        }
+        if queued { self.nic.tx_kick(); }
+        queued
+    }
+
+    /// Return true for a maintenance datagram. Answer or forward other frames here.
+    fn route_frame(&mut self, frame: &[u8]) -> bool {
+        if let Some(packet) = net::parse_maintenance_frame(frame) {
             if let Some(len) = net::auto_reply(&self.me, &packet, self.ident, &mut self.reply) {
                 self.heard_peer = true;
                 self.nic.tx_frame(&self.reply[..len]);
-                return None;
+                return false;
             }
-            if let Packet::Udp { src, dst, payload } = packet {
-                if dst == self.me {
-                    self.heard_peer = true;
-                    return Some((src, payload));
-                }
+            if matches!(packet, Packet::Udp { dst, .. } if dst == self.me) {
+                self.heard_peer = true;
+                return true;
             }
         }
-        if !raw_net::push_raw_rx(&rx[..n]) {
+        if !raw_net::push_raw_rx(frame) {
             self.rx_overruns = self.rx_overruns.saturating_add(1);
             if self.rx_overruns.is_power_of_two() { kprintln!("[net] raw RX overruns {}", self.rx_overruns); }
         }
-        None
+        false
     }
 
     fn exec_image(&mut self, plan: kexec::Prepared<'_>) -> ! {
@@ -147,7 +224,7 @@ impl ota::pool::Port for PoolPort<'_> {
     }
 
     fn protect(&mut self) -> Result<(), makepad_os_core::jit_cache_pack::ArchiveError> {
-        let selector = makepad_os_core::jit_manifest::POOL_SELECTOR_KEY.as_bytes();
+        let selector = makepad_os_core::jit_cache_pack::RELEASE_SELECTOR_KEY.as_bytes();
         super::boot_store::pool_holds().lock().protect(selector).map(|_| ()).map_err(|e| {
             if e == -SU_ENOMEM { HalError::OutOfMemory.into() } else { HalError::AlreadyMapped.into() }
         })
@@ -160,12 +237,21 @@ impl ota::pool::Port for PoolPort<'_> {
     fn recv(&mut self, out: &mut [u8; ota::pool::MAX_PACKET]) -> Option<usize> {
         let mut rx = [0; ETH_MAX_FRAME];
         loop {
-            if import_interrupted() || timer::monotonic_ns().saturating_sub(self.last_progress) >= 3_000_000_000 {
+            let give_up = self.last_progress.saturating_add(TRANSFER_STALL_NS);
+            if import_interrupted() || timer::monotonic_ns() >= give_up {
                 return None;
             }
             self.wdt.kick();
             sched_arm64::yield_if_requested();
-            let Some((src, payload)) = self.link.poll(&mut rx) else { continue };
+            let (src, payload) = match self.link.poll(&mut rx) {
+                LinkPoll::Maintenance(src, payload) => (src, payload),
+                LinkPoll::Progress => continue,
+                LinkPoll::Idle => {
+                    // Without the card's interrupt an upload is worth a core.
+                    if gmac_safe::LINE.can_park() { self.link.wait_idle(give_up); }
+                    continue;
+                }
+            };
             // A separate reset-pool invocation has its own UDP port.
             if src != self.peer && ota::pool::decode(self.key, payload).is_some_and(|p| {
                 p.op == ota::pool::Op::Reset && p.token == self.token && p.value == 0 && p.body.is_empty()
@@ -206,19 +292,26 @@ struct Board<'a> {
     slots: &'a [DtbMemRegion],
     wdt: &'a Watchdog<PhysMmio>,
     dtb: DtbMemRegion,
+    /// Authenticates network requests: the store's key, else the boot arguments'.
     ota_key: Option<[u8; 32]>,
+    /// Seals the journal and the kexec tickets: the boot arguments' key if they hold one, since
+    /// a kernel started before the store is up knows no other.
+    seal_key: Option<[u8; 32]>,
+    /// The boot arguments hold a key: a new network key leaves `seal_key` alone.
+    sealed_by_bootargs: bool,
     booted: Option<UpdateHandoff>,
     epoch: u64,
     pending: Option<Pending>,
+    work_stall: StallClock,
     // The single responder owns this buffer across the snapshot and all its TX chunks.
     snapshot: Vec<u8>,
-    // A verified selector write survives a failed TX enqueue. Reuse its counter on a retry.
-    stock_receipt: Option<(Endpoint, u32, u32)>,
     // A delayed retry of a clear must not delete any subsequent StorePut.
     cache_receipt: Option<(Endpoint, u32, u32)>,
     overlay_receipt: Option<(Endpoint, u32, u32)>,
     /// The last source patch queued for the image's patch service, and its answer.
     patches: PatchDesk,
+    /// The image has a patch it did not answer yet.
+    awaits_answer: bool,
     /// Room for one answer record, taken at the first answer.
     answer: Vec<u8>,
     stability_committed: bool,
@@ -231,11 +324,76 @@ struct Verdict {
     detail: u32,
 }
 
-enum Reset { Factory, Stock, OutOfMemory }
+/// `NoStore`: the store is stalled or failing, so it is neither read nor flushed. The next boot
+/// reads the journal again.
+enum Reset { Factory, Stock, OutOfMemory, NoStore }
+
+/// The boot-time loader and an OTA job both finish well within this. Cutting off a slower one
+/// loses that job only: the store commits whole transactions.
+const WORK_STALL_NS: u64 = 30_000_000_000;
+
+/// The one background store job at a time, as a command that wants the machine finds it.
+#[derive(Clone, Copy)]
+enum WorkState { Idle, Running, Stalled }
+
+#[derive(Clone, Copy)]
+enum Admission { Run, Refuse, ResetWithoutStore }
+
+/// `store_free`: STORE's holder let go within the store lock's deadline.
+const fn admit(kind: PushKind, work: WorkState, store_free: bool) -> Admission {
+    match (kind, work) {
+        (PushKind::CommitSlot | PushKind::CacheClear | PushKind::ClearOverlaySrc, WorkState::Idle) => Admission::Run,
+        (PushKind::CommitSlot | PushKind::CacheClear | PushKind::ClearOverlaySrc, _) => Admission::Refuse,
+        (PushKind::Reboot | PushKind::RebootStock | PushKind::KernelKexec, WorkState::Running) => Admission::Refuse,
+        (PushKind::Reboot, WorkState::Stalled) => Admission::ResetWithoutStore,
+        (PushKind::Reboot, WorkState::Idle) if !store_free => Admission::ResetWithoutStore,
+        // The first two write to the card, and a kexec must find its DMA at rest. A read is not
+        // worth the fatal error of the store lock's deadline.
+        (PushKind::RebootStock | PushKind::KernelKexec | PushKind::StoreRead, _) if !store_free => Admission::Refuse,
+        _ => Admission::Run,
+    }
+}
+
+// Checked whenever a kernel for the board is compiled, like the boot health policy below.
+const _: () = {
+    use PushKind::*;
+    assert!(matches!(admit(Reboot, WorkState::Idle, true), Admission::Run));
+    assert!(matches!(admit(Reboot, WorkState::Running, true), Admission::Refuse));
+    assert!(matches!(admit(Reboot, WorkState::Stalled, true), Admission::ResetWithoutStore));
+    assert!(matches!(admit(Reboot, WorkState::Stalled, false), Admission::ResetWithoutStore));
+    assert!(matches!(admit(Reboot, WorkState::Idle, false), Admission::ResetWithoutStore));
+    assert!(matches!(admit(KernelKexec, WorkState::Running, true), Admission::Refuse));
+    assert!(matches!(admit(KernelKexec, WorkState::Stalled, true), Admission::Run));
+    assert!(matches!(admit(KernelKexec, WorkState::Stalled, false), Admission::Refuse));
+    assert!(matches!(admit(RebootStock, WorkState::Idle, false), Admission::Refuse));
+    assert!(matches!(admit(CommitSlot, WorkState::Stalled, true), Admission::Refuse));
+    assert!(matches!(admit(Ping, WorkState::Stalled, false), Admission::Run));
+    assert!(matches!(admit(StoreRead, WorkState::Running, true), Admission::Run));
+    assert!(matches!(admit(StoreRead, WorkState::Running, false), Admission::Refuse));
+};
+
+/// Waits out a STORE holder up to the store lock's own deadline. Unlike taking the lock to use
+/// it, a holder that never lets go is an answer here, not a fatal error.
+fn store_free(wdt: &Watchdog<PhysMmio>) -> bool {
+    wdt.wait_for_store(|| super::boot_store::STORE.try_lock(), pstore_console::faulted, || super::dho900_hw::sleep_us(STORE_RETRY_US)).is_ok()
+}
 
 impl Board<'_> {
+    fn work(&mut self) -> WorkState {
+        let idle = !AUTO_LOADING.load(Ordering::Acquire) && (self.pending.is_none() || work_result().is_some());
+        let stalled = self.work_stall.observe(timer::monotonic_ns(), idle) >= WORK_STALL_NS;
+        if idle { WorkState::Idle } else if stalled { WorkState::Stalled } else { WorkState::Running }
+    }
+
+    fn admit(&mut self, kind: PushKind) -> Admission {
+        let work = self.work();
+        let wants_store = matches!(kind, PushKind::StoreRead)
+            || matches!(kind, PushKind::Reboot | PushKind::RebootStock | PushKind::KernelKexec) && !matches!(work, WorkState::Running);
+        admit(kind, work, !wants_store || store_free(self.wdt))
+    }
+
     fn pool_packet(&mut self, link: &mut Link, peer: Endpoint, bytes: &[u8]) {
-        use makepad_os_core::{jit_manifest::POOL_SELECTOR_KEY, ota::pool::{decode, Op}};
+        use makepad_os_core::{jit_cache_pack::RELEASE_SELECTOR_KEY, ota::pool::{decode, Op}};
         let Some(key) = self.ota_key else { return };
         let Some(packet) = decode(&key, bytes) else { return };
         let ready = !AUTO_LOADING.load(Ordering::Acquire) && TRIAL_DEADLINE_NS.load(Ordering::Acquire) == 0
@@ -248,7 +406,7 @@ impl Board<'_> {
         }
         let mut port = PoolPort { link, peer, wdt: self.wdt, key: &key, token: packet.token, last_progress: timer::monotonic_ns() };
         let result = with_store_kicking(|store| {
-            let selector = POOL_SELECTOR_KEY.as_bytes();
+            let selector = RELEASE_SELECTOR_KEY.as_bytes();
             let admission = if !ready || !store.device().is_ota_writable() {
                 Err(OtaStatus::UnsupportedKind)
             } else if !super::boot_store::pool_holds().lock().ota_pool_idle(selector) {
@@ -276,11 +434,8 @@ impl Board<'_> {
         let mut reset = None;
         let result = ota::verify_frame(frame).and_then(|(header, payload)| {
             authorize_ota_header(self.ota_key.as_ref(), &header)?;
-            if (AUTO_LOADING.load(Ordering::Acquire) || (self.pending.is_some() && work_result().is_none()))
-                && matches!(header.push_kind(), Some(PushKind::CommitSlot | PushKind::Reboot | PushKind::RebootStock | PushKind::KernelKexec | PushKind::CacheClear | PushKind::ClearOverlaySrc))
-            {
-                return Err(OtaStatus::InternalError);
-            }
+            let admission = header.push_kind().map_or(Admission::Run, |kind| self.admit(kind));
+            if matches!(admission, Admission::Refuse) { return Err(OtaStatus::InternalError); }
             match header.push_kind() {
                 Some(PushKind::Ping) if payload.is_empty() => verdict.detail = link.epoch,
                 Some(PushKind::KernelKexec) => {
@@ -296,6 +451,7 @@ impl Board<'_> {
                             super::uart8250::try_drain(0);
                             pstore_console::console_read_snapshot(&mut self.snapshot)
                         }
+                        b"sched" => sched_arm64::activity_snapshot(&mut self.snapshot),
                         b"threads" => {
                             _preemption = Some(sched_arm64::defer_preemption());
                             sched_arm64::dump_threads_to(&mut self.snapshot)
@@ -303,6 +459,19 @@ impl Board<'_> {
                         b"" => pstore_console::crash_read_snapshot(&mut self.snapshot),
                         _ => return Err(OtaStatus::BadPayload),
                     };
+                    verdict.detail = snapshot_len as u32;
+                }
+                Some(PushKind::StoreRead) => {
+                    let (key, offset, max_len) = ota::split_store_read(payload)
+                        .filter(|(key, ..)| ota::is_allowed_store_read_key(key)).ok_or(OtaStatus::BadPayload)?;
+                    if self.snapshot.is_empty() { return Err(OtaStatus::OutOfMemory); }
+                    let out = &mut self.snapshot[..];
+                    snapshot_len = with_store_kicking(|store| {
+                        if key == ota::STARTUP_COHORT_DIR { return list_startup_cohorts(store, out); }
+                        let snap = store.snapshot_kv(key.as_bytes())?;
+                        let n = (max_len as usize).min(ota::STORE_READ_MAX_BYTES).min(out.len());
+                        store.read_snapshot(&snap, u64::from(offset), &mut out[..n])
+                    }).map_err(storage_error)?;
                     verdict.detail = snapshot_len as u32;
                 }
                 Some(PushKind::CommitSlot) if payload.is_empty() && header.flags & OTA_FLAG_DRY_RUN == 0 => {
@@ -355,34 +524,40 @@ impl Board<'_> {
                     };
                 }
                 Some(PushKind::RebootStock) if payload == ota::REBOOT_STOCK_PAYLOAD && header.flags & OTA_FLAG_DRY_RUN == 0 => {
-                    verdict.detail = match self.stock_receipt {
-                        Some((from, seq, total)) if from == peer && seq == header.seq => total,
-                        _ => {
-                            let report = with_installed_stage1(|mmc, table| boot_control::revert_to_stock_android(
-                                mmc, table, BootReason::OtaRequestedRevert, pal_arm64::wall_clock_secs_kernel(),
-                            )).map_err(|e| match e {
-                                SocError::NoDevice => OtaStatus::UnsupportedKind,
-                                _ => OtaStatus::InternalError,
-                            })?;
-                            self.stock_receipt = Some((peer, header.seq, report.reverts_total));
-                            report.reverts_total
-                        }
-                    };
+                    let report = with_installed_stage1(|mmc, table| boot_control::revert_to_stock_android(
+                        mmc, table, BootReason::OtaRequestedRevert, pal_arm64::wall_clock_secs_kernel(),
+                    )).map_err(|e| match e {
+                        SocError::NoDevice => OtaStatus::UnsupportedKind,
+                        _ => OtaStatus::InternalError,
+                    })?;
+                    verdict.detail = report.reverts_total;
                     reset = Some(Reset::Stock);
                 }
                 Some(PushKind::Reboot) if payload.is_empty() && header.flags & OTA_FLAG_DRY_RUN == 0 => {
-                    let key = self.ota_key.as_ref().ok_or(OtaStatus::BadSignature)?;
-                    let pending_receipt = |s: &mut Store<'_, StoreDev>| {
-                        self.slots.iter().find_map(|slot| boot_ticket(s, self.epoch.wrapping_add(1), slot.base, Some(key)))
-                    };
-                    match PushKind::Reboot.kexec_or_reset(select_boot(key, pending_receipt))? {
-                        Some(BootTarget::Factory(r)) => {
-                            if let Some(r) = r { persist(UpdateCaller::Responder, &r, key)?; }
+                    let key = self.seal_key.as_ref().ok_or(OtaStatus::BadSignature)?;
+                    if matches!(admission, Admission::ResetWithoutStore) {
+                        kprintln!("[ota] store stalled: resetting without a flush");
+                        reset = Some(Reset::NoStore);
+                        return Ok(());
+                    }
+                    if !kexec::gpu_can_quiesce() {
+                        // A handoff would end in a reset with a trial's attempt spent. Reset now:
+                        // the next boot selects.
+                        let _ = with_store_kicking(|s| s.flush());
+                        reset = Some(Reset::Factory);
+                        return Ok(());
+                    }
+                    let target = select_boot(key).and_then(|target| {
+                        if let BootTarget::Factory(Some(r)) = &target { persist(UpdateCaller::Responder, r, key)?; }
+                        Ok(target)
+                    });
+                    match target {
+                        Ok(BootTarget::Factory(_)) => {
                             let _ = with_store_kicking(|s| s.flush());
                             reset = Some(Reset::Factory);
                         }
-                        Some(BootTarget::Image(n)) => next = Some((PushKind::Reboot, n)),
-                        None => reset = Some(Reset::OutOfMemory),
+                        Ok(BootTarget::Image(n)) => next = Some((PushKind::Reboot, n)),
+                        Err(e) => reset = Some(reset_after(e)),
                     }
                 }
                 Some(PushKind::Ping | PushKind::Reboot | PushKind::RebootStock | PushKind::CommitSlot) => return Err(OtaStatus::BadPayload),
@@ -393,8 +568,11 @@ impl Board<'_> {
         let mut handoff = None;
         let result = result.and_then(|()| {
             if let Some((kind, image)) = &next {
-                handoff = kind.kexec_or_reset(self.prepare_handoff(image))?;
-                if handoff.is_none() { reset = Some(Reset::OutOfMemory); }
+                match (kind, self.prepare_handoff(image)) {
+                    (_, Ok(plan)) => handoff = Some(plan),
+                    (PushKind::Reboot, Err(e)) => reset = Some(reset_after(e)),
+                    (_, Err(e)) => return Err(e),
+                }
             }
             if let Some(Reset::OutOfMemory) = reset {
                 // USB flush allocates a registry job. RAM and SD can flush without heap.
@@ -409,8 +587,11 @@ impl Board<'_> {
             verdict.status = status;
         }
         if !link.ack(peer, verdict.status, seq, verdict.detail) {
-            // The journal and receipt retain any prepared trial for a retry.
-            return (seq, Verdict { status: OtaStatus::InternalError, detail: 0 });
+            if handoff.is_none() && reset.is_none() {
+                return (seq, Verdict { status: OtaStatus::InternalError, detail: 0 });
+            }
+            // The command is authenticated and prepared, and leaving is what frees a wedged card.
+            kprintln!("[ota] verdict not sent: leaving without it");
         }
         if result.is_ok() {
             if let Some(plan) = handoff {
@@ -427,6 +608,28 @@ impl Board<'_> {
     }
 }
 
+/// Lists the cohorts a `StoreRead` may name into `out`, a `<name> <byte length>` line each.
+fn list_startup_cohorts<D: BlockDevice>(store: &mut Store<'_, D>, out: &mut [u8]) -> Result<usize, HalError> {
+    let mut listed = Ok(());
+    let len = format_snapshot(out, |w| {
+        let mut full = Ok(());
+        listed = store.for_each_kv(ota::STARTUP_COHORT_DIR.as_bytes(), |rec| {
+            let Ok(key) = core::str::from_utf8(rec.key()) else { return };
+            let name = &key[ota::STARTUP_COHORT_DIR.len()..];
+            if name.is_empty() || rec.flags & KV_FLAG_TOMBSTONE != 0 || !ota::is_allowed_store_read_key(key) { return; }
+            full = full.and_then(|()| writeln!(w, "{name} {}", rec.byte_len));
+        });
+        full
+    });
+    listed.map(|()| len)
+}
+
+/// How an authenticated reboot leaves when it cannot select or prepare its slot image.
+fn reset_after(e: OtaStatus) -> Reset {
+    kprintln!("[ota] no image to jump to ({e:?}): resetting");
+    if e == OtaStatus::OutOfMemory { Reset::OutOfMemory } else { Reset::NoStore }
+}
+
 #[derive(Default)]
 struct Upload {
     peer: Option<Endpoint>,
@@ -438,6 +641,10 @@ struct Upload {
 }
 
 impl Upload {
+    fn active(&self, now: u64) -> bool {
+        self.peer.is_some() && self.completed.is_none() && now.saturating_sub(self.last_progress) < TRANSFER_STALL_NS
+    }
+
     fn accept(&mut self, board: &mut Board, link: &mut Link, peer: Endpoint, h: ChunkHeader, data: &[u8]) {
         if h.offset == 0 && h.seq == 0 {
             let Some(head) = data.first_chunk::<OTA_HEADER_LEN>().map(OtaHeader::from_bytes) else { return };
@@ -446,14 +653,14 @@ impl Upload {
                 || head.version != ota::OTA_VERSION
                 || head.header_crc32 != head.compute_crc32()
                 || head.payload_len as usize + OTA_HEADER_LEN != total
-                || !matches!(head.push_kind(), Some(PushKind::KernelKexec | PushKind::StorePut | PushKind::KernelSlotStage | PushKind::JitSourcePatch))
+                || !matches!(head.push_kind(), Some(PushKind::KernelKexec | PushKind::StorePut | PushKind::KernelSlotStage | PushKind::JitSourcePatch | PushKind::AppControl))
             {
                 link.ack(peer, OtaStatus::BadPayload, head.seq, 0);
                 return;
             }
             let max_payload = match head.push_kind() {
                 Some(PushKind::StorePut) => ota::STORE_PUT_MAX_BYTES,
-                Some(PushKind::JitSourcePatch) => ota_patch::MAX_PATCH,
+                Some(PushKind::JitSourcePatch | PushKind::AppControl) => ota_patch::MAX_PATCH,
                 _ => KEXEC_MAX_BYTES,
             };
             if total > max_payload + OTA_HEADER_LEN {
@@ -466,10 +673,7 @@ impl Upload {
             }
             // One active transfer owns the staging buffer. Permit takeover after the
             // host's stop-and-wait deadline or immediately after a verdict.
-            if self.peer.is_some_and(|p| p != peer)
-                && self.completed.is_none()
-                && timer::monotonic_ns().saturating_sub(self.last_progress) < 3_000_000_000
-            {
+            if self.peer != Some(peer) && self.active(timer::monotonic_ns()) {
                 return;
             }
             if self.peer != Some(peer) || self.first != Some(head) {
@@ -488,7 +692,7 @@ impl Upload {
         }
         if let Some((last, seq, receipt)) = &self.completed {
             if h == *last {
-                match self.first.filter(|first| first.push_kind() == Some(PushKind::JitSourcePatch)) {
+                match self.first.filter(|first| served(first.push_kind())) {
                     // The patch service answers a patch: its answer again, text and all.
                     Some(first) => board.repeat_patch(link, peer, &first),
                     None => if let Some(v) = receipt { link.ack(peer, v.status, *seq, v.detail); },
@@ -605,11 +809,11 @@ fn patch_dtb_frames(
 }
 
 fn chain_store_kernel(board: &Board<'_>, network: &BootNetwork) -> Result<(), &'static str> {
-    use makepad_os_core::arm64::parse_ota_key;
-    let img = with_store_kicking(|s| pal_arm64::read_store_value(s, b"/boot/kernel.Image")).map_err(|_| "kernel image unavailable")?;
-    let digest = with_store_kicking(|s| pal_arm64::read_store_value(s, b"/boot/kernel.sha256")).map_err(|_| "kernel digest unavailable")?;
-    let expected = core::str::from_utf8(&digest).ok().and_then(|s| parse_ota_key(s.trim_ascii())).ok_or("invalid kernel digest")?;
-    if Sha256::digest(&img) != expected || kexec_image_size(&img).is_none() { return Err("invalid store kernel"); }
+    let img = factory_image(UpdateCaller::Responder).map_err(|e| match e {
+        HalError::NotFound => "no store kernel",
+        _ => "invalid store kernel",
+    })?;
+    if kexec_image_size(&img).is_none() { return Err("invalid store kernel"); }
     let trampoline = board.trampoline.as_ref().ok_or("no kexec trampoline")?;
     let drop: &[&str] = if board.stability_committed {
         &["mkp_chained=", "mkp_strikes=", "mkp_safe="]
@@ -629,13 +833,18 @@ fn chain_store_kernel(board: &Board<'_>, network: &BootNetwork) -> Result<(), &'
 }
 
 pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[DtbMemRegion], dtb: DtbMemRegion, wdt: Watchdog<PhysMmio>, boot_ms: u64, cpu_mc: Option<i32>) -> ! {
+    if policy.safe_mode { super::dho900_hw::poll_all_devices(); }
+    let stored_key = stored_ota_key(UpdateCaller::Responder, network.ota_key.is_none());
+    let ota_key = stored_key.or(network.ota_key).map(|text| derived_ota_key(&text));
+    let seal_key = network.ota_key.map(|text| derived_ota_key(&text)).or(ota_key);
+    wdt.kick();
     let booted = with_store_kicking(|s| {
-        let t = boot_ticket(s, epoch, mmu::kernel_pa(), network.ota_key.as_ref());
+        let t = boot_ticket(s, epoch, mmu::kernel_pa(), seal_key.as_ref());
         if let Some(proof) = t {
             use makepad_os_core::abi::{BOOT_FLAG_AB_CONFIG, BOOT_FLAG_KEXEC, BOOT_FLAG_ROLLED_BACK, BOOT_FLAG_TRIAL_BOOT};
             let mut flags = BOOT_FLAG_KEXEC;
             if policy.safe_mode { flags |= makepad_os_core::abi::BOOT_FLAG_SAFE_MODE; }
-            if let Some(key) = network.ota_key.as_ref().filter(|_| proof.slot < 2) {
+            if let Some(key) = seal_key.as_ref().filter(|_| proof.slot < 2) {
                 let r = SelfUpdateRecord::read_authenticated(s, key)?;
                 if proof.generation != r.generation() { return Err(HalError::Corrupt); }
                 flags |= BOOT_FLAG_AB_CONFIG;
@@ -650,9 +859,9 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
         }
         Ok(t)
     }).ok().flatten();
-    *SELF_UPDATE_KEY_MATERIAL.lock() = network.ota_key;
+    *SELF_UPDATE_KEY_MATERIAL.lock() = seal_key;
     *BOOTED.lock() = booted;
-    if let Some(key) = network.ota_key.as_ref().filter(|_| policy.safe_mode) {
+    if let Some(key) = seal_key.as_ref().filter(|_| policy.safe_mode) {
         // Before the resident image's PAL table is built: it carries the flags.
         if with_store_kicking(|s| Ok(rollback_target(s, key).is_ok())).unwrap_or(false) {
             pal_arm64::or_boot_flags(makepad_os_core::abi::BOOT_FLAG_ROLLBACK_READY);
@@ -667,22 +876,25 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
         slots,
         wdt: &wdt,
         dtb,
-        ota_key: network.ota_key,
+        ota_key,
+        seal_key,
+        sealed_by_bootargs: network.ota_key.is_some(),
         booted,
         epoch,
         pending: None,
+        work_stall: StallClock::default(),
         snapshot,
-        stock_receipt: None,
         cache_receipt: None,
         overlay_receipt: None,
         patches: PatchDesk::default(),
+        awaits_answer: false,
         answer: Vec::new(),
         stability_committed: !policy.safe_mode && policy.strikes == 0 && !policy.strike_test,
         clean_dtb: None,
     };
     super::rk3399_boot::release_boot_aliases();
-    if let Some(key) = board.ota_key.filter(|_| !policy.safe_mode && board.booted.is_none()) {
-        match select_boot(&key, |_| None) {
+    if let Some(key) = board.seal_key.filter(|_| !policy.safe_mode && board.booted.is_none()) {
+        match select_boot(&key) {
             Ok(BootTarget::Image(n)) => match board.prepare_handoff(&n) {
                 Ok(plan) => Link::start(&network, epoch).exec_image(plan),
                 Err(e) => kprintln!("[ota] cannot boot journal image: {:?}", e),
@@ -698,13 +910,13 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
         if let Err(e) = chain_store_kernel(&board, &network) { kprintln!("[boot] continuing factory boot: {}", e); }
     }
     // Only a handoff needs a NIC above. Otherwise overlap PHY reset with the SD read.
-    let (launch_app, preload) = prepare_boot_app(policy);
+    let (resident, preload) = prepare_boot_app(policy);
     let mut link = Link::start(&network, epoch);
     let mut rx = [0; ETH_MAX_FRAME];
     let mut upload = Upload::default();
     let serve_start_ns = timer::monotonic_ns();
     raw_net::init_raw_bridge(network.mac);
-    let args = PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, launch_app, preload };
+    let args = PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, resident, preload };
     let launched = mm_heap::try_box(args).is_ok_and(|args| {
         let raw = Box::into_raw(args).cast::<u8>();
         if sched_arm64::spawn_kernel_thread(boot_peripherals_and_jit, raw, worker_core()).is_some() { return true; }
@@ -721,6 +933,15 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
     }
     let mut commit_retries = 0;
     let mut next_commit_ns = boot_control::STABILITY_COMMIT_NS;
+    // The emergency boot path may be on the initial stack without a
+    // schedulable thread or a working timer. Keep that path polled.
+    let can_park = sched_arm64::thread_current() != 0 && timer::ticks() != 0;
+    if can_park {
+        super::dho900_hw::attach_console_line();
+        let name = b"rk-net";
+        sched_arm64::thread_set_name(name.as_ptr(), name.len());
+        sched_arm64::thread_set_sched(makepad_os_core::abi::SCHED_CLASS_UI, makepad_os_core::abi::CORE_PREF_ANY);
+    }
     if policy.strike_test && policy.strikes == 0 {
         let outcome = with_sd_boot_control_kicking(false, |mmc, table| boot_control::begin_boot_attempt(
             mmc, table, pal_arm64::wall_clock_secs_kernel(),
@@ -738,8 +959,10 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
             continue;
         }
         board.poll_work(&mut link, &mut upload);
+        board.work();
         board.poll_patch_answers(&mut link);
         board.poll_self_update(&mut link);
+        board.poll_key_request();
         let deadline = TRIAL_DEADLINE_NS.load(Ordering::Acquire);
         if deadline != 0 && timer::monotonic_ns() > deadline {
             // The trial never committed: reset, and the next boot rolls it back.
@@ -778,7 +1001,22 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
                 let _ = writeln!(w, "[net-timeout] {dbg}");
             });
         }
-        let Some((src, payload)) = link.poll(&mut rx) else { continue };
+        let (src, payload) = match link.poll(&mut rx) {
+            LinkPoll::Maintenance(src, payload) => (src, payload),
+            LinkPoll::Progress => continue,
+            LinkPoll::Idle => {
+                // Without the card's interrupt an upload is worth a core.
+                if can_park && !import_interrupted() && (gmac_safe::LINE.can_park() || !upload.active(now)) {
+                    let mut until = u64::MAX;
+                    if deadline != 0 { until = until.min(deadline.saturating_add(1)); }
+                    if !board.stability_committed && commit_retries < 3 { until = until.min(next_commit_ns.max(now + HEALTH_LOOK_NS)); }
+                    if board.awaits_answer { until = until.min(now + ANSWER_LOOK_NS); }
+                    if network.net_timeout_ns != 0 && !link.heard_peer { until = until.min(serve_start_ns.saturating_add(network.net_timeout_ns)); }
+                    link.wait_idle(until);
+                }
+                continue;
+            }
+        };
         if payload.starts_with(&ota::OTA_POOL_MAGIC) {
             board.pool_packet(&mut link, src, payload);
         } else if let Some((h, data)) = net::parse_chunk(payload) {
@@ -787,7 +1025,7 @@ pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[Dt
             // Emergency commands borrow the RX frame: neither a frame copy nor
             // an asynchronous receipt can be allocated on an exhausted heap.
             let kind = payload.first_chunk().map(OtaHeader::from_bytes).and_then(|h| h.push_kind());
-            if matches!(kind, Some(PushKind::Ping | PushKind::ReadPstore | PushKind::Reboot | PushKind::CacheClear)) {
+            if matches!(kind, Some(PushKind::Ping | PushKind::ReadPstore | PushKind::StoreRead | PushKind::Reboot | PushKind::CacheClear)) {
                 board.dispatch(&mut link, src, payload);
             } else {
                 let mut frame = Vec::new();
@@ -811,7 +1049,8 @@ static NO_BOOT_ELF: AtomicBool = AtomicBool::new(false);
 static AUTO_LOADING: AtomicBool = AtomicBool::new(false);
 
 struct PeriphBoot {
-    launch_app: bool,
+    /// The resident to start, `None` for the kernel's own diagnostic screen.
+    resident: Option<BootResident>,
     preload: Option<jit_image_load::Preload>,
     policy: Stage2Policy,
     epoch: u64,
@@ -849,23 +1088,35 @@ fn show_safe_mode_notice(strikes: u8) {
     super::dho900_display::draw_safe_mode_notice(strikes);
 }
 
-fn prepare_boot_app(policy: Stage2Policy) -> (bool, Option<jit_image_load::Preload>) {
-    let boot_elf = with_store_kicking(|s| s.stat_kv(ota::DEFAULT_JIT_KEY.as_bytes()));
-    NO_BOOT_ELF.store(matches!(boot_elf, Ok(None)), Ordering::Release);
+/// What this boot starts, and its image on the way in. Safe mode takes the shared resident.
+fn prepare_boot_app(policy: Stage2Policy) -> (Option<BootResident>, Option<jit_image_load::Preload>) {
+    let picked = if policy.safe_mode {
+        with_store_kicking(shared_resident_key).map(|key| key.map(|key| BootResident { key, pair: None, trial: false }))
+            .map_err(ResidentReject::Store)
+    } else {
+        boot_resident(UpdateCaller::Responder).and_then(|r| match with_store_kicking(|s| s.stat_kv(r.key)) {
+            Ok(found) => Ok(found.map(|_| r)),
+            Err(e) => Err(ResidentReject::Store(e)),
+        })
+    };
+    if let Err(e) = &picked { kprintln!("[jit] this slot's resident is refused: {:?}", e); }
+    NO_BOOT_ELF.store(matches!(picked, Ok(None)), Ordering::Release);
     let cores = super::psci::online_count();
     if cores < 2 { kprintln!("[smp] only core 0 online: no app, OTA stays reachable"); }
-    let launch_app = boot_launches_app(policy.no_app, matches!(boot_elf, Ok(Some(_))), cores);
-    let preload = if launch_app {
+    let resident = picked.ok().flatten();
+    let resident = resident.filter(|_| boot_launches_app(policy.no_app, true, cores));
+    let preload = resident.and_then(|r| {
         sched_arm64::enable_big_cores_for_os(true);
         AUTO_LOADING.store(true, Ordering::Release);
-        jit_image_load::spawn_preload(ota::DEFAULT_JIT_KEY.as_bytes())
-    } else { None };
-    (launch_app, preload)
+        jit_image_load::spawn_preload(r.key)
+    });
+    (resident, preload)
 }
 
 extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
-    let PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, launch_app, preload } = *unsafe { Box::from_raw(arg.cast::<PeriphBoot>()) };
-    if launch_app {
+    // SAFETY: `arg` is the leaked `Box<PeriphBoot>` of the one spawn of this thread, which owns it.
+    let PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, resident, preload } = *unsafe { Box::from_raw(arg.cast::<PeriphBoot>()) };
+    if let Some(resident) = resident {
         super::dho900_display::release_to_userspace();
         super::dho900_hw::release_to_userspace();
         // Allocate and bind the boot splash framebuffer and power on Mali PD_GPU (<1 ms).
@@ -890,10 +1141,12 @@ extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
         start_usb_after_net(dtb);
         super::boot_prof::mark("usb_started");
         let splash = jit_image_load::Splash::Boot;
-        let launch = match preload {
-            Some(preload) => preload.finish().and_then(|elf| jit_image_load::start_jit_host(&elf, ota::DEFAULT_JIT_KEY, splash)),
-            None => pal_arm64::start_jit_host_from_store(ota::DEFAULT_JIT_KEY.as_bytes(), splash),
-        };
+        let name = ota::store_key(resident.key).unwrap_or("the store");
+        let loaded = preload.map(jit_image_load::Preload::finish);
+        let launch = jit_image_load::verify_resident(&resident).and_then(|()| match loaded {
+            Some(elf) => jit_image_load::start_jit_host(&elf?, name, splash),
+            None => pal_arm64::start_jit_host_from_store(resident.key, splash),
+        });
         match launch {
             Ok(_) | Err("JIT image absent") => {}
             Err(e) => {
@@ -963,7 +1216,7 @@ fn stage(header: &OtaHeader, payload: &[u8], epoch: u64, device_key: &[u8; 32]) 
         && record.tries_remaining() == header.pending_tries.clamp(1, 5) {
         return Ok(u32::from(slot));
     }
-    stage_verified(&mut record, slot, header.sha256, payload, epoch, device_key, &[])?;
+    stage_verified(&mut record, slot, header.sha256, payload, epoch, device_key)?;
     record.arm_trial(header.pending_tries).map_err(|_| OtaStatus::BadPayload)?;
     persist(UpdateCaller::Background, &record, device_key)?;
     Ok(u32::from(slot))
@@ -987,20 +1240,14 @@ fn slot_image(slot: u8, digest: [u8; 32]) -> Result<Vec<u8>, OtaStatus> {
     Ok(bytes)
 }
 
-fn select_boot(key: &[u8; 32], prepared: impl FnOnce(&mut Store<'_, StoreDev>) -> Option<UpdateHandoff>) -> Result<BootTarget, OtaStatus> {
-    let (mut r, prepared) = match with_store_kicking(|s| Ok((SelfUpdateRecord::read_authenticated(s, key)?, prepared(s)))) {
-        Ok(pair) => pair,
+fn select_boot(key: &[u8; 32]) -> Result<BootTarget, OtaStatus> {
+    let mut r = match with_store_kicking(|s| SelfUpdateRecord::read_authenticated(s, key)) {
+        Ok(r) => r,
         Err(HalError::NotFound) => return Ok(BootTarget::Factory(None)),
         Err(e) => return Err(storage_error(e)),
     };
     let previous = r.generation();
-    // If TX could not enqueue the preceding ACK, retry the same prepared trial.
-    // On entry to a new kernel the caller always passes None, consuming a fresh try.
-    let decision = if r.phase() == UpdatePhase::TrialBoot
-        && prepared == Some(UpdateHandoff { slot: r.pending_slot(), generation: r.generation() }) {
-        BootDecision::BootTrial(r.pending_slot())
-    } else { r.on_boot_start() };
-    if let BootDecision::BootTrial(slot) = decision {
+    if let BootDecision::BootTrial(slot) = r.on_boot_start() {
         match slot_image(slot, r.pending_sha256()) {
             Ok(bytes) => return Ok(BootTarget::Image(NextImage { image: Cow::Owned(bytes), slot, record: Some(r) })),
             Err(e @ (OtaStatus::BadPayload | OtaStatus::BadDigest)) => {
@@ -1027,7 +1274,7 @@ fn work_result() -> Option<Verdict> {
 }
 
 struct Work {
-    frame: Vec<u8>, key: [u8; 32], epoch: u64,
+    frame: Vec<u8>, key: [u8; 32], seal_key: [u8; 32], epoch: u64,
 }
 
 extern "C" fn do_work(arg: *mut u8) {
@@ -1037,13 +1284,19 @@ extern "C" fn do_work(arg: *mut u8) {
         if header.flags & OTA_FLAG_DRY_RUN != 0 { return Err(OtaStatus::BadPayload); }
         match header.push_kind() {
             Some(PushKind::StartJit) => {
-                let key = if payload.is_empty() { ota::DEFAULT_JIT_KEY } else { ota::store_key(payload).ok_or(OtaStatus::BadPayload)? };
-                pal_arm64::start_jit_host_from_store(key.as_bytes(), jit_image_load::Splash::Off).map(|tid| tid as u32).map_err(|_| OtaStatus::BadElf)
+                let key = if payload.is_empty() { ota::RESIDENT_WIRE_KEY } else { ota::store_key(payload).ok_or(OtaStatus::BadPayload)? };
+                let key = match SHARED_RESIDENT_KEYS.contains(&key.as_bytes()) {
+                    true => with_store(|s| installed_resident_key(s)).map_err(storage_error)?,
+                    false => key.as_bytes(),
+                };
+                pal_arm64::start_jit_host_from_store(key, jit_image_load::Splash::Off).map(|tid| tid as u32).map_err(|_| OtaStatus::BadElf)
             }
-            Some(PushKind::KernelSlotStage) => stage(&header, payload, work.epoch, &work.key),
+            Some(PushKind::KernelSlotStage) => stage(&header, payload, work.epoch, &work.seal_key),
             Some(PushKind::StorePut) => {
                 let (key, data) = ota::split_store_put(payload).ok_or(OtaStatus::BadPayload)?;
                 if reserved_key(key.as_bytes()) { return Err(OtaStatus::BadPayload); }
+                // The device's own key never changes over the network.
+                if OTA_KEY_PATHS.contains(&key.as_bytes()) { return Err(OtaStatus::Protected); }
                 if key == "/sys/std.bundle" {
                     use makepad_os_core::store::{Bundle, EXTENT_KIND_STD_BUNDLE, STORE_EXTENT_ID_STD_BUNDLE};
                     Bundle::parse(data).map_err(|_| OtaStatus::BadPayload)?;
@@ -1102,8 +1355,9 @@ extern "C" fn do_work(arg: *mut u8) {
                 }
                 with_store(|s| {
                     if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
-                    check_raw_put(key.as_bytes())?;
-                    s.put_kv(key.as_bytes(), data)?;
+                    let key = raw_put_key(s, key.as_bytes(), data)?;
+                    check_raw_put(key)?;
+                    s.put_kv(key, data)?;
                     if s.device().is_persistent() { s.flush()?; }
                     Ok(())
                 }).map_err(storage_error)?;
@@ -1117,6 +1371,7 @@ extern "C" fn do_work(arg: *mut u8) {
         Err(status) => Verdict { status, detail: 0 },
     };
     WORK_RESULT.store((1 << 63) | (u64::from(v.status as u16) << 32) | u64::from(v.detail), Ordering::Release);
+    raw_net::wake_service();
 }
 
 fn worker_core() -> Option<usize> {
@@ -1139,7 +1394,10 @@ impl Board<'_> {
             Err(status) => Err(status),
         };
         match received {
-            Ok(Received::Queued | Received::Pending) => (seq, None),
+            Ok(Received::Queued | Received::Pending) => {
+                self.awaits_answer = true;
+                (seq, None)
+            }
             Ok(Received::Answered { status, detail, text }) => {
                 link.answer_patch(peer, seq, status, detail, text);
                 (seq, Some(Verdict { status, detail }))
@@ -1169,7 +1427,7 @@ impl Board<'_> {
             }
             let Some(n) = ota_patch::take_answer(&mut self.answer) else { return };
             let Some(answer) = Answer::decode(&self.answer[..n]) else { continue };
-            self.patches.answered(&answer);
+            if self.patches.answered(&answer) { self.awaits_answer = false; }
             link.answer_patch(answer.peer(), answer.meta.seq, answer.status, answer.detail, answer.text);
         }
     }
@@ -1185,7 +1443,7 @@ impl Board<'_> {
 
     fn receive(&mut self, link: &mut Link, peer: Endpoint, frame: Vec<u8>) -> (u32, Option<Verdict>) {
         let head = frame.first_chunk().map(OtaHeader::from_bytes);
-        if head.is_some_and(|h| h.push_kind() == Some(PushKind::JitSourcePatch)) {
+        if head.is_some_and(|h| served(h.push_kind())) {
             return self.receive_patch(link, peer, &frame);
         }
         if let Some(h) = head.filter(|h| matches!(h.push_kind(), Some(PushKind::StartJit | PushKind::StorePut | PushKind::KernelSlotStage))) {
@@ -1206,8 +1464,8 @@ impl Board<'_> {
                 }
             }
             if result.is_ok() {
-                result = self.ota_key.ok_or(OtaStatus::BadSignature).and_then(|key| {
-                    let work = mm_heap::try_box(Work { frame, key, epoch: self.epoch }).map_err(|_| OtaStatus::OutOfMemory)?;
+                result = self.ota_key.zip(self.seal_key).ok_or(OtaStatus::BadSignature).and_then(|(key, seal_key)| {
+                    let work = mm_heap::try_box(Work { frame, key, seal_key, epoch: self.epoch }).map_err(|_| OtaStatus::OutOfMemory)?;
                     let raw = Box::into_raw(work);
                     self.pending = None;
                     WORK_RESULT.store(0, Ordering::Release);
@@ -1267,7 +1525,7 @@ impl Board<'_> {
     fn prepare_handoff<'a>(&'a mut self, next: &'a NextImage<'_>) -> Result<kexec::Prepared<'a>, OtaStatus> {
         let dtb = self.handoff_dtb()?;
         let (plan, dest) = self.plan_with_dtb(&next.image, dtb)?;
-        let key = self.ota_key.as_ref().ok_or(OtaStatus::BadSignature)?;
+        let key = self.seal_key.as_ref().ok_or(OtaStatus::BadSignature)?;
         let generation = next.record.as_ref().map_or(0, SelfUpdateRecord::generation);
         let marker = UpdateHandoff { slot: next.slot, generation }.encode(key, self.epoch.wrapping_add(1), dest);
         let save_ticket = |s: &mut Store<'static, StoreDev>| {
@@ -1290,7 +1548,7 @@ impl Board<'_> {
     }
 
     fn commit(&self) -> Result<u32, OtaStatus> {
-        commit_booted(UpdateCaller::Responder, self.booted, self.ota_key.as_ref())
+        commit_booted(UpdateCaller::Responder, self.booted, self.seal_key.as_ref())
     }
 }
 
@@ -1303,7 +1561,8 @@ impl Board<'_> {
 // before its responder kicks it resets the board. A trial that runs but never commits resets at
 // its deadline. Either way the next boot finds the trial spent and keeps the committed slot.
 
-use makepad_os_core::self_update::{check_stage_image, roll_back_journal, rollback_target, KernelImageKind, RollbackRefusal, TRIAL_TIMEOUT_KEY};
+use makepad_os_core::ota_phrase::{OtaKeyText, OTA_KEY_FILE_MAX, OTA_KEY_PATHS};
+use makepad_os_core::self_update::{check_stage_image, roll_back_journal, rollback_target, installed_resident_key, raw_put_key, shared_resident_key, SHARED_RESIDENT_KEYS, KernelImageKind, ResidentReject, RollbackRefusal, TRIAL_TIMEOUT_KEY};
 
 static REBOOT_REQUEST: AtomicU32 = AtomicU32::new(0);
 static REBOOT_REPLY: AtomicU32 = AtomicU32::new(PENDING);
@@ -1315,7 +1574,31 @@ pub(super) fn pal_reboot_mode(mode: u32) -> i32 {
     REBOOT_REPLY.store(PENDING, Ordering::Release);
     // Zero is idle, including when the requested mode is REBOOT_NORMAL (zero).
     REBOOT_REQUEST.store(mode + 1, Ordering::Release);
+    raw_net::wake_service();
     wait_request(&REBOOT_REQUEST, &REBOOT_REPLY)
+}
+
+/// A key file for the responder, which owns the keys in force.
+struct NewKey { file: [u8; OTA_KEY_FILE_MAX], len: usize, key: [u8; 32] }
+
+static NEW_KEY: RankedIrqSpinLock<Option<NewKey>, Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(None);
+static NEW_KEY_IDENT: AtomicU64 = AtomicU64::new(0);
+static KEY_REQUEST: AtomicU32 = AtomicU32::new(0);
+static KEY_REPLY: AtomicU32 = AtomicU32::new(PENDING);
+
+/// Stores the device's new OTA key and answers to it from the next packet on.
+pub(super) fn put_ota_key(file: &[u8], text: &OtaKeyText) -> Result<u64, i32> {
+    let _busy = SelfUpdateBusy::take()?;
+    let mut new = NewKey { file: [0; OTA_KEY_FILE_MAX], len: file.len(), key: derived_ota_key(text) };
+    new.file.get_mut(..file.len()).ok_or(-SU_EINVAL)?.copy_from_slice(file);
+    *NEW_KEY.lock() = Some(new);
+    KEY_REPLY.store(PENDING, Ordering::Release);
+    KEY_REQUEST.store(1, Ordering::Release);
+    raw_net::wake_service();
+    match wait_request(&KEY_REQUEST, &KEY_REPLY) {
+        0 => Ok(NEW_KEY_IDENT.load(Ordering::Acquire)),
+        e => Err(e),
+    }
 }
 
 fn soc_errno(e: SocError) -> i32 {
@@ -1359,7 +1642,7 @@ fn poll_reboot_request(link: &mut Link, wdt: &Watchdog<PhysMmio>) {
     let wall = pal_arm64::wall_clock_secs_kernel();
     let result = match mode {
         REBOOT_NORMAL => {
-            let _ = with_store_kicking(|s| s.flush());
+            if store_free(wdt) { let _ = with_store_kicking(|s| s.flush()); }
             Ok(())
         }
         REBOOT_STOCK_ANDROID => with_installed_stage1(|mmc, table|
@@ -1389,18 +1672,6 @@ fn poll_reboot_request(link: &mut Link, wdt: &Watchdog<PhysMmio>) {
     sched_arm64::futex_wake(REBOOT_REPLY.as_ptr(), u32::MAX);
 }
 
-/// The trial budget is bound to the generation of the attempt it was written for, so a later
-/// trial pushed over the network (which writes none) never inherits it.
-fn start_trial_deadline<D: BlockDevice>(s: &mut Store<'_, D>, generation: u64) {
-    let mut b = [0; 12];
-    let budget = match s.get_kv(TRIAL_TIMEOUT_KEY, &mut b) {
-        Ok(12) if b[4..] == generation.to_le_bytes() => u32::from_le_bytes(b[..4].try_into().unwrap()).max(1),
-        _ => return,
-    };
-    TRIAL_DEADLINE_NS.store(timer::monotonic_ns().saturating_add(u64::from(budget) * 1_000_000), Ordering::Release);
-    kprintln!("[self-update] trial boot: commit within {} ms or the board resets and rolls back", budget);
-}
-
 impl Board<'_> {
     /// On the responder: a trial jump asked for through the PAL. Returns only when it did not
     /// happen, after answering the caller.
@@ -1410,15 +1681,44 @@ impl Board<'_> {
             return;
         }
         let rc = self.trial_kexec(link, budget);
-        KEXEC_REPLY.store(rc as u32, Ordering::Release);
-        sched_arm64::futex_wake(KEXEC_REPLY.as_ptr(), u32::MAX);
+        answer_kexec(rc);
+    }
+
+    fn poll_key_request(&mut self) {
+        if KEY_REQUEST.swap(0, Ordering::AcqRel) == 0 { return; }
+        let new = NEW_KEY.lock().take();
+        let rc = new.ok_or(-SU_EINVAL).and_then(|new| self.replace_key(&new)).err().unwrap_or(0);
+        KEY_REPLY.store(rc as u32, Ordering::Release);
+        sched_arm64::futex_wake(KEY_REPLY.as_ptr(), u32::MAX);
+    }
+
+    /// The key file and, where the key seals them, the journal's records change in one commit.
+    fn replace_key(&mut self, new: &NewKey) -> Result<(), i32> {
+        // A worker holds the keys it started with.
+        if !matches!(self.work(), WorkState::Idle) || !store_free(self.wdt) { return Err(-SU_EBUSY); }
+        let seals = !self.sealed_by_bootargs;
+        let old = self.seal_key;
+        let (ident, flushed) = with_store_kicking(|s| {
+            if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
+            if seals { makepad_os_core::self_update::stage_reseal(s, old.as_ref(), &new.key)?; }
+            let ident = s.put_kv_ident(OTA_KEY_PATHS[0], &new.file[..new.len])?;
+            Ok((ident, s.flush()))
+        }).map_err(|e| -pal_arm64::errno(e))?;
+        self.ota_key = Some(new.key);
+        if seals {
+            self.seal_key = self.ota_key;
+            *SELF_UPDATE_KEY_MATERIAL.lock() = self.ota_key;
+        }
+        NEW_KEY_IDENT.store(ident, Ordering::Release);
+        kprintln!("[ota] /etc/ota.key replaced: in force now");
+        flushed.map_err(|e| -pal_arm64::errno(e))
     }
 
     fn trial_kexec(&mut self, link: &mut Link, budget_ms: u32) -> i32 {
-        if AUTO_LOADING.load(Ordering::Acquire) || (self.pending.is_some() && work_result().is_none()) {
+        if !matches!(self.admit(PushKind::KernelKexec), Admission::Run) {
             return -SU_EBUSY;
         }
-        let Some(key) = self.ota_key else { return -SU_EPERM };
+        let Some(key) = self.seal_key else { return -SU_EPERM };
         let mut r = match read_journal(UpdateCaller::Responder, &key) {
             Ok(r) if r.phase() == UpdatePhase::Verified => r,
             Ok(_) => return -SU_ENOENT,
@@ -1428,6 +1728,13 @@ impl Board<'_> {
         if self.booted.is_some_and(|t| t.slot == slot) {
             return -SU_EPERM;
         }
+        // Nothing is spent on a trial that could not leave this kernel. Its memory size is only
+        // in its header, so this one's stands in until the image is read back.
+        let size = r.pending_size().max(super::mmu::kernel_image_len());
+        if !kexec::has_destination(size, self.slots, self.dtb) || !kexec::gpu_can_quiesce() {
+            kprintln!("[self-update] slot {} not tried: no safe handoff now", slot);
+            return -SU_EBUSY;
+        }
         if r.arm_trial(1).is_err() {
             return -SU_EIO;
         }
@@ -1435,7 +1742,7 @@ impl Board<'_> {
             return ota_errno(e);
         }
         // Spends the attempt and reads the slot back against its digest.
-        let mut next = match select_boot(&key, |_| None) {
+        let mut next = match select_boot(&key) {
             Ok(BootTarget::Image(n)) if n.slot == slot => n,
             Ok(BootTarget::Image(NextImage { record: Some(r), .. }) | BootTarget::Factory(Some(r))) => {
                 let _ = persist(UpdateCaller::Responder, &r, &key);
@@ -1448,9 +1755,7 @@ impl Board<'_> {
         let generation = next.record.as_ref().map_or(0, SelfUpdateRecord::generation);
         let digest = next.record.as_ref().map_or([0; 32], SelfUpdateRecord::pending_sha256);
         let checked = check_stage_image(KernelImageKind::Arm64Image, &next.image, &digest);
-        let mut budget = [0; 12];
-        budget[..4].copy_from_slice(&budget_ms.to_le_bytes());
-        budget[4..].copy_from_slice(&generation.to_le_bytes());
+        let budget = trial_budget(budget_ms, generation);
         let saved = checked.map_err(|e| e.errno()).and_then(|_| with_store_kicking(|s| s.put_kv(TRIAL_TIMEOUT_KEY, &budget)).map_err(|_| -SU_EIO));
         let handoff = saved.and_then(|()| self.prepare_handoff(&next).map_err(ota_errno));
         match handoff {

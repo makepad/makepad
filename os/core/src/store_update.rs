@@ -5,20 +5,23 @@
 pub mod vm;
 
 use crate::hal::HalError;
-use crate::jit_cache_pack::{CODEDB_DIR, POOL_DIR};
+use crate::jit_cache_pack::{installed, stage_selected, stale_slabs, CODEDB_DIR, POOL_DIR, RELEASE_DIR, RELEASE_SELECTOR_KEY, SLABS_DIR};
 use crate::ota::Sha256;
+use crate::pool_wire::SELECTOR_LEN;
+pub use crate::self_update::{slot_resident_key, slot_resident_record_key, AB_RESIDENT_A_KEY, AB_RESIDENT_B_KEY, AB_RESIDENT_RECORD_A_KEY, AB_RESIDENT_RECORD_B_KEY};
+use crate::self_update::{installed_resident_key, shared_resident_key, SelfUpdateRecord, SlotResident, SHARED_RESIDENT_KEYS};
 use crate::store::{
     decode_overlay_manifest_count, workspace_len, BlockDevice, Bundle, ExtentEntry, GitPackExtentHeader,
-    KvChunk, KvRecord, Store, EXTENT_KIND_VM_DISK, EXTENT_KIND_GIT_PACK, EXTENT_KIND_STD_BUNDLE, GIT_EXTENT_FLAG_THIN_OVERLAY,
+    KvChunk, KvRecord, Store, StoreSuperblock, EXTENT_KIND_VM_DISK, EXTENT_KIND_GIT_PACK, EXTENT_KIND_STD_BUNDLE, GIT_EXTENT_FLAG_THIN_OVERLAY,
     OVERLAY_MANIFEST_HEADER_LEN, STORE_BLOCK_SIZE as B, STORE_EXTENT_2M_BLOCKS, STORE_EXTENT_ID_GIT_PACK as BASE,
     STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, STORE_EXTENT_ID_GIT_PACK_APPS, STORE_EXTENT_ID_STD_BUNDLE, STORE_FIRST_DATA_BLOCK, STORE_KV_PER_BLOCK, STORE_MAX_KEY_LEN,
 };
-use alloc::{string::String, vec::Vec};
+use crate::abi::{time_zone::TIME_ZONE_PATH, STORE_MAGIC};
+use alloc::{format, string::String, vec::Vec};
 
 // Keep bulk copies and readback out of the default metadata cache.
 const CHUNK: usize = 2 * crate::block_cache::CACHE_INSERT_MAX_BYTES;
 const MANIFEST: &[u8] = b"/git/packs/manifest.bin";
-const JIT_KEY: &[u8] = b"/sys/makepad-jit.elf";
 const HEAD_KEY: &[u8] = b"/git/HEAD";
 /// The trees a release replaces key by key. Device and user state (`/etc/`, `/firmware/`,
 /// `/home/`, `/secrets/`) lies outside them.
@@ -28,31 +31,52 @@ const OPTIONAL_PACKS: [(u64, u8); 3] = [
     (STORE_EXTENT_ID_GIT_PACK_APPS, EXTENT_KIND_GIT_PACK),
     (STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, EXTENT_KIND_GIT_PACK), (STORE_EXTENT_ID_STD_BUNDLE, EXTENT_KIND_STD_BUNDLE),
 ];
-/// This machine's own keys besides its Bluetooth bonds: the Broadcom firmware, the fleet
-/// identity, the host settings and the fleet node's own config and lease limits, with the
-/// legacy vault paths their readers fall back to.
-const DEVICE_TREES: [&[u8]; 3] = [b"/firmware/brcm/", b"/etc/fleet/", b"/secrets/fleet/"];
-const DEVICE_KEYS: [&[u8]; 7] = [
+/// This machine's own trees: its Bluetooth bonds and controller address, saved Wi-Fi networks and
+/// fleet identity, the firmware an owner installed, its secrets and its user files.
+const PRESERVED_TREES: [&[u8]; 6] = [b"/etc/bt/", b"/etc/wifi/", b"/etc/fleet/", b"/firmware/", b"/secrets/", b"/home/"];
+/// Its host settings, and the two under `/cache/` that are choices rather than copies.
+const PRESERVED_KEYS: [&[u8]; 6] = [
     b"/etc/hostname", b"/etc/desk-link.conf", b"/etc/ota.key", b"/etc/devhub.conf", b"/cache/devhub/lease.conf",
-    b"/secrets/desk-link.conf", b"/secrets/ota.key",
+    TIME_ZONE_PATH.as_bytes(),
 ];
-/// State no system update ever writes or deletes, whatever a release or a staged update
-/// carries: the Bluetooth bonds, every device key above, user files, secrets and caches.
-const PRESERVED_TREES: [&[u8]; 4] = [b"/etc/bt/", b"/home/", b"/secrets/", b"/cache/"];
+/// What the pairing codec carries itself: bonds and the address they belong to never mix.
+const BOND_KEYS: [&[u8]; 4] = [b"/etc/bt/paired.bin", b"/etc/bt/bd_addr", b"/secrets/bt/paired.bin", b"/secrets/bt/bd_addr"];
+
+/// Device identity, credentials and user data. A system update never writes or deletes such a
+/// key, a full store replacement carries it over, and a seed imports it only where the store has
+/// none. Everything else is a release's to replace. That includes `/cache/`: a replacement drops
+/// it, because whatever lies there can be made again.
+pub fn is_preserved_device_or_user_key(key: &[u8]) -> bool {
+    PRESERVED_KEYS.contains(&key) || PRESERVED_TREES.iter().any(|tree| key.starts_with(tree))
+}
 
 /// The OTA service's staging area. Payloads land under [`OTA_STAGE_PREFIX`] a chunk at a time,
 /// [`OTA_STAGED_KEY`] lists the verified ones, and [`OTA_APPLY_KEY`] asks [`commit_staged`] to
 /// move them into place.
 pub const OTA_ROOT: &[u8] = b"/cache/ota/";
 pub const OTA_STAGE_PREFIX: &[u8] = b"/cache/ota/stage/";
+/// The shared resident's item name. Every device takes this one, and puts the resident where its
+/// store keeps it ([`installed_resident_key`]).
+pub const RESIDENT_ITEM: &str = "sys/makepad-jit.elf";
 /// The [`OtaRecord`] of the items staged and verified so far.
 pub const OTA_STAGED_KEY: &[u8] = b"/cache/ota/staged";
 /// The [`OtaRecord`] that [`commit_staged`] replays until it has committed.
 pub const OTA_APPLY_KEY: &[u8] = b"/cache/ota/apply";
-/// Where a staged cache file may land: the code pool and its sealed CodeDB generations, never
-/// another cache.
-const OTA_CACHE_TREES: [&str; 2] = [POOL_DIR, CODEDB_DIR];
+/// Where a staged cache file may land: the installed archives, the device's own pool and the
+/// sealed CodeDB generations, never another cache.
+const OTA_CACHE_TREES: [&str; 4] = [RELEASE_DIR, POOL_DIR, CODEDB_DIR, SLABS_DIR];
 const OTA_RECORD_MAGIC: &str = "MKPOTA1";
+/// Why the last staged update did not stay in place, for the OTA status. Gone after one that does.
+pub const OTA_RESULT_KEY: &[u8] = b"/boot/ota_result";
+/// The [`RunningKernel`] that mounted this store last, for an update that brings no kernel.
+pub const RUNNING_KERNEL_KEY: &[u8] = b"/boot/running_kernel";
+/// The resident an update replaced, kept until the new one has proven itself.
+pub const PREVIOUS_RESIDENT_KEY: &[u8] = b"/boot/previous/makepad-jit.elf";
+/// The [`ResidentTrial`] of the resident that replaced it.
+pub const RESIDENT_TRIAL_KEY: &[u8] = b"/boot/previous/trial";
+/// Boots an unproven resident gets. One fewer than an Apple board allows before it holds in
+/// recovery, so the old resident is back by then.
+const RESIDENT_STARTS: u32 = 2;
 /// An apply record lists a release's files, not its file contents.
 pub const OTA_RECORD_MAX: usize = 1 << 20;
 
@@ -109,6 +133,8 @@ pub fn staged_target(item: &str) -> Option<StagedTarget> {
         "pack/base" => return Some(StagedTarget::Pack { id: BASE, kind: EXTENT_KIND_GIT_PACK }),
         "pack/commercial" => return Some(StagedTarget::Pack { id: STORE_EXTENT_ID_GIT_PACK_COMMERCIAL, kind: EXTENT_KIND_GIT_PACK }),
         "pack/std" => return Some(StagedTarget::Pack { id: STORE_EXTENT_ID_STD_BUNDLE, kind: EXTENT_KIND_STD_BUNDLE }),
+        // One name per payload: a record never brings two residents.
+        _ if item != RESIDENT_ITEM && SHARED_RESIDENT_KEYS.contains(&target_key(item).as_slice()) => return None,
         _ => {}
     }
     let plain = |s: &str| !s.is_empty() && s != "." && s != ".."
@@ -118,10 +144,10 @@ pub fn staged_target(item: &str) -> Option<StagedTarget> {
     }
     let key = target_key(item);
     let cache = OTA_CACHE_TREES.iter().any(|tree| key.starts_with(tree.as_bytes()) && key.len() > tree.len());
-    ((is_system_key(&key) || cache) && !is_device_key(&key)).then_some(StagedTarget::Key)
+    ((is_system_key(&key) || cache) && !is_preserved_device_or_user_key(&key)).then_some(StagedTarget::Key)
 }
 
-/// The store key an item of [`StagedTarget::Key`] lands at.
+/// The store key an item of [`StagedTarget::Key`] lands at; for [`RESIDENT_ITEM`] see there.
 pub fn target_key(item: &str) -> Vec<u8> {
     [&b"/"[..], item.as_bytes()].concat()
 }
@@ -143,6 +169,10 @@ pub struct OtaItem {
 /// `<sha256 hex> <len> <item>` line per item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtaRecord {
+    /// SHA-256 of the kernel the update is for: the image staged with it, else the one that ran
+    /// ([`RUNNING_KERNEL_KEY`]). No other kernel may commit it. `None` from a sender that could
+    /// not tell.
+    pub kernel: Option<[u8; 32]>,
     pub overlay: OverlayEdits,
     pub items: Vec<OtaItem>,
 }
@@ -191,7 +221,7 @@ impl OtaRecord {
     }
 
     pub fn new(overlay: OverlayEdits) -> Self {
-        Self { overlay, items: Vec::new() }
+        Self { kernel: None, overlay, items: Vec::new() }
     }
 
     /// Adds `item`, replacing an earlier payload of the same name.
@@ -203,10 +233,11 @@ impl OtaRecord {
     pub fn encode(&self) -> Vec<u8> {
         use core::fmt::Write;
         let mut text = String::new();
-        let _ = writeln!(text, "{OTA_RECORD_MAGIC} overlay={}", self.overlay.as_str());
+        let _ = write!(text, "{OTA_RECORD_MAGIC} overlay={}", self.overlay.as_str());
+        if let Some(kernel) = &self.kernel { let _ = write!(text, " kernel={}", hex(kernel)); }
+        text.push('\n');
         for i in &self.items {
-            for b in i.sha256 { let _ = write!(text, "{b:02x}"); }
-            let _ = writeln!(text, " {} {}", i.len, i.item);
+            let _ = writeln!(text, "{} {} {}", hex(&i.sha256), i.len, i.item);
         }
         text.into_bytes()
     }
@@ -217,25 +248,20 @@ impl OtaRecord {
         if raw.len() > OTA_RECORD_MAX { return Err(HalError::Corrupt); }
         let text = core::str::from_utf8(raw).map_err(|_| HalError::Corrupt)?;
         let mut lines = text.lines();
-        let overlay = lines.next().and_then(|l| l.strip_prefix(OTA_RECORD_MAGIC))
-            .and_then(|l| l.strip_prefix(" overlay=")).and_then(OverlayEdits::parse).ok_or(HalError::Corrupt)?;
-        let mut record = Self::new(overlay);
+        let head = lines.next().and_then(|l| l.strip_prefix(OTA_RECORD_MAGIC)).and_then(|l| l.strip_prefix(" overlay=")).ok_or(HalError::Corrupt)?;
+        let (overlay, kernel) = match head.split_once(" kernel=") {
+            Some((overlay, kernel)) => (overlay, Some(parse_hex(kernel).ok_or(HalError::Corrupt)?)),
+            None => (head, None),
+        };
+        let mut record = Self { kernel, ..Self::new(OverlayEdits::parse(overlay).ok_or(HalError::Corrupt)?) };
         for line in lines {
             let mut words = line.split(' ');
-            let (Some(hex), Some(len), Some(item), None) = (words.next(), words.next(), words.next(), words.next()) else {
+            let (Some(digest), Some(len), Some(item), None) = (words.next(), words.next(), words.next(), words.next()) else {
                 return Err(HalError::Corrupt);
             };
-            // Digits only: the number parsers also take a sign.
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                || len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Err(HalError::Corrupt);
-            }
-            let mut sha256 = [0; 32];
-            for (out, pair) in sha256.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-                let pair = core::str::from_utf8(pair).map_err(|_| HalError::Corrupt)?;
-                *out = u8::from_str_radix(pair, 16).map_err(|_| HalError::Corrupt)?;
-            }
+            let sha256 = parse_hex(digest).ok_or(HalError::Corrupt)?;
+            // Digits only: the number parser also takes a sign.
+            if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) { return Err(HalError::Corrupt); }
             let len = len.parse().map_err(|_| HalError::Corrupt)?;
             if staged_target(item).is_none() || record.items.iter().any(|i| i.item == item) {
                 return Err(HalError::InvalidArg);
@@ -244,6 +270,157 @@ impl OtaRecord {
         }
         Ok(record)
     }
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    use core::fmt::Write;
+    bytes.iter().fold(String::with_capacity(64), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+fn parse_hex(text: &str) -> Option<[u8; 32]> {
+    // Digits only: the number parser also takes a sign.
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let mut out = [0; 32];
+    for (i, b) in out.iter_mut().enumerate() { *b = u8::from_str_radix(&text[2 * i..][..2], 16).ok()?; }
+    Some(out)
+}
+
+/// The kernel that mounts the store.
+pub struct RunningKernel<'k> {
+    /// SHA-256 of the part of its image it can still read: all of it, or the text that leads a
+    /// flat Image, `len` bytes.
+    pub sha256: [u8; 32],
+    pub len: u64,
+    /// Where the store may hold its whole image, when `len` is less.
+    pub images: &'k [&'k [u8]],
+    /// Whether this board starts a kernel that mounts the store and then hands over to a stored one.
+    pub hands_over: bool,
+}
+
+/// Whose turn a mount is for something that waits for one kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Now,
+    /// Another kernel runs, but may still hand over to the one awaited.
+    Later,
+    Never,
+}
+
+/// Present: the last mount was a [`Turn::Later`]. A second one in a row is a [`Turn::Never`].
+const PASSED_OVER_KEY: &[u8] = b"/boot/passed_over";
+
+impl RunningKernel<'_> {
+    /// Whether this kernel is `target`: its own digest, or that of a stored image that starts
+    /// with the bytes that run.
+    fn is<D: BlockDevice>(&self, store: &mut Store<'_, D>, target: &[u8; 32]) -> Result<bool, HalError> {
+        if *target == self.sha256 { return Ok(true); }
+        let mut buf = Vec::new();
+        for key in self.images {
+            let image = match store.snapshot_kv(key) {
+                Ok(image) if u64::from(image.byte_len) >= self.len => image,
+                Ok(_) | Err(HalError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                buf.try_reserve_exact(CHUNK).map_err(|_| HalError::OutOfMemory)?;
+                buf.resize(CHUNK, 0);
+            }
+            let (mut whole, mut head) = (Sha256::new(), Sha256::new());
+            let mut off = 0;
+            while off < u64::from(image.byte_len) {
+                let n = store.read_snapshot(&image, off, &mut buf)?;
+                if n == 0 { return Err(HalError::Io); }
+                whole.update(&buf[..n]);
+                head.update(&buf[..self.len.saturating_sub(off).min(n as u64) as usize]);
+                off += n as u64;
+            }
+            if whole.finalize() == *target { return Ok(head.finalize() == self.sha256); }
+        }
+        Ok(false)
+    }
+
+    fn turn<D: BlockDevice>(&self, store: &mut Store<'_, D>, target: &[u8; 32]) -> Result<Turn, HalError> {
+        if self.is(store, target)? { return Ok(Turn::Now); }
+        Ok(if self.hands_over && store.stat_kv(PASSED_OVER_KEY)?.is_none() { Turn::Later } else { Turn::Never })
+    }
+}
+
+/// A resident that has not proven itself on the kernel it came for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResidentTrial {
+    kernel: [u8; 32],
+    starts: u32,
+    /// Which resident: another one stored since then is none of this trial's business.
+    len: u32,
+    crc32: u32,
+}
+
+impl ResidentTrial {
+    fn encode(&self) -> [u8; 44] {
+        let mut out = [0; 44];
+        out[..32].copy_from_slice(&self.kernel);
+        for (at, word) in [(32, self.starts), (36, self.len), (40, self.crc32)] { out[at..at + 4].copy_from_slice(&word.to_le_bytes()); }
+        out
+    }
+
+    fn load<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<Self>, HalError> {
+        let mut raw = [0; 44];
+        match store.get_kv(RESIDENT_TRIAL_KEY, &mut raw) {
+            Ok(44) => {}
+            Ok(_) | Err(HalError::NotFound | HalError::InvalidArg) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let word = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let trial = Self { kernel: *raw.first_chunk().unwrap(), starts: word(32), len: word(36), crc32: word(40) };
+        let key = installed_resident_key(store)?;
+        Ok(store.stat_kv(key)?.filter(|rec| (rec.byte_len, rec.payload_crc32) == (trial.len, trial.crc32)).map(|_| trial))
+    }
+}
+
+/// Stages the move of the resident an update replaces to [`PREVIOUS_RESIDENT_KEY`]: `booted`, a
+/// slot's own, or else the shared one. Of two unproven residents in a row, the proven one before
+/// them is the one to keep. Returns whether there is one to put back.
+fn stage_keep_replaced<D: BlockDevice>(store: &mut Store<'_, D>, booted: Option<&[u8]>, on_key: impl FnMut()) -> Result<bool, HalError> {
+    let unproven = ResidentTrial::load(store)?.is_some() && store.stat_kv(PREVIOUS_RESIDENT_KEY)?.is_some();
+    let replaced = match booted {
+        None if !unproven => shared_resident_key(store)?,
+        own => own,
+    };
+    if let Some(replaced) = replaced { store.stage_move_kvs(&[(replaced, PREVIOUS_RESIDENT_KEY)], on_key)?; }
+    Ok(unproven || replaced.is_some())
+}
+
+/// Counts a start of an unproven resident, or puts the one before it back: once it has had its
+/// starts, or when another kernel runs than it came for, as after a kernel rollback. Returns
+/// whether the kernel it came for may still take over.
+fn settle_resident<D: BlockDevice>(
+    store: &mut Store<'_, D>, running: &RunningKernel<'_>, log: &mut impl FnMut(core::fmt::Arguments<'_>),
+) -> Result<bool, HalError> {
+    let trial = ResidentTrial::load(store)?;
+    let kept = store.stat_kv(PREVIOUS_RESIDENT_KEY)?.is_some();
+    let Some(trial) = trial.filter(|_| kept) else {
+        for key in [RESIDENT_TRIAL_KEY, PREVIOUS_RESIDENT_KEY] {
+            if store.stat_kv(key)?.is_some() { store.stage_delete_kv(key)?; }
+        }
+        return store.commit().map(|()| false);
+    };
+    let why = match running.turn(store, &trial.kernel)? {
+        Turn::Later => return Ok(true),
+        Turn::Never => "the kernel it came with does not run",
+        Turn::Now if trial.starts >= RESIDENT_STARTS => "it never stayed up",
+        Turn::Now => return store.put_kv(RESIDENT_TRIAL_KEY, &ResidentTrial { starts: trial.starts + 1, ..trial }.encode()).map(|()| false),
+    };
+    // Under the name the one on trial has.
+    let key = installed_resident_key(store)?;
+    store.stage_move_kvs(&[(PREVIOUS_RESIDENT_KEY, key)], || {})?;
+    store.stage_delete_kv(RESIDENT_TRIAL_KEY)?;
+    store.commit()?;
+    log(format_args!("[ota] put the previous resident back: {why}"));
+    let _ = store.put_kv(OTA_RESULT_KEY, format!("the updated resident was rolled back: {why}").as_bytes());
+    Ok(false)
 }
 
 pub const AB_ACTIVE_KEY: &[u8] = b"/boot/active_slot";
@@ -337,9 +514,18 @@ pub fn begin_trial<D: BlockDevice>(
 }
 
 /// Atomically promote the verified running slot or retain the prior active
-/// slot. Recheck the pending slot under the same exclusive borrow as commit.
+/// slot. A slot's resident and its record lie under the slot's own keys, so
+/// this one commit moves kernel and resident together, both ways. Recheck the
+/// pending slot under the same exclusive borrow as commit.
 pub fn finish_trial<D: BlockDevice>(
     store: &mut Store<'_, D>, pending: u8, outcome: TrialOutcome,
+) -> Result<(), HalError> {
+    finish_trial_with(store, pending, outcome, |_| Ok(()))
+}
+
+/// [`finish_trial`], with what `also` stages in the same commit.
+pub fn finish_trial_with<D: BlockDevice>(
+    store: &mut Store<'_, D>, pending: u8, outcome: TrialOutcome, also: impl FnOnce(&mut Store<'_, D>) -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     let (tries, seen) = trial_counters(store, pending)?;
     if outcome == TrialOutcome::Confirm {
@@ -349,6 +535,10 @@ pub fn finish_trial<D: BlockDevice>(
     store.stage_delete_kv(AB_PENDING_KEY)?;
     store.stage_delete_kv(AB_TRIES_KEY)?;
     if seen.is_some() { store.stage_delete_kv(AB_SEEN_KEY)?; }
+    if let Err(e) = also(store) {
+        store.abort();
+        return Err(e);
+    }
     store.commit()
 }
 
@@ -361,30 +551,30 @@ fn has_build_disks<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<bool, Hal
 
 /// A key `refresh_system` takes from the release whenever the release has it: the resident
 /// JIT and everything under the system trees except the Git delta manifest. Never a
-/// preserved key ([`is_preserved_key`]).
+/// preserved key ([`is_preserved_device_or_user_key`]).
 pub fn is_system_key(key: &[u8]) -> bool {
-    (key == JIT_KEY || (key != MANIFEST && SYSTEM_TREES.iter().any(|tree| key.starts_with(tree))))
-        && !is_preserved_key(key)
+    (SHARED_RESIDENT_KEYS.contains(&key) || (key != MANIFEST && SYSTEM_TREES.iter().any(|tree| key.starts_with(tree))))
+        && !is_preserved_device_or_user_key(key)
 }
 
-/// Device identity, credentials and user state that every system update leaves as it is:
-/// `/etc/bt/`, `/firmware/brcm/`, `/etc/fleet/`, `/secrets/`, `/home/`, `/cache/`,
-/// `/etc/hostname`, `/etc/desk-link.conf`, `/etc/ota.key` and `/etc/devhub.conf`. Only an
-/// explicit pool file the OTA service stages under `/cache/code/` lands among them.
-pub fn is_preserved_key(key: &[u8]) -> bool {
-    is_device_key(key) || PRESERVED_TREES.iter().any(|tree| key.starts_with(tree))
-}
-
-/// A key `refresh_system` stages only when the caller names it: a kernel slot image or a
-/// pending-trial counter. Never the active slot.
+/// A key `refresh_system` stages only when the caller names it: a kernel slot image, its
+/// resident, the resident's record or a pending-trial counter. Never the active slot.
 fn is_trial_key(key: &[u8]) -> bool {
-    [AB_SLOT_A_KEY, AB_SLOT_B_KEY, AB_PENDING_KEY, AB_TRIES_KEY, AB_SEEN_KEY].contains(&key)
+    is_slot_resident(key) || [AB_RESIDENT_RECORD_A_KEY, AB_RESIDENT_RECORD_B_KEY, AB_SLOT_A_KEY, AB_SLOT_B_KEY, AB_PENDING_KEY, AB_TRIES_KEY, AB_SEEN_KEY].contains(&key)
+}
+
+fn is_slot_resident(key: &[u8]) -> bool {
+    [AB_RESIDENT_A_KEY, AB_RESIDENT_B_KEY].contains(&key)
 }
 
 /// Replace the system with a release in one generation: the resident JIT, every release key
 /// under `/git/`, `/apps/`, `/std/` and `/vm/`, the base source pack, any commercial or
 /// standard-library pack the release carries, and the listed `trial` keys (kernel slot
-/// images and pending-trial counters). Nothing else changes: not `/etc/`, `/firmware/`,
+/// images with their residents, and pending-trial counters). A trial that brings its slot's
+/// own resident leaves the shared one alone: the active slot may still boot from it, and a
+/// rollback must find it unchanged. A kernel on trial without one takes the release's shared
+/// resident, and the one this replaces is kept until the new one has proven itself on that
+/// kernel, as [`commit_staged_with`] does. Nothing else changes: not `/etc/`, `/firmware/`,
 /// `/home/` or any other device or user state, not the active slot, and no target key or
 /// pack that the release lacks. The release must carry the `/git/HEAD` of its base pack.
 /// The caller verifies the release image digest before mounting it on a separate device.
@@ -427,9 +617,13 @@ pub fn refresh_system_with<D: BlockDevice, S: BlockDevice>(
     packs.sort_by(|a, b| b.byte_len.cmp(&a.byte_len));
     let mut keys: Vec<KvRecord> = Vec::new();
     let keep_guest = has_build_disks(target)?;
+    let paired = trial.iter().any(|key| is_slot_resident(key));
+    let resident = if paired { None } else { shared_resident_key(release)? };
+    let resident_target = installed_resident_key(target)?;
+    let target_of = |key: &'_ [u8]| -> Option<&'static [u8]> { SHARED_RESIDENT_KEYS.contains(&key).then_some(resident_target) };
     release.for_each_kv(b"", |rec| {
         let boot_file = keep_guest && vm::BOOT_FILES.iter().any(|name| rec.key().get(1..) == Some(name.as_bytes()));
-        if !boot_file && is_system_key(rec.key()) { keys.push(*rec); }
+        if !boot_file && is_system_key(rec.key()) && (!SHARED_RESIDENT_KEYS.contains(&rec.key()) || resident == Some(rec.key())) { keys.push(*rec); }
     })?;
     if !keys.iter().any(|rec| rec.key() == HEAD_KEY) { return Err(HalError::NotFound); }
     for &key in trial {
@@ -440,11 +634,27 @@ pub fn refresh_system_with<D: BlockDevice, S: BlockDevice>(
         release.open_kv_read(key)?;
         // Check the old run's bounds before staging a replacement. A release
         // can also introduce a new system key.
-        match target.open_kv_read(key) {
+        match target.open_kv_read(target_of(key).unwrap_or(key)) {
             Ok(_) | Err(HalError::NotFound) => {}
             Err(e) => return Err(e),
         }
     }
+    let slot_image = trial.iter().find(|&&key| [AB_SLOT_A_KEY, AB_SLOT_B_KEY].contains(&key));
+    let trial_kernel = match slot_image.filter(|_| resident.is_some()) {
+        Some(key) => {
+            let image = release.snapshot_kv(key)?;
+            let mut sha = Sha256::new();
+            let mut off = 0;
+            while off < u64::from(image.byte_len) {
+                let n = release.read_snapshot(&image, off, data)?;
+                if n == 0 { return Err(HalError::Io); }
+                sha.update(&data[..n]);
+                off += n as u64;
+            }
+            Some(sha.finalize())
+        }
+        None => None,
+    };
     let staged = (|| {
         let mut copies = Vec::new();
         copies.try_reserve_exact(packs.len()).map_err(|_| HalError::OutOfMemory)?;
@@ -452,9 +662,11 @@ pub fn refresh_system_with<D: BlockDevice, S: BlockDevice>(
             if target.find_extent(pack.id)?.is_some() { target.stage_free_extent(pack.id)?; }
             copies.push(target.stage_alloc_extent(pack.id, pack.byte_len, false, pack.kind)?);
         }
+        let kept = trial_kernel.is_some() && stage_keep_replaced(target, None, || {})?;
         for rec in &keys {
             let key = rec.key();
             let source = release.snapshot_kv(key)?;
+            let key = target_of(key).unwrap_or(key);
             target.stage_put_kv_stream(key, source.byte_len as usize, data, |off, out| {
                 if release.read_snapshot(&source, off as u64, out)? != out.len() {
                     return Err(HalError::Io);
@@ -474,6 +686,13 @@ pub fn refresh_system_with<D: BlockDevice, S: BlockDevice>(
                     KvChunk::Changed => return Err(HalError::Corrupt),
                 }
             }
+        }
+        if let Some(kernel) = trial_kernel.filter(|_| kept) {
+            let new = target.snapshot_kv(resident_target)?;
+            // Its first start is yet to come, and so is the first stage's turn before it.
+            let trial = ResidentTrial { kernel, starts: 0, len: new.byte_len, crc32: new.payload_crc32 };
+            target.stage_put_kv(RESIDENT_TRIAL_KEY, &trial.encode())?;
+            if target.stat_kv(PASSED_OVER_KEY)?.is_some() { target.stage_delete_kv(PASSED_OVER_KEY)?; }
         }
         for (pack, next) in packs.iter().zip(&copies) {
             let mut block = 0;
@@ -603,14 +822,42 @@ pub fn pending_update<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option
 /// record and the staged values as they were, and calling this again redoes the update. No
 /// preserved key is ever a target. One bounce buffer carries every byte, never a whole payload.
 pub fn commit_staged<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<Committed>, HalError> {
-    commit_staged_with(store, || {})
+    commit_staged_with(store, None, || {})
 }
 
-/// [`commit_staged`], calling `keepalive` after every bounce buffer it verifies or copies and
-/// every key it moves or deletes, so a kernel caller can kick a hardware watchdog across a
-/// pool that takes longer to verify than its timeout.
+/// The slots whose own resident a new shared one takes the place of on the `running` kernel,
+/// which it would otherwise never boot with.
+fn slots_of<D: BlockDevice>(store: &mut Store<'_, D>, running: &RunningKernel<'_>) -> Result<Vec<SlotResident>, HalError> {
+    let mut slots = Vec::new();
+    for slot in 0..2 {
+        let Some(pair) = SlotResident::recorded(store, slot)? else { continue };
+        if running.is(store, &pair.kernel_sha256)? { slots.push(pair); }
+    }
+    Ok(slots)
+}
+
+/// The committed slot, by the journal or by the slot keys of a board that boots from those.
+fn active_slot<D: BlockDevice>(store: &mut Store<'_, D>) -> Result<Option<u8>, HalError> {
+    match SelfUpdateRecord::read_from(store) {
+        Ok(r) => return Ok(Some(r.active_slot())),
+        Err(HalError::NotFound | HalError::Corrupt) => {}
+        Err(e) => return Err(e),
+    }
+    let mut slot = [0; 16];
+    match store.get_kv(AB_ACTIVE_KEY, &mut slot) {
+        Ok(n) => Ok(parse_slot_byte(&slot[..n]).map(|letter| letter - b'A')),
+        Err(HalError::NotFound | HalError::InvalidArg | HalError::Corrupt) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`commit_staged`], keeping the resident it replaces until the new one has proven itself on
+/// `kernel`, if one is given ([`apply_pending`] sees to that). A slot of that kernel with a
+/// resident of its own is unpaired, so it boots the new one. Calls `keepalive` after
+/// every bounce buffer it verifies or copies and every key it moves or deletes, so a kernel
+/// caller can kick a hardware watchdog across a pool that takes longer to verify than its timeout.
 pub fn commit_staged_with<D: BlockDevice>(
-    store: &mut Store<'_, D>, mut keepalive: impl FnMut(),
+    store: &mut Store<'_, D>, kernel: Option<&RunningKernel<'_>>, mut keepalive: impl FnMut(),
 ) -> Result<Option<Committed>, HalError> {
     if store.in_transaction() { return Err(HalError::InvalidArg); }
     let Some(record) = pending_update(store)? else { return Ok(None) };
@@ -659,11 +906,21 @@ pub fn commit_staged_with<D: BlockDevice>(
         }
         if sha.finalize() != item.sha256 { return Err(HalError::Corrupt); }
     }
+    let resident_key = installed_resident_key(store)?;
     let mut moves = Vec::new();
     moves.try_reserve_exact(moved as usize).map_err(|_| HalError::OutOfMemory)?;
     for (item, ..) in staged.iter().filter(|(_, t, _)| *t == StagedTarget::Key) {
-        moves.push((stage_key(&item.item), target_key(&item.item)));
+        let to = if item.item == RESIDENT_ITEM { resident_key.to_vec() } else { target_key(&item.item) };
+        moves.push((stage_key(&item.item), to));
     }
+    let resident = staged.iter().find(|(item, ..)| item.item == RESIDENT_ITEM).map(|&(.., source)| source);
+    let paired = match (kernel, &resident) {
+        (Some(kernel), Some(_)) => slots_of(store, kernel)?,
+        _ => Vec::new(),
+    };
+    // The one this kernel has been booting with, not the shared one, is then what a rollback needs.
+    let active = if paired.is_empty() { None } else { active_slot(store)? };
+    let booted = paired.iter().find(|pair| Some(pair.slot) == active).and_then(|pair| pair.find_image(store).ok());
     let mut done = Committed::default();
     // Store keeps every block of a committed pack pinned until commit. Reserve the
     // largest contiguous runs first.
@@ -703,9 +960,29 @@ pub fn commit_staged_with<D: BlockDevice>(
         if vm && !record.items.iter().any(|i| i.item == "vm/initrd") && store.stat_kv(b"/vm/initrd")?.is_some() {
             store.stage_delete_kv(b"/vm/initrd")?;
         }
+        // A sender cannot know what this store has installed: its selector is rewritten to follow
+        // from the store's own.
+        let release = moves.iter().find(|(_, to)| to == RELEASE_SELECTOR_KEY.as_bytes()).map(|(from, _)| {
+            let mut staged = [0; SELECTOR_LEN];
+            if store.stat_kv(from)?.is_none_or(|rec| rec.byte_len as usize != staged.len()) { return Err(HalError::Corrupt); }
+            store.get_kv(from, &mut staged)?;
+            Ok((installed(store).ok().flatten(), staged))
+        }).transpose()?;
+        if let (Some(kernel), Some(new)) = (kernel, resident) {
+            stage_keep_replaced(store, booted, &mut keepalive)?;
+            for pair in &paired { SlotResident::stage_unpair(store, pair.slot)?; }
+            let trial = ResidentTrial { kernel: kernel.sha256, starts: 1, len: new.byte_len, crc32: new.payload_crc32 };
+            store.stage_put_kv(RESIDENT_TRIAL_KEY, &trial.encode())?;
+        }
         let pairs: Vec<(&[u8], &[u8])> = moves.iter().map(|(from, to)| (from.as_slice(), to.as_slice())).collect();
         store.stage_move_kvs(&pairs, &mut keepalive)?;
         done.keys = pairs.len();
+        let new_archive = release.is_some();
+        if let Some((held, staged)) = release { stage_selected(store, held, &staged)?; }
+        // The slabs of an archive that is gone, and those these took the place of.
+        if new_archive || moves.iter().any(|(_, to)| to.starts_with(SLABS_DIR.as_bytes())) {
+            for key in stale_slabs(store, &mut keepalive)? { store.stage_delete_kv(&key)?; }
+        }
         // What is left of the staging area: the staged packs, the records and any value no
         // record names.
         let mut leftovers: Vec<KvRecord> = Vec::new();
@@ -724,39 +1001,91 @@ pub fn commit_staged_with<D: BlockDevice>(
     Ok(Some(done))
 }
 
-/// Commits at boot the update [`OTA_APPLY_KEY`] asks for ([`commit_staged_with`]), and tells
-/// `log` what it is about to do and how that went, so the console shows what a long commit is
-/// busy with. Verifying a whole code pool can outlast a hardware watchdog, so `kick` runs as it
-/// starts and then at most once a second of `now_ns` until it ends. An update that fails stays
-/// for the next boot, or for the OTA service to discard.
+/// What a kernel does with updates as it mounts the store, before anyone else uses it. Settles the
+/// trial of an updated resident, then commits the update [`OTA_APPLY_KEY`] asks for
+/// ([`commit_staged_with`]). Tells `log` what it is about to do and how that went, so the console
+/// shows what a long commit is busy with. Verifying a whole code pool can outlast a hardware
+/// watchdog, so `kick` runs as it starts and then at most once a second of `now_ns` until it ends.
+///
+/// An update for another kernel than `running` is dropped: its own kernel was rolled back, or
+/// never started. On a board that [hands over](RunningKernel::hands_over), one such mount leaves
+/// it for the next kernel. A damaged update is dropped as well, and one there is no room for. One
+/// that may not replace local edits stays staged, but is not tried again until it is asked for.
+/// [`OTA_RESULT_KEY`] says why. Only a device error leaves the request for the next boot.
 pub fn apply_pending<D: BlockDevice>(
-    store: &mut Store<'_, D>, now_ns: impl Fn() -> u64, mut kick: impl FnMut(), mut log: impl FnMut(core::fmt::Arguments<'_>),
+    store: &mut Store<'_, D>, running: &RunningKernel<'_>, now_ns: impl Fn() -> u64, mut kick: impl FnMut(), mut log: impl FnMut(core::fmt::Arguments<'_>),
 ) {
-    match pending_update(store) {
-        Ok(None) => return,
-        Ok(Some(update)) => log(format_args!("[ota] applying {} staged item(s)", update.items.len())),
-        Err(e) => {
-            log(format_args!("[ota] the staged update is unreadable ({e:?}), continuing boot"));
-            return;
-        }
+    let mut later = settle_resident(store, running, &mut log).unwrap_or_else(|e| {
+        log(format_args!("[ota] cannot settle the resident's trial ({e:?})"));
+        false
+    });
+    let mut held = [0; 32];
+    if store.get_kv(RUNNING_KERNEL_KEY, &mut held) != Ok(32) || held != running.sha256 {
+        if let Err(e) = store.put_kv(RUNNING_KERNEL_KEY, &running.sha256) { log(format_args!("[ota] cannot record the running kernel ({e:?})")); }
     }
-    kick();
-    let mut kicked = now_ns();
-    let keepalive = || {
-        let now = now_ns();
-        if now.wrapping_sub(kicked) >= 1_000_000_000 {
-            kicked = now;
-            kick();
-        }
+    let update = pending_update(store).and_then(|update| {
+        let turn = match &update {
+            Some(OtaRecord { kernel: Some(kernel), .. }) => running.turn(store, kernel)?,
+            _ => Turn::Now,
+        };
+        Ok(update.map(|update| (update, turn)))
+    });
+    later |= matches!(update, Ok(Some((_, Turn::Later))));
+    let noted = match store.stat_kv(PASSED_OVER_KEY) {
+        Ok(None) if later => store.put_kv(PASSED_OVER_KEY, b"1"),
+        Ok(Some(_)) if !later => store.delete_kv(PASSED_OVER_KEY),
+        other => other.map(|_| ()),
     };
-    match commit_staged_with(store, keepalive) {
-        Ok(Some(done)) => log(format_args!("[ota] committed {} keys and {} packs", done.keys, done.packs)),
-        Ok(None) => {}
-        Err(HalError::NoSpace) => {
-            log(format_args!("[ota] no room for the staged update ({} blocks free), continuing boot", store.free_blocks()));
+    if let Err(e) = noted { log(format_args!("[ota] cannot record whose turn it is ({e:?})")); }
+    let result = match update {
+        Ok(None) | Ok(Some((_, Turn::Later))) => return,
+        Ok(Some((update, turn))) => match turn {
+            Turn::Now => {
+                log(format_args!("[ota] applying {} staged item(s)", update.items.len()));
+                kick();
+                let mut kicked = now_ns();
+                let keepalive = || {
+                    let now = now_ns();
+                    if now.wrapping_sub(kicked) >= 1_000_000_000 {
+                        kicked = now;
+                        kick();
+                    }
+                };
+                commit_staged_with(store, Some(running), keepalive)
+            }
+            _ => {
+                log(format_args!("[ota] dropping an update for another kernel than the one running"));
+                return withdraw(store, true, "the update was for a kernel that does not run: it was dropped");
+            }
+        },
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(done) => {
+            if let Some(done) = done { log(format_args!("[ota] committed {} keys and {} packs", done.keys, done.packs)); }
+            if matches!(store.stat_kv(OTA_RESULT_KEY), Ok(Some(_))) { let _ = store.delete_kv(OTA_RESULT_KEY); }
         }
-        Err(e) => log(format_args!("[ota] staged update failed ({e:?}), continuing boot")),
+        Err(e @ (HalError::Io | HalError::OutOfMemory)) => log(format_args!("[ota] staged update failed ({e:?}), continuing boot")),
+        Err(HalError::NoSpace) => {
+            log(format_args!("[ota] dropping an update without room to apply it ({} blocks free), continuing boot", store.free_blocks()));
+            withdraw(store, true, "no room to apply the update: it was dropped, free space before staging it again");
+        }
+        Err(HalError::AlreadyMapped) => {
+            log(format_args!("[ota] the staged update would replace local source edits, continuing boot"));
+            withdraw(store, false, "the staged update would replace local source edits: apply it again to keep or discard them");
+        }
+        Err(e) => {
+            log(format_args!("[ota] dropping a damaged update ({e:?}), continuing boot"));
+            withdraw(store, true, "the staged update was damaged: it was dropped");
+        }
     }
+}
+
+/// Ends the request for the staged update, whose items only go with `discard`.
+fn withdraw<D: BlockDevice>(store: &mut Store<'_, D>, discard: bool, why: &str) {
+    // On a full store only the deletion makes room for the reason.
+    if discard { let _ = store.delete_prefix(OTA_ROOT); } else { let _ = store.delete_kv(OTA_APPLY_KEY); }
+    let _ = store.put_kv(OTA_RESULT_KEY, why.as_bytes());
 }
 
 /// What a full store replacement carried over from the store it replaces.
@@ -764,16 +1093,15 @@ pub fn apply_pending<D: BlockDevice>(
 pub struct Preserved {
     /// The Bluetooth bonds `stage_bonds` kept.
     pub bonds: usize,
-    /// The firmware, fleet identity and host-setting keys copied.
+    /// The other device and user keys copied.
     pub keys: usize,
 }
 
 /// Carries this machine's own state from `current` into `image`, a full replacement of its
 /// store, in one generation of `image`: first its Bluetooth bonds through `stage_bonds`,
-/// which knows the pairing codec (`wireless::bt::pairing::stage_bonds`), then every key under
-/// `/firmware/brcm/`, `/etc/fleet/` and `/secrets/fleet/`, and `/etc/hostname`,
-/// `/etc/desk-link.conf` and `/etc/ota.key` (with their `/secrets/` fallbacks). A key the
-/// image supplies wins. Each copy is checked against its source CRC.
+/// which knows the pairing codec (`wireless::bt::pairing::stage_bonds`), then every other
+/// [`is_preserved_device_or_user_key`]. A key the image supplies wins. Each copy is checked
+/// against its source CRC.
 ///
 /// Any error leaves the committed generation of `image` as it was, and the caller must not
 /// write `image` over a store whose state it could not carry.
@@ -782,10 +1110,7 @@ pub fn preserve_device_state<'i, D: BlockDevice>(
     stage_bonds: impl FnOnce(&mut Store<'_, D>, &mut Store<'_, &'i mut [u8]>) -> Result<usize, HalError>,
 ) -> Result<Preserved, HalError> {
     if current.in_transaction() { return Err(HalError::InvalidArg); }
-    let len = workspace_len(image.block_count());
-    let mut ws = Vec::new();
-    ws.try_reserve_exact(len).map_err(|_| HalError::OutOfMemory)?;
-    ws.resize(len, 0);
+    let mut ws = workspace(image.block_count())?;
     let mut incoming = Store::mount(image, &mut ws)?;
     let staged = (|| {
         let bonds = stage_bonds(current, &mut incoming)?;
@@ -804,16 +1129,64 @@ pub fn preserve_device_state<'i, D: BlockDevice>(
     Ok(kept)
 }
 
-fn is_device_key(key: &[u8]) -> bool {
-    DEVICE_KEYS.contains(&key) || DEVICE_TREES.iter().any(|tree| key.starts_with(tree))
+/// In a replacement image: replace a store that is there but cannot be read, and lose what this
+/// machine kept in it. Only its operator can say so.
+pub const REPLACE_DAMAGED_KEY: &[u8] = b"/boot/replace_damaged_store";
+
+/// Makes `image` ready to be written over the store on `dev`: carries over what
+/// [`preserve_device_state`] does, from a store too damaged to mount through
+/// [`Store::mount_salvage`]. `None` when `dev` holds no store. A store that is there but cannot
+/// be read is an error, unless the image holds [`REPLACE_DAMAGED_KEY`]: it is never taken for an
+/// empty disk.
+pub fn prepare_replacement<'d, 'i, D: BlockDevice>(
+    dev: &'d mut D, image: &'i mut [u8],
+    stage_bonds: impl FnOnce(&mut Store<'_, &'d mut D>, &mut Store<'_, &'i mut [u8]>) -> Result<usize, HalError>,
+) -> Result<Option<Preserved>, HalError> {
+    let forced = {
+        let mut ws = workspace(image.block_count())?;
+        Store::mount(&mut *image, &mut ws)?.stat_kv(REPLACE_DAMAGED_KEY)?.is_some()
+    };
+    let lost = |e| if forced { Ok(None) } else { Err(e) };
+    let mut block = workspace(0)?;
+    let sb = match StoreSuperblock::read(dev, &mut block) {
+        Ok(sb) => sb,
+        Err(HalError::NotFound) => {
+            // Neither copy is valid. One that still says what it was is a damaged store.
+            for slot in 0..2 {
+                dev.read_blocks(slot, &mut block)?;
+                if block.starts_with(&STORE_MAGIC) { return lost(HalError::Corrupt); }
+            }
+            return Ok(None);
+        }
+        Err(e) => return lost(e),
+    };
+    let mut ws = workspace(sb.total_blocks)?;
+    let whole = Store::mount(&mut *dev, &mut ws).is_ok();
+    let current = if whole { Store::mount(dev, &mut ws) } else { Store::mount_salvage(dev, &mut ws) };
+    match current.and_then(|mut current| preserve_device_state(&mut current, image, stage_bonds)) {
+        Ok(kept) => Ok(Some(kept)),
+        // A store whose state does not fit the image, or not into memory, is not a damaged one.
+        Err(e @ (HalError::NoSpace | HalError::OutOfMemory)) => Err(e),
+        Err(e) => lost(e),
+    }
 }
 
-/// Stages into `incoming` every device key of `current` that `incoming` lacks.
+fn workspace(blocks: u64) -> Result<Vec<u8>, HalError> {
+    let len = workspace_len(blocks);
+    let mut ws = Vec::new();
+    ws.try_reserve_exact(len).map_err(|_| HalError::OutOfMemory)?;
+    ws.resize(len, 0);
+    Ok(ws)
+}
+
+/// Stages into `incoming` every preserved key of `current` that `incoming` lacks, but the bonds.
 fn stage_device_keys<D: BlockDevice, S: BlockDevice>(
     current: &mut Store<'_, D>, incoming: &mut Store<'_, S>,
 ) -> Result<usize, HalError> {
     let mut keys: Vec<KvRecord> = Vec::new();
-    current.for_each_kv(b"", |rec| if is_device_key(rec.key()) { keys.push(*rec) })?;
+    current.for_each_kv(b"", |rec| {
+        if is_preserved_device_or_user_key(rec.key()) && !BOND_KEYS.contains(&rec.key()) { keys.push(*rec) }
+    })?;
     let mut bounce = Vec::new();
     let mut carried = 0;
     for rec in &keys {
@@ -843,6 +1216,7 @@ fn stage_device_keys<D: BlockDevice, S: BlockDevice>(
 mod tests {
     use super::*;
     use crate::jit_manifest::POOL_SELECTOR_KEY;
+    use crate::self_update::{LEGACY_RESIDENT_KEY as JIT_KEY, PC_RESIDENT_KEYS, RESIDENT_KEY, CompatTuple, KernelInterfaces, RecordSeal, ResidentSource, AB_RELAX_KEYS};
     use crate::store::{
         bundle_encode, encode_overlay_manifest, git_delta_extent_id, overlay_manifest_len, KvSnapshot, OverlayPackEntry,
         GIT_IDX_MIN_LEN,
@@ -916,6 +1290,24 @@ mod tests {
         assert_eq!(block, [5; B]);
         mounted.read_extent(&old, 0, &mut block).unwrap();
         assert_eq!(GitPackExtentHeader::decode(&block, old.byte_len).unwrap().head_commit_oid, [1; 20]);
+    }
+
+    #[test]
+    fn a_trial_with_its_own_resident_leaves_the_shared_one_for_the_rollback() {
+        const TRIAL: &[&[u8]] = &[AB_SLOT_B_KEY, AB_RESIDENT_B_KEY, AB_RESIDENT_RECORD_B_KEY];
+        let mut source = image(32, 2, 64);
+        let (mut a, mut b) = ([0; WS], [0; WS]);
+        let mut release = Store::mount(&mut source[..], &mut b).unwrap();
+        for &key in TRIAL { release.put_kv(key, &[2; 8]).unwrap(); }
+        for (trial, shared) in [(TRIAL, 1), (&TRIAL[..1], 2)] {
+            let mut disk = image(32, 1, 64);
+            let mut target = Store::mount(&mut disk[..], &mut a).unwrap();
+            refresh_system(&mut target, &mut release, trial).unwrap();
+            let mut out = [0; 64];
+            assert_eq!((target.get_kv(JIT_KEY, &mut out), out), (Ok(64), [shared; 64]));
+            assert_eq!(target.stat_kv(slot_resident_key(b'B')).unwrap().is_some(), shared == 1);
+            assert_eq!(target.stat_kv(slot_resident_key(b'A')), Ok(None));
+        }
     }
 
     #[test]
@@ -1249,20 +1641,24 @@ mod tests {
     #[test]
     fn device_state_survives_a_full_image_replacement() {
         let firmware: Vec<u8> = (0..CHUNK + 77).map(|i| i as u8).collect();
-        let carried: [(&[u8], &[u8]); 11] = [
+        let carried: [(&[u8], &[u8]); 18] = [
             (b"/firmware/brcm/brcmbt4388c2-sakhalin-usi.bin", &firmware), (b"/firmware/brcm/SHA256SUMS", b"sums"),
+            (b"/firmware/rtw88/rtw8822b_fw.bin", &firmware), (b"/firmware/rtw88/rtw8822b_phy.bin", b"MPRTPHY1"),
+            (b"/etc/wifi/profiles.conf", b"open Example\n"),
             (b"/etc/fleet/root.pub", b"root"), (b"/etc/fleet/id.key", b"key"), (b"/etc/fleet/id.cred", b"cred"),
             (b"/etc/fleet/revoked", b""), (b"/etc/fleet/hostname", b"test-node"), (b"/etc/desk-link.conf", b"port = 8790\n"),
             (b"/etc/ota.key", &[7; 32]), (b"/etc/devhub.conf", b"name = test-node\n"), (b"/cache/devhub/lease.conf", b"cpus.shared = 4\n"),
+            (b"/cache/etc/tz", b"Europe/Amsterdam\n"), (b"/firmware/other.bin", b"other"), (b"/secrets/vault", b"sealed"), (b"/home/user/notes.txt", b"notes"),
         ];
         let mut disk = image(128, 1, 64);
         let mut flash = image(128, 2, 64);
         let (mut a, mut b) = ([0; WS], [0; WS]);
         let mut current = Store::mount(&mut disk[..], &mut a).unwrap();
         for (key, value) in carried { current.stage_put_kv(key, value).unwrap(); }
-        for key in [&b"/etc/hostname"[..], b"/etc/bt/paired.bin", b"/home/user/notes.txt"] {
+        for key in [&b"/etc/hostname"[..], b"/etc/bt/paired.bin", b"/etc/bt/le_keys.bin"] {
             current.stage_put_kv(key, b"current").unwrap();
         }
+        current.stage_put_kv(b"/cache/relax/index.bin", b"current").unwrap();
         current.commit().unwrap();
         let generation = {
             let mut incoming = Store::mount(&mut flash[..], &mut b).unwrap();
@@ -1273,17 +1669,16 @@ mod tests {
             incoming.stage_put_kv(b"/etc/bt/bd_addr", &[6; 6])?;
             Ok(3)
         });
-        assert_eq!(kept, Ok(Preserved { bonds: 3, keys: carried.len() }));
+        assert_eq!(kept, Ok(Preserved { bonds: 3, keys: carried.len() + 1 }));
         let mut flashed = Store::mount(&mut flash[..], &mut b).unwrap();
         assert_eq!(flashed.superblock().generation, generation + 1);
         for (key, value) in carried { assert_eq!(read(&mut flashed, key), value); }
         assert_eq!(read(&mut flashed, b"/etc/hostname"), b"supplied");
         assert_eq!(read(&mut flashed, b"/etc/bt/bd_addr"), [6; 6]);
         assert_eq!(read(&mut flashed, JIT_KEY), [2; 64]);
-        // Bonds are the hook's to carry; user files and system keys stay the image's.
-        for key in [&b"/etc/bt/paired.bin"[..], b"/home/user/notes.txt"] {
-            assert_eq!(flashed.stat_kv(key), Ok(None));
-        }
+        // Bonds are the hook's to carry, system keys stay the image's and a cache is dropped.
+        assert_eq!(read(&mut flashed, b"/etc/bt/le_keys.bin"), b"current");
+        for key in [&b"/etc/bt/paired.bin"[..], b"/cache/relax/index.bin"] { assert_eq!(flashed.stat_kv(key), Ok(None)); }
     }
 
     #[test]
@@ -1320,9 +1715,10 @@ mod tests {
     }
 
     /// Every key no system update may write.
-    const PRESERVED: [&[u8]; 18] = [
+    const PRESERVED: [&[u8]; 21] = [
         b"/etc/bt/paired.bin", b"/etc/bt/bd_addr", b"/etc/bt/le_keys.bin", b"/firmware/brcm/brcmbt4388c2.bin",
-        b"/firmware/brcm/SHA256SUMS", b"/etc/fleet/id.key", b"/etc/fleet/id.cred", b"/etc/fleet/root.pub",
+        b"/firmware/brcm/SHA256SUMS", b"/firmware/rtw88/rtw8822b_fw.bin", b"/firmware/rtw88/rtw8822b_phy.bin",
+        b"/etc/wifi/profiles.conf", b"/etc/fleet/id.key", b"/etc/fleet/id.cred", b"/etc/fleet/root.pub",
         b"/etc/hostname", b"/etc/desk-link.conf", b"/etc/ota.key", b"/etc/devhub.conf",
         b"/cache/devhub/lease.conf", b"/cache/code/selector.bin", b"/secrets/fleet/id.key", b"/secrets/ota.key",
         b"/home/user/notes.txt", b"/home/user/.config/app.toml",
@@ -1348,7 +1744,7 @@ mod tests {
         for key in PRESERVED {
             target.stage_put_kv(key, &own_value(key)).unwrap();
             release.stage_put_kv(key, b"a release's value").unwrap();
-            assert!(is_preserved_key(key) && !is_system_key(key));
+            assert!((is_preserved_device_or_user_key(key) || key.starts_with(b"/cache/")) && !is_system_key(key));
             // Only a pool file the OTA service stages by name lands under `/cache/`.
             let item = core::str::from_utf8(&key[1..]).unwrap();
             assert_eq!(staged_target(item), key.starts_with(b"/cache/code/").then_some(StagedTarget::Key), "{item}");
@@ -1433,7 +1829,7 @@ mod tests {
             "etc/fleet/id.key", "home/user/notes.txt", "secrets/ota.key", "../x", "git/../etc/ota.key", "git//HEAD",
             "/git/HEAD", "git/packs/manifest.bin", "boot/active_slot", "boot/slot_b/Image", "kernel", "cache/code",
             "cache/code/", "cache/codedb", "cache/codedb/", "cache/codedbx/root", "cache/relax/x", "cache/ota/staged",
-            "overlay/src/lib.rs",
+            "overlay/src/lib.rs", "sys/makepad-relax.elf",
         ] {
             let line = alloc::format!("MKPOTA1 overlay=refuse\n{digest} 1 {item}\n");
             assert_eq!(OtaRecord::parse(line.as_bytes()), Err(HalError::InvalidArg), "{item}");
@@ -1661,6 +2057,106 @@ mod tests {
         assert_eq!(store.stat_kv(b"/vm/linux-arm64.img"), Ok(None));
     }
 
+    /// The files a sender stages for `archive`: those of a store it installed the archive into.
+    fn staged_archive(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use crate::jit_cache_pack::{archive_key, install, Install, InstallOutcome};
+        let mut disk = vec![0; 256 * B];
+        let mut ws = [0; WS];
+        let mut store = Store::format(&mut disk[..], &mut ws).unwrap();
+        let how = Install::new(crate::jit_manifest::PoolTarget::Aarch64LinuxLse);
+        let Ok(InstallOutcome::Committed { selector, .. }) = install(&mut store, archive, how, &mut [0; B], &crate::pool_wire::NeverCancel) else { panic!() };
+        [RELEASE_SELECTOR_KEY.into(), archive_key(&selector.current)].map(|key: String| (key[1..].into(), read(&mut store, key.as_bytes()))).into()
+    }
+
+    #[test]
+    fn a_staged_archive_follows_the_installed_one_and_keeps_it_for_a_rollback() {
+        use crate::jit_cache_pack::{archive_key, fixture};
+        use crate::jit_manifest::{pool_fixture::{inputs, seal}, PoolTarget};
+        let lse = PoolTarget::Aarch64LinuxLse;
+        let archives = [1, 2, 3].map(|revision| fixture::archive(lse.arch(), &[seal(&inputs("wm", lse))], revision));
+        let mut disk = device(512);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        let mut update = |archive: &[u8]| {
+            let owned = staged_archive(archive);
+            let files: Vec<(&str, Vec<u8>)> = owned.iter().map(|(item, bytes)| (item.as_str(), bytes.clone())).collect();
+            stage(&mut store, &files, OverlayEdits::Refuse);
+            commit_staged(&mut store).unwrap().unwrap();
+            let selector = installed(&mut store).unwrap().unwrap();
+            let mut held = Vec::new();
+            store.for_each_kv(RELEASE_DIR.as_bytes(), |rec| if rec.key() != RELEASE_SELECTOR_KEY.as_bytes() { held.push(rec.key().to_vec()) }).unwrap();
+            held.sort();
+            let mut named: Vec<_> = [Some(selector.current), selector.previous].iter().flatten().map(|t| archive_key(t).into_bytes()).collect();
+            named.sort();
+            assert_eq!(held, named, "the store holds what its selector names");
+            assert_eq!(read(&mut store, archive_key(&selector.current).as_bytes()), archive);
+            selector
+        };
+        let one = update(&archives[0]);
+        assert_eq!((one.current.generation, one.previous), (1, None));
+        let two = update(&archives[1]);
+        assert_eq!((two.current.generation, two.previous), (2, Some(one.current)));
+        let again = update(&archives[1]);
+        assert_eq!((again.current.root_sha256, again.previous), (two.current.root_sha256, Some(one.current)), "the same archive again");
+        let three = update(&archives[2]);
+        assert_eq!((three.current.generation, three.previous), (4, Some(again.current)));
+        let back = update(&archives[1]);
+        assert_eq!((back.current.root_sha256, back.previous), (two.current.root_sha256, Some(three.current)));
+    }
+
+    #[test]
+    fn a_staged_archive_leaves_only_slabs_that_a_launch_can_take() {
+        use crate::jit_cache_pack::{fixture::{self, slab, slab_launch}, inspect_archive};
+        use crate::jit_manifest::{pool_fixture::{inputs, seal}, PoolApp, PoolTarget};
+        use crate::pool_wire::{slab::SlabKind, NeverCancel};
+        let lse = PoolTarget::Aarch64LinuxLse;
+        let mut disk = device(512);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        // (each release has other apps: a record goes with its archive, or when the app's new one replaces it)
+        let wm = seal(&inputs("wm", lse));
+        let apps = [wm, PoolApp::child("settings").unwrap().child_seal(lse, &wm).unwrap()];
+        let mut update = |revision: u8, app: usize, slabs: Option<[u8; 2]>| {
+            let archive = fixture::archive(lse.arch(), &[apps[app]], revision);
+            let info = inspect_archive(&archive[..], lse, None, &mut [0; B], &NeverCancel).unwrap();
+            let mut owned = staged_archive(&archive);
+            let made = slabs.map(|keys| [slab(SlabKind::Base, keys[0], 0), slab(SlabKind::App, keys[1], keys[0]), slab_launch(&info.apps[0], info.root(), keys)]);
+            let keys: Vec<Vec<u8>> = made.iter().flatten().map(|(key, _)| key.clone().into_bytes()).collect();
+            owned.extend(made.into_iter().flatten().map(|(key, bytes)| (key[1..].into(), bytes)));
+            let files: Vec<(&str, Vec<u8>)> = owned.iter().map(|(item, bytes)| (item.as_str(), bytes.clone())).collect();
+            stage(&mut store, &files, OverlayEdits::Refuse);
+            commit_staged(&mut store).unwrap().unwrap();
+            let mut held = Vec::new();
+            store.for_each_kv(SLABS_DIR.as_bytes(), |rec| held.push(rec.key().to_vec())).unwrap();
+            held.sort();
+            (keys, held)
+        };
+        let all = |parts: &[&[Vec<u8>]]| { let mut all = parts.concat(); all.sort(); all.dedup(); all };
+        let (one, held) = update(1, 0, Some([1, 2]));
+        assert_eq!(held, all(&[&one]));
+        let (two, held) = update(2, 1, Some([1, 3]));
+        assert_eq!(held, all(&[&one, &two]), "the archive kept for a rollback keeps its slabs");
+        let (three, held) = update(3, 1, Some([4, 5]));
+        assert_eq!(held, all(&[&three]), "the first archive is gone, and the second one's app has a new record");
+        let (_, held) = update(4, 0, None);
+        assert_eq!(held, all(&[&three]));
+        assert!(update(5, 0, None).1.is_empty(), "an archive without slabs");
+    }
+
+    #[test]
+    fn a_staged_selector_without_its_archive_changes_nothing() {
+        let archive = crate::jit_cache_pack::fixture::archive(crate::pool_wire::record::TargetArch::Aarch64,
+            &[crate::jit_manifest::pool_fixture::seal(&crate::jit_manifest::pool_fixture::inputs("wm", crate::jit_manifest::PoolTarget::Aarch64LinuxLse))], 1);
+        let mut disk = device(256);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        let (selector, bytes) = staged_archive(&archive).remove(0);
+        stage(&mut store, &[(selector.as_str(), bytes)], OverlayEdits::Refuse);
+        assert_eq!(commit_staged(&mut store), Err(HalError::NotFound));
+        assert!(!store.in_transaction());
+        assert_eq!(installed(&mut store), Ok(None));
+    }
+
     /// A pool and its CodeDB, its selector staged first so only the commit can hold it back.
     fn staged_pool() -> Vec<(String, Vec<u8>)> {
         let (id, seal) = ("0f".repeat(16), "ab".repeat(32));
@@ -1756,7 +2252,7 @@ mod tests {
         let mut store = Store::mount(Counted { bytes: &mut disk, writes: &writes }, &mut a).unwrap();
         store.enable_index();
         let (generation, free) = (store.superblock().generation, store.free_blocks());
-        assert_eq!(commit_staged_with(&mut store, || kicks.push(writes.get())), Ok(Some(Committed { keys: files.len(), packs: 0 })));
+        assert_eq!(commit_staged_with(&mut store, None, || kicks.push(writes.get())), Ok(Some(Committed { keys: files.len(), packs: 0 })));
         assert_eq!(store.superblock().generation, generation + 1, "one generation");
         // Every file is verified before the first write, and every key is kicked as it leaves
         // its staging key and as it lands.
@@ -1780,39 +2276,351 @@ mod tests {
         assert_eq!(read(&mut store, b"/overlay/src/lib.rs"), b"edit");
     }
 
+    const KERNEL: RunningKernel<'static> = RunningKernel { sha256: [0xa; 32], len: 9, images: &[], hands_over: false };
+
+    fn boot(store: &mut Store<'_, impl BlockDevice>, running: &RunningKernel<'_>) -> Vec<String> {
+        let mut log = Vec::new();
+        apply_pending(store, running, || 0, || {}, |line| log.push(format!("{line}")));
+        log
+    }
+
+    /// Stages `files` for `kernel` and asks for them at the next boot.
+    fn request(store: &mut Store<'_, impl BlockDevice>, files: &[(&str, Vec<u8>)], kernel: [u8; 32]) {
+        let record = stage(store, files, OverlayEdits::Discard);
+        store.put_kv(OTA_APPLY_KEY, &OtaRecord { kernel: Some(kernel), ..record }.encode()).unwrap();
+    }
+
     #[test]
-    fn a_boot_says_what_it_applies_and_leaves_an_update_without_room_staged() {
+    fn a_rolled_back_kernel_drops_the_update_or_gets_its_resident_back() {
+        let files = staged_release(2, B + 9);
+        // The new kernel is known by its image in the slot, and runs its first 5000 bytes.
+        let image: Vec<u8> = (0..9000).map(|i| (i * 13) as u8).collect();
+        let new = RunningKernel { sha256: Sha256::digest(&image[..5000]), len: 5000, images: &[AB_SLOT_A_KEY, AB_SLOT_B_KEY], hands_over: true };
+        let mut disk = device(256);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        store.put_kv(AB_SLOT_B_KEY, &image).unwrap();
+        // The new kernel never got as far as the store: the old one drops its update.
+        request(&mut store, &files, Sha256::digest(&image));
+        assert_eq!(boot(&mut store, &KERNEL), ["[ota] dropping an update for another kernel than the one running"]);
+        assert_version(&mut store, 1, 64);
+        let mut left = 0;
+        store.for_each_kv(OTA_ROOT, |_| left += 1).unwrap();
+        assert_eq!(left, 0);
+        assert!(read(&mut store, OTA_RESULT_KEY).starts_with(b"the update was for a kernel that does not run"));
+        assert_eq!(read(&mut store, RUNNING_KERNEL_KEY), KERNEL.sha256);
+        // It committed the update and then failed its trial: the old kernel gets its resident back.
+        request(&mut store, &files, Sha256::digest(&image));
+        assert_eq!(boot(&mut store, &new), ["[ota] applying 6 staged item(s)", "[ota] committed 4 keys and 2 packs"]);
+        assert_eq!(read(&mut store, JIT_KEY), files[0].1);
+        assert_eq!(read(&mut store, PREVIOUS_RESIDENT_KEY), [1; 64]);
+        assert_eq!(boot(&mut store, &KERNEL), ["[ota] put the previous resident back: the kernel it came with does not run"]);
+        assert_eq!(read(&mut store, JIT_KEY), [1; 64]);
+        assert!(boot(&mut store, &KERNEL).is_empty());
+        for key in [PREVIOUS_RESIDENT_KEY, RESIDENT_TRIAL_KEY] { assert_eq!(store.stat_kv(key), Ok(None)); }
+    }
+
+    #[test]
+    fn a_first_stage_kernel_leaves_the_update_to_the_one_it_starts() {
+        let mut disk = device(256);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        let first = RunningKernel { sha256: [0xb; 32], hands_over: true, ..KERNEL };
+        let jit = |version: u8| [("sys/makepad-jit.elf", vec![version; B + 9])];
+        request(&mut store, &jit(2), KERNEL.sha256);
+        assert!(boot(&mut store, &first).is_empty());
+        assert_eq!(read(&mut store, JIT_KEY), [1; 64]);
+        assert_eq!(boot(&mut store, &KERNEL)[1], "[ota] committed 1 keys and 0 packs");
+        // The resident's first restart passes the first stage as well.
+        assert!(boot(&mut store, &first).is_empty() && boot(&mut store, &KERNEL).is_empty());
+        assert_eq!(read(&mut store, JIT_KEY), jit(2)[0].1);
+        // Twice in a row: the kernel it came for is not started any more.
+        assert!(boot(&mut store, &first).is_empty());
+        request(&mut store, &jit(3), KERNEL.sha256);
+        assert_eq!(boot(&mut store, &first), ["[ota] put the previous resident back: the kernel it came with does not run",
+            "[ota] dropping an update for another kernel than the one running"]);
+        assert_eq!(read(&mut store, JIT_KEY), [1; 64]);
+        assert_eq!(store.stat_kv(PASSED_OVER_KEY), Ok(None));
+    }
+
+    #[test]
+    fn an_updated_resident_must_prove_itself_on_the_kernel_it_came_for() {
+        let mut disk = device(256);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        let jit = |version: u8| [("sys/makepad-jit.elf", vec![version; B + 9])];
+        request(&mut store, &jit(2), KERNEL.sha256);
+        boot(&mut store, &KERNEL);
+        // A second unproven resident keeps the proven one, and has its starts to itself.
+        request(&mut store, &jit(3), KERNEL.sha256);
+        for _ in 0..RESIDENT_STARTS {
+            boot(&mut store, &KERNEL);
+            assert_eq!(read(&mut store, JIT_KEY), jit(3)[0].1);
+            assert_eq!(read(&mut store, PREVIOUS_RESIDENT_KEY), [1; 64]);
+        }
+        assert_eq!(boot(&mut store, &KERNEL), ["[ota] put the previous resident back: it never stayed up"]);
+        assert_eq!(read(&mut store, JIT_KEY), [1; 64]);
+        // One that proved itself stays, and so does one stored past the update.
+        for proven in [true, false] {
+            request(&mut store, &jit(4), KERNEL.sha256);
+            boot(&mut store, &KERNEL);
+            if proven { store.delete_kv(RESIDENT_TRIAL_KEY).unwrap(); } else { store.put_kv(JIT_KEY, &[5; 7]).unwrap(); }
+            for _ in 0..=RESIDENT_STARTS { assert!(boot(&mut store, &KERNEL).is_empty()); }
+            assert_eq!(read(&mut store, JIT_KEY), if proven { jit(4)[0].1.clone() } else { vec![5; 7] });
+            assert_eq!(store.stat_kv(PREVIOUS_RESIDENT_KEY), Ok(None));
+        }
+    }
+
+    /// What a kernel that only knows `/sys/makepad-jit.elf` starts, and can put back, after a rollback.
+    #[test]
+    fn an_update_keeps_the_stores_resident_name_for_the_other_slots_kernel() {
+        for (key, other) in [(JIT_KEY, RESIDENT_KEY), (RESIDENT_KEY, JIT_KEY)] {
+            let mut disk = device(256);
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+            if key != JIT_KEY { store.stage_move_kvs(&[(JIT_KEY, key)], || {}).unwrap(); store.commit().unwrap(); }
+            request(&mut store, &[(RESIDENT_ITEM, vec![2; B + 9])], KERNEL.sha256);
+            boot(&mut store, &KERNEL);
+            assert_eq!((read(&mut store, key), read(&mut store, PREVIOUS_RESIDENT_KEY)), (vec![2; B + 9], vec![1; 64]));
+            assert_eq!(store.stat_kv(other), Ok(None), "a second name hides one of them");
+            assert_eq!(booted(&mut store, 1, KERNEL.sha256), [2; B + 9]);
+            // The kernel before it runs again.
+            let old = RunningKernel { sha256: [0xd; 32], ..KERNEL };
+            assert_eq!(boot(&mut store, &old), ["[ota] put the previous resident back: the kernel it came with does not run"]);
+            assert_eq!((read(&mut store, key), store.stat_kv(other)), (vec![1; 64], Ok(None)));
+
+            // A release of either name lands there as well.
+            for (version, named) in [(3, JIT_KEY), (4, RESIDENT_KEY)] {
+                let mut source = image(128, version, 64);
+                let mut b = [0; WS];
+                let mut release = Store::mount(&mut source[..], &mut b).unwrap();
+                if named != JIT_KEY { release.stage_move_kvs(&[(JIT_KEY, named)], || {}).unwrap(); release.commit().unwrap(); }
+                refresh_system_with(&mut store, &mut release, &[], OverlayEdits::Discard).unwrap();
+                assert_eq!((read(&mut store, key), store.stat_kv(other)), (vec![version; 64], Ok(None)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_refresh_with_a_trial_kernel_keeps_the_resident_of_the_one_before_it() {
+        let image_b: Vec<u8> = (0..9000).map(|i| (i * 13) as u8).collect();
+        let new = RunningKernel { sha256: Sha256::digest(&image_b[..5000]), len: 5000, images: &[AB_SLOT_A_KEY, AB_SLOT_B_KEY], hands_over: true };
+        let first = RunningKernel { sha256: [0xb; 32], hands_over: true, ..KERNEL };
+        for key in SHARED_RESIDENT_KEYS {
+            let mut disk = device(256);
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+            if key != JIT_KEY { store.stage_move_kvs(&[(JIT_KEY, key)], || {}).unwrap(); store.commit().unwrap(); }
+            let refresh = |store: &mut Store<'_, &mut [u8]>, version: u8| {
+                let mut source = image(128, version, 64);
+                let mut b = [0; WS];
+                let mut release = Store::mount(&mut source[..], &mut b).unwrap();
+                release.put_kv(AB_SLOT_B_KEY, &image_b).unwrap();
+                let before = store.superblock().generation;
+                refresh_system_with(store, &mut release, &[AB_SLOT_B_KEY], OverlayEdits::Discard).unwrap();
+                assert_eq!(store.superblock().generation, before + 1, "one commit holds the backup too");
+                assert_eq!((read(store, key), read(store, PREVIOUS_RESIDENT_KEY)), (vec![version; 64], vec![1; 64]));
+            };
+            // The new kernel starts with the new resident and fails: the old one gets its own back.
+            refresh(&mut store, 2);
+            assert!(boot(&mut store, &first).is_empty() && boot(&mut store, &new).is_empty());
+            assert_eq!(read(&mut store, key), [2; 64]);
+            assert!(boot(&mut store, &first).is_empty());
+            assert_eq!(boot(&mut store, &KERNEL), ["[ota] put the previous resident back: the kernel it came with does not run"]);
+            assert_eq!(read(&mut store, key), [1; 64]);
+            for gone in [PREVIOUS_RESIDENT_KEY, RESIDENT_TRIAL_KEY] { assert_eq!(store.stat_kv(gone), Ok(None)); }
+            // A first stage that stays in recovery takes another refresh: the proven resident is
+            // still the one kept, and the newest has all its starts.
+            refresh(&mut store, 2);
+            assert!(boot(&mut store, &first).is_empty());
+            refresh(&mut store, 3);
+            for _ in 0..RESIDENT_STARTS {
+                assert!(boot(&mut store, &first).is_empty() && boot(&mut store, &new).is_empty());
+                assert_eq!(read(&mut store, key), [3; 64]);
+            }
+            assert!(boot(&mut store, &first).is_empty());
+            assert_eq!(boot(&mut store, &new), ["[ota] put the previous resident back: it never stayed up"]);
+            assert_eq!(read(&mut store, key), [1; 64]);
+        }
+    }
+
+    #[test]
+    fn a_packed_resident_never_hides_an_update_on_a_pc() {
+        let packed = PC_RESIDENT_KEYS[2];
+        for key in SHARED_RESIDENT_KEYS {
+            let mut disk = device(256);
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+            if key != JIT_KEY { store.stage_move_kvs(&[(JIT_KEY, key)], || {}).unwrap(); }
+            store.stage_put_kv(packed, b"stale").unwrap();
+            store.commit().unwrap();
+            request(&mut store, &[(RESIDENT_ITEM, vec![2; B + 9])], KERNEL.sha256);
+            boot(&mut store, &KERNEL);
+            let found = PC_RESIDENT_KEYS.into_iter().find(|key| store.stat_kv(key).unwrap().is_some());
+            assert_eq!(found.map(|key| read(&mut store, key)), Some(vec![2; B + 9]));
+        }
+    }
+
+    /// A committed slot of `kernel` with a resident of its own.
+    fn pair(store: &mut Store<'_, impl BlockDevice>, slot: u8, kernel: [u8; 32], image: &[u8]) {
+        let compat = CompatTuple { pal_version: 26, ..CompatTuple::default() };
+        SlotResident { slot, kernel_sha256: kernel, sha256: Sha256::digest(image), size: image.len() as u64, compat }.stage(store, RecordSeal::Digest).unwrap();
+        store.stage_put_kv(AB_RELAX_KEYS[usize::from(slot)], image).unwrap();
+        store.commit().unwrap();
+    }
+
+    fn booted(store: &mut Store<'_, impl BlockDevice>, slot: u8, kernel: [u8; 32]) -> Vec<u8> {
+        let serves = KernelInterfaces::exactly(CompatTuple { pal_version: 26, ..CompatTuple::default() });
+        match SlotResident::select(store, slot, &kernel, RecordSeal::Digest, &serves).unwrap() {
+            ResidentSource::Paired(_, key) | ResidentSource::Shared(key) => read(store, key),
+            ResidentSource::Missing => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_updated_shared_resident_takes_the_place_of_the_running_slots_own() {
+        let jit = |version: u8| [("sys/makepad-jit.elf", vec![version; B + 9])];
+        for by_journal in [true, false] {
+            let mut disk = device(256);
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+            if by_journal {
+                SelfUpdateRecord::new(1, KERNEL.sha256, 1).unwrap().write_to(&mut store).unwrap();
+            } else {
+                store.put_kv(AB_ACTIVE_KEY, b"B").unwrap();
+            }
+            pair(&mut store, 0, [0xc; 32], &[7; 70]);
+            pair(&mut store, 1, KERNEL.sha256, &[8; 80]);
+            request(&mut store, &jit(2), KERNEL.sha256);
+            assert_eq!(booted(&mut store, 1, KERNEL.sha256), [8; 80]);
+            boot(&mut store, &KERNEL);
+            assert_eq!(booted(&mut store, 1, KERNEL.sha256), jit(2)[0].1);
+            assert_eq!(booted(&mut store, 0, [0xc; 32]), [7; 70], "another kernel keeps its own");
+            // It never proves itself: back comes what this kernel ran, not the old shared one.
+            for _ in 0..RESIDENT_STARTS { boot(&mut store, &KERNEL); }
+            assert_eq!(booted(&mut store, 1, KERNEL.sha256), [8; 80]);
+
+            // A slot on trial with a pair an earlier update left: the shared one it replaces is kept.
+            pair(&mut store, 0, KERNEL.sha256, &[9; 90]);
+            request(&mut store, &jit(3), KERNEL.sha256);
+            boot(&mut store, &KERNEL);
+            assert_eq!(booted(&mut store, 0, KERNEL.sha256), jit(3)[0].1);
+            assert_eq!(read(&mut store, PREVIOUS_RESIDENT_KEY), [8; 80]);
+        }
+    }
+
+    #[test]
+    fn a_finished_trial_takes_the_callers_keys_along_or_stays_open() {
+        let mut disk = trial();
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        begin_trial(&mut store, b'B', true).unwrap();
+        let refused = finish_trial_with(&mut store, b'B', TrialOutcome::Confirm, |s| s.stage_put_kv(b"/note", b"x").and(Err(HalError::Io)));
+        assert_eq!((refused, store.in_transaction(), store.stat_kv(b"/note")), (Err(HalError::Io), false, Ok(None)));
+        assert_eq!(read(&mut store, AB_PENDING_KEY), b"B");
+        finish_trial_with(&mut store, b'B', TrialOutcome::Confirm, |s| s.stage_put_kv(b"/note", b"x")).unwrap();
+        assert_eq!((read(&mut store, AB_ACTIVE_KEY), read(&mut store, b"/note")), (b"B".to_vec(), b"x".to_vec()));
+    }
+
+    #[test]
+    fn a_damaged_update_is_dropped_and_never_tried_again() {
+        let files = staged_release(2, B + 9);
+        let mut disk = device(256);
+        let mut ws = [0; WS];
+        let mut store = Store::mount(&mut disk[..], &mut ws).unwrap();
+        request(&mut store, &files, KERNEL.sha256);
+        store.put_kv(&stage_key("git/HEAD"), &[9]).unwrap();
+        assert_eq!(boot(&mut store, &KERNEL)[1], "[ota] dropping a damaged update (Corrupt), continuing boot");
+        store.put_kv(OTA_APPLY_KEY, b"not a record").unwrap();
+        assert_eq!(boot(&mut store, &KERNEL), ["[ota] dropping a damaged update (Corrupt), continuing boot"]);
+        assert!(boot(&mut store, &KERNEL).is_empty());
+        assert_eq!(read(&mut store, OTA_RESULT_KEY), b"the staged update was damaged: it was dropped");
+        assert_version(&mut store, 1, 64);
+        assert_preserved(&mut store);
+    }
+
+    #[test]
+    fn a_damaged_store_keeps_its_identity_or_refuses_to_be_replaced() {
+        let old = device(256);
+        let sb = *Store::mount(&mut old.clone()[..], &mut [0; WS]).unwrap().superblock();
+        let replace = |mut disk: Vec<u8>, force: bool| {
+            let (mut flash, mut ws) = (image(256, 2, 64), [0; WS]);
+            if force { Store::mount(&mut flash[..], &mut ws).unwrap().put_kv(REPLACE_DAMAGED_KEY, b"").unwrap(); }
+            let kept = prepare_replacement(&mut &mut disk[..], &mut flash, |_, _| Ok(0));
+            (kept, flash)
+        };
+        let carried = |mut flash: Vec<u8>| {
+            let mut ws = [0; WS];
+            let mut store = Store::mount(&mut flash[..], &mut ws).unwrap();
+            for key in PRESERVED.iter().filter(|key| !key.starts_with(b"/cache/code/") && !BOND_KEYS.contains(key)) {
+                assert_eq!(read(&mut store, key), own_value(key));
+            }
+            assert_eq!(read(&mut store, JIT_KEY), [2; 64]);
+        };
+        let count = PRESERVED.len() - 3;
+        let whole = Ok(Some(Preserved { bonds: 0, keys: count }));
+        let (kept, flash) = replace(old.clone(), false);
+        assert_eq!(kept, whole);
+        carried(flash);
+        // A bitmap of zeros, and one table block that names another's blocks as well.
+        let mut lost = old.clone();
+        lost[sb.bitmap_block as usize * B..][..B].fill(0);
+        let (kept, flash) = replace(lost.clone(), false);
+        assert_eq!(kept, whole);
+        carried(flash);
+        crate::store::tests::share_blocks(&mut lost);
+        assert!(matches!(Store::mount(&mut lost[..], &mut [0; WS]), Err(HalError::Corrupt)));
+        let (kept, flash) = replace(lost, false);
+        assert_eq!(kept, whole);
+        carried(flash);
+        // A damaged directory, or two damaged superblocks: there is a store, so nothing is flashed.
+        let mut headless = old.clone();
+        for block in 0..2 { headless[block * B + 100] = 1; headless[block * B + 80] ^= 1; }
+        headless[..8].copy_from_slice(&STORE_MAGIC);
+        let mut torn = old.clone();
+        torn[sb.kv_root_block as usize * B + 900] ^= 1;
+        for damaged in [headless, torn] {
+            assert_eq!(replace(damaged.clone(), false).0, Err(HalError::Corrupt));
+            assert_eq!(replace(damaged, true).0, Ok(None));
+        }
+        assert_eq!(replace(vec![0; 256 * B], false).0, Ok(None), "an empty disk");
+    }
+
+    #[test]
+    fn a_boot_says_what_it_applies_and_asks_only_once_for_room() {
         let files = staged_release(2, B + 9);
         let mut disk = device(256);
         let mut a = [0; WS];
         let mut store = Store::mount(&mut disk[..], &mut a).unwrap();
         stage(&mut store, &files, OverlayEdits::Discard);
+        store.put_kv(RUNNING_KERNEL_KEY, &KERNEL.sha256).unwrap();
         let mut filler = 0;
-        while store.free_blocks() > 4 {
-            store.put_kv(alloc::format!("/home/user/filler{filler}").as_bytes(), &[7; B]).unwrap();
-            filler += 1;
-        }
+        while store.put_kv(alloc::format!("/home/user/filler{filler}").as_bytes(), &[7; B]).is_ok() { filler += 1; }
         let mut log = Vec::new();
-        let generation = store.superblock().generation;
-        apply_pending(&mut store, || 0, || {}, |line| log.push(alloc::format!("{line}")));
+        let free = store.free_blocks();
+        apply_pending(&mut store, &KERNEL, || 0, || {}, |line| log.push(alloc::format!("{line}")));
         assert_eq!(log, [String::from("[ota] applying 6 staged item(s)"),
-            alloc::format!("[ota] no room for the staged update ({} blocks free), continuing boot", store.free_blocks())]);
-        assert_eq!(store.superblock().generation, generation, "nothing written");
-        assert!(store.stat_kv(OTA_APPLY_KEY).unwrap().is_some(), "left for the next boot");
-        store.delete_prefix(b"/home/user/filler").unwrap();
+            alloc::format!("[ota] dropping an update without room to apply it ({free} blocks free), continuing boot")]);
+        assert_eq!(read(&mut store, OTA_RESULT_KEY), b"no room to apply the update: it was dropped, free space before staging it again");
         log.clear();
+        let generation = store.superblock().generation;
+        apply_pending(&mut store, &KERNEL, || 0, || {}, |line| log.push(alloc::format!("{line}")));
+        assert!(log.is_empty() && store.superblock().generation == generation, "the next boot does not try again");
+        store.delete_prefix(b"/home/user/filler").unwrap();
+        stage(&mut store, &files, OverlayEdits::Discard);
         // A clock that moves 400 ms a reading: a kick at the start, then one every third reading.
         let (reads, kicks) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u64));
         let clock = || {
             reads.set(reads.get() + 1);
             reads.get() * 400_000_000
         };
-        apply_pending(&mut store, clock, || kicks.set(kicks.get() + 1), |line| log.push(alloc::format!("{line}")));
+        apply_pending(&mut store, &KERNEL, clock, || kicks.set(kicks.get() + 1), |line| log.push(alloc::format!("{line}")));
         assert_eq!(log, ["[ota] applying 6 staged item(s)", "[ota] committed 4 keys and 2 packs"]);
         assert!(reads.get() > 6, "{} readings", reads.get());
         assert_eq!(kicks.get(), 1 + (reads.get() - 1) / 3, "{} readings", reads.get());
+        assert_eq!(store.stat_kv(OTA_RESULT_KEY), Ok(None));
         log.clear();
-        apply_pending(&mut store, || 0, || {}, |line| log.push(alloc::format!("{line}")));
+        apply_pending(&mut store, &KERNEL, || 0, || {}, |line| log.push(alloc::format!("{line}")));
         assert!(log.is_empty(), "{log:?}");
         drop(store);
         assert_committed(&mut Store::mount(&mut disk[..], &mut a).unwrap(), &files);

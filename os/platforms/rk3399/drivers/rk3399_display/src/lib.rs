@@ -15,6 +15,7 @@ pub mod hdmi;
 pub mod mipi_dsi;
 pub mod mmio;
 pub mod multi_head;
+pub mod port;
 pub mod vop;
 
 pub use board::{DisplayBoard, Pin, Timing};

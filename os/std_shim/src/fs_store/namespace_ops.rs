@@ -414,7 +414,7 @@ pub(super) unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> 
     };
     if folder && !mnt::children(&path).is_empty() { return fail(mnt::EBUSY); }
     if let Some((slot, rel)) = mnt::find(&path) {
-        return slot.modify(|v| v.remove(rel, folder)).map_or_else(fail, |_| 0);
+        return slot.remove(rel, folder).map_or_else(fail, |_| 0);
     }
     if is_mnt_path(&path) {
         return fail(EROFS);
@@ -490,7 +490,6 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
 }
 
 pub(super) const RENAME_NOREPLACE: u32 = 1;
-const RENAME_EXCHANGE: u32 = 2;
 
 fn moved_mount_dirs(id: u32, old: &[u8], new: &[u8], exchange: bool) {
     let mut fs = FS.lock();
@@ -519,7 +518,7 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
 
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn renameat2(old_dir: c_int, old: *const c_char, new_dir: c_int, new: *const c_char, flags: u32) -> c_int {
-    if !matches!(flags, 0 | RENAME_NOREPLACE | RENAME_EXCHANGE) { return fail(EINVAL); }
+    if !matches!(flags, 0 | RENAME_NOREPLACE | mnt::RENAME_EXCHANGE) { return fail(EINVAL); }
     let exclusive = flags == RENAME_NOREPLACE;
     let (old, new) = match (resolve_path(old_dir, old), resolve_path(new_dir, new)) {
         (Ok(old), Ok(new)) => (old, new),
@@ -527,13 +526,13 @@ pub unsafe extern "C" fn renameat2(old_dir: c_int, old: *const c_char, new_dir: 
     };
     if !mnt::children(&old).is_empty() || !mnt::children(&new).is_empty() { return fail(mnt::EBUSY); }
     if let Some(result) = mounted_pair(old.clone(), new.clone(), false, |slot, from, to| {
-        slot.modify(|v| v.rename(from, to, flags))?;
-        moved_mount_dirs(slot.id(), &old, &new, flags == RENAME_EXCHANGE);
+        slot.rename(from, to, flags)?;
+        moved_mount_dirs(slot.id(), &old, &new, flags == mnt::RENAME_EXCHANGE);
         Ok(())
     }) {
         return result.map_or_else(fail, |_| 0);
     }
-    if flags == RENAME_EXCHANGE { return fail(EOPNOTSUPP); }
+    if flags == mnt::RENAME_EXCHANGE { return fail(EOPNOTSUPP); }
     if vault_fs::contains(&old) || vault_fs::contains(&new) {
         if exclusive { return fail(EOPNOTSUPP); }
         return vault_fs::rename(&old, &new).map_or_else(fail, |_| {
@@ -655,8 +654,11 @@ fn rename_tree(ns: &mut Namespace, old: &[u8], new: &[u8]) -> Result<(), i32> {
         fs.dir_mtimes.remove(new);
         for path in core::iter::once(old).chain(live.iter().map(|(path, _)| path.as_slice())) {
             let dest = moved(path);
-            if let Some(node) = fs.ram.remove(path) { fs.ram.insert(dest.clone(), node); }
-            if let Some(time) = fs.dir_mtimes.remove(path) { fs.dir_mtimes.insert(dest, time); }
+            if let Some(node) = fs.ram.remove(path) { fs.ram.insert(dest, node); }
+        }
+        let stamped: Vec<_> = fs.dir_mtimes.keys().filter(|path| *path == old || path.starts_with(&prefix)).cloned().collect();
+        for path in stamped {
+            if let Some(time) = fs.dir_mtimes.remove(&path) { fs.dir_mtimes.insert(moved(&path), time); }
         }
         for file in fs.fds.iter().flatten() {
             if let Node::Dir { moved: renamed } = &file.node {
@@ -765,13 +767,38 @@ pub(super) fn rename_persistent(old: &[u8], new: &[u8], exclusive: bool) -> Resu
     Ok(())
 }
 
-// The name change has already succeeded. An ancillary timestamp failure must
-// not cause a caller to retry a move whose source no longer exists.
+/// How far a folder's stored modification time may lag behind the one it shows.
+const DIR_STAMP_LAG_NS: i64 = 5 * NS_PER_SEC;
+
+/// Stamps the folder of a name that came or went. The folder's record follows when it is
+/// `DIR_STAMP_LAG_NS` behind, at the folder's next metadata change and at its `fsync`, so a
+/// burst of names costs the store one commit for each, not two.
 pub(super) fn touch_parent(path: &[u8]) {
     if !is_home(path) { return; }
     let dir = parent(path);
-    if let Err(e) = edit_metadata(dir, |meta| { meta.header.mtime_ns = next_ram_mtime(); Ok(()) }) {
+    let now = next_ram_mtime();
+    FS.lock().dir_mtimes.insert(dir.to_vec(), now);
+    // A folder without a record gets one now, so that it outlives its last entry.
+    if matches!(vfs_record::header(dir), Ok(Some(h)) if (0..DIR_STAMP_LAG_NS).contains(&now.saturating_sub(h.mtime_ns))) { return; }
+    // The name change has already succeeded. An ancillary failure must not cause a caller
+    // to retry a move whose source no longer exists.
+    if let Err(e) = sync_dir_stamp(dir) {
         let _ = writeln!(crate::Console, "[fs] parent timestamp update failed (errno {e})");
+    }
+}
+
+/// Writes the stamp `touch_parent` left in RAM, if `dir` has one. A folder that only its
+/// entries implied is gone with the last of them, and its stamp goes too.
+pub(super) fn sync_dir_stamp(dir: &[u8]) -> Result<(), i32> {
+    if !is_home(dir) { return Ok(()); }
+    let Some(stamp) = FS.lock().dir_mtimes.get(dir).copied() else { return Ok(()) };
+    match edit_metadata(dir, |_| Ok(())) {
+        Err(ENOENT) => {
+            let mut fs = FS.lock();
+            if fs.dir_mtimes.get(dir) == Some(&stamp) { fs.dir_mtimes.remove(dir); }
+            Ok(())
+        }
+        synced => synced,
     }
 }
 

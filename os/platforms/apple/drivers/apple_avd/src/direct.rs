@@ -54,15 +54,14 @@ pub const AVD_WRAP_IDLE: u32 = 0x0140_0014;
 pub const AVD_WRAP_CLKGATE: u32 = 0x0140_0018;
 pub const AVD_WRAP_ADSKPS_CG: u32 = 0x0140_004c;
 
-/// `MCTL_STATUS` (`+0x110_03b8`) bits: `0x0` is healthy idle; bit `0` (`0x1`) is `MCTL_BUSY`.
-pub const AVD_MCTL_BUSY_BIT: u32 = 0x1;
-pub const AVD_MCTL_HEALTHY_IDLE: u32 = 0x0;
-/// Longest wait for `MCTL_BUSY` to clear after Phase E before init reports the back-end stuck.
-pub const AVD_INIT_IDLE_TIMEOUT_NS: u64 = 1_000_000;
-/// `MCTL` (bank slot `13`, `+0x110_0040`) per-slice kicks for FIFO slot `0` (`§4.3` step 3):
-/// slice `0` carries `first_slice` (bit `9`), slices `1..N-1` do not.
-pub const AVD_MCTL_KICK_FIRST_SLICE: u32 = 0x2b00_020f;
-pub const AVD_MCTL_KICK_NEXT_SLICE: u32 = 0x2b00_000f;
+/// `MCTL_STATUS` (`+0x110_03b8`) of a freshly reset engine. It also reads `0x0` while a picture is in
+/// the back-end, and `0x2f` once one has completed, so only a nonzero value tells anything here:
+/// the engine was not reset (`§4.3`).
+pub const AVD_MCTL_RESET: u32 = 0x0;
+/// Longest wait for [`AVD_MCTL_RESET`] after Phase E before init reports an engine that was not reset.
+pub const AVD_INIT_RESET_TIMEOUT_NS: u64 = 1_000_000;
+/// `MCTL` (bank slot `13`, `+0x110_0040`) picture kick for FIFO slot `0` (`§4.3` step 3).
+pub const AVD_MCTL_KICK: u32 = 0x2b00_020f;
 /// `INT_STATUS[ch]` completion and error bits (`§4.3`).
 pub const AVD_INT_ERR_MASK: u32 = 0x3;
 pub const AVD_INT_DONE_BIT: u32 = 0x4;
@@ -249,7 +248,7 @@ const FABRIC_ARBITER_INIT: [(u32, u32); 25] = [
 
 /// Executes the complete codec-independent Direct-AP `AVD v4` static initialization (Phases A–E,
 /// `§3.1–§3.5`) with Cortex-M3 held permanently in reset, then waits for the back-end to report
-/// idle (`§3.5` step 10). Returns `(avd_version, avd_caps, mctl_status)`.
+/// its reset state (`§3.5` step 10). Returns `(avd_version, avd_caps, mctl_status)`.
 pub fn direct_init_avd_v4(mmio: &impl Mmio, clock: &impl Clock) -> Result<(u32, u32, u32), AvdError> {
     // Phase A — Wake the fabric before any `+0x110_xxxx` / `+0x140_xxxx` access (earlier accesses
     // raise an SError), hold the wrapper idle through Phase D, keep Cortex-M3 in reset (`§3.1`).
@@ -378,12 +377,12 @@ pub fn direct_init_avd_v4(mmio: &impl Mmio, clock: &impl Clock) -> Result<(u32, 
 
     mmio.w32(AVD_MCTL_IRQ_EN, mmio.r32(AVD_MCTL_IRQ_EN) | 0x5);
 
-    // Step 10 — a back-end still busy after a full reset and enable pass would stall the first
-    // picture, so report it instead of claiming the engine ready.
+    // Step 10 — a back-end that still holds an earlier picture's status was not reset and would
+    // stall the next one, so report it instead of claiming the engine ready.
     let start = clock.now_ns();
     let mut mctl_status = mmio.r32(AVD_MCTL_STATUS);
-    while (mctl_status & AVD_MCTL_BUSY_BIT) != 0 {
-        if clock.now_ns().saturating_sub(start) >= AVD_INIT_IDLE_TIMEOUT_NS {
+    while mctl_status != AVD_MCTL_RESET {
+        if clock.now_ns().saturating_sub(start) >= AVD_INIT_RESET_TIMEOUT_NS {
             return Err(AvdError::HardwareFault {
                 int_status: 0,
                 mctl_status,
@@ -396,8 +395,8 @@ pub fn direct_init_avd_v4(mmio: &impl Mmio, clock: &impl Clock) -> Result<(u32, 
     Ok((version, caps, mctl_status))
 }
 
-/// One picture's front-end `CMDBUF[ch]` words plus the index of each slice's first word, which
-/// paces the per-slice `MCTL` kicks (`§4.3` step 3, `§5.6`).
+/// One picture's front-end `CMDBUF[ch]` words (`§5.6`), plus the index of each slice's first word to
+/// name the slice a stalled word belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AvdCmdStream {
     pub words: Vec<u32>,
@@ -405,19 +404,10 @@ pub struct AvdCmdStream {
     pub slice_starts: Vec<usize>,
 }
 
-impl AvdCmdStream {
-    fn is_well_formed(&self) -> bool {
-        self.slice_starts.first() == Some(&0)
-            && self.slice_starts.windows(2).all(|w| w[0] < w[1])
-            && self.slice_starts.last().is_some_and(|&s| s < self.words.len())
-    }
-}
-
-/// `MCTL` kick word for one slice of a picture on `fifo_slot` (`§4.3` step 3).
+/// `MCTL` kick word for the picture on `fifo_slot` (`§4.3` step 3).
 #[inline]
-pub const fn mctl_kick(first_slice: bool, fifo_slot: u32) -> u32 {
-    let base = if first_slice { AVD_MCTL_KICK_FIRST_SLICE } else { AVD_MCTL_KICK_NEXT_SLICE };
-    base | ((fifo_slot & 0xf) << 4)
+pub const fn mctl_kick(fifo_slot: u32) -> u32 {
+    AVD_MCTL_KICK | ((fifo_slot & 0xf) << 4)
 }
 
 /// Hardware completion status from one Direct-AP `CMDBUF[ch]` picture submission.
@@ -430,7 +420,7 @@ pub struct AvdDirectResult {
 }
 
 /// Submits one picture's command words to `CMDBUF_DATA[ch]` using FIFO-space polling, kicks
-/// `MCTL` once per slice, and waits for front-end and back-end completion (`§4.2–§4.3`).
+/// `MCTL` once, and polls for front-end and back-end completion (`§4.2–§4.3`).
 #[allow(clippy::too_many_arguments)]
 pub fn direct_submit_words(
     mmio: &impl Mmio,
@@ -442,7 +432,41 @@ pub fn direct_submit_words(
     clock: &impl Clock,
     timeout_ns: u64,
 ) -> Result<AvdDirectResult, AvdError> {
-    if ch >= 12 || fifo_slot >= 15 || fifo_dva == 0 || fifo_bytes == 0 || !cmd.is_well_formed() {
+    submit_words(mmio, ch, fifo_slot, fifo_dva, fifo_bytes, cmd, clock, timeout_ns, None)
+}
+
+/// [`direct_submit_words`] for a caller that sleeps until the decoder's interrupt. `sleep` runs
+/// between two looks at the completion status. It may return at any time, and has to return
+/// before `timeout_ns` is far gone. The half that finished first stops asking for the
+/// interrupt, so the line is free to announce the other.
+#[allow(clippy::too_many_arguments)]
+pub fn direct_submit_words_with_wait(
+    mmio: &impl Mmio,
+    ch: u32,
+    fifo_slot: u32,
+    fifo_dva: u64,
+    fifo_bytes: u32,
+    cmd: &AvdCmdStream,
+    clock: &impl Clock,
+    timeout_ns: u64,
+    mut sleep: impl FnMut(),
+) -> Result<AvdDirectResult, AvdError> {
+    submit_words(mmio, ch, fifo_slot, fifo_dva, fifo_bytes, cmd, clock, timeout_ns, Some(&mut sleep))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_words(
+    mmio: &impl Mmio,
+    ch: u32,
+    fifo_slot: u32,
+    fifo_dva: u64,
+    fifo_bytes: u32,
+    cmd: &AvdCmdStream,
+    clock: &impl Clock,
+    timeout_ns: u64,
+    mut sleep: Option<&mut dyn FnMut()>,
+) -> Result<AvdDirectResult, AvdError> {
+    if ch >= 12 || fifo_slot >= 15 || fifo_dva == 0 || fifo_bytes == 0 || cmd.words.is_empty() {
         return Err(AvdError::InvalidSurface);
     }
     let words = cmd.words.as_slice();
@@ -480,15 +504,15 @@ pub fn direct_submit_words(
 
     let start = clock.now_ns();
 
-    // 3. Stream words into front-end `CMDBUF_DATA[ch]` and kick `MCTL` (slot 13) as each slice
-    //    arrives so back-end reconstruction drains `FIFO[slot]` concurrently with entropy parsing.
+    // 3. Stream words into front-end `CMDBUF_DATA[ch]` and kick `MCTL` (slot 13) right after the
+    //    first batch, so back-end reconstruction drains `FIFO[slot]` concurrently with entropy parsing.
     let data_reg = cmdbuf_data(ch);
     let cap_reg = cmdbuf_cap(ch);
     let used_reg = cmdbuf_used(ch);
     let mctl_data_reg = cmdbuf_data(AVD_CH_MCTL);
     let mctl_cap_reg = cmdbuf_cap(AVD_CH_MCTL);
     let mctl_used_reg = cmdbuf_used(AVD_CH_MCTL);
-    let mut kicked = 0usize;
+    let mut kicked = false;
 
     let mut idx = 0usize;
     while idx < words.len() {
@@ -509,21 +533,21 @@ pub fn direct_submit_words(
             mmio.w32(data_reg, w);
         }
         idx += batch;
-        // One kick per slice, once that slice's first word is in the front-end FIFO, so `MCTL`
-        // never waits on a slice it was not told about (`§4.3` step 3).
-        while kicked < cmd.slice_starts.len() && cmd.slice_starts[kicked] < idx {
+        // One kick drains every slice up to `END_OF_PIC`. A second one would outlive the picture,
+        // take the start of the next and hang it (`§4.3` step 3).
+        if !kicked {
             while mmio.r32(mctl_cap_reg) == mmio.r32(mctl_used_reg) {
                 if clock.now_ns().saturating_sub(start) >= timeout_ns {
                     return Err(AvdError::Timeout);
                 }
                 clock.wait(2_000);
             }
-            mmio.w32(mctl_data_reg, mctl_kick(kicked == 0, fifo_slot));
-            kicked += 1;
+            mmio.w32(mctl_data_reg, mctl_kick(fifo_slot));
+            kicked = true;
         }
     }
 
-    // 4. Poll until BOTH front-end `INT_STATUS[ch]` bit 2 AND back-end `INT_STATUS[13]` bit 2 fire.
+    // 4. Wait until BOTH front-end `INT_STATUS[ch]` bit 2 AND back-end `INT_STATUS[13]` bit 2 fire.
     let st_reg = int_status(ch);
     let mut fe_status = 0u32;
     let mut be_status = 0u32;
@@ -566,7 +590,20 @@ pub fn direct_submit_words(
                 ctulast: mmio.r32(AVD_CTULAST),
             });
         }
-        clock.wait(5_000);
+        let Some(sleep) = &mut sleep else {
+            clock.wait(5_000);
+            continue;
+        };
+        // A done bit stays up until both are acknowledged below, and would hold the line up.
+        for (status, enable) in [(fe_status, int_enable(ch)), (be_status, int_enable(AVD_CH_MCTL))] {
+            if (status & AVD_INT_DONE_BIT) != 0 {
+                let asked = mmio.r32(enable);
+                if (asked & AVD_INT_DONE_BIT) != 0 {
+                    mmio.w32(enable, asked & !AVD_INT_DONE_BIT);
+                }
+            }
+        }
+        sleep();
     }
 
     let fl = mmio.r32(fl_reg);
@@ -602,9 +639,9 @@ pub fn direct_submit_words(
     })
 }
 
-/// Drains in-flight AXI LLT/BULK transactions, enters wrapper idle, and puts the AVD fabric into
-/// clean sleep before reset or power-down (`§4.3.5`).
-pub fn direct_drain_and_idle(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), AvdError> {
+/// Throttles the AXI masters to zero and waits for in-flight LLT/BULK transactions (`§4.3.5`
+/// steps 1-4). The fabric stays awake, so `dart-avd` behind it can still be disabled.
+pub fn direct_drain_axi(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), AvdError> {
     mmio.w32(AVD_FAB_LLT_TLIMIT, mmio.r32(AVD_FAB_LLT_TLIMIT) & 0xf800_f800);
     mmio.w32(AVD_FAB_BULK_TLIMIT, mmio.r32(AVD_FAB_BULK_TLIMIT) & 0xf800_f800);
 
@@ -617,10 +654,22 @@ pub fn direct_drain_and_idle(mmio: &impl Mmio, clock: &impl Clock) -> Result<(),
         }
         clock.wait(10_000);
     }
+    Ok(())
+}
+
+/// Wrapper idle and fabric sleep on a drained engine, right before its power domain goes off
+/// (`§4.3.5`). Nothing behind the fabric, `dart-avd` included, may be touched after this.
+pub fn direct_idle(mmio: &impl Mmio) {
     mmio.w32(AVD_WRAP_IDLE, 0x1);
     mmio.w32(AVD_FAB_ACTIVE_GATE, 0x0001_0000);
     mmio.w32(AVD_FAB_LINK_ACTIVE, 0x0004_1330);
-    Ok(())
+}
+
+/// Whether a reset reached `AVD` since [`direct_idle`]: its link register is back at the power-on
+/// default `0x0004_1336`, whose bits `2:1` neither [`direct_idle`] nor Phase D leaves set (`§2.2`).
+/// Meaningful only before [`direct_init_avd_v4`] wakes the fabric.
+pub fn direct_was_reset(mmio: &impl Mmio) -> bool {
+    mmio.r32(AVD_FAB_ACTIVE_GATE) & 1 == 0 && mmio.r32(AVD_FAB_LINK_ACTIVE) & 0x7 == 0x6
 }
 
 #[inline]
@@ -748,6 +797,11 @@ impl AvdH264BufferLayout {
         need.checked_next_power_of_two().unwrap_or(usize::MAX).max(self.bitstream_bytes)
     }
 
+    /// One DPB slot's DMA span: the compressed recon planes, then the slot's colocated-MV store.
+    pub const fn dpb_slot_span_bytes(&self) -> usize {
+        self.dpb_slot_total_bytes + self.coloc_b_bytes
+    }
+
     pub fn total_sid0_bytes(&self) -> usize {
         self.vp_fifo_bytes
             + self.scratch_pipe0_bytes
@@ -756,31 +810,34 @@ impl AvdH264BufferLayout {
             + self.scratch_c_bytes
             + self.scratch_d_bytes
             + self.coloc_a_bytes
-            + self.coloc_b_bytes
-            + self.dpb_slot_total_bytes * self.dpb_slots
+            + self.dpb_slot_span_bytes() * self.dpb_slots
             + self.out_y_bytes
             + self.out_uv_bytes
             + self.bitstream_bytes
     }
 }
 
-/// Compressed DPB recon slot sub-plane `SID 0` DVAs (`§5.1`, `§5.6`).
+/// Compressed DPB recon slot sub-plane `SID 0` DVAs (`§5.1`, `§5.6`) and the slot's own
+/// colocated-MV store (`coloc_B`, one per DPB slot).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AvdDpbSlotDvas {
     pub y_hdr: u64,
     pub y_data: u64,
     pub uv_hdr: u64,
     pub uv_data: u64,
+    pub coloc: u64,
 }
 
 impl AvdDpbSlotDvas {
-    /// Carves the four compressed sub-planes from one contiguous `dpb_slot_total_bytes` span.
+    /// Carves the four compressed sub-planes and the colocated-MV store from one contiguous
+    /// [`AvdH264BufferLayout::dpb_slot_span_bytes`] span.
     pub const fn from_contiguous(base: u64, layout: &AvdH264BufferLayout) -> Self {
         let y_hdr = base;
         let y_data = y_hdr + layout.dpb_y_hdr_bytes as u64;
         let uv_hdr = y_data + layout.dpb_y_data_bytes as u64;
         let uv_data = uv_hdr + layout.dpb_uv_hdr_bytes as u64;
-        Self { y_hdr, y_data, uv_hdr, uv_data }
+        let coloc = base + layout.dpb_slot_total_bytes as u64;
+        Self { y_hdr, y_data, uv_hdr, uv_data, coloc }
     }
 }
 
@@ -865,7 +922,6 @@ pub struct AvdH264SliceParams {
     pub alpha_c0_div2: i8,
     pub beta_div2: i8,
     pub cabac_init_idc: u8,
-    pub coloc_en: bool,
     pub temporal_direct: bool,
     pub b_l1_0_lt: bool,
     /// Indices into `AvdH264PicParams::refs` (`0..refs.len()`) for L0.
@@ -886,7 +942,7 @@ pub struct AvdH264PicParams {
     pub mb_w: u32,
     pub mb_h: u32,
     pub is_idr: bool,
-    /// `nal_ref_idc != 0`: hardware writes the reconstruction into `cur_dpb` (`PIC_CFG` bit 12).
+    /// `nal_ref_idc != 0`.
     pub is_reference: bool,
     pub chroma_format_idc: u8,
     pub separate_colour_plane: bool,
@@ -905,7 +961,7 @@ pub struct AvdH264PicParams {
     pub scratch_c: u64,
     pub scratch_d: u64,
     pub coloc_a: u64,
-    pub coloc_b: u64,
+    /// Its `coloc` store receives this picture's motion.
     pub cur_dpb: AvdDpbSlotDvas,
     pub out_y: u64,
     pub out_y_stride: u32,
@@ -949,11 +1005,13 @@ pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut AvdCmdStream) -> Resu
 
     // Stage 2 — Picture Header (13 words).
     // `PIC_CFG`: bit 19 = SWR pitch-linear NV12 output, bit 13 = intra-only (Stage 4 instead of
-    // Stages 5/6), bit 12 = write the recon into its DPB slot (`nal_ref_idc != 0`) (`§5.5`).
+    // Stages 5/6), bit 12 = write the recon into its DPB slot (`§5.5`). Every picture owns a slot,
+    // so bit 12 is always set, as in every picture seen to decode on hardware (`§5.7`); a
+    // non-reference picture's slot is free again right after.
     let pic_cfg = 0x2db0_0000
         | (1 << 19)
         | (u32::from(is_intra_only) << 13)
-        | (u32::from(pic.is_reference) << 12)
+        | (1 << 12)
         | 0x2e0;
     let pic_dim_px = ((aligned_h - 1) << 16) | (aligned_w - 1);
     let pic_dim_8x8 = ((pic.mb_h * 2 - 1) << 16) | (pic.mb_w * 2 - 1);
@@ -1006,7 +1064,7 @@ pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut AvdCmdStream) -> Resu
     } else {
         words.push(DMA_HINT_READ_0); // DMA_HINT[4]
         push_dva(words, pic.coloc_a);
-        push_dva(words, pic.coloc_b);
+        push_dva(words, pic.cur_dpb.coloc);
         for _ in 0..4 {
             words.push(DMA_HINT_QOS); // DMA_HINT[6..9]
         }
@@ -1129,8 +1187,16 @@ pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut AvdCmdStream) -> Resu
             words.push(((pic.mb_h - 1) << 12) | (pic.mb_w - 1));
         }
 
+        // Bit 18 announces the motion store of the colocated picture `RefPicList1[0]` in the next two
+        // words. A B slice hangs without it, a P slice with it (`§5.5`).
+        let coloc = match (is_intra_only, s.slice_type, s.ref_list_l1.first()) {
+            (false, AvdH264SliceType::B, Some(&k)) => {
+                Some(pic.refs.get(usize::from(k)).ok_or(AvdError::InvalidDpbSlot)?.dvas.coloc)
+            }
+            _ => None,
+        };
         let slice_cmd = 0x2d00_0000
-            | (u32::from(s.coloc_en) << 18)
+            | (u32::from(coloc.is_some()) << 18)
             | (u32::from(s.slice_type as u8 & 3) << 16)
             | (u32::from(s.temporal_direct) << 15)
             | ((num_l0_m1 & 0xf) << 11)
@@ -1138,6 +1204,9 @@ pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut AvdCmdStream) -> Resu
             | (u32::from(s.cabac_init_idc & 3) << 5)
             | (u32::from(s.b_l1_0_lt) << 4);
         words.push(slice_cmd);
+        if let Some(dva) = coloc {
+            push_dva(words, dva);
+        }
 
         if slice_idx + 1 == slice_count {
             words.push(0x2b00_0400); // END_OF_PIC
@@ -1151,8 +1220,12 @@ pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut AvdCmdStream) -> Resu
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+    use crate::regs::{power_down_avd, power_up_and_reset_avd};
     use alloc::vec;
     use core::cell::{Cell, RefCell};
+    use makepad_os_apple_core::apple_adt::AdtAvd;
+    use makepad_os_apple_core::apple_pmgr::PmgrBus;
+    use makepad_os_core::hal::HalError;
 
     struct SimClock(Cell<u64>);
     impl Clock for SimClock {
@@ -1165,13 +1238,17 @@ mod tests {
     }
 
     /// Simulated `VDEC` + wrapper: `VDEC` reads return `0` while the wrapper is idle (clock-gated,
-    /// `§3.5` step 0), `END_OF_PIC` completes the front-end, and any `MCTL` kick completes the back-end.
+    /// `§3.5` step 0), `END_OF_PIC` completes the front-end, and one `MCTL` kick plus the
+    /// picture's end completes the back-end. A kick without a picture waits, which `FIFO_FLAG` bit 0
+    /// shows (`§4.2`).
     struct SimVdecMmio {
         regs: RefCell<BTreeMap<u32, u32>>,
         writes: RefCell<Vec<(u32, u32)>>,
         fifo_words: RefCell<Vec<u32>>,
         /// `(front-end words pushed so far, kick word)` for every `MCTL` kick.
         kicks: RefCell<Vec<(usize, u32)>>,
+        waiting_kicks: Cell<u32>,
+        pictures: Cell<u32>,
         mctl_stuck: bool,
     }
 
@@ -1180,7 +1257,7 @@ mod tests {
             let mut m = BTreeMap::new();
             m.insert(AVD_VERSION_OFF, AVD_VERSION_V4_T8132);
             m.insert(AVD_CAPS_OFF, AVD_CAPS_T8132);
-            m.insert(AVD_MCTL_STATUS, AVD_MCTL_HEALTHY_IDLE);
+            m.insert(AVD_MCTL_STATUS, AVD_MCTL_RESET);
             m.insert(cmdbuf_cap(AVD_CH_AVP0), 128);
             m.insert(cmdbuf_used(AVD_CH_AVP0), 0);
             m.insert(cmdbuf_cap(AVD_CH_MCTL), 128);
@@ -1190,6 +1267,8 @@ mod tests {
                 writes: RefCell::new(Vec::new()),
                 fifo_words: RefCell::new(Vec::new()),
                 kicks: RefCell::new(Vec::new()),
+                waiting_kicks: Cell::new(0),
+                pictures: Cell::new(0),
                 mctl_stuck: false,
             }
         }
@@ -1215,7 +1294,8 @@ mod tests {
             if off == AVD_MCTL_STATUS && self.mctl_stuck {
                 return 0x2f;
             }
-            *r.get(&off).unwrap_or(&0)
+            let waiting = off == fifo_flag(0) && self.waiting_kicks.get() != 0;
+            *r.get(&off).unwrap_or(&0) | u32::from(waiting)
         }
         fn r64(&self, _off: u32) -> u64 { 0 }
         fn w8(&self, _off: u32, _v: u8) {}
@@ -1227,11 +1307,11 @@ mod tests {
                 self.fifo_words.borrow_mut().push(v);
                 if v == 0x2b00_0400 {
                     r.insert(int_status(AVD_CH_AVP0), AVD_INT_DONE_BIT);
+                    self.pictures.set(self.pictures.get() + 1);
                 }
             } else if off == cmdbuf_data(AVD_CH_MCTL) {
                 self.kicks.borrow_mut().push((self.fifo_words.borrow().len(), v));
-                r.insert(int_status(AVD_CH_MCTL), AVD_INT_DONE_BIT);
-                r.insert(fifo_flag(0), 0x2);
+                self.waiting_kicks.set(self.waiting_kicks.get() + 1);
             } else if off == int_status(AVD_CH_AVP0)
                 || off == int_status(AVD_CH_MCTL)
                 || off == fifo_flag(0)
@@ -1241,8 +1321,27 @@ mod tests {
             } else {
                 r.insert(off, v);
             }
+            if self.waiting_kicks.get() != 0 && self.pictures.get() != 0 {
+                self.waiting_kicks.set(self.waiting_kicks.get() - 1);
+                self.pictures.set(self.pictures.get() - 1);
+                r.insert(int_status(AVD_CH_MCTL), AVD_INT_DONE_BIT);
+                r.insert(fifo_flag(0), 0x2);
+            }
         }
         fn w64(&self, _off: u32, _v: u64) {}
+    }
+
+    /// The simulated decoder, whose back-end shows nothing before it is let go.
+    struct LateBackEnd(SimVdecMmio, Cell<bool>);
+    impl Mmio for LateBackEnd {
+        fn r8(&self, off: u32) -> u8 { self.r32(off) as u8 }
+        fn r16(&self, off: u32) -> u16 { self.r32(off) as u16 }
+        fn r32(&self, off: u32) -> u32 { if off == int_status(AVD_CH_MCTL) && !self.1.get() { 0 } else { self.0.r32(off) } }
+        fn r64(&self, off: u32) -> u64 { self.0.r64(off) }
+        fn w8(&self, off: u32, v: u8) { self.0.w8(off, v) }
+        fn w16(&self, off: u32, v: u16) { self.0.w16(off, v) }
+        fn w32(&self, off: u32, v: u32) { self.0.w32(off, v) }
+        fn w64(&self, off: u32, v: u64) { self.0.w64(off, v) }
     }
 
     fn dpb(base: u64) -> AvdDpbSlotDvas {
@@ -1251,6 +1350,7 @@ mod tests {
             y_data: base + 0x4000,
             uv_hdr: base + 0x4_0000,
             uv_data: base + 0x4_4000,
+            coloc: base + 0x6_4000,
         }
     }
 
@@ -1266,7 +1366,6 @@ mod tests {
             alpha_c0_div2: 0,
             beta_div2: 0,
             cabac_init_idc: 0,
-            coloc_en: false,
             temporal_direct: false,
             b_l1_0_lt: false,
             ref_list_l0: vec![0],
@@ -1303,8 +1402,7 @@ mod tests {
             scratch_c: 0x100_012c_0000,
             scratch_d: 0x100_012d_0000,
             coloc_a: 0x100_012e_0000,
-            coloc_b: 0x100_012f_0000,
-            cur_dpb: dpb(0x100_0200_0000),
+            cur_dpb: AvdDpbSlotDvas { coloc: 0x100_012f_0000, ..dpb(0x100_0200_0000) },
             out_y: 0x100_0108_c200,
             out_y_stride: 640,
             out_uv: 0x100_010c_5a00,
@@ -1337,7 +1435,7 @@ mod tests {
         let (ver, caps, st) = direct_init_avd_v4(&mmio, &clk).unwrap();
         assert_eq!(ver, AVD_VERSION_V4_T8132);
         assert_eq!(caps, AVD_CAPS_T8132);
-        assert_eq!(st & AVD_MCTL_BUSY_BIT, 0);
+        assert_eq!(st, AVD_MCTL_RESET);
 
         // Cortex-M3 MUST stay permanently held in reset (`0xe`) and wrapper un-idled (`0`).
         assert_eq!(mmio.r32(AVD_M3_CPU_CTRL_OFF), 0xe);
@@ -1361,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_init_holds_wrapper_idle_through_phase_d_and_reports_a_stuck_back_end() {
+    fn direct_init_holds_wrapper_idle_through_phase_d_and_reports_an_engine_that_was_not_reset() {
         let mmio = SimVdecMmio::new();
         let clk = SimClock(Cell::new(0));
         direct_init_avd_v4(&mmio, &clk).unwrap();
@@ -1383,14 +1481,14 @@ mod tests {
         // Phase E step 0 (`§3.5`): un-idle only after Phase D, before enabling anything.
         assert!(last_phase_d < idle_off && idle_off < core_en && core_en < first_enable);
 
-        // A back-end that never reports idle fails init after a bounded wait.
+        // An engine still showing an earlier picture's status fails init after a bounded wait.
         let stuck = SimVdecMmio { mctl_stuck: true, ..SimVdecMmio::new() };
         let clk = SimClock(Cell::new(0));
         match direct_init_avd_v4(&stuck, &clk) {
             Err(AvdError::HardwareFault { mctl_status, .. }) => assert_eq!(mctl_status, 0x2f),
             other => panic!("stuck MCTL must fail init, got {other:?}"),
         }
-        assert!(clk.0.get() >= AVD_INIT_IDLE_TIMEOUT_NS && clk.0.get() < 2 * AVD_INIT_IDLE_TIMEOUT_NS);
+        assert!(clk.0.get() >= AVD_INIT_RESET_TIMEOUT_NS && clk.0.get() < 2 * AVD_INIT_RESET_TIMEOUT_NS);
     }
 
     #[test]
@@ -1498,10 +1596,10 @@ mod tests {
         assert_eq!(words[50], 0x2d02_0000);
         assert_eq!(words[51], 0x2b00_0400);
 
-        // A non-reference intra picture leaves its recon unwritten (`PIC_CFG` bit 12 clear, `§5.5`).
+        // A non-reference picture writes its recon like any other (`PIC_CFG` bit 12, `§5.5`).
         idr_pic.is_reference = false;
         build_h264_cmdbuf(&idr_pic, &mut cmd).unwrap();
-        assert_eq!(cmd.words[1], 0x2db8_22e0);
+        assert_eq!(cmd.words[1], 0x2db8_32e0);
         idr_pic.is_reference = true;
         build_h264_cmdbuf(&idr_pic, &mut cmd).unwrap();
 
@@ -1521,11 +1619,12 @@ mod tests {
         .unwrap();
         assert_eq!(res.int_status, AVD_INT_DONE_BIT);
         assert_eq!(mmio.fifo_words.borrow().as_slice(), cmd.words.as_slice());
-        assert_eq!(mmio.kicks.borrow().iter().map(|k| k.1).collect::<Vec<_>>(), [AVD_MCTL_KICK_FIRST_SLICE]);
+        assert_eq!(mmio.kicks.borrow().iter().map(|k| k.1).collect::<Vec<_>>(), [AVD_MCTL_KICK]);
         assert_eq!(mmio.r32(int_status(AVD_CH_AVP0)), 0);
         assert_eq!(mmio.r32(int_status(AVD_CH_MCTL)), 0);
         assert_eq!(mmio.r32(fifo_flag(0)), 0);
-        direct_drain_and_idle(&mmio, &clk).unwrap();
+        direct_drain_axi(&mmio, &clk).unwrap();
+        direct_idle(&mmio);
         assert_eq!(mmio.r32(AVD_WRAP_IDLE), 1);
     }
 
@@ -1544,7 +1643,6 @@ mod tests {
         ];
         let s = &mut b_pic.slices[0];
         s.slice_type = AvdH264SliceType::B;
-        s.coloc_en = true;
         s.ref_list_l0 = vec![0, 2];
         s.ref_list_l1 = vec![1];
         s.wp_mode = 2;
@@ -1552,20 +1650,37 @@ mod tests {
         let mut cmd = AvdCmdStream::default();
         build_h264_cmdbuf(&b_pic, &mut cmd).unwrap();
         let w = &cmd.words;
-        assert_eq!(w[1], 0x2db8_02e0); // inter, recon not written (non-reference)
+        assert_eq!(w[1], 0x2db8_12e0); // inter, recon written
         let meta: Vec<u32> = (0..5).map(|k| w[50 + 9 * k]).collect();
         assert_eq!(meta, [0x4100_0002, 0x4101_fffe, 0x4102_0004, 0x4101_8000, 0x4100_7fff]);
         assert_eq!(&w[51..55], &[0x0300_0000, 0x100, 0x0300_4000, 0x100]);
         assert_eq!(&w[60..64], &[0x0400_0000, 0x100, 0x0400_4000, 0x100]);
         assert_eq!(w[95], 0); // SCALING_FLAGS after the last reference
-        // Slice: L0 = refs {0, 2}, L1 = ref {1}, implicit bipred, then `SLICE_CMD` with coloc + B.
+        // Slice: L0 = refs {0, 2}, L1 = ref {1}, implicit bipred, then the B `SLICE_CMD`.
         assert_eq!(&w[102..106], &[0x2dc0_0000, 0x2dc0_0012, 0x2dc0_0101, 0x2dd0_00ad]);
-        assert_eq!(w[108], 0x2d04_0800);
-        assert_eq!(*w.last().unwrap(), 0x2b00_0400);
+        // The picture's own motion store sits in its header, the colocated one after `SLICE_CMD`.
+        assert_eq!((w[44], w[45]), (0x012f_0000, 0x100));
+        assert_eq!(&w[108..], &[0x2d04_0800, 0x0406_4000, 0x100, 0x2b00_0400]);
+
+        // Each B slice names its own `RefPicList1[0]`; I and P slices of the picture name none.
+        let b = b_pic.slices[0].clone();
+        b_pic.slices.push(AvdH264SliceParams { first_mb_in_slice: 300, ref_list_l1: vec![3], ..b.clone() });
+        b_pic.slices.push(p_slice(600, 0x100_010f_0000, 0x4000));
+        b_pic.slices.push(AvdH264SliceParams { slice_type: AvdH264SliceType::I, first_mb_in_slice: 800, ..b });
+        build_h264_cmdbuf(&b_pic, &mut cmd).unwrap();
+        let w = &cmd.words;
+        let next = [&cmd.slice_starts[1..], &[w.len() - 1][..]].concat();
+        assert_eq!(w[next[0] - 3..next[0]], [0x2d04_0800, 0x0406_4000, 0x100]);
+        assert_eq!(w[next[1] - 3..next[1]], [0x2d04_0800, 0x0606_4000, 0x100]);
+        assert_eq!((w[next[2] - 1], w[next[3] - 1]), (0x2d01_0000, 0x2d02_0000));
+
+        // A colocated index outside the reference table is refused.
+        b_pic.slices[1].ref_list_l1 = vec![5];
+        assert_eq!(build_h264_cmdbuf(&b_pic, &mut cmd), Err(AvdError::InvalidDpbSlot));
     }
 
     #[test]
-    fn h264_multi_slice_picture_kicks_mctl_once_per_slice_after_its_first_word() {
+    fn h264_multi_slice_picture_kicks_mctl_once_and_leaves_no_kick_waiting() {
         let mut pic = golden_p_pic();
         pic.slices = vec![
             p_slice(0, 0x100_010e_8000, 0x4000),
@@ -1587,25 +1702,161 @@ mod tests {
         assert_eq!(w.iter().filter(|&&x| x == 0x2b00_0400).count(), 1);
         assert_eq!(*w.last().unwrap(), 0x2b00_0400);
 
+        // Sleeping instead of polling: the front-end is done first and stops asking, so its done
+        // bit does not hold up the line that has to announce the back-end.
+        {
+            let mmio = LateBackEnd(SimVdecMmio::new(), Cell::new(false));
+            let clk = SimClock(Cell::new(0));
+            build_h264_cmdbuf(&pic, &mut cmd).unwrap();
+            let asks = |ch| mmio.r32(int_enable(ch)) & AVD_INT_DONE_BIT != 0;
+            let sleeps = Cell::new(0);
+            let got = direct_submit_words_with_wait(&mmio, AVD_CH_AVP0, 0, 0x100_0010_0000, AVD_VP_FIFO_BYTES as u32, &cmd, &clk, 500_000_000, || {
+                sleeps.set(sleeps.get() + 1);
+                assert!(!asks(AVD_CH_AVP0) && asks(AVD_CH_MCTL));
+                mmio.1.set(sleeps.get() == 2);
+            });
+            assert!(got.is_ok_and(|r| r.int_status & AVD_INT_DONE_BIT != 0));
+            assert_eq!(sleeps.get(), 2, "one look for each return");
+            // A back-end that never finishes ends in the picture's timeout.
+            let mmio = LateBackEnd(SimVdecMmio::new(), Cell::new(false));
+            let got = direct_submit_words_with_wait(&mmio, AVD_CH_AVP0, 0, 0x100_0010_0000, AVD_VP_FIFO_BYTES as u32, &cmd, &clk, 500_000_000,
+                || clk.wait(50_000_000));
+            assert!(matches!(got, Err(AvdError::HardwareFault { .. })));
+        }
+
+        // I, P and B pictures of one to three slices, back to back on one engine.
         let mmio = SimVdecMmio::new();
         let clk = SimClock(Cell::new(0));
-        direct_submit_words(&mmio, AVD_CH_AVP0, 0, 0x100_0010_0000, AVD_VP_FIFO_BYTES as u32, &cmd, &clk, 500_000_000)
-            .unwrap();
-        assert_eq!(mmio.fifo_words.borrow().as_slice(), w.as_slice());
-        let kicks = mmio.kicks.borrow().clone();
-        let words: Vec<u32> = kicks.iter().map(|k| k.1).collect();
-        assert_eq!(words, [AVD_MCTL_KICK_FIRST_SLICE, AVD_MCTL_KICK_NEXT_SLICE, AVD_MCTL_KICK_NEXT_SLICE]);
-        for (k, &(pushed, _)) in kicks.iter().enumerate() {
-            assert!(pushed > cmd.slice_starts[k], "kick {k} before its slice reached the front-end");
+        let submit = |cmd: &AvdCmdStream| {
+            direct_submit_words(&mmio, AVD_CH_AVP0, 0, 0x100_0010_0000, AVD_VP_FIFO_BYTES as u32, cmd, &clk, 500_000_000)
+        };
+        for ty in [AvdH264SliceType::I, AvdH264SliceType::P, AvdH264SliceType::B] {
+            for count in 1..=3 {
+                let mut pic = pic.clone();
+                pic.slices.truncate(count);
+                pic.slices.iter_mut().for_each(|s| (s.slice_type, s.ref_list_l1) = (ty, vec![0]));
+                if ty == AvdH264SliceType::I {
+                    pic.is_idr = true;
+                    pic.refs.clear();
+                }
+                build_h264_cmdbuf(&pic, &mut cmd).unwrap();
+                assert_eq!(cmd.slice_starts.len(), count);
+                mmio.fifo_words.borrow_mut().clear();
+                mmio.kicks.borrow_mut().clear();
+                submit(&cmd).unwrap();
+                assert_eq!(mmio.fifo_words.borrow().as_slice(), cmd.words.as_slice());
+                let kicks = mmio.kicks.borrow();
+                assert!(matches!(kicks[..], [(1.., AVD_MCTL_KICK)]), "{ty:?} x{count}: {kicks:x?}");
+                assert_eq!(mmio.r32(fifo_flag(0)), 0, "{ty:?} x{count} left a kick waiting");
+            }
         }
-        assert_eq!(mctl_kick(false, 3), 0x2b00_003f);
+        assert_eq!(mctl_kick(3), 0x2b00_023f);
 
-        // Slice starts that do not describe the words are refused before touching hardware.
-        let mut bad = cmd.clone();
-        bad.slice_starts = vec![0, w.len()];
-        assert_eq!(
-            direct_submit_words(&mmio, AVD_CH_AVP0, 0, 0x100_0010_0000, AVD_VP_FIFO_BYTES as u32, &bad, &clk, 500_000_000),
-            Err(AvdError::InvalidSurface)
-        );
+        // An empty stream is refused before touching hardware.
+        let writes = mmio.writes.borrow().len();
+        assert_eq!(submit(&AvdCmdStream::default()), Err(AvdError::InvalidSurface));
+        assert_eq!(mmio.writes.borrow().len(), writes);
+    }
+
+    const AVD_SYS_PS: u64 = 0x3_8070_0580;
+
+    /// A wedged `AVD v4` and its `AVD_SYS` PMGR register. As on hardware, an `ARST` pulse on the
+    /// powered domain changes nothing; only taking its power away resets it.
+    struct HungAvd {
+        regs: RefCell<BTreeMap<u32, u32>>,
+        ps: Cell<u32>,
+        ps_writes: RefCell<Vec<u32>>,
+        /// `MCTL_STATUS` of the wedge: `0x2f` before the back-end took the picture, `0` within it.
+        mctl: Cell<u32>,
+        wedged: Cell<bool>,
+    }
+
+    impl HungAvd {
+        fn new(mctl: u32) -> Self {
+            let regs = [
+                (AVD_VERSION_OFF, AVD_VERSION_V4_T8132),
+                (AVD_CAPS_OFF, AVD_CAPS_T8132),
+                (AVD_FAB_ACTIVE_GATE, 0x0001_0001),
+                (AVD_FAB_LINK_ACTIVE, 0x0004_1331),
+                (AVD_FAB_LLT_TLIMIT, 0x0030_0000),
+                (AVD_FAB_BULK_TLIMIT, 0x0100_0040),
+            ];
+            Self {
+                regs: RefCell::new(regs.into_iter().collect()),
+                ps: Cell::new(0xff),
+                ps_writes: RefCell::new(Vec::new()),
+                mctl: Cell::new(mctl),
+                wedged: Cell::new(true),
+            }
+        }
+    }
+
+    impl Mmio for HungAvd {
+        fn r8(&self, off: u32) -> u8 { self.r32(off) as u8 }
+        fn r16(&self, off: u32) -> u16 { self.r32(off) as u16 }
+        fn r32(&self, off: u32) -> u32 {
+            match off {
+                AVD_MCTL_STATUS => self.mctl.get(),
+                _ => *self.regs.borrow().get(&off).unwrap_or(&0),
+            }
+        }
+        fn r64(&self, _off: u32) -> u64 { 0 }
+        fn w8(&self, _off: u32, _v: u8) {}
+        fn w16(&self, _off: u32, _v: u16) {}
+        fn w32(&self, off: u32, v: u32) {
+            self.regs.borrow_mut().insert(off, v);
+        }
+        fn w64(&self, _off: u32, _v: u64) {}
+    }
+
+    impl PmgrBus for HungAvd {
+        fn read_u32(&self, pa: u64) -> Result<u32, HalError> {
+            assert_eq!(pa, AVD_SYS_PS);
+            Ok(self.ps.get())
+        }
+        fn write_u32(&self, pa: u64, v: u32) -> Result<(), HalError> {
+            assert_eq!(pa, AVD_SYS_PS);
+            self.ps_writes.borrow_mut().push(v);
+            if v & 0xf == 0 {
+                self.wedged.set(false);
+                self.mctl.set(AVD_MCTL_RESET);
+                let mut regs = self.regs.borrow_mut();
+                regs.insert(AVD_FAB_ACTIVE_GATE, 0x0001_0000);
+                regs.insert(AVD_FAB_LINK_ACTIVE, 0x0004_1336);
+            }
+            self.ps.set((v & !0xf0) | ((v & 0xf) << 4));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hang_recovery_needs_a_power_cycle_and_the_fabric_link_proves_it_happened() {
+        let mut desc = AdtAvd { pmgr_chain_len: 1, reset_ps_reg: Some(AVD_SYS_PS), ..AdtAvd::default() };
+        desc.pmgr_chain[0] = AVD_SYS_PS;
+        let clk = SimClock(Cell::new(0));
+
+        for mctl in [0x2f, 0x0] {
+            // `ARST` alone leaves the wedge. Init notices only when the back-end was between
+            // pictures; a back-end stuck inside one reads like a fresh engine, the link does not.
+            let avd = HungAvd::new(mctl);
+            direct_drain_axi(&avd, &clk).unwrap();
+            assert_eq!((avd.r32(AVD_FAB_LLT_TLIMIT), avd.r32(AVD_FAB_BULK_TLIMIT)), (0, 0));
+            assert_eq!(avd.r32(AVD_FAB_ACTIVE_GATE) & avd.r32(AVD_FAB_LINK_ACTIVE) & 1, 1);
+            direct_idle(&avd);
+            power_up_and_reset_avd(&desc, &avd, &clk).unwrap();
+            assert!(avd.wedged.get() && !direct_was_reset(&avd));
+            assert_eq!(direct_init_avd_v4(&avd, &clk).is_ok(), mctl == 0);
+            assert!(!direct_was_reset(&avd));
+
+            direct_drain_axi(&avd, &clk).unwrap();
+            direct_idle(&avd);
+            avd.ps_writes.borrow_mut().clear();
+            power_down_avd(&desc, &avd, &clk).unwrap();
+            power_up_and_reset_avd(&desc, &avd, &clk).unwrap();
+            assert_eq!(avd.ps_writes.borrow().as_slice(), [0xf0, 0x0f, 0x8000_00ff, 0xff]);
+            assert!(!avd.wedged.get() && direct_was_reset(&avd));
+            assert_eq!(direct_init_avd_v4(&avd, &clk).unwrap().2, AVD_MCTL_RESET);
+            assert_eq!(avd.r32(AVD_FAB_BULK_TLIMIT), 0x0100_0040);
+        }
     }
 }

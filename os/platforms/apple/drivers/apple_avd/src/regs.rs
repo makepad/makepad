@@ -70,6 +70,10 @@ pub fn power_up_and_reset_avd(desc: &AdtAvd, pmgr: &impl PmgrBus, clock: &impl C
     } else {
         power_on_chain(pmgr, clock, chain)?;
     }
+    protect_avd_dart_clock(desc, pmgr)
+}
+
+fn protect_avd_dart_clock(desc: &AdtAvd, pmgr: &impl PmgrBus) -> Result<(), AvdError> {
     if let Some(dart) = desc.dart {
         if let Some(fpag) = dart.fpag_reg {
             for &slice in &dart.fpag_slices[..dart.fpag_slice_count as usize] {

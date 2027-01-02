@@ -1,39 +1,43 @@
 //! The RK3399's USB host: the DWC3 controllers (`rk3399_net_usb::dwc3_xhci`) in host mode,
 //! driven by `makepad_os_core::xhci` with the USB class drivers (`makepad_os_usb_class`) on
 //! top. The front USB-A socket is on the host controller at `fe900000`; the OTG controller at
-//! `fe800000` is brought up as a host too when the device tree puts it in host mode.
+//! `fe800000` is brought up as a host too when the device tree puts it in host mode, and is
+//! left to `dwc3_gadget` otherwise.
 //!
 //! Boot probes the front port for the store and the later Ethernet-start path launches any
 //! remaining host. The bootarg `mkp_usb=0` disables both. Each controller has one kernel thread
 //! pinned off core 0 (the maintenance responder's); the thread readies clocks,
 //! `PD_USB3`, bus idle and reset (`usb3_prepare`, failing closed without one access
 //! to the controller), then does the bring-up (core reset, xHCI start, about 250 ms of waits)
-//! and pumps the controller. The controllers' interrupts are not routed: the thread looks
-//! at the event ring every `IDLE_NS`, and every `POLL_NS` while a class device has work
-//! (streams, polled endpoints, jobs from the PAL). A PAL call that queues a job wakes it at
-//! once through `WAKE`. Keyboards, mice and the full HID parser feed the board's input ring.
+//! and pumps the controller. The front controller's interrupt and a PAL call that queues a job
+//! wake it through `WAKE`; while a class device has work (streams, polled endpoints) it looks
+//! every `POLL_NS` too. A controller without its interrupt is looked at every `IDLE_NS`.
+//! Keyboards, mice and the full HID parser feed the board's input ring.
 //!
-//! Cost: idle, one wake per `IDLE_NS` per controller with a few register reads; busy, as the
-//! class drivers' synchronous transfers need (about 1 ms per polled endpoint without data).
+//! Cost: idle, none with the interrupt, and otherwise one wake per `IDLE_NS` with a few register
+//! reads; busy, as the class drivers' synchronous transfers need.
 //!
 //! `quiesce` is for a kexec: with the other cores parked it halts and resets every controller
 //! that was started, by its registers alone, so none writes memory the next kernel owns.
 
-use super::dho900_hw::{push_input_event, KernelClock, KernelDmaBuf as UsbDmaBuf, KernelMmio};
+use super::dho900_hw::{push_input_event, DeviceLine, KernelClock, KernelDmaBuf as UsbDmaBuf, KernelMmio};
 use super::{sched_arm64, timer};
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use makepad_os_core::abi::{UsbBlkDeviceInfo, UsbDeviceSummary, VirtioInputEvent, USB_BOUND_MSC};
-use makepad_os_core::drv::{DmaAlloc, Mmio};
+use makepad_os_core::drv::{irq::Progress, resources::Generation, Clock, DmaAlloc, Mmio};
 use makepad_os_core::safe_hw::poll_bounded;
 use makepad_os_core::dtb::DtbView;
 use makepad_os_core::hal::HalError;
+use makepad_os_core::xhci::note_log::NoteLog;
 use makepad_os_rk3399_soc::{cru_grf::{CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE}, mmio::MmioSpace, pmu::{self, Usb3PhyMode}};
 use makepad_os_usb_class::{ControllerCaps, KernelUsbHost, Platform, POLL_NS};
 use makepad_os_usb_class::rk3399::{host_node, USB_HOSTS, network::dwc3_xhci::{Dwc3, HostInitOptions, UsbError, USB3_OTG_BASE}};
 
 /// The longest sleep between two looks at a controller's event ring (keyboard latency).
 const IDLE_NS: u64 = 4_000_000;
+/// The same with the interrupt, while the driver may have a retry of an input endpoint waiting.
+const RETRY_NS: u64 = 100_000_000;
 /// What a pump may hand the input ring at once; the ring drops its oldest when full.
 const INPUT_ROOM: usize = 256;
 const PENDING: u32 = 0;
@@ -51,6 +55,80 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) use super::usb_platform::Arm64UsbPlatform;
+
+/// SPI 110 (INTID 142), level high: the front port's controller `usb@fe900000`, not the wrapper
+/// node around it with the same address.
+pub(super) static XHCI_LINE: DeviceLine = DeviceLine::new("xhci", "fe900000", 110, xhci_irq).compatible("snps,dwc3");
+/// The front controller's first interrupter; 0 until its xHCI runs.
+static INTERRUPTER: AtomicU32 = AtomicU32::new(0);
+/// Interrupter management, with its pending (written back to clear) and enable bits, and
+/// moderation in units of 250 ns (xHCI 1.2, 5.5.2.1 and 5.5.2.2).
+const IMAN: u32 = 0;
+const IMAN_IP: u32 = 1;
+const IMAN_IE: u32 = 1 << 1;
+const IMOD: u32 = 4;
+/// At most one interrupt per millisecond, and per 50 us while packets are forwarded.
+const IMOD_CALM: u32 = 4000;
+const IMOD_TRAFFIC: u32 = 200;
+
+/// The events and the pending bit are for the controller's thread, which enables the interrupt
+/// again before it sleeps.
+#[cfg_attr(relax, makepad::irq_context)]
+fn xhci_irq(_: Generation) -> Progress {
+    let raised = interrupt_pending();
+    enable_interrupt(false);
+    XHCI_LINE.fire();
+    WAKE.fetch_add(1, Ordering::Release);
+    Arm64UsbPlatform::wake(&WAKE);
+    if raised { Progress::Useful(1) } else { Progress::Empty }
+}
+
+fn enable_interrupt(on: bool) {
+    let (regs, iman) = (KernelMmio::new(USB_HOSTS[0].0), INTERRUPTER.load(Ordering::Acquire) + IMAN);
+    regs.w32(iman, if on { IMAN_IE } else { 0 });
+    let _ = regs.r32(iman);
+}
+
+fn interrupt_pending() -> bool {
+    KernelMmio::new(USB_HOSTS[0].0).r32(INTERRUPTER.load(Ordering::Acquire) + IMAN) & IMAN_IP != 0
+}
+
+/// What a controller's thread waits with: the interrupt and `WAKE` end a wait where the line is
+/// in use. One that came since the last wait returned ends the next at once, so a driver that
+/// looks at its ring after every wait misses none.
+struct EventClock {
+    front: bool,
+    seen: AtomicU32,
+}
+
+impl EventClock {
+    fn new(front: bool) -> Self {
+        Self { front, seen: AtomicU32::new(WAKE.load(Ordering::Acquire)) }
+    }
+
+    fn line(&self) -> bool {
+        self.front && INTERRUPTER.load(Ordering::Acquire) != 0 && XHCI_LINE.can_park()
+    }
+
+    /// Sleeps while `WAKE` holds `seen`. With the line in use only.
+    fn sleep(seen: u32, ns: u64) {
+        let (fired, start) = (XHCI_LINE.fired(), timer::monotonic_ns());
+        enable_interrupt(true);
+        Arm64UsbPlatform::wait(&WAKE, seen, Some(ns));
+        XHCI_LINE.waited(fired, timer::monotonic_ns().saturating_sub(start) >= ns, interrupt_pending());
+    }
+}
+
+impl Clock for EventClock {
+    fn now_ns(&self) -> u64 {
+        timer::monotonic_ns()
+    }
+    fn wait(&self, ns: u64) {
+        if !self.line() { return KernelClock.wait(ns); }
+        Self::sleep(self.seen.load(Ordering::Relaxed), ns);
+        self.seen.store(WAKE.load(Ordering::Acquire), Ordering::Relaxed);
+    }
+}
 
 /// Every DWC3 buffer comes from the low 4 GiB: the RK3399's USB masters have 32-bit addresses.
 pub struct UsbDma;
@@ -116,12 +194,15 @@ fn log_usb3_state(tag: &str, bit: usize, mode: Option<Usb3PhyMode>) {
         grf(pmu::GRF_USB3PHY1_CON0), grf(pmu::GRF_USB3OTG1_CON1), grf(pmu::GRF_USB3PHY1_STATUS1));
 }
 
-fn launch(dtb: &DtbView, bit: usize) -> bool {
+fn enabled_host(dtb: &DtbView, bit: usize) -> bool {
     let (base, unit) = USB_HOSTS[bit];
-    let Some(node) = host_node(dtb, unit) else { return false };
-    if !node.is_enabled() || (base == USB3_OTG_BASE && node.prop("dr_mode").and_then(|p| p.as_str()) != Some("host")) {
-        return false;
-    }
+    host_node(dtb, unit).is_some_and(|node| node.is_enabled()
+        && (base != USB3_OTG_BASE || node.prop("dr_mode").and_then(|p| p.as_str()) == Some("host")))
+}
+
+fn launch(dtb: &DtbView, bit: usize) -> bool {
+    if !enabled_host(dtb, bit) { return false; }
+    let (base, _) = USB_HOSTS[bit];
     let Some(core) = sched_arm64::off_boot_core() else { return false };
     if LAUNCHED.fetch_or(1 << bit, Ordering::AcqRel) & (1 << bit) == 0
         && sched_arm64::spawn_kernel_thread(run, bit as *mut u8, Some(core)).is_none() {
@@ -198,6 +279,8 @@ fn front_msc_enumerated(blocks: &mut Vec<UsbBlkDeviceInfo>, devices: &mut Vec<Us
 pub fn init(dtb: &DtbView) {
     if usb_disabled(dtb) { return; }
     for bit in 0..USB_HOSTS.len() { launch(dtb, bit); }
+    let otg = USB_HOSTS.iter().position(|&(base, _)| base == USB3_OTG_BASE);
+    super::dwc3_gadget::init(otg.is_none_or(|bit| enabled_host(dtb, bit)));
 }
 
 /// Halts and resets every controller that was started, by its registers: for a kexec, with
@@ -297,8 +380,17 @@ extern "C" fn run(arg: *mut u8) {
             info.max_slots
         );
     }
+    if bit == 0 {
+        let regs = KernelMmio::new(base);
+        // The runtime registers' offset, and the first interrupter's in them.
+        INTERRUPTER.store((regs.r32(0x18) & !0x1f) + 0x20, Ordering::Release);
+    }
+    let clock = EventClock::new(bit == 0);
+    let mut moderation = IMOD_CALM;
     let push = &mut |event: VirtioInputEvent| push_input_event(event);
     let mut host = KernelUsbHost::<Arm64UsbPlatform>::new(bit as u8, &WAKE);
+    let mut notes = NoteLog::default();
+    let line = &mut |line: core::fmt::Arguments<'_>| kprintln!("{}", line);
     while ctl.is_running() {
         let seq = WAKE.load(Ordering::Acquire);
         if STOP.load(Ordering::Acquire) {
@@ -309,17 +401,36 @@ extern "C" fn run(arg: *mut u8) {
         let pending = poll_bounded(timer::monotonic_ns, POLL_NS, INPUT_ROOM as u32, || {
             if STOP.load(Ordering::Acquire) { return Ok(Some(())); }
             ctl.set_input_room(INPUT_ROOM);
-            Ok((!ctl.pump_with(&mut dma, &KernelClock, &mut *push, &mut host)).then_some(()))
+            Ok((!ctl.pump_with(&mut dma, &clock, &mut *push, &mut host)).then_some(()))
         }, || {}).is_err();
+        notes.write(bit, &mut ctl, &mut *line);
         if STOP.load(Ordering::Acquire) { return; }
         let busy = {
-            let mut caps = ControllerCaps { ctl: &mut ctl, dma: &mut dma, clock: &KernelClock, input: &mut *push };
+            let mut caps = ControllerCaps { ctl: &mut ctl, dma: &mut dma, clock: &clock, input: &mut *push };
             host.service(&mut caps, &mut |event| push_input_event(event), INPUT_ROOM)
         };
-        Arm64UsbPlatform::wait(&WAKE, seq, Some(if pending || busy { POLL_NS } else { IDLE_NS }));
+        if !ctl.is_running() { break; }
+        if !clock.line() {
+            Arm64UsbPlatform::wait(&WAKE, seq, Some(if pending { POLL_NS.min(host.poll_ns()) } else if busy { host.poll_ns() } else { IDLE_NS }));
+            continue;
+        }
+        // Forwarded packets end the wait by their completions, as fast as the moderation lets them.
+        let wanted = if busy && host.poll_ns() < POLL_NS { IMOD_TRAFFIC } else { IMOD_CALM };
+        if wanted != moderation {
+            KernelMmio::new(base).w32(INTERRUPTER.load(Ordering::Acquire) + IMOD, wanted);
+            moderation = wanted;
+        }
+        if pending {
+            sched_arm64::yield_now();
+            continue;
+        }
+        let attached = ctl.summary();
+        let inputs = attached.keyboards != 0 || attached.mice != 0 || attached.hubs != 0;
+        EventClock::sleep(seq, if busy { POLL_NS } else if inputs { RETRY_NS } else { XHCI_LINE.idle_ns() });
     }
     // The controller stopped by itself: every class device goes, its waiters answered with
     // ENODEV, and what its keyboards held down goes out as releases.
+    notes.write(bit, &mut ctl, &mut *line);
     let quiet = ctl.is_quiet() || ctl.halt_with(&KernelClock, &mut host);
     host.detach_all();
     // Give the consumer time to make room between batches of key releases.

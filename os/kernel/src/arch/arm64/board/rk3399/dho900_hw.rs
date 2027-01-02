@@ -6,8 +6,9 @@
 //! - Shared `VirtioInputEvent` queue and live interactive oscilloscope state for `dho900_display` and `pal_arm64`.
 
 use makepad_os_usb_class::rk3399::{fpga as dho900_fpga, input as dho900_input, soc as makepad_os_rk3399_soc, mali as makepad_os_mali, pcie as rk3399_pcie_xdma};
-use super::{mm_heap, mmu, rk3399_boot::{soc_mmio, PhysMmio}, sched_arm64, timer};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use super::{dwc3_usb::has_arg, mm_heap, mmu, pstore_console, rk3399_boot::{soc_mmio, PhysMmio}, sched_arm64, timer};
+use crate::drv::irq::{Handler, MissedIrqs, DEVICES};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use dho900_fpga::{
     acq_tpu_wpu::{self as acq, CaptureConfig, FrameError, FrameSource, Levels, Timebase, Trigger, HEADER_WORDS},
     adc_spu::{
@@ -23,20 +24,22 @@ use dho900_fpga::{
 use dho900_input::{
     frontpanel::{FrontPanel, Key, Knob, Leds, PanelEvent, RunLed, BAUD, to_virtio as panel_to_virtio},
     ft5422::{reg as ft_reg, Ft5422, TouchEvent, Transform, CHIP_FT5422, I2C_ADDR},
-    uart::{Dw8250, UART0_BASE},
+    uart::{bits as uart_bits, reg as uart_reg, Dw8250, UART0_BASE},
     GpioBus as InputGpioBus, I2cBus as InputI2cBus, I2cError, Pin as InputPin, UartBus,
 };
 use super::sched_arm64::KMutex;
 use makepad_os_core::{
     abi::{PciAddr, PciBar, PciDeviceDesc, VirtioInputEvent, VA_MMIO_BASE},
-    drv::{Clock, DmaMem, Mmio},
+    drv::{irq::{Progress, RouteId}, resources::{self, DeviceId, Generation}, Clock, DmaMem, Mmio},
+    dtb::DtbView,
     lockdep::rank,
     safe_hw::{drain_bounded, poll_bounded},
-    sync::RankedIrqSpinLock,
+    sync::{RankedIrqSpinLock, ServiceWake},
 };
 use makepad_os_rk3399_soc::{
     cru_grf::{configure_pcie_clocks, hiword, Cru, Grf, PinFunc, PllId, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE},
     gpio::{dho900 as board_pins, Gpio, Pin as SocPin, INTEN, INTMASK, INTTYPE_LEVEL, INT_POLARITY, PORTA_EOI, RAW_INTSTATUS},
+    irq_line::IrqLine,
     i2c::{I2c, I2cBus as SocI2cBus, CLKDIV as I2C_CLKDIV, I2C2_BASE},
     mmio::MmioSpace,
     pmu::{IDLE_GPU, PD_GPU},
@@ -51,6 +54,11 @@ use rk3399_pcie_xdma::{
 };
 
 // --- MMIO / Clock / GPIO / I2C adapters ---------------------------------------------------------
+
+/// What `futex_wait` returns when its timeout passed.
+pub(super) const ETIMEDOUT: i32 = -110;
+/// And when the word had changed before it slept.
+const EAGAIN: i32 = -11;
 
 pub(super) struct KernelMmio {
     base_va: u64,
@@ -92,6 +100,305 @@ impl Clock for KernelClock {
     fn wait(&self, ns: u64) {
         timer::delay_us(ns.div_ceil(1000));
     }
+}
+
+// --- Device interrupt lines -----------------------------------------------------------------------
+
+/// The line is not in use: not in this board's device tree, turned off, or given up.
+const LINE_OFF: u8 = 0;
+/// The device tree names the line; its first sleeper attaches it.
+const LINE_NAMED: u8 = 1;
+const LINE_ATTACHING: u8 = 2;
+const LINE_LIVE: u8 = 3;
+
+/// One device's shared peripheral interrupt and the one thread that sleeps on it.
+///
+/// Every wait has a timeout and ends with a look at the device, so a line that is masked, noisy
+/// or miswired costs time and never progress. After `MissedIrqs::LIMIT` completions it did not
+/// report, the line is retired and its device polled again, as before a thread can sleep and on
+/// the fatal path.
+pub(super) struct DeviceLine {
+    name: &'static str,
+    irq: IrqLine,
+    handler: Handler,
+    state: AtomicU8,
+    /// Interrupts taken since boot; wraps.
+    fired: AtomicU32,
+    missed: MissedIrqs,
+    wake: ServiceWake,
+}
+
+impl DeviceLine {
+    /// `node`: the device's `unit-address` in the board's device tree, `spi` as it numbers the
+    /// interrupt: INTID 32 + `spi`.
+    pub(super) const fn new(name: &'static str, node: &'static str, spi: u16, handler: Handler) -> Self {
+        Self {
+            name, irq: IrqLine { unit: node, compatible: None, intid: 32 + spi }, handler, state: AtomicU8::new(LINE_OFF),
+            fired: AtomicU32::new(0), missed: MissedIrqs::new(), wake: ServiceWake::new(),
+        }
+    }
+
+    /// Only a node of this `compatible` is the device's.
+    pub(super) const fn compatible(mut self, compatible: &'static str) -> Self {
+        self.irq.compatible = Some(compatible);
+        self
+    }
+
+    pub(super) fn intid(&self) -> u32 { u32::from(self.irq.intid) }
+
+    /// The kernel's id for this device: the RK3399's block, by interrupt.
+    fn device(&self) -> DeviceId { DeviceId(0x0004_0000 | self.intid()) }
+
+    /// Takes the line into use if the device tree this kernel booted with agrees with the
+    /// driver's number, level high. Anything else stays polled.
+    fn name_in(&self, dtb: &DtbView) {
+        if self.irq.named_in(dtb) {
+            let _ = self.state.compare_exchange(LINE_OFF, LINE_NAMED, Ordering::AcqRel, Ordering::Relaxed);
+        } else {
+            kprintln!("[irq] {}: the device tree does not give it INTID {}: polled", self.name, self.intid());
+        }
+    }
+
+    /// Whether this thread may sleep until the line fires; attaches it the first time. False
+    /// before threads run, on a Hard-RT thread and with interrupts masked, as in a handoff or
+    /// after a fault.
+    pub(super) fn can_park(&self) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        if state == LINE_OFF || state == LINE_ATTACHING { return false; }
+        if sched_arm64::thread_current() == 0 || sched_arm64::thread_is_rt() != 0 || irqs_masked() || pstore_console::faulted() {
+            return false;
+        }
+        if state == LINE_LIVE { return true; }
+        if self.state.compare_exchange(LINE_NAMED, LINE_ATTACHING, Ordering::AcqRel, Ordering::Relaxed).is_err() { return false; }
+        let attached = DEVICES.attach(RouteId(self.irq.intid), self.device(), Generation(1), resources::Trigger::Level, self.handler);
+        match &attached {
+            Ok(_) => kprintln!("[irq] {}: INTID {} attached", self.name, self.intid()),
+            Err(e) => kprintln!("[irq] {}: INTID {} refused ({:?}): polled", self.name, self.intid(), e),
+        }
+        self.state.store(if attached.is_ok() { LINE_LIVE } else { LINE_OFF }, Ordering::Release);
+        attached.is_ok()
+    }
+
+    /// For the handler, once the source is quiet: wakes the sleeper.
+    pub(super) fn fire(&self) {
+        self.fired.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify(|word| { sched_arm64::futex_wake(word, 1); });
+    }
+
+    pub(super) fn fired(&self) -> u32 { self.fired.load(Ordering::Acquire) }
+
+    /// How long to sleep on this line while its device has nothing to do, instead of polling it.
+    /// The end of such a sleep is the look that finds a line which reports nothing: soon for one
+    /// that never fired, rarely for one that did.
+    pub(super) fn idle_ns(&self) -> u64 {
+        const UNPROVEN_NS: u64 = 100_000_000;
+        const AUDIT_NS: u64 = 10_000_000_000;
+        if self.fired() == 0 { UNPROVEN_NS } else { AUDIT_NS }
+    }
+
+    /// Sleeps until the line fires, `timeout_ns` at most. `unmask` enables the device's
+    /// interrupt, complete on return, and `done` then looks at the device. False when it did not
+    /// sleep, because there was something to look at already. After `can_park` only.
+    pub(super) fn park(&self, timeout_ns: u64, unmask: impl FnOnce(), done: impl Fn() -> bool) -> bool {
+        let before = self.fired();
+        let mut result = None;
+        self.wake.wait_device(unmask, &done, |word, armed| result = Some(sched_arm64::futex_wait(word, armed, timeout_ns as i64)));
+        if result == Some(0) {
+            self.missed.delivered();
+        } else {
+            // The line may fire before the sleep, or while a timeout wakes this thread. The device
+            // is looked at first: an interrupt it raised by then has had its chance to count.
+            let timed_out = result == Some(ETIMEDOUT);
+            let done = timed_out && done();
+            self.waited(before, timed_out, done);
+        }
+        result.is_some()
+    }
+
+    /// Accounts for a wait this line's handler ends, on any word: `fired` as before it, whether
+    /// it lasted its whole timeout, and whether the device was then done.
+    pub(super) fn waited(&self, fired: u32, timed_out: bool, done: bool) {
+        if self.fired() != fired {
+            self.missed.delivered();
+        } else if timed_out {
+            self.timed_out(done);
+        }
+    }
+
+    fn timed_out(&self, done: bool) {
+        if !self.missed.timed_out(done) { return; }
+        self.state.store(LINE_OFF, Ordering::Release);
+        let seen = DEVICES.diagnostics_of(self.device());
+        let retired = DEVICES.retire(self.device(), Generation(1)).is_ok();
+        kprintln!("[irq] {}: INTID {} does not report completions, polled from now on (retired {}): {:?}", self.name, self.intid(), retired, seen);
+    }
+}
+
+fn irqs_masked() -> bool {
+    let daif: u64;
+    // SAFETY: reads this core's interrupt masks.
+    unsafe { core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    daif & (1 << 7) != 0
+}
+
+/// Names the lines the device tree confirms. Safe mode and `mkp_irq=0` in the boot arguments
+/// leave every device polled.
+pub(super) fn name_device_lines(dtb: &DtbView) {
+    if has_arg(dtb, "mkp_irq=0") || has_arg(dtb, "mkp_safe=1") {
+        kprintln!("[irq] device interrupts left off");
+        return;
+    }
+    for line in device_lines() { line.name_in(dtb); }
+}
+
+/// A line the guest sleeps on through the PAL: it owns the device, and its handle is the line's
+/// place in `GUEST_LINES`.
+struct GuestLine {
+    line: &'static DeviceLine,
+    /// Lets the device raise the line again; complete on return.
+    arm: fn(),
+    /// Whether the device has something for the guest, for a line that did not say so. The GPU's
+    /// jobs are the guest's to look at.
+    pending: fn() -> bool,
+}
+
+/// The GPU's job, MMU and GPU interrupts, SPI 20, 21 and 19 (INTID 52, 53 and 51), level high:
+/// `gpu@ff9a0000` in the board's device tree. The guest owns the job manager.
+static MALI_LINE: DeviceLine = DeviceLine::new("mali-job", "ff9a0000", 20, mali_irq);
+static MALI_MMU_LINE: DeviceLine = DeviceLine::new("mali-mmu", "ff9a0000", 21, mali_mmu_irq);
+static MALI_GPU_LINE: DeviceLine = DeviceLine::new("mali-gpu", "ff9a0000", 19, mali_gpu_irq);
+
+static GUEST_LINES: [GuestLine; 5] = [
+    GuestLine { line: &MALI_LINE, arm: || super::irq::unmask_line(MALI_LINE.intid()), pending: || false },
+    GuestLine { line: &MALI_MMU_LINE, arm: || super::irq::unmask_line(MALI_MMU_LINE.intid()), pending: || false },
+    GuestLine { line: &MALI_GPU_LINE, arm: || super::irq::unmask_line(MALI_GPU_LINE.intid()), pending: || false },
+    GuestLine { line: &super::dho900_display::VOPL_LINE, arm: super::dho900_display::arm_panel_frame_start, pending: super::dho900_display::panel_frame_started },
+    GuestLine { line: &UART0_LINE, arm: arm_panel_rx, pending: panel_rx_ready },
+];
+
+/// The job manager's status is the guest's to read and clear, so the line is masked at the
+/// interrupt controller until it acknowledges.
+#[cfg_attr(relax, makepad::irq_context)]
+fn mali_irq(_: Generation) -> Progress {
+    super::irq::mask_line(MALI_LINE.intid());
+    MALI_LINE.fire();
+    Progress::Useful(1)
+}
+
+/// A fault ends the sleep on the job interrupt: the guest looks at both there.
+#[cfg_attr(relax, makepad::irq_context)]
+fn mali_mmu_irq(_: Generation) -> Progress {
+    super::irq::mask_line(MALI_MMU_LINE.intid());
+    MALI_MMU_LINE.fire();
+    MALI_LINE.fire();
+    Progress::Useful(1)
+}
+
+#[cfg_attr(relax, makepad::irq_context)]
+fn mali_gpu_irq(_: Generation) -> Progress {
+    super::irq::mask_line(MALI_GPU_LINE.intid());
+    MALI_GPU_LINE.fire();
+    MALI_LINE.fire();
+    Progress::Useful(1)
+}
+
+/// The handle for interrupt `source` if the guest may wait on it; attaches it.
+pub(in crate::arch::arm64) fn guest_line(source: u32) -> Option<u32> {
+    GUEST_LINES.iter().position(|g| g.line.intid() == source && g.line.can_park()).map(|i| i as u32)
+}
+
+/// Sleeps until the line's count differs from `last_seq`: the count, or a negative errno.
+/// `-EINTR` when the device has something the line did not report.
+pub(in crate::arch::arm64) fn guest_line_wait(handle: u32, last_seq: u32, timeout_ns: i64) -> i64 {
+    let Some(GuestLine { line, pending, .. }) = GUEST_LINES.get(handle as usize) else { return -19 };
+    let fired = || line.fired() != last_seq;
+    if !fired() {
+        if !line.can_park() { return -19; }
+        let start = timer::monotonic_ns();
+        line.park(timeout_ns as u64, || {}, || fired() || pending());
+        if !fired() {
+            let late = timeout_ns >= 0 && timer::monotonic_ns().saturating_sub(start) >= timeout_ns as u64;
+            return if late { i64::from(ETIMEDOUT) } else { -4 };
+        }
+    }
+    i64::from(line.fired())
+}
+
+/// Enables the line again; the write has reached the controller on return.
+pub(in crate::arch::arm64) fn guest_line_ack(handle: u32) -> bool {
+    let Some(guest) = GUEST_LINES.get(handle as usize).filter(|g| g.line.can_park()) else { return false };
+    (guest.arm)();
+    true
+}
+
+/// The front panel's UART0, SPI 99 (INTID 131), level high: `serial@ff180000`.
+static UART0_LINE: DeviceLine = DeviceLine::new("uart0", "ff180000", 99, uart0_irq);
+
+/// The receive interrupt goes off until its reader, the guest or `input_worker`, has emptied the
+/// FIFO and arms it again.
+#[cfg_attr(relax, makepad::irq_context)]
+fn uart0_irq(_: Generation) -> Progress {
+    let uart = KernelMmio::new(UART0_BASE);
+    let ready = uart.r32(uart_reg::LSR) & uart_bits::LSR_DR != 0;
+    // The receive timeout of an empty FIFO is only cleared by a read.
+    if !ready { let _ = uart.r32(uart_reg::RBR_THR_DLL); }
+    uart.w32(uart_reg::IER_DLH, 0);
+    let _ = uart.r32(uart_reg::IER_DLH);
+    UART0_LINE.fire();
+    if kernel_reads_panel() { INPUT_WORK.wake(); }
+    if ready { Progress::Useful(1) } else { Progress::Empty }
+}
+
+fn arm_panel_rx() {
+    let uart = KernelMmio::new(UART0_BASE);
+    uart.w32(uart_reg::IER_DLH, uart_bits::IER_RX);
+    let _ = uart.r32(uart_reg::IER_DLH);
+}
+
+fn panel_rx_ready() -> bool { KernelMmio::new(UART0_BASE).r32(uart_reg::LSR) & uart_bits::LSR_DR != 0 }
+
+/// The console's UART2, SPI 100 (INTID 132), level high: `serial@ff1a0000`.
+static UART2_LINE: DeviceLine = DeviceLine::new("uart2", "ff1a0000", 100, uart2_irq);
+
+#[cfg_attr(relax, makepad::irq_context)]
+fn uart2_irq(_: Generation) -> Progress {
+    let raised = super::uart8250::tx_interrupt();
+    UART2_LINE.fire();
+    if raised { Progress::Useful(1) } else { Progress::Empty }
+}
+
+/// From a thread, once there are threads: the console's text goes out by interrupt.
+pub(super) fn attach_console_line() {
+    if UART2_LINE.can_park() { super::uart8250::use_tx_irq(true); }
+}
+
+/// GPIO4, SPI 18 (INTID 50), level high: `gpio@ff790000`. Only the touch controller's pin is
+/// ever unmasked in it.
+static TOUCH_LINE: DeviceLine = DeviceLine::new("touch", "ff790000", 18, touch_irq);
+
+/// The edge stays latched for `input_worker` ([`take_touch_irq_edge`]); the pin is masked until
+/// it sleeps again.
+#[cfg_attr(relax, makepad::irq_context)]
+fn touch_irq(_: Generation) -> Progress {
+    let latched = touch_edge_latched();
+    mask_touch_irq(true);
+    TOUCH_LINE.fire();
+    INPUT_WORK.wake();
+    if latched { Progress::Useful(1) } else { Progress::Empty }
+}
+
+fn device_lines() -> [&'static DeviceLine; 14] {
+    [
+        &MALI_LINE, &MALI_MMU_LINE, &MALI_GPU_LINE, &UART0_LINE, &UART2_LINE, &TOUCH_LINE, &super::rk3399_sd::LINE, &super::gmac_safe::LINE,
+        &super::dho900_display::HDMI_LINE, &super::dho900_display::HPD_LINE, &super::dho900_display::VOPL_LINE, &super::vepu::LINE,
+        &super::dwc3_usb::XHCI_LINE, &super::dwc3_gadget::GADGET_LINE,
+    ]
+}
+
+/// This boot turned out to be a safe-mode one: every device goes back to polling.
+pub(super) fn poll_all_devices() {
+    for line in device_lines() { line.state.store(LINE_OFF, Ordering::Release); }
+    super::uart8250::use_tx_irq(false);
 }
 
 struct SocGpioAdapter;
@@ -282,7 +589,7 @@ static LIVE_WAVE: RankedIrqSpinLock<([u16; 1024], usize, u64), super::Arm64, { r
 static USER_OWNS_HW: AtomicBool = AtomicBool::new(false);
 
 /// Hand off front-panel UART0 and Zynq FPGA/XDMA ownership to the resident userspace app
-/// (`makepad-dso` / `makepad-jit`) so the kernel stops racing on UART0 RX/TX and XDMA C2H while
+/// (`makepad-dso` / `makepad-relax`) so the kernel stops racing on UART0 RX/TX and XDMA C2H while
 /// still polling FT5422 touch into the shared `pal.input_poll_events` ring.
 pub fn release_to_userspace() {
     USER_OWNS_HW.store(true, Ordering::Release);
@@ -291,6 +598,7 @@ pub fn release_to_userspace() {
     drop(PANEL.lock());
     drop(ACQ.lock());
     CAPTURE_WORK.wake();
+    INPUT_WORK.wake();
 }
 
 pub fn copy_live_ch1(out: &mut [u16; 1024]) -> (usize, u64) {
@@ -335,12 +643,37 @@ impl InputRing {
 
 static INPUT_RING: RankedIrqSpinLock<InputRing, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(InputRing::new());
 
-pub fn poll_input_events(out: &mut [VirtioInputEvent]) -> usize {
-    INPUT_RING.lock().drain(out)
+/// Counts events pushed; readers of an empty ring sleep on it.
+static INPUT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// The events waiting, at most as many as fit. With none it sleeps for the first, `timeout_ns`
+/// at most and for good below 0; 0 looks once.
+pub fn poll_input_events(out: &mut [VirtioInputEvent], timeout_ns: i64) -> usize {
+    let start = timer::monotonic_ns();
+    loop {
+        let seq = INPUT_SEQ.load(Ordering::Acquire);
+        let n = INPUT_RING.lock().drain(out);
+        if n != 0 || timeout_ns == 0 || out.is_empty() || sched_arm64::thread_current() == 0 { return n; }
+        let left = match u64::try_from(timeout_ns) {
+            Ok(timeout) => match timeout.saturating_sub(timer::monotonic_ns().saturating_sub(start)) {
+                0 => return 0,
+                left => left as i64,
+            },
+            Err(_) => -1,
+        };
+        match sched_arm64::futex_wait(INPUT_SEQ.as_ptr(), seq, left) {
+            // Woken, or something came in between; the clock decides about a timeout.
+            0 | ETIMEDOUT | EAGAIN => {}
+            // The thread is wanted elsewhere: its caller asks again.
+            _ => return 0,
+        }
+    }
 }
 
 pub(super) fn push_input_event(ev: VirtioInputEvent) {
     INPUT_RING.lock().push(ev);
+    INPUT_SEQ.fetch_add(1, Ordering::Release);
+    sched_arm64::futex_wake(INPUT_SEQ.as_ptr(), u32::MAX);
 }
 
 // --- Shared Live Oscilloscope UI & Hardware Telemetry State -------------------------------------
@@ -691,9 +1024,10 @@ fn probe_touch(ft: &mut Ft5422<SocI2c2Adapter>) -> Result<(u8, u8, u8, bool), I2
     }
 }
 
-/// Makes the touch INT line (GPIO4_A6) a falling-edge interrupt that stays masked: every
-/// controller report latches in the bank's raw interrupt status, however short its pulse, without
-/// reaching the interrupt controller. The input poll takes the edges ([`take_touch_irq_edge`]).
+/// Makes the touch INT line (GPIO4_A6) a falling-edge interrupt: every controller report latches
+/// in the bank's raw interrupt status, however short its pulse. It reaches the interrupt
+/// controller only while `input_worker` sleeps on it, which takes the edges
+/// ([`take_touch_irq_edge`]).
 fn latch_touch_irq_edges(io: &PhysMmio) {
     let pin = board_pins::TOUCH_IRQ;
     let (base, bit) = (pin.base(), pin.mask());
@@ -705,15 +1039,28 @@ fn latch_touch_irq_edges(io: &PhysMmio) {
     io.modify32(base + INTEN, 0, bit);
 }
 
+fn touch_edge_latched() -> bool {
+    let pin = board_pins::TOUCH_IRQ;
+    soc_mmio().read32(pin.base() + RAW_INTSTATUS) & pin.mask() != 0
+}
+
 /// Whether the touch controller signalled a report since the last call (clears the latch).
 fn take_touch_irq_edge() -> bool {
-    let io = soc_mmio();
-    let pin = board_pins::TOUCH_IRQ;
-    let edge = io.read32(pin.base() + RAW_INTSTATUS) & pin.mask() != 0;
+    let edge = touch_edge_latched();
     if edge {
-        io.write32(pin.base() + PORTA_EOI, pin.mask());
+        let pin = board_pins::TOUCH_IRQ;
+        soc_mmio().write32(pin.base() + PORTA_EOI, pin.mask());
     }
     edge
+}
+
+/// Complete on return. The handler masks, `input_worker` unmasks before it sleeps: no other pin
+/// of the bank is ever unmasked, so the two never undo each other.
+fn mask_touch_irq(masked: bool) {
+    let io = soc_mmio();
+    let pin = board_pins::TOUCH_IRQ;
+    io.write32(pin.base() + INTMASK, if masked { !0 } else { !pin.mask() });
+    let _ = io.read32(pin.base() + INTMASK);
 }
 
 struct KernelGpuAlloc;
@@ -864,18 +1211,23 @@ impl Clock for SleepClock {
         timer::monotonic_ns()
     }
     fn wait(&self, ns: u64) {
-        static NEVER_WOKEN: AtomicU32 = AtomicU32::new(0);
-        if ns < 1_000_000 || sched_arm64::thread_current() == 0 || sched_arm64::thread_is_rt() != 0 {
-            return timer::delay_us(ns.div_ceil(1000));
-        }
-        let end = timer::monotonic_ns().saturating_add(ns);
-        loop {
-            let now = timer::monotonic_ns();
-            if now >= end {
-                return;
-            }
-            sched_arm64::futex_wait(NEVER_WOKEN.as_ptr(), 0, (end - now) as i64);
-        }
+        if ns < 1_000_000 { return timer::delay_us(ns.div_ceil(1000)); }
+        sleep_us(ns.div_ceil(1000));
+    }
+}
+
+/// Sleeps, or spins where no thread can sleep: before threads run, on a Hard-RT one, with
+/// interrupts masked and after a fault.
+pub(super) fn sleep_us(us: u64) {
+    static NEVER_WOKEN: AtomicU32 = AtomicU32::new(0);
+    if sched_arm64::thread_current() == 0 || sched_arm64::thread_is_rt() != 0 || irqs_masked() || pstore_console::faulted() {
+        return timer::delay_us(us);
+    }
+    let end = timer::monotonic_ns().saturating_add(us.saturating_mul(1000));
+    loop {
+        let now = timer::monotonic_ns();
+        if now >= end { return; }
+        sched_arm64::futex_wait(NEVER_WOKEN.as_ptr(), 0, (end - now) as i64);
     }
 }
 
@@ -1385,7 +1737,7 @@ pub fn init() {
     fpga_finish(ok);
 }
 
-/// Fast peripheral bring-up when booting directly into a userspace app (`/sys/makepad-jit.elf`):
+/// Fast peripheral bring-up when booting directly into a userspace app (the stored resident):
 /// skips redundant kernel Mali init/probe, slow UART0 baud probing, and kernel XDMA capture. The
 /// JIT may start once `HW_READY` is set; a cold FPGA boot continues behind it, and
 /// `pci_device_count()` holds `dho900_bridge` until it has finished.
@@ -1520,6 +1872,7 @@ fn run_one_capture(eng: &mut AcqEngine, verbose: bool) -> bool {
         points: 1000,
         timeout_ns: 120_000_000,
         force_after_ns: Some(30_000_000),
+        poll_ns: CaptureConfig::POLL_NS,
     };
     let mut src = XdmaFrameSource {
         xdma: &mut eng.xdma,
@@ -1560,8 +1913,8 @@ fn run_one_capture(eng: &mut AcqEngine, verbose: bool) -> bool {
                 }
                 if verbose {
                     kprintln!(
-                        "[acq] LIVE DMA #{} forced={} count={} bytes={} ch1_pts={} min={} max={} span={} first8={:x?}",
-                        eng.captures, cap.forced, cap.count, cap.frame.len(), n, lo, hi, hi.saturating_sub(lo), &ch1[..n.min(8)]
+                        "[acq] LIVE DMA #{} trigger={:?} count={} bytes={} ch1_pts={} min={} max={} span={} first8={:x?}",
+                        eng.captures, cap.source, cap.count, cap.frame.len(), n, lo, hi, hi.saturating_sub(lo), &ch1[..n.min(8)]
                     );
                 }
             }
@@ -1579,35 +1932,24 @@ fn run_one_capture(eng: &mut AcqEngine, verbose: bool) -> bool {
     }
 }
 
-/// One coalescing wake per device group. No queue builds up if a transfer
-/// lasts longer than its period, and input never waits behind XDMA completion.
+/// Each worker owns its periodic deadline. The wake word also lets a
+/// device handoff interrupt a wait without going through the network loop.
 struct PollWork {
     period_ns: u64,
-    next_ns: AtomicU64,
     pending: AtomicU32,
 }
 
 impl PollWork {
     const fn new(period_ns: u64) -> Self {
-        Self { period_ns, next_ns: AtomicU64::new(0), pending: AtomicU32::new(0) }
+        Self { period_ns, pending: AtomicU32::new(0) }
     }
 
     fn start(&self, worker: extern "C" fn(*mut u8)) {
         let task = sched_arm64::off_boot_core().and_then(|core| {
             sched_arm64::spawn_kernel_thread(worker, core::ptr::null_mut(), Some(core))
         });
-        if task.is_some() {
-            self.next_ns.store(timer::monotonic_ns() + self.period_ns, Ordering::Release);
-        } else {
+        if task.is_none() {
             kprintln!("[hw] no off-core worker for {} ms polling", self.period_ns / 1_000_000);
-        }
-    }
-
-    fn schedule(&self, now: u64) {
-        let next = self.next_ns.load(Ordering::Acquire);
-        if next != 0 && now >= next {
-            self.next_ns.store(now.saturating_add(self.period_ns), Ordering::Release);
-            self.wake();
         }
     }
 
@@ -1617,31 +1959,36 @@ impl PollWork {
         }
     }
 
-    fn wait(&self) {
-        while self.pending.swap(0, Ordering::Acquire) == 0 {
-            sched_arm64::futex_wait(self.pending.as_ptr(), 0, -1);
+    /// Sleeps until `wake`, `timeout_ns` at most, unless `ready`. Whether all of it passed.
+    fn sleep(&self, timeout_ns: u64, ready: impl FnOnce() -> bool) -> bool {
+        self.pending.swap(0, Ordering::Acquire) == 0 && !ready()
+            && sched_arm64::futex_wait(self.pending.as_ptr(), 0, timeout_ns as i64) == ETIMEDOUT
+    }
+
+    fn wait(&self, next: &mut u64) {
+        loop {
+            let now = timer::monotonic_ns();
+            if self.pending.swap(0, Ordering::Acquire) != 0 || now >= *next {
+                *next = makepad_os_core::timer::next_periodic(*next, self.period_ns, now);
+                return;
+            }
+            sched_arm64::futex_wait(self.pending.as_ptr(), 0, (*next - now) as i64);
         }
     }
 }
 
+/// Woken by the interrupts of the touch controller and the front panel; a device without a line
+/// is looked at every period.
 static INPUT_WORK: PollWork = PollWork::new(4_000_000);
-/// While a contact is down and the controller stays quiet, a frame is still read every this many
-/// input ticks (20 ms), so a lost lift report cannot leave a finger down.
-const TOUCH_LIFT_CHECK_TICKS: u32 = 5;
+/// While a contact is down and the controller stays quiet, a frame is still read this often, so a
+/// lost lift report cannot leave a finger down.
+const TOUCH_LIFT_CHECK_NS: u64 = 20_000_000;
 static CAPTURE_WORK: PollWork = PollWork::new(55_000_000);
 
-/// Core 0 only dispatches due work. No peripheral access or sleeping lock here.
-pub fn poll() {
-    let now = timer::monotonic_ns();
-    INPUT_WORK.schedule(now);
-    if !USER_OWNS_HW.load(Ordering::Acquire) {
-        CAPTURE_WORK.schedule(now);
-    }
-}
-
 extern "C" fn capture_worker(_: *mut u8) {
+    let mut next = timer::monotonic_ns() + CAPTURE_WORK.period_ns;
     loop {
-        CAPTURE_WORK.wait();
+        CAPTURE_WORK.wait(&mut next);
         let mut slot = ACQ.lock();
         if USER_OWNS_HW.load(Ordering::Acquire) { return; }
         let Some(engine) = slot.as_mut() else { return };
@@ -1650,11 +1997,45 @@ extern "C" fn capture_worker(_: *mut u8) {
     }
 }
 
+/// Whether the kernel's own scope screen reads the front panel.
+fn kernel_reads_panel() -> bool { !USER_OWNS_HW.load(Ordering::Acquire) }
+
+/// Sleeps until the touch controller or the kernel's front panel has something. `held`: the
+/// controller held its line low at the last look; `touching`: a contact is down.
+fn wait_for_input(touch: bool, held: bool, touching: bool) {
+    let panel = kernel_reads_panel();
+    let touch_line = touch && TOUCH_LINE.can_park();
+    let panel_line = panel && UART0_LINE.can_park();
+    let mut timeout = u64::MAX;
+    if touch {
+        timeout = if held || !touch_line { INPUT_WORK.period_ns } else if touching { TOUCH_LIFT_CHECK_NS } else { TOUCH_LINE.idle_ns() };
+    }
+    if panel {
+        timeout = timeout.min(if panel_line { UART0_LINE.idle_ns() } else { INPUT_WORK.period_ns });
+    }
+    let fired = (TOUCH_LINE.fired(), UART0_LINE.fired());
+    // Pending wakes are taken before the lines may raise new ones, and both devices are looked at
+    // once they may.
+    let timed_out = INPUT_WORK.sleep(timeout, || {
+        if touch_line { mask_touch_irq(false); }
+        if panel_line { arm_panel_rx(); }
+        touch_line && touch_edge_latched() || panel_line && panel_rx_ready()
+    });
+    if touch_line {
+        TOUCH_LINE.waited(fired.0, timed_out, touch_edge_latched());
+    }
+    if panel_line && kernel_reads_panel() {
+        UART0_LINE.waited(fired.1, timed_out, panel_rx_ready());
+    }
+}
+
 extern "C" fn input_worker(_: *mut u8) {
     let mut touch = TOUCH.lock().take();
-    let mut quiet_ticks = 0;
+    let mut held = false;
+    let mut read_at = timer::monotonic_ns();
     loop {
-        INPUT_WORK.wait();
+        let touching = touch.as_ref().is_some_and(|ft| ft.tracker.contacts() != 0);
+        wait_for_input(touch.is_some(), held, touching);
         let mut led_dirty = false;
         let mut chirp_ms = 0;
         if !USER_OWNS_HW.load(Ordering::Acquire) {
@@ -1670,10 +2051,11 @@ extern "C" fn input_worker(_: *mut u8) {
         // Touch stays active after UART0 and the FPGA pass to userspace. A frame is read when the
         // controller reports one: a latched INT edge, or INT still low.
         if let Some(ft) = touch.as_mut() {
-            let report = take_touch_irq_edge() | ft.pending(&mut SocGpioAdapter);
-            quiet_ticks = if report || ft.tracker.contacts() == 0 { 0 } else { quiet_ticks + 1 };
-            if report || quiet_ticks >= TOUCH_LIFT_CHECK_TICKS {
-                quiet_ticks = 0;
+            held = ft.pending(&mut SocGpioAdapter);
+            let report = take_touch_irq_edge() | held;
+            let now = timer::monotonic_ns();
+            if report || ft.tracker.contacts() != 0 && now.saturating_sub(read_at) >= TOUCH_LIFT_CHECK_NS {
+                read_at = now;
                 let _ = ft.on_irq(&mut |event| {
                     let mut st = UI_STATE.lock();
                     if USER_OWNS_HW.load(Ordering::Acquire) {

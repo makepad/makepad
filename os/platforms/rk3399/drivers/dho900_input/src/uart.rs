@@ -3,6 +3,7 @@
 //! 1), 8N1, FIFOs on.
 
 use crate::UartBus;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use makepad_os_core::drv::Mmio;
 
 pub const UART0_BASE: u64 = 0xff18_0000;
@@ -63,6 +64,11 @@ impl<M: Mmio> Dw8250<M> {
         self.m.w32(reg::MCR, 0);
         self.m.w32(reg::IER_DLH, bits::IER_RX);
     }
+
+    /// Whether `read` has something to return.
+    pub fn readable(&self) -> bool {
+        self.m.r32(reg::LSR) & bits::LSR_DR != 0
+    }
 }
 
 impl<M: Mmio> UartBus for Dw8250<M> {
@@ -95,6 +101,77 @@ impl<M: Mmio> UartBus for Dw8250<M> {
             self.m.w32(reg::RBR_THR_DLL, u32::from(b));
         }
         data.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineWake {
+    /// The receive interrupt.
+    Raised,
+    /// The sleep ended for something else.
+    Interrupted,
+    TimedOut,
+    /// Nobody hands the line out any more.
+    Gone,
+}
+
+/// The receive interrupt, from the side that sleeps on it.
+pub trait RxLine {
+    /// Turns it on again; false when the line is not to be relied on.
+    fn arm(&self) -> bool;
+    fn wait(&self, timeout_ns: u64) -> LineWake;
+}
+
+/// Sleeps until the receiver has something. A line that stays silent costs time and never a
+/// byte: the receiver is looked at after every sleep.
+pub struct RxWait {
+    /// The line raised its interrupt before.
+    proven: AtomicBool,
+    /// Bytes in a row that came without it.
+    missed: AtomicU32,
+}
+
+impl RxWait {
+    /// Between two looks without the line. The FIFO takes 64 bytes, 0.4 ms at full speed, and
+    /// a key is one packet of 5.
+    pub const POLL_NS: u64 = 8_000_000;
+    /// The longest sleep on a line that never raised its interrupt.
+    pub const UNPROVEN_NS: u64 = 100_000_000;
+    /// The longest sleep on one that did.
+    pub const AUDIT_NS: u64 = 10_000_000_000;
+    pub const MISSED_LIMIT: u32 = 3;
+
+    pub const fn new() -> Self {
+        Self { proven: AtomicBool::new(false), missed: AtomicU32::new(0) }
+    }
+
+    /// Whether `ready` held after a sleep of at most `timeout_ns`; it can end much sooner.
+    pub fn wait(&self, line: Option<&impl RxLine>, sleep: impl Fn(u64), ready: impl Fn() -> bool, timeout_ns: u64) -> bool {
+        if ready() {
+            return true;
+        }
+        let usable = self.missed.load(Ordering::Relaxed) < Self::MISSED_LIMIT;
+        let Some(line) = line.filter(|line| usable && line.arm()) else {
+            sleep(timeout_ns.min(Self::POLL_NS));
+            return ready();
+        };
+        let longest = if self.proven.load(Ordering::Relaxed) { Self::AUDIT_NS } else { Self::UNPROVEN_NS };
+        let wake = line.wait(timeout_ns.min(longest));
+        if wake == LineWake::Gone {
+            sleep(timeout_ns.min(Self::POLL_NS));
+        }
+        let ready = ready();
+        match wake {
+            LineWake::Raised => {
+                self.proven.store(true, Ordering::Relaxed);
+                self.missed.store(0, Ordering::Relaxed);
+            }
+            LineWake::TimedOut if ready => {
+                self.missed.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        ready
     }
 }
 
@@ -191,5 +268,57 @@ mod tests {
         panel.uart.m.0.borrow_mut().stall_after = None;
         panel.set_leds(leds);
         assert_eq!(panel.leds, leds);
+    }
+
+    struct Line {
+        armed: bool,
+        wakes: RefCell<VecDeque<LineWake>>,
+        slept: RefCell<Vec<u64>>,
+    }
+    impl RxLine for Line {
+        fn arm(&self) -> bool {
+            self.armed
+        }
+        fn wait(&self, timeout_ns: u64) -> LineWake {
+            self.slept.borrow_mut().push(timeout_ns);
+            self.wakes.borrow_mut().pop_front().unwrap_or(LineWake::TimedOut)
+        }
+    }
+
+    #[test]
+    fn the_reader_sleeps_on_the_line_and_polls_when_it_stays_silent() {
+        let line = |armed, wakes: &[LineWake]| Line { armed, wakes: RefCell::new(wakes.iter().copied().collect()), slept: Default::default() };
+        let polls = RefCell::new(Vec::new());
+        let sleep = |ns| polls.borrow_mut().push(ns);
+        // The answers of `ready`, before and after the sleep.
+        let looks = |before: bool, after: bool| {
+            let first = core::cell::Cell::new(true);
+            move || if first.replace(false) { before } else { after }
+        };
+
+        let good = line(true, &[LineWake::TimedOut, LineWake::Interrupted, LineWake::Raised, LineWake::TimedOut]);
+        let wait = RxWait::new();
+        assert!(wait.wait(Some(&good), sleep, || true, u64::MAX), "a waiting byte needs no sleep");
+        assert!(!wait.wait(Some(&good), sleep, || false, u64::MAX));
+        assert!(!wait.wait(Some(&good), sleep, || false, 5));
+        assert!(wait.wait(Some(&good), sleep, looks(false, true), u64::MAX));
+        assert!(!wait.wait(Some(&good), sleep, || false, u64::MAX));
+        assert_eq!(*good.slept.borrow(), [RxWait::UNPROVEN_NS, 5, RxWait::UNPROVEN_NS, RxWait::AUDIT_NS]);
+        assert!(polls.borrow().is_empty());
+
+        let silent = line(true, &[]);
+        let wait = RxWait::new();
+        for _ in 0..RxWait::MISSED_LIMIT + 2 {
+            assert!(wait.wait(Some(&silent), sleep, looks(false, true), u64::MAX), "no byte is lost");
+        }
+        assert_eq!(silent.slept.borrow().len(), RxWait::MISSED_LIMIT as usize);
+        assert_eq!(*polls.borrow(), [RxWait::POLL_NS; 2]);
+
+        polls.borrow_mut().clear();
+        let wait = RxWait::new();
+        assert!(!wait.wait(Some(&line(false, &[])), sleep, || false, u64::MAX));
+        assert!(!wait.wait(Some(&line(true, &[LineWake::Gone])), sleep, || false, u64::MAX));
+        assert!(!wait.wait(None::<&Line>, sleep, || false, 7));
+        assert_eq!(*polls.borrow(), [RxWait::POLL_NS, RxWait::POLL_NS, 7]);
     }
 }

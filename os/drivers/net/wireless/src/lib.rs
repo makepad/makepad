@@ -6,11 +6,14 @@
 //! - [`bt`]: Bluetooth controllers over USB (class E0:01:01), UART H4 and the Apple Silicon
 //!   Broadcom PCIe functions ([`bt::bcm_pcie`]): HCI, L2CAP, HID keyboards, mice and Apple
 //!   Magic devices as input events, and an A2DP source with an integer SBC encoder.
+//! - [`sdio`]: SDIO 3.00 enumeration and CIS parsing for the WuQi `WQ9201S`, the load of the
+//!   owner's firmware, a station interface, scans, a WPA2 connection and its frames.
+//!   `driver_probe` binds nothing to it yet.
 //! - [`firmware`]: the user-supplied firmware files both read from makepad-store.
 //!
 //! The crate is a source driver (`driver.toml`): no `unsafe`, no floating point, no crates beyond
 //! `makepad-os-core`, and every device input is bounds-checked before use.
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "sim")), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -18,6 +21,7 @@ extern crate alloc;
 pub mod bt;
 pub mod firmware;
 pub mod iwlwifi;
+pub mod sdio;
 
 /// A device the driver manager offers this driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

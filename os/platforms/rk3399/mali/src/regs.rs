@@ -2,6 +2,8 @@
 //!
 //! On the Rockchip RK3399 SoC (Rigol DHO924S), the Mali-T860 MP4 register block is mapped at
 //! physical base `0xff9a_0000` (16 KiB). All offsets are byte offsets from that base.
+//!
+//! Offsets, bits and codes: `docs/hw-specs/rk3399-mali-t860-midgard.md` sections 1 and 2.
 
 /// RK3399 physical base address of the Mali-T860 MP4 register block.
 pub const GPU_BASE: u64 = 0xff9a_0000;
@@ -108,6 +110,9 @@ pub mod gpu {
 
     pub const JM_CONFIG: u32 = 0x0F00;
     pub const SHADER_CONFIG: u32 = 0x0F04;
+    /// `[PROVISIONAL]`: relaxes the type check between load/store instructions and attribute
+    /// formats (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 3).
+    pub const SHADER_CONFIG_RELAX_TYPE_CHECK: u32 = 1 << 16;
     pub const TILER_CONFIG: u32 = 0x0F08;
     pub const L2_MMU_CONFIG: u32 = 0x0F0C;
 
@@ -201,7 +206,7 @@ pub mod job {
     pub const CMD_SOFT_STOP_1: u32 = 6;
     pub const CMD_HARD_STOP_1: u32 = 7;
 
-    // `JS_CONFIG` / `JS_CONFIG_NEXT` bitfields (ARM Mali Midgard JM spec).
+    // `JS_CONFIG` / `JS_CONFIG_NEXT` bitfields.
     pub const CFG_AS_MASK: u32 = 0x0F;
     pub const CFG_START_FLUSH_NONE: u32 = 0 << 8;
     pub const CFG_START_FLUSH_CLEAN: u32 = 1 << 8;
@@ -230,11 +235,8 @@ pub mod job {
     }
 }
 
-/// Hardware `JS_STATUS` and `JobHeader.exception_status` event/fault codes (ARM Mali `BASE_JD_EVENT_*`).
-///
-/// Note on silicon accuracy: in ARM Mali Midgard hardware, `DONE = 0x01` and `ACTIVE = 0x08`
-/// (`NOT_STARTED = 0x00`). Fault codes start at `0x40` (`0x58 = DATA_INVALID_FAULT`, `0xC0..0xEF`
-/// = MMU translation / permission / bus faults).
+/// Status codes shared by `JS_STATUS` and the first word of a job header
+/// (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsStatus {
     NotStarted,

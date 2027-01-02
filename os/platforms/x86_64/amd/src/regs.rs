@@ -145,6 +145,8 @@ pub mod sdma0 {
     pub const GFX_DOORBELL_OFFSET_DW: u32 = 0x00AB;
     pub const F32_CNTL_DW: u32 = 0x0020;
 
+    /// `F32_CNTL`: stops the engine's microcontroller. HARDWARE VERIFY: bit position.
+    pub const F32_HALT: u32 = 1 << 0;
     pub const RB_ENABLE: u32 = 1 << 0;
     pub const RB_SIZE_SHIFT: u32 = 1;
     pub const RPTR_WRITEBACK_ENABLE: u32 = 1 << 12;
@@ -172,6 +174,13 @@ pub mod cp {
     pub const CP_RB_DOORBELL_RANGE_UPPER_DW: u32 = 0x010A;
     pub const CP_RB_VMID_DW: u32 = 0x010B;
 
+    /// `GRBM_STATUS`: the graphics pipe works on something. HARDWARE VERIFY: bit position.
+    pub const GUI_ACTIVE: u32 = 1 << 31;
+    /// `GRBM_SOFT_RESET`: the command processor (all of it, its fetcher and its compute half)
+    /// and the graphics pipe. HARDWARE VERIFY: bit positions per GC version.
+    pub const SOFT_RESET_GFX: u32 = (1 << 0) | (1 << 16) | (1 << 17) | (1 << 18);
+    /// `CP_ME_CNTL`: halts the CE, PFP and ME microengines. HARDWARE VERIFY: bit positions.
+    pub const ME_HALT_ALL: u32 = (1 << 24) | (1 << 26) | (1 << 28);
     pub const DOORBELL_EN: u32 = 1 << 0;
     pub const DOORBELL_OFFSET_SHIFT: u32 = 2;
 }

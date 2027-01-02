@@ -6,6 +6,8 @@
 //! * [`dcp`]: the Display Coprocessor's AFK ring-buffer endpoint and EPIC message framing over
 //!   RTKit, as a host-tested contract for the DCP bring-up.
 //! * [`pcon`]: the t8132 HDMI converter's power and reset lines (SMC keys) and hot-plug pin.
+//! * [`dp_route`], [`dp_link`]: DisplayPort over USB-C: the route of a Type-C port and the
+//!   attach-to-detach order of its link, over traits (no ATC PHY register is known yet).
 //! * [`agx`]: the AGX GPU generations G13..G17 and what each offers.
 //! * [`spihid`]: the SPI-HID transport of the built-in keyboard and trackpad: 256-byte packets
 //!   with CRC-16, message reassembly, and report decoding into `VirtioInputEvent`s.
@@ -17,6 +19,8 @@ extern crate alloc;
 pub mod agx;
 pub mod dcp;
 pub mod dcplink;
+pub mod dp_link;
+pub mod dp_route;
 pub mod dptx;
 pub mod dptx_phy;
 pub mod epic;

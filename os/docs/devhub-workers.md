@@ -1,7 +1,7 @@
 # DevHub on MakepadOS
 
-The resident [node](../jit_host/src/devhub_node.rs) runs trusted Relax jobs
-and can also host [disposable Linux guests](../jit_host/src/devhub_vm.rs).
+The resident [node](../relax_host/src/devhub_node.rs) runs trusted Relax jobs
+and can also host [disposable Linux guests](../relax_host/src/devhub_vm.rs).
 The shell and panel are clients of the fleet master. A machine can run either
 role or both.
 
@@ -178,7 +178,7 @@ above, nested KVM with SVM or VMX, 18 GiB of RAM and a single approved
 local x86-64 Linux kernel as an input. Run the following inside that job.
 
 ```sh
-bash os/tools/kvm_devhub/test_linux.sh "$LINUX/bzImage"
+bash os/tools/kvm_devhub/test_linux.sh "$LINUX/vmlinux"
 ```
 
 The [kernel requirements](../tools/vm_img/README.md) include built-in
@@ -197,7 +197,7 @@ supplies a fixture and a separate writable home. A later command must
 see those changes from a nested directory created by the first command.
 The program also binds and reuses a Unix socket, renames a directory
 with a symlink and sets a subsecond file modification time under
-`$TMPDIR`. Look for `GUEST_SCRATCH_PASS` and `GUEST_INPUTS_AND_CWD_PASS`
+`/lease/tmp`. Look for `GUEST_SCRATCH_PASS` and `GUEST_INPUTS_AND_CWD_PASS`
 in both leases.
 The only active link or route
 owner can be loopback. A kernel with IPv6 tunnelling can also register

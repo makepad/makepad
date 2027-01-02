@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// Environment variable that triggers automatic post-boot O3 pre-warming inside `makepad-jit`:
+/// Environment variable that triggers automatic post-boot O3 pre-warming inside `makepad-relax`:
 /// `MAKEPAD_OS_PREWARM_O3=all|wm|<app_id>[,<app_id>...]`
 pub const ENV_PREWARM_O3: &str = "MAKEPAD_OS_PREWARM_O3";
 
@@ -14,6 +14,9 @@ pub const ENV_PREWARM_O3: &str = "MAKEPAD_OS_PREWARM_O3";
 pub const PREWARM_OP_RESUME: u32 = 0;
 pub const PREWARM_OP_PAUSE: u32 = 1;
 pub const PREWARM_OP_CANCEL: u32 = 2;
+/// Clears the compile cache in the background, `-EBUSY` while anything compiles. The status
+/// report's `cache_clear` says how it goes.
+pub const PREWARM_OP_CLEAR_CACHE: u32 = 3;
 
 /// Background O3 baseline + run-ahead + explicit pre-warm tuning for a MakepadOS board class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +117,8 @@ impl O3RuntimeTuning {
                 start_delay_ns: 5_000_000_000,
                 demand_quiet_ns: 1_000_000_000,
                 min_free_ram_bytes,
-                max_code_bytes: 32u64 << 20,
+                // A 4 GiB board reports what its firmware leaves of it.
+                max_code_bytes: if total_ram_bytes >= (3u64 << 30) { 64u64 << 20 } else { 32u64 << 20 },
                 flush_min_new_entries: 32,
                 flush_quiet_secs: 15,
                 pool_batch_entries: 2048,
@@ -155,14 +159,12 @@ pub struct PrewarmAppSpec {
 }
 
 impl PrewarmAppSpec {
-    /// Resolve the same graph for a foreground launch and a cache warmup.
+    /// Resolve the same graph for a foreground launch and a cache warmup. The features an app lists
+    /// are all it gets: MakepadOS leaves out development defaults such as `tweaker`.
     pub fn cargo_flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
-        if self.cargo_features == ["standalone"] {
-            // Standalone desktop apps drop dev-only `tweaker` / host-only `localai` default features on MakepadOS.
-            flags.push("--no-default-features".into());
-        }
         if !self.cargo_features.is_empty() {
+            flags.push("--no-default-features".into());
             flags.push("--features".into());
             flags.push(self.cargo_features.join(","));
         }
@@ -194,7 +196,7 @@ pub const SHIPPED_PREWARM_APPS: &[PrewarmAppSpec] = &[
         package_name: "makepad-app-browser",
         manifest_path: "/src/apps/browser/Cargo.toml",
         aliases: &["makepad-app-browser"],
-        cargo_features: &[],
+        cargo_features: &["web-3d", "audio", "rtc", "jit"],
         is_primary_wm: false,
     },
     PrewarmAppSpec {
@@ -374,6 +376,46 @@ pub const SHIPPED_PREWARM_APPS: &[PrewarmAppSpec] = &[
         is_primary_wm: false,
     },
     PrewarmAppSpec {
+        app_id: "mail",
+        package_name: "makepad-app-mail",
+        manifest_path: "/src/apps/apps/mail/Cargo.toml",
+        aliases: &["makepad-app-mail"],
+        cargo_features: &["standalone"],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "aihub",
+        package_name: "makepad-app-aihub",
+        manifest_path: "/src/apps/aihub/Cargo.toml",
+        aliases: &["makepad-app-aihub"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "devhub",
+        package_name: "makepad-app-devhub",
+        manifest_path: "/src/apps/devhub/Cargo.toml",
+        aliases: &["makepad-app-devhub"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "makepados-installer",
+        package_name: "makepad-app-makepados-installer",
+        manifest_path: "/src/apps/makepados_installer/Cargo.toml",
+        aliases: &["makepad-app-makepados-installer"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "arch-installer",
+        package_name: "makepad-arch-installer",
+        manifest_path: "/src/tools/arch_installer/Cargo.toml",
+        aliases: &["makepad-arch-installer"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
         app_id: "splash",
         package_name: "makepad-example-splash",
         manifest_path: "/src/examples/splash/Cargo.toml",
@@ -386,6 +428,22 @@ pub const SHIPPED_PREWARM_APPS: &[PrewarmAppSpec] = &[
         package_name: "makepad-example-counter",
         manifest_path: "/src/examples/counter/Cargo.toml",
         aliases: &["makepad-example-counter"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "splash-live",
+        package_name: "makepad-example-splash-live",
+        manifest_path: "/src/examples/splash_live/Cargo.toml",
+        aliases: &["makepad-example-splash-live"],
+        cargo_features: &[],
+        is_primary_wm: false,
+    },
+    PrewarmAppSpec {
+        app_id: "box3d",
+        package_name: "makepad-example-box3d",
+        manifest_path: "/src/examples/box3d/Cargo.toml",
+        aliases: &["makepad-example-box3d"],
         cargo_features: &[],
         is_primary_wm: false,
     },
@@ -689,6 +747,10 @@ mod tests {
             assert_eq!(spec.cargo_flags(), ["--no-default-features", "--features", "standalone"], "{pkg}");
         }
         assert!(find_prewarm_app("terminal").unwrap().cargo_flags().is_empty());
+        // Every default of these but the design overlay.
+        for (pkg, features) in [("browser", "web-3d,audio,rtc,jit"), ("aichat", "engine,gen")] {
+            assert_eq!(find_prewarm_app(pkg).unwrap().cargo_flags(), ["--no-default-features", "--features", features]);
+        }
     }
 
     #[test]
@@ -759,12 +821,13 @@ mod tests {
             assert_eq!(low.start_delay_ns, 5_000_000_000);
             assert_eq!(low.demand_quiet_ns, 1_000_000_000);
             assert_eq!(low.min_free_ram_bytes, reserve);
-            assert_eq!(low.max_code_bytes, 32 << 20);
+            assert_eq!(low.max_code_bytes, 64 << 20);
             // a promotion is one pool generation: thousands of upgrades, never one per flush
             assert_eq!(low.pool_batch_entries, 2048);
             assert_eq!(low.baseline_budget(0), 0);
-            assert_eq!(low.baseline_budget(reserve + (256 << 20)), 32 << 20);
+            assert_eq!(low.baseline_budget(reserve + (256 << 20)), 64 << 20);
         }
+        assert_eq!(O3RuntimeTuning::for_machine(4, 2u64 << 30, false).max_code_bytes, 32 << 20);
     }
 
     #[test]

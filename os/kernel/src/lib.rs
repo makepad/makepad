@@ -26,11 +26,26 @@ mod hv_pal;
 #[path = "arch/x86_64/vmm/frames.rs"]
 mod hv_frames;
 #[cfg(test)]
+#[path = "arch/x86_64/vmm/events.rs"]
+mod hv_events;
+#[cfg(test)]
+#[path = "arch/arm64/sched_arm64/threads.rs"]
+mod arm64_threads;
+#[cfg(test)]
+#[path = "mm/admission.rs"]
+mod frame_admission;
+#[cfg(test)]
+#[path = "mm/vma.rs"]
+mod kernel_vma;
+#[cfg(test)]
 #[path = "arch/x86_64/dmar.rs"]
 mod dmar;
 #[cfg(test)]
 #[path = "arch/x86_64/iommu.rs"]
 mod iommu;
+#[cfg(test)]
+#[path = "arch/x86_64/cpu_power.rs"]
+mod cpu_power;
 pub mod telemetry;
 
 #[cfg(all(target_arch = "aarch64", feature = "board-rk3399"))]

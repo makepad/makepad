@@ -27,6 +27,11 @@ impl Host {
         }
     }
 
+    /// The controller one of whose lines `irq` is.
+    pub fn of(irq: Irq) -> Option<Self> {
+        [Self::UsbH0, Self::UsbH1].into_iter().find(|host| host.irqs().contains(&irq))
+    }
+
     /// Main line followed by interrupters 0..3. Route all five until the board
     /// confirms which line carries interrupter 0.
     pub const fn irqs(self) -> [Irq; 5] {
@@ -245,6 +250,9 @@ mod tests {
         assert_eq!(Host::UsbH1.bar1_offset(), 0x30_0000);
         assert_eq!(Host::UsbH0.irqs().map(|irq| irq as u8), [30, 31, 32, 33, 34]);
         assert_eq!(Host::UsbH1.irqs().map(|irq| irq as u8), [35, 36, 37, 38, 39]);
+        assert_eq!(Host::of(Irq::UsbHost0Int3), Some(Host::UsbH0));
+        assert_eq!(Host::of(Irq::UsbHost1), Some(Host::UsbH1));
+        assert_eq!(Host::of(Irq::Eth), None);
     }
 
     #[test]

@@ -300,7 +300,7 @@ fn r8125_timed_rx_drain_and_tx_pressure_have_independent_masks() {
     nic.moderate_rx(false);
     assert_eq!(mask(), INTR_ENABLED & !INTR_TX_OK);
     assert!(nic.send(&[0xCC; 64]));
-    nic.stop(&ticks);
+    nic.stop(&ticks).unwrap();
     nic.moderate_rx(false);
     assert_eq!(mask(), 0);
 }

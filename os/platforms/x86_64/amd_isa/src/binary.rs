@@ -479,13 +479,16 @@ impl AmdDrawBinary {
         copies
     }
 
-    pub fn pack_bank(
+    /// Packs `cbuf0` into `out`, whose storage a caller keeps from draw to draw.
+    pub fn pack_bank_into(
         &self,
         copies: &[BankCopy],
         blocks: &[&[u8]; block::COUNT],
         tex_sizes: &[[f32; 2]],
-    ) -> Result<Vec<u8>, String> {
-        let mut out = vec![0u8; self.cbuf0_bytes as usize];
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out.clear();
+        out.resize(self.cbuf0_bytes as usize, 0);
         for c in copies {
             let src = blocks[usize::from(c.block)];
             let (s0, d0, n) = (c.src as usize, c.dst as usize, c.bytes as usize);
@@ -507,7 +510,7 @@ impl AmdDrawBinary {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {

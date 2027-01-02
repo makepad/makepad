@@ -8,7 +8,7 @@
 //! is ever started.
 
 use super::percpu::{self, cpu, CPU_LOCALS};
-use super::{apic, cpuid, gdt, idt, init_cpu_state, reload_cr3, time};
+use super::{apic, cpu_power, cpuid, gdt, idt, init_core_state, reload_cr3, time};
 use crate::mm::{self, vmm};
 use crate::sched;
 use core::arch::global_asm;
@@ -127,7 +127,8 @@ const _: () = {
 // of online acknowledges that it is now in high memory and done with the slot.
 static MAILBOX_OWNER: AtomicU32 = AtomicU32::new(0);
 static BARRIER_RELEASED: AtomicBool = AtomicBool::new(false);
-static SMP_READY_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Cores that left the boot barrier on the final page tables, by core id.
+static SMP_READY: AtomicU64 = AtomicU64::new(0);
 static SMP_DONE: AtomicBool = AtomicBool::new(false);
 
 /// True once every core runs on the final page tables: from here on TLB shootdowns are sent.
@@ -351,12 +352,19 @@ pub fn bring_up(bi: &BootInfo) {
         }
     }
 
-    let mut started = 1u32;
+    let mut waiting = 0u64;
     for core in 1..count {
-        if start_ap(bi, core) {
-            started += 1;
-        } else {
-            kprintln!("[smp] core {} (apic {}) did not start", core, cpu(core).apic_id.load(Ordering::Relaxed));
+        match start_ap(bi, core) {
+            ApStart::Online => waiting |= 1 << core,
+            ApStart::NoMemory => kprintln!("[smp] core {} (apic {}) did not start: no memory for its stacks", core, cpu(core).apic_id.load(Ordering::Relaxed)),
+            ApStart::Silent => {
+                // The low page and the mailbox stay with a core that may yet run from them:
+                // nobody else is started through them, and no kexec trampoline goes there.
+                LOW_PAGES_OK.store(false, Ordering::Release);
+                kprintln!("[smp] core {} (apic {}) did not answer its start-up and was put back to INIT; no further core is started and kexec is refused",
+                    core, cpu(core).apic_id.load(Ordering::Relaxed));
+                break;
+            }
         }
     }
 
@@ -364,11 +372,18 @@ pub fn bring_up(bi: &BootInfo) {
     // so none of them still runs from low memory.
     vmm::drop_identity_map();
     BARRIER_RELEASED.store(true, Ordering::Release);
-    poll_bounded(
+    let _ = poll_bounded(
         time::monotonic_ns, 1_000_000_000, u32::MAX,
-        || Ok((SMP_READY_COUNT.load(Ordering::Acquire) >= started - 1).then_some(())),
+        || Ok((SMP_READY.load(Ordering::Acquire) == waiting).then_some(())),
         core::hint::spin_loop,
-    ).expect("AP failed to reload CR3");
+    );
+    // A core still on the boot tables could use mappings nobody will tell it are gone.
+    let stuck = waiting & !SMP_READY.load(Ordering::Acquire);
+    for core in (1..count).filter(|core| stuck >> core & 1 != 0) {
+        kprintln!("[smp] core {} never left the boot barrier and was put back to INIT", core);
+        stop_ap(core);
+    }
+    let started = 1 + (waiting & !stuck).count_ones();
     SMP_DONE.store(true, Ordering::Release);
     for core in 0..count {
         let c = cpu(core);
@@ -382,6 +397,9 @@ pub fn bring_up(bi: &BootInfo) {
             if c.online.load(Ordering::Acquire) { "OsJit" } else { "down" }
         );
     }
+    if started < count {
+        kprintln!("[smp] DEGRADED: {} of {} cores did not come up; the machine runs on the others", count - started, count);
+    }
     if plan.disabled_count == 0 {
         kprintln!("[smp] {} of {} cores online, all OsJit, identity map dropped", started, count);
     } else {
@@ -389,13 +407,28 @@ pub fn bring_up(bi: &BootInfo) {
     }
 }
 
-fn start_ap(bi: &BootInfo, core: u32) -> bool {
+enum ApStart {
+    Online,
+    NoMemory,
+    /// It never said it left the trampoline.
+    Silent,
+}
+
+/// Puts a core that went wrong during bring-up back into its wait for a start-up IPI, where it
+/// executes nothing. Its stacks stay allocated: it may have been using them until now.
+fn stop_ap(core: u32) {
+    apic::send_init(cpu(core).apic_id.load(Ordering::Relaxed));
+    time::delay_us(10_000);
+    cpu(core).online.store(false, Ordering::Release);
+}
+
+fn start_ap(bi: &BootInfo, core: u32) -> ApStart {
     let c = cpu(core);
     let apic_id = c.apic_id.load(Ordering::Relaxed);
-    let Some(stack) = vmm::alloc_kstack(AP_STACK_SIZE) else { return false };
+    let Some(stack) = vmm::alloc_kstack(AP_STACK_SIZE) else { return ApStart::NoMemory };
     if !gdt::prepare_ap_stacks(core) {
         vmm::free_kstack(stack, AP_STACK_SIZE);
-        return false;
+        return ApStart::NoMemory;
     }
     c.kernel_stack_top.store(stack, Ordering::Relaxed);
 
@@ -430,12 +463,13 @@ fn start_ap(bi: &BootInfo, core: u32) -> bool {
         },
         core::hint::spin_loop,
     );
-    // No acknowledgement after SIPI means this AP could still execute the
-    // low trampoline. Neither its mailbox nor its identity map can be reused.
     if ready.is_err() && !c.online.load(Ordering::Acquire) {
-        panic!("AP {} startup timed out with the boot mailbox in use", core);
+        // Should it reach the kernel before INIT stops it, it finds itself disowned and halts.
+        MAILBOX_OWNER.store(0, Ordering::Release);
+        stop_ap(core);
+        return ApStart::Silent;
     }
-    true
+    ApStart::Online
 }
 
 /// First Rust code of an application processor, on its own stack, still on the trampoline's
@@ -446,7 +480,7 @@ extern "C" fn ap_rust_entry(core_id: u64) -> ! {
         super::halt_forever();
     }
     let c = cpu(core);
-    init_cpu_state();
+    init_core_state(false);
     unsafe {
         gdt::init(
             core,
@@ -465,17 +499,21 @@ extern "C" fn ap_rust_entry(core_id: u64) -> ! {
 
     // Later APs each get a full INIT/SIPI window. A processor waiting here
     // cannot run the scheduler until the BSP has removed the identity map.
-    poll_bounded(
+    if poll_bounded(
         time::monotonic_ns, u64::from(percpu::cpu_count()) * 1_000_000_000, u32::MAX,
         || Ok(BARRIER_RELEASED.load(Ordering::Acquire).then_some(())),
         core::hint::spin_loop,
-    ).expect("BSP failed to release AP barrier");
+    ).is_err() {
+        // The boot core stops this one when it gets to the barrier without its answer.
+        super::halt_forever();
+    }
     reload_cr3(); // forget the identity map on this core too
-    SMP_READY_COUNT.fetch_add(1, Ordering::AcqRel);
+    SMP_READY.fetch_or(1 << core, Ordering::AcqRel);
 
     // Every core starts as an OsJit core; a Hard-RT thread takes one later through its idle
     // loop (`sched::rt`), and gives it back.
     c.core_class.store(detect_core_class(), Ordering::Relaxed);
+    cpu_power::init_ap();
     sched::init_ap(core);
     apic::timer_enable_oneshot(sched::futex::next_deadline_ns());
     sched::ap_idle_loop()

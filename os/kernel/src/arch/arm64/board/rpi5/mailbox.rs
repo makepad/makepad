@@ -26,9 +26,14 @@ pub enum Tag {
     /// Supply the firmware-specific read tag. The BCM2712 card doesn't
     /// assign a number to the legacy VC memory query.
     VcMemory(u32),
+    /// The rate the firmware last set, not necessarily the live one.
     ClockRate(u32),
+    MeasuredClockRate(u32),
+    MaxClockRate(u32),
     SetClockRate { id: u32, hz: u32 },
     Temperature(u32),
+    /// Bits as in [`Throttled`].
+    Throttled,
     PowerState(u32),
     SetPowerState { id: u32, on: bool, wait: bool },
     SetRebootFlags(u32),
@@ -66,8 +71,11 @@ impl Tag {
             Self::ArmMemory => (0x0001_0005, 8, 0, 0, 0),
             Self::VcMemory(tag) => (tag, 8, 0, 0, 0),
             Self::ClockRate(id) => (0x0003_0002, 8, 4, id, 0),
+            Self::MeasuredClockRate(id) => (0x0003_0047, 8, 4, id, 0),
+            Self::MaxClockRate(id) => (0x0003_0004, 8, 4, id, 0),
             Self::SetClockRate { id, hz } => (0x0003_8002, 8, 8, id, hz),
             Self::Temperature(id) => (0x0003_0006, 8, 4, id, 0),
+            Self::Throttled => (0x0003_0046, 4, 4, 0, 0),
             Self::PowerState(id) => (0x0002_0001, 8, 4, id, 0),
             Self::SetPowerState { id, on, wait } => (0x0002_8001, 8, 8, id, u32::from(on) | (u32::from(wait) << 1)),
             Self::SetRebootFlags(flags) => (0x0003_8064, 4, 4, flags, 0),
@@ -92,12 +100,97 @@ impl Tag {
                 Ok(Reply::Mac([m0, m1, m2, m3, m4, m5]))
             }
             Self::ArmMemory | Self::VcMemory(_) => Ok(Reply::Memory { base: a, size: b }),
-            Self::FirmwareRevision | Self::BoardRevision => Ok(Reply::Value(a)),
+            Self::Throttled if a == u32::MAX => Err(Error::Malformed),
+            Self::FirmwareRevision | Self::BoardRevision | Self::Throttled => Ok(Reply::Value(a)),
             // Check the returned device, sensor, clock or reboot flags.
             _ if a != request[5] => Err(Error::Rejected),
             Self::SetRebootFlags(_) => Ok(Reply::Value(a)),
             _ => Ok(Reply::Value(b)),
         }
+    }
+}
+
+/// Firmware clock id of the A76 cores.
+pub const ARM_CLOCK: u32 = 3;
+
+/// Bits 0..=3: under-voltage, frequency capped, throttled, soft temperature
+/// limit. Bits 16..=19: the same, latched since boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Throttled(pub u32);
+
+impl Throttled {
+    const UNDER_VOLTAGE: u32 = 1;
+    fn active(self) -> u32 { self.0 & 0xf }
+    fn since_boot(self) -> u32 { self.0 >> 16 & 0xf }
+}
+
+/// A rate no clock runs at is a reply without an answer.
+pub fn plausible_hz(hz: u32) -> Option<u32> { (hz != 0 && hz != u32::MAX).then_some(hz) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockChange {
+    pub asked_hz: u32,
+    /// `None`: the firmware refused or did not answer.
+    pub set_hz: Option<u32>,
+    pub measured_hz: Option<u32>,
+    pub throttled: Throttled,
+}
+
+/// Runs the ARM clock at the firmware's maximum while nothing throttles, and at
+/// the boot rate otherwise. Each `poll` is one look at the throttle bits.
+///
+/// Heat passes, so the maximum returns after `RECOVERY_POLLS` clean polls. A
+/// supply that sagged at the maximum would sag again: the boot rate then stays.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArmClock {
+    boot_hz: u32,
+    max_hz: u32,
+    /// The policy's rate, and the last one the firmware was asked for.
+    want_hz: u32,
+    asked_hz: u32,
+    /// Latched bits already acted on.
+    seen: u32,
+    clean_polls: u32,
+    weak_supply: bool,
+}
+
+impl ArmClock {
+    pub const RECOVERY_POLLS: u32 = 60;
+
+    /// `None` when either rate is unknown or the clock already runs at its maximum.
+    pub fn new(current_hz: Option<u32>, max_hz: Option<u32>) -> Option<Self> {
+        let boot_hz = current_hz.and_then(plausible_hz)?;
+        let max_hz = max_hz.and_then(plausible_hz).filter(|&max| max > boot_hz)?;
+        Some(Self { boot_hz, max_hz, want_hz: boot_hz, asked_hz: boot_hz,
+            // What happened before the first poll is history, not a verdict on the maximum.
+            seen: 0xf, clean_polls: Self::RECOVERY_POLLS - 1, weak_supply: false })
+    }
+
+    fn decide(&mut self, bits: Throttled) -> u32 {
+        let boosted = self.want_hz == self.max_hz;
+        // The latched bits catch an event that came and went between two polls.
+        let events = bits.active() | (bits.since_boot() & !self.seen);
+        self.seen = bits.since_boot();
+        self.clean_polls = if events == 0 { self.clean_polls.saturating_add(1) } else { 0 };
+        self.weak_supply |= boosted && events & Throttled::UNDER_VOLTAGE != 0;
+        let raise = boosted || self.clean_polls >= Self::RECOVERY_POLLS;
+        if events == 0 && raise && !self.weak_supply { self.max_hz } else { self.boot_hz }
+    }
+
+    /// `ask` sends one tag. Returns what changed. Without a throttle reading
+    /// nothing does. An unanswered rollback is repeated by the next poll, an
+    /// unanswered raise is not, and counts as raised since it may have happened.
+    pub fn poll(&mut self, mut ask: impl FnMut(Tag) -> Option<u32>) -> Option<ClockChange> {
+        let throttled = Throttled(ask(Tag::Throttled)?);
+        let want = self.decide(throttled);
+        let changed = want != self.want_hz;
+        self.want_hz = want;
+        if want == self.asked_hz { return None; }
+        let set_hz = ask(Tag::SetClockRate { id: ARM_CLOCK, hz: want }).and_then(plausible_hz);
+        if set_hz.is_some() || want == self.max_hz { self.asked_hz = want; }
+        if !changed && set_hz.is_none() { return None; }
+        let measured_hz = ask(Tag::MeasuredClockRate(ARM_CLOCK)).and_then(plausible_hz);
+        Some(ClockChange { asked_hz: want, set_hz, measured_hz, throttled })
     }
 }
 
@@ -190,6 +283,8 @@ mod tests {
             (Tag::ClockRate(5), 0x30002, 5, 4, 0),
             (Tag::ClockRate(3), 0x30002, 3, 4, 0),
             (Tag::ClockRate(2), 0x30002, 2, 4, 0),
+            (Tag::MeasuredClockRate(3), 0x30047, 3, 4, 0),
+            (Tag::MaxClockRate(3), 0x30004, 3, 4, 0),
             (Tag::SetClockRate { id: 5, hz: 400_000_000 }, 0x38002, 5, 8, 400_000_000),
             (Tag::PowerState(3), 0x20001, 3, 4, 0),
             (Tag::SetPowerState { id: 0, on: true, wait: true }, 0x28001, 0, 8, 3),
@@ -214,6 +309,129 @@ mod tests {
             words[index] = bad;
             assert!(tag.parse(words).is_err());
         }
+    }
+
+    #[test]
+    fn throttled_is_one_word_and_refuses_malformed_replies() {
+        let tag = Tag::Throttled;
+        assert_eq!(tag.request(), [28, 0, 0x30046, 4, 4, 0, 0, 0]);
+        for bits in [0, 0x5_0005, 0xf_000f] {
+            assert_eq!(tag.parse(response(tag, bits, 0)), Ok(Reply::Value(bits)));
+        }
+        assert_eq!(tag.parse(response(tag, u32::MAX, 0)), Err(Error::Malformed));
+        for tag in [tag, Tag::ClockRate(3), Tag::MeasuredClockRate(3), Tag::MaxClockRate(3),
+            Tag::SetClockRate { id: 3, hz: MAX }]
+        {
+            for words in [[0; 8], [u32::MAX; 8], tag.request()] { assert!(tag.parse(words).is_err()); }
+            for (index, bad) in [(1, SUCCESS | 1), (2, 0), (3, 12), (4, 4), (4, SUCCESS)] {
+                let mut words = response(tag, 3, MAX);
+                words[index] = bad;
+                assert!(tag.parse(words).is_err());
+            }
+        }
+    }
+
+    const BOOT: u32 = 1_500_000_000;
+    const MAX: u32 = 2_400_000_000;
+    const HOT: u32 = 0x8_0008;
+
+    /// Firmware that obeys (or not) and logs the rates it was asked for.
+    struct Firmware { bits: Option<u32>, obeys: bool, hz: u32, asked: alloc::vec::Vec<u32> }
+
+    impl Firmware {
+        fn new(bits: u32) -> Self { Self { bits: Some(bits), obeys: true, hz: BOOT, asked: Default::default() } }
+        fn poll(&mut self, clock: &mut ArmClock) -> Option<ClockChange> {
+            clock.poll(|tag| match tag {
+                Tag::Throttled => self.bits,
+                Tag::SetClockRate { id: ARM_CLOCK, hz } => {
+                    self.asked.push(hz);
+                    if self.obeys { self.hz = hz; }
+                    self.obeys.then_some(hz)
+                }
+                Tag::MeasuredClockRate(ARM_CLOCK) => Some(self.hz),
+                _ => panic!("unexpected {tag:?}"),
+            })
+        }
+    }
+
+    fn arm() -> ArmClock { ArmClock::new(Some(BOOT), Some(MAX)).unwrap() }
+
+    #[test]
+    fn arm_clock_needs_two_plausible_rates_and_headroom() {
+        for (current, max) in [(None, Some(MAX)), (Some(BOOT), None), (Some(0), Some(MAX)), (Some(BOOT), Some(0)),
+            (Some(BOOT), Some(u32::MAX)), (Some(u32::MAX), Some(MAX)), (Some(MAX), Some(MAX)), (Some(MAX), Some(BOOT))]
+        {
+            assert_eq!(ArmClock::new(current, max), None);
+        }
+    }
+
+    #[test]
+    fn arm_clock_is_raised_once_when_nothing_throttles() {
+        // Under-voltage latched before the first poll doesn't count.
+        for bits in [0, 0x1_0000, 0xf_0000] {
+            let (mut clock, mut fw) = (arm(), Firmware::new(bits));
+            assert_eq!(fw.poll(&mut clock), Some(ClockChange {
+                asked_hz: MAX, set_hz: Some(MAX), measured_hz: Some(MAX), throttled: Throttled(bits) }));
+            for _ in 0..200 { assert_eq!(fw.poll(&mut clock), None); }
+            assert_eq!(fw.asked, [MAX]);
+        }
+    }
+
+    #[test]
+    fn arm_clock_is_not_raised_while_throttled_or_unknown() {
+        for bits in [Some(1), Some(2), Some(4), Some(8), Some(0xf_000f), None] {
+            let (mut clock, mut fw) = (arm(), Firmware::new(0));
+            fw.bits = bits;
+            for _ in 0..200 { assert_eq!(fw.poll(&mut clock), None); }
+            assert!(fw.asked.is_empty());
+        }
+    }
+
+    #[test]
+    fn heat_rolls_back_until_it_stays_clean() {
+        let (mut clock, mut fw) = (arm(), Firmware::new(0));
+        fw.poll(&mut clock).unwrap();
+        fw.bits = Some(HOT);
+        assert_eq!(fw.poll(&mut clock).unwrap().measured_hz, Some(BOOT));
+        for _ in 0..2 {
+            // Every relapse restarts the wait.
+            fw.bits = Some(HOT);
+            assert_eq!(fw.poll(&mut clock), None);
+            fw.bits = Some(HOT & !0xf);
+            for _ in 1..ArmClock::RECOVERY_POLLS { assert_eq!(fw.poll(&mut clock), None); }
+        }
+        assert_eq!(fw.poll(&mut clock).unwrap().asked_hz, MAX);
+        assert_eq!(fw.asked, [MAX, BOOT, MAX]);
+    }
+
+    #[test]
+    fn a_sagging_supply_keeps_the_boot_rate() {
+        // Seen live, or only as a newly latched bit.
+        for bits in [0x1_0001, 0x1_0000] {
+            let (mut clock, mut fw) = (arm(), Firmware::new(0));
+            fw.poll(&mut clock).unwrap();
+            fw.bits = Some(bits);
+            assert_eq!(fw.poll(&mut clock).unwrap().asked_hz, BOOT);
+            fw.bits = Some(bits & !0xf);
+            for _ in 0..200 { assert_eq!(fw.poll(&mut clock), None); }
+            assert_eq!(fw.asked, [MAX, BOOT]);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_raise_is_not_repeated_but_a_rollback_is() {
+        let (mut clock, mut fw) = (arm(), Firmware::new(0));
+        fw.obeys = false;
+        let change = fw.poll(&mut clock).unwrap();
+        assert_eq!((change.set_hz, change.measured_hz), (None, Some(BOOT)));
+        assert_eq!(fw.poll(&mut clock), None);
+        fw.bits = Some(HOT);
+        assert_eq!(fw.poll(&mut clock).unwrap().set_hz, None);
+        assert_eq!(fw.poll(&mut clock), None);
+        fw.obeys = true;
+        assert_eq!(fw.poll(&mut clock).unwrap().set_hz, Some(BOOT));
+        assert_eq!(fw.poll(&mut clock), None);
+        assert_eq!(fw.asked, [MAX, BOOT, BOOT, BOOT]);
     }
 
     #[repr(align(64))]

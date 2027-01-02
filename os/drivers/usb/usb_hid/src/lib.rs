@@ -5,6 +5,8 @@ extern crate alloc;
 
 pub mod fanatec;
 pub mod mapper;
+pub mod moza_ab9;
+pub mod pid_ffb;
 pub mod report_desc;
 
 use alloc::{vec, vec::Vec};
@@ -47,6 +49,13 @@ pub struct UsbHidDriver {
     output: Option<u8>,
     protocol: Protocol,
     buf: Vec<u8>,
+    /// What came of a report longer than one packet.
+    filled: usize,
+    /// The longest input report; a packet of it is `packet` bytes.
+    report_len: usize,
+    packet: usize,
+    /// No read stays armed: each poll is a timed read of its own.
+    timed: bool,
     /// The time of the last `poll_at` (or `poll`'s estimate), and of the last coasting step.
     now_ms: u32,
     #[cfg(feature = "apple-magic")]
@@ -219,7 +228,12 @@ pub fn driver_probe(
         input: input.0.address,
         output: output.map(|e| e.0.address),
         protocol,
-        buf: vec![0; len.max(usize::from(input.0.max_packet_size()))],
+        // An armed read needs room for a whole packet wherever in the report it starts.
+        buf: vec![0; len.next_multiple_of(input.0.max_packet_size().into()).max(input.0.max_packet_size().into())],
+        filled: 0,
+        report_len: len,
+        packet: input.0.max_packet_size().into(),
+        timed: true,
         now_ms: 0,
         #[cfg(feature = "apple-magic")]
         coast_ms: 0,
@@ -330,6 +344,45 @@ impl UsbHidDriver {
             _ => false,
         }
     }
+    /// The driver needs `poll_at` on a timer: its reads are timed ones, or a scroll coasts.
+    /// Otherwise a read stays armed, and `poll_at` has nothing to do until it completes.
+    pub fn needs_polling(&self) -> bool {
+        #[cfg(feature = "apple-magic")]
+        if self.touchpad().is_some_and(TouchpadGestureEngine::momentum_active) {
+            return true;
+        }
+        self.timed
+    }
+    /// The next whole report's length in `buf`; `None` while there is none.
+    fn read_report(&mut self, cap: &mut dyn UsbDeviceCap, timeout_ms: u32) -> Result<Option<usize>, UsbError> {
+        let polled = cap.poll_interrupt_in(self.input, &mut self.buf[self.filled..]);
+        self.timed = matches!(polled, Err(UsbError::PermissionDenied | UsbError::InvalidArg));
+        if self.timed {
+            return cap.interrupt_in(self.input, &mut self.buf, timeout_ms).map(Some);
+        }
+        let n = match polled {
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                self.filled = 0;
+                return Err(e);
+            }
+        };
+        self.filled += n;
+        // A short packet ends the report, and so does its full length.
+        if n == self.packet && self.filled < self.expected_len() {
+            return Ok(None);
+        }
+        Ok(Some(core::mem::take(&mut self.filled)))
+    }
+    /// The length of the report that starts `buf`; the longest one's where its id does not say.
+    fn expected_len(&self) -> usize {
+        self.mapper()
+            .map(HidMapper::map)
+            .filter(|map| map.uses_report_ids)
+            .and_then(|map| map.layouts.iter().find(|l| l.id == self.buf[0]))
+            .map_or(self.report_len, |l| 1 + usize::from(l.bits[FieldKind::Input as usize].div_ceil(8)))
+    }
     /// `poll_at` for callers without a clock: each call stands for 8 ms.
     pub fn poll(
         &mut self,
@@ -340,8 +393,9 @@ impl UsbHidDriver {
         let now_ms = self.now_ms.wrapping_add(MOMENTUM_TICK_MS);
         self.poll_at(cap, timeout_ms, now_ms, out)
     }
-    /// One input report at monotonic time `now_ms`, which times trackpad taps and clicks and
-    /// moves a coasting scroll (every 8 ms or more, also when no report comes).
+    /// At most one input report at monotonic time `now_ms`, which times trackpad taps and clicks
+    /// and moves a coasting scroll (every 8 ms or more, also when no report comes). `timeout_ms`
+    /// is for a host that cannot keep a read armed.
     pub fn poll_at(
         &mut self,
         cap: &mut dyn UsbDeviceCap,
@@ -362,12 +416,15 @@ impl UsbHidDriver {
             self.release_all(out);
             return Err(UsbError::Disconnected);
         }
-        let n = match cap.interrupt_in(self.input, &mut self.buf, timeout_ms) {
+        let n = match self.read_report(cap, timeout_ms) {
             Err(UsbError::Disconnected) => {
                 self.release_all(out);
                 return Err(UsbError::Disconnected);
             }
-            other => other?,
+            other => match other? {
+                Some(n) => n,
+                None => return Ok(()),
+            },
         };
         let report = self.buf.get(..n).ok_or(UsbError::Overflow)?;
         match &mut self.protocol {
@@ -480,6 +537,97 @@ mod tests {
         0x75,1,0x95,7,0x81,2,0xc0,
     ];
 
+    /// A host that keeps one read armed: `packets` are what the device sends.
+    #[derive(Default)]
+    struct Armed {
+        config: Vec<u8>,
+        descriptor: Vec<u8>,
+        packets: Vec<Vec<u8>>,
+        timed_reads: usize,
+    }
+    impl UsbDeviceCap for Armed {
+        fn config_desc(&self) -> &[u8] {
+            &self.config
+        }
+        fn device_desc(&self) -> DeviceDesc {
+            GENERIC
+        }
+        fn speed(&self) -> UsbSpeed {
+            UsbSpeed::Full
+        }
+        fn configure_endpoints(&mut self, _: &[Endpoint]) -> Result<(), UsbError> {
+            Ok(())
+        }
+        fn control_transfer(&mut self, s: SetupPacket, d: &mut [u8], _: u32) -> Result<usize, UsbError> {
+            if (s.request_type, s.request) == (0x81, 6) {
+                if self.descriptor.is_empty() {
+                    return Err(UsbError::Stall);
+                }
+                d.copy_from_slice(&self.descriptor);
+            }
+            Ok(d.len())
+        }
+        fn poll_interrupt_in(&mut self, ep: u8, d: &mut [u8]) -> Result<Option<usize>, UsbError> {
+            assert_eq!(ep, 0x81);
+            let packet = usize::from(self.config[31]);
+            assert!(d.len() >= packet, "room for a whole packet");
+            if self.packets.is_empty() {
+                return Ok(None);
+            }
+            let p = self.packets.remove(0);
+            d[..p.len()].copy_from_slice(&p);
+            Ok(Some(p.len()))
+        }
+        fn interrupt_in(&mut self, _: u8, _: &mut [u8], _: u32) -> Result<usize, UsbError> {
+            self.timed_reads += 1;
+            Err(UsbError::Timeout)
+        }
+        fn bulk_in(&mut self, _: u8, _: &mut [u8], _: u32) -> Result<usize, UsbError> {
+            unreachable!()
+        }
+        fn bulk_out(&mut self, _: u8, _: &[u8], _: u32) -> Result<usize, UsbError> {
+            unreachable!()
+        }
+        fn reset_endpoint(&mut self, _: u8) -> Result<(), UsbError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn an_armed_read_needs_no_timer_and_joins_the_packets_of_a_long_report() {
+        #[rustfmt::skip]
+        let config = |packet, len| vec![9,2,34,0,1,1,0,0x80,50, 9,4,2,0,1,3,1,1,0, 9,0x21,0x11,1,0,1,0x22,len,0, 7,5,0x81,3,packet,0,1];
+        let key = |code, v| VirtioInputEvent::new(EV_KEY, code, v);
+        let syn = VirtioInputEvent::new(EV_SYN, 0, 0);
+        let mut events = vec![];
+        let mut cap = Armed { config: config(8, 1), ..Default::default() };
+        let mut d = driver_probe(&mut cap, 2, 0, 50).unwrap();
+        assert!(d.needs_polling(), "nothing is armed yet");
+        for now in 0..3 {
+            d.poll_at(&mut cap, 1, now, &mut |e| events.push(e)).unwrap();
+            assert!(!d.needs_polling(), "the armed read waits by itself");
+        }
+        assert!(events.is_empty());
+        // The key goes down, is held (the keyboard says nothing), and comes up.
+        cap.packets = vec![vec![0, 0, 4, 0, 0, 0, 0, 0]];
+        d.poll_at(&mut cap, 1, 3, &mut |e| events.push(e)).unwrap();
+        assert!(!d.needs_polling(), "a held key needs no timer here");
+        cap.packets = vec![vec![0; 8]];
+        d.poll_at(&mut cap, 1, 900, &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, [key(30, 1), syn, key(30, 0), syn]);
+
+        // The mouse's 7-byte report over 4-byte packets.
+        events.clear();
+        let mut cap = Armed { config: config(4, MOUSE.len() as u8), descriptor: MOUSE.to_vec(), ..Default::default() };
+        let mut d = driver_probe(&mut cap, 2, 0, 50).unwrap();
+        cap.packets = vec![vec![0; 4], vec![0, 1, 0]];
+        d.poll_at(&mut cap, 1, 0, &mut |e| events.push(e)).unwrap();
+        assert!(events.is_empty(), "half a report");
+        d.poll_at(&mut cap, 1, 1, &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, [VirtioInputEvent::new(makepad_os_core::virtio::EV_REL, 11, 30), syn]);
+        assert_eq!(cap.timed_reads, 0);
+    }
+
     struct Device {
         config: Vec<u8>,
         descriptor: Result<Vec<u8>, UsbError>,
@@ -583,6 +731,7 @@ mod tests {
         assert_eq!(cap.protocol, [0]);
         let mut events = vec![];
         d.poll(&mut cap, 50, &mut |e| events.push(e)).unwrap();
+        assert!(d.needs_polling(), "this host only has timed reads");
         assert_eq!(events, [VirtioInputEvent::new(EV_KEY, 30, 1), VirtioInputEvent::new(EV_SYN, 0, 0)]);
         d.set_leds(&mut cap, false, true, false, 50).unwrap();
         assert_eq!(cap.leds, [2]);
@@ -645,9 +794,11 @@ mod tests {
         let manifest = parse_driver_manifest(include_str!("../driver.toml"), "/drivers/usb_hid").unwrap();
         // The shipped code, without the test modules (which read fixtures from the host).
         let shipped = |text: &'static str| text.split("#[cfg(test)]").next().unwrap().as_bytes();
-        let sources: [(&str, &[u8]); 3] = [
+        let sources: [(&str, &[u8]); 5] = [
             ("src/lib.rs", shipped(include_str!("lib.rs"))),
             ("src/mapper.rs", shipped(include_str!("mapper.rs"))),
+            ("src/moza_ab9.rs", shipped(include_str!("moza_ab9.rs"))),
+            ("src/pid_ffb.rs", shipped(include_str!("pid_ffb.rs"))),
             ("src/report_desc.rs", shipped(include_str!("report_desc.rs"))),
         ];
         assert_eq!(

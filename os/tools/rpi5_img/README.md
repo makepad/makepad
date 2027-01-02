@@ -27,7 +27,7 @@ The installer also accepts `jit-prewarm` on PATH. The tool builds
 `os/kernel` for `aarch64-unknown-none` with `board-rpi5` unless given
 `--kernel` with a flat ARM64 Image or linked MakepadOS kernel ELF.
 For a normal card, supply a matching Pi-enabled static MakepadOS resident
-with `--jit-elf`. If omitted, the tool builds `os/jit_host` with the
+with `--jit-elf`. If omitted, the tool builds `os/relax_host` with the
 `relax` feature and the checkout's configured `aarch64-unknown-linux-gnu`
 cross-linker. A graphical session requires Pi support in that resident.
 
@@ -75,11 +75,9 @@ examples and independent workspaces are outside this target set.
 
 The producer runs once per target for `aarch64-linux-lse`, using reachable
 bodies for binaries and declarations for libraries. It reuses the host
-cache in `target/jit-prewarm`. The current resident automatically imports
-the window manager baseline from `/cache/jit_baseline.seed`. The other
-sealed seeds and their index live under `/cache/repo/`. They require a
-consumer that selects the matching app and target. Empty targets appear
-in `manifest.tsv`. Producer errors stop the build. Use `--no-prewarm` to
+cache in `target/jit-prewarm`. The code of the window manager and of the
+child apps in the packs is one `MKPPOOL3` archive under `/cache/release/`,
+and their CodeDBs are under `/cache/codedb/`. Producer errors stop the build. Use `--no-prewarm` to
 explicitly choose a cold build.
 
 ## One-shot SSH trial

@@ -15,6 +15,7 @@
 mod high_speed;
 mod idmac;
 mod qualify;
+pub mod sdio;
 #[cfg(test)]
 mod test_dma;
 #[cfg(test)]
@@ -83,6 +84,7 @@ pub const CTRL_USE_IDMAC: u32 = 1 << 25;
 
 pub const CMD_START: u32 = 1 << 31;
 pub const CMD_USE_HOLD_REG: u32 = 1 << 29;
+pub const CMD_VOLT_SWITCH: u32 = 1 << 28;
 pub const CMD_UPDATE_CLOCK_ONLY: u32 = 1 << 21;
 pub const CMD_SEND_INIT: u32 = 1 << 15;
 pub const CMD_STOP_ABORT: u32 = 1 << 14;
@@ -109,10 +111,19 @@ pub const INT_HLE: u32 = 1 << 12;
 pub const INT_SBE: u32 = 1 << 13;
 pub const INT_ACD: u32 = 1 << 14;
 pub const INT_EBE: u32 = 1 << 15;
+/// The card interrupt of an SDIO card in slot 0.
+pub const INT_SDIO: u32 = 1 << 16;
 pub const INT_DATA_ERRORS: u32 = INT_DCRC | INT_DRTO | INT_HTO | INT_FRUN | INT_SBE | INT_EBE;
+
+/// `CLKENA`: stops the card clock while the bus is idle.
+pub const CLKENA_LOW_PWR: u32 = 1 << 16;
+/// `UHS_REG`: the pads signal at 1.8 V.
+pub const UHS_VOLT_1V8: u32 = 1 << 0;
 
 pub const STATUS_FIFO_EMPTY: u32 = 1 << 2;
 pub const STATUS_DATA_BUSY: u32 = 1 << 9;
+/// The controller's own data side has not finished, whatever data line 0 shows.
+pub const STATUS_DATA_MC_BUSY: u32 = 1 << 10;
 pub fn status_fifo_count(status: u32) -> u32 {
     (status >> 17) & 0x1FFF
 }
@@ -122,6 +133,7 @@ pub const FIFO_WORDS: u32 = 256;
 /// Most sectors one command moves; longer requests are split (not refused).
 pub const MAX_SECTORS_PER_CMD: usize = 1024;
 pub const MAX_WRITE_SECTORS_PER_CMD: usize = 128;
+const BUSY_PAUSE_US: core::ops::Range<u64> = 100..1_000;
 const DATA_STALL_US: u64 = 1_000_000;
 const WRITE_BUSY_TIMEOUT_US: u64 = 10_000_000;
 const CMD_TIMEOUT_US: u64 = 100_000;
@@ -239,6 +251,7 @@ pub struct TransferDiag {
 pub struct SdStats {
     pub dma_chunks: u64,
     pub pio_chunks: u64,
+    pub dma_writes: u64,
     pub faults: u64,
     pub dma_retired: u32,
     pub hs_demoted: u32,
@@ -256,13 +269,15 @@ pub struct DwMmc<M: MmioSpace> {
     stats: SdStats,
     pending_class: FaultClass,
     controller_poisoned: bool,
+    /// A DMA write read back as written: only then are more trusted unread.
+    dma_write_proven: bool,
 }
 
 impl<M: MmioSpace> DwMmc<M> {
     /// `ciu_hz` is the controller's card-interface clock as the CRU feeds it.
     pub fn new(mmio: M, base: u64, ciu_hz: u64) -> Self {
         Self { mmio, base, ciu_hz, card: None, last_error: None, dma: None,
-            stats: SdStats::default(), pending_class: FaultClass::Bus, controller_poisoned: false }
+            stats: SdStats::default(), pending_class: FaultClass::Bus, controller_poisoned: false, dma_write_proven: false }
     }
 
     fn r(&self, off: u64) -> u32 {
@@ -341,8 +356,17 @@ impl<M: MmioSpace> DwMmc<M> {
         Ok(if div == 0 { self.ciu_hz } else { self.ciu_hz / (2 * u64::from(div)) })
     }
 
+    /// The card programs for up to seconds and no interrupt ends that: looks again after 100 us,
+    /// then ever later, 1 ms at most.
     fn wait_not_busy(&self, timeout_us: u64) -> SocResult<()> {
-        poll_until(&self.mmio, timeout_us, || self.r(STATUS) & STATUS_DATA_BUSY == 0)
+        let start = self.mmio.now_us();
+        let mut pause = BUSY_PAUSE_US.start;
+        while self.r(STATUS) & STATUS_DATA_BUSY != 0 {
+            if self.mmio.now_us().wrapping_sub(start) >= timeout_us { return Err(SocError::Timeout); }
+            self.mmio.pause_us(pause);
+            pause = (2 * pause).min(BUSY_PAUSE_US.end);
+        }
+        Ok(())
     }
 
     fn send(&self, index: u8, arg: u32, resp: Resp, data: Data, multi: bool) -> SocResult<[u32; 4]> {
@@ -499,7 +523,7 @@ impl<M: MmioSpace> DwMmc<M> {
         for attempt in 1..=3 {
             self.pio_mode()?;
             let mut off = 0;
-            let dma_used = self.dma.is_some() && matches!(cmd, 17 | 18);
+            let dma_used = self.dma.is_some() && matches!(cmd, 17 | 18 | 24 | 25);
             match transfer(self, &mut off) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -588,7 +612,20 @@ impl<M: MmioSpace> DwMmc<M> {
         for (i, chunk) in buf.chunks(MAX_WRITE_SECTORS_PER_CMD * SECTOR).enumerate() {
             let at = lba + (i * MAX_WRITE_SECTORS_PER_CMD) as u64;
             let cmd = if chunk.len() > SECTOR { 25 } else { 24 };
-            self.retry_chunk(cmd, at, chunk.len(), |s, off| s.write_chunk(cmd, at, chunk, off))?;
+            self.retry_chunk(cmd, at, chunk.len(), |s, off| s.write_chunk_any(cmd, at, chunk, off))?;
+        }
+        Ok(())
+    }
+
+    fn write_chunk_any(&mut self, cmd: u8, lba: u64, buf: &[u8], off: &mut usize) -> SocResult<()> {
+        if self.dma.is_some() {
+            self.write_chunk_dma(cmd, lba, buf, off).map_err(|fail| {
+                self.pending_class = fail.class;
+                fail.err
+            })?;
+            self.stats.dma_writes += 1;
+        } else {
+            self.write_chunk(cmd, lba, buf, off)?;
         }
         Ok(())
     }

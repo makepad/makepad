@@ -1,5 +1,5 @@
 //! A VirtIO block device (device ID 2): the guest's read-only root file system (`vda`) and its
-//! writable data disk (`vdb`).
+//! writable data disk (`vdb`), and a third one for swap where the host gives one.
 //!
 //! In MakepadOS a disk is a `/vm/<name>.img` extent of `makepad-store`
 //! ([`StoreExtentBackend`] over the PAL's `store_read_ext` / `store_write_ext`); host tests use

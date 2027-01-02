@@ -334,6 +334,11 @@ pub trait UatMemory: crate::uat::UatBarrierOps {
     fn alloc_page_16k(&mut self) -> Result<u64, AgxMemError>;
     /// Frees a previously allocated 16 KiB physical page.
     fn free_page_16k(&mut self, pa: u64) -> Result<(), AgxMemError>;
+    /// Allocates `bytes` of zeroed, physically contiguous, 16 KiB-aligned RAM, for engines that
+    /// read a surface by its physical address.
+    fn alloc_contiguous(&mut self, _bytes: u64) -> Result<u64, AgxMemError> { Err(AgxMemError::OutOfMemory) }
+    /// Frees the whole allocation [`Self::alloc_contiguous`] returned at `pa`.
+    fn free_contiguous(&mut self, _pa: u64) -> Result<(), AgxMemError> { Err(AgxMemError::InvalidArg) }
     /// Reads `dst.len()` bytes from physical address `pa`.
     fn read_bytes(&self, pa: u64, dst: &mut [u8]) -> Result<(), AgxMemError>;
     /// Writes `src` bytes to physical address `pa`.

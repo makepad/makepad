@@ -2,7 +2,7 @@
 //! key-repeat tracker.
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, and zero heap allocations so the kernel,
-//! UEFI loader, `jit_host`, `makepad-os-wm`, and desktop apps can share it directly.
+//! UEFI loader, `relax_host`, `makepad-os-wm`, and desktop apps can share it directly.
 #![forbid(unsafe_code)]
 
 use crate::keymap_tables;

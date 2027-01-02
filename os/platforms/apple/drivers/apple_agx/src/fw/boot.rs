@@ -31,6 +31,7 @@ pub struct PerfLevel {
     pub index_b: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct BootConfig<'a> {
     pub revision: u8,
     pub period_ms: u32,
@@ -43,6 +44,7 @@ pub struct BootConfig<'a> {
     pub policy: ThermalPolicy,
 }
 
+#[derive(Clone, Copy)]
 pub struct ThermalPolicy {
     pub avg_tc: u32,
     pub avg_ki_dt: f32,

@@ -1,5 +1,5 @@
 //! The safe-mode responder: the part of the kernel that still answers when everything above it
-//! is broken. One thread on the boot core, UDP port 9000 on `NET_GUEST_IP`, OTA frames in, acks
+//! is broken. One thread on any OsJit core, UDP port 9000 on `NET_GUEST_IP`, OTA frames in, acks
 //! out.
 //!
 //! It alone owns the NIC queues. What it does not answer itself (an ARP
@@ -29,19 +29,19 @@ use crate::dev::{console, net};
 use crate::mm::{self, vmm, PAGE_SIZE};
 use crate::sched;
 use crate::sched::mutex::KMutex;
-use crate::sched::futex::futex_wake;
+use crate::sched::futex::{futex_wait, futex_wake};
 use crate::arch::x86_64::{KLock, RankedKLock};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use makepad_os_core::abi::{BootSlotConfig, NET_GUEST_IP, NET_SAFE_UDP_PORT, OTA_MAGIC};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use makepad_os_core::abi::{BootSlotConfig, CORE_PREF_ANY, NET_GUEST_IP, NET_SAFE_UDP_PORT, OTA_MAGIC, SCHED_CLASS_INTERACTIVE};
 use makepad_os_core::elf::{ParsedElf64, EM_X86_64};
 use makepad_os_core::hal::{HalError, PageFlags};
 use makepad_os_core::lockdep::rank;
 use makepad_os_core::safe_hw::{drain_bounded, poll_bounded};
 use makepad_os_core::net_proto::{
-    auto_reply, build_arp, build_chunk, build_udp, internet_checksum, next_hop_ip, parse_chunk, parse_frame, rewrite_ipv4_dst, rewrite_ipv4_src_and_dst_mac, ChunkAssembler,
-    ChunkHeader, ChunkStep, Endpoint, NeighborCache, Packet, ARP_OP_REPLY, ARP_OP_REQUEST, CHUNK_HDR_LEN, CHUNK_MAX_DATA, ETHERTYPE_IPV4, ETH_HDR_LEN,
+    auto_reply, build_arp, build_chunk, build_udp, forged_ipv4_address, internet_checksum, next_hop_ip, parse_chunk, parse_frame, rewrite_ipv4_dst, rewrite_ipv4_src_and_dst_mac, ChunkAssembler,
+    ChunkHeader, ChunkStep, Endpoint, HeldFrames, NeighborCache, Packet, ARP_OP_REPLY, ARP_OP_REQUEST, CHUNK_HDR_LEN, CHUNK_MAX_DATA, ETHERTYPE_IPV4, ETH_HDR_LEN,
     ETH_MAX_FRAME, ICMP_ECHO_REPLY, IPV4_HDR_LEN, IP_PROTO_TCP, IP_PROTO_UDP, MAC_BROADCAST, TCP_HDR_LEN, UDP_HDR_LEN,
 };
 use makepad_os_core::ota::{split_patch_payload, verify_frame, OtaAck, OtaHeader, OtaPatchMeta, OtaStatus, PushKind, OTA_ACK_LEN, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_FLAG_SIGNED};
@@ -201,6 +201,7 @@ struct Streams {
 struct Responder {
     rx: [u8; 2048],
     neighbors: NeighborCache<16>,
+    held: HeldFrames<16>,
     small: [u8; SMALL_STREAM_LEN],
     scratch: Scratch,
     streams: Streams,
@@ -209,6 +210,7 @@ struct Responder {
 static RESPONDER: RacyCell<Responder> = RacyCell::new(Responder {
     rx: [0; 2048],
     neighbors: NeighborCache::new(),
+    held: HeldFrames::new(),
     small: [0; SMALL_STREAM_LEN],
     scratch: Scratch { auth: Access::Locked, tx: [0; ETH_MAX_FRAME], datagram: [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA], block: [0; STORE_BLOCK_SIZE] },
     streams: Streams { asm: ChunkAssembler::new(), peer: Endpoint::new([0; 6], [0; 4], 0), window_len: 0, done: None },
@@ -442,6 +444,61 @@ fn queue_patch(header: &OtaHeader, payload: &[u8], peer: &Endpoint) -> Option<(O
     None
 }
 
+/// A pushed kernel, lent to the boot core's thread until `KEXEC_TURN` is idle again.
+struct KexecJob<'a> {
+    nic: &'a mut net::Device,
+    header: &'a OtaHeader,
+    payload: &'a [u8],
+    peer: &'a Endpoint,
+    status: OtaStatus,
+}
+
+const KEXEC_IDLE: u32 = 0;
+const KEXEC_ASKED: u32 = 1;
+static KEXEC_TURN: AtomicU32 = AtomicU32::new(KEXEC_IDLE);
+static KEXEC_JOB: AtomicPtr<KexecJob<'static>> = AtomicPtr::new(core::ptr::null_mut());
+
+/// A kexec can only be done from the boot core, and the NIC's thread may be on any. A thread
+/// pinned there, started by the first push and kept for the next, does it and sends the last
+/// acknowledgement, while this one waits. Returns only when the kexec failed.
+fn kexec_on_boot_core(nic: &mut net::Device, header: &OtaHeader, payload: &[u8], peer: &Endpoint) -> OtaStatus {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.load(Ordering::Relaxed) {
+        if sched::spawn(kexec_thread, 0, Some(0)).is_none() {
+            return OtaStatus::OutOfMemory;
+        }
+        STARTED.store(true, Ordering::Relaxed);
+    }
+    let mut job = KexecJob { nic, header, payload, peer, status: OtaStatus::InternalError };
+    KEXEC_JOB.store((&raw mut job).cast(), Ordering::Relaxed);
+    KEXEC_TURN.store(KEXEC_ASKED, Ordering::Release);
+    futex_wake(&KEXEC_TURN, 1);
+    while KEXEC_TURN.load(Ordering::Acquire) == KEXEC_ASKED {
+        futex_wait(&KEXEC_TURN, KEXEC_ASKED, None);
+    }
+    job.status
+}
+
+fn kexec_thread(_: usize) {
+    loop {
+        while KEXEC_TURN.load(Ordering::Acquire) != KEXEC_ASKED {
+            futex_wait(&KEXEC_TURN, KEXEC_IDLE, None);
+        }
+        {
+            // SAFETY: the NIC's thread published the job and touches neither it nor what it
+            // borrows until the turn is idle again.
+            let job = unsafe { &mut *KEXEC_JOB.load(Ordering::Relaxed) };
+            let KexecJob { nic, header, payload, peer, status } = job;
+            *status = crate::kexec::execute_kexec(payload, header, &mut |status, seq, detail| {
+                acknowledge(Some(nic), peer, status, seq, detail);
+                nic.drain_tx(DRAIN_NS);
+            });
+        }
+        KEXEC_TURN.store(KEXEC_IDLE, Ordering::Release);
+        futex_wake(&KEXEC_TURN, 1);
+    }
+}
+
 struct Outcome {
     ack: Option<(OtaStatus, u32)>,
     text: ReplyText,
@@ -489,11 +546,7 @@ fn dispatch(nic: &mut net::Device, header: &OtaHeader, payload: &[u8], peer: &En
         }
         Some(PushKind::KernelKexec) => {
             feed_watchdog();
-            let mut ack = |status, seq, detail| {
-                acknowledge(Some(nic), peer, status, seq, detail);
-                nic.drain_tx(DRAIN_NS);
-            };
-            Some((crate::kexec::execute_kexec(payload, header, &mut ack), 0))
+            Some((kexec_on_boot_core(nic, header, payload, peer), 0))
         }
         Some(PushKind::Reboot) => {
             acknowledge(Some(nic), peer, OtaStatus::Ok, header.seq, 0);
@@ -671,14 +724,24 @@ fn domain_peer(frame: &[u8]) -> Option<([u8; 4], [u8; 6])> {
     Some((ip[12..16].try_into().ok()?, frame[6..12].try_into().ok()?))
 }
 
+/// Whether a neighbor may have `ip`: it is on this machine's network, and not this machine.
+fn on_link(ip: [u8; 4]) -> bool {
+    let cfg = crate::boot_info().net;
+    ip != cfg.ip && next_hop_ip(ip, cfg.ip, cfg.prefix, [255; 4]) == ip
+}
+
 fn on_frame(nic: &mut net::Device, responder: &mut Responder, len: usize) -> bool {
-    let Responder { rx, small, scratch, streams, neighbors } = responder;
+    let Responder { rx, small, scratch, streams, neighbors, held: _ } = responder;
     let Some(frame) = rx.get_mut(..len) else {
         STATS.rejected.fetch_add(1, Ordering::Relaxed);
         return false;
     };
+    if forged_ipv4_address(frame, &[local_ip(), NET_GUEST_IP]) {
+        STATS.rejected.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     if let Some((ip, mac)) = domain_peer(frame) {
-        neighbors.learn(ip, mac);
+        if on_link(ip) { neighbors.note(ip, mac); }
         return forward(frame);
     }
     let me = local();
@@ -690,9 +753,9 @@ fn on_frame(nic: &mut net::Device, responder: &mut Responder, len: usize) -> boo
         }
     };
     match packet {
-        Packet::Arp { sender_mac, sender_ip, .. } => neighbors.learn(sender_ip, sender_mac),
-        Packet::Icmp { src, .. } | Packet::Udp { src, .. } | Packet::Tcp { src, .. } => neighbors.learn(src.ip, src.mac),
-        Packet::Other => {}
+        Packet::Arp { sender_mac, sender_ip, .. } if on_link(sender_ip) => neighbors.learn(sender_ip, sender_mac),
+        Packet::Icmp { src, .. } | Packet::Udp { src, .. } | Packet::Tcp { src, .. } if on_link(src.ip) => neighbors.note(src.ip, src.mac),
+        _ => {}
     }
     if let Some(reply_len) = auto_reply(&me, &packet, next_ident(), &mut scratch.tx) {
         send_frame(nic, &scratch.tx[..reply_len]);
@@ -774,10 +837,11 @@ pub fn tx_frame(frame: &[u8]) -> bool {
 
 pub use tx_frame as send_from_domain;
 
-/// Egress NAT and ARP on the owner's retained copy. Only a transmitted
+/// Egress NAT and ARP on the owner's retained copy. `None`: the frame waits in `held` for its
+/// next hop's answer. Only a transmitted
 /// Desklink payload, never a queue attempt or descriptor retry, feeds the watchdog.
-fn prepare_egress(nic: &mut net::Device, neighbors: &NeighborCache<16>, frame: &mut [u8]) -> bool {
-    let Some((ip, data)) = ipv4_parts(frame) else { return false };
+fn prepare_egress(nic: &mut net::Device, neighbors: &NeighborCache<16>, held: &mut HeldFrames<16>, frame: &mut [u8]) -> Option<bool> {
+    let Some((ip, data)) = ipv4_parts(frame) else { return Some(false) };
     let feed = ip[9] == IP_PROTO_TCP && data.len() >= TCP_HDR_LEN && data[..2] == DESKLINK_TCP_PORT.to_be_bytes()
         && {
             let header_len = usize::from(data[12] >> 4) * 4;
@@ -785,25 +849,31 @@ fn prepare_egress(nic: &mut net::Device, neighbors: &NeighborCache<16>, frame: &
         };
     let cfg = crate::boot_info().net;
     if cfg.present == 0 || cfg.ip == NET_GUEST_IP || ip[12..16] == [0; 4] {
-        return feed;
+        return Some(feed);
     }
     let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
-    let mut dst_mac = None;
-    if dst_ip != [255; 4] && dst_ip[0] & 0xf0 != 0xe0 {
-        let hop = next_hop_ip(dst_ip, cfg.ip, cfg.prefix, cfg.gateway);
-        dst_mac = neighbors.lookup(hop);
-        if dst_mac.is_none() {
-            let mut arp = [0u8; 64];
-            if let Some(len) = build_arp(&mut arp, ARP_OP_REQUEST, &local(), &Endpoint::new(MAC_BROADCAST, hop, 0)) {
-                let _ = nic.send(&arp[..len]);
-            }
+    if dst_ip == [255; 4] || dst_ip[0] & 0xf0 == 0xe0 {
+        let _ = rewrite_ipv4_src_and_dst_mac(frame, NET_GUEST_IP, cfg.ip, None);
+        return Some(feed);
+    }
+    let hop = next_hop_ip(dst_ip, cfg.ip, cfg.prefix, cfg.gateway);
+    let dst_mac = neighbors.lookup(hop);
+    let _ = rewrite_ipv4_src_and_dst_mac(frame, NET_GUEST_IP, cfg.ip, dst_mac);
+    if dst_mac.is_some() { return Some(feed); }
+    let (ask, lost) = held.hold(hop, frame, monotonic_ns());
+    if lost { STATS.net_tx_dropped.fetch_add(1, Ordering::Relaxed); }
+    if ask {
+        let mut arp = [0u8; 64];
+        if let Some(len) = build_arp(&mut arp, ARP_OP_REQUEST, &local(), &Endpoint::new(MAC_BROADCAST, hop, 0)) {
+            let _ = nic.send(&arp[..len]);
         }
     }
-    let _ = rewrite_ipv4_src_and_dst_mac(frame, NET_GUEST_IP, cfg.ip, dst_mac);
-    feed
+    None
 }
 
 fn nic_thread(_: usize) {
+    // Only a pinned thread starts in this class, and a busy program must not hold up the network.
+    sched::set_thread_sched(SCHED_CLASS_INTERACTIVE as u8, CORE_PREF_ANY as u8);
     let Some(mut nic) = net::Device::take() else {
         kprintln!("[net-safe] failed to acquire network queues");
         STARTED.store(false, Ordering::Release);
@@ -813,6 +883,7 @@ fn nic_thread(_: usize) {
     // touches the responder, including during a patch or hardware report.
     let responder = unsafe { &mut *RESPONDER.get() };
     responder.scratch.auth = Access::load();
+    responder.neighbors.set_gateway(crate::boot_info().net.gateway);
     let mut probe = Some(monotonic_ns() + 5_000_000_000);
     let mut report = None;
     let mut tx = [0u8; ETH_MAX_FRAME + 1];
@@ -851,13 +922,24 @@ fn nic_thread(_: usize) {
             NET_RX_SEQ.fetch_add(forwarded, Ordering::Release);
             futex_wake(&NET_RX_SEQ, 1);
         }
+        if pending.is_none() {
+            let lost = responder.held.release(&responder.neighbors, monotonic_ns(), |frame| nic.send(frame));
+            STATS.net_tx_dropped.fetch_add(lost, Ordering::Relaxed);
+        }
         let mut active_payload = false;
         let sent = drain_bounded(BATCH, || {
             let (len, feed) = match pending {
                 Some(frame) => frame,
                 None => {
                     let len = NET_TX_RING.pop(&mut tx)?;
-                    let feed = tx[0] == Origin::Domain as u8 && prepare_egress(&mut nic, &responder.neighbors, &mut tx[1..len]);
+                    let feed = if tx[0] == Origin::Domain as u8 {
+                        match prepare_egress(&mut nic, &responder.neighbors, &mut responder.held, &mut tx[1..len]) {
+                            Some(feed) => feed,
+                            None => return Some(()),
+                        }
+                    } else {
+                        false
+                    };
                     (len, feed)
                 }
             };
@@ -897,9 +979,9 @@ fn nic_thread(_: usize) {
     }
 }
 
-/// Starts the responder on the boot core, the one core a kexec can be done from. Returns its
-/// thread id; `None` without a network device, without memory for the thread, or when it runs
-/// already.
+/// Starts the responder, on whichever OsJit core is free: the NIC's interrupt wakes it where it
+/// ran last, or on an idle core, and a one-core machine has it on core 0. Returns its thread id;
+/// `None` without a network device, without memory for the thread, or when it runs already.
 pub fn start() -> Option<u64> {
     if !net::service_enabled() || STARTED.swap(true, Ordering::AcqRel) {
         return None;
@@ -915,7 +997,7 @@ pub fn start() -> Option<u64> {
         // Allow direct maintenance traffic even if the image's queue cannot start.
         kprintln!("[net-safe] no transmit ring: {:?}", e);
     }
-    match sched::spawn(nic_thread, 0, Some(0)) {
+    match sched::spawn(nic_thread, 0, None) {
         Some(thread) => Some(thread.tid()),
         None => {
             let _ = vmm::vma_release(vmm::VA_SAFE_STREAM_BASE);

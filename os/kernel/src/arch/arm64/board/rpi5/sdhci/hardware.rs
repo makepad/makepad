@@ -1,20 +1,50 @@
 //! Noncoherent 1:1 AXI DMA, independent of the RP1 PCIe inbound translation.
-use super::{discover, Card, Clock, Data, HalError, Partition, Platform, DMA_ORDER, SECTOR};
-use crate::arch::arm64::{mm_heap, mmu, timer};
-use makepad_os_core::drv::PhysMmio;
+use super::{open, silence, Clock, Data, HalError, Partition, Platform, Wake, DMA_ORDER, HOST, SECTOR};
+use crate::arch::arm64::{irq, mm_heap, mmu, sched_arm64, timer, Arm64};
+use core::sync::atomic::{AtomicU32, Ordering};
+use makepad_os_core::{drv::PhysMmio, hal::{Arch, IrqController}};
 
 pub type SdStore = Partition<PhysMmio, Hardware>;
 
+const LEN: usize = 0x260;
+
+/// The controller's GIC INTID, 0 while completions are polled.
+static LINE: AtomicU32 = AtomicU32::new(0);
+/// Interrupts taken. The thread waiting for a transfer sleeps on this word.
+static EVENTS: AtomicU32 = AtomicU32::new(0);
+
 /// # Safety
 /// The caller owns the eMMC2 host and maps its registers as Device memory at
-/// `mmu::mmio_va(host_pa)`. The timer and physical frame allocator are live.
-pub unsafe fn probe(host_pa: u64, emmc2_hz: u32) -> Result<SdStore, HalError> {
+/// `mmu::mmio_va(HOST)`. The timer and physical frame allocator are live.
+pub unsafe fn probe(emmc2_hz: u32) -> Result<SdStore, HalError> {
     // SAFETY: the boot path mapped this register bank and transferred ownership.
-    let host = unsafe { PhysMmio::new(mmu::mmio_va(host_pa) as usize, 0x260) };
-    let mut card = Card::init(host, Hardware { pa: None }, emmc2_hz)?;
-    let sectors = card.sectors;
-    let window = discover(&mut card, sectors)?;
-    Ok(Partition { host: card, window })
+    let host = unsafe { PhysMmio::new(mmu::mmio_va(HOST) as usize, LEN) };
+    open(host, Hardware { pa: None }, emmc2_hz)
+}
+
+/// Lets waits sleep until the level-triggered line `intid` fires. Call after `probe`, which
+/// leaves every signal of the controller disabled.
+pub fn attach_irq(intid: u32) -> bool {
+    let Some(gic) = irq::gic().filter(|gic| (32..gic.lines()).contains(&intid)) else { return false };
+    LINE.store(intid, Ordering::Release);
+    gic.enable(intid);
+    true
+}
+
+pub fn handle_irq(intid: u32) -> bool {
+    if intid != LINE.load(Ordering::Acquire) { return false; }
+    // SAFETY: attach_irq follows probe, whose mapping is permanent. SIGNAL_ENABLE has no read
+    // side effects, and the waiting thread writes it again after every wake.
+    silence(&unsafe { PhysMmio::new(mmu::mmio_va(HOST) as usize, LEN) });
+    EVENTS.fetch_add(1, Ordering::Release);
+    sched_arm64::futex_wake(EVENTS.as_ptr(), 1);
+    true
+}
+
+fn irqs_on() -> bool {
+    let saved = Arm64::disable_irqs();
+    Arm64::restore_irqs(saved);
+    saved == 0
 }
 
 pub struct Hardware {
@@ -60,6 +90,32 @@ impl Platform for Hardware {
     fn quarantine(&mut self) {
         // Reset did not complete. Keep the allocation out of the buddy until reboot.
         self.pa = None;
+    }
+
+    fn interrupts(&self) -> Option<u32> {
+        let can_sleep = LINE.load(Ordering::Relaxed) != 0 && irqs_on()
+            && sched_arm64::thread_current() != 0 && sched_arm64::thread_is_rt() == 0;
+        can_sleep.then(|| EVENTS.load(Ordering::Acquire))
+    }
+
+    fn sleep(&self, seen: u32, ns: u64) -> Wake {
+        const EINTR: i32 = -4;
+        const ETIMEDOUT: i32 = -110;
+        match sched_arm64::futex_wait(EVENTS.as_ptr(), seen, ns as i64) {
+            ETIMEDOUT => Wake::Timeout,
+            EINTR => {
+                // The wait consumed a kick meant for the guest code that called into the kernel.
+                sched_arm64::thread_kick(sched_arm64::thread_current());
+                Wake::Cancelled
+            }
+            _ => Wake::Interrupt,
+        }
+    }
+
+    fn detach_irq(&self) {
+        let intid = LINE.swap(0, Ordering::AcqRel);
+        if let Some(gic) = irq::gic() { gic.disable(intid); }
+        kprintln!("[sdhci] INTID {} never fires, polling", intid);
     }
 }
 

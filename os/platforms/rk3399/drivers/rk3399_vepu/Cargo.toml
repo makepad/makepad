@@ -1,0 +1,20 @@
+[package]
+name = "makepad-os-driver-rk3399-vepu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: RK3399 VEPU121 hardware H.264 encoder"
+publish = false
+
+[lib]
+name = "rk3399_vepu"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../../../core" }
+
+# Parses the parameter sets the driver writes.
+[dev-dependencies]
+makepad-os-video-codec = { path = "../../../../video_codec" }

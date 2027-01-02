@@ -2,6 +2,7 @@
 //! the descriptor chains until their (possibly out-of-order) completions arrive.
 //! Wire definitions and limits follow os/docs/hw/vmm/{virtio-gpu-pci,venus-wire}.md.
 
+use crate::fast_hash::{FastMap, FastSet};
 use crate::{GuestMemory, VmFrames, VmmError};
 use makepad_os_core::hv::HvSharedFrame;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -24,6 +25,9 @@ const MAX_SG_ENTRIES: usize = 65536;
 const MAX_RESOURCES: usize = 65536;
 const MAX_CONTEXTS: usize = 256;
 const MAX_PENDING: usize = 1024;
+/// Copies of commands which wait for others. All descriptors of a hostile
+/// queue may name the same large request.
+const MAX_PARKED: usize = 64 << 20;
 const MAX_DIMENSION: u32 = 16384;
 const FENCE: u32 = 1;
 const INFO_RING_IDX: u32 = 2;
@@ -325,10 +329,17 @@ pub trait VirtioGpuBackend: Send {
     fn create_blob(&mut self, ctx: u32, resource: u32, blob: u64, size: u64) -> Result<SharedBlob>;
     fn unref(&mut self, ctx: u32, resource: u32);
     /// Return false to defer a fenced command until a cumulative completion.
+    /// An unfenced command which returns false holds back every later command
+    /// that depends on its context until `barrier_passed`.
     fn submit_3d(&mut self, ctx: u32, ring: u8, fence: Option<u64>, cs: &[u8]) -> Result<bool>;
+    /// Whether the last unfenced command of this context is done. Never waits.
+    fn barrier_passed(&mut self, _ctx: u32) -> bool { true }
     /// Drive the renderer and return retired (context, ring, fence) triples.
     fn service(&mut self) -> Vec<(u32, u8, u64)> { Vec::new() }
     fn lost_contexts(&mut self) -> Vec<u32> { Vec::new() }
+    /// The device gives up a context, which the guest may still destroy. Run
+    /// nothing more for it, and let its guest see the loss.
+    fn fail_context(&mut self, _ctx: u32) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -651,7 +662,8 @@ struct Context {
 enum State {
     Ready(Vec<u8>),
     Wait,
-    Export(Blob, u64),
+    /// The command itself is in `VirtioGpu::parked`.
+    Parked,
 }
 
 struct Pending {
@@ -659,6 +671,62 @@ struct Pending {
     head: u16,
     header: Header,
     state: State,
+}
+
+/// What the control stream orders. A command waits for every earlier parked
+/// command with which it shares a key, and for nothing else.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Context(u32),
+    Resource(u32),
+    Scanout,
+    Cursor,
+}
+
+impl Key {
+    /// Linux names no context when it maps or closes a resource, so the
+    /// resource alone must order these behind its creation.
+    fn all(h: Header, req: Request<'_>) -> [Option<Self>; 2] {
+        let op = req.u32(0).unwrap_or(0);
+        let at = match op {
+            0x0101 | 0x0102 | 0x0106 | 0x0107 | 0x010C | 0x0202 | 0x0203 | 0x0208 | 0x0209 => Some(24),
+            0x0104 | 0x0300 => Some(40),
+            0x0103 | 0x010D => Some(44),
+            0x0105 => Some(48),
+            0x0205 | 0x0206 => Some(56),
+            _ => None,
+        };
+        let resource = at.and_then(|at| req.u32(at).ok()).filter(|&id| id != 0).map(Self::Resource);
+        let stream = match op {
+            0x0103 | 0x010D => Some(Self::Scanout),
+            0x0300 | 0x0301 => Some(Self::Cursor),
+            // Only the context key cancels these, before the guest reuses its ID.
+            0x0202 | 0x0203 | 0x0205..=0x0207 => Some(Self::Context(h.ctx)),
+            0x010C if req.u32(28) != Ok(1) => Some(Self::Context(h.ctx)), // not guest memory
+            _ => None,
+        };
+        [stream, resource]
+    }
+}
+
+enum Step {
+    /// Not yet run, behind an earlier command.
+    Request(Vec<u8>),
+    /// An unfenced submission which the backend has taken but not finished.
+    Submitted,
+}
+
+struct Parked {
+    queue: u16,
+    head: u16,
+    header: Header,
+    features: u64,
+    keys: [Option<Key>; 2],
+    step: Step,
+}
+
+impl Parked {
+    fn len(&self) -> usize { if let Step::Request(data) = &self.step { data.len() } else { 0 } }
 }
 
 type Completion = (u16, u16, Vec<u8>);
@@ -672,8 +740,8 @@ pub struct VirtioGpu {
     shm_base: u64,
     // Offset -> resource id. Ranges never overlap.
     mappings: BTreeMap<u64, u32>,
-    resources: BTreeMap<u32, Resource>,
-    contexts: BTreeMap<u32, Context>,
+    resources: FastMap<u32, Resource>,
+    contexts: FastMap<u32, Context>,
     budget: u64,
     host_bytes: Arc<AtomicU64>,
     display_mode: DisplayMode,
@@ -683,7 +751,12 @@ pub struct VirtioGpu {
     cursor: u32,
     cursor_pos: (u32, u32),
     hot_spot: (u32, u32),
+    // Fenced commands, in fence order on each timeline.
     pending: BTreeMap<Timeline, VecDeque<Pending>>,
+    // In submission order. At most one for each descriptor of the queues.
+    parked: Vec<Parked>,
+    // The keys of `parked`.
+    held: FastSet<Key>,
     completed: Vec<Completion>,
 }
 
@@ -703,10 +776,10 @@ impl VirtioGpu {
         budget: u64, host_bytes: Arc<AtomicU64>) -> Self {
         Self {
             backend, mapper, budget, host_bytes, pristine: true, shm_base: u64::MAX,
-            mappings: BTreeMap::new(), resources: BTreeMap::new(), contexts: BTreeMap::new(),
+            mappings: BTreeMap::new(), resources: FastMap::default(), contexts: FastMap::default(),
             display_mode: DisplayMode::default(), scanout: None, sink: None, flush_seq: 0,
             cursor: 0, cursor_pos: (0, 0), hot_spot: (0, 0),
-            pending: BTreeMap::new(), completed: Vec::new(),
+            pending: BTreeMap::new(), parked: Vec::new(), held: FastSet::default(), completed: Vec::new(),
         }
     }
 
@@ -852,6 +925,8 @@ impl VirtioGpu {
             self.mapper.shootdown();
         }
         self.pending.clear();
+        self.parked.clear();
+        self.held.clear();
         self.completed.clear();
         for (id, res) in std::mem::take(&mut self.resources) {
             self.host_bytes.fetch_sub(res.backing.cost(), Ordering::Relaxed);
@@ -929,39 +1004,88 @@ impl VirtioGpu {
             self.completed.push((queue, head, Header::default().response(InvalidParameter.code(), 24)));
             return
         };
-        let mut timeline = header.timeline();
+        let timeline = header.timeline();
         let fenced = header.flags & FENCE != 0;
         let pending = self.pending.get(&timeline);
         let invalid = data.len() > MAX_REQUEST || header.flags & !(FENCE | INFO_RING_IDX) != 0
             || header.ring > 63 || (header.flags & INFO_RING_IDX != 0 && features & CONTEXT_INIT == 0)
             || (header.flags & INFO_RING_IDX == 0 && header.ring != 0);
-        let result = if invalid {
-            Err(InvalidParameter)
+        let mut item = Parked { queue, head, header, features, keys: Key::all(header, req), step: Step::Submitted };
+        let state = if invalid {
+            State::Ready(header.response(InvalidParameter.code(), 24))
         } else if fenced && pending.is_some_and(|p| p.len() >= MAX_PENDING) {
-            Err(OutOfMemory)
-        } else if fenced && pending.and_then(|p| p.iter().rev().find(|p| p.header.flags & FENCE != 0))
-            .is_some_and(|prev| prev.header.fence >= header.fence)
-        {
-            Err(InvalidParameter)
+            State::Ready(header.response(OutOfMemory.code(), 24))
+        } else if fenced && pending.and_then(|p| p.back()).is_some_and(|prev| prev.header.fence >= header.fence) {
+            State::Ready(header.response(InvalidParameter.code(), 24))
+        } else if !self.blocked(&item, req) {
+            self.run(mem, &item, data)
+        } else if self.parked.iter().map(Parked::len).sum::<usize>() + data.len() <= MAX_PARKED {
+            item.step = Step::Request(data.to_vec());
+            State::Parked
+        } else if req.u32(0) == Ok(0x0207) {
+            // Later commands may rely on this one, so it cannot just be dropped.
+            self.fail_context(header.ctx);
+            State::Ready(header.response(ContextLost.code(), 24))
         } else {
-            self.execute(mem, queue, features, header, req)
+            State::Ready(header.response(OutOfMemory.code(), 24))
         };
-        let state = match result {
+        if matches!(state, State::Parked) { self.park(item); }
+        if fenced {
+            self.enqueue(timeline, Pending { queue, head, header, state });
+        } else if let State::Ready(response) = state {
+            self.completed.push((queue, head, response));
+        }
+    }
+
+    fn run(&mut self, mem: &mut GuestMemory, item: &Parked, data: &[u8]) -> State {
+        let header = item.header;
+        match self.execute(mem, item.queue, item.features, header, Request(data)) {
             Ok(state) => state,
             Err(error) => {
                 if error == ContextLost { self.fail_context(header.ctx); }
                 State::Ready(header.response(error.code(), 24))
             }
-        };
-        if !fenced {
-            if let State::Ready(response) = state {
-                self.completed.push((queue, head, response));
-                return
-            }
-            // Unfenced exports can still depend on a prior CPU timeline wait.
-            timeline = Timeline::Ring(header.ctx, 0);
         }
-        self.enqueue(timeline, Pending { queue, head, header, state });
+    }
+
+    fn blocked(&self, item: &Parked, req: Request<'_>) -> bool {
+        item.keys.iter().flatten().any(|key| self.held.contains(key))
+            || (req.u32(0) == Ok(0x010C) && matches!(item.keys[0], Some(Key::Context(ctx)) if self.export_barrier(ctx)))
+    }
+
+    fn park(&mut self, item: Parked) {
+        self.held.extend(item.keys.into_iter().flatten());
+        self.parked.push(item);
+    }
+
+    /// One pass in submission order. A command can only wait for earlier ones.
+    fn resume(&mut self, mem: &mut GuestMemory) {
+        self.held.clear();
+        for mut item in std::mem::take(&mut self.parked) {
+            let state = match std::mem::replace(&mut item.step, Step::Submitted) {
+                Step::Submitted if self.backend.barrier_passed(item.header.ctx) =>
+                    State::Ready(item.header.response(OK, 24)),
+                Step::Submitted => State::Parked,
+                Step::Request(data) if self.blocked(&item, Request(&data)) => {
+                    item.step = Step::Request(data);
+                    State::Parked
+                }
+                Step::Request(data) => self.run(mem, &item, &data),
+            };
+            if matches!(state, State::Parked) { self.park(item) } else { self.finish(&item, state) }
+        }
+    }
+
+    /// Give a command which has left `parked` its state.
+    fn finish(&mut self, item: &Parked, state: State) {
+        if item.header.flags & FENCE == 0 {
+            if let State::Ready(response) = state { self.completed.push((item.queue, item.head, response)); }
+            return
+        }
+        let timeline = item.header.timeline();
+        let Some(mut pending) = self.pending.remove(&timeline) else { return };
+        if let Some(slot) = pending.iter_mut().find(|p| (p.queue, p.head) == (item.queue, item.head)) { slot.state = state; }
+        for item in pending { self.enqueue(timeline, item); }
     }
 
     fn enqueue(&mut self, timeline: Timeline, item: Pending) {
@@ -974,22 +1098,29 @@ impl VirtioGpu {
         self.pending.entry(timeline).or_default().push_back(item);
     }
 
-    fn export_barrier(&self, ctx: u32) -> Option<u64> {
+    /// Whether a fenced CPU timeline wait of this context is still pending.
+    fn export_barrier(&self, ctx: u32) -> bool {
         [Timeline::Ring(ctx, 0), Timeline::Legacy].into_iter()
-            .filter_map(|key| self.pending.get(&key))
-            .flat_map(|p| p.iter())
-            .filter(|item| item.header.ctx == ctx && matches!(item.state, State::Wait))
-            .map(|item| item.header.fence)
-            .max()
+            .filter_map(|key| self.pending.get(&key)).flatten()
+            .any(|item| item.header.ctx == ctx && matches!(item.state, State::Wait))
     }
 
     fn fail_context(&mut self, ctx: u32) {
-        if let Some(state) = self.contexts.get_mut(&ctx) { state.lost = true; }
+        if let Some(state) = self.contexts.get_mut(&ctx) {
+            if !std::mem::replace(&mut state.lost, true) { self.backend.fail_context(ctx); }
+        }
         self.retire(&[], &[ctx]);
+        self.held.clear();
+        for item in std::mem::take(&mut self.parked) {
+            if item.keys[0] == Some(Key::Context(ctx)) {
+                self.finish(&item, State::Ready(item.header.response(ContextLost.code(), 24)));
+            } else {
+                self.park(item);
+            }
+        }
     }
 
-    // Visit each outstanding descriptor once per completion batch. An export
-    // can carry a legacy fence while the SUBMIT_3D it depends on uses ring 0.
+    // Visit each outstanding descriptor once per completion batch.
     fn retire(&mut self, completions: &[(u32, u8, u64)], lost: &[u32]) {
         if completions.is_empty() && lost.is_empty() { return }
         let mut retired = BTreeMap::new();
@@ -1000,15 +1131,10 @@ impl VirtioGpu {
         for (timeline, pending) in std::mem::take(&mut self.pending) {
             for mut item in pending {
                 let h = item.header;
-                let reached = |ring, seq| retired.get(&(h.ctx, ring)).is_some_and(|&last| last >= seq);
                 item.state = match item.state {
-                    State::Ready(bytes) => State::Ready(bytes),
-                    _ if lost.contains(&h.ctx) => State::Ready(h.response(ContextLost.code(), 24)),
-                    State::Wait if reached(h.ring, h.fence) => State::Ready(h.response(OK, 24)),
-                    State::Export(blob, seq) if reached(0, seq) => {
-                        let result = self.create_blob(h.ctx, blob);
-                        State::Ready(h.response(result.err().map_or(OK, GpuError::code), 24))
-                    }
+                    State::Wait if lost.contains(&h.ctx) => State::Ready(h.response(ContextLost.code(), 24)),
+                    State::Wait if retired.get(&(h.ctx, h.ring)).is_some_and(|&last| last >= h.fence) =>
+                        State::Ready(h.response(OK, 24)),
                     state => state,
                 };
                 self.enqueue(timeline, item);
@@ -1016,13 +1142,11 @@ impl VirtioGpu {
         }
     }
 
-    pub fn service(&mut self) -> Vec<Completion> {
+    pub fn service(&mut self, mem: &mut GuestMemory) -> Vec<Completion> {
         let retired = self.backend.service();
-        let lost = self.backend.lost_contexts();
-        for ctx in &lost {
-            if let Some(state) = self.contexts.get_mut(ctx) { state.lost = true; }
-        }
-        self.retire(&retired, &lost);
+        for ctx in self.backend.lost_contexts() { self.fail_context(ctx); }
+        self.retire(&retired, &[]);
+        self.resume(mem);
         std::mem::take(&mut self.completed)
     }
 
@@ -1138,9 +1262,6 @@ impl VirtioGpu {
             }
             0x010C => {
                 let blob = Blob::decode(mem, req, features)?;
-                if blob.kind == Kind::Host {
-                    if let Some(seq) = self.export_barrier(ctx) { return Ok(State::Export(blob, seq)) }
-                }
                 self.create_blob(ctx, blob)?;
             }
             0x0200 => {
@@ -1201,8 +1322,8 @@ impl VirtioGpu {
                 if size > MAX_SUBMIT { return Err(InvalidParameter) }
                 let cs = req.bytes(32, size)?;
                 let fence = (h.flags & FENCE != 0).then_some(h.fence);
-                if !self.backend.submit_3d(ctx, h.ring, fence, cs)? && fence.is_some() {
-                    return Ok(State::Wait)
+                if !self.backend.submit_3d(ctx, h.ring, fence, cs)? {
+                    return Ok(if fence.is_some() { State::Wait } else { State::Parked })
                 }
             }
             0x0208 => {
@@ -1250,6 +1371,8 @@ mod tests {
     struct Renderer {
         events: Events,
         retired: Retired,
+        /// Contexts whose unfenced wait has passed.
+        passed: Arc<Mutex<Vec<u32>>>,
     }
 
     impl VirtioGpuBackend for Renderer {
@@ -1264,6 +1387,7 @@ mod tests {
             if cs == b"lost" { return Err(ContextLost) }
             Ok(cs != b"wait")
         }
+        fn barrier_passed(&mut self, ctx: u32) -> bool { self.passed.lock().unwrap().contains(&ctx) }
         fn service(&mut self) -> Vec<(u32, u8, u64)> {
             std::mem::take(&mut *self.retired.lock().unwrap())
         }
@@ -1328,7 +1452,7 @@ mod tests {
 
     fn response(gpu: &mut VirtioGpu, mem: &mut GuestMemory, req: &[u8], code: u32) -> Vec<u8> {
         gpu.request(mem, 0, 0, FEATURES, req);
-        let mut done = gpu.service();
+        let mut done = gpu.service(mem);
         assert_eq!(done.len(), 1);
         let (queue, head, data) = done.pop().unwrap();
         assert_eq!((queue, head), (0, 0));
@@ -1366,7 +1490,9 @@ mod tests {
         let cap = response(&mut gpu, &mut mem, &command(0x0109, 0, &[4, 0]), 0x1103);
         let mut expected = [0; 40];
         expected[..6].copy_from_slice(&[1, 0x0040_1000, 1, 2, 1, 1]);
+        expected[8] = 1 << 14; // VK_KHR_create_renderpass2
         expected[9] = 1 << 4; // VK_KHR_storage_buffer_storage_class
+        expected[11] = 1 << 8; // VK_KHR_depth_stencil_resolve
         expected[12] = 1 << 14; // VK_EXT_memory_budget
         expected[17] = 3;
         expected[37] = 1;
@@ -1527,20 +1653,20 @@ mod tests {
         let mut malformed = submit(1, 1, 33);
         put(&mut malformed, 24, u32::MAX);
         gpu.request(&mut mem, 0, 4, FEATURES, &malformed);
-        assert!(gpu.service().is_empty());
+        assert!(gpu.service(&mut mem).is_empty());
         response(&mut gpu, &mut mem, &command(0x0100, 0, &[]), 0x1101);
         retired.lock().unwrap().push((1, 2, 1));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].1, 1);
         assert_eq!(&done[0].2[4..], &requests[1][4..24]);
         retired.lock().unwrap().push((1, 1, 32));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.iter().map(|(_, head, _)| *head).collect::<Vec<_>>(), [0, 2, 4]);
         assert_eq!(Request(&done[2].2).u32(0), Ok(0x1205));
         assert_eq!(&done[2].2[4..], &malformed[4..24]);
         gpu.request(&mut mem, 0, 5, FEATURES, &command(0x0201, 2, &[]));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.len(), 2);
         assert_eq!(done[0].1, 3);
         assert_eq!(Request(&done[0].2).u32(0), Ok(0x1200));
@@ -1559,10 +1685,10 @@ mod tests {
         create_context(&mut gpu, &mut mem, 7);
         gpu.request(&mut mem, 0, 11, FEATURES, &submit(7, 0, 1));
         gpu.request(&mut mem, 0, 12, FEATURES, &blob(7, 2));
-        assert!(gpu.service().is_empty());
+        assert!(gpu.service(&mut mem).is_empty());
         assert!(events.lock().unwrap().is_empty());
         retired.lock().unwrap().push((7, 0, 1));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.iter().map(|(_, head, _)| *head).collect::<Vec<_>>(), [11, 12]);
         assert_eq!(*events.lock().unwrap(), ["create"]);
         let mut export = blob(7, 3);
@@ -1570,19 +1696,122 @@ mod tests {
         put(&mut export, 8, 99);
         gpu.request(&mut mem, 0, 15, FEATURES, &submit(7, 0, 2));
         gpu.request(&mut mem, 0, 16, FEATURES, &export);
-        assert!(gpu.service().is_empty());
+        assert!(gpu.service(&mut mem).is_empty());
         assert_eq!(*events.lock().unwrap(), ["create"]);
         retired.lock().unwrap().push((7, 0, 2));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.len(), 2);
         assert!(done.iter().all(|(_, _, bytes)| Request(bytes).u32(0) == Ok(OK)));
         assert_eq!(*events.lock().unwrap(), ["create", "create"]);
         gpu.request(&mut mem, 0, 13, FEATURES, &submit(7, 1, 3));
         gpu.request(&mut mem, 0, 14, FEATURES, &command(0x0207, 7, &[4, 0, u32::from_le_bytes(*b"lost")]));
-        let done = gpu.service();
+        let done = gpu.service(&mut mem);
         assert_eq!(done.len(), 2);
         assert!(done.iter().all(|(_, _, bytes)| Request(bytes).u32(0) == Ok(0x1200)));
         response(&mut gpu, &mut mem, &submit(7, 2, 3), 0x1200);
+    }
+
+    /// Linux sends vkWaitRingSeqnoMESA, RESOURCE_CREATE_BLOB and
+    /// RESOURCE_MAP_BLOB in one kick. None has a fence, the map no context.
+    #[test]
+    fn an_unfenced_wait_holds_back_only_what_depends_on_it() {
+        let backend = Renderer::default();
+        let (events, passed) = (backend.events.clone(), backend.passed.clone());
+        let mut gpu = VirtioGpu::new(Box::new(backend), Box::new(EmulatedShm));
+        let mut mem = GuestMemory::new();
+        gpu.set_shm_base(SHM_SIZE * 2);
+        for ctx in [1, 2] { create_context(&mut gpu, &mut mem, ctx); }
+        let wait = command(0x0207, 1, &[4, 0, u32::from_le_bytes(*b"wait")]);
+        let mut later = submit(2, 1, 1);
+        put(&mut later, 32, u32::from_le_bytes(*b"done"));
+        let mut fenced = submit(1, 1, 1);
+        put(&mut fenced, 32, u32::from_le_bytes(*b"done"));
+        let map = |id, offset| command(0x0208, 0, &[id, 0, offset, 0]);
+        let kick = |gpu: &mut VirtioGpu, mem: &mut GuestMemory, requests: &[(u16, &[u8])]| {
+            for &(head, req) in requests { gpu.request(mem, 0, head, FEATURES, req); }
+            gpu.service(mem).iter().map(|(_, head, data)| (*head, Request(data).u32(0).unwrap())).collect::<Vec<_>>()
+        };
+        // The other context, the display and guest memory do not wait.
+        let guest = command(0x010C, 1, &[9, 1, 0, 0, 0, 0, 4096, 0]);
+        let done = kick(&mut gpu, &mut mem, &[(0, &wait), (1, &blob(1, 5)), (2, &map(5, 0)), (3, &fenced), (4, &wait),
+            (5, &blob(1, 6)), (6, &blob(2, 7)), (7, &map(7, 4096)), (8, &later), (9, &command(0x0100, 0, &[])), (10, &guest)]);
+        assert_eq!(done, [(6, OK), (7, 0x1106), (8, OK), (9, 0x1101), (10, OK)]);
+        assert_eq!(*events.lock().unwrap(), ["create"]);
+        // The rest runs in its order, up to the next wait.
+        passed.lock().unwrap().push(1);
+        assert_eq!(kick(&mut gpu, &mut mem, &[]), [(0, OK), (1, OK), (2, 0x1106), (3, OK)]);
+        assert_eq!(kick(&mut gpu, &mut mem, &[]), [(4, OK), (5, OK)]);
+        assert!(gpu.parked.is_empty() && gpu.held.is_empty() && gpu.pending.is_empty());
+
+        // A resource that is still to be created orders its display, too.
+        passed.lock().unwrap().clear();
+        let scanout = |id| command(0x0103, 0, &[0, 0, 0, 0, 0, id]);
+        assert_eq!(kick(&mut gpu, &mut mem, &[(0, &wait), (1, &blob(1, 8)), (2, &scanout(8)), (3, &scanout(0))]), []);
+        // Destroying the context cancels its commands, and frees those of others.
+        assert_eq!(kick(&mut gpu, &mut mem, &[(4, &command(0x0201, 1, &[]))]),
+            [(0, 0x1200), (1, 0x1200), (4, OK), (2, 0x1203), (3, OK)]);
+        assert!(gpu.parked.is_empty() && gpu.held.is_empty());
+
+        // A reset forgets what waits, and a hostile queue cannot copy without bound.
+        create_context(&mut gpu, &mut mem, 1);
+        let mut large = wait.clone();
+        large.resize(MAX_REQUEST, 0);
+        assert_eq!(kick(&mut gpu, &mut mem, &[(0, &wait), (1, &blob(1, 8))]), []);
+        let count = (MAX_PARKED / MAX_REQUEST) as u16;
+        for head in 0..count { assert_eq!(kick(&mut gpu, &mut mem, &[(2 + head, &large)]), [], "{head}"); }
+        let lost = kick(&mut gpu, &mut mem, &[(100, &large)]);
+        assert_eq!(lost.len(), usize::from(count) + 3);
+        assert!(lost.iter().all(|&(_, code)| code == 0x1200));
+        assert_eq!(kick(&mut gpu, &mut mem, &[(0, &command(0x0201, 1, &[]))]), [(0, OK)]);
+        create_context(&mut gpu, &mut mem, 1);
+        assert_eq!(kick(&mut gpu, &mut mem, &[(0, &wait), (1, &blob(1, 8))]), []);
+        gpu.reset();
+        assert_eq!(kick(&mut gpu, &mut mem, &[]), []);
+        assert!(gpu.parked.is_empty() && gpu.held.is_empty() && gpu.pending.is_empty());
+        assert_eq!(gpu.available(), gpu.budget);
+    }
+
+    /// Attach, detach and both transfers may wait for a resource only, behind
+    /// the work of another context. They still belong to their own context.
+    #[test]
+    fn a_reused_context_id_never_sees_the_commands_of_the_old_context() {
+        let backend = Renderer::default();
+        let passed = backend.passed.clone();
+        let mut gpu = VirtioGpu::new(Box::new(backend), Box::new(EmulatedShm));
+        let mut mem = GuestMemory::new();
+        for ctx in [1, 2] { create_context(&mut gpu, &mut mem, ctx); }
+        let guest = command(0x010C, 0, &[9, 1, 0, 0, 0, 0, 4096, 0]);
+        response(&mut gpu, &mut mem, &guest, OK);
+        let codes = |done: Vec<Completion>| -> Vec<_> {
+            done.iter().map(|(_, head, data)| (*head, Request(data).u32(0).unwrap())).collect()
+        };
+        let scanout = |id| command(0x010D, 0, &[0, 0, 16, 8, 0, id, 16, 8, 1, 0, 64, 0, 0, 0, 0, 0, 0, 0]);
+        let attach = command(0x0202, 2, &[9, 0]);
+        let detach = command(0x0203, 2, &[9, 0]);
+        let transfer = |op| command(op, 2, &[0, 0, 0, 4, 1, 1, 0, 0, 9, 0, 0, 0]);
+        let wait = command(0x0207, 1, &[4, 0, u32::from_le_bytes(*b"wait")]);
+        for round in [vec![attach.clone()], vec![transfer(0x0205)], vec![transfer(0x0206)], vec![detach.clone()],
+            vec![attach.clone(), transfer(0x0205), transfer(0x0206), detach]]
+        {
+            // The scanout joins the blob of context 1 with the resource of context 2.
+            passed.lock().unwrap().clear();
+            for (head, req) in [&wait, &blob(1, 5), &scanout(5), &scanout(9)].into_iter().chain(&round).enumerate() {
+                gpu.request(&mut mem, 0, head as u16, FEATURES, req);
+            }
+            assert_eq!(codes(gpu.service(&mut mem)), []);
+            gpu.request(&mut mem, 0, 20, FEATURES, &command(0x0201, 2, &[]));
+            let mut expected: Vec<_> = (4..4 + round.len() as u16).map(|head| (head, 0x1200)).collect();
+            expected.push((20, OK));
+            assert_eq!(codes(gpu.service(&mut mem)), expected);
+            create_context(&mut gpu, &mut mem, 2);
+            passed.lock().unwrap().push(1);
+            assert_eq!(codes(gpu.service(&mut mem)), [(0, OK), (1, OK), (2, OK), (3, OK)]);
+            assert!(gpu.contexts[&2].attached.is_empty());
+            assert!(gpu.parked.is_empty() && gpu.held.is_empty());
+            // The new context starts with a clean slate, and its own commands work.
+            response(&mut gpu, &mut mem, &attach, OK);
+            response(&mut gpu, &mut mem, &command(0x0102, 0, &[5, 0]), OK);
+        }
     }
 
     #[test]
@@ -1660,14 +1889,14 @@ mod tests {
         }
         for req in [blob(1, 1), submit(1, 1, 1), command(0x010A, 0, &[0, 0])] {
             gpu.request(&mut mem, 0, 0, 0, &req);
-            let result = gpu.service();
+            let result = gpu.service(&mut mem);
             assert_eq!(Request(&result[0].2).u32(0), Ok(0x1205));
         }
         response(&mut gpu, &mut mem, &submit(1, 64, 1), 0x1205);
         response(&mut gpu, &mut mem, &command(0x010C, 0, &[1, 1, 0, 0, 0, 0, 0, 2]), 0x1201);
         response(&mut gpu, &mut mem, &command(0x010C, 0, &[1, 1, 0, 1, 0, 0, 4096, 0]), 0x1205);
         gpu.request(&mut mem, 1, 7, FEATURES, &command(0x0301, 0, &[0, 24, 42, 0, 0, 0, 0, 0]));
-        assert_eq!(gpu.service(), [(1, 7, command(OK, 0, &[]))]);
+        assert_eq!(gpu.service(&mut mem), [(1, 7, command(OK, 0, &[]))]);
         assert_eq!(gpu.cursor_pos, (24, 42));
     }
 }

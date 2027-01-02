@@ -2,15 +2,13 @@
 #![forbid(unsafe_code)]
 pub mod encoder;
 pub mod fleet_auth;
-pub mod h264_ipcm;
 pub mod server;
 pub mod wire;
 
-use encoder::{EncodeInput, HwH264Encoder, HwH264SubmitBackend, VideoEncoder};
-use h264_ipcm::H264IpcmEncoder;
+use encoder::{EncodeError, EncodeInput, HwH264Encoder, HwH264SubmitBackend, VideoEncoder};
 use host::surface::{abs_to_px, WmFrameSnapshot, WmInputEvent, WM_EV_KEY, WM_EV_POINTER_BUTTON, WM_EV_POINTER_MOVE, WM_EV_SCROLL};
 use makepados_host_api as host;
-use server::{DeskLinkServer, DesktopBackend, FrameReady};
+use server::{DeskLinkServer, DesktopBackend, FrameReady, NO_ENCODER};
 use std::fs;
 use std::sync::Arc;
 
@@ -41,12 +39,18 @@ impl HwH264SubmitBackend for HostHwBackend {
         height: u32,
         force_key: bool,
         out: &mut Vec<u8>,
-    ) -> Result<(bool, usize), String> {
-        match input {
-            EncodeInput::CpuRgbx(rgbx) => host::hwenc_encode_frame(rgbx, width, height, force_key, out).map_err(|errno| format!("mkp_hwenc_encode_frame errno {errno}")),
-            EncodeInput::ZeroCopySurface { handle, stride_bytes, format } => host::hwenc_encode_surface(handle, stride_bytes, format.code(), width, height, force_key, out)
-                .map_err(|errno| format!("mkp_hwenc_encode_surface errno {errno}")),
-        }
+    ) -> Result<(bool, usize), EncodeError> {
+        let (call, done) = match input {
+            EncodeInput::CpuRgbx(rgbx) => ("mkp_hwenc_encode_frame", host::hwenc_encode_frame(rgbx, width, height, force_key, out)),
+            EncodeInput::ZeroCopySurface { handle, stride_bytes, format } => {
+                ("mkp_hwenc_encode_surface", host::hwenc_encode_surface(handle, stride_bytes, format.code(), width, height, force_key, out))
+            }
+        };
+        done.map_err(|errno| match errno {
+            // No new frame, or a resize in flight.
+            -11 => EncodeError::Skipped,
+            _ => EncodeError::Failed(format!("{call} errno {errno}")),
+        })
     }
 }
 
@@ -120,10 +124,8 @@ impl DesktopBackend for Desktop {
         &self.server_name
     }
     fn create_encoder(&self, width: u32, height: u32) -> Result<Box<dyn VideoEncoder>, String> {
-        match host::hwenc_caps() {
-            Some(caps) => Ok(Box::new(HwH264Encoder::new(width, height, HostHwBackend(caps)).map_err(str::to_string)?)),
-            None => Ok(Box::new(H264IpcmEncoder::new(width, height).map_err(str::to_string)?)),
-        }
+        let caps = host::hwenc_caps().ok_or(NO_ENCODER)?;
+        Ok(Box::new(HwH264Encoder::new(width, height, HostHwBackend(caps))?))
     }
 }
 

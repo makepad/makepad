@@ -20,6 +20,59 @@ mod pci;
 #[cfg(any(test, feature = "alloc"))]
 pub use pci::NestedRange;
 
+/// `vm_map_mem`: back this writable RAM slot page by page, as it is first written. Untouched
+/// pages read as zero and cost no RAM. The slot has no host view (the returned address is 0),
+/// so the host uses `vm_mem_read` and `vm_mem_write`. Needs [`HV_FEAT_DEMAND_RAM`].
+pub const VM_MEM_DEMAND: u32 = 1 << 4;
+/// Every flag `vm_map_mem` takes, [`VM_MEM_DEMAND`] included.
+pub const VM_MEM_VALID_MASK: u32 = makepad_os_abi::hv::VM_MEM_VALID_MASK | VM_MEM_DEMAND;
+const _: () = assert!(makepad_os_abi::hv::VM_MEM_VALID_MASK & VM_MEM_DEMAND == 0);
+
+/// `HvCaps::features`: [`VM_MEM_DEMAND`], [`VCPU_CTL_DISCARD_RAM`] and [`VCPU_CTL_RAM_STATS`].
+pub const HV_FEAT_DEMAND_RAM: u64 = 1 << 7;
+const _: () = assert!(HV_FEAT_DEMAND_RAM > HV_FEAT_PCI_ASSIGN);
+
+/// VM operation, `vcpu_id` 0: takes 1 to [`HV_DISCARD_MAX`] [`HvMemRange`]s whose contents the
+/// guest gave up. Every range must be aligned to the PAL page and lie in [`VM_MEM_DEMAND`]
+/// slots, or nothing changes. The VM's own pages go back to the host and read as zero again.
+/// Pages still borrowed from a template cost the VM nothing and stay as they are.
+pub const VCPU_CTL_DISCARD_RAM: u32 = 20;
+/// VM operation, `vcpu_id` 0: writes one [`HvRamStats`].
+pub const VCPU_CTL_RAM_STATS: u32 = 21;
+const _: () = assert!(VCPU_CTL_DISCARD_RAM > VCPU_CTL_PCI_RELEASE);
+/// One invalidation of the guest's translations covers this many ranges, the most Linux
+/// reports free at a time.
+pub const HV_DISCARD_MAX: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HvMemRange {
+    pub gpa: u64,
+    pub len: u64,
+}
+const _: () = assert!(core::mem::size_of::<HvMemRange>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HvRamStats {
+    /// The size of all RAM slots.
+    pub configured_bytes: u64,
+    /// The physical RAM only this VM holds. A clone does not count its template's pages.
+    pub resident_bytes: u64,
+}
+const _: () = assert!(core::mem::size_of::<HvRamStats>() == 16);
+
+/// Whether `flags` ask for demand RAM. Only plain writable RAM can be.
+pub const fn demand_ram(flags: u32) -> Result<bool, HalError> {
+    if flags & VM_MEM_DEMAND == 0 {
+        return Ok(false);
+    }
+    if flags & (VM_MEM_READ | VM_MEM_WRITE | VM_MEM_READONLY_ROM) != VM_MEM_READ | VM_MEM_WRITE {
+        return Err(HalError::InvalidArg);
+    }
+    Ok(true)
+}
+
 /// Size and alignment of virtio-gpu's host-visible PCI BAR.
 pub const SHARED_FRAME_BAR_SIZE: u64 = 1 << 32;
 
@@ -61,6 +114,7 @@ pub const SVM_INTERCEPT2_STGI: u32 = 1 << 4;
 pub const SVM_INTERCEPT2_CLGI: u32 = 1 << 5;
 pub const SVM_INTERCEPT2_SKINIT: u32 = 1 << 6;
 
+pub const SVM_V_TPR_MASK: u64 = 0xFF;
 pub const SVM_V_IRQ_BIT: u64 = 1 << 8;
 pub const SVM_V_IGN_TPR_BIT: u64 = 1 << 20;
 pub const SVM_V_INTR_MASKING_BIT: u64 = 1 << 24;
@@ -204,6 +258,95 @@ pub struct VmcbSaveArea {
 pub struct Vmcb {
     pub ctrl: VmcbControlArea,
     pub save: VmcbSaveArea,
+}
+
+// VMCB clean bits (AMD APM Vol 2, 15.15 "VMCB State Caching"): a set bit lets VMRUN take that
+// group of fields from the core's cache instead of from memory.
+/// Intercept vectors, TSC offset and pause filter.
+pub const SVM_CLEAN_INTERCEPTS: u32 = 1 << 0;
+/// The addresses of the I/O and MSR permission maps.
+pub const SVM_CLEAN_PERMISSION_MAPS: u32 = 1 << 1;
+pub const SVM_CLEAN_ASID: u32 = 1 << 2;
+/// Virtual interrupt control, V_TPR included.
+pub const SVM_CLEAN_VINTR: u32 = 1 << 3;
+/// Nested CR3 and the guest PAT.
+pub const SVM_CLEAN_NESTED_PAGING: u32 = 1 << 4;
+/// CR0, CR3, CR4 and EFER.
+pub const SVM_CLEAN_CONTROL_REGS: u32 = 1 << 5;
+/// DR6 and DR7.
+pub const SVM_CLEAN_DEBUG_REGS: u32 = 1 << 6;
+/// GDTR and IDTR.
+pub const SVM_CLEAN_TABLES: u32 = 1 << 7;
+/// CS, DS, SS, ES and the CPL.
+pub const SVM_CLEAN_SEGMENTS: u32 = 1 << 8;
+pub const SVM_CLEAN_CR2: u32 = 1 << 9;
+/// Every group above. LBR, AVIC and CET state (bits 10 to 12) is unused and never called clean.
+pub const SVM_CLEAN_ALL: u32 = (1 << 10) - 1;
+/// What VMRUN always reads: RIP, RSP, RAX, RFLAGS, the interrupt shadow, event injection and TLB
+/// control. FS, GS, TR, LDTR and the syscall MSRs go through VMLOAD, which caches nothing either.
+pub const SVM_CLEAN_NOT_CACHED: u32 = 0;
+
+/// The groups of one VMCB that the core it last ran on may still have cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmcbCache {
+    core: u32,
+    clean: u32,
+}
+
+impl VmcbCache {
+    /// Cached nowhere: a new VMCB, or one whose page may have been another's.
+    pub const EMPTY: Self = Self { core: u32::MAX, clean: 0 };
+
+    /// The host wrote fields of `groups`.
+    pub fn wrote(&mut self, groups: u32) {
+        self.clean &= !groups;
+    }
+
+    /// The clean bits for a VMRUN on `core`. Another core may hold an older copy of this VMCB, so
+    /// a move makes every group dirty, also a move back.
+    pub fn enter(&mut self, core: u32) -> u32 {
+        if self.core != core {
+            *self = Self { core, clean: 0 };
+        }
+        self.clean
+    }
+
+    /// The guest left: its state is in the cache and the VMCB alike, unless VMRUN refused it.
+    pub fn exited(&mut self, ran: bool) {
+        self.clean = if ran { SVM_CLEAN_ALL } else { 0 };
+    }
+}
+
+impl Vmcb {
+    /// The clean-bit groups in which `self` differs from `old`.
+    pub fn changed_groups(&self, old: &Self) -> u32 {
+        let (c, oc, s, os) = (&self.ctrl, &old.ctrl, &self.save, &old.save);
+        let intercepts = |c: &VmcbControlArea| (
+            [c.intercept_cr_rw, c.intercept_dr_rw, c.intercept_exceptions, c.intercept_misc1, c.intercept_misc2, c.intercept_misc3],
+            c.tsc_offset, c.pause_filter_thresh, c.pause_filter_count,
+        );
+        [
+            (SVM_CLEAN_INTERCEPTS, intercepts(c) != intercepts(oc)),
+            (SVM_CLEAN_PERMISSION_MAPS, (c.iopm_base_pa, c.msrpm_base_pa) != (oc.iopm_base_pa, oc.msrpm_base_pa)),
+            (SVM_CLEAN_ASID, c.guest_asid != oc.guest_asid),
+            (SVM_CLEAN_VINTR, c.v_intr_ctrl != oc.v_intr_ctrl),
+            (SVM_CLEAN_NESTED_PAGING, (c.np_enable, c.n_cr3, s.g_pat) != (oc.np_enable, oc.n_cr3, os.g_pat)),
+            (SVM_CLEAN_CONTROL_REGS, (s.cr0, s.cr3, s.cr4, s.efer) != (os.cr0, os.cr3, os.cr4, os.efer)),
+            (SVM_CLEAN_DEBUG_REGS, (s.dr6, s.dr7) != (os.dr6, os.dr7)),
+            (SVM_CLEAN_TABLES, (s.gdtr, s.idtr) != (os.gdtr, os.idtr)),
+            (SVM_CLEAN_SEGMENTS, (s.cs, s.ds, s.ss, s.es, s.cpl) != (os.cs, os.ds, os.ss, os.es, os.cpl)),
+            (SVM_CLEAN_CR2, s.cr2 != os.cr2),
+        ].iter().filter(|(_, changed)| *changed).fold(0, |groups, (group, _)| groups | group)
+    }
+}
+
+/// The layout of a `VcpuXstate`, named by the first byte after `pending_len` (the others stay 0).
+/// 0 is an FXSAVE image, all a guest has: it runs with `XCR0` = x87 and SSE. Every record written
+/// so far says 0; one that carries more takes a new number and is refused by whoever lacks it.
+pub const XSTATE_FORMAT_FXSAVE: u8 = 0;
+
+pub fn xstate_format_known(state: &VcpuXstate) -> bool {
+    state._pad == [XSTATE_FORMAT_FXSAVE, 0, 0, 0, 0, 0]
 }
 
 const _: () = {
@@ -460,7 +603,11 @@ pub const NPT_EPT_SHARED: u64 = 1 << 52;
 /// A read-only template page was immutable even before sharing (e.g. ROM).
 /// The otherwise unused writable + shared + readonly encoding denotes MMIO.
 pub const NPT_EPT_READONLY: u64 = 1 << 53;
-const _: () = assert!((NPT_EPT_SHARED | NPT_EPT_READONLY) & (PTE_ADDR_MASK | PTE_NX) == 0);
+/// A 2 MiB leaf of untouched demand RAM whose 4 KiB pages may execute. The leaf itself may not:
+/// splitting a live huge page that is in an instruction TLB raises a machine check on older Intel
+/// cores (iTLB multihit). `split_2m` turns the bit into the right to execute.
+pub const NPT_EPT_EXEC_4K: u64 = 1 << 54;
+const _: () = assert!((NPT_EPT_SHARED | NPT_EPT_READONLY | NPT_EPT_EXEC_4K) & (PTE_ADDR_MASK | PTE_NX) == 0);
 const _: () = assert!(PTE_WRITABLE == EPT_WRITE && PTE_HUGE == EPT_HUGE);
 
 const fn is_external_frame(flags: u64) -> bool {
@@ -475,6 +622,9 @@ pub const fn is_mmio_frame(flags: u64) -> bool {
     is_external_frame(flags) && flags & NPT_EPT_READONLY != 0
 }
 
+/// Where `discard_private` keeps a leaf's present bits: 54..=56, ignored by hardware in an entry
+/// that is not present.
+const WITHDRAWN_SHIFT: u32 = 54;
 const SIZE_4K: u64 = 1 << 12;
 const SIZE_2M: u64 = 1 << 21;
 
@@ -744,6 +894,86 @@ impl NestedPageTable {
         self.map_leaf(mem, gpa, hpa, self.encode_leaf(perms, true)?, |_| Ok(()))
     }
 
+    /// Maps one page of untouched demand RAM: a read-only view of `zero`, which holds only
+    /// zeroes and is never freed. The first write takes the copy-on-write path of a clone, the
+    /// first fetch from a huge page `split_for_fetch`.
+    ///
+    /// # Safety
+    /// As for `map_4k`. Nothing may ever write to `zero`.
+    #[allow(unsafe_code)]
+    pub unsafe fn map_zero<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, zero: PhysAddr, huge_2m: bool, exec: bool) -> Result<(), HalError> {
+        let later = if huge_2m && exec { NPT_EPT_EXEC_4K } else { 0 };
+        let leaf = self.encode_leaf(NestedPerms { read: true, write: false, exec: exec && !huge_2m }, huge_2m)? | NPT_EPT_SHARED | later;
+        // SAFETY: the caller's.
+        unsafe { self.map_leaf(mem, gpa, zero, leaf, |_| Ok(())) }
+    }
+
+    /// Takes the VM's own 4 KiB pages out of `ranges` and maps `zero` there again. `release`
+    /// gets each page once no translation to it is left. Template pages, zero pages and gaps
+    /// stay as they are. Leaves keep their address until the shootdown succeeds, so this
+    /// allocates nothing, and a failed shootdown restores every page.
+    ///
+    /// # Safety
+    /// As for `revoke_shared_frames`. The ranges are page-aligned guest RAM without private
+    /// huge leaves. `zero` is as for `map_zero`.
+    #[allow(unsafe_code)]
+    pub unsafe fn discard_private<M: AtomicPageTableMem>(&mut self, mem: &mut M, ranges: &[HvMemRange], zero: PhysAddr,
+        shootdown: impl FnOnce() -> Result<(), HalError>, mut release: impl FnMut(PhysAddr)) -> Result<(), HalError> {
+        if ranges.iter().any(|r| (r.gpa | r.len) % SIZE_4K != 0 || r.gpa.checked_add(r.len).is_none_or(|end| end > self.max_gpa())) {
+            return Err(HalError::InvalidArg);
+        }
+        let mask = match self.format {
+            NestedPtFormat::AmdNpt => PTE_PRESENT,
+            NestedPtFormat::IntelEpt => EPT_PRESENT_MASK,
+        };
+        // Only for the length of this call. A private leaf never has this bit.
+        const WITHDRAWN: u64 = NPT_EPT_READONLY;
+        let non_leaf = self.non_leaf_bits();
+        let mut visit = |f: &mut dyn FnMut(&mut u64)| {
+            for r in ranges {
+                let mut at = r.gpa;
+                'pages: while at < r.gpa + r.len {
+                    let mut table = self.root_pa;
+                    for level in (1..=3).rev() {
+                        // SAFETY: the tree is live and nobody else walks it.
+                        let entry = unsafe { mem.table_ref(table) }[pt_index(at, level)];
+                        if entry & non_leaf != non_leaf || self.entry_huge(entry) {
+                            // A gap or a shared huge page: go to the next entry of this table.
+                            let size = 1u64 << (12 + 9 * level);
+                            at = (at | (size - 1)) + 1;
+                            continue 'pages;
+                        }
+                        table = PhysAddr(entry & PTE_ADDR_MASK);
+                    }
+                    // SAFETY: as above, and `table` is a last-level table of this tree.
+                    f(&mut unsafe { mem.table_mut(table) }[pt_index(at, 0)]);
+                    at += SIZE_4K;
+                }
+            }
+        };
+        let mut withdrawn = 0usize;
+        visit(&mut |entry| {
+            if *entry & mask != 0 && *entry & (NPT_EPT_SHARED | NPT_EPT_READONLY | PTE_WRITABLE) == PTE_WRITABLE {
+                // The present bits move aside, so a rollback brings back the same rights.
+                *entry = (*entry & !mask) | ((*entry & mask) << WITHDRAWN_SHIFT) | WITHDRAWN;
+                withdrawn += 1;
+            }
+        });
+        if withdrawn == 0 { return Ok(()); }
+        let restore = |entry: u64| (entry & !(WITHDRAWN | mask << WITHDRAWN_SHIFT)) | ((entry >> WITHDRAWN_SHIFT) & mask);
+        let gone = |entry: u64| entry & mask == 0 && entry & WITHDRAWN != 0;
+        if let Err(e) = shootdown() {
+            visit(&mut |entry| if gone(*entry) { *entry = restore(*entry) });
+            return Err(e);
+        }
+        visit(&mut |entry| if gone(*entry) {
+            let old = restore(*entry);
+            *entry = zero.0 | (old & !(PTE_ADDR_MASK | PTE_WRITABLE)) | NPT_EPT_SHARED;
+            release(PhysAddr(old & PTE_ADDR_MASK));
+        });
+        Ok(())
+    }
+
     #[allow(unsafe_code)]
     unsafe fn map_leaf<M: PageTableMem>(&mut self, mem: &mut M, gpa: u64, hpa: PhysAddr, leaf_bits: u64,
         record: impl FnOnce(&[(PhysAddr, usize, PhysAddr)]) -> Result<(), HalError>) -> Result<(), HalError> {
@@ -981,7 +1211,13 @@ impl NestedPageTable {
             }
             let pt = mem.alloc_zeroed_pt_frame().ok_or(HalError::OutOfMemory)?;
             let base = leaf.entry & PTE_ADDR_MASK & !(SIZE_2M - 1);
-            let flags = leaf.entry & !(PTE_ADDR_MASK | PTE_HUGE);
+            let mut flags = leaf.entry & !(PTE_ADDR_MASK | PTE_HUGE | NPT_EPT_EXEC_4K);
+            if leaf.entry & NPT_EPT_EXEC_4K != 0 {
+                match self.format {
+                    NestedPtFormat::AmdNpt => flags &= !PTE_NX,
+                    NestedPtFormat::IntelEpt => flags |= EPT_EXEC,
+                }
+            }
             for (i, pte) in mem.table_mut(pt).iter_mut().enumerate() {
                 *pte = (base + i as u64 * SIZE_4K) | flags;
             }
@@ -991,6 +1227,24 @@ impl NestedPageTable {
             }
             mem.free_pt_frame(pt);
         }
+    }
+
+    /// After a fetch fault at `gpa`: whether the guest may run it again. Splits a huge leaf that
+    /// executes only in 4 KiB pages. A leaf that executes by now was split by a sibling.
+    ///
+    /// # Safety
+    /// As for `split_2m`.
+    #[allow(unsafe_code)]
+    pub unsafe fn split_for_fetch<M: AtomicPageTableMem>(&self, mem: &mut M, gpa: u64) -> Result<bool, HalError> {
+        let Some(leaf) = self.find_leaf(mem, gpa) else { return Ok(false) };
+        if leaf.entry & NPT_EPT_EXEC_4K != 0 {
+            self.split_2m(mem, gpa)?;
+            return Ok(true);
+        }
+        Ok(match self.format {
+            NestedPtFormat::AmdNpt => leaf.entry & PTE_NX == 0,
+            NestedPtFormat::IntelEpt => leaf.entry & EPT_EXEC != 0,
+        })
     }
 
     /// Atomically replace one 4 KiB leaf. On loss return the winning raw entry
@@ -1103,6 +1357,87 @@ mod tests {
             // SAFETY: the cell is live, aligned and initialized. Plain accesses
             // are confined to construction, quiescent inspection and teardown.
             &*self.frames[(pa.0 >> 12) as usize - 1].get().cast::<[AtomicU64; 512]>()
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn zeroed_vmcb() -> Box<Vmcb> {
+        // SAFETY: a VMCB holds integers only.
+        unsafe { Box::new(core::mem::zeroed()) }
+    }
+
+    #[test]
+    fn vmcb_cache_follows_writes_cores_and_refused_entries() {
+        let mut cache = VmcbCache::EMPTY;
+        assert_eq!(cache.enter(0), 0, "never ran");
+        cache.exited(true);
+        assert_eq!(cache.enter(0), SVM_CLEAN_ALL);
+        cache.wrote(SVM_CLEAN_NOT_CACHED);
+        assert_eq!(cache.enter(0), SVM_CLEAN_ALL);
+        cache.wrote(SVM_CLEAN_VINTR);
+        cache.wrote(SVM_CLEAN_ASID | SVM_CLEAN_CR2);
+        assert_eq!(cache.enter(0), SVM_CLEAN_ALL & !(SVM_CLEAN_VINTR | SVM_CLEAN_ASID | SVM_CLEAN_CR2));
+        cache.exited(true);
+        // Core 0's copy is stale once core 1 ran the guest.
+        assert_eq!(cache.enter(1), 0);
+        cache.exited(true);
+        assert_eq!(cache.enter(0), 0);
+        cache.exited(false);
+        assert_eq!(cache.enter(0), 0, "VMRUN refused the state");
+    }
+
+    #[test]
+    fn vmcb_changed_groups_names_each_cached_field() {
+        let old = zeroed_vmcb();
+        let seg = VmcbSeg { base: 1, ..VmcbSeg::default() };
+        let cases: &[(u32, &dyn Fn(&mut Vmcb))] = &[
+            (SVM_CLEAN_INTERCEPTS, &|v| v.ctrl.intercept_misc1 = 1),
+            (SVM_CLEAN_INTERCEPTS, &|v| v.ctrl.intercept_misc2 = 1),
+            (SVM_CLEAN_INTERCEPTS, &|v| v.ctrl.tsc_offset = 1),
+            (SVM_CLEAN_PERMISSION_MAPS, &|v| v.ctrl.iopm_base_pa = 1),
+            (SVM_CLEAN_PERMISSION_MAPS, &|v| v.ctrl.msrpm_base_pa = 1),
+            (SVM_CLEAN_ASID, &|v| v.ctrl.guest_asid = 1),
+            (SVM_CLEAN_VINTR, &|v| v.ctrl.v_intr_ctrl = 1),
+            (SVM_CLEAN_NESTED_PAGING, &|v| v.ctrl.n_cr3 = 1),
+            (SVM_CLEAN_NESTED_PAGING, &|v| v.save.g_pat = 1),
+            (SVM_CLEAN_CONTROL_REGS, &|v| v.save.cr0 = 1),
+            (SVM_CLEAN_CONTROL_REGS, &|v| v.save.cr3 = 1),
+            (SVM_CLEAN_CONTROL_REGS, &|v| v.save.cr4 = 1),
+            (SVM_CLEAN_CONTROL_REGS, &|v| v.save.efer = 1),
+            (SVM_CLEAN_DEBUG_REGS, &|v| v.save.dr6 = 1),
+            (SVM_CLEAN_DEBUG_REGS, &|v| v.save.dr7 = 1),
+            (SVM_CLEAN_TABLES, &|v| v.save.gdtr = seg),
+            (SVM_CLEAN_TABLES, &|v| v.save.idtr = seg),
+            (SVM_CLEAN_SEGMENTS, &|v| v.save.cs = seg),
+            (SVM_CLEAN_SEGMENTS, &|v| v.save.ds = seg),
+            (SVM_CLEAN_SEGMENTS, &|v| v.save.es = seg),
+            (SVM_CLEAN_SEGMENTS, &|v| v.save.ss = seg),
+            (SVM_CLEAN_SEGMENTS, &|v| v.save.cpl = 1),
+            (SVM_CLEAN_CR2, &|v| v.save.cr2 = 1),
+            (SVM_CLEAN_NOT_CACHED, &|v| {
+                (v.save.rip, v.save.rsp, v.save.rax, v.save.rflags) = (1, 1, 1, 1);
+                (v.ctrl.interrupt_shadow, v.ctrl.event_inj, v.ctrl.tlb_control, v.ctrl.vmcb_clean) = (1, 1, 1, 1);
+                (v.save.fs, v.save.gs, v.save.tr, v.save.ldtr, v.save.star) = (seg, seg, seg, seg, 1);
+            }),
+        ];
+        let mut seen = 0;
+        for (i, (group, write)) in cases.iter().enumerate() {
+            let mut new = old.clone();
+            write(&mut new);
+            assert_eq!(new.changed_groups(&old), *group, "case {i}");
+            seen |= group;
+        }
+        assert_eq!(seen, SVM_CLEAN_ALL);
+    }
+
+    #[test]
+    fn only_the_fxsave_record_is_known() {
+        let mut state = VcpuXstate::default();
+        assert!(xstate_format_known(&state), "what every kernel and snapshot so far wrote");
+        for byte in 0..state._pad.len() {
+            state._pad[byte] = 1;
+            assert!(!xstate_format_known(&state), "byte {byte}");
+            state._pad[byte] = 0;
         }
     }
 
@@ -1275,6 +1610,95 @@ mod tests {
                 pt.import_shared_frame(&mut mem, a, second).unwrap();
                 assert_eq!(pt.translate(&mem, a), Some((second, flags, false)));
                 pt.teardown_all(&mut mem, |_, _, _| {});
+                assert!(mem.live_pt.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn demand_ram_is_plain_writable_ram() {
+        let rw = VM_MEM_READ | VM_MEM_WRITE;
+        assert_eq!(demand_ram(rw), Ok(false));
+        assert_eq!(demand_ram(rw | VM_MEM_READONLY_ROM), Ok(false));
+        assert_eq!(demand_ram(rw | VM_MEM_EXEC | VM_MEM_DEMAND), Ok(true));
+        assert_eq!(NestedPerms::from_vm_mem_flags(rw | VM_MEM_DEMAND), Ok(NestedPerms::RW));
+        for bad in [0, VM_MEM_READ, VM_MEM_WRITE, rw | VM_MEM_READONLY_ROM] {
+            assert_eq!(demand_ram(bad | VM_MEM_DEMAND), Err(HalError::InvalidArg));
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn discard_takes_only_private_pages_and_failed_shootdown_restores_them() {
+        for format in [NestedPtFormat::AmdNpt, NestedPtFormat::IntelEpt] {
+            let mut mem = MockNestedPtMem::default();
+            let mut pt = NestedPageTable::new(&mut mem, format, 40).unwrap();
+            let zero = PhysAddr(8 * SIZE_2M);
+            let range = |gpa, len| HvMemRange { gpa, len };
+            // SAFETY: the mock has exclusive ownership, with no live walkers.
+            unsafe {
+                // Untouched RAM on both sides of a 2 MiB boundary, a template page and a gap.
+                pt.map_zero(&mut mem, 0, zero, true, true).unwrap();
+                pt.map_zero(&mut mem, SIZE_2M, zero, false, true).unwrap();
+                pt.map_4k(&mut mem, SIZE_2M + SIZE_4K, PhysAddr(0x50_0000), NestedPerms::RWX).unwrap();
+                pt.protect_range(&mut mem, SIZE_2M + SIZE_4K, SIZE_4K, NestedPerms::RX, NPT_EPT_SHARED).unwrap();
+                assert_eq!(pt.map_zero(&mut mem, 0, zero, true, true), Err(HalError::AlreadyMapped));
+                let whole = [range(0, 2 * SIZE_2M)];
+                pt.discard_private(&mut mem, &whole, zero, || panic!(), |_| panic!()).unwrap();
+                let untouched = pt.translate(&mem, SIZE_2M).unwrap();
+                assert_eq!((untouched.0, untouched.1 & (NPT_EPT_SHARED | PTE_WRITABLE)), (zero, NPT_EPT_SHARED));
+
+                // A huge view never executes, in a clone neither. Its pages do once it is split.
+                let small = pt.encode_leaf(NestedPerms::RX, false).unwrap() | NPT_EPT_SHARED;
+                let huge = pt.encode_leaf(NestedPerms::RO, true).unwrap() | NPT_EPT_SHARED | NPT_EPT_EXEC_4K;
+                assert_eq!((untouched.1, pt.translate(&mem, 0)), (small, Some((zero, huge, true))));
+                let mut clone = pt.clone_shared(&mut mem).unwrap();
+                assert_eq!(clone.translate(&mem, 0), Some((zero, huge, true)));
+                for _ in 0..2 { assert_eq!(clone.split_for_fetch(&mut mem, SIZE_4K), Ok(true)); }
+                assert_eq!(clone.translate(&mem, SIZE_4K), Some((PhysAddr(zero.0 + SIZE_4K), small, false)));
+                clone.teardown_all(&mut mem, |_, _, _| {});
+                assert_eq!(pt.split_for_fetch(&mut mem, SIZE_2M + 2 * SIZE_4K), Ok(false));
+                pt.map_zero(&mut mem, 2 * SIZE_2M, zero, true, false).unwrap();
+                assert_eq!(pt.split_for_fetch(&mut mem, 2 * SIZE_2M), Ok(false));
+                pt.split_2m(&mut mem, 2 * SIZE_2M).unwrap();
+                assert_eq!(pt.split_for_fetch(&mut mem, 2 * SIZE_2M), Ok(false));
+
+                // What the copy-on-write path does.
+                let first = SIZE_2M - SIZE_4K;
+                pt.split_2m(&mut mem, first).unwrap();
+                let mut private = Vec::new();
+                for (gpa, pa) in [(first, 0x60_0000), (SIZE_2M, 0x70_0000)] {
+                    let (old, flags, _) = pt.translate(&mem, gpa).unwrap();
+                    let new = pa | (flags & !NPT_EPT_SHARED) | PTE_WRITABLE;
+                    pt.replace_leaf_4k(&mem, gpa, old.0 | flags, new).unwrap();
+                    private.push(pt.translate(&mem, gpa).unwrap());
+                }
+                for bad in [range(1, SIZE_4K), range(0, 1), range(u64::MAX - SIZE_4K + 1, SIZE_4K), range(0, 2 << 40)] {
+                    assert_eq!(pt.discard_private(&mut mem, &[whole[0], bad], zero, || panic!(), |_| panic!()), Err(HalError::InvalidArg));
+                }
+                assert_eq!(pt.discard_private(&mut mem, &whole, zero, || Err(HalError::Io), |_| panic!()), Err(HalError::Io));
+                assert_eq!([first, SIZE_2M].map(|gpa| pt.translate(&mem, gpa).unwrap()), private[..]);
+
+                let tables = mem.live_pt.clone();
+                let flushed = core::cell::Cell::new(0);
+                let mut freed = Vec::new();
+                // The second range names a page of the first again.
+                pt.discard_private(&mut mem, &[whole[0], range(first, SIZE_4K)], zero, || { flushed.set(flushed.get() + 1); Ok(()) }, |pa| {
+                    assert_eq!(flushed.get(), 1);
+                    freed.push(pa.0);
+                }).unwrap();
+                assert_eq!(freed, [0x60_0000, 0x70_0000]);
+                assert_eq!(pt.translate(&mem, SIZE_2M), Some(untouched));
+                assert_eq!(pt.translate(&mem, first).unwrap(), (zero, untouched.1, false));
+                assert_eq!(pt.translate(&mem, SIZE_2M + SIZE_4K).unwrap().0, PhysAddr(0x50_0000));
+                assert_eq!(pt.translate(&mem, SIZE_2M + 2 * SIZE_4K), None);
+                assert_eq!(mem.live_pt, tables);
+
+                // Untouched RAM costs a clone nothing and stays writable on demand.
+                let mut clone = pt.clone_shared(&mut mem).unwrap();
+                assert_eq!(clone.translate(&mem, SIZE_2M), Some(untouched));
+                clone.teardown_all(&mut mem, |_, _, flags| assert_ne!(flags & NPT_EPT_SHARED, 0));
+                pt.teardown_all(&mut mem, |_, _, flags| assert_ne!(flags & NPT_EPT_SHARED, 0));
                 assert!(mem.live_pt.is_empty());
             }
         }

@@ -30,6 +30,10 @@ pub const PSM_AVDTP: u16 = 0x0019;
 pub const MAX_L2CAP_MTU: usize = 1024;
 /// The MTU this side asks for: the BR/EDR default, what HID and A2DP peers expect.
 pub const LOCAL_MTU: u16 = 672;
+/// The smallest MTU a BR/EDR peer may ask for.
+pub const MIN_MTU: u16 = 48;
+/// Channels of one link, twice what a HID device or an audio sink uses.
+pub const MAX_LINK_CHANNELS: usize = 8;
 
 pub const SIG_COMMAND_REJECT: u8 = 0x01;
 pub const SIG_CONNECTION_REQUEST: u8 = 0x02;
@@ -46,10 +50,16 @@ pub const SIG_INFORMATION_RESPONSE: u8 = 0x0B;
 pub const CONN_SUCCESS: u16 = 0x0000;
 pub const CONN_PENDING: u16 = 0x0001;
 pub const CONN_PSM_NOT_SUPPORTED: u16 = 0x0002;
+pub const CONN_NO_RESOURCES: u16 = 0x0004;
+/// The status of a `CONN_PENDING` answer: authentication pending.
+pub const PENDING_AUTHENTICATION: u16 = 0x0001;
+pub const CONF_UNACCEPTABLE: u16 = 0x0001;
 pub const CONF_OPTION_MTU: u8 = 0x01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelState {
+    /// The peer asked before the link was encrypted: told to wait.
+    Held { ident: u8 },
     /// We asked; waiting for the peer's connection response.
     WaitConnect,
     /// Both sides configure; open once our request was accepted and theirs answered.
@@ -105,6 +115,8 @@ pub struct L2cap {
     channels: Vec<Channel>,
     rx: Vec<Rx>,
     accept: Vec<u16>,
+    /// The encrypted links: channels open on no other one.
+    secure: Vec<u16>,
     next_cid: u16,
     next_ident: u8,
     /// PDUs to send, basic header included, by ACL handle.
@@ -135,9 +147,10 @@ fn words(ws: &[u16]) -> Vec<u8> {
 }
 
 impl L2cap {
-    /// Accepts incoming connections on `accept` PSMs; others are refused.
+    /// Accepts incoming connections on `accept` PSMs once their link is encrypted; others are
+    /// refused.
     pub fn new(accept: &[u16]) -> Self {
-        Self { channels: Vec::new(), rx: Vec::new(), accept: accept.to_vec(), next_cid: CID_DYNAMIC_FIRST, next_ident: 1, tx: VecDeque::new(), dropped: 0 }
+        Self { channels: Vec::new(), rx: Vec::new(), accept: accept.to_vec(), secure: Vec::new(), next_cid: CID_DYNAMIC_FIRST, next_ident: 1, tx: VecDeque::new(), dropped: 0 }
     }
 
     pub fn channel(&self, local_cid: u16) -> Option<&Channel> {
@@ -152,6 +165,29 @@ impl L2cap {
         let i = self.next_ident;
         self.next_ident = self.next_ident.wrapping_add(1).max(1);
         i
+    }
+
+    /// The link of `handle` is encrypted, or no longer. Opens what its peer asked for before.
+    pub fn set_secure(&mut self, handle: u16, secure: bool) {
+        self.secure.retain(|&h| h != handle);
+        if !secure {
+            return;
+        }
+        self.secure.push(handle);
+        for at in 0..self.channels.len() {
+            let c = self.channels[at];
+            if let (true, ChannelState::Held { ident }) = (c.handle == handle, c.state) {
+                self.accept_channel(at, ident);
+            }
+        }
+    }
+
+    fn accept_channel(&mut self, at: usize, ident: u8) {
+        let c = &mut self.channels[at];
+        c.state = ChannelState::Config { ours_accepted: false, theirs_answered: false };
+        let (handle, local, remote) = (c.handle, c.local_cid, c.remote_cid);
+        self.send_signal(handle, SIG_CONNECTION_RESPONSE, ident, &words(&[local, remote, CONN_SUCCESS, 0]));
+        self.send_config_request(handle, remote);
     }
 
     fn alloc_cid(&mut self) -> u16 {
@@ -215,6 +251,7 @@ impl L2cap {
     pub fn on_link_down(&mut self, handle: u16, events: &mut Vec<L2capEvent>) {
         self.rx.retain(|r| r.handle != handle);
         self.tx.retain(|(h, _)| *h != handle);
+        self.secure.retain(|&h| h != handle);
         self.channels.retain(|c| {
             if c.handle == handle {
                 events.push(L2capEvent::Closed { handle, psm: c.psm, local_cid: c.local_cid });
@@ -311,11 +348,17 @@ impl L2cap {
                     self.send_signal(handle, SIG_CONNECTION_RESPONSE, ident, &words(&[0, scid, CONN_PSM_NOT_SUPPORTED, 0]));
                     return;
                 }
+                if self.channels.iter().filter(|c| c.handle == handle).count() >= MAX_LINK_CHANNELS {
+                    self.send_signal(handle, SIG_CONNECTION_RESPONSE, ident, &words(&[0, scid, CONN_NO_RESOURCES, 0]));
+                    return;
+                }
                 let local_cid = self.alloc_cid();
-                let config = ChannelState::Config { ours_accepted: false, theirs_answered: false };
-                self.channels.push(Channel { handle, psm, local_cid, remote_cid: scid, remote_mtu: LOCAL_MTU, state: config });
-                self.send_signal(handle, SIG_CONNECTION_RESPONSE, ident, &words(&[local_cid, scid, CONN_SUCCESS, 0]));
-                self.send_config_request(handle, scid);
+                self.channels.push(Channel { handle, psm, local_cid, remote_cid: scid, remote_mtu: LOCAL_MTU, state: ChannelState::Held { ident } });
+                if self.secure.contains(&handle) {
+                    self.accept_channel(self.channels.len() - 1, ident);
+                } else {
+                    self.send_signal(handle, SIG_CONNECTION_RESPONSE, ident, &words(&[local_cid, scid, CONN_PENDING, PENDING_AUTHENTICATION]));
+                }
             }
             SIG_CONNECTION_RESPONSE if need(8) => {
                 let (dcid, scid, result) = (le16(d, 0), le16(d, 2), le16(d, 4));
@@ -335,19 +378,28 @@ impl L2cap {
             }
             SIG_CONFIGURE_REQUEST if need(4) => {
                 let (dcid, flags) = (le16(d, 0), le16(d, 2));
-                let Some(at) = self.find(handle, dcid) else {
+                let configurable = |s| !matches!(s, ChannelState::Held { .. } | ChannelState::WaitConnect);
+                let Some(at) = self.find(handle, dcid).filter(|&at| configurable(self.channels[at].state)) else {
                     // Invalid CID in request.
                     self.send_signal(handle, SIG_COMMAND_REJECT, ident, &words(&[0x0002, dcid, 0]));
                     return;
                 };
+                let remote = self.channels[at].remote_cid;
                 let mut opts = &d[4..];
                 while opts.len() >= 2 && opts.len() >= 2 + usize::from(opts[1]) {
                     if opts[0] & 0x7F == CONF_OPTION_MTU && opts[1] == 2 {
-                        self.channels[at].remote_mtu = le16(opts, 2);
+                        let mtu = le16(opts, 2);
+                        if mtu < MIN_MTU {
+                            let mut refusal = words(&[remote, 0, CONF_UNACCEPTABLE]);
+                            refusal.extend_from_slice(&[CONF_OPTION_MTU, 2]);
+                            refusal.extend_from_slice(&MIN_MTU.to_le_bytes());
+                            self.send_signal(handle, SIG_CONFIGURE_RESPONSE, ident, &refusal);
+                            return;
+                        }
+                        self.channels[at].remote_mtu = mtu;
                     }
                     opts = &opts[2 + usize::from(opts[1])..];
                 }
-                let remote = self.channels[at].remote_cid;
                 self.send_signal(handle, SIG_CONFIGURE_RESPONSE, ident, &words(&[remote, flags & 1, 0]));
                 if flags & 1 == 0 {
                     if let ChannelState::Config { theirs_answered, .. } = &mut self.channels[at].state {
@@ -488,5 +540,45 @@ mod tests {
         l.tx.clear();
         l.on_acl(6, PB_FIRST_FLUSHABLE, &sig_pdu(SIG_CONNECTION_RESPONSE, 1, &[0, cid2, 0x0003, 0]), &mut ev);
         assert_eq!(ev.last(), Some(&L2capEvent::Refused { handle: 6, psm: PSM_AVDTP, result: 3 }));
+    }
+
+    #[test]
+    fn bt_l2cap_opens_nothing_before_encryption_and_bounds_a_link() {
+        let mut l = L2cap::new(&[PSM_HID_CONTROL]);
+        let mut ev = Vec::new();
+        let ask = |l: &mut L2cap, ev: &mut Vec<L2capEvent>, code, d: &[u16]| l.on_acl(1, PB_FIRST_FLUSHABLE, &sig_pdu(code, 9, d), ev);
+        ask(&mut l, &mut ev, SIG_CONNECTION_REQUEST, &[PSM_HID_CONTROL, 0x70]);
+        let (code, d) = sent_signal(&mut l);
+        let cid = d[0];
+        assert_eq!((code, &d[1..]), (SIG_CONNECTION_RESPONSE, &[0x70, CONN_PENDING, PENDING_AUTHENTICATION][..]));
+        ask(&mut l, &mut ev, SIG_CONFIGURE_REQUEST, &[cid, 0]);
+        assert_eq!(sent_signal(&mut l).0, SIG_COMMAND_REJECT);
+        l.on_acl(1, PB_FIRST_FLUSHABLE, &pdu(cid, &[1]), &mut ev);
+        assert!(l.tx.is_empty() && ev.is_empty());
+        l.set_secure(2, true);
+        assert!(l.tx.is_empty(), "another link's encryption");
+        l.set_secure(1, true);
+        assert_eq!(sent_signal(&mut l), (SIG_CONNECTION_RESPONSE, vec![cid, 0x70, CONN_SUCCESS, 0]));
+        assert_eq!(sent_signal(&mut l).0, SIG_CONFIGURE_REQUEST);
+
+        // An MTU no message fits is refused, and the next one is taken.
+        let mtu = |mtu| [cid, 0, u16::from_le_bytes([CONF_OPTION_MTU, 2]), mtu];
+        ask(&mut l, &mut ev, SIG_CONFIGURE_RESPONSE, &[cid, 0, 0]);
+        ask(&mut l, &mut ev, SIG_CONFIGURE_REQUEST, &mtu(0));
+        assert_eq!(sent_signal(&mut l), (SIG_CONFIGURE_RESPONSE, vec![0x70, 0, CONF_UNACCEPTABLE, u16::from_le_bytes([CONF_OPTION_MTU, 2]), MIN_MTU]));
+        assert!(ev.is_empty());
+        ask(&mut l, &mut ev, SIG_CONFIGURE_REQUEST, &mtu(MIN_MTU));
+        assert_eq!(sent_signal(&mut l), (SIG_CONFIGURE_RESPONSE, vec![0x70, 0, 0]));
+        assert_eq!(ev, [L2capEvent::Opened { handle: 1, psm: PSM_HID_CONTROL, local_cid: cid }]);
+
+        for n in 0..=u16::MAX {
+            ask(&mut l, &mut ev, SIG_CONNECTION_REQUEST, &[PSM_HID_CONTROL, n]);
+            l.tx.clear();
+        }
+        assert_eq!(l.channels().len(), MAX_LINK_CHANNELS);
+        ask(&mut l, &mut ev, SIG_CONNECTION_REQUEST, &[PSM_HID_CONTROL, 0x71]);
+        assert_eq!(sent_signal(&mut l), (SIG_CONNECTION_RESPONSE, vec![0, 0x71, CONN_NO_RESOURCES, 0]));
+        l.on_acl(3, PB_FIRST_FLUSHABLE, &sig_pdu(SIG_CONNECTION_REQUEST, 9, &[PSM_HID_CONTROL, 0x72]), &mut ev);
+        assert_eq!(l.channels().len(), MAX_LINK_CHANNELS + 1, "another link has its own room");
     }
 }

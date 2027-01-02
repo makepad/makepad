@@ -1,21 +1,26 @@
 #![forbid(unsafe_code)]
 //! Host half of the RK3399 maintenance protocol. One connected IPv4 UDP socket per
 //! request binds replies to the selected peer, including during chunk retransmission.
-use crate::{flags::Flags, jit_cache::JitCache, Result};
-use dho900_pkg::entries::PoolArchive;
+use crate::{flags::Flags, wifi_fw, Result};
+use dho900_pkg::entries::{PoolArchive, RIGOL_TARGET};
 use makepad_os_core::{
     abi::NET_SAFE_UDP_PORT,
-    arm64::{authorize_ota_header, kexec_image_size, parse_ota_key, sign_ota_header, KEXEC_MAX_BYTES},
-    jit_cache_pack::{is_warm_key, ArchiveError, ArchiveSource, CODEDB_DIR, POOL_DIR, V2_MAGIC},
-    jit_manifest::fits_store_put,
+    arm64::{authorize_ota_header, kexec_image_size, parse_hex32, sign_ota_header, KEXEC_MAX_BYTES},
+    jit_cache_pack::{inspect_archive, ArchiveError, ArchiveSource, CodeDb, SlabsBundle, ARCHIVE_MAGIC},
+    jit_manifest::{fits_store_put, PoolTarget},
+    pool_wire::NeverCancel,
     net_proto::{build_chunk, parse_chunk, ChunkHeader, CHUNK_HDR_LEN, CHUNK_MAX_DATA, UDP_MAX_PAYLOAD},
-    ota::{pool::{self, Op}, Sha256, store_key, OtaAck, OtaHeader, OtaStatus, PushKind, DEFAULT_JIT_KEY, MAX_JIT_IMAGE_BYTES,
-        OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_HEADER_LEN, STORE_PUT_MAX_BYTES},
+    ota_patch::AppControl,
+    ota_phrase::OTA_KEY_PATHS,
+    self_update::SHARED_RESIDENT_KEYS,
+    ota::{is_allowed_store_read_key, pool::{self, Op}, store_read_payload, Sha256, store_key, OtaAck, OtaHeader, OtaStatus, PushKind, MAX_JIT_IMAGE_BYTES, RESIDENT_WIRE_KEY,
+        OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_HEADER_LEN, STARTUP_COHORT_DIR, STORE_PUT_MAX_BYTES, STORE_READ_MAX_BYTES, STORE_READ_MAX_PAYLOAD},
 };
 use std::{
     ffi::OsStr,
     io::{self, Read, Seek, Write},
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +34,7 @@ const RETRY: Duration = Duration::from_millis(150);
 const DEADLINE: Duration = Duration::from_secs(15);
 const COMMIT_DEADLINE: Duration = Duration::from_secs(120);
 /// How long a source patch's answer may take: the app may first attach its front, then compile.
-const PATCH_DEADLINE: Duration = Duration::from_secs(300);
+const PATCH_DEADLINE: Duration = Duration::from_secs(900);
 const PIPELINE_MAX_WINDOW: usize = 24;
 const PIPELINE_MIN_WINDOW: usize = 4;
 
@@ -54,7 +59,9 @@ impl Verdict {
     }
 }
 
-fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant, verdict: Verdict) -> Result<OtaAck> {
+/// Sends `frame` as a chunk stream begun at `start` and returns its final ack. `sent` (`start` until
+/// then) becomes the time the last chunk first went out.
+fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant, verdict: Verdict, sent: &mut Instant) -> Result<OtaAck> {
     let total_chunks = frame.len().div_ceil(CHUNK_MAX_DATA);
     if total_chunks == 0 {
         return Err("empty upload".into());
@@ -100,6 +107,7 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant, ve
             send_chunk(next_send, &mut datagram)?;
             next_send += 1;
         }
+        if next_send == total_chunks && *sent == start { *sent = Instant::now(); }
 
         let wait_end = Instant::now() + RETRY;
         let mut got_any = false;
@@ -275,7 +283,7 @@ fn collect_text(socket: &UdpSocket, size: usize) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
-    run_with_env(args, std::env::var_os("MAKEPAD_OTA_KEY").as_deref(), out)
+    run_with_env(args, crate::ota_key::from_env(crate::pkg_cli::OTA_KEY_ENVS).as_deref(), out)
 }
 
 fn read_kernel_image(path: &str) -> Result<Vec<u8>> {
@@ -290,9 +298,15 @@ fn read_kernel_image(path: &str) -> Result<Vec<u8>> {
 
 fn lz4_input_limit(key: &str) -> u64 {
     match key {
-        DEFAULT_JIT_KEY => MAX_JIT_IMAGE_BYTES,
+        RESIDENT_WIRE_KEY => MAX_JIT_IMAGE_BYTES,
         _ => STORE_PUT_MAX_BYTES as u64,
     }
+}
+
+/// The name a device of any release takes for `key`: an older kernel would store the newer name
+/// beside the resident it starts, or find nothing to start there.
+fn wire_key(key: &str) -> &str {
+    if SHARED_RESIDENT_KEYS.contains(&key.as_bytes()) { RESIDENT_WIRE_KEY } else { key }
 }
 
 /// Build the StorePut wire payload, including its length-prefixed key.
@@ -320,43 +334,43 @@ fn store_put_payload(key: &str, file: impl Read, lz4: bool) -> Result<Vec<u8>> {
         }
         payload.extend_from_slice(&packed);
     } else {
-        file.take(wire_limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
+        let read = file.take(wire_limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
+        if read == 0 && SHARED_RESIDENT_KEYS.contains(&key.as_bytes()) { return Err(format!("{key}: an empty file would leave the device no resident to boot")); }
         if payload.len() > STORE_PUT_MAX_BYTES { return Err("store upload exceeds 128 MiB including the key".into()); }
     }
     Ok(payload)
 }
 
-/// An MKPJCP01 table seeds sealed CodeDB generations only: the pool travels as MKPJCP02, and no
-/// retired boot file or Relax store is accepted. The whole table is checked before the first put.
-fn put_cache(cache: &JitCache, mut send: impl FnMut(PushKind, Vec<u8>) -> Result<()>) -> Result<()> {
-    for (path, data) in cache.iter() {
-        if path.starts_with(POOL_DIR) { return Err("pool files require MKPJCP02".into()); }
-        if !is_warm_key(path) { return Err(format!("{path} is not a JIT cache key: only {CODEDB_DIR} is")); }
-        if !fits_store_put(path.as_bytes(), data.len() as u64) {
-            return Err(format!("{path}: cache entry exceeds the StorePut limit"));
-        }
+/// Sends the files of a bundle in its order: a CodeDB generation's root after its segments, launch
+/// records after the slabs they name. Every put is checked before the first is sent.
+fn put_files(files: &[(String, &[u8])], mut send: impl FnMut(PushKind, Vec<u8>) -> Result<()>) -> Result<()> {
+    if let Some((path, _)) = files.iter().find(|(path, data)| !fits_store_put(path.as_bytes(), data.len() as u64)) {
+        return Err(format!("{path}: cache entry exceeds the StorePut limit"));
     }
-    if cache.is_empty() { return Err(format!("the cache holds no {CODEDB_DIR} generation")); }
-    cache.unpack_selector_last(|path, data| {
-        send(PushKind::StorePut, store_put_payload(path, data, false)?).map_err(|e| format!("{path}: {e}"))
+    files.iter().try_for_each(|(path, data)| {
+        send(PushKind::StorePut, store_put_payload(path, *data, false)?).map_err(|e| format!("{path}: {e}"))
     })
 }
 
 /// A pool links only into the boot set it is sealed to: this resident JIT, std and source packs,
 /// with no local edits. On any other set the device boots cold and recompiles the app on its own
 /// cores and RAM, so a pool for another set is refused before its first packet.
-pub(crate) fn check_boot_set(pack: &str, words: &[&str]) -> Result<PoolArchive> {
-    const NEEDS: &str = "put-cache of an MKPJCP02 pool requires the boot set it is sealed to: --jit-elf FILE --std-bundle FILE|DIR --git-pack FILE, and --commercial-pack FILE for the DSO";
+pub(crate) fn check_boot_set(pack: &str, words: &[&str]) -> Result<(PoolArchive, Option<SlabsBundle>)> {
+    const NEEDS: &str = "put-cache of an MKPPOOL3 archive requires the boot set it is sealed to: --jit-elf FILE --std-bundle FILE|DIR --git-pack FILE, and --commercial-pack FILE for the DSO";
     let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
-    let f = Flags::parse(&words, &["--jit-elf", "--std-bundle", "--git-pack", "--commercial-pack"], &[])?;
+    let f = Flags::parse(&words, &["--jit-elf", "--std-bundle", "--git-pack", "--commercial-pack", "--slabs"], &[])?;
     let (Some(jit), Some(std_path), Some(base)) = (f.get("--jit-elf"), f.get("--std-bundle"), f.get("--git-pack")) else { return Err(NEEDS.into()) };
     let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
     let commercial = f.get("--commercial-pack").map(read).transpose()?;
     let std_bundle = crate::store_img::read_std_bundle(std::path::Path::new(std_path))?;
-    let pool = PoolArchive::open(read(pack)?, false)?;
-    crate::store_img::check_pool_inputs(&pool, &read(jit)?, &std_bundle, &read(base)?, commercial.as_deref())
+    let pool = PoolArchive::open(read(pack)?, &[], false)?;
+    pool.check_inputs(&read(jit)?, &std_bundle, &read(base)?, commercial.as_deref())
         .map_err(|e| format!("{pack} is not sealed to this boot set ({e}): rerun jit-prewarm with this --jit-elf and these packs"))?;
-    Ok(pool)
+    let slabs = f.get("--slabs").map(|path| {
+        let slabs = SlabsBundle::open(read(path)?)?;
+        slabs.check_archive(pool.info()).map(|()| slabs)
+    }).transpose().map_err(|e| format!("--slabs: {e}"))?;
+    Ok((pool, slabs))
 }
 
 /// First pass over the same file handle. Bind the second pass to these exact
@@ -424,7 +438,7 @@ fn send_pool(
 ) -> Result<u64> {
     file.rewind().map_err(|e| e.to_string())?;
     let mut checked = CheckedInput { input: file, len: 0, hash: Sha256::new() };
-    pool::preflight(&mut checked, &mut vec![0; 64 << 10]).map_err(|e| format!("pool preflight: {e}"))?;
+    inspect_archive(&mut checked, PoolTarget::Aarch64LinuxLlsc, None, &mut vec![0; 64 << 10], &NeverCancel).map_err(|e| format!("pool preflight: {e}"))?;
     let len = checked.len;
     let digest = checked.hash.finalize();
     file.rewind().map_err(|e| e.to_string())?;
@@ -433,7 +447,7 @@ fn send_pool(
     let (generation, Some(token)) = pool_request(key, &mut exchange, Op::Hello, &nonce, len, &digest)?
         else { return Err("missing session".into()) };
     let session: String = token.iter().map(|b| format!("{b:02x}")).collect();
-    eprintln!("MKPJCP02 session {session}, {len} bytes");
+    eprintln!("MKPPOOL3 session {session}, {len} bytes");
     let result = (|| -> Result<u64> {
         let mut buf = [0; pool::DATA];
         let mut offset = 0;
@@ -472,7 +486,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             if key_arg.is_some() {
                 return Err("duplicate --key".into());
             }
-            key_arg = Some(OsStr::new(args.next().ok_or("--key requires 64 hexadecimal digits")?));
+            key_arg = Some(OsStr::new(args.next().ok_or("--key requires the device's OTA key")?));
         } else {
             positional.push(arg);
         }
@@ -480,7 +494,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
     // An explicit key takes precedence. Diagnostics never interpolate the supplied value.
     let key = key_arg
         .or(env_key)
-        .map(|s| s.to_str().and_then(parse_ota_key).ok_or("OTA key must contain exactly 64 hexadecimal digits"))
+        .map(|s| crate::ota_key::parse(s).map(|text| text.key()))
         .transpose()?;
     let (command, peer, tail) = match positional.as_slice() {
         [cmd, peer, tail @ ..] => (*cmd, target(peer)?, tail),
@@ -493,26 +507,61 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         ("reboot", []) => (PushKind::Reboot, Vec::new(), false),
         ("console", []) => (PushKind::ReadPstore, b"console".to_vec(), false),
         ("threads", []) => (PushKind::ReadPstore, b"threads".to_vec(), false),
+        ("sched", []) => (PushKind::ReadPstore, b"sched".to_vec(), false),
         ("pstore", []) => (PushKind::ReadPstore, Vec::new(), false),
         ("commit", []) => (PushKind::CommitSlot, Vec::new(), false),
         ("clear-cache", []) => (PushKind::CacheClear, Vec::new(), false),
         ("clear-overlay-src", []) => (PushKind::ClearOverlaySrc, Vec::new(), false),
+        ("export-cohort", []) => {
+            let dir = Path::new("target/jit-prewarm").join(RIGOL_TARGET.tag()).join("startup");
+            return export_cohorts(&request, &dir, out);
+        }
+        ("export-cohort", ["--out", dir]) => return export_cohorts(&request, Path::new(dir), out),
         ("patch", [path, file]) => return send_patch(&request, path, file, out),
+        ("app-status", []) => return send_app_control(&request, AppControl::Status, out),
+        ("restart-app", flags) => {
+            let (mut pristine, mut clear_overlay) = (false, false);
+            for flag in flags {
+                match *flag {
+                    "--pristine" => pristine = true,
+                    "--clear-overlay" => clear_overlay = true,
+                    _ => return Err("expected restart-app [--pristine] [--clear-overlay]".into()),
+                }
+            }
+            return send_app_control(&request, AppControl::Restart { pristine, clear_overlay }, out);
+        }
         ("start-jit", []) => (PushKind::StartJit, Vec::new(), false),
         ("start-jit", [key]) => {
             let key = store_key(key.as_bytes()).ok_or("invalid JIT store key")?;
-            (PushKind::StartJit, key.as_bytes().to_vec(), false)
+            (PushKind::StartJit, wire_key(key).as_bytes().to_vec(), false)
         }
         ("put", [key, path] | [key, path, "--lz4"]) => {
+            if OTA_KEY_PATHS.contains(&key.as_bytes()) {
+                return Err(format!("{key} never changes over the network: rotate it on the scope (System -> Remote), or set it with install-pkg, usb-make or build-recovery"));
+            }
             let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            if store_key(key.as_bytes()) == Some(DEFAULT_JIT_KEY) {
+            let key = wire_key(key);
+            if key == RESIDENT_WIRE_KEY {
                 eprintln!("note: the device's code pool is sealed to the JIT this replaces; it boots cold until put-cache imports a pool jit-prewarm made from {path}");
             }
             (PushKind::StorePut, store_put_payload(key, file, tail.len() == 3)?, false)
         }
+        ("put-wifi-fw", [source @ ..]) => {
+            let source = match source {
+                ["--dir", dir] => wifi_fw::Source::Dir(Path::new(dir)),
+                ["--fetch"] => wifi_fw::Source::Fetch(Default::default()),
+                _ => return Err("expected put-wifi-fw (--dir DIR | --fetch)".into()),
+            };
+            if request.key.is_none() { return Err("put-wifi-fw requires --key or MAKEPAD_OTA_KEY".into()); }
+            for (key, data) in source.load(out)?.files() {
+                writeln!(out, "Sending {key} ({} bytes)", data.len()).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+                send_request(&request, PushKind::StorePut, store_put_payload(key, &data[..], false)?, false, out)?;
+            }
+            return writeln!(out, "OK put-wifi-fw: an adapter that waits for them starts within about 10 seconds; one that works takes them after a replug or a reboot").map_err(|e| e.to_string());
+        }
         ("reset-pool", [session]) => {
             let key = request.key.as_ref().ok_or("reset-pool requires --key or MAKEPAD_OTA_KEY")?;
-            let token = parse_ota_key(session).ok_or("expected the 64 hexadecimal digits of the pool session")?;
+            let token = parse_hex32(session).ok_or("expected the 64 hexadecimal digits of the pool session")?;
             let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
             socket.connect(peer).map_err(|e| e.to_string())?;
             let (value, _) = pool_request(key, &mut |b| pool_udp(&socket, key, b), Op::Reset, &token, 0, &[])?;
@@ -524,23 +573,26 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
             let mut magic = [0; 8];
             file.read_exact(&mut magic).map_err(|e| format!("{path}: {e}"))?;
-            if magic == V2_MAGIC {
+            if magic == ARCHIVE_MAGIC {
                 // Upload the exact archive bound to this boot set, even if the
                 // caller replaces the path or updates the open file in place.
-                let pool = check_boot_set(path, boot_set)?;
+                let (pool, slabs) = check_boot_set(path, boot_set)?;
+                // The scope runs the archive once it holds it, so what launches from it goes first.
+                // Installing the archive drops the slabs these took the place of.
+                if let Some(slabs) = &slabs {
+                    put_files(&slabs.files(), |kind, payload| send_request(&request, kind, payload, false, &mut io::sink()))?;
+                }
                 let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
                 socket.connect(peer).map_err(|e| e.to_string())?;
                 let generation = send_pool(&mut io::Cursor::new(pool.bytes()), key, |bytes| pool_udp(&socket, key, bytes))?;
-                return writeln!(out, "OK put-cache MKPJCP02 generation {generation}").map_err(|e| e.to_string());
+                return writeln!(out, "OK put-cache MKPPOOL3 generation {generation}").map_err(|e| e.to_string());
             }
-            if magic != makepad_os_core::lz4_boot::MKPLZ4_MAGIC { return Err("unknown cache transport".into()); }
-            if !boot_set.is_empty() { return Err("an MKPJCP01 table carries no pool: the boot set options are for MKPJCP02".into()); }
+            if !boot_set.is_empty() { return Err("a CodeDB bundle carries no code: the boot set options are for an MKPPOOL3 archive".into()); }
             let mut bytes = magic.to_vec();
             file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            let cache = JitCache::unpack(&bytes)?;
-            drop(bytes);
-            put_cache(&cache, |kind, payload| send_request(&request, kind, payload, false, &mut io::sink()))?;
-            return writeln!(out, "OK put-cache {} files, {} bytes", cache.len(), cache.value_bytes()).map_err(|e| e.to_string());
+            let db = CodeDb::open(bytes)?;
+            put_files(&db.files(), |kind, payload| send_request(&request, kind, payload, false, &mut io::sink()))?;
+            return writeln!(out, "OK put-cache {} files, {} bytes", db.len(), db.value_bytes()).map_err(|e| e.to_string());
         }
         ("kexec", [path, ..]) if tail.len() == 1 || tail.len() == 2 && tail[1] == "--dry-run" => {
             (PushKind::KernelKexec, read_kernel_image(path)?, tail.len() == 2)
@@ -555,7 +607,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             request.slot_trial = Some((slot, tries));
             (PushKind::KernelSlotStage, read_kernel_image(path)?, false)
         }
-        _ => return Err("expected ping, console, threads, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], put-cache <jit-cache.pack>, reset-pool <session>, clear-cache, clear-overlay-src, patch <src-path> <file>, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
+        _ => return Err("expected ping, console, threads, sched, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], put-wifi-fw (--dir DIR | --fetch), put-cache <jit-cache.pack>, reset-pool <session>, clear-cache, clear-overlay-src, export-cohort [--out DIR], patch <src-path> <file>, restart-app [--pristine] [--clear-overlay], app-status, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
     };
     send_request(&request, kind, payload, dry, out)
 }
@@ -575,42 +627,152 @@ fn device_src_path(src_path: &str) -> Result<String> {
 }
 
 /// Sends `file` as the new text of the device's source file `src_path` and prints the app's
-/// answer: patched live, saved for the next launch, or refused with the compiler's words.
+/// answer: patched live, restarted in place with it, saved for the next launch, or refused with
+/// the compiler's words.
 fn send_patch(request: &Request<'_>, src_path: &str, file: &str, out: &mut impl Write) -> Result<()> {
-    let key = request.key.as_ref().ok_or("patch requires --key or MAKEPAD_OTA_KEY")?;
+    service_key(request)?;
     let path = device_src_path(src_path)?;
     let source = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
     std::str::from_utf8(&source).map_err(|_| format!("{file}: not UTF-8 text"))?;
-    let payload = patch_payload(&path, &source)?;
+    let reply = ask_edit_service(request, PushKind::JitSourcePatch, &patch_payload(&path, &source)?)?;
+    let what = match reply.status {
+        OtaStatus::Ok => "runs now",
+        OtaStatus::Saved => "saved, not running yet",
+        OtaStatus::Refused => return Err(format!("patch {path} refused\n{}", reply.text)),
+        status => return Err(format!("patch {path}: the device answered {status:?}\n{}", reply.text)),
+    };
+    writeln!(out, "OK patch {path}: {what}\n{}\nupload {:.0} ms, answer after {:.0} ms", reply.text, reply.upload_ms, reply.total_ms)
+        .map_err(|e| e.to_string())
+}
+
+/// Asks the edit service about its app and prints what it says.
+fn send_app_control(request: &Request<'_>, control: AppControl, out: &mut impl Write) -> Result<()> {
+    let command = request.command;
+    let reply = ask_edit_service(request, PushKind::AppControl, &control.payload())?;
+    if reply.status != OtaStatus::Ok {
+        return Err(format!("{command}: the device answered {:?}\n{}", reply.status, reply.text));
+    }
+    writeln!(out, "OK {command} in {:.0} ms\n{}", reply.total_ms, reply.text).map_err(|e| e.to_string())
+}
+
+/// The edit service's answer to one request.
+struct ServiceReply {
+    status: OtaStatus,
+    text: String,
+    /// Until the device had the whole request: its first sending of the last chunk.
+    upload_ms: f64,
+    total_ms: f64,
+}
+
+/// The edit service answers signed requests only.
+fn service_key<'a>(request: &'a Request<'_>) -> Result<&'a [u8; 32]> {
+    request.key.as_ref().ok_or_else(|| format!("{} requires --key or MAKEPAD_OTA_KEY", request.command))
+}
+
+/// Sends `payload` to the device's edit service and waits for its answer and the text after it.
+fn ask_edit_service(request: &Request<'_>, kind: PushKind, payload: &[u8]) -> Result<ServiceReply> {
+    let (command, key) = (request.command, service_key(request)?);
     let start = Instant::now();
     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
-    let mut header = OtaHeader::for_payload(PushKind::JitSourcePatch, OTA_FLAG_EXPECT_ACK, seq, &payload);
+    let mut header = OtaHeader::for_payload(kind, OTA_FLAG_EXPECT_ACK, seq, payload);
     sign_ota_header(key, &mut header);
-    let frame = [&header.to_bytes()[..], &payload].concat();
-    // One socket throughout: the device knows a repeat of this patch by its sender.
+    let frame = [&header.to_bytes()[..], payload].concat();
+    // One socket throughout: the device knows a repeat of this request by its sender.
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
     socket.connect(request.peer).map_err(|e| e.to_string())?;
-    let mut ack = upload_chunked(&socket, &frame, seq, start, Verdict::Answer(PATCH_DEADLINE))?;
+    let mut sent = start;
+    let mut ack = upload_chunked(&socket, &frame, seq, start, Verdict::Answer(PATCH_DEADLINE), &mut sent)?;
     // The answer's text follows its ack. When a piece of it is lost, the last chunk again: the
-    // device answers a repeat from its record, without applying the patch twice.
+    // device answers a repeat from its record, without doing the work twice.
     let last = (frame.len() - 1) / CHUNK_MAX_DATA;
     let mut datagram = [0u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
     let h = ChunkHeader { seq: last as u32, offset: (last * CHUNK_MAX_DATA) as u32, total_len: frame.len() as u32 };
     let n = build_chunk(&mut datagram, h, &frame[last * CHUNK_MAX_DATA..]).ok_or("cannot encode chunk")?;
     for _ in 0..4 {
         if let Some(text) = collect_text(&socket, ack.detail as usize)? {
-            let text = String::from_utf8_lossy(&text);
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            return match OtaStatus::from_u16(ack.status) {
-                OtaStatus::Ok => writeln!(out, "OK patch {path} in {ms:.0} ms: live\n{text}").map_err(|e| e.to_string()),
-                OtaStatus::Saved => writeln!(out, "OK patch {path} in {ms:.0} ms: saved, not live\n{text}").map_err(|e| e.to_string()),
-                OtaStatus::Refused => Err(format!("patch {path} refused: it does not compile\n{text}")),
-                status => Err(format!("patch {path}: the device answered {status:?}\n{text}")),
-            };
+            return Ok(ServiceReply {
+                status: OtaStatus::from_u16(ack.status),
+                text: String::from_utf8_lossy(&text).into_owned(),
+                upload_ms: sent.duration_since(start).as_secs_f64() * 1000.,
+                total_ms: start.elapsed().as_secs_f64() * 1000.,
+            });
         }
         ack = exchange(&socket, &datagram[..n], seq, Some((last as u32, 0)), true, DEADLINE, Verdict::Answer(DEADLINE))?;
     }
-    Err(format!("patch {path}: the device's answer did not arrive whole"))
+    Err(format!("{command}: the device's answer did not arrive whole"))
+}
+
+/// One signed `StoreRead`: up to `STORE_READ_MAX_BYTES` of `key` from `offset`.
+fn store_read(request: &Request<'_>, key: &str, offset: u32) -> Result<Vec<u8>> {
+    let mut payload = [0; STORE_READ_MAX_PAYLOAD];
+    let payload = store_read_payload(&mut payload, key, offset, STORE_READ_MAX_BYTES as u32).ok_or("invalid store key")?;
+    let mut bytes = Vec::new();
+    send_request(request, PushKind::StoreRead, payload.to_vec(), false, &mut bytes).map_err(|e| format!("{key}: {e}"))?;
+    Ok(bytes)
+}
+
+/// Why `bytes` are no whole `RLXCOHO2` file: the boot order, then perhaps the interactive demand,
+/// each a 48-byte head whose last word counts its functions, 36 bytes a function, and the SHA-256
+/// of all that.
+fn check_cohort(mut bytes: &[u8]) -> std::result::Result<(), &'static str> {
+    const HEAD: usize = 48;
+    for _ in 0..2 {
+        let head = bytes.first_chunk::<HEAD>().ok_or("shorter than a cohort's header")?;
+        if !head.starts_with(b"RLXCOHO2") { return Err("not an RLXCOHO2 startup cohort"); }
+        let count = u32::from_le_bytes([head[44], head[45], head[46], head[47]]) as usize;
+        let (body, rest) = count.checked_mul(36).and_then(|n| bytes.split_at_checked(n.checked_add(HEAD)?)).ok_or("cut short")?;
+        let (sum, rest) = rest.split_first_chunk::<32>().ok_or("cut short")?;
+        if Sha256::digest(body) != *sum { return Err("its checksum does not match"); }
+        if rest.is_empty() { return Ok(()); }
+        bytes = rest;
+    }
+    Err("bytes after its end")
+}
+
+/// Pulls the startup cohorts the running device recorded into `dir`, by the device's file names,
+/// for `jit-prewarm` to seal into the next pool.
+fn export_cohorts(request: &Request<'_>, dir: &Path, out: &mut impl Write) -> Result<()> {
+    service_key(request)?;
+    let list = String::from_utf8(store_read(request, STARTUP_COHORT_DIR, 0)?).map_err(|_| "the cohort listing is not text")?;
+    let mut cohorts = Vec::new();
+    for line in list.lines() {
+        // The name becomes a path here: only what the device itself may serve.
+        let (name, size) = line.split_once(' ').and_then(|(name, size)| Some((name, size.parse::<u32>().ok()?)))
+            .filter(|(name, _)| !name.is_empty() && is_allowed_store_read_key(&format!("{STARTUP_COHORT_DIR}{name}")))
+            .ok_or_else(|| format!("unexpected line in the cohort listing: {line:?}"))?;
+        // The app may record a new cohort between two slices, of another size too: then again.
+        let mut tries = 3;
+        let pulled = loop {
+            let mut bytes = Vec::new();
+            loop {
+                let offset = u32::try_from(bytes.len()).map_err(|_| format!("{name}: too long"))?;
+                let slice = store_read(request, &format!("{STARTUP_COHORT_DIR}{name}"), offset)?;
+                bytes.extend_from_slice(&slice);
+                if slice.len() < STORE_READ_MAX_BYTES { break; }
+            }
+            tries -= 1;
+            match check_cohort(&bytes) {
+                Ok(()) => break Ok(bytes),
+                Err(why) if tries == 0 => break Err(why),
+                Err(_) => {}
+            }
+        };
+        match pulled {
+            Ok(bytes) => cohorts.push((name, bytes)),
+            Err(why) => writeln!(out, "skipped {name} ({size} bytes): {why}").map_err(|e| e.to_string())?,
+        }
+    }
+    if cohorts.is_empty() { return Err(format!("{} holds no usable startup cohort: run the app on it first", request.peer)); }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, bytes) in &cohorts {
+        let (path, temp) = (dir.join(name), dir.join(format!(".{name}.{}.tmp", std::process::id())));
+        std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &path)).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("{}: {e}", path.display())
+        })?;
+    }
+    let total: usize = cohorts.iter().map(|(_, bytes)| bytes.len()).sum();
+    writeln!(out, "exported {} cohorts ({} KiB total) to {}", cohorts.len(), total.div_ceil(1024), dir.display()).map_err(|e| e.to_string())
 }
 
 fn send_request(request: &Request<'_>, kind: PushKind, payload: Vec<u8>, dry: bool, out: &mut impl Write) -> Result<()> {
@@ -641,14 +803,14 @@ fn send_request(request: &Request<'_>, kind: PushKind, payload: Vec<u8>, dry: bo
             let timeout = if matches!(kind, PushKind::CacheClear | PushKind::ClearOverlaySrc) { COMMIT_DEADLINE } else { DEADLINE };
             exchange(&socket, &frame, seq, None, true, timeout, Verdict::Ok)?
         } else {
-            upload_chunked(&socket, &frame, seq, start, Verdict::Ok)?
+            upload_chunked(&socket, &frame, seq, start, Verdict::Ok, &mut { start })?
         };
-        if kind == PushKind::ReadPstore {
+        if matches!(kind, PushKind::ReadPstore | PushKind::StoreRead) {
             if let Some(text) = collect_text(&socket, ack.detail as usize)? {
                 return out.write_all(&text).map_err(|e| e.to_string());
             }
             if Instant::now() >= deadline {
-                return Err("incomplete log snapshot".into());
+                return Err("incomplete snapshot".into());
             }
         } else {
             return writeln!(
@@ -666,7 +828,6 @@ fn send_request(request: &Request<'_>, kind: PushKind, payload: Vec<u8>, dry: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jit_cache::TableWriter;
     use makepad_os_core::{
         arm64::{branch_to, ImageHeader, IMAGE_FLAGS_4K_ANYWHERE},
         ota::{verify_frame, OTA_FLAG_SIGNED},
@@ -682,48 +843,32 @@ mod tests {
     }
 
     #[test]
-    fn put_cache_checks_the_whole_table_before_uploading_only_codedb() {
-        let args = ["put-cache".into(), "192.0.2.1".into(), "jit-cache.pack".into()];
+    fn put_cache_sends_each_codedb_root_after_its_segments() {
+        let args = ["put-cache".into(), "192.0.2.1".into(), "codedb.bundle".into()];
         assert!(run_with_env(&args, None, &mut io::sink()).unwrap_err().contains("requires --key"));
         let seal = "ab".repeat(32);
-        let (meta, root) = (format!("{CODEDB_DIR}{seal}/{seal}.meta"), format!("{CODEDB_DIR}{seal}/root"));
-        let pack = |entries: &[(&str, &[u8])]| {
-            let mut table = TableWriter::default();
-            for (key, value) in entries { table.push(key, value).unwrap(); }
-            JitCache::decode(table.finish().unwrap()).unwrap()
-        };
-        let cache = pack(&[(&meta, b"meta"), (&root, b"root")]);
+        let (meta, root) = (format!("/cache/codedb/{seal}/{seal}.meta"), format!("/cache/codedb/{seal}/root"));
+        let db = CodeDb::open(CodeDb::encode(&[(root.clone(), b"root".to_vec()), (meta.clone(), b"meta".to_vec())]).unwrap()).unwrap();
         let mut requests = Vec::new();
-        put_cache(&cache, |kind, payload| {
+        put_files(&db.files(), |kind, payload| {
             assert_eq!(kind, PushKind::StorePut);
             let (path, data) = makepad_os_core::ota::split_store_put(&payload).unwrap();
-            assert_eq!(cache.get(path), Some(data));
+            assert_eq!(db.get(path), Some(data));
             requests.push(path.to_string());
             Ok(())
         }).unwrap();
-        assert_eq!(requests, [meta.as_str(), root.as_str()]);
-        let err = put_cache(&cache, |_, _| Err("write failed".into())).unwrap_err();
-        assert!(err.contains("write failed"));
-        let pool = "/cache/code/packs/00112233445566778899aabbccddeeff.pack";
-        for retired in [pool, makepad_os_core::jit_manifest::POOL_SELECTOR_KEY, "/cache/jit_boot_manifest.bin", "/cache/jit_code_snap.bin",
-            "/cache/jit_baseline.seed", "/cache/jit_provided.bin", "/cache/relax/unit", "/cache/midgard_shaders.bin"] {
-            let mut mixed = [(root.as_str(), &b"root"[..]), (retired, b"x")];
-            mixed.sort_by_key(|entry| entry.0);
-            for table in [pack(&[(retired, b"x")]), pack(&mixed)] {
-                let err = put_cache(&table, |_, _| panic!("uploaded before the checks")).unwrap_err();
-                assert!(err.contains(if retired.starts_with("/cache/code/") { "MKPJCP02" } else { "not a JIT cache key" }), "{retired}: {err}");
-            }
-        }
+        assert_eq!(requests, [meta, root]);
+        assert!(put_files(&db.files(), |_, _| Err("write failed".into())).unwrap_err().contains("write failed"));
     }
 
     #[test]
     fn ota_put_lz4_jit_uses_jit_limit_and_preserves_packed_bytes() {
-        assert_eq!(lz4_input_limit(DEFAULT_JIT_KEY), 256 << 20);
+        assert_eq!(lz4_input_limit(RESIDENT_WIRE_KEY), 256 << 20);
         assert_eq!(lz4_input_limit("/other"), 128 << 20);
         let image = vec![42; 4096];
-        let payload = store_put_payload(DEFAULT_JIT_KEY, &image[..], true).unwrap();
+        let payload = store_put_payload(RESIDENT_WIRE_KEY, &image[..], true).unwrap();
         let (key, packed) = makepad_os_core::ota::split_store_put(&payload).unwrap();
-        assert_eq!(key, DEFAULT_JIT_KEY);
+        assert_eq!(key, RESIDENT_WIRE_KEY);
         assert!(packed.len() < image.len());
         let mut decoded = vec![0; image.len()];
         let (_, n) = makepad_os_core::lz4_boot::decompress_image(packed, &mut decoded, 256 << 20).unwrap();
@@ -740,7 +885,7 @@ mod tests {
             let bl = 0x9400_0000 | (5u32.wrapping_sub(pc) & 0x03ff_ffff);
             elf.extend_from_slice(&bl.to_le_bytes());
         }
-        let payload = store_put_payload(DEFAULT_JIT_KEY, &elf[..], true).unwrap();
+        let payload = store_put_payload(RESIDENT_WIRE_KEY, &elf[..], true).unwrap();
         let (_, packed) = makepad_os_core::ota::split_store_put(&payload).unwrap();
         assert_eq!(packed, crate::lz4_pack::compress_arm64_jit_verified(&elf).unwrap());
         let header = lz4_boot::parse_header(packed, MAX_JIT_IMAGE_BYTES).unwrap();
@@ -752,10 +897,10 @@ mod tests {
         let leaves = lz4_boot::block_hashes(packed, &header).unwrap();
         assert_eq!(lz4_boot::elf_merkle_from_table(header.uncompressed_len, header.block_size, leaves),
             Some(lz4_boot::elf_merkle_sha256(&elf)));
-        assert_eq!(store_put_payload(DEFAULT_JIT_KEY, packed, true).unwrap(), payload);
+        assert_eq!(store_put_payload(RESIDENT_WIRE_KEY, packed, true).unwrap(), payload);
         let mut tampered = packed.to_vec();
         tampered[lz4_boot::MKPLZ4_HEADER_LEN + header.block_count as usize * lz4_boot::MKPLZ4_BLOCK_ENTRY_LEN] ^= 1;
-        assert!(store_put_payload(DEFAULT_JIT_KEY, &tampered[..], true).unwrap_err().contains("BlockSha256Mismatch"));
+        assert!(store_put_payload(RESIDENT_WIRE_KEY, &tampered[..], true).unwrap_err().contains("BlockSha256Mismatch"));
     }
 
     #[test]
@@ -771,7 +916,54 @@ mod tests {
         assert_eq!(n, input.len());
         assert_eq!(decoded, input);
         assert_eq!(store_put_payload(key, data, true).unwrap(), payload);
-        assert!(store_put_payload(key, &[][..], true).is_err());
+        for key in ["/sys/makepad-relax.elf", key] {
+            for lz4 in [true, false] { assert!(store_put_payload(key, &[][..], lz4).is_err()); }
+        }
+        assert!(store_put_payload("/mali/verify", &[][..], false).is_ok(), "an empty value deletes this one");
+    }
+
+    #[test]
+    fn put_wifi_fw_sends_the_checked_profile_then_the_firmware() {
+        let dir = std::env::temp_dir().join(format!("dho900-put-wifi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let files = wifi_fw::tests::test_firmware().files();
+        for (key, data) in &files {
+            fs::write(dir.join(key.rsplit_once('/').unwrap().1), data).unwrap();
+        }
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let hex = "0b".repeat(32);
+        let put = |list: &[&str]| {
+            let args: Vec<String> = ["put-wifi-fw", &addr].iter().chain(list).map(|s| s.to_string()).collect();
+            run_with_env(&args, None, &mut Vec::new())
+        };
+        let from = dir.to_str().unwrap();
+        assert!(put(&["--key", &hex]).unwrap_err().contains("--dir DIR | --fetch"));
+        assert!(put(&["--dir", from]).unwrap_err().contains("requires --key"));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buf = [0; UDP_MAX_PAYLOAD + 1];
+                for (key, data) in &files {
+                    let mut frame = Vec::new();
+                    let (seq, peer) = loop {
+                        let (n, peer) = socket.recv_from(&mut buf).unwrap();
+                        let (h, chunk) = parse_chunk(&buf[..n]).unwrap();
+                        if frame.len() == h.offset as usize { frame.extend_from_slice(chunk); }
+                        if frame.len() == h.total_len as usize { break (h.seq, peer); }
+                        socket.send_to(&OtaAck::new(OtaStatus::ChunkAck, h.seq, 3, frame.len() as u32).to_bytes(), peer).unwrap();
+                    };
+                    let (h, payload) = verify_frame(&frame).unwrap();
+                    authorize_ota_header(Some(&[0x0b; 32]), &h).expect("signed");
+                    assert_eq!(makepad_os_core::ota::split_store_put(payload).unwrap(), (*key, &data[..]));
+                    socket.send_to(&OtaAck::new(OtaStatus::Ok, h.seq.max(seq), 3, 0).to_bytes(), peer).unwrap();
+                }
+            });
+            put(&["--dir", from, "--key", &hex]).unwrap();
+        });
+        fs::write(dir.join(wifi_fw::FW_NAME), b"<html>").unwrap();
+        assert!(put(&["--dir", from, "--key", &hex]).unwrap_err().contains("not an RTL8822B firmware image"), "refused before it is sent");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -789,6 +981,7 @@ mod tests {
             ("ping", false, true),
             ("console", false, true),
             ("threads", false, true),
+            ("sched", false, true),
             ("pstore", false, true),
             ("kexec", true, false),
             ("kexec", true, true),
@@ -799,6 +992,7 @@ mod tests {
             ("stage", false, true),
             ("start-jit", false, true),
             ("start-jit-key", false, true),
+            ("start-jit-relax", false, true),
             ("commit", false, true),
             ("clear-cache", false, true),
             ("clear-overlay-src", false, true),
@@ -844,7 +1038,7 @@ mod tests {
                         assert_eq!(h.push_kind(), Some(PushKind::Ping));
                         None
                     }
-                    "console" | "threads" | "pstore" => {
+                    "console" | "threads" | "sched" | "pstore" => {
                         assert_eq!(h.push_kind(), Some(PushKind::ReadPstore));
                         assert_eq!(data, if operation == "pstore" { &[][..] } else { operation.as_bytes() });
                         Some(&log)
@@ -869,9 +1063,10 @@ mod tests {
                         assert_eq!(bytes, test_image());
                         None
                     }
-                    "start-jit" | "start-jit-key" => {
+                    "start-jit" | "start-jit-key" | "start-jit-relax" => {
                         assert_eq!(h.push_kind(), Some(PushKind::StartJit));
-                        assert_eq!(data, if operation == "start-jit" { &b""[..] } else { &b"/sys/test.elf"[..] });
+                        let key = match operation { "start-jit" => "", "start-jit-key" => "/sys/test.elf", _ => RESIDENT_WIRE_KEY };
+                        assert_eq!(data, key.as_bytes());
                         None
                     }
                     "commit" => {
@@ -907,12 +1102,13 @@ mod tests {
         ));
         fs::write(&path, test_image()).unwrap();
         for (cmd, dry_run, signed) in cases {
-            let custom_key = cmd == "start-jit-key";
-            let cmd = if custom_key { "start-jit" } else { cmd };
+            let (cmd, jit_key) = match cmd {
+                "start-jit-key" => ("start-jit", Some("/sys/test.elf")),
+                "start-jit-relax" => ("start-jit", Some("/sys/makepad-relax.elf")),
+                _ => (cmd, None),
+            };
             let mut args = vec![cmd.to_string(), addr.clone()];
-            if custom_key {
-                args.push("/sys/test.elf".into());
-            }
+            args.extend(jit_key.map(String::from));
             if cmd == "stage" {
                 args.extend(["B".into(), path.to_str().unwrap().into(), "--tries".into(), "2".into()]);
             }
@@ -934,7 +1130,7 @@ mod tests {
             }
             let mut out = Vec::new();
             run_with_env(&args, env, &mut out).unwrap();
-            if matches!(cmd, "console" | "threads" | "pstore") {
+            if matches!(cmd, "console" | "threads" | "sched" | "pstore") {
                 assert_eq!(out, text);
             } else {
                 assert!(std::str::from_utf8(&out).unwrap().starts_with(&format!("OK {cmd} epoch 3")));
@@ -954,6 +1150,84 @@ mod tests {
             let n = build_chunk(&mut buf, head, piece).unwrap();
             board.send_to(&buf[..n], peer).unwrap();
         }
+    }
+
+    #[test]
+    fn loopback_export_cohort_pages_checks_and_publishes() {
+        let cohort = |count: usize, fill: u8| {
+            let mut run = [&b"RLXCOHO2"[..], &[7; 32], &u32::MAX.to_le_bytes(), &(count as u32).to_le_bytes(), &vec![fill; count * 36]].concat();
+            let sum = Sha256::digest(&run);
+            run.extend_from_slice(&sum);
+            run
+        };
+        // Two runs over three slices, one of exactly a slice, and one an older system left.
+        let long = [cohort(3000, 1), cohort(1000, 2)].concat();
+        let exact = [cohort(1000, 3), cohort((STORE_READ_MAX_BYTES - 36_080 - 80) / 36, 4)].concat();
+        assert!(long.len() > 2 * STORE_READ_MAX_BYTES && exact.len() == STORE_READ_MAX_BYTES);
+        for bytes in [&long, &exact] { assert_eq!(check_cohort(bytes), Ok(())); }
+        let mut torn = long.clone();
+        torn[STORE_READ_MAX_BYTES] ^= 1;
+        for (bad, why) in [(&torn[..], "checksum"), (&long[..long.len() - 1], "cut short"), (&long[..40], "shorter"), (b"", "shorter"),
+            (&[&long[..], b"x"].concat(), "after its end"), (&[&b"RLXCOHO1"[..], &[0; 72]].concat(), "not an RLXCOHO2")] {
+            assert!(check_cohort(bad).unwrap_err().contains(why), "{why}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("dho900-live-cohort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let run = |files: Vec<(&'static str, Vec<u8>)>, tear: bool| {
+            let board = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let addr = board.local_addr().unwrap().to_string();
+            board.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            thread::scope(|scope| {
+                let served = scope.spawn(|| {
+                    let (mut buf, mut tear, mut reads) = ([0; UDP_MAX_PAYLOAD + 1], tear, 0);
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let Ok((n, peer)) = board.recv_from(&mut buf) else { continue };
+                        let (h, payload) = verify_frame(&buf[..n]).unwrap();
+                        assert_eq!(h.push_kind(), Some(PushKind::StoreRead));
+                        authorize_ota_header(Some(&[0x0c; 32]), &h).expect("a signed read");
+                        let (key, offset, max_len) = makepad_os_core::ota::split_store_read(payload).unwrap();
+                        assert!(is_allowed_store_read_key(key));
+                        let mut answer = if key == STARTUP_COHORT_DIR {
+                            files.iter().map(|(name, b)| format!("{name} {}\n", b.len())).collect::<String>().into_bytes()
+                        } else {
+                            let bytes = &files.iter().find(|(name, _)| key.ends_with(name)).unwrap().1;
+                            bytes[offset as usize..].iter().copied().take(max_len as usize).collect()
+                        };
+                        // The first pull straddles a rewrite of the file.
+                        if offset != 0 && std::mem::take(&mut tear) { answer[0] ^= 1; }
+                        reads += 1;
+                        answer_patch(&board, peer, OtaStatus::Ok, h.seq, &answer, None);
+                    }
+                    reads
+                });
+                let mut out = Vec::new();
+                let args = ["export-cohort", &addr, "--out", dir.to_str().unwrap(), "--key", &"0c".repeat(32)].map(String::from);
+                let result = run_with_env(&args, None, &mut out);
+                done.store(true, std::sync::atomic::Ordering::Release);
+                let reads: usize = served.join().unwrap();
+                (result, String::from_utf8(out).unwrap(), reads)
+            })
+        };
+        let (result, out, reads) = run(vec![("0123456789abcdef.order", long.clone()), ("fedcba9876543210.order", exact.clone()),
+            ("00000000000000aa.order", b"RLXCOHO1".to_vec())], true);
+        result.unwrap();
+        assert!(out.contains("exported 2 cohorts (") && out.contains("skipped 00000000000000aa.order (8 bytes)"), "{out}");
+        assert!(reads >= 1 + 2 * 3 + 2 + 3, "{reads} reads");
+        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["0123456789abcdef.order", "fedcba9876543210.order"]);
+        assert!(fs::read(dir.join(&names[0])).unwrap() == long && fs::read(dir.join(&names[1])).unwrap() == exact);
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Nothing is written for a name that leaves the folder, nor when no cohort is there.
+        for (files, why) in [(vec![("../escape.order", exact)], "unexpected line"), (vec![], "no usable startup cohort")] {
+            assert!(run(files, false).0.unwrap_err().contains(why));
+            assert!(!dir.exists());
+        }
+        let args = ["export-cohort", "192.0.2.1"].map(String::from);
+        assert!(run_with_env(&args, None, &mut io::sink()).unwrap_err().contains("export-cohort requires --key"));
     }
 
     #[test]
@@ -1023,11 +1297,51 @@ mod tests {
         let mut out = Vec::new();
         run_with_env(&args("/src/apps/x/src/view.splash"), None, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with("OK patch /src/apps/x/src/view.splash") && out.contains(": live\n"), "{out}");
+        assert!(out.starts_with("OK patch /src/apps/x/src/view.splash") && out.contains(": runs now\n") && out.contains("\nupload "), "{out}");
         assert!(out.contains(std::str::from_utf8(&report).unwrap()));
         fs::remove_file(file).unwrap();
         let patches = task.join().unwrap();
         assert_eq!(patches, [("/src/apps/x/src/app.rs".to_string(), source.clone()), ("/src/apps/x/src/view.splash".to_string(), source)]);
+    }
+
+    #[test]
+    fn loopback_app_controls_reach_the_edit_service() {
+        let board = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        board.set_read_timeout(Some(DEADLINE)).unwrap();
+        let addr = board.local_addr().unwrap().to_string();
+        let restart = |pristine, clear_overlay| AppControl::Restart { pristine, clear_overlay };
+        let cases: [(&[&str], AppControl); 4] = [(&["app-status"], AppControl::Status), (&["restart-app"], restart(false, false)),
+            (&["restart-app", "--clear-overlay", "--pristine"], restart(true, true)), (&["restart-app"], restart(false, false))];
+        let task = thread::spawn(move || {
+            let mut buf = [0; UDP_MAX_PAYLOAD + 1];
+            for i in 0..4 {
+                let (n, peer) = board.recv_from(&mut buf).unwrap();
+                let (chunk, frame) = parse_chunk(&buf[..n]).unwrap();
+                assert_eq!(chunk.total_len as usize, frame.len());
+                let (h, payload) = verify_frame(frame).unwrap();
+                authorize_ota_header(Some(&[0x0c; 32]), &h).expect("a signed control");
+                assert_eq!(h.push_kind(), Some(PushKind::AppControl));
+                let (name, args) = makepad_os_core::ota::split_patch_payload(payload).unwrap();
+                assert_eq!(AppControl::decode(std::str::from_utf8(name).unwrap(), args), Some(Ok(cases[i].1)));
+                let status = if i == 3 { OtaStatus::Saved } else { OtaStatus::Ok };
+                answer_patch(&board, peer, status, h.seq, b"generation 2", None);
+            }
+        });
+        for (i, (words, _)) in cases.iter().enumerate() {
+            let args: Vec<String> = [&[words[0], addr.as_str()], &words[1..], &["--key", &"0c".repeat(32)]].concat()
+                .into_iter().map(String::from).collect();
+            let mut out = Vec::new();
+            let result = run_with_env(&args, None, &mut out);
+            if i == 3 { assert!(result.unwrap_err().contains("generation 2")); continue; }
+            result.unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with(&format!("OK {} in ", words[0])) && out.contains("generation 2"), "{out}");
+        }
+        task.join().unwrap();
+        for bad in [vec!["restart-app", "192.0.2.1", "--now"], vec!["app-status", "192.0.2.1"]] {
+            let args: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(run_with_env(&args, None, &mut io::sink()).is_err());
+        }
     }
 
     #[test]
@@ -1036,10 +1350,10 @@ mod tests {
         let addr = board.local_addr().unwrap();
         board.set_read_timeout(Some(DEADLINE)).unwrap();
         let image = test_image();
-        let cases: [(PushKind, &[u8]); 6] =
+        let cases: [(PushKind, &[u8]); 8] =
             [(PushKind::KernelKexec, &image), (PushKind::ReadPstore, b"console"), (PushKind::ReadPstore, b"threads"),
-             (PushKind::ReadPstore, b""), (PushKind::Reboot, b""),
-             (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD)];
+             (PushKind::ReadPstore, b"sched"), (PushKind::ReadPstore, b""), (PushKind::Reboot, b""),
+             (PushKind::StoreRead, b"\0\0\0\0\0\0\x01\0/cache/startup/"), (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD)];
         let request_count = cases.len() + 1;
         let task = thread::spawn(move || {
             let mut buf = [0; UDP_MAX_PAYLOAD];
@@ -1085,7 +1399,11 @@ mod tests {
             assert!(run_with_env(&clear, None, &mut Vec::new()).unwrap_err().ends_with(&format!("{command} requires --key or MAKEPAD_OTA_KEY")));
         }
         let err = run_with_env(&args, Some(OsStr::new("malformed-key")), &mut Vec::new()).unwrap_err();
-        assert_eq!(err, "OTA key must contain exactly 64 hexadecimal digits");
+        assert!(err.contains("six words") && err.contains("64 hexadecimal digits") && !err.contains("malformed"), "{err}");
+        for path in ["/etc/ota.key", "/secrets/ota.key"] {
+            let put = ["put".to_string(), addr.to_string(), path.into(), "no-such-file".into()];
+            assert!(run_with_env(&put, Some(OsStr::new(&"0c".repeat(32))), &mut Vec::new()).unwrap_err().contains("never changes over the network"));
+        }
     }
 }
 
@@ -1093,16 +1411,10 @@ mod tests {
 mod pool_tests {
     use super::*;
     use makepad_os_core::{
-        abi::{crc32_ieee, StoreHolds, STORE_HOLD_CLAIM, STORE_HOLD_LEASE},
-        jit_cache_pack::{read_receiver, V2Entry, V2Head, V2Kind, V2Reader, V2Writer, V2_MIN_CHUNK},
-        jit_manifest::{pool_app_digest, PoolTarget, POOL_SELECTOR_KEY},
-        pool_wire::{
-            frame::PackBuilder,
-            index::{encode_index, AppEntry, Binding, FunctionEntry, Identity, PackEntry, Page, Section},
-            recipe::{AppKey, AppRecipe, AppSeal, Ordinals},
-            record::{DataKind, DataRecord, DiagTail, Record, Table},
-            Digest32, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolFeatureFlags, TierRank, TierVerdict,
-        },
+        abi::{StoreHolds, STORE_HOLD_CLAIM, STORE_HOLD_LEASE},
+        jit_cache_pack::{fixture, installed, RELEASE_SELECTOR_KEY},
+        jit_manifest::pool_app_digest,
+        pool_wire::{recipe::{AppKey, AppSeal}, Digest32},
         store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE},
     };
     use std::collections::VecDeque;
@@ -1110,66 +1422,16 @@ mod pool_tests {
     const KEY: [u8; 32] = [41; 32];
     fn sha(bytes: &[u8]) -> Digest32 { Digest32(Sha256::digest(bytes)) }
 
-    #[derive(PartialEq, Clone, Copy)]
-    enum Fault { None, LastFrame, ColdFrame, ColdSlot, Target }
-
-    // Two separately packed records. As in the transport fixtures, the
-    // locators exercise frame integrity without executing target code.
-    fn archive(seed: u8, fault: Fault) -> Vec<u8> {
-        let id = FileId16([seed; 16]);
-        let d = Digest32([seed; 32]);
-        let mut builder = PackBuilder::new(4096).unwrap();
-        let (mut functions, mut bindings, mut ids, mut symbols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for slot in 0..2u8 {
-            let obj = Digest32([slot + 1; 32]);
-            builder.cut(None).unwrap();
-            let entry = builder.push(&Record::Data(DataRecord {
-                data_id: obj, kind: DataKind::Rodata, align: 8, size: 64, init: &[seed; 64],
-                syms: Table::new(&[]), relocs: Table::new(&[]), diag: DiagTail::EMPTY,
-            })).unwrap();
-            let frame_id = if slot == 1 && fault == Fault::ColdFrame { 2 } else { slot as u64 };
-            let f = FunctionEntry {
-                fn_code_key: obj, cert_digest: d, object_id: obj, dep_summary_digest: d, cert_locator: None,
-                locator: FrameLocator { pack_id: id, frame_id, raw_offset: 0, raw_len: entry.len },
-                verdict: TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
-                    counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 },
-            };
-            f.encode(&mut functions).unwrap();
-            let start = ids.len();
-            Identity { namespace: d, tag: 1, payload: &[slot] }.encode(&mut ids).unwrap();
-            let symbol = sha(&ids[start..]);
-            symbols.push((symbol, slot as u64));
-            Binding { symbol, identity_off: start as u64, identity_len: (ids.len() - start) as u64,
-                fn_code_key: obj, mode: LoweringMode::Normal, selected: Some(f.selection()) }.encode(&mut bindings).unwrap();
-        }
-        symbols.sort();
-        let symbols: Vec<_> = symbols.iter().flat_map(|(_, i)| i.to_le_bytes()).collect();
-        let mut pack = builder.finish(&sha).unwrap();
-        if fault == Fault::LastFrame { *pack.last_mut().unwrap() ^= 1; }
-        let mut packs = Vec::new();
-        PackEntry { pack_id: id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut packs).unwrap();
-        let target = if fault == Fault::Target { PoolTarget::X86_64Linux } else { PoolTarget::Aarch64LinuxLlsc };
+    /// The WM of `target`, with code of its own for each `revision`.
+    fn archive_for(target: PoolTarget, revision: u8) -> Vec<u8> {
+        let d = Digest32([7; 32]);
         let key = AppKey { app_id_digest: pool_app_digest("wm"), target_triple_digest: target.digest(), profile_digest: sha(b"release") };
         let seal = AppSeal { key, source_seal: d, std_digest: d, abi: d, codegen_id: d, host_provided_abi: d,
             feature_flags: 0, profile_flags: 0, build_env_digest: d };
-        let (mut recipes, mut apps) = (Vec::new(), Vec::new());
-        let empty = Ordinals::new(&[]);
-        AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]),
-            cold: Ordinals::new(if fault == Fault::ColdSlot { &[2] } else { &[1] }),
-            data: empty, statics: empty, vtables: empty, ctors: empty, order: empty }.encode(&mut recipes).unwrap();
-        AppEntry { key, first_binding: 0, binding_count: 2, recipe_off: 0, recipe_len: recipes.len() as u64 }.encode(&mut apps).unwrap();
-        let pages = [(Section::Packs, packs), (Section::Functions, functions), (Section::Bindings, bindings),
-            (Section::Symbols, symbols), (Section::Identities, ids), (Section::Apps, apps), (Section::Recipes, recipes)];
-        let pages = pages.each_ref().map(|(section, bytes)| Page { section: *section, bytes });
-        let mut root = Vec::new();
-        encode_index(42, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
-        let tuple = GenTuple { generation: 42, index_id: FileId16([99; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
-        let entries = vec![V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
-            V2Entry { kind: V2Kind::Pack, id, len: pack.len() as u64, sha256: sha(&pack) }];
-        let mut writer = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, entries).unwrap();
-        for bytes in [&root, &pack] { writer.write(bytes).unwrap(); writer.end_entry().unwrap(); }
-        writer.finish().unwrap()
+        fixture::archive(target.arch(), &[seal], revision)
     }
+
+    fn archive(revision: u8) -> Vec<u8> { archive_for(PoolTarget::Aarch64LinuxLlsc, revision) }
 
     fn packet(op: Op, token: [u8; 32], pos: u64, body: &[u8]) -> Vec<u8> {
         pool::encode(&mut [0; pool::MAX_PACKET], &KEY, op, &token, pos, body).unwrap().to_vec()
@@ -1252,11 +1514,11 @@ mod pool_tests {
                     let packet = pool::decode(&KEY, &bytes).unwrap();
                     session.handle(store, &mut link, &KEY, packet, 1, [5; 32], Ok(()), &NeverCancel);
                 }
-                assert_eq!(store.kv_count(), 3);
+                assert_eq!(store.kv_count(), 2);
                 assert!(!store.in_transaction());
             })
         });
-        let mut archive = Cursor::new(archive(8, Fault::None));
+        let mut archive = Cursor::new(archive(8));
         for _ in 0..2 {
             let selected = send_pool(&mut archive, &KEY, |bytes| {
                 tx.send(bytes.to_vec()).unwrap();
@@ -1270,7 +1532,7 @@ mod pool_tests {
 
     #[test]
     fn pool_sender_refuses_v1_stale_and_wrong_capabilities() {
-        let mut file = io::Cursor::new(archive(8, Fault::None));
+        let mut file = io::Cursor::new(archive(8));
         let v1 = OtaAck::new(OtaStatus::Ok, 1, 0, 0).to_bytes().to_vec();
         let stale = packet(Op::Ack, [42; 32], 0, &[1; 32]);
         let mut mixed = stale.clone();
@@ -1297,29 +1559,13 @@ mod pool_tests {
 
     #[test]
     fn pool_preflight_bounds_and_bad_cold_content_leave_no_writes() {
-        let good = archive(8, Fault::None);
-        let reader = V2Reader::open(&good[..]).unwrap();
-        let table = |len| {
-            let mut rows = reader.entries().to_vec();
-            rows[1].len = len;
-            let head = V2Head { total_len: rows[0].len.wrapping_add(len), ..*reader.head() };
-            let mut out = head.encode().to_vec();
-            let start = out.len();
-            for row in rows { out.extend(row.encode()); }
-            out.extend(crc32_ieee(&out[start..]).to_le_bytes());
-            out
-        };
-        let limit = (STORE_PUT_MAX_BYTES - 4 - reader.entries()[1].key().unwrap().as_bytes().len()) as u64;
-        assert!(V2Reader::open(&table(limit)[..]).is_ok());
-        let mut bad = vec![table(limit + 1), table(u64::MAX - 1)];
-        for fault in [Fault::LastFrame, Fault::ColdFrame, Fault::ColdSlot, Fault::Target] {
-            bad.push(archive(8, fault));
+        let good = archive(8);
+        let mut bad = vec![archive_for(PoolTarget::X86_64Linux, 8), good[..good.len() - 1].to_vec(), good[..50].to_vec(), [&good[..], &[0]].concat()];
+        for at in [0, 9, good.len() / 2, good.len() - 1] {
+            let mut altered = good.clone();
+            altered[at] ^= 1;
+            bad.push(altered);
         }
-        bad.push(good[..good.len() - 1].to_vec());
-        bad.push(good[..50].to_vec());
-        let mut trailer = good.clone();
-        *trailer.last_mut().unwrap() ^= 1;
-        bad.push(trailer);
         on_store(|store| {
             let (mut link, mut session) = (Mock::default(), pool::Session::default());
             for bytes in &bad {
@@ -1337,8 +1583,8 @@ mod pool_tests {
 
     #[test]
     fn pool_interruption_at_every_boundary_and_lost_replies() {
-        let first = archive(7, Fault::None);
-        let second = archive(8, Fault::None);
+        let first = archive(7);
+        let second = archive(8);
         let count = second.len().div_ceil(pool::DATA) + 1;
         for cut in 0..=count {
             on_store(|store| {
@@ -1346,14 +1592,14 @@ mod pool_tests {
                 link.start(&mut session, store, &first);
                 let ack = link.deliver(&mut session, store);
                 assert_eq!((ack.op, ack.value), (Op::Ack, 1));
-                let old = read_receiver(store).unwrap();
+                let old = installed(store).unwrap();
                 let before = store.superblock().generation;
                 link.start(&mut session, store, &second);
                 link.incoming.truncate(cut);
                 if cut > 0 { link.deliver(&mut session, store); }
                 assert!(!store.in_transaction());
                 if cut != count {
-                    assert_eq!(read_receiver(store).unwrap(), old);
+                    assert_eq!(installed(store).unwrap(), old);
                     assert_eq!(store.superblock().generation, before);
                 }
                 link.start(&mut session, store, &second);
@@ -1366,11 +1612,11 @@ mod pool_tests {
                 link.incoming.push_back(commit);
                 let ack = link.deliver(&mut session, store);
                 assert_eq!((ack.op, ack.value), (Op::Ack, 2));
-                let selected = read_receiver(store).unwrap().selector.unwrap();
-                assert_eq!(selected.previous, Some(old.selector.unwrap().current));
+                let selected = installed(store).unwrap().unwrap();
+                assert_eq!(selected.previous, Some(old.unwrap().current));
                 assert_eq!(selected.current.generation, 2);
-                assert_eq!(store.superblock().generation, before + 2);
-                assert_eq!(store.kv_count(), 5);
+                assert_eq!(store.superblock().generation, before + 1, "one commit");
+                assert_eq!(store.kv_count(), 3);
             });
         }
     }
@@ -1399,7 +1645,7 @@ mod pool_tests {
             fn progress(&mut self) { self.heard = self.now.get(); }
             fn protect(&mut self) -> std::result::Result<(), ArchiveError> { self.mock.protect() }
         }
-        let bytes = archive(7, Fault::None);
+        let bytes = archive(7);
         on_store(|store| {
             let now = Cell::new(0);
             let (mut port, mut session) = (Clocked { mock: Mock::default(), now: &now, heard: 0 }, pool::Session::default());
@@ -1410,7 +1656,7 @@ mod pool_tests {
             assert_eq!((ack.op, ack.value), (Op::Ack, 1));
             assert!(now.get() > 3, "the importer polled its liveness hook");
             // A host that only repeats itself is still silent.
-            port.mock.start(&mut session, store, &archive(8, Fault::None));
+            port.mock.start(&mut session, store, &archive(8));
             let first = port.mock.incoming.pop_front().unwrap();
             port.mock.incoming = VecDeque::from(vec![first.clone(); 8]);
             session.handle(store, &mut port, &KEY, pool::decode(&KEY, &first).unwrap(), 1, [7; 32], Ok(()), &Work(&now));
@@ -1422,7 +1668,7 @@ mod pool_tests {
 
     #[test]
     fn pool_reset_mixed_packets_and_stale_expectations() {
-        let bytes = archive(7, Fault::None);
+        let bytes = archive(7);
         on_store(|store| {
             let (mut link, mut session) = (Mock::default(), pool::Session::default());
             let token = link.start(&mut session, store, &bytes);
@@ -1442,14 +1688,14 @@ mod pool_tests {
             let before = store.superblock().generation;
             assert_eq!(link.deliver(&mut session, store).op, Op::Refused);
             assert_eq!(store.superblock().generation, before);
-            assert!(read_receiver(store).unwrap().selector.is_none());
+            assert!(installed(store).unwrap().is_none());
             link.start(&mut session, store, &bytes);
             let (mut other, mut writer) = (Mock::default(), pool::Session::default());
-            other.start(&mut writer, store, &archive(8, Fault::None));
+            other.start(&mut writer, store, &archive(8));
             assert_eq!(other.deliver(&mut writer, store).op, Op::Ack);
-            let selected = read_receiver(store).unwrap();
+            let selected = installed(store).unwrap();
             assert_eq!(link.deliver(&mut session, store).op, Op::Refused);
-            assert_eq!(read_receiver(store).unwrap(), selected);
+            assert_eq!(installed(store).unwrap(), selected);
         });
     }
 
@@ -1480,10 +1726,10 @@ mod pool_tests {
         let disk = Disk { bytes: vec![0; 64 * STORE_BLOCK_SIZE], fail_flush: None };
         let mut store = Store::format(disk, &mut work).unwrap();
         let (mut link, mut session) = (Mock::default(), pool::Session::default());
-        let bytes = archive(9, Fault::None);
+        let bytes = archive(9);
         link.start(&mut session, &mut store, &bytes);
-        // Two dependency flushes, then the selector bitmap and superblock.
-        store.device().fail_flush = Some(4);
+        // The one commit's flushes: the file, the selector and the bitmap, then the superblock.
+        store.device().fail_flush = Some(2);
         let receipt = link.incoming.back().unwrap().clone();
         let ack = link.deliver(&mut session, &mut store);
         assert_eq!((ack.op, ack.value), (Op::Refused, OtaStatus::Indeterminate as u64));
@@ -1500,8 +1746,8 @@ mod pool_tests {
 
     #[test]
     fn pool_protection_survives_the_last_lease() {
-        let selector = POOL_SELECTOR_KEY.as_bytes();
-        let key = b"/cache/code/packs/immutable";
+        let selector = RELEASE_SELECTOR_KEY.as_bytes();
+        let key = b"/cache/release/immutable";
         let mut holds = StoreHolds::new(Vec::new());
         assert!(holds.ota_can_clear_cache() && holds.ota_pool_idle(selector));
         assert!(!holds.protects(key));

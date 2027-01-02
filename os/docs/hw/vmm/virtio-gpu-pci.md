@@ -383,6 +383,7 @@ Every request and every response on both `controlq` and `cursorq` begins with th
 
 1. **Unfenced requests (`flags & VIRTIO_GPU_FLAG_FENCE == 0`):**
    - The device MAY enqueue the work asynchronously and return the descriptor chain to `controlq`'s used ring immediately with `resp.flags = 0`, `resp.fence_id = 0`, `resp.ctx_id = 0`, `resp.ring_idx = 0`.
+   - Exception: an unfenced Venus `SUBMIT_3D` that carries `vkWaitRingSeqnoMESA` or `vkDestroyRingMESA` and is not yet satisfied orders the commands behind it. Linux sends such a wait, `RESOURCE_CREATE_BLOB` and `RESOURCE_MAP_BLOB` in one kick, all unfenced, and the map with `ctx_id = 0`. The device MUST hold the wait, later submissions and host blobs of that context, and every command that names a held resource, in submission order. It MUST NOT hold anything else or block its own thread.
 2. **Fenced requests (`flags & VIRTIO_GPU_FLAG_FENCE != 0`):**
    - The device MUST hold the descriptor chain and MUST NOT place it in the used ring until command execution (including GPU submission completion associated with that timeline) has finished.
    - When returning the response, the device MUST:

@@ -9,7 +9,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use makepad_os_usb_class::telemetry::STORE_IO;
 use makepad_os_core::{
     abi::{StoreHoldRecord, StoreHolds}, block_cache::{CacheStats, CachedBlockDevice}, hal::HalError, lockdep::rank,
-    store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE}, sync::IrqSpinLock,
+    store::{workspace_len, BlockDevice, Store, StoreSuperblock, STORE_BLOCK_SIZE}, store_update::{self, RunningKernel}, sync::IrqSpinLock,
 };
 #[cfg(feature = "board-apple")]
 use makepad_os_core::store::read_gate::ReadGate;
@@ -332,13 +332,8 @@ pub(super) fn with_store_locked<T>(slot: &mut StoreSlot, f: impl FnOnce(&mut Sto
 /// raw store can reside on a much larger stick: size the bitmap workspace from the newest
 /// valid superblock, rather than from the capacity of the medium.
 fn store_workspace(dev: &mut impl BlockDevice) -> Result<Vec<u8>, HalError> {
-    use makepad_os_core::store::StoreSuperblock;
-    let mut ws = vec![0; 2 * STORE_BLOCK_SIZE];
-    dev.read_blocks(0, &mut ws)?;
-    let blocks = ws.chunks_exact(STORE_BLOCK_SIZE).enumerate()
-        .filter_map(|(slot, block)| StoreSuperblock::decode(block, slot as u64, dev.block_count()))
-        .max_by_key(|sb| sb.generation).ok_or(HalError::NotFound)?.total_blocks;
-    let size = workspace_len(blocks);
+    let mut ws = vec![0; STORE_BLOCK_SIZE];
+    let size = workspace_len(StoreSuperblock::read(dev, &mut ws)?.total_blocks);
     ws.try_reserve_exact(size - ws.len()).map_err(|_| HalError::OutOfMemory)?;
     ws.resize(size, 0);
     Ok(ws)
@@ -349,7 +344,26 @@ fn store_workspace(dev: &mut impl BlockDevice) -> Result<Vec<u8>, HalError> {
 ///
 /// [`store_update::apply_pending`]: makepad_os_core::store_update::apply_pending
 fn apply_pending(store: &mut Store<'_, impl BlockDevice>) {
-    makepad_os_core::store_update::apply_pending(store, super::timer::monotonic_ns, kick_watchdog, |line| kprintln!("{}", line));
+    store_update::apply_pending(store, &running_kernel(), super::timer::monotonic_ns, kick_watchdog, |line| kprintln!("{}", line));
+}
+
+/// This kernel by its text, which leads its flat Image. The installed first stage mounts the
+/// store too, before it starts the kernel of a slot.
+fn running_kernel() -> RunningKernel<'static> {
+    #[cfg(feature = "board-apple")]
+    let ((len, sha256), images) = (super::apple_boot::running_text_len_and_sha256(), &[store_update::AB_SLOT_A_KEY, store_update::AB_SLOT_B_KEY]);
+    #[cfg(not(feature = "board-apple"))]
+    let ((len, sha256), images) = {
+        extern "C" {
+            static __kernel_start: u8;
+            static __text_end: u8;
+        }
+        let start = &raw const __kernel_start;
+        // SAFETY: the linker's bounds of the text, mapped read-only for the whole boot.
+        let text = unsafe { core::slice::from_raw_parts(start, (&raw const __text_end).addr() - start.addr()) };
+        ((text.len(), makepad_os_core::ota::Sha256::digest(text)), &super::update::SLOTS)
+    };
+    RunningKernel { sha256, len: len as u64, images, hands_over: true }
 }
 
 fn kick_watchdog() {
@@ -366,6 +380,7 @@ fn mount_on(mut dev: StoreDev) -> Result<Store<'static, StoreDev>, HalError> {
     match Store::mount(dev, unsafe { &mut *workspace }) {
         Ok(mut store) => {
             store.enable_index();
+            if store.bitmap_rebuilt() { kprintln!("[store] the block bitmap was damaged: rebuilt from the tables"); }
             // The mount is still private. No store lock, mmap pins or JIT readers yet.
             if store.device().is_ota_writable() { apply_pending(&mut store); }
             Ok(store)
@@ -497,10 +512,15 @@ impl StoreSlot {
 /// settings from its current store into `image`, or refuses the flash.
 #[cfg(feature = "board-apple")]
 fn carry_device_state(current: &mut Store<'_, impl BlockDevice>, image: &mut [u8]) -> Result<(), HalError> {
-    let kept = makepad_os_core::store_update::preserve_device_state(current, image, wireless::bt::pairing::stage_bonds)
+    let kept = store_update::preserve_device_state(current, image, wireless::bt::pairing::stage_bonds)
         .inspect_err(|e| kprintln!("[usb-rescue] refusing to flash: device state not carried over ({e:?})"))?;
-    kprintln!("[usb-rescue] carrying {} Bluetooth pairing(s) and {} device key(s) into the new store", kept.bonds, kept.keys);
+    log_carried(kept);
     Ok(())
+}
+
+#[cfg(feature = "board-apple")]
+fn log_carried(kept: store_update::Preserved) {
+    kprintln!("[usb-rescue] carrying {} Bluetooth pairing(s) and {} device key(s) into the new store", kept.bonds, kept.keys);
 }
 
 /// Validate before retiring the mount. Once writing starts, even a failed write leaves
@@ -522,28 +542,20 @@ pub fn flash_verified_store_image(image: &mut [u8]) -> Result<usize, HalError> {
 }
 
 /// Flashes over an ANS store that no mount holds, as after a RAM override or an interrupted
-/// replacement. A store that still mounts there keeps its device state; a blank or damaged
-/// one has none left to carry, so it is replaced as is.
+/// replacement. A blank disk is replaced as is. A store there keeps its device state, or is not
+/// replaced ([`store_update::prepare_replacement`]).
 #[cfg(feature = "board-apple")]
 pub(super) fn flash_unmounted_store_image(
     dev: &mut super::apple_boot::apple_nvme_hw::AnsBlockDev, image: &mut [u8],
 ) -> Result<usize, HalError> {
     dev.validate_image(image)?;
-    let mut workspace = match store_workspace(dev) {
-        Ok(ws) => Some(ws),
-        Err(HalError::NotFound) => None,
-        Err(e) => return Err(e),
-    };
-    let current = match workspace.as_mut() {
-        Some(ws) => Store::mount(&mut *dev, ws),
-        None => Err(HalError::NotFound),
-    };
-    match current {
-        Ok(mut current) => carry_device_state(&mut current, image)?,
-        Err(HalError::NotFound | HalError::Corrupt | HalError::InvalidArg) => {
-            kprintln!("[usb-rescue] no mountable MakepadOS-Store on the SSD: nothing to carry over");
+    match store_update::prepare_replacement(dev, image, wireless::bt::pairing::stage_bonds) {
+        Ok(Some(kept)) => log_carried(kept),
+        Ok(None) => kprintln!("[usb-rescue] no MakepadOS-Store on the SSD that could keep anything: nothing to carry over"),
+        Err(e) => {
+            kprintln!("[usb-rescue] refusing to flash: the SSD holds a store whose device state cannot be carried over ({e:?})");
+            return Err(e);
         }
-        Err(e) => return Err(e),
     }
     let checked = dev.validate_image(image)?;
     dev.write_image(checked)

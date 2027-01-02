@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering::*};
 
 pub const CONSOLE_RING_SLOTS: usize = 256;
 pub const CONSOLE_SLOT_BYTES: usize = 256;
@@ -10,9 +10,13 @@ pub const CHUNK_ALL_SINKS: u8 = 0;
 pub const CHUNK_RING_ONLY: u8 = 1;
 const SLOT_WORDS: usize = CONSOLE_SLOT_BYTES / 8;
 const MAX_RESERVE_RETRIES: usize = 64;
+/// The longest `settle` tries.
+pub const SETTLE_NS: u64 = 20_000_000;
 
 #[repr(align(64))]
 struct ConsoleSlot {
+    /// 256 for each finished lap, and one more while the slot holds a chunk. Counted without the
+    /// slot's index, so a new ring is all zeros: a static one is in `.bss`, not in the kernel's file.
     seq: AtomicU64,
     len: AtomicU16,
     flags: AtomicU8,
@@ -37,20 +41,21 @@ impl Drop for DrainGuard<'_> {
 
 impl LockFreeConsoleRing {
     pub const fn new() -> Self {
-        let mut slots = [const { ConsoleSlot {
-            seq: AtomicU64::new(0), len: AtomicU16::new(0), flags: AtomicU8::new(0),
-            data: [const { AtomicU64::new(0) }; SLOT_WORDS],
-        } }; CONSOLE_RING_SLOTS];
-        let mut i = 0;
-        while i < slots.len() {
-            slots[i].seq = AtomicU64::new(i as u64);
-            i += 1;
-        }
         Self {
-            slots, write_seq: AtomicU64::new(0), read_seq: AtomicU64::new(0),
+            slots: [const { ConsoleSlot {
+                seq: AtomicU64::new(0), len: AtomicU16::new(0), flags: AtomicU8::new(0),
+                data: [const { AtomicU64::new(0) }; SLOT_WORDS],
+            } }; CONSOLE_RING_SLOTS],
+            write_seq: AtomicU64::new(0), read_seq: AtomicU64::new(0),
             read_offset: AtomicU16::new(0), draining: AtomicBool::new(false),
             written_bytes: AtomicU64::new(0), dropped_chunks: AtomicU64::new(0), dropped_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// The slot of chunk `pos`, and its `seq` while it is free for that chunk.
+    fn slot(&self, pos: u64) -> (&ConsoleSlot, u64) {
+        let index = pos as usize % CONSOLE_RING_SLOTS;
+        (&self.slots[index], pos - index as u64)
     }
 
     pub fn push_chunk(&self, bytes: &[u8]) -> bool { self.push_chunk_with_flags(bytes, CHUNK_ALL_SINKS) }
@@ -72,8 +77,8 @@ impl LockFreeConsoleRing {
     fn push_one(&self, bytes: &[u8], flags: u8) -> bool {
         let mut pos = self.write_seq.load(Relaxed);
         for _ in 0..MAX_RESERVE_RETRIES {
-            let slot = &self.slots[pos as usize % CONSOLE_RING_SLOTS];
-            let diff = slot.seq.load(Acquire).wrapping_sub(pos) as i64;
+            let (slot, free) = self.slot(pos);
+            let diff = slot.seq.load(Acquire).wrapping_sub(free) as i64;
             if diff < 0 { return false; }
             if diff > 0 {
                 pos = self.write_seq.load(Relaxed);
@@ -92,7 +97,7 @@ impl LockFreeConsoleRing {
             slot.len.store(bytes.len() as u16, Relaxed);
             slot.flags.store(flags, Relaxed);
             self.written_bytes.fetch_add(bytes.len() as u64, Relaxed);
-            slot.seq.store(next, Release);
+            slot.seq.store(free + 1, Release);
             return true;
         }
         false
@@ -106,8 +111,8 @@ impl LockFreeConsoleRing {
     /// Copies at most one slot's remaining bytes while the caller owns the drain guard.
     fn peek(&self, out: &mut [u8]) -> Option<(u64, usize, usize, u8)> {
         let r = self.read_seq.load(Relaxed);
-        let slot = &self.slots[r as usize % CONSOLE_RING_SLOTS];
-        if slot.seq.load(Acquire) != r.wrapping_add(1) { return None; }
+        let (slot, free) = self.slot(r);
+        if slot.seq.load(Acquire) != free + 1 { return None; }
         let len = slot.len.load(Relaxed) as usize;
         let off = self.read_offset.load(Relaxed) as usize;
         let n = out.len().min(len - off);
@@ -127,7 +132,8 @@ impl LockFreeConsoleRing {
         if off == len {
             self.read_offset.store(0, Relaxed);
             self.read_seq.store(r.wrapping_add(1), Release);
-            self.slots[r as usize % CONSOLE_RING_SLOTS].seq.store(r.wrapping_add(CONSOLE_RING_SLOTS as u64), Release);
+            let (slot, free) = self.slot(r);
+            slot.seq.store(free.wrapping_add(CONSOLE_RING_SLOTS as u64), Release);
         } else {
             self.read_offset.store(off as u16, Relaxed);
         }
@@ -153,6 +159,24 @@ impl LockFreeConsoleRing {
             if sent < n { break; }
         }
         emitted
+    }
+
+    /// Drains into `log` until no text waits, also none that another consumer has taken: a chunk
+    /// leaves the ring only after its consumer has passed it on. A single drain that finds the ring in
+    /// other hands says nothing about the text in it.
+    ///
+    /// `log` takes a whole chunk or, if it would have to wait, none of it: then the text stays here
+    /// for a later drain. False if text still waits after `SETTLE_NS`, or once `stop` says so. Both
+    /// are looked at again after each slot's worth of text.
+    pub fn settle(&self, mut log: impl FnMut(&[u8]) -> bool, mut now_ns: impl FnMut() -> u64, mut stop: impl FnMut() -> bool) -> bool {
+        let end = now_ns().saturating_add(SETTLE_NS);
+        loop {
+            // A writer that found the drain in this core's hands has left its text to it.
+            fence(SeqCst);
+            if self.is_empty() { return true; }
+            if stop() || now_ns() >= end { return false; }
+            if self.try_drain(CONSOLE_SLOT_BYTES, |chunk| if log(chunk) { chunk.len() } else { 0 }) == 0 { core::hint::spin_loop(); }
+        }
     }
 
     pub fn is_empty(&self) -> bool { self.read_seq.load(Acquire) == self.write_seq.load(Acquire) }
@@ -290,6 +314,7 @@ mod tests {
     #[test]
     fn test_console_ring_chunk_flags_roundtrip() {
         let ring = LockFreeConsoleRing::new();
+        assert!(ring.slots.iter().all(|slot| slot.seq.load(Relaxed) == 0), "a static ring stays out of the kernel's file");
         let data = [0x81; CONSOLE_SLOT_BYTES + 3];
         assert!(ring.push_chunk_with_flags(&data, CHUNK_RING_ONLY));
         assert!(ring.push_chunk(b"\nX"));
@@ -315,6 +340,45 @@ mod tests {
         assert_eq!(wire, b"\r\nX");
         assert!(ring.is_empty());
         assert_eq!(ring.written_bytes(), (data.len() + 2) as u64);
+    }
+
+    #[test]
+    fn a_log_is_settled_only_when_another_consumer_has_passed_its_text_on() {
+        let (ring, log) = (LockFreeConsoleRing::new(), Mutex::new(Vec::new()));
+        let take = |b: &[u8]| { log.lock().unwrap().extend_from_slice(b); true };
+        // The clock moves on by a millisecond at each look.
+        let now = Cell::new(5);
+        let clock = || now.replace(now.get() + 1_000_000);
+        ring.push_chunk(b"old ");
+        // Another core is in the middle of a chunk while this one prints and wants its text logged.
+        ring.try_drain(4, |b| {
+            ring.push_chunk(b"new");
+            assert_eq!((ring.try_drain(CONSOLE_RING_CAP, |_| unreachable!()), log.lock().unwrap().len()), (0, 0), "one drain returns with nothing logged");
+            assert!(!ring.settle(take, clock, || false), "the wait is bounded");
+            assert_eq!((now.get(), log.lock().unwrap().len()), (5 + SETTLE_NS + 1_000_000, 0));
+            log.lock().unwrap().extend_from_slice(b);
+            b.len()
+        });
+        assert!(ring.settle(take, clock, || false));
+        assert_eq!(*log.lock().unwrap(), b"old new");
+    }
+
+    #[test]
+    fn settling_never_waits_for_a_busy_log_or_a_talkative_core() {
+        let ring = LockFreeConsoleRing::new();
+        let now = Cell::new(0);
+        let clock = || now.replace(now.get() + 1_000_000);
+        ring.push_chunk(b"kept");
+        let mut tries = 0;
+        assert!(!ring.settle(|_| { tries += 1; false }, clock, || false));
+        assert!(tries > 1 && now.get() == SETTLE_NS + 1_000_000, "{tries} {}", now.get());
+        assert!(!ring.settle(|_| unreachable!(), clock, || true), "a failing kernel logs nothing more");
+        // More text comes for each chunk that leaves.
+        now.set(0);
+        let mut text = Vec::new();
+        assert!(!ring.settle(|b| { text.extend_from_slice(b); ring.push_chunk(&[b'x'; CONSOLE_SLOT_BYTES]) }, clock, || false));
+        assert_eq!((now.get(), &text[..5]), (SETTLE_NS + 1_000_000, &b"keptx"[..]));
+        assert!(ring.settle(|_| true, || u64::MAX - 1, || false), "a clock near its end");
     }
 
     #[test]

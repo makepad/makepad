@@ -1,7 +1,6 @@
-//! Native-size, four-bit coverage masks for the boot status line.
-#![forbid(unsafe_code)]
+//! The atlas against an independent rasterization of the same outlines.
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
-use std::path::PathBuf;
+use makepad_os_boot_font::ATLAS;
 use ttf_parser::{Face, OutlineBuilder};
 
 struct Outline {
@@ -44,12 +43,10 @@ impl OutlineBuilder for Outline {
     }
 }
 
-fn main() {
-    const FONT: &str = "../../../widgets/resources/IBMPlexSans-Text.ttf";
-    const LICENSE: &str = "../../../widgets/resources/IBMPlexSans-OFL.txt";
-    println!("cargo:rerun-if-changed={FONT}");
-    println!("cargo:rerun-if-changed={LICENSE}");
-    let font = std::fs::read(FONT).unwrap();
+#[test]
+fn atlas_matches_the_outline_rasterizer() {
+    let resources = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../widgets/resources");
+    let font = std::fs::read(format!("{resources}/IBMPlexSans-Text.ttf")).unwrap();
     let face = Face::parse(&font, 0).unwrap();
     let mut atlas = vec![0u8; 4 * 95 * 4];
     for (size, em) in [15., 28., 40., 52.].into_iter().enumerate() {
@@ -74,6 +71,8 @@ fn main() {
             });
         }
     }
-    atlas.extend_from_slice(&std::fs::read(LICENSE).unwrap());
-    std::fs::write(PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("boot-font.bin"), atlas).unwrap();
+    atlas.extend_from_slice(&std::fs::read(format!("{resources}/IBMPlexSans-OFL.txt")).unwrap());
+    assert_eq!(ATLAS.len(), atlas.len());
+    let differing: Vec<_> = (0..atlas.len()).filter(|&i| ATLAS[i] != atlas[i]).collect();
+    assert!(differing.is_empty(), "{} bytes differ, first at {:?}", differing.len(), &differing[..differing.len().min(8)]);
 }

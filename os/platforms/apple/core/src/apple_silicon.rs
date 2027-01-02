@@ -9,7 +9,9 @@ pub enum AppleGen {
     M2,
     M3,
     M4,
+    A18Pro,
     M5,
+    M6,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppleTier {
@@ -17,6 +19,8 @@ pub enum AppleTier {
     Pro,
     Max,
     Ultra,
+    /// The chip ID covers several tiers and the tree does not settle which.
+    Unknown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AicGen {
@@ -37,6 +41,7 @@ pub enum AgxGen {
     G15,
     G16,
     G17,
+    G18,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupportTier {
@@ -45,8 +50,85 @@ pub enum SupportTier {
     VmRecommended,
 }
 
+/// What this port has proven about one subsystem of one exact chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppleSocSpec {
+pub enum SupportState {
+    /// No evidence from owned hardware: the subsystem gets no register access.
+    Unproven,
+    /// The driver may exchange queries with the block, but never commands that change device state.
+    ReadOnly,
+    /// Proven on owned hardware, writes included.
+    Live,
+}
+impl SupportState {
+    pub const fn allows_probe(self) -> bool { !matches!(self, Self::Unproven) }
+    pub const fn allows_writes(self) -> bool { matches!(self, Self::Live) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleSupport {
+    /// Interrupt controller published to device drivers.
+    pub aic: SupportState,
+    /// Recovery watchdog armed before the interrupt controller.
+    pub watchdog: SupportState,
+    pub smp: SupportState,
+    /// SMC telemetry (`ReadOnly`) and key writes, restart included (`Live`).
+    pub smc: SupportState,
+    /// The separate SMC session limited to the HDMI converter and wireless power keys.
+    pub hdmi_power: SupportState,
+    pub pcie: SupportState,
+    pub usb_host: SupportState,
+    pub ans_nvme: SupportState,
+}
+impl AppleSupport {
+    pub const UNPROVEN: Self = {
+        use SupportState::Unproven;
+        Self {
+            aic: Unproven, watchdog: Unproven, smp: Unproven, smc: Unproven,
+            hdmi_power: Unproven, pcie: Unproven, usb_host: Unproven, ans_nvme: Unproven,
+        }
+    };
+    /// The support of a chip ID; an unlisted chip has none.
+    pub fn for_chip(chip: u16) -> Self { soc_for_chip(chip).map_or(Self::UNPROVEN, |s| s.support) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxFamily {
+    AscV4,
+    AscV6,
+    M3,
+}
+
+/// Whether firmware leaves Apple's core controls, GXF/SPRR and `RVBAR` writable at EL2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreControl {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+/// The deepest idle instruction that keeps core state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleInstruction {
+    Wfi,
+    Wfe,
+}
+
+/// USB device-port DART values for a tree that omits them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbDartDefaults {
+    /// Streams programmed besides the port's own.
+    pub extra_sids: u32,
+    /// `DARTBLK` from the first translation instance.
+    pub blk_offset: u64,
+    pub vm_base: u64,
+}
+
+/// What the ADT cannot say about a chip. Addresses, interrupts, streams and tunables come from
+/// the live tree only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleSocProfile {
+    pub chip: u16,
     pub compatible: &'static str,
     pub gen: AppleGen,
     pub tier: AppleTier,
@@ -56,27 +138,49 @@ pub struct AppleSocSpec {
     pub page_size: usize,
     pub p_core_compat: Option<&'static str>,
     pub e_core_compat: Option<&'static str>,
+    /// `CPU_START` from PMGR `reg[0]`. There is no default: `None` means unknown.
+    pub cpu_start_offset: Option<u64>,
+    /// Coprocessor mailbox layout, `None` until known for this chip.
+    pub mailbox: Option<MailboxFamily>,
+    pub core_control: CoreControl,
+    pub idle: IdleInstruction,
+    pub usb_dart_defaults: Option<UsbDartDefaults>,
+    pub support: AppleSupport,
     /// Compatibility target of the port, independent of a particular boot's detected devices.
     pub support_tier: SupportTier,
 }
 
 use AppleGen::*;
 use AppleTier::*;
-const fn soc(compatible: &'static str, gen: AppleGen, tier: AppleTier) -> AppleSocSpec {
+const fn soc(chip: u16, compatible: &'static str, gen: AppleGen, tier: AppleTier, cpu_start_offset: Option<u64>) -> AppleSocProfile {
     use SupportTier::*;
-    let (aic, dart, agx, p, e, support) = match (gen, tier) {
+    let (aic, dart, agx, p, e, support_tier) = match (gen, tier) {
         (M1, Base) => (AicGen::V1, DartGen::T8020, AgxGen::G13, Some("apple,firestorm"), Some("apple,icestorm"), BareMetalGa),
         (M1, _) => (AicGen::V2, DartGen::T6000, AgxGen::G13, Some("apple,firestorm"), Some("apple,icestorm"), BareMetalGa),
         (M2, _) => (AicGen::V2, DartGen::T8110, AgxGen::G14, Some("apple,avalanche"), Some("apple,blizzard"), BareMetalGa),
         (M3, _) => (AicGen::V3, DartGen::T8110, AgxGen::G15, Some("apple,everest"), Some("apple,sawtooth"), BareMetalBringUp),
         (M4, Base) => (AicGen::V3, DartGen::T8110, AgxGen::G16, Some("apple,donan-p"), Some("apple,donan-e"), VmRecommended),
         (M4, _) => (AicGen::V3, DartGen::T8110, AgxGen::G16, Some("apple,brava-p"), Some("apple,brava-e"), VmRecommended),
+        (A18Pro, _) => (AicGen::V3, DartGen::T8110, AgxGen::G17, Some("apple,everest"), Some("apple,sawtooth"), VmRecommended),
         (M5, Base) => (AicGen::V3, DartGen::T8110, AgxGen::G17, Some("apple,hidra-p"), Some("apple,hidra-e"), VmRecommended),
         // The Pro/Max use performance and super cores. Classify DT-advertised fallback
         // compatibles when available; the base M5 E-core binding is specific to Hidra.
         (M5, _) => (AicGen::V3, DartGen::T8110, AgxGen::G17, None, None, VmRecommended),
+        // Middle and efficiency cores share one name.
+        (M6, _) => (AicGen::V3, DartGen::T8110, AgxGen::G18, Some("apple,everest"), None, VmRecommended),
     };
-    AppleSocSpec {
+    let mailbox = match gen {
+        M1 | M2 => Some(MailboxFamily::AscV4),
+        M3 => Some(MailboxFamily::M3),
+        _ => None,
+    };
+    let (core_control, idle) = match gen {
+        M1 | M2 | M3 => (CoreControl::Unlocked, IdleInstruction::Wfi),
+        M4 | A18Pro | M5 => (CoreControl::Locked, IdleInstruction::Wfe),
+        M6 => (CoreControl::Unknown, IdleInstruction::Wfe),
+    };
+    AppleSocProfile {
+        chip,
         compatible,
         gen,
         tier,
@@ -86,34 +190,157 @@ const fn soc(compatible: &'static str, gen: AppleGen, tier: AppleTier) -> AppleS
         page_size: PAGE_SIZE_16K,
         p_core_compat: p,
         e_core_compat: e,
-        support_tier: support,
+        cpu_start_offset,
+        mailbox,
+        core_control,
+        idle,
+        usb_dart_defaults: None,
+        support: AppleSupport::UNPROVEN,
+        support_tier,
     }
 }
 
-pub static APPLE_SOC_TABLE: &[AppleSocSpec] = &[
-    soc("apple,t8103", M1, Base),
-    soc("apple,t6000", M1, Pro),
-    soc("apple,t6001", M1, Max),
-    soc("apple,t6002", M1, Ultra),
-    soc("apple,t8112", M2, Base),
-    soc("apple,t6020", M2, Pro),
-    soc("apple,t6021", M2, Max),
-    soc("apple,t6022", M2, Ultra),
-    soc("apple,t8122", M3, Base),
-    soc("apple,t6030", M3, Pro),
-    soc("apple,t6031", M3, Max),
-    soc("apple,t6034", M3, Max),
-    soc("apple,t6032", M3, Ultra),
-    soc("apple,t8132", M4, Base),
-    soc("apple,t6040", M4, Pro),
-    soc("apple,t6041", M4, Max),
-    soc("apple,t8142", M5, Base),
-    soc("apple,t6050", M5, Pro),
-    soc("apple,t6051", M5, Max),
+const T8132: AppleSocProfile = AppleSocProfile {
+    mailbox: Some(MailboxFamily::AscV6),
+    usb_dart_defaults: Some(UsbDartDefaults { extra_sids: 1, blk_offset: 0x8_0000, vm_base: crate::apple_dart::T8132_USB_VM_BASE }),
+    support: AppleSupport {
+        aic: SupportState::Live,
+        watchdog: SupportState::Live,
+        smp: SupportState::Live,
+        // Fan control stays with firmware, so general key writes are never granted here.
+        smc: SupportState::ReadOnly,
+        hdmi_power: SupportState::Live,
+        pcie: SupportState::Live,
+        usb_host: SupportState::Live,
+        ans_nvme: SupportState::Live,
+    },
+    ..soc(0x8132, "apple,t8132", M4, Base, Some(0x34000))
+};
+const T6050: AppleSocProfile = soc(0x6050, "apple,t6050", M5, Unknown, Some(0x88000));
+
+/// One row per chip ID.
+pub static APPLE_SOC_TABLE: &[AppleSocProfile] = &[
+    soc(0x8103, "apple,t8103", M1, Base, Some(0x54000)),
+    soc(0x6000, "apple,t6000", M1, Pro, Some(0x54000)),
+    soc(0x6001, "apple,t6001", M1, Max, Some(0x54000)),
+    soc(0x6002, "apple,t6002", M1, Ultra, Some(0x54000)),
+    soc(0x8112, "apple,t8112", M2, Base, Some(0x34000)),
+    soc(0x6020, "apple,t6020", M2, Pro, Some(0x28000)),
+    soc(0x6021, "apple,t6021", M2, Max, Some(0x28000)),
+    soc(0x6022, "apple,t6022", M2, Ultra, Some(0x28000)),
+    soc(0x8122, "apple,t8122", M3, Base, Some(0x34000)),
+    soc(0x6030, "apple,t6030", M3, Pro, Some(0x34000)),
+    soc(0x6031, "apple,t6031", M3, Max, Some(0x88000)),
+    soc(0x6034, "apple,t6034", M3, Max, Some(0x88000)),
+    soc(0x6032, "apple,t6032", M3, Ultra, None),
+    T8132,
+    soc(0x6040, "apple,t6040", M4, Pro, Some(0x88000)),
+    soc(0x6041, "apple,t6041", M4, Max, Some(0x88000)),
+    soc(0x8140, "apple,t8140", A18Pro, Base, Some(0x34000)),
+    soc(0x8142, "apple,t8142", M5, Base, Some(0x34000)),
+    T6050,
+    soc(0x8152, "apple,t8152", M6, Base, None),
 ];
 
-pub fn lookup_soc(compatible: &str) -> Option<&'static AppleSocSpec> {
+pub fn lookup_soc(compatible: &str) -> Option<&'static AppleSocProfile> {
     APPLE_SOC_TABLE.iter().find(|s| s.compatible == compatible)
+}
+
+pub fn soc_for_chip(chip: u16) -> Option<&'static AppleSocProfile> {
+    APPLE_SOC_TABLE.iter().find(|s| s.chip == chip)
+}
+
+/// The tier of a T6050, whose chip ID covers Pro, Max and Ultra. The GPU core count (set bits of
+/// the core mask) decides; without it only a complete two-die CPU topology is conclusive.
+pub fn t6050_tier(gpu_cores: Option<u32>, p_cores: usize, m_cores: usize, dies: u32) -> AppleTier {
+    match gpu_cores {
+        Some(16 | 20) => Pro,
+        Some(32 | 40) => Max,
+        Some(64 | 80) if dies >= 2 => Ultra,
+        None if dies >= 2 && (p_cores, m_cores) == (12, 24) => Ultra,
+        _ => Unknown,
+    }
+}
+
+fn t6050_profile(tier: AppleTier) -> &'static AppleSocProfile {
+    static UNKNOWN: AppleSocProfile = T6050;
+    static PRO: AppleSocProfile = AppleSocProfile { tier: Pro, ..T6050 };
+    static MAX: AppleSocProfile = AppleSocProfile { tier: Max, ..T6050 };
+    static ULTRA: AppleSocProfile = AppleSocProfile { tier: Ultra, ..T6050 };
+    match tier {
+        Pro => &PRO,
+        Max => &MAX,
+        Ultra => &ULTRA,
+        Base | Unknown => &UNKNOWN,
+    }
+}
+
+/// Shader instruction set, selected by the core version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgxIsa {
+    Agx2,
+    Agx3B,
+    Agx3C,
+    Agx3D,
+}
+/// Firmware interface generation: init data and queue records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgxHal {
+    Hal200,
+    Hal300,
+}
+
+/// The inputs that select a GPU backend. None implies another, so a `None` or a build outside
+/// `firmware_abis` keeps the boot framebuffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleGpuIdentity {
+    pub chip: u16,
+    pub tier: AppleTier,
+    pub core: &'static str,
+    pub isa: AgxIsa,
+    pub hal: Option<AgxHal>,
+    /// Firmware versions with a known record layout.
+    pub firmware_abis: &'static [&'static str],
+    /// Texture and sampler packing.
+    pub descriptor_gen: Option<u8>,
+}
+
+const fn gpu(chip: u16, tier: AppleTier, core: &'static str, isa: AgxIsa, hal: Option<AgxHal>, firmware_abis: &'static [&'static str]) -> AppleGpuIdentity {
+    AppleGpuIdentity { chip, tier, core, isa, hal, firmware_abis, descriptor_gen: None }
+}
+
+/// T6034 and T6032 have no confirmed identity and so no row.
+pub static APPLE_GPU_TABLE: &[AppleGpuIdentity] = {
+    use AgxHal::*;
+    use AgxIsa::*;
+    &[
+        gpu(0x8103, Base, "G13G", Agx2, None, &["12.3", "13.5", "27.2"]),
+        gpu(0x6000, Pro, "G13X", Agx2, None, &["12.3", "13.5"]),
+        gpu(0x6001, Max, "G13X", Agx2, None, &["12.3", "13.5"]),
+        gpu(0x6002, Ultra, "G13X", Agx2, None, &["12.3", "13.5"]),
+        gpu(0x8112, Base, "G14G", Agx2, None, &["12.4", "13.5", "27.2"]),
+        gpu(0x6020, Pro, "G14X", Agx2, None, &["13.5", "27.2"]),
+        gpu(0x6021, Max, "G14X", Agx2, None, &["13.5", "27.2"]),
+        gpu(0x6022, Ultra, "G14X", Agx2, None, &["13.5", "27.2"]),
+        gpu(0x8122, Base, "G15G", Agx3B, None, &["14.8.3", "26.6.2", "27.2"]),
+        gpu(0x6030, Pro, "G15S", Agx3B, None, &["14.7", "14.8", "27.2"]),
+        gpu(0x6031, Max, "G15C", Agx3B, None, &["27.2"]),
+        gpu(0x8132, Base, "G16G", Agx3B, Some(Hal200), &["26.6", "27.2"]),
+        gpu(0x6040, Pro, "G16S", Agx3B, None, &[]),
+        gpu(0x6041, Max, "G16C", Agx3B, None, &[]),
+        gpu(0x8140, Base, "G17P", Agx3B, None, &["26.6", "27.0", "27.2"]),
+        gpu(0x8142, Base, "G17G", Agx3C, Some(Hal300), &["27.0", "27.2"]),
+        gpu(0x6050, Pro, "G17S", Agx3C, Some(Hal300), &["27.0", "27.2"]),
+        gpu(0x6050, Max, "G17C", Agx3C, Some(Hal300), &["27.0", "27.2", "27.3"]),
+        gpu(0x6050, Ultra, "G17D", Agx3C, Some(Hal300), &["27.0"]),
+        AppleGpuIdentity { descriptor_gen: Some(10), ..gpu(0x8152, Base, "G18G", Agx3D, Some(Hal300), &["27.0", "27.2"]) },
+    ]
+};
+
+impl AppleSocProfile {
+    pub fn gpu(&self) -> Option<&'static AppleGpuIdentity> {
+        APPLE_GPU_TABLE.iter().find(|g| (g.chip, g.tier) == (self.chip, self.tier))
+    }
 }
 
 pub fn is_apple_platform(dtb: &DtbView) -> bool {
@@ -264,14 +491,50 @@ impl AicGen {
     }
 }
 
-pub fn cpu_class(compatible: &str) -> Option<CoreClass> {
-    match compatible.strip_prefix("apple,")? {
-        "firestorm" | "avalanche" | "everest" => Some(CoreClass::Big),
-        "icestorm" | "blizzard" | "sawtooth" => Some(CoreClass::Little),
-        // Donan, Brava and Hidra CPU bindings carry the class explicitly.
-        cpu if cpu.ends_with("-p") => Some(CoreClass::Big),
-        cpu if cpu.ends_with("-e") => Some(CoreClass::Little),
-        _ => None,
+/// A CPU's performance class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleCoreClass {
+    Performance,
+    Middle,
+    Efficiency,
+    Unknown,
+}
+
+impl AppleCoreClass {
+    /// The tree's cluster type decides. Only a tree without one is classified by core names,
+    /// and only where the name has one meaning on that chip.
+    pub fn classify<'a>(cluster_type: Option<&str>, compatibles: impl IntoIterator<Item = &'a str>, soc: Option<&AppleSocProfile>) -> Self {
+        match cluster_type {
+            Some("P") => Self::Performance,
+            Some("M") => Self::Middle,
+            Some("E") => Self::Efficiency,
+            Some(_) => Self::Unknown,
+            None => compatibles.into_iter().find_map(|c| Self::from_core_name(c, soc)).unwrap_or(Self::Unknown),
+        }
+    }
+
+    fn from_core_name(compatible: &str, soc: Option<&AppleSocProfile>) -> Option<Self> {
+        Some(match compatible.strip_prefix("apple,")? {
+            "firestorm" | "avalanche" | "everest" => Self::Performance,
+            "icestorm" | "blizzard" => Self::Efficiency,
+            "sawtooth" => match soc.map(|s| (s.gen, s.tier)) {
+                Some((M3 | A18Pro, _) | (M5, Base)) => Self::Efficiency,
+                Some((M5, _)) => Self::Middle,
+                // Both a middle and an efficiency core on T8152.
+                _ => Self::Unknown,
+            },
+            // Donan, Brava and Hidra CPU bindings carry the class explicitly.
+            cpu if cpu.ends_with("-p") => Self::Performance,
+            cpu if cpu.ends_with("-m") => Self::Middle,
+            cpu if cpu.ends_with("-e") => Self::Efficiency,
+            _ => return None,
+        })
+    }
+
+    fn from_node(n: &DtbNode, soc: Option<&AppleSocProfile>) -> Self {
+        let cluster_type = n.prop("apple,cluster-type").map(|p| p.as_str().unwrap_or(""));
+        let compatible = n.prop("compatible");
+        Self::classify(cluster_type, compatible.iter().flat_map(|p| p.strings()), soc)
     }
 }
 
@@ -326,34 +589,8 @@ fn physical_reg(n: &DtbNode, buses: &[Option<DtbNode>], index: usize) -> Option<
     Some(DtbMemRegion { base, size })
 }
 
-#[derive(Clone, Copy)]
-enum CpuKind { Performance, Middle, Efficiency, Unknown }
-
-impl CpuKind {
-    fn from_node(n: &DtbNode, t6050: bool) -> Self {
-        match n.prop("apple,cluster-type").and_then(|p| p.as_str()) {
-            Some("P") => return Self::Performance,
-            Some("M") => return Self::Middle,
-            Some("E") => return Self::Efficiency,
-            _ => {}
-        }
-        let Some(compat) = n.prop("compatible") else { return Self::Unknown };
-        for s in compat.strings() {
-            if s.strip_prefix("apple,").is_some_and(|cpu| cpu.ends_with("-m")) || (t6050 && s == "apple,sawtooth") {
-                return Self::Middle;
-            }
-            match cpu_class(s) {
-                Some(CoreClass::Big) => return Self::Performance,
-                Some(CoreClass::Little) => return Self::Efficiency,
-                _ => {}
-            }
-        }
-        Self::Unknown
-    }
-}
-
 pub struct ApplePlatformInfo<'a> {
-    pub soc: Option<&'static AppleSocSpec>,
+    pub soc: Option<&'static AppleSocProfile>,
     pub simplefb: Option<SimpleFramebuffer>,
     pub uart: Option<DtbMemRegion>,
     pub aic: Option<AicNode>,
@@ -430,31 +667,31 @@ impl<'a> ApplePlatformInfo<'a> {
             }
             false
         });
-        if soc.is_some_and(|s| s.compatible == "apple,t6050") && info.aic.is_some_and(|a| a.die_count == 2) {
-            static T6050_ULTRA: AppleSocSpec = self::soc("apple,t6050", M5, Ultra);
-            info.soc = Some(&T6050_ULTRA);
-        }
         let (mut p, mut e, mut m, mut unknown) = (0, 0, 0, 0);
         info.visit_cpu_nodes(|_, kind| match kind {
-            CpuKind::Performance => p += 1,
-            CpuKind::Middle => m += 1,
-            CpuKind::Efficiency => e += 1,
-            CpuKind::Unknown => unknown += 1,
+            AppleCoreClass::Performance => p += 1,
+            AppleCoreClass::Middle => m += 1,
+            AppleCoreClass::Efficiency => e += 1,
+            AppleCoreClass::Unknown => unknown += 1,
         });
         (info.p_cores, info.e_cores, info.m_cores, info.other_cores) = (p, e, m, unknown);
+        if soc.is_some_and(|s| s.chip == T6050.chip) {
+            // The boot tree carries no GPU core mask.
+            info.soc = Some(t6050_profile(t6050_tier(None, p, m, info.aic.map_or(1, |a| a.die_count))));
+        }
         Some(info)
     }
 
     /// Enumerate firmware CPU slots without imposing a topology size on multi-die machines.
     pub fn visit_cpus(&self, mut visit: impl FnMut(u64, CoreClass)) {
         self.visit_cpu_nodes(|id, kind| visit(id, match kind {
-            CpuKind::Performance => CoreClass::Big,
-            CpuKind::Efficiency => CoreClass::Little,
-            CpuKind::Middle | CpuKind::Unknown => CoreClass::Any, // Scheduler ABI has no middle-core affinity.
+            AppleCoreClass::Performance => CoreClass::Big,
+            AppleCoreClass::Efficiency => CoreClass::Little,
+            AppleCoreClass::Middle | AppleCoreClass::Unknown => CoreClass::Any, // Scheduler ABI has no middle-core affinity.
         }));
     }
 
-    fn visit_cpu_nodes(&self, mut visit: impl FnMut(u64, CpuKind)) {
+    fn visit_cpu_nodes(&self, mut visit: impl FnMut(u64, AppleCoreClass)) {
         if !self.dtb.top_level("cpus").is_some_and(|node| node.is_enabled()) {
             return;
         }
@@ -467,8 +704,7 @@ impl<'a> ApplePlatformInfo<'a> {
                 && n.size_cells == 0
             {
                 if let Some((mpidr, _)) = n.reg(0) {
-                    let t6050 = self.soc.is_some_and(|s| s.compatible == "apple,t6050");
-                    visit(mpidr, CpuKind::from_node(n, t6050));
+                    visit(mpidr, AppleCoreClass::from_node(n, self.soc));
                 }
             }
             false
@@ -698,39 +934,135 @@ mod tests {
         t.finish()
     }
 
+    /// Every catalog chip: compatible, generation, tier from an FDT without a cluster type, AIC,
+    /// `CPU_START` offset, GPU core.
+    const CATALOG: [(u16, AppleGen, AppleTier, AicGen, Option<u64>, Option<&str>); 20] = [
+        (0x8103, M1, Base, AicGen::V1, Some(0x54000), Some("G13G")),
+        (0x6000, M1, Pro, AicGen::V2, Some(0x54000), Some("G13X")),
+        (0x6001, M1, Max, AicGen::V2, Some(0x54000), Some("G13X")),
+        (0x6002, M1, Ultra, AicGen::V2, Some(0x54000), Some("G13X")),
+        (0x8112, M2, Base, AicGen::V2, Some(0x34000), Some("G14G")),
+        (0x6020, M2, Pro, AicGen::V2, Some(0x28000), Some("G14X")),
+        (0x6021, M2, Max, AicGen::V2, Some(0x28000), Some("G14X")),
+        (0x6022, M2, Ultra, AicGen::V2, Some(0x28000), Some("G14X")),
+        (0x8122, M3, Base, AicGen::V3, Some(0x34000), Some("G15G")),
+        (0x6030, M3, Pro, AicGen::V3, Some(0x34000), Some("G15S")),
+        (0x6031, M3, Max, AicGen::V3, Some(0x88000), Some("G15C")),
+        (0x6034, M3, Max, AicGen::V3, Some(0x88000), None),
+        (0x6032, M3, Ultra, AicGen::V3, None, None),
+        (0x8132, M4, Base, AicGen::V3, Some(0x34000), Some("G16G")),
+        (0x6040, M4, Pro, AicGen::V3, Some(0x88000), Some("G16S")),
+        (0x6041, M4, Max, AicGen::V3, Some(0x88000), Some("G16C")),
+        (0x8140, A18Pro, Base, AicGen::V3, Some(0x34000), Some("G17P")),
+        (0x8142, M5, Base, AicGen::V3, Some(0x34000), Some("G17G")),
+        (0x6050, M5, Unknown, AicGen::V3, Some(0x88000), None),
+        (0x8152, M6, Base, AicGen::V3, None, Some("G18G")),
+    ];
+
     #[test]
-    fn registry_contains_each_listed_chip_and_tier() {
-        let expected = [
-            (M1, &["t8103", "t6000", "t6001", "t6002"][..]),
-            (M2, &["t8112", "t6020", "t6021", "t6022"][..]),
-            (M3, &["t8122", "t6030", "t6031", "t6034", "t6032"][..]),
-            (M4, &["t8132", "t6040", "t6041"][..]),
-            (M5, &["t8142", "t6050", "t6051"][..]),
-        ];
-        assert_eq!(APPLE_SOC_TABLE.len(), 19);
-        for (gen, chips) in expected {
-            for (i, chip) in chips.iter().enumerate() {
-                let s = lookup_soc(&std::format!("apple,{chip}")).unwrap();
-                let tier = match i {
-                    0 => Base,
-                    1 => Pro,
-                    2 => Max,
-                    3 if gen == M3 => Max,
-                    _ => Ultra,
-                };
-                assert_eq!((s.gen, s.tier, s.page_size), (gen, tier, 16384));
-                if gen == M5 && tier != Base {
-                    assert_eq!((s.p_core_compat, s.e_core_compat), (None, None));
-                } else {
-                    assert_eq!(s.p_core_compat.and_then(cpu_class), Some(CoreClass::Big));
-                    assert_eq!(s.e_core_compat.and_then(cpu_class), Some(CoreClass::Little));
-                }
-            }
+    fn synthetic_fdt_of_every_catalog_chip_finds_its_profile() {
+        assert_eq!(APPLE_SOC_TABLE.len(), CATALOG.len());
+        for (chip, gen, tier, aic, start, gpu) in CATALOG {
+            let compatible = std::format!("apple,t{chip:04x}");
+            let bytes = tree(&compatible, "apple,everest", "apple,icestorm", "apple,aic3", "x8r8g8b8", 64);
+            let info = ApplePlatformInfo::from_dtb(&DtbView::parse(&bytes).unwrap()).unwrap();
+            let s = info.soc.unwrap();
+            assert_eq!((s.chip, s.compatible, s.gen, s.tier, s.aic), (chip, compatible.as_str(), gen, tier, aic));
+            assert_eq!((s.cpu_start_offset, s.gpu().map(|g| g.core), s.page_size), (start, gpu, 16384), "{compatible}");
+            assert_eq!((info.p_cores, info.e_cores), (1, 1));
+            assert_eq!(soc_for_chip(chip).unwrap().support, s.support);
+            assert_eq!(s.idle == IdleInstruction::Wfi, s.core_control == CoreControl::Unlocked, "{compatible}");
+            assert_eq!(s.support == AppleSupport::UNPROVEN, chip != 0x8132, "{compatible}");
         }
-        assert!(lookup_soc("apple,t9999").is_none());
+        assert!(lookup_soc("apple,t6051").is_none());
         for compatible in ["apple,t6050-aic3", "apple,t8140-aic3", "apple,t8152-aic3"] {
             assert_eq!(AicGen::from_compatible(compatible), Some(AicGen::V3));
         }
+    }
+
+    #[test]
+    fn only_t8132_is_proven_and_its_smc_stays_read_only() {
+        let m4 = AppleSupport::for_chip(0x8132);
+        assert_eq!(m4.smc, SupportState::ReadOnly);
+        assert!([m4.aic, m4.watchdog, m4.smp, m4.hdmi_power, m4.pcie, m4.usb_host, m4.ans_nvme].iter().all(|s| s.allows_writes()));
+        for chip in [0, 0x6051, 0x9999, 0xffff] {
+            assert!(soc_for_chip(chip).is_none());
+            assert_eq!(AppleSupport::for_chip(chip), AppleSupport::UNPROVEN);
+        }
+        // The SMC write gate: no chip may write keys until its own row says so.
+        for chip in CATALOG.map(|c| c.0).into_iter().chain([0, 0x9999]) {
+            let smc = AppleSupport::for_chip(chip).smc;
+            assert!(!smc.allows_writes(), "{chip:x}");
+            assert_eq!(smc.allows_probe(), chip == 0x8132, "{chip:x}");
+        }
+    }
+
+    /// `(cluster type, compatible, count)` CPU groups on `chip`, with an AIC of `dies` dies.
+    fn cpu_tree(chip: u16, dies: u32, groups: &[(Option<&str>, &str, usize)]) -> Vec<u8> {
+        let mut t = Tree::default();
+        t.node("", |t| {
+            t.string("compatible", &std::format!("apple,t{chip:04x}"));
+            t.cells("#address-cells", &[2]);
+            t.cells("#size-cells", &[2]);
+            t.node("cpus", |t| {
+                t.cells("#address-cells", &[1]);
+                t.cells("#size-cells", &[0]);
+                let cpus = groups.iter().flat_map(|g| core::iter::repeat_n(g, g.2));
+                for (id, &(class, compatible, _)) in cpus.enumerate() {
+                    t.node(&std::format!("cpu@{id:x}"), |t| {
+                        t.string("compatible", compatible);
+                        t.cells("reg", &[id as u32]);
+                        if let Some(class) = class { t.string("apple,cluster-type", class); }
+                    });
+                }
+            });
+            t.node("interrupt-controller@301000000", |t| {
+                t.string("compatible", "apple,aic3");
+                t.cells("apple,die-count", &[dies]);
+                t.cells("reg", &[3, 0x100_0000, 0, 0x1c_c000]);
+            });
+        });
+        t.finish()
+    }
+
+    #[test]
+    fn core_classes_follow_the_cluster_type_and_never_guess_sawtooth() {
+        let check = |chip, dies, groups: &[_], cores, tier| {
+            let bytes = cpu_tree(chip, dies, groups);
+            let info = ApplePlatformInfo::from_dtb(&DtbView::parse(&bytes).unwrap()).unwrap();
+            assert_eq!((info.p_cores, info.m_cores, info.e_cores, info.other_cores), cores, "{chip:x}");
+            assert_eq!(info.soc.unwrap().tier, tier, "{chip:x}");
+            let mut little = 0;
+            info.visit_cpus(|_, c| little += usize::from(c == CoreClass::Little));
+            assert_eq!(little, cores.2, "{chip:x}");
+        };
+        let (big, saw) = ("apple,everest", "apple,sawtooth");
+        check(0x8152, 1, &[(Some("P"), big, 2), (Some("M"), saw, 4), (Some("E"), saw, 6)], (2, 4, 6, 0), Base);
+        check(0x8152, 1, &[(None, big, 2), (None, saw, 10)], (2, 0, 0, 10), Base);
+        check(0x8152, 1, &[(Some("S"), big, 1), (None, saw, 1)], (0, 0, 0, 2), Base);
+        for chip in [0x8122, 0x8140, 0x8142] {
+            check(chip, 1, &[(None, big, 2), (None, saw, 4)], (2, 0, 4, 0), Base);
+        }
+        check(0x6050, 1, &[(None, big, 6), (None, saw, 12)], (6, 12, 0, 0), Unknown);
+        check(0x6050, 2, &[(Some("P"), big, 6), (Some("M"), saw, 12)], (6, 12, 0, 0), Unknown);
+        check(0x6050, 2, &[(Some("P"), big, 12), (Some("M"), saw, 24)], (12, 24, 0, 0), Ultra);
+        assert_eq!(AppleCoreClass::classify(None, [saw], None), AppleCoreClass::Unknown);
+    }
+
+    #[test]
+    fn t6050_tier_and_gpu_come_from_core_count_and_dies() {
+        for (gpu, dies, tier, core) in [
+            (Some(16), 1, Pro, Some("G17S")), (Some(20), 2, Pro, Some("G17S")), (Some(32), 1, Max, Some("G17C")),
+            (Some(40), 2, Max, Some("G17C")), (Some(80), 2, Ultra, Some("G17D")), (Some(80), 1, Unknown, None),
+            (Some(24), 1, Unknown, None), (None, 1, Unknown, None), (None, 2, Unknown, None),
+        ] {
+            let got = t6050_tier(gpu, 6, 12, dies);
+            assert_eq!((got, t6050_profile(got).gpu().map(|g| g.core)), (tier, core), "{gpu:?} cores, {dies} dies");
+        }
+        let m4 = lookup_soc("apple,t8132").unwrap().gpu().unwrap();
+        assert_eq!((m4.isa, m4.hal, m4.descriptor_gen), (AgxIsa::Agx3B, Some(AgxHal::Hal200), None));
+        let m6 = lookup_soc("apple,t8152").unwrap().gpu().unwrap();
+        assert_eq!((m6.isa, m6.hal, m6.descriptor_gen), (AgxIsa::Agx3D, Some(AgxHal::Hal300), Some(10)));
     }
 
     #[test]
@@ -920,7 +1252,7 @@ mod tests {
         assert_eq!(fast_ipi_target(0x000, 0x003), (true, 3));
         assert_eq!(fast_ipi_target(0x000, 0x105), (false, 0x01_0005));
         assert_eq!(fast_ipi_target(0x102, 0x000), (false, 0));
-        // Two-die t6051: the die in Aff2; a core in cluster 4 of the second die.
+        // Two-die t6050: the die in Aff2; a core in cluster 4 of the second die.
         assert_eq!(fast_ipi_target(0x0_0001, 0x1_0402), (false, 0x0104_0002));
         assert_eq!(fast_ipi_target(0x1_0400, 0x1_0403), (true, 3));
     }

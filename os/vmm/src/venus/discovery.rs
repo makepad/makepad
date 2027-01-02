@@ -16,7 +16,10 @@ const GROUP: u32 = 1000070000;
 const QUEUE_INFO: u32 = 1000145003;
 const TIMELINE: u32 = 1000384005;
 const FEATURES: &[u32] = &[1000083000, 1000053001, 1000145001, 1000156004, 1000063000, 1000120000];
-const PROPERTIES: &[u32] = &[1000071004, 1000094000, 1000117000, 1000053002, 1000145002, 1000168000];
+const DEPTH_RESOLVE: u32 = 1000199000;
+const PROPERTIES: &[u32] = &[1000071004, DEPTH_RESOLVE, 1000094000, 1000117000, 1000053002, 1000145002, 1000168000];
+pub(super) const VENDOR: u32 = 0x1AF4;
+pub(super) const DEVICE_ID: u32 = 0x1050;
 const DRIVER_UUID: &[u8; 16] = b"Makepad GpuExec1";
 
 // Extension number, Vulkan name and revision. The transport mask, device
@@ -24,7 +27,14 @@ const DRIVER_UUID: &[u8; 16] = b"Makepad GpuExec1";
 const EXTENSIONS: &[(usize, &[u8], u32)] = &[
     (132, b"VK_KHR_storage_buffer_storage_class", 1),
     (238, b"VK_EXT_memory_budget", 1),
+    (110, b"VK_KHR_create_renderpass2", 1),
+    (200, b"VK_KHR_depth_stencil_resolve", 1),
 ];
+
+/// The extensions of one device. The last two only serve depth resolves.
+fn supported_extensions(caps: &GpuCaps) -> &'static [(usize, &'static [u8], u32)] {
+    if caps.images.multisample { EXTENSIONS } else { &EXTENSIONS[..EXTENSIONS.len() - 2] }
+}
 
 pub(crate) fn extension_mask() -> [u32; 32] {
     let mut mask = [0; 32];
@@ -64,19 +74,20 @@ fn fixed_bytes(w: &mut Writer, data: &[u8], size: usize) {
     w.zeros(size - data.len());
 }
 
-fn extensions(r: &mut Reader<'_>, w: &mut Writer) -> Result<()> {
+fn extensions(r: &mut Reader<'_>, w: &mut Writer, caps: &GpuCaps) -> Result<()> {
+    let known = supported_extensions(caps);
     let layer = r.optional_string()?;
     r.ptr()?;
     let capacity = r.u32()? as usize;
     let supplied = r.optional(capacity)?;
-    let available = if layer.is_none() { EXTENSIONS.len() } else { 0 };
+    let available = if layer.is_none() { known.len() } else { 0 };
     let count = if supplied { capacity.min(available) } else { available };
     w.u32(if layer.is_some() { (-6i32) as u32 } else if count < available { 5 } else { 0 });
     w.u64(1);
     w.u32(count as u32);
     w.u64(if supplied { count as u64 } else { 0 });
     if supplied {
-        for &(_, name, version) in &EXTENSIONS[..count] {
+        for &(_, name, version) in &known[..count] {
             fixed_bytes(w, name, 256);
             w.u32(version);
         }
@@ -85,10 +96,10 @@ fn extensions(r: &mut Reader<'_>, w: &mut Writer) -> Result<()> {
 }
 
 fn properties(w: &mut Writer, caps: &GpuCaps, budget: u64) {
-    w.words(&[API, 1, 0x1AF4, 0x1050, 3]);
+    w.words(&[API, 1, VENDOR, DEVICE_ID, 3]);
     fixed_bytes(w, b"Makepad Virtual GPU", 256);
-    // This renderer accepts pipelines without a guest cache object.
-    // Never use the driver UUID as a persistent pipeline cache identity.
+    // Pipeline caches hold no programs. Never use the driver UUID as a
+    // persistent pipeline cache identity.
     fixed_bytes(w, &[], 16);
 
     // VkPhysicalDeviceLimits. The six fixed-size arrays include their counts.
@@ -111,7 +122,8 @@ fn properties(w: &mut Writer, caps: &GpuCaps, budget: u64) {
     w.u32(4);
     for _ in 0..4 { w.u64(caps.buffer_alignment); }
     w.words(&[(-8i32) as u32, 7, 0, 0, 0, 0, 0]);
-    w.words(&[DIMENSION, DIMENSION, 1, 1, 1, 0, 1, 1]); // framebuffer limits
+    let samples = if caps.images.multisample { 1 | 4 } else { 1 };
+    w.words(&[DIMENSION, DIMENSION, 1, samples, samples, 0, 1, 1]); // framebuffer limits
     w.words(&[1, 0, 1, 0, 0, 1]); // sampled images and sample mask
     w.words(&[0, 1f32.to_bits(), 0, 0, 0, 1]);
     for _ in 0..2 { w.array(&[1f32.to_bits(), 1f32.to_bits()]); }
@@ -122,7 +134,7 @@ fn properties(w: &mut Writer, caps: &GpuCaps, budget: u64) {
     w.zeros(5 * 4); // VkPhysicalDeviceSparseProperties
 }
 
-fn property_chain(w: &mut Writer, chain: &[u32], budget: u64) -> Result<()> {
+fn property_chain(w: &mut Writer, chain: &[u32], caps: &GpuCaps, budget: u64) -> Result<()> {
     for &ty in chain.iter().rev() {
         match ty {
             1000071004 => {
@@ -132,6 +144,8 @@ fn property_chain(w: &mut Writer, chain: &[u32], budget: u64) -> Result<()> {
                 w.words(&[0, 0]);
             }
             1000094000 => w.words(&[1, 0, 0, 0]),
+            // Depth resolves to sample zero, and there is no stencil.
+            DEPTH_RESOLVE => w.words(&[u32::from(caps.images.multisample), 0, 0, 0]),
             1000117000 | 1000145002 => w.u32(0),
             1000053002 => w.words(&[1, 0]),
             1000168000 => {
@@ -160,30 +174,43 @@ fn memory_properties(r: &mut Reader<'_>, w: &mut Writer, budget: u64) -> Result<
     Ok(())
 }
 
-/// Keep format queries and vkCreateImage in agreement. Linear D32F
-/// transfers need no depth engine. Only the software context can also
-/// bind this layout as a depth attachment.
-pub(super) fn image_support(format: ImageFormat, family: GpuFamily) -> (u32, u32) {
+pub(super) const TRANSIENT: u32 = 0x40;
+
+/// Format features and image usages. Keep format queries and vkCreateImage in
+/// agreement. Linear transfers need no engine that knows the format.
+fn image_support(format: ImageFormat, caps: &ImageCaps) -> (u32, u32) {
+    let blit = if caps.blit { 0x400 | 0x800 } else { 0 };
     match format {
-        ImageFormat::D32F if family == GpuFamily::Soft => (0xC200, 1 | 2 | 32),
-        ImageFormat::D32F => (0xC000, 1 | 2),
-        ImageFormat::Rgba8 | ImageFormat::Bgra8 => (0xD181, 1 | 2 | 4 | 16),
+        ImageFormat::Rgba16F if !caps.half_float => (0xC000, 1 | 2),
+        ImageFormat::D32F if !caps.depth => (0xC000, 1 | 2),
+        ImageFormat::Rgba8 | ImageFormat::Bgra8 | ImageFormat::Rgba16F => (0xD181 | blit, 1 | 2 | 4 | 16 | TRANSIENT),
+        // Shaders have no depth textures.
+        ImageFormat::D32F => (0xC200 | blit, 1 | 2 | 32 | TRANSIENT),
     }
 }
 
-fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64, family: GpuFamily) -> Result<()> {
+/// VkSampleCountFlags for an image, or zero for a combination that no image has.
+pub(super) fn sample_counts(format: ImageFormat, tiling: u32, usage: u32, caps: &ImageCaps) -> u32 {
+    const ATTACHMENT: u32 = 16 | 32;
+    let (_, usages) = image_support(format, caps);
+    if tiling > 1 || usage == 0 || usage & !usages != 0 || usage & TRANSIENT != 0 && usage & ATTACHMENT == 0 { return 0 }
+    // Shaders read single samples only.
+    if caps.multisample && tiling == 0 && usage & ATTACHMENT != 0 && usage & 4 == 0 { 1 | 4 } else { 1 }
+}
+
+fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64, caps: &ImageCaps) -> Result<()> {
     let image = matches!(op, 5 | 150);
     if op == 150 {
         r.ptr()?;
         r.header(IMAGE_INFO_2)?;
     }
     let raw = r.u32()?;
-    let (features, usages) = resources::format(raw).map(|f| image_support(f, family)).unwrap_or_default();
-    let mut supported = false;
+    let format = resources::format(raw).ok();
+    let mut samples = 0;
     if image {
         let (kind, tiling, usage, flags) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        supported = kind == 1 && tiling <= 1 && flags == 0 && usage != 0 && usage & !usages == 0;
-        w.u32(if supported { 0 } else { (-11i32) as u32 }); // VK_ERROR_FORMAT_NOT_SUPPORTED
+        if kind == 1 && flags == 0 { samples = format.map_or(0, |f| sample_counts(f, tiling, usage, caps)); }
+        w.u32(if samples != 0 { 0 } else { (-11i32) as u32 }); // VK_ERROR_FORMAT_NOT_SUPPORTED
     }
     r.ptr()?;
     w.u64(1);
@@ -194,9 +221,10 @@ fn image_properties(op: u32, r: &mut Reader<'_>, w: &mut Writer, budget: u64, fa
     }
     if !image {
         let vertex = if graphics::vertex_components(raw).is_some() { 0x40 } else { 0 };
+        let (features, _) = format.map(|f| image_support(f, caps)).unwrap_or_default();
         w.words(&[features, features, vertex]);
-    } else if supported {
-        w.words(&[DIMENSION, DIMENSION, 1, 1, 1, 1]);
+    } else if samples != 0 {
+        w.words(&[DIMENSION, DIMENSION, 1, 1, 1, samples]);
         w.u64(budget);
     } else {
         w.zeros(32);
@@ -252,7 +280,7 @@ impl Vulkan {
         let mut supported = true;
         for _ in 0..r.count()? {
             let name = r.optional_string()?.ok_or(Fatal)?;
-            supported &= EXTENSIONS.iter().any(|&(_, known, _)| name == known);
+            supported &= supported_extensions(&self.caps).iter().any(|&(_, known, _)| name == known);
         }
         if r.present()? {
             ensure(!chain.contains(&FEATURES_2))?;
@@ -329,7 +357,7 @@ impl Vulkan {
                             w.zeros(15 * 8);
                         }
                     } else {
-                        property_chain(w, &chain, self.budget)?;
+                        property_chain(w, &chain, &self.caps, self.budget)?;
                     }
                 }
                 match op {
@@ -338,7 +366,7 @@ impl Vulkan {
                     _ => memory_properties(r, w, self.budget)?,
                 }
             }
-            4 | 5 | 149 | 150 => image_properties(op, r, w, self.budget, self.caps.family)?,
+            4 | 5 | 149 | 150 => image_properties(op, r, w, self.budget, &self.caps.images)?,
             7 | 151 => {
                 let capacity = enumeration(r, w, 1)?;
                 if capacity != 0 {
@@ -356,7 +384,7 @@ impl Vulkan {
                 self.remove(id, Kind::Device)?;
                 for (id, _) in self.queues.drain() { self.objects.remove(&id); }
             }
-            14 => extensions(r, w)?,
+            14 => extensions(r, w, &self.caps)?,
             17 | 155 => {
                 self.device(r)?;
                 let mut timeline = 1;
@@ -404,7 +432,7 @@ mod tests {
     fn extension_query_reports_exact_capacity_and_rejects_unknown_device_requests() {
         let mut vk = Vulkan::soft().unwrap();
         vk.insert(17, Kind::Physical, None).unwrap();
-        for (capacity, count, result) in [(0, 2, 0), (1, 1, 5), (2, 2, 0), (u32::MAX, 2, 0)] {
+        for (capacity, count, result) in [(0, 4, 0), (1, 1, 5), (4, 4, 0), (u32::MAX, 4, 0)] {
             let mut input = Writer::default();
             input.u64(17);
             input.u64(0);
@@ -418,7 +446,8 @@ mod tests {
             assert_eq!(r.u32(), Ok(count));
             let n = if capacity == 0 { 0 } else { count as usize };
             r.array(n).unwrap();
-            for name in [b"VK_KHR_storage_buffer_storage_class".as_slice(), b"VK_EXT_memory_budget"].into_iter().take(n) {
+            for name in [b"VK_KHR_storage_buffer_storage_class".as_slice(), b"VK_EXT_memory_budget",
+                b"VK_KHR_create_renderpass2", b"VK_KHR_depth_stencil_resolve"].into_iter().take(n) {
                 let raw = r.blob(256).unwrap();
                 assert_eq!(&raw[..name.len()], name);
                 assert!(raw[name.len()..].iter().all(|&b| b == 0));
@@ -474,29 +503,62 @@ mod tests {
     }
 
     #[test]
-    fn native_devices_report_only_linear_transfers_for_depth_images() {
+    fn formats_samples_and_extensions_follow_the_image_caps() {
         let mut vk = Vulkan::soft().unwrap();
         vk.insert(17, Kind::Physical, None).unwrap();
-        for family in [GpuFamily::Agx, GpuFamily::Nv, GpuFamily::Soft] {
-            vk.caps.family = family;
-            let mut format = Writer::default();
-            format.u64(17);
-            format.u32(126);
-            format.u64(1);
+        let native = ImageCaps::default();
+        let full = vk.caps.images;
+        for (caps, format, features, usages) in [
+            (native, 37, 0xD181, 0x17), (native, 97, 0xC000, 3), (native, 126, 0xC000, 3),
+            (ImageCaps { half_float: true, ..native }, 97, 0xD181, 0x17), (ImageCaps { depth: true, ..native }, 126, 0xC200, 0x23),
+            (full, 44, 0xDD81, 0x17), (full, 97, 0xDD81, 0x17), (full, 126, 0xCE00, 0x23),
+            (full, 129, 0, 0), (full, 130, 0, 0), // D24S8 and D32FS8
+        ] {
+            vk.caps.images = caps;
+            let mut query_format = Writer::default();
+            query_format.u64(17);
+            query_format.u32(format);
+            query_format.u64(1);
             let mut expected = Writer::default();
             expected.u64(1);
-            let features = if family == GpuFamily::Soft { 0xC200 } else { 0xC000 };
             expected.words(&[features, features, 0]);
-            assert_eq!(query(&mut vk, 4, &format), Ok(expected.0));
-            for usage in [1, 2, 32, 4, 16] {
+            assert_eq!(query(&mut vk, 4, &query_format), Ok(expected.0));
+            for (usage, tiling) in (0..0x80).flat_map(|usage| [(usage, 0), (usage, 1)]) {
                 let mut image = Writer::default();
                 image.u64(17);
-                image.words(&[126, 1, 0, usage, 0]);
+                image.words(&[format, 1, tiling, usage, 0]);
                 image.u64(1);
                 let reply = query(&mut vk, 5, &image).unwrap();
-                let ok = usage < 4 || (usage == 32 && family == GpuFamily::Soft);
-                assert_eq!(&reply[..4], &(if ok { 0i32 } else { -11 }).to_le_bytes());
+                let attachment = usage & 0x30 != 0;
+                let ok = usage != 0 && usage & !(usages | 0x40) == 0 && (usage & 0x40 == 0 || attachment);
+                assert_eq!(&reply[..4], &(if ok { 0i32 } else { -11 }).to_le_bytes(), "{format} {usage:x}");
+                let samples = match ok {
+                    false => 0,
+                    true if caps == full && attachment && usage & 4 == 0 && tiling == 0 => 5,
+                    true => 1,
+                };
+                assert_eq!(reply[32..36], u32::to_le_bytes(samples), "{format} {usage:x}");
             }
+        }
+        let mut input = Writer::default();
+        input.u64(17);
+        input.u64(1);
+        input.chain(PROPERTIES_2, &[DEPTH_RESOLVE]);
+        for (caps, samples, resolve, extensions) in [(native, 1u32, 0u32, 2u32), (full, 5, 1, 4)] {
+            vk.caps.images = caps;
+            let properties = query(&mut vk, 148, &input).unwrap();
+            let body = properties.len() - 868;
+            assert_eq!(properties[body - 16..body - 12], resolve.to_le_bytes());
+            // framebufferColorSampleCounts and framebufferDepthSampleCounts.
+            let limits = body + 308;
+            for at in [400, 404] { assert_eq!(properties[limits + at..limits + at + 4], samples.to_le_bytes()); }
+            let mut names = Writer::default();
+            names.u64(17);
+            names.u64(0);
+            names.u64(1);
+            names.u32(0);
+            names.u64(0);
+            assert_eq!(query(&mut vk, 14, &names).unwrap()[12..16], extensions.to_le_bytes());
         }
     }
 
@@ -531,7 +593,7 @@ mod tests {
         input.0.truncate(16);
         input.chain(PROPERTIES_2, PROPERTIES);
         let props2 = query(&mut vk, 148, &input).unwrap();
-        assert_eq!(props2.len(), 8 + 880 + 188);
+        assert_eq!(props2.len(), 8 + 880 + 188 + 28);
         // The last pNext is Maintenance3. Its body precedes the ID fields.
         let first = input.0.len() - 8;
         assert_eq!(props2[first + 4..first + 12], vk.budget.to_le_bytes());

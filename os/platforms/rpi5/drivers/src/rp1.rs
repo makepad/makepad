@@ -9,6 +9,7 @@ pub const IO_BANK0: u32 = 0x0d_0000;
 pub const SYS_RIO0: u32 = 0x0e_0000;
 pub const PADS_BANK0: u32 = 0x0f_0000;
 pub const ETH: u32 = 0x10_0000;
+pub const ETH_CFG: u32 = 0x10_4000;
 pub const PCIE_APBS: u32 = 0x10_8000;
 pub const USBH0: u32 = 0x20_0000;
 pub const USBH1: u32 = 0x30_0000;
@@ -53,7 +54,7 @@ impl Alias {
         }
         let gpio = matches!(block & !0xffff, IO_BANK0 | SYS_RIO0 | PADS_BANK0)
             && block % 0x1_0000 < 3 * APB_STRIDE;
-        if within < 0x1000 && (block == CLOCKS_MAIN || gpio) {
+        if within < 0x1000 && (matches!(block, CLOCKS_MAIN | ETH_CFG) || gpio) {
             Some(register + self as u32)
         } else {
             None
@@ -115,6 +116,7 @@ mod tests {
         assert_eq!(Alias::Xor.offset(IO_BANK0 + 4), Some(0x0d_1004));
         assert_eq!(Alias::Set.offset(SYS_RIO0 + 4), Some(0x0e_2004));
         assert_eq!(Alias::Clear.offset(PADS_BANK0 + 0x8004), Some(0x0f_b004));
+        assert_eq!(Alias::Set.offset(ETH_CFG + 0x20), Some(0x10_6020));
         assert_eq!(Alias::Set.offset(PCIE_APBS + 8), Some(0x10_8808));
         assert_eq!(Alias::Clear.offset(PCIE_APBS + 8), Some(0x10_8c08));
         assert_eq!(Alias::Xor.offset(PCIE_APBS + 8), None);

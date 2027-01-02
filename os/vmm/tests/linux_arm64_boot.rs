@@ -377,13 +377,14 @@ fn arm64_smp_restores_gic_timer_psci_and_private_devices() {
     use makepad_os_vmm::virtio_fs::LeaseMount;
     use makepad_os_vmm::{HypervisorBackend, SnapError};
 
-    let devices = |capacity, lease| LinuxDevices {
+    let devices = |capacity, lease, swap: usize| LinuxDevices {
         data_disk: Some(Box::new(VecBlockBackend::new(vec![0; capacity]))),
+        swap_disk: (swap != 0).then(|| Box::new(VecBlockBackend::new(vec![0; swap])) as _),
         fs: Some(Box::new(SourceMount::default().fs())),
         lease_fs: if lease { Some(Box::new(LeaseMount::default().fs())) } else { None },
         ..LinuxDevices::default()
     };
-    let mut guest = Guest::boot(3, devices(4096, true));
+    let mut guest = Guest::boot(3, devices(4096, true, 8192));
     guest.write(0, UART_BASE, 4, u64::from(b'A'));
     guest.write(0, GICD_BASE, 4, 0x13);
     guest.write(0, GICD_BASE + 0x84, 4, 1 << (UART_IRQ - 32));
@@ -439,14 +440,15 @@ fn arm64_smp_restores_gic_timer_psci_and_private_devices() {
     let mut first = template.spawn().unwrap();
     let mut damaged = state.clone();
     *damaged.bytes.last_mut().unwrap() ^= 1;
-    assert!(matches!(LinuxMachineArm64::restore(&mut *first, &damaged, devices(4096, true), COUNTER_HZ),
+    assert!(matches!(LinuxMachineArm64::restore(&mut *first, &damaged, devices(4096, true, 8192), COUNTER_HZ),
         Err(VmmError::Snapshot(SnapError::Checksum))));
-    for (capacity, lease, hz) in [(4096, false, COUNTER_HZ), (8192, true, COUNTER_HZ), (4096, true, COUNTER_HZ + 1)] {
-        assert!(matches!(LinuxMachineArm64::restore(&mut *first, &state, devices(capacity, lease), hz),
+    for (capacity, lease, swap, hz) in [(4096, false, 8192, COUNTER_HZ), (8192, true, 8192, COUNTER_HZ), (4096, true, 0, COUNTER_HZ),
+        (4096, true, 4096, COUNTER_HZ), (4096, true, 8192, COUNTER_HZ + 1)] {
+        assert!(matches!(LinuxMachineArm64::restore(&mut *first, &state, devices(capacity, lease, swap), hz),
             Err(VmmError::Snapshot(SnapError::Layout))));
         assert!(first.get_regs_arm64(0).is_err());
     }
-    let mut machine = LinuxMachineArm64::restore(&mut *first, &state, devices(4096, true), COUNTER_HZ).unwrap();
+    let mut machine = LinuxMachineArm64::restore(&mut *first, &state, devices(4096, true, 8192), COUNTER_HZ).unwrap();
     assert_eq!(first.get_regs_arm64(0).unwrap(), regs);
     assert_eq!(first.get_regs_arm64(1).unwrap().cntv_cval_el0, COUNTER_HZ / 1000);
     assert_eq!(machine.fs.as_ref().unwrap().device().errors, 11);
@@ -465,7 +467,7 @@ fn arm64_smp_restores_gic_timer_psci_and_private_devices() {
     let ap = cpus[2].regs().unwrap();
     assert_eq!((ap.pc, ap.x[0], ap.mpidr_el1), (RAM_BASE + 8, 41, 0x8000_0002));
     let mut second = template.spawn().unwrap();
-    let machine = LinuxMachineArm64::restore(&mut *second, &state, devices(4096, true), COUNTER_HZ).unwrap();
+    let machine = LinuxMachineArm64::restore(&mut *second, &state, devices(4096, true, 8192), COUNTER_HZ).unwrap();
     assert_eq!(machine.mem.read_u32(scratch).unwrap(), 37);
     assert_eq!(bus.vsock().mem.read_u32(scratch).unwrap(), 43);
     let (other, mut owners) = machine.into_smp(&mut *second).unwrap();

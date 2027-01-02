@@ -21,11 +21,10 @@ use crate::arch::x86_64::percpu::{self, cpu, cpu_local};
 use crate::arch::x86_64::time::monotonic_ns;
 #[cfg(feature = "selftest")]
 use crate::arch::x86_64::rdmsr;
-use crate::arch::x86_64::{apic, cli, halt_forever, sti, sti_hlt, watchdog, wrmsr, RankedKLock, MSR_FS_BASE};
+use crate::arch::x86_64::{apic, cli, cpu_power, halt_forever, sti, watchdog, wrmsr, RankedKLock, MSR_FS_BASE};
 use crate::arch::CurrentArch;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use core::ops::Bound;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::abi::{PalThreadStat, CORE_PREF_LITTLE_ONLY, CORE_PREF_PREFER_BIG, PAL_CORE_CLASS_BIG, PAL_CORE_CLASS_HARD_RT, PAL_CORE_CLASS_LITTLE,
     PAL_CORE_CLASS_UNKNOWN, PAL_THREAD_BLOCKED, PAL_THREAD_EXITING, PAL_THREAD_RUNNABLE, PAL_THREAD_RUNNING, SCHED_CLASS_BACKGROUND, SCHED_CLASS_IDLE,
@@ -720,6 +719,7 @@ pub fn on_timer_tick() {
         let _irq = IrqDepthGuard::<CurrentArch>::enter();
         watchdog::check_from_tick();
         let now = monotonic_ns();
+        cpu_power::sample_clock(now);
         crate::executive::timer::expire(now);
         let next = crate::executive::timer::fold(futex::expire_timeouts(), now);
         // schedule() can switch away from this stack indefinitely.
@@ -776,7 +776,7 @@ pub fn idle_loop() -> ! {
             core::hint::spin_loop();
             continue;
         }
-        sti_hlt();
+        cpu_power::idle_wait(&CORES[core as usize].waiting, waiting);
     }
 }
 
@@ -875,8 +875,37 @@ unsafe impl Send for ThreadRef {}
 
 /// Every live JIT thread by its id. A thread leaves the table when its joiner takes it or the
 /// reaper frees it; whoever finds a thread here uses it only while holding the lock, so a
-/// thread is never used after it is freed. BTreeMap growth runs with IRQs enabled.
-static JIT_THREADS: KMutex<BTreeMap<u64, ThreadRef>, { rank::KMUTEX_LIFECYCLE }> = KMutex::new(BTreeMap::new());
+/// thread is never used after it is freed. Its growth runs with IRQs enabled.
+static JIT_THREADS: KMutex<ThreadTable, { rank::KMUTEX_LIFECYCLE }> = KMutex::new(ThreadTable(Vec::new()));
+
+/// Sorted by id. Ids only go up, so a new thread goes at the end or close to it.
+struct ThreadTable(Vec<(u64, ThreadRef)>);
+
+impl ThreadTable {
+    /// The first entry with an id of `tid` or above.
+    fn at(&self, tid: u64) -> usize {
+        self.0.partition_point(|&(t, _)| t < tid)
+    }
+
+    fn get(&self, tid: u64) -> Option<*mut Thread> {
+        self.0.get(self.at(tid)).filter(|e| e.0 == tid).map(|e| e.1 .0)
+    }
+
+    fn insert(&mut self, tid: u64, t: *mut Thread) -> bool {
+        if self.0.try_reserve(1).is_err() {
+            return false;
+        }
+        self.0.insert(self.at(tid), (tid, ThreadRef(t)));
+        true
+    }
+
+    fn remove(&mut self, tid: u64) {
+        let i = self.at(tid);
+        if self.0.get(i).is_some_and(|e| e.0 == tid) {
+            self.0.remove(i);
+        }
+    }
+}
 /// Ended, detached JIT threads waiting to be freed: a lock-free stack through `Thread::next`.
 static ZOMBIES: AtomicPtr<Thread> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -909,7 +938,7 @@ pub fn reap_zombies() {
         let t = list;
         list = unsafe { *(*t).next.get() };
         if unsafe { (*t).is_finished() } {
-            JIT_THREADS.lock().remove(&unsafe { (*t).tid });
+            JIT_THREADS.lock().remove(unsafe { (*t).tid });
             drop(unsafe { Box::from_raw(t) });
         } else {
             push_zombie(t); // still on its way off its CPU: the next call frees it
@@ -931,7 +960,11 @@ pub fn spawn_jit(entry: extern "C" fn(*mut u8), arg: *mut u8, stack_size: usize,
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
     let life = if detached { LIFE_DETACHED } else { LIFE_JOINABLE };
     let t = Box::into_raw(Thread::new_jit(tid, entry, arg, stack_size, tls, canary, life, core)?);
-    JIT_THREADS.lock().insert(tid, ThreadRef(t));
+    if !JIT_THREADS.lock().insert(tid, t) {
+        // SAFETY: nobody else has seen the thread, and it never ran.
+        drop(unsafe { Box::from_raw(t) });
+        return None;
+    }
     enqueue(t);
     Some(tid)
 }
@@ -953,7 +986,7 @@ pub fn jit_thread_stats(after: u64, out: &mut [PalThreadStat]) -> usize {
     let table = JIT_THREADS.lock();
     let now = monotonic_ns();
     let mut n = 0;
-    for (slot, (&tid, thread)) in out.iter_mut().zip(table.range((Bound::Excluded(after), Bound::Unbounded))) {
+    for (slot, &(tid, ref thread)) in out.iter_mut().zip(&table.0[table.at(after.saturating_add(1))..]) {
         // A thread in the table is not freed while the lock is held.
         let t = unsafe { &*thread.0 };
         let core = t.last_core.load(Ordering::Relaxed);
@@ -1012,13 +1045,13 @@ pub fn join_by_tid(tid: u64) -> Result<(), TidError> {
     CurrentArch::restore_irqs(saved);
     let t = {
         let mut table = JIT_THREADS.lock();
-        let t = table.get(&tid).map(|r| r.0).ok_or(TidError::NoSuchThread)?;
+        let t = table.get(tid).ok_or(TidError::NoSuchThread)?;
         let life = unsafe { (*t).jit.as_ref().map_or(LIFE_DETACHED, |jit| jit.life.load(Ordering::Acquire)) };
         if t == me || life == LIFE_DETACHED || life == LIFE_ZOMBIE {
             return Err(TidError::NotJoinable);
         }
         // Out of the table: from here on the thread is this joiner's alone.
-        table.remove(&tid);
+        table.remove(tid);
         t
     };
     let thread = unsafe { &*t };
@@ -1040,7 +1073,7 @@ pub fn detach_by_tid(tid: u64) -> Result<(), TidError> {
     }
     let ended = {
         let table = JIT_THREADS.lock();
-        let t = table.get(&tid).map(|r| r.0).ok_or(TidError::NoSuchThread)?;
+        let t = table.get(tid).ok_or(TidError::NoSuchThread)?;
         let jit = unsafe { (*t).jit.as_ref() }.ok_or(TidError::NoSuchThread)?;
         match jit.life.compare_exchange(LIFE_JOINABLE, LIFE_DETACHED, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => None,
@@ -1067,7 +1100,7 @@ pub fn kick_by_tid(tid: u64) -> Result<(), TidError> {
         return Err(TidError::NotJoinable);
     }
     let table = JIT_THREADS.lock();
-    let t = table.get(&tid).map(|r| r.0).ok_or(TidError::NoSuchThread)?;
+    let t = table.get(tid).ok_or(TidError::NoSuchThread)?;
     let thread = unsafe { &*t };
     let jit = thread.jit.as_ref().ok_or(TidError::NoSuchThread)?;
     // The PAL publishes wait_addr before take_kick(). If our swap follows
@@ -1116,7 +1149,7 @@ pub fn with_jit_thread<R>(tid: u64, f: impl FnOnce(&thread::JitThread) -> R) -> 
         return None;
     }
     let table = JIT_THREADS.lock();
-    let t = table.get(&tid)?.0;
+    let t = table.get(tid)?;
     unsafe { (*t).jit.as_ref() }.map(f)
 }
 

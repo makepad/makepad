@@ -9,6 +9,7 @@ use crate::guest_mem::RamLayout;
 use crate::virtio_mmio::DeviceSlot;
 use makepad_os_core::abi::crc32_ieee;
 use makepad_os_core::hv::{
+    xstate_format_known,
     IrqInject, VcpuDtable, VcpuRegs, VcpuRegsArm64, VcpuRunState, VcpuSegment, VcpuSregs, VcpuXstate,
     HV_ABI_VERSION, HV_MAX_VCPUS_PER_VM, IRQ_KIND_EXCEPTION, IRQ_KIND_INTR, IRQ_KIND_NMI,
 };
@@ -239,6 +240,9 @@ impl SaveState for VcpuXstate {
         self.interrupt_shadow.load(r)?;
         self.pending_len.load(r)?;
         self._pad.load(r)?;
+        if !xstate_format_known(self) {
+            return Err(SnapError::Version);
+        }
         self.pending.load(r)?;
         let pending = self.pending.get(..usize::from(self.pending_len)).ok_or(SnapError::Invalid)?;
         if pending.iter().any(|irq| !matches!(irq.kind, IRQ_KIND_INTR | IRQ_KIND_NMI | IRQ_KIND_EXCEPTION) || irq.has_error_code > 1) {

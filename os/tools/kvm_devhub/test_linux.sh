@@ -3,7 +3,7 @@
 # A private Linux root for the DevHub worker proof. No distribution or registry.
 set -euo pipefail
 if [ "$#" -ne 1 ] || [ ! -s "$1" ]; then
-    echo "usage: $0 <local x86_64 Linux bzImage or vmlinux>" >&2
+    echo "usage: $0 <local x86_64 Linux vmlinux (stripped) or bzImage>" >&2
     exit 2
 fi
 kernel="$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")"

@@ -4,17 +4,17 @@
 //! `font8x16.rs` beside it (the same files as `os/wm/src/`): the C-ABI types, key
 //! codes and the font are one source for the window manager, the apps and the image.
 //!
-//! The `mkp_*` functions behind these are the image's (`jit_host/src/wm_bridge.rs`); an app
+//! The `mkp_*` functions behind these are the image's (`relax_host/src/wm_bridge.rs`); an app
 //! reaches its surface only through `Surface`, and the image checks on every call that the
 //! surface belongs to the calling domain.
 //!
-//! The GPU (`jit_host/src/nv_bridge.rs`): `GpuBuf` (VRAM a domain owns, within its quota),
+//! The GPU (`relax_host/src/nv_bridge.rs`): `GpuBuf` (VRAM a domain owns, within its quota),
 //! `GpuKernel` (an MKPSASS1 kernel it loaded), `gpu_wait_fence`; a surface can show a `GpuBuf`
 //! with no copy through the CPU (`Surface::commit_gpu`). The `*_raw` functions take bare handles
 //! and addresses, for a program that tests what the image refuses. The window manager's GPU
 //! compositor: `wm_gpu_available`, `wm_gpu_present_scene`, `wm_gpu_stats`.
 //!
-//! The hardware H.264 encoder (`jit_host/src/hwenc_bridge.rs`), whichever the machine has:
+//! The hardware H.264 encoder (`relax_host/src/hwenc_bridge.rs`), whichever the machine has:
 //! `hwenc_caps`, `hwenc_encode_frame`, `hwenc_encode_surface`.
 
 pub mod font8x16;

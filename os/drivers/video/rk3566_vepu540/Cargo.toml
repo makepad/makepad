@@ -1,0 +1,17 @@
+[package]
+name = "makepad-os-driver-rk3566-vepu540"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: RK3566 VEPU540 hardware H.264 encoder"
+publish = false
+
+[lib]
+name = "rk3566_vepu540"
+
+# Zero dependencies, by rule: registers, DMA memory, the interrupt and time come in through this crate's own traits.
+[dependencies]
+
+# Parses the parameter sets the driver writes.
+[dev-dependencies]
+makepad-os-video-codec = { path = "../../../video_codec" }

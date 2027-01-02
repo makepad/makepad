@@ -1,5 +1,6 @@
 //! DesignWare APB UART (16550-compatible, 32-bit register stride) with software rings: UART0
-//! talks to the DHO900 front-panel MCU, UART2 is the console.
+//! talks to the DHO900 front-panel MCU, UART2 is the console. Any base and input clock works:
+//! the bases and the clock below are the RK3399's.
 
 use crate::mmio::{poll_until, MmioSpace};
 use crate::{SocError, SocResult};
@@ -257,6 +258,9 @@ mod tests {
         assert_eq!(divisor(24_000_000, 9_600).unwrap().0, 156);
         assert_eq!(divisor(24_000_000, 1_500_000), Ok((1, 0)));
         assert!(divisor(24_000_000, 1_000_000).is_err(), "24 MHz cannot make 1 Mbaud within 3 %");
+        for (clk, baud) in [(16_000_000, 1_000_000), (32_000_000, 2_000_000), (48_000_000, 3_000_000)] {
+            assert_eq!(divisor(clk, baud), Ok((1, 0)), "{baud} baud from its own input clock");
+        }
 
         let m = MockMmio::with_device(Line { busy_reads: 3, ..Line::default() });
         let mut u = Uart::new(&m, UART0_BASE);

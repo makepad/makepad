@@ -281,8 +281,8 @@ step below** after Phases A–D:
      only `0x110_e980`): `RMW32 B |= 0xc000_0000` (sets bit `30` alongside bit `31`).
    - For `0x110_e980` (`RDDMAZIP`): `RMW32 +0x110_e980 |= 0x8000_0003`.
 9. Enable `MCTL` completion/error status bits: `RMW32 +0x110_0190 |= 0x5`.
-10. Verify `MCTL` is idle: `(R32 +0x110_03b8 & 0x1) == 0` (`MCTL_STATUS` bit `0` = `MCTL_BUSY`;
-    reading `0x0` right after Phase E is healthy idle!).
+10. Verify the engine is fresh: `R32 +0x110_03b8 == 0` (`MCTL_STATUS`). A nonzero value is left over
+    from an earlier picture, so the engine was not reset. `0` alone does not prove a reset (§4.3).
 
 ---
 
@@ -325,7 +325,7 @@ Single-pipe decode needs only **`slot = 0`** with a **`1 MiB` (`0x10_0000` B)** 
 | `FIFO_SIZE[slot]` | `+0x110_0248 + slot * 4` | `0x0010_0000` (`1 MiB`) |
 | **`FIFO_WP[slot]`** | **`+0x110_0284 + slot * 4`** | `0` *(advanced by front-end VP parser as it emits tokens)* |
 | **`FIFO_RP[slot]`** | **`+0x110_02c0 + slot * 4`** | `0` *(advanced by back-end `MCTL` as it drains tokens)* |
-| `FIFO_FLAG[slot]` | `+0x110_037c + slot * 4` | Write `0x1` **once in Phase E only**; after completion, if `(val & 0x2) != 0`, W1C write `0x2` |
+| `FIFO_FLAG[slot]` | `+0x110_037c + slot * 4` | Bit `0` reads `1` while an `MCTL` kick waits on the slot (§4.3 step 3); Phase E writes `0x1` once, which does not clear a waiting kick. After completion, if `(val & 0x2) != 0`, W1C write `0x2` |
 
 ### 4.3 Per-Picture Direct-AP Submission & Completion State Machine
 
@@ -358,21 +358,36 @@ Single-pipe decode needs only **`slot = 0`** with a **`1 MiB` (`0x10_0000` B)** 
          wr32(AVD_BASE + 0x110_000c + ch * 4, w);
      }
      ```
-   - **Kick Back-End `MCTL` (bank slot `13`, `+0x110_0040`) — Exact Single 32-Bit Word Per Slice (All Codecs!):**
+   - **Kick Back-End `MCTL` (bank slot `13`, `+0x110_0040`) — Exactly One 32-Bit Word Per Picture:**
      Wait until `R32(+0x110_0078) != R32(+0x110_00b0)` (`CMDBUF_CAP[13] != CMDBUF_USED[13]`), then
-     push **EXACTLY ONE 32-bit kick word** into `CMDBUF_DATA[13]` (`+0x110_0040`) — **NEVER**
+     push **EXACTLY ONE 32-bit kick word per picture**, whatever its slice count, into `CMDBUF_DATA[13]` (`+0x110_0040`) — **NEVER**
      push `0x2b00_0400`, `PIC_CFG`, buffer addresses, or `0x2b00_0204` to `MCTL` (all picture
      descriptors and `0x2b00_0400` travel from front-end VP to `MCTL` through DRAM `FIFO[slot]`!):
      ```
      MCTL_KICK = 0x2b00_000f                    // bits [3:0] ALWAYS 0xf (all 4 codecs)
-               | ((first_slice & 1) << 9)       // bit 9 (0x200): 1 for single-slice / slice 0 (matches START_PIC!)
+               | (1 << 9)                       // bit 9 (0x200): picture start (matches START_PIC of slice 0)
                | ((fifo_slot & 0xf) << 4)       // bits [7:4]: 0 for slot 0
                | ((bypass_mode & 1) << 11)      // bit 11 (0x800): 0 for normal FIFO slots 0..14
-     // For standard single-slice picture on slot 0 (H.264 / HEVC / VP9 / AV1):
+     // For a picture on slot 0:
      W32 AVD_BASE + 0x110_0040 = 0x2b00_020f
      ```
-     *(Multi-slice pictures push one `MCTL_KICK` word per slice: `0x2b00_020f` for slice 0, then
-     `0x2b00_000f` for slices `1..N-1`.)*
+     **Never kick once per slice.** One kick drains `FIFO[slot]` through every slice up to
+     `END_OF_PIC`. With a second kick (`0x2b00_000f` for slice 1) both two-slice B pictures tried
+     decoded pixel-exact with one `DONE`, but ended with `FIFO_FLAG[0] = 0x1`, and the next picture,
+     a plain IDR, hung with `FIFO_RP = 0x10` and `CTULAST`/`MCTL_STATUS` still those of the picture
+     before `[VERIFIED-HW]`. The unused kick had taken the first 16 bytes of the new picture's stream.
+     Bit `0` of `FIFO_FLAG` follows such a waiting kick in every capture `[VERIFIED-HW]`:
+
+     | State of the slot | `FIFO_FLAG` bit `0` |
+     |---|---|
+     | Picture complete, one kick given | `0` |
+     | Picture stuck in the back-end, its kick started | `0` |
+     | Another picture kicked behind that stuck one, even after Phase E wrote `0x1` | `1` |
+     | Kicked, but `AVP0` never wrote a token (`FIFO_WP = 0`) | `1` |
+     | Two-slice picture complete, two kicks given | `1` |
+
+     That a two-slice picture completes on one kick alone follows from the last row. Its own run is
+     pending: Gate D3's `b-slices-*` and `ip-slices`, each followed by another clip's IDR.
      **IMPORTANT (Streaming Concurrency):** Kick `MCTL` (`+0x110_0040 = 0x2b00_020f`) **immediately
      after pushing `CMDBUF_DATA[ch]` (or right after `AVP0` finishes for small frames), BEFORE
      waiting for `INT_STATUS[ch]` on large frames!** The `1 MiB` VP->BE DRAM FIFO (`slot 0`) is a
@@ -389,8 +404,21 @@ Single-pipe decode needs only **`slot = 0`** with a **`1 MiB` (`0x10_0000` B)** 
        and `SWR` NV12 DRAM write **COMPLETE** -> W1C write `W32 +0x110_01c8 = 0x4` and wait until
        `(R32(+0x110_01c8) & 0x4) == 0`.
      - **`bits [1:0]` (`0x3`):** Back-end error/warning flags.
+   - `bit 3` (`0x8`) alone on both channels is the FIFO watermark, not an error: a picture that
+     reads `0x8` on both at the timeout has hung without a reported fault `[VERIFIED-HW]`.
+   - `CTULAST` packs macroblock coordinates as `PIC_MB_DIM` does (`(y << 12) | x`) and follows the
+     back-end: it reads the last macroblock after a good picture (`0x5007` at `8x6`) and `0x0006` in a
+     picture whose back-end stopped in its first row `[VERIFIED-HW]`.
+   - `FIFO_WP[0]`/`FIFO_RP[0]` are byte offsets. After a good `8x6` I_PCM/skip P picture both read
+     `0x2800` `[VERIFIED-HW]`: every token written was consumed.
+   - The FIFO stream starts with the picture and slice words, `SLICE_CMD` last, without `START_PIC`,
+     `OUTPUT_FMT` and the State 2 hints and address, and the four Stage 9 words (`71` words for a B
+     picture with two references). Tokens follow per macroblock, each starting `0x0100_0000 | mb_xy`:
+     a `B_Skip` macroblock is four words (`0100_0001 0204_1000 050f_0000 0080_0000`) `[VERIFIED-HW]`.
    - Acknowledge **`FIFO_FLAG[slot]`** (`+0x110_037c + slot * 4`): if `(R32 & 0x2) != 0`, W1C write `0x2`.
-   - Verify `MCTL_STATUS` (`+0x110_03b8`): `bit 0` = `MCTL_BUSY` (`0` = healthy idle, `1` = busy).
+   - `MCTL_STATUS` (`+0x110_03b8`) reads `0x0` after a reset, `0x2f` after every completed picture, and
+     `0x0` again while the back-end is stuck inside one `[VERIFIED-HW]`. Bit `0` is therefore not a busy
+     flag, and `0x0` does not mean healthy.
      If a picture stalls, inspect `CTULAST` (`+0x110_03bc`), `FIFO_WP[0]` (`+0x110_0284`, VP write
      pointer), `FIFO_RP[0]` (`+0x110_02c0`, `MCTL` read pointer), `+0x110_c030` (VP/pipe DMA err),
      and `+0x110_e80c`/`+0x110_e810` (inter-DMA err).
@@ -404,20 +432,28 @@ Single-pipe decode needs only **`slot = 0`** with a **`1 MiB` (`0x10_0000` B)** 
    - **Enter Idle / Teardown:**
      1. `W32 +0x140_0014 = 0x1` (wrapper idle)
      2. `W32 +0x000_0104 = 0x0001_0000`, `W32 +0x000_0108 = 0x0004_1330` (fabric sleep)
-   - **Hang / Fault Recovery (`ARST` resets BOTH `AVD` AND `dart-avd`!):**
+   - **Hang / Fault Recovery (power cycle, never `ARST` alone):**
      `dart-avd` (`0x3_a102_0000`) resides inside the **`AVD_SYS` (`0x9d`, `0x3_8070_0580`)**
-     power/reset domain. Pulsing `ARST` (`BIT(31)` on `0x3_8070_0580`) simultaneously resets:
-     - `AVDAXI2AF` fabric gates (`+0x000_0104`/`+0x000_0108` drop to `0` -> **immediate `SError`**
-       on any `+0x110_xxxx`/`+0x140_xxxx` access until woken!), AND
-     - `dart-avd` (`0x3_a102_0000` `TCR`, `TTBR`, `FPAG`, and `SID 0` translation enable are wiped!).
-     Exact required recovery order:
+     power/reset domain and behind the `AVD` fabric, so a reset of the domain also wipes its
+     `TCR`, `TTBR`, `FPAG` and `SID 0` enable.
+     An `ARST` pulse (`BIT(31)`) on the powered domain **does not reset a hung engine**: right after it
+     the fabric gates still read their live values `0x0001_0001`/`0x0004_1331`, in every attempt seen
+     `[VERIFIED-HW]`. It can look successful, because an engine stuck inside a picture reads
+     `MCTL_STATUS = 0` like a fresh one; its front-end then parses the next pictures, its back-end takes
+     nothing (`CMDBUF_USED[13]` grows by one per picture, `FIFO_RP = 0`), and every one of them hangs.
+     After a power cycle the gates read `0x0001_0000`/`0x0004_1336` and the engine decodes again
+     `[VERIFIED-HW]`. "Enter Idle" writes `0x0004_1330`, so bits `[2:1]` of `+0x000_0108` prove the reset.
+     Required order:
      1. Drain AXI transactions (steps 1–4 above).
-     2. Assert `ARST` (`RMW32 0x3_8070_0580 |= BIT(31)`), wait **`100 us`**, clear `BIT(31)`, and
-        poll `ACTUAL == 0xf` (`(R32 0x3_8070_0580 & 0xf0) == 0xf0`).
-     3. **Re-initialize `dart-avd` (`0x3_a102_0000`)** — re-program `SID 0` `TTBR`/`TCR`/`FPAG` and
-        invalidate `dart-avd` TLB!
+     2. Disable `dart-avd` `SID 0` while the fabric is still awake, then enter idle.
+     3. Power `AVD_SYS` off (`PS_ACTUAL == 0`) and on (`PS_ACTUAL == 0xf`), pulse `ARST` as at power-on,
+        and check `(R32 +0x000_0108 & 0x7) == 0x6` before waking the fabric.
      4. **Re-run fabric wake (`RMW32 +0x000_0104 |= 1; RMW32 +0x000_0108 |= 1; DSB SY`) BEFORE
         touching any `+0x110_xxxx` or `+0x140_xxxx` register**, then re-run full §3 Phases B–E.
+     5. **Re-initialize `dart-avd`** (`SID 0` `TTBR`/`TCR`/`FPAG`, TLB invalidate), after the fabric wake
+        as in §2.2. A recovery that touched `dart-avd` while the fabric slept left an SError pending;
+        the cold bring-up, which never does, left none `[VERIFIED-HW]`. That this access raised it is
+        likely but `[UNKNOWN]`.
 
 ---
 
@@ -438,10 +474,41 @@ IOVA `>= 0x100_0000_0000`, 16 KiB-aligned base addresses, zero-initialized on se
 | **`scratch_C`** (line buf 2, State 4/5) | 1 | `align16KB(mb_w * 32)` (10-bit: `* 40`) | `16 KiB` | `16 KiB` | `16 KiB` |
 | **`scratch_D`** (line buf 3, State 4/5) | 1 | `align16KB(mb_w * 128)` (10-bit: `* 160`) | `16 KiB` | `16 KiB` | `32 KiB` |
 | **`coloc_A`** (above-MV scratch, State 5) | 1 | `align16KB(mb_w * 64)` | `16 KiB` | `16 KiB` | `16 KiB` |
-| **`coloc_B`** (colocated MV, State 5) | 1 per DPB or 2 | `align16KB(mb_w * mb_h * 76)` | `80 KiB` (`256 KiB` safe) | `624 KiB` | `2.36 MiB` (`0x25_c000`) |
+| **`coloc_B`** (the picture's own motion, State 5; read back after a B `SLICE_CMD`) | 1 per DPB slot | `align16KB(mb_w * mb_h * 76)` | `80 KiB` (`256 KiB` safe) | `624 KiB` | `2.36 MiB` (`0x25_c000`) |
 | **DPB Recon Slot** (internal compressed) | `max_refs + 1` (2..17) | See sub-plane formulas below | `384 KiB` (`0x6_0000`) | `3.41 MiB` (`0x36_8000`) | `12.58 MiB` (`0xc9_4000`) |
 | **Output NV12 Surface** (pitch-linear) | 1..2 | `Y = stride * aligned_h`, `UV = stride * aligned_h / 2` | `345 KiB` (`0x5_6400`) | `3.00 MiB` (`0x2f_d000`) | `11.88 MiB` (`0xbd_d800`) |
 | **Bitstream Input Buffer** | 1 | `align16KB(max_au_bytes)` | `128 KiB` | `1 MiB` | `4 MiB` |
+
+**Motion stores and B pictures `[VERIFIED-HW]`:** every P or B picture writes its own motion to the
+`coloc_B` named in its Stage 5 header, `64` bytes per macroblock. A B slice additionally reads the store of
+its colocated picture (`RefPicList1[0]`, ITU-T H.264 §8.4.1.2.1). `SLICE_CMD` bit `18` announces that
+address, and the two words right after `SLICE_CMD` carry it. On an `8x6` all-`B_Skip` picture (CABAC,
+spatial direct, no weights, P as colocated picture, non-reference, `PIC_CFG` bit `12` set):
+
+| Stream | Result |
+|---|---|
+| Bit `18` set, colocated address after `SLICE_CMD` | Pixel-exact, `47 us` |
+| Bit `18` clear, no address | `AVP0` parses every macroblock; the back-end stops in the first row (`CTULAST = 6`) with no error bit. Every B kind tried stops the same way, whatever `coloc_B` names |
+| Bit `18` set on a P slice, no address | `AVP0` stops at `SLICE_CMD` |
+
+In the exact run the header named the colocated store too, and the picture changed `216` bytes of it. So
+the header address is a write target: it must be the picture's own store, for a non-reference B as well,
+or the picture corrupts the motion that later B pictures read.
+
+An intra picture's Stage 4 header has no `coloc_B`, so nothing writes its store. The driver zeroes it
+before the first B picture that reads it.
+
+Gate D3 of the `avd-selftest` kernel then decoded pixel-exact, with no picture changing another DPB
+slot `[VERIFIED-HW]`:
+- an intra colocated picture whose store was zeroed (`b-past-*`): zeros read as intra. Filling the store
+  with what the hardware writes for an intra macroblock (`b-past-hw-intra`) decodes the same;
+- a colocated picture whose reference moved within the reference table since (`gop-evict-temporal`);
+- temporal direct with motion, implicit weights (`WTPRED_HDR` mode `2`), references among B pictures,
+  CAVLC B pictures, and two slices per B picture, each with its own colocated address.
+
+The `76` B/MB of `coloc_B` is not too small for P pictures: each store ends at an unmapped 16 KiB guard
+page, and P pictures at `16x9` and `54x30` raised no `dart-avd` fault, so they write at most `113` and
+`80` B/MB `[VERIFIED-HW]` (the `128` B/MB of `apple-m4-ave-avd.md` §9.14 is the encoder's store).
 
 **Exact Compressed DPB Recon Slot Sub-Plane Formulas (`t8132` Apple Lossless Tile Format):**
 - Let `tx = ceil(aligned_w / 32)`, `ty = ceil(aligned_h / 32)`, `l2x = ceil_log2(tx)`, `l2y = ceil_log2(ty)` (where `ceil_log2(1) = 0`, `ceil_log2(20) = 5`, `ceil_log2(12) = 4`, `ceil_log2(120) = 7`, `ceil_log2(68) = 7`):
@@ -546,7 +613,7 @@ Ten 32-bit constants embedded in the `CMDBUF` stream (identical across all 4 cod
 | **`WTPRED_HDR`** | `0x2dd0_0000 \| ((wp_mode & 3) << 6) \| ((luma_denom & 7) << 3) \| (chroma_denom & 7)` (P/B slices only; `wp_mode = weighted_pred_flag` for P, `weighted_bipred_idc` for B; for B implicit bipred `wp_mode == 2`, force low 6 bits to `0x2d` = `(5<<3)\|5`) | `0x2dd0_0000` (`wp_mode=0`) |
 | **`WTPRED_PAIR`** | Only when `(P && wp_mode==1)` or `(B && wp_mode==1)`: for each flagged L0/L1 luma/Cb/Cr entry, emit pair `[0x2de0_0000 \| comp_list_base \| ((ref_idx & 0xf) << 9) \| (weight & 0x1ff), 0x2df0_0000 \| (offset & 0xffff)]` where `comp_list_base` = `0x4000` (L0 Y), `0x8000` (L0 Cb), `0xc000` (L0 Cr), `0x6000` (L1 Y), `0xa000` (L1 Cb), `0xe000` (L1 Cr) | *(omitted when `wp_mode==0`)* |
 | **`PIC_MB_DIM`** | Two-word opcode emitted on **slice 0 only**: `[0x2a00_0000, ((mb_h - 1) << 12) \| (mb_w - 1)]` | `[0x2a00_0000, 0x0001_6027]` (`22<<12 \| 39`) |
-| **`SLICE_CMD`** | `0x2d00_0000 \| (coloc_en << 18) \| (hw_slice_type << 16) \| (temporal_direct << 15) \| ((num_ref_l0_m1 & 0xf) << 11) \| ((num_ref_l1_m1 & 0xf) << 7) \| ((cabac_init_idc & 3) << 5) \| (b_l1_0_lt << 4)` where `hw_slice_type`: **`2` = I-slice**, **`1` = P-slice**, **`0` = B-slice** (`temporal_direct = (slice==B && !direct_spatial_mv_pred_flag)`) | `0x2d01_0000` (P-slice, `l0_m1=0, cabac_init=0`) |
+| **`SLICE_CMD`** | `0x2d00_0000 \| (hw_slice_type << 16) \| (temporal_direct << 15) \| ((num_ref_l0_m1 & 0xf) << 11) \| ((num_ref_l1_m1 & 0xf) << 7) \| ((cabac_init_idc & 3) << 5) \| (b_l1_0_lt << 4)` where `hw_slice_type`: **`2` = I-slice**, **`1` = P-slice**, **`0` = B-slice** (`temporal_direct = (slice==B && !direct_spatial_mv_pred_flag)`). Bit `18` (`0x0004_0000`) is set on B slices only and means that `coloc_read.lo`, `coloc_read.hi` follow (§5.1) `[VERIFIED-HW]` | `0x2d01_0000` (P-slice, `l0_m1=0, cabac_init=0`) |
 | **`END_OF_PIC`** | Fixed `0x2b00_0400` — emitted **after the last slice only** (commits frame decode!) | `0x2b00_0400` |
 
 ### 5.6 Exact Word-by-Word `CMDBUF[4]` Stream Order (IDR vs P/B) `[VERIFIED-HW]`
@@ -574,7 +641,7 @@ FIFO-space poll in §4.3:
      - `[27]` `SCALING_FLAGS` (`0` if default) -> jump to Stage 8 (if `SCALING_FLAGS[11:0] != 0`) else Stage 9.
    - **If P/B (`PIC_CFG[13] == 0`):**
      - `[27]` `DMA_HINT[4]` (`0x0414_0014`)
-     - `[28..31]` `coloc_A.lo`, `coloc_A.hi`, `coloc_B.lo`, `coloc_B.hi`
+     - `[28..31]` `coloc_A.lo`, `coloc_A.hi`, `coloc_B.lo`, `coloc_B.hi` (the current picture's own store)
      - `[32..35]` `DMA_HINT[6..9]` (`0x0007_0007` × 4) -> proceed to Stage 6.
 4. **Stage 6 — Reference DPB Slots (P/B only, `9 * N_refs + 1` words):**
    - For each active reference `k in 0..N_refs` (`1 <= N_refs <= 16`):
@@ -595,6 +662,8 @@ FIFO-space poll in §4.3:
        push all `WTPRED_PAIR` words.
    - **If `slice_idx == 0`:** push `0x2a00_0000`, then `((mb_h - 1) << 12) | (mb_w - 1)`.
    - Push **`SLICE_CMD`** (`0x2d0x_xxxx`).
+   - **If `hw_slice_type == 0` (B slice):** push `coloc_read.lo`, `coloc_read.hi`, the `coloc_B` of this
+     slice's `REF_LIST_L1[0]`. Every B slice of the picture carries its own pair.
    - **If last slice of picture:** push **`0x2b00_0400`** (`END_OF_PIC` / hardware commit!).
 
 ### 5.7 Live-Verified `640x360` H.264 P-Frame Golden Vector (`72` Words) `[VERIFIED-HW]`
@@ -645,6 +714,15 @@ omit `[41..58]` (Stage 5 tail & Stage 6 refs), emit `[41] = 0x0000_0000` (`SCALI
 `[66..67]` (`REF_LIST_L0` & `WTPRED_HDR`), and change `SLICE_CMD` to `0x2d02_0000` (I-slice) —
 total `52` words.)*
 
+**Unexplained in this vector `[UNKNOWN]`:** `REF_DPB_META` reads distance `1`, but the slice header
+(`e2 08 7f`) carries `pic_order_cnt_lsb = 2` for every possible split of its 11 `frame_num` + POC bits,
+and `frame_num = 1` puts the picture right after the IDR at POC `0`, a POC distance of `2`. The stock
+driver may store half the POC distance, or another distance. P pictures decode pixel-exact with either
+value. A B picture tells them apart only at a distance: scaling takes a ratio of two distances (§8.4.1.2.3),
+so halving both changes nothing until one leaves `-128..127`. Gate D3's `b-far-temporal` (distances `24`
+and `96`) would fail if the hardware doubled what it is given. It decodes pixel-exact, as does the same clip
+with halves (`b-far-meta-half`), so full POC distances are right for B pictures `[VERIFIED-HW]`.
+
 ---
 
 ## 6. HEVC (`HVP0`, `ch = 0`) & AV1 (`OVP0`, `ch = 9`) Delta Specification `[VERIFIED-HW]`
@@ -686,7 +764,7 @@ as H.264. Key per-codec deltas observed on `t8132`:
 1. **Step 1 — Direct-AP `AVD` Init & Register Readback:** Power `AVD_SYS` (`0x3_8070_0580`), reset
    `ARST 0x9d`, init `dart-avd` `SID 0`, wake `+0x000_0104/+0x000_0108`, read
    `AVD_VERSION == 0x0004_0010` and `AVD_CAPS == 0x000f_3144`, execute §3 Phases A–E (with M3 held
-   at `+0x10a_8008 = 0xe`), and verify `(R32 +0x110_03b8 & 0x1) == 0` (`MCTL_BUSY == 0`).
+   at `+0x10a_8008 = 0xe`), and verify `R32 +0x110_03b8 == 0` (`MCTL_STATUS`).
 2. **Step 2 — Single-Frame H.264 IDR Proof (`52` words on `CMDBUF[4]`):** Map `dart-avd` `SID 0`
    buffers (§5.1), submit a known `640x360` H.264 IDR frame (e.g., from `AVE` bare-metal output or
    synthetic color-bar stream), poll `INT_STATUS[4]` (`+0x110_01a4`) bit `2`, and verify exact
@@ -718,3 +796,7 @@ permanently in reset (`+0x10a_8008 = 0xe`), zero Cortex-M3 firmware, zero `APIOD
   `~1,828 FPS` steady-state P-frames); exact limited-range BT.709 NV12 luma and chroma bars directly
   from `SWR`, simultaneous `SCALER0 + AVE + AVD` coexistence, `0` `dart-avd`/`dart-ave`/`dart-scaler`
   faults, `0` SErrors, clean AXI drain & `AVD_SYS` power-down.
+  A later run of the same gate averaged `488 us` per frame (`850 us` IDR, `366-372 us` P).
+- **B picture (`128x96`, CABAC, spatial direct, non-reference):** `47 us`, pixel-exact with `SLICE_CMD`
+  bit `18` and the colocated address after it. Hang recovery by power cycle succeeded on the first attempt
+  every time in that run, with no SError.

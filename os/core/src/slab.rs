@@ -160,6 +160,62 @@ impl Default for Magazine {
     }
 }
 
+/// The most bytes one class keeps in one core's magazine of a [`ChunkLists`] heap.
+const CHUNK_MAG_BYTES: usize = 16 << 10;
+
+/// How many chunks of `size` bytes a core's magazine may hold in front of a [`ChunkLists`].
+pub const fn chunk_mag_cap(size: usize) -> usize {
+    let n = CHUNK_MAG_BYTES / size;
+    if n < MAG_CAP { n } else { MAG_CAP }
+}
+
+/// The shared side of a heap whose chunks carry no slab header and whose pages never go back: a
+/// free list per class, threaded through the free chunks. Each core works from its own
+/// [`Magazine`]s and comes here, under the heap's lock, for a batch.
+pub struct ChunkLists<const CLASSES: usize> {
+    heads: [usize; CLASSES],
+}
+
+impl<const CLASSES: usize> ChunkLists<CLASSES> {
+    pub const fn new() -> Self {
+        Self { heads: [0; CLASSES] }
+    }
+
+    pub fn is_empty(&self, class: usize) -> bool {
+        self.heads[class] == 0
+    }
+
+    /// # Safety
+    /// `chunk` must be a free, pointer-aligned chunk of `class` that nobody else holds.
+    pub unsafe fn push(&mut self, class: usize, chunk: usize) {
+        (chunk as *mut usize).write(self.heads[class]);
+        self.heads[class] = chunk;
+    }
+
+    /// Moves up to `n` chunks into `mag`, as many as there are and it has room for.
+    pub fn fill(&mut self, class: usize, mag: &mut Magazine, n: usize) {
+        for _ in 0..n {
+            let chunk = self.heads[class];
+            if chunk == 0 || !mag.push(chunk) {
+                break;
+            }
+            // SAFETY: a chunk on the list is free and starts with the link `push` wrote.
+            self.heads[class] = unsafe { (chunk as *const usize).read() };
+        }
+    }
+
+    /// Takes up to `n` chunks back from `mag`.
+    ///
+    /// # Safety
+    /// The magazine must hold free chunks of `class` only.
+    pub unsafe fn drain(&mut self, class: usize, mag: &mut Magazine, n: usize) {
+        for _ in 0..n {
+            let Some(chunk) = mag.pop() else { break };
+            self.push(class, chunk);
+        }
+    }
+}
+
 /// One core's magazines: a set per pool, so the pools never mix even here.
 pub struct PerCpuSlabCache {
     mags: [[Magazine; SLAB_CLASS_COUNT]; 2],
@@ -502,6 +558,573 @@ impl<const PAGE_SIZE: usize> SlabAllocator<PAGE_SIZE> {
     }
 }
 
+/// The list of mapped address ranges, free of kernel state: which range holds an address, and
+/// how one is taken down in bounded steps.
+///
+/// An unmap marks its range dying under one lock hold and then takes the pages back chunk by
+/// chunk, a hold each. A dying range answers no lookup, but keeps its addresses from being handed
+/// out until the chunk that covers them is gone. It shrinks from the front, so the list itself is
+/// the progress: whoever needs the addresses takes the next chunk instead of waiting.
+#[cfg(any(test, feature = "alloc"))]
+pub mod ranges {
+    use crate::dtb::DtbMemRegion;
+    use alloc::vec::Vec;
+    use core::ops::Range;
+
+    /// What a range is mapped as.
+    pub trait RangeKind: Copy {
+        /// The tombstone of this kind. A dying kind is its own.
+        fn dying(self) -> Self;
+        fn is_dying(self) -> bool;
+        /// Whether a range of this kind and one of `next` that starts where it ends say the same
+        /// as one range over both. Never for a kind whose range has a meaning as a whole.
+        fn joins(self, next: Self) -> bool;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Region<K> {
+        pub base: u64,
+        pub len: u64,
+        pub kind: K,
+    }
+
+    impl<K> Region<K> {
+        pub fn end(&self) -> u64 {
+            self.base.saturating_add(self.len)
+        }
+
+        /// Whether the two ranges share an address. An empty range shares none.
+        pub fn overlaps(&self, base: u64, len: u64) -> bool {
+            len != 0 && self.len != 0 && self.base < base.saturating_add(len) && base < self.end()
+        }
+    }
+
+    /// Leaves unmapped per lock hold. A translation table holds a whole number of chunks.
+    const CHUNK_LEAVES: u64 = 128;
+
+    pub const fn chunk_bytes(leaf: u64) -> u64 {
+        CHUNK_LEAVES * leaf
+    }
+
+    /// Where the chunk that holds `at` ends, `end` at most. Past `at` whenever `end` is.
+    fn chunk_end(at: u64, end: u64, leaf: u64) -> u64 {
+        let step = chunk_bytes(leaf);
+        end.min((at - at % step).saturating_add(step))
+    }
+
+    /// The regions, sorted by address and disjoint: a lookup is a binary search. Every change goes
+    /// through a method that keeps the order, so the list hands out no mutable region.
+    pub struct RegionList<K> {
+        list: Vec<Region<K>>,
+    }
+
+    impl<K> core::ops::Deref for RegionList<K> {
+        type Target = [Region<K>];
+        fn deref(&self) -> &[Region<K>] {
+            &self.list
+        }
+    }
+
+    impl<K: RangeKind> Default for RegionList<K> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<K: RangeKind> RegionList<K> {
+        pub const fn new() -> Self {
+            Self { list: Vec::new() }
+        }
+
+        pub fn try_reserve(&mut self, extra: usize) -> Result<(), alloc::collections::TryReserveError> {
+            self.list.try_reserve(extra)
+        }
+
+        /// Adds a region at its place, or nothing when it is empty. The caller made room for it and
+        /// knows its addresses are free.
+        pub fn push(&mut self, region: Region<K>) {
+            if region.len == 0 { return; }
+            let at = first_past(&self.list, region.base);
+            debug_assert!(self.list.get(at).is_none_or(|next| region.end() <= next.base), "two regions overlap");
+            self.list.insert(at, region);
+        }
+
+        pub fn retain(&mut self, keep: impl FnMut(&Region<K>) -> bool) {
+            self.list.retain(keep);
+        }
+
+        /// Splits the region at `at` so a range can change on its own.
+        pub fn split_at(&mut self, at: u64) {
+            let i = first_past(&self.list, at);
+            if let Some(&r) = self.list.get(i).filter(|r| r.base < at) {
+                self.list[i].len = at - r.base;
+                self.list.insert(i + 1, Region { base: at, len: r.end() - at, kind: r.kind });
+            }
+        }
+
+        /// Makes the edges of `[base, base + len)` region edges and says which regions lie in it.
+        fn isolate(&mut self, base: u64, len: u64) -> Range<usize> {
+            self.split_at(base);
+            self.split_at(base.saturating_add(len));
+            overlap(&self.list, base, len)
+        }
+
+        /// Reserves both possible splits and `extra` new records before any mapping changes.
+        pub fn reserve_edits(&mut self, base: u64, len: u64, extra: usize) -> bool {
+            let splits = [base, base.saturating_add(len)].into_iter()
+                .filter(|&at| self.list.get(first_past(&self.list, at)).is_some_and(|r| r.base < at))
+                .count();
+            self.list.try_reserve(splits + extra).is_ok()
+        }
+
+        /// Hands each region of `[base, base + len)` to `change`, front to back, until one fails.
+        /// The caller reserved the splits, and joins what became alike (`coalesce`).
+        pub fn change<E>(&mut self, base: u64, len: u64, mut change: impl FnMut(u64, u64, &mut K) -> Result<(), E>) -> Result<(), E> {
+            let part = self.isolate(base, len);
+            self.list[part].iter_mut().try_for_each(|r| change(r.base, r.len, &mut r.kind))
+        }
+
+        /// Drops the regions of `[base, base + len)`; `gone` gets the kind of each. The caller
+        /// reserved the splits.
+        pub fn remove(&mut self, base: u64, len: u64, mut gone: impl FnMut(K)) {
+            let part = self.isolate(base, len);
+            self.list.drain(part).for_each(|r| gone(r.kind));
+        }
+
+        /// Joins the regions that meet at an address in `[from, to]` and are alike. One pass over
+        /// them, and one move of what follows.
+        pub fn coalesce(&mut self, from: u64, to: u64) {
+            let start = self.list.partition_point(|r| r.end() < from);
+            let stop = start + self.list[start..].partition_point(|r| r.base <= to);
+            if stop - start < 2 { return; }
+            let mut last = start;
+            for i in start + 1..stop {
+                let r = self.list[i];
+                let left = &mut self.list[last];
+                if left.end() == r.base && (from..=to).contains(&r.base) && left.kind.joins(r.kind) {
+                    left.len += r.len;
+                } else {
+                    last += 1;
+                    self.list[last] = r;
+                }
+            }
+            self.list.drain(last + 1..stop);
+        }
+    }
+
+    /// The first region that ends past `at`: the one that holds it, or the next one.
+    fn first_past<K>(regions: &[Region<K>], at: u64) -> usize {
+        regions.partition_point(|r| r.end() <= at)
+    }
+
+    /// Which regions share an address with `[base, base + len)`.
+    fn overlap<K>(regions: &[Region<K>], base: u64, len: u64) -> Range<usize> {
+        let first = first_past(regions, base);
+        let end = base.saturating_add(len);
+        first..first + regions[first..].partition_point(|r| r.base < end && len != 0)
+    }
+
+    /// The regions of a sorted list that share an address with `[base, base + len)`, in order.
+    pub fn overlapping<K>(regions: &[Region<K>], base: u64, len: u64) -> &[Region<K>] {
+        &regions[overlap(regions, base, len)]
+    }
+
+    /// The first of the slots of `stride` bytes from `from` on that is free, together with the
+    /// `lead` bytes before it (as far as `window` goes). None: `window` has no more.
+    pub fn free_slot<K>(regions: &[Region<K>], window: Range<u64>, from: u64, stride: u64, lead: u64) -> Option<u64> {
+        let mut base = from;
+        loop {
+            let stop = base.checked_add(stride).filter(|&stop| stop <= window.end)?;
+            let start = base.saturating_sub(lead).max(window.start);
+            let Some(hit) = overlapping(regions, start, stop - start).last() else { return Some(base) };
+            // It ends past `base - lead`, so this is a later slot.
+            let past = hit.end().checked_add(lead)? - from;
+            base = from.checked_add(past.checked_next_multiple_of(stride)?)?;
+        }
+    }
+
+    /// The live region of a sorted list that holds `va`.
+    pub fn find<K: RangeKind>(regions: &[Region<K>], va: u64) -> Option<Region<K>> {
+        regions.get(first_past(regions, va)).copied().filter(|r| va >= r.base && !r.kind.is_dying())
+    }
+
+    /// Marks `[base, base + len)` dying; `gone` gets the kind of each live region in it. The
+    /// caller reserved the splits.
+    pub fn tombstone<K: RangeKind>(regions: &mut RegionList<K>, base: u64, len: u64, mut gone: impl FnMut(K)) {
+        if len == 0 { return; }
+        let part = regions.isolate(base, len);
+        for r in regions.list[part].iter_mut().filter(|r| !r.kind.is_dying()) {
+            gone(r.kind);
+            r.kind = r.kind.dying();
+        }
+    }
+
+    /// Takes one chunk off a dying region that overlaps `[base, base + len)`; false when none
+    /// does. `release` unmaps the chunk before its addresses are free again. Its flag says that
+    /// this was the last of the region in some translation table, so that an empty one can go.
+    pub fn retire_chunk<K: RangeKind>(
+        regions: &mut RegionList<K>,
+        base: u64,
+        len: u64,
+        leaf: u64,
+        release: impl FnOnce(Region<K>, bool),
+    ) -> bool {
+        let part = overlap(regions, base, len);
+        let Some(i) = part.into_iter().find(|&i| regions[i].kind.is_dying()) else { return false };
+        let r = regions[i];
+        let end = chunk_end(r.base, r.end(), leaf);
+        let table = leaf * (leaf / 8);
+        release(Region { base: r.base, len: end - r.base, kind: r.kind }, end == r.end() || end % table == 0);
+        if end == r.end() {
+            regions.list.remove(i);
+        } else {
+            regions.list[i] = Region { base: end, len: r.end() - end, kind: r.kind };
+        }
+        true
+    }
+
+    /// The first chunk of a live region at or after `from` and below `end`. It is never empty,
+    /// so a walk that goes on from its end gets to `end`, inside a larger region too.
+    pub fn live_chunk<K: RangeKind>(regions: &[Region<K>], from: u64, end: u64, leaf: u64) -> Option<Region<K>> {
+        let len = end.checked_sub(from)?;
+        let r = overlapping(regions, from, len).iter().find(|r| r.len != 0 && !r.kind.is_dying())?;
+        let base = r.base.max(from);
+        Some(Region { base, len: chunk_end(base, end.min(r.end()), leaf) - base, kind: r.kind })
+    }
+
+    /// How far the picture at `dma` may be read when it lies in one of a head's scanout
+    /// `buffers`: to the end of the size the head shows now. `window` is what the display engine
+    /// scans, so a head that is off, or shows memory that is not its own, grants nothing.
+    pub fn scanout_picture(buffers: &[DtbMemRegion], window: DtbMemRegion, dma: u64) -> Option<u64> {
+        let shown = window.size;
+        if !buffers.iter().any(|b| b.base == window.base && shown <= b.size) {
+            return None;
+        }
+        let buffer = buffers.iter().find(|b| dma >= b.base && dma - b.base < b.size)?;
+        shown.checked_sub(dma - buffer.base).filter(|&left| left != 0)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::vec;
+
+        const LEAF: u64 = 16384;
+        const CHUNK: u64 = chunk_bytes(LEAF);
+        const TABLE: u64 = 32 << 20;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum K {
+            Live(u32),
+            Dying,
+        }
+        impl RangeKind for K {
+            fn dying(self) -> Self {
+                K::Dying
+            }
+            fn is_dying(self) -> bool {
+                self == K::Dying
+            }
+            fn joins(self, next: Self) -> bool {
+                self == next && !matches!(self, K::Dying | K::Live(WHOLE))
+            }
+        }
+        /// A kind whose ranges stay apart.
+        const WHOLE: u32 = u32::MAX;
+
+        fn listed<const N: usize>(regions: [Region<K>; N]) -> RegionList<K> {
+            let mut list = RegionList::new();
+            regions.into_iter().for_each(|r| list.push(r));
+            list
+        }
+        fn live(base: u64, len: u64, id: u32) -> Region<K> {
+            Region { base, len, kind: K::Live(id) }
+        }
+
+        #[test]
+        fn a_dying_range_answers_no_lookup_and_goes_in_bounded_chunks() {
+            // It starts and ends inside a chunk, and leaves both ends of its region alone.
+            let (lo, hi) = (TABLE + 3 * LEAF, 3 * TABLE - 5 * LEAF);
+            let mut regions = listed([live(TABLE, 2 * TABLE, 1)]);
+            assert!(regions.reserve_edits(lo, hi - lo, 0));
+            let room = regions.list.capacity();
+            let mut gone = Vec::new();
+            tombstone(&mut regions, lo, hi - lo, |k| gone.push(k));
+            tombstone(&mut regions, lo, hi - lo, |_| panic!("it is dying already"));
+            assert_eq!((gone, regions.list.capacity()), (vec![K::Live(1)], room), "the splits were reserved");
+            assert_eq!(find(&regions, lo), None);
+            assert_eq!(live_chunk(&regions, lo, hi, LEAF), None);
+            assert_eq!(find(&regions, lo - LEAF), Some(live(TABLE, 3 * LEAF, 1)));
+            assert_eq!(find(&regions, hi), Some(live(hi, 5 * LEAF, 1)));
+
+            let (mut at, mut prunes) = (lo, Vec::new());
+            while retire_chunk(&mut regions, lo, hi - lo, LEAF, |chunk, prune| {
+                assert_eq!(chunk.base, at, "front to back, each page once");
+                assert!(chunk.len <= CHUNK && chunk.base / TABLE == (chunk.end() - 1) / TABLE);
+                at = chunk.end();
+                if prune {
+                    prunes.push(at);
+                }
+            }) {
+                assert!(at == hi || regions.iter().any(|r| r.overlaps(at, 1)), "what is still mapped stays taken");
+                assert!(!regions.iter().any(|r| r.overlaps(lo, at - lo)), "what is unmapped is free at once");
+            }
+            assert_eq!((at, prunes), (hi, vec![2 * TABLE, hi]), "once per table");
+            assert_eq!(regions.len(), 2);
+        }
+
+        #[test]
+        fn a_decommit_walks_the_live_regions_alone() {
+            let mut regions = listed([live(1 << 40, 3 * LEAF, 2), live(LEAF, 2 * CHUNK, 1)]);
+            tombstone(&mut regions, 1 << 40, LEAF, |_| {});
+            let (mut at, mut seen) = (0, Vec::new());
+            while let Some(c) = live_chunk(&regions, at, 1 << 41, LEAF) {
+                seen.push((c.base, c.len));
+                at = c.end();
+            }
+            assert_eq!(seen, [(LEAF, CHUNK - LEAF), (CHUNK, CHUNK), (2 * CHUNK, LEAF), ((1 << 40) + LEAF, 2 * LEAF)]);
+            assert_eq!(live_chunk(&regions, 0, 2 * LEAF, LEAF), Some(live(LEAF, LEAF, 1)), "it ends with the range");
+        }
+
+        #[test]
+        fn a_walk_inside_a_larger_region_ends_with_its_range() {
+            let regions = [live(TABLE, 2 * TABLE, 1)];
+            let (lo, hi) = (TABLE + 3 * LEAF, TABLE + 2 * CHUNK + 5 * LEAF);
+            let (mut at, mut seen) = (lo, Vec::new());
+            while let Some(c) = live_chunk(&regions, at, hi, LEAF) {
+                assert!(c.base == at && c.len != 0, "{c:?} makes no progress from {at:#x}");
+                seen.push((c.base, c.len));
+                at = c.end();
+            }
+            assert_eq!(seen, [(lo, CHUNK - 3 * LEAF), (TABLE + CHUNK, CHUNK), (TABLE + 2 * CHUNK, 5 * LEAF)]);
+            assert_eq!(at, hi);
+            assert_eq!(live_chunk(&regions, hi, hi, LEAF), None);
+            assert_eq!(live_chunk(&regions, hi, lo, LEAF), None, "a range that ends before it starts");
+        }
+
+        #[test]
+        fn an_empty_range_overlaps_nothing_and_changes_nothing() {
+            let mid = TABLE + LEAF;
+            let whole = live(TABLE, TABLE, 1);
+            assert!(whole.overlaps(mid, 1) && !whole.overlaps(mid, 0) && !whole.overlaps(TABLE, 0));
+            assert!(!live(mid, 0, 2).overlaps(TABLE, TABLE));
+            assert!(live(u64::MAX - LEAF, LEAF, 3).overlaps(u64::MAX - 1, LEAF), "an end past the address space");
+            assert_eq!(live_chunk(&[live(mid, 0, 2)], TABLE, 2 * TABLE, LEAF), None);
+
+            let mut regions = listed([whole, live(3 * TABLE, 0, 2)]);
+            tombstone(&mut regions, mid, 0, |_| panic!("nothing is in it"));
+            assert_eq!(*regions, [whole], "not split either");
+            tombstone(&mut regions, TABLE, TABLE, |_| {});
+            assert!(!retire_chunk(&mut regions, mid, 0, LEAF, |_, _| panic!("nothing is in it")));
+        }
+
+        /// Threads map, fault, unmap and take the same addresses over again. Pages carry the
+        /// mapping they belong to: none may outlive it, and none may be taken from a later one.
+        #[test]
+        fn racing_unmaps_help_each_other_and_never_touch_a_new_mapping() {
+            struct Space {
+                regions: RegionList<K>,
+                pages: BTreeSet<(u64, u32)>,
+            }
+            const LEN: u64 = 5 * CHUNK;
+            let space = Mutex::new(Space { regions: RegionList::new(), pages: BTreeSet::new() });
+            let mapped = AtomicUsize::new(0);
+            let drain = |base, len| {
+                while {
+                    let mut s = space.lock().unwrap();
+                    let Space { regions, pages } = &mut *s;
+                    retire_chunk(regions, base, len, LEAF, |chunk, _| {
+                        pages.retain(|&(va, _)| va < chunk.base || va >= chunk.end());
+                    })
+                } {
+                    std::thread::yield_now();
+                }
+            };
+            std::thread::scope(|scope| {
+                for t in 0..4u32 {
+                    let (space, mapped, drain) = (&space, &mapped, &drain);
+                    scope.spawn(move || {
+                        for round in 0..100u32 {
+                            let id = t * 1000 + round;
+                            // Two of the threads fight over one range, the others over its parts.
+                            let (base, len) = match t {
+                                0 | 1 => (0, LEN),
+                                2 => (0, 2 * CHUNK),
+                                _ => (2 * CHUNK, LEN - 2 * CHUNK),
+                            };
+                            drain(base, len);
+                            {
+                                let mut s = space.lock().unwrap();
+                                if s.regions.iter().any(|r| r.overlaps(base, len)) {
+                                    continue;
+                                }
+                                assert!(!s.pages.iter().any(|&(va, _)| va >= base && va < base + len), "a page outlived its mapping");
+                                s.regions.push(live(base, len, id));
+                            }
+                            mapped.fetch_add(1, Ordering::Relaxed);
+                            for va in (base..base + len).step_by((CHUNK / 2) as usize) {
+                                let mut s = space.lock().unwrap();
+                                assert_eq!(find(&s.regions, va), Some(live(base, len, id)), "someone else took it down");
+                                s.pages.insert((va, id));
+                            }
+                            let pages = space.lock().unwrap().pages.iter().filter(|p| p.1 == id).count() as u64;
+                            assert_eq!(pages, 2 * len / CHUNK);
+                            tombstone(&mut space.lock().unwrap().regions, base, len, |k| assert_eq!(k, K::Live(id)));
+                            drain(base, len);
+                        }
+                    });
+                }
+            });
+            let s = space.into_inner().unwrap();
+            assert!(s.regions.is_empty() && s.pages.is_empty() && mapped.into_inner() >= 1);
+        }
+
+        #[test]
+        fn alternating_protections_join_again() {
+            const PAGES: u64 = 64;
+            const RW: u32 = 3;
+            let mut regions = listed([live(0, LEAF, 9), live(TABLE, PAGES * LEAF, RW), live(TABLE + PAGES * LEAF, LEAF, WHOLE)]);
+            let whole = regions.to_vec();
+            let protect = |regions: &mut RegionList<K>, base: u64, len: u64, prot: u32| {
+                assert!(regions.reserve_edits(base, len, 0));
+                let done: Result<(), ()> = regions.change(base, len, |_, _, kind| { *kind = K::Live(prot); Ok(()) });
+                done.unwrap();
+                regions.coalesce(base, base + len);
+            };
+            for i in 0..10_000 {
+                // An allocator commits and gives back pages in turn, in no order of address.
+                let at = TABLE + i * 37 % PAGES * LEAF;
+                protect(&mut regions, at, LEAF, 0);
+                assert_eq!(find(&regions, at), Some(live(at, LEAF, 0)));
+                assert!(regions.len() <= whole.len() + 2);
+                protect(&mut regions, at, LEAF, RW);
+                assert_eq!(*regions, whole[..], "round {i}");
+            }
+            // Every other page, then the rest: from the most pieces back to one.
+            for odd in [0, 1] {
+                for page in (odd..PAGES).step_by(2) { protect(&mut regions, TABLE + page * LEAF, LEAF, 0); }
+                assert_eq!(regions.len() as u64, if odd == 0 { PAGES + 2 } else { 3 });
+            }
+            protect(&mut regions, TABLE, PAGES * LEAF, RW);
+            assert_eq!(*regions, whole[..]);
+        }
+
+        #[test]
+        fn only_alike_neighbours_at_the_named_seams_join() {
+            let row = |kinds: [u32; 4]| {
+                let mut at = 0;
+                listed(kinds.map(|k| { at += LEAF; live(at, LEAF, k) }))
+            };
+            let mut regions = row([1; 4]);
+            regions.coalesce(2 * LEAF + 1, 4 * LEAF - 1);
+            assert_eq!(*regions, [live(LEAF, LEAF, 1), live(2 * LEAF, 2 * LEAF, 1), live(4 * LEAF, LEAF, 1)]);
+            let mut regions = row([WHOLE; 4]);
+            regions.coalesce(0, u64::MAX);
+            assert_eq!(regions.len(), 4, "a kind that stays whole");
+            let mut regions = listed([live(LEAF, LEAF, 1), live(3 * LEAF, LEAF, 1)]);
+            regions.coalesce(0, u64::MAX);
+            assert_eq!(regions.len(), 2, "a hole between them");
+            let mut regions = row([1; 4]);
+            tombstone(&mut regions, 2 * LEAF, 2 * LEAF, |_| {});
+            regions.coalesce(0, u64::MAX);
+            assert_eq!(regions.len(), 4, "what is dying goes piece by piece");
+        }
+
+        #[test]
+        fn a_slot_and_the_room_before_it_are_free() {
+            const S: u64 = 8 * LEAF;
+            const LEAD: u64 = 4 * LEAF;
+            let window = 10 * S..16 * S;
+            let slot = |regions: &RegionList<K>, from| free_slot(regions, window.clone(), from, S, LEAD);
+            let mut regions = listed([live(10 * S - LEAF, LEAF, 1)]);
+            assert_eq!(slot(&regions, 10 * S), Some(10 * S), "what lies before the window is not in the way");
+            // Slots in turn: each ends its use `LEAD` before the next.
+            for i in 10..12 {
+                let base = slot(&regions, i * S).unwrap();
+                assert_eq!(base, i * S);
+                regions.push(live(base, S - LEAD, 2));
+            }
+            // In the slot itself, then in its last page, which is the next one's lead too.
+            for (at, next) in [(12 * S, 13 * S), (13 * S - LEAF, 14 * S), (14 * S + LEAF, 15 * S)] {
+                regions.push(live(at, LEAF, 3));
+                assert_eq!(slot(&regions, 12 * S), Some(next));
+            }
+            // One that is going still holds its addresses.
+            regions.push(Region { base: 15 * S, len: LEAF, kind: K::Dying });
+            assert_eq!(slot(&regions, 12 * S), None);
+            assert_eq!(slot(&regions, 16 * S), None, "the window is used up");
+        }
+
+        /// Random edits against one kind per page.
+        #[test]
+        fn the_sorted_list_matches_a_page_table() {
+            const PAGES: u64 = 96;
+            let mut model = [None::<u32>; PAGES as usize];
+            let mut regions = RegionList::<K>::new();
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut below = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            for step in 0..4000 {
+                let (page, kind) = (below(PAGES), below(3) as u32);
+                let count = 1 + below((PAGES - page).min(12));
+                let (base, len) = (page * LEAF, count * LEAF);
+                assert!(regions.reserve_edits(base, len, 1));
+                let room = regions.list.capacity();
+                let mut gone = 0;
+                if below(3) == 0 {
+                    let done: Result<(), ()> = regions.change(base, len, |_, _, k| { *k = K::Live(kind); Ok(()) });
+                    done.unwrap();
+                    model[page as usize..][..count as usize].iter_mut().flatten().for_each(|k| *k = kind);
+                } else {
+                    let parts = overlapping(&regions, base, len).len();
+                    regions.remove(base, len, |_| gone += 1);
+                    assert_eq!(gone, parts);
+                    let mapped = below(4) != 0;
+                    if mapped { regions.push(live(base, len, kind)); }
+                    model[page as usize..][..count as usize].fill(mapped.then_some(kind));
+                }
+                assert_eq!(regions.list.capacity(), room, "the edit had its room");
+                regions.coalesce(base, base + len);
+                for (page, &want) in model.iter().enumerate() {
+                    let got = find(&regions, page as u64 * LEAF + 1).map(|r| r.kind);
+                    assert_eq!(got, want.map(K::Live), "page {page} after step {step}");
+                }
+                assert!(regions.windows(2).all(|w| w[0].end() <= w[1].base && !(w[0].end() == w[1].base && w[0].kind == w[1].kind)),
+                    "sorted, disjoint and joined after step {step}");
+            }
+        }
+
+        #[test]
+        fn only_the_live_heads_own_buffers_hold_a_picture() {
+            let region = |base, size| DtbMemRegion { base, size };
+            const ALLOC: u64 = 8 << 20;
+            const SHOWN: u64 = 1920 * 1080 * 4;
+            let buffers = [region(0x1000_0000, ALLOC), region(0x1100_0000, ALLOC), region(0, 0)];
+            let panel = region(0x0800_0000, 1024 * 600 * 4);
+            let window = region(buffers[0].base, SHOWN);
+            let ask = |dma| scanout_picture(&buffers, window, dma);
+            assert_eq!(ask(buffers[0].base), Some(SHOWN), "the one on screen");
+            assert_eq!(ask(buffers[1].base), Some(SHOWN), "the one being drawn");
+            assert_eq!(ask(buffers[1].base + 4096), Some(SHOWN - 4096));
+            assert_eq!(ask(buffers[1].base + SHOWN), None, "past the picture, inside the allocation");
+            for dma in [panel.base, 0, 4096, buffers[0].base - 1, buffers[1].base + ALLOC, u64::MAX] {
+                assert_eq!(ask(dma), None, "{dma:#x} is not the head's");
+            }
+            let stale = |window| scanout_picture(&buffers, window, buffers[0].base);
+            assert_eq!(stale(region(0, 0)), None, "the head is off");
+            assert_eq!(stale(region(0x3000_0000, SHOWN)), None, "the head shows other memory");
+            assert_eq!(stale(region(buffers[0].base, ALLOC + 1)), None, "it shows more than the buffer");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +1235,51 @@ mod tests {
                 unsafe { dealloc(p as *mut u8, Self::layout()) };
             }
         }
+    }
+
+    #[test]
+    fn chunk_lists_serve_core_magazines_in_batches_and_lose_nothing() {
+        const SIZE: usize = 2048;
+        const CAP: usize = chunk_mag_cap(SIZE);
+        assert_eq!((chunk_mag_cap(16), chunk_mag_cap(512), CAP, chunk_mag_cap(8192)), (MAG_CAP, MAG_CAP, 8, 2));
+        let mut store = std::vec![0usize; 20 * SIZE / core::mem::size_of::<usize>()];
+        let base = store.as_mut_ptr() as usize;
+        let mut lists = ChunkLists::<2>::new();
+        assert!(lists.is_empty(1));
+        for i in (0..20).rev() { unsafe { lists.push(1, base + i * SIZE) }; }
+        assert!(lists.is_empty(0), "a class has its own list");
+
+        let (mut a, mut b) = (Magazine::new(), Magazine::new());
+        lists.fill(1, &mut a, CAP);
+        lists.fill(1, &mut b, CAP);
+        assert_eq!((a.len(), b.len()), (CAP, CAP));
+        lists.fill(1, &mut b, CAP);
+        assert_eq!((b.len(), lists.is_empty(1)), (12, true), "a short list gives what it has");
+        lists.fill(1, &mut b, CAP);
+        assert_eq!(b.len(), 12);
+
+        // Chunks taken on one core and freed on the other come back through the lists.
+        let taken: Vec<usize> = core::iter::from_fn(|| a.pop()).collect();
+        for &chunk in &taken {
+            unsafe { (chunk as *mut u8).write_bytes(0xa5, SIZE) };
+            assert!(b.push(chunk));
+        }
+        unsafe { lists.drain(1, &mut b, usize::MAX) };
+        assert!(b.is_empty());
+        lists.fill(1, &mut a, usize::MAX);
+        let mut all = BTreeSet::new();
+        while let Some(chunk) = a.pop() { assert!(all.insert(chunk)); }
+        assert_eq!(all, (0..20).map(|i| base + i * SIZE).collect());
+        assert!(lists.is_empty(1));
+
+        // A full magazine takes no more, and the rest stays on the list.
+        let mut many = std::vec![0usize; 2 * (MAG_CAP + 3)];
+        let base = many.as_mut_ptr() as usize;
+        for i in 0..MAG_CAP + 3 { unsafe { lists.push(0, base + i * 16) }; }
+        lists.fill(0, &mut a, usize::MAX);
+        assert!(a.is_full() && !lists.is_empty(0));
+        lists.fill(0, &mut b, usize::MAX);
+        assert_eq!(b.len(), 3);
     }
 
     #[test]

@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-driver-vl53l8cx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: ST VL53L8CX 8x8 depth sensor over SPI, with firmware supplied at run time"
+publish = false
+
+[lib]
+name = "vl53l8cx"
+
+# Zero dependencies, by rule: no_std without alloc, over an SPI trait the board implements.
+[dependencies]

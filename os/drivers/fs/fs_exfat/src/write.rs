@@ -1,10 +1,12 @@
 //! Mutations. Every write goes straight to the device in dependency order (new
 //! clusters before the entry set that names them, entry sets before the clusters
 //! they release) under the VolumeDirty flag, which `sync` clears after a flush.
+//! A device may reorder what it has not flushed, so an entry set that names other
+//! clusters than before follows a flush of what it names.
 //! On-disk fields follow the Microsoft exFAT specification, sections 3-7.
 use crate::{
     bitmap::{push_run, Bitmap, Run},
-    boot::{Cursor, Stream},
+    boot::Stream,
     dir::{
         self, Entry, Meta, Time, ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_READ_ONLY, ROOT_INO,
     },
@@ -24,12 +26,12 @@ const SYNTHETIC_INO: u64 = 1 << 62;
 
 pub struct Writer<F> {
     pub map: Bitmap,
-    /// Device byte runs of the Allocation Bitmap.
-    extents: Vec<(u64, u64)>,
     /// Clusters of the bitmap and up-case table, which no file may touch.
     system: Vec<Run>,
     was_dirty: bool,
     dirty: bool,
+    /// Writes since the last flush that an entry set may depend on.
+    unflushed: bool,
     /// Cluster chain of the last written file, so appends do not rewalk the FAT.
     chain: Option<(u64, Vec<Run>)>,
     synthetic: u64,
@@ -58,7 +60,7 @@ fn name_units(name: &str) -> Result<Vec<u16>, FsError> {
 }
 
 impl<B: BlockWriter> ExFatFs<B> {
-    /// Mounts for writing: loads the allocation state now rather than on the first
+    /// Mounts for writing: checks the allocation state now rather than on the first
     /// mutation, so `statfs` and modes report a writable volume at once.
     pub fn mount_rw(cache: BlockCache<B>) -> Result<Self, FsError> {
         let mut fs = <Self as ReadOnlyFs<B>>::mount(cache)?;
@@ -85,25 +87,21 @@ impl<B: BlockWriter> ExFatFs<B> {
             stream.check(&self.boot)?;
             system.extend(self.walk(stream)?);
         }
-        let extents = self.runs(self.bitmap)?;
-        let mut bytes = Vec::new();
-        let len = self.bitmap.length as usize;
-        bytes.try_reserve_exact(len).map_err(|_| FsError::TooLarge)?;
-        bytes.resize(len, 0);
-        Cursor::new(self.bitmap).read(&mut self.cache, &self.boot, 0, &mut bytes, true)?;
-        let map = Bitmap::new(bytes, self.boot.clusters);
+        let mut map = Bitmap::new(&self.runs(self.bitmap)?, self.boot.clusters);
         let root = self.walk(Meta::root(&self.boot).stream)?;
-        if system.iter().chain(&root).any(|&run| !map.all_used(run)) {
-            return Err(FsError::Corrupt);
+        for &run in system.iter().chain(&root) {
+            if !map.all_used(&mut self.cache, run)? {
+                return Err(FsError::Corrupt);
+            }
         }
         let mut flags = [0];
         self.cache.read_meta_at(VOLUME_FLAGS, &mut flags)?;
         self.writer = Some(Writer {
             map,
-            extents,
             system,
             was_dirty: flags[0] & VOLUME_DIRTY != 0,
             dirty: false,
+            unflushed: false,
             chain: None,
             synthetic: SYNTHETIC_INO,
             reclaim: Self::reclaim,
@@ -125,7 +123,36 @@ impl<B: BlockWriter> ExFatFs<B> {
             }
             self.writer()?.dirty = true;
         }
+        self.writer()?.unflushed = true;
         self.cache.write_through_at(at, bytes)
+    }
+
+    /// Everything written so far is on the medium before anything written next.
+    fn barrier(&mut self) -> Result<(), FsError> {
+        if self.writer()?.unflushed {
+            self.cache.dev_mut().flush()?;
+            self.writer()?.unflushed = false;
+        }
+        Ok(())
+    }
+
+    /// Writes consecutive entry slots, the primary last. Slots in one sector change
+    /// in one sector write, so its checksum never covers half an update.
+    fn put_slots(&mut self, slots: &[u64], raw: &[[u8; 32]]) -> Result<(), FsError> {
+        let sector = u64::from(self.cache.sector_size());
+        // No entry set waits for another one.
+        let unflushed = self.writer()?.unflushed;
+        let mut end = slots.len();
+        while end != 0 {
+            let start = slots[..end]
+                .iter()
+                .rposition(|at| at / sector != slots[end - 1] / sector)
+                .map_or(0, |other| other + 1);
+            self.put(slots[start], raw[start..end].as_flattened())?;
+            end = start;
+        }
+        self.writer()?.unflushed = unflushed;
+        Ok(())
     }
 
     fn set_dirty(&mut self, dirty: bool) -> Result<(), FsError> {
@@ -172,7 +199,10 @@ impl<B: BlockWriter> ExFatFs<B> {
                 },
             );
             seen += 1;
-            if seen > u64::from(self.boot.clusters) {
+            // Only the root has no declared length. It is bounded like any directory.
+            if seen > u64::from(self.boot.clusters)
+                || (stream.length == u64::MAX && seen * self.boot.cluster_bytes > MAX_DIR_BYTES)
+            {
                 return Err(FsError::Corrupt);
             }
             if seen == count {
@@ -202,13 +232,14 @@ impl<B: BlockWriter> ExFatFs<B> {
             len: 1,
         };
         let is_root = stream.first == self.boot.root;
-        let writer = self.writer()?;
-        if runs.iter().any(|&run| {
-            !writer.map.all_used(run)
+        let writer = self.writer.as_mut().ok_or(FsError::ReadOnly)?;
+        for &run in &runs {
+            if !writer.map.all_used(&mut self.cache, run)?
                 || writer.system.iter().any(|&s| s.overlaps(run))
                 || (!is_root && root.overlaps(run))
-        }) {
-            return Err(FsError::Corrupt);
+            {
+                return Err(FsError::Corrupt);
+            }
         }
         Ok(runs)
     }
@@ -220,42 +251,40 @@ impl<B: BlockWriter> ExFatFs<B> {
         }
     }
 
-    fn mark(&mut self, run: Run, used: bool) -> Result<(), FsError> {
-        let writer = self.writer()?;
-        let (mut from, changed) = writer.map.set(run, used);
-        let changed = changed.to_vec();
-        let extents = writer.extents.clone();
-        let mut done = 0;
-        for (at, len) in extents {
-            if from >= len {
-                from -= len;
-                continue;
+    fn mark(&mut self, mut run: Run, used: bool) -> Result<(), FsError> {
+        while run.len != 0 {
+            let writer = self.writer.as_mut().ok_or(FsError::ReadOnly)?;
+            let (len, changed, at, bytes) = writer.map.set(&mut self.cache, run, used)?;
+            let bytes = bytes.to_vec();
+            if let Err(e) = self.put(at, &bytes) {
+                self.writer()?.map.forget();
+                self.free = None;
+                return Err(e);
             }
-            let n = (len - from).min((changed.len() - done) as u64) as usize;
-            self.put(at + from, &changed[done..done + n])?;
-            done += n;
-            from = 0;
-            if done == changed.len() {
-                return Ok(());
-            }
+            self.free = self.free.map(|free| if used { free - changed } else { free + changed });
+            run.first += len;
+            run.len -= len;
         }
-        Err(FsError::Corrupt)
+        Ok(())
     }
 
     /// Marks `count` clusters allocated, preferably continuing at `hint`.
     fn allocate(&mut self, mut count: u32, hint: Option<u32>) -> Result<Vec<Run>, FsError> {
-        let map = &self.writer()?.map;
-        if count > map.free() {
+        if count > self.free_clusters()? {
             return Err(FsError::NoSpace);
         }
         let mut runs = Vec::new();
-        if let Some(run) = hint.and_then(|at| map.run_at(at, count)) {
-            self.mark(run, true)?;
-            count -= run.len;
-            runs.push(run);
+        if let Some(at) = hint {
+            let map = &mut self.writer.as_mut().ok_or(FsError::ReadOnly)?.map;
+            if let Some(run) = map.run_at(&mut self.cache, at, count)? {
+                self.mark(run, true)?;
+                count -= run.len;
+                runs.push(run);
+            }
         }
         if count != 0 {
-            for run in self.writer()?.map.plan(count)? {
+            let map = &mut self.writer.as_mut().ok_or(FsError::ReadOnly)?.map;
+            for run in map.plan(&mut self.cache, count)? {
                 self.mark(run, true)?;
                 push_run(&mut runs, run);
             }
@@ -263,16 +292,24 @@ impl<B: BlockWriter> ExFatFs<B> {
         Ok(runs)
     }
 
+    /// Writes the FAT entries of `run` a bounded piece at a time.
+    fn put_links(&mut self, run: Run, link: impl Fn(u32) -> u32) -> Result<(), FsError> {
+        const ENTRIES: u32 = 16 << 10;
+        let mut first = run.first;
+        while first < run.end() {
+            let end = run.end().min(first.saturating_add(ENTRIES));
+            let links: Vec<u8> = (first..end).flat_map(|c| link(c).to_le_bytes()).collect();
+            self.put(self.boot.fat + u64::from(first) * 4, &links)?;
+            first = end;
+        }
+        Ok(())
+    }
+
     /// Writes FAT links chaining `runs` in order, ending with end-of-chain.
     fn link_fat(&mut self, runs: &[Run]) -> Result<(), FsError> {
-        for (i, run) in runs.iter().enumerate() {
-            let mut links = Vec::with_capacity(run.len as usize * 4);
-            for cluster in run.first + 1..run.end() {
-                links.extend_from_slice(&cluster.to_le_bytes());
-            }
+        for (i, &run) in runs.iter().enumerate() {
             let next = runs.get(i + 1).map_or(u32::MAX, |r| r.first);
-            links.extend_from_slice(&next.to_le_bytes());
-            self.put(self.boot.fat + u64::from(run.first) * 4, &links)?;
+            self.put_links(run, |c| if c + 1 == run.end() { next } else { c + 1 })?;
         }
         Ok(())
     }
@@ -321,8 +358,7 @@ impl<B: BlockWriter> ExFatFs<B> {
     fn release(&mut self, runs: &[Run], chained: bool) -> Result<(), FsError> {
         for &run in runs {
             if chained {
-                let empty = vec![0; run.len as usize * 4];
-                self.put(self.boot.fat + u64::from(run.first) * 4, &empty)?;
+                self.put_links(run, |_| 0)?;
             }
             self.mark(run, false)?;
         }
@@ -412,14 +448,17 @@ impl<B: BlockWriter> ExFatFs<B> {
             for &(time, ns) in times {
                 dir::put_timestamp(&mut raw[0], time, ns);
             }
+            let named = raw[1];
             raw[1][1] = 1 | if stream.contiguous { 2 } else { 0 };
             raw[1][8..16].copy_from_slice(&stream.valid.to_le_bytes());
             raw[1][20..24].copy_from_slice(&stream.first.to_le_bytes());
             raw[1][24..32].copy_from_slice(&stream.length.to_le_bytes());
             let sum = dir::set_checksum(&raw[0], &raw[1..]);
             raw[0][2..4].copy_from_slice(&sum.to_le_bytes());
-            self.put(slots[1], &raw[1])?;
-            self.put(slots[0], &raw[0])?;
+            if raw[1] != named {
+                self.barrier()?;
+            }
+            self.put_slots(&slots[..2], &raw[..2])?;
         }
         if meta.stat.kind == FileKind::Dir {
             self.dirs.insert(ino, stream);
@@ -548,10 +587,8 @@ impl<B: BlockWriter> ExFatFs<B> {
         let (primary, rest) = raw.split_first_mut().ok_or(FsError::InvalidArg)?;
         let sum = dir::set_checksum(primary, rest);
         primary[2..4].copy_from_slice(&sum.to_le_bytes());
-        // The primary goes last: until then the set is not visible.
-        for (&at, slot) in slots.iter().zip(raw.iter()).rev() {
-            self.put(at, slot)?;
-        }
+        self.barrier()?;
+        self.put_slots(slots, raw)?;
         let dir = self.meta(dir)?;
         self.note(&dir, slots[0]);
         Ok(())
@@ -1029,9 +1066,9 @@ impl<B: BlockWriter> ReadWriteFs<B> for ExFatFs<B> {
         if !writer.dirty || !self.orphans.is_empty() {
             return Ok(());
         }
-        let used = u64::from(self.boot.clusters - writer.map.free());
-        let percent = (used * 100 / u64::from(self.boot.clusters)) as u8;
         let was_dirty = writer.was_dirty;
+        let used = u64::from(self.boot.clusters - self.free_clusters()?);
+        let percent = (used * 100 / u64::from(self.boot.clusters)) as u8;
         self.cache.write_through_at(PERCENT_IN_USE, &[percent])?;
         if was_dirty {
             // It was not ours to clear: the volume still needs checking.

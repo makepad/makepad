@@ -1,0 +1,14 @@
+[package]
+name = "makepad-os-driver-apple-typec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: read-only observer of the Apple Silicon USB-C port controller"
+publish = false
+
+[lib]
+name = "apple_typec"
+path = "src/lib.rs"
+
+# Zero external crates, by rule.
+[dependencies]

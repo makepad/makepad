@@ -1,15 +1,26 @@
 //! Reusable Ethernet buffers. Vec ownership crosses the legacy take_tx boundary.
 //! The resident service returns completed buffers, including failed sends.
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const FRAME_BYTES: usize = 1536;
+/// Buffers kept however idle the stack is.
+const KEEP_FRAMES: usize = 64;
+const TRIM_NS: u64 = 1_000_000_000;
 
 pub(super) struct FrameBuf(pub Vec<u8>);
 
 #[derive(Default)]
+struct Free {
+    frames: Vec<FrameBuf>,
+    /// The fewest there were since the last trim: so many nobody needed.
+    unused: usize,
+    trim_at: Option<u64>,
+}
+
+#[derive(Default)]
 pub(super) struct PacketPool {
-    free: Mutex<Vec<FrameBuf>>,
+    free: Mutex<Free>,
     #[cfg(test)]
     pub allocations: std::sync::atomic::AtomicUsize,
 }
@@ -17,12 +28,18 @@ pub(super) struct PacketPool {
 impl PacketPool {
     /// Ranked with the stack's other locks (`tcp.rs`): held for one push or pop.
     #[cfg_attr(relax, relax::lock_rank(60))]
-    fn free(&self) -> MutexGuard<'_, Vec<FrameBuf>> {
-        self.free.lock().unwrap()
+    fn free(&self) -> MutexGuard<'_, Free> {
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn frame(&self, header: usize) -> FrameBuf {
-        let mut frame = self.free().pop().unwrap_or_else(|| {
+        let kept = {
+            let mut free = self.free();
+            let frame = free.frames.pop();
+            free.unused = free.unused.min(free.frames.len());
+            frame
+        };
+        let mut frame = kept.unwrap_or_else(|| {
             #[cfg(test)]
             self.allocations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             FrameBuf(Vec::with_capacity(FRAME_BYTES))
@@ -33,28 +50,50 @@ impl PacketPool {
 
     pub fn recycle(&self, mut bytes: Vec<u8>) {
         bytes.clear();
-        self.free().push(FrameBuf(bytes));
+        self.free().frames.push(FrameBuf(bytes));
+    }
+
+    /// Once a second, gives back the buffers of a burst that nobody needed since. When it wants
+    /// its next turn, `None` with nothing to give back.
+    pub fn trim(&self, now: u64) -> Option<u64> {
+        let mut free = self.free();
+        if free.frames.len() <= KEEP_FRAMES {
+            free.trim_at = None;
+            return None;
+        }
+        let mut surplus = Vec::new();
+        match free.trim_at {
+            Some(at) if now < at => {}
+            due => {
+                if due.is_some() {
+                    let keep = (free.frames.len() - free.unused).max(KEEP_FRAMES);
+                    surplus = free.frames.split_off(keep);
+                }
+                free.unused = free.frames.len();
+                free.trim_at = (free.frames.len() > KEEP_FRAMES).then_some(now + TRIM_NS);
+            }
+        }
+        let next = free.trim_at;
+        drop(free);
+        drop(surplus);
+        next
     }
 }
 
-/// Copy directly across a ring wrap, without making the ring contiguous.
+/// The requested bytes in wire order, split only where the ring wraps.
 #[cfg_attr(relax, relax::no_panic, relax::no_alloc, relax::no_lock)]
-#[cfg_attr(relax, relax::requires(offset + out.len() <= ring.len()))]
-pub(super) fn copy_ring(ring: &VecDeque<u8>, offset: usize, out: &mut [u8]) {
+#[cfg_attr(relax, relax::requires(offset + len <= ring.len()))]
+pub(super) fn ring_slices(ring: &VecDeque<u8>, offset: usize, len: usize) -> (&[u8], &[u8]) {
     let (a, b) = ring.as_slices();
     if offset >= a.len() {
         let start = offset - a.len();
-        out.copy_from_slice(&b[start..start + out.len()]);
-        return;
+        return (&b[start..start + len], &[]);
     }
     let first = &a[offset..];
-    if out.len() <= first.len() {
-        out.copy_from_slice(&first[..out.len()]);
-        return;
+    if len <= first.len() {
+        return (&first[..len], &[]);
     }
-    let (head, tail) = out.split_at_mut(first.len());
-    head.copy_from_slice(first);
-    tail.copy_from_slice(&b[..tail.len()]);
+    (first, &b[..len - first.len()])
 }
 
 #[cfg_attr(relax, relax::no_panic, relax::no_alloc, relax::no_lock)]

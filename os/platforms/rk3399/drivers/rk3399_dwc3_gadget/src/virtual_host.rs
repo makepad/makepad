@@ -2,10 +2,16 @@ use crate::{gadget::*, usb2::*};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use makepad_os_core::usb::{self, ConfigItem, EndpointDesc};
 
+/// A device function a transport can run, one event at a time.
+pub trait Peripheral {
+    /// False when there was nothing to do.
+    fn step(&mut self, t: &mut dyn GadgetTransport) -> Result<bool>;
+}
 /// Host transactions cross the transport boundary as SETUP and completion events. Descriptor
 /// lengths, interfaces and endpoint addresses are discovered from the device's replies.
 pub struct VirtualHostSim {
     pub speed: Speed,
+    offered: Speed,
     pub address: u8,
     pub endpoints: Vec<EndpointDesc>,
     pub received: VecDeque<(u8, Vec<u8>)>,
@@ -17,11 +23,15 @@ pub struct VirtualHostSim {
     online: bool,
     stalled: bool,
     halted: Vec<u8>,
+    /// Isochronous packets on their way to the device, and those it sent.
+    iso_out: VecDeque<(u8, Vec<u8>)>,
+    pub iso_received: VecDeque<(u8, Vec<u8>)>,
 }
 impl Default for VirtualHostSim {
     fn default() -> Self {
         Self {
             speed: Speed::High,
+            offered: Speed::High,
             address: 0,
             endpoints: vec![],
             received: VecDeque::new(),
@@ -33,15 +43,19 @@ impl Default for VirtualHostSim {
             online: false,
             stalled: false,
             halted: vec![],
+            iso_out: VecDeque::new(),
+            iso_received: VecDeque::new(),
         }
     }
 }
 impl VirtualHostSim {
-    pub fn drain(&mut self, engine: &mut GadgetEngine) -> Result {
+    /// Packets the device may have waiting for the host, as on the controller.
+    pub const ISO_ROOM: usize = 32;
+    pub fn drain(&mut self, engine: &mut impl Peripheral) -> Result {
         while engine.step(self)? {}
         Ok(())
     }
-    pub fn control(&mut self, engine: &mut GadgetEngine, setup: SetupPacket, data: &[u8]) -> Result<Vec<u8>> {
+    pub fn control(&mut self, engine: &mut impl Peripheral, setup: SetupPacket, data: &[u8]) -> Result<Vec<u8>> {
         if !self.online {
             return Err(Error::Disconnected);
         }
@@ -57,12 +71,17 @@ impl VirtualHostSim {
             Ok(core::mem::take(&mut self.reply))
         }
     }
-    pub fn enumerate(&mut self, engine: &mut GadgetEngine) -> Result {
+    /// Reset the bus and settle its speed; the device sees both at its next step.
+    pub fn bus_reset(&mut self) {
+        self.events.push_back(Event::Reset);
+        let speed = if self.offered == Speed::Full { Speed::Full } else { self.speed };
+        self.events.push_back(Event::ConnectDone(speed));
+    }
+    pub fn enumerate(&mut self, engine: &mut impl Peripheral) -> Result {
         if !self.online {
             return Err(Error::Disconnected);
         }
-        self.events.push_back(Event::Reset);
-        self.events.push_back(Event::ConnectDone(self.speed));
+        self.bus_reset();
         self.drain(engine)?;
         let first = self.control(engine, SetupPacket::get_descriptor(1, 0, 8), &[])?;
         if first.len() != 8 || first[7] != 64 {
@@ -95,6 +114,7 @@ impl VirtualHostSim {
             }
         }
         let mut hids = Vec::new();
+        let mut boot = Vec::new();
         let mut cdc = None;
         let mut current = 0;
         let mut value = 0;
@@ -102,6 +122,9 @@ impl VirtualHostSim {
             ConfigItem::Config { value: v, .. } => value = v,
             ConfigItem::Interface(i) => {
                 current = i.number;
+                if i.is_boot_hid() {
+                    boot.push(i.number)
+                }
                 if i.class == 2 {
                     cdc = Some(i.number)
                 }
@@ -122,7 +145,10 @@ impl VirtualHostSim {
         }
         self.control(engine, SetupPacket::set_configuration(value), &[])?;
         for (i, _) in hids {
-            self.control(engine, SetupPacket::hid_set_protocol(i, 1), &[])?;
+            // As a real host does, ask only boot devices for the report protocol.
+            if boot.contains(&i) {
+                self.control(engine, SetupPacket::hid_set_protocol(i, 1), &[])?;
+            }
             self.control(engine, SetupPacket::hid_set_idle(i), &[])?;
         }
         if let Some(i) = cdc {
@@ -139,11 +165,27 @@ impl VirtualHostSim {
         }
         Ok(())
     }
-    pub fn leds(&mut self, engine: &mut GadgetEngine, leds: u8) -> Result {
+    /// The next intervals of an isochronous OUT endpoint, one packet each. The device takes them at
+    /// its next step.
+    pub fn send_iso(&mut self, ep: u8, packets: &[&[u8]]) -> Result {
+        let size = self.endpoints.iter().find(|e| e.address == ep && e.attributes & 3 == 1).map(iso_bytes).ok_or(Error::Invalid)?;
+        for packet in packets {
+            if packet.len() > size {
+                return Err(Error::Invalid);
+            }
+            self.iso_out.push_back((ep, packet.to_vec()));
+        }
+        Ok(())
+    }
+    pub fn leds(&mut self, engine: &mut impl Peripheral, leds: u8) -> Result {
         self.control(engine, SetupPacket::hid_set_report(0, 2, 0, 1), &[leds])
             .map(|_| ())
     }
-    pub fn send_out(&mut self, engine: &mut GadgetEngine, ep: u8, bytes: &[u8]) -> Result {
+    /// Whether the device will take a packet on this OUT endpoint, or NAK it.
+    pub fn can_send(&self, ep: u8) -> bool {
+        self.armed.iter().any(|&(armed, _)| armed == ep)
+    }
+    pub fn send_out(&mut self, engine: &mut impl Peripheral, ep: u8, bytes: &[u8]) -> Result {
         let mps = self
             .endpoints
             .iter()
@@ -167,7 +209,8 @@ impl VirtualHostSim {
     }
 }
 impl GadgetTransport for VirtualHostSim {
-    fn soft_connect(&mut self) -> Result {
+    fn soft_connect(&mut self, speed: Speed) -> Result {
+        self.offered = speed;
         self.online = true;
         Ok(())
     }
@@ -186,6 +229,18 @@ impl GadgetTransport for VirtualHostSim {
         self.armed.clear();
         self.halted.clear();
         self.configured = !b.is_empty();
+        usb::walk_config(b, |d| {
+            if let ConfigItem::Endpoint(e) = d {
+                self.endpoints.push(e)
+            }
+        });
+        Ok(())
+    }
+    fn switch_endpoints(&mut self, old: &[u8], b: &[u8]) -> Result {
+        self.endpoints.retain(|e| !old.contains(&e.address));
+        self.armed.retain(|(ep, _)| !old.contains(ep));
+        self.halted.retain(|ep| !old.contains(ep));
+        self.iso_out.retain(|(ep, _)| !old.contains(ep));
         usb::walk_config(b, |d| {
             if let ConfigItem::Endpoint(e) = d {
                 self.endpoints.push(e)
@@ -240,6 +295,23 @@ impl GadgetTransport for VirtualHostSim {
     fn arm_out(&mut self, ep: u8, n: u16) -> Result {
         self.armed.push((ep, n));
         Ok(())
+    }
+    fn iso_out(&mut self, ep: u8, buf: &mut [u8]) -> Result<Option<IsoPacket>> {
+        let Some(at) = self.iso_out.iter().position(|(to, _)| *to == ep) else { return Ok(None) };
+        let Some((_, data)) = self.iso_out.remove(at) else { return Ok(None) };
+        buf.get_mut(..data.len()).ok_or(Error::Invalid)?.copy_from_slice(&data);
+        let behind = self.iso_out.iter().filter(|(to, _)| *to == ep).count() as u32;
+        Ok(Some(IsoPacket { len: data.len(), status: IsoStatus::Ok, behind }))
+    }
+    fn iso_in(&mut self, ep: u8, data: &[u8]) -> Result<bool> {
+        if !self.endpoints.iter().any(|e| e.address == ep && e.attributes & 3 == 1 && iso_bytes(e) >= data.len()) {
+            return Err(Error::Invalid);
+        }
+        let room = self.iso_received.len() < Self::ISO_ROOM;
+        if room {
+            self.iso_received.push_back((ep, data.to_vec()));
+        }
+        Ok(room)
     }
     fn poll(&mut self) -> Result<Option<Event>> {
         Ok(self.events.pop_front())

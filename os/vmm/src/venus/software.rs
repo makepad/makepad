@@ -1,5 +1,5 @@
-//! SoftContext handles allocation, transfers, the native dispatch ABI and
-//! timeline accounting. Its stock dispatch is trace-only. This narrow software
+//! SoftContext handles allocation, transfers, draws, the native dispatch ABI
+//! and timeline accounting. Its stock dispatch is trace-only. This narrow software
 //! profile also evaluates straight-line u32 kernels on a single storage array.
 //! Unsupported instructions fail closed. Native backends use their own ISA.
 use super::*;
@@ -140,19 +140,21 @@ impl GpuContext for Software {
     fn try_submit(&mut self, cmds: &[Cmd<'_>]) -> Exec<Option<u64>> {
         // Preserve transfer/dispatch order. Every accepted prefix stays
         // inside this context, and a failed dispatch loses the whole queue.
+        let deadline = self.inner.hang_deadline();
         let mut start = 0;
         for (i, cmd) in cmds.iter().enumerate() {
             if let Cmd::Dispatch { kernel, params, groups } = *cmd {
-                self.inner.try_submit(&cmds[start..=i])?.ok_or(GpuError::ContextLost(Fault::Lost))?;
+                self.inner.try_submit_by(&cmds[start..=i], deadline)?.ok_or(GpuError::ContextLost(Fault::Lost))?;
                 self.dispatch(kernel, params, groups).map_err(|_| GpuError::ContextLost(Fault::Lost))?;
                 start = i + 1;
             }
         }
-        let seq = self.inner.try_submit(&cmds[start..])?;
+        let seq = self.inner.try_submit_by(&cmds[start..], deadline)?;
         if let Some(seq) = seq { self.inner.advance_to(seq); }
         Ok(seq)
     }
 
+    fn stop_with(&mut self, stop: Arc<AtomicBool>) { self.inner.stop_with(stop) }
     fn poll(&mut self) -> Progress { self.inner.poll() }
     fn destroy(self: Box<Self>) -> Teardown { Box::new(self.inner).destroy() }
 }

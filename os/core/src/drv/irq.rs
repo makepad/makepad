@@ -13,6 +13,10 @@
 //! registers the route next, and the route cannot be registered again while any handler of
 //! the old owner is still running.
 //!
+//! Retiring a device first raises the oldest generation it may register, then looks at its
+//! routes. A registration re-reads that floor once its slot is reserved, and a reserved slot
+//! counts as in flight, so no route of a retired generation goes live after the evidence.
+//!
 //! Rate alone cannot tell a busy NIC from a wedged level line, so the bottom half reports
 //! whether each wakeup found work ([`Progress`]). Per window: too many arrivals with useful
 //! progress throttles (coalesces) and never masks; too many arrivals or empty wakeups with no
@@ -23,7 +27,7 @@
 //! registration paths race safely with it.
 #![forbid(unsafe_code)]
 
-use super::lifecycle::IrqRetired;
+use super::lifecycle::{GenerationFloors, IrqRetired};
 use super::resources::{DeviceId, Generation, Trigger};
 use super::{DriverFlight, FlightKind};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -220,7 +224,8 @@ pub enum IrqError {
     NotRegistered { route: RouteId },
     WrongOwner { route: RouteId, owner: DeviceId },
     StaleGeneration { route: RouteId, current: Generation, presented: Generation },
-    /// The route is retired, but handlers of the old owner still hold acknowledgements.
+    /// Handlers of the retired owner still hold acknowledgements, or the route is being
+    /// registered right now (counted as one).
     HandlersInFlight { route: RouteId, outstanding: u32 },
     NotMasked { route: RouteId },
 }
@@ -340,13 +345,14 @@ impl Slot {
 /// The routes of one controller domain, `N` slots indexed by [`RouteId`].
 pub struct IrqRegistry<const N: usize> {
     slots: [Slot; N],
+    floors: GenerationFloors,
     spurious: AtomicU64,
 }
 
 impl<const N: usize> IrqRegistry<N> {
     pub const fn new() -> Self {
         assert!(N <= u16::MAX as usize + 1, "a RouteId indexes at most 65536 slots");
-        Self { slots: [const { Slot::new() }; N], spurious: AtomicU64::new(0) }
+        Self { slots: [const { Slot::new() }; N], floors: GenerationFloors::new(), spurious: AtomicU64::new(0) }
     }
 
     fn slot(&self, route: RouteId) -> Result<&Slot, IrqError> {
@@ -357,6 +363,13 @@ impl<const N: usize> IrqRegistry<N> {
     /// every handler of its previous owner finished, and by the same owner only under a newer
     /// generation, so a late interrupt never reaches an owner that cannot tell it apart.
     pub fn register(&self, route: RouteId, owner: DeviceId, generation: Generation, trigger: Trigger, policy: StormPolicy) -> Result<IrqHandle, IrqError> {
+        self.register_with(route, owner, generation, trigger, policy, || {})
+    }
+
+    /// [`Self::register`], running `publish` while the slot is reserved: what the caller keeps
+    /// per route (its handler) changes only once the route is won, and before any claim can
+    /// deliver under the new generation.
+    pub fn register_with(&self, route: RouteId, owner: DeviceId, generation: Generation, trigger: Trigger, policy: StormPolicy, publish: impl FnOnce()) -> Result<IrqHandle, IrqError> {
         let slot = self.slot(route)?;
         if policy.window_ns == 0 || policy.mask_after == 0 {
             return Err(IrqError::BadPolicy);
@@ -381,6 +394,13 @@ impl<const N: usize> IrqRegistry<N> {
             slot.word.store(word, Ordering::SeqCst);
             return Err(IrqError::Busy { route });
         }
+        // Read after the reservation: a retirement either raised the floor before this, or
+        // finds the reserved slot in its scan.
+        let oldest = self.floors.oldest(owner);
+        if generation.0 < oldest.0 {
+            slot.word.store(word, Ordering::SeqCst);
+            return Err(IrqError::StaleGeneration { route, current: oldest, presented: generation });
+        }
         slot.owner.store(owner.0, Ordering::Relaxed);
         slot.trigger.store(trigger_code(trigger), Ordering::Relaxed);
         slot.window_ns.store(policy.window_ns, Ordering::Relaxed);
@@ -391,6 +411,7 @@ impl<const N: usize> IrqRegistry<N> {
             counter.store(0, Ordering::Relaxed);
         }
         slot.reset_window();
+        publish();
         slot.word.store(generation.0 << GEN_SHIFT | LIVE, Ordering::SeqCst);
         Ok(IrqHandle { route, owner, generation })
     }
@@ -557,29 +578,50 @@ impl<const N: usize> IrqRegistry<N> {
     }
 
     /// Retires every route of `device` from generation `through` or older and proves none of
-    /// their handlers still runs. A device with no routes gets the evidence directly.
+    /// their handlers still runs. Registrations of those generations are refused from here on,
+    /// evidence or not. A slot being registered counts as in flight, whoever is taking it. A
+    /// device with no routes gets the evidence directly.
     pub fn retire_device(&self, device: DeviceId, through: Generation) -> Result<IrqRetired, IrqError> {
-        let ours = |slot: &Slot, word: u64| {
-            word & (LIVE | TOMBSTONE) != 0
-                && generation_of(word).0 <= through.0
-                && slot.owner.load(Ordering::Relaxed) == device.0
-        };
-        for slot in &self.slots {
-            let word = slot.word.load(Ordering::SeqCst);
-            if ours(slot, word) {
-                slot.bury(word, generation_of(word));
-            }
-        }
+        self.retire_device_with(device, through, |_| {})
+    }
+
+    /// [`Self::retire_device`], running `clear` for each retired route once none of its
+    /// handlers runs. The route stays reserved meanwhile, so `clear` never touches what a new
+    /// owner published. It may run again for a route retired earlier.
+    pub fn retire_device_with(&self, device: DeviceId, through: Generation, mut clear: impl FnMut(RouteId)) -> Result<IrqRetired, IrqError> {
+        self.floors.retire(device, through);
+        let mut busy = None;
         for (index, slot) in self.slots.iter().enumerate() {
-            if !ours(slot, slot.word.load(Ordering::SeqCst)) {
+            let route = RouteId(index as u16);
+            let word = slot.word.load(Ordering::SeqCst);
+            if word & REGISTERING != 0 {
+                busy = busy.or(Some((route, slot.in_flight.load(Ordering::SeqCst).max(1))));
                 continue;
             }
+            if word & (LIVE | TOMBSTONE) == 0 || generation_of(word).0 > through.0 || slot.owner.load(Ordering::Relaxed) != device.0 {
+                continue;
+            }
+            slot.bury(word, generation_of(word));
             let outstanding = slot.in_flight.load(Ordering::SeqCst);
             if outstanding != 0 {
-                return Err(IrqError::HandlersInFlight { route: RouteId(index as u16), outstanding });
+                busy = busy.or(Some((route, outstanding)));
+                continue;
+            }
+            let word = slot.word.load(Ordering::SeqCst);
+            let reserved = word & (TOMBSTONE | REGISTERING) == TOMBSTONE
+                && slot.word.compare_exchange(word, word | REGISTERING, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+            if reserved {
+                clear(route);
+                slot.word.store(word, Ordering::SeqCst);
+            } else {
+                // Someone is taking the route over; look again once that settled.
+                busy = busy.or(Some((route, 1)));
             }
         }
-        Ok(IrqRetired::new(device, through))
+        match busy {
+            Some((route, outstanding)) => Err(IrqError::HandlersInFlight { route, outstanding }),
+            None => Ok(IrqRetired::new(device, through)),
+        }
     }
 
     /// The recovery owner re-enables a source masked as a fault, with a fresh window.
@@ -836,6 +878,97 @@ mod tests {
         assert_eq!(dropped_or_owner(reg.claim(RouteId(2), 0x32, 8), &reg), Some((GPU, Generation(1))));
         let none = reg.retire_device(DeviceId(77), Generation(9)).unwrap();
         assert_eq!(none.device(), DeviceId(77), "a device with no routes is retired at once");
+    }
+
+    #[test]
+    fn a_retired_generation_never_registers_again() {
+        let reg = IrqRegistry::<4>::new();
+        // No route yet: the evidence still closes admission.
+        let _evidence = reg.retire_device(NIC, Generation(5)).unwrap();
+        for route in [RouteId(0), RouteId(1)] {
+            assert_eq!(reg.register(route, NIC, Generation(5), Trigger::Level, POLICY).err(),
+                Some(IrqError::StaleGeneration { route, current: Generation(6), presented: Generation(5) }));
+            assert_eq!(reg.diagnostics(route), None, "the refused reservation is gone");
+        }
+        reg.register(RouteId(0), NIC, Generation(6), Trigger::Level, POLICY).unwrap();
+        reg.register(RouteId(1), GPU, Generation(1), Trigger::Level, POLICY).unwrap();
+        // The floor never moves back.
+        let _older = reg.retire_device(NIC, Generation(2)).unwrap();
+        assert!(reg.register(RouteId(2), NIC, Generation(4), Trigger::Level, POLICY).is_err());
+    }
+
+    #[test]
+    fn a_registration_in_progress_blocks_the_retirement_evidence() {
+        let reg = IrqRegistry::<2>::new();
+        let route = RouteId(1);
+        // The registration passed its floor check before the retirement raised the floor.
+        reg.register_with(route, NIC, Generation(1), Trigger::Level, POLICY, || {
+            assert_eq!(reg.retire_device(NIC, Generation(1)).err(), Some(IrqError::HandlersInFlight { route, outstanding: 1 }));
+        }).unwrap();
+        // Asked again, the retirement finds the live route and buries it.
+        let _evidence = reg.retire_device(NIC, Generation(1)).unwrap();
+        assert_eq!(dropped(reg.claim(route, 7, 0)).1, DropReason::Late);
+    }
+
+    #[test]
+    fn racing_registrations_leave_no_live_route_behind_the_evidence() {
+        use std::sync::Barrier;
+        for round in 0..200 {
+            let reg = IrqRegistry::<2>::new();
+            let start = Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    for route in [RouteId(0), RouteId(1)] {
+                        let _ = reg.register(route, NIC, Generation(1), Trigger::Level, POLICY);
+                    }
+                });
+                start.wait();
+                while reg.retire_device(NIC, Generation(1)).is_err() {
+                    std::thread::yield_now();
+                }
+                // The evidence is out: nothing of generation 1 is live now or later.
+                for route in [RouteId(0), RouteId(1)] {
+                    assert!(reg.diagnostics(route).is_none_or(|d| d.retired), "round {round}");
+                }
+            });
+            assert!([RouteId(0), RouteId(1)].iter().all(|&r| reg.diagnostics(r).is_none_or(|d| d.retired)), "round {round}");
+        }
+    }
+
+    #[test]
+    fn per_route_state_changes_hands_only_with_the_route() {
+        use core::cell::Cell;
+        let reg = IrqRegistry::<2>::new();
+        let route = RouteId(0);
+        let handler = Cell::new(0);
+        reg.register_with(route, NIC, Generation(1), Trigger::Level, POLICY, || handler.set(1)).unwrap();
+        assert_eq!(reg.register_with(route, GPU, Generation(1), Trigger::Level, POLICY, || handler.set(2)).err(), Some(IrqError::Busy { route }));
+        assert_eq!(handler.get(), 1, "a refused owner publishes nothing");
+        let running = deliver(reg.claim(route, 3, 0));
+        assert!(reg.retire_device_with(NIC, Generation(1), |_| handler.set(0)).is_err());
+        assert_eq!(handler.get(), 1, "its handler is still running");
+        let _ = reg.complete(running, Progress::Useful(1), 1);
+        let _evidence = reg.retire_device_with(NIC, Generation(1), |r| {
+            assert_eq!(reg.register(r, GPU, Generation(1), Trigger::Level, POLICY).err(), Some(IrqError::Busy { route }), "reserved while it is cleared");
+            handler.set(0);
+        }).unwrap();
+        assert_eq!(handler.get(), 0);
+        reg.register_with(route, GPU, Generation(1), Trigger::Level, POLICY, || handler.set(2)).unwrap();
+        let _again = reg.retire_device_with(NIC, Generation(1), |_| handler.set(0)).unwrap();
+        assert_eq!(handler.get(), 2, "the new owner's route is not the old device's");
+    }
+
+    #[test]
+    fn devices_beyond_the_floor_table_stay_refused() {
+        let reg = IrqRegistry::<1>::new();
+        for device in 100..200 {
+            let _ = reg.retire_device(DeviceId(device), Generation(3)).unwrap();
+        }
+        for device in [100, 163, 164, 199] {
+            assert!(reg.register(RouteId(0), DeviceId(device), Generation(3), Trigger::Edge, POLICY).is_err(), "device {device}");
+        }
+        assert!(reg.register(RouteId(0), DeviceId(199), Generation(4), Trigger::Edge, POLICY).is_ok());
     }
 
     /// Completes a delivered claim and returns its owner; finishes a dropped one.

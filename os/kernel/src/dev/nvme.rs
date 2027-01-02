@@ -7,39 +7,52 @@
 //! its optional Home partition. Commands take just the selected window, never
 //! the union of the two, and cannot choose a different namespace.
 //!
-//! Up to 64 commands are in flight at once, from any number of threads. Each goes out under a
-//! slot (`nvme::Tags`) with pinned pages of its own, the only memory the controller transfers
-//! to: caller buffers may be decommitted while a command is in flight. A transfer is split into
-//! commands of up to 256 KiB that run side by side, and a slot goes out again as soon as its
-//! bytes are copied, so the device is not left idle during the copies.
+//! The selected controller has an I/O queue per CPU, as far as it grants them and has interrupt
+//! messages for them; with fewer queues CPUs share them (`nvme::queue_of_cpu`). A transfer uses
+//! the queue of the CPU it starts on. Every queue (`CpuQueue`) has its own lock, slots,
+//! pages and interrupt, so transfers on two queues share no lock.
 //!
-//! `NVME` is held to submit and to take completions, never while a thread sleeps or copies. One
-//! of the waiting threads sleeps on the controller's interrupt, the others on their own slot's
-//! word, and each looks again every 10 ms in case an interrupt was lost. A command without an
-//! answer for 30 s fails with `Io`, as does every other one in flight, and the controller is
-//! reset. A successful reset allows later commands. A write with an unknown outcome is never
-//! replayed.
+//! Up to 64 commands are in flight on a queue at once, from any number of threads, each under a
+//! slot (`nvme::Tags`). A page-aligned caller buffer in the direct map (every kernel heap block
+//! of 4 to 64 KiB) is transferred to and from directly: its frames are the caller's until the
+//! call returns, which is after every command was answered or the controller stopped. Any other
+//! buffer may be paged on demand and goes through pinned pages of the slot. A transfer is split
+//! into commands of up to 256 KiB that run side by side, and a slot goes out again as soon as
+//! its bytes are copied, so the device is not left idle during the copies.
 //!
-//! Cost: nothing runs per frame. One data copy per command, one wake per command and at most
-//! one interrupt. A slot's pages grow to the largest command it carried: 16 MiB if 64 large
-//! ones were ever in flight together. Boot adds one controller reset (bounded by `CAP.TO`) and
-//! about 60 KiB of reads per namespace.
+//! A queue's lock is held to submit and to take completions, never while a thread sleeps or
+//! copies. One of the threads waiting on a queue sleeps on its interrupt, the others on their own
+//! slot's word, and each looks again every 10 ms in case an interrupt was lost. A command
+//! without an answer for 30 s fails with `Io`, as does every other one in flight on any queue,
+//! and the controller is reset: `NVME` is held for that, and every queue is taken out of its
+//! lock first, so nothing is submitted meanwhile. Transfers that come then wait for the reset.
+//! A successful reset allows later commands. A write with an unknown outcome is never replayed.
+//!
+//! Cost: nothing runs per frame. At most one data copy per command, one wake per command and
+//! at most one interrupt. A queue has 20 KiB of entries and 32 to 64 slots of two pages. A slot's
+//! pages grow to the largest command they copied: 256 KiB, or 16 MiB a queue if 64 large ones
+//! were ever in flight there together. Boot adds one controller reset (bounded by
+//! `CAP.TO`) and about 60 KiB of reads per namespace.
 
 use super::mmio::{BarMmio, KClock, KDma, KDmaBuf};
 use super::pci;
+use crate::arch::x86_64::percpu;
 use crate::arch::x86_64::time::SpinClock;
-use crate::mm::PAGE_SIZE;
+use crate::mm::{self, PAGE_SIZE};
 use crate::sched::futex::{futex_wait, futex_wake};
 use crate::sched::mutex::KMutex;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "selftest")]
 use makepad_os_core::abi::BootInfo;
+use makepad_os_core::abi::VA_HHDM_BASE;
 use makepad_os_core::drv::{Clock, DmaAlloc, DmaMem, Mmio};
 use makepad_os_core::gpt::{self, GptRefusal, WriteWindow};
 use makepad_os_core::hal::HalError;
-use makepad_os_core::nvme::{self, build_prps, slots_of, Controller, IdentifyNamespace, Lanes, NsReader, Reaper, Tags};
+use makepad_os_core::lockdep::rank;
+use makepad_os_core::nvme::{self, build_prps, slots_of, Controller, IdentifyNamespace, IoQueue, Lanes, NsReader, Reaper, Tags};
 use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE};
 
 /// PCI class 01:08:02: mass storage, non-volatile memory, NVM Express.
@@ -57,13 +70,17 @@ const BURST: usize = nvme::QUEUE_DEPTH / 4;
 /// What a transfer moves before it gives its slots to others that wait for one.
 const ROUND_BYTES: usize = 4 * BURST * COMMAND_BYTES;
 
+/// The slots all queues together aim for. One has never fewer than two bursts and never more
+/// than it takes.
+const SLOTS: usize = 4 * nvme::QUEUE_DEPTH;
+
 struct Ctrl {
     ctrl: Controller<BarMmio, KDma>,
     /// BAR0's kernel address, for the fatal path, which brings the controller up on its own.
     bar: u64,
-    /// For single commands, at boot.
+    /// For single commands, at boot and in a reset: the first message's interrupt count.
     clock: KClock,
-    /// The controller's interrupt count (`pci::irq_seq_word`).
+    /// The same count (`pci::irq_seq_word`), for the first queue.
     irq: &'static AtomicU32,
     function: u32,
     /// One page for namespace discovery, never shared with another controller.
@@ -114,21 +131,63 @@ impl SlotMem {
 
     /// PRP1 and PRP2 for the first `len` bytes.
     fn prps(&self, len: usize) -> Result<(u64, u64), HalError> {
-        let pages: [u64; COMMAND_BYTES / PAGE_SIZE as usize] = core::array::from_fn(|i| self.data.bus() + i as u64 * PAGE_SIZE);
-        build_prps(&pages[..len.div_ceil(PAGE_SIZE as usize)], 0, &self.list)
+        contiguous_prps(self.data.bus(), len, &self.list)
     }
 }
 
-struct Nvme {
-    ctrls: Vec<Ctrl>,
-    part: Option<StorePart>,
-    /// The selected controller's slots. `None`: its owner holds the memory.
+/// PRP1 and PRP2 for `len` bytes, `COMMAND_BYTES` at most, of contiguous memory from the page
+/// at `bus` on. More than two pages go into `list`.
+fn contiguous_prps(bus: u64, len: usize, list: &impl DmaMem) -> Result<(u64, u64), HalError> {
+    let pages: [u64; COMMAND_BYTES / PAGE_SIZE as usize] = core::array::from_fn(|i| bus + i as u64 * PAGE_SIZE);
+    build_prps(pages.get(..len.div_ceil(PAGE_SIZE as usize)).ok_or(HalError::InvalidArg)?, 0, list)
+}
+
+/// The bus address of a buffer the controller may transfer to and from as it is: whole pages of
+/// the direct map, where frames are contiguous and stay mapped. `None` for any other address: a
+/// demand-paged block may have pages without a frame.
+fn direct_bus(at: *const u8, len: usize) -> Option<u64> {
+    let bus = (at as u64).checked_sub(VA_HHDM_BASE)?;
+    let end = bus.checked_add(len as u64)?;
+    (bus % PAGE_SIZE == 0 && end <= mm::hhdm_limit()).then_some(bus)
+}
+
+/// What the lock of a `CpuQueue` guards.
+struct QueueState {
+    /// `None` while the controller is reset, and for good if it did not come back with it.
+    pair: Option<IoQueue<BarMmio, KDmaBuf>>,
+    /// The slots' pages. `None`: the slot's owner holds them.
     slots: Vec<Option<SlotMem>>,
 }
 
-static NVME: KMutex<Option<Nvme>, { makepad_os_core::lockdep::rank::KMUTEX_BLK_DEV }> = KMutex::new(None);
-/// The selected controller's slots and the answers to its commands.
-static TAGS: Tags = Tags::new();
+/// One I/O queue of the selected controller and all its commands need.
+#[repr(align(64))]
+struct CpuQueue {
+    /// The slots and the answers to their commands.
+    tags: Tags,
+    /// The queue's interrupt count.
+    irq: &'static AtomicU32,
+    /// Taken inside `NVME`, or alone. No thread holds two of them.
+    state: KMutex<QueueState, { rank::KMUTEX_BLK_DEV - 1 }>,
+    /// What `Selected::collect` found in flight.
+    lost: AtomicU64,
+    /// Commands submitted here.
+    #[cfg(feature = "selftest")]
+    sent: AtomicU64,
+}
+
+/// The selected controller's partitions and queues. Set once by `init` and never freed.
+struct Selected {
+    part: StorePart,
+    queues: Vec<CpuQueue>,
+    /// Those the controller runs: the first ones. A reset may lower it.
+    running: AtomicUsize,
+    /// The largest transfer of one command here.
+    step: usize,
+}
+
+/// The controllers. Held at boot and to reset one, not for a transfer.
+static NVME: KMutex<Option<Vec<Ctrl>>, { rank::KMUTEX_BLK_DEV }> = KMutex::new(None);
+static SELECTED: AtomicPtr<Selected> = AtomicPtr::new(core::ptr::null_mut());
 /// The window's size in 4 KiB blocks, 0 without one: read without the mutex.
 static PART_BLOCKS: AtomicU64 = AtomicU64::new(0);
 /// The address of every started controller's registers, for `quiesce`, which must not take
@@ -152,35 +211,116 @@ impl PartitionBlk {
     }
 }
 
-/// The selected controller, its partitions and its slots' memory. `Io` once it is disabled:
-/// its memory is then never used or freed again.
-fn selected(state: &mut Option<Nvme>) -> Result<(&mut Ctrl, &StorePart, &mut Vec<Option<SlotMem>>), HalError> {
-    let Nvme { ctrls, part, slots } = state.as_mut().ok_or(HalError::NotFound)?;
-    let part = part.as_ref().ok_or(HalError::NotFound)?;
-    let c = ctrls.get_mut(part.ctrl).ok_or(HalError::NotFound)?;
-    if c.dead || !c.ctrl.is_live() { return Err(HalError::Io); }
-    Ok((c, part, slots))
+/// `NotFound` on a machine without a partition the store may live on.
+fn selected() -> Result<&'static Selected, HalError> {
+    // SAFETY: null, or what `init` leaked after it was complete.
+    unsafe { SELECTED.load(Ordering::Acquire).as_ref() }.ok_or(HalError::NotFound)
 }
 
-/// Resets a controller that failed. The commands in flight are answered as failed and none is
-/// sent again: whether a write reached the disk is not known. Their owners need `NVME` to
-/// reuse the memory, so they see whether the controller really stopped.
-fn recover(c: &mut Ctrl, on: &Waiting) {
-    kprintln!("[nvme] a command failed and stops the controller, restarting");
-    let lost = c.ctrl.in_flight();
-    if !c.ctrl.stop(&on.clock) || c.ctrl.restart(&on.clock).is_err() {
-        kprintln!("[nvme] restart failed, controller disabled and DMA pages quarantined");
-        c.dead = true;
-        let _ = pci::stop_device(c.function);
+impl Selected {
+    /// The queue of the CPU the caller runs on. It may move to another one: any queue will do.
+    fn queue(&'static self) -> &'static CpuQueue {
+        &self.queues[nvme::queue_of_cpu(crate::sched::current_core(), self.running.load(Ordering::Acquire))]
     }
-    for slot in slots_of(lost) {
-        TAGS.answer(slot, false, on);
+
+    fn waiting(&'static self, queue: &'static CpuQueue) -> Waiting {
+        Waiting { disk: self, queue, clock: KClock::new(queue.irq) }
+    }
+
+    /// Takes the queues out of their locks, back to the controller: from then on nothing is
+    /// submitted.
+    fn collect(&self, c: &mut Ctrl) {
+        for cpu_queue in &self.queues {
+            if let Some(queue) = cpu_queue.state.lock().pair.take() {
+                cpu_queue.lost.store(queue.in_flight(), Ordering::Relaxed);
+                c.ctrl.put_queue(queue);
+            }
+        }
+    }
+
+    /// Puts the queues the controller runs behind their locks.
+    fn hand_out(&self, c: &mut Ctrl) {
+        let mut running = 0;
+        for (index, cpu_queue) in (0u16..).zip(&self.queues) {
+            let Some(queue) = c.ctrl.take_queue(index) else { break };
+            cpu_queue.state.lock().pair = Some(queue);
+            running += 1;
+        }
+        // With none, every transfer finds the first queue missing and fails.
+        self.running.store(running.max(1), Ordering::Release);
+    }
+
+    /// Resets a controller that failed. The commands in flight on all queues are answered as
+    /// failed and none is sent again: whether a write reached the disk is not known. Caller
+    /// buffers go back to their owners then, so a controller that neither stops nor lets go of
+    /// the bus is fatal.
+    fn recover(&'static self, c: &mut Ctrl) {
+        kprintln!("[nvme] a command failed and stops the controller, restarting");
+        self.collect(c);
+        let stopped = c.ctrl.stop(&c.clock);
+        if !stopped || c.ctrl.restart(&c.clock).is_err() {
+            kprintln!("[nvme] restart failed, controller disabled and DMA pages quarantined");
+            c.dead = true;
+            let masters_bus = pci::stop_device(c.function).is_err();
+            // A controller that is gone from the bus reads as all ones and writes nothing.
+            assert!(stopped || !masters_bus || c.ctrl.version() == u32::MAX, "nvme: a failed controller keeps writing to memory");
+        } else {
+            self.hand_out(c);
+        }
+        for cpu_queue in &self.queues {
+            let on = self.waiting(cpu_queue);
+            for slot in slots_of(cpu_queue.lost.swap(0, Ordering::Relaxed)) {
+                cpu_queue.tags.answer(slot, false, &on);
+            }
+        }
+    }
+
+    /// Does the reset `cpu_queue` asks for, or waits for the one under way. `Io` if the
+    /// controller does not run it afterwards. The caller holds no queue's lock.
+    fn settle(&'static self, cpu_queue: &CpuQueue) -> Result<(), HalError> {
+        let mut guard = NVME.lock();
+        let c = guard.as_mut().and_then(|ctrls| ctrls.get_mut(self.part.ctrl)).ok_or(HalError::NotFound)?;
+        let failed = cpu_queue.state.lock().pair.as_ref().is_some_and(|queue| !queue.is_live());
+        if failed {
+            self.recover(c);
+        }
+        if cpu_queue.state.lock().pair.is_some() { Ok(()) } else { Err(HalError::Io) }
     }
 }
 
-/// One thread's waits for the selected controller.
+/// One thread's waits for its queue.
 struct Waiting {
+    disk: &'static Selected,
+    queue: &'static CpuQueue,
     clock: KClock,
+}
+
+impl Waiting {
+    /// Runs `with` on the queue and its slots' pages, after a reset if one is due.
+    fn with_queue<R>(&self, with: impl FnOnce(&mut IoQueue<BarMmio, KDmaBuf>, &mut [Option<SlotMem>]) -> R) -> Result<R, HalError> {
+        loop {
+            {
+                let mut state = self.queue.state.lock();
+                let QueueState { pair, slots } = &mut *state;
+                if let Some(queue) = pair.as_mut().filter(|queue| queue.is_live()) {
+                    return Ok(with(queue, slots));
+                }
+            }
+            self.disk.settle(self.queue)?;
+        }
+    }
+
+    /// Submits a command under `slot`, whose answer the caller waits for unless this fails.
+    fn submit(&self, slot: usize, send: impl FnOnce(&mut IoQueue<BarMmio, KDmaBuf>) -> Result<(), HalError>) -> Result<(), HalError> {
+        self.queue.tags.expect(slot);
+        let submitted = self.with_queue(|queue, _| send(queue)).and_then(|sent| sent);
+        if submitted.is_err() {
+            self.queue.tags.answer(slot, false, self);
+        }
+        #[cfg(feature = "selftest")]
+        self.queue.sent.fetch_add(1, Ordering::Relaxed);
+        submitted
+    }
 }
 
 impl Reaper for Waiting {
@@ -191,11 +331,11 @@ impl Reaper for Waiting {
         futex_wake(word, threads);
     }
     fn reap(&self) {
-        let mut guard = NVME.lock();
-        // A disabled controller has no command in flight: `recover` answered them all.
-        let Ok((c, ..)) = selected(&mut guard) else { return };
-        if c.ctrl.reap(&self.clock, |slot, answer| TAGS.answer(slot, answer.is_ok(), self)).is_err() {
-            recover(c, self);
+        // While the queue is missing none of its commands is in flight, or `recover` answers them.
+        let failed = self.queue.state.lock().pair.as_mut()
+            .is_some_and(|queue| queue.reap(&self.clock, |slot, answer| self.queue.tags.answer(slot, answer.is_ok(), self)).is_err());
+        if failed {
+            let _ = self.disk.settle(self.queue); // an error is every command's own answer
         }
     }
     fn idle(&self) {
@@ -208,12 +348,23 @@ enum Transfer<'a> {
     Write(&'a [u8]),
 }
 
+impl Transfer<'_> {
+    fn direct_bus(&mut self) -> Option<u64> {
+        match self {
+            Transfer::Read(dst) => direct_bus(dst.as_mut_ptr(), dst.len()),
+            Transfer::Write(src) => direct_bus(src.as_ptr(), src.len()),
+        }
+    }
+}
+
 /// One round of a transfer: the caller's bytes from `from` to `to`, in commands of `step` bytes,
-/// each from the pages of the slot whose lane it is.
+/// each from the caller's pages, or from those of the slot whose lane it is.
 struct Round<'a, 'b> {
     partition: PartitionBlk,
     start_block: u64,
     data: &'a mut Transfer<'b>,
+    /// The bus address of `data`, if commands transfer to and from it.
+    direct: Option<u64>,
     from: usize,
     to: usize,
     step: usize,
@@ -236,59 +387,57 @@ impl Lanes for Round<'_, '_> {
     fn send(&mut self, lane: usize, index: usize) -> Result<(), HalError> {
         let bytes = self.bytes(index);
         let (slot, mem) = self.lane(lane)?;
-        if let Transfer::Write(src) = &*self.data {
-            mem.data.write(0, &src[bytes.clone()]);
-        }
-        let (prp1, prp2) = mem.prps(bytes.len())?;
-        TAGS.expect(*slot);
-        let submitted = selected(&mut NVME.lock()).and_then(|(c, part, _)| {
-            let window = self.partition.window(part)?;
-            let slba = window.lba_of_block(self.start_block + (bytes.start / STORE_BLOCK_SIZE) as u64);
-            let nlb = (bytes.len() >> window.lba_shift()) as u32;
+        let (prp1, prp2) = match (self.direct, &*self.data) {
+            (Some(bus), _) => contiguous_prps(bus + bytes.start as u64, bytes.len(), &mem.list)?,
+            (None, Transfer::Read(_)) => mem.prps(bytes.len())?,
+            (None, Transfer::Write(src)) => {
+                mem.data.write(0, &src[bytes.clone()]);
+                mem.prps(bytes.len())?
+            }
+        };
+        #[cfg(feature = "selftest")]
+        COMMANDS[usize::from(self.direct.is_some())].fetch_add(1, Ordering::Relaxed);
+        let window = self.partition.window(&self.on.disk.part)?;
+        let slba = window.lba_of_block(self.start_block + (bytes.start / STORE_BLOCK_SIZE) as u64);
+        let nlb = (bytes.len() >> window.lba_shift()) as u32;
+        self.on.submit(*slot, |queue| {
             if let Transfer::Write(_) = self.data {
-                return c.ctrl.submit_write(&self.on.clock, *slot, window, slba, nlb, prp1, prp2);
+                return queue.submit_write(&self.on.clock, *slot, window, slba, nlb, prp1, prp2);
             }
             if !window.contains(slba, nlb) { return Err(HalError::InvalidArg); }
-            c.ctrl.submit_read(&self.on.clock, *slot, window.nsid(), slba, nlb, prp1, prp2)
-        });
-        if submitted.is_err() {
-            TAGS.answer(*slot, false, self.on);
-        }
-        submitted
+            queue.submit_read(&self.on.clock, *slot, window.nsid(), slba, nlb, prp1, prp2)
+        })
     }
 
     fn finish(&mut self, lane: usize, index: usize, keep: bool) -> Result<(), HalError> {
         let bytes = self.bytes(index);
         let (slot, mem) = self.lanes.get(lane).and_then(Option::as_ref).ok_or(HalError::Io)?;
-        if TAGS.wait(1 << slot, self.on) != 0 {
+        if self.on.queue.tags.wait(1 << slot, self.on) != 0 {
             return Err(HalError::Io);
         }
-        if let (true, Transfer::Read(dst)) = (keep, &mut *self.data) {
+        if let (true, None, Transfer::Read(dst)) = (keep, self.direct, &mut *self.data) {
             mem.data.read(0, &mut dst[bytes]);
         }
         Ok(())
     }
 }
 
-/// The controller sees only pinned pages. Caller buffers are used synchronously, without a
-/// lock. After an error any part of a write may be on the disk.
+/// Caller buffers are used synchronously, without a lock: no command refers to one after the
+/// return. After an error any part of a write may be on the disk.
 fn transfer(partition: PartitionBlk, start_block: u64, mut data: Transfer<'_>) -> Result<(), HalError> {
     let len = match &data { Transfer::Read(dst) => dst.len(), Transfer::Write(src) => src.len() };
     if len % STORE_BLOCK_SIZE != 0 {
         return Err(HalError::InvalidArg);
     }
-    let (on, step) = {
-        let mut guard = NVME.lock();
-        let (c, part, _) = selected(&mut guard)?;
-        partition.window(part)?.block_range(start_block, len)?;
-        (Waiting { clock: KClock::new(c.irq) }, c.ctrl.max_transfer_bytes().min(COMMAND_BYTES))
-    };
+    let disk = selected()?;
+    partition.window(&disk.part)?.block_range(start_block, len)?;
+    let on = disk.waiting(disk.queue());
     let mut from = 0;
     while from < len {
         let to = len.min(from + ROUND_BYTES);
-        let slots = TAGS.claim((to - from).div_ceil(step).min(BURST), &on);
-        let result = round(partition, start_block, &mut data, from, to, step, slots, &on);
-        TAGS.release(slots, &on);
+        let slots = on.queue.tags.claim((to - from).div_ceil(disk.step).min(BURST), &on);
+        let result = round(partition, start_block, &mut data, from, to, slots, &on);
+        on.queue.tags.release(slots, &on);
         result?;
         from = to;
     }
@@ -296,29 +445,29 @@ fn transfer(partition: PartitionBlk, start_block: u64, mut data: Transfer<'_>) -
 }
 
 /// Moves the bytes `from..to` through the claimed `slots`.
-fn round(partition: PartitionBlk, start_block: u64, data: &mut Transfer<'_>, from: usize, to: usize, step: usize, slots: u64, on: &Waiting) -> Result<(), HalError> {
+fn round(partition: PartitionBlk, start_block: u64, data: &mut Transfer<'_>, from: usize, to: usize, slots: u64, on: &Waiting) -> Result<(), HalError> {
     let mut lanes = [const { None }; BURST];
-    {
-        let mut guard = NVME.lock();
-        let (_, _, memory) = selected(&mut guard)?;
+    on.with_queue(|_, memory| {
         // A slot without pages is left out: the lanes in use have no gaps.
         for (lane, owned) in lanes.iter_mut().zip(slots_of(slots).filter_map(|slot| Some((slot, memory[slot].take()?)))) {
             *lane = Some(owned);
         }
-    }
-    // Every command of a round has the same size: what the smallest slot has room for.
-    let want = step.min(to - from);
-    let step = lanes.iter_mut().flatten().fold(want, |step, (_, mem)| {
-        mem.grow(want);
-        step.min(mem.data.len())
-    });
+    })?;
+    let direct = data.direct_bus();
+    let want = on.disk.step.min(to - from);
+    let step = if direct.is_some() { want } else {
+        // Every command of a round has the same size: what the smallest slot has room for.
+        lanes.iter_mut().flatten().fold(want, |step, (_, mem)| {
+            mem.grow(want);
+            step.min(mem.data.len())
+        })
+    };
     let count = lanes.iter().flatten().count();
-    let mut round = Round { partition, start_block, data, from, to, step, lanes, on };
+    let mut round = Round { partition, start_block, data, direct, from, to, step, lanes, on };
     let result = nvme::pipeline(&mut round, (to - from).div_ceil(step), count);
-    if let Some(state) = NVME.lock().as_mut() {
-        for (slot, mem) in round.lanes.into_iter().flatten() {
-            state.slots[slot] = Some(mem);
-        }
+    let mut state = on.queue.state.lock();
+    for (slot, mem) in round.lanes.into_iter().flatten() {
+        state.slots[slot] = Some(mem);
     }
     result
 }
@@ -327,8 +476,7 @@ impl BlockDevice for PartitionBlk {
     fn block_count(&self) -> u64 {
         match self {
             Self::Store => PART_BLOCKS.load(Ordering::Acquire),
-            Self::Home => NVME.lock().as_ref().and_then(|state| state.part.as_ref())
-                .and_then(|p| p.windows.home.as_ref()).map_or(0, WriteWindow::blocks_4k),
+            Self::Home => selected().ok().and_then(|disk| disk.part.windows.home.as_ref()).map_or(0, WriteWindow::blocks_4k),
         }
     }
     fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
@@ -337,27 +485,21 @@ impl BlockDevice for PartitionBlk {
     fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
         transfer(*self, start_block, Transfer::Write(buf))
     }
-    /// Covers every write that was answered before the call.
+    /// Covers every write that was answered before the call, on whichever queue.
     fn flush(&mut self) -> Result<(), HalError> {
-        let on = {
-            let mut guard = NVME.lock();
-            let (c, part, _) = selected(&mut guard)?;
-            self.window(part)?;
-            if !part.flush {
-                return Ok(()); // a controller without a volatile write cache
-            }
-            Waiting { clock: KClock::new(c.irq) }
-        };
-        let slots = TAGS.claim(1, &on);
-        for slot in slots_of(slots) {
-            TAGS.expect(slot);
-            let submitted = selected(&mut NVME.lock()).and_then(|(c, part, _)| c.ctrl.submit_flush(&on.clock, slot, self.window(part)?));
-            if submitted.is_err() {
-                TAGS.answer(slot, false, &on);
-            }
+        let disk = selected()?;
+        let window = self.window(&disk.part)?;
+        let on = disk.waiting(disk.queue());
+        if !disk.part.flush {
+            // A controller without a volatile write cache; `Io` still tells that it is gone.
+            return on.with_queue(|_, _| ());
         }
-        let failed = TAGS.wait(slots, &on);
-        TAGS.release(slots, &on);
+        let slots = on.queue.tags.claim(1, &on);
+        for slot in slots_of(slots) {
+            let _ = on.submit(slot, |queue| queue.submit_flush(&on.clock, slot, window)); // `wait` tells
+        }
+        let failed = on.queue.tags.wait(slots, &on);
+        on.queue.tags.release(slots, &on);
         if failed == 0 { Ok(()) } else { Err(HalError::Io) }
     }
 }
@@ -375,6 +517,42 @@ fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, HalError> {
     Ok(v)
 }
 
+/// A `CpuQueue` for each queue of the selected controller there is memory and an interrupt for.
+/// The others stay with the controller, unused. `Selected::hand_out` fills them.
+fn make_queues(c: &Ctrl) -> Vec<CpuQueue> {
+    let count = usize::from(c.ctrl.io_queues());
+    let mut queues: Vec<CpuQueue> = Vec::new();
+    if queues.try_reserve_exact(count).is_err() {
+        return queues;
+    }
+    // The first queue shares message 0 with the admin queue; the others' go to worker cores.
+    let interrupt = |queue: usize| match queue {
+        0 => Some(c.irq),
+        _ => pci::enable_irq(c.function, queue as u16).ok().and_then(pci::irq_seq_word),
+    };
+    let depth = c.ctrl.queue_depth();
+    let depth = (SLOTS / count.max(1)).clamp(2 * BURST, nvme::QUEUE_DEPTH).min(depth);
+    for queue in 0..count {
+        // Two pages a slot to begin with. Fewer slots only mean fewer commands side by side.
+        let mut slots: Vec<Option<SlotMem>> = Vec::new();
+        if slots.try_reserve_exact(depth).is_err() { break; }
+        while slots.len() < depth {
+            let Ok(mem) = SlotMem::new() else { break };
+            slots.push(Some(mem));
+        }
+        if slots.is_empty() { break; }
+        let Some(irq) = interrupt(queue) else {
+            kprintln!("[nvme] no interrupt for queue {}: the CPUs share those before it", queue);
+            slots.into_iter().flatten().for_each(|mem| { KDma.free(mem.data); KDma.free(mem.list); });
+            break;
+        };
+        let tags = Tags::new();
+        tags.open(slots.len());
+        queues.push(CpuQueue { tags, irq, state: KMutex::new(QueueState { pair: None, slots }), lost: AtomicU64::new(0), #[cfg(feature = "selftest")] sent: AtomicU64::new(0) });
+    }
+    queues
+}
+
 /// Starts the controller at PCI function `function`. Its register address is in `bar_slot`
 /// from before it is enabled, so a kexec at any point stops it.
 fn start_controller(function: u32, bar_slot: &AtomicU64) -> Result<Ctrl, HalError> {
@@ -386,15 +564,23 @@ fn start_controller(function: u32, bar_slot: &AtomicU64) -> Result<Ctrl, HalErro
     // SAFETY: `map_bar` mapped BAR0 uncached and nothing unmaps it; the registers the driver
     // touches lie below `bar_len_needed`, checked against the BAR's size before it starts.
     let mmio = unsafe { BarMmio::new(va) };
-    if size < nvme::bar_len_needed(mmio.r64(nvme::reg::CAP)) {
+    let cap = mmio.r64(nvme::reg::CAP);
+    if size < nvme::bar_len_needed(cap) {
         return Err(HalError::Unsupported);
+    }
+    // A queue per CPU, as far as there are messages and doorbells for them.
+    let desc = pci::info(function)?;
+    let messages = if desc.msix_cap != 0 { u32::from(desc.msix_table_size) } else { 1 };
+    let mut queues = percpu::cpu_count().min(messages).max(1) as u16;
+    while queues > 1 && size < nvme::bar_len_needed_for(cap, queues) {
+        queues -= 1;
     }
     let handle = pci::enable_irq(function, 0)?;
     let irq = pci::irq_seq_word(handle).ok_or(HalError::Io)?;
     let clock = KClock::new(irq);
     let bounce = KDma.alloc(PAGE_SIZE as usize, false)?;
     bar_slot.store(va, Ordering::Release);
-    match Controller::start(mmio, &mut KDma, &clock) {
+    match Controller::start_queues(mmio, &mut KDma, &clock, queues) {
         Ok(ctrl) => Ok(Ctrl { ctrl, bar: va, clock, irq, function, bounce, dead: false }),
         Err(e) => {
             // `start` disabled it, or it did not confirm that and `start` kept its buffers
@@ -501,8 +687,6 @@ pub fn init() -> Result<NvmeSummary, HalError> {
     }
     // Finish required allocations before enabling any controller.
     let mut scratch = try_vec(2 * PAGE_SIZE as usize, 0u8)?;
-    let mut slots: Vec<Option<SlotMem>> = Vec::new();
-    slots.try_reserve_exact(nvme::QUEUE_DEPTH).map_err(|_| HalError::OutOfMemory)?;
     let mut ctrls: Vec<Ctrl> = Vec::new();
     ctrls.try_reserve_exact(functions as usize).map_err(|_| HalError::OutOfMemory)?;
     let mut bars: Vec<AtomicU64> = Vec::new();
@@ -547,7 +731,7 @@ pub fn init() -> Result<NvmeSummary, HalError> {
         store_partitions += examine_controller(index, c, &mut scratch, &mut summary, &mut windows);
     }
     // Exactly one MakepadOS partition on the whole machine, or nothing is written anywhere.
-    let mut part = match (store_partitions, windows.pop()) {
+    let part = match (store_partitions, windows.pop()) {
         (1, Some(part)) if !ctrls[part.ctrl].dead && ctrls[part.ctrl].ctrl.is_live() => Some(part),
         (0, _) => None,
         (count, _) => {
@@ -555,24 +739,23 @@ pub fn init() -> Result<NvmeSummary, HalError> {
             None
         }
     };
-    if let Some(selected) = part.as_ref() {
-        // Two pages a slot to begin with. Fewer slots only mean fewer commands side by side.
-        while slots.len() < ctrls[selected.ctrl].ctrl.queue_depth() {
-            let Ok(mem) = SlotMem::new() else { break };
-            slots.push(Some(mem));
-        }
-        if slots.is_empty() {
+    let mut blocks = 0;
+    if let Some(part) = part {
+        let c = &mut ctrls[part.ctrl];
+        let queues = make_queues(c);
+        if queues.is_empty() {
             kprintln!("[nvme] no memory for a command's pages: the MakepadOS partition is not used");
-            part = None;
+        } else {
+            blocks = part.windows.store.blocks_4k();
+            let step = c.ctrl.max_transfer_bytes().min(COMMAND_BYTES);
+            let disk = Box::leak(Box::new(Selected { part, queues, running: AtomicUsize::new(1), step }));
+            disk.hand_out(c);
+            kprintln!("[nvme] {} I/O queues of {} commands for {} CPUs", disk.queues.len(), disk.queues[0].state.lock().slots.len(), percpu::cpu_count());
+            SELECTED.store(disk, Ordering::Release);
         }
     }
-    summary.writable = part.is_some();
-    let blocks = part.as_ref().map_or(0, |part| part.windows.store.blocks_4k());
-    let depth = slots.len();
-    *NVME.lock() = Some(Nvme { ctrls, part, slots });
-    if depth != 0 {
-        TAGS.open(depth);
-    }
+    summary.writable = blocks != 0;
+    *NVME.lock() = Some(ctrls);
     PART_BLOCKS.store(blocks, Ordering::Release);
     Ok(summary)
 }
@@ -590,7 +773,7 @@ pub fn format_requested() -> bool {
     if partition.read_blocks(0, &mut block).is_err() {
         return false;
     }
-    NVME.lock().as_ref().and_then(|state| state.part.as_ref()).is_some_and(|part| gpt::decode_format_request(&block, &part.windows.store))
+    selected().is_ok_and(|disk| gpt::decode_format_request(&block, &disk.part.windows.store))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -623,7 +806,7 @@ static FATAL_POOL_BUFS: FatalPool = FatalPool(UnsafeCell::new([const { None }; 7
 static FATAL_READY: AtomicBool = AtomicBool::new(false);
 static FATAL_LEASE: AtomicBool = AtomicBool::new(false);
 static FATAL_BAR: AtomicU64 = AtomicU64::new(0);
-/// The store window inside `NVME`'s state, which `init` sets once and nothing moves or changes.
+/// The store window inside `SELECTED`, which `init` leaked and nothing changes.
 static FATAL_WINDOW: AtomicPtr<WriteWindow> = AtomicPtr::new(core::ptr::null_mut());
 static CRASH_START: AtomicU64 = AtomicU64::new(0);
 static CRASH_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -651,8 +834,10 @@ impl DmaAlloc for FatalDma<'_> {
 /// Gives the fatal path the crash extent: `block_count` store blocks from `start_block`, inside
 /// the store's window. Allocates the pages the fatal path will bring the controller up in.
 pub fn publish_crash_extent(start_block: u64, block_count: u64) -> Result<(), HalError> {
-    let mut guard = NVME.lock();
-    let (c, part, _) = selected(&mut guard)?;
+    let part = &selected()?.part;
+    let guard = NVME.lock();
+    let c = guard.as_ref().and_then(|ctrls| ctrls.get(part.ctrl)).ok_or(HalError::NotFound)?;
+    if c.dead || !c.ctrl.is_live() { return Err(HalError::Io); }
     part.windows.store.block_range(start_block, block_count as usize * STORE_BLOCK_SIZE)?;
     if !FATAL_READY.load(Ordering::Acquire) {
         let mut bufs: [Option<KDmaBuf>; 7] = [const { None }; 7];
@@ -690,9 +875,9 @@ pub fn try_acquire_fatal() -> bool {
 }
 
 /// Writes `data` (whole 4 KiB blocks) at `slot_offset_blocks` into the crash extent and flushes
-/// it, polled, with interrupts off, never taking `NVME` or sleeping. The controller is reset and
-/// brought up again with queues in the pool (`Controller::start`), so commands other cores left
-/// in flight are dropped instead of raced; every other core must be parked. The commands go one
+/// it, polled, with interrupts off, never taking a lock or sleeping. The controller is reset and
+/// brought up again with one I/O queue in the pool (`Controller::start`), so commands other cores
+/// left in flight on any queue are dropped instead of raced; every other core must be parked. The commands go one
 /// at a time on a spinning clock, each bounded by the controller's own timeouts.
 pub fn fatal_write_crash_slot(slot_offset_blocks: u64, data: &[u8]) -> bool {
     let blocks = CRASH_BLOCKS.load(Ordering::Relaxed);
@@ -700,8 +885,8 @@ pub fn fatal_write_crash_slot(slot_offset_blocks: u64, data: &[u8]) -> bool {
         || slot_offset_blocks.checked_add((data.len() / STORE_BLOCK_SIZE) as u64).is_none_or(|end| end > blocks) || !try_acquire_fatal() {
         return false;
     }
-    // SAFETY: published with `FATAL_READY`: the window lives in `NVME`'s state, which `init`
-    // set once and nothing replaces or changes; parked cores cannot be writing it.
+    // SAFETY: published with `FATAL_READY`: the window lives in what `init` leaked for
+    // `SELECTED`, which nothing replaces or changes.
     let Some(window) = (unsafe { FATAL_WINDOW.load(Ordering::Relaxed).as_ref() }) else { return false };
     // SAFETY: the lease above makes this the pool's only user for the rest of the boot.
     let pool = unsafe { &mut *FATAL_POOL_BUFS.0.get() };
@@ -747,6 +932,14 @@ pub fn quiesce() {
     }
 }
 
+/// Commands sent through a slot's pages, and straight to or from the caller's.
+#[cfg(feature = "selftest")]
+static COMMANDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "selftest")]
+#[path = "../selftest/store_nvme.rs"]
+mod store_nvme;
+
 #[cfg(feature = "selftest")]
 mod tests {
     use super::*;
@@ -785,37 +978,46 @@ mod tests {
     }
 
     fn interrupts() -> u32 {
-        NVME.lock().as_ref().map_or(0, |state| state.ctrls.iter().fold(0u32, |sum, c| sum.wrapping_add(c.irq.load(Ordering::Acquire))))
+        selected().map_or(0, |disk| disk.queues.iter().fold(0u32, |sum, queue| sum.wrapping_add(queue.irq.load(Ordering::Acquire))))
     }
 
     /// Every controller answers Identify, and LBA 0 of each namespace reads the same through
     /// two commands.
     fn identify_and_read() -> TestResult {
         let mut guard = NVME.lock();
-        let Nvme { ctrls, .. } = guard.as_mut().ok_or("no controller")?;
-        for c in ctrls.iter_mut() {
-            if !c.ctrl.is_live() || c.ctrl.max_transfer_bytes() < STORE_BLOCK_SIZE {
-                return Err("a controller is not live after boot");
+        for (index, c) in guard.as_mut().ok_or("no controller")?.iter_mut().enumerate() {
+            // Single commands need the first queue, which is a `CpuQueue`'s on the selected one.
+            let disk = selected().ok().filter(|disk| disk.part.ctrl == index);
+            if let Some(disk) = disk { disk.collect(c); }
+            let result = identify_and_read_one(c);
+            if let Some(disk) = disk { disk.hand_out(c); }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn identify_and_read_one(c: &mut Ctrl) -> TestResult {
+        if !c.ctrl.is_live() || c.ctrl.max_transfer_bytes() < STORE_BLOCK_SIZE {
+            return Err("a controller is not live after boot");
+        }
+        let mut first: Option<(u32, u8)> = None;
+        c.ctrl.namespaces(&c.clock, |nsid, ns| {
+            if nvme::ns_geometry(&ns).is_ok() {
+                first.get_or_insert((nsid, ns.lba_shift));
             }
-            let mut first: Option<(u32, u8)> = None;
-            c.ctrl.namespaces(&c.clock, |nsid, ns| {
-                if nvme::ns_geometry(&ns).is_ok() {
-                    first.get_or_insert((nsid, ns.lba_shift));
-                }
-            })
-            .map_err(|_| "Identify failed")?;
-            let Some((nsid, lba_shift)) = first else { continue };
-            let bounce = &c.bounce;
-            let mut a = [0u8; 512];
-            let mut b = [0u8; 512];
-            c.ctrl.read(&c.clock, nsid, 0, 1, bounce.bus(), 0).map_err(|_| "a read of LBA 0 failed")?;
-            bounce.read(0, &mut a);
-            bounce.write(0, &[0xA5; 512]);
-            c.ctrl.read(&c.clock, nsid, 0, 8 >> (lba_shift - 9), bounce.bus(), 0).map_err(|_| "a read of the first 4 KiB failed")?;
-            bounce.read(0, &mut b);
-            if a != b {
-                return Err("LBA 0 read twice gave two answers");
-            }
+        })
+        .map_err(|_| "Identify failed")?;
+        let Some((nsid, lba_shift)) = first else { return Ok(()) };
+        let bounce = &c.bounce;
+        let mut a = [0u8; 512];
+        let mut b = [0u8; 512];
+        c.ctrl.read(&c.clock, nsid, 0, 1, bounce.bus(), 0).map_err(|_| "a read of LBA 0 failed")?;
+        bounce.read(0, &mut a);
+        bounce.write(0, &[0xA5; 512]);
+        c.ctrl.read(&c.clock, nsid, 0, 8 >> (lba_shift - 9), bounce.bus(), 0).map_err(|_| "a read of the first 4 KiB failed")?;
+        bounce.read(0, &mut b);
+        if a != b {
+            return Err("LBA 0 read twice gave two answers");
         }
         Ok(())
     }
@@ -929,7 +1131,7 @@ mod tests {
             let mut step = try_vec(COMMAND_BYTES, 0u8)?;
             let mut back = Vec::new();
             back.try_reserve_exact(LEN).map_err(|_| HalError::OutOfMemory)?;
-            while back.len() < extent.snapshot().byte_len as usize {
+            while back.len() < snap.byte_len as usize {
                 let bytes = extent.read_at(back.len() as u64, &mut step)?;
                 back.extend_from_slice(&step[bytes]);
             }
@@ -967,9 +1169,10 @@ mod tests {
             Err(_) => return Err("the key was not read"),
         }
         {
+            let disk = selected().map_err(|_| "no store partition")?;
             let mut guard = NVME.lock();
-            let (c, ..) = selected(&mut guard).map_err(|_| "no store partition")?;
-            recover(c, &Waiting { clock: KClock::new(c.irq) });
+            let c = guard.as_mut().and_then(|ctrls| ctrls.get_mut(disk.part.ctrl)).ok_or("no controller")?;
+            disk.recover(c);
             if !c.ctrl.is_live() {
                 return Err("the controller did not restart");
             }
@@ -1004,7 +1207,8 @@ mod tests {
         if store::backend_name() != "nvme" {
             return Some(run_one("nvme_identify_and_read_only_ok", identify_and_read));
         }
-        Some(run_one("nvme_identify_prp_rw_flush_ok", || identify_and_read().and_then(|()| prp_rw_flush())) && run_one("nvme_pinned_bulk_read_ok", pinned_bulk_read) && run_one("nvme_store_write_persist_ok", store_write_persist))
+        Some(store_nvme::TESTS.iter().all(|(name, test)| run_one(name, *test))
+            && run_one("nvme_identify_prp_rw_flush_ok", || identify_and_read().and_then(|()| prp_rw_flush())) && run_one("nvme_pinned_bulk_read_ok", pinned_bulk_read) && run_one("nvme_store_write_persist_ok", store_write_persist))
     }
 }
 

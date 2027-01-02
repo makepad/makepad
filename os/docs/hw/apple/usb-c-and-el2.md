@@ -273,7 +273,7 @@ Hotload the corrected kernel to test it. For unattended boots, refresh the
 embedded kernel through the authorised installer and verify a reboot with
 no host request. Never bypass the DMA ownership check.
 
-After a refused handoff the kernel starts `/sys/makepad-jit.elf` only when
+After a refused handoff the kernel starts the stored resident only when
 the PAL version in its `MKPJID01` descriptor matches its own; an image
 without a descriptor decides at its own entry. For a mismatched image or
 an unresolved trial it records `/boot/handoff_retry` and restarts the

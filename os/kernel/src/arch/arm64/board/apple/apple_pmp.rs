@@ -6,7 +6,7 @@
 //! 2. Pre-writes steady-state `SOC-DEV-PS-REQ` (`0x6fff_8090 | AVE | MSR`) to `0x3_803d_0c40`;
 //! 3. Patches PMP SRAM bootargs TLVs (`'BDID'`, `'DVID'`) via aligned MMIO writes + `dsb sy`;
 //! 4. Never writes `PMGRCLKGEN_SOC_TOP` PLLs directly — all voltage/clock stepping is owned by PMP.
-use super::super::timer;
+use super::super::{apple_cpu_dvfs::service_policy::{RailBank, RailId}, timer};
 use super::apple_dma::{AppleDma, AppleDmaBuf};
 use super::apple_hw::{self, Regs, TimerClock};
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, vec, vec::Vec};
@@ -50,6 +50,8 @@ macro_rules! plog {
 
 const PAGE_16K: usize = 16384;
 const ACK_TIMEOUT_NS: u64 = 500_000_000;
+/// Longest wait for the PMC to acknowledge an `AP` vote (`§9.17.4`).
+const AP_ACK_TIMEOUT_NS: u64 = 200_000_000;
 /// Inbound messages one `service_mbox` call answers before returning to its caller.
 const MBOX_SERVICE_BATCH: usize = 32;
 const EP_SYSTEM7: u8 = 7;
@@ -61,7 +63,8 @@ const DMA_OWNER_PMP: u32 = 1 << 6;
 const _: () = assert!(DMA_OWNER_PMP == apple_hw::DMA_OWNER_PMP);
 
 /// Live `DVFS-STATE` + `SOC-DEV-DVFS` readback snapshot from `PMS_PTS_PTD` (`0x3_803c_0000`)
-/// and live hardware `PMC_DVFM_IF` rail states (`0x3_828a_a000/4/8`).
+/// and live hardware `PMC_DVFM_IF` rail states (`0x3_828a_a000/4/8`). The rail words are raw:
+/// [`RailBank`] says what they prove. The vote readbacks and the `AP` voter are the votes' truth.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmpDvfsSnapshot {
     pub pmp_status: u64,
@@ -73,6 +76,12 @@ pub struct PmpDvfsSnapshot {
     pub pmc_disp: u32,
     pub ave_vote_rb: u64,
     pub msr_vote_rb: u64,
+    /// PMP's hardware timestamps on its `DCS` and `SOC` records.
+    pub dcs_stamp: u64,
+    pub soc_stamp: u64,
+    /// The `AP` PMC voter word and whether the PMC has yet to acknowledge it.
+    pub ap_vote_rb: u32,
+    pub ap_pending: bool,
 }
 
 /// Single-page `PtWindow` over iBoot's locked 2-level `dart-pmp` L1 root page table (`0x103_fff3_c000`).
@@ -427,6 +436,12 @@ pub struct ApplePmp {
     ioreg_sizes: BTreeMap<u16, u32>,
     video_boosted: bool,
     ap_pmc_voted: bool,
+    /// When the `AP` vote was withdrawn, until the PMC acknowledges that.
+    ap_release_ns: Option<u64>,
+    /// A release whose readbacks the next `log_released` prints.
+    release_unlogged: bool,
+    ptd_rails: RailBank,
+    pmc_rails: RailBank,
     /// Kept across service calls: unhandled messages are logged a bounded number of times.
     stats: PmpRtkitStats,
 }
@@ -504,6 +519,10 @@ impl ApplePmp {
                 ioreg_sizes: BTreeMap::new(),
                 video_boosted: false,
                 ap_pmc_voted: false,
+                ap_release_ns: None,
+                release_unlogged: false,
+                ptd_rails: RailBank::default(),
+                pmc_rails: RailBank::default(),
                 stats: PmpRtkitStats::default(),
             };
             pmp.ptd_write.w64(PMP_PTD_PS_REQ_WRITE_OFF, ps_req_init);
@@ -558,6 +577,10 @@ impl ApplePmp {
             ioreg_sizes: BTreeMap::new(),
             video_boosted: false,
             ap_pmc_voted: false,
+            ap_release_ns: None,
+            release_unlogged: false,
+            ptd_rails: RailBank::default(),
+            pmc_rails: RailBank::default(),
             stats: PmpRtkitStats::default(),
         };
 
@@ -1085,7 +1108,42 @@ impl ApplePmp {
             pmc_disp: self.pmc_rail_state.r32(0x08),
             ave_vote_rb: self.ptd_read.r64(pmp_dvfs_read_off(PMP_DVFS_SLOT_AVE)),
             msr_vote_rb: self.ptd_read.r64(pmp_dvfs_read_off(PMP_DVFS_SLOT_MSR)),
+            dcs_stamp: self.ptd_read.r64(PMP_PTD_DVFS_DCS_READ_OFF + 8),
+            soc_stamp: self.ptd_read.r64(PMP_PTD_DVFS_SOC_READ_OFF + 8),
+            ap_vote_rb: self.pmc_ap_voter.r32(0x00),
+            ap_pending: self.ap_vote_pending(),
         }
+    }
+
+    /// The PMC has yet to acknowledge the `AP` voter's last word.
+    fn ap_vote_pending(&self) -> bool {
+        self.pmc_ap_voter.r32(0x04) & (1 << 3) != 0
+    }
+
+    /// One line on the votes in force and what both rail banks prove about the rails.
+    fn log_votes(&mut self, what: &str) {
+        let s = self.read_dvfs_state();
+        // Only an acknowledged AP vote is a floor the rails must respect.
+        let (dcs, soc) = if self.ap_pmc_voted && !s.ap_pending { (PMP_DCS_MAX, PMP_PERF_VOVD) } else { (0, 0) };
+        let (ptd, pmc) = (&mut self.ptd_rails, &mut self.pmc_rails);
+        plog!(
+            "[pmp] {what}: votes AVE={:#x} MSR={:#x} AP={:#x}{} ps_req={:#x} status={:#x} PTD(DCS {} @{:#x} SOC {} @{:#x} DISP {}) PMC(DCS {} SOC {} DISP {}) dart_fault={:?}",
+            s.ave_vote_rb,
+            s.msr_vote_rb,
+            s.ap_vote_rb,
+            if s.ap_pending { " unacknowledged" } else { "" },
+            self.ps_req_shadow,
+            s.pmp_status,
+            ptd.decode(RailId::Dcs, s.dcs_state, dcs),
+            s.dcs_stamp,
+            ptd.decode(RailId::Soc, s.soc_state, soc),
+            s.soc_stamp,
+            ptd.decode(RailId::Disp, s.disp_state, 0),
+            pmc.decode(RailId::Dcs, u64::from(s.pmc_dcs), dcs),
+            pmc.decode(RailId::Soc, u64::from(s.pmc_soc), soc),
+            pmc.decode(RailId::Disp, u64::from(s.pmc_disp), 0),
+            self.take_dart_fault(),
+        );
     }
 
     pub fn take_dart_fault(&self) -> Option<apple_dart::DartFault> {
@@ -1094,113 +1152,111 @@ impl ApplePmp {
 
     /// Votes `VENC-AVE-VMAX` (`0x3_803d_0d08`, `SOC=2` `760 mV`) + `MSR-SOC-VMAX` (`0x3_803d_0d18`)
     /// with `DCS_F6 = 5` (`0x2005_0000_0000_0002`, `§9.17.4`) after asserting `SOC-DEV-PS-REQ`
-    /// `AVE(19) | MSR(21)` (`0x0028_0000`). Returns `(before, after)` dual PTD+PMC readbacks.
-    pub fn boost_video_vmax(&mut self) -> (PmpDvfsSnapshot, PmpDvfsSnapshot) {
-        let before = self.read_dvfs_state();
+    /// `AVE(19) | MSR(21)` (`0x0028_0000`). Returns once PMP reads both votes back, or after 30 ms.
+    pub fn boost_video_vmax(&mut self) {
+        // The PMC sees a withdrawn AP vote through before the next one is cast.
+        while !self.poll_ap_release(timer::monotonic_ns()) {
+            self.service_mbox();
+            timer::delay_us(100);
+        }
         self.ps_req_shadow |= (1u64 << PMP_PS_BIT_AVE) | (1u64 << PMP_PS_BIT_MSR);
         self.ptd_write.w64(PMP_PTD_PS_REQ_WRITE_OFF, self.ps_req_shadow);
         self.ptd_write.w64(pmp_dvfs_write_off(PMP_DVFS_SLOT_AVE), PMP_VOTE_VMAX_DCS5);
         self.ptd_write.w64(pmp_dvfs_write_off(PMP_DVFS_SLOT_MSR), PMP_VOTE_VMAX_DCS5);
         self.video_boosted = true;
 
-        // Give PMP up to 30 ms to complete SPMI rail ramp + clock transition, pumping RTKit.
+        // The rail words do not follow the votes on every machine, so they end no wait.
         let start = timer::monotonic_ns();
         while timer::monotonic_ns().saturating_sub(start) < 30_000_000 {
             self.service_mbox();
             let now = self.read_dvfs_state();
-            if (now.soc_state >= 2 || now.pmc_soc >= 2)
-                && (now.dcs_state >= 5 || now.pmc_dcs >= 5)
-                && now.ave_vote_rb == PMP_VOTE_VMAX_DCS5
-            {
+            if now.ave_vote_rb == PMP_VOTE_VMAX_DCS5 && now.msr_vote_rb == PMP_VOTE_VMAX_DCS5 {
                 break;
             }
             timer::delay_us(200);
         }
-        let after = self.read_dvfs_state();
-        plog!(
-            "[pmp] VMAX VOTE ({:#x}, ps_req={:#x}): PTD(DCS {}->{} SOC {}->{} DISP {}->{}) PMC(DCS {}->{} SOC {}->{} DISP {}->{}) AVE_RB={:#x} MSR_RB={:#x} dart_fault={:?}",
-            PMP_VOTE_VMAX_DCS5,
-            self.ps_req_shadow,
-            before.dcs_state,
-            after.dcs_state,
-            before.soc_state,
-            after.soc_state,
-            before.disp_state,
-            after.disp_state,
-            before.pmc_dcs,
-            after.pmc_dcs,
-            before.pmc_soc,
-            after.pmc_soc,
-            before.pmc_disp,
-            after.pmc_disp,
-            after.ave_vote_rb,
-            after.msr_vote_rb,
-            self.take_dart_fault(),
-        );
-        (before, after)
+        self.log_votes("VMAX vote");
     }
 
     /// Votes `SOC_VOVD` (`3`, `790 mV`) + `DCS_F6` (`5`, `870 mV`) via direct `PMC_DVFM_IF` `AP`
     /// voter (`0x3_8280_c000`, Agent 3) and waits for hardware ACK (`0x3_8280_c004 BIT(3) == 0`,
     /// `§9.17.4`). Safe because `PMC` arbitrates SPMI voltage + clock transitions atomically.
-    pub fn boost_video_vovd(&mut self) -> (PmpDvfsSnapshot, PmpDvfsSnapshot) {
-        let before = self.read_dvfs_state();
+    pub fn boost_video_vovd(&mut self) {
         let old = self.pmc_ap_voter.r32(0x00);
         let vote = (old & !0x00ff) | pmc_ap_vote_word(PMP_DCS_MAX, PMP_PERF_VOVD, 0);
         self.pmc_ap_voter.w32(0x00, vote);
         self.ap_pmc_voted = true;
+        self.ap_release_ns = None;
         let start = timer::monotonic_ns();
-        let mut acked = false;
-        while timer::monotonic_ns().saturating_sub(start) < 200_000_000 {
+        while timer::monotonic_ns().saturating_sub(start) < AP_ACK_TIMEOUT_NS {
             self.service_mbox();
-            if (self.pmc_ap_voter.r32(0x04) & (1 << 3)) == 0 {
-                acked = true;
+            if !self.ap_vote_pending() {
                 break;
             }
             timer::delay_us(100);
         }
-        let dt_us = timer::monotonic_ns().saturating_sub(start) / 1000;
-        let after = self.read_dvfs_state();
-        plog!(
-            "[pmp] AP PMC VOVD VOTE ({vote:#x}, ack={acked} in {dt_us}us): PTD(DCS {}->{} SOC {}->{}) PMC(DCS {}->{} SOC {}->{})",
-            before.dcs_state,
-            after.dcs_state,
-            before.soc_state,
-            after.soc_state,
-            before.pmc_dcs,
-            after.pmc_dcs,
-            before.pmc_soc,
-            after.pmc_soc,
-        );
-        (before, after)
+        self.log_votes("VOVD vote");
     }
 
-    /// True while any video vote (`VMAX` DVFS slots or the `AP` PMC voter) is raised.
+    /// True while every video vote (`VMAX` DVFS slots and the `AP` PMC voter) is raised.
     pub fn video_voted(&self) -> bool {
-        self.video_boosted || self.ap_pmc_voted
+        self.video_boosted && self.ap_pmc_voted
     }
 
-    /// Releases the `AP` PMC voter if raised and drops the `AVE` and `MSR` DVFS votes back to
-    /// idle (`0x2000_0000_0000_0000`, `§9.17.4`). `SOC-DEV-PS-REQ` stays as it is: the engines
-    /// may still be powered.
-    pub fn release_video_votes(&mut self) {
+    /// True while any video vote is raised or its withdrawal is unacknowledged.
+    pub fn holds_video_votes(&self) -> bool {
+        self.video_boosted || self.ap_pmc_voted || self.ap_release_ns.is_some()
+    }
+
+    /// Whether no withdrawn `AP` vote awaits its acknowledgement at `now_ns`.
+    fn poll_ap_release(&mut self, now_ns: u64) -> bool {
+        let Some(since) = self.ap_release_ns else { return true };
+        let pending = self.ap_vote_pending();
+        if pending && now_ns.saturating_sub(since) < AP_ACK_TIMEOUT_NS {
+            return false;
+        }
+        if pending {
+            plog!("[pmp] the PMC did not acknowledge the withdrawn AP vote");
+        }
+        self.ap_release_ns = None;
+        true
+    }
+
+    /// One step of a release, without waiting: withdraws the `AP` PMC vote, and once that is
+    /// acknowledged drops the `AVE` and `MSR` DVFS votes back to idle (`0x2000_0000_0000_0000`,
+    /// `§9.17.4`). True when no vote is left. `SOC-DEV-PS-REQ` stays as it is: the engines may
+    /// still be powered.
+    pub fn release_step(&mut self, now_ns: u64) -> bool {
         if self.ap_pmc_voted {
             let old = self.pmc_ap_voter.r32(0x00);
             self.pmc_ap_voter.w32(0x00, old & !0x00ff);
-            let start = timer::monotonic_ns();
-            while timer::monotonic_ns().saturating_sub(start) < 200_000_000 {
-                self.service_mbox();
-                if (self.pmc_ap_voter.r32(0x04) & (1 << 3)) == 0 {
-                    break;
-                }
-                timer::delay_us(100);
-            }
             self.ap_pmc_voted = false;
+            self.ap_release_ns = Some(now_ns);
+        }
+        if !self.poll_ap_release(now_ns) {
+            return false;
         }
         if self.video_boosted {
             self.ptd_write.w64(pmp_dvfs_write_off(PMP_DVFS_SLOT_AVE), PMP_VOTE_DROP);
             self.ptd_write.w64(pmp_dvfs_write_off(PMP_DVFS_SLOT_MSR), PMP_VOTE_DROP);
             self.video_boosted = false;
+            self.release_unlogged = true;
+        }
+        true
+    }
+
+    /// Releases every video vote, waiting for the PMC's acknowledgement (at most 200 ms).
+    pub fn release_video_votes(&mut self) {
+        while !self.release_step(timer::monotonic_ns()) {
+            self.service_mbox();
+            timer::delay_us(100);
+        }
+    }
+
+    /// Logs the readbacks of a release once, for a caller that gave PMP time to take it up.
+    pub fn log_released(&mut self) {
+        if core::mem::take(&mut self.release_unlogged) && !self.holds_video_votes() {
+            self.log_votes("video votes released");
         }
     }
 
@@ -1215,18 +1271,7 @@ impl ApplePmp {
         self.ps_req_shadow &= !((1u64 << PMP_PS_BIT_AVE) | (1u64 << PMP_PS_BIT_MSR));
         self.ptd_write.w64(PMP_PTD_PS_REQ_WRITE_OFF, self.ps_req_shadow);
         timer::delay_us(5_000);
-        let snap = self.read_dvfs_state();
-        plog!(
-            "[pmp] VMAX dropped: PTD(DCS={} SOC={} DISP={}) PMC(DCS={} SOC={} DISP={}) AVE_RB={:#x} MSR_RB={:#x}",
-            snap.dcs_state,
-            snap.soc_state,
-            snap.disp_state,
-            snap.pmc_dcs,
-            snap.pmc_soc,
-            snap.pmc_disp,
-            snap.ave_vote_rb,
-            snap.msr_vote_rb,
-        );
+        self.log_votes("VMAX dropped");
     }
 }
 

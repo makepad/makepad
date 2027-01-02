@@ -6,6 +6,8 @@ pub const VERSION: u16 = 9;
 pub const DEFAULT_PORT: u16 = 8790;
 /// The largest message either side accepts (a key frame of a big desktop fits many times over).
 pub const MAX_MESSAGE: usize = 16 << 20;
+/// The largest message from a peer that has not logged in: a `Hello` and its credential.
+pub const MAX_HELLO: usize = 8 << 10;
 /// Modifier bits (`Key::mods`).
 pub mod mods {
     pub const SHIFT: u8 = 1;
@@ -727,13 +729,28 @@ pub fn encode_video(
 
 /// Incoming bytes -> whole messages. Feed whatever a read returned (a read timeout mid-message
 /// is normal); take messages out with [`Inbox::next`].
-#[derive(Default)]
 pub struct Inbox {
     buf: Vec<u8>,
     at: usize,
+    limit: usize,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Self::limited(MAX_MESSAGE)
+    }
 }
 
 impl Inbox {
+    /// Refuses messages longer than `limit` at their header, before they take memory.
+    pub fn limited(limit: usize) -> Self {
+        Self { buf: Vec::new(), at: 0, limit }
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         if self.at > 0 && self.at == self.buf.len() {
             self.buf.clear();
@@ -750,7 +767,7 @@ impl Inbox {
             return Ok(None);
         }
         let len = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
-        if len > MAX_MESSAGE {
+        if len > self.limit {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("message of {len} bytes")));
         }
         if rest.len() < 5 + len {
@@ -914,4 +931,14 @@ fn exact_parity_with_makepad_desk_link() {
     let mut inbox = Inbox::default();
     inbox.feed(&[1, 1, 0, 0, 1]);
     assert_eq!(inbox.next().unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    // Who has not logged in gets room for a Hello and no more.
+    let message = |len: usize| [&[1][..], &(len as u32).to_le_bytes(), &vec![7; len]].concat();
+    let mut inbox = Inbox::limited(MAX_HELLO);
+    inbox.feed(&message(MAX_HELLO));
+    assert_eq!(inbox.next().unwrap().unwrap().1.len(), MAX_HELLO);
+    inbox.feed(&message(MAX_HELLO + 1)[..5]);
+    assert_eq!(inbox.next().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    inbox.set_limit(MAX_MESSAGE);
+    assert_eq!(inbox.next().unwrap(), None);
 }

@@ -1,6 +1,6 @@
 //! The hardware seam: everything the driver needs from the machine (configuration space, BAR0
 //! and BAR1, coherent DMA, interrupts, time), behind one trait. MakepadOS implements it over
-//! `KernelPalTable` v4 (`jit_host/src/nv_bridge.rs`); the host tests implement it over the
+//! `KernelPalTable` v4 (`relax_host/src/nv_bridge.rs`); the host tests implement it over the
 //! Mock-Blackwell device (`SimNvTransport`).
 
 use crate::NvError;

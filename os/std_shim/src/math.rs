@@ -609,20 +609,45 @@ pub extern "C" fn tanf(x: f32) -> f32 {
     tan(f64::from(x)) as f32
 }
 
-/// e^(xh + xl) for |xh| <= 746: e^r 2^n with n = round(xh / ln 2), r = xh + xl - n ln 2 as a
-/// double-double. Overflows to infinity and rounds through the subnormals to 0.
-fn exp_dd(xh: f64, xl: f64) -> f64 {
+/// `(d, n)` with e^(xh + xl) = (1 + d) 2^n for |xh| <= 746: n = round(xh / ln 2), and
+/// d = e^r - 1 as a double-double for r = xh + xl - n ln 2, |r| <= 0.35. No 1 is ever added
+/// and taken off again, so d keeps its relative precision down to the smallest r.
+fn expm1_reduced((xh, xl): Dd) -> (Dd, i32) {
     let n = (xh * LOG2_E + if xh < 0.0 { -0.5 } else { 0.5 }) as i32;
     let nf = f64::from(n);
     // xh - n LN2_HI is exact: n LN2_HI is, and it lies within a factor 2 of xh.
     let (rh, r_lo) = two_sum(xh - nf * LN2_HI, -nf * LN2_LO);
     let rl = r_lo + xl;
-    // e^(rh + rl) = e^rh (1 + rl) with e^rh = 1 + rh + tail; |rh| <= 0.35, and the term in
-    // rh^18 is below 2^-64.
+    // e^(rh + rl) = e^rh (1 + rl) with e^rh = 1 + rh + tail; the term in rh^18 is below 2^-64.
     let tail = rh * rh * horner(rh, &EXP_C);
-    let (one, rounding) = fast_two_sum(1.0, rh);
-    scale(one + (rounding + (tail + rl * (1.0 + rh + tail))), n)
+    // `pow` can bring an xl that leaves |rl| > |rh|.
+    (two_sum(rh, tail + rl * (1.0 + rh + tail)), n)
 }
+
+/// e^x 2^k for |x| <= 746. Overflows to infinity and rounds through the subnormals to 0.
+fn exp_dd(x: Dd, k: i32) -> f64 {
+    let ((dh, dl), n) = expm1_reduced(x);
+    let (one, rounding) = fast_two_sum(1.0, dh);
+    scale(one + (rounding + dl), n + k)
+}
+
+/// e^x - 1 = m 2^n for -40 <= x <= 746, m a double-double.
+fn expm1_dd(x: f64) -> (Dd, i32) {
+    let (d, n) = expm1_reduced((x, 0.0));
+    // (1 + d) 2^n - 1 = ((1 - 2^-n) + d) 2^n
+    if n == 0 { (d, 0) } else { (dd_add(two_sum(1.0, -scale(1.0, -n)), d), n) }
+}
+
+/// e^a - 1 as a double-double for 0 <= a <= 2 COSH_IS_EXP.
+fn expm1_small(a: f64) -> Dd {
+    let ((h, l), n) = expm1_dd(a);
+    (scale(h, n), scale(l, n))
+}
+
+/// From here on e^-a is below 2^-63 of e^a: sinh and cosh are e^a / 2, and tanh is 1.
+const COSH_IS_EXP: f64 = 22.0;
+/// 2^-28: below it the cubic terms of sinh and tanh are under 2^-57 of the argument.
+const SINH_IS_X: f64 = 3.725290298461914e-09;
 
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn exp(x: f64) -> f64 {
@@ -635,7 +660,7 @@ pub extern "C" fn exp(x: f64) -> f64 {
     if x < -746.0 {
         return 0.0;
     }
-    exp_dd(x, 0.0)
+    exp_dd((x, 0.0), 0)
 }
 
 /// e^x in double precision, rounded once to single: within a unit in the last place.
@@ -650,16 +675,17 @@ pub extern "C" fn exp2f(x: f32) -> f32 {
     exp2(f64::from(x)) as f32
 }
 
-/// ln x as a double-double for a positive finite `x`, to about 2^-70 of itself: what `pow`
-/// needs for results up to 2^1024.
+/// ln x as a double-double for a positive finite double-double `x`, to about 2^-70 of itself:
+/// what `pow` needs for results up to 2^1024.
 ///
 /// x = m 2^e with m in [1/sqrt 2, sqrt 2), ln m = 2 atanh s with s = (m - 1) / (m + 1),
 /// |s| < 0.1716: 2 s (1 + s^2/3 + s^4/5 + ...), the first three terms of the series carried
 /// as double-doubles.
-fn ln_dd(x: f64) -> Dd {
-    let (m, e) = split(x);
+fn ln_dd((xh, xl): Dd) -> Dd {
+    let (m, e) = split(xh);
+    let ml = scale(xl, -e);
     // m - 1 is exact: m lies within a factor 2 of 1.
-    let s = dd_div((m - 1.0, 0.0), two_sum(m, 1.0));
+    let s = dd_div(two_sum(m - 1.0, ml), dd_add((m, ml), (1.0, 0.0)));
     let s2 = dd_mul(s, s);
     let rest = horner(s2.0, &ATANH_C);
     let sum = dd_add(SEVENTH, dd_mul(s2, (rest, 0.0)));
@@ -676,7 +702,7 @@ pub extern "C" fn log10(x: f64) -> f64 {
     if let Some(special) = log_special(x) {
         return special;
     }
-    let (lh, ll) = ln_dd(x);
+    let (lh, ll) = ln_dd((x, 0.0));
     let (p, p_lo) = two_prod(lh, INV_LN10.0);
     p + (p_lo + (lh * INV_LN10.1 + ll * INV_LN10.0))
 }
@@ -728,7 +754,7 @@ pub extern "C" fn pow(x: f64, y: f64) -> f64 {
     if y.abs() > 18446744073709551616.0 {
         return if (mag > 1.0) == (y > 0.0) { f64::INFINITY } else { 0.0 };
     }
-    let (lh, ll) = ln_dd(mag);
+    let (lh, ll) = ln_dd((mag, 0.0));
     let (eh, e_lo) = two_prod(y, lh);
     if eh > 710.0 {
         return signed(f64::INFINITY);
@@ -736,8 +762,7 @@ pub extern "C" fn pow(x: f64, y: f64) -> f64 {
     if eh < -746.0 {
         return signed(0.0);
     }
-    let (eh, el) = fast_two_sum(eh, e_lo + y * ll);
-    signed(exp_dd(eh, el))
+    signed(exp_dd(fast_two_sum(eh, e_lo + y * ll), 0))
 }
 
 /// asin of a double-double `s`, |s| <= 1/2, as a double-double.
@@ -1033,11 +1058,14 @@ pub extern "C" fn expm1(x: f64) -> f64 {
     if x == f64::NEG_INFINITY {
         return -1.0;
     }
-    let a = x.abs();
-    if a < 1e-5 {
-        return x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0)))));
+    if x > 710.0 {
+        return f64::INFINITY;
     }
-    exp(x) - 1.0
+    if x < -40.0 {
+        return -1.0; // e^-40 is below 2^-57
+    }
+    let ((h, l), n) = expm1_dd(x);
+    scale(h + l, n)
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -1056,16 +1084,12 @@ pub extern "C" fn log1p(x: f64) -> f64 {
     if x == -1.0 {
         return f64::NEG_INFINITY;
     }
-    let a = x.abs();
-    if a < 1e-5 {
-        return x * (1.0 - x * (0.5 - x * (1.0 / 3.0 - x * (0.25 - x * 0.2))));
+    if x.abs() < 5.551115123125783e-17 {
+        return x; // below 2^-54 the square is under half a unit
     }
-    let u = 1.0 + x;
-    if u == 1.0 {
-        x
-    } else {
-        log(u) * (x / (u - 1.0))
-    }
+    // two_sum keeps every bit of 1 + x.
+    let (h, l) = ln_dd(two_sum(1.0, x));
+    h + l
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -1089,14 +1113,17 @@ pub extern "C" fn sinh(x: f64) -> f64 {
         return x;
     }
     let a = x.abs();
-    let mag = if a < 1e-4 {
-        let a2 = a * a;
-        a * (1.0 + a2 * (1.0 / 6.0 + a2 * (1.0 / 120.0)))
-    } else if a > 709.78 {
-        0.5 * exp(a - LN_2)
+    let mag = if a < SINH_IS_X {
+        a
+    } else if a > 711.0 {
+        f64::INFINITY
+    } else if a >= COSH_IS_EXP {
+        exp_dd((a, 0.0), -1)
     } else {
-        let t = expm1(a);
-        0.5 * (t + t / (t + 1.0))
+        // t = e^a - 1: 2 sinh a = t + t / (1 + t)
+        let t = expm1_small(a);
+        let (h, l) = dd_add(t, dd_div(t, dd_add((1.0, 0.0), t)));
+        0.5 * (h + l)
     };
     if x.is_sign_negative() { -mag } else { mag }
 }
@@ -1115,11 +1142,14 @@ pub extern "C" fn cosh(x: f64) -> f64 {
     if !a.is_finite() {
         return f64::INFINITY;
     }
-    if a > 709.78 {
-        0.5 * exp(a - LN_2)
+    if a > 711.0 {
+        f64::INFINITY
+    } else if a >= COSH_IS_EXP {
+        exp_dd((a, 0.0), -1)
     } else {
-        let e = exp(a);
-        0.5 * (e + 1.0 / e)
+        let e = dd_add((1.0, 0.0), expm1_small(a));
+        let (h, l) = dd_add(e, dd_div((1.0, 0.0), e));
+        0.5 * (h + l)
     }
 }
 
@@ -1134,14 +1164,15 @@ pub extern "C" fn tanh(x: f64) -> f64 {
         return x;
     }
     let a = x.abs();
-    let mag = if a >= 20.0 {
+    let mag = if a < SINH_IS_X {
+        a
+    } else if a >= COSH_IS_EXP {
         1.0
-    } else if a < 1e-4 {
-        let a2 = a * a;
-        a * (1.0 - a2 * (1.0 / 3.0 - a2 * (2.0 / 15.0)))
     } else {
-        let t = expm1(2.0 * a);
-        t / (t + 2.0)
+        // t = e^2a - 1: tanh a = t / (2 + t)
+        let t = expm1_small(2.0 * a);
+        let (h, l) = dd_div(t, dd_add((2.0, 0.0), t));
+        h + l
     };
     if x.is_sign_negative() { -mag } else { mag }
 }
@@ -1335,7 +1366,7 @@ pub extern "C" fn fdimf(x: f32, y: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
 
@@ -1648,6 +1679,139 @@ mod tests {
         assert_eq!(acosf(-1.0), core::f32::consts::PI);
         for v in [0.0, 1e-310, 2.25, 1e300, f64::MAX, 5e-324] {
             assert_eq!(sqrt(v), v.sqrt(), "sqrt({v:e})");
+        }
+    }
+
+    /// `x` and the correctly rounded expm1, log1p, sinh, cosh and tanh of it, from 120-digit
+    /// decimal arithmetic: small arguments, where adding 1 loses digits, the edges of the
+    /// reductions, and the large ones.
+    #[test]
+    fn hyperbolic_family_is_within_one_ulp_of_the_exact_values() {
+        let table: [(f64, [f64; 5]); 33] = [
+            (1e-300, [1e-300, 1e-300, 1e-300, 1.0, 1e-300]),
+            (1e-12, [1.0000000000005e-12, 9.999999999995e-13, 1e-12, 1.0, 1e-12]),
+            (-1e-12, [-9.999999999995e-13, -1.0000000000005e-12, -1e-12, 1.0, -1e-12]),
+            (1e-09, [1.0000000005000001e-09, 9.999999995e-10, 1e-09, 1.0, 1e-09]),
+            (1e-07, [1.0000000500000016e-07, 9.999999500000033e-08, 1.0000000000000017e-07, 1.000000000000005, 9.999999999999966e-08]),
+            (-1e-06, [-9.999995000001667e-07, -1.0000005000003334e-06, -1.0000000000001666e-06, 1.0000000000005, -9.999999999996666e-07]),
+            (9.9e-06, [9.900049005161716e-06, 9.89995099532343e-06, 9.900000000161717e-06, 1.000000000049005, 9.899999999676567e-06]),
+            (1.1e-05, [1.1000060500221833e-05, 1.0999939500443663e-05, 1.1000000000221833e-05, 1.0000000000605, 1.0999999999556332e-05]),
+            (-0.0001, [-9.999500016666251e-05, -0.00010000500033335834, -0.00010000000016666667, 1.000000005, -9.999999966666667e-05]),
+            (0.001, [0.0010005001667083417, 0.0009995003330835331, 0.001000000166666675, 1.0000005000000416, 0.0009999996666668]),
+            (-0.01, [-0.009950166250831947, -0.010050335853501442, -0.010000166667500003, 1.0000500004166681, -0.00999966667999946]),
+            (0.05, [0.05127109637602404, 0.04879016416943201, 0.050020835937655016, 1.001250260438369, 0.04995837495787998]),
+            (0.1, [0.10517091807564763, 0.09531017980432487, 0.10016675001984403, 1.0050041680558035, 0.09966799462495582]),
+            (-0.1, [-0.09516258196404043, -0.10536051565782631, -0.10016675001984403, 1.0050041680558035, -0.09966799462495582]),
+            (0.25, [0.2840254166877415, 0.22314355131420976, 0.2526123168081683, 1.0314130998795732, 0.24491866240370913]),
+            (0.3, [0.3498588075760031, 0.26236426446749106, 0.3045202934471426, 1.0453385141288605, 0.2913126124515909]),
+            (-0.3465, [-0.2928411807127287, -0.4254127459178604, -0.35347533727154556, 1.0606341565588169, -0.33326791814661283]),
+            (0.35, [0.41906754859325723, 0.30010459245033805, 0.3571897294372719, 1.0618778191559852, 0.3363755443363322]),
+            (0.5, [0.6487212707001282, 0.4054651081081644, 0.5210953054937474, 1.1276259652063807, 0.46211715726000974]),
+            (-0.5, [-0.3934693402873666, -0.6931471805599453, -0.5210953054937474, 1.1276259652063807, -0.46211715726000974]),
+            (0.7, [1.0137527074704764, 0.5306282510621704, 0.7585837018395335, 1.255169005630943, 0.6043677771171635]),
+            (1.0, [1.7182818284590453, 0.6931471805599453, 1.1752011936438014, 1.5430806348152437, 0.7615941559557649]),
+            (-1.0, [-0.6321205588285577, f64::NEG_INFINITY, -1.1752011936438014, 1.5430806348152437, -0.7615941559557649]),
+            (2.5, [11.182493960703473, 1.252762968495368, 6.0502044810397875, 6.132289479663686, 0.9866142981514303]),
+            (-5.0, [-0.9932620530009145, f64::NAN, -74.20321057778875, 74.20994852478785, -0.9999092042625951]),
+            (10.0, [22025.465794806718, 2.3978952727983707, 11013.232874703393, 11013.232920103323, 0.9999999958776927]),
+            (19.5, [294267565.0415088, 3.0204248861443626, 147133783.0207544, 147133783.0207544, 1.0]),
+            (21.9, [3243763282.5776477, 3.131136910560194, 1621881641.7888238, 1621881641.7888238, 1.0]),
+            (22.5, [5910522062.023291, 3.1570004211501135, 2955261031.5116453, 2955261031.5116453, 1.0]),
+            (36.0, [4311231547115194.0, 3.6109179126442243, 2155615773557597.5, 2155615773557597.5, 1.0]),
+            (100.0, [2.6881171418161356e+43, 4.61512051684126, 1.3440585709080678e+43, 1.3440585709080678e+43, 1.0]),
+            (-700.0, [-1.0, f64::NAN, -5.0711602736750225e+303, 5.0711602736750225e+303, -1.0]),
+            (709.5, [1.3549863193146328e+308, 6.565968947537155, 6.774931596573164e+307, 6.774931596573164e+307, 1.0]),
+        ];
+        for (x, want) in table {
+            let got = [expm1(x), log1p(x), sinh(x), cosh(x), tanh(x)];
+            for ((name, got), want) in ["expm1", "log1p", "sinh", "cosh", "tanh"].into_iter().zip(got).zip(want) {
+                assert!(same64(got, want) || ulps64(got, want) <= 1, "{name}({x:e}) = {got:e}, exact {want:e}");
+            }
+            let xf = x as f32;
+            // The exact value at the single-precision argument, from the functions just checked.
+            let got = [expm1f(xf), log1pf(xf), sinhf(xf), coshf(xf), tanhf(xf)];
+            let xd = f64::from(xf);
+            for (got, want) in got.into_iter().zip([expm1(xd), log1p(xd), sinh(xd), cosh(xd), tanh(xd)]) {
+                assert!(same32(got, want as f32), "f32 of {xf:e} = {got:e}, exact {want:e}");
+            }
+        }
+    }
+
+    /// Every scale against the host's libm, itself within 1 unit for expm1 and log1p and 2 for
+    /// the hyperbolics, and within 1 of its own single-precision ones.
+    #[test]
+    fn hyperbolic_family_matches_host_over_every_scale() {
+        let mut args = Args(0xA24B_AED4_963E_E407);
+        let mut xs: Vec<f64> = (0..SAMPLES).map(|_| args.uniform(-1.0, 1.0)).collect();
+        xs.extend((0..SAMPLES).map(|_| args.uniform(-45.0, 45.0)));
+        xs.extend((0..SAMPLES).map(|_| args.uniform(-712.0, 712.0)));
+        xs.extend((0..SAMPLES).map(|_| args.scaled(-1074..=1023)));
+        xs.extend((0..SAMPLES).map(|_| args.scaled(-41..=0)));
+        for edge in [SINH_IS_X, 5.551115123125783e-17, 0.5 * LN_2, 1.5 * LN_2, 0.41421356237309503, -0.2928932188134524,
+            COSH_IS_EXP, 709.782712893384, 710.4758600739439] {
+            xs.extend((-3..=3).map(|d| f64::from_bits((edge.to_bits() as i64 + d) as u64)));
+        }
+        let check = |name: &str, x: f64, got: f64, want: f64, most: u64| {
+            assert!(same64(got, want) || ulps64(got, want) <= most, "{name}({x:e}) = {got:e}, host {want:e}");
+        };
+        let check32 = |name: &str, x: f32, got: f32, want: f32| {
+            assert!(same32(got, want) || ulps(got, want) <= 2, "{name}({x:e}) = {got:e}, host {want:e}");
+        };
+        for x in xs.iter().flat_map(|&x| [x, -x]) {
+            check("expm1", x, expm1(x), x.exp_m1(), 2);
+            check("log1p", x, log1p(x), x.ln_1p(), 2);
+            check("sinh", x, sinh(x), x.sinh(), 3);
+            check("cosh", x, cosh(x), x.cosh(), 3);
+            check("tanh", x, tanh(x), x.tanh(), 3);
+            let xf = x as f32;
+            check32("expm1f", xf, expm1f(xf), xf.exp_m1());
+            check32("log1pf", xf, log1pf(xf), xf.ln_1p());
+            check32("sinhf", xf, sinhf(xf), xf.sinh());
+            check32("coshf", xf, coshf(xf), xf.cosh());
+            check32("tanhf", xf, tanhf(xf), xf.tanh());
+        }
+    }
+
+    /// Rust's atanh has no C function of its own: Relax's `float_impls.rs` makes it of log1p,
+    /// as here. Against the exact values, rounded from 120-digit decimal arithmetic.
+    #[test]
+    fn atanh_from_log1p_is_odd_and_precise_up_to_one() {
+        let atanh = |x: f64| { let ax = x.abs(); (0.5 * log1p(2.0 * ax / (1.0 - ax))).copysign(x) };
+        for (x, want) in [
+            (0.0, 0.0), (5e-324, 5e-324), (1e-300, 1e-300), (1e-12, 1e-12), (1e-07, 1.0000000000000033e-07),
+            (0.001, 0.0010000003333335333), (0.1, 0.10033534773107558), (0.25, 0.25541281188299536),
+            (0.5, 0.5493061443340549), (0.75, 0.9729550745276566), (0.9, 1.4722194895832204),
+            (0.99, 2.6466524123622457), (0.999999, 7.254328619247669), (0.9999999999, 11.859499013855018),
+            (0.9999999999999998, 18.36840028483855), (0.9999999999999999, 18.714973875118524), (1.0, f64::INFINITY),
+        ] {
+            for (x, want) in [(x, want), (-x, -want)] {
+                let got = atanh(x);
+                assert!(same64(got, want) || ulps64(got, want) <= 2, "atanh({x:e}) = {got:e}, exact {want:e}");
+            }
+        }
+        for x in [1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] { assert!(atanh(x).is_nan(), "{x}"); }
+    }
+
+    #[test]
+    fn hyperbolic_family_special_cases_are_exact() {
+        let inf = f64::INFINITY;
+        for x in [0.0, -0.0, 5e-324, -5e-324, 1e-310, -1e-310] {
+            for got in [expm1(x), log1p(x), sinh(x), tanh(x)] { assert!(same64(got, x), "{x:e}: {got:e}"); }
+            let xf = x as f32;
+            for got in [expm1f(xf), log1pf(xf), sinhf(xf), tanhf(xf)] { assert!(same32(got, xf), "{xf:e}: {got:e}"); }
+            assert_eq!((cosh(x), coshf(xf)), (1.0, 1.0));
+        }
+        let tiny = f32::from_bits(1);
+        for got in [expm1f(tiny), log1pf(tiny), sinhf(tiny), tanhf(tiny)] { assert!(same32(got, tiny)); }
+        assert_eq!([expm1(inf), log1p(inf), sinh(inf), cosh(inf), tanh(inf)], [inf, inf, inf, inf, 1.0]);
+        assert_eq!([expm1(-inf), sinh(-inf), cosh(-inf), tanh(-inf)], [-1.0, -inf, inf, -1.0]);
+        assert_eq!([expm1(f64::MAX), sinh(f64::MAX), sinh(-f64::MAX), cosh(f64::MAX), tanh(-f64::MAX)], [inf, inf, -inf, inf, -1.0]);
+        assert_eq!((log1p(-1.0), expm1(-f64::MAX)), (-inf, -1.0));
+        for got in [log1p(-1.5), log1p(-inf), expm1(f64::NAN), log1p(f64::NAN), sinh(f64::NAN), cosh(f64::NAN), tanh(f64::NAN)] {
+            assert!(got.is_nan());
+        }
+        for got in [log1pf(-1.5), expm1f(f32::NAN), log1pf(f32::NAN), sinhf(f32::NAN), coshf(f32::NAN), tanhf(f32::NAN)] {
+            assert!(got.is_nan());
         }
     }
 

@@ -6,16 +6,16 @@ pub(crate) const MSG_DONTWAIT: c_int = 0x40;
 
 impl OpenFile {
     fn recv(&self, out: &mut [u8], flags: c_int) -> isize {
-        if let Some((id, nonblock)) = self.socket() {
-            return crate::net_sock::recv_from_fd(id, nonblock, out, flags);
+        if let Some(socket) = self.socket() {
+            return socket.map_or_else(fail_long, |(socket, nonblock)| crate::net_sock::recv_from_fd(socket, nonblock, out, flags));
         }
         let Node::LocalStream(end) = &self.node else { return fail_long(crate::ENOTSOCK) };
         end.recv(out, self.flags() & O_NONBLOCK != 0, flags)
     }
 
     fn send(&self, data: &[u8], flags: c_int) -> isize {
-        if let Some((id, nonblock)) = self.socket() {
-            return crate::net_sock::send_from_fd(id, nonblock, data, flags);
+        if let Some(socket) = self.socket() {
+            return socket.map_or_else(fail_long, |(socket, nonblock)| crate::net_sock::send_from_fd(socket, nonblock, data, flags));
         }
         let Node::LocalStream(end) = &self.node else { return fail_long(crate::ENOTSOCK) };
         end.send(data, flags)
@@ -68,6 +68,11 @@ pub(super) fn read_file(file: &OpenFile, offset: Option<u64>, out: &mut [u8]) ->
             None => file.recv(out, 0),
         };
     }
+    if let Node::EventFd(event) = &file.node {
+        if offset.is_some() { return fail_long(ESPIPE); }
+        // SAFETY: the slice is as long as said.
+        return unsafe { event.read(out.as_mut_ptr(), out.len(), file.flags() & O_NONBLOCK != 0) };
+    }
     if let Node::MountedFile(mf) = &file.node {
         if file.flags() & O_ACCMODE == 1 { return fail_long(EBADF); }
         let mut pos = offset.is_none().then(|| file.pos.lock());
@@ -92,6 +97,7 @@ pub(super) fn read_file(file: &OpenFile, offset: Option<u64>, out: &mut [u8]) ->
     let len = match &file.node {
         Node::Stdin | Node::Null => 0,
         Node::Console { .. } => return fail_long(EBADF),
+        Node::Epoll(_) => return fail_long(EINVAL),
         Node::Dir { .. } | Node::MountedDir { .. } => return fail_long(EISDIR),
         Node::Fixed(bytes) => copy_out(bytes, at, out),
         Node::GitBlob(bytes) => copy_out(bytes, at, out),
@@ -101,7 +107,7 @@ pub(super) fn read_file(file: &OpenFile, offset: Option<u64>, out: &mut [u8]) ->
         },
         Node::StoredSnapshot(bytes) => copy_out(bytes, at, out),
         Node::Ram(ram) => copy_out(&ram.bytes.lock(), at, out),
-        Node::MountedFile(_) | Node::Socket(_) | Node::LocalStream(_) | Node::UsbSerial { .. } | Node::UsbBlk { .. } => unreachable!(), // answered above
+        Node::MountedFile(_) | Node::Socket(_) | Node::LocalStream(_) | Node::EventFd(_) | Node::UsbSerial { .. } | Node::UsbBlk { .. } => unreachable!(), // answered above
     };
     if offset.is_none() {
         *pos = at + len as u64;
@@ -122,6 +128,12 @@ pub(super) fn write_file(file: &OpenFile, offset: Option<u64>, data: &[u8]) -> i
                 None => file.send(data, 0),
             };
         }
+        Node::EventFd(event) => {
+            if offset.is_some() { return fail_long(ESPIPE); }
+            // SAFETY: the slice is as long as said.
+            return unsafe { event.write(data.as_ptr(), data.len(), flags & O_NONBLOCK != 0) };
+        }
+        Node::Epoll(_) => return fail_long(EINVAL),
         Node::MountedFile(mf) if flags & O_ACCMODE != 0 => {
             let mut pos = offset.is_none().then(|| file.pos.lock());
             let start = offset.or_else(|| (flags & O_APPEND == 0).then(|| **pos.as_ref().unwrap()));
@@ -141,6 +153,8 @@ pub(super) fn write_file(file: &OpenFile, offset: Option<u64>, data: &[u8]) -> i
             return n as isize;
         }
         Node::Ram(ram) if flags & O_ACCMODE != 0 => {
+            // Writing nothing changes nothing: the file is not due a write-back.
+            if data.is_empty() { return 0; }
             let mut pos = file.pos.lock();
             let mut bytes = ram.bytes.lock();
             let at = match offset {
@@ -165,10 +179,10 @@ pub(super) fn write_file(file: &OpenFile, offset: Option<u64>, data: &[u8]) -> i
 
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn read(fd: c_int, out: *mut c_void, len: usize) -> isize {
-    match file(fd) {
-        Some(file) => read_file(&file, None, core::slice::from_raw_parts_mut(out as *mut u8, len)),
-        None => fail_long(EBADF),
-    }
+    let Some(file) = file(fd) else { return fail_long(EBADF) };
+    // No slice: an eventfd answers a buffer that is not there with `EFAULT`.
+    if let Node::EventFd(event) = &file.node { return event.read(out.cast(), len, file.flags() & O_NONBLOCK != 0); }
+    read_file(&file, None, core::slice::from_raw_parts_mut(out as *mut u8, len))
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -181,11 +195,15 @@ pub unsafe extern "C" fn pread64(fd: c_int, out: *mut c_void, len: usize, offset
 }
 
 #[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn pread(fd: c_int, out: *mut c_void, len: usize, offset: i64) -> isize {
+    pread64(fd, out, len, offset)
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, data: *const c_void, len: usize) -> isize {
-    match file(fd) {
-        Some(file) => write_file(&file, None, core::slice::from_raw_parts(data as *const u8, len)),
-        None => fail_long(EBADF),
-    }
+    let Some(file) = file(fd) else { return fail_long(EBADF) };
+    if let Node::EventFd(event) = &file.node { return event.write(data.cast(), len, file.flags() & O_NONBLOCK != 0); }
+    write_file(&file, None, core::slice::from_raw_parts(data as *const u8, len))
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -195,6 +213,11 @@ pub unsafe extern "C" fn pwrite64(fd: c_int, data: *const c_void, len: usize, of
         (None, _) => fail_long(EBADF),
         (_, Err(_)) => fail_long(EINVAL),
     }
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn pwrite(fd: c_int, data: *const c_void, len: usize, offset: i64) -> isize {
+    pwrite64(fd, data, len, offset)
 }
 
 use crate::syscall::IoVec;
@@ -285,6 +308,11 @@ pub extern "C" fn lseek64(fd: c_int, offset: i64, whence: c_int) -> i64 {
 }
 
 #[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
+    lseek64(fd, offset, whence)
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
     let Some(file) = file(fd) else { return fail(EBADF) };
     let _guard = match vault_fs::fd_access(&file) { Ok(g) => g, Err(e) => return fail(e) };
@@ -294,12 +322,19 @@ pub extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
         }
         (Node::Ram(ram), Ok(len)) if file.flags() & O_ACCMODE != 0 => {
             let mut bytes = ram.bytes.lock();
+            // Already that long: nothing to write back.
+            if bytes.len() == len { return 0; }
             if let Err(e) = vault_fs::resize(&file.path, &mut bytes, len) { return fail(e); }
             ram.mark_written();
             0
         }
         _ => fail(EINVAL),
     }
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
+    ftruncate64(fd, len)
 }
 
 /// Hold the open file through a mapping attempt even if another thread reuses the fd.
@@ -415,7 +450,7 @@ use crate::net_sock as poll_net;
 
 #[derive(Default)]
 struct PollWait {
-    socket: Option<(u32, i16)>,
+    socket: Option<(SocketId, i16)>,
     serial: bool,
     local: bool,
 }
@@ -453,6 +488,14 @@ unsafe fn poll_once(fds: *mut PollFd, count: usize, can_wait: bool) -> (c_int, P
                     sleep_on.local = true;
                     end.events(entry.events)
                 }
+                Node::EventFd(event) => {
+                    sleep_on.local = true;
+                    event.events() & entry.events
+                }
+                Node::Epoll(epoll) => {
+                    sleep_on.local = true;
+                    epoll.events() & entry.events
+                }
                 _ => entry.events & (POLLIN | POLLOUT),
             },
         };
@@ -467,6 +510,7 @@ unsafe fn poll_once(fds: *mut PollFd, count: usize, can_wait: bool) -> (c_int, P
 pub unsafe extern "C" fn poll(fds: *mut PollFd, count: u64, timeout_ms: c_int) -> c_int {
     let count = count as usize;
     let deadline = (timeout_ms > 0).then(|| (pal().monotonic_ns)().saturating_add(timeout_ms as u64 * 1_000_000));
+    let _polling = (timeout_ms != 0).then(local_pair::Polling::enter);
     loop {
         // A socket pair's change signals the network's poll sets too, but one before the
         // network's ticket was taken shows only here.
@@ -488,8 +532,8 @@ pub unsafe extern "C" fn poll(fds: *mut PollFd, count: u64, timeout_ms: c_int) -
         } else {
             deadline
         };
-        if let Some((id, events)) = sleep_on.socket {
-            poll_net::wait(id, events, until);
+        if let Some((on, events)) = sleep_on.socket {
+            poll_net::wait(on, events, until);
         } else if sleep_on.local {
             local_pair::wait_change(local_seen, until);
         } else if let Some(end) = until {
@@ -506,33 +550,39 @@ mod poll_net {
     use super::*;
     use std::cell::Cell;
 
-    // The host filesystem harness has no network domain. Make a socket change
-    // immediately after its readiness check, before poll gets to sleep.
+    // Without a network (`net_sock::NETWORK`) this makes a socket change immediately
+    // after its readiness check, before poll gets to sleep.
     std::thread_local! {
         static TRIGGER: Cell<Option<u32>> = const { Cell::new(None) };
         static READY: Cell<Option<u32>> = const { Cell::new(None) };
         static WAIT: Cell<Option<(u32, i16, Option<u64>)>> = const { Cell::new(None) };
     }
 
-    pub(super) fn poll_ticket() -> u32 {
-        (1 << 31) | u32::from(READY.get().is_some())
+    pub(super) fn poll_ticket() -> SocketId {
+        if crate::net_sock::is_up() { return crate::net_sock::poll_ticket(); }
+        SocketId { id: (1 << 31) | u32::from(READY.get().is_some()), provider: 0 }
     }
 
-    pub(super) fn poll_events(id: u32, want: i16) -> i16 {
+    pub(super) fn poll_events(socket: SocketId, want: i16) -> i16 {
+        if crate::net_sock::is_up() { return crate::net_sock::poll_events(socket, want); }
+        let id = socket.id;
         if READY.get() == Some(id) { return want & POLLIN; }
         if TRIGGER.get() == Some(id) { READY.set(Some(id)); }
         0
     }
 
-    pub(super) fn wait(id: u32, want: i16, deadline: Option<u64>) {
+    pub(super) fn wait(on: SocketId, want: i16, deadline: Option<u64>) {
+        if crate::net_sock::is_up() { return crate::net_sock::wait(on, want); }
+        let id = on.id;
         WAIT.set(Some((id, want, deadline)));
-        if id == poll_ticket() || id & (1 << 31) == 0 {
+        if id == poll_ticket().id || id & (1 << 31) == 0 {
             if let Some(end) = deadline {
                 crate::pthread::sleep_ns(end.saturating_sub((pal().monotonic_ns)()));
             }
         }
     }
 
+    #[cfg(feature = "self-tests")]
     #[test]
     fn multi_socket_poll_rechecks_both_descriptors_on_a_racing_wake() {
         let _guard = test_env::TEST_SERIAL.lock().unwrap();
@@ -565,6 +615,11 @@ fn sync_fd(fd: c_int) -> c_int {
         let _guard = UsbBlockGuard::lock(dev_id);
         let rc = (pal().usb_blk_write)(dev_id, 0, [].as_ptr(), 0, USB_BLK_WRITE_ALLOW | USB_BLK_WRITE_FLUSH);
         return if rc < 0 { fail(-rc) } else { 0 };
+    }
+    // Only `/home` keeps folder stamps. Any other folder, a vault's too, takes the access check below.
+    if matches!(file.node, Node::Dir { .. }) && is_home(&file.path) {
+        let synced = namespace(&file.path).and_then(|_ns| sync_dir_stamp(&file.dir_path()));
+        return synced.map_or_else(fail, |_| 0);
     }
     match sync_persistent(&file, true) {
         Ok(()) => 0,

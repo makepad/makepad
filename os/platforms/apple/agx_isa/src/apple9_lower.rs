@@ -2,11 +2,13 @@
 //! Lower Makepad's scalar draw MIR (`MirProg`) to native Apple9 (`G16G` / `G17`) machine code.
 //!
 //! Register convention (`APPLE9_GPR_COUNT = 96`, `FIRST_VALUE = 14`):
-//! - `r0..r4`: expression / blend temporaries (all `< 64`).
-//! - `r5`: vertex `VERTEX_ID` (`sr::VERTEX_ID`); fragment `SAMPLE_MASK` (`sr::SAMPLE_MASK`).
-//! - `r6`: vertex `INSTANCE_ID` (`sr::INSTANCE_ID`); fragment `W = 1 / (1/W)` when perspective
-//!   varyings are present.
-//! - `r7..r10`: 4-word device load / texture sample / fragment output RGBA tuple (`< 64`).
+//! - `r0..r3`: expression temporaries. `r0..r4` are blend temporaries (all `< 64`).
+//! - `r4`: zero, the index of uniform loads, until a colour export overwrites it.
+//! - `r5`: vertex `VERTEX_ID` (`sr::VERTEX_ID`), scaled to the word index of its geometry record
+//!   unless the shader reads the ID; fragment `SAMPLE_MASK` (`sr::SAMPLE_MASK`).
+//! - `r6`: vertex `INSTANCE_ID` (`sr::INSTANCE_ID`), scaled likewise; fragment `W = 1 / (1/W)`
+//!   when perspective varyings are present.
+//! - `r7..r10`: fragment output RGBA, and reads whose destinations are not consecutive.
 //! - `r11`: blend `1 - a` / packed output word temp.
 //! - `r12`: structured CFG next-block index.
 //! - `r13`: structured CFG block comparison temp.
@@ -16,6 +18,12 @@
 //! - `roots[0]` = texture descriptor table, `roots[1]` = sampler descriptor table.
 //! - `roots[2]` (`binding = 2`) = geometry buffer, `roots[3]` (`binding = 3`) = instance buffer,
 //!   `roots[4]` (`binding = 4`) = packed uniform bank.
+//!
+//! Scoreboard: device loads, publications and special registers complete on slot 1, texture
+//! samples on slot 2. Reads land straight in allocated registers and stay outstanding until an
+//! instruction touches one of them, the slot is full, or the block, export or stage ends. Their
+//! index registers never change while a load is in flight, and each outstanding sample owns its
+//! coordinate publications.
 #![forbid(unsafe_code)]
 
 use apple_agx::apple9::isa::{
@@ -40,9 +48,34 @@ use crate::binary::{
     APPLE9_GEOMETRY_BINDING, APPLE9_INSTANCE_BINDING, APPLE9_UNIFORM_BINDING,
 };
 use crate::encode::TileFormat;
-use crate::regalloc::{op_uses, Allocation, Blocks, Location};
+use crate::regalloc::{op_uses, uniform_run, Allocation, Blocks, Location, Operands, MAX_IN_FLIGHT, SAMPLE_LIMIT};
 
 const SPILL_TMPS: [u8; 4] = [92, 93, 94, 95];
+/// Holds zero, the index register of uniform loads.
+const ZERO_INDEX: u8 = 4;
+/// Vertex and instance ID registers, in that order.
+const IDS: [u8; 2] = [5, 6];
+
+/// Scoreboard slots, as indices into `Apple9Emitter::pending`.
+const LOADS: usize = 0;
+const SAMPLES: usize = 1;
+
+/// Results still outstanding on one scoreboard slot.
+#[derive(Clone, Copy, Default)]
+struct Pending { regs: u128, count: usize }
+
+fn span(base: u8, n: u8) -> u128 { ((1u128 << n) - 1) << base }
+
+/// Half results that something other than a widening conversion reads need a clear upper half.
+fn packed_halves(mir: &MirProg) -> Vec<bool> {
+    let mut packed = vec![false; mir.num_vregs as usize];
+    for op in &mir.ops {
+        if matches!(op, MirOp::Unary { op: MirAluOp::F16ToF32, .. }) { continue; }
+        let (uses, n) = op_uses(op);
+        for v in &uses[..n] { packed[v.0 as usize] = true; }
+    }
+    packed
+}
 
 fn isa_err(e: apple_agx::IsaError) -> String {
     format!("Apple9 ISA encode error: {e:?}")
@@ -112,8 +145,14 @@ pub(crate) fn emit_stage(
         dst_map: [(0, 0, 0); 4],
         dst_map_len: 0,
         exports: Vec::new(),
+        pending: Default::default(),
+        operands: Operands::default(),
+        zero_index: false,
+        scaled: [false; 2],
+        packed: packed_halves(mir),
     };
     e.emit(mir)?;
+    e.drain()?;
     e.code.extend_from_slice(&encode_halt());
     let padded_len = (e.code.len() + APPLE9_PREFETCH_PAD_BYTES).next_multiple_of(128);
     while e.code.len() < padded_len {
@@ -153,11 +192,74 @@ struct Apple9Emitter<'a> {
     dst_map: [(u32, u8, u16); 4],
     dst_map_len: usize,
     exports: Vec<Export>,
+    pending: [Pending; 2],
+    operands: Operands,
+    /// `ZERO_INDEX` holds zero on every path to this point.
+    zero_index: bool,
+    /// The ID register of the geometry / instance stream holds its record's word index.
+    scaled: [bool; 2],
+    packed: Vec<bool>,
 }
 
 impl Apple9Emitter<'_> {
     fn packed_varying(&self, lane: u8) -> Option<u8> {
         self.varyings.iter().find_map(|&(old, packed)| (old == lane).then_some(packed))
+    }
+
+    /// Wait for scoreboard slots, retiring everything outstanding on them.
+    fn wait(&mut self, mask: u8) -> Result<(), String> {
+        self.code.extend_from_slice(&encode_wait(mask).map_err(isa_err)?);
+        for (slot, p) in self.pending.iter_mut().enumerate() {
+            if mask & (1 << slot) != 0 { *p = Pending::default(); }
+        }
+        Ok(())
+    }
+
+    /// Wait for the slots that still owe a result matching `due`, if any.
+    fn wait_if(&mut self, due: impl Fn(&Pending) -> bool) -> Result<(), String> {
+        let mask = (0..self.pending.len()).filter(|&s| due(&self.pending[s])).fold(0, |m, s| m | 1 << s);
+        if mask != 0 { self.wait(mask)?; }
+        Ok(())
+    }
+
+    /// Nothing may stay outstanding where control flow, tile access or HALT follows.
+    fn drain(&mut self) -> Result<(), String> { self.wait_if(|p| p.count != 0) }
+
+    /// Before `op` reads or overwrites a register, the read that writes it has to complete.
+    fn settle(&mut self, op: &MirOp) -> Result<(), String> {
+        if self.pending.iter().all(|p| p.regs == 0) { return Ok(()); }
+        self.operands.read(op)?;
+        let mut touched = 0;
+        for &v in self.operands.uses.iter().chain(&self.operands.defs) {
+            if let Location::Reg(r) = self.allocation.loc(v) { touched |= span(r.index(), 1); }
+        }
+        self.wait_if(|p| p.regs & touched != 0)
+    }
+
+    /// Make room for `n` more results on `slot`.
+    fn reserve(&mut self, slot: usize, n: usize) -> Result<(), String> {
+        if self.pending[slot].count + n > MAX_IN_FLIGHT { self.wait(1 << slot)?; }
+        Ok(())
+    }
+
+    /// The instruction just emitted writes `regs` when `slot` completes. Spilling shaders store
+    /// their results right away, so they cannot leave a read outstanding.
+    fn issued(&mut self, slot: usize, regs: u128) -> Result<(), String> {
+        let p = &mut self.pending[slot];
+        p.regs |= regs;
+        p.count += 1;
+        if self.allocation.spill_words != 0 { self.wait(1 << slot)?; }
+        Ok(())
+    }
+
+    fn publish(&mut self, cr: u8, src: u8) -> Result<(), String> {
+        // An outstanding sample still reads its own pair.
+        if usize::from(cr) < 2 * self.pending[SAMPLES].count { self.wait(1 << SAMPLES)?; }
+        self.reserve(LOADS, 1)?;
+        push_pub_mov(&mut self.code, cr, src, true, 1, 0).map_err(isa_err)?;
+        self.pending[LOADS].count += 1;
+        self.note_pub(u16::from(cr) + 1);
+        Ok(())
     }
 
     fn prepare_inputs(&mut self, uses: &[VReg]) -> Result<(), String> {
@@ -177,9 +279,7 @@ impl Apple9Emitter<'_> {
                 self.src_map_len += 1;
             }
         }
-        if self.src_map_len != 0 {
-            self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
-        }
+        if self.src_map_len != 0 { self.wait(0x01)?; }
         Ok(())
     }
 
@@ -214,20 +314,21 @@ impl Apple9Emitter<'_> {
                 let (_, tmp, word) = self.dst_map[i];
                 push_spill_store(&mut self.code, word, tmp, false, 1, 0).map_err(isa_err)?;
             }
-            self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+            self.wait(0x01)?;
             self.dst_map_len = 0;
         }
         self.src_map_len = 0;
         Ok(())
     }
 
-    fn emit_op(&mut self, op: &MirOp, rest: &mut core::slice::Iter<'_, MirOp>) -> Result<(), String> {
+    fn emit_op<'m>(&mut self, op: &'m MirOp, rest: &mut core::slice::Iter<'m, MirOp>) -> Result<(), String> {
+        self.settle(op)?;
         let (uses, len) = op_uses(op);
         self.prepare_inputs(&uses[..len])?;
-        if let MirOp::LoadUniform { dst, byte_offset } = *op {
-            self.load_uniforms(dst, byte_offset, rest)?;
-        } else {
-            self.op(op)?;
+        match *op {
+            MirOp::LoadUniform { dst, byte_offset } => self.load_uniforms(dst, byte_offset, rest)?,
+            MirOp::TexSample { .. } => self.sample_textures(op, rest)?,
+            _ => self.op(op)?,
         }
         self.flush_outputs()
     }
@@ -235,38 +336,118 @@ impl Apple9Emitter<'_> {
     fn load_uniforms(&mut self, dst: VReg, byte_offset: u32, rest: &mut core::slice::Iter<'_, MirOp>) -> Result<(), String> {
         let mut regs = [self.dst_reg(dst); 4];
         let mut n = 1;
-        // Consume only consecutive words in this block. A gap may be padding or an unused lane.
-        while n < regs.len() {
-            let Some(&MirOp::LoadUniform { dst, byte_offset: next }) = rest.as_slice().first() else { break };
-            if byte_offset.checked_add(4 * n as u32) != Some(next) { break; }
+        let run = core::iter::once(MirOp::LoadUniform { dst, byte_offset })
+            .chain(rest.as_slice().iter().take(3).cloned()).collect::<Vec<_>>();
+        for op in &run[uniform_run(&run, 0)][1..] {
+            let &MirOp::LoadUniform { dst, .. } = op else { break };
             if let Location::Spill(word) = self.allocation.loc(dst) {
                 // Keep stores to a reused scratch word separated by the usual spill wait.
                 if self.dst_map[..self.dst_map_len].iter().any(|&(_, _, w)| w == word) { break; }
             }
+            self.settle(op)?;
             regs[n] = self.dst_reg(dst);
             n += 1;
             rest.next();
         }
-        let regs = &regs[..n];
-        let direct = regs.windows(2).all(|pair| pair[0] + 1 == pair[1]);
-        self.emit_lit(1, byte_offset / 4)?;
         self.loads_remaining -= n;
-        self.device_load(if direct { regs[0] } else { 7 }, APPLE9_UNIFORM_BINDING, n as u8)?;
-        if !direct {
-            for (lane, &reg) in regs.iter().enumerate() {
-                self.emit_mov(reg, 7 + lane as u8, false)?;
+        if let Ok(offset) = u16::try_from(byte_offset) {
+            if !self.zero_index {
+                self.emit_lit(ZERO_INDEX, 0)?;
+                self.zero_index = true;
             }
+            self.device_load(&regs[..n], APPLE9_UNIFORM_BINDING, ZERO_INDEX, offset)
+        } else {
+            self.emit_lit(1, byte_offset / 4)?;
+            self.device_load(&regs[..n], APPLE9_UNIFORM_BINDING, 1, 0)?;
+            self.drain()
+        }
+    }
+
+    /// Load consecutive words into `regs`, through `r7..r10` unless they are consecutive too.
+    /// `index` must keep its value until the load completes.
+    fn device_load(&mut self, regs: &[u8], binding: u8, index: u8, byte_offset: u16) -> Result<(), String> {
+        let n = regs.len() as u8;
+        let direct = regs.windows(2).all(|pair| pair[0] + 1 == pair[1]);
+        let base = if direct { regs[0] } else { 7 };
+        let has_next = self.loads_remaining != 0;
+        self.reserve(LOADS, 1)?;
+        self.code.extend_from_slice(
+            &encode_device_load_uniform(base, binding, index, true, 32, n, 2, byte_offset, 1, has_next, 0)
+                .map_err(isa_err)?,
+        );
+        self.issued(LOADS, span(base, n))?;
+        if !direct {
+            self.wait_if(|p| p.regs & span(7, 4) != 0)?;
+            for (lane, &reg) in (7..).zip(regs) { self.emit_mov(reg, lane, false)?; }
         }
         Ok(())
     }
 
-    fn device_load(&mut self, dst: u8, binding: u8, words: u8) -> Result<(), String> {
-        let has_next = self.loads_remaining != 0;
-        self.code.extend_from_slice(
-            &encode_device_load_uniform(dst, binding, 1, false, 32, words, 2, 0, 1, has_next, 0)
-                .map_err(isa_err)?,
-        );
-        self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+    /// Registers of a sample that can write them directly.
+    fn sample_base(&self, dsts: &[Option<VReg>; 4]) -> Option<u8> {
+        let mut regs = [0; 4];
+        for (r, v) in regs.iter_mut().zip(dsts) {
+            let Location::Reg(reg) = self.allocation.loc((*v)?) else { return None };
+            *r = reg.index();
+        }
+        // The narrow texture instruction writes a complete RGBA
+        // tuple. A hole could clobber another live register.
+        (regs[0] <= SAMPLE_LIMIT - 4 && regs.windows(2).all(|p| p[0] + 1 == p[1])).then_some(regs[0])
+    }
+
+    /// Issue `first` and the samples right behind it. One wait covers all their coordinates.
+    fn sample_textures<'m>(&mut self, first: &'m MirOp, rest: &mut core::slice::Iter<'m, MirOp>) -> Result<(), String> {
+        const GROUP: usize = MAX_IN_FLIGHT / 2; // two publications each
+        let mut group = [first; GROUP];
+        let mut n = 1;
+        let MirOp::TexSample { dsts, .. } = first else { return Err("expected an Apple9 texture sample".into()) };
+        // A spilling shader reloads and stores the operands of one sample at a time.
+        let mut written = self.sample_base(dsts).filter(|_| self.allocation.spill_words == 0).map(|r| span(r, 4));
+        while let (Some(busy), true) = (written, n < GROUP) {
+            let Some(op @ MirOp::TexSample { coord_x, coord_y, dsts, .. }) = rest.as_slice().first() else { break };
+            let Some(base) = self.sample_base(dsts) else { break };
+            let coords = span(self.src_reg(*coord_x), 1) | span(self.src_reg(*coord_y), 1);
+            if busy & (span(base, 4) | coords) != 0 { break; }
+            self.settle(op)?;
+            written = Some(busy | span(base, 4));
+            group[n] = op;
+            n += 1;
+            rest.next();
+        }
+        self.reserve(SAMPLES, n)?;
+        let first_pair = self.pending[SAMPLES].count;
+        for (pair, op) in (first_pair..).zip(&group[..n]) {
+            let MirOp::TexSample { coord_x, coord_y, .. } = op else { unreachable!() };
+            let cr = 2 * pair as u8;
+            self.publish(cr, self.src_reg(*coord_x))?;
+            self.publish(cr + 1, self.src_reg(*coord_y))?;
+        }
+        self.wait(0x01)?;
+        // The coordinates left their registers; free the spill temporaries for up to 4 results.
+        self.src_map_len = 0;
+        for (pair, op) in (first_pair..).zip(&group[..n]) {
+            let MirOp::TexSample { kind, tex_slot, samp_slot, dsts, .. } = op else { unreachable!() };
+            let tex = u8::try_from(*tex_slot).map_err(|_| "Apple9 texture slot overflow")?;
+            let samp = u8::try_from(*samp_slot).map_err(|_| "Apple9 sampler slot overflow")?;
+            let encode = match kind {
+                TexSampleKind::Implicit => encode_texture_sample_2d_implicit,
+                TexSampleKind::Lod => encode_texture_sample_2d_lod0,
+                _ => return Err(format!("unsupported Apple9 draw operation: {op:?}")),
+            };
+            let direct = self.sample_base(dsts);
+            let base = direct.unwrap_or(7);
+            self.code.extend_from_slice(&encode(base, 2 * pair as u8, tex, samp, 2, 0).map_err(isa_err)?);
+            self.issued(SAMPLES, span(base, 4))?;
+            if direct.is_none() {
+                self.wait_if(|p| p.regs & span(7, 4) != 0)?;
+                for (lane, v) in (7..).zip(dsts) {
+                    if let Some(v) = v {
+                        let d = self.dst_reg(*v);
+                        self.emit_mov(d, lane, false)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -300,13 +481,28 @@ impl Apple9Emitter<'_> {
             if needs_iid {
                 self.code.extend_from_slice(&encode_get_sr32_lo(6, sr::INSTANCE_ID, 1).map_err(isa_err)?);
             }
-            if needs_vid || needs_iid {
-                self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+            if needs_vid || needs_iid { self.wait(0x01)?; }
+            for (stream, words) in [self.info.geometry_words, self.info.instance_words].into_iter().enumerate() {
+                let raw = mir.ops.iter().any(|op| match op {
+                    MirOp::LoadVertexId { .. } => stream == 0,
+                    MirOp::LoadInstanceId { .. } => stream == 1,
+                    _ => false,
+                });
+                let fetched = mir.ops.iter()
+                    .any(|op| matches!(op, MirOp::LoadAttrVec4 { is_instance, .. } if usize::from(*is_instance) == stream));
+                if raw || !fetched { continue; }
+                self.scaled[stream] = true;
+                if words != 1 {
+                    let id = IDS[stream];
+                    self.emit_lit(1, words as u32)?;
+                    self.emit_lit(2, 0)?;
+                    self.code.extend_from_slice(&encode_imad(id, id, 1, 2, false, false, false, 0).map_err(isa_err)?);
+                }
             }
         } else {
             // Load hardware sample coverage into r5 for TILE_STORE and optional discard.
             self.code.extend_from_slice(&encode_get_sr32_lo(5, sr::SAMPLE_MASK, 1).map_err(isa_err)?);
-            self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+            self.wait(0x01)?;
             if !self.uses_discard {
                 // Keep only the active sample bits [3:0] when discard does not need control bits [7:4].
                 self.emit_lit(0, 0x0f)?;
@@ -354,6 +550,7 @@ impl Apple9Emitter<'_> {
         let exit_block = u32::try_from(starts.len() - 1).map_err(|_| "too many Apple9 blocks")?;
         for (block, range) in starts.windows(2).enumerate() {
             let next = u32::try_from(block + 1).map_err(|_| "too many Apple9 blocks")?;
+            self.zero_index = false;
             self.emit_lit(13, block as u32)?;
             self.code.extend_from_slice(
                 &encode_pred_cmp_ext(Apple9PredExtCond::Ieq, 0, false, 12, 13, true, false, 0)
@@ -369,11 +566,13 @@ impl Apple9Emitter<'_> {
             while let Some(op) = rest.next() {
                 match *op {
                     Discard => {
+                        self.drain()?;
                         self.emit_discard()?;
                         self.emit_lit(12, exit_block)?;
                     }
                     Jump(l) => self.emit_lit(12, target(l)?)?,
                     BranchIfZero { cond, target: l } | BranchIfNonZero { cond, target: l } => {
+                        self.settle(op)?;
                         self.prepare_inputs(&[cond])?;
                         let r_cond = self.src_reg(cond);
                         self.emit_lit(13, target(l)?)?;
@@ -398,6 +597,8 @@ impl Apple9Emitter<'_> {
                     _ => self.emit_op(op, &mut rest)?,
                 }
             }
+            // Successors do not know what this block left outstanding.
+            self.drain()?;
             skips.push((skip_at, self.code.len()));
             self.code.extend_from_slice(&encode_exec_mask_pop(0).map_err(isa_err)?);
         }
@@ -443,7 +644,7 @@ impl Apple9Emitter<'_> {
         );
         push_pub_mov(&mut self.code, 0, 1, false, 1, 0).map_err(isa_err)?;
         self.note_pub(1);
-        self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+        self.wait(0x01)?;
         self.code.extend_from_slice(&encode_tile_access(0x600).map_err(isa_err)?);
         self.code.extend_from_slice(&encode_tile_access(0x001).map_err(isa_err)?);
         self.code.extend_from_slice(&encode_coverage(0, 0).map_err(isa_err)?);
@@ -464,6 +665,7 @@ impl Apple9Emitter<'_> {
             }
             Unary { op, dst, src } => {
                 let (d, s) = (self.dst_reg(dst), self.src_reg(src));
+                if op == MirAluOp::F32ToF16 { return self.narrow(d, s, self.packed[dst.0 as usize]); }
                 self.unary(op, d, s)
             }
             Binary { op, dst, a, b } => {
@@ -506,26 +708,42 @@ impl Apple9Emitter<'_> {
                 self.emit_mov(d, 6, true)
             }
             LoadAttrVec4 { dsts, is_instance, word_offset, .. } => {
-                let (binding, id_reg, stride) = if is_instance {
-                    (APPLE9_INSTANCE_BINDING, 6u8, self.info.instance_words)
-                } else {
-                    (APPLE9_GEOMETRY_BINDING, 5u8, self.info.geometry_words)
-                };
+                let stream = usize::from(is_instance);
+                let (binding, stride) = [
+                    (APPLE9_GEOMETRY_BINDING, self.info.geometry_words),
+                    (APPLE9_INSTANCE_BINDING, self.info.instance_words),
+                ][stream];
                 let n = dsts.iter().rposition(Option::is_some).ok_or("empty attribute fetch")? + 1;
                 if usize::from(word_offset) + n > stride {
                     return Err("attribute crosses its record".into());
                 }
-                self.emit_lit(1, stride as u32)?;
-                self.emit_lit(2, u32::from(word_offset))?;
-                self.code.extend_from_slice(
-                    &encode_imad(1, id_reg, 1, 2, true, false, false, 0).map_err(isa_err)?,
-                );
+                let mut regs = [7, 8, 9, 10];
+                let named = dsts[..n].iter().all(Option::is_some);
+                if named {
+                    for (r, v) in regs.iter_mut().zip(dsts.iter().flatten()) { *r = self.dst_reg(*v); }
+                }
                 self.loads_remaining -= 1;
-                self.device_load(7, binding, n as u8)?;
-                for (i, v) in dsts.iter().enumerate() {
-                    if let Some(v) = v {
-                        let d = self.dst_reg(*v);
-                        self.emit_mov(d, 7 + i as u8, false)?;
+                if self.scaled[stream] {
+                    let offset = u16::try_from(4 * u32::from(word_offset))
+                        .map_err(|_| "Apple9 attribute offset exceeds 16 bits")?;
+                    self.device_load(&regs[..n], binding, IDS[stream], offset)?;
+                } else {
+                    // The shader reads the ID itself, so its record index lives in a temporary.
+                    self.emit_lit(1, stride as u32)?;
+                    self.emit_lit(2, u32::from(word_offset))?;
+                    self.code.extend_from_slice(
+                        &encode_imad(1, IDS[stream], 1, 2, true, false, false, 0).map_err(isa_err)?,
+                    );
+                    self.device_load(&regs[..n], binding, 1, 0)?;
+                    self.drain()?;
+                }
+                if !named {
+                    self.drain()?;
+                    for (lane, v) in (7..).zip(dsts) {
+                        if let Some(v) = v {
+                            let d = self.dst_reg(v);
+                            self.emit_mov(d, lane, false)?;
+                        }
                     }
                 }
                 Ok(())
@@ -534,7 +752,7 @@ impl Apple9Emitter<'_> {
                 if let Some(vx) = dsts[0] {
                     let d = self.dst_reg(vx);
                     self.code.extend_from_slice(&encode_get_sr32_lo(1, sr::PIXEL_COORD_X, 1).map_err(isa_err)?);
-                    self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+                    self.wait(0x01)?;
                     self.code.extend_from_slice(&encode_i2f32(1, 1, false, false, 0).map_err(isa_err)?);
                     self.emit_lit(2, 0.5f32.to_bits())?;
                     self.code.extend_from_slice(
@@ -545,7 +763,7 @@ impl Apple9Emitter<'_> {
                 if let Some(vy) = dsts[1] {
                     let d = self.dst_reg(vy);
                     self.code.extend_from_slice(&encode_get_sr32_lo(1, sr::PIXEL_COORD_Y, 1).map_err(isa_err)?);
-                    self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+                    self.wait(0x01)?;
                     self.code.extend_from_slice(&encode_i2f32(1, 1, false, false, 0).map_err(isa_err)?);
                     self.emit_lit(2, 0.5f32.to_bits())?;
                     self.code.extend_from_slice(
@@ -578,7 +796,7 @@ impl Apple9Emitter<'_> {
                     InterpMode::Flat => {
                         // ITER_FLAT writes 3 consecutive GPRs r1..r3 asynchronously; the flat scalar is r3.
                         self.code.extend_from_slice(&encode_iter_flat(1, cf, 1).map_err(isa_err)?);
-                        self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+                        self.wait(0x01)?;
                         self.emit_mov(d, 3, false)?;
                     }
                     InterpMode::Perspective => {
@@ -586,39 +804,6 @@ impl Apple9Emitter<'_> {
                         self.code.extend_from_slice(
                             &encode_fmul_project(d, 1, 6, cf, false, true).map_err(isa_err)?,
                         );
-                    }
-                }
-                Ok(())
-            }
-            TexSample { kind: TexSampleKind::Implicit | TexSampleKind::Lod, tex_slot, samp_slot, coord_x, coord_y, dsts, .. } => {
-                let tex = u8::try_from(tex_slot).map_err(|_| "Apple9 texture slot overflow")?;
-                let samp = u8::try_from(samp_slot).map_err(|_| "Apple9 sampler slot overflow")?;
-                let (rx, ry) = (self.src_reg(coord_x), self.src_reg(coord_y));
-                push_pub_mov(&mut self.code, 0, rx, true, 1, 0).map_err(isa_err)?;
-                push_pub_mov(&mut self.code, 1, ry, true, 1, 0).map_err(isa_err)?;
-                self.note_pub(2);
-                self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
-                // Input coords are now in cr0/cr1; free SPILL_TMPS[0..4] for up to 4 spilled dsts.
-                self.src_map_len = 0;
-                let regs = dsts.map(|v| v.map(|v| self.dst_reg(v)));
-                // The narrow texture instruction writes a complete RGBA
-                // tuple. A hole could clobber another live register.
-                let base = match regs {
-                    [Some(r), Some(g), Some(b), Some(a)]
-                        if r + 3 < 64 && [g, b, a] == [r + 1, r + 2, r + 3] => r,
-                    _ => 7,
-                };
-                let sample_inst = match op {
-                    TexSample { kind: TexSampleKind::Lod, .. } => {
-                        encode_texture_sample_2d_lod0(base, 0, tex, samp, 2, 0).map_err(isa_err)?
-                    }
-                    _ => encode_texture_sample_2d_implicit(base, 0, tex, samp, 2, 0).map_err(isa_err)?,
-                };
-                self.code.extend_from_slice(&sample_inst);
-                self.code.extend_from_slice(&encode_wait(0x02).map_err(isa_err)?);
-                for (i, &reg) in regs.iter().enumerate() {
-                    if let Some(d) = reg {
-                        self.emit_mov(d, base + i as u8, false)?;
                     }
                 }
                 Ok(())
@@ -653,14 +838,13 @@ impl Apple9Emitter<'_> {
                         let cr = u8::try_from(uvs_slot)
                             .map_err(|_| format!("Apple9 UVS export slot {uvs_slot} exceeds cr0..cr255"))?;
                         let rv = self.src_reg(*v);
-                        push_pub_mov(&mut self.code, cr, rv, true, 1, 0).map_err(isa_err)?;
-                        self.note_pub(uvs_slot + 1);
+                        self.publish(cr, rv)?;
                         published[count] = Some((cr, uvs_slot));
                         count += 1;
                     }
                 }
                 if count != 0 {
-                    self.code.extend_from_slice(&encode_wait(0x01).map_err(isa_err)?);
+                    self.wait(0x01)?;
                     for (cr, uvs_slot) in published.into_iter().flatten() {
                         self.code.extend_from_slice(
                             &encode_vary_store(cr, uvs_slot, 0).map_err(isa_err)?,
@@ -679,6 +863,7 @@ impl Apple9Emitter<'_> {
         if target >= 8 {
             return Err(format!("Apple9 colour target {target} out of range"));
         }
+        self.drain()?;
         for (i, v) in rgba.into_iter().enumerate() {
             let d = 7 + i as u8;
             match v {
@@ -689,6 +874,7 @@ impl Apple9Emitter<'_> {
         let at = self.code.len();
         let word = target * self.options.format.words();
         emit_color_export(&mut self.code, &self.options.target(), word, self.uses_discard)?;
+        self.zero_index = false;
         let span = |n: usize| u32::try_from(n).map_err(|_| "Apple9 stage exceeds u32".to_string());
         self.exports.push(Export { target, at: span(at)?, end: span(self.code.len())? });
         Ok(())
@@ -766,6 +952,15 @@ impl Apple9Emitter<'_> {
         Ok(())
     }
 
+    /// Convert to f16 in the low half of `d`. The conversion leaves the upper half alone, so
+    /// clear it first when a bitwise operation reads the whole word.
+    fn narrow(&mut self, d: u8, a: u8, clear: bool) -> Result<(), String> {
+        let t = if clear && d == a { 1 } else { d };
+        if clear { self.emit_lit(t, 0)?; }
+        put(&mut self.code, encode_half_conv(t, a, false, false, false, true, 0))?;
+        self.emit_mov(d, t, false)
+    }
+
     fn unary(&mut self, op: MirAluOp, d: u8, a: u8) -> Result<(), String> {
         use MirAluOp::*;
         match op {
@@ -786,13 +981,6 @@ impl Apple9Emitter<'_> {
                 self.code.extend_from_slice(
                     &encode_half_conv(d, a, true, false, false, true, 0).map_err(isa_err)?,
                 );
-            }
-            F32ToF16 => {
-                self.emit_lit(1, 0)?;
-                self.code.extend_from_slice(
-                    &encode_half_conv(1, a, false, false, false, true, 0).map_err(isa_err)?,
-                );
-                self.emit_mov(d, 1, false)?;
             }
             Ffloor | Fceil | Fround | Ftrunc | Frcp | Frsqrt | Fexp2 | Flog2 => {
                 let sop = match op {
@@ -926,6 +1114,12 @@ pub(crate) fn emit_color_export(code: &mut Vec<u8>, target: &ColorTarget, word: 
     put(code, encode_tile_access(0x80c))?;
     if target.reads_tile() {
         load_destination(code, format, word)?;
+        if target.blend == Some(Blend::ADD) && format.is_unorm() {
+            // A UNORM source clamps before it blends. The pack clamps the sum, so only a
+            // negative source could still take from the destination.
+            lit(code, 11, 0.0)?;
+            for s in 7..=10u8 { put(code, encode_minmax(Apple9MinMaxOp::Fmax, s, s, 11, true, true, 0))?; }
+        }
         match target.blend {
             Some(blend) if mask == 0xf && over_fast_path(code, blend)? => {}
             Some(blend) => blend_channels(code, blend)?,
@@ -1149,10 +1343,8 @@ mod tests {
     }
 
     fn uniform_fetch(dst: u8, word: u32, width: u8, has_next: bool) -> Vec<u8> {
-        let mut bytes = encode_literal32(1, word).unwrap().to_vec();
-        bytes.extend(encode_device_load_uniform(dst, APPLE9_UNIFORM_BINDING, 1, false, 32, width, 2, 0, 1, has_next, 0).unwrap());
-        bytes.extend(encode_wait(1).unwrap());
-        bytes
+        encode_device_load_uniform(dst, APPLE9_UNIFORM_BINDING, ZERO_INDEX, true, 32, width, 2, 4 * word as u16, 1, has_next, 0)
+            .unwrap().to_vec()
     }
 
     #[test]
@@ -1198,10 +1390,13 @@ mod tests {
         let info = SassDrawInfo { cbuf0_bytes: 40, ..Default::default() };
         let stage = emit_stage(&mir, &alloc, &info, true, DrawOptions::default(), &[(0, 0), (1, 1), (2, 2), (3, 3)]).unwrap();
         let first = alloc.get(values[0].unwrap()).index();
+        // One wait covers all three, before the first publication reads a result.
         let expected = [
+            encode_literal32(ZERO_INDEX, 0).unwrap().to_vec(),
             uniform_fetch(first, 1, 4, true),
             uniform_fetch(first + 4, 5, 3, true),
             uniform_fetch(first + 7, 9, 1, false),
+            encode_wait(1).unwrap().to_vec(),
         ].concat();
         assert!(stage.code.starts_with(&expected));
         assert_eq!(validate_apple9_stage(&stage.code), Ok(()));
@@ -1214,6 +1409,8 @@ mod tests {
         let skip = mir.label();
         mir.push(MirOp::Const { dst: cond, bits: 1 });
         mir.push(MirOp::Const { dst: live, bits: 0 });
+        // `y` already holds a value here, so the pair cannot be placed as one tuple.
+        mir.push(MirOp::Const { dst: y, bits: 0 });
         mir.push(MirOp::BranchIfZero { cond, target: skip });
         mir.push(MirOp::LoadUniform { dst: x, byte_offset: 0 });
         mir.push(MirOp::LoadUniform { dst: y, byte_offset: 4 });
@@ -1227,11 +1424,127 @@ mod tests {
         let (rx, ry) = (alloc.get(x).index(), alloc.get(y).index());
         assert_ne!(rx + 1, ry);
         let mut expected = uniform_fetch(7, 0, 2, true);
+        expected.extend(encode_wait(1).unwrap());
         push_mov_gpr(&mut expected, rx, 7, false, 0).unwrap();
         push_mov_gpr(&mut expected, ry, 8, false, 0).unwrap();
         assert!(stage.code.windows(expected.len()).any(|w| w == expected));
-        let attr = encode_device_load_uniform(7, APPLE9_GEOMETRY_BINDING, 1, false, 32, 1, 2, 0, 1, false, 0).unwrap();
+        let attr = encode_device_load_uniform(alloc.get(attr).index(), APPLE9_GEOMETRY_BINDING, 5, true, 32, 1, 2, 0, 1, false, 0).unwrap();
         assert!(stage.code.windows(attr.len()).any(|w| w == attr));
+        assert_eq!(validate_apple9_stage(&stage.code), Ok(()));
+    }
+
+    /// Offsets of every instruction equal to `bytes`, in order.
+    fn at(code: &[u8], bytes: &[u8]) -> Vec<usize> {
+        code.windows(bytes.len()).enumerate().filter(|(_, w)| *w == bytes).map(|(i, _)| i).collect()
+    }
+
+    fn tex(p: &mut MirProg, coord: VReg) -> [Option<VReg>; 4] {
+        let dsts = std::array::from_fn(|_| Some(p.vreg()));
+        p.push(MirOp::TexSample {
+            kind: TexSampleKind::Lod, tex_slot: 0, samp_slot: 0, coord_x: coord, coord_y: coord, extra: None, dsts,
+        });
+        dsts
+    }
+
+    #[test]
+    fn independent_samples_share_one_wait_and_dependent_samples_do_not() {
+        let mut mir = MirProg::default();
+        let uv = mir.vreg();
+        mir.push(MirOp::Const { dst: uv, bits: 0 });
+        let [a, b, c] = std::array::from_fn(|_| tex(&mut mir, uv));
+        let d = tex(&mut mir, b[0].unwrap());
+        mir.push(MirOp::ExportMrt { target: 0, rgba: [a[0], c[1], d[2], d[3]] });
+        let alloc = Allocation::new_with_limit(&mir, APPLE9_GPR_COUNT).unwrap();
+        let stage = emit_stage(&mir, &alloc, &SassDrawInfo::default(), false, DrawOptions::default(), &[]).unwrap();
+        // Each outstanding sample owns its coordinates and its destination tuple.
+        let inst = |dsts: [Option<VReg>; 4], cr| {
+            encode_texture_sample_2d_lod0(alloc.get(dsts[0].unwrap()).index(), cr, 0, 0, 2, 0).unwrap()
+        };
+        let batch = [inst(a, 0), inst(b, 2), inst(c, 4)].concat();
+        let issued = at(&stage.code, &batch);
+        assert_eq!(issued.len(), 1);
+        let end = issued[0] + batch.len();
+        let sample_waits = at(&stage.code, &encode_wait(0x02).unwrap());
+        // The fourth reads a result of the second: wait, publish, wait, sample, wait.
+        assert_eq!(sample_waits[0], end);
+        let last = at(&stage.code, &inst(d, 0));
+        assert_eq!(last.len(), 1);
+        assert_eq!(sample_waits[1..], [last[0] + 14]);
+        assert_eq!(stage.publication_count, 6);
+        assert_eq!(validate_apple9_stage(&stage.code), Ok(()));
+    }
+
+    #[test]
+    fn an_export_does_not_overwrite_the_coordinates_of_an_outstanding_sample() {
+        let mut mir = MirProg::default();
+        let uv = mir.vreg();
+        mir.push(MirOp::Const { dst: uv, bits: 0 });
+        let texel = tex(&mut mir, uv);
+        mir.push(MirOp::ExportPos { xyzw: [Some(uv); 4] });
+        mir.push(MirOp::ExportParam { param_idx: 0, xyzw: texel });
+        let alloc = Allocation::new_with_limit(&mir, APPLE9_GPR_COUNT).unwrap();
+        let varyings = [(0, 0), (1, 1), (2, 2), (3, 3)];
+        let stage = emit_stage(&mir, &alloc, &SassDrawInfo::default(), true, DrawOptions::default(), &varyings).unwrap();
+        let mut expected = encode_texture_sample_2d_lod0(alloc.get(texel[0].unwrap()).index(), 0, 0, 0, 2, 0).unwrap().to_vec();
+        expected.extend(encode_wait(0x02).unwrap());
+        push_pub_mov(&mut expected, 0, alloc.get(uv).index(), true, 1, 0).unwrap();
+        assert!(has(&stage.code, &expected));
+    }
+
+    #[test]
+    fn overwriting_or_leaving_a_block_retires_an_outstanding_load() {
+        let mut mir = MirProg::default();
+        let [x, y] = std::array::from_fn(|_| mir.vreg());
+        let end = mir.label();
+        mir.push(MirOp::LoadUniform { dst: x, byte_offset: 0 });
+        mir.push(MirOp::LoadUniform { dst: y, byte_offset: 16 });
+        mir.push(MirOp::Const { dst: x, bits: 7 });
+        mir.push(MirOp::LoadUniform { dst: y, byte_offset: 32 });
+        mir.push(MirOp::Jump(end));
+        mir.push(MirOp::Label(end));
+        mir.push(MirOp::ExportMrt { target: 0, rgba: [Some(x), Some(y), None, None] });
+        let alloc = Allocation::new_with_limit(&mir, APPLE9_GPR_COUNT).unwrap();
+        let info = SassDrawInfo { cbuf0_bytes: 36, ..Default::default() };
+        let stage = emit_stage(&mir, &alloc, &info, false, DrawOptions::default(), &[]).unwrap();
+        let (rx, ry) = (alloc.get(x).index(), alloc.get(y).index());
+        let wait = encode_wait(1).unwrap().to_vec();
+        let expected = [
+            uniform_fetch(rx, 0, 1, true), uniform_fetch(ry, 4, 1, true), wait.clone(),
+            encode_literal32(rx, 7).unwrap().to_vec(), uniform_fetch(ry, 8, 1, false),
+            encode_literal32(12, 1).unwrap().to_vec(), wait, encode_exec_mask_pop(0).unwrap().to_vec(),
+        ].concat();
+        assert!(has(&stage.code, &expected));
+    }
+
+    #[test]
+    fn half_results_use_native_conversions_and_keep_the_other_half() {
+        let mut mir = MirProg::default();
+        let [x, y, h, wide, g, one, word] = std::array::from_fn(|_| mir.vreg());
+        mir.push(MirOp::LoadUniform { dst: x, byte_offset: 0 });
+        mir.push(MirOp::LoadUniform { dst: y, byte_offset: 4 });
+        mir.push(MirOp::Unary { op: MirAluOp::F32ToF16, dst: h, src: x });
+        mir.push(MirOp::Unary { op: MirAluOp::F16ToF32, dst: wide, src: h });
+        mir.push(MirOp::Unary { op: MirAluOp::F32ToF16, dst: g, src: y });
+        mir.push(MirOp::Const { dst: one, bits: 1 });
+        mir.push(MirOp::Binary { op: MirAluOp::Ior, dst: word, a: g, b: one });
+        mir.push(MirOp::ExportMrt { target: 0, rgba: [Some(wide), Some(word), Some(x), Some(y)] });
+        let alloc = Allocation::new_with_limit(&mir, APPLE9_GPR_COUNT).unwrap();
+        let info = SassDrawInfo { cbuf0_bytes: 8, ..Default::default() };
+        let stage = emit_stage(&mir, &alloc, &info, false, DrawOptions::default(), &[]).unwrap();
+        let r = |v| alloc.get(v).index();
+        // Only the low half is read back, so whatever the upper one holds is irrelevant.
+        let round = [
+            encode_half_conv(r(h), r(x), false, false, false, true, 0).unwrap(),
+            encode_half_conv(r(wide), r(h), true, false, false, true, 0).unwrap(),
+        ].concat();
+        assert!(has(&stage.code, &round));
+        assert!(!has(&stage.code, &[&encode_literal32(r(h), 0).unwrap()[..], &round].concat()));
+        // An integer operation reads the word: the upper half has to be zero.
+        let packed = [
+            &encode_literal32(r(g), 0).unwrap()[..],
+            &encode_half_conv(r(g), r(y), false, false, false, true, 0).unwrap(),
+        ].concat();
+        assert!(has(&stage.code, &packed));
         assert_eq!(validate_apple9_stage(&stage.code), Ok(()));
     }
 
@@ -1289,6 +1602,7 @@ mod tests {
         };
         let stage = emit_stage(&mir, &alloc, &info, false, DrawOptions::default(), &[]).unwrap();
         let mut expected = uniform_fetch(SPILL_TMPS[0], 108, 4, false);
+        expected.extend(encode_wait(1).unwrap());
         for (&v, tmp) in vals[108..].iter().zip(SPILL_TMPS) {
             let Location::Spill(word) = alloc.loc(v) else { panic!("expected the last four words to spill") };
             push_spill_store(&mut expected, word, tmp, false, 1, 0).unwrap();
@@ -1363,6 +1677,16 @@ mod tests {
             assert!(has(&code, &mov(8, 2)) && has(&code, &mov(10, 4)));
             assert!(!has(&code, &mov(7, 1)) && !has(&code, &mov(9, 3)));
         }
+        // Only a UNORM target clamps an additive source, after the load and before the sum.
+        for format in TileFormat::ALL {
+            let code = export(ColorTarget { format, blend: Some(Blend::ADD), write_mask: 0xf }, 0, false).unwrap();
+            let clamp = encode_literal32(11, 0).unwrap().into_iter()
+                .chain((7..=10).flat_map(|s| encode_minmax(Apple9MinMaxOp::Fmax, s, s, 11, true, true, 0).unwrap()));
+            let sum = (0..4).flat_map(|c| encode_float2(Apple9Float2Op::Fadd, 7 + c, 7 + c, 1 + c, true, true, 0).unwrap());
+            assert!(has(&code, &sum.clone().collect::<Vec<_>>()), "{format:?}");
+            let unorm = !matches!(format, TileFormat::F16x4 | TileFormat::F32 | TileFormat::F32x4);
+            assert_eq!(has(&code, &clamp.chain(sum).collect::<Vec<_>>()), unorm, "{format:?}");
+        }
         assert!(export(rgba8(Some(Blend::ADD), 0), 0, false).unwrap().is_empty());
         assert!(export(rgba8(Some(Blend::uniform(Constant, Zero, BlendOp::Add)), 0xf), 0, false).is_err());
         assert_eq!(Blend::from_hal(Blend::STRAIGHT.to_hal()), Ok(Blend::STRAIGHT));
@@ -1413,7 +1737,7 @@ mod tests {
         let bin = AgxDrawBinary {
             options, vertex: stage.clone(), fragment: stage, geometry_words: 0, instance_words: 0, uniform_words: 0,
             geometry: Vec::new(), instances: Vec::new(), uniforms: Vec::new(), textures: Vec::new(),
-            coefficients: Vec::new(), frag_coord_z: None,
+            coefficients: Vec::new(), frag_coord_z: None, spirv: None,
         };
         assert_eq!(bin.fragment_variant(&[options.target(); 2]), Ok(None));
         // Target 0 grows (premultiplied RGBA8 runs from a tail); target 1 fits in place.

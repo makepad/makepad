@@ -9,14 +9,14 @@
 //! - `T_F16_MIXED_LO` / `T_F16_MIXED_HI`: `DestOverride::Lower`/`Upper` full-half & single-lane
 //!   narrowing (`0x0C` / `0x30`) against sentinel neighbors plus mixed `Bits32` widening (`half=1`).
 //! - `T_F16_VARY_FMT`: `ST_VARY_32`/`LD_VARY_32` over `MaliFormat::Rgba16F` (`Perspective`) and
-//!   `MaliFormat::Rg16F` (`Flat`), isolating Midgard `v5.xml` 16F format IDs.
+//!   `MaliFormat::Rg16F` (`Flat`), isolating the 16-bit float formats
+//!   (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 5.6).
 //! - `T_F16_VARY_16`: `ST_VARY_16 (0xD5)` + `LD_VARY_16 (0x99)` targeting both `r1.lo` (`mask4=0x3`)
 //!   and `r1.hi` (`mask4=0xC`) with non-clobber verification.
 //! - `T_F16_VARY_16_MASKF`: the same with `ST_VARY_16` slot 1 stored under `mask4=0xF` instead of
-//!   `0x3`. If `mask4` counts 32-bit words, `0x3` already covers the four halves and `0xF` spills
-//!   into the record's padding (the stride is 16 B here, so it stays inside its own vertex); if it
-//!   counts 16-bit halves, only `0xF` writes all four. Both probes expect the same pixel, so their
-//!   PASS/FAIL pair says which reading the silicon uses.
+//!   `0x3`. The mask counts 32-bit lanes (section 7.3), so `0x3` already covers the four halves and
+//!   `0xF` spills into the record's padding: the stride is 16 B here, so it stays inside its own
+//!   vertex. Both passed on the board (section 8.1).
 
 use makepad_os_mali::desc::{swizzle, MaliFormat};
 

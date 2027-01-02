@@ -1,7 +1,7 @@
 //! Clean-room bare-metal ARM Mali-T860 MP4 (Midgard v5, r2p0) GPU driver for MakepadOS.
 //!
 //! Designed to run `#![no_std]` + `alloc` with zero external crates and zero `unsafe` code so
-//! both the bare-metal `aarch64-unknown-none` kernel (Rigol DHO924S / RK3399) and `makepad-jit`
+//! both the bare-metal `aarch64-unknown-none` kernel (Rigol DHO924S / RK3399) and `makepad-relax`
 //! can link and drive the Mali-T860 directly through [`makepad_os_core::drv::Mmio`],
 //! [`makepad_os_core::drv::Clock`], and [`GpuAlloc`].
 
@@ -15,6 +15,7 @@ pub mod draw;
 pub mod jm;
 pub mod mmu;
 pub mod regs;
+pub mod tiled;
 
 #[cfg(any(test, feature = "mock-hw"))]
 pub mod mock;
@@ -26,7 +27,7 @@ pub use desc::{
     VertexTilerPrefix, Viewport, WrapMode, WriteValueJob, WriteValueType,
 };
 pub use draw::{MaliDrawCall, MaliStageCode};
-pub use jm::{GpuInfo, MaliDevice, MaliFaultInfo};
+pub use jm::{FaultedJob, GpuInfo, MaliDevice, MaliFaultInfo, PassInfo};
 pub use mmu::{MaliMmu, MapFlags, Shareability, PAGE_SIZE};
 pub use regs::{JsStatus, GPU_BASE, GPU_ID_T860_R2P0, PRODUCT_T860};
 
@@ -94,7 +95,7 @@ impl GpuBuf {
 /// GPU DMA buffer allocator and CPU-side read/write seam.
 ///
 /// Backed by `KernelDmaBuf` (Normal-NC DMA32 with `dsb sy`) in the bare-metal ARM64 kernel,
-/// `pal.dma_alloc` in `makepad-jit`, or [`mock::MockGpuAlloc`] in host tests.
+/// `pal.dma_alloc` in `makepad-relax`, or [`mock::MockGpuAlloc`] in host tests.
 pub trait GpuAlloc {
     /// Allocate a zeroed, physically contiguous buffer of at least `size` bytes aligned to `align`.
     fn alloc_gpu(&mut self, size: usize, align: usize) -> Option<GpuBuf>;

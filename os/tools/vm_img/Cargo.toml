@@ -13,6 +13,6 @@ name = "vm-img"
 path = "src/main.rs"
 
 [dependencies]
-makepad-os-core = { path = "../../core" }
+makepad-os-core = { path = "../../core", features = ["alloc"] }
 makepad-os-fs-common = { path = "../../drivers/fs/fs_common" }
 makepad-os-fs-ext = { path = "../../drivers/fs/fs_ext" }

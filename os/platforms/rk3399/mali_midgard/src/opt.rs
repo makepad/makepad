@@ -9,14 +9,14 @@
 use std::collections::BTreeMap;
 
 use crate::isa::{f16_to_f32, f32_to_f16, AluOp, OutMod, SrcMod};
-use crate::pack::{FmaC, MirOp, MirPrecision, MirProg, VReg};
+use crate::pack::{FmaSrc, MirOp, MirPrecision, MirProg, VReg};
 
 /// Link generic varying slots using only lanes that reach live fragment code.
 pub(crate) fn eliminate_dead_varyings(
     vs: &mut MirProg,
     fs: &mut MirProg,
 ) -> Vec<(u16, u8, crate::isa::VaryInterp, bool)> {
-    let probe = crate::pack::dce_mir(&simplify_mir(fs, 0, false, false));
+    let probe = crate::pack::dce_mir(&simplify_mir(fs, 0, false));
     let mut live = BTreeMap::new();
     for op in probe.ops {
         if let MirOp::LoadVaryVec4 { vary_index, dsts, interp, prec } = op {
@@ -198,7 +198,10 @@ fn eval_const_unary(op: AluOp, src: u32, mod1: SrcMod, outmod: OutMod) -> Option
     Some(r)
 }
 
-fn eval_const_binary(op: AluOp, a: u32, b: u32, mod_a: SrcMod, mod_b: SrcMod, outmod: OutMod) -> Option<u32> {
+fn eval_const_binary(op: AluOp, a: u32, b: u32, mod_a: SrcMod, mod_b: SrcMod, outmod: OutMod, dst: MirPrecision) -> Option<u32> {
+    // Half select intermediates are raw bit patterns. Combining their
+    // widened f32 encodings could even destroy a NaN payload before XOR.
+    if dst == MirPrecision::F16 && op.is_integer_out() { return None; }
     let fa = f32::from_bits(fold_float_mod(a, mod_a));
     let fb = f32::from_bits(fold_float_mod(b, mod_b));
     let r = match op {
@@ -242,8 +245,8 @@ enum CseKey {
     Deriv(bool, u32),
 }
 
-/// Per-block SSA value forwarding, constant folding, algebraic simplification, `SrcMod` folding,
-/// bounded load/ALU CSE, optional same-block UBO merging, and per-block dead-store elimination.
+/// SSA value forwarding (per block for mutable vregs), per-block constant folding, algebraic
+/// simplification, `SrcMod` folding, bounded load/ALU CSE, same-block masked load merging, and per-block dead-store elimination.
 ///
 /// Precision-safe: never copy-propagates or CSEs across `F32 <-> F16` precision boundaries.
 /// Pass `enable_load_cse = false` after load rematerialization so CSE never re-hoists loads that
@@ -252,7 +255,6 @@ pub(crate) fn simplify_mir(
     prog: &MirProg,
     max_alu_cse_dist: usize,
     enable_load_cse: bool,
-    merge_ubo: bool,
 ) -> MirProg {
     let nv = prog.next_vreg as usize;
     let mut def_count = vec![0u32; nv];
@@ -272,8 +274,11 @@ pub(crate) fn simplify_mir(
     };
 
     let mut out_ops: Vec<MirOp> = Vec::with_capacity(prog.ops.len());
-    // Per-block state (strictly cleared on every Label / Jump / BranchIf / Discard).
+    // Which immutable vreg holds a vreg's value. An immutable vreg's entry stands for its only
+    // definition, which may have been dropped, so it outlives the block: that definition and the
+    // one it names dominate every use.
     let mut val_of: BTreeMap<u32, VReg> = BTreeMap::new();
+    // Per-block state, with `val_of` for mutable vregs (cleared on every Label / Jump / BranchIf / Discard).
     let mut const_of: BTreeMap<u32, u32> = BTreeMap::new();
     let mut mod_of: BTreeMap<u32, (VReg, SrcMod)> = BTreeMap::new();
     let mut widen_mov: BTreeMap<u32, VReg> = BTreeMap::new();
@@ -285,7 +290,7 @@ pub(crate) fn simplify_mir(
 
     macro_rules! clear_block {
         () => {
-            val_of.clear();
+            val_of.retain(|&v, _| is_immutable(VReg(v)));
             const_of.clear();
             mod_of.clear();
             widen_mov.clear();
@@ -664,7 +669,7 @@ pub(crate) fn simplify_mir(
                 let ca = const_of.get(&ra.0).copied();
                 let cb = const_of.get(&rb.0).copied();
                 if let (Some(va), Some(vb)) = (ca, cb) {
-                    if let Some(folded) = eval_const_binary(b, va, vb, mod_a, mod_b, outmod) {
+                    if let Some(folded) = eval_const_binary(b, va, vb, mod_a, mod_b, outmod, prog.prec(dst)) {
                         let q = quantize(dst, folded, !b.is_integer_out());
                         const_of.insert(dst.0, q);
                         val_of.remove(&dst.0);
@@ -759,7 +764,7 @@ pub(crate) fn simplify_mir(
                     }
                 }
                 if let Some(&va) = const_of.get(&ra.0) {
-                    if let Some(folded) = eval_const_binary(b, va, imm_bits, mod_a, SrcMod::NONE, outmod) {
+                    if let Some(folded) = eval_const_binary(b, va, imm_bits, mod_a, SrcMod::NONE, outmod, prog.prec(dst)) {
                         let q = quantize(dst, folded, !b.is_integer_out());
                         const_of.insert(dst.0, q);
                         val_of.remove(&dst.0);
@@ -797,11 +802,8 @@ pub(crate) fn simplify_mir(
             }
             MirOp::Fma { dst, a, b, mod_a, mod_b, c, mod_c, outmod } => {
                 let ra = resolve(a, &val_of);
-                let rb = resolve(b, &val_of);
-                let rc = match c {
-                    FmaC::Reg(v) => FmaC::Reg(resolve(v, &val_of)),
-                    FmaC::Imm(bits) => FmaC::Imm(bits),
-                };
+                let rb = b.map(|v| resolve(v, &val_of));
+                let rc = c.map(|v| resolve(v, &val_of));
                 if !is_immutable(dst) {
                     val_of.remove(&dst.0);
                     const_of.remove(&dst.0);
@@ -975,17 +977,15 @@ pub(crate) fn simplify_mir(
             _ => None,
         };
         if let Some(d) = pure_single_dst {
-            if overwritten.contains(&d.0) {
+            if !overwritten.insert(d.0) {
                 keep[i] = false;
                 continue;
             }
         }
+        // A read-modify-write consumes the preceding value of its own dst.
         crate::pack::visit_uses(op, |v| {
             overwritten.remove(&v.0);
         });
-        if let Some(d) = pure_single_dst {
-            overwritten.insert(d.0);
-        }
     }
     let filtered: Vec<MirOp> = out_ops
         .into_iter()
@@ -993,7 +993,7 @@ pub(crate) fn simplify_mir(
         .filter_map(|(op, k)| k.then_some(op))
         .collect();
 
-    let merged = if merge_ubo { merge_same_block_ubo_loads(filtered, nv) } else { filtered };
+    let merged = if enable_load_cse { merge_same_block_loads(filtered, nv) } else { filtered };
 
     MirProg {
         ops: merged,
@@ -1004,59 +1004,61 @@ pub(crate) fn simplify_mir(
         ubo_count: prog.ubo_count,
         uses_discard: prog.uses_discard,
         reads_fragcoord: prog.reads_fragcoord,
+        packed_attributes: prog.packed_attributes.clone(),
     }
 }
 
-fn merge_same_block_ubo_loads(ops: Vec<MirOp>, nv: usize) -> Vec<MirOp> {
-    let mut def_count = vec![0u32; nv];
-    for op in &ops {
-        crate::pack::visit_defs(op, |v| {
-            def_count[v.0 as usize] = def_count[v.0 as usize].saturating_add(1);
-        });
+fn merge_same_block_loads(mut ops: Vec<MirOp>, nv: usize) -> Vec<MirOp> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Source {
+        Uniform(u16, u16),
+        Varying(u16, u8, u8),
+        Attribute(u16),
+        Position,
     }
-    let mut out = ops;
-    let mut first_idx: BTreeMap<(u16, u16), usize> = BTreeMap::new();
-    let mut keep = vec![true; out.len()];
-    for i in 0..out.len() {
-        match out[i] {
+    let mut def_count = vec![0u32; nv];
+    let mut last_use = vec![0; nv];
+    for (i, op) in ops.iter().enumerate() {
+        crate::pack::visit_defs(op, |v| def_count[v.0 as usize] += 1);
+        crate::pack::visit_uses(op, |v| last_use[v.0 as usize] = i);
+    }
+    let mut first_idx = BTreeMap::<Source, usize>::new();
+    let mut keep = vec![true; ops.len()];
+    for i in 0..ops.len() {
+        let (key, dsts) = match ops[i] {
             MirOp::Label(_) | MirOp::Jump(_) | MirOp::BranchIf { .. } | MirOp::Discard => {
                 first_idx.clear();
+                continue;
             }
-            MirOp::LoadUboVec4 { dsts, ubo_idx, byte_offset } => {
-                if dsts.into_iter().flatten().any(|v| def_count[v.0 as usize] != 1) {
-                    continue;
-                }
-                let key = (ubo_idx, byte_offset);
-                if let Some(&pi) = first_idx.get(&key) {
-                    if let MirOp::LoadUboVec4 { dsts: mut prev_dsts, .. } = out[pi] {
-                        let mut can_merge = true;
-                        for lane in 0..4 {
-                            if prev_dsts[lane].is_some() && dsts[lane].is_some() {
-                                can_merge = false;
-                                break;
-                            }
-                        }
-                        if can_merge {
-                            for lane in 0..4 {
-                                if dsts[lane].is_some() {
-                                    prev_dsts[lane] = dsts[lane];
-                                }
-                            }
-                            out[pi] = MirOp::LoadUboVec4 { dsts: prev_dsts, ubo_idx, byte_offset };
-                            keep[i] = false;
-                        }
-                    }
-                } else {
-                    first_idx.insert(key, i);
-                }
-            }
-            _ => {}
+            MirOp::LoadUboVec4 { dsts, ubo_idx, byte_offset } => (Source::Uniform(ubo_idx, byte_offset), dsts),
+            MirOp::LoadVaryVec4 { dsts, vary_index, interp, prec } => (Source::Varying(vary_index, interp as u8, prec as u8), dsts),
+            MirOp::LoadAttrVec4 { dsts, attr_index } => (Source::Attribute(attr_index), dsts),
+            MirOp::LoadFragCoord { dsts } => (Source::Position, dsts),
+            _ => continue,
+        };
+        if dsts.into_iter().flatten().any(|v| def_count[v.0 as usize] != 1) { continue; }
+        let input = !matches!(key, Source::Uniform(..));
+        let index = first_idx.entry(key).or_insert(i);
+        if *index == i { continue; }
+        let prev = match &mut ops[*index] {
+            MirOp::LoadUboVec4 { dsts, .. } | MirOp::LoadVaryVec4 { dsts, .. }
+            | MirOp::LoadAttrVec4 { dsts, .. } | MirOp::LoadFragCoord { dsts } => dsts,
+            _ => unreachable!(),
+        };
+        // Rematerialized attributes and varyings can span long independent
+        // expressions. Only join lanes while the earlier vector is still live.
+        if input && prev.iter().flatten().all(|v| last_use[v.0 as usize] < i) {
+            *index = i;
+            continue;
         }
+        if prev.iter().zip(dsts).any(|(a, b)| a.is_some() && b.is_some()) { continue; }
+        for (a, b) in prev.iter_mut().zip(dsts) { *a = a.or(b); }
+        keep[i] = false;
     }
-    out.into_iter().zip(keep).filter_map(|(op, k)| k.then_some(op)).collect()
+    ops.into_iter().zip(keep).filter_map(|(op, k)| k.then_some(op)).collect()
 }
 
-/// Lower `MirOp::Select { dst, cond, a, b }` into silicon-proven bitwise ops (`Ine` only if
+/// Lower `MirOp::Select { dst, cond, a, b }` into bitwise ops (`Ine` only if
 /// `cond` is not already a comparison bitmask, then `Iand` for 0-arm selects or `Ixor`/`Iand`/`Ixor`
 /// for general selects) BEFORE register allocation and 4-wide SIMD packing!
 ///
@@ -1085,40 +1087,15 @@ pub(crate) fn lower_selects(prog: &mut MirProg, max_group: usize) {
                 }
             }
             MirOp::Binary { op: b, dst, a, b: rhs, .. } if def_count[dst.0 as usize] == 1 => {
-                let cmp = matches!(
-                    b,
-                    AluOp::Feq
-                        | AluOp::Fne
-                        | AluOp::Flt
-                        | AluOp::Fle
-                        | AluOp::Ieq
-                        | AluOp::Ine
-                        | AluOp::Ult
-                        | AluOp::Ule
-                        | AluOp::Ilt
-                        | AluOp::Ile
-                );
                 let mask_logic = matches!(b, AluOp::Iand | AluOp::Ior | AluOp::Ixor)
                     && is_mask[a.0 as usize]
                     && is_mask[rhs.0 as usize];
-                if cmp || mask_logic {
+                if b.is_comparison() || mask_logic {
                     is_mask[dst.0 as usize] = true;
                 }
             }
             MirOp::BinaryImm { op: b, dst, .. } if def_count[dst.0 as usize] == 1 => {
-                if matches!(
-                    b,
-                    AluOp::Feq
-                        | AluOp::Fne
-                        | AluOp::Flt
-                        | AluOp::Fle
-                        | AluOp::Ieq
-                        | AluOp::Ine
-                        | AluOp::Ult
-                        | AluOp::Ule
-                        | AluOp::Ilt
-                        | AluOp::Ile
-                ) {
+                if b.is_comparison() {
                     is_mask[dst.0 as usize] = true;
                 }
             }
@@ -1402,6 +1379,11 @@ pub(crate) fn fuse_outmod_and_fma(prog: &mut MirProg) {
         if mod_a != SrcMod::NONE || outmod != OutMod::None {
             continue;
         }
+        // A fused max can have other consumers even when its producer only fed the max.
+        // They still need the positive value before the upper clamp.
+        if use_count[a.0 as usize] != 1 {
+            continue;
+        }
         let a = fused_alias[a.0 as usize].unwrap_or(a);
         if prog.prec(dst) != prog.prec(a) {
             continue;
@@ -1411,7 +1393,7 @@ pub(crate) fn fuse_outmod_and_fma(prog: &mut MirProg) {
             continue;
         }
         let pi = def_idx[ak];
-        if pi == usize::MAX || block_of[pi] != block_of[i] {
+        if pi >= i || block_of[pi] != block_of[i] {
             continue;
         }
         if b == AluOp::Fmax && imm_bits == F32_POS_ZERO {
@@ -1440,75 +1422,45 @@ pub(crate) fn fuse_outmod_and_fma(prog: &mut MirProg) {
             use_count[v.0 as usize] = use_count[v.0 as usize].saturating_add(1);
         });
     }
-    let fma_prec_ok = |prog: &MirProg, p: VReg, dst: VReg, ma: VReg, mb: VReg, c: FmaC| -> bool {
-        if prog.prec(p) == MirPrecision::F16 {
-            let c_ok = match c {
-                FmaC::Reg(vc) => prog.prec(vc) == MirPrecision::F16,
-                FmaC::Imm(_) => true,
-            };
-            prog.prec(dst) == MirPrecision::F16
-                && prog.prec(ma) == MirPrecision::F16
-                && prog.prec(mb) == MirPrecision::F16
-                && c_ok
-        } else {
-            true
-        }
-    };
     for i in 0..prog.ops.len() {
-        let fma_candidate = match prog.ops[i] {
-            MirOp::Binary { op: AluOp::Fadd, dst, a, b, mod_a, mod_b, outmod } => {
-                if let Some((pi, ma, mb, m_a, m_b)) =
-                    try_extract_fmul(&prog.ops, &def_count, &def_idx, &use_count, &block_of, i, a, mod_a)
-                {
-                    if def_count[ma.0 as usize] == 1
-                        && def_count[mb.0 as usize] == 1
-                        && fma_prec_ok(prog, a, dst, ma, mb, FmaC::Reg(b))
-                    {
-                        let m_a = if mod_a.neg { SrcMod { abs: m_a.abs, neg: !m_a.neg, ..SrcMod::NONE } } else { m_a };
-                        Some((pi, MirOp::Fma { dst, a: ma, b: mb, mod_a: m_a, mod_b: m_b, c: FmaC::Reg(b), mod_c: mod_b, outmod }))
-                    } else {
-                        None
-                    }
-                } else if let Some((pi, ma, mb, m_a, m_b)) =
-                    try_extract_fmul(&prog.ops, &def_count, &def_idx, &use_count, &block_of, i, b, mod_b)
-                {
-                    if def_count[ma.0 as usize] == 1
-                        && def_count[mb.0 as usize] == 1
-                        && fma_prec_ok(prog, b, dst, ma, mb, FmaC::Reg(a))
-                    {
-                        let m_a = if mod_b.neg { SrcMod { abs: m_a.abs, neg: !m_a.neg, ..SrcMod::NONE } } else { m_a };
-                        Some((pi, MirOp::Fma { dst, a: ma, b: mb, mod_a: m_a, mod_b: m_b, c: FmaC::Reg(a), mod_c: mod_a, outmod }))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+        let fuse = |product: VReg, modifier: SrcMod, c: FmaSrc, mod_c, dst, outmod| {
+            let k = product.0 as usize;
+            if modifier.abs || def_count[k] != 1 || use_count[k] != 1 {
+                return None;
+            }
+            let pi = def_idx[k];
+            if pi >= i || block_of[pi] != block_of[i] { return None; }
+            let (a, b, mut mod_a, mod_b) = match prog.ops[pi] {
+                MirOp::Binary { op: AluOp::Fmul, a, b, mod_a, mod_b, outmod: OutMod::None, .. } => {
+                    (a, FmaSrc::Reg(b), mod_a, mod_b)
                 }
+                MirOp::BinaryImm { op: AluOp::Fmul, a, imm_bits, mod_a, outmod: OutMod::None, .. } => {
+                    (a, FmaSrc::Imm(imm_bits), mod_a, SrcMod::NONE)
+                }
+                _ => return None,
+            };
+            // Moving the product to its consumer must not cross a mutable
+            // input or change where the intermediate is rounded to half.
+            if def_count[a.0 as usize] != 1 || b.reg().is_some_and(|v| def_count[v.0 as usize] != 1) {
+                return None;
+            }
+            let half = |v| prog.prec(v) == MirPrecision::F16;
+            let half_bundle = half(dst) && half(a) && [b, c].into_iter().filter_map(FmaSrc::reg).all(half);
+            if half(product) != half_bundle { return None; }
+            mod_a.neg ^= modifier.neg;
+            Some(MirOp::Fma { dst, a, b, mod_a, mod_b, c, mod_c, outmod })
+        };
+        let fused = match prog.ops[i] {
+            MirOp::Binary { op: AluOp::Fadd, dst, a, b, mod_a, mod_b, outmod } => {
+                fuse(a, mod_a, FmaSrc::Reg(b), mod_b, dst, outmod)
+                    .or_else(|| fuse(b, mod_b, FmaSrc::Reg(a), mod_a, dst, outmod))
             }
             MirOp::BinaryImm { op: AluOp::Fadd, dst, a, mod_a, imm_bits, outmod } => {
-                if let Some((pi, ma, mb, m_a, m_b)) =
-                    try_extract_fmul(&prog.ops, &def_count, &def_idx, &use_count, &block_of, i, a, mod_a)
-                {
-                    if def_count[ma.0 as usize] == 1
-                        && def_count[mb.0 as usize] == 1
-                        && fma_prec_ok(prog, a, dst, ma, mb, FmaC::Imm(imm_bits))
-                    {
-                        let m_a = if mod_a.neg { SrcMod { abs: m_a.abs, neg: !m_a.neg, ..SrcMod::NONE } } else { m_a };
-                        Some((pi, MirOp::Fma { dst, a: ma, b: mb, mod_a: m_a, mod_b: m_b, c: FmaC::Imm(imm_bits), mod_c: SrcMod::NONE, outmod }))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                fuse(a, mod_a, FmaSrc::Imm(imm_bits), SrcMod::NONE, dst, outmod)
             }
             _ => None,
         };
-        if let Some((pi, fma_op)) = fma_candidate {
-            // Note: `prog.ops[pi]` becomes dead and will be removed by the trailing `dce_mir`.
-            let _ = pi;
-            prog.ops[i] = fma_op;
-        }
+        if let Some(op) = fused { prog.ops[i] = op; }
     }
 }
 
@@ -1531,36 +1483,6 @@ fn upgrade_producer_outmod(op: &mut MirOp, expected: OutMod, target: OutMod) -> 
             true
         }
         _ => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_extract_fmul(
-    ops: &[MirOp],
-    def_count: &[u32],
-    def_idx: &[usize],
-    use_count: &[u32],
-    block_of: &[u32],
-    cur_i: usize,
-    v: VReg,
-    v_mod: SrcMod,
-) -> Option<(usize, VReg, VReg, SrcMod, SrcMod)> {
-    if v_mod.abs {
-        return None;
-    }
-    let k = v.0 as usize;
-    if def_count[k] != 1 || use_count[k] != 1 {
-        return None;
-    }
-    let pi = def_idx[k];
-    if pi == usize::MAX || pi >= cur_i || block_of[pi] != block_of[cur_i] {
-        return None;
-    }
-    match ops[pi] {
-        MirOp::Binary { op: AluOp::Fmul, a, b, mod_a, mod_b, outmod: OutMod::None, .. } => {
-            Some((pi, a, b, mod_a, mod_b))
-        }
-        _ => None,
     }
 }
 
@@ -1671,15 +1593,23 @@ fn sinkable(op: &MirOp) -> bool {
 
 /// Place pure SSA definitions at the nearest common dominator of their uses.
 pub fn sink_pure_defs(prog: &mut MirProg) -> usize {
-    order_defs(prog, true)
+    order_defs(prog, DefOrder::Sink, false)
 }
 
 /// Schedule independent expression trees inside their block, highest register need first.
 pub fn sethi_ullman_order(prog: &mut MirProg) {
-    order_defs(prog, false);
+    order_defs(prog, DefOrder::Local, false);
 }
 
-fn order_defs(prog: &mut MirProg, cross_blocks: bool) -> usize {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefOrder {
+    Sink,
+    Local,
+    Uniform,
+}
+
+pub(crate) fn order_defs(prog: &mut MirProg, policy: DefOrder, prefer_vector: bool) -> usize {
+    let cross_blocks = policy == DefOrder::Sink;
     use crate::pack::{visit_defs, visit_uses};
     let n = prog.ops.len();
     if n < 2 { return 0; }
@@ -1724,6 +1654,20 @@ fn order_defs(prog: &mut MirProg, cross_blocks: bool) -> usize {
             placed[i] = t;
         }
         movable[i] = true;
+    }
+
+    if policy == DefOrder::Uniform {
+        // Leave the varying math in place. Pure uniform expression trees
+        // (e.g. gradient endpoints) can wait until their first local use.
+        for (i, op) in prog.ops.iter().enumerate() {
+            if !movable[i] { continue; }
+            let mut pure = !matches!(op, MirOp::LoadAttrVec4 { .. }
+                | MirOp::LoadVaryVec4 { .. } | MirOp::LoadFragCoord { .. });
+            visit_uses(op, |v| {
+                pure &= defs[v.0 as usize].is_some_and(|d| movable[d] && placed[d] == placed[i]);
+            });
+            movable[i] = pure;
+        }
     }
 
     // Within each chosen block, emit a producer on demand at its first scheduled
@@ -1842,7 +1786,7 @@ fn order_defs(prog: &mut MirProg, cross_blocks: bool) -> usize {
     let scalar = expression_order(false);
     let grouped_peak = crate::pack::peak_in_order(prog, &order);
     let scalar_peak = crate::pack::peak_in_order(prog, &scalar);
-    if scalar_peak <= grouped_peak {
+    if scalar_peak < grouped_peak || (!prefer_vector && scalar_peak == grouped_peak) {
         order = scalar;
     }
     if crate::pack::peak_half_lanes(prog) < scalar_peak.min(grouped_peak) {

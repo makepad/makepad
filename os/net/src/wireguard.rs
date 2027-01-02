@@ -6,7 +6,6 @@
 use crate::aead_ext::{ChaCha20Poly1305, XChaCha20Poly1305};
 use crate::crypto::{constant_time_eq, x25519, x25519_public};
 use crate::hash_ext::{blake2s_256, blake2s_256_parts, blake2s_mac16, kdf1, kdf2, kdf3};
-use core::sync::atomic::{compiler_fence, AtomicU8, Ordering};
 use std::collections::VecDeque;
 
 pub const WG_DEFAULT_PORT: u16 = 51820;
@@ -35,12 +34,11 @@ const RESP_LEN: usize = 92;
 const COOKIE_LEN: usize = 64;
 const TRANSPORT_HDR_LEN: usize = 16;
 
-/// Safe zeroization under `#![forbid(unsafe_code)]`.
+/// Best-effort zeroization under `#![forbid(unsafe_code)]`: `black_box` counts as a reader of the
+/// cleared bytes, so the store is not dropped as dead (as `ml_kem768::Secret`).
 fn wipe_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        AtomicU8::from_mut(b).store(0, Ordering::Release);
-    }
-    compiler_fence(Ordering::SeqCst);
+    buf.fill(0);
+    std::hint::black_box(buf);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +148,22 @@ pub enum WgAction {
     DeliverInnerIp(Vec<u8>),
 }
 
+/// Where a call on the device puts its actions, and where their payloads are written.
+pub struct WgOutput<'a> {
+    pub actions: &'a mut Vec<WgAction>,
+    /// Gives an empty buffer for one payload.
+    pub buffer: &'a mut dyn FnMut() -> Vec<u8>,
+}
+
+impl WgOutput<'_> {
+    /// The actions of one call, in storage of their own.
+    fn collect(call: impl FnOnce(&mut WgOutput<'_>)) -> Vec<WgAction> {
+        let mut actions = Vec::new();
+        call(&mut WgOutput { actions: &mut actions, buffer: &mut Vec::new });
+        actions
+    }
+}
+
 #[derive(Clone)]
 struct Session {
     local_index: u32,
@@ -222,6 +236,8 @@ pub struct WireGuardDevice {
     pub under_load: bool,
     next_index: u32,
     peers: Vec<PeerState>,
+    /// The packet being opened. It is swapped for an empty buffer when it is delivered.
+    opened: Vec<u8>,
 }
 
 impl Drop for WireGuardDevice {
@@ -293,6 +309,7 @@ impl WireGuardDevice {
             under_load: false,
             next_index: 1,
             peers,
+            opened: Vec::new(),
         }
     }
 
@@ -335,12 +352,16 @@ impl WireGuardDevice {
     /// Encapsulates an outbound inner IPv4 packet. Queues packet (cap 32) and emits Type 1
     /// initiation if no active session exists; otherwise emits Type 4 encrypted datagram.
     pub fn encapsulate(&mut self, inner_ipv4: &[u8], now_ms: u64, utc_ns: u64, rand: &[u8; 64]) -> Vec<WgAction> {
+        WgOutput::collect(|out| self.encapsulate_into(inner_ipv4, now_ms, utc_ns, rand, out))
+    }
+
+    /// `encapsulate` in the caller's storage: a packet of a session under way allocates nothing.
+    pub fn encapsulate_into(&mut self, inner_ipv4: &[u8], now_ms: u64, utc_ns: u64, rand: &[u8; 64], out: &mut WgOutput<'_>) {
         if inner_ipv4.len() < 20 || (inner_ipv4[0] >> 4) != 4 {
-            return Vec::new();
+            return;
         }
         let dst_ip: [u8; 4] = inner_ipv4[16..20].try_into().unwrap();
-        let Some(pidx) = self.route_peer_index(dst_ip) else { return Vec::new() };
-        let mut actions = Vec::new();
+        let Some(pidx) = self.route_peer_index(dst_ip) else { return };
         let needs_handshake = match &self.peers[pidx].current {
             Some(s) => now_ms.saturating_sub(s.created_ms) >= REJECT_AFTER_TIME_MS || s.send_counter >= REJECT_AFTER_MESSAGES,
             None => true,
@@ -354,14 +375,14 @@ impl WireGuardDevice {
             let can_init = self.peers[pidx].pending.is_none()
                 || now_ms.saturating_sub(self.peers[pidx].last_handshake_attempt_ms) >= REKEY_TIMEOUT_MS;
             if can_init {
-                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand) {
-                    actions.push(act);
+                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand, out.buffer) {
+                    out.actions.push(act);
                 }
             }
-            return actions;
+            return;
         }
-        if let Some(act) = self.encrypt_transport(pidx, inner_ipv4, now_ms) {
-            actions.push(act);
+        if let Some(act) = self.encrypt_transport(pidx, inner_ipv4, now_ms, out.buffer) {
+            out.actions.push(act);
         }
         // Proactive rekey trigger when approaching 120s or 2^60 messages.
         let trigger_rekey = self.peers[pidx].current.as_ref().is_some_and(|s| {
@@ -369,14 +390,13 @@ impl WireGuardDevice {
                 && (now_ms.saturating_sub(s.created_ms) >= REKEY_AFTER_TIME_MS || s.send_counter >= REKEY_AFTER_MESSAGES)
         });
         if trigger_rekey && self.peers[pidx].pending.is_none() {
-            if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand) {
-                actions.push(act);
+            if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand, out.buffer) {
+                out.actions.push(act);
             }
         }
-        actions
     }
 
-    fn build_initiation(&mut self, pidx: usize, now_ms: u64, utc_ns: u64, rand: &[u8; 64]) -> Option<WgAction> {
+    fn build_initiation(&mut self, pidx: usize, now_ms: u64, utc_ns: u64, rand: &[u8; 64], buffer: &mut dyn FnMut() -> Vec<u8>) -> Option<WgAction> {
         let (dst_ip, dst_port) = self.peers[pidx].cfg.endpoint?;
         let sender_index = self.alloc_index(rand);
         let peer_pub = self.peers[pidx].cfg.public_key;
@@ -402,7 +422,9 @@ impl WireGuardDevice {
         h = blake2s_256_parts(&[&h, &enc_ts]);
         wipe_bytes(&mut k);
 
-        let mut msg = Vec::with_capacity(INIT_LEN);
+        let mut msg = buffer();
+        msg.clear();
+        msg.reserve(INIT_LEN);
         msg.extend_from_slice(&[MSG_INITIATION, 0, 0, 0]);
         msg.extend_from_slice(&sender_index.to_le_bytes());
         msg.extend_from_slice(&eph_pub);
@@ -429,7 +451,7 @@ impl WireGuardDevice {
         Some(WgAction::SendUdp { dst_ip, dst_port, payload: msg })
     }
 
-    fn encrypt_transport(&mut self, pidx: usize, inner: &[u8], now_ms: u64) -> Option<WgAction> {
+    fn encrypt_transport(&mut self, pidx: usize, inner: &[u8], now_ms: u64, buffer: &mut dyn FnMut() -> Vec<u8>) -> Option<WgAction> {
         let (dst_ip, dst_port) = self.peers[pidx].cfg.endpoint?;
         let sess = self.peers[pidx].current.as_mut()?;
         if sess.send_counter >= REJECT_AFTER_MESSAGES || now_ms.saturating_sub(sess.created_ms) >= REJECT_AFTER_TIME_MS {
@@ -439,14 +461,18 @@ impl WireGuardDevice {
         sess.send_counter += 1;
         sess.last_tx_ms = now_ms;
         let padded_len = if inner.is_empty() { 0 } else { (inner.len() + 15) & !15 };
-        let mut plain = vec![0u8; padded_len];
-        plain[..inner.len()].copy_from_slice(inner);
-        let ct = ChaCha20Poly1305::seal(&sess.send_key, &counter_nonce(counter), &[], &plain);
-        let mut pkt = Vec::with_capacity(TRANSPORT_HDR_LEN + ct.len());
+        let tag_at = TRANSPORT_HDR_LEN + padded_len;
+        let mut pkt = buffer();
+        pkt.clear();
+        pkt.reserve(tag_at + 16);
         pkt.extend_from_slice(&[MSG_TRANSPORT, 0, 0, 0]);
         pkt.extend_from_slice(&sess.remote_index.to_le_bytes());
         pkt.extend_from_slice(&counter.to_le_bytes());
-        pkt.extend_from_slice(&ct);
+        pkt.extend_from_slice(inner);
+        pkt.resize(tag_at, 0);
+        let aead = ChaCha20Poly1305::new(&sess.send_key);
+        let tag = aead.seal_in_place(&counter_nonce(counter), &[], &mut pkt[TRANSPORT_HDR_LEN..]);
+        pkt.extend_from_slice(&tag);
         Some(WgAction::SendUdp { dst_ip, dst_port, payload: pkt })
     }
 
@@ -457,29 +483,39 @@ impl WireGuardDevice {
         src_port: u16,
         pkt: &[u8],
         now_ms: u64,
-        _utc_ns: u64,
+        utc_ns: u64,
         rand: &[u8; 64],
     ) -> Vec<WgAction> {
-        let Some(&kind) = pkt.first() else { return Vec::new() };
+        WgOutput::collect(|out| self.on_udp_into((src_ip, src_port), pkt, now_ms, utc_ns, rand, out))
+    }
+
+    /// `on_udp` in the caller's storage: a packet of a session under way allocates nothing.
+    pub fn on_udp_into(
+        &mut self,
+        (src_ip, src_port): ([u8; 4], u16),
+        pkt: &[u8],
+        now_ms: u64,
+        _utc_ns: u64,
+        rand: &[u8; 64],
+        out: &mut WgOutput<'_>,
+    ) {
+        let Some(&kind) = pkt.first() else { return };
         if pkt.len() < 4 || pkt[1..4] != [0, 0, 0] {
-            return Vec::new();
+            return;
         }
         match kind {
-            MSG_INITIATION if pkt.len() == INIT_LEN => self.on_initiation(src_ip, src_port, pkt, now_ms, rand),
-            MSG_RESPONSE if pkt.len() == RESP_LEN => self.on_response(src_ip, src_port, pkt, now_ms),
-            MSG_COOKIE_REPLY if pkt.len() == COOKIE_LEN => {
-                self.on_cookie_reply(pkt, now_ms);
-                Vec::new()
-            }
-            MSG_TRANSPORT if pkt.len() >= TRANSPORT_HDR_LEN + 16 => self.on_transport(src_ip, src_port, pkt, now_ms),
-            _ => Vec::new(),
+            MSG_INITIATION if pkt.len() == INIT_LEN => self.on_initiation(src_ip, src_port, pkt, now_ms, rand, out),
+            MSG_RESPONSE if pkt.len() == RESP_LEN => self.on_response(src_ip, src_port, pkt, now_ms, out),
+            MSG_COOKIE_REPLY if pkt.len() == COOKIE_LEN => self.on_cookie_reply(pkt, now_ms),
+            MSG_TRANSPORT if pkt.len() >= TRANSPORT_HDR_LEN + 16 => self.on_transport(src_ip, src_port, pkt, now_ms, out),
+            _ => {}
         }
     }
 
-    fn on_initiation(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64, rand: &[u8; 64]) -> Vec<WgAction> {
+    fn on_initiation(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64, rand: &[u8; 64], out: &mut WgOutput<'_>) {
         let expected_mac1 = blake2s_mac16(&self.local_mac1_key, &[&pkt[..116]]);
         if !constant_time_eq(&expected_mac1, &pkt[116..132]) {
-            return Vec::new();
+            return;
         }
         let sender_index = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
         if self.under_load {
@@ -489,13 +525,16 @@ impl WireGuardDevice {
                 // Emit Type 3 Cookie Reply (64 bytes).
                 let nonce24: [u8; 24] = rand[40..64].try_into().unwrap();
                 let enc_cookie = XChaCha20Poly1305::seal(&self.local_cookie_key, &nonce24, &pkt[116..132], &cookie);
-                let mut reply = Vec::with_capacity(COOKIE_LEN);
+                let mut reply = (out.buffer)();
+                reply.clear();
+                reply.reserve(COOKIE_LEN);
                 reply.extend_from_slice(&[MSG_COOKIE_REPLY, 0, 0, 0]);
                 reply.extend_from_slice(&sender_index.to_le_bytes());
                 reply.extend_from_slice(&nonce24);
                 reply.extend_from_slice(&enc_cookie);
                 debug_assert_eq!(reply.len(), COOKIE_LEN);
-                return vec![WgAction::SendUdp { dst_ip: src_ip, dst_port: src_port, payload: reply }];
+                out.actions.push(WgAction::SendUdp { dst_ip: src_ip, dst_port: src_port, payload: reply });
+                return;
             }
         }
 
@@ -511,25 +550,25 @@ impl WireGuardDevice {
         ck = ck2;
         let Some(peer_static) = ChaCha20Poly1305::open(&k, &[0; 12], &h, enc_static) else {
             wipe_bytes(&mut k);
-            return Vec::new();
+            return;
         };
         h = blake2s_256_parts(&[&h, enc_static]);
         let Some(pidx) = self.peers.iter().position(|p| p.cfg.public_key.as_slice() == peer_static.as_slice()) else {
             wipe_bytes(&mut k);
-            return Vec::new();
+            return;
         };
         let (ck3, k2) = kdf2(&ck, &self.peers[pidx].static_dh);
         ck = ck3;
         k = k2;
         let Some(ts) = ChaCha20Poly1305::open(&k, &[0; 12], &h, enc_ts) else {
             wipe_bytes(&mut k);
-            return Vec::new();
+            return;
         };
         wipe_bytes(&mut k);
         let ts_arr: [u8; 12] = ts.as_slice().try_into().unwrap();
         // Strictly reject replayed or stale TAI64N handshake timestamps.
         if ts_arr <= self.peers[pidx].greatest_timestamp {
-            return Vec::new();
+            return;
         }
         self.peers[pidx].greatest_timestamp = ts_arr;
         self.peers[pidx].cfg.endpoint = Some((src_ip, src_port));
@@ -553,7 +592,9 @@ impl WireGuardDevice {
         wipe_bytes(&mut tau);
         wipe_bytes(&mut k_empty);
 
-        let mut resp = Vec::with_capacity(RESP_LEN);
+        let mut resp = (out.buffer)();
+        resp.clear();
+        resp.reserve(RESP_LEN);
         resp.extend_from_slice(&[MSG_RESPONSE, 0, 0, 0]);
         resp.extend_from_slice(&local_index.to_le_bytes());
         resp.extend_from_slice(&sender_index.to_le_bytes());
@@ -581,18 +622,18 @@ impl WireGuardDevice {
             is_initiator: false,
             confirmed: false,
         });
-        vec![WgAction::SendUdp { dst_ip: src_ip, dst_port: src_port, payload: resp }]
+        out.actions.push(WgAction::SendUdp { dst_ip: src_ip, dst_port: src_port, payload: resp });
     }
 
-    fn on_response(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64) -> Vec<WgAction> {
+    fn on_response(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64, out: &mut WgOutput<'_>) {
         let expected_mac1 = blake2s_mac16(&self.local_mac1_key, &[&pkt[..60]]);
         if !constant_time_eq(&expected_mac1, &pkt[60..76]) {
-            return Vec::new();
+            return;
         }
         let sender_index = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
         let receiver_index = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
         let Some(pidx) = self.peers.iter().position(|p| p.pending.as_ref().is_some_and(|h| h.local_index == receiver_index)) else {
-            return Vec::new();
+            return;
         };
         let re_pub: [u8; 32] = pkt[12..44].try_into().unwrap();
         let enc_nothing = &pkt[44..60];
@@ -613,7 +654,7 @@ impl WireGuardDevice {
         wipe_bytes(&mut k_empty);
         if opened.as_deref() != Some(&[][..]) {
             wipe_bytes(&mut ck);
-            return Vec::new();
+            return;
         }
         let (t_send, t_recv) = kdf2(&ck, &[]);
         wipe_bytes(&mut ck);
@@ -636,21 +677,18 @@ impl WireGuardDevice {
             confirmed: true,
         });
 
-        let mut actions = Vec::new();
-        let queued: Vec<Vec<u8>> = self.peers[pidx].tx_queue.drain(..).collect();
-        if queued.is_empty() {
+        if self.peers[pidx].tx_queue.is_empty() {
             // Send empty keepalive so responder promotes `next` -> `current`.
-            if let Some(act) = self.encrypt_transport(pidx, &[], now_ms) {
-                actions.push(act);
+            if let Some(act) = self.encrypt_transport(pidx, &[], now_ms, out.buffer) {
+                out.actions.push(act);
             }
         } else {
-            for pkt_in in queued {
-                if let Some(act) = self.encrypt_transport(pidx, &pkt_in, now_ms) {
-                    actions.push(act);
+            while let Some(pkt_in) = self.peers[pidx].tx_queue.pop_front() {
+                if let Some(act) = self.encrypt_transport(pidx, &pkt_in, now_ms, out.buffer) {
+                    out.actions.push(act);
                 }
             }
         }
-        actions
     }
 
     fn on_cookie_reply(&mut self, pkt: &[u8], now_ms: u64) {
@@ -673,70 +711,78 @@ impl WireGuardDevice {
         }
     }
 
-    fn on_transport(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64) -> Vec<WgAction> {
+    fn on_transport(&mut self, src_ip: [u8; 4], src_port: u16, pkt: &[u8], now_ms: u64, out: &mut WgOutput<'_>) {
         let receiver_index = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
         let counter = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
         if counter >= REJECT_AFTER_MESSAGES {
-            return Vec::new();
+            return;
         }
         let ct = &pkt[TRANSPORT_HDR_LEN..];
-        let mut matched: Option<(usize, Vec<u8>)> = None;
+        let mut matched = None;
+        let opened = &mut self.opened;
         for (pidx, peer) in self.peers.iter_mut().enumerate() {
             // Check current, next (promoting on auth!), and previous.
             let mut promote_next = false;
-            let try_slot = |slot: &mut Option<Session>| -> Option<Vec<u8>> {
-                let s = slot.as_mut()?;
+            let mut try_slot = |slot: &mut Option<Session>| {
+                let Some(s) = slot.as_mut() else { return false };
                 if s.local_index != receiver_index || now_ms.saturating_sub(s.created_ms) >= REJECT_AFTER_TIME_MS {
-                    return None;
+                    return false;
                 }
-                let pt = ChaCha20Poly1305::open(&s.recv_key, &counter_nonce(counter), &[], ct)?;
-                if !s.replay.check_and_record(counter) {
-                    return None;
+                opened.clear();
+                if !ChaCha20Poly1305::new(&s.recv_key).open_into(&counter_nonce(counter), &[], ct, opened) || !s.replay.check_and_record(counter) {
+                    return false;
                 }
                 s.last_rx_ms = now_ms;
                 s.confirmed = true;
-                Some(pt)
+                true
             };
-            let plain = if let Some(pt) = try_slot(&mut peer.current) {
-                Some(pt)
-            } else if let Some(pt) = try_slot(&mut peer.next) {
+            let ours = if try_slot(&mut peer.current) {
+                true
+            } else if try_slot(&mut peer.next) {
                 promote_next = true;
-                Some(pt)
+                true
             } else {
                 try_slot(&mut peer.previous)
             };
-            if let Some(pt) = plain {
+            if ours {
                 if promote_next {
                     peer.previous = peer.current.take();
                     peer.current = peer.next.take();
                 }
                 peer.cfg.endpoint = Some((src_ip, src_port)); // roaming
-                matched = Some((pidx, pt));
+                matched = Some(pidx);
                 break;
             }
         }
-        let Some((pidx, pt)) = matched else { return Vec::new() };
+        let Some(pidx) = matched else { return };
+        let pt = &self.opened;
         if pt.is_empty() {
-            return Vec::new(); // keepalive
+            return; // keepalive
         }
         if pt.len() < 20 || (pt[0] >> 4) != 4 {
-            return Vec::new();
+            return;
         }
         let total_len = usize::from(u16::from_be_bytes([pt[2], pt[3]]));
         if total_len < 20 || total_len > pt.len() {
-            return Vec::new();
+            return;
         }
         // Reverse-path cryptokey routing check: inner src_ip must match THIS peer's AllowedIPs!
         let inner_src: [u8; 4] = pt[12..16].try_into().unwrap();
         if self.route_peer_index(inner_src) != Some(pidx) {
-            return Vec::new();
+            return;
         }
-        vec![WgAction::DeliverInnerIp(pt[..total_len].to_vec())]
+        let mut packet = std::mem::replace(&mut self.opened, (out.buffer)());
+        packet.truncate(total_len);
+        out.actions.push(WgAction::DeliverInnerIp(packet));
     }
 
     /// Drives rekey, handshake retry (5 s), persistent keepalive, and session expiry (180 s).
     pub fn poll_timers(&mut self, now_ms: u64, utc_ns: u64, rand: &[u8; 64]) -> Vec<WgAction> {
-        let mut actions = Vec::new();
+        WgOutput::collect(|out| self.poll_timers_into(now_ms, utc_ns, rand, out))
+    }
+
+    /// `poll_timers` in the caller's storage.
+    pub fn poll_timers_into(&mut self, now_ms: u64, utc_ns: u64, rand: &[u8; 64], out: &mut WgOutput<'_>) {
         for pidx in 0..self.peers.len() {
             // 1. Expire sessions >= REJECT_AFTER_TIME_MS (180 s).
             {
@@ -753,8 +799,8 @@ impl WireGuardDevice {
                     || now_ms.saturating_sub(ph.started_ms) >= REKEY_TIMEOUT_MS
             });
             if retry_hs {
-                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand) {
-                    actions.push(act);
+                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand, out.buffer) {
+                    out.actions.push(act);
                 }
                 continue;
             }
@@ -763,8 +809,8 @@ impl WireGuardDevice {
                 s.is_initiator && now_ms.saturating_sub(s.created_ms) >= REKEY_AFTER_TIME_MS
             });
             if need_rekey && self.peers[pidx].pending.is_none() {
-                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand) {
-                    actions.push(act);
+                if let Some(act) = self.build_initiation(pidx, now_ms, utc_ns, rand, out.buffer) {
+                    out.actions.push(act);
                 }
                 continue;
             }
@@ -776,13 +822,12 @@ impl WireGuardDevice {
                     now_ms.saturating_sub(s.last_tx_ms) >= ka_ms && now_ms.saturating_sub(s.last_rx_ms) >= ka_ms
                 });
                 if send_ka {
-                    if let Some(act) = self.encrypt_transport(pidx, &[], now_ms) {
-                        actions.push(act);
+                    if let Some(act) = self.encrypt_transport(pidx, &[], now_ms, out.buffer) {
+                        out.actions.push(act);
                     }
                 }
             }
         }
-        actions
     }
 }
 

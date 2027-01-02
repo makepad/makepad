@@ -701,7 +701,7 @@ fn publish_git_mount(slot: &mut Option<Arc<GitTreeMount>>, mut mount: GitTreeMou
     }
 }
 
-/// C-ABI trigger callable from `jit_host` after `git fetch` commits a new ref.
+/// C-ABI trigger callable from `relax_host` after `git fetch` commits a new ref.
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn makepad_os_reload_git_mount() -> c_int {
     match reload_git_mount() {
@@ -815,7 +815,7 @@ pub(super) fn std_git_path(rel: &[u8]) -> Option<String> {
     Some(s)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     use makepad_git::test_support::{build_pack_bytes, PackEntry};

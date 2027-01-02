@@ -1,0 +1,20 @@
+[package]
+name = "makepad-os-driver-microduck-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS MicroDuck runtime: DuckLinkV2 over USB Ethernet on one core, the 50 Hz control loop on another"
+publish = false
+
+[lib]
+name = "microduck_runtime"
+
+# Our own drivers and nothing else, by rule: no_std. Only reading the face network's file allocates.
+[dependencies]
+makepad-os-core = { path = "../../../core" }
+makepad-os-driver-duck-ctl = { path = "../duck_ctl" }
+makepad-os-driver-dxl2 = { path = "../dxl2" }
+makepad-os-driver-face-reflex = { path = "../../vision/face_reflex" }
+makepad-os-driver-lsm6dsv16x = { path = "../../sensors/lsm6dsv16x" }
+makepad-os-driver-rk3566-audio = { path = "../../audio/rk3566_audio" }
+makepad-os-driver-usb-dwc3-gadget = { path = "../../usb/dwc3_gadget" }

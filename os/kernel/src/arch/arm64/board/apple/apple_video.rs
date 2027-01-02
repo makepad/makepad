@@ -9,7 +9,7 @@
 #[path = "apple_video_frame.rs"]
 mod frame;
 
-use super::super::{apple_mmu, mmu::phys_to_virt, timer};
+use super::super::{apple_cpu_dvfs::service_policy::{ServiceHold, VideoIdle}, apple_mmu, boot_store, mm_heap, mmu::phys_to_virt, sched_arm64, timer};
 use super::super::apple_aic::media::{self, Engine};
 use super::apple_dma::{AppleDma, AppleDmaBuf, ResidentMedia, VideoDma};
 use super::apple_hw::{self, Regs, TimerClock};
@@ -24,7 +24,7 @@ use apple_ave::{
     write_ave_complete_cmd, write_ave_config_cmd, write_ave_h264_sps_pps_annexb_for_fps,
     HevcPictureOrder, write_ave_halt_cmd, write_ave_hevc_vps_sps_pps_annexb, write_ave_process_avc,
     write_ave_process_hevc, write_ave_start_avc, write_ave_start_hevc, AveBootDiag, AveCodec,
-    AveEncodeJob, AveIpcEngine, AvePixelFormat, AveSessionConfig, AveStage1Config,
+    AveCodedFrameInfo, AveEncodeJob, AveIpcEngine, AvePixelFormat, AveSessionConfig, AveStage1Config,
     AveStartAvcBuffers, AveStartAvcLayout, AveStartHevcLayout, AveSurface,
     AVE_CHIP_ID_T8132, AVE_CMD_CLOSE, AVE_CMD_CONFIG_BYTES, AVE_CMD_HEADER_BYTES, AVE_CMD_OPEN,
     AVE_CMD_PROCESS_AVC_BYTES, AVE_CMD_PROCESS_HEVC_BYTES, AVE_CMD_PROCESS_HEVC_ZERO_BYTES, AVE_CMD_START_AVC_BYTES,
@@ -822,13 +822,32 @@ const FORMAT_RGBX8888: u32 = 1;
 const FORMAT_BGRA8888: u32 = 2;
 const FORMAT_NV12: u32 = 3;
 const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
 const ETIMEDOUT: i32 = 110;
+const EOPNOTSUPP: i32 = 95;
+
+/// How long a call waits for the encoder while another holds it.
+const ENTER_NS: u64 = 50_000_000;
+/// The same for a submission, which may meet a session being stopped or reopened.
+const SUBMIT_ENTER_NS: u64 = 1_000_000_000;
+/// The same for a call whose picture is in flight: it outlasts any drain and shutdown.
+const IN_FLIGHT_ENTER_NS: u64 = 5_000_000_000;
+/// A finished picture nobody collected for this long belongs to a client that is gone.
+const UNCLAIMED_NS: u64 = 5_000_000_000;
+/// How long a stopping session waits for each engine's picture.
+const DRAIN_NS: u64 = 100_000_000;
+/// The interval of the two-slot pipeline's log line, while it encodes.
+const OVERLAP_LOG_NS: u64 = 10_000_000_000;
 
 pub(super) use makepad_os_apple_core::video_handoff::APPLE_VIDEO_HANDOFF_KEY;
-use makepad_os_apple_core::video_handoff::{AppleVideoHandoff, APPLE_VIDEO_FLAG_ZERO_COPY, APPLE_VIDEO_FLAG_HEVC, APPLE_VIDEO_FLAG_FRAME_BITRATE};
+use makepad_os_apple_core::apple_handoff::{AppleHandoff, APPLE_HANDOFF_BYTES, APPLE_HANDOFF_KEY};
+use makepad_os_apple_core::video_handoff::{
+    AppleVideoHandoff, AppleVideoHandoffV3, FrameSlots, TicketError, APPLE_VIDEO_FLAG_FRAME_BITRATE, APPLE_VIDEO_FLAG_HEVC,
+    APPLE_VIDEO_FLAG_ZERO_COPY, APPLE_VIDEO_HANDOFF_V3_KEY, VIDEO_SLOTS,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum ActiveAveLayout {
@@ -889,9 +908,44 @@ fn build_param_sets(cfg: &AveSessionConfig, out: &mut [u8; 256]) -> usize {
 }
 
 static RESIDENT_VIDEO_CTX: ResidentMedia = ResidentMedia::new();
+/// Covers apple-svc's claims of `RESIDENT_VIDEO_CTX`, which a frame waits out.
+static SERVICE_HOLD: ServiceHold = ServiceHold::new();
+/// Since when the resident encoder's rail votes serve no frame. Written under the claim.
+static VIDEO_IDLE: VideoIdle = VideoIdle::new();
 /// The published encoder's address while it owns a PMP link, else 0. Only a claim through
 /// `RESIDENT_VIDEO_CTX` may dereference it.
 static RESIDENT_PMP_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The last ticket given out. It outlives sessions, so a stopped one's tickets never come back.
+static LAST_TICKET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A picture between its submission and its access unit.
+struct SlotJob {
+    force_idr: bool,
+    kbps: u32,
+    /// When `SCALER0` started on it, and once it was given to `AVE`, when that was.
+    started_ns: u64,
+    encode_ns: u64,
+    /// What `AVE` was asked for: the bitstream slot, the frame number and whether it is an IDR.
+    output: usize,
+    frame: u32,
+    is_idr: bool,
+    /// Rate control left it out once and it went again.
+    again: bool,
+}
+
+/// Sums since the last `[video]` overlap line.
+#[derive(Default)]
+struct OverlapStats {
+    since_ns: u64,
+    frames: u32,
+    /// Pictures whose scale ran beside another's encode.
+    overlapped: u32,
+    /// Pictures `AVE` started on as it answered for the one before.
+    back_to_back: u32,
+    scale_us: u64,
+    encode_us: u64,
+}
 
 /// Unpublished AVE commands. Only submission transfers ownership to firmware.
 struct PreparedAveFrame {
@@ -907,8 +961,8 @@ struct PreparedAveFrame {
 pub struct AppleVideoPipeline {
     active: bool,
     pmgr: KernelPmgrBus,
-    scaler_desc: AdtScaler,
-    ave_desc: AdtAve,
+    scaler_desc: Box<AdtScaler>,
+    ave_desc: Box<AdtAve>,
     dma: VideoDma,
 
     scaler_core: Regs,
@@ -962,6 +1016,11 @@ pub struct AppleVideoPipeline {
     hevc_order: HevcPictureOrder,
     healthy: bool,
     rgbx_staging: Option<(MappedDmaSpan, u64)>,
+    /// The pictures of [`Self::submit_scale`] in flight. While there is one, no other call encodes.
+    slots: FrameSlots<SlotJob>,
+    /// A picture was encoded and never delivered: the next one starts a new chain.
+    owes_idr: bool,
+    overlap: OverlapStats,
 }
 
 impl AppleVideoPipeline {
@@ -975,7 +1034,7 @@ impl AppleVideoPipeline {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let cfg = AveSessionConfig::desklink_h264(width, height, fps, bitrate_kbps);
         Self::open_with_config(chip, graph, cfg)
     }
@@ -985,7 +1044,7 @@ impl AppleVideoPipeline {
         chip: u16,
         graph: &AdtMediaGraph,
         cfg: AveSessionConfig,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         Self::open_with_config_and_pool(chip, graph, cfg, 0)
     }
 
@@ -998,30 +1057,31 @@ impl AppleVideoPipeline {
         graph: &AdtMediaGraph,
         cfg: AveSessionConfig,
         min_pool_bytes: usize,
-    ) -> Result<Self, String> {
-        let scaler_desc = graph.scalers[0].ok_or("missing SCALER0 in ADT")?;
-        let ave_src = graph.ave.ok_or("missing AVE in ADT")?;
+    ) -> Result<Box<Self>, String> {
+        let scaler_desc = graph.scalers[0].as_ref().ok_or("missing SCALER0 in ADT")?;
+        let ave_src = graph.ave.as_ref().ok_or("missing AVE in ADT")?;
         Self::open_engines(chip, scaler_desc, ave_src, cfg, min_pool_bytes)
     }
 
     /// Opens the engines described by the boot ADT's `scaler_desc` and `ave_src` (whose
-    /// firmware segments still name iBoot's pristine carveouts).
+    /// firmware segments still name iBoot's pristine carveouts). The pipeline and what it keeps of
+    /// the ADT are boxed: a size change reopens the session on its caller's 64 KiB kernel stack.
     fn open_engines(
         chip: u16,
-        scaler_desc: AdtScaler,
-        ave_src: AdtAve,
+        scaler_desc: &AdtScaler,
+        ave_src: &AdtAve,
         cfg: AveSessionConfig,
         min_pool_bytes: usize,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         if VideoDma::quarantined() {
             return Err(String::from("video DMA quarantined until reset"));
         }
-        let scaler_dart_desc = scaler_desc.dart.ok_or("SCALER0 missing ADT DART")?;
+        let scaler_dart_desc = scaler_desc.dart.as_ref().ok_or("SCALER0 missing ADT DART")?;
         let scaler_core_reg = scaler_desc.regs[0].ok_or("SCALER0 missing reg[0]")?;
         let scaler_piodma_reg = scaler_desc.regs[1].ok_or("SCALER0 missing reg[1]")?;
         let scaler_fabric_reg = scaler_desc.regs[3].ok_or("SCALER0 missing reg[3]")?;
 
-        let ave_dart_desc = ave_src.dart.ok_or("AVE missing ADT DART")?;
+        let ave_dart_desc = ave_src.dart.as_ref().ok_or("AVE missing ADT DART")?;
         let ave_core_reg = ave_src.regs[0].ok_or("AVE missing reg[0]")?;
         let ave_cpu_reg = ave_src.regs[1].ok_or("AVE missing reg[1]")?;
         let ave_mbox_reg = ave_src.asc_mailbox.or(ave_src.regs[2]).ok_or("AVE missing reg[2]")?;
@@ -1034,13 +1094,19 @@ impl AppleVideoPipeline {
         proc_staging.try_reserve_exact(AVE_CMD_PROCESS_HEVC_ZERO_BYTES)
             .map_err(|_| String::from("Process_HEVC staging unavailable"))?;
         proc_staging.resize(AVE_CMD_PROCESS_HEVC_ZERO_BYTES, 0u8);
+        let proc_staging = proc_staging.into_boxed_slice();
+        // The pipeline's own memory comes before the power: running engines always get their owner.
+        let no_memory = || String::from("no memory for the video pipeline");
+        let pipeline = mm_heap::try_room::<Self>().ok_or_else(no_memory)?;
+        let owned_scaler_desc = Box::write(mm_heap::try_room().ok_or_else(no_memory)?, *scaler_desc);
+        let mut ave_desc = Box::write(mm_heap::try_room().ok_or_else(no_memory)?, *ave_src);
 
         let pmgr = KernelPmgrBus::new();
         let mut dma = VideoDma::default();
-        let mut power = VideoPowerGuard { pmgr: &pmgr, scaler: &scaler_desc, ave: None };
+        let mut power = VideoPowerGuard { pmgr: &pmgr, scaler: scaler_desc, ave: None };
 
         // 1. Power up & initialize `SCALER0` (`IOSA` + `APIODMA 5.0` + `dart-scaler`).
-        power_up_and_reset_scaler(&scaler_desc, &pmgr, &TimerClock)
+        power_up_and_reset_scaler(scaler_desc, &pmgr, &TimerClock)
             .map_err(|e| format!("SCALER0 power-up: {e:?}"))?;
         let scaler_core = Regs::map(scaler_core_reg.base, PAGE_16K as u32)
             .map_err(|e| format!("map scaler core: {e}"))?;
@@ -1050,8 +1116,8 @@ impl AppleVideoPipeline {
             .map_err(|e| format!("map scaler fabric: {e}"))?;
         let _ = init_scaler_hw(&scaler_core, &scaler_piodma, &scaler_fabric, &TimerClock)
             .map_err(|e| format!("init_scaler_hw: {e:?}"))?;
-        let mut scaler_dart = KernelDart::open(&scaler_dart_desc, chip)?;
-        let (mut scaler_px_alloc, mut scaler_cmd_alloc) = init_scaler_dart(&scaler_desc, &mut scaler_dart)
+        let mut scaler_dart = KernelDart::open(scaler_dart_desc, chip)?;
+        let (mut scaler_px_alloc, mut scaler_cmd_alloc) = init_scaler_dart(scaler_desc, &mut scaler_dart)
             .map_err(|e| format!("init_scaler_dart: {e:?}"))?;
 
         let scaler_cmd0 = dma.alloc(PAGE_16K as usize).map_err(|e| format!("alloc scaler cmd0: {e:?}"))?;
@@ -1097,7 +1163,6 @@ impl AppleVideoPipeline {
         scaler_dart.dart.invalidate_all().map_err(|e| format!("SCALER0 DART flush: {e:?}"))?;
 
         // 2. Clone iBoot's writable `AVE` `__DATA` segment into fresh DMA frames and power up `AVE`.
-        let mut ave_desc = ave_src;
         if ave_desc.preloaded_fw {
             for i in 0..usize::from(ave_desc.fw_segment_count) {
                 let seg = ave_desc.fw_segments[i];
@@ -1114,10 +1179,10 @@ impl AppleVideoPipeline {
                 ave_desc.fw_segments[i].phys = copy.bus();
             }
         }
-        power.ave = Some(&ave_src);
+        power.ave = Some(ave_src);
         power_up_ave(&ave_desc, &pmgr, &TimerClock).map_err(|e| format!("AVE PMGR power-up: {e:?}"))?;
 
-        let mut ave_dart = KernelDart::open(&ave_dart_desc, chip)?;
+        let mut ave_dart = KernelDart::open(ave_dart_desc, chip)?;
         let mut ave_alloc = init_ave_dart(&ave_desc, &mut ave_dart)
             .map_err(|e| format!("init_ave_dart: {e:?}"))?;
         let _ = ave_alloc.alloc(PAGE_16K as usize);
@@ -1285,10 +1350,10 @@ impl AppleVideoPipeline {
         // The pipeline now owns shutdown of both firmware and power domains.
         core::mem::forget(boot);
         core::mem::forget(power);
-        Ok(Self {
+        Ok(Box::write(pipeline, Self {
             active: true,
             pmgr,
-            scaler_desc,
+            scaler_desc: owned_scaler_desc,
             ave_desc,
             dma,
             scaler_core,
@@ -1329,12 +1394,15 @@ impl AppleVideoPipeline {
             param_sets,
             param_sets_len,
             cmd_base,
-            proc_staging: RefCell::new(proc_staging.into_boxed_slice()),
+            proc_staging: RefCell::new(proc_staging),
             frame_num: 0,
             hevc_order: HevcPictureOrder::default(),
             healthy: true,
             rgbx_staging: None,
-        })
+            slots: FrameSlots::new(),
+            owes_idr: false,
+            overlap: OverlapStats::default(),
+        }))
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -1681,12 +1749,30 @@ impl AppleVideoPipeline {
             vlog!("[video] AVE Process frame {} status {}", self.frame_num, rx_p.status);
             return Err(-EIO);
         }
-        let info = parse_coded_header(&self.ave_hdr[slot], self.cfg.codec).map_err(|e| {
-            vlog!("[video] AVE coded header frame {}: {e:?}", self.frame_num);
+        let info = self.coded_info(slot, self.frame_num)?;
+        let read = self.read_access_unit(slot, self.frame_num, requested_idr, info, out)?;
+        self.frame_num = self.frame_num.wrapping_add(1);
+        Ok(read)
+    }
+
+    fn coded_info(&self, slot: usize, frame_num: u32) -> Result<AveCodedFrameInfo, i32> {
+        parse_coded_header(&self.ave_hdr[slot], self.cfg.codec).map_err(|e| {
+            vlog!("[video] AVE coded header frame {frame_num}: {e:?}");
             -EIO
-        })?;
+        })
+    }
+
+    /// Copies the Annex-B access unit of `frame_num` out of bitstream slot `slot`. Empty for a
+    /// picture rate control left out.
+    fn read_access_unit(
+        &mut self,
+        slot: usize,
+        frame_num: u32,
+        requested_idr: bool,
+        info: AveCodedFrameInfo,
+        out: &mut [u8],
+    ) -> Result<(usize, bool), i32> {
         if info.dropped || info.total_bytes == 0 {
-            self.frame_num = self.frame_num.wrapping_add(1);
             return Ok((0, false));
         }
         let is_key = info.frame_status == 3 || (self.cfg.codec == AveCodec::H264 && requested_idr);
@@ -1713,7 +1799,7 @@ impl AppleVideoPipeline {
                     let data_len = self.ave_hdr[slot].r32(sbase) as usize;
                     let hdr_len = self.ave_hdr[slot].r32(sbase + 0x08) as usize;
                     #[cfg(feature = "video-selftest")]
-                    if self.frame_num == 0 && i == 0 {
+                    if frame_num == 0 && i == 0 {
                         let w1 = self.ave_hdr[slot].r32(sbase + 0x04);
                         let w3 = self.ave_hdr[slot].r32(sbase + 0x0c);
                         let mut sh_head = [0u8; 32];
@@ -1735,7 +1821,7 @@ impl AppleVideoPipeline {
                     if hdr_len > 0 {
                         let sh_off = i * AVE_HEVC_SLICE_HDR_SLOT_STRIDE;
                         if hdr_len > AVE_HEVC_SLICE_HDR_SLOT_STRIDE {
-                            vlog!("[video] AVE frame {} slice {i}: invalid header length {hdr_len}", self.frame_num);
+                            vlog!("[video] AVE frame {} slice {i}: invalid header length {hdr_len}", frame_num);
                             return Err(-EIO);
                         }
                         if sh_off + hdr_len > self.ave_slice_hdr[slot].len() || dst_pos + hdr_len > out.len() {
@@ -1743,14 +1829,14 @@ impl AppleVideoPipeline {
                         }
                         self.ave_slice_hdr[slot].read(sh_off, &mut out[dst_pos..dst_pos + hdr_len]);
                         if i == 0 && !self.hevc_order.finish(&mut out[dst_pos..dst_pos + hdr_len], is_key) {
-                            vlog!("[video] unexpected autonomous HEVC slice at frame {}", self.frame_num);
+                            vlog!("[video] unexpected autonomous HEVC slice at frame {}", frame_num);
                             return Err(-EIO);
                         }
                         dst_pos += hdr_len;
                     }
                     if data_len > 0 {
                         if bs_off + data_len > self.ave_bs[slot].len() {
-                            vlog!("[video] AVE frame {} slice {i}: invalid data length {data_len} at {bs_off}", self.frame_num);
+                            vlog!("[video] AVE frame {} slice {i}: invalid data length {data_len} at {bs_off}", frame_num);
                             return Err(-EIO);
                         }
                         if dst_pos + data_len > out.len() {
@@ -1763,7 +1849,6 @@ impl AppleVideoPipeline {
                 }
             }
         }
-        self.frame_num = self.frame_num.wrapping_add(1);
         Ok((total, is_key))
     }
 
@@ -1820,6 +1905,173 @@ impl AppleVideoPipeline {
         let (total, is_key) = self.finish_ave_frame(slot, is_idr, need_complete, out)?;
         let ave_us = apple_trace::video(Event::Encode, ta0);
         Ok((total, is_key, scaler_us, ave_us))
+    }
+
+    /// Whether [`Self::submit_scale`] takes pictures: a lookahead session answers for them out of step.
+    fn overlaps(&self) -> bool {
+        self.cfg.max_lookahead == 0
+    }
+
+    /// Starts `SCALER0` on the picture at `phys_addr`, into the NV12 slot `AVE` does not read, and
+    /// returns its ticket. The caller keeps the source until [`Self::poll_scaled`] says so.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_scale(
+        &mut self,
+        phys_addr: u64,
+        stride_bytes: u32,
+        format: u32,
+        force_idr: bool,
+        kbps: u32,
+    ) -> Result<u64, i32> {
+        if !self.overlaps() {
+            return Err(-EOPNOTSUPP);
+        }
+        let slot = self.slots.free().ok_or(-EAGAIN)?;
+        let map_bytes = (stride_bytes as usize).checked_mul(self.cfg.height as usize).ok_or(-EINVAL)?;
+        // SCALER0 is idle here, so a remap cannot pull a source from under it.
+        let src_iova = self.map_scanout_pa(phys_addr, map_bytes)?;
+        let words = self.prepare_scaler_cmd(slot, src_iova, stride_bytes, format)?;
+        self.scaler_seq = self.scaler_seq.wrapping_add(1).max(1);
+        let started_ns = timer::monotonic_ns();
+        kick_piodma_frame(
+            &self.scaler_desc,
+            &self.scaler_core,
+            &self.scaler_piodma,
+            self.scaler_cmd_iovas[slot],
+            words,
+            self.scaler_seq,
+        )
+        .map_err(|e| self.scaler_failure(e))?;
+        self.overlap.overlapped += u32::from(self.slots.encoding().is_some());
+        let ticket = LAST_TICKET.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        self.slots.scale(slot, ticket, SlotJob {
+            force_idr, kbps, started_ns, encode_ns: 0, output: 0, frame: 0, is_idr: false, again: false,
+        });
+        Ok(ticket)
+    }
+
+    /// Whether `SCALER0` is done with the newest picture. An idle `AVE` starts on it at once.
+    fn poll_scaled(&mut self) -> Result<bool, i32> {
+        let Some(started) = self.slots.scaling().and_then(|slot| self.slots.job(slot)).map(|job| job.started_ns) else {
+            return Ok(true);
+        };
+        match wait_piodma_frame(&self.scaler_core, &TimerClock, 0) {
+            Ok(()) => {}
+            Err(ScalerError::Timeout) if timer::monotonic_ns().saturating_sub(started) < FRAME_TIMEOUT_NS => return Ok(false),
+            Err(e) => return Err(self.scaler_failure(e)),
+        }
+        self.overlap.scale_us += apple_trace::video(Event::Scaler, started);
+        self.slots.scaled();
+        self.start_encode()?;
+        Ok(true)
+    }
+
+    /// Gives an idle `AVE` the oldest scaled picture. True when it got one.
+    fn start_encode(&mut self) -> Result<bool, i32> {
+        let Some(slot) = self.slots.next_encode() else { return Ok(false) };
+        let Some((force_idr, kbps)) = self.slots.job(slot).map(|job| (job.force_idr, job.kbps)) else { return Ok(false) };
+        let frame = self.prepare_ave_nv12(slot, force_idr || self.owes_idr, kbps).inspect_err(|_| self.healthy = false)?;
+        let number = self.frame_num;
+        let encode_ns = timer::monotonic_ns();
+        let (output, is_idr, _) = self.submit_ave_nv12(frame)?;
+        self.frame_num = number.wrapping_add(1);
+        self.owes_idr = false;
+        self.slots.encode(slot);
+        if let Some(job) = self.slots.job_mut(slot) {
+            (job.encode_ns, job.output, job.frame, job.is_idr) = (encode_ns, output, number, is_idr);
+        }
+        Ok(true)
+    }
+
+    /// Takes `AVE`'s answer for picture `ticket`, starts the next one before anything else, and
+    /// copies the access unit to `out`, or drops it without one. `None` while `AVE` works. An
+    /// engine error leaves the session unhealthy.
+    fn poll_encoded(&mut self, ticket: u64, out: Option<&mut [u8]>) -> Result<Option<(usize, bool)>, i32> {
+        let slot = self.slots.find(ticket).map_err(|e| match e {
+            TicketError::Unknown => -EIO,
+            TicketError::NotOldest => -EAGAIN,
+        })?;
+        if self.slots.encoding() != Some(slot) {
+            return Ok(None);
+        }
+        let encode_ns = self.slots.job(slot).map_or(0, |job| job.encode_ns);
+        let reply = match self.ipc.recv_reply(&self.ave_ring, &self.ave_mbox, &TimerClock, 0) {
+            Ok(reply) => reply,
+            Err(apple_ave::AveError::Timeout) if timer::monotonic_ns().saturating_sub(encode_ns) < FRAME_TIMEOUT_NS => return Ok(None),
+            Err(e) => return Err(self.ave_fault("Process reply", e)),
+        };
+        let encode_us = apple_trace::video(Event::Encode, encode_ns);
+        let (output, frame) = self.slots.job(slot).map(|job| (job.output, job.frame)).ok_or(-EIO)?;
+        let info = if reply.status == 0 {
+            self.coded_info(output, frame)
+        } else {
+            vlog!("[video] AVE Process frame {frame} status {}", reply.status);
+            Err(-EIO)
+        };
+        // The answer is taken either way: a drain must not wait for it again.
+        let info = info.inspect_err(|_| {
+            self.healthy = false;
+            self.slots.encoded(slot);
+        })?;
+        if info.dropped || info.total_bytes == 0 {
+            // A ticket stands for a picture: one that rate control left out goes once more.
+            if let Some(job) = self.slots.job_mut(slot).filter(|job| !job.again) {
+                job.again = true;
+                self.slots.encode_again(slot);
+                self.start_encode()?;
+                return Ok(None);
+            }
+        }
+        let job = self.slots.encoded(slot).ok_or(-EIO)?;
+        let lost = out.is_none();
+        // The next picture writes another bitstream slot than the one read below.
+        self.owes_idr |= lost;
+        self.overlap.back_to_back += u32::from(self.start_encode()?);
+        self.overlap.frames += 1;
+        self.overlap.encode_us += encode_us;
+        self.log_overlap();
+        let Some(out) = out else { return Ok(Some((0, false))) };
+        match self.read_access_unit(job.output, job.frame, job.is_idr, info, out) {
+            Ok(read) => Ok(Some(read)),
+            Err(e) => {
+                self.owes_idr = true;
+                self.healthy &= e == -ENOSPC;
+                Err(e)
+            }
+        }
+    }
+
+    /// One line per `OVERLAP_LOG_NS` of encoding: the share of pictures that overlapped.
+    fn log_overlap(&mut self) {
+        let now = timer::monotonic_ns();
+        if self.overlap.since_ns == 0 {
+            self.overlap.since_ns = now;
+        }
+        let elapsed = now.saturating_sub(self.overlap.since_ns);
+        if elapsed < OVERLAP_LOG_NS {
+            return;
+        }
+        let o = core::mem::take(&mut self.overlap);
+        let n = u64::from(o.frames.max(1));
+        vlog!(
+            "[video] two slots: {} pictures in {} ms, {} scaled beside an encode, {} encoded back to back, mean scale {} us, encode {} us",
+            o.frames, elapsed / 1_000_000, o.overlapped, o.back_to_back, o.scale_us / n, o.encode_us / n,
+        );
+        self.overlap.since_ns = now;
+    }
+
+    /// Waits for the engines to let go of both slots, so nothing reads or writes a picture and no
+    /// late reply answers a teardown command.
+    fn drain_slots(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let scaler = self.slots.scaling().map(|_| wait_piodma_frame(&self.scaler_core, &TimerClock, DRAIN_NS));
+        let ave = self.slots.encoding().map(|_| {
+            self.ipc.recv_reply(&self.ave_ring, &self.ave_mbox, &TimerClock, DRAIN_NS).map(|reply| reply.status)
+        });
+        self.slots.clear();
+        vlog!("[video] drained both slots: scaler {scaler:?}, AVE {ave:?}");
     }
 
     /// Encodes `count` zero-copy frames with full `SCALER0 || AVE` double-buffered NV12 hardware
@@ -1913,6 +2165,10 @@ impl AppleVideoPipeline {
         if width != self.cfg.width || height != self.cfg.height || format == FORMAT_NV12 {
             return Err(-EINVAL);
         }
+        // A remap may evict the source SCALER0 reads for a picture in flight.
+        if !self.slots.is_empty() {
+            return Err(-EAGAIN);
+        }
         let map_bytes = (stride_bytes as usize).checked_mul(height as usize).ok_or(-EINVAL)?;
         let src_iova = self.map_scanout_pa(phys_addr, map_bytes)?;
         self.encode_scaler_iova(src_iova, stride_bytes, format, force_idr, kbps, out)
@@ -1938,6 +2194,9 @@ impl AppleVideoPipeline {
         let bytes = expected.checked_mul(4).ok_or(-EINVAL)?;
         if !self.is_healthy() {
             return Err(-ENODEV);
+        }
+        if !self.slots.is_empty() {
+            return Err(-EAGAIN);
         }
         if self.rgbx_staging.is_none() {
             let mut alloc = self.scaler_px_alloc;
@@ -1976,12 +2235,13 @@ impl AppleVideoPipeline {
 
     /// Cleanly tears down `AVE` (`Stop(7) -> Close(4) -> Halt(2) -> CPU_STATUS == 0x6e`) and
     /// `SCALER0`, freeing all DMA allocations and powering down PMGR domains (`§9.14.3`).
-    pub fn shutdown(mut self) -> Result<(), String> {
+    pub fn shutdown(mut self: Box<Self>) -> Result<(), String> {
         self.shutdown_inner()
     }
 
     fn shutdown_inner(&mut self) -> Result<(), String> {
         self.active = false;
+        self.drain_slots();
         let stop_off = self.cmd_base + 0x5_2000;
         let close_off = self.cmd_base + 0x5_3000;
         let halt_off = self.cmd_base + 0x5_4000;
@@ -2051,7 +2311,7 @@ struct ResidentVideo {
     scaler: AdtScaler,
     /// As the boot ADT describes it: a reopen copies iBoot's pristine `__DATA` again.
     ave: AdtAve,
-    pipe: Option<AppleVideoPipeline>,
+    pipe: Option<Box<AppleVideoPipeline>>,
     /// The settings of a faulted session that stopped cleanly: the next frame reopens it once.
     recover: Option<AveSessionConfig>,
     /// Dropped after `pipe`: votes and power requests go once the engines are down.
@@ -2060,7 +2320,7 @@ struct ResidentVideo {
 
 impl ResidentVideo {
     fn is_healthy(&self) -> bool {
-        self.pipe.as_ref().map_or(self.recover.is_some(), AppleVideoPipeline::is_healthy)
+        self.pipe.as_ref().map_or(self.recover.is_some(), |pipe| pipe.is_healthy())
     }
 
     /// The healthy session for `width x height` pictures, with the video clocks voted up.
@@ -2068,6 +2328,7 @@ impl ResidentVideo {
     /// size-dependent buffer, and opens one at that size, whose first frame is an IDR after
     /// fresh parameter sets.
     fn session(&mut self, width: u32, height: u32) -> Result<&mut AppleVideoPipeline, i32> {
+        VIDEO_IDLE.disarm();
         // Each frame answers PMP's queued RTKit messages, so its outbox does not fill.
         if let Some(pmp) = self.pmp.as_mut() {
             pmp.service_mbox();
@@ -2087,7 +2348,7 @@ impl ResidentVideo {
             pmp.boost_video_vmax();
             pmp.boost_video_vovd();
         }
-        self.pipe.as_mut().ok_or(-ENODEV)
+        self.pipe.as_deref_mut().ok_or(-ENODEV)
     }
 
     fn reopen(&mut self, cfg: AveSessionConfig) -> Result<(), i32> {
@@ -2098,7 +2359,7 @@ impl ResidentVideo {
                 vlog!("[video] {w}x{h} session stopped with {e}");
             }
         }
-        let pipe = AppleVideoPipeline::open_engines(self.chip, self.scaler, self.ave, cfg, 0).map_err(|e| {
+        let pipe = AppleVideoPipeline::open_engines(self.chip, &self.scaler, &self.ave, cfg, 0).map_err(|e| {
             vlog!("[video] reopen at {}x{} failed: {e}", cfg.width, cfg.height);
             -EIO
         })?;
@@ -2110,8 +2371,13 @@ impl ResidentVideo {
         Ok(())
     }
 
+    fn is_idle(&self) -> bool {
+        self.pipe.as_ref().is_none_or(|pipe| pipe.slots.is_empty())
+    }
+
     /// A faulted session stops before its caller may recycle the source, and with a missing
-    /// session the votes go at once. A clean stop lets the next frame reopen the session.
+    /// session the votes go at once. A clean stop lets the next frame reopen the session. The
+    /// idle second of the votes starts only once no picture is in flight.
     fn release_if_faulted<T>(&mut self, encoded: Result<T, i32>) -> Result<T, i32> {
         if let Some(pipe) = self.pipe.take_if(|pipe| !pipe.is_healthy()) {
             let (cfg, frame) = (pipe.cfg, pipe.frame_num);
@@ -2127,7 +2393,90 @@ impl ResidentVideo {
                 pmp.release_video_votes();
             }
         }
+        if self.is_idle() && self.pmp.as_ref().is_some_and(ApplePmp::holds_video_votes) {
+            VIDEO_IDLE.finished(timer::monotonic_ns());
+        }
         encoded
+    }
+
+    /// Withdraws the video votes once they served no frame for a second. Each call takes one
+    /// step and never waits. The next frame votes again before it submits.
+    fn release_if_idle(&mut self) {
+        let now = timer::monotonic_ns();
+        // Decided under the claim: a frame may have come and gone since the caller looked.
+        if !VIDEO_IDLE.due(now) || !self.is_idle() {
+            return;
+        }
+        if let Some(pmp) = self.pmp.as_mut() {
+            if !pmp.release_step(now) {
+                return;
+            }
+        }
+        VIDEO_IDLE.disarm();
+    }
+
+    /// Starts a picture and returns its ticket. The source stays the caller's to hold until
+    /// [`Self::poll_scaled`] answers for that ticket.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &mut self,
+        phys_addr: u64,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        format: u32,
+        force_idr: bool,
+        kbps: u32,
+    ) -> Result<u64, i32> {
+        if !matches!(format, FORMAT_BGRA8888 | FORMAT_RGBX8888) {
+            return Err(-EINVAL);
+        }
+        self.await_same_size(width, height)?;
+        let submitted = self.session(width, height).and_then(|pipe| pipe.submit_scale(phys_addr, stride_bytes, format, force_idr, kbps));
+        self.release_if_faulted(submitted)
+    }
+
+    /// Another size reopens the session, which has to wait for the pictures in flight.
+    fn await_same_size(&self, width: u32, height: u32) -> Result<(), i32> {
+        let same = self.pipe.as_ref().is_none_or(|pipe| (pipe.cfg.width, pipe.cfg.height) == (width, height));
+        if same || self.is_idle() { Ok(()) } else { Err(-EAGAIN) }
+    }
+
+    /// Whether `SCALER0` is done with the source of picture `ticket`.
+    fn poll_scaled(&mut self, ticket: u64) -> Result<bool, i32> {
+        // A session stopped by the other caller drained this picture and dropped its ticket.
+        let Some(pipe) = self.pipe.as_mut().filter(|pipe| pipe.slots.find(ticket) != Err(TicketError::Unknown)) else {
+            return Err(-EIO);
+        };
+        let scaled = pipe.poll_scaled();
+        self.release_if_faulted(scaled)
+    }
+
+    fn poll_encoded(&mut self, ticket: u64, out: Option<&mut [u8]>) -> Result<Option<(usize, bool)>, i32> {
+        let encoded = match self.pipe.as_mut() {
+            Some(pipe) => pipe.poll_encoded(ticket, out),
+            None => Err(-EIO),
+        };
+        // Still encoding: nothing changed hands.
+        if encoded == Ok(None) { return encoded; }
+        self.release_if_faulted(encoded)
+    }
+
+    /// Moves on the oldest picture if its client never came for it, so the votes can go.
+    fn reap_unclaimed(&mut self, now_ns: u64) {
+        let Some(slots) = self.pipe.as_ref().map(|pipe| &pipe.slots) else { return };
+        let Some(ticket) = slots.oldest_ticket() else { return };
+        let left = |slot: Option<usize>, since: fn(&SlotJob) -> u64| {
+            slot.and_then(|slot| slots.job(slot)).is_some_and(|job| now_ns.saturating_sub(since(job)) >= UNCLAIMED_NS)
+        };
+        let (scaling, encoding) = (left(slots.scaling(), |job| job.started_ns), left(slots.encoding(), |job| job.encode_ns));
+        if scaling {
+            // Its submitter went away: SCALER0 finished long ago or has failed.
+            let _ = self.poll_scaled(ticket);
+        }
+        if encoding && matches!(self.poll_encoded(ticket, None), Ok(Some(_))) {
+            vlog!("[video] nobody finished picture {ticket}, discarded");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2146,6 +2495,7 @@ impl ResidentVideo {
         if !matches!(format, FORMAT_BGRA8888 | FORMAT_RGBX8888) {
             return Err(-EINVAL);
         }
+        self.await_same_size(width, height)?;
         let encoded = self.session(width, height).and_then(|pipe| {
             pipe.encode_dma_surface(phys_addr, width, height, stride_bytes, format, force_idr, kbps, out)
         });
@@ -2153,6 +2503,7 @@ impl ResidentVideo {
     }
 
     fn encode_rgbx(&mut self, rgbx: &[u32], width: u32, height: u32, force_idr: bool, out: &mut [u8]) -> Result<(usize, bool), i32> {
+        self.await_same_size(width, height)?;
         let encoded = self.session(width, height).and_then(|pipe| pipe.encode_rgbx(rgbx, width, height, force_idr, out));
         self.release_if_faulted(encoded)
     }
@@ -2165,8 +2516,61 @@ impl ResidentVideo {
     }
 }
 
+/// Claims of the resident encoder that ended. Who waits for one sleeps on it.
+static ENCODER_FREED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static ENCODER_WAITERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Another look at an encoder nobody gave back.
+const ENTER_GUARD_NS: u64 = 4_000_000;
+
+fn encoder_freed() {
+    use core::sync::atomic::Ordering;
+    ENCODER_FREED.fetch_add(1, Ordering::SeqCst);
+    if ENCODER_WAITERS.load(Ordering::SeqCst) != 0 { sched_arm64::futex_wake(ENCODER_FREED.as_ptr(), u32::MAX); }
+}
+
+/// The JIT's claim of the resident encoder.
+struct EncoderCall(Option<super::apple_m0_contract::MediaCall<'static>>);
+
+impl Drop for EncoderCall {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        encoder_freed();
+    }
+}
+
+/// Claims the resident encoder for a call from the JIT, waiting out other claims for `limit_ns`.
+/// The service thread's, a submission's and a finish's are short. `None` once the device closed.
+fn enter_resident(ctx: u64, limit_ns: u64) -> Option<EncoderCall> {
+    use core::sync::atomic::Ordering;
+    let start = timer::monotonic_ns();
+    let seen = core::cell::Cell::new(0);
+    // The count is read before each try, so a claim that ends after it is not slept through.
+    let claim = || {
+        seen.set(ENCODER_FREED.load(Ordering::SeqCst));
+        RESIDENT_VIDEO_CTX.enter(ctx)
+    };
+    let wait = || {
+        let left = limit_ns.saturating_sub(timer::monotonic_ns().saturating_sub(start));
+        if left == 0 { return false; }
+        ENCODER_WAITERS.fetch_add(1, Ordering::SeqCst);
+        let slept = sched_arm64::futex_wait(ENCODER_FREED.as_ptr(), seen.get(), left.min(ENTER_GUARD_NS) as i64);
+        ENCODER_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        // A Hard-RT thread, or none yet, cannot sleep.
+        if slept == -22 { sched_arm64::yield_now(); }
+        true
+    };
+    loop {
+        if let Some(guard) = SERVICE_HOLD.enter(claim, wait) {
+            return Some(EncoderCall(Some(guard)));
+        }
+        if !wait() {
+            return None;
+        }
+    }
+}
+
 extern "C" fn video_handoff_is_healthy(ctx: u64) -> u32 {
-    let Some(_guard) = RESIDENT_VIDEO_CTX.enter(ctx) else { return 0 };
+    let Some(_guard) = enter_resident(ctx, ENTER_NS) else { return 0 };
     // SAFETY: the guard exclusively holds the published resident encoder until return.
     let resident = unsafe { &*(ctx as usize as *const ResidentVideo) };
     u32::from(resident.is_healthy())
@@ -2187,7 +2591,7 @@ extern "C" fn video_handoff_encode_dma(
     if ctx == 0 || out_ptr.is_null() || out_is_key.is_null() || out_cap == 0 {
         return -i64::from(EINVAL);
     }
-    let Some(_guard) = RESIDENT_VIDEO_CTX.enter(ctx) else { return -i64::from(ENODEV) };
+    let Some(_guard) = enter_resident(ctx, SUBMIT_ENTER_NS) else { return -i64::from(ENODEV) };
     // SAFETY: the guard exclusively holds the live resident encoder. Caller owns `out_ptr[..out_cap]` & `out_is_key`.
     let resident = unsafe { &mut *(ctx as usize as *mut ResidentVideo) };
     let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
@@ -2217,7 +2621,7 @@ extern "C" fn video_handoff_encode_rgbx(
     let Some(count) = (width as usize).checked_mul(height as usize) else {
         return -i64::from(EINVAL);
     };
-    let Some(_guard) = RESIDENT_VIDEO_CTX.enter(ctx) else { return -i64::from(ENODEV) };
+    let Some(_guard) = enter_resident(ctx, SUBMIT_ENTER_NS) else { return -i64::from(ENODEV) };
     // SAFETY: the guard exclusively holds the live resident encoder. Caller owns `rgbx_ptr[..count]` and `out_ptr[..out_cap]`.
     let resident = unsafe { &mut *(ctx as usize as *mut ResidentVideo) };
     let rgbx = unsafe { core::slice::from_raw_parts(rgbx_ptr, count) };
@@ -2231,13 +2635,124 @@ extern "C" fn video_handoff_encode_rgbx(
     }
 }
 
-/// Opens the resident `SCALER0 + AVE` encoder for `width x height @ fps`, keeps it pinned on
-/// the kernel heap for the lifetime of `makepad-jit`, and returns its `MKPVID01` handoff for
-/// `/sys/apple-video-handoff`, through which `makepad-os-jit-host::apple_video_bridge`
-/// registers `KIND_APPLE_AVE = 7` on `hwenc_bridge`.
+/// Scales one picture and queues it for `AVE`, which may be encoding the one before. Returns its
+/// ticket once `SCALER0` no longer reads the source. Between polls the encoder is free, so the
+/// older picture's finish runs beside this.
+extern "C" fn video_handoff_submit(
+    ctx: u64,
+    phys_addr: u64,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    format: u32,
+    frame_options: u32,
+) -> i64 {
+    let submitted = {
+        let Some(_guard) = enter_resident(ctx, SUBMIT_ENTER_NS) else { return -i64::from(ENODEV) };
+        // SAFETY: the guard exclusively holds the live resident encoder.
+        let resident = unsafe { &mut *(ctx as usize as *mut ResidentVideo) };
+        resident.submit(phys_addr, width, height, stride_bytes, format, frame_options & 1 != 0, frame_options >> 1)
+    };
+    let ticket = match submitted {
+        Ok(ticket) => ticket,
+        Err(errno) => return i64::from(errno),
+    };
+    let clock = FrameClock(media::Wait::arm(Engine::Scaler));
+    loop {
+        {
+            let Some(_guard) = enter_resident(ctx, IN_FLIGHT_ENTER_NS) else { return -i64::from(ENODEV) };
+            // SAFETY: as above, for this claim.
+            let resident = unsafe { &mut *(ctx as usize as *mut ResidentVideo) };
+            match resident.poll_scaled(ticket) {
+                Ok(true) => return ticket as i64,
+                Ok(false) => {}
+                Err(errno) => return i64::from(errno),
+            }
+        }
+        clock.wait(20_000);
+    }
+}
+
+/// Waits for picture `ticket`, the oldest in flight, and copies its access unit to
+/// `out_ptr[..out_cap]`. A null `out_ptr` discards it.
+extern "C" fn video_handoff_finish(ctx: u64, ticket: u64, out_ptr: *mut u8, out_cap: usize, out_is_key: *mut u32) -> i64 {
+    if !out_ptr.is_null() && (out_is_key.is_null() || out_cap == 0) {
+        return -i64::from(EINVAL);
+    }
+    let clock = FrameClock(media::Wait::arm(Engine::Ave));
+    loop {
+        {
+            let Some(_guard) = enter_resident(ctx, IN_FLIGHT_ENTER_NS) else { return -i64::from(ENODEV) };
+            // SAFETY: the guard exclusively holds the live resident encoder until the end of this pass.
+            let resident = unsafe { &mut *(ctx as usize as *mut ResidentVideo) };
+            // SAFETY: the caller owns `out_ptr[..out_cap]` for the whole call.
+            let out = (!out_ptr.is_null()).then(|| unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) });
+            match resident.poll_encoded(ticket, out) {
+                Ok(Some((written, is_key))) => {
+                    if !out_is_key.is_null() {
+                        // SAFETY: a non-null `out_is_key` is the caller's `u32`.
+                        unsafe { out_is_key.write(u32::from(is_key)) };
+                    }
+                    return written as i64;
+                }
+                Ok(None) => {}
+                Err(errno) => return i64::from(errno),
+            }
+        }
+        clock.wait(20_000);
+    }
+}
+
+/// Publishes the version 3 record beside the version 2 one the launch writes from the same
+/// `handoff`, or removes the last boot's. Bound to the boot by the `AppleHandoff` already in the
+/// store, as its reader is.
+fn publish_v3(handoff: Option<AppleVideoHandoff>) {
+    let key = APPLE_VIDEO_HANDOFF_V3_KEY.as_bytes();
+    let written = boot_store::with_store(|s| {
+        let Some(base) = handoff else {
+            return if s.stat_kv(key)?.is_some() { s.delete_kv(key) } else { Ok(()) };
+        };
+        let mut raw = [0u8; APPLE_HANDOFF_BYTES];
+        let len = s.get_kv(APPLE_HANDOFF_KEY.as_bytes(), &mut raw)?;
+        let boot = raw.get(..len).and_then(|raw| AppleHandoff::from_bytes(raw).ok()).ok_or(HalError::Unsupported)?;
+        let record = AppleVideoHandoffV3 {
+            base,
+            submit_fn: video_handoff_submit as *const () as usize as u64,
+            finish_fn: video_handoff_finish as *const () as usize as u64,
+            slots: VIDEO_SLOTS as u32,
+        };
+        s.put_kv(key, &record.encode(boot.crc()))
+    });
+    match written {
+        Ok(()) if handoff.is_some() => vlog!("[video] wrote {APPLE_VIDEO_HANDOFF_V3_KEY}: {VIDEO_SLOTS} overlapped slots"),
+        Ok(()) => {}
+        Err(e) => vlog!("[video] {APPLE_VIDEO_HANDOFF_V3_KEY} not updated: {e:?}"),
+    }
+}
+
+/// [`open_resident_encoder`], with its version 3 record published or the last boot's removed.
 pub(super) fn open_resident_pipeline(
     chip: u16,
     reserved: &[DtbMemRegion],
+    codec: AveCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    nominal_kbps: u32,
+) -> Result<AppleVideoHandoff, String> {
+    let opened = open_resident_encoder(chip, reserved, codec, width, height, fps, nominal_kbps);
+    publish_v3(opened.as_ref().ok().copied());
+    opened
+}
+
+/// Opens the resident `SCALER0 + AVE` encoder for `width x height @ fps`, keeps it pinned on
+/// the kernel heap for the lifetime of `makepad-relax`, and returns its `MKPVID01` handoff for
+/// `/sys/apple-video-handoff`, through which `makepad-os-relax-host::apple_video_bridge`
+/// registers `KIND_APPLE_AVE = 7` on `hwenc_bridge`.
+fn open_resident_encoder(
+    chip: u16,
+    reserved: &[DtbMemRegion],
+    codec: AveCodec,
     width: u32,
     height: u32,
     fps: u32,
@@ -2252,12 +2767,12 @@ pub(super) fn open_resident_pipeline(
     };
     let t0 = timer::monotonic_ns();
     let opening = RESIDENT_VIDEO_CTX.begin_open().ok_or("resident encoder unavailable")?;
-    let cfg = if chip == 0x8132 {
-        AveSessionConfig::desklink_hevc(width, height, fps, nominal_kbps)
-    } else {
-        AveSessionConfig::desklink_h264(width, height, fps, nominal_kbps)
+    let cfg = match codec {
+        AveCodec::Hevc => AveSessionConfig::desklink_hevc(width, height, fps, nominal_kbps),
+        AveCodec::H264 => AveSessionConfig::desklink_h264(width, height, fps, nominal_kbps),
     };
-    let pipe = AppleVideoPipeline::open_engines(chip, scaler, ave, cfg, 0)?;
+    let room = mm_heap::try_room::<ResidentVideo>().ok_or("no memory for the resident encoder")?;
+    let pipe = AppleVideoPipeline::open_engines(chip, &scaler, &ave, cfg, 0)?;
     // PMP RTKit needs the boot ADT and is never shut down once started, so it comes up here.
     // Its video votes wait for the first frame.
     let pmp = if chip != 0x8132 {
@@ -2276,7 +2791,7 @@ pub(super) fn open_resident_pipeline(
     let parameter_sets = pipe.sps_pps().len();
     // The allocation stays private until `publish` below; only `quiesce_resident_pipeline` frees it.
     let has_pmp = pmp.is_some();
-    let resident = Box::into_raw(Box::new(ResidentVideo { chip, scaler, ave, pipe: Some(pipe), recover: None, pmp }));
+    let resident = Box::into_raw(Box::write(room, ResidentVideo { chip, scaler, ave, pipe: Some(pipe), recover: None, pmp }));
     let handoff = AppleVideoHandoff {
         chip_id: u32::from(chip),
         max_width: width,
@@ -2303,17 +2818,38 @@ pub(super) fn open_resident_pipeline(
     Ok(handoff)
 }
 
-/// Answers PMP's queued RTKit messages while no encode holds the resident encoder, so its
-/// outbox does not fill between frames. A no-op without a resident PMP, a busy encoder or a
-/// detached link. Never waits.
-pub(super) fn service_resident_pmp() {
-    let ctx = RESIDENT_PMP_CTX.load(core::sync::atomic::Ordering::Acquire);
-    let Some(_guard) = RESIDENT_VIDEO_CTX.enter(ctx as u64) else { return };
-    // SAFETY: the claim excludes encodes and shutdown, and `ctx` equals the published pointer.
-    let resident = unsafe { &mut *(ctx as *mut ResidentVideo) };
-    if let Some(pmp) = resident.pmp.as_mut() {
-        pmp.service_mbox();
+/// When [`service_resident_pmp`] has rail votes to withdraw, unless a frame comes first. `None`
+/// while there is nothing to release.
+pub(super) fn rail_release_ns() -> Option<u64> { VIDEO_IDLE.deadline() }
+
+/// Withdraws the video votes of an encoder idle for a second and, when `pump`, answers PMP's
+/// queued RTKit messages, so its outbox does not fill between frames. A no-op without a resident
+/// PMP, a busy encoder or a detached link. Never waits. Every other call costs one clock read.
+pub(super) fn service_resident_pmp(pump: bool) {
+    if !pump && !VIDEO_IDLE.due(timer::monotonic_ns()) {
+        return;
     }
+    let ctx = RESIDENT_PMP_CTX.load(core::sync::atomic::Ordering::Acquire);
+    SERVICE_HOLD.with(|| RESIDENT_VIDEO_CTX.enter(ctx as u64), |_guard| {
+        // SAFETY: the claim excludes encodes and shutdown, and `ctx` equals the published pointer.
+        let resident = unsafe { &mut *(ctx as *mut ResidentVideo) };
+        if let Some(pmp) = resident.pmp.as_mut() {
+            pmp.service_mbox();
+            if pump {
+                pmp.log_released();
+            }
+        }
+        if pump {
+            resident.reap_unclaimed(timer::monotonic_ns());
+        }
+        resident.release_if_idle();
+    });
+    encoder_freed();
+}
+
+/// The rail votes of an idle encoder are due to go, or on their way: PMP answers within a few passes.
+pub(super) fn pmp_has_pending_release() -> bool {
+    RESIDENT_PMP_CTX.load(core::sync::atomic::Ordering::Acquire) != 0 && VIDEO_IDLE.due(timer::monotonic_ns())
 }
 
 pub(super) fn drain_resident_calls() {
@@ -2386,7 +2922,7 @@ fn verify_hevc_scanout(chip: u16, graph: &AdtMediaGraph) -> Result<(), String> {
         return Err(String::from("SCALER0 or AVE absent in ADT"));
     };
     let cfg = AveSessionConfig::desklink_hevc(w, h, 120, 35_000);
-    let pipe = AppleVideoPipeline::open_engines(chip, scaler, ave, cfg, 0)?;
+    let pipe = AppleVideoPipeline::open_engines(chip, &scaler, &ave, cfg, 0)?;
     let mut out = alloc::vec![0u8; pipe.layout.coded_data_slot_bytes() as usize + pipe.param_sets_len];
     let mut resident = ResidentVideo { chip, scaler, ave, pipe: Some(pipe), recover: None, pmp: None };
     let mut dma = AppleDma;
@@ -2499,7 +3035,7 @@ fn run_4k_hevc_vmax_gate(
         let pmgr = KernelPmgrBus::new();
         match ApplePmp::boot_from_adt(adt, chip, &pmgr) {
             Ok(mut pmp) => {
-                let _ = pmp.boost_video_vmax();
+                pmp.boost_video_vmax();
                 let cfg_h264 = AveSessionConfig::desklink_h264(W, H, FPS, KBPS)
                     .with_tuning(AveThroughputMode::Ultra1, true, 0);
                 if let Ok(mut p264) = AppleVideoPipeline::open_with_config_and_pool(chip, graph, cfg_h264, min_pool) {
@@ -2511,7 +3047,7 @@ fn run_4k_hevc_vmax_gate(
                         vlog!("[video] V6 VMAX(SOC=2) 4K H.264 OVERLAP (Ultra1=7, 10f): avg={avg_us}us min={min_us}us max={max_us}us (~{fi}.{ff} FPS) bs={bs}B");
                     }
                     flush_usb(pump, 40);
-                    let _ = pmp.boost_video_vovd();
+                    pmp.boost_video_vovd();
                     if let Ok((_, _, sc_us, av_us)) = p264.encode_dma_surface(scanout.bus(), W, H, STRIDE, FORMAT_BGRA8888, false, 0, &mut out) {
                         vlog!("[video] V6 VOVD(SOC=3) 4K H.264 SERIAL: scaler={sc_us}us ave={av_us}us");
                     }
@@ -2621,7 +3157,7 @@ fn run_4k_hevc_vmax_gate(
     let mut live_pmp = match ApplePmp::boot_from_adt(adt, chip, &pipe.pmgr) {
         Ok(mut pmp) => {
             flush_usb(pump, 40);
-            let _ = pmp.boost_video_vmax();
+            pmp.boost_video_vmax();
             flush_usb(pump, 40);
             Some(pmp)
         }
@@ -2671,7 +3207,7 @@ fn run_4k_hevc_vmax_gate(
 
         // 5b2. VOVD (SOC=3, 790 mV) 4K HEVC `SCALER0 || AVE` overlapped 10-frame hero burst!
         if let Some(pmp) = live_pmp.as_mut() {
-            let _ = pmp.boost_video_vovd();
+            pmp.boost_video_vovd();
             flush_usb(pump, 30);
             if let Ok((_, _, sc_us, av_us)) = pipe.encode_dma_surface(scanout.bus(), W, H, STRIDE, FORMAT_BGRA8888, false, 0, &mut out) {
                 vlog!("[video] V6 VOVD(SOC=3) 4K HEVC SERIAL (Ultra1=7, LA=0): scaler={sc_us}us ave={av_us}us");

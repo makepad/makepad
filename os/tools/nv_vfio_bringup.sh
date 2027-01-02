@@ -18,7 +18,7 @@
 # The boot folder (Option B): esp/EFI/BOOT/BOOTX64.EFI, esp/makepados.elf, esp/makepad-jit and
 # esp/store.img; the UEFI loader passes the JIT image and the store (in RAM) to the kernel.
 #
-# Checkpoints (guest steps of jit_host/src/nv_bridge.rs, run when the disk holds /s3b/hw):
+# Checkpoints (guest steps of relax_host/src/nv_bridge.rs, run when the disk holds /s3b/hw):
 #   HW-1 hw_pci_bar_msix_ok             MCFG finds the GB20x, BAR0/BAR1/ReBAR, MSI-X entries
 #   HW-2 hw_gsp_fmc_init_done_ok        Radix3 firmware load, GSP-FMC, CPU sequencer, INIT_DONE
 #   HW-3 hw_gmmu_ce_dma_roundtrip_ok    4-level GPU VAS, copy engine 64 KiB H2D -> D2D -> D2H
@@ -169,9 +169,9 @@ fi
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$OS/kernel/target/production")
 (cd "$OS/platforms/x86_64/boot"     && cargo build --release --target x86_64-unknown-uefi --target-dir "$OS/platforms/x86_64/boot/target")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$OS/kvm_run/target")
-(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/jit_host/target")
+(cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/relax_host/target")
 KERNEL="$OS/kernel/target/production/x86_64-unknown-none/release/makepados"
-JIT="$OS/jit_host/target/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$OS/relax_host/target/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$OS/kvm_run/target/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   # A CARGO_BUILD_TARGET in the environment puts the host build under target/<triple>/release.

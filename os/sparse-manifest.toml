@@ -79,6 +79,7 @@ include = [
     "os/drivers/**",
     "os/platforms/apple/drivers/**",
     "os/platforms/rk3399/drivers/**",
+    "os/platforms/rpi5/drivers/**",
     "os/wm/**",
     "os/net/**", # includes src/roots.bin, required by roots_bin.rs
     "os/desklink/**",
@@ -158,18 +159,18 @@ include = [
     "libs/relax/backend/src/**",
     "libs/relax/session/Cargo.toml",
     "libs/relax/session/src/**",
-    "os/jit_host/Cargo.toml",
-    "os/jit_host/src/**",
+    "os/relax_host/Cargo.toml",
+    "os/relax_host/src/**",
 ]
 exclude = [
     "**/target/**",
     "**/tests/fixtures/**",
 ]
 
-# On-device cached JIT boot (`jit_host` app_boot): the sources Relax compiles on the device,
+# On-device cached JIT boot (`relax_host` app_boot): the sources Relax compiles on the device,
 # with the resources they embed (fonts, icons, shaders: nothing the compile reads is excluded).
 # Each app profile lists its package's Cargo closure: every workspace package its normal and
-# build dependencies reach, resolved for x86_64-unknown-linux-gnu (the target makepad-jit
+# build dependencies reach, resolved for x86_64-unknown-linux-gnu (the target makepad-relax
 # runs as on both machines) with the workspace's unified features, so it may hold more than one
 # build needs, never less. A nested package is covered by its parent directory's pattern.
 # Regenerate from `cargo metadata --filter-platform x86_64-unknown-linux-gnu` when an app's
@@ -213,6 +214,7 @@ include = [
     "libs/a11y/**",
     "libs/ab_glyph_rasterizer/**",
     "libs/ai/accel/**",
+    "libs/ai/cpu_matrix/**",
     "libs/ai/cuda/**",
     "libs/ai/hub/**",
     "libs/ai/llm/**",
@@ -265,6 +267,7 @@ include = [
     "libs/core_util/**",
     "libs/cpu_budget/**",
     "libs/csg/csg_math/**",
+    "libs/csg/csg_mesh/**",
     "libs/dbus_wire/**",
     "libs/drumkit/**",
     "libs/drumkit_phys/**",
@@ -330,6 +333,7 @@ include = [
     "libs/remesh/**",
     "libs/remote/**",
     "libs/remote_core/**",
+    "libs/ray_bvh/**",
     "libs/render/**",
     "libs/render_graph/**",
     "libs/render_material/**",
@@ -348,7 +352,10 @@ include = [
     "libs/strict_json/**",
     "libs/svg/**",
     "libs/system_speech/**",
+    "libs/terminal_core/**",
     "libs/texcomp/**",
+    "libs/texture_baker/**",
+    "libs/texture_recipe/**",
     "libs/thread_local/**",
     "libs/toml_parser/**",
     "libs/tsdf/**",
@@ -383,7 +390,9 @@ include = [
     "libs/zune/zune-qoi/**",
     "os/abi/**",
     "os/core/**",
+    "os/drivers/usb/usb_audio/**",
     "os/platforms/apple/core/**",
+    "os/platforms/rk3399/drivers/rk3399_display/**",
     "os/platforms/rk3399/drivers/rk3399_dwc3_gadget/**",
     "platform/**",
     "widgets/**",
@@ -402,6 +411,7 @@ include = [
     "src/lib.rs",
     "dso/Cargo.toml",
     "dso/src/**",
+    "dso/resources/icons/*.svg",
 ]
 exclude = [
     "**/target/**",
@@ -413,13 +423,33 @@ exclude = [
     "*.md",
 ]
 
-# The WM launches msh from the separate apps repository mounted at /src/apps/apps.
-# Its path dependencies live in the surrounding jit-wm-apps pack.
+# The WM's apps from the separate apps repository, mounted at /src/apps/apps: the shell and
+# every other one the prewarm catalog (SHIPPED_PREWARM_APPS) names there. Their path
+# dependencies live in the surrounding jit-wm-apps pack.
 [profiles.apps-msh]
 include = [
     "/Cargo.toml",
     "src/lib.rs",
+    "amp/**",
+    "calculator/**",
+    "clock/**",
+    "code/**",
+    "files/**",
+    "image/**",
+    "looper/**",
+    "mail/**",
+    "mixer/**",
     "msh/**",
+    "notes/**",
+    "pdf/**",
+    "photos/**",
+    "score/**",
+    "sheets/**",
+    "task/**",
+    "terminal/**",
+    "video/**",
+    "weather/**",
+    "write/**",
 ]
 exclude = [
     "**/target/**",
@@ -459,6 +489,7 @@ include = [
     "libs/a11y/**",
     "libs/ab_glyph_rasterizer/**",
     "libs/ai/accel/**",
+    "libs/ai/cpu_matrix/**",
     "libs/ai/cuda/**",
     "libs/ai/hub/**",
     "libs/ai/hub_panel/**",
@@ -509,6 +540,7 @@ include = [
     "libs/core_util/**",
     "libs/cpu_budget/**",
     "libs/csg/csg_math/**",
+    "libs/csg/csg_mesh/**",
     "libs/dbus_wire/**",
     "libs/desk_link/**",
     "libs/desk_link_panel/**",
@@ -573,6 +605,7 @@ include = [
     "libs/remesh/**",
     "libs/remote/**",
     "libs/remote_core/**",
+    "libs/ray_bvh/**",
     "libs/render/**",
     "libs/render_graph/**",
     "libs/render_material/**",
@@ -592,6 +625,8 @@ include = [
     "libs/system_speech/**",
     "libs/teamtalk/**",
     "libs/texcomp/**",
+    "libs/texture_baker/**",
+    "libs/texture_recipe/**",
     "libs/thread_local/**",
     "libs/toml_parser/**",
     "libs/tsdf/**",
@@ -626,6 +661,7 @@ include = [
     "os/abi/**",
     "os/core/**",
     "os/platforms/apple/core/**",
+    "os/platforms/rk3399/drivers/rk3399_display/**",
     "platform/**",
     "widgets/**",
 ]
@@ -647,11 +683,13 @@ include = [
     "libs/piano_waveguide/**",
     "libs/soundfont/**",
     "libs/stitch/**",
+    "libs/terminal_core/**",
     "libs/wasm_remote/**",
     "libs/wasm_strip/**",
     "libs/web_pack/**",
     "libs/webrtc/**",
     "libs/zstd_decode/**",
+    "os/drivers/usb/usb_audio/**",
     "os/platforms/rk3399/drivers/rk3399_dwc3_gadget/**",
 ]
 # Only bold Chinese, Japanese and Korean text in the desktop's own labels uses it.
@@ -666,6 +704,7 @@ exclude = [
 inherits = "jit-dso-wm"
 include = [
     "apps/browser/**",
+    "libs/bigint/**",
     "libs/call/**",
     "libs/file_preview/**",
     "libs/jpeg-encoder/**",
@@ -731,6 +770,7 @@ include = [
     "libs/audio_route/**",
     "libs/audio_unit_host/**",
     "libs/beat/**",
+    "libs/bigint/**",
     "libs/bounded_http/**",
     "libs/box3d/**",
     "libs/call/**",
@@ -783,6 +823,8 @@ include = [
     "libs/score/**",
     "libs/score_import/**",
     "libs/score_layout/**",
+    "libs/score_live/examples/classical/performances/**", # embedded by the Score app
+    "libs/score_pdf/src/sha256.rs", # a module of tools/agents
     "libs/score_play/**",
     "libs/score_render/**",
     "libs/score_ui/**",
@@ -793,6 +835,7 @@ include = [
     "libs/splat/**",
     "libs/term/**",
     "libs/terminal_core/**",
+    "libs/tree_bundle/**",
     "libs/usb/**",
     "libs/web/agent/**",
     "libs/web/audio/**",
@@ -836,6 +879,7 @@ include = [
     "os/drivers/net/wireless/**",
     "os/drivers/usb/usb_printer/**",
     "os/gpu_exec/**",
+    "os/kernel/src/dev/gb202_resources.rs", # a module of os/platforms/x86_64/nv
     "os/kvm_run/**",
     "os/net/**",
     "os/platforms/apple/installer/**",
@@ -843,6 +887,7 @@ include = [
     "os/platforms/x86_64/nv_sass/**",
     "os/std_shim/**",
     "os/tools/dho900_img/pkg/**",
+    "os/tools/dho900_img/src/sha1.rs", # a module of its pkg
     "os/tools/rpi5_img/**",
     "os/tools/vm_img/**",
     "os/video_codec/**",

@@ -239,6 +239,15 @@ pub trait GfxRtkitTransport {
     fn set_ap_power(&mut self, state: u16) -> Result<(), FwError>;
     fn delay_ms(&mut self, ms: u32);
     fn poll_wait(&mut self) {}
+    /// Whether [`Self::restart`] can bring the coprocessor back.
+    fn can_restart(&self) -> bool { false }
+    /// Leaves the coprocessor as it was before the first boot: halted, its handoff page cold, its
+    /// endpoints closed and no message kept. It sleeps, or an earlier restart got no further.
+    fn restart(&mut self, _mem: &mut impl UatMemory) -> Result<(), FwError> {
+        Err(FwError::Transport("this transport cannot restart gfx-asc"))
+    }
+    /// The device is open. From here its owner services the rings.
+    fn running(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -302,6 +311,11 @@ impl AgxSession {
 
     pub const fn init_ack_msg(&self) -> Option<u64> {
         self.init_ack_msg
+    }
+
+    /// The device stopped answering: no more work goes to it, and [`Self::quiesce`] waits for none.
+    pub fn fail(&mut self) {
+        if self.state == AgxSessionState::Running { self.state = AgxSessionState::Faulted; }
     }
 
     /// Validates placement, verifies UAT translation, writes `InitData`, starts endpoints, and awaits ack.
@@ -414,9 +428,11 @@ impl AgxSession {
                 self.state = AgxSessionState::Faulted;
                 Err(FwError::GpuFault(crate::regs::SgxRegs::new(mmio).fault_if_powered()))
             }
+            // G16G reports faults as timeouts too (§6.1): only valid fault registers tell them apart.
             G16Event::Timeout => {
                 self.state = AgxSessionState::Faulted;
-                Err(FwError::GpuTimeout)
+                let fault = crate::regs::SgxRegs::new(mmio).fault_if_powered().filter(|f| f.valid);
+                Err(fault.map_or(FwError::GpuTimeout, |f| FwError::GpuFault(Some(f))))
             }
             _ => handle(event),
         })
@@ -783,6 +799,31 @@ mod tests {
             } else {
                 assert_eq!(err, FwError::GpuFault(None));
                 assert_eq!(mmio.reads(), [FNDR_GPC_PSTATE_CTL]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_timeout_event_with_valid_fault_registers_is_a_fault() {
+        use crate::regs::FNDR_GPC_PSTATE_CTL;
+        let (mut mem, uat) = rx_memory();
+        let cursor = uat.resolve(&mem, None, crate::ring::EVENT_STATE).unwrap();
+        for i in 0..3u64 {
+            uat.write_virtual(&mut mem, None, crate::ring::EVENT_RING + i * 0x48, &4u32.to_le_bytes()).unwrap();
+        }
+        mem.write_u32(cursor + 0x20, 3).unwrap();
+        // Powered with a fault latched, powered without one, and gated.
+        for (power, info, fault) in [(7, 1 | 2 << 17, Some(2)), (7, 0, None), (0x10, 1, None)] {
+            let mmio = MockAgxMmio::new();
+            mmio.set(FNDR_GPC_PSTATE_CTL, power);
+            mmio.set(0xd8c0, info);
+            let mut session = AgxSession::new(1);
+            session.state = AgxSessionState::Running;
+            let err = session.service_events(&uat, &mut mem, &mmio, |_| panic!()).unwrap_err();
+            assert_eq!(session.state(), AgxSessionState::Faulted);
+            match fault {
+                Some(slot) => assert!(matches!(err, FwError::GpuFault(Some(f)) if f.vm_slot == slot), "{err:?}"),
+                None => assert_eq!(err, FwError::GpuTimeout),
             }
         }
     }

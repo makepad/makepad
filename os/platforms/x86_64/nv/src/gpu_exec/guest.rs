@@ -38,7 +38,9 @@ impl<'a,T: NvTransport> NvGuestFactory<'a,T> {
         let queue = self.device.upgrade().ok_or_else(lost)?.open(cap, used)?;
         Ok(NvGuestContext {
             queue, compiler: Arc::default(),
-            caps: GpuCaps { family: GpuFamily::Nv, image_alignment: u64::from(PITCH_TARGET_ALIGN), max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32, ..GpuCaps::default() },
+            caps: GpuCaps { family: GpuFamily::Nv, image_alignment: u64::from(PITCH_TARGET_ALIGN), max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32,
+                // RGBA16F is encoded but unproven on hardware.
+                images: ImageCaps::default(), ..GpuCaps::default() },
             next_mem: 0, memory: BTreeMap::new(), by_va: BTreeMap::new(), pending: BTreeMap::new(),
             kernels: Vec::new(), programs: Vec::new(), texture_slots: Vec::new(),
             submitted: 0, progress: Progress { done: 0, fault: None }, jobs: VecDeque::new(), held: 0,
@@ -212,13 +214,15 @@ impl<T: NvTransport> NvGuestContext<'_,T> {
                 }
                 Cmd::ImageToBuffer { src, rect, dst, dst_off, row_pitch } => self.copy_rows(src, rect, dst, dst_off, row_pitch, false)?,
                 Cmd::BufferToImage { src, src_off, row_pitch, dst, rect } => self.copy_rows(dst, rect, src, src_off, row_pitch, true)?,
+                Cmd::ImageToImage { src, dst, op: ImageOp::Copy, region } => self.copy_image(src, dst, region)?,
+                Cmd::ImageToImage { .. } => return Err(GpuError::Unsupported),
                 Cmd::Dispatch { kernel, params, groups } => {
                     let kernel = self.kernel(kernel, params, groups)?;
                     if groups.contains(&0) { continue; }
                     DomainCmd::Dispatch { kernel, grid: groups, params }
                 }
-                Cmd::BeginPass { color, depth, clear } => {
-                    if depth.is_some() || clear.depth.is_some() { return Err(GpuError::Unsupported); }
+                Cmd::BeginPass { color, depth, clear, resolve } => {
+                    if resolve.is_some() || depth.is_some() || clear.depth.is_some() { return Err(GpuError::Unsupported); }
                     in_pass = true;
                     DomainCmd::BeginPass { color: self.color_target(color)?, clear: clear.color }
                 }

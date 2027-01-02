@@ -55,6 +55,7 @@ pub struct ImageCreateInfo {
     /// Bytes per row, or the smallest fitting pitch aligned to at least 256 bytes.
     pub row_pitch: Option<u32>,
     pub usage: ImageUsage,
+    pub samples: Samples,
 }
 
 #[derive(Clone, Debug)]
@@ -69,7 +70,10 @@ pub struct GraphicsPipelineDesc {
     pub front_ccw: bool,
     pub depth_test: bool,
     pub depth_write: bool,
-    pub blend: bool,
+    pub depth_compare: CompareOp,
+    pub blend: Blend,
+    pub samples: Samples,
+    pub alpha_to_coverage: bool,
 }
 
 struct DeviceMemory {
@@ -85,7 +89,7 @@ struct Resource {
 
 enum ResourceKind {
     Buffer(BufferUsage),
-    Image { width: u32, height: u32, format: ImageFormat, row_pitch: u32, usage: ImageUsage },
+    Image { width: u32, height: u32, format: ImageFormat, row_pitch: u32, usage: ImageUsage, samples: Samples },
     Sampler(SamplerCreateInfo),
 }
 
@@ -175,10 +179,11 @@ enum Recorded {
     Fill { dst: Handle, off: u64, len: u64, word: u32 },
     Write { dst: Handle, off: u64, data: Arc<[u8]> },
     Dispatch { pipeline: Handle, params: Parameters, groups: [u32; 3] },
-    BeginPass { color: Handle, depth: Option<Handle>, clear: Clear },
+    BeginPass { color: Handle, depth: Option<Handle>, clear: Clear, resolve: Option<Resolve<Handle>> },
     Draw(Box<Draw>),
     EndPass,
     CopyImage { dir: Direction, image: Handle, rect: [u32; 4], buffer: Handle, off: u64, row_pitch: u32 },
+    ImageToImage { src: Handle, dst: Handle, op: ImageOp, region: ImageRegion },
     Barrier,
 }
 
@@ -190,13 +195,20 @@ enum State {
     Executable,
 }
 
+#[derive(Clone, Copy)]
+struct Attachments {
+    color: Handle,
+    depth: Option<Handle>,
+    resolve: Option<Resolve<Handle>>,
+}
+
 #[derive(Default)]
 struct CommandBuffer {
     state: State,
     pipeline: Option<Handle>,
     sets: Vec<Option<BoundSet>>,
     push: Vec<u8>,
-    pass: Option<(Handle, Option<Handle>)>,
+    pass: Option<Attachments>,
     viewport: Option<[f32; 6]>,
     scissor: Option<[u32; 4]>,
     vertex: [Option<(Handle, u64, u32)>; 2],
@@ -314,6 +326,8 @@ impl<C: GpuContext> VkExec<C> {
         self.cache.pool = pool;
     }
 
+    pub(super) fn stop_with(&mut self, stop: Arc<AtomicBool>) { self.ctx.stop_with(stop) }
+
     fn check_live(&self) -> Result<(), GpuError> {
         if let Some(fault) = self.lost { return Err(GpuError::ContextLost(fault)) }
         Ok(())
@@ -372,20 +386,27 @@ impl<C: GpuContext> VkExec<C> {
 
     pub fn create_image(&mut self, info: ImageCreateInfo) -> Result<Handle, GpuError> {
         self.check_live()?;
-        let ImageCreateInfo { width, height, format, row_pitch, usage } = info;
+        let ImageCreateInfo { width, height, format, row_pitch, usage, samples } = info;
         if width == 0 || height == 0 { return Err(GpuError::OutOfBounds) }
-        let row = width.checked_mul(4).ok_or(GpuError::OutOfBounds)?;
-        let row_pitch = row_pitch.or_else(|| self.ctx.caps().image_pitch(width)).ok_or(GpuError::OutOfBounds)?;
+        let texel = format.bytes_per_texel();
+        let row = width.checked_mul(texel * samples.count()).ok_or(GpuError::OutOfBounds)?;
+        let row_pitch = row_pitch.or_else(|| self.ctx.caps().image_pitch(width, format, samples)).ok_or(GpuError::OutOfBounds)?;
         if row_pitch < row { return Err(GpuError::OutOfBounds) }
-        check_alignment(row_pitch.into(), 4)?;
+        check_alignment(row_pitch.into(), texel.into())?;
         let color = usage.contains(ImageUsage::COLOR_ATTACHMENT);
         let depth = usage.contains(ImageUsage::DEPTH_ATTACHMENT);
-        if ((color || usage.contains(ImageUsage::SAMPLED)) && format == ImageFormat::D32F)
-            || (depth && format != ImageFormat::D32F) {
+        let sampled = usage.contains(ImageUsage::SAMPLED);
+        let caps = self.ctx.caps().images;
+        let supported = match format {
+            ImageFormat::Rgba8 | ImageFormat::Bgra8 => !depth,
+            ImageFormat::Rgba16F => !depth && (caps.half_float || !(color || sampled)),
+            ImageFormat::D32F => !color && !sampled && (caps.depth || !depth),
+        };
+        if !supported || samples != Samples::One && (sampled || !(color || depth) || !caps.multisample) {
             return Err(GpuError::Unsupported)
         }
         if color { self.ctx.prepare_graphics()?; }
-        let kind = ResourceKind::Image { width, height, format, row_pitch, usage };
+        let kind = ResourceKind::Image { width, height, format, row_pitch, usage, samples };
         let size = u64::from(row_pitch) * u64::from(height);
         self.resources.insert(Resource { binding: None, size, kind })
     }
@@ -444,12 +465,12 @@ impl<C: GpuContext> VkExec<C> {
 
     fn target(&self, image: Handle, required: ImageUsage) -> Result<Target, GpuError> {
         let resource = self.resources.get(image)?;
-        let ResourceKind::Image { width, height, format, row_pitch, usage } = resource.kind else {
+        let ResourceKind::Image { width, height, format, row_pitch, usage, samples } = resource.kind else {
             return Err(GpuError::InvalidHandle)
         };
         if !usage.contains(required) { return Err(GpuError::Unsupported) }
         let (memory, offset) = resource.binding.ok_or(GpuError::InvalidHandle)?;
-        Ok(Target { mem: self.memory.get(memory)?.gpu.id, offset, width, height, row_pitch, format })
+        Ok(Target { mem: self.memory.get(memory)?.gpu.id, offset, width, height, row_pitch, format, samples })
     }
 
     fn backing(&self, buffer: Handle) -> Result<(&Resource, &DeviceMemory, u64), GpuError> {
@@ -552,6 +573,11 @@ impl<C: GpuContext> VkExec<C> {
 
     pub fn create_graphics_pipeline(&mut self, desc: GraphicsPipelineDesc) -> Result<Handle, GpuError> {
         self.check_live()?;
+        let caps = self.ctx.caps().images;
+        if (desc.depth_test || desc.depth_write) && !caps.depth
+            || (desc.samples != Samples::One || desc.alpha_to_coverage) && !caps.multisample {
+            return Err(GpuError::Unsupported)
+        }
         let layout = self.layouts.get(desc.layout)?;
         let vs = self.shaders.get(desc.vertex_module)?;
         let fs = self.shaders.get(desc.fragment_module)?;
@@ -566,7 +592,8 @@ impl<C: GpuContext> VkExec<C> {
         let prog = self.ctx.load_draw(&native)?;
         let state = DrawState {
             viewport: [0.; 6], scissor: [0; 4], cull: desc.cull, front_ccw: desc.front_ccw,
-            depth_test: desc.depth_test, depth_write: desc.depth_write, blend: desc.blend,
+            depth_test: desc.depth_test, depth_write: desc.depth_write, depth_compare: desc.depth_compare,
+            blend: desc.blend, samples: desc.samples, alpha_to_coverage: desc.alpha_to_coverage,
         };
         self.pipelines.insert(Pipeline { layout: desc.layout, stages: Stages::Graphics { prog, plan, state } })
     }
@@ -766,16 +793,23 @@ impl<C: GpuContext> VkExec<C> {
 
     pub fn begin_render_pass(&mut self, cmd: Handle, color: Handle, depth: Option<Handle>, clear: Clear)
         -> Result<(), GpuError> {
+        self.begin_resolve_pass(cmd, color, depth, clear, None)
+    }
+
+    /// The end of the pass writes the resolve targets, whose old texels are lost.
+    pub fn begin_resolve_pass(&mut self, cmd: Handle, color: Handle, depth: Option<Handle>, clear: Clear,
+        resolve: Option<Resolve<Handle>>) -> Result<(), GpuError> {
         self.commands.get_mut(cmd)?.outside_pass()?;
-        let begin = Recorded::BeginPass { color, depth, clear };
-        let Cmd::BeginPass { color: target, depth: z, .. } = self.translate(&begin)? else {
+        let begin = Recorded::BeginPass { color, depth, clear, resolve };
+        let Cmd::BeginPass { color: target, depth: z, resolve: to, .. } = self.translate(&begin)? else {
             return Err(GpuError::InvalidHandle)
         };
         let cb = self.commands.get_mut(cmd)?;
-        for attachment in [Some(target), z].into_iter().flatten() {
+        let resolved = to.map_or([None; 2], |r| [r.color, r.depth]);
+        for attachment in [Some(target), z].into_iter().chain(resolved).flatten() {
             cb.note_write(attachment.mem, attachment.offset, attachment.byte_len()?);
         }
-        cb.pass = Some((color, depth));
+        cb.pass = Some(Attachments { color, depth, resolve });
         cb.commands.push(begin);
         Ok(())
     }
@@ -843,13 +877,14 @@ impl<C: GpuContext> VkExec<C> {
     fn record_draw(&mut self, cmd: Handle, count: u32, instances: u32, first: u32, base_vertex: Option<i32>,
         first_instance: u32) -> Result<(), GpuError> {
         let cb = self.commands.get(cmd)?;
-        let (color, depth) = cb.pass.ok_or(GpuError::InvalidHandle)?;
+        let Attachments { color, depth, resolve } = cb.pass.ok_or(GpuError::InvalidHandle)?;
         let color = self.target(color, ImageUsage::COLOR_ATTACHMENT)?;
         let pipeline = cb.pipeline.ok_or(GpuError::InvalidHandle)?;
         let pipe = self.pipelines.get(pipeline)?;
         self.layouts.get(pipe.layout)?;
         let Stages::Graphics { plan, state, .. } = &pipe.stages else { return Err(GpuError::InvalidHandle) };
         if (state.depth_test || state.depth_write) && depth.is_none() { return Err(GpuError::InvalidHandle) }
+        if state.samples != color.samples { return Err(GpuError::Unsupported) }
         let mut state = *state;
         state.viewport = cb.viewport.unwrap_or([0., 0., color.width as f32, color.height as f32, 0., 1.]);
         state.scissor = cb.scissor.unwrap_or([0, 0, color.width, color.height]);
@@ -912,12 +947,11 @@ impl<C: GpuContext> VkExec<C> {
                 _ => return Err(GpuError::Unsupported),
             };
             if target.overlaps(color)? { return Err(GpuError::OutOfBounds) }
-            if let Some(depth) = depth {
-                if target.overlaps(self.target(depth, ImageUsage::DEPTH_ATTACHMENT)?)? {
-                    return Err(GpuError::OutOfBounds)
-                }
+            let resolved = resolve.map_or([None; 2], |r| [r.color, r.depth]);
+            for image in [depth].into_iter().chain(resolved).flatten() {
+                if target.overlaps(self.target(image, ImageUsage(0))?)? { return Err(GpuError::OutOfBounds) }
             }
-            let Target { mem, offset, width, height, row_pitch, format } = target;
+            let Target { mem, offset, width, height, row_pitch, format, samples: _ } = target;
             textures.push(TextureBind {
                 mem, offset, width, height, row_pitch, format, sampler,
                 handle_cbuf_off: slot.handle_cbuf_off, size_cbuf_off: slot.size_cbuf_off,
@@ -956,6 +990,11 @@ impl<C: GpuContext> VkExec<C> {
         })
     }
 
+    pub fn image_to_image(&mut self, cmd: Handle, src: Handle, dst: Handle, op: ImageOp, region: ImageRegion)
+        -> Result<(), GpuError> {
+        self.record_copy(cmd, Recorded::ImageToImage { src, dst, op, region })
+    }
+
     fn record_copy(&mut self, cmd: Handle, copy: Recorded) -> Result<(), GpuError> {
         self.commands.get_mut(cmd)?.outside_pass()?;
         let (mem, off, len) = match self.translate(&copy)? {
@@ -967,6 +1006,7 @@ impl<C: GpuContext> VkExec<C> {
                 let region = dst.copy_region(rect, row_pitch)?;
                 (dst.mem, region.image_offset, region.image_end - region.image_offset)
             }
+            Cmd::ImageToImage { dst, .. } => (dst.mem, dst.offset, dst.byte_len()?),
             _ => return Err(GpuError::InvalidHandle),
         };
         let cb = self.commands.get_mut(cmd)?;
@@ -1047,16 +1087,26 @@ impl<C: GpuContext> VkExec<C> {
                 };
                 Cmd::Dispatch { kernel: *kernel, params: &params.bytes, groups }
             }
-            Recorded::BeginPass { color, depth, clear } => {
+            Recorded::BeginPass { color, depth, clear, resolve } => {
                 let color = self.target(color, ImageUsage::COLOR_ATTACHMENT)?;
                 let depth = depth.map(|id| self.target(id, ImageUsage::DEPTH_ATTACHMENT)).transpose()?;
                 if let Some(d) = depth {
                     if color.width != d.width || color.height != d.height { return Err(GpuError::OutOfBounds) }
+                    if color.samples != d.samples { return Err(GpuError::Unsupported) }
                     if color.overlaps(d)? { return Err(GpuError::OutOfBounds) }
                 } else if clear.depth.is_some() {
                     return Err(GpuError::InvalidHandle)
                 }
-                Cmd::BeginPass { color, depth, clear }
+                let resolve = resolve.map(|r| -> Result<_, GpuError> {
+                    let to = Resolve {
+                        color: r.color.map(|id| self.target(id, ImageUsage::COLOR_ATTACHMENT)).transpose()?,
+                        depth: r.depth.map(|id| self.target(id, ImageUsage::DEPTH_ATTACHMENT)).transpose()?,
+                        area: r.area,
+                    };
+                    to.check(&color, depth.as_ref())?;
+                    Ok(to)
+                }).transpose()?;
+                Cmd::BeginPass { color, depth, clear, resolve }
             }
             Recorded::Draw(ref draw) => {
                 let Stages::Graphics { prog, .. } = self.validate_bindings(draw.pipeline, &draw.params)? else {
@@ -1088,6 +1138,13 @@ impl<C: GpuContext> VkExec<C> {
                         src: target, rect, dst: region.mem, dst_off: region.off, row_pitch,
                     },
                 }
+            }
+            Recorded::ImageToImage { src, dst, op, region } => {
+                let src = self.target(src, ImageUsage::TRANSFER_SRC)?;
+                let dst = self.target(dst, ImageUsage::TRANSFER_DST)?;
+                if matches!(op, ImageOp::Blit(_)) && !self.ctx.caps().images.blit { return Err(GpuError::Unsupported) }
+                region.check(&src, &dst, op)?;
+                Cmd::ImageToImage { src, dst, op, region }
             }
             Recorded::Barrier => Cmd::Barrier,
         })

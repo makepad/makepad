@@ -196,6 +196,16 @@ pub enum ComputeInstruction {
     Stop,
 }
 
+/// GPR sets are masks over `r0..r95`. `slot` is the one-based scoreboard slot that completes
+/// `writes`, or zero for a synchronous instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    pub wait_mask: u8,
+    pub reads: u128,
+    pub writes: u128,
+    pub slot: u8,
+}
+
 impl ComputeInstruction {
     /// Append exactly one instruction. Errors leave the output unchanged.
     pub fn push(self, out: &mut Vec<u8>) -> Result<(), ComputeError> {
@@ -256,6 +266,43 @@ impl ComputeInstruction {
             Pop { wait_mask } => emit(&isa::encode_exec_mask_pop(wait_mask)?),
             Stop => emit(&isa::encode_halt()),
         })
+    }
+
+    /// Registers and scoreboard slots the instruction touches.
+    pub fn footprint(self) -> Footprint {
+        use ComputeInstruction::*;
+        let reg = |r: u8| 1u128 << r;
+        let span = |r: u8, format: DeviceFormat| ((1u128 << format.registers()) - 1) << r;
+        let wait = |slot: u8| if slot == 0 { 0 } else { 1u8 << (slot - 1) };
+        let (wait_mask, reads, writes, slot) = match self {
+            ReadId { dst, slot, .. } => (0, 0, reg(dst), slot),
+            Literal { dst, .. } => (0, 0, reg(dst), 0),
+            Load { dst, address, format, slot, wait_mask, .. } =>
+                (wait_mask, reg(address.index), span(dst, format), slot),
+            Store { data, address, format, wait_mask, .. } =>
+                (wait_mask, reg(address.index) | span(data, format), 0, 0),
+            Wait(mask) => (mask, 0, 0, 0),
+            DeviceFence { wait_mask } | Push { wait_mask, .. }
+            | JumpNone { wait_mask, .. } | Pop { wait_mask } => (wait_mask, 0, 0, 0),
+            Float { dst, a, b, wait_slot, .. } => (wait(wait_slot), reg(a.reg) | reg(b.reg), reg(dst), 0),
+            Fma { dst, a, b, c, wait_slot } =>
+                (wait(wait_slot), reg(a.reg) | reg(b.reg) | reg(c.reg), reg(dst), 0),
+            HalfConvert { dst, src, wait_slot, .. } => (wait(wait_slot), reg(src.reg), reg(dst), 0),
+            Bitop { dst, a, b, .. } => (0, reg(a.reg) | reg(b.reg), reg(dst), 0),
+            Shift { dst, src, wait_mask, .. } => (wait_mask, reg(src.reg), reg(dst), 0),
+            Iadd { dst, a, b, wait_mask, .. } => (wait_mask, reg(a.reg) | reg(b.reg), reg(dst), 0),
+            Imad { dst, a, b, c, wait_mask } =>
+                (wait_mask, reg(a.reg) | reg(b.reg) | reg(c.reg), reg(dst), 0),
+            Compare { a, b, wait_slot, .. } => (wait(wait_slot), reg(a.reg) | reg(b.reg), 0, 0),
+            Stop => (0, 0, 0, 0),
+        };
+        Footprint { wait_mask, reads, writes, slot }
+    }
+
+    /// Whether outstanding results have to retire first: a skipped path must not bypass a wait.
+    pub fn is_boundary(self) -> bool {
+        use ComputeInstruction::*;
+        matches!(self, Push { .. } | JumpNone { .. } | Pop { .. } | DeviceFence { .. } | Stop)
     }
 
     /// Decode exactly one canonical instruction. Re-encoding checks every
@@ -388,9 +435,6 @@ pub fn validate_apple9_compute_stage(bytes: &[u8], resource_count: usize) -> Res
     }
     let mut pending = [0u128; 6];
     let mut guards = Vec::new();
-    let reg = |r: u8| 1u128 << r;
-    let span = |r: u8, format: DeviceFormat| ((1u128 << format.registers()) - 1) << r;
-    let wait = |slot: u8| if slot == 0 { 0 } else { 1u8 << (slot - 1) };
 
     walk_apple9_stage(bytes, None, |at, bytes| {
         let inst = ComputeInstruction::decode(bytes).map_err(|error| match error {
@@ -409,28 +453,7 @@ pub fn validate_apple9_compute_stage(bytes: &[u8], resource_count: usize) -> Res
 
         // Each scoreboard slot can carry multiple outstanding destinations.
         // Retire inline dependencies before checking both reads and overwrites.
-        let (wait_mask, reads, writes, producer) = match inst {
-            ReadId { dst, slot, .. } => (0, 0, reg(dst), slot),
-            Literal { dst, .. } => (0, 0, reg(dst), 0),
-            Load { dst, address, format, slot, wait_mask, .. } =>
-                (wait_mask, reg(address.index), span(dst, format), slot),
-            Store { data, address, format, wait_mask, .. } =>
-                (wait_mask, reg(address.index) | span(data, format), 0, 0),
-            Wait(mask) => (mask, 0, 0, 0),
-            DeviceFence { wait_mask } | Push { wait_mask, .. }
-            | JumpNone { wait_mask, .. } | Pop { wait_mask } => (wait_mask, 0, 0, 0),
-            Float { dst, a, b, wait_slot, .. } => (wait(wait_slot), reg(a.reg) | reg(b.reg), reg(dst), 0),
-            Fma { dst, a, b, c, wait_slot } =>
-                (wait(wait_slot), reg(a.reg) | reg(b.reg) | reg(c.reg), reg(dst), 0),
-            HalfConvert { dst, src, wait_slot, .. } => (wait(wait_slot), reg(src.reg), reg(dst), 0),
-            Bitop { dst, a, b, .. } => (0, reg(a.reg) | reg(b.reg), reg(dst), 0),
-            Shift { dst, src, wait_mask, .. } => (wait_mask, reg(src.reg), reg(dst), 0),
-            Iadd { dst, a, b, wait_mask, .. } => (wait_mask, reg(a.reg) | reg(b.reg), reg(dst), 0),
-            Imad { dst, a, b, c, wait_mask } =>
-                (wait_mask, reg(a.reg) | reg(b.reg) | reg(c.reg), reg(dst), 0),
-            Compare { a, b, wait_slot, .. } => (wait(wait_slot), reg(a.reg) | reg(b.reg), 0, 0),
-            Stop => (0, 0, 0, 0),
-        };
+        let Footprint { wait_mask, reads, writes, slot: producer } = inst.footprint();
         let mut busy = 0;
         for (i, regs) in pending.iter_mut().enumerate() {
             if wait_mask & (1 << i) != 0 {
@@ -444,7 +467,7 @@ pub fn validate_apple9_compute_stage(bytes: &[u8], resource_count: usize) -> Res
         if producer != 0 {
             pending[usize::from(producer - 1)] |= writes;
         }
-        if busy != 0 && matches!(inst, Push { .. } | JumpNone { .. } | Pop { .. } | DeviceFence { .. } | Stop) {
+        if busy != 0 && inst.is_boundary() {
             return Err("outstanding Apple9 compute dependency at boundary");
         }
         match inst {

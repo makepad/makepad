@@ -188,7 +188,12 @@ pub fn try_parse_mbr<B: BlockReader>(
                 return Ok(None);
             }
             if cached_pvd.is_none() {
-                cached_pvd = magic::read_iso9660_pvd_at(dev, 0, count)?;
+                cached_pvd = match magic::read_iso9660_pvd_at(dev, 0, count) {
+                    Ok(pvd) => pvd,
+                    Err(FsError::DeviceGone) => return Err(FsError::DeviceGone),
+                    // Unproven, so not listed. The other entries stand on their own.
+                    Err(_) => continue,
+                };
             }
             if cached_pvd.is_none() {
                 return Ok(None);
@@ -234,7 +239,12 @@ pub fn try_parse_mbr<B: BlockReader>(
                 break;
             }
             visited.push(cur);
-            dev.read_sectors(cur, &mut ebr_buf)?;
+            match dev.read_sectors(cur, &mut ebr_buf) {
+                Ok(()) => {}
+                Err(FsError::DeviceGone) => return Err(FsError::DeviceGone),
+                // The rest of the chain is lost, what was found is not.
+                Err(_) => break,
+            }
             let Some(ebr_entries) = read_mbr_entries(&ebr_buf) else {
                 break;
             };

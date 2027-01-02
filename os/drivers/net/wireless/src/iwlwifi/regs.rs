@@ -1,10 +1,12 @@
 //! The Intel Wi-Fi register map the driver touches, the PCI ids it drives and the firmware file
 //! each one loads.
 //!
-//! Names and values follow the Linux `iwlwifi` headers (`iwl-csr.h`, `iwl-prph.h`, `iwl-fh.h`)
-//! for the 22000 (Gen2), AX210 (Gen3) and Bz families. CSR registers sit in BAR0 and are reached
-//! directly; periphery (PRPH) registers are reached through the `HBUS_TARG_PRPH_*` window and
-//! only while the MAC is awake (`CSR_GP_CNTRL` access request granted).
+//! Names and values are Intel's, for the 22000 (Gen2), AX210 (Gen3) and Bz families, used under
+//! the BSD-3-Clause option of Intel's driver (`THIRD_PARTY_NOTICES.md` at the repo root).
+//!
+//! CSR registers sit in BAR0 and are reached directly; periphery (PRPH) registers are reached
+//! through the `HBUS_TARG_PRPH_*` window and only while the MAC is awake (`CSR_GP_CNTRL` access
+//! request granted).
 #![forbid(unsafe_code)]
 
 // --- CSR block (BAR0) ----------------------------------------------------------------------------

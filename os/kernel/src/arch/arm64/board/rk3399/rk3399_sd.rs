@@ -2,8 +2,14 @@
 //! crash slot writer.
 
 use super::{mm_heap, rk3399_boot::{soc_mmio, PhysMmio}, boot_store::{StoreDev, STORE}, sd_idmac_mem};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use makepad_os_rk3399_soc::dwmmc::{BYTCNT, CMD, RINTSTS, INT_DTO, INT_DATA_ERRORS};
+use super::dho900_hw::{self, DeviceLine};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use makepad_os_rk3399_soc::dwmmc::{
+    BMOD, BMOD_DE, BYTCNT, CMD, CMD_DATA_EXPECTED, CMD_START, CMD_UPDATE_CLOCK_ONLY, CTRL, CTRL_INT_ENABLE, IDINTEN,
+    IDSTS, IDSTS_CES, IDSTS_FBE, INTMASK, INT_CMD_DONE, INT_DATA_ERRORS, INT_DTO, INT_HLE, INT_RE, INT_RTO, INT_RXDR,
+    INT_TXDR, RINTSTS,
+};
+use makepad_os_core::drv::{irq::Progress, resources::Generation};
 use makepad_os_core::sync::IrqSpinLock;
 use makepad_os_core::{block_cache::CachedBlockDevice, crash_slot::CRASH_EXTENT_BLOCKS, dtb::DtbView, hal::HalError,
     store::{BlockDevice, ExtentEntry, Store, STORE_BLOCK_SIZE}};
@@ -32,6 +38,8 @@ pub(super) fn sd_host() -> DwMmc<PhysMmio> {
 }
 
 pub(super) fn probe_if_enabled(dtb: &DtbView, opts: FastPathOptions) -> Option<(DwMmc<PhysMmio>, CardInfo, ParmTable)> {
+    // The first driver to run with the device tree at hand, before any thread can sleep.
+    dho900_hw::name_device_lines(dtb);
     let node = dtb.find_node(|n| n.unit_addr == "fe320000" && n.is_compatible("rockchip,rk3399-dw-mshc"))?;
     if !node.is_enabled() { return None; }
     match probe_sd(opts) {
@@ -150,9 +158,130 @@ impl ReadCommand {
     }
 }
 
+// --- the controller's interrupt -------------------------------------------------------------------
+//
+// `rk3399_soc::dwmmc` polls the raw interrupt status, with the controller's own interrupt output
+// off. The two hooks below sit under every register access it makes: its writes tell what it is
+// about to wait for, and a look at the status with none of that there sleeps until there is. The
+// driver's sequence, timeouts and recovery stay as they are. What takes less time than a sleep
+// is still polled.
+
+/// SPI 65 (INTID 97), level high: the interrupt of `mmc@fe320000` in the board's device tree.
+pub(super) static LINE: DeviceLine = DeviceLine::new("sdmmc", "fe320000", 65, sd_irq);
+
+/// Nothing outstanding.
+const QUIET: u8 = 0;
+/// A command waits for its response.
+const RESPONSE: u8 = 1;
+/// The engine moves the data.
+const DMA_DATA: u8 = 2;
+/// The driver moves the data, a FIFO's worth at a time.
+const PIO_DATA: u8 = 3;
+// Written by the holder of the controller only.
+static PHASE: AtomicU8 = AtomicU8::new(QUIET);
+/// When the phase began, or the driver last moved data.
+static PHASE_NS: AtomicU64 = AtomicU64::new(0);
+static HAS_DATA: AtomicBool = AtomicBool::new(false);
+static BY_DMA: AtomicBool = AtomicBool::new(false);
+/// The driver sees a stalled transfer after 1 s without progress; it gets to look this often.
+const LOOK_NS: u64 = 10_000_000;
+/// A response and half a FIFO take less than this, and a sleep costs about as much.
+const POLL_NS: u64 = 50_000;
+/// Bus fault, card error summary, and the abnormal summary that lets them through.
+const IDMAC_ERRORS: u32 = IDSTS_FBE | IDSTS_CES | 1 << 9;
+
+/// The IDMAC owns the data buffer from here on.
+pub(super) fn dma_begins() { BY_DMA.store(true, Ordering::Relaxed); }
+
+/// The status bits that end the wait of `phase`.
+const fn events_of(phase: u8) -> u32 {
+    match phase {
+        RESPONSE => INT_CMD_DONE | INT_RTO | INT_RE | INT_HLE,
+        PIO_DATA => INT_RXDR | INT_TXDR | INT_DTO | INT_DATA_ERRORS,
+        _ => INT_DTO | INT_DATA_ERRORS,
+    }
+}
+
+#[cfg_attr(relax, makepad::irq_context)]
+fn sd_irq(_: Generation) -> Progress {
+    let io = soc_mmio();
+    // The status bits are the driver's to clear, so the line goes low by its masks.
+    io.write32(SDMMC_BASE + INTMASK, 0);
+    io.write32(SDMMC_BASE + IDINTEN, 0);
+    let raised = io.read32(SDMMC_BASE + INTMASK) == 0 && has_status(&io, events_of(PHASE.load(Ordering::Relaxed)));
+    LINE.fire();
+    if raised { Progress::Useful(1) } else { Progress::Empty }
+}
+
+fn has_status(io: &PhysMmio, events: u32) -> bool {
+    // SAFETY: the mapped status registers. Read past `PhysMmio`, whose hook this runs in.
+    let r = |reg: u64| unsafe { ((SDMMC_BASE + reg + io.va_offset) as *const u32).read_volatile() };
+    r(RINTSTS) & events != 0 || r(IDSTS) & (IDSTS_FBE | IDSTS_CES) != 0
+}
+
+/// Before the driver reads the interrupt status: sleeps until it shows what the driver waits for.
+#[inline]
+pub(super) fn await_sd_status(addr: u64) {
+    if addr == SDMMC_BASE + RINTSTS && PHASE.load(Ordering::Relaxed) != QUIET { sleep_until_status(); }
+}
+
+#[cold]
+fn sleep_until_status() {
+    // The crash slot writer takes no lock and never sleeps.
+    if CRASH_SD_OWNER.load(Ordering::Relaxed) != NO_CORE { return; }
+    let io = soc_mmio();
+    let phase = PHASE.load(Ordering::Relaxed);
+    let events = events_of(phase);
+    if has_status(&io, events) { return; }
+    if phase != DMA_DATA && super::timer::monotonic_ns().saturating_sub(PHASE_NS.load(Ordering::Relaxed)) < POLL_NS { return; }
+    if !LINE.can_park() { return; }
+    let ctrl = io.read32(SDMMC_BASE + CTRL);
+    let idinten = io.read32(SDMMC_BASE + IDINTEN);
+    LINE.park(LOOK_NS, || {
+        io.write32(SDMMC_BASE + INTMASK, events);
+        io.write32(SDMMC_BASE + IDINTEN, if BY_DMA.load(Ordering::Relaxed) { IDMAC_ERRORS } else { 0 });
+        io.write32(SDMMC_BASE + CTRL, ctrl | CTRL_INT_ENABLE);
+        // SAFETY: a barrier; the read-back completes the writes at the controller.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        io.read32(SDMMC_BASE + CTRL);
+    }, || has_status(&io, events));
+    // As the driver left them for a polled wait.
+    io.write32(SDMMC_BASE + INTMASK, 0);
+    io.write32(SDMMC_BASE + IDINTEN, idinten);
+    io.write32(SDMMC_BASE + CTRL, ctrl);
+}
+
+/// What the driver waits for after writing `value` to `reg`, if that changes it.
+fn next_phase(phase: u8, reg: u64, value: u32) -> Option<u8> {
+    match (reg, phase) {
+        (CMD, _) if value & CMD_START != 0 => {
+            HAS_DATA.store(value & CMD_DATA_EXPECTED != 0, Ordering::Relaxed);
+            Some(if value & CMD_UPDATE_CLOCK_ONLY != 0 { QUIET } else { RESPONSE })
+        }
+        (RINTSTS, RESPONSE) => Some(match (value == INT_CMD_DONE && HAS_DATA.load(Ordering::Relaxed), BY_DMA.load(Ordering::Relaxed)) {
+            (false, _) => QUIET,
+            (true, true) => DMA_DATA,
+            (true, false) => PIO_DATA,
+        }),
+        (RINTSTS, PIO_DATA) => Some(if value & INT_DTO != 0 { QUIET } else { PIO_DATA }),
+        // The driver stops, aborts or resets the engine.
+        (BMOD, _) if value & BMOD_DE == 0 => {
+            BY_DMA.store(false, Ordering::Relaxed);
+            Some(QUIET)
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 pub(super) fn observe_sd_write(addr: u64, value: u32) {
     let reg = addr.wrapping_sub(SDMMC_BASE);
+    if matches!(reg, CMD | RINTSTS | BMOD) {
+        if let Some(phase) = next_phase(PHASE.load(Ordering::Relaxed), reg, value) {
+            PHASE_NS.store(super::timer::monotonic_ns(), Ordering::Relaxed);
+            PHASE.store(phase, Ordering::Relaxed);
+        }
+    }
     if !matches!(reg, BYTCNT | CMD | RINTSTS) || !PROBE_ACTIVE.load(Ordering::Relaxed) { return; }
     // The crash slot writer takes no lock.
     if CRASH_SD_OWNER.load(Ordering::Relaxed) != NO_CORE { return; }
@@ -344,9 +473,9 @@ pub(super) fn mount_sd_store(
     None
 }
 
-/// After parking, a held STORE can never make progress. Refuse the
-/// handoff immediately if a worker was interrupted inside a transaction.
-pub(super) fn drain_store_for_handoff() -> bool {
+/// Takes the store for good if nobody is in it, for a handoff: no transfer starts after this.
+/// Before the other cores are parked, since a holder parked inside a transfer never lets go.
+pub(super) fn take_store_for_handoff() -> bool {
     STORE.try_acquire_fatal()
 }
 
@@ -377,7 +506,9 @@ static CRASH_CARD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the controller again. One compare per MMIO access until then.
 #[inline]
 pub(super) fn fence_sd_access(addr: u64) {
-    if addr.wrapping_sub(SDMMC_BASE) < SDMMC_REGS && CRASH_SD_OWNER.load(Ordering::Relaxed) != NO_CORE {
+    let reg = addr.wrapping_sub(SDMMC_BASE);
+    if reg >= SDMMC_REGS { return; }
+    if CRASH_SD_OWNER.load(Ordering::Relaxed) != NO_CORE {
         park_unless_crash_writer();
     }
 }

@@ -120,23 +120,17 @@ pub mod image {
         use fs_fat::FatFs;
         use makepad_os_core::{
             abi::BootArch, ed25519::{boot_message, SigningKey, verify_boot_signature},
-            extent_blk::ExtentBlockDevice, jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
+            extent_blk::ExtentBlockDevice, jit_cache_pack::{archive_key, fixture, Install, RELEASE_SELECTOR_KEY},
             jit_manifest::{overlay_hasher, pool_app_seal, pristine_pool_source_seal, PackIdentity, SourcePacks,
-                PoolKey, PoolSealInputs, PoolTarget, POOL_SELECTOR_KEY},
+                PoolSealInputs, PoolTarget},
             mkpos_img::{BootConfig, CacheState, Kernel, MkposImage, PoolState, Slot, build_mkpos_image, inspect_mkpos_image,
                 seed_cold_cache_store, seed_pool_cache_store},
-            ota::Sha256,
-            pool_wire::{frame::PackBuilder, index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity, PackEntry,
-                Page, Section}, recipe::{AppRecipe, AppSeal, Ordinals}, record::{self, DataRecord, DiagTail, Record, Table, ABI_A64_LSE},
-                Digest32, FileId16, FrameLocator, GenTuple, LoweringMode, NeverCancel, PoolFeatureFlags, PoolFile, PoolFileKind, TierRank,
-                TierVerdict, WireWriter},
+            pool_wire::{recipe::AppSeal, record::ABI_A64_LSE},
             store::{workspace_len, Store, STORE_BLOCK_SIZE},
         };
 
-        /// A one-generation `MKPJCP02` archive of `app` on `target`: one pack holding one record,
-        /// which the app's startup root (an O3 body) and its data object both name.
+        /// An archive of `app` for `target`, and the seal it states.
         fn pool_archive(target: PoolTarget, app: &str) -> (Vec<u8>, AppSeal) {
-            let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
             let inputs = PoolSealInputs {
                 app, target, profile: "release", cpu_features: if target == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 },
                 packs: SourcePacks { base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, apps: None }, std_digest: "std",
@@ -144,45 +138,7 @@ pub mod image {
                 overlay_diff_sha256: overlay_hasher().finalize(),
             };
             let seal = pool_app_seal(&inputs, &pristine_pool_source_seal(&inputs).unwrap()).unwrap();
-            let (data_id, init) = (Digest32([8; 32]), [9; 64]);
-            let mut builder = PackBuilder::new(64 << 10).unwrap();
-            let entry = builder.push(&Record::Data(DataRecord { data_id, kind: record::DataKind::Rodata, align: 8, size: 64, init: &init,
-                syms: Table::new(&[]), relocs: Table::new(&[]), diag: DiagTail::EMPTY })).unwrap();
-            let pack = builder.finish(&sha).unwrap();
-            let pack_id = FileId16([10; 16]);
-            let locator = FrameLocator { pack_id, frame_id: 0, raw_offset: entry.stream_off, raw_len: entry.len };
-            let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
-                counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
-            let function = FunctionEntry { fn_code_key: Digest32([11; 32]), cert_digest: Digest32([12; 32]), object_id: data_id, verdict,
-                locator, cert_locator: None, dep_summary_digest: Digest32([13; 32]) };
-            let mut rows: [Vec<u8>; 8] = Default::default();
-            PackEntry { pack_id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut rows[0]).unwrap();
-            function.encode(&mut rows[1]).unwrap();
-            DataEntry { data_id, locator, size: 64, align: 8, kind: DataKind::Immutable }.encode(&mut rows[2]).unwrap();
-            Identity { namespace: Digest32([14; 32]), tag: 1, payload: b"main" }.encode(&mut rows[5]).unwrap();
-            Binding { symbol: sha(&rows[5]), identity_off: 0, identity_len: rows[5].len() as u64, fn_code_key: function.fn_code_key,
-                mode: LoweringMode::Normal, selected: Some(function.selection()) }.encode(&mut rows[3]).unwrap();
-            rows[4].put_u64(0).unwrap();
-            let none = Ordinals::new(&[]);
-            AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]), cold: none, data: Ordinals::new(&[0]),
-                statics: none, vtables: none, ctors: none, order: none }.encode(&mut rows[7]).unwrap();
-            AppEntry { key: seal.key, first_binding: 0, binding_count: 1, recipe_off: 0, recipe_len: rows[7].len() as u64 }
-                .encode(&mut rows[6]).unwrap();
-            let sections = [Section::Packs, Section::Functions, Section::Data, Section::Bindings, Section::Symbols, Section::Identities,
-                Section::Apps, Section::Recipes];
-            let pages: Vec<Page<'_>> = sections.iter().zip(&rows).map(|(&section, bytes)| Page { section, bytes }).collect();
-            let mut root = Vec::new();
-            encode_index(1, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
-            let tuple = GenTuple { generation: 1, index_id: FileId16([15; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
-            let mut w = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, vec![
-                V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
-                V2Entry { kind: V2Kind::Pack, id: pack_id, len: pack.len() as u64, sha256: sha(&pack) },
-            ]).unwrap();
-            for bytes in [&root, &pack] {
-                w.write(bytes).unwrap();
-                w.end_entry().unwrap();
-            }
-            (w.finish().unwrap(), seal)
+            (fixture::archive(target.arch(), &[seal], 1), seal)
         }
 
         fn build(image: &MkposImage<'_>) -> Vec<u8> {
@@ -213,7 +169,7 @@ pub mod image {
             let mut cache = vec![0; 1 << 20];
             let tag = "aarch64-linux-lse";
             let (archive, _) = pool_archive(PoolTarget::Aarch64LinuxLse, "wm");
-            seed_pool_cache_store(&mut cache, &archive[..], PoolTarget::Aarch64LinuxLse).unwrap();
+            let selector = seed_pool_cache_store(&mut cache, &archive[..], Install::new(PoolTarget::Aarch64LinuxLse)).unwrap();
             let config = BootConfig { arch: BootArch::Aarch64, active_slot: Slot::B,
                 default_app: "wm", target_tag: tag, bootargs: "test=\"ok\"", next_picker: true };
             let text = config.toml().unwrap();
@@ -270,8 +226,7 @@ pub mod image {
             let dev = ExtentBlockDevice::new(&mut disk[..], &runs(&info.cache)).unwrap();
             let mut work = vec![0; workspace_len(dev.block_count())];
             let mut store = Store::mount(dev, &mut work).unwrap();
-            let pack = PoolKey::of(PoolFile { kind: PoolFileKind::Pack, id: FileId16([10; 16] ) });
-            for key in [pack.as_bytes(), POOL_SELECTOR_KEY.as_bytes()] {
+            for key in [archive_key(&selector.current).as_bytes(), RELEASE_SELECTOR_KEY.as_bytes()] {
                 assert!(store.stat_kv(key).unwrap().is_some());
             }
             let end = disk.len();
@@ -303,7 +258,7 @@ pub mod image {
             seed_cold_cache_store(&mut cold).unwrap();
             let (archive, seal) = pool_archive(lse, "wm");
             let mut warm = vec![0; 1 << 20];
-            let selector = seed_pool_cache_store(&mut warm, &archive[..], lse).unwrap();
+            let selector = seed_pool_cache_store(&mut warm, &archive[..], Install::new(lse)).unwrap();
 
             // A cold store needs no selector, manifest or particular app.
             for app in ["wm", "makepad-wm"] {
@@ -317,23 +272,22 @@ pub mod image {
             assert_eq!(&disk[info.cache.clone()], &warm[..], "the image carries the seeded store as it is");
             let PoolState::Warm { current, previous: None } = info.cache_state.pool else { panic!("{:?}", info.cache_state) };
             assert_eq!(info.cache_state.legacy, None);
-            let pack = PoolKey::of(PoolFile { kind: PoolFileKind::Pack, id: FileId16([10; 16]) });
             let mut work = vec![0; workspace_len((info.cache.len() / STORE_BLOCK_SIZE) as u64)];
             let mut store = Store::mount(&disk[info.cache.clone()], &mut work).unwrap();
             let at = |store: &mut Store<'_, &[u8]>, key: &[u8]| {
                 let rec = store.stat_kv(key).unwrap().unwrap();
                 (info.cache.start + rec.start_block as usize * STORE_BLOCK_SIZE, rec.byte_len as u64)
             };
-            let (pack_at, pack_len) = at(&mut store, pack.as_bytes());
-            let (selector_at, _) = at(&mut store, POOL_SELECTOR_KEY.as_bytes());
+            let (archive_at, archive_len) = at(&mut store, archive_key(&selector.current).as_bytes());
+            let (selector_at, _) = at(&mut store, RELEASE_SELECTOR_KEY.as_bytes());
             drop(store);
-            assert_eq!((current.tuple, current.apps, current.packs, current.bytes), (selector.current, 1, 1, selector.current.root_len + pack_len));
+            assert_eq!((current.tuple, current.apps, archive_len), (selector.current, 1, archive.len() as u64));
             let app = current.app.unwrap();
             assert_eq!(app.seal, seal);
-            assert!(app.o3.complete());
+            assert!(app.complete_o3);
 
-            // Damage to the pack or the selector inside the image is refused, never cold or warm.
-            for at in [pack_at, pack_at + pack_len as usize - 1, selector_at, selector_at + 12] {
+            // Damage to the archive or the selector inside the image is refused, never cold or warm.
+            for at in [archive_at, archive_at + archive_len as usize - 1, selector_at, selector_at + 12] {
                 disk[at] ^= 1;
                 assert_eq!(inspect_mkpos_image::<MakepadVolume>(&disk).err(), Some(HalError::Corrupt));
                 disk[at] ^= 1;
@@ -343,7 +297,7 @@ pub mod image {
             // A warm store for another target or for an app the host does not boot never builds.
             let (other, _) = pool_archive(PoolTarget::X86_64Linux, "wm");
             let mut x64 = vec![0; 1 << 20];
-            seed_pool_cache_store(&mut x64, &other[..], PoolTarget::X86_64Linux).unwrap();
+            seed_pool_cache_store(&mut x64, &other[..], Install::new(PoolTarget::X86_64Linux)).unwrap();
             for (app, cache) in [("wm", &x64), ("makepad-wm", &warm), ("dso", &warm)] {
                 let result = build_mkpos_image::<MakepadVolume>(&image(app, cache, &home), |_, _| panic!("wrote before validation"));
                 assert_eq!(result, Err(HalError::Corrupt), "{app}");

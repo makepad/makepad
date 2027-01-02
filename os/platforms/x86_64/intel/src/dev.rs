@@ -19,14 +19,14 @@ use crate::cs::{
 use crate::disp::IntelDisplay;
 use crate::eng3d::{
     emit_blit_copy, emit_clear_pass, emit_compute_dispatch, emit_draw, emit_state_base_address,
-    BindingTable, IntelComputeDispatch, IntelDrawCall, RenderSurfaceState, RenderTarget,
+    IntelComputeDispatch, IntelDrawCall, RenderSurfaceState, RenderTarget,
     SamplerState, Viewport,
 };
 use crate::forcewake::{ForcewakeGuard, ForcewakeMask};
 use crate::gtt::{ExternalChunk, Ggtt, PpgttSpace, PteFlags, PAGE_SIZE};
 use crate::pci::{fallback_profile, lookup_profile, GmdId, IntelGpuGen, IntelGpuProfile};
-use crate::regs::{disp, id};
-use crate::{GpuAlloc, GpuBuf, IntelError};
+use crate::regs::{disp, id, reset};
+use crate::{poll, GpuAlloc, GpuBuf, IntelError};
 
 /// Size of the reusable per-frame GPU Surface/Dynamic/BindingTable state heap (256 KiB).
 const STATE_HEAP_BYTES: usize = 256 * 1024;
@@ -60,6 +60,8 @@ pub struct IntelDevice<M: Mmio, G: Mmio, A: GpuAlloc> {
     /// viewport, and scissor state records.
     state_heap: GpuBuf,
     state_cursor: usize,
+    /// The draw commands of a batch, kept from frame to frame.
+    draw_cmds: CmdBuf,
     rings_enabled: bool,
 }
 
@@ -171,6 +173,7 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
             domain_ppgtts: Vec::new(),
             state_heap,
             state_cursor: 0,
+            draw_cmds: CmdBuf::new(),
             rings_enabled: false,
         };
         if submission_mode == SubmissionMode::GucCtb {
@@ -181,20 +184,63 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
         }
         dev.ggtt.flush(&dev.mmio);
         dev.ppgtt.flush_tlb(&dev.mmio, clock, dev.profile.gen)?;
-        {
-            let _fw = ForcewakeGuard::acquire(&dev.mmio, clock, ForcewakeMask::RENDER_AND_GT)?;
-            dev.rings_enabled = true;
-            for ring in [&dev.rcs, &dev.bcs].into_iter().chain(dev.ccs.iter()) {
-                ring.enable(&dev.mmio, dev.ppgtt.root_pa());
-            }
-        }
-        dev.probe_rcs_fence(clock)?;
-        dev.probe_bcs_fence(clock)?;
-        if dev.ccs.is_some() {
-            dev.probe_ccs_fence(clock)?;
-        }
+        dev.start_rings(clock)?;
         dev.display = IntelDisplay::probe_active(&dev.mmio);
         Ok(dev)
+    }
+
+    fn start_rings(&mut self, clock: &impl Clock) -> Result<(), IntelError> {
+        {
+            let _fw = ForcewakeGuard::acquire(&self.mmio, clock, ForcewakeMask::RENDER_AND_GT)?;
+            self.rings_enabled = true;
+            for ring in [&self.rcs, &self.bcs].into_iter().chain(self.ccs.iter()) {
+                ring.enable(&self.mmio, self.ppgtt.root_pa());
+            }
+        }
+        self.probe_rcs_fence(clock)?;
+        self.probe_bcs_fence(clock)?;
+        if self.ccs.is_some() {
+            self.probe_ccs_fence(clock)?;
+        }
+        Ok(())
+    }
+
+    /// `err` means an engine stopped answering: only [`Self::reset_engines`] brings it back.
+    /// Render and compute submissions are waited for, so one still in flight has hung.
+    pub fn is_hung(&self, err: &IntelError) -> bool {
+        matches!(err, IntelError::Timeout(_) | IntelError::ForcewakeTimeout(_))
+            || !self.rcs.is_idle(&self.alloc)
+            || self.ccs.as_ref().is_some_and(|ring| !ring.is_idle(&self.alloc))
+    }
+
+    /// Resets the render, compute and copy engines and starts them again on the rings and page
+    /// tables they had, bound to the primary PPGTT. Submissions they had not finished are gone
+    /// and count as retired. Scanout goes on. On error every buffer stays allocated, and a
+    /// later call may succeed: also when the GuC does not schedule the reset engines again.
+    pub fn reset_engines(&mut self, clock: &impl Clock) -> Result<(), IntelError> {
+        {
+            let _fw = ForcewakeGuard::acquire(&self.mmio, clock, ForcewakeMask::RENDER_AND_GT)?;
+            let rings = || [&self.rcs, &self.bcs].into_iter().chain(self.ccs.iter());
+            for ring in rings() {
+                ring.request_reset(&self.mmio, clock);
+            }
+            let domains = reset::RENDER | reset::BLITTER;
+            self.mmio.w32(reset::GDRST, domains);
+            let mut stopped = poll(clock, 10_000_000, 10_000, || self.mmio.r32(reset::GDRST) & domains == 0);
+            for ring in rings() {
+                stopped &= ring.finish_reset(&self.mmio);
+            }
+            if !stopped {
+                // The rings may still be read, so nothing in them changes.
+                return Err(IntelError::Timeout("engine reset"));
+            }
+        }
+        let root = self.ppgtt.root_pa();
+        for ring in [&mut self.rcs, &mut self.bcs].into_iter().chain(self.ccs.iter_mut()) {
+            ring.rewind(&mut self.alloc, root);
+        }
+        self.ppgtt.flush_tlb(&self.mmio, clock, self.profile.gen)?;
+        self.start_rings(clock)
     }
 
     /// Identity-map `[pa, pa + len)` in primary PPGTT with `flags` (W^X enforced) and flush TLB.
@@ -379,24 +425,44 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
         Ok(())
     }
 
-    fn alloc_state_bytes(&mut self, data: &[u8], align: usize) -> Result<u32, IntelError> {
+    /// Room for `len` bytes of the batch's state in `state_heap`.
+    fn reserve_state(&mut self, len: usize, align: usize) -> Result<usize, IntelError> {
         let off = self.state_cursor.checked_next_multiple_of(align.max(32))
             .ok_or(IntelError::OutOfMemory)?;
-        let end = off.checked_add(data.len()).ok_or(IntelError::OutOfMemory)?;
+        let end = off.checked_add(len).ok_or(IntelError::OutOfMemory)?;
         if end > self.state_heap.len {
             return Err(IntelError::OutOfMemory);
         }
-        self.alloc.write_buf(&self.state_heap, off, data);
         self.state_cursor = end;
+        Ok(off)
+    }
+
+    /// One state object at a reserved `off`.
+    fn write_state<const N: usize>(&mut self, off: usize, words: &[u32; N]) {
+        self.alloc.write_buf(&self.state_heap, off, words.map(u32::to_le_bytes).as_flattened());
+    }
+
+    fn alloc_state_words<const N: usize>(&mut self, words: &[u32; N], align: usize) -> Result<u32, IntelError> {
+        let off = self.reserve_state(N * 4, align)?;
+        self.write_state(off, words);
         Ok(off as u32)
     }
 
-    fn alloc_state_words(&mut self, words: &[u32], align: usize) -> Result<u32, IntelError> {
-        let mut bytes = Vec::with_capacity(words.len() * 4);
-        for &w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+    /// Uploads surface states and after them the binding table that names them (`BTI 0..`).
+    fn upload_surfaces<'a>(
+        &mut self,
+        surfaces: impl ExactSizeIterator<Item = &'a RenderSurfaceState>,
+    ) -> Result<u32, IntelError> {
+        let count = surfaces.len();
+        let bytes = count.checked_mul(RenderSurfaceState::BYTE_SIZE).ok_or(IntelError::OutOfMemory)?;
+        let first = self.reserve_state(bytes, RenderSurfaceState::BYTE_SIZE)?;
+        let table = self.reserve_state(count * 4, 32)?;
+        for (i, surface) in surfaces.enumerate() {
+            let off = first + i * RenderSurfaceState::BYTE_SIZE;
+            self.write_state(off, &surface.words);
+            self.write_state(table + i * 4, &[off as u32]);
         }
-        self.alloc_state_bytes(&bytes, align)
+        Ok(table as u32)
     }
 
     /// Upload Surface States (`[RT0, cbuf0, tex0..]`), Binding Table, Sampler States, Viewport,
@@ -406,8 +472,6 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
         rt: RenderTarget,
         draw: &IntelDrawCall<'_>,
     ) -> Result<(u32, u32, u32, u32), IntelError> {
-        let mut bt = BindingTable::new();
-
         // BTI 0: Color Render Target 0.
         let rt_surf = RenderSurfaceState::linear_2d(
             rt.gpu_va,
@@ -416,34 +480,22 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
             rt.stride_bytes,
             rt.format.surface_format(),
         );
-        let rt_off = self.alloc_state_words(&rt_surf.words, RenderSurfaceState::BYTE_SIZE)?;
-        bt.push_offset(rt_off);
-
         // BTI 1: Uniform constant buffer (`cbuf0`, or zero dummy surface).
         let uni_surf = draw.uniform_buf.unwrap_or_default();
-        let uni_off = self.alloc_state_words(&uni_surf.words, RenderSurfaceState::BYTE_SIZE)?;
-        bt.push_offset(uni_off);
-
         // BTI 2..: Sampled 2D textures.
-        for t in draw.textures {
-            let t_off = self.alloc_state_words(&t.words, RenderSurfaceState::BYTE_SIZE)?;
-            bt.push_offset(t_off);
-        }
-        let bt_off = self.alloc_state_words(&bt.surface_offsets, 32)?;
+        let bound = [rt_surf, uni_surf];
+        let textures = draw.textures;
+        let bt_off = self.upload_surfaces(
+            (0..bound.len() + textures.len()).map(|i| bound.get(i).unwrap_or_else(|| &textures[i - bound.len()])),
+        )?;
 
         // Sampler state table.
-        let sampler_off = if draw.samplers.is_empty() {
-            self.alloc_state_words(&SamplerState::default().words, 32)?
-        } else {
-            if core::mem::size_of_val(draw.samplers) > self.state_heap.len {
-                return Err(IntelError::OutOfMemory);
-            }
-            let mut words = Vec::with_capacity(draw.samplers.len() * 4);
-            for s in draw.samplers {
-                words.extend_from_slice(&s.words);
-            }
-            self.alloc_state_words(&words, 32)?
-        };
+        let default_sampler = [SamplerState::default()];
+        let samplers = if draw.samplers.is_empty() { &default_sampler[..] } else { draw.samplers };
+        let sampler_off = self.reserve_state(core::mem::size_of_val(samplers), 32)?;
+        for (i, s) in samplers.iter().enumerate() {
+            self.write_state(sampler_off + i * SamplerState::BYTE_SIZE, &s.words);
+        }
 
         // SF_CLIP_VIEWPORT (16 dwords = 64 bytes).
         let vp: Viewport = draw.viewport;
@@ -474,7 +526,7 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
                 | (u32::from(vp.scissor_max_y.saturating_sub(1)) << 16),
         ];
         let sc_off = self.alloc_state_words(&sc_words, 32)?;
-        Ok((bt_off, sampler_off, vp_off, sc_off))
+        Ok((bt_off, sampler_off as u32, vp_off, sc_off))
     }
 
     /// Submit a hardware render-target fast clear (`XY_FAST_COLOR_BLT`) on `BCS0` and await completion.
@@ -516,12 +568,25 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
             return self.probe_rcs_fence(clock);
         }
 
-        let mut cb = CmdBuf::with_capacity((64 + draws.len() * 96).min(self.rcs.ring_dwords));
+        let mut cb = core::mem::take(&mut self.draw_cmds);
+        let done = self.submit_draws(clock, rt, draws, &mut cb);
+        self.draw_cmds = cb;
+        done
+    }
+
+    /// Submits `draws` in as many batches of commands, built in `cb`, as the ring and the state heap need.
+    fn submit_draws(
+        &mut self,
+        clock: &impl Clock,
+        rt: RenderTarget,
+        draws: &[IntelDrawCall<'_>],
+        cb: &mut CmdBuf,
+    ) -> Result<u64, IntelError> {
         let heap_base = self.state_heap.pa;
         let mut remaining = draws;
         loop {
             cb.clear();
-            emit_state_base_address(&mut cb, heap_base, heap_base, 0);
+            emit_state_base_address(cb, heap_base, heap_base, 0);
             let mut count = 0;
             for draw in remaining {
                 let (bt, samp, vp, sc) = match self.upload_draw_states(rt, draw) {
@@ -530,7 +595,7 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
                     Err(e) => return Err(e),
                 };
                 let start = cb.len();
-                emit_draw(&mut cb, self.profile.gen, draw, bt, samp, vp, sc);
+                emit_draw(cb, self.profile.gen, draw, bt, samp, vp, sc);
                 cb.pipe_control_flush();
                 if !self.rcs.fits(cb.len()) {
                     cb.truncate(start);
@@ -560,16 +625,7 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> IntelDevice<M, G, A> {
         dispatch: &IntelComputeDispatch<'_>,
     ) -> Result<u64, IntelError> {
         self.begin_state_batch()?;
-        let mut bt = BindingTable::new();
-        for surf in dispatch.surfaces {
-            let off = self.alloc_state_words(&surf.words, RenderSurfaceState::BYTE_SIZE)?;
-            bt.push_offset(off);
-        }
-        let bt_off = if bt.surface_offsets.is_empty() {
-            0
-        } else {
-            self.alloc_state_words(&bt.surface_offsets, 32)?
-        };
+        let bt_off = if dispatch.surfaces.is_empty() { 0 } else { self.upload_surfaces(dispatch.surfaces.iter())? };
 
         let mut cb = CmdBuf::with_capacity(64);
         let heap_base = self.state_heap.pa;
@@ -727,6 +783,7 @@ impl<M: Mmio, G: Mmio, A: GpuAlloc> Drop for IntelDevice<M, G, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eng3d::{BlendMode, ColorTargetFormat, DrawMode, FilterMode, IntelStageCode, WrapMode};
     use crate::mock_hw::{FakeClock, MockIntelHw};
 
     #[test]
@@ -745,5 +802,37 @@ mod tests {
         dev.alloc.write_u64(&fence, 0, seq);
         dev.begin_state_batch().unwrap();
         assert_eq!(dev.alloc_state_words(&[5], 64), Ok(0));
+    }
+
+    #[test]
+    fn draw_states_lie_where_the_commands_name_them() {
+        let (hw, ggtt, alloc, id, bytes) = MockIntelHw::new(IntelGpuGen::Xe2Lpg, 0, 64, 64);
+        let mut dev = IntelDevice::init(hw, ggtt, bytes, &FakeClock::default(), alloc, id).unwrap();
+        let rt = RenderTarget { gpu_va: 0x1_0000, width: 64, height: 32, stride_bytes: 256, format: ColorTargetFormat::Bgra8888Linear };
+        let uniforms = RenderSurfaceState::buffer(0x2_0000, 256);
+        let textures = [1, 2, 3].map(|n| RenderSurfaceState::linear_2d(n << 20, 8, 8, 32, 0x0C7));
+        let samplers = [FilterMode::Nearest, FilterMode::Linear].map(|f| SamplerState::new(f, WrapMode::ClampToEdge, WrapMode::Repeat));
+        let stage = IntelStageCode::default();
+        let draw = IntelDrawCall {
+            vertex_shader: stage, fragment_shader: stage, draw_mode: DrawMode::Triangles, vertex_count: 3, instance_count: 1,
+            draw_start: 0, index_buf: None, vertex_bufs: &[], uniform_buf: Some(uniforms), textures: &textures, samplers: &samplers,
+            varying_count: 0, varying_flat_mask: 0, blend: BlendMode::Opaque, depth_test: false, viewport: Viewport::full(64, 32),
+        };
+        dev.begin_state_batch().unwrap();
+        assert_eq!(dev.upload_draw_states(rt, &draw), Ok((320, 352, 384, 448)));
+        // Without samplers one of zeros, and the next draw starts aligned.
+        let plain = IntelDrawCall { uniform_buf: None, textures: &[], samplers: &[], ..draw };
+        assert_eq!(dev.upload_draw_states(rt, &plain), Ok((640, 672, 704, 768)));
+        let heap: Vec<u32> = (0..194).map(|i| dev.alloc.read_u32(&dev.state_heap, i * 4)).collect();
+        let target = RenderSurfaceState::linear_2d(rt.gpu_va, 64, 32, 256, rt.format.surface_format());
+        for (i, surface) in [target, uniforms].iter().chain(&textures).chain(&[target, RenderSurfaceState::default()]).enumerate() {
+            let at = if i < 5 { i * 16 } else { 128 + (i - 5) * 16 };
+            assert_eq!(heap[at..at + 16], surface.words, "surface {i}");
+        }
+        assert_eq!(heap[80..85], [0, 64, 128, 192, 256]);
+        assert_eq!(heap[160..162], [512, 576]);
+        assert_eq!((&heap[88..92], &heap[92..96], &heap[168..172]), (&samplers[0].words[..], &samplers[1].words[..], &[0; 4][..]));
+        assert_eq!(heap[96..98], [32f32.to_bits(), (-16f32).to_bits()]);
+        assert_eq!((&heap[112..114], &heap[192..194]), (&[0, 63 | 31 << 16][..], &[0, 63 | 31 << 16][..]));
     }
 }

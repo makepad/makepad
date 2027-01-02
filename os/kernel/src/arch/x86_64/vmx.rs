@@ -1,17 +1,17 @@
 //! Intel VT-x (VMX + 4-level EPT) symmetric hypervisor backend.
 //!
 //! Strictly integer-only in kernel `.text`: FPU/SSE context swaps delegate exclusively to
-//! `crate::arch::x86_64::context::{fpu_save, fpu_restore}` so `tools/check_no_simd.sh` passes
+//! `crate::arch::x86_64::context::{guest_fpu_enter, guest_fpu_leave}` so `tools/check_no_simd.sh` passes
 //! with 0 violations.
 
 #[path = "vmx_policy.rs"]
 mod policy;
 use policy::CLEAR_BUSY;
 
-use super::context::{fpu_restore, fpu_save, FpuState};
+use super::context::{guest_fpu_enter, guest_fpu_leave, FpuState, FxImage};
 use super::percpu::{self, cpu, cpu_local};
 use super::vmm::{
-    apply_pending_completion, fetch_guest_insn_bytes, guest_read_phys, query_sanitized_cpuid, send_hv_sync_ipi_osjit, translate_guest_va_to_gpa, ArchVcpu, IrqQueue,
+    apply_pending_completion, begin_string, fetch_guest_insn_bytes, fetch_string, string_after_memory_exit, query_sanitized_cpuid, send_hv_sync_ipi_osjit, events, ArchVcpu, IrqQueue,
     PendingCompletion, VcpuRunContext, MAX_INNER_EXITS,
 };
 use super::{
@@ -33,13 +33,19 @@ use makepad_os_core::hv::{
     vmcs, IrqInject, NestedPageTable, VcpuDtable, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuSegment, VcpuSregs, VcpuXstate, GUEST_DEFAULT_APIC_BASE, GUEST_DEFAULT_PAT,
     IRQ_KIND_INTR,
 };
-use makepad_os_core::hv_decode::{self, MmioOp};
+use makepad_os_core::hv_decode::{self, CodeSize, MmioOp, StringInsn, StringNext};
 
 const FEATURE_CTRL_LOCK: u64 = 1 << 0;
 const FEATURE_CTRL_VMXON_OUTSIDE_SMX: u64 = 1 << 2;
 const MSR_TSC: u32 = 0x10;
 const ENTRY_LOAD_DEBUG_CONTROLS: u32 = 1 << 2;
 const EXIT_SAVE_DEBUG_CONTROLS: u32 = 1 << 2;
+// Intel SDM Vol. 3, Appendix C.
+const EXIT_REASON_EXCEPTION_NMI: u32 = 0;
+const EXIT_REASON_INVD: u32 = 13;
+const RFLAGS_TF: u64 = 1 << 8;
+/// The single-step bit of the pending debug exceptions.
+const PENDING_DBG_BS: u64 = 1 << 14;
 
 static NEXT_VPID: AtomicU64 = AtomicU64::new(0);
 static VPID_EPOCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
@@ -394,7 +400,7 @@ pub struct VmxVcpu {
     sregs_dirty: bool,
     regs_dirty: bool,
     xstate_dirty: bool,
-    guest_fpu: FpuState,
+    guest_fpu: FxImage,
     guest_dr6: u64,
     guest_dr7: u64,
     interrupt_shadow: u8,
@@ -463,7 +469,7 @@ impl VmxVcpu {
             sregs_dirty: true,
             regs_dirty: true,
             xstate_dirty: true,
-            guest_fpu: FpuState::INIT,
+            guest_fpu: FxImage::INIT,
             guest_dr6: 0xFFFF_0FF0,
             guest_dr7: 0x0400,
             interrupt_shadow: 0,
@@ -614,7 +620,7 @@ impl VmxVcpu {
             vmwrite(vmcs::PROC_BASED_CTLS2, u64::from(proc2))?;
             vmwrite(vmcs::VM_EXIT_CTLS, u64::from(exit_ctls))?;
             vmwrite(vmcs::VM_ENTRY_CTLS, u64::from(entry_ctls))?;
-            vmwrite(vmcs::EXCEPTION_BITMAP, 0)?;
+            vmwrite(vmcs::EXCEPTION_BITMAP, u64::from(events::EXCEPTION_INTERCEPTS))?;
             vmwrite(vmcs::CR3_TARGET_COUNT, 0)?;
             vmwrite(vmcs::VM_EXIT_MSR_STORE_COUNT, 0)?;
             vmwrite(vmcs::VM_EXIT_MSR_LOAD_COUNT, 0)?;
@@ -874,7 +880,7 @@ impl VmxVcpu {
         if info & (1u64 << 31) != 0 {
             let has_err = ((info >> 11) & 1) as u8;
             let err_code = if has_err != 0 { unsafe { vmread(vmcs::IDT_VECTORING_ERR) as u32 } } else { 0 };
-            self.pending_irqs.push_front(IrqInject {
+            self.pending_irqs.requeue(IrqInject {
                 vector: (info & 0xFF) as u8,
                 kind: ((info >> 8) & 0x7) as u8,
                 has_error_code: has_err,
@@ -882,6 +888,34 @@ impl VmxVcpu {
                 error_code: err_code,
             });
         }
+    }
+
+    /// Stores what an emulated instruction, or one iteration of it, did.
+    fn finish_insn(&mut self, regs: &VcpuRegs, run: &mut VcpuRunState) {
+        self.regs_cache = *regs;
+        self.regs_dirty = true;
+        // Completing the intercepted instruction ends any preceding STI/MOV SS shadow.
+        if self.interrupt_shadow & 0b11 != 0 {
+            self.interrupt_shadow &= !0b11;
+            self.xstate_dirty = true;
+        }
+        run.ready_for_irq = u8::from(self.guest_ready_for_irq() && self.pending_irqs.is_empty());
+    }
+
+    /// One iteration of a string instruction. True when `run` holds an exit.
+    fn run_string(&mut self, insn: StringInsn, ept: &NestedPageTable, run: &mut VcpuRunState, ctx: &VcpuRunContext<'_>) -> Result<bool, HalError> {
+        let (mut regs, cpl) = (self.regs_cache, self.cpl());
+        let next = begin_string(insn, &mut self.pending_completion, &mut regs, &self.sregs_cache, cpl, run, ept, ctx)?;
+        // A read has done nothing yet: `run_once` finishes it with the value.
+        if !matches!(next, StringNext::Read { .. }) {
+            self.finish_insn(&regs, run);
+        }
+        Ok(next != StringNext::Resume)
+    }
+
+    /// The DPL of SS is the CPL under VMX.
+    fn cpl(&self) -> u8 {
+        (self.sregs_cache.ss.attrib >> 5 & 3) as u8
     }
 
     fn guest_is_64bit(&self) -> bool {
@@ -964,18 +998,15 @@ impl ArchVcpu for VmxVcpu {
     fn run_once(&mut self, ept: NestedPageTable, run: &mut VcpuRunState, ctx: &VcpuRunContext<'_>) -> Result<(), HalError> {
         if run.complete_pending != 0 {
             let mut regs = self.regs_cache;
-            let s = self.sregs_cache;
-            let is_64 = self.guest_is_64bit();
             let mut pending = self.pending_completion;
-            let res = apply_pending_completion(&mut pending, &mut regs, run, &ept, s.cr0, s.cr3, s.cr4, s.efer, is_64, ctx);
+            let exits = apply_pending_completion(&mut pending, &mut regs, run, &ept, ctx);
             self.pending_completion = pending;
-            res?;
-            self.regs_cache = regs;
-            self.regs_dirty = true;
-            // Completing the intercepted instruction ends any preceding STI/MOV SS shadow.
-            if self.interrupt_shadow & 0b11 != 0 {
-                self.interrupt_shadow &= !0b11;
-                self.xstate_dirty = true;
+            let exits = exits?;
+            self.finish_insn(&regs, run);
+            if exits {
+                // The destination of a copy between two devices.
+                run.guest_rip = regs.rip;
+                return Ok(());
             }
         }
 
@@ -1029,11 +1060,9 @@ impl ArchVcpu for VmxVcpu {
                 // SET_XSTATE rejects reserved upper bits before this MOV to DR6.
                 let host_dr6: u64;
                 asm!("mov {}, dr6", "mov dr6, {}", out(reg) host_dr6, in(reg) self.guest_dr6, options(nostack, preserves_flags));
-                fpu_save(host_fpu.as_mut_ptr());
-                fpu_restore(&self.guest_fpu);
+                guest_fpu_enter(host_fpu.as_mut_ptr(), &self.guest_fpu);
                 let fail = vmx_vmenter(&mut self.gprs, u64::from(self.launched));
-                fpu_save(&mut self.guest_fpu);
-                fpu_restore(host_fpu.as_ptr());
+                guest_fpu_leave(&mut self.guest_fpu, host_fpu.as_ptr());
                 asm!("mov {}, dr6", "mov dr6, {}", out(reg) self.guest_dr6, in(reg) host_dr6, options(nostack, preserves_flags));
 
                 // Intel VM-exit resets GDTR and IDTR limits to 0xFFFF: restore immediately.
@@ -1088,6 +1117,20 @@ impl ArchVcpu for VmxVcpu {
                 return Ok(());
             }
 
+            let intercepted = if basic_reason == EXIT_REASON_EXCEPTION_NMI {
+                let event = events::intercepted_exception(unsafe { vmread(vmcs::EXIT_INTR_INFO) }, unsafe { vmread(vmcs::EXIT_INTR_ERR) } as u32);
+                // An entry with TF set and STI or MOV SS blocking is refused unless the
+                // single step is marked pending, which this kind of exit does not do.
+                if self.regs_cache.rflags & RFLAGS_TF != 0 && self.interrupt_shadow & 0b11 != 0 {
+                    // SAFETY: this VMCS is current here, before preemption is enabled.
+                    let marked = unsafe { vmwrite(vmcs::GUEST_PENDING_DBG_EXCEPTIONS, vmread(vmcs::GUEST_PENDING_DBG_EXCEPTIONS) | PENDING_DBG_BS) };
+                    debug_assert!(marked.is_ok());
+                }
+                event
+            } else {
+                None
+            };
+
             // Re-enable host interrupts (services any pending physical IRQ cleanly!) and preemption.
             X64::restore_irqs(flags);
             sched::preempt_enable();
@@ -1134,6 +1177,32 @@ impl ArchVcpu for VmxVcpu {
                     self.pending_completion = PendingCompletion::Cpuid { leaf, subleaf, next_rip };
                     return Ok(());
                 }
+                EXIT_REASON_EXCEPTION_NMI if intercepted.is_some() => {
+                    let Some((event, int1)) = intercepted else { continue };
+                    if event.vector == events::VEC_DB {
+                        self.guest_dr6 = events::dr6_on_debug(self.guest_dr6, exit_qual);
+                        self.guest_dr7 = events::dr7_on_debug(self.guest_dr7);
+                        self.xstate_dirty = true;
+                    }
+                    if int1 {
+                        self.regs_cache.rip = rip.wrapping_add(insn_len);
+                        self.regs_dirty = true;
+                        self.interrupt_shadow &= !0b11;
+                    }
+                    self.pending_irqs.raise(event);
+                    continue;
+                }
+                EXIT_REASON_INVD => {
+                    // Skipped: it would throw away modified lines of the host as well, and a
+                    // guest may not count on any line being lost.
+                    self.regs_cache.rip = rip.wrapping_add(insn_len);
+                    self.regs_dirty = true;
+                    if self.interrupt_shadow & 0b11 != 0 {
+                        self.interrupt_shadow &= !0b11;
+                        self.xstate_dirty = true;
+                    }
+                    continue;
+                }
                 vmcs::EXIT_REASON_HLT => {
                     self.regs_cache.rip = rip.wrapping_add(if insn_len != 0 { insn_len } else { 1 });
                     self.regs_dirty = true;
@@ -1154,54 +1223,20 @@ impl ArchVcpu for VmxVcpu {
                     };
                     let is_in = exit_qual & (1 << 3) != 0;
                     let is_str = exit_qual & (1 << 4) != 0;
-                    let is_rep = exit_qual & (1 << 5) != 0;
                     let port = (exit_qual >> 16) & 0xFFFF;
                     let next_rip = rip.wrapping_add(insn_len);
                     run.access_size = size;
                     run.gpa_or_port = port;
 
                     if is_str {
-                        let is_64 = self.guest_is_64bit();
-                        if is_rep {
-                            let cnt = if is_64 { self.regs_cache.rcx } else { self.regs_cache.rcx & 0xFFFF_FFFF };
-                            if cnt == 0 {
-                                self.regs_cache.rip = next_rip;
-                                self.regs_dirty = true;
-                                continue;
+                        let done = fetch_string(&ept, &self.sregs_cache, rip).and_then(|insn| self.run_string(insn, &ept, run, ctx));
+                        match done {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => continue,
+                            Err(_) => {
+                                run.exit_reason = VcpuExitReason::InternalError as u32;
+                                return Ok(());
                             }
-                        }
-                        if is_in {
-                            let dst_gva = if is_64 { self.regs_cache.rdi } else { self.regs_cache.rdi & 0xFFFF_FFFF };
-                            run.exit_reason = VcpuExitReason::IoIn as u32;
-                            self.pending_completion = PendingCompletion::StringIoIn { size, dst_gva, rep: is_rep, next_rip };
-                            return Ok(());
-                        } else {
-                            let src_gva = if is_64 { self.regs_cache.rsi } else { self.regs_cache.rsi & 0xFFFF_FFFF };
-                            let s = self.sregs_cache;
-                            let src_gpa = translate_guest_va_to_gpa(&ept, s.cr0, s.cr3, s.cr4, s.efer, src_gva)?;
-                            let mut buf = [0u8; 8];
-                            guest_read_phys(&ept, src_gpa, &mut buf[..size as usize])?;
-                            run.data = u64::from_le_bytes(buf);
-                            run.exit_reason = VcpuExitReason::IoOut as u32;
-                            let df = (self.regs_cache.rflags & (1 << 10)) != 0;
-                            let step = u64::from(size);
-                            let next_rsi = if df { self.regs_cache.rsi.wrapping_sub(step) } else { self.regs_cache.rsi.wrapping_add(step) };
-                            self.regs_cache.rsi = if is_64 { next_rsi } else { next_rsi & 0xFFFF_FFFF };
-                            if is_rep {
-                                let next_rcx = if is_64 {
-                                    self.regs_cache.rcx.wrapping_sub(1)
-                                } else {
-                                    self.regs_cache.rcx.wrapping_sub(1) & 0xFFFF_FFFF
-                                };
-                                self.regs_cache.rcx = next_rcx;
-                                if next_rcx == 0 {
-                                    self.regs_cache.rip = next_rip;
-                                }
-                            } else {
-                                self.regs_cache.rip = next_rip;
-                            }
-                            self.regs_dirty = true;
-                            return Ok(());
                         }
                     }
 
@@ -1285,12 +1320,27 @@ impl ArchVcpu for VmxVcpu {
                         // Retry the same instruction, including guest page-walk A/D updates.
                         continue;
                     }
+                    if ept_present && exit_qual & 0b100 != 0 && ctx.handle_fetch_fault(&ept, gpa)? {
+                        continue;
+                    }
                     let mut insn = [0u8; 15];
-                    let s = self.sregs_cache;
-                    let Ok(avail) = fetch_guest_insn_bytes(&ept, s.cr0, s.cr3, s.cr4, s.efer, rip, &mut insn) else {
+                    let Ok(avail) = fetch_guest_insn_bytes(&ept, &self.sregs_cache, rip, &mut insn) else {
                         run.exit_reason = VcpuExitReason::InternalError as u32;
                         return Ok(());
                     };
+                    // The element's own addresses decide between RAM, ROM and MMIO: only one of
+                    // the two sides faulted. A mapped page faults here only for a ROM write.
+                    if let Ok(string) = hv_decode::decode_string(&insn[..avail], CodeSize::of(&self.sregs_cache)) {
+                        if (!ept_present || is_write) && string_after_memory_exit(&string, self.cpl(), self.regs_cache.rflags) {
+                            match self.run_string(string, &ept, run, ctx) {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => continue,
+                                Err(_) => {}
+                            }
+                        }
+                        run.exit_reason = VcpuExitReason::InternalError as u32;
+                        return Ok(());
+                    }
                     let is_64 = self.guest_is_64bit();
                     let Ok((decoded, dst_width)) = hv_decode::decode_mmio_with_dst_width(&insn[..avail], is_64) else {
                         run.exit_reason = VcpuExitReason::InternalError as u32;

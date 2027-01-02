@@ -268,6 +268,9 @@ impl Air {
             }
             SIG_CONNECTION_RESPONSE => {
                 let (host_cid, peer_cid) = (le16(d, 0), le16(d, 2));
+                if le16(d, 4) == CONN_PENDING {
+                    return;
+                }
                 self.chans.iter_mut().find(|c| c.peer_cid == peer_cid).expect("answer to our request").host_cid = host_cid;
                 self.conf_req_to_host(host_cid);
             }

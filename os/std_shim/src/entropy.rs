@@ -33,6 +33,7 @@ pub unsafe extern "C" fn getentropy(out: *mut c_void, len: usize) -> c_int {
     getentropy_from(pal(), out, len)
 }
 
+#[cfg(feature = "self-tests")]
 #[test]
 fn getentropy_requires_a_complete_hardware_seeded_draw() {
     use super::test_env::{last_errno, set_errno, MOCK_PAL};

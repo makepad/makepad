@@ -1,16 +1,18 @@
 //! NVMe controller logic over `drv::{Mmio, DmaAlloc, Clock}`: lane 5A.
 //!
-//! One admin queue pair and one I/O queue pair, PRP data pointers. The kernel binds this to a
-//! mapped BAR0, the DMA pool and the interrupt's wake word (`kernel/src/dev/nvme.rs`); the
-//! tests below run it against a mock controller.
+//! One admin queue pair and one or more I/O queue pairs, PRP data pointers. The kernel binds
+//! this to a mapped BAR0, the DMA pool and the interrupts' wake words
+//! (`kernel/src/dev/nvme.rs`); the tests below run it against a mock controller.
 //!
-//! The I/O queue is used in one of two ways:
-//! - `read`, `write` and `flush` send one command and wait for it. They need the queue to
-//!   themselves.
-//! - `submit_read`, `submit_write` and `submit_flush` send a command under one of
-//!   `QUEUE_DEPTH` slots and return; `reap` hands out the answers in whatever order the
-//!   controller gives them. `Tags` lets many threads share that: each sleeps on the word of
-//!   its own slot, and one of those that wait reaps for all.
+//! I/O queues are used in one of two ways:
+//! - `Controller::read`, `write` and `flush` send one command on the first queue and wait for
+//!   it. They need that queue to themselves.
+//! - `Controller::take_queue` hands out a queue as an `IoQueue`, which its owner uses without
+//!   the controller, so each queue can have its own lock. `submit_read`, `submit_write` and
+//!   `submit_flush` send a command under one of `QUEUE_DEPTH` slots and return; `reap` hands
+//!   out the answers in whatever order the controller gives them. `Tags` lets many threads
+//!   share a queue: each sleeps on the word of its own slot, and one of those that wait reaps
+//!   for all. `restart` needs every queue back (`put_queue`).
 //!
 //! What can reach a device is closed twice over:
 //! - `QueuePair::submit` takes only the opcodes of `ADMIN_OPCODES` and `NVM_OPCODES` (and, of
@@ -18,18 +20,18 @@
 //!   Zeroes, firmware, security and namespace management have no path to a doorbell.
 //! - A Write or a Flush is built only by `sqe_write` and `sqe_flush`, which take a
 //!   `gpt::WriteWindow`; `sqe_write` refuses any LBA range that is not wholly inside it. A
-//!   queue pair is built only inside `Controller`, so no other code can submit an entry of
-//!   its own making.
+//!   queue pair is built only inside `Controller`, and an `IoQueue` has no other way to
+//!   submit, so no other code can submit an entry of its own making.
 //!
 //! No wait here is unbounded: enabling and disabling wait `CAP.TO`, a command waits
 //! `COMMAND_TIMEOUT_NS`. A controller that times out, reports a fatal status or answers with
 //! the wrong command id is disabled before the error is returned, so it writes into no buffer
 //! afterwards; `restart` brings it back. With tagged commands `reap` reports such a controller
-//! and the caller stops it (`stop`) before it gives up the buffers of any of them.
+//! and the caller stops it (`stop`) before it gives up the buffers of any queue's commands.
 //!
 //! Cost: a command is one 64-byte entry, one doorbell write, and one wait per `POLL_NS` until
 //! its completion; completions found together share one doorbell write; nothing allocates after
-//! `start`.
+//! `start`, and `start` with one queue takes nothing from the heap (a fatal path may call it).
 #![deny(unsafe_code)]
 
 use crate::drv::{Clock, DmaAlloc, DmaMem, Mmio};
@@ -112,9 +114,19 @@ pub const fn cq_head_doorbell(qid: u16, dstrd: u8) -> u32 {
     reg::DOORBELLS + (2 * qid as u32 + 1) * (4 << dstrd)
 }
 
-/// The register block a controller with this `CAP` needs: up to the I/O queue's doorbells.
+/// The register block a controller with this `CAP` needs for one I/O queue: up to its doorbells.
 pub const fn bar_len_needed(cap: u64) -> u64 {
-    cq_head_doorbell(1, Cap::decode(cap).dstrd) as u64 + 4
+    bar_len_needed_for(cap, 1)
+}
+
+/// The same for `queues` I/O queues.
+pub const fn bar_len_needed_for(cap: u64, queues: u16) -> u64 {
+    reg::DOORBELLS as u64 + (2 * queues as u64 + 1) * (4 << Cap::decode(cap).dstrd) + 4
+}
+
+/// The I/O queue, of `queues`, that a thread on `cpu` uses.
+pub fn queue_of_cpu(cpu: u32, queues: usize) -> usize {
+    cpu as usize % queues.max(1)
 }
 
 /// The fields of `CAP` the driver reads.
@@ -416,7 +428,7 @@ impl Tags {
         Self { free: AtomicU64::new(0), released: AtomicU32::new(0), words: [const { AtomicU32::new(ANSWER_OK) }; QUEUE_DEPTH], led: AtomicBool::new(false) }
     }
 
-    /// Gives out the slots `0..depth` from now on. Called once, with `queue_depth()`.
+    /// Gives out the slots `0..depth` from now on. Called once, with at most the queue's `depth()`.
     pub fn open(&self, depth: usize) {
         self.free.store(u64::MAX >> (QUEUE_DEPTH - depth.clamp(1, QUEUE_DEPTH)), SeqCst);
     }
@@ -649,10 +661,138 @@ pub fn shutdown_registers(mmio: &impl Mmio, clock: &impl Clock) {
     let _ = disable(mmio, clock, timeout_ns);
 }
 
+/// One I/O queue pair of a running controller, for an owner that uses it without the
+/// controller: queues share no state, so each can be under a lock of its own.
+///
+/// Every queue goes back (`Controller::put_queue`) before the controller is restarted. A queue
+/// whose `reap` failed sends nothing more until then.
+pub struct IoQueue<M: Mmio, B: DmaMem> {
+    mmio: M,
+    dstrd: u8,
+    pair: QueuePair<B>,
+    live: bool,
+}
+
+impl<M: Mmio, B: DmaMem> IoQueue<M, B> {
+    /// The slots `submit_read`, `submit_write` and `submit_flush` take: `0..depth()`.
+    pub fn depth(&self) -> usize {
+        self.pair.depth()
+    }
+
+    /// False once `reap` failed.
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    fn submit(&mut self, clock: &impl Clock, slot: usize, sqe: Sqe) -> Result<(), HalError> {
+        if !self.live {
+            return Err(HalError::Io);
+        }
+        self.pair.submit(&self.mmio, self.dstrd, slot, clock.now_ns(), sqe, false)
+    }
+
+    /// Sends the Read `Controller::read` describes under `slot` and returns. The pages belong to
+    /// the controller until `reap` gives the slot back or `Controller::stop` says it stopped.
+    pub fn submit_read(&mut self, clock: &impl Clock, slot: usize, nsid: u32, slba: u64, nlb: u32, prp1: u64, prp2: u64) -> Result<(), HalError> {
+        if nlb == 0 || nlb > MAX_NLB {
+            return Err(HalError::InvalidArg);
+        }
+        self.submit(clock, slot, sqe_read(nsid, slba, nlb, prp1, prp2))
+    }
+
+    /// Sends the Write `Controller::write` describes under `slot` and returns, as `submit_read`
+    /// does. `InvalidArg` for a range that is not inside `w`.
+    pub fn submit_write(&mut self, clock: &impl Clock, slot: usize, w: &WriteWindow, slba: u64, nlb: u32, prp1: u64, prp2: u64) -> Result<(), HalError> {
+        let sqe = sqe_write(w, slba, nlb, prp1, prp2).ok_or(HalError::InvalidArg)?;
+        self.submit(clock, slot, sqe)
+    }
+
+    /// Sends the Flush `Controller::flush` describes under `slot` and returns. It covers the
+    /// writes that were answered on any queue before it was sent, not those still in flight.
+    pub fn submit_flush(&mut self, clock: &impl Clock, slot: usize, w: &WriteWindow) -> Result<(), HalError> {
+        let sqe = sqe_flush(w).ok_or(HalError::InvalidArg)?;
+        self.submit(clock, slot, sqe)
+    }
+
+    /// Calls `done` for every command of this queue the controller has answered. `Io` when the
+    /// controller can no longer be trusted with those in flight: a fatal status, a completion
+    /// for no command, or one unanswered for `COMMAND_TIMEOUT_NS`. The caller then collects
+    /// every queue and calls `Controller::stop`.
+    pub fn reap(&mut self, clock: &impl Clock, mut done: impl FnMut(usize, Result<(), HalError>)) -> Result<(), HalError> {
+        if !self.live {
+            return Err(HalError::Io);
+        }
+        let drained = self.pair.drain(&self.mmio, self.dstrd, |slot, cqe| done(slot, if cqe.status >> 1 == 0 { Ok(()) } else { Err(HalError::Io) }));
+        if drained.is_err() || (self.pair.busy != 0 && (self.mmio.r32(reg::CSTS) & CSTS_CFS != 0 || self.pair.overdue(clock.now_ns()))) {
+            self.live = false;
+            return Err(HalError::Io);
+        }
+        Ok(())
+    }
+
+    /// The slots of the submitted commands `reap` has not handed an answer out for.
+    pub fn in_flight(&self) -> u64 {
+        self.pair.busy
+    }
+}
+
+/// `bytes` of DMA memory in whole pages: queues and PRP lists start on a page boundary.
+fn page_buf<A: DmaAlloc>(dma: &mut A, bytes: usize) -> Option<A::Buf> {
+    let buf = dma.alloc(bytes.next_multiple_of(PAGE_SIZE), false).ok()?;
+    if buf.bus() % PAGE_SIZE as u64 == 0 {
+        return Some(buf);
+    }
+    dma.free(buf);
+    None
+}
+
+/// The I/O queue pairs after the first; `None` for one that is handed out. Without a heap there
+/// are none, and a controller runs one I/O queue.
+#[cfg(any(test, feature = "alloc"))]
+type MorePairs<B> = alloc::vec::Vec<Option<QueuePair<B>>>;
+#[cfg(not(any(test, feature = "alloc")))]
+type MorePairs<B> = [Option<QueuePair<B>>; 0];
+
+/// Adds I/O queue pair `qid` to `more`. False without memory for it.
+#[cfg(any(test, feature = "alloc"))]
+fn add_pair<A: DmaAlloc>(more: &mut MorePairs<A::Buf>, dma: &mut A, entries: u16, qid: u16) -> bool {
+    if more.try_reserve(1).is_err() {
+        return false;
+    }
+    let pair = io_pair(dma, entries, qid);
+    let added = pair.is_some();
+    more.extend(pair.map(Some));
+    added
+}
+#[cfg(not(any(test, feature = "alloc")))]
+fn add_pair<A: DmaAlloc>(_more: &mut MorePairs<A::Buf>, _dma: &mut A, _entries: u16, _qid: u16) -> bool {
+    false
+}
+
+/// The memory of I/O queue pair `qid`.
+#[cfg(any(test, feature = "alloc"))]
+fn io_pair<A: DmaAlloc>(dma: &mut A, entries: u16, qid: u16) -> Option<QueuePair<A::Buf>> {
+    let sq = page_buf(dma, usize::from(entries) * SQE_LEN)?;
+    match page_buf(dma, usize::from(entries) * CQE_LEN) {
+        Some(cq) => Some(QueuePair::new(sq, cq, entries, qid)),
+        None => {
+            dma.free(sq);
+            None
+        }
+    }
+}
+
 pub struct Controller<M: Mmio, A: DmaAlloc> {
     mmio: M,
     admin: QueuePair<A::Buf>,
-    io: QueuePair<A::Buf>,
+    /// The first I/O queue; `None` while it is handed out.
+    io: Option<QueuePair<A::Buf>>,
+    /// The others, likewise. Those from `opened - 1` on exist in memory only.
+    more: MorePairs<A::Buf>,
+    io_entries: u16,
+    /// The I/O queues to ask the controller for, and those it runs.
+    wanted: u16,
+    opened: u16,
     dstrd: u8,
     /// `CAP.TO`: the bound on enabling and disabling.
     timeout_ns: u64,
@@ -665,8 +805,16 @@ pub struct Controller<M: Mmio, A: DmaAlloc> {
 }
 
 impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
-    /// Resets the controller, gives it its queues and identifies it.
+    /// Resets the controller, gives it its admin queue and one I/O queue and identifies it.
     pub fn start(mmio: M, dma: &mut A, clock: &impl Clock) -> Result<Self, HalError> {
+        Self::start_queues(mmio, dma, clock, 1)
+    }
+
+    /// As `start`, with up to `wanted` I/O queues: as many of them as the controller grants and
+    /// creates and there is memory for (`io_queues`), and never fewer than one. More than one
+    /// needs the `alloc` feature. The caller checked `bar_len_needed_for(CAP, wanted)`, and has an
+    /// interrupt vector for each queue: queue `n`, from 0, completes on vector `n`.
+    pub fn start_queues(mmio: M, dma: &mut A, clock: &impl Clock, wanted: u16) -> Result<Self, HalError> {
         let cap = Cap::decode(mmio.r64(reg::CAP));
         // The NVM command set and 4 KiB pages: nothing else is driven here.
         if !cap.nvm || cap.mpsmin != 0 || cap.mqes == 0 {
@@ -687,12 +835,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         ];
         let mut bufs: [Option<A::Buf>; 6] = [None, None, None, None, None, None];
         for (slot, bytes) in bufs.iter_mut().zip(sizes) {
-            // Queues and PRP lists start on a page boundary.
-            match dma.alloc(bytes.next_multiple_of(PAGE_SIZE), false) {
-                Ok(buf) if buf.bus() % PAGE_SIZE as u64 == 0 => *slot = Some(buf),
-                Ok(buf) => dma.free(buf),
-                Err(_) => {}
-            }
+            *slot = page_buf(dma, bytes);
         }
         let [Some(admin_sq), Some(admin_cq), Some(io_sq), Some(io_cq), Some(ident_buf), Some(prp_list)] = bufs else {
             for buf in bufs.into_iter().flatten() {
@@ -703,7 +846,12 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         let mut this = Self {
             mmio,
             admin: QueuePair::new(admin_sq, admin_cq, ADMIN_QUEUE_ENTRIES, 0),
-            io: QueuePair::new(io_sq, io_cq, io_entries, 1),
+            io: Some(QueuePair::new(io_sq, io_cq, io_entries, 1)),
+            more: MorePairs::<A::Buf>::default(),
+            io_entries,
+            // The count is sent zero-based in 16 bits, and 0xFFFF is reserved.
+            wanted: wanted.clamp(1, u16::MAX - 1),
+            opened: 0,
             dstrd: cap.dstrd,
             timeout_ns: cap.timeout_ns,
             ident: IdentifyController { mdts_shift: 0, nn: 0, volatile_write_cache: false },
@@ -711,7 +859,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             prp_list,
             live: false,
         };
-        match this.bring_up(clock) {
+        match this.bring_up(clock, Some(dma)) {
             Ok(()) => Ok(this),
             Err(e) => {
                 this.release(dma, clock);
@@ -723,10 +871,12 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     /// Stops the controller and gives its buffers back. A controller that does not confirm it
     /// stopped (`CSTS.RDY` stays set) may still read its queues and write completions: then
     /// the buffers are not freed but forgotten, so nothing else is ever put in their frames,
-    /// and the answer is false. The caller takes bus mastering from such a device.
+    /// and the answer is false. The caller takes bus mastering from such a device. A queue
+    /// that is still handed out keeps its buffers.
     pub fn release(mut self, dma: &mut A, clock: &impl Clock) -> bool {
         let quiet = self.fail(clock);
-        for buf in [self.admin.sq, self.admin.cq, self.io.sq, self.io.cq, self.ident_buf, self.prp_list] {
+        let queues = self.io.into_iter().chain(self.more.into_iter().flatten()).chain([self.admin]);
+        for buf in queues.flat_map(|pair| [pair.sq, pair.cq]).chain([self.ident_buf, self.prp_list]) {
             if quiet {
                 dma.free(buf);
             } else {
@@ -737,16 +887,38 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     }
 
     /// Resets the controller and brings it up again with the queues it already has: after a
-    /// command timed out. Nothing is allocated.
+    /// command timed out. Nothing is allocated. It may come back with fewer I/O queues than
+    /// before (`io_queues`). `Io`, and nothing is done, while a queue is handed out.
     pub fn restart(&mut self, clock: &impl Clock) -> Result<(), HalError> {
-        self.bring_up(clock)
+        if self.io.is_none() || self.more.iter().any(Option::is_none) {
+            return Err(HalError::Io);
+        }
+        self.bring_up(clock, None)
     }
 
-    fn bring_up(&mut self, clock: &impl Clock) -> Result<(), HalError> {
+    /// With `dma`, queues that do not exist yet are allocated.
+    fn bring_up(&mut self, clock: &impl Clock, dma: Option<&mut A>) -> Result<(), HalError> {
+        self.enable(clock)?;
+        let mut configured = self.configure(clock, dma);
+        if configured.is_err() && self.wanted > 1 {
+            // More queues than one are a gain, not a need: from now on without them.
+            self.wanted = 1;
+            self.enable(clock)?;
+            configured = self.configure(clock, None);
+        }
+        if configured.is_err() {
+            self.fail(clock);
+        }
+        configured
+    }
+
+    /// Resets the controller and enables it with empty queues.
+    fn enable(&mut self, clock: &impl Clock) -> Result<(), HalError> {
         self.live = false;
+        self.opened = 0;
         disable(&self.mmio, clock, self.timeout_ns)?;
         self.admin.reset();
-        self.io.reset();
+        self.io.iter_mut().chain(self.more.iter_mut().flatten()).for_each(QueuePair::reset);
         let admin_last = u32::from(ADMIN_QUEUE_ENTRIES) - 1;
         self.mmio.w32(reg::AQA, admin_last << 16 | admin_last);
         self.mmio.w64(reg::ASQ, self.admin.sq.bus());
@@ -765,26 +937,63 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             clock.wait(READY_POLL_NS);
         }
         self.live = true;
-        let configured = self.configure(clock);
-        if configured.is_err() {
-            self.fail(clock);
-        }
-        configured
+        Ok(())
     }
 
-    /// Identify Controller, one I/O queue pair asked for, then created (the completion queue
-    /// first, with its interrupt on vector 0).
-    fn configure(&mut self, clock: &impl Clock) -> Result<(), HalError> {
+    /// Identify Controller, then the I/O queues: their number is asked for, which has to come
+    /// before the first is created. Only the first has to work. After one that does not, no
+    /// other is tried; its memory is kept, as the controller may have taken half of the pair.
+    fn configure(&mut self, clock: &impl Clock, mut dma: Option<&mut A>) -> Result<(), HalError> {
         self.identify(clock, IDENTIFY_CNS_CONTROLLER, 0)?;
         self.ident = IdentifyController::decode(&self.ident_buf);
-        // Zero-based: 1 submission and 1 completion queue.
-        self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_SET_FEATURES), cdw10: [FEATURE_QUEUE_COUNT, 0, 0, 0, 0, 0], ..Sqe::default() })?;
-        let size = (u32::from(self.io.entries) - 1) << 16 | u32::from(self.io.qid);
-        // Physically contiguous (bit 0) and interrupts enabled (bit 1), vector 0.
-        self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_CREATE_CQ), prp1: self.io.cq.bus(), cdw10: [size, 0b11, 0, 0, 0, 0], ..Sqe::default() })?;
-        // Physically contiguous, completions to queue 1.
-        self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_CREATE_SQ), prp1: self.io.sq.bus(), cdw10: [size, u32::from(self.io.qid) << 16 | 1, 0, 0, 0, 0], ..Sqe::default() })?;
+        // Zero-based, submission queues in the low half and completion queues in the high one.
+        // The answer has the same form and may be more or less than what was asked for.
+        let last = u32::from(self.wanted) - 1;
+        let granted = self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_SET_FEATURES), cdw10: [FEATURE_QUEUE_COUNT, last << 16 | last, 0, 0, 0, 0], ..Sqe::default() })?.dw0;
+        let last = last.min(granted & 0xFFFF).min(granted >> 16) as u16;
+        self.create_queue(clock, 0)?;
+        self.opened = 1;
+        for index in 1..=last {
+            if self.more.len() < usize::from(index) && !dma.as_deref_mut().is_some_and(|dma| add_pair(&mut self.more, dma, self.io_entries, index + 1)) {
+                break;
+            }
+            match self.create_queue(clock, index) {
+                Ok(()) => self.opened += 1,
+                Err(e) if !self.live => return Err(e),
+                Err(_) => break,
+            }
+        }
         Ok(())
+    }
+
+    /// The place of I/O queue `index`, which the controller knows as queue `index + 1`.
+    fn place(&mut self, index: u16) -> Option<&mut Option<QueuePair<A::Buf>>> {
+        match index.checked_sub(1) {
+            None => Some(&mut self.io),
+            Some(n) => self.more.get_mut(usize::from(n)),
+        }
+    }
+
+    /// The completion queue first, with its interrupt on vector `index`.
+    fn create_queue(&mut self, clock: &impl Clock, index: u16) -> Result<(), HalError> {
+        let pair = self.place(index).and_then(|place| place.as_ref()).ok_or(HalError::Io)?;
+        let (qid, sq, cq) = (u32::from(pair.qid), pair.sq.bus(), pair.cq.bus());
+        let size = (u32::from(pair.entries) - 1) << 16 | qid;
+        // Physically contiguous (bit 0) and interrupts enabled (bit 1).
+        self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_CREATE_CQ), prp1: cq, cdw10: [size, u32::from(index) << 16 | 0b11, 0, 0, 0, 0], ..Sqe::default() })?;
+        // Physically contiguous, completions to the queue of the same number.
+        self.exec(clock, false, Sqe { cdw0: u32::from(ADMIN_CREATE_SQ), prp1: sq, cdw10: [size, qid << 16 | 1, 0, 0, 0, 0], ..Sqe::default() })?;
+        Ok(())
+    }
+
+    /// The commands one I/O queue has in flight at most (`IoQueue::depth`).
+    pub fn queue_depth(&self) -> usize {
+        QUEUE_DEPTH.min(usize::from(self.io_entries) - 1)
+    }
+
+    /// The I/O queues the controller runs.
+    pub fn io_queues(&self) -> u16 {
+        self.opened
     }
 
     fn identify(&mut self, clock: &impl Clock, cns: u32, nsid: u32) -> Result<(), HalError> {
@@ -802,7 +1011,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     /// is `Io` and the controller stays up; no answer in `COMMAND_TIMEOUT_NS`, a fatal status
     /// or a wrong command id is `Io` with the controller disabled (`is_live` is false).
     fn exec(&mut self, clock: &impl Clock, io: bool, sqe: Sqe) -> Result<Cqe, HalError> {
-        let queue = if io { &mut self.io } else { &mut self.admin };
+        let queue = if io { self.io.as_mut().ok_or(HalError::Io)? } else { &mut self.admin };
         if !self.live || queue.busy != 0 {
             return Err(HalError::Io);
         }
@@ -821,63 +1030,29 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         }
     }
 
-    /// The slots `submit_read`, `submit_write` and `submit_flush` take: `0..queue_depth()`.
-    pub fn queue_depth(&self) -> usize {
-        self.io.depth()
-    }
-
-    fn submit(&mut self, clock: &impl Clock, slot: usize, sqe: Sqe) -> Result<(), HalError> {
-        if !self.live {
-            return Err(HalError::Io);
+    /// Hands out I/O queue `index`. `None`: the controller does not run it, or it is out already.
+    pub fn take_queue(&mut self, index: u16) -> Option<IoQueue<M, A::Buf>>
+    where
+        M: Clone,
+    {
+        if !self.live || index >= self.opened {
+            return None;
         }
-        self.io.submit(&self.mmio, self.dstrd, slot, clock.now_ns(), sqe, false)
+        let pair = self.place(index)?.take()?;
+        Some(IoQueue { mmio: self.mmio.clone(), dstrd: self.dstrd, pair, live: true })
     }
 
-    /// Sends the Read `read` describes under `slot` and returns. The pages belong to the
-    /// controller until `reap` gives the slot back or `stop` says it stopped.
-    pub fn submit_read(&mut self, clock: &impl Clock, slot: usize, nsid: u32, slba: u64, nlb: u32, prp1: u64, prp2: u64) -> Result<(), HalError> {
-        if nlb == 0 || nlb > MAX_NLB {
-            return Err(HalError::InvalidArg);
+    /// Takes back a queue `take_queue` of this controller handed out. Commands in flight on it
+    /// get no answer any more: the caller noted them (`in_flight`) and stops the controller.
+    pub fn put_queue(&mut self, queue: IoQueue<M, A::Buf>) {
+        if let Some(place) = self.place(queue.pair.qid - 1) {
+            *place = Some(queue.pair);
         }
-        self.submit(clock, slot, sqe_read(nsid, slba, nlb, prp1, prp2))
     }
 
-    /// Sends the Write `write` describes under `slot` and returns, as `submit_read` does.
-    /// `InvalidArg` for a range that is not inside `w`.
-    pub fn submit_write(&mut self, clock: &impl Clock, slot: usize, w: &WriteWindow, slba: u64, nlb: u32, prp1: u64, prp2: u64) -> Result<(), HalError> {
-        let sqe = sqe_write(w, slba, nlb, prp1, prp2).ok_or(HalError::InvalidArg)?;
-        self.submit(clock, slot, sqe)
-    }
-
-    /// Sends the Flush `flush` describes under `slot` and returns. It covers the writes that
-    /// were answered before it was sent, not those still in flight.
-    pub fn submit_flush(&mut self, clock: &impl Clock, slot: usize, w: &WriteWindow) -> Result<(), HalError> {
-        let sqe = sqe_flush(w).ok_or(HalError::InvalidArg)?;
-        self.submit(clock, slot, sqe)
-    }
-
-    /// Calls `done` for every submitted command the controller has answered. `Io` when the
-    /// controller can no longer be trusted with those in flight: a fatal status, a completion
-    /// for no command, or one unanswered for `COMMAND_TIMEOUT_NS`. The caller then calls
-    /// `stop`.
-    pub fn reap(&mut self, clock: &impl Clock, mut done: impl FnMut(usize, Result<(), HalError>)) -> Result<(), HalError> {
-        if !self.live {
-            return Err(HalError::Io);
-        }
-        self.io.drain(&self.mmio, self.dstrd, |slot, cqe| done(slot, if cqe.status >> 1 == 0 { Ok(()) } else { Err(HalError::Io) }))?;
-        if self.io.busy != 0 && (self.mmio.r32(reg::CSTS) & CSTS_CFS != 0 || self.io.overdue(clock.now_ns())) {
-            return Err(HalError::Io);
-        }
-        Ok(())
-    }
-
-    /// The slots of the submitted commands `reap` has not handed an answer out for.
-    pub fn in_flight(&self) -> u64 {
-        self.io.busy
-    }
-
-    /// Disables the controller; `restart` brings it back. True: it stopped, and the buffers of
-    /// the commands in flight are the caller's again. False: it did not confirm that, and they
+    /// Disables the controller and with it every queue; `restart` brings it back. No queue may be
+    /// in use elsewhere. True: it stopped, and the buffers of the commands in flight are the
+    /// caller's again. False: it did not confirm that, and they
     /// must never be used for anything else.
     pub fn stop(&mut self, clock: &impl Clock) -> bool {
         self.fail(clock)
@@ -1130,8 +1305,13 @@ mod tests {
         StuckReady,
     }
 
+    const MOCK_QUEUES: usize = 5;
+
     #[derive(Default)]
     struct QueueState {
+        /// Of the completion queue; for a submission queue, the completion queue it was given.
+        vector: u32,
+        completes_to: u32,
         sq: u64,
         cq: u64,
         entries: u32,
@@ -1147,7 +1327,13 @@ mod tests {
         aqa: u32,
         asq: u64,
         acq: u64,
-        queues: [QueueState; 2],
+        /// The admin queue and `MOCK_QUEUES` I/O queues.
+        queues: [QueueState; MOCK_QUEUES + 1],
+        /// What Set Features answers for the queue count.
+        granted: u32,
+        /// The command, by opcode and queue id, that creates no queue: with a status, or without
+        /// any answer.
+        broken: Option<(u8, u32, bool)>,
         disk: MemDisk,
         mdts: u8,
         vwc: bool,
@@ -1163,8 +1349,8 @@ mod tests {
         enables: u32,
         queue_count_asked: Option<u32>,
         /// I/O commands taken off the queue and not run until `answer_held`, if it holds them.
-        held: Option<Vec<[u32; 16]>>,
-        /// Writes of the I/O completion queue's doorbell.
+        held: Option<Vec<(usize, [u32; 16])>>,
+        /// Writes of the I/O completion queues' doorbells.
         cq_rings: u32,
     }
 
@@ -1193,7 +1379,9 @@ mod tests {
                 aqa: 0,
                 asq: 0,
                 acq: 0,
-                queues: [QueueState::default(), QueueState::default()],
+                queues: Default::default(),
+                granted: 63 << 16 | 63,
+                broken: None,
                 disk,
                 mdts: 5,
                 vwc: true,
@@ -1279,16 +1467,23 @@ mod tests {
                         (0, 0)
                     }
                     ADMIN_SET_FEATURES if sqe[10] & 0xFF == FEATURE_QUEUE_COUNT => {
+                        assert!(dev.queues[1..].iter().all(|q| q.cq == 0), "the queue count is asked for before a queue is created");
                         dev.queue_count_asked = Some(sqe[11]);
-                        (0, 0)
+                        (dev.granted, 0)
                     }
-                    ADMIN_CREATE_CQ | ADMIN_CREATE_SQ if sqe[10] & 0xFFFF == 1 => {
-                        let q = &mut dev.queues[1];
+                    ADMIN_CREATE_CQ | ADMIN_CREATE_SQ if (1..=MOCK_QUEUES as u32).contains(&(sqe[10] & 0xFFFF)) => {
+                        let qid = sqe[10] & 0xFFFF;
+                        assert!(qid - 1 <= (dev.granted & 0xFFFF).min(dev.granted >> 16), "queue {qid} was not granted");
+                        if dev.broken.is_some_and(|(op, id, _)| (op, id) == (opcode, qid)) {
+                            return (0, STATUS_INVALID_FIELD);
+                        }
+                        let q = &mut dev.queues[qid as usize];
                         q.entries = (sqe[10] >> 16) + 1;
                         if opcode == ADMIN_CREATE_CQ {
-                            q.cq = prp1;
+                            (q.cq, q.vector) = (prp1, sqe[11] >> 16);
                         } else {
-                            q.sq = prp1;
+                            assert_ne!(q.cq, 0, "the completion queue comes first");
+                            (q.sq, q.completes_to) = (prp1, sqe[11] >> 16);
                         }
                         (0, 0)
                     }
@@ -1348,8 +1543,11 @@ mod tests {
                     }
                     _ => {}
                 }
+                if qid == 0 && dev.broken == Some((sqe[0] as u8, sqe[10] & 0xFFFF, true)) {
+                    continue;
+                }
                 match &mut dev.held {
-                    Some(held) if qid == 1 => held.push(sqe),
+                    Some(held) if qid != 0 => held.push((qid, sqe)),
                     _ => self.complete(dev, qid, sqe),
                 }
             }
@@ -1380,8 +1578,9 @@ mod tests {
             let mut dev = self.dev.borrow_mut();
             let mut last = [0; 16];
             for _ in 0..count {
-                last = dev.held.as_mut().and_then(Vec::pop).expect("a held command");
-                self.complete(&mut dev, 1, last);
+                let (qid, sqe) = dev.held.as_mut().and_then(Vec::pop).expect("a held command");
+                self.complete(&mut dev, qid, sqe);
+                last = sqe;
             }
             last
         }
@@ -1415,15 +1614,15 @@ mod tests {
             if off >= reg::DOORBELLS {
                 let stride = 4u32 << self.dstrd();
                 let n = (off - reg::DOORBELLS) / stride;
-                assert!((off - reg::DOORBELLS) % stride == 0 && n < 4, "a write of {v:#x} to {off:#x}, which is no doorbell of queue 0 or 1");
+                assert!((off - reg::DOORBELLS) % stride == 0 && n < 2 * (MOCK_QUEUES as u32 + 1), "a write of {v:#x} to {off:#x}, which is no doorbell");
                 {
                     let dev = self.dev.borrow();
                     assert!(dev.cc & CC_EN != 0 && dev.csts & CSTS_RDY != 0, "a doorbell written while the controller is not ready");
                 }
-                // Odd doorbells are completion queue heads: the mock only counts the I/O queue's.
+                // Odd doorbells are completion queue heads: the mock only counts the I/O queues'.
                 if n % 2 == 0 {
                     self.ring(n as usize / 2, v);
-                } else if n == 3 {
+                } else if n != 1 {
                     self.dev.borrow_mut().cq_rings += 1;
                 }
                 return;
@@ -1439,7 +1638,8 @@ mod tests {
                         dev.enables += 1;
                         let entries = (dev.aqa & 0xFFF) + 1;
                         assert_eq!(dev.aqa >> 16, entries - 1, "both admin queues have the same size");
-                        dev.queues = [QueueState { sq: dev.asq, cq: dev.acq, entries, sq_head: 0, cq_tail: 0, phase: true }, QueueState { phase: true, ..QueueState::default() }];
+                        dev.queues = core::array::from_fn(|_| QueueState { phase: true, ..QueueState::default() });
+                        dev.queues[0] = QueueState { sq: dev.asq, cq: dev.acq, entries, phase: true, ..QueueState::default() };
                         dev.csts = match dev.fault {
                             Fault::NeverReady => 0,
                             Fault::FatalOnEnable => CSTS_CFS,
@@ -1503,6 +1703,10 @@ mod tests {
         assert_eq!((sq_tail_doorbell(0, 0), cq_head_doorbell(0, 0), sq_tail_doorbell(1, 0), cq_head_doorbell(1, 0)), (0x1000, 0x1004, 0x1008, 0x100C), "doorbells with a 4-byte stride");
         assert_eq!((sq_tail_doorbell(1, 2), cq_head_doorbell(1, 2)), (0x1020, 0x1030), "doorbells with a 16-byte stride");
         assert_eq!((bar_len_needed(mock_cap(0)), bar_len_needed(mock_cap(2))), (0x1010, 0x1034), "the register block reaches the I/O queue's doorbells");
+        assert_eq!((bar_len_needed_for(mock_cap(0), 4), bar_len_needed_for(mock_cap(2), 4)), (0x1028, 0x1094), "and those of four queues");
+        assert_eq!(bar_len_needed_for(mock_cap(15), u16::MAX), 0x1000 + 131071 * 0x2_0000 + 4, "the widest stride does not wrap");
+        assert_eq!([0, 1, 3, 4, 7, 9].map(|cpu| queue_of_cpu(cpu, 4)), [0, 1, 3, 0, 3, 1], "CPUs beyond the last queue start over at the first");
+        assert_eq!((queue_of_cpu(63, 1), queue_of_cpu(5, 0)), (0, 0), "one queue is everybody's");
 
         // MQES 0x3FF, TO 0x0F, DSTRD 2, CSS NVM, MPSMIN 1.
         let cap = Cap::decode(0x0001_0020_0F00_03FF | 2 << 32);
@@ -1558,7 +1762,7 @@ mod tests {
         dev.w64(reg::ASQ, admin.sq.bus());
         dev.w64(reg::ACQ, admin.cq.bus());
         dev.w32(reg::CC, CC_EN | CC_IOSQES | CC_IOCQES);
-        dev.dev.borrow_mut().queues[1] = QueueState { sq: io.sq.bus(), cq: io.cq.bus(), entries: 64, sq_head: 0, cq_tail: 0, phase: true };
+        dev.dev.borrow_mut().queues[1] = QueueState { sq: io.sq.bus(), cq: io.cq.bus(), entries: 64, phase: true, ..QueueState::default() };
 
         let mut taken = [Vec::new(), Vec::new()];
         for opcode in 0..=255u8 {
@@ -1769,7 +1973,7 @@ mod tests {
             let dev = ctrl.mmio.dev.borrow();
             assert_eq!(dev.queue_count_asked, Some(0), "one submission and one completion queue were asked for");
             assert_eq!((dev.queues[0].entries, dev.queues[1].entries), (64, 256), "64 admin entries; I/O queues of min(MQES + 1, 256)");
-            assert_eq!((dev.queues[1].sq, dev.queues[1].cq), (ctrl.io.sq.bus(), ctrl.io.cq.bus()), "the I/O queues are where the driver put them");
+            assert_eq!((dev.queues[1].sq, dev.queues[1].cq), ctrl.io.as_ref().map(|io| (io.sq.bus(), io.cq.bus())).unwrap(), "the I/O queues are where the driver put them");
             assert_eq!(dev.seen, [(true, ADMIN_IDENTIFY), (true, ADMIN_SET_FEATURES), (true, ADMIN_CREATE_CQ), (true, ADMIN_CREATE_SQ)], "the start sequence, the completion queue before the submission queue");
         }
 
@@ -1983,9 +2187,11 @@ mod tests {
         let r = rig();
         let (mut dma, clock) = (r.dma, r.clock);
         let disk = test_disk();
-        let mut ctrl = Controller::start(MockNvme::new(&r.arena, disk.clone(), 0), &mut dma, &clock).expect("the controller starts");
-        assert_eq!(ctrl.queue_depth(), QUEUE_DEPTH, "256 entries hold 64 commands");
-        ctrl.mmio.dev.borrow_mut().held = Some(Vec::new());
+        let dev = MockNvme::new(&r.arena, disk.clone(), 0);
+        let mut ctrl = Controller::start(&dev, &mut dma, &clock).expect("the controller starts");
+        let mut queue = ctrl.take_queue(0).expect("the I/O queue");
+        assert_eq!(queue.depth(), QUEUE_DEPTH, "256 entries hold 64 commands");
+        dev.dev.borrow_mut().held = Some(Vec::new());
         let pages: Vec<MockBuf> = (0..QUEUE_DEPTH).map(|_| dma.alloc(PAGE_SIZE, false).expect("a data page")).collect();
         let lba = |round: usize, slot: usize| (2048 + (round * 64 + slot) * 7 % 2040) as u64;
         let mut asked = [0u64; QUEUE_DEPTH];
@@ -1995,21 +2201,21 @@ mod tests {
         for round in 0..30 {
             for slot in slots_of(idle) {
                 asked[slot] = lba(round, slot);
-                ctrl.submit_read(&clock, slot, 1, asked[slot], 8, pages[slot].bus(), 0).expect("a read under a free slot");
+                queue.submit_read(&clock, slot, 1, asked[slot], 8, pages[slot].bus(), 0).expect("a read under a free slot");
             }
-            assert_eq!(ctrl.submit_read(&clock, round, 1, 0, 1, pages[round].bus(), 0), Err(HalError::Io), "a slot in flight takes no second command");
-            assert_eq!(ctrl.submit_read(&clock, QUEUE_DEPTH, 1, 0, 1, pages[0].bus(), 0), Err(HalError::Io), "there is no 65th slot");
-            assert_eq!(ctrl.read(&clock, 1, 0, 1, pages[0].bus(), 0), Err(HalError::Io), "a single command needs the queue to itself");
-            let rings = ctrl.mmio.dev.borrow().cq_rings;
-            ctrl.reap(&clock, |slot, _| panic!("slot {slot} was not answered")).expect("nothing is wrong with a slow controller");
-            ctrl.mmio.answer_held(43);
+            assert_eq!(queue.submit_read(&clock, round, 1, 0, 1, pages[round].bus(), 0), Err(HalError::Io), "a slot in flight takes no second command");
+            assert_eq!(queue.submit_read(&clock, QUEUE_DEPTH, 1, 0, 1, pages[0].bus(), 0), Err(HalError::Io), "there is no 65th slot");
+            assert_eq!(ctrl.read(&clock, 1, 0, 1, pages[0].bus(), 0), Err(HalError::Io), "a single command needs the queue, which is handed out");
+            let rings = dev.dev.borrow().cq_rings;
+            queue.reap(&clock, |slot, _| panic!("slot {slot} was not answered")).expect("nothing is wrong with a slow controller");
+            dev.answer_held(43);
             idle = 0;
-            ctrl.reap(&clock, |slot, answer| {
+            queue.reap(&clock, |slot, answer| {
                 assert_eq!((answer, idle & 1 << slot), (Ok(()), 0), "slot {slot} is answered once");
                 idle |= 1 << slot;
             })
             .expect("43 completions");
-            assert_eq!((idle.count_ones(), ctrl.mmio.dev.borrow().cq_rings), (43, rings + 1), "all taken, with one doorbell write");
+            assert_eq!((idle.count_ones(), dev.dev.borrow().cq_rings), (43, rings + 1), "all taken, with one doorbell write");
             for slot in slots_of(idle) {
                 let mut got = vec![0u8; PAGE_SIZE];
                 pages[slot].read(0, &mut got);
@@ -2019,43 +2225,178 @@ mod tests {
         }
 
         // A completion the driver already took, posted again after its slot went out anew.
-        let repeated = ctrl.mmio.answer_held(21);
-        ctrl.reap(&clock, |_, answer| assert_eq!(answer, Ok(()))).expect("the rest");
+        let repeated = dev.answer_held(21);
+        queue.reap(&clock, |_, answer| assert_eq!(answer, Ok(()))).expect("the rest");
         let slot = (repeated[0] >> 16) as usize % QUEUE_DEPTH;
-        ctrl.submit_read(&clock, slot, 1, 2048, 8, pages[slot].bus(), 0).expect("the slot's next command");
-        ctrl.mmio.complete(&mut ctrl.mmio.dev.borrow_mut(), 1, repeated);
-        assert_eq!(ctrl.reap(&clock, |slot, _| panic!("slot {slot} was not answered")), Err(HalError::Io), "an earlier command's id does not answer a later one");
+        queue.submit_read(&clock, slot, 1, 2048, 8, pages[slot].bus(), 0).expect("the slot's next command");
+        dev.complete(&mut dev.dev.borrow_mut(), 1, repeated);
+        assert_eq!(queue.reap(&clock, |slot, _| panic!("slot {slot} was not answered")), Err(HalError::Io), "an earlier command's id does not answer a later one");
+        assert!(!queue.is_live(), "the queue is closed");
+        assert_eq!(queue.submit_read(&clock, 0, 1, 2048, 8, pages[0].bus(), 0), Err(HalError::Io), "and takes no command");
         assert!(ctrl.stop(&clock) && !ctrl.is_live(), "the controller stopped: no page is its any more");
-        assert_eq!(ctrl.submit_read(&clock, 0, 1, 2048, 8, pages[0].bus(), 0), Err(HalError::Io), "a stopped controller takes no command");
+        assert_eq!(ctrl.restart(&clock), Err(HalError::Io), "no restart while the queue is out");
+        ctrl.put_queue(queue);
 
         // One command of two is never answered.
         ctrl.restart(&clock).expect("the controller restarts");
-        ctrl.mmio.dev.borrow_mut().held = Some(Vec::new());
-        ctrl.submit_read(&clock, 5, 1, 2048, 8, pages[5].bus(), 0).expect("a read that is lost");
+        let mut queue = ctrl.take_queue(0).expect("the I/O queue");
+        dev.dev.borrow_mut().held = Some(Vec::new());
+        queue.submit_read(&clock, 5, 1, 2048, 8, pages[5].bus(), 0).expect("a read that is lost");
         clock.wait(COMMAND_TIMEOUT_NS / 2);
-        ctrl.submit_read(&clock, 9, 1, 2048, 8, pages[9].bus(), 0).expect("a later read");
-        ctrl.mmio.answer_held(1);
+        queue.submit_read(&clock, 9, 1, 2048, 8, pages[9].bus(), 0).expect("a later read");
+        dev.answer_held(1);
         let mut answered = Vec::new();
-        ctrl.reap(&clock, |slot, answer| answered.push((slot, answer))).expect("the first still has time");
+        queue.reap(&clock, |slot, answer| answered.push((slot, answer))).expect("the first still has time");
         clock.wait(COMMAND_TIMEOUT_NS / 2 + 1);
-        assert_eq!(ctrl.reap(&clock, |slot, _| panic!("slot {slot} was not answered")), Err(HalError::Io), "a command out for 30 s is given up");
-        assert_eq!(ctrl.in_flight(), 1 << 5, "and named, for its owner to be told");
+        assert_eq!(queue.reap(&clock, |slot, _| panic!("slot {slot} was not answered")), Err(HalError::Io), "a command out for 30 s is given up");
+        assert_eq!(queue.in_flight(), 1 << 5, "and named, for its owner to be told");
         assert_eq!(answered, [(9, Ok(()))], "the answer in between was handed out");
 
         // An error status is one command's, and a window still bounds every tagged write.
+        ctrl.put_queue(queue);
         ctrl.restart(&clock).expect("the controller restarts");
-        ctrl.mmio.dev.borrow_mut().held = None;
+        let mut queue = ctrl.take_queue(0).expect("the I/O queue");
+        dev.dev.borrow_mut().held = None;
         let w = examine_disk(&mut test_disk()).expect("the store's window");
-        let seen = ctrl.mmio.dev.borrow().seen.len();
-        assert_eq!(ctrl.submit_write(&clock, 0, &w, STORE_FIRST - 1, 2, pages[0].bus(), 0), Err(HalError::InvalidArg), "a tagged write outside the window is refused");
-        assert_eq!(ctrl.mmio.dev.borrow().seen.len(), seen, "and not sent");
-        ctrl.submit_write(&clock, 0, &w, STORE_FIRST, 8, pages[0].bus(), 0).expect("a write inside the window");
-        ctrl.submit_read(&clock, 1, 1, LBAS, 1, pages[1].bus(), 0).expect("a read past the namespace");
-        ctrl.submit_flush(&clock, 2, &w).expect("a flush");
+        let seen = dev.dev.borrow().seen.len();
+        assert_eq!(queue.submit_write(&clock, 0, &w, STORE_FIRST - 1, 2, pages[0].bus(), 0), Err(HalError::InvalidArg), "a tagged write outside the window is refused");
+        assert_eq!(dev.dev.borrow().seen.len(), seen, "and not sent");
+        queue.submit_write(&clock, 0, &w, STORE_FIRST, 8, pages[0].bus(), 0).expect("a write inside the window");
+        queue.submit_read(&clock, 1, 1, LBAS, 1, pages[1].bus(), 0).expect("a read past the namespace");
+        queue.submit_flush(&clock, 2, &w).expect("a flush");
         let mut answered = Vec::new();
-        ctrl.reap(&clock, |slot, answer| answered.push((slot, answer))).expect("three completions");
+        queue.reap(&clock, |slot, answer| answered.push((slot, answer))).expect("three completions");
         assert_eq!(answered, [(0, Ok(())), (1, Err(HalError::Io)), (2, Ok(()))], "each command has its own status");
-        assert!(ctrl.is_live(), "an error status leaves the controller up");
+        assert!(ctrl.is_live() && queue.is_live(), "an error status leaves the controller up");
+    }
+
+    #[test]
+    fn nvme_queue_count_is_what_the_controller_grants_and_creates() {
+        struct Case { why: &'static str, wanted: u16, granted: u32, broken: Option<(u8, u32, bool)>, pairs_in_memory: usize, queues: u16, enables: u32 }
+        let case = |why, wanted, granted, broken, pairs_in_memory, queues, enables| Case { why, wanted, granted, broken, pairs_in_memory, queues, enables };
+        let all = usize::MAX;
+        for c in [
+            case("four asked, 64 granted", 4, 63 << 16 | 63, None, all, 4, 1),
+            case("one asked", 1, 63 << 16 | 63, None, all, 1, 1),
+            case("none asked", 0, 63 << 16 | 63, None, all, 1, 1),
+            case("one granted", 4, 0, None, all, 1, 1),
+            case("two completion queues for six submission queues", 4, 1 << 16 | 5, None, all, 2, 1),
+            case("two submission queues for six completion queues", 4, 5 << 16 | 1, None, all, 2, 1),
+            case("the third completion queue is refused", 4, 3 << 16 | 3, Some((ADMIN_CREATE_CQ, 3, false)), all, 2, 1),
+            case("the second submission queue is refused", 4, 3 << 16 | 3, Some((ADMIN_CREATE_SQ, 2, false)), all, 1, 1),
+            case("the second submission queue is never answered", 4, 3 << 16 | 3, Some((ADMIN_CREATE_SQ, 2, true)), all, 1, 2),
+            case("no memory for a fourth pair", 4, 3 << 16 | 3, None, 3, 3, 1),
+        ] {
+            let why = c.why;
+            let r = rig();
+            let (mut dma, clock) = (r.dma, r.clock);
+            // Six buffers with the first pair, then two a pair; an odd one more is given back.
+            dma.budget = c.pairs_in_memory.saturating_mul(2).saturating_add(5);
+            let dev = MockNvme::new(&r.arena, test_disk(), 2);
+            dev.dev.borrow_mut().granted = c.granted;
+            dev.dev.borrow_mut().broken = c.broken;
+            let mut ctrl = Controller::start_queues(&dev, &mut dma, &clock, c.wanted).expect(why);
+            assert_eq!((ctrl.io_queues(), dev.dev.borrow().enables), (c.queues, c.enables), "{why}");
+            let last = if c.enables == 1 { u32::from(c.wanted.max(1)) - 1 } else { 0 };
+            assert_eq!(dev.dev.borrow().queue_count_asked, Some(last << 16 | last), "{why}: as many of both kinds, zero-based");
+            for n in 0..c.queues {
+                let q = &dev.dev.borrow().queues[usize::from(n) + 1];
+                assert_eq!((q.vector, q.completes_to, q.entries), (u32::from(n), u32::from(n) + 1, 256), "{why}: queue {n} has its own vector and completion queue");
+            }
+
+            // The queues there are work, whatever the controller did with the others.
+            let mut queues: Vec<_> = (0..c.queues).map(|n| ctrl.take_queue(n).expect(why)).collect();
+            assert!(ctrl.take_queue(0).is_none() && ctrl.take_queue(c.queues).is_none(), "{why}: each queue is handed out once");
+            dma.budget = all;
+            let page = dma.alloc(PAGE_SIZE, false).expect("a page");
+            for queue in &mut queues {
+                queue.submit_read(&clock, 0, 1, 0, 1, page.bus(), 0).expect(why);
+                let mut answers = 0;
+                queue.reap(&clock, |slot, answer| { assert_eq!((slot, answer), (0, Ok(()))); answers += 1; }).expect(why);
+                assert_eq!(answers, 1, "{why}");
+            }
+            queues.into_iter().for_each(|queue| ctrl.put_queue(queue));
+            dma.free(page);
+            assert!(ctrl.release(&mut dma, &clock));
+            assert_eq!(r.arena.live.get(), 0, "{why}: every buffer was given back");
+        }
+    }
+
+    #[test]
+    fn nvme_queues_run_apart_and_restart_together() {
+        let r = rig();
+        let (mut dma, clock) = (r.dma, r.clock);
+        let disk = test_disk();
+        let dev = MockNvme::new(&r.arena, disk.clone(), 0);
+        let mut ctrl = Controller::start_queues(&dev, &mut dma, &clock, 3).expect("the controller starts");
+        let pages: Vec<MockBuf> = (0..3).map(|_| dma.alloc(PAGE_SIZE, false).expect("a page")).collect();
+        let mut q: Vec<_> = (0..3).map(|n| ctrl.take_queue(n).expect("a queue")).collect();
+
+        // The same slot on two queues, both out; meanwhile the third wraps around twice.
+        dev.dev.borrow_mut().held = Some(Vec::new());
+        q[0].submit_read(&clock, 7, 1, 2048, 8, pages[0].bus(), 0).expect("slot 7 of the first queue");
+        q[1].submit_read(&clock, 7, 1, 2056, 8, pages[1].bus(), 0).expect("slot 7 of the second");
+        let held = dev.dev.borrow_mut().held.take();
+        for n in 0..600u64 {
+            q[2].submit_read(&clock, (n % 64) as usize, 1, 2064 + n, 1, pages[2].bus(), 0).expect("the third queue is free");
+            let mut answered = None;
+            q[2].reap(&clock, |slot, answer| answered = Some((slot, answer))).expect("its own completion only");
+            assert_eq!(answered, Some(((n % 64) as usize, Ok(()))), "command {n}");
+        }
+        assert_eq!([q[0].in_flight(), q[1].in_flight(), q[2].in_flight()], [1 << 7, 1 << 7, 0], "the others wait undisturbed");
+        dev.dev.borrow_mut().held = held;
+        dev.answer_held(2);
+        for n in 0..2 {
+            q[n].reap(&clock, |slot, answer| assert_eq!((slot, answer), (7, Ok(())))).expect("the queue's own answer");
+            let mut got = vec![0u8; PAGE_SIZE];
+            pages[n].read(0, &mut got);
+            let at = (2048 + 8 * n) * 512;
+            assert!(got == disk.bytes[at..at + PAGE_SIZE], "queue {n} read its own LBAs");
+        }
+
+        // The window bounds the writes of every queue.
+        dev.dev.borrow_mut().held = None;
+        let w = examine_disk(&mut test_disk()).expect("the store's window");
+        let seen = dev.dev.borrow().seen.len();
+        for queue in &mut q {
+            assert_eq!(queue.submit_write(&clock, 0, &w, STORE_LAST, 2, pages[0].bus(), 0), Err(HalError::InvalidArg), "a write that leaves the window");
+        }
+        assert_eq!(dev.dev.borrow().seen.len(), seen, "none was sent");
+
+        // One queue finds the controller failed. Its restart takes all of them.
+        dev.dev.borrow_mut().held = Some(Vec::new());
+        q[0].submit_read(&clock, 3, 1, 2048, 8, pages[0].bus(), 0).expect("a read that is lost");
+        q[2].submit_read(&clock, 4, 1, 2048, 8, pages[2].bus(), 0).expect("another");
+        clock.wait(COMMAND_TIMEOUT_NS + 1);
+        assert_eq!(q[2].reap(&clock, |slot, _| panic!("slot {slot} was not answered")), Err(HalError::Io), "the command is given up");
+        assert_eq!([q[0].is_live(), q[2].is_live()], [true, false], "each queue finds out for itself");
+        let last = q.pop().expect("the third queue");
+        assert_eq!((q[0].in_flight(), last.in_flight()), (1 << 3, 1 << 4), "the lost commands of each queue are named");
+        q.into_iter().for_each(|queue| ctrl.put_queue(queue));
+        assert!(ctrl.stop(&clock), "the controller stopped");
+        assert_eq!(ctrl.restart(&clock), Err(HalError::Io), "not while one queue is out");
+        assert!(!ctrl.is_live() && ctrl.take_queue(0).is_none(), "a stopped controller hands out none");
+        ctrl.put_queue(last);
+        dev.dev.borrow_mut().held = None;
+        let live = r.arena.live.get();
+        ctrl.restart(&clock).expect("with all of them it restarts");
+        assert_eq!((ctrl.io_queues(), r.arena.live.get()), (3, live), "three queues again, and nothing allocated");
+        for n in 0..3 {
+            let mut queue = ctrl.take_queue(n).expect("a queue");
+            assert_eq!(queue.in_flight(), 0, "queue {n} came back empty");
+            queue.submit_read(&clock, 3, 1, 2048, 8, pages[0].bus(), 0).expect("a read after the restart");
+            queue.reap(&clock, |slot, answer| assert_eq!((slot, answer), (3, Ok(())))).expect("its answer");
+            assert_eq!(queue.in_flight(), 0);
+            ctrl.put_queue(queue);
+        }
+
+        // A controller that grants fewer this time.
+        dev.dev.borrow_mut().granted = 1 << 16 | 1;
+        ctrl.restart(&clock).expect("a restart with two queues");
+        assert!(ctrl.io_queues() == 2 && ctrl.take_queue(2).is_none(), "the third is gone");
+        pages.into_iter().for_each(|page| dma.free(page));
+        assert!(ctrl.release(&mut dma, &clock));
+        assert_eq!(r.arena.live.get(), 0, "every buffer was given back, the third queue's too");
     }
 
     /// Queue memory two threads share, in words.

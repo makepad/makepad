@@ -13,7 +13,8 @@ use alloc::{format, string::String, vec::Vec};
 use apple_rtkit::{rtkit, BufferProvider, Mailbox, MailboxKind, MboxMsg, Rtkit};
 use apple_smc::{Smc, SmcKey, SmcLink};
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use makepad_os_apple_core::apple_silicon::{soc_for_chip, AppleSupport, MailboxFamily};
 use makepad_os_core::arm64::PteFlags;
 use makepad_os_core::drv::{Clock, Mmio};
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
@@ -304,8 +305,32 @@ pub fn dma_sync(va: u64, len: usize) {
 static LOG: makepad_os_apple_core::apple_log::LogRing<{ 64 * 1024 }> =
     makepad_os_apple_core::apple_log::LogRing::new();
 
+/// Pieces of text appended by [`log`], for `apple-house` to see one that came during its pass.
+static LOG_APPENDS: AtomicU32 = AtomicU32::new(0);
+/// `apple-house` sleeps with a terminal open: new text has to wake it.
+static CONSOLE_TX_ARMED: AtomicBool = AtomicBool::new(false);
+
 pub fn log(bytes: &[u8]) {
     LOG.append(bytes);
+    LOG_APPENDS.fetch_add(1, Ordering::SeqCst);
+    if CONSOLE_TX_ARMED.load(Ordering::SeqCst) { wake_console(); }
+}
+
+pub(super) fn log_appends() -> u32 { LOG_APPENDS.load(Ordering::SeqCst) }
+
+/// Whether text wakes `apple-house`. Look at [`log_appends`] after arming.
+pub(super) fn arm_console_tx(on: bool) { CONSOLE_TX_ARMED.store(on, Ordering::SeqCst); }
+
+/// The wake takes the scheduler's lock, which an interrupt handler or a holder of it, both with
+/// interrupts masked, must not. Their text waits for the next that may, or for the next second.
+#[cold]
+fn wake_console() {
+    use super::super::sched_arm64;
+    let daif: u64;
+    // SAFETY: reads the interrupt mask.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) }
+    if daif & (3 << 6) != 0 || sched_arm64::thread_current() == 0 || sched_arm64::thread_is_rt() != 0 { return; }
+    if CONSOLE_TX_ARMED.swap(false, Ordering::SeqCst) { super::apple_jit::wake_house(); }
 }
 
 pub(super) fn log_fatal(bytes: &[u8]) -> usize {
@@ -530,9 +555,16 @@ impl SmcTelemetry {
     /// Wakes the SMC's RTKit, starts endpoint 0x20 and finds its temperature keys.
     pub fn probe(dtb: &DtbView, chip: u16, log: &mut dyn core::fmt::Write) -> core::result::Result<Self, String> {
         let node = dtb.find_by_compatible("apple,smc").filter(|n| n.is_enabled()).ok_or("no SMC node")?;
-        let read_only = chip == 0x8132;
+        let support = AppleSupport::for_chip(chip).smc;
+        if !support.allows_probe() { return Err(format!("SMC unproven on t{chip:04x}")); }
+        let read_only = !support.allows_writes();
         let kind = node.prop("compatible").and_then(|p| p.strings().find_map(MailboxKind::from_compatible))
-            .unwrap_or(if read_only { MailboxKind::AscV6 } else { MailboxKind::AscV4 });
+            .or_else(|| soc_for_chip(chip)?.mailbox.map(|m| match m {
+                MailboxFamily::AscV4 => MailboxKind::AscV4,
+                MailboxFamily::AscV6 => MailboxKind::AscV6,
+                MailboxFamily::M3 => MailboxKind::M3,
+            }))
+            .ok_or("unknown SMC mailbox layout")?;
         let ranges: Vec<_> = (0..4).map_while(|i| node.reg(i)).map(|(base, size)| DtbMemRegion { base, size }).collect();
         let asc_base = ranges.first().ok_or("SMC has no registers")?.base;
         let asc = Regs::map(asc_base, ASC_MAILBOX + 0x4000)?;
@@ -653,11 +685,16 @@ impl SmcTelemetry {
         for &k in &self.keys {
             match self.smc.read_milli(k) {
                 Ok(v) => self.temps.push((k, v)),
-                Err(apple_smc::SmcError::Timeout) => return Err("SMC stopped answering"),
-                Err(_) => {}
+                Err(e) => smc_link(e)?,
             }
         }
-        self.fan_rpm = if self.fans > 0 { self.smc.fan_rpm(0).ok() } else { None };
+        self.fan_rpm = None;
+        if self.fans > 0 {
+            match self.smc.fan_rpm(0) {
+                Ok(rpm) => self.fan_rpm = Some(rpm),
+                Err(e) => smc_link(e)?,
+            }
+        }
         let hottest = |prefix: Option<&[u8; 2]>| self.temps.iter()
             .filter(|(k, _)| prefix.is_none_or(|p| k.starts_with(p)))
             .map(|&(_, v)| v).max().and_then(|v| i32::try_from(v).ok()).unwrap_or(i32::MIN);
@@ -678,8 +715,17 @@ impl SmcTelemetry {
     }
 
     pub fn restart(&mut self) -> Result<()> {
-        if self.read_only { return Err("SMC writes disabled on t8132"); }
+        if self.read_only { return Err("SMC writes not proven on this chip"); }
         self.smc.restart().map_err(|_| "SMC refused restart")
+    }
+}
+
+/// Tells a key this SMC refuses, which only leaves its reading out, from an SMC that is gone.
+fn smc_link(e: apple_smc::SmcError) -> Result<()> {
+    match e {
+        apple_smc::SmcError::Timeout => Err("SMC stopped answering"),
+        apple_smc::SmcError::Link(_) | apple_smc::SmcError::NotInitialized => Err("SMC link is down"),
+        _ => Ok(()),
     }
 }
 

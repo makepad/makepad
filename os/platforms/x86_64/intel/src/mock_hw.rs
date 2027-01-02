@@ -25,7 +25,7 @@ use crate::cs::{op as cs_op, EngineId};
 use crate::eng3d::cmd as eng_cmd;
 use crate::gtt::{pte, PAGE_SIZE};
 use crate::pci::{GmdId, IntelGpuGen};
-use crate::regs::{disp, eng, fw, guc, id, tlb};
+use crate::regs::{disp, eng, fw, guc, id, reset, tlb};
 use crate::{GpuAlloc, GpuBuf};
 
 /// Deterministic fake clock for host unit & integration tests.
@@ -117,6 +117,10 @@ struct MockInner {
     stalled_tlb: bool,
     /// `BCS0` doorbells are recorded but its ring does not run until released.
     hold_bcs: bool,
+    /// No ring runs until an engine reset, which works only if `resettable`.
+    hung: bool,
+    resettable: bool,
+    resets: u32,
     /// Flips stay pending until `vblank`.
     manual_vblank: bool,
     /// Active Forcewake domain reference flags.
@@ -311,7 +315,7 @@ impl MockInner {
             };
             (st.ring_start_ggtt, st.ring_ctl, st.ring_head, st.ring_tail)
         };
-        if (ring_ctl & 1) == 0 || (engine == EngineId::Bcs0 && self.hold_bcs) {
+        if (ring_ctl & 1) == 0 || self.hung || (engine == EngineId::Bcs0 && self.hold_bcs) {
             return;
         }
         let ring_pages = ((ring_ctl >> 12) & 0x1FF) + 1;
@@ -740,6 +744,9 @@ impl MockIntelHw {
             live_allocations: BTreeMap::new(),
             stalled_tlb: false,
             hold_bcs: false,
+            hung: false,
+            resettable: true,
+            resets: 0,
             manual_vblank: false,
             fw_render: false,
             fw_gt: false,
@@ -786,6 +793,22 @@ impl MockIntelHw {
         if !hold {
             s.execute_ring(EngineId::Bcs0);
         }
+    }
+
+    /// Hangs every ring. An engine reset ends it, or never finishes if not `resettable`.
+    pub fn hang(&self, resettable: bool) {
+        let mut s = self.inner.borrow_mut();
+        (s.hung, s.resettable) = (true, resettable);
+    }
+
+    /// DMA buffers not freed yet.
+    pub fn live_allocations(&self) -> Vec<GpuBuf> {
+        self.inner.borrow().live_allocations.values().copied().collect()
+    }
+
+    /// Engine resets asked for.
+    pub fn resets(&self) -> u32 {
+        self.inner.borrow().resets
     }
 
     /// Light display `pipe` as firmware would, scanning GGTT offset `surface`.
@@ -949,6 +972,14 @@ impl Mmio for MockIntelHw {
             }
             tlb::GFX_FLSH_CNTL_GEN6 => {
                 s.ggtt_flushes += 1;
+            }
+            reset::GDRST => {
+                s.resets += 1;
+                let left = if s.resettable { 0 } else { v };
+                s.regs.insert(off, left);
+                if s.resettable {
+                    (s.hung, s.hold_bcs) = (false, false);
+                }
             }
             guc::GUC_SEND_INTERRUPT => {
                 if (v & guc::GUC_SEND_TRIGGER) != 0 {
@@ -1481,6 +1512,48 @@ mod tests {
         drop(dev);
         assert_eq!(hw.inner.borrow().live_allocations, before);
         assert_eq!(hw.inner.borrow().rcs.ring_ctl, 0);
+    }
+
+    #[test]
+    fn engine_reset_ends_a_hang_and_keeps_rings_mappings_and_fence_numbers() {
+        for guc in [false, true] {
+            let (hw, ggtt, alloc, id, bytes) = MockIntelHw::new_with_mode(IntelGpuGen::Xe2Hpg, 0, 64, 64, guc);
+            let clock = FakeClock::default();
+            let mut dev = IntelDevice::init(hw.clone(), ggtt, bytes, &clock, alloc, id).unwrap();
+            let rt = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+            dev.map_identity_and_flush(&clock, rt.pa, rt.len, PteFlags::DMA_RW).unwrap();
+            let target = RenderTarget { gpu_va: rt.pa, width: 16, height: 16, stride_bytes: 256,
+                format: ColorTargetFormat::Bgra8888Linear };
+            let domain = dev.create_domain_ppgtt(&clock).unwrap();
+            let isolated = dev.domain_ppgtt(domain).unwrap().root_pa();
+            dev.ccs.as_ref().unwrap().bind_ppgtt(&dev.mmio, &clock, &mut dev.alloc, isolated).unwrap();
+
+            hw.hang(false);
+            let hang = dev.probe_rcs_fence(&clock).unwrap_err();
+            assert_eq!(hang, IntelError::Timeout("RCS0"));
+            assert!(dev.is_hung(&hang) && dev.probe_ccs_fence(&clock).is_err());
+            assert_eq!(dev.submit_clear(&clock, target, [1.0; 4]), Err(IntelError::Timeout("BCS0")));
+            let (tail, seq) = (dev.rcs.tail_bytes, dev.rcs.next_seq);
+
+            // A reset that never finishes leaves the rings as the engines may still read them.
+            assert_eq!(dev.reset_engines(&clock), Err(IntelError::Timeout("engine reset")));
+            assert_eq!((dev.rcs.tail_bytes, dev.rcs.is_idle(&dev.alloc)), (tail, false));
+
+            hw.hang(true);
+            dev.reset_engines(&clock).unwrap();
+            assert_eq!((hw.resets(), hw.forcewake_held()), (2, (false, false, false)));
+            assert!(dev.probe_rcs_fence(&clock).unwrap() > seq);
+            dev.probe_ccs_fence(&clock).unwrap();
+            let clears = hw.executed_clears().len();
+            dev.submit_clear(&clock, target, [1.0; 4]).unwrap();
+            assert_eq!(hw.executed_clears().len(), clears + 1);
+            assert!(!dev.is_hung(&IntelError::OutOfMemory));
+            assert!(hw.ppgtt_faults().is_empty());
+            dev.destroy_domain_ppgtt(&clock, domain).unwrap();
+            dev.alloc.free_gpu(rt);
+            drop(dev);
+            assert!(hw.inner.borrow().live_allocations.is_empty());
+        }
     }
 
     #[test]

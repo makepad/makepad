@@ -79,10 +79,11 @@ mod flow_tests {
         acq::set_trigger(&mut f, &Trigger::Edge { ch: 1, rising: true, level_nv: 0 }, &Levels::new(scale));
         acq::set_auto(&mut f, false, 200_000_000, 0);
 
-        let cfg = CaptureConfig { ch_mask: 0x3, first: 0, points: 1000, timeout_ns: 100_000_000, force_after_ns: None };
+        let cfg = CaptureConfig { ch_mask: 0x3, first: 0, points: 1000, timeout_ns: 100_000_000, force_after_ns: None, poll_ns: CaptureConfig::POLL_NS };
         let mut src = sim.c2h();
         let cap = acq::capture(&mut f, &clock, &mut src, &cfg).expect("capture");
-        assert!(!cap.forced, "the simulated edge triggered");
+        assert_eq!(cap.source, acq::TriggerSource::Condition, "the simulated edge triggered");
+        assert!(cap.trigger_ns <= makepad_os_core::drv::Clock::now_ns(&clock));
         assert_eq!((cap.count, cap.ratio, cap.frame.len()), (1000, 2, 4000));
         let u = acq::unpack(&cap.frame, cfg.ch_mask, HEADER_WORDS);
         assert_eq!(u[0].len(), 996, "1000 points per channel minus the header's share");

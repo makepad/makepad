@@ -11,7 +11,7 @@ use crate::desc::{
     MfbdColorTarget, MidgardTiler, RasterState, RendererStateDescriptor, Sampler, Texture2d, VertexTilerJob,
     VertexTilerPrefix, Viewport, DESC_ALIGN,
 };
-use crate::jm::{FrameScratch, MaliDevice};
+use crate::jm::{FrameScratch, MaliDevice, PassInfo};
 use crate::mmu::{MapFlags, PAGE_SIZE};
 use crate::regs::JS_VERTEX_TILER;
 use crate::{GpuAlloc, GpuBuf, MaliError};
@@ -225,7 +225,7 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         Ok(())
     }
 
-    /// Submit a hardware-accelerated clear pass (`JOB_TYPE_FRAGMENT` targeting a linear
+    /// Submit a hardware-accelerated clear pass (a fragment job targeting a linear
     /// `BGRA8888`/`XRGB8888` framebuffer via Midgard v5 `MFBD`) on `JS0` and wait for `DONE`.
     pub fn submit_clear(
         &mut self,
@@ -252,6 +252,7 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         self.reclaim(clock)?;
         self.map_targets(width, height, targets)?;
         self.begin_pass(clock)?;
+        let t_start = clock.now_ns();
         let desc_buf = self.ensure_scratch_buf(clock, |s| &mut s.clear_buf, PAGE_SIZE * 8, None)?;
         self.flush_mappings(clock)?;
 
@@ -271,7 +272,7 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         self.alloc.write_buf(&desc_buf, 0, &shadow);
         self.scratch.desc_shadow = shadow;
 
-        self.enqueue_chains(clock, None, desc_buf, frag_va, frag_off)
+        self.enqueue_chains(clock, None, desc_buf, frag_va, frag_off, clock.now_ns().wrapping_sub(t_start))
     }
 
     /// Submit a complete hardware-accelerated Midgard render pass:
@@ -327,7 +328,6 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
             }
             return Ok(());
         }
-        let t_start = clock.now_ns();
         let draw_count = draws.len();
         if draw_count > usize::from(u16::MAX) / 2 {
             return Err(MaliError::InvalidArg("too many jobs for a Midgard chain"));
@@ -354,14 +354,17 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         self.reclaim(clock)?;
         self.map_targets(width, height, targets)?;
         self.begin_pass(clock)?;
+        let t_start = clock.now_ns();
 
-        // Persistent polygon list (header + 4 MiB body on hardware, falling back to 1 MiB in tiny mock pools)
+        // Persistent polygon list: header + body, 4 MiB or whatever this framebuffer's bins need
+        // if that is more. A buffer kept from a smaller framebuffer is reused only if it holds them.
         // + 8 MiB tiler heap (falling back to 1 MiB in tiny mock pools).
         let hierarchy_mask = MidgardTiler::HIERARCHY_DEFAULT;
         let poly_header_bytes = MidgardTiler::polygon_list_header_bytes(width, height, hierarchy_mask).max(0x800);
-        let poly_big = ((poly_header_bytes as usize) + 4 * 1024 * 1024).next_multiple_of(PAGE_SIZE);
-        let poly_small = ((poly_header_bytes as usize) + 1024 * 1024).next_multiple_of(PAGE_SIZE);
-        let poly_buf = self.ensure_scratch_buf(clock, |s| &mut s.poly_buf, poly_big, Some(poly_small))?;
+        let poly_body_bytes = MidgardTiler::polygon_list_body_bytes(width, height, hierarchy_mask);
+        let poly_min = (poly_header_bytes as usize + poly_body_bytes as usize).next_multiple_of(PAGE_SIZE);
+        let poly_want = poly_min.max(poly_header_bytes as usize + 4 * 1024 * 1024);
+        let poly_buf = self.ensure_scratch_buf(clock, |s| &mut s.poly_buf, poly_want, Some(poly_min))?;
         let poly_total_bytes = poly_buf.len;
         // Zero ONLY the polygon list header (+ 4 KiB head of body) in one transfer so stale tile
         // pointers from the prior frame are cleared without touching 4 MiB of DRAM!
@@ -394,6 +397,11 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
             heap_start: heap_buf.gpu_va(),
             heap_end: heap_buf.gpu_va() + heap_buf.len as u64,
             weights: [0; 8],
+        };
+        let pass = PassInfo {
+            desc_va: desc_buf.gpu_va(), size: [width, height], stride_bytes: targets.color.framebuffer_stride,
+            hierarchy_mask, polygon_header: poly_header_bytes, polygon_body: poly_body_bytes,
+            polygon_list_size: tiler.polygon_list_size,
         };
         let mfbd = Mfbd::new(width as u16, height as u16, tiler);
         let (tagged_fbd, tls_va) = arena.framebuffer(mfbd, targets)?;
@@ -581,7 +589,8 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
                 position_varying: pos_va,
                 uniforms: d.push_uniforms_va,
                 shader_rsd: fs_rsd_va,
-                // PROVEN T50: Midgard Tiler reads fragment varyings from job+0x80/0x88 (attributes/attribute_meta)!
+                // A tiler job reads its varyings through the attribute addresses
+                // (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 4.4).
                 attributes: vary_bufs_va,
                 attribute_meta: vary_meta_va,
                 varyings: vary_bufs_va,
@@ -600,7 +609,7 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
                 // order WITHOUT `barrier = true` draining all 4 shader cores between every draw!
                 tiler_job.header.dep2 = (i * 2) as u16;
             }
-            // Enable T-pipe on all Fragment/Tiler jobs so both texture sampling AND hardware dFdx/dFdy run!
+            // Derivatives need the texture pipeline too, so every tiler job enables it (section 4.1).
             tiler_job.header.enable_texture_mapper = true;
 
             for job in [vs_job, tiler_job] {
@@ -635,10 +644,10 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
 
         // JS1 end-clean and JS0 start-invalidate make tiler writes visible.
         let first = vt_jobs[0];
-        self.enqueue_chains(clock, Some(first), desc_buf, frag_va, frag_off)
+        self.enqueue_chains(clock, Some((first, pass)), desc_buf, frag_va, frag_off, self.last_desc_ns)
     }
 
-    /// Minimal `JOB_TYPE_NULL` probe on `JS1` verifying Job Slot 1 submission works cleanly.
+    /// Minimal null job probe on `JS1` verifying Job Slot 1 submission works cleanly.
     pub fn probe_null_js1(&mut self, clock: &impl Clock) -> Result<(), MaliError> {
         let buf = self.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).ok_or(MaliError::OutOfMemory)?;
         if let Err(e) = self.map_identity_and_flush(clock, buf.pa, buf.len, MapFlags::DMA_RW) {
@@ -673,32 +682,114 @@ mod tests {
             uses_discard: false, reads_fragcoord: false,
         };
         let draw = MaliDrawCall {
-            vertex_shader: stage, fragment_shader: stage, draw_mode: DrawMode::Triangles,
+            vertex_shader: stage,
+            fragment_shader: MaliStageCode { uses_discard: true, ..stage }, draw_mode: DrawMode::Triangles,
             vertex_count: 3, instance_count: 1, draw_start: 0, index_buf: None,
             attributes: &[], attribute_meta: &[], varying_meta: &[], varying_stride: 0,
             push_uniforms_va: 0, ubos: &[], textures: &[], samplers: &[],
             blend: BlendMode::Opaque, viewport: None,
         };
         let first = hw.writes().len();
-        for _ in 0..2 {
+        for depth_compare in [7, 3] {
             let fb = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
             let rt = MfbdColorTarget::new_linear(fb.pa, 64, ColorTargetFormat::Bgra8888Linear, Some([0.; 4]));
+            dev.pass_id = u32::from(depth_compare);
             dev.enqueue_pass_iter(&clock, 16, 16, PassTargets::single(rt),
-                core::iter::once((draw, RasterState::default()))).unwrap();
+                core::iter::once((draw, RasterState { depth_compare, ..RasterState::default() }))).unwrap();
         }
+        dev.pass_times = Some(Vec::new());
         // Both slot completions are still unacknowledged. Reusing the
         // first arena or draining JS0 before the next JS1 violates this.
         let both = job::irq_done(JS_VERTEX_TILER) | job::irq_done(JS_FRAGMENT);
         assert_eq!(hw.get_reg(job::JOB_IRQ_RAWSTAT) & both, both);
+        // The first pass is done and the last one's fragment job is left running.
+        assert_eq!(dev.finish_all_but_last(&clock), (Ok(()), Ok(())));
+        assert_eq!(hw.get_reg(job::JOB_IRQ_RAWSTAT) & both, job::irq_done(JS_FRAGMENT));
+        assert_eq!(dev.pass_times.as_ref().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [7]);
         dev.finish_frame(&clock).unwrap();
         assert_eq!(hw.get_reg(job::JOB_IRQ_RAWSTAT) & both, 0);
+        assert_eq!(dev.pass_times.as_ref().unwrap().iter().map(|t| t.id).collect::<Vec<_>>(), [7, 3]);
         let jobs = hw.executed_jobs();
         assert_eq!(jobs.len(), 6);
         assert_eq!(jobs[2].slot, JS_FRAGMENT);
         assert_eq!(jobs[3].slot, JS_VERTEX_TILER);
+        // With and without a depth test, a discarding fragment stage reads the tilebuffer (bit 14, not 12).
+        let ram = hw.ram();
+        let ram = ram.lock().unwrap();
+        for (tiler, depth_compare) in [(&jobs[1], 7), (&jobs[4], 3)] {
+            assert_eq!(tiler.job_type, crate::desc::JobType::Tiler);
+            let fs_rsd = ram.read_u64_pa(tiler.gpu_va + 0x78).unwrap();
+            assert_eq!(ram.read_u32_pa(fs_rsd + 0x10), Some(0x0002_4000));
+            assert_eq!(ram.read_u32_pa(fs_rsd + 0x20), Some(depth_compare << 24 | 0xffff));
+        }
         assert_ne!(jobs[0].gpu_va, jobs[3].gpu_va);
         assert_ne!(jobs[2].gpu_va, jobs[5].gpu_va);
         assert!(!hw.writes()[first..].contains(&(gpu::GPU_COMMAND, gpu::CMD_CLEAN_INV_CACHES)));
+    }
+
+    /// Panel and desktop passes share the scratch polygon list: it must hold the bins of
+    /// whichever framebuffer is drawn, also after a smaller one sized it.
+    #[test]
+    fn the_polygon_list_holds_every_bin_of_the_framebuffer() {
+        use crate::mock::{FakeClock, MockMaliHw};
+
+        let mask = MidgardTiler::HIERARCHY_DEFAULT;
+        for (size, bins) in [([1024, 600], 3258), ([1280, 720], 4844), ([1708, 1080], 9749), ([1920, 1080], 10902), ([3840, 2160], 43301)] {
+            let [w, h] = size;
+            assert_eq!(MidgardTiler::bins(w, h, mask), bins);
+            assert!(MidgardTiler::polygon_list_header_bytes(w, h, mask) >= bins * 8);
+            assert_eq!(MidgardTiler::polygon_list_body_bytes(w, h, mask), (bins + 1) * 512);
+            assert_eq!(bins * 512 > 4 << 20, w > 1280, "4 MiB holds the panel and 720p only");
+        }
+        assert_eq!(MidgardTiler::bins(1920, 1080, MidgardTiler::HIERARCHY_DISABLED), 0);
+
+        let (hw, alloc) = MockMaliHw::new(112 << 20);
+        let clock = FakeClock::default();
+        let mut dev = MaliDevice::init(hw.clone(), &clock, alloc).unwrap();
+        let code = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+        dev.map_identity_and_flush(&clock, code.pa, code.len, MapFlags::SHADER_RX).unwrap();
+        let fb = dev.alloc.alloc_gpu(3840 * 2160 * 4, PAGE_SIZE).unwrap();
+        let stage = MaliStageCode {
+            code_va: code.pa, first_tag: 8, work_reg_count: 2, uniform_reg_count: 0,
+            uses_discard: false, reads_fragcoord: false,
+        };
+        let draw = MaliDrawCall {
+            vertex_shader: stage, fragment_shader: stage, draw_mode: DrawMode::Triangles,
+            vertex_count: 3, instance_count: 1, draw_start: 0, index_buf: None,
+            attributes: &[], attribute_meta: &[], varying_meta: &[], varying_stride: 0,
+            push_uniforms_va: 0, ubos: &[], textures: &[], samplers: &[],
+            blend: BlendMode::Opaque, viewport: None,
+        };
+        for [w, h] in [[1024, 600], [1280, 720], [1708, 1080], [1024, 600], [1920, 1080], [3840, 2160]] {
+            let stride = (w * 4u32).next_multiple_of(64);
+            dev.submit_frame(&clock, fb.pa, w, h, stride, ColorTargetFormat::Bgra8888Linear, None, &[draw]).unwrap();
+        }
+        assert_eq!(hw.executed_jobs().len(), 6 * 3);
+
+        // A fault names the job and the pass: the third draw's index buffer is not mapped.
+        let bad = MaliDrawCall {
+            index_buf: Some((0xDEAD_0000, IndexType::Uint16, 6)),
+            viewport: Some(Viewport { scissor_min_x: 7, scissor_max_y: 99, ..Viewport::fullscreen(1708, 1080) }), ..draw
+        };
+        let err = dev.submit_frame(&clock, fb.pa, 1708, 1080, 6848, ColorTargetFormat::Bgra8888Linear, None, &[draw, draw, bad]).unwrap_err();
+        let MaliError::JobFault(fault) = err else { panic!("expected a job fault, got {err:?}") };
+        let (pass, job) = (fault.pass.unwrap(), fault.job.unwrap());
+        assert_eq!((pass.size, pass.stride_bytes, pass.hierarchy_mask), ([1708, 1080], 6848, 0xFF));
+        assert_eq!((pass.polygon_header, pass.polygon_body), (81920, 9750 * 512));
+        assert!(pass.polygon_list_size >= pass.polygon_header + pass.polygon_body);
+        assert_eq!((job.index, job.chain_len, job.job_type), (5, 6, crate::desc::JobType::Tiler));
+        assert_eq!((job.va > pass.desc_va, job.fault_pointer, job.last_index), (true, 0xDEAD_0000, 5));
+        assert_eq!(job.scissor, [7, 0, 1707, 99]);
+        assert_eq!(fault.job_fault_pointer, job.fault_pointer);
+
+        // A last pass that faults takes nothing from the finished image before it.
+        for (d, w) in [(draw, 1280), (bad, 1708)] {
+            let rt = MfbdColorTarget::new_linear(fb.pa, 6848, ColorTargetFormat::Bgra8888Linear, None);
+            dev.enqueue_pass_iter(&clock, w, 720, PassTargets::single(rt), core::iter::once((d, RasterState::default()))).unwrap();
+        }
+        let (drawn, last) = dev.finish_all_but_last(&clock);
+        assert!(drawn.is_ok() && matches!(last, Err(MaliError::JobFault(_))), "{drawn:?} {last:?}");
+        dev.finish_frame(&clock).unwrap();
     }
 
     #[test]
@@ -750,5 +841,21 @@ mod tests {
         assert_eq!(&words[0x20..0x24], &0x0400_0001u32.to_le_bytes());
         assert_eq!(words[0x4b] >> 4, 5);
         assert_eq!(&rsd.to_bytes()[0x20..0x24], &0x0700_ffffu32.to_le_bytes());
+    }
+
+    #[test]
+    fn discard_reads_the_tilebuffer_whatever_the_depth_compare() {
+        let mut rsd = RendererStateDescriptor::new(0x8000, 8, 1, 0);
+        rsd.is_fragment = true;
+        for (uses_discard, depth_compare, word4) in [
+            (false, 7, 0x0001_8400u32), // force early-z | forward pixel kill
+            (false, 3, 0x0001_8400),
+            (true, 7, 0x0001_4000), // reads tilebuffer
+            (true, 3, 0x0001_4000),
+        ] {
+            rsd.uses_discard = uses_discard;
+            let words = rsd.with_raster_state(RasterState { depth_compare, ..RasterState::default() });
+            assert_eq!(words[0x10..0x14], word4.to_le_bytes(), "discard {uses_discard}, compare {depth_compare}");
+        }
     }
 }

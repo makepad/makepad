@@ -4,6 +4,7 @@
 
 use crate::wifi_sae::{SaeCommit, SaeConfirm, SAE_GROUP_P256};
 use crate::wifi_wpa::{WifiAkm, WifiError};
+use alloc::{vec, vec::Vec};
 
 pub type Mac = [u8; 6];
 pub(crate) const BROADCAST: Mac = [0xff; 6];
@@ -15,6 +16,8 @@ const MAX_MSDU: usize = 2304; // Maximum nonaggregated IEEE 802.11 MSDU, includi
 const TUNNEL: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0xf8];
 const RATES: &[u8] = &[0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36];
 const EXTENDED_RATES: &[u8] = &[48, 72, 96, 108];
+/// The OFDM rates of the 5 GHz band.
+const RATES_5GHZ: &[u8] = &[0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108];
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], WifiError> {
     let (head, rest) = input.split_at_checked(len).ok_or(WifiError::BadFrame)?;
@@ -98,12 +101,17 @@ impl Header {
 }
 
 pub(crate) fn header(kind: u8, flags: u8, a1: Mac, a2: Mac, a3: Mac, sequence: u16) -> Vec<u8> {
-    let mut out = vec![kind, flags, 0, 0];
+    let mut out = Vec::with_capacity(24);
+    put_header(&mut out, kind, flags, a1, a2, a3, sequence);
+    out
+}
+
+fn put_header(out: &mut Vec<u8>, kind: u8, flags: u8, a1: Mac, a2: Mac, a3: Mac, sequence: u16) {
+    out.extend_from_slice(&[kind, flags, 0, 0]);
     out.extend_from_slice(&a1);
     out.extend_from_slice(&a2);
     out.extend_from_slice(&a3);
     out.extend_from_slice(&(sequence << 4).to_le_bytes());
-    out
 }
 
 pub(crate) fn ie<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), WifiError> {
@@ -193,13 +201,34 @@ pub(crate) fn association_rsne(akm: WifiAkm, pmf: bool, pmkid: Option<&[u8; 16]>
 
 pub struct Beacon<'a> {
     pub bssid: Mac,
+    /// Empty or all zero for a hidden network.
     pub ssid: &'a [u8],
-    pub rsn: Rsn<'a>,
+    /// The channel the access point names. A receiver also hears its neighbours.
+    pub channel: Option<u8>,
+    /// `None` without the element, and for one this station cannot read.
+    pub rsn: Option<Rsn<'a>>,
     pub(crate) rsn_value: &'a [u8],
     pub(crate) rates: &'a [u8],
     pub(crate) extended_rates: &'a [u8],
     pub(crate) wmm: bool,
     pub(crate) capabilities: u16,
+    wpa1: bool,
+}
+
+impl Beacon<'_> {
+    pub fn supports(&self, akm: WifiAkm) -> bool {
+        let privacy = self.capabilities & 0x10 != 0;
+        match (&self.rsn, akm) {
+            (_, WifiAkm::Open) => !privacy && !self.wpa1 && self.rsn_value.is_empty(),
+            (Some(rsn), _) => privacy && rsn.supports(akm),
+            (None, _) => false,
+        }
+    }
+
+    /// The strongest method this station shares with the network.
+    pub fn best_akm(&self) -> Option<WifiAkm> {
+        [WifiAkm::Wpa3Sae, WifiAkm::Wpa2PskSha256, WifiAkm::Wpa2PskSha1, WifiAkm::Open].into_iter().find(|&akm| self.supports(akm))
+    }
 }
 
 fn wmm_parameter(value: &[u8]) -> bool {
@@ -215,7 +244,8 @@ pub fn parse_beacon(frame: &[u8]) -> Result<Beacon<'_>, WifiError> {
     let mut body = &frame[h.len..];
     let fixed = take(&mut body, 12)?;
     let capabilities = u16::from_le_bytes([fixed[10], fixed[11]]);
-    let (mut ssid, mut rsn, mut rates) = (None, None, None);
+    let (mut ssid, mut rsn, mut rates, mut channel) = (None, None, None, None);
+    let mut wpa1 = false;
     let mut extended_rates = &[][..];
     let mut wmm = false;
     while !body.is_empty() {
@@ -223,32 +253,47 @@ pub fn parse_beacon(frame: &[u8]) -> Result<Beacon<'_>, WifiError> {
         match id {
             0 if ssid.is_none() && value.len() <= 32 => ssid = Some(value),
             1 if rates.is_none() && (1..=8).contains(&value.len()) => rates = Some(value),
+            // DS parameter set, and the primary channel of HT operation.
+            3 | 61 if !value.is_empty() => channel = channel.or(Some(value[0])),
             48 if rsn.is_none() => rsn = Some(value),
             50 => extended_rates = value,
             221 if wmm_parameter(value) || (value.len() == 7 && value.starts_with(&[0, 0x50, 0xf2, 2, 0, 1])) => wmm = true,
+            221 if value.starts_with(&[0, 0x50, 0xf2, 1]) => wpa1 = true,
             0 | 1 | 48 => return Err(WifiError::BadFrame),
             _ => {}
         }
     }
-    let rsn_value = rsn.ok_or(WifiError::UnsupportedAkm)?;
+    let rsn_value = rsn.unwrap_or(&[]);
     Ok(Beacon {
         bssid: h.a3,
         ssid: ssid.ok_or(WifiError::BadFrame)?,
-        rsn: Rsn::parse(rsn_value)?,
+        channel,
+        rsn: Rsn::parse(rsn_value).ok(),
         rsn_value,
         rates: rates.ok_or(WifiError::BadFrame)?,
         extended_rates,
         capabilities,
         wmm,
+        wpa1,
     })
 }
 
-pub(crate) fn probe_request(sta: Mac, ssid: &[u8], seq: u16) -> Vec<u8> {
+/// Asks for one network, or with an empty SSID for all of them.
+pub fn probe_request(sta: Mac, ssid: &[u8], five_ghz: bool, seq: u16) -> Vec<u8> {
     let mut out = header(0x40, 0, BROADCAST, sta, BROADCAST, seq);
     put_ie(&mut out, 0, ssid);
-    put_ie(&mut out, 1, RATES);
-    put_ie(&mut out, 50, EXTENDED_RATES);
+    if five_ghz {
+        put_ie(&mut out, 1, RATES_5GHZ);
+    } else {
+        put_ie(&mut out, 1, RATES);
+        put_ie(&mut out, 50, EXTENDED_RATES);
+    }
     out
+}
+
+/// A Null frame, whose Power Management bit tells the access point to hold frames back.
+pub(crate) fn null(sta: Mac, ap: Mac, seq: u16, sleeping: bool) -> Vec<u8> {
+    header(0x48, if sleeping { 0x11 } else { 1 }, ap, sta, ap, seq)
 }
 
 pub(crate) fn auth_frame(da: Mac, sa: Mac, ap: Mac, seq: u16, alg: u16, transaction: u16, data: &[u8]) -> Vec<u8> {
@@ -296,8 +341,8 @@ impl SaeConfirm {
 
 pub(crate) fn association(sta: Mac, ap: Mac, seq: u16, ssid: &[u8], profile: &Network, rsne: &[u8]) -> Vec<u8> {
     let mut out = header(0, 0, ap, sta, ap, seq);
-    // ESS, Privacy and the AP's supported short preamble / short slot time.
-    out.extend_from_slice(&(0x0011 | (profile.capabilities & 0x0420)).to_le_bytes());
+    // ESS, and the AP's Privacy, short preamble and short slot time.
+    out.extend_from_slice(&(1 | (profile.capabilities & 0x0430)).to_le_bytes());
     out.extend_from_slice(&10u16.to_le_bytes());
     put_ie(&mut out, 0, ssid);
     put_ie(&mut out, 1, &profile.rates);
@@ -321,8 +366,8 @@ pub(crate) struct Network {
     capabilities: u16,
 }
 
-/// Check the AP's association ID and whether it accepted WMM.
-pub(crate) fn association_response(mut input: &[u8]) -> Result<bool, WifiError> {
+/// The AP's association ID, and whether it accepted WMM.
+pub(crate) fn association_response(mut input: &[u8]) -> Result<(u16, bool), WifiError> {
     let fixed = take(&mut input, 6)?;
     let status = u16::from_le_bytes([fixed[2], fixed[3]]);
     if status != 0 {
@@ -337,14 +382,14 @@ pub(crate) fn association_response(mut input: &[u8]) -> Result<bool, WifiError> 
         let (id, value) = ie(&mut input)?;
         wmm |= id == 221 && wmm_parameter(value);
     }
-    Ok(wmm)
+    Ok((aid, wmm))
 }
 
 impl From<&Beacon<'_>> for Network {
     fn from(b: &Beacon<'_>) -> Self {
         Self {
             rsn_value: b.rsn_value.to_vec(),
-            pmf: b.rsn.pmf(),
+            pmf: b.rsn.as_ref().is_some_and(Rsn::pmf),
             wmm: b.wmm,
             rates: b.rates.to_vec(),
             extended_rates: b.extended_rates.to_vec(),
@@ -357,28 +402,28 @@ fn tunnel_type(kind: [u8; 2]) -> bool {
     matches!(kind, [0x80, 0xf3] | [0x81, 0x37])
 }
 
-/// Encapsulate an Ethernet II frame, or an 802.3 length frame carrying its own LLC.
-pub(crate) fn llc(eth: &[u8]) -> Result<Vec<u8>, WifiError> {
+/// Encapsulate an Ethernet II frame, or an 802.3 length frame carrying its own LLC: what goes
+/// before the payload, and the payload.
+pub(crate) fn llc(eth: &[u8]) -> Result<(&'static [u8], &[u8]), WifiError> {
     let kind: [u8; 2] = eth.get(12..14).ok_or(WifiError::BadFrame)?.try_into().unwrap();
     let len = u16::from_be_bytes(kind) as usize;
     if len <= 1500 {
-        return Ok(eth.get(14..14 + len).ok_or(WifiError::BadFrame)?.to_vec());
+        return Ok((&[], eth.get(14..14 + len).ok_or(WifiError::BadFrame)?));
     }
     if len < 1536 || eth.len() - 6 > MAX_MSDU {
         return Err(WifiError::BadFrame);
     }
-    let mut out = Vec::with_capacity(eth.len() - 6);
-    out.extend_from_slice(if tunnel_type(kind) { &TUNNEL } else { &SNAP });
-    out.extend_from_slice(&eth[12..]);
-    Ok(out)
+    Ok((if tunnel_type(kind) { &TUNNEL } else { &SNAP }, &eth[12..]))
 }
 
-pub(crate) fn ethernet(h: &Header, payload: &[u8]) -> Result<Vec<u8>, WifiError> {
+/// Writes the Ethernet frame of a data frame into `out`, over what it held.
+pub(crate) fn ethernet(h: &Header, payload: &[u8], out: &mut Vec<u8>) -> Result<(), WifiError> {
     if !h.single_msdu() || payload.len() > MAX_MSDU {
         return Err(WifiError::BadFrame);
     }
     let (da, sa) = h.destination_source();
-    let mut out = Vec::with_capacity(14 + payload.len());
+    out.clear();
+    out.reserve(14 + payload.len());
     out.extend_from_slice(&da);
     out.extend_from_slice(&sa);
     if payload.len() >= 8 && (payload[..6] == TUNNEL || (payload[..6] == SNAP && !tunnel_type([payload[6], payload[7]]))) {
@@ -393,20 +438,20 @@ pub(crate) fn ethernet(h: &Header, payload: &[u8]) -> Result<Vec<u8>, WifiError>
         out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         out.extend_from_slice(payload);
     }
-    Ok(out)
+    Ok(())
 }
 
-pub(crate) fn data_header(sta: Mac, ap: Mac, da: Mac, seq: u16, qos: bool, protected: bool) -> Vec<u8> {
+pub(crate) fn put_data_header(out: &mut Vec<u8>, sta: Mac, ap: Mac, da: Mac, seq: u16, qos: bool, protected: bool) {
     let flags = if protected { 0x41 } else { 1 };
-    let mut out = header(if qos { 0x88 } else { 8 }, flags, ap, sta, da, seq);
+    put_header(out, if qos { 0x88 } else { 8 }, flags, ap, sta, da, seq);
     if qos {
         out.extend_from_slice(&[0, 0]);
     }
-    out
 }
 
 pub(crate) fn eapol_data(sta: Mac, ap: Mac, seq: u16, eapol: &[u8]) -> Vec<u8> {
-    let mut frame = data_header(sta, ap, ap, seq, false, false);
+    let mut frame = Vec::with_capacity(32 + eapol.len());
+    put_data_header(&mut frame, sta, ap, ap, seq, false, false);
     frame.extend_from_slice(&SNAP);
     frame.extend_from_slice(&EAPOL);
     frame.extend_from_slice(eapol);
@@ -496,20 +541,38 @@ mod tests {
         let beacon = parse_beacon(&b).unwrap();
         assert_eq!(beacon.ssid, b"IEEE");
         assert_eq!(beacon.bssid, ap);
-        assert!(beacon.rsn.supports(WifiAkm::Wpa2PskSha1));
-        assert!(beacon.rsn.supports(WifiAkm::Wpa3Sae));
-        assert!(!beacon.rsn.supports(WifiAkm::Wpa2PskSha256));
+        assert!(beacon.supports(WifiAkm::Wpa2PskSha1));
+        assert_eq!(beacon.best_akm(), Some(WifiAkm::Wpa3Sae));
+        assert!(!beacon.supports(WifiAkm::Wpa2PskSha256));
+        // Only a cut before the RSNE leaves a whole beacon, of a network this station refuses.
+        let bare = b.len() - 26;
         for n in 0..b.len() {
-            assert!(parse_beacon(&b[..n]).is_err());
+            match parse_beacon(&b[..n]) {
+                Ok(beacon) => assert_eq!((n, beacon.best_akm()), (bare, None)),
+                Err(_) => assert_ne!(n, bare),
+            }
         }
+        let mut open = b[..bare].to_vec();
+        open[34] = 1;
+        put_ie(&mut open, 3, &[11]);
+        let beacon = parse_beacon(&open).unwrap();
+        assert_eq!((beacon.best_akm(), beacon.channel), (Some(WifiAkm::Open), Some(11)));
+        put_ie(&mut open, 221, &[0, 0x50, 0xf2, 1, 1, 0]);
+        assert_eq!(parse_beacon(&open).unwrap().best_akm(), None);
         let da = [2, 3, 4, 5, 6, 7];
         let mut eth = [&da[..], &sta, &[8, 0, 0x45, 1, 2, 3]].concat();
-        let data = data_header(sta, ap, da, 123, true, false);
+        let mut data = Vec::new();
+        put_data_header(&mut data, sta, ap, da, 123, true, false);
         assert_eq!(&data[22..], &[0xb0, 7, 0, 0]);
         let parsed = Header::parse(&data).unwrap();
-        assert_eq!(llc(&eth).unwrap(), [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x45, 1, 2, 3]);
-        assert_eq!(ethernet(&parsed, &llc(&eth).unwrap()).unwrap(), eth);
-        eth[12..14].copy_from_slice(&[0x81, 0x37]);
-        assert_eq!(ethernet(&parsed, &llc(&eth).unwrap()).unwrap(), eth);
+        assert_eq!(llc(&eth).unwrap(), (&[0xaa, 0xaa, 3, 0, 0, 0][..], &[8, 0, 0x45, 1, 2, 3][..]));
+        // Ethernet II, a type of the bridge tunnel, and a length with its own LLC.
+        let mut back = vec![9; 99];
+        for kind in [[8, 0], [0x81, 0x37], [0, 4]] {
+            eth[12..14].copy_from_slice(&kind);
+            let (prefix, payload) = llc(&eth).unwrap();
+            ethernet(&parsed, &[prefix, payload].concat(), &mut back).unwrap();
+            assert_eq!(back, eth);
+        }
     }
 }

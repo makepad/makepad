@@ -3,13 +3,13 @@
 
 use makepad_os_apple_core::apple_adt::{AdtNode, AdtView};
 use makepad_os_apple_core::apple_boot_args::{AppleBootArgs, BOOT_ARGS_MIN_LEN};
-use makepad_os_apple_core::apple_dart::{self as dart, DMA_IOVA_BASE, T8132_USB_VM_BASE};
+use makepad_os_apple_core::apple_dart::{self as dart, DMA_IOVA_BASE};
 use makepad_os_apple_core::apple_dwc3::depcmd_regs;
-use makepad_os_apple_core::apple_silicon::{AicGen, AicLayout, AicNode, PAGE_SIZE_16K};
+use makepad_os_apple_core::apple_silicon::{soc_for_chip, AicGen, AicLayout, AicNode, AppleSupport, PAGE_SIZE_16K};
 use makepad_os_core::abi::ota::APPLE_STAGE2_VHE;
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
 use makepad_os_core::safe_hw::{poll_bounded, PollError};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const EP_COUNT: usize = 6;
 pub const EVENT_OFF: usize = 0;
@@ -77,10 +77,11 @@ pub struct UsbDartPlan {
 
 pub fn resolve_usb_dart_plan(dtb: &DtbView, chip: u16) -> Result<UsbDartPlan, &'static str> {
     let n = dtb.find_node(|n| n.is_enabled() && n.is_compatible("makepad,apple-usb-drd")).ok_or("no USB device port")?;
+    let defaults = soc_for_chip(chip).and_then(|s| s.usb_dart_defaults);
     let sid = n.prop("apple,dart-sid").and_then(|p| p.as_u32()).ok_or("no USB DART SID")?;
     let sid_mask = match n.prop("apple,dart-sid-mask") {
         Some(p) => p.as_u32().ok_or("invalid USB DART SID mask")?,
-        None => 1u32.checked_shl(sid).ok_or("USB DART SID out of range")? | u32::from(chip == 0x8132),
+        None => 1u32.checked_shl(sid).ok_or("USB DART SID out of range")? | defaults.map_or(0, |d| d.extra_sids),
     };
     if sid_mask == 0 { return Err("empty USB DART SID mask"); }
     let dart_len = dart::ttbr((31 - sid_mask.leading_zeros()) as u8) + 4;
@@ -93,13 +94,12 @@ pub fn resolve_usb_dart_plan(dtb: &DtbView, chip: u16) -> Result<UsbDartPlan, &'
     let dart_llt_base = window("dart", dart_len).ok_or("missing or short DART window")?;
     let dart_blk_base = if n.prop("reg-names").is_some_and(|p| p.strings().any(|s| s == "dart-blk")) {
         Some(window("dart-blk", dart_len).ok_or("invalid DARTBLK window")?)
-    } else if chip == 0x8132 {
-        Some(dart_llt_base.checked_add(0x8_0000).ok_or("DARTBLK overflow")?)
+    } else if let Some(d) = defaults {
+        Some(dart_llt_base.checked_add(d.blk_offset).ok_or("DARTBLK overflow")?)
     } else { None };
     let iova_base = match n.prop("apple,dart-vm-base") {
         Some(p) => p.as_u64().ok_or("invalid USB DART VM base")?,
-        None if chip == 0x8132 => T8132_USB_VM_BASE,
-        None => u64::from(DMA_IOVA_BASE),
+        None => defaults.map_or(u64::from(DMA_IOVA_BASE), |d| d.vm_base),
     };
     Ok(UsbDartPlan { dwc3_base, dwc3_len, dart_llt_base, dart_blk_base, sid_mask, iova_base })
 }
@@ -125,9 +125,16 @@ pub struct BringupPolicy {
     pub ans_nvme: bool,
 }
 impl BringupPolicy {
-    pub const fn for_chip(chip: u16) -> Self {
-        let verified = matches!(chip, 0x8103 | 0x6000..=0x6002 | 0x8112 | 0x6020..=0x6022);
-        Self { smc: verified, smp: verified, pcie: verified, usb_host: verified, ans_nvme: verified }
+    /// Stages proven on this exact chip. SMC telemetry needs no write support.
+    pub fn for_chip(chip: u16) -> Self {
+        let s = AppleSupport::for_chip(chip);
+        Self {
+            smc: s.smc.allows_probe(),
+            smp: s.smp.allows_writes(),
+            pcie: s.pcie.allows_writes(),
+            usb_host: s.usb_host.allows_writes(),
+            ans_nvme: s.ans_nvme.allows_writes(),
+        }
     }
 }
 
@@ -229,6 +236,75 @@ pub fn adt_number(node: &AdtNode, key: &str) -> Result<u64, &'static str> {
     v.try_into().map(u32::from_le_bytes).map(u64::from).map_err(|_| "invalid ADT number")
 }
 
+/// Called once per second. Sample twice as often while a telemetry reader is active.
+pub(super) fn smc_sample_due(sec: u64, asked_ns: u64, now_ns: u64) -> bool {
+    sec % 4 == 0 || sec % 2 == 0 && asked_ns != 0 && now_ns.saturating_sub(asked_ns) < 5_000_000_000
+}
+
+/// One service thread requests samples, one worker exclusively owns the session
+/// from a successful start until it publishes STOPPED. Stop supersedes queued work.
+pub(super) struct SmcSamples(AtomicU32);
+
+impl SmcSamples {
+    const STOPPED: u32 = 0;
+    const IDLE: u32 = 1;
+    const REQUESTED: u32 = 2;
+    const STOPPING: u32 = 3;
+
+    pub(super) const fn new() -> Self { Self(AtomicU32::new(Self::STOPPED)) }
+
+    pub(super) fn start(&self, spawn: impl FnOnce() -> bool) -> bool {
+        self.0.store(Self::IDLE, Ordering::Release);
+        if spawn() { return true; }
+        self.0.store(Self::STOPPED, Ordering::Release);
+        false
+    }
+
+    pub(super) fn request(&self, wake: impl FnOnce(*const u32)) {
+        if self.0.compare_exchange(Self::IDLE, Self::REQUESTED, Ordering::Release, Ordering::Relaxed).is_ok() {
+            wake(self.0.as_ptr());
+        }
+    }
+
+    pub(super) fn next(&self, mut park: impl FnMut(*const u32, u32)) -> bool {
+        loop {
+            // Consume before sampling. A later request or stop survives the entire refresh.
+            match self.0.compare_exchange(Self::REQUESTED, Self::IDLE, Ordering::Acquire, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(Self::IDLE) => park(self.0.as_ptr(), Self::IDLE),
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(super) fn finish(&self, wake: impl FnOnce(*const u32)) {
+        if self.0.swap(Self::STOPPED, Ordering::Release) == Self::STOPPING {
+            wake(self.0.as_ptr());
+        }
+    }
+
+    pub(super) fn close_and_drain(
+        &self,
+        now: impl Fn() -> u64,
+        wake: impl FnOnce(*const u32),
+        mut park: impl FnMut(*const u32, u32, i64),
+    ) -> bool {
+        // Allow one refresh plus RTKit's one-second error shutdown within the five-second watchdog.
+        let deadline = now().saturating_add(2_000_000_000);
+        if self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            matches!(s, Self::IDLE | Self::REQUESTED).then_some(Self::STOPPING)
+        }).is_ok() {
+            wake(self.0.as_ptr());
+        }
+        while self.0.load(Ordering::Acquire) != Self::STOPPED {
+            let left = deadline.saturating_sub(now());
+            if left == 0 { return self.0.load(Ordering::Acquire) == Self::STOPPED; }
+            park(self.0.as_ptr(), Self::STOPPING, left as i64);
+        }
+        true
+    }
+}
+
 /// Exclusive access to a resident media device, including open and health checks.
 /// The two low bits of the aligned Box pointer keep admission and ownership in
 /// one atomic, so a close cannot race between validating the pointer and claiming it.
@@ -306,6 +382,39 @@ pub fn wdt_reset_writes(bite_ticks: u32) -> impl Iterator<Item = [(u32, u32); 6]
         })
 }
 
+/// Since when the GPU owes the display a frame, or is lost (monotonic ns, `u64::MAX`: neither).
+pub struct GpuDeadline {
+    frame: AtomicU64,
+    lost: AtomicU64,
+}
+
+impl GpuDeadline {
+    pub const fn new() -> Self {
+        Self { frame: AtomicU64::new(u64::MAX), lost: AtomicU64::new(u64::MAX) }
+    }
+
+    /// `slot` is what the swapchain answered to an acquire, returned as the bridge's answer. The
+    /// bridge holds one buffer until it presents or releases it. A refused acquire owes nothing:
+    /// an unplugged monitor may never free a buffer.
+    pub fn acquired(&self, slot: Option<usize>, now: u64) -> i32 {
+        let Some(slot) = slot else { return -1 };
+        let _ = self.frame.compare_exchange(u64::MAX, now, Ordering::Release, Ordering::Relaxed);
+        slot as i32
+    }
+
+    /// The buffer was presented or released.
+    pub fn returned(&self) { self.frame.store(u64::MAX, Ordering::Release); }
+
+    /// The GPU is lost and cannot start again. No later frame stops this deadline.
+    pub fn lose(&self, now: u64) {
+        let _ = self.lost.compare_exchange(u64::MAX, now, Ordering::Release, Ordering::Relaxed);
+    }
+
+    pub fn since(&self) -> u64 {
+        self.frame.load(Ordering::Acquire).min(self.lost.load(Ordering::Acquire))
+    }
+}
+
 /// Do not extend an outstanding stall by rearming for a fresh interval every tick.
 /// A compositor without an acquired buffer has no pending GPU deadline.
 pub fn recovery_seconds(now: u64, ui: u64, store: u64, gpu_started: u64) -> Option<u32> {
@@ -324,7 +433,8 @@ pub fn wdt_recovery_writes(secs: u32) -> [(u32, u32); 6] {
 mod tests {
     use super::*;
     use makepad_os_apple_core::apple_adt::synthesize_apple_fdt;
-    use makepad_os_apple_core::apple_dart::{DartTables, DMA_SLAB_BYTES};
+    use makepad_os_apple_core::apple_dart::{DartTables, DMA_SLAB_BYTES, T8132_USB_VM_BASE};
+    use makepad_os_apple_core::apple_silicon::APPLE_SOC_TABLE;
 
     #[test]
     fn stage2_pings_preserve_el1_and_require_both_vhe_bits_at_el2() {
@@ -347,6 +457,35 @@ mod tests {
         assert_eq!(off.kernel_el(), None);
         assert_eq!(off.ping(0x8132, true, true), 0x8132_0032);
     }
+
+    #[test]
+    fn only_a_held_buffer_or_a_lost_gpu_starts_the_gpu_deadline() {
+        const S: u64 = 1_000_000_000;
+        let gpu = GpuDeadline::new();
+        // The UI and the store are healthy throughout.
+        let left = |now| recovery_seconds(now, now, now, gpu.since());
+        for n in 1..=100 {
+            assert_eq!(gpu.acquired(None, n * S), -1);
+            assert_eq!(left(n * S), Some(WDT_RECOVERY_SECS), "no buffer is free, nothing is drawn");
+        }
+
+        assert_eq!(gpu.acquired(Some(2), 100 * S), 2);
+        assert_eq!(gpu.acquired(None, 110 * S), -1);
+        assert_eq!(gpu.acquired(Some(3), 110 * S), 3);
+        assert_eq!(left(120 * S), Some(WDT_RECOVERY_SECS - 20), "asking again does not renew it");
+        assert_eq!(left(130 * S), None);
+        gpu.returned();
+        assert_eq!(left(130 * S), Some(WDT_RECOVERY_SECS));
+
+        // Lost with every buffer taken: neither a refused acquire nor a returned buffer stops it.
+        gpu.lose(200 * S);
+        assert_eq!(gpu.acquired(None, 205 * S), -1);
+        gpu.returned();
+        gpu.lose(210 * S);
+        assert_eq!(left(229 * S), Some(1));
+        assert_eq!(left(230 * S), None);
+    }
+
     #[test]
     fn media_irq_masks_are_exclusive_and_in_range() {
         let layout = AicLayout::from_info(AicGen::V3, 128, 128).unwrap();
@@ -624,12 +763,98 @@ mod tests {
     }
 
     #[test]
-    fn m0_bringup_policy_disables_unverified_probes_on_t8132() {
-        for chip in [0x8132, 0, 0x8122, 0x8142, 0x6003, 0x6010, 0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022] {
+    fn m0_bringup_policy_enables_only_proven_chips() {
+        for chip in APPLE_SOC_TABLE.iter().map(|s| s.chip).chain([0, 0x6003, 0x6010, 0x6051]) {
             let p = BringupPolicy::for_chip(chip);
-            let enabled = [0x8103, 0x6000, 0x6001, 0x6002, 0x8112, 0x6020, 0x6021, 0x6022].contains(&chip);
-            assert_eq!([p.smc, p.smp, p.pcie, p.usb_host, p.ans_nvme], [enabled; 5], "chip {chip:x}");
+            assert_eq!([p.smc, p.smp, p.pcie, p.usb_host, p.ans_nvme], [chip == 0x8132; 5], "chip {chip:x}");
         }
+    }
+
+    #[test]
+    fn smc_samples_follow_log_and_reader_cadence() {
+        let now = 10_000_000_000;
+        for sec in 1..=8 {
+            assert_eq!(smc_sample_due(sec, 0, now), sec % 4 == 0);
+            assert_eq!(smc_sample_due(sec, now - 4_999_999_999, now), sec % 2 == 0);
+            assert_eq!(smc_sample_due(sec, now - 5_000_000_000, now), sec % 4 == 0);
+        }
+        assert!(!smc_sample_due(2, 0, 2_000_000_000));
+    }
+
+    #[test]
+    fn smc_samples_coalesce_across_sleep_and_refresh() {
+        let samples = SmcSamples::new();
+        assert!(!samples.start(|| false));
+        samples.request(|_| panic!("failed spawn must not wake a worker"));
+        assert!(!samples.next(|_, _| panic!("spawn did not roll back")));
+        assert!(samples.start(|| true));
+        let mut parks = 0;
+        let mut wakes = 0;
+        assert!(samples.next(|word, seen| {
+            assert_eq!(samples.0.load(Ordering::Acquire), seen);
+            parks += 1;
+            if parks == 1 { return; } // Spurious wake.
+            assert_eq!(parks, 2);
+            samples.request(|key| { assert_eq!(key, word); wakes += 1; });
+            samples.request(|_| panic!("duplicate wake before park"));
+            assert_ne!(samples.0.load(Ordering::Acquire), seen);
+        }));
+        samples.request(|_| wakes += 1);
+        samples.request(|_| panic!("duplicate wake during refresh"));
+        assert!(samples.next(|_, _| panic!("lost pending request")));
+        assert_eq!(wakes, 2);
+        // A failed refresh retires the worker without waiting for shutdown.
+        samples.finish(|_| panic!("no stop waiter"));
+        samples.request(|_| panic!("revived failed worker"));
+        assert!(samples.close_and_drain(|| 0, |_| panic!("already stopped"), |_, _, _| panic!("already drained")));
+    }
+
+    #[test]
+    fn smc_stop_supersedes_pending_samples_and_waits_for_release() {
+        for (active, queued) in [(false, false), (false, true), (true, false), (true, true)] {
+            let samples = SmcSamples::new();
+            assert!(samples.start(|| true));
+            if active {
+                samples.request(|_| {});
+                assert!(samples.next(|_, _| panic!("sample should be ready")));
+            }
+            if queued { samples.request(|_| {}); }
+            let mut wakes = 0;
+            let mut releases = 0;
+            assert!(samples.close_and_drain(|| 0, |_| wakes += 1, |word, seen, left| {
+                assert_eq!(samples.0.load(Ordering::Acquire), seen);
+                assert!(left > 0);
+                samples.request(|_| panic!("request during stop"));
+                assert!(!samples.next(|_, _| panic!("stop must prevent sleeping")));
+                samples.finish(|key| { assert_eq!(key, word); releases += 1; });
+            }));
+            assert_eq!((wakes, releases), (1, 1));
+        }
+    }
+
+    #[test]
+    fn smc_stop_can_finish_before_the_service_parks() {
+        let samples = SmcSamples::new();
+        assert!(samples.start(|| true));
+        assert!(samples.close_and_drain(|| 0, |word| {
+            assert!(!samples.next(|_, _| panic!("stop before worker entry")));
+            samples.finish(|key| assert_eq!(key, word));
+        }, |_, _, _| panic!("already drained")));
+    }
+
+    #[test]
+    fn smc_shutdown_timeout_keeps_the_session_with_the_worker() {
+        use core::cell::Cell;
+        let samples = SmcSamples::new();
+        assert!(samples.start(|| true));
+        let now = Cell::new(0);
+        assert!(!samples.close_and_drain(|| now.get(), |_| {}, |_, _, left| {
+            assert_eq!(left as u64, 2_000_000_000 - now.get());
+            now.set(now.get() + 1_000_000_000);
+        }));
+        assert_eq!(now.get(), 2_000_000_000);
+        samples.request(|_| panic!("stop must remain closed"));
+        assert_eq!(samples.0.load(Ordering::Acquire), SmcSamples::STOPPING);
     }
 
     #[test]

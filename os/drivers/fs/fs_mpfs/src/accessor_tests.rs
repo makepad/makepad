@@ -293,11 +293,11 @@ fn salvage_is_read_only_and_contained() {
     volume.write(evil, 0, b"escape").unwrap();
     let mut entry = evil.to_le_bytes().to_vec();
     entry.push(1);
-    volume.atomic(|v| v.set(fs::key(ROOT, fs::DIRENT, b"../escaped"), Some(entry))).unwrap();
+    volume.atomic(|v| v.set(&fs::key(ROOT, fs::DIRENT, b"../escaped"), Some(&entry))).unwrap();
     volume.commit_txg().unwrap();
     let extents = volume.stat(bad).unwrap().extent_root;
     let node = volume.node(format::FS, extents).unwrap();
-    let data = fs::Extent::decode(&node.rows[0]).unwrap().phys;
+    let data = fs::Extent::decode(node.rec(0)).unwrap().phys;
     let meta = volume.superblock().alloc_tree_root;
     drop(volume);
     let mut bytes = std::fs::read(&image).unwrap();

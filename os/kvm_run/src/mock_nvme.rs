@@ -218,6 +218,7 @@ const SC_INVALID_OPCODE: u16 = 0x01;
 const SC_INVALID_FIELD: u16 = 0x02;
 const SC_DATA_TRANSFER: u16 = 0x04;
 const SC_INVALID_NAMESPACE: u16 = 0x0B;
+const SC_COMMAND_SEQUENCE: u16 = 0x0C;
 const SC_LBA_OUT_OF_RANGE: u16 = 0x80;
 const SC_CQ_INVALID: u16 = 0x100;
 const SC_INVALID_QUEUE_ID: u16 = 0x101;
@@ -270,6 +271,8 @@ pub struct Stats {
     /// made while the controller was disabled or the function could not master the bus.
     pub dma_writes: u64,
     pub dma_writes_while_off: u64,
+    /// Commands taken off each I/O queue.
+    pub io_commands: [u64; IO_QUEUES],
 }
 
 /// The LBAs of the image the kernel may write: what `gpt::examine` grants for it, `None` for
@@ -315,6 +318,10 @@ pub struct MockNvme<D: SectorBackend> {
     acq: u64,
     sqs: [Sq; IO_QUEUES + 1],
     cqs: [Cq; IO_QUEUES + 1],
+    /// I/O queue pairs the controller grants when asked for as many, `IO_QUEUES` at most, and
+    /// those it allocated since it was enabled.
+    grant: usize,
+    allocated: usize,
     /// Every LBA ever written, as disjoint ranges: first LBA -> last LBA.
     written: BTreeMap<u64, u64>,
     pub stats: Stats,
@@ -338,6 +345,8 @@ impl<D: SectorBackend> MockNvme<D> {
             acq: 0,
             sqs: [Sq::default(); IO_QUEUES + 1],
             cqs: [Cq::default(); IO_QUEUES + 1],
+            grant: IO_QUEUES,
+            allocated: IO_QUEUES,
             written: BTreeMap::new(),
             stats: Stats::default(),
         }
@@ -463,6 +472,7 @@ impl<D: SectorBackend> MockNvme<D> {
         if was & CC_EN == 0 && value & CC_EN != 0 {
             // Enabled: the admin queues are where the registers say.
             self.stats.enables += 1;
+            self.allocated = self.grant;
             self.sqs = [Sq::default(); IO_QUEUES + 1];
             self.cqs = [Cq::default(); IO_QUEUES + 1];
             self.sqs[0] = Sq { base: self.asq & !0xFFF, entries: (self.aqa & 0xFFF) + 1, head: 0, tail: 0, cq: 0, live: true };
@@ -553,6 +563,9 @@ impl<D: SectorBackend> MockNvme<D> {
                 let sqe: [u32; 16] = core::array::from_fn(|i| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]));
                 self.sqs[q].head = (sq.head + 1) % sq.entries;
                 self.stats.commands += 1;
+                if q != 0 {
+                    self.stats.io_commands[q - 1] += 1;
+                }
                 let (dw0, status) = if q == 0 { self.admin(mem, &sqe) } else { self.io(mem, &sqe) };
                 self.complete(mem, irq, q, (sqe[0] >> 16) as u16, dw0, status);
             }
@@ -635,9 +648,9 @@ impl<D: SectorBackend> MockNvme<D> {
         let prp1 = u64::from(sqe[6]) | u64::from(sqe[7]) << 32;
         let prp2 = u64::from(sqe[8]) | u64::from(sqe[9]) << 32;
         let (qid, size) = ((sqe[10] & 0xFFFF) as usize, (sqe[10] >> 16) + 1);
-        let granted = (IO_QUEUES as u32 - 1) << 16 | (IO_QUEUES as u32 - 1);
+        let allocated = self.allocated;
         let queue_ok = |live: bool| {
-            if !(1..=IO_QUEUES).contains(&qid) || live {
+            if !(1..=allocated).contains(&qid) || live {
                 Err(SC_INVALID_QUEUE_ID)
             } else if !(2..=QUEUE_ENTRIES_MAX).contains(&size) {
                 Err(SC_INVALID_QUEUE_SIZE)
@@ -663,7 +676,17 @@ impl<D: SectorBackend> MockNvme<D> {
                 }
                 Err(status) => (0, status),
             },
-            ADMIN_SET_FEATURES | ADMIN_GET_FEATURES if sqe[10] & 0xFF == FEATURE_QUEUE_COUNT => (granted, 0),
+            ADMIN_SET_FEATURES | ADMIN_GET_FEATURES if sqe[10] & 0xFF == FEATURE_QUEUE_COUNT => {
+                if opcode == ADMIN_SET_FEATURES {
+                    // Only before the first queue is created. As many pairs as the smaller half
+                    // (submission queues low, completion queues high, zero-based) asks for.
+                    if self.cqs[1..].iter().any(|cq| cq.live) {
+                        return (0, SC_COMMAND_SEQUENCE);
+                    }
+                    self.allocated = self.grant.min((sqe[11] & 0xFFFF).min(sqe[11] >> 16) as usize + 1);
+                }
+                ((self.allocated as u32 - 1) * 0x1_0001, 0)
+            }
             ADMIN_SET_FEATURES | ADMIN_GET_FEATURES => (0, SC_INVALID_FIELD),
             ADMIN_CREATE_CQ => done(queue_ok(self.cqs.get(qid).is_some_and(|cq| cq.live)).and_then(|()| {
                 let vector = (sqe[11] >> 16) as usize;
@@ -838,8 +861,8 @@ mod host {
             let store = ssd.store().map_or("none".to_string(), |(first, last)| format!("{first}..={last}"));
             let forbidden = s.forbidden_last.map_or(String::new(), |(admin, opcode)| format!(" (last: {} opcode {opcode:#04x})", if admin { "admin" } else { "NVM" }));
             let line = format!(
-                "commands={} reads={} writes={} flushes={} lbas_written={lbas} written_range={span} store_range={store} writes_outside_store={} forbidden_opcodes={}{forbidden} dma_writes_while_off={} enables={} shutdowns={} msi={}",
-                s.commands, s.reads, s.writes, s.flushes, s.writes_outside_store, s.forbidden_opcodes, s.dma_writes_while_off, s.enables, s.shutdowns, ssd.pci.msis
+                "commands={} reads={} writes={} flushes={} lbas_written={lbas} written_range={span} store_range={store} writes_outside_store={} forbidden_opcodes={}{forbidden} dma_writes_while_off={} enables={} shutdowns={} msi={} io_queue_commands={:?}",
+                s.commands, s.reads, s.writes, s.flushes, s.writes_outside_store, s.forbidden_opcodes, s.dma_writes_while_off, s.enables, s.shutdowns, ssd.pci.msis, s.io_commands
             );
             (line, ssd.violations() == 0 && ssd.pci.bar0_in_place())
         }
@@ -1248,12 +1271,46 @@ mod tests {
         assert_eq!(bench.ssd.borrow().written(), (16, Some((STORE.0, STORE.1))), "16 LBAs on record: the partition's first and last 8");
 
         // Queue handling the driver relies on.
-        assert_eq!(raw.command(0, ADMIN_SET_FEATURES, 0, 0, [FEATURE_QUEUE_COUNT, 0, 0]), (3 << 16 | 3, 0), "four queue pairs are granted");
+        assert_eq!(raw.command(0, ADMIN_GET_FEATURES, 0, 0, [FEATURE_QUEUE_COUNT, 0, 0]), (3 << 16 | 3, 0), "four queue pairs are there");
+        assert_eq!(raw.command(0, ADMIN_SET_FEATURES, 0, 0, [FEATURE_QUEUE_COUNT, 0, 0]), (0, SC_COMMAND_SEQUENCE), "their number is fixed once a queue exists");
         assert_eq!(raw.command(0, ADMIN_CREATE_CQ, 0, page.bus(), [15 << 16 | 1, 0b11, 0]), (0, SC_INVALID_QUEUE_ID), "queue 1 exists already");
         assert_eq!(raw.command(0, ADMIN_CREATE_SQ, 0, page.bus(), [15 << 16 | 2, 2 << 16 | 1, 0]), (0, SC_CQ_INVALID), "a submission queue needs its completion queue first");
         assert_eq!(raw.command(0, ADMIN_DELETE_CQ, 0, 0, [1, 0, 0]), (0, SC_INVALID_QUEUE_DELETION), "a completion queue in use is not deleted");
         assert_eq!((raw.command(0, ADMIN_DELETE_SQ, 0, 0, [1, 0, 0]), raw.command(0, ADMIN_DELETE_CQ, 0, 0, [1, 0, 0])), ((0, 0), (0, 0)), "submission queue first, then its completion queue");
         assert_eq!(bench.stats().dma_writes_while_off, 0, "and through all of it nothing was written into memory while the device was off");
+    }
+
+    /// The driver on several queues: each has its own message, and a grant of one is enough.
+    #[test]
+    fn mock_nvme_driver_runs_on_the_queues_it_is_granted() {
+        for (grant, wanted, queues) in [(IO_QUEUES, 8, 4), (IO_QUEUES, 3, 3), (2, 4, 2), (1, 4, 1), (IO_QUEUES, 1, 1)] {
+            let bench = Bench::powered(disk(true));
+            bench.ssd.borrow_mut().grant = grant;
+            for n in 0..IO_QUEUES as u32 {
+                let entry = MSIX_AT + n * MSIX_ENTRY_LEN;
+                (&bench).w32(entry + MSIX_ENTRY_ADDR_LO, MSI_ADDR);
+                (&bench).w32(entry + MSIX_ENTRY_DATA, MSI_DATA + n);
+                (&bench).w32(entry + MSIX_ENTRY_VECTOR_CTRL, 0);
+            }
+            let clock = &bench;
+            let mut ctrl = Controller::start_queues(&bench, &mut Dma(&bench), &clock, wanted).expect("the driver starts on the mock");
+            assert_eq!(ctrl.io_queues(), queues, "{wanted} asked, {grant} granted");
+            let page = bench.page();
+            for round in 1..=2 {
+                let mut taken: Vec<_> = (0..queues).map(|n| ctrl.take_queue(n).expect("a queue")).collect();
+                for (n, queue) in taken.iter_mut().enumerate() {
+                    bench.msis.borrow_mut().clear();
+                    queue.submit_read(&clock, 0, 1, FOREIGN.0, 8, page.bus(), 0).expect("a read");
+                    assert_eq!(*bench.msis.borrow(), [(u64::from(MSI_ADDR), MSI_DATA + n as u32)], "queue {n} raises its own message");
+                    queue.reap(&clock, |slot, answer| assert_eq!((slot, answer), (0, Ok(())))).expect("its completion");
+                    assert_eq!((queue.in_flight(), bench.stats().io_commands[n]), (0, round), "queue {n} carried its command");
+                }
+                taken.into_iter().for_each(|queue| ctrl.put_queue(queue));
+                ctrl.restart(&clock).expect("the controller restarts");
+                assert_eq!(ctrl.io_queues(), queues, "with the same queues");
+            }
+            assert_eq!(bench.ssd.borrow().violations(), 0, "no safety count moved");
+        }
     }
 
     #[test]

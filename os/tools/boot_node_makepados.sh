@@ -6,10 +6,11 @@
 #                          [--watchdog-secs 120] [--desklink | --no-desklink | --driver-probe] [--key-file FILE]
 #                          [--fleet-dir <dir>] [--devhub-conf FILE] [--selftest] [--esp-dev /dev/nvme0n1] [--esp-part 1]
 #                          [--vm-dir <local x86_64 vm-img output>] [--store-mb <N>] [--max-bundle-mb <N>]
+#                          [--compiler relax|rustc] [--resident-compiler rustc|relax]
 #
 # Boot layout and recovery:
 #   1. All files live under `\EFI\makepados\`: ZERO Linux/Arch/GRUB/Windows ESP files are touched.
-#   2. `BOOTX64.EFI` loads `makepados.elf`, `makepad-jit`, `store.img`, and `makepados.net` from
+#   2. `BOOTX64.EFI` loads `makepados.elf`, `makepad-relax`, `store.img`, and `makepados.net` from
 #      its own `\EFI\makepados\` directory first (falling back to `\`).
 #   3. The UEFI entry is created with `efibootmgr --create-only` so `BootOrder` stays Linux-first,
 #      and invoked strictly once via `efibootmgr --bootnext <XXXX>` (UEFI clears BootNext before
@@ -40,6 +41,10 @@ usage: boot_node_makepados.sh [--dry-run] [--out-dir <dir>] [--ip <a.b.c.d/prefi
                               [--selftest] [--esp-dev /dev/nvme0n1] [--esp-part 1]
                               [--node-host <host>] [--max-bundle-mb <N>]
                               [--vm-dir <local x86_64 vm-img output>] [--store-mb <N>]
+                              [--compiler relax|rustc] [--resident-compiler rustc|relax]
+`makepad os build` builds the kernel with --compiler (default relax) and the resident JIT image with
+--resident-compiler (default rustc: Relax's image is several times larger and needs --max-bundle-mb).
+MAKEPAD_CLI names another CLI binary than target/host/makepad, which is built when missing.
 --devhub-conf stages the production WM and msh from this checkout and apps/apps.
 Supply --fleet-dir with its provisioned identity. The runtime reads the config
 to select a client, a worker, or both. Add --vm-dir for a Linux build guest.
@@ -68,6 +73,8 @@ NODE_HOST="192.0.2.10"
 MAX_BUNDLE_MB=145
 STORE_MB=""
 VM_DIR=""
+COMPILER=relax
+RESIDENT_COMPILER=rustc
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -91,6 +98,8 @@ while [ "$#" -gt 0 ]; do
     --max-bundle-mb) [ "$#" -ge 2 ] || usage; MAX_BUNDLE_MB="$2"; shift 2 ;;
     --store-mb) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; STORE_MB="$2"; shift 2 ;;
     --vm-dir) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; VM_DIR="$2"; shift 2 ;;
+    --compiler) case "${2:-}" in relax|rustc) COMPILER="$2" ;; *) usage ;; esac; shift 2 ;;
+    --resident-compiler) case "${2:-}" in relax|rustc) RESIDENT_COMPILER="$2" ;; *) usage ;; esac; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
@@ -182,28 +191,33 @@ if [ -n "$VM_DIR" ]; then
 fi
 
 # --- Build kernel, UEFI loader, JIT image, and makepad-kvm host tool -----------------------------
+CLI="${MAKEPAD_CLI:-$ROOT/target/host/makepad}"
+if [ -z "${MAKEPAD_CLI:-}" ] && [ ! -x "$CLI" ]; then bash "$ROOT/tools/run/host/build.sh"; fi
+[ -x "$CLI" ] || fail "$CLI is not an executable"
+KERNEL="$OS/kernel/target/$COMPILER/makepados"
+kernel_args=()
 if [ "$SELFTEST" = 1 ]; then
-  KERNEL_TARGET="$OS/kernel/target"
-  (cd "$OS/kernel" && cargo --config 'target.x86_64-unknown-none.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-none --features selftest --target-dir "$KERNEL_TARGET")
-else
-  KERNEL_TARGET="$OS/kernel/target/production"
-  (cd "$OS/kernel" && cargo --config 'target.x86_64-unknown-none.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-none --target-dir "$KERNEL_TARGET")
+  KERNEL="$KERNEL-selftest"
+  kernel_args=(--selftest)
 fi
+(cd "$ROOT" && "$CLI" os build kernel --board x86_64 --compiler "$COMPILER" --out "$KERNEL" ${kernel_args[@]+"${kernel_args[@]}"})
 (cd "$OS/platforms/x86_64/boot"     && cargo --config 'target.x86_64-unknown-uefi.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-uefi --target-dir "$OS/platforms/x86_64/boot/target")
 VMM_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$VMM_TARGET" ] || fail "cannot identify the Cargo host"
 (cd "$OS/kvm_run" && RUSTFLAGS="-D warnings" cargo build --offline --release --target "$VMM_TARGET" --target-dir "$OS/kvm_run/target")
+JIT="$OS/relax_host/target/$RESIDENT_COMPILER/makepad-relax.elf"
+jit_args=()
 if [ "$SELFTEST" = 1 ] || [ "$DESKLINK" = 1 ] || [ "$DRIVER_PROBE" = 1 ]; then
-  (cd "$OS/jit_host" && cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$OS/jit_host/target")
-else
-  (cd "$OS/jit_host" && cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Dwarnings"]' build --offline --release --target x86_64-unknown-linux-gnu --target-dir "$OS/jit_host/target")
+  JIT="$OS/relax_host/target/$RESIDENT_COMPILER/makepad-relax-selftest.elf"
+  jit_args=(--selftest)
 fi
+(cd "$ROOT" && "$CLI" os build resident --board x86_64 --compiler "$RESIDENT_COMPILER" --out "$JIT" ${jit_args[@]+"${jit_args[@]}"})
 
-KERNEL="$KERNEL_TARGET/x86_64-unknown-none/release/makepados"
 EFI="$OS/platforms/x86_64/boot/target/x86_64-unknown-uefi/release/BOOTX64.efi"
-JIT="$OS/jit_host/target/x86_64-unknown-linux-gnu/release/makepad-jit"
 VMM="$OS/kvm_run/target/$VMM_TARGET/release/makepad-kvm"
 for f in "$KERNEL" "$EFI" "$JIT" "$VMM"; do test -f "$f" || fail "missing build output $f"; done
+JIT_MB=$(( ($(wc -c < "$JIT") + 1048575) / 1048576 ))
+[ "$JIT_MB" -lt "$MAX_BUNDLE_MB" ] || fail "the $RESIDENT_COMPILER resident alone is $JIT_MB MiB: give --max-bundle-mb the ESP's headroom, or build a smaller one with --resident-compiler rustc"
 
 # --- Build store.img -----------------------------------------------------------------------------
 NET_CFG="ip=$IP_CIDR gw=$GW_IP watchdog_secs=$WATCHDOG_SECS"
@@ -248,7 +262,7 @@ if [ "$DESKLINK" = 1 ]; then
     "$VMM" disk put "$STORE" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
   done
   "$VMM" disk put "$STORE" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
-  for module in encoder h264_ipcm wire fleet_auth server; do
+  for module in encoder wire fleet_auth server; do
     "$VMM" disk put "$STORE" "/apps/desklink_srv/src/$module.rs" "$DESK/src/$module.rs"
   done
   "$VMM" disk put "$STORE" /apps/desklink_srv/src/main.rs "$DESK/domain/main.rs"

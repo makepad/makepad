@@ -41,16 +41,22 @@ use `stty rows 40 cols 100` with the dimensions needed by full-screen tools.
 The experimental `realvm` setting uses the kernel's VM creation and guest
 RAM mapping operations through the [x86 VMM](../vmm/). It places more trust
 in the hardware virtualization backend. Set it only on a machine with an
-enabled VMX or SVM backend and a matching Linux bzImage with serial console
-support. Use a static x86-64 BusyBox.
+enabled VMX or SVM backend and a stripped Linux `vmlinux` with serial console
+and initramfs support. Use a static x86-64 BusyBox.
 
 ```sh
 dho900-img terminal-initramfs "$BUSYBOX_X86_64" "$PRIVATE/initramfs-x86_64.cpio"
 apple-img patch-store --store "$STORE" \
-    --put "/vm/bzImage-x86_64=$BZIMAGE_X86_64" \
+    --put "/vm/vmlinux-x86_64=$VMLINUX_X86_64" \
     --put "/vm/initramfs-x86_64.cpio=$PRIVATE/initramfs-x86_64.cpio" \
     --put-str /etc/terminal-vm=realvm
 ```
+
+The console tries `/vm/vmlinux-x86_64` first, then `/vm/bzImage-x86_64`, and
+finally `/vm/vmlinux` (advancing only on `NotFound`), accepting either plain
+images or `MKPLZ401`-packed raw kernels. Keeping the console kernel at
+`/vm/vmlinux-x86_64` avoids colliding with DevHub VM OTA's `/vm/vmlinux`, which
+does not require `CONFIG_BLK_DEV_INITRD=y`.
 
 An unavailable backend, missing image or unknown mode produces a console
 error. There is no automatic switch between modes. The M4 desktop enters

@@ -315,6 +315,12 @@ pub extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
+/// Whether a descriptor that can write `ram` is open: its own `fsync` or close writes it back.
+fn has_writer(ram: &Arc<RamFile>) -> bool {
+    FS.lock().table().iter().flatten()
+        .any(|f| f.flags() & O_ACCMODE != 0 && matches!(&f.node, Node::Ram(r) if Arc::ptr_eq(r, ram)))
+}
+
 /// The write-back of a close (`fsync`: also a reader's, and a transient file's) of `file`.
 pub(super) fn sync_persistent(file: &Arc<OpenFile>, fsync: bool) -> Result<(), i32> {
     let _guard = match vault_fs::fd_access(file) {
@@ -334,6 +340,9 @@ pub(super) fn sync_persistent(file: &Arc<OpenFile>, fsync: bool) -> Result<(), i
         let ns = (!in_vault).then(|| PERSIST_NS.enter());
         // Clean, but maybe only because another descriptor's write-back is still running.
         if !ram.dirty.load(Ordering::Acquire) && !is_home(&file.path) && (in_vault || PERSIST_NS.idle()) { return Ok(()); }
+        // A reader's close leaves a writer's unsynced bytes to the writer, also those that came
+        // while it waited for a write-back.
+        if !fsync && file.flags() & O_ACCMODE == 0 && ram.dirty.load(Ordering::Acquire) && has_writer(ram) { return Ok(()); }
         // Renamed while open: what it is called now.
         let path = current_path(ram, &file.path);
         let Some(path) = path else { return Ok(()) }; // unlinked: nothing to keep
@@ -400,14 +409,20 @@ pub extern "C" fn dup3(fd: c_int, to: c_int, _flags: c_int) -> c_int {
         file.descriptors.fetch_add(1, Ordering::Relaxed);
         replaced = table[at].replace(file);
     }
-    if let Some(file) = replaced { file.close_descriptor(); }
+    if let Some(file) = replaced {
+        file.close_descriptor();
+        // As Linux has it, `to` is open either way and a failed write-back is not reported. The
+        // bytes stay dirty, for the next close or `flush_persistent_cache`.
+        let _ = sync_persistent(&file, false);
+    }
     to
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
     use crate::fs_store::tests::home;
+    use core::ffi::CStr;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -516,6 +531,95 @@ mod tests {
         write_all(fd, b"later");
         assert_eq!((fsync(fd), close(fd)), (0, 0));
         assert_eq!(stored_value(b"/cache/new/file").unwrap(), b"later");
+    }
+
+    /// Only a change since the last write-back costs a store commit, whoever closes or syncs.
+    #[test]
+    fn clean_files_and_readers_write_nothing_back() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        mount_home().unwrap();
+        let commits = |change: &dyn Fn()| {
+            let before = (pal().store_seq)();
+            change();
+            (pal().store_seq)() - before
+        };
+        let path = home("db");
+        let open = |flags| unsafe { open(path.as_ptr(), flags, 0o600) };
+        let stored = || Metadata::load(path.as_bytes()).unwrap().1;
+        let fd = open(O_RDWR | O_CREAT);
+        write_all(fd, b"first");
+        assert_eq!((fsync(fd), stored()), (0, b"first".to_vec()));
+        assert_eq!(commits(&|| {
+            assert_eq!((fsync(fd), fdatasync(fd), ftruncate64(fd, 5)), (0, 0, 0));
+            write_all(fd, b"");
+            assert_eq!(fsync(fd), 0);
+            assert_eq!(close(open(0)), 0);
+            assert_eq!(close(open(O_RDWR)), 0);
+        }), 0, "nothing changed");
+        // A reader comes and goes while the writer has bytes it did not sync yet.
+        write_all(fd, b"newer");
+        assert_eq!(commits(&|| assert_eq!(close(open(0)), 0)), 0);
+        assert_eq!(stored(), b"first");
+        assert_eq!(commits(&|| assert_eq!(fdatasync(fd), 0)), 1);
+        assert_eq!(stored(), b"newer");
+        write_all(fd, b"last!");
+        assert_eq!(commits(&|| assert_eq!(close(fd), 0)), 1);
+        assert_eq!(stored(), b"last!");
+        assert_eq!(commits(&|| for flags in [0, O_RDWR] { assert_eq!(close(open(flags)), 0); }), 0);
+        // With no writer left the reader's close is the last chance: a failed write-back is tried again.
+        let (reader, fd) = (open(0), open(O_RDWR));
+        write_all(fd, b"retry");
+        test_env::PUT_ERRNO.set(ENOSPC);
+        assert_eq!(close(fd), -1);
+        assert_eq!(commits(&|| assert_eq!(close(reader), 0)), 1);
+        assert_eq!(stored(), b"retry");
+        test_env::remount();
+        assert_eq!(stored(), b"retry");
+    }
+
+    #[test]
+    fn a_reader_that_waited_for_a_commit_leaves_newer_bytes_to_the_writer() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        mount_home().unwrap();
+        let path = home("db");
+        let (fd, reader) = unsafe { (open(path.as_ptr(), O_RDWR | O_CREAT, 0o600), open(path.as_ptr(), 0, 0)) };
+        let stored = || Metadata::load(path.as_bytes()).unwrap().1;
+        write_all(fd, b"older");
+        // The file is clean when the reader closes, and changes while it waits for the commit.
+        let done = sync_while(fd, move || close(reader), move |_| {
+            test_env::await_parked(1);
+            write_all(fd, b"newer");
+        });
+        assert_eq!((done, stored()), ((0, 0), b"older".to_vec()));
+        assert_eq!((close(fd), stored()), (0, b"newer".to_vec()));
+    }
+
+    #[test]
+    fn a_descriptor_replaced_by_dup2_is_written_back() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        mount_home().unwrap();
+        let path = home("db");
+        let open = |path: &CStr, flags| unsafe { open(path.as_ptr(), flags, 0o600) };
+        let stored = || Metadata::load(path.as_bytes()).unwrap().1;
+        let other = open(c"/tmp/other", O_RDWR | O_CREAT);
+        let fd = open(&path, O_RDWR | O_CREAT);
+        write_all(fd, b"first");
+        assert_eq!((dup2(other, fd), stored()), (fd, b"first".to_vec()));
+        // The reader's close left the bytes to the writer, whose descriptor goes by `dup3`.
+        let (writer, reader) = (open(&path, O_RDWR), open(&path, 0));
+        write_all(writer, b"again");
+        assert_eq!((close(reader), stored()), (0, b"first".to_vec()));
+        assert_eq!((dup3(other, writer, 0), stored()), (writer, b"again".to_vec()));
+        // A failed write-back keeps the bytes for the next close.
+        let (writer, reader) = (open(&path, O_RDWR), open(&path, 0));
+        write_all(writer, b"retry");
+        test_env::PUT_ERRNO.set(ENOSPC);
+        assert_eq!((dup2(other, writer), stored()), (writer, b"again".to_vec()));
+        assert_eq!((close(reader), stored()), (0, b"retry".to_vec()));
+        for fd in [other, fd, writer] { assert_eq!(close(fd), 0); }
     }
 
     #[test]

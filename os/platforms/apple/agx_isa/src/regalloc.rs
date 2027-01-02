@@ -3,6 +3,7 @@
 
 use makepad_os_amd_isa::{MirOp, MirProg, VReg};
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use crate::encode::Register;
 
@@ -12,6 +13,11 @@ pub(crate) use values::reuse_values;
 pub(crate) const FIRST_VALUE: u8 = 14;
 /// Hardware per-invocation scratch ceiling encoded by 8-byte `SPILL_LOAD` (`word 0..1023`).
 pub(crate) const MAX_SPILL_WORDS: u16 = 1024;
+/// Reads outstanding on one scoreboard slot. Eight is the deepest use proven on hardware (the
+/// publications of the WM quad vertex shader).
+pub(crate) const MAX_IN_FLIGHT: usize = 8;
+/// `TEXTURE_SAMPLE` only addresses destinations below this register.
+pub(crate) const SAMPLE_LIMIT: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Location {
@@ -20,13 +26,13 @@ pub(crate) enum Location {
 }
 
 #[derive(Default)]
-struct Operands {
-    uses: Vec<VReg>,
-    defs: Vec<VReg>,
+pub(crate) struct Operands {
+    pub uses: Vec<VReg>,
+    pub defs: Vec<VReg>,
 }
 
 impl Operands {
-    fn read(&mut self, op: &MirOp) -> Result<(), String> {
+    pub fn read(&mut self, op: &MirOp) -> Result<(), String> {
         use MirOp::*;
         self.uses.clear();
         self.defs.clear();
@@ -325,6 +331,52 @@ pub(crate) fn prune(prog: &mut MirProg) -> Result<(), String> {
     Ok(())
 }
 
+/// Consecutive uniform words starting at `ops[at]` that one vector load fetches. A gap may be
+/// padding or an unused lane.
+pub(crate) fn uniform_run(ops: &[MirOp], at: usize) -> Range<usize> {
+    let word = |i: usize| match ops.get(i) {
+        Some(&MirOp::LoadUniform { byte_offset, .. }) => Some(byte_offset),
+        _ => None,
+    };
+    let n = (1..4).take_while(|&n| word(at + n).is_some_and(|w| w.checked_sub(4 * n as u32) == word(at))).count();
+    at..at + 1 + n
+}
+
+/// Destinations of one vector read, wanted in consecutive registers below `limit`.
+struct Tuple { regs: Vec<usize>, limit: u8 }
+
+/// Vector reads whose destinations all begin at the read. Any other destination may hold an
+/// older value while its neighbours are being chosen.
+fn tuples(prog: &MirProg, intervals: &[(usize, usize)], max_regs: u8) -> Vec<Tuple> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < prog.ops.len() {
+        let mut next = at + 1;
+        let (dsts, limit): (Vec<Option<(VReg, usize)>>, u8) = match prog.ops[at] {
+            MirOp::TexSample { dsts, .. } => (dsts.map(|v| v.map(|v| (v, at))).to_vec(), max_regs.min(SAMPLE_LIMIT)),
+            MirOp::LoadAttrVec4 { dsts, .. } => {
+                let n = dsts.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+                (dsts[..n].iter().map(|v| v.map(|v| (v, at))).collect(), max_regs)
+            }
+            MirOp::LoadUniform { .. } => {
+                let run = uniform_run(&prog.ops, at);
+                next = run.end;
+                (run.map(|i| match prog.ops[i] {
+                    MirOp::LoadUniform { dst, .. } => Some((dst, i)),
+                    _ => None,
+                }).collect(), max_regs)
+            }
+            _ => (Vec::new(), 0),
+        };
+        let regs: Vec<_> = dsts.iter().flatten().filter(|(v, i)| intervals[v.0 as usize].0 == *i)
+            .map(|(v, _)| v.0 as usize).collect();
+        let distinct = regs.iter().collect::<BTreeSet<_>>().len() == dsts.len();
+        if regs.len() > 1 && distinct { out.push(Tuple { regs, limit }); }
+        at = next;
+    }
+    out
+}
+
 pub(crate) struct Allocation {
     locations: Vec<Location>,
     pub count: u8,
@@ -400,6 +452,27 @@ impl Allocation {
                 }
             }
         }
+        // Samples issued together must not share a destination, not even one that is never read.
+        let mut at = 0;
+        while at < prog.ops.len() {
+            let run = prog.ops[at..].iter().take(MAX_IN_FLIGHT)
+                .take_while(|op| matches!(op, MirOp::TexSample { .. })).count();
+            for op in &prog.ops[at..at + run] {
+                operands.read(op)?;
+                for v in &operands.defs {
+                    let end = &mut intervals[v.0 as usize].1;
+                    *end = (*end).max(at + run - 1);
+                }
+            }
+            at += run.max(1);
+        }
+        let tuples = tuples(prog, &intervals, max_regs);
+        let mut tuple_at = vec![None; intervals.len()];
+        for (i, t) in tuples.iter().enumerate() {
+            for &v in &t.regs { tuple_at[v] = Some(i); }
+        }
+        let mut tried = vec![false; tuples.len()];
+        let mut placed = vec![false; intervals.len()];
         let mut order: Vec<_> = (0..intervals.len()).filter(|&v| intervals[v].0 != usize::MAX).collect();
         order.sort_unstable_by_key(|&v| (intervals[v].0, v));
         let mut locations = vec![Location::Reg(Register::new(FIRST_VALUE)?); intervals.len()];
@@ -424,6 +497,7 @@ impl Allocation {
         };
         let mut count = FIRST_VALUE;
         for v in order {
+            if placed[v] { continue; }
             let (start, end) = intervals[v];
             while let Some(&(last, r, _)) = active.first() {
                 if last >= start { break; }
@@ -434,6 +508,21 @@ impl Allocation {
                 if last >= start { break; }
                 active_spills.pop_first();
                 free_spills.push((last, slot));
+            }
+            // The first lane to begin places the whole read, or leaves each lane to itself.
+            if let Some(t) = tuple_at[v].filter(|&i| !std::mem::replace(&mut tried[i], true)).map(|i| &tuples[i]) {
+                let n = t.regs.len() as u8;
+                let base = (FIRST_VALUE..(t.limit + 1).saturating_sub(n)).find(|&b| (b..b + n).all(|r| free.contains(&r)));
+                if let Some(base) = base {
+                    for (r, &v) in (base..).zip(&t.regs) {
+                        free.remove(&r);
+                        locations[v] = Location::Reg(Register::new(r)?);
+                        active.insert((intervals[v].1, r, v));
+                        placed[v] = true;
+                    }
+                    count = count.max(base + n);
+                    continue;
+                }
             }
             // At a move the old and new names can share a word when their
             // intervals meet at precisely this instruction.

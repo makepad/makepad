@@ -3,6 +3,7 @@
 
 use crate::crypto::{constant_time_eq, hmac_sha256, Aes128};
 use crate::wifi_mac::Header;
+use alloc::vec::Vec;
 
 #[derive(Clone)]
 struct Sha1 {
@@ -298,21 +299,34 @@ impl CcmpHeader {
     }
 }
 
+/// The length of the CCMP header before the ciphertext.
+pub const CCMP_HEADER: usize = 8;
+
 /// Returns the CCMP header, ciphertext and MIC, or an empty vector for invalid inputs.
 /// The caller supplies the final MAC header with Protected set; PN zero is reserved.
 pub fn ccmp_encrypt(tk: &[u8; 16], key_id: u8, pn: u64, hdr_80211: &[u8], plain: &[u8]) -> Vec<u8> {
-    if key_id > 3 || !(1..=MAX_PN).contains(&pn) || plain.len() > u16::MAX as usize {
-        return Vec::new();
-    }
-    let Some(h) = CcmpHeader::new(hdr_80211, pn) else { return Vec::new() };
-    let p = pn.to_le_bytes();
-    let mut out = Vec::with_capacity(16 + plain.len());
-    out.extend_from_slice(&[p[0], p[1], 0, 0x20 | (key_id << 6), p[2], p[3], p[4], p[5]]);
-    let aes = Aes128::new(tk);
+    let mut out = Vec::with_capacity(CCMP_HEADER + plain.len() + 8);
+    out.extend_from_slice(&[0; CCMP_HEADER]);
     out.extend_from_slice(plain);
-    ccm_xor(&aes, &h.nonce, &mut out[8..]);
-    out.extend_from_slice(&ccm_tag(&aes, &h.nonce, &h.aad[..h.aad_len], plain));
+    let Some(mic) = ccmp_encrypt_in_place(tk, key_id, pn, hdr_80211, &mut out) else { return Vec::new() };
+    out.extend_from_slice(&mic);
     out
+}
+
+/// `ccmp_encrypt` of `body`, which has room for the CCMP header and then the plaintext. Returns
+/// the MIC that follows it, or `None` with `body` as it was for invalid inputs.
+pub fn ccmp_encrypt_in_place(tk: &[u8; 16], key_id: u8, pn: u64, hdr_80211: &[u8], body: &mut [u8]) -> Option<[u8; 8]> {
+    let (head, data) = body.split_first_chunk_mut::<CCMP_HEADER>()?;
+    if key_id > 3 || !(1..=MAX_PN).contains(&pn) || data.len() > u16::MAX as usize {
+        return None;
+    }
+    let h = CcmpHeader::new(hdr_80211, pn)?;
+    let p = pn.to_le_bytes();
+    *head = [p[0], p[1], 0, 0x20 | (key_id << 6), p[2], p[3], p[4], p[5]];
+    let aes = Aes128::new(tk);
+    let mic = ccm_tag(&aes, &h.nonce, &h.aad[..h.aad_len], data);
+    ccm_xor(&aes, &h.nonce, data);
+    Some(mic)
 }
 
 pub(crate) fn ccmp_key_pn(body: &[u8]) -> Option<(u8, u64)> {
@@ -324,17 +338,28 @@ pub(crate) fn ccmp_key_pn(body: &[u8]) -> Option<(u8, u64)> {
 }
 
 pub fn ccmp_decrypt(tk: &[u8; 16], hdr_80211: &[u8], ccmp_body: &[u8], min_pn: u64) -> Option<(u64, Vec<u8>)> {
-    let (_, pn) = ccmp_key_pn(ccmp_body)?;
+    let mut body = ccmp_body.to_vec();
+    let (pn, plain) = ccmp_decrypt_in_place(tk, hdr_80211, &mut body, min_pn)?;
+    Some((pn, plain.to_vec()))
+}
+
+/// `ccmp_decrypt` within `body`: returns where in it the plaintext lies. On a wrong MIC the
+/// decrypted payload bytes are zeroed before returning `None`.
+pub fn ccmp_decrypt_in_place<'a>(tk: &[u8; 16], hdr_80211: &[u8], body: &'a mut [u8], min_pn: u64) -> Option<(u64, &'a mut [u8])> {
+    let (_, pn) = ccmp_key_pn(body)?;
     if pn <= min_pn {
         return None;
     }
     let h = CcmpHeader::new(hdr_80211, pn)?;
     let aes = Aes128::new(tk);
-    let (ciphertext, mic) = ccmp_body[8..].split_at(ccmp_body.len() - 16);
-    let mut plain = ciphertext.to_vec();
-    ccm_xor(&aes, &h.nonce, &mut plain);
-    let tag = ccm_tag(&aes, &h.nonce, &h.aad[..h.aad_len], &plain);
-    constant_time_eq(&tag, mic).then_some((pn, plain))
+    let (plain, mic) = body[CCMP_HEADER..].split_last_chunk_mut::<8>()?;
+    ccm_xor(&aes, &h.nonce, plain);
+    let tag = ccm_tag(&aes, &h.nonce, &h.aad[..h.aad_len], plain);
+    if !constant_time_eq(&tag, mic) {
+        plain.fill(0);
+        return None;
+    }
+    Some((pn, plain))
 }
 
 #[cfg(test)]

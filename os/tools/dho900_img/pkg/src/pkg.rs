@@ -50,6 +50,8 @@ pub mod names {
     pub const HOTLOAD_DOC: &str = "live-hotload.md";
     /// The warm Relax JIT cache (`jit_cache`): seeds the store's `/cache` at install.
     pub const JIT_CACHE: &str = "jit-cache.pack";
+    /// The observed launches of the archive in [`JIT_CACHE`], as whole MKPREL03 records.
+    pub const QUALIFICATION: &str = "jit-qualification.bin";
     /// The apps' web clients, built from this release's sources: the store's `/cache/wasm`.
     pub const WEB_CLIENTS: &str = "web-clients.bundle";
 }

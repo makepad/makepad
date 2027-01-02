@@ -1,24 +1,63 @@
 //! AIC3 wakeups for device engines that complete asynchronously: the resident
 //! encoder (`SCALER0`, `AVE`), the GPU firmware mailbox (`gfx-asc`), the
-//! display coprocessor mailbox (`DCP`) and the SSD's completion queue (`ANS`).
+//! display coprocessor mailbox (`DCP`), the SSD's completion queue (`ANS`) and the
+//! input controllers (USB hosts, the PCIe Bluetooth function), the Ethernet function, the USB
+//! console's device port and the video decoder (`AVD`).
 //! Each engine owns disjoint lines and one futex word. Acknowledging a line masks it until its engine arms it again, so
 //! a level-sensitive source cannot storm while its owner drains the device.
 //! Only the device status or reply can finish a job.
+//!
+//! Every line is a route of [`ROUTES`], the driver contract's interrupt registry: an
+//! acknowledgement stays claimed until its engine arms the line again and reports whether the
+//! wake found work. A line that keeps firing for nothing is masked there as a fault, and
+//! [`arm`] then fails, so its owner polls.
 use super::{AppleAic, AicLayout, Regs};
-use alloc::boxed::Box;
-use core::{arch::asm, cell::Cell, ptr, sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering}};
+use super::super::apple_boot::apple_jit::house_policy::MissedIrqs;
+use alloc::{boxed::Box, vec::Vec};
+use core::{arch::asm, cell::Cell, ptr, sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, Ordering}};
+use makepad_os_core::drv::irq::{IrqAckToken, IrqAction, IrqClaim, IrqRegistry, Progress, RouteId, StormPolicy};
+use makepad_os_core::drv::resources::{DeviceId, Generation, Trigger};
+use makepad_os_core::sync::IrqSpinLock;
+use super::super::{timer, Arm64};
 
 struct Controller { base: Regs, event: Regs, layout: AicLayout }
-struct Line { id: u32, hits: AtomicU32 }
+struct Line {
+    id: u32,
+    route: RouteId,
+    hits: AtomicU32,
+    /// The acknowledgement its engine has not answered yet. Held for one move at a time.
+    claimed: IrqSpinLock<Option<IrqAckToken>, Arm64>,
+    /// A wake through this line has found work.
+    proven: AtomicBool,
+    /// Wakes for nothing before the first useful one.
+    empties: AtomicU32,
+}
+
+const ROUTE_COUNT: usize = 64;
+static ROUTES: IrqRegistry<ROUTE_COUNT> = IrqRegistry::new();
+static NEXT_ROUTE: AtomicU16 = AtomicU16::new(0);
+/// A busy engine is never held back. One whose wakes find nothing for three seconds is masked.
+const STORM: StormPolicy = StormPolicy { window_ns: 1_000_000_000, max_arrivals: u32::MAX, max_empty: 1_000, mask_after: 3 };
+/// Of a device's candidate lines, those that fire this often for nothing stay masked.
+const UNPROVEN_EMPTIES: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine { Scaler, Ave, Gfx, Dcp, Ans }
+pub enum Engine { Scaler, Ave, Gfx, Dcp, Ans, Usb0, Usb1, Usb2, Usb3, PcieUsb0, PcieUsb1, Bluetooth, Ethernet, UsbConsole, Avd }
 
-const ALL: [Engine; 5] = [Engine::Scaler, Engine::Ave, Engine::Gfx, Engine::Dcp, Engine::Ans];
+const ALL: [Engine; 15] = [
+    Engine::Scaler, Engine::Ave, Engine::Gfx, Engine::Dcp, Engine::Ans, Engine::Usb0, Engine::Usb1, Engine::Usb2, Engine::Usb3,
+    Engine::PcieUsb0, Engine::PcieUsb1, Engine::Bluetooth, Engine::Ethernet, Engine::UsbConsole, Engine::Avd,
+];
 const ENGINES: usize = ALL.len();
 
 impl Engine {
     const fn index(self) -> usize { self as usize }
+
+    /// The engine of USB-C host port `n`, `None` beyond the ones that exist.
+    pub fn usb_host(n: usize) -> Option<Self> { [Self::Usb0, Self::Usb1, Self::Usb2, Self::Usb3].get(n).copied() }
+
+    /// The engine of the `n`th PCIe xHCI controller.
+    pub fn pcie_usb(n: usize) -> Option<Self> { [Self::PcieUsb0, Self::PcieUsb1].get(n).copied() }
 }
 
 static AIC: AtomicPtr<Controller> = AtomicPtr::new(ptr::null_mut());
@@ -28,6 +67,8 @@ static WORDS: [AtomicPtr<AtomicU32>; ENGINES] = [const { AtomicPtr::new(ptr::nul
 static SEQ: [AtomicU32; ENGINES] = [const { AtomicU32::new(0) }; ENGINES];
 /// One bit per engine with a wake the scheduler has not delivered yet.
 static PENDING: AtomicU32 = AtomicU32::new(0);
+/// Interrupts that found their engine without an undelivered wake. The others of a burst join it.
+static WAKES: AtomicU32 = AtomicU32::new(0);
 /// Registration happens a few times per boot, never from interrupt context.
 static REGISTERING: AtomicBool = AtomicBool::new(false);
 
@@ -78,20 +119,55 @@ pub fn register_engine(engine: Engine, ids: &[u32], word: Option<&'static Atomic
             id != 0 && ctl.layout.mask_word(id, true).is_some() && !ids[..i].contains(&id)
                 && (0..ENGINES).all(|other| lines(other).iter().all(|line| line.id != id))
         });
-        if valid {
+        let table = if valid { route_lines(engine, ids) } else { None };
+        if let Some(table) = table {
             if let Some(word) = word {
                 WORDS[engine.index()].store(ptr::from_ref(word).cast_mut(), Ordering::Release);
             }
-            let table: Box<[Line]> = ids.iter().map(|&id| Line { id, hits: AtomicU32::new(0) }).collect();
             LINES[engine.index()].store(Box::into_raw(Box::new(table)), Ordering::Release);
+            true
+        } else {
+            false
         }
-        valid
     };
     REGISTERING.store(false, Ordering::Release);
     ok
 }
 
-#[cfg_attr(relax, makepad::allow_effect(indirect_open, reason = "inline asm: barrier and event"))]
+/// One registry route per line. Called under `REGISTERING`; `None` once the routes ran out.
+fn route_lines(engine: Engine, ids: &[u32]) -> Option<Box<[Line]>> {
+    let first = NEXT_ROUTE.load(Ordering::Relaxed);
+    let end = usize::from(first) + ids.len();
+    if end > ROUTE_COUNT { return None; }
+    let mut table = Vec::with_capacity(ids.len());
+    for (route, &id) in (first..).map(RouteId).zip(ids) {
+        ROUTES.register(route, DeviceId(engine.index() as u32), Generation(1), Trigger::AutoMaskedEvent, STORM).ok()?;
+        table.push(Line {
+            id, route, hits: AtomicU32::new(0), claimed: IrqSpinLock::new(None), proven: AtomicBool::new(false), empties: AtomicU32::new(0),
+        });
+        NEXT_ROUTE.store(route.0 + 1, Ordering::Relaxed);
+    }
+    Some(table.into_boxed_slice())
+}
+
+impl Line {
+    /// Answers the outstanding acknowledgement, if any. False when the line must stay masked.
+    fn settle(&self, useful: bool, now: u64) -> bool {
+        let token = self.claimed.lock().take();
+        let Some(token) = token else { return self.usable() };
+        if useful {
+            self.proven.store(true, Ordering::Relaxed);
+        } else if !self.proven.load(Ordering::Relaxed) {
+            self.empties.fetch_add(1, Ordering::Relaxed);
+        }
+        // The AIC masked the line as it was read: there is no end-of-interrupt to write.
+        let done = ROUTES.complete(token, if useful { Progress::Useful(1) } else { Progress::Empty }, now);
+        done.action != IrqAction::KeepMasked && self.usable()
+    }
+
+    fn usable(&self) -> bool { self.proven.load(Ordering::Relaxed) || self.empties.load(Ordering::Relaxed) < UNPROVEN_EMPTIES }
+}
+
 pub fn ack() -> bool {
     let Some(ctl) = controller() else { return false };
     if !ready() { return false; }
@@ -99,12 +175,23 @@ pub fn ack() -> bool {
     let Some(id) = ctl.layout.decode_event(event) else { return true };
     for engine in ALL {
         let Some(line) = lines(engine.index()).iter().find(|line| line.id == id) else { continue };
+        match ROUTES.claim(line.route, event, timer::monotonic_ns()) {
+            IrqClaim::Deliver { token, .. } => {
+                let old = line.claimed.lock().replace(token);
+                if let Some(old) = old { let _ = ROUTES.complete(old, Progress::Useful(0), timer::monotonic_ns()); }
+            }
+            IrqClaim::Dropped { token, .. } => {
+                let _ = ROUTES.finish_dropped(token);
+                break;
+            }
+        }
         line.hits.fetch_add(1, Ordering::Relaxed);
         word(engine).fetch_add(1, Ordering::Release);
-        PENDING.fetch_or(1 << engine.index(), Ordering::Release);
-        super::super::sched_arm64::request_resched();
-        // SAFETY: wake idle cores to drain the pending event outside IRQ context.
-        unsafe { asm!("dsb sy", "sev", options(nostack)) }
+        let bit = 1 << engine.index();
+        if PENDING.fetch_or(bit, Ordering::Release) & bit == 0 { WAKES.fetch_add(1, Ordering::Relaxed); }
+        // Completes the wait here and interrupts the one core its thread goes to.
+        super::super::sched_arm64::deliver_device_wakes();
+        super::super::apple_boot::apple_jit::note_clock_demand();
         break;
     }
     true
@@ -121,6 +208,16 @@ pub fn take_wake() -> Option<usize> {
     Some(word(engine).as_ptr() as usize)
 }
 
+/// `useful`: what the wakes since the last unmask found. True once a line is unmasked.
+fn unmask(ctl: &Controller, lines: &[Line], useful: bool) -> bool {
+    let now = timer::monotonic_ns();
+    let mut open = false;
+    for line in lines {
+        if line.settle(useful, now) { open |= mask(ctl, core::slice::from_ref(line), false); }
+    }
+    open
+}
+
 fn mask(ctl: &Controller, lines: &[Line], masked: bool) -> bool {
     let mut ok = true;
     for line in lines {
@@ -132,22 +229,55 @@ fn mask(ctl: &Controller, lines: &[Line], masked: bool) -> bool {
     ok
 }
 
-fn set_masked(engine: Engine, masked: bool) -> bool {
-    let Some(ctl) = controller() else { return false };
-    let lines = lines(engine.index());
-    !lines.is_empty() && mask(ctl, lines, masked)
-}
 
 /// Unmasks `engine`'s lines for one interrupt. Its owner arms after draining
 /// the device, so a still-asserted level source fires again at once.
-pub fn arm(engine: Engine) -> bool { set_masked(engine, false) }
+pub fn arm(engine: Engine) -> bool { arm_after(engine, true) }
+
+/// [`arm`] for an owner that knows whether the last wake found work. False once every line of
+/// the engine is masked as a fault.
+pub fn arm_after(engine: Engine, useful: bool) -> bool {
+    let Some(ctl) = controller() else { return false };
+    unmask(ctl, lines(engine.index()), useful)
+}
 
 /// Masks `engine`'s lines until the next [`arm`], before its device goes down.
-pub fn disarm(engine: Engine) -> bool { set_masked(engine, true) }
+pub fn disarm(engine: Engine) -> bool {
+    let Some(ctl) = controller() else { return false };
+    let lines = lines(engine.index());
+    !lines.is_empty() && mask(ctl, lines, true)
+}
 
 /// Interrupts taken on `engine`'s own lines; its futex word may also move for other wakers.
 pub fn hits(engine: Engine) -> u32 {
     lines(engine.index()).iter().fold(0, |n, line| n.wrapping_add(line.hits.load(Ordering::Relaxed)))
+}
+
+/// Interrupts taken on every engine's lines since boot, and the wakes they made. Both wrap.
+pub fn totals() -> (u32, u32) {
+    (ALL.into_iter().fold(0, |n, engine| n.wrapping_add(hits(engine))), WAKES.load(Ordering::Relaxed))
+}
+
+/// Whether the boot arguments leave device interrupts on: `mkp_irq=0` has every device that can
+/// be polled polled.
+pub fn allowed(bootargs: Option<&str>) -> bool {
+    !bootargs.is_some_and(|args| args.split_ascii_whitespace().any(|arg| arg == "mkp_irq=0"))
+}
+
+/// [`allowed`] by this boot's own arguments.
+pub fn boot_allows() -> bool {
+    use super::super::apple_mmu;
+    let fdt = apple_mmu::fdt_region();
+    // SAFETY: the boot FDT stays mapped read-only at `fdt_va` for the kernel's lifetime.
+    let bytes = unsafe { core::slice::from_raw_parts(apple_mmu::fdt_va() as *const u8, fdt.size as usize) };
+    makepad_os_core::dtb::DtbView::parse(bytes).is_ok_and(|dtb| allowed(dtb.chosen_bootargs()))
+}
+
+/// Wakes whoever sleeps on `engine`'s word, from a thread and without an interrupt.
+pub fn notify(engine: Engine) {
+    let word = word(engine);
+    word.fetch_add(1, Ordering::Release);
+    super::super::sched_arm64::futex_wake(word.as_ptr(), i32::MAX as _);
 }
 
 /// The current value of `engine`'s futex word, for a waiter's snapshot.
@@ -163,35 +293,70 @@ pub fn wait(engine: Engine, seen: u32, timeout_ns: i64) -> u32 {
     word.load(Ordering::Acquire)
 }
 
+static MISSED: [MissedIrqs; ENGINES] = [const { MissedIrqs::new() }; ENGINES];
+
+/// One job's wait for its engine: the caller looks at the device, then sleeps, until it is done.
 pub struct Wait {
-    ctl: &'static Controller,
     engine: Engine,
-    lines: &'static [Line],
     seen: Cell<u32>,
-    first: Cell<bool>,
+    hits: Cell<u32>,
+    /// Interrupts of this job that did not end it.
+    refires: Cell<u32>,
+    timed_out: Cell<bool>,
 }
 
 impl Wait {
+    /// A trusted line only needs a look for the interrupt it might lose.
+    const GUARD_NS: i64 = 4_000_000;
+    const POLL_NS: i64 = 300_000;
+    /// A job that interrupts more often holds its line up: it is polled to its end.
+    const MAX_REFIRES: u32 = 16;
+
     pub fn arm(engine: Engine) -> Option<Self> {
-        let ctl = controller()?;
-        let lines = lines(engine.index());
-        if lines.is_empty() { return None; }
-        let wait = Self { ctl, engine, lines, seen: Cell::new(sequence(engine)), first: Cell::new(true) };
-        mask(ctl, lines, false).then_some(wait)
+        if lines(engine.index()).is_empty() { return None; }
+        let wait = Self {
+            engine, seen: Cell::new(sequence(engine)), hits: Cell::new(hits(engine)), refires: Cell::new(0), timed_out: Cell::new(false),
+        };
+        arm(engine).then_some(wait)
     }
 
-    pub fn sleep(&self) {
-        // Snapshot precedes the caller's device check. The scheduler compares
-        // again under its lock. A timeout also covers early or absent doorbells.
-        // Give the first interrupt up to one scheduler slice. A one-shot
-        // source may already have fired when a reply is still outstanding.
-        let timeout = if self.first.replace(false) { 4_000_000 } else { 300_000 };
-        self.seen.set(wait(self.engine, self.seen.get(), timeout));
+    pub fn sleep(&self) { self.sleep_for(Self::GUARD_NS, || Self::POLL_NS); }
+
+    /// Sleeps until the interrupt, at most `guard_ns`, or `poll_ns` where the line is not
+    /// trusted. The snapshot precedes the caller's look at the device, and the scheduler compares
+    /// again under its lock. An interrupt that did not end the job masked its line: this arms it
+    /// again and returns at once, for a look at what came in between.
+    pub fn sleep_for(&self, guard_ns: i64, poll_ns: impl FnOnce() -> i64) {
+        self.seen.set(sequence(self.engine));
+        if self.take_hit() {
+            self.refires.set(self.refires.get() + 1);
+            if self.refires.get() <= Self::MAX_REFIRES && arm_after(self.engine, false) { return; }
+        }
+        let before = self.seen.get();
+        let after = wait(self.engine, before, if self.trusted() { guard_ns } else { poll_ns() });
+        self.timed_out.set(after == before);
+        self.seen.set(after);
+    }
+
+    pub fn trusted(&self) -> bool { self.refires.get() <= Self::MAX_REFIRES && MISSED[self.engine.index()].trusted() }
+
+    fn take_hit(&self) -> bool {
+        let hits = hits(self.engine);
+        let hit = self.hits.replace(hits) != hits;
+        if hit {
+            MISSED[self.engine.index()].delivered();
+            self.timed_out.set(false);
+        }
+        hit
     }
 }
 
 impl Drop for Wait {
-    fn drop(&mut self) { mask(self.ctl, self.lines, true); }
+    /// The job is over. If a timeout told, its line did not.
+    fn drop(&mut self) {
+        if !self.take_hit() && self.timed_out.get() { MISSED[self.engine.index()].missed(); }
+        disarm(self.engine);
+    }
 }
 
 pub fn counts(mut visit: impl FnMut(u32, u32)) {

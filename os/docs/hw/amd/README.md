@@ -35,7 +35,7 @@ Start with the PCIe device identity (`vendor_id = 0x1002`), map BAR0 (VRAM), BAR
 
 1. **`os/platforms/x86_64/amd/` (`makepad-os-amd`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`)** implements PCI BAR profile matching, IP Discovery binary parsing (plus GFX9 static fallback), HDP flush, 4-level 48-bit GPU VM (`VM_CONTEXT0` GART + `VM_CONTEXT1..15` per-domain W^X isolation), SDMA v4/v5/v6 rings, PM4 Type-3 command buffers on CP GFX RB0 and compute queues, 3D descriptor/state emission, and DCN 2.x/3.x/3.5 tear-free VSync scanout flipping.
 2. **`os/platforms/x86_64/amd_isa/` (`makepad-os-amd-isa`, `#![forbid(unsafe_code)]`)** compiles `makepad_shader::shader_ir` draw shaders and compute kernels directly to GCN5 (`GFX9`), RDNA2 (`GFX10.3`), and RDNA3 (`GFX11`) machine code packed in the fail-closed `MKPAMD1` binary container.
-3. **`os/jit_host/src/hal_amd.rs`** bridges `makepad-hal` (`backend_id::AMD = 7`, `dialect::AMDGPU = 7`) straight to `AmdDevice` over `KernelPalTable` v4 PCIe/DMA seams with zero software rasterizer fallback.
+3. **`os/relax_host/src/hal_amd.rs`** bridges `makepad-hal` (`backend_id::AMD = 7`, `dialect::AMDGPU = 7`) straight to `AmdDevice` over `KernelPalTable` v4 PCIe/DMA seams with zero software rasterizer fallback.
 
 ## Catalog semantics
 

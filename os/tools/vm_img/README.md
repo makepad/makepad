@@ -14,7 +14,8 @@ permissions, target architecture and Makepad revision with the provision.
 Keep the input directories immutable throughout the build.
 
 - On x86-64, use an uncompressed little-endian ELF64 `vmlinux` with executable
-  load segments in low RAM, or a Linux `bzImage` with boot protocol 2.12 or
+  load segments in low RAM. Strip it first (`llvm-strip`): the packer stores
+  the whole file. It also still takes a Linux `bzImage` with boot protocol 2.12 or
   newer, `LOADED_HIGH` and `XLF_KERNEL_64`. The VMM enters the protected-mode
   payload at offset `0x200`. It rounds the preferred load address up to a
   2 MiB boundary with a 16 MiB minimum and reserves the larger of the
@@ -48,7 +49,8 @@ Build the boot-critical Linux drivers into the kernel when booting directly.
 Enable virtio MMIO and block, ext2 or ext4 with ext2 support, ELF binaries,
 procfs, sysfs, tmpfs, devtmpfs, Unix PTYs, FUSE and virtio-fs, virtio-vsock
 and console support. Enable shell scripts (`CONFIG_BINFMT_SCRIPT=y`), OverlayFS and tmpfs extended attributes
-(`CONFIG_OVERLAY_FS=y` and `CONFIG_TMPFS_XATTR=y`). Enable SMP for multiple vCPUs. On x86 enable
+(`CONFIG_OVERLAY_FS=y` and `CONFIG_TMPFS_XATTR=y`). Enable SMP for multiple vCPUs. Enable `CONFIG_VIRTIO_BALLOON=y` and
+`CONFIG_PAGE_REPORTING=y` so a running guest returns free RAM to the host. On x86 enable
 `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES`, ACPI, APIC and the 8250 console.
 AArch64 uses the generated device tree, interrupt controller, architectural
 timer and PSCI. Include initrd and matching decompressor support if used.
@@ -58,7 +60,7 @@ Stage-2 maps 16 KiB leaves. Use a 16 KiB guest page size or a driver
 that negotiates the virtio GPU blob alignment and honors 16 KiB sizes
 and offsets. Partial leaves are rejected. The root
 needs the Vulkan loader, the Venus ICD manifest and its matching Mesa
-libraries. Use the current agent-init with the GPU probe messages. PID 1
+libraries (see [Graphics and sound](#graphics-and-sound)). Use the current agent-init with the GPU probe messages. PID 1
 has no module loader or device manager. A CPU template boots with an empty
 PCI root. A GPU clone gets its own device, re-enumerates PCI through
 `/sys/bus/pci/rescan` and opens the corresponding `/dev/dri/renderD*`
@@ -140,6 +142,48 @@ the adapter and any potentially reachable pages. Preserve the kernel
 `[iommu]` and `[hv]` messages, the guest console and the controller status
 for review. Do not retry or repurpose a quarantined adapter.
 
+### Graphics and sound
+
+Take every Mesa package from one build: the driver, the implicit layers and
+the Venus ICD (`libvulkan_virtio.so`) share private interfaces. The ICD of
+an x86-64 guest must match the Mesa of its root, not the newest release.
+Programs open these libraries at run time, so a closure over ELF `NEEDED`
+entries misses them. Name them in the package list:
+
+- Vulkan and GL: the Vulkan loader, headers and tools, the Venus ICD, Mesa,
+  libglvnd (`libEGL.so.1`, `libGLESv2.so.2`), GBM and libdrm.
+- Windowing: the Wayland client, cursor and EGL libraries, libX11, libXext,
+  libXi, libXrandr, libXfixes, libXcursor, libxkbcommon and the xkb data.
+- Sound: alsa-lib with its `/usr/share/alsa` configuration, alsa-utils and
+  the PulseAudio client library. No sound server runs in the guest.
+- Fonts: fontconfig, FreeType and at least one font family. Write
+  `/etc/fonts/fonts.conf` with its cache directory under `/tmp`, since the
+  root is read-only.
+
+Keep the headers, the `.so` links and the pkg-config files for crates that
+link these libraries, and a C compiler as `/usr/bin/cc`. Close the pkg-config
+files over `Requires` and `Requires.private` as well: `wayland-client` cannot
+be resolved without `libffi.pc`, nor `x11` without `xau.pc`. Check every
+package with `pkg-config --cflags --libs`; `--modversion` does not follow
+requirements.
+
+Headless guests have no sound device. Build `CONFIG_SND_DUMMY=y` and
+`CONFIG_SND_ALOOP=y` with ALSA PCM, the high-resolution timer and the
+sequencer into the kernel. ALSA's default device then plays and records in
+real time, and the loopback card returns what was played. devtmpfs creates
+`/dev/snd`. No `asound.conf` is needed.
+
+Mesa's Venus driver reports a memory allocation as done before the renderer
+has answered. Set `VN_PERF=no_async_mem_alloc` for a program which must see
+`VK_ERROR_OUT_OF_DEVICE_MEMORY` from `vkAllocateMemory` itself.
+
+Size the target for what a job leaves on it, not for the sources. The script
+engine's debug test build has dozens of test programs: without debug info
+(`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`) it takes about
+1.1 GiB, with debug info it overflows 2048 MiB, and the linker then dies with
+a bus error. A larger target costs that much host RAM for every clone. On a
+16 GB host a 4096 MiB target leaves no room for one.
+
 ## Reproducible build and verification
 
 Run on an authorized DevHub worker from the checkout root with the required
@@ -167,12 +211,21 @@ cargo build --offline --release -p makepad-agent-vm-init --bin agent-init --targ
 "$tool" verify --dir guest-arm
 ```
 
-For an x86-64 `bzImage`, substitute `--kernel inputs/x86_64/bzImage` in
-the first build command. Both x86 formats are copied verbatim to `vmlinux`
-in the bundle. Build and verify check the header and layout up to the
+The packer stores a raw `vmlinux` or `Image` in an `MKPLZ401` container, under
+the same name: plain LZ4 in independent 256 KiB blocks, with a checksum per
+block and a SHA-256 of the whole kernel. The host restores and checks it before
+it loads the guest, so the guest has no decompressor. A damaged container is
+refused, never read as a plain kernel. `SHA256SUMS` names the stored bytes.
+
+**Update the resident before staging a packed bundle.** A resident without the
+reader cannot boot one. Current residents and tools still take a bundle with a
+plain `vmlinux`, `Image-arm64` or `bzImage`. For an x86-64 `bzImage`, substitute
+`--kernel inputs/x86_64/bzImage` in the first build command. It has its own
+compression and is copied verbatim to `vmlinux`.
+
+Build and verify check the restored kernel's header and layout up to the
 x86 PCI hole at `0xb0000000`. The VMM checks the configured RAM and full
-device command line at boot. Offline verification does not decompress or
-execute the kernel.
+device command line at boot. Offline verification does not execute the kernel.
 
 Use a case-sensitive Unix filesystem for the inputs to preserve executable
 modes, links and distinct Linux filenames. Input entry names and link targets
@@ -188,8 +241,8 @@ file capabilities and ACLs are omitted.
 | --- | --- |
 | `MKPVMRT1` | Raw ext2 root volume exposed read-only as `/dev/vda` |
 | `MKPVMTG1` | Raw ext2 writable seed exposed as `/dev/vdb` at `/target` |
-| `vmlinux` | x86-64 ELF or bzImage kernel under `/vm` |
-| `Image-arm64` | AArch64 Image kernel under `/vm` |
+| `vmlinux` | x86-64 kernel under `/vm`: a packed ELF, or a plain ELF or bzImage |
+| `Image-arm64` | AArch64 kernel under `/vm`: a packed or plain Image |
 | `initrd` | Optional ramdisk under `/vm` |
 | `SHA256SUMS` | Sorted SHA-256 digest and basename for each artifact |
 
@@ -214,8 +267,12 @@ teardown. PID 1 checks both backing mounts before opening the writable
 virtio-fs share at `/lease`. Rebuild the guest agent together with the resident
 when the mount list changes. A mismatch fails before launching the job.
 Builds use `HOME=/tmp`, `CARGO_HOME=/target/cargo-home`,
-`CARGO_TARGET_DIR=/target/build` and `TMPDIR=/lease/tmp`. Cargo can clean its
-build directory without unmounting the target or deleting the offline cache.
+`CARGO_TARGET_DIR=/target/build` and `TMPDIR=/target/tmp`. PID 1 makes that
+folder on the private target disk and names it in `TMPDIR`, `TMP` and `TEMP`
+itself. The host sets none of the three, so an older image keeps its own.
+`/lease/tmp` is on the scratch share, where the host can read it. Cargo can
+clean its build directory without unmounting the target or deleting the
+offline cache.
 A direct `makepad` lease command builds the CLI from the pinned workspace.
 The scratch share keeps guest permissions, timestamp changes, symlinks
 and Unix socket names for that lease. Linux resolves symlink targets in
@@ -271,6 +328,9 @@ does not modify an existing device Store.
 
 For ARM64, the hardware manager can stage the verified directory with
 `apple-img net put-vm <target> guest-arm --ota-key-file <key-file>`.
+A running x86-64 image with an OTA key takes its guest the same way, with
+`--arch x86_64`: its Store has no ESP size limit. A guest of the other
+architecture is refused before anything is sent.
 Reserve space for all staged parts and a contiguous extent for each new disk
 until activation. The upload only stages the guest. Activation and reboot
 remain separate operator actions.

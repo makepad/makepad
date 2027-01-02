@@ -9,15 +9,25 @@
 //! device's enumeration, a hub port's, an endpoint's recovery), returning `true` while more
 //! is waiting.
 //!
-//! Memory: all of it comes from `DmaAlloc` in whole pages. A slot's memory goes back only after
+//! Memory: what the controller reaches comes from `DmaAlloc` in whole pages. The driver's own tables
+//! come from the heap, all in `start` and before its first page. A slot's memory goes back only after
 //! the controller confirmed `Disable Slot`, `Stop Endpoint` + `Configure Endpoint(Drop)`, or
 //! `halt_controller`, so the controller never writes into a page that was given back.
 //!
+//! A controller that stops by itself (a host error, a halt nobody asked for, a command without
+//! an answer) and confirms its reset is started again by a later `pump`: 100 ms after the stop,
+//! then twice as long each time, up to `MAX_RESTARTS` times in a row. Its devices are detached
+//! first and enumerated again after. `is_running` stays true meanwhile, so the owner keeps
+//! pumping. One that does not confirm the reset is never touched again.
+//!
 //! Cost: `pump` on an idle controller is one register read and one read of the event ring's
-//! next entry. `size_of::<Controller<Bar, CountedDma>>()` stays well under 16 KiB.
+//! next entry. The tables of devices and endpoints are on the heap, so a `Controller` itself is
+//! small enough to move on a kernel stack.
 #![deny(unsafe_code)]
 
+pub mod backoff;
 pub mod client;
+pub mod note_log;
 mod transfer;
 pub mod trb;
 
@@ -33,6 +43,9 @@ pub use self::trb::{
     STS_EINT, STS_HCE, STS_HCH, STS_HSE, STS_PCD, TRB_CHAIN, TRB_CYCLE, TRB_DIR_IN, TRB_IDT, TRB_IOC, TRB_ISP, TRB_SIA, TRB_TOGGLE,
 };
 
+use alloc::vec::Vec;
+
+use self::backoff::Backoff;
 use self::transfer::{IsochEvent, Pipe, PipeState};
 use self::trb::{
     CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF, ERDP_EHB, EXT_CAP_LEGACY, EXT_CAP_PROTOCOL, IMAN_IE, IMAN_IP, IMOD_1MS, IR_ERDP, IR_ERSTBA, IR_ERSTSZ, IR_IMAN, IR_IMOD,
@@ -157,6 +170,12 @@ const RESET_RECOVERY_NS: u64 = 10 * MS;
 const ADDRESS_RECOVERY_NS: u64 = 10 * MS;
 const HUB_POLL_NS: u64 = 10 * MS;
 const RETRY_NS: u64 = 250 * MS;
+/// The wait before the first restart of a stopped controller; each further one doubles it.
+const RESTART_NS: u64 = 100 * MS;
+/// Restarts in a row before the controller is given up: 25 s of waiting in all.
+const MAX_RESTARTS: u32 = 8;
+/// A controller that ran this long starts counting its restarts from zero.
+const STABLE_NS: u64 = 60_000 * MS;
 
 /// Why a step did not work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,7 +340,8 @@ pub(crate) struct Env<'a, A: DmaAlloc, C: Clock, F: FnMut(VirtioInputEvent), H: 
 
 struct Scratch<B> {
     array: Option<B>,
-    chunks: [Option<B>; SCRATCH_CHUNKS],
+    /// At most `SCRATCH_CHUNKS`.
+    chunks: Vec<B>,
 }
 
 pub struct Controller<M: Mmio, A: DmaAlloc> {
@@ -349,10 +369,12 @@ pub struct Controller<M: Mmio, A: DmaAlloc> {
     pub(crate) input_ctx: A::Buf,
     /// The data stage of the one control transfer in flight (8 KiB = 2 pages, 1 allocation).
     pub(crate) xfer: A::Buf,
-    /// By slot id - 1.
-    pub(crate) devices: [Option<Device<A::Buf>>; MAX_SLOTS],
-    ints: [Option<IntIn<A::Buf>>; MAX_INT_ENDPOINTS],
-    pub(crate) pipes: [Option<Pipe<A::Buf>>; MAX_CLIENT_PIPES],
+    /// By slot id - 1, `MAX_SLOTS` of them.
+    pub(crate) devices: Vec<Option<Device<A::Buf>>>,
+    /// `MAX_INT_ENDPOINTS` of them.
+    ints: Vec<Option<IntIn<A::Buf>>>,
+    /// `MAX_CLIENT_PIPES` of them.
+    pub(crate) pipes: Vec<Option<Pipe<A::Buf>>>,
     isoch_events: [IsochEvent; ISOCH_EVENT_QUEUE],
     isoch_ev_head: u8,
     isoch_ev_len: u8,
@@ -371,9 +393,15 @@ pub struct Controller<M: Mmio, A: DmaAlloc> {
     completions: u64,
     /// This `pump` took an event or handed one out.
     worked: bool,
+    /// This `pump` took an event off the ring.
+    drained: bool,
     /// Keys and buttons of detached devices still to be released (bit n = code n).
     debt: [u32; DEBT_WORDS],
     pub(crate) running: bool,
+    /// When a controller that stopped by itself is started again.
+    restarts: Backoff,
+    /// Offset of the extended capabilities.
+    xecp: u32,
     /// The last `halt` was confirmed by the controller: halted and reset, it holds no address
     /// of ours. False while it runs, and after a halt it did not confirm.
     quiet: bool,
@@ -413,16 +441,30 @@ pub(crate) fn grab<A: DmaAlloc>(dma: &mut A, bytes: usize, below_4g: bool) -> Re
     Ok(buf)
 }
 
+/// An empty list with room for `n`.
+fn room_for<T>(n: usize) -> Result<Vec<T>, HalError> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(n).map_err(|_| HalError::OutOfMemory)?;
+    Ok(list)
+}
+
+/// `n` free places, made where they stay: the full tables do not fit a kernel stack.
+fn places<T>(n: usize) -> Result<Vec<Option<T>>, HalError> {
+    let mut places = room_for(n)?;
+    places.extend((0..n).map(|_| None));
+    Ok(places)
+}
+
 impl<B: DmaMem> Scratch<B> {
     /// `pads` pages for the controller's own use, and the array that lists them.
     fn alloc<A: DmaAlloc<Buf = B>>(dma: &mut A, below_4g: bool, pads: usize) -> Result<Self, HalError> {
-        let mut scratch = Self { array: None, chunks: core::array::from_fn(|_| None) };
+        let mut scratch = Self { array: None, chunks: room_for(pads.div_ceil(SCRATCH_CHUNK_PAGES).min(SCRATCH_CHUNKS))? };
         if pads == 0 {
             return Ok(scratch);
         }
         let array = grab(dma, pads * 8, below_4g)?;
         let mut listed = 0;
-        for chunk in scratch.chunks.iter_mut() {
+        for _ in 0..SCRATCH_CHUNKS {
             if listed == pads {
                 break;
             }
@@ -432,7 +474,7 @@ impl<B: DmaMem> Scratch<B> {
                     for page in 0..pages {
                         array.w64((listed + page) * 8, buf.bus() + (page * PAGE) as u64);
                     }
-                    *chunk = Some(buf);
+                    scratch.chunks.push(buf);
                     listed += pages;
                 }
                 Err(e) => {
@@ -452,7 +494,7 @@ impl<B: DmaMem> Scratch<B> {
     }
 
     fn free<A: DmaAlloc<Buf = B>>(self, dma: &mut A) {
-        for buf in self.chunks.into_iter().flatten().chain(self.array) {
+        for buf in self.chunks.into_iter().chain(self.array) {
             dma.free(buf);
         }
     }
@@ -478,7 +520,7 @@ fn wait_reg(mmio: &impl Mmio, clock: &impl Clock, off: u32, mask: u32, want: u32
 }
 
 /// Stops a controller by its registers alone: run/stop off, wait for halted, then a reset,
-/// after which it holds no address of ours and raises no interrupt. True when both happened.
+/// after which it holds no address of ours and raises no interrupt. True once it is reset and halted.
 ///
 /// For whoever must stop a controller without its `Controller` (a kexec, with the thread
 /// that owns it parked): nothing here sleeps unless `clock.wait` does.
@@ -493,7 +535,22 @@ pub fn halt_controller(mmio: &impl Mmio, clock: &impl Clock) -> bool {
     let halted = wait_reg(mmio, clock, op + OP_USBSTS, STS_HCH, STS_HCH, HALT_NS);
     mmio.w32(op + OP_USBCMD, CMD_HCRST);
     let reset = wait_reg(mmio, clock, op + OP_USBCMD, CMD_HCRST, 0, RESET_NS);
-    halted && reset
+    // One stuck in a transfer does not halt by itself. After its reset it is halted (5.4.1).
+    reset && (halted || wait_reg(mmio, clock, op + OP_USBSTS, STS_HCH, STS_HCH, HALT_NS))
+}
+
+/// Ready, stopped and reset, from any state. False when a step was not confirmed.
+fn reset_controller(mmio: &impl Mmio, clock: &impl Clock, op: u32) -> bool {
+    if !wait_reg(mmio, clock, op + OP_USBSTS, STS_CNR, 0, READY_NS) {
+        return false;
+    }
+    let command = mmio.r32(op + OP_USBCMD);
+    mmio.w32(op + OP_USBCMD, command & !(CMD_RUN | CMD_INTE));
+    if !wait_reg(mmio, clock, op + OP_USBSTS, STS_HCH, STS_HCH, HALT_NS) {
+        return false;
+    }
+    mmio.w32(op + OP_USBCMD, CMD_HCRST);
+    wait_reg(mmio, clock, op + OP_USBCMD, CMD_HCRST, 0, RESET_NS) && wait_reg(mmio, clock, op + OP_USBSTS, STS_CNR, 0, READY_NS)
 }
 
 fn arm<M: Mmio, B: DmaMem>(mmio: &M, db: u32, int: &mut IntIn<B>) {
@@ -541,16 +598,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
 
         // 1. the firmware lets go; 2. not ready -> ready, stopped, reset.
         legacy_handoff(&mmio, xecp, clock);
-        if !wait_reg(&mmio, clock, op + OP_USBSTS, STS_CNR, 0, READY_NS) {
-            return Err(HalError::Io);
-        }
-        let command = mmio.r32(op + OP_USBCMD);
-        mmio.w32(op + OP_USBCMD, command & !(CMD_RUN | CMD_INTE));
-        if !wait_reg(&mmio, clock, op + OP_USBSTS, STS_HCH, STS_HCH, HALT_NS) {
-            return Err(HalError::Io);
-        }
-        mmio.w32(op + OP_USBCMD, CMD_HCRST);
-        if !wait_reg(&mmio, clock, op + OP_USBCMD, CMD_HCRST, 0, RESET_NS) || !wait_reg(&mmio, clock, op + OP_USBSTS, STS_CNR, 0, READY_NS) {
+        if !reset_controller(&mmio, clock, op) {
             return Err(HalError::Io);
         }
         let ports = (hcs1 >> 24) as u8;
@@ -561,6 +609,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         let below_4g = hcc1 & 1 == 0;
         let pads = ((hcs2 >> 21 & 0x1F) << 5 | hcs2 >> 27 & 0x1F) as usize;
 
+        let (devices, ints, pipes) = (places(MAX_SLOTS)?, places(MAX_INT_ENDPOINTS)?, places(MAX_CLIENT_PIPES)?);
         // Everything the controller is given before it runs.
         // Index 3 = ERST (16 B), Index 5 = xfer (8 KiB = 2 * PAGE, still 1 allocation), others = PAGE.
         let scratch = Scratch::alloc(dma, below_4g, pads)?;
@@ -601,9 +650,9 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             events: EventRing::new(seg, erst),
             input_ctx,
             xfer,
-            devices: core::array::from_fn(|_| None),
-            ints: core::array::from_fn(|_| None),
-            pipes: core::array::from_fn(|_| None),
+            devices,
+            ints,
+            pipes,
             isoch_events: [IsochEvent::default(); ISOCH_EVENT_QUEUE],
             isoch_ev_head: 0,
             isoch_ev_len: 0,
@@ -619,51 +668,98 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             starved: false,
             completions: 0,
             worked: false,
+            drained: false,
             debt: [0; DEBT_WORDS],
-            running: true,
+            running: false,
+            restarts: Backoff::new(RESTART_NS, STABLE_NS, MAX_RESTARTS),
+            xecp,
             quiet: false,
         };
-        let m = &this.mmio;
-
-        // 3. slots; 4. scratchpad; 5. device contexts and the command ring.
-        m.w32(op + OP_CONFIG, m.r32(op + OP_CONFIG) & !0xFF | u32::from(slots));
-        this.dcbaa.w64(0, this.scratch.array.as_ref().map_or(0, |a| a.bus()));
-        m.w64(op + OP_DCBAAP, this.dcbaa.bus());
-        m.w64(op + OP_CRCR, this.cmd.dequeue_ptr());
-        // 6. the event ring; 7. one interrupt a millisecond at most, then run.
-        let ir = rt + RT_IR0;
-        m.w32(ir + IR_ERSTSZ, 1);
-        m.w64(ir + IR_ERDP, this.events.erdp());
-        m.w64(ir + IR_ERSTBA, this.events.erst_bus());
-        m.w32(ir + IR_IMOD, IMOD_1MS);
-        m.w32(ir + IR_IMAN, IMAN_IE | IMAN_IP);
-        m.w32(op + OP_USBCMD, CMD_RUN | CMD_INTE);
-        if !wait_reg(m, clock, op + OP_USBSTS, STS_HCH, 0, HALT_NS) {
+        if !this.launch(clock) {
             let quiet = this.halt(clock);
             this.free(dma, quiet);
             return Err(HalError::Io);
         }
+        Ok(this)
+    }
+
+    /// Gives a reset controller its memory, runs it and marks every port to be looked at.
+    fn launch(&mut self, clock: &impl Clock) -> bool {
+        self.quiet = false;
+        let (op, rt, m) = (self.op, self.rt, &self.mmio);
+
+        // 3. slots; 4. scratchpad; 5. device contexts and the command ring.
+        m.w32(op + OP_CONFIG, m.r32(op + OP_CONFIG) & !0xFF | u32::from(self.slots));
+        self.dcbaa.w64(0, self.scratch.array.as_ref().map_or(0, |a| a.bus()));
+        m.w64(op + OP_DCBAAP, self.dcbaa.bus());
+        m.w64(op + OP_CRCR, self.cmd.dequeue_ptr());
+        // 6. the event ring; 7. one interrupt a millisecond at most, then run.
+        let ir = rt + RT_IR0;
+        m.w32(ir + IR_ERSTSZ, 1);
+        m.w64(ir + IR_ERDP, self.events.erdp());
+        m.w64(ir + IR_ERSTBA, self.events.erst_bus());
+        m.w32(ir + IR_IMOD, IMOD_1MS);
+        m.w32(ir + IR_IMAN, IMAN_IE | IMAN_IP);
+        m.w32(op + OP_USBCMD, CMD_RUN | CMD_INTE);
+        if !wait_reg(m, clock, op + OP_USBSTS, STS_HCH, 0, HALT_NS) {
+            return false;
+        }
         // 8. power, and a first look at every port.
         let mut usb3 = [0u32; 8];
-        protocol_ports(m, xecp, |major, first, count| {
+        protocol_ports(m, self.xecp, |major, first, count| {
             if major == 3 {
                 for port in u32::from(first)..u32::from(first) + u32::from(count) {
-                    if (1..=u32::from(ports)).contains(&port) {
+                    if (1..=u32::from(self.ports)).contains(&port) {
                         set_bit(&mut usb3, port as u8);
                     }
                 }
             }
         });
-        this.usb3_ports = usb3;
-        for port in 1..=ports {
-            let reg = this.portsc(port);
-            let sc = this.mmio.r32(reg);
+        self.usb3_ports = usb3;
+        self.root_failed = [0; 8];
+        for port in 1..=self.ports {
+            let reg = self.portsc(port);
+            let sc = self.mmio.r32(reg);
             if sc & PORT_PP == 0 {
-                this.mmio.w32(reg, portsc_write(sc, PORT_PP, 0));
+                self.mmio.w32(reg, portsc_write(sc, PORT_PP, 0));
             }
-            set_bit(&mut this.root_pending, port);
+            set_bit(&mut self.root_pending, port);
         }
-        Ok(this)
+        self.running = true;
+        self.restarts.started(clock.now_ns());
+        true
+    }
+
+    /// Starts a controller that stopped by itself again, in the memory it has: its halt was
+    /// confirmed, so it reaches none of it. What its devices had goes back, and every port is
+    /// enumerated anew. When it does not start, the next, longer wait begins.
+    fn restart(&mut self, dma: &mut A, clock: &impl Clock) {
+        self.restarts.begin();
+        for pipe in self.pipes.iter_mut().filter_map(Option::take) {
+            dma.free(pipe.ring.into_buf());
+            dma.free(pipe.buf);
+        }
+        for int in self.ints.iter_mut().filter_map(Option::take) {
+            dma.free(int.ring.into_buf());
+            dma.free(int.buf);
+        }
+        for device in self.devices.iter_mut().filter_map(Option::take) {
+            dma.free(device.ctx);
+            dma.free(device.ep0.into_buf());
+        }
+        (self.isoch_ev_head, self.isoch_ev_len) = (0, 0);
+        (self.awaiting, self.done) = (Await::Nothing, None);
+        for slot in 0..=MAX_SLOTS {
+            self.dcbaa.w64(slot * 8, 0);
+        }
+        self.cmd.rewind();
+        self.events.rewind();
+        if !(reset_controller(&self.mmio, clock, self.op) && self.launch(clock)) {
+            self.quiet = halt_controller(&self.mmio, clock);
+            if self.quiet {
+                self.restarts.failed(clock.now_ns());
+            }
+        }
     }
 
     /// Drains the event ring: port changes enumerate, transfer events feed HID and hub handlers.
@@ -684,15 +780,21 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     ) -> bool {
         let mut env = Env { dma, clock, input, host };
         self.starved = false;
-        self.worked = false;
+        (self.worked, self.drained) = (false, false);
         let mut stepped = false;
         if self.running {
             self.poll(&mut env);
             stepped = self.running && self.step(&mut env);
         }
         if !self.running {
-            // Stopped before this call or during it.
+            // Stopped before this call or during it. A class driver's own transfer can stop the
+            // controller too, and has no way to tell the class drivers.
+            self.detach_all_host(env.host);
             self.flush_debt(&mut env);
+            if self.restarts.is_due(env.clock.now_ns()) {
+                self.restart(env.dma, env.clock);
+                return self.running || self.worked;
+            }
             return self.worked;
         }
         stepped || self.worked
@@ -708,11 +810,22 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     /// device before halting and resetting the controller.
     pub fn halt_with(&mut self, clock: &impl Clock, host: &mut impl UsbHostClient) -> bool {
         self.detach_all_host(host);
+        self.shut_down(clock);
+        self.restarts.cancel();
+        self.quiet
+    }
+
+    fn shut_down(&mut self, clock: &impl Clock) {
         self.running = false;
         self.awaiting = Await::Nothing;
         self.owe_releases(None);
         self.quiet = halt_controller(&self.mmio, clock);
-        self.quiet
+    }
+
+    /// The last `pump` took events off the ring. A message-signalled interrupt clears its pending
+    /// bit as it is sent, so there only the ring tells that it had a reason.
+    pub fn took_events(&self) -> bool {
+        self.drained
     }
 
     /// Current 14-bit xHCI microframe index (`MFINDEX`, 125 us ticks).
@@ -798,9 +911,11 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         self.starved
     }
 
-    /// False once the controller stopped (`halt`, an error of its own, or it was removed).
+    /// The controller is in use: it runs, or stopped by itself and a later `pump` restarts it.
+    /// False after `halt`, when it was removed or did not confirm its halt, and once it was
+    /// restarted too often.
     pub fn is_running(&self) -> bool {
-        self.running
+        self.running || self.restarts.due().is_some()
     }
 
     pub fn root_ports(&self) -> u8 {
@@ -875,14 +990,17 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         }
     }
 
-    /// The controller is of no use any more: it is halted and reset, and what its keyboards
-    /// and mice held down is owed as releases. Its memory is ours again only if it confirmed
-    /// the halt (`is_quiet`).
-    fn stop(&mut self, clock: &impl Clock, host: &mut impl UsbHostClient) {
+    /// The controller failed: it is halted and reset, and what its keyboards and mice held
+    /// down is owed as releases. Its memory is ours again only if it confirmed the halt
+    /// (`is_quiet`); then a restart is planned. `pump_with` tells the class drivers.
+    fn stop(&mut self, clock: &impl Clock) {
         if self.running {
             let status = self.mmio.r32(self.op + OP_USBSTS);
-            self.halt_with(clock, host);
+            self.shut_down(clock);
             self.note(Note::Stopped { status });
+            if self.quiet {
+                self.restarts.stopped(clock.now_ns());
+            }
         }
     }
 
@@ -1041,11 +1159,11 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
     }
 
     /// Acknowledges the interrupt and takes every event the controller has written.
-    fn drain(&mut self, clock: &impl Clock, host: &mut impl UsbHostClient) {
+    fn drain(&mut self, clock: &impl Clock) {
         self.drain_paused = false;
         let status = self.mmio.r32(self.op + OP_USBSTS);
         if status == u32::MAX || status & (STS_HSE | STS_HCE | STS_HCH) != 0 {
-            self.stop(clock, host);
+            self.stop(clock);
             return;
         }
         if status & STS_EINT != 0 {
@@ -1063,6 +1181,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             any = true;
         }
         self.worked |= any;
+        self.drained |= any;
         if any || status & STS_EINT != 0 {
             // A level interrupt stays asserted until its pending bit is written back; the
             // dequeue pointer goes last, with the busy bit to clear it.
@@ -1155,7 +1274,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
 
     pub(crate) fn poll<C: Clock, F: FnMut(VirtioInputEvent), H: UsbHostClient>(&mut self, env: &mut Env<'_, A, C, F, H>) {
         loop {
-            self.drain(env.clock, env.host);
+            self.drain(env.clock);
             if !self.running {
                 return;
             }
@@ -1223,7 +1342,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
             Ok(done) if done.code == CC_SUCCESS => Ok(done),
             Ok(done) => Err(Fault::Code(done.code)),
             Err(Fault::Timeout) => {
-                self.stop(env.clock, env.host);
+                self.stop(env.clock);
                 Err(Fault::Stopped)
             }
             Err(e) => Err(e),
@@ -1620,7 +1739,7 @@ impl<M: Mmio, A: DmaAlloc> Controller<M, A> {
         self.drop_slot_isoch_events(slot);
         match self.command(env, 0, trb::DISABLE_SLOT << 10 | u32::from(slot) << 24) {
             Ok(_) | Err(Fault::Code(CC_SLOT_NOT_ENABLED)) | Err(Fault::Stopped) => {}
-            Err(_) => self.stop(env.clock, env.host),
+            Err(_) => self.stop(env.clock),
         }
         if !self.running && !self.quiet {
             self.flush_debt(env);

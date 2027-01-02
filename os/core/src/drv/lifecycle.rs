@@ -228,6 +228,68 @@ impl IrqRetired {
     }
 }
 
+/// Devices with a floor of their own in one [`GenerationFloors`]. Later ones share a floor.
+const FLOOR_DEVICES: usize = 64;
+
+struct Floor {
+    /// The device number plus one; zero is unused. Written once.
+    key: AtomicU64,
+    floor: AtomicU64,
+}
+
+/// The oldest generation each device may still acquire resources under. Retiring a
+/// generation raises the floor before it looks at what the device holds, so a worker of a
+/// retired generation can take nothing after the evidence was issued.
+///
+/// Every access is `SeqCst`: an admission that reserved its slot and then reads the floor
+/// either sees the raise or is seen by the scan that follows it.
+pub(crate) struct GenerationFloors {
+    devices: [Floor; FLOOR_DEVICES],
+    /// The highest floor of every device beyond the table. It may refuse a live generation of
+    /// such a device until a reset moves it past the floor; it never admits a retired one.
+    shared: AtomicU64,
+}
+
+impl GenerationFloors {
+    pub(crate) const fn new() -> Self {
+        Self {
+            devices: [const { Floor { key: AtomicU64::new(0), floor: AtomicU64::new(0) } }; FLOOR_DEVICES],
+            shared: AtomicU64::new(0),
+        }
+    }
+
+    /// Refuses `through` and every older generation of `device` from now on.
+    pub(crate) fn retire(&self, device: DeviceId, through: Generation) {
+        let key = u64::from(device.0) + 1;
+        let floor = through.0.saturating_add(1);
+        for entry in &self.devices {
+            // Entries fill in order and never change hands, so a device has at most one.
+            let owner = match entry.key.compare_exchange(0, key, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => key,
+                Err(owner) => owner,
+            };
+            if owner == key {
+                entry.floor.fetch_max(floor, Ordering::SeqCst);
+                return;
+            }
+        }
+        self.shared.fetch_max(floor, Ordering::SeqCst);
+    }
+
+    /// The oldest generation `device` may use.
+    pub(crate) fn oldest(&self, device: DeviceId) -> Generation {
+        let key = u64::from(device.0) + 1;
+        for entry in &self.devices {
+            match entry.key.load(Ordering::SeqCst) {
+                0 => return Generation::ZERO,
+                owner if owner == key => return Generation(entry.floor.load(Ordering::SeqCst)),
+                _ => {}
+            }
+        }
+        Generation(self.shared.load(Ordering::SeqCst))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Evidence {
     Dma,

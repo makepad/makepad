@@ -1,10 +1,10 @@
 ---
 doc_id: apple.soc-matrix
 platform: apple
-last_verified: 2026-12-06
-revision: 1
+last_verified: 2026-12-24
+revision: 2
 confidence: COMMUNITY-RE
-upstream_baseline: "Aurora hardware facts and public DT snapshot, 2026-12-06"
+upstream_baseline: "Aurora hardware facts and public DT snapshot, 2026-12-06; public release facts, 2026-12-24"
 applies_to: "Apple Silicon Mac, select by SoC and board"
 ---
 
@@ -13,6 +13,10 @@ applies_to: "Apple Silicon Mac, select by SoC and board"
 [COMMUNITY-RE] Core counts describe the cataloged configurations. Board fuses and firmware may expose fewer. P/E architecture names come from DT or ADT. T6050 includes middle cores, and T8152 has three tiers. CPU maxima are published operating points, in MHz, for the recorded configuration. M1 uses Firestorm/Icestorm, M2 Avalanche/Blizzard, M3 Everest/Sawtooth and M4 Donan/Brava; consult the chip row for each cluster.
 
 A stub supplies a system firmware baseline. A board ADT dump at 27.3 establishes a tree at that version. A GPU firmware entry establishes a backend contract for that variant. Early G13 uses 12.3/13.5, G14G also uses 12.4, and later board-specific backends admit 26.x, 27.0 or 27.2. G17C includes 27.3 in its cataloged ABI set. The three columns below keep these distinct. A dash means the source supplies no value. [Chips](catalog/chips.toml) · [GPUs](catalog/gpus.toml) · [Boards](catalog/boards.toml)
+
+[COMMUNITY-RE] Apple describes M5-Pro and M5-Max as two dies joined into one SoC. The catalog's `dies = 1` for them records the device-tree topology in this baseline. Keep the two facts apart: route interrupts and address per-die blocks by the live tree and the interrupt controller's die fields, never by packaging. M6 has two 16-core Neural Engines, recorded as 32 cores. The [M1 to M6 hardware paper](../../../../docs/hw-specs/apple-m1-m6-hardware-paper.md) compares driver coverage and open interfaces for every row.
+
+[COMMUNITY-RE] The four capability columns of the GPU table record what the cataloged driver exposes, so `false` does not mean the silicon lacks a unit. Apple lists a third-generation ray tracing engine and Neural Accelerators on M6, and mesh shading on M5-Pro.
 
 ## Chips
 
@@ -130,7 +134,7 @@ A stub supplies a system firmware baseline. A board ADT dump at 27.3 establishes
 | j804 | MacBook Pro 14" M6 | T8152 | m6 | Mac18,1 | 3024x1964 | 120 | 2 | 27.2, 27.3 |
 | j813 | MacBook Air 13" M5 | T8142 | m5 | Mac17,3 | 2560x1664 | 60 | 2 | 26.6.2, 27.2, 27.3 |
 | j815 | MacBook Air 15" M5 | T8142 | m5 | Mac17,4 | 2880x1864 | 60 | 2 | 26.6.2, 27.2, 27.3 |
-| j833ct | iMac 24" M6 | T8152 | m6 | Mac18,2 | 4480x2520 | 60 | unknown | 27.2, 27.3 |
+| j833ct | iMac 24" M6 | T8152 | m6 | Mac18,2 | 4480x2520 | 60 | 2 | 27.2, 27.3 |
 | j873g | Mac mini M6 | T8152 | m6 | Mac18,5 | none | 0 | 3 | 27.2, 27.3 |
 | j873s | Mac mini M5-Pro | T6050 | m5-pro | Mac17,16 | none | 0 | 3 | 27.2, 27.3 |
 | k114c | MacBook Pro 14" M5-Max (OLED) | T6050 | m5-max | Mac17,11 | 3024x1986 | 120 | 4 | 27.2, 27.3 |
@@ -140,8 +144,9 @@ A stub supplies a system firmware baseline. A board ADT dump at 27.3 establishes
 
 ## Open Unknowns & Active RE Frontier
 
-[UNKNOWN] T6034 and T6032 lack confirmed Mesa identities. The A12Z transition kit has no sourced GPU mapping, clock ceiling or boot contract in this baseline. J714c/J716c lack a sourced panel resolution. Preserve unknowns until a matching SKU and firmware dump settle them.
+[UNKNOWN] T6034 and T6032 lack confirmed Mesa identities. The A12Z transition kit has no sourced GPU mapping, clock ceiling or boot contract in this baseline. J714c/J716c lack a sourced panel resolution. Two entries need a live check: the interrupt die count of an M5-Pro or M5-Max, and the ProRes block on base T8132, which Apple lists and the [T8132 media card](../../../../docs/hw-specs/apple-m4-ave-avd.md) did not find as a node. Preserve unknowns until a matching SKU and firmware dump settle them.
 
 ## Revision Log
 
+- 2026-12-24 · r2 · Set the M6 iMac to two external displays from Apple's specification, separated packaging dies from tree topology, and scoped the GPU capability columns.
 - 2026-12-06 · r1 · Recorded the SoC, GPU and board baseline including the historical DTK.

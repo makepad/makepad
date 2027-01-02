@@ -114,6 +114,12 @@ impl<'a, M: Mmio> AppleEcam<'a, M> {
         self.open
     }
 
+    /// The register file and where this function's configuration space starts in it, if accesses
+    /// reach the hardware.
+    pub fn window(&self) -> Option<(&'a M, u32)> {
+        self.reg(0).map(|off| (self.mmio, off))
+    }
+
     /// The ECAM register offset of the aligned dword holding `offset`, if it may be accessed.
     fn reg(&self, offset: u16) -> Option<u32> {
         let a = self.addr;

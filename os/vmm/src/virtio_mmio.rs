@@ -278,10 +278,14 @@ pub enum DeviceSlot {
     Net = 5,
     // Slot 6 is reserved for window input on x86 and PCI INTx on ARM.
     LeaseFs = 7,
+    /// Only where the hypervisor has a [`crate::RamControl`].
+    Balloon = 8,
+    /// A disk for the guest's swap. After the others, so that those keep their names.
+    BlkSwap = 9,
 }
 
 impl DeviceSlot {
-    pub const ALL: [DeviceSlot; 7] = [Self::Vsock, Self::Console, Self::BlkRoot, Self::BlkData, Self::Fs, Self::Net, Self::LeaseFs];
+    pub const ALL: [DeviceSlot; 9] = [Self::Vsock, Self::Console, Self::BlkRoot, Self::BlkData, Self::Fs, Self::Net, Self::LeaseFs, Self::Balloon, Self::BlkSwap];
     pub const FIRST_GSI: u32 = 5;
 
     pub const fn gpa(self) -> u64 {
@@ -316,6 +320,12 @@ pub trait VirtioDevice {
     }
     /// Reads the device configuration space at `offset`.
     fn read_config(&self, offset: u64, data: &mut [u8]);
+    /// The driver writes a field of the configuration space. Most have none it may write.
+    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+    /// Whether the host changed the configuration since the last call, which interrupts the driver.
+    fn take_config_change(&mut self) -> bool {
+        false
+    }
     /// Serves every queue. `true` when a buffer went back to the driver.
     fn process(&mut self, queues: &mut [Virtqueue], mem: &mut GuestMemory) -> Result<bool, QueueError>;
     /// Forgets everything the driver set up.
@@ -442,8 +452,12 @@ impl<D: VirtioDevice> VirtioMmio<D> {
         if self.status & status::DRIVER_OK == 0 || self.status & status::NEEDS_RESET != 0 {
             return false;
         }
+        let changed = self.device.take_config_change();
+        if changed {
+            self.interrupt_status |= INT_CONFIG;
+        }
         match self.device.process(&mut self.queues, mem) {
-            Ok(false) => false,
+            Ok(false) => changed,
             Ok(true) => {
                 self.interrupt_status |= INT_USED;
                 true
@@ -490,8 +504,12 @@ impl<D: VirtioDevice> MmioDevice for VirtioMmio<D> {
     }
 
     fn mmio_write(&mut self, offset: u64, size: u8, value: u64, mem: &mut GuestMemory) -> bool {
-        // Registers are 32 bits wide; configuration spaces here are read-only.
-        if offset >= reg::CONFIG || size != 4 {
+        if offset >= reg::CONFIG {
+            self.device.write_config(offset - reg::CONFIG, &value.to_le_bytes()[..(size as usize).min(8)]);
+            return false;
+        }
+        // Registers are 32 bits wide.
+        if size != 4 {
             return false;
         }
         let value = value as u32;

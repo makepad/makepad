@@ -48,7 +48,7 @@ impl RigolView {
         for action in actions {
             let Some(dialog) = action.downcast_ref::<FileDialogAction>() else { continue };
             let Some(path) = dialog.path() else { continue };
-            for id in [live_id!(pi_kernel), live_id!(pi_resident), live_id!(pi_dtb), live_id!(pi_image)] {
+            for id in [id!(pi_kernel), id!(pi_resident), id!(pi_dtb), id!(pi_image)] {
                 if dialog.id() == id {
                     ui.text_input(cx, &[id]).set_text(cx, &path.to_string_lossy());
                     self.headline = Some(String::new());
@@ -60,18 +60,18 @@ impl RigolView {
             cx.open_select_folder_dialog(FileDialog::new().set_title("Choose a trusted Makepad checkout".into()));
         }
         if ui.button(cx, ids!(pi_pick_kernel)).clicked(actions) {
-            cx.open_select_file_dialog(FileDialog::new().set_id(live_id!(pi_kernel)).set_title("Choose the Pi 5 ARM64 Image".into()));
+            cx.open_select_file_dialog(FileDialog::new().set_id(id!(pi_kernel)).set_title("Choose the Pi 5 ARM64 Image".into()));
         }
         if ui.button(cx, ids!(pi_pick_resident)).clicked(actions) {
-            cx.open_select_file_dialog(FileDialog::new().set_id(live_id!(pi_resident)).set_title("Choose the ARM64 MakepadOS resident ELF".into()));
+            cx.open_select_file_dialog(FileDialog::new().set_id(id!(pi_resident)).set_title("Choose the ARM64 MakepadOS resident ELF".into()));
         }
         if ui.button(cx, ids!(pi_pick_dtb)).clicked(actions) {
-            cx.open_select_file_dialog(FileDialog::new().set_id(live_id!(pi_dtb))
+            cx.open_select_file_dialog(FileDialog::new().set_id(id!(pi_dtb))
                 .set_title("Choose the stock Pi 5 device tree".into())
                 .add_filter("Device tree".into(), vec!["dtb".into()]));
         }
         if ui.button(cx, ids!(pi_pick_image)).clicked(actions) {
-            cx.open_save_file_dialog(FileDialog::new().set_id(live_id!(pi_image)).set_filename("makepados-pi5.img".into()));
+            cx.open_save_file_dialog(FileDialog::new().set_id(id!(pi_image)).set_filename("makepados-pi5.img".into()));
         }
         if ui.button(cx, ids!(pi_pick_kit)).clicked(actions) {
             self.folder_pick = Some(FolderPick::PiKit);

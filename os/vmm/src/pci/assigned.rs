@@ -52,6 +52,11 @@ impl AssignedGpu {
         Some(bars.clone().map(|b| b.phys).min()?..bars.map(|b| b.phys + b.size).max()?)
     }
 
+    /// The memory of every BAR. None of them moves.
+    pub(super) fn bars(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.info.device.bars.iter().filter(|b| b.size != 0).map(|b| b.phys..b.phys + b.size)
+    }
+
     pub(super) fn faulted(&self) -> bool { self.failed || self.device.faulted() }
 
     fn bar(&self, i: usize) -> u32 {
@@ -145,7 +150,7 @@ impl AssignedGpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::boot_linux::{tests::bzimage, ACPI_DSDT_GPA};
     use crate::machine::{LinuxDevices, LinuxMachine, LinuxVmConfig, VcpuStep};
@@ -155,14 +160,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[derive(Default)]
-    struct Hardware {
+    pub(crate) struct Hardware {
         pending: AtomicU32,
         command: AtomicU32,
         released: AtomicBool,
         fail: AtomicBool,
     }
 
-    struct Card(Arc<Hardware>, HvPciInfo);
+    pub(crate) struct Card(Arc<Hardware>, HvPciInfo);
 
     impl AssignedDevice for Card {
         fn info(&self) -> HvPciInfo { self.1 }
@@ -187,13 +192,18 @@ mod tests {
     const PBA: u64 = PCI_WINDOW.start + 0x3000;
     const HIGH: Range<u64> = 8 << 30..1 << 48;
 
-    fn card(hw: &Arc<Hardware>) -> Box<Card> {
+    pub(crate) fn card(hw: &Arc<Hardware>) -> Box<Card> {
+        card_with(hw, 1 << 24)
+    }
+
+    /// A card with a 32-bit BAR of `low` bytes, which goes to the start of the window.
+    pub(crate) fn card_with(hw: &Arc<Hardware>, low: u64) -> Box<Card> {
         let mut d = PciDeviceDesc {
             vendor_id: 0x1234, device_id: 0x5678, class: PCI_CLASS_DISPLAY,
             msix_cap: 0x80, msix_table_offset: 0x2000, msix_pba_offset: 0x3000, msix_table_size: 128,
             ..Default::default()
         };
-        d.bars[0] = PciBar { phys: 1 << 28, size: 1 << 24, ..Default::default() };
+        d.bars[0] = PciBar { phys: 1 << 28, size: low, ..Default::default() };
         d.bars[1] = PciBar { phys: 16 << 30, size: 8 << 30, flags: PCI_BAR_64BIT | PCI_BAR_PREFETCH, ..Default::default() };
         Box::new(Card(hw.clone(), HvPciInfo {
             index: 4, subsystem: 0xabcd_1234, token: 9, vectors: 2,

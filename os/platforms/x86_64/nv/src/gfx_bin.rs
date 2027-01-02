@@ -735,7 +735,15 @@ impl NvDrawBinary {
     /// (a texture past `handles` keeps handle 0, one past `sizes` size 0). O(the bank's bytes).
     /// A block shorter than the shader reads from it is refused: such a draw is not drawn.
     pub fn pack_bank(&self, copies: &[BankCopy], blocks: &[&[u8]; block::COUNT], handles: &[u32], sizes: &[[f32; 2]]) -> Result<Vec<u8>, NvError> {
-        let mut bank = vec![0u8; self.cbuf0_bytes as usize];
+        let mut bank = Vec::new();
+        self.pack_bank_into(copies, blocks, handles, sizes, &mut bank)?;
+        Ok(bank)
+    }
+
+    /// [`Self::pack_bank`] into `bank`, whose storage a caller keeps from draw to draw.
+    pub fn pack_bank_into(&self, copies: &[BankCopy], blocks: &[&[u8]; block::COUNT], handles: &[u32], sizes: &[[f32; 2]], bank: &mut Vec<u8>) -> Result<(), NvError> {
+        bank.clear();
+        bank.resize(self.cbuf0_bytes as usize, 0);
         for c in copies {
             let src = blocks.get(usize::from(c.block)).and_then(|b| b.get(c.src as usize..)?.get(..c.bytes as usize));
             let dst = bank.get_mut(c.dst as usize..).and_then(|b| b.get_mut(..c.bytes as usize));
@@ -753,7 +761,7 @@ impl NvDrawBinary {
                 bank[at as usize + 4..][..4].copy_from_slice(&size[1].to_le_bytes());
             }
         }
-        Ok(bank)
+        Ok(())
     }
 
     /// Bytes from one vertex to the next in stream 0, and from one instance to the next in
@@ -1236,6 +1244,16 @@ pub(crate) mod tests {
         let mut short = views;
         short[usize::from(block::PASS)] = &blocks[0][..76];
         assert!(bin.pack_bank(&copies, &short, &[], &[]).is_err());
+        // A kept bank is packed like a new one, in the storage it has: what a longer draw's
+        // bank or a refused one left in it does not show.
+        let mut kept = vec![0xee; sized.cbuf0_bytes as usize + 64];
+        let storage = (kept.as_ptr(), kept.capacity());
+        assert!(bin.pack_bank_into(&copies, &short, &[], &[], &mut kept).is_err());
+        for (bin, handles, sizes) in [(&sized, &[0x1234][..], &[[7.0, 3.0]][..]), (&bin, &[], &[]), (&sized, &[], &[])] {
+            bin.pack_bank_into(&copies, &views, handles, sizes, &mut kept).unwrap();
+            assert_eq!(kept, bin.pack_bank(&copies, &views, handles, sizes).unwrap());
+            assert_eq!((kept.as_ptr(), kept.capacity()), storage);
+        }
         short[usize::from(block::PASS)] = &blocks[0][..80];
         assert_eq!(bin.pack_bank(&copies, &short, &[], &[]).unwrap(), by_name);
 

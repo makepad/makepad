@@ -238,7 +238,7 @@ impl PackChunkCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "self-tests"))]
 mod tests {
     use super::*;
 

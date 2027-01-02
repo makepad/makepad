@@ -14,6 +14,11 @@ pub(crate) fn hmac_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 pub(crate) fn hmac_stream(key: &[u8], feed: impl FnOnce(&mut Sha256)) -> [u8; 32] {
+    hmac_finish(hmac_start(key), feed)
+}
+
+/// The inner and outer hashes, each past its key block.
+fn hmac_start(key: &[u8]) -> [Sha256; 2] {
     let mut pad = [0; 64];
     if key.len() > pad.len() {
         pad[..32].copy_from_slice(&Sha256::digest(key));
@@ -25,15 +30,19 @@ pub(crate) fn hmac_stream(key: &[u8], feed: impl FnOnce(&mut Sha256)) -> [u8; 32
     }
     let mut inner = Sha256::new();
     inner.update(&pad);
-    feed(&mut inner);
-    let mut digest = inner.finalize();
     for b in &mut pad {
         *b ^= 0x36 ^ 0x5c;
     }
     let mut outer = Sha256::new();
     outer.update(&pad);
-    outer.update(&digest);
     wipe_bytes(&mut pad);
+    [inner, outer]
+}
+
+fn hmac_finish([mut inner, mut outer]: [Sha256; 2], feed: impl FnOnce(&mut Sha256)) -> [u8; 32] {
+    feed(&mut inner);
+    let mut digest = inner.finalize();
+    outer.update(&digest);
     wipe_bytes(&mut digest);
     outer.finalize()
 }
@@ -56,14 +65,19 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
     wipe_bytes(&mut prk);
 }
 
-/// RFC 8018 requires a positive iteration count and a 32-bit block index.
+/// RFC 8018 requires a positive iteration count and a 32-bit block index. The password is hashed
+/// once, so an iteration costs two SHA-256 blocks.
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     assert!(iterations != 0 && out.len().div_ceil(32) <= u32::MAX as usize);
+    let start = hmac_start(password);
     for (i, dst) in out.chunks_mut(32).enumerate() {
-        let mut u = hmac_parts(password, &[salt, &((i + 1) as u32).to_be_bytes()]);
+        let mut u = hmac_finish(start.clone(), |h| {
+            h.update(salt);
+            h.update(&((i + 1) as u32).to_be_bytes());
+        });
         dst.copy_from_slice(&u[..dst.len()]);
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
+            u = hmac_finish(start.clone(), |h| h.update(&u));
             for (b, x) in dst.iter_mut().zip(&u) {
                 *b ^= x;
             }

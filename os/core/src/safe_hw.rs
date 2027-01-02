@@ -53,6 +53,26 @@ pub fn poll_bounded<T>(
     Err(PollError::BudgetExhausted)
 }
 
+/// This many equal reads in a row mean that a counter stands still. Any that runs at 1 MHz or more
+/// has moved long before.
+pub const STALLED_READS: u32 = 10_000;
+
+/// Spins until `counter` has moved `ticks` on from its first read; it may wrap. `false` if it stands
+/// still: a stopped counter ends the wait, not the caller.
+#[must_use]
+pub fn wait_ticks(mut counter: impl FnMut() -> u64, ticks: u64) -> bool {
+    let start = counter();
+    let (mut last, mut equal) = (start, 0);
+    while last.wrapping_sub(start) < ticks {
+        core::hint::spin_loop();
+        let now = counter();
+        equal = if now == last { equal + 1 } else { 0 };
+        if equal >= STALLED_READS { return false; }
+        last = now;
+    }
+    true
+}
+
 /// Leave any excess items for the next dispatch, without popping one past the limit.
 #[cfg_attr(relax, makepad::bounded_loop)]
 pub fn drain_bounded<T>(max_items: usize, mut pop: impl FnMut() -> Option<T>, mut f: impl FnMut(T)) -> usize {
@@ -728,11 +748,25 @@ pub trait UsbDeviceCap {
     /// Reads up to `buf.len()` bytes from interrupt IN endpoint `ep` (bit 7 set, e.g. `0x81`).
     fn interrupt_in(&mut self, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbError>;
 
-    /// Keeps one maximum-size interrupt IN packet armed across polls. Returns
+    /// Keeps one maximum-size interrupt or bulk IN packet armed across polls. Returns
     /// `None` while waiting and `Some(0)` for a completed zero-length packet.
     /// The caller supplies room for a full packet and uses this method exclusively
     /// on the endpoint until reset or reconfiguration. No caller buffer is retained.
     fn poll_interrupt_in(&mut self, _ep: u8, _buf: &mut [u8]) -> Result<Option<usize>, UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Sends one packet on an interrupt or bulk OUT endpoint without waiting for it. Returns
+    /// `None` until the device took it: the caller repeats the call with the same packet, and
+    /// uses this method exclusively on the endpoint until reset or reconfiguration.
+    fn poll_out(&mut self, _ep: u8, _data: &[u8]) -> Result<Option<usize>, UsbError> {
+        Err(UsbError::PermissionDenied)
+    }
+
+    /// Takes every endpoint but the control one out of the host controller, the boot keyboards
+    /// and mice its driver serves itself included: what they hold down is released. The device
+    /// is not told; `configure_endpoints` sets endpoints up again.
+    fn drop_endpoints(&mut self) -> Result<(), UsbError> {
         Err(UsbError::PermissionDenied)
     }
 
@@ -823,6 +857,12 @@ impl<T: UsbDeviceCap + ?Sized> UsbDeviceCap for &mut T {
     fn poll_interrupt_in(&mut self, ep: u8, buf: &mut [u8]) -> Result<Option<usize>, UsbError> {
         (**self).poll_interrupt_in(ep, buf)
     }
+    fn poll_out(&mut self, ep: u8, data: &[u8]) -> Result<Option<usize>, UsbError> {
+        (**self).poll_out(ep, data)
+    }
+    fn drop_endpoints(&mut self) -> Result<(), UsbError> {
+        (**self).drop_endpoints()
+    }
     fn reset_endpoint(&mut self, ep: u8) -> Result<(), UsbError> {
         (**self).reset_endpoint(ep)
     }
@@ -877,6 +917,23 @@ mod tests {
         }, || now.set(now.get().wrapping_add(1)));
         assert_eq!(result, Err(PollError::Timeout));
         assert_eq!(events, 5);
+    }
+
+    #[test]
+    fn a_wait_ends_on_a_counter_that_stands_still() {
+        // Ticks once every `slow` reads, over the wrap, and stops for good after `last` ticks.
+        let wait = |slow: u64, last: u64, ticks| {
+            let mut reads = 0;
+            let done = wait_ticks(|| { reads += 1; (u64::MAX - 2).wrapping_add((reads / slow).min(last)) }, ticks);
+            (done, reads)
+        };
+        let limit = u64::from(STALLED_READS);
+        assert_eq!(wait(1, u64::MAX, 10), (true, 11));
+        assert!(wait(limit - 1, u64::MAX, 10).0, "slow, but it moves");
+        assert_eq!(wait(1, 0, 10), (false, limit + 1));
+        let (done, reads) = wait(1, 5, 10);
+        assert!(!done && reads <= limit + 10, "stopped halfway: {reads}");
+        assert_eq!(wait(1, 0, 0), (true, 1), "nothing to wait for");
     }
 
     #[test]

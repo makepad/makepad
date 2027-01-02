@@ -20,8 +20,7 @@ use crate::{hex, InstallerError, Result};
 use makepad_os_core::abi::ota::APPLE_STORE_UNPACKED_MAX;
 use makepad_os_core::hal::HalError;
 use makepad_os_core::jit_cache_pack::{
-    import_v2, is_warm_key, ArchiveError, ArchiveSource, ImportMode, ImportOutcome, JitCache, CODEDB_DIR, POOL_DIR,
-    V2_MAGIC,
+    install, ArchiveError, ArchiveSource, CodeDb, Install, InstallOutcome, SlabsBundle, ARCHIVE_MAGIC, POOL_DIR, RELEASE_DIR, SLABS_DIR,
 };
 use makepad_os_core::jit_manifest::{fits_store_put, PoolApp, PoolTarget};
 use makepad_os_core::lz4_boot::{
@@ -461,13 +460,15 @@ impl ArchiveSource for PoolArchive {
 
 #[derive(Debug)]
 pub enum JitCacheInstall {
-    Legacy { keys: usize },
-    Pool,
+    /// CodeDB generations, `keys` files in all.
+    CodeDb { keys: usize },
+    /// An archive with the WM.
+    Archive,
 }
 
-/// Resolve the prewarmer's raw MKPJCP02 stream or the MKPLZ401-wrapped MKPJCP01 table of CodeDB
-/// files by magic. Neither decoder retries a failed import as the other.
-pub fn put_jit_cache_into_store_file(store: &Path, path: &Path, entries: &[(&str, &[u8])]) -> Result<JitCacheInstall> {
+/// Installs what the prewarmer wrote, by its magic: an MKPPOOL3 archive, with the prelinked `slabs`
+/// of its apps, or a bundle of CodeDB files.
+pub fn put_jit_cache_into_store_file(store: &Path, path: &Path, slabs: Option<&Path>, entries: &[(&str, &[u8])]) -> Result<JitCacheInstall> {
     if entries.iter().any(|(key, _)| key.starts_with("/cache/")) {
         return Err(err_str("cannot combine --jit-cache with manual /cache/ entries"));
     }
@@ -475,39 +476,31 @@ pub fn put_jit_cache_into_store_file(store: &Path, path: &Path, entries: &[(&str
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
     file.rewind()?;
-    if magic == V2_MAGIC {
+    if magic == ARCHIVE_MAGIC {
+        let slabs = slabs.map(|path| -> Result<SlabsBundle> {
+            let mut bytes = Vec::new();
+            crate::host::open_regular(path)?.read_to_end(&mut bytes)?;
+            SlabsBundle::open(bytes).map_err(|e| err_str(format!("{}: {e}", path.display())))
+        }).transpose()?;
         let archive = PoolArchive(std::io::BufReader::new(file));
-        patch_store_file(store, entries, Some(archive))?;
-        return Ok(JitCacheInstall::Pool);
+        patch_store_file(store, entries, Some((archive, slabs.as_ref())))?;
+        return Ok(JitCacheInstall::Archive);
     }
-    if !lz4_boot::is_mkplz4(&magic) {
-        return Err(err_str("expected an MKPJCP02 archive or an MKPLZ401 legacy cache"));
-    }
+    if slabs.is_some() { return Err(err_str("slabs belong to an MKPPOOL3 archive")); }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let cache = JitCache::unpack(&bytes).map_err(err_str)?;
-    drop(bytes);
-    // The pool travels as MKPJCP02, so a table carries sealed CodeDB generations only.
-    for (key, _) in cache.iter() {
-        if key.starts_with(POOL_DIR) { return Err(err_str("pool files require an MKPJCP02 archive")); }
-        if !is_warm_key(key) { return Err(err_str(format!("{key} is not a JIT cache key: only {CODEDB_DIR} is"))); }
-    }
-    if cache.is_empty() { return Err(err_str(format!("the cache holds no {CODEDB_DIR} generation"))); }
-    let mut all = entries.to_vec();
-    all.extend(cache.iter());
+    let db = CodeDb::open(bytes).map_err(err_str)?;
+    let files = db.files();
+    // Each generation's root goes in after its segments.
+    let all: Vec<_> = entries.iter().copied().chain(files.iter().map(|(key, value)| (key.as_str(), *value))).collect();
     put_kv_into_store_file(store, &all)?;
-    Ok(JitCacheInstall::Legacy { keys: cache.len() })
+    Ok(JitCacheInstall::CodeDb { keys: files.len() })
 }
 
-/// Read back the selected generation and its fallback, including all cold packs.
+/// Read back the installed archive and the one before it, every block of both.
 fn check_pool(store: &mut Store<'_, impl BlockDevice>) -> Result<PoolState> {
-    let mut fits = true;
-    store.for_each_kv(b"/cache/code/", |rec| {
-        fits &= fits_store_put(rec.key(), u64::from(rec.byte_len));
-    }).map_err(|e| err_str(format!("scan pool: {e:?}")))?;
-    if !fits { return Err(err_str("pool entry exceeds the store put limit")); }
     inspect_pool_store(store, APPLE_TARGET.tag(), PoolApp::Wm.id())
-        .map_err(|e| err_str(format!("invalid Apple WM pool: {e}")))
+        .map_err(|e| err_str(format!("invalid Apple WM archive: {e}")))
 }
 
 /// Check the exact raw image to be uploaded, without modifying its bytes.
@@ -530,19 +523,21 @@ pub fn validate_apple_store(raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn patch_store(mut disk: impl BlockDevice, entries: &[(&str, &[u8])], pool: Option<PoolArchive>) -> Result<()> {
+fn patch_store(mut disk: impl BlockDevice, entries: &[(&str, &[u8])], pool: Option<(PoolArchive, Option<&SlabsBundle>)>) -> Result<()> {
     let mut ws = vec![0u8; workspace_len(disk.block_count())];
     let mount = |e| err_str(format!("mount store: {e:?}"));
     let mut store = Store::mount(&mut disk, &mut ws).map_err(mount)?;
-    let selected = if let Some(archive) = pool {
-        let outcome = import_v2(&mut store, archive, APPLE_TARGET, ImportMode::Merge,
-            &mut vec![0; 16 * STORE_BLOCK_SIZE], &NeverCancel)
-            .map_err(|e| err_str(format!("{} WM pool: {e}", APPLE_TARGET.tag())))?;
-        match outcome {
-            ImportOutcome::Committed { selector, .. } | ImportOutcome::AlreadySelected { selector } => Some(selector),
-            ImportOutcome::Unchanged { .. } => return Err(err_str("store changed during pool import")),
-            ImportOutcome::Unknown => return Err(err_str("pool selector commit could not be verified")),
+    let selected = if let Some((archive, slabs)) = pool {
+        let outcome = install(&mut store, archive, Install::new(APPLE_TARGET), &mut vec![0; 16 * STORE_BLOCK_SIZE], &NeverCancel)
+            .map_err(|e| err_str(format!("{} WM archive: {e}", APPLE_TARGET.tag())))?;
+        let (InstallOutcome::Committed { selector, info } | InstallOutcome::AlreadySelected { selector, info }) = outcome else {
+            return Err(err_str("archive selector commit could not be verified"));
+        };
+        if let Some(slabs) = slabs {
+            slabs.check_archive(&info).map_err(err_str)?;
+            slabs.install(&mut store).map_err(|e| err_str(format!("install slabs: {e:?}")))?;
         }
+        Some(selector)
     } else { None };
     for (key, val) in entries {
         store.put_kv(key.as_bytes(), val).map_err(|e| err_str(format!("put_kv({key}): {e:?}")))?;
@@ -555,7 +550,7 @@ fn patch_store(mut disk: impl BlockDevice, entries: &[(&str, &[u8])], pool: Opti
         match check_pool(&mut check)? {
             PoolState::Warm { current, previous }
                 if current.tuple == selector.current && previous.map(|p| p.tuple) == selector.previous => (),
-            _ => return Err(err_str("pool selector readback mismatch")),
+            _ => return Err(err_str("archive selector readback mismatch")),
         }
     }
     Ok(())
@@ -574,11 +569,11 @@ pub fn put_kv_into_store_file(store_path: &Path, entries: &[(&str, &[u8])]) -> R
     patch_store_file(store_path, entries, None)
 }
 
-fn patch_store_file(store_path: &Path, entries: &[(&str, &[u8])], pool: Option<PoolArchive>) -> Result<()> {
+fn patch_store_file(store_path: &Path, entries: &[(&str, &[u8])], pool: Option<(PoolArchive, Option<&SlabsBundle>)>) -> Result<()> {
     let canon = store_path.canonicalize()?;
     check_not_protected(&canon)?;
     for (k, value) in entries {
-        if k.starts_with("/cache/code/") { return Err(err_str("use a pool archive for /cache/code/")); }
+        if [POOL_DIR, RELEASE_DIR, SLABS_DIR].iter().any(|dir| k.starts_with(dir)) { return Err(err_str(format!("{k}: stored code comes from --jit-cache"))); }
         if pool.is_some() && !fits_store_put(k.as_bytes(), value.len() as u64) {
             return Err(err_str(format!("store entry {k} exceeds the store put limit")));
         }
@@ -2347,48 +2342,20 @@ mod tests {
     use wireless::bt::pairing::decode_paired_db;
 
     #[test]
-    fn pool_asset_checks_store_put_bounds_before_reading_bodies() {
-        use makepad_os_core::{
-            jit_cache_pack::{V2Entry, V2Head, V2Kind, V2Reader, V2_MIN_CHUNK},
-            ota::STORE_PUT_MAX_BYTES, pool_wire::{Digest32, FileId16, GenTuple},
-        };
-        let dir = TestDir::new();
-        let image = dir.0.join("store.img");
-        let archive = dir.0.join("cache");
-        let before = format_empty_store_image(32);
-        fs::write(&image, &before).unwrap();
-        let root = GenTuple { generation: 1, index_id: FileId16([1; 16]), root_len: 1, root_sha256: Digest32([2; 32]) };
-        let index = V2Entry { kind: V2Kind::Index, id: root.index_id, len: 1, sha256: root.root_sha256 };
-        let mut pack = V2Entry { kind: V2Kind::Pack, id: FileId16([3; 16]), len: 0, sha256: Digest32([4; 32]) };
-        let max = (STORE_PUT_MAX_BYTES - 4 - pack.key().unwrap().as_bytes().len()) as u64;
-        for len in [max, max + 1] {
-            pack.len = len;
-            let head = V2Head { entries: 2, total_len: len + 1, chunk_len: V2_MIN_CHUNK, root };
-            let table = [index.encode(), pack.encode()].concat();
-            let bytes = [head.encode().as_slice(), &table, &crc32_ieee(&table).to_le_bytes()].concat();
-            assert_eq!(V2Reader::open(bytes.as_slice()).is_ok(), len == max);
-            fs::write(&archive, bytes).unwrap();
-            let error = put_jit_cache_into_store_file(&image, &archive, &[("/extra", b"new")]).unwrap_err().to_string();
-            assert!(error.contains(if len == max { "ends early" } else { "does not fit one store put" }), "{error}");
-            assert_eq!(fs::read(&image).unwrap(), before);
-        }
-    }
-
-    #[test]
     fn pool_selector_cannot_be_injected_as_a_manual_asset_or_a_cache() {
-        use makepad_os_core::jit_manifest::POOL_SELECTOR_KEY;
+        use makepad_os_core::{jit_cache_pack::RELEASE_SELECTOR_KEY, jit_manifest::POOL_SELECTOR_KEY};
         let dir = TestDir::new();
         let image = dir.0.join("store.img");
         let asset = dir.0.join("jit-cache.pack");
         let mut raw = format_empty_store_image(32);
         fs::write(&image, &raw).unwrap();
         fs::write(&asset, b"MKPJIT02").unwrap();
-        assert!(put_jit_cache_into_store_file(&image, &asset, &[]).is_err());
-        assert!(put_kv_into_store_file(&image, &[(POOL_SELECTOR_KEY, b"MKPJIT02")]).is_err());
+        assert!(put_jit_cache_into_store_file(&image, &asset, None, &[]).is_err());
+        for key in [POOL_SELECTOR_KEY, RELEASE_SELECTOR_KEY] { assert!(put_kv_into_store_file(&image, &[(key, b"MKPJIT02")]).is_err()); }
         assert_eq!(fs::read(&image).unwrap(), raw);
         validate_apple_store(&raw).unwrap();
         let mut ws = vec![0; workspace_len(raw.block_count())];
-        Store::mount(raw.as_mut_slice(), &mut ws).unwrap().put_kv(POOL_SELECTOR_KEY.as_bytes(), b"MKPJIT02").unwrap();
+        Store::mount(raw.as_mut_slice(), &mut ws).unwrap().put_kv(RELEASE_SELECTOR_KEY.as_bytes(), b"MKPJIT02").unwrap();
         assert!(validate_apple_store(&raw).is_err());
     }
 

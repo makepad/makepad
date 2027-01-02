@@ -14,6 +14,7 @@ pub const fn opcode(ogf: u16, ocf: u16) -> u16 {
 pub const HCI_INQUIRY: u16 = opcode(0x01, 0x0001);
 pub const HCI_INQUIRY_CANCEL: u16 = opcode(0x01, 0x0002);
 pub const HCI_CREATE_CONNECTION: u16 = opcode(0x01, 0x0005);
+pub const HCI_DISCONNECT: u16 = opcode(0x01, 0x0006);
 pub const HCI_ACCEPT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x0009);
 pub const HCI_REJECT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x000A);
 pub const HCI_LINK_KEY_REQUEST_REPLY: u16 = opcode(0x01, 0x000B);
@@ -84,6 +85,9 @@ pub const LE_SUB_ADVERTISING_REPORT: u8 = 0x02;
 /// Link types of Connection Complete.
 pub const LINK_ACL: u8 = 0x01;
 
+/// Reasons for a disconnection: the peer did not prove itself, or this host is done with it.
+pub const ERR_AUTHENTICATION_FAILURE: u8 = 0x05;
+pub const ERR_REMOTE_USER_TERMINATED: u8 = 0x13;
 /// Host rejection for unmet authentication or pairing requirements (Vol 1 Part F 2.14).
 pub const ERR_REJECTED_SECURITY: u8 = 0x0E;
 

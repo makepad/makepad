@@ -93,11 +93,27 @@ impl PhysLane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Label(pub u32);
 
-/// Right-hand addend for 1-cycle fused multiply-add (`a * b + c`).
+/// Second operand of the multiplier or adder in `a * b + c`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FmaC {
+pub enum FmaSrc {
     Reg(VReg),
     Imm(u32),
+}
+
+impl FmaSrc {
+    pub(crate) fn reg(self) -> Option<VReg> {
+        match self {
+            Self::Reg(v) => Some(v),
+            Self::Imm(_) => None,
+        }
+    }
+
+    pub(crate) fn map(self, f: impl FnOnce(VReg) -> VReg) -> Self {
+        match self {
+            Self::Reg(v) => Self::Reg(f(v)),
+            Self::Imm(_) => self,
+        }
+    }
 }
 
 /// Stage-level Midgard MIR instruction operating on scalar virtual registers.
@@ -131,10 +147,10 @@ pub enum MirOp {
     Fma {
         dst: VReg,
         a: VReg,
-        b: VReg,
+        b: FmaSrc,
         mod_a: SrcMod,
         mod_b: SrcMod,
-        c: FmaC,
+        c: FmaSrc,
         mod_c: SrcMod,
         outmod: OutMod,
     },
@@ -163,6 +179,29 @@ pub enum MirOp {
     FragWriteOut { rgba: [Option<VReg>; 4] },
 }
 
+/// How vertex fetch expands one packed 32-bit word of a vertex or instance record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PackedFormat {
+    /// `unpack2f16`: two half floats.
+    Rg16F = 0,
+    /// `unpack4u8`: four normalized bytes.
+    Rgba8Unorm = 1,
+}
+
+/// An attribute of its own for one packed word, after the records' plain `f32` attributes.
+///
+/// The word never passes through a float register as raw bits: a pair such as `(x, 0.0)` is a
+/// denormal `f32` and an opaque colour can be a NaN, which float hardware need not preserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedAttribute {
+    /// Record the word is in: 0 = vertex, 1 = instance.
+    pub stream: u8,
+    /// Word offset inside the record.
+    pub word: u16,
+    pub format: PackedFormat,
+}
+
 /// Complete MIR function ready for register allocation and VLIW packing.
 #[derive(Clone, Debug, Default)]
 pub struct MirProg {
@@ -177,6 +216,8 @@ pub struct MirProg {
     pub ubo_count: u8,
     pub uses_discard: bool,
     pub reads_fragcoord: bool,
+    /// Vertex stage: attributes that vertex fetch unpacks.
+    pub packed_attributes: Vec<PackedAttribute>,
 }
 
 impl MirProg {
@@ -232,6 +273,7 @@ pub struct PackedStage {
     pub uses_discard: bool,
     pub reads_fragcoord: bool,
     pub bundle_count: usize,
+    pub ldst_bundle_count: usize,
     pub peak_live_lanes: usize,
 }
 
@@ -242,74 +284,83 @@ enum RematPolicy {
     KeepAllLoads,
     /// Keep loads with any lane used 2+ times; remat single-use loads to trim register pressure.
     KeepMultiUseLoads,
+    /// Rematerialize at first use in each block to avoid carrying input lanes across branches.
+    PerBlock,
     /// Rematerialize every load at each use (lowest register pressure fallback).
     RematAllLoads,
+}
+
+impl PackedStage {
+    fn prefer(a: Self, b: Self) -> Self {
+        let tier = |r: u8| if r <= 4 { 0u8 } else if r <= 8 { 1 } else { 2 };
+        let ta = tier(a.work_reg_count);
+        let tb = tier(b.work_reg_count);
+        if ta == tb {
+            let cost = |s: &PackedStage| (s.bundle_count, s.code_bytes.len(), s.work_reg_count);
+            if cost(&a) <= cost(&b) { a } else { b }
+        } else {
+            let (compact, wide) = if ta < tb { (a, b) } else { (b, a) };
+            // The break-even point can fall between two whole bundles.
+            // Give the last bundle to the variant that reloads fewer inputs.
+            let target = compact.bundle_count * 7;
+            let fewer_loads = wide.ldst_bundle_count < compact.ldst_bundle_count;
+            let saves = wide.bundle_count <= if fewer_loads { target.div_ceil(10) } else { target / 10 };
+            let extra_loads = compact.ldst_bundle_count > wide.ldst_bundle_count * usize::from(reg::WORK_MAX);
+            if (wide.work_reg_count <= 8 && saves) || (extra_loads && wide.bundle_count < compact.bundle_count) {
+                wide
+            } else {
+                compact
+            }
+        }
+    }
 }
 
 /// Allocate `VReg`s onto Midgard's 64 scalar work lanes (`r0.x..r15.w`) and pack `prog` into
 /// verified 128-bit-aligned Midgard VLIW machine code.
 ///
-/// Uses a 3-tier load-retention strategy maximizing Mali-T860 thread occupancy (`<= 4` regs =
-/// 256 threads/core, `<= 8` regs = 128, `<= 16` regs = 64) and minimizing bundle count.
+/// Score the 4, 8 and 16 work-register budgets against the cost of reloading inputs.
 pub fn pack_program(prog: &MirProg) -> Result<PackedStage, String> {
-    // Run bounded SSA forwarding, constant folding, algebraic simplification, SrcMod folding,
-    // CSE (distance <= 32 so register pressure stays tight), UBO load merging, vector-step-first
-    // Select lowering, and dead-store elimination BEFORE load remat & register allocation!
-    let simp1 = crate::opt::simplify_mir(prog, 32, true, true);
+    let simp1 = crate::opt::simplify_mir(prog, 32, true);
     let mut dce1 = dce_mir(&simp1);
     crate::opt::lower_selects(&mut dce1, 4);
-    let simp2 = crate::opt::simplify_mir(&dce1, 32, true, true);
+    let simp2 = crate::opt::simplify_mir(&dce1, 32, true);
     let cleaned = dce_mir(&simp2);
-
-    let tier = |r: u8| if r <= 4 { 0u8 } else if r <= 8 { 1 } else { 2 };
-    let pick_better = |a: PackedStage, b: PackedStage| -> PackedStage {
-        let ta = tier(a.work_reg_count);
-        let tb = tier(b.work_reg_count);
-        if ta == tb {
-            if a.bundle_count <= b.bundle_count { a } else { b }
-        } else if ta < tb {
-            // Keep better occupancy tier unless the wider tier cuts bundles by >= 30% while <= 8 regs.
-            if b.work_reg_count <= 8 && b.bundle_count * 10 <= a.bundle_count * 7 { b } else { a }
-        } else {
-            if a.work_reg_count <= 8 && a.bundle_count * 10 <= b.bundle_count * 7 { a } else { b }
-        }
-    };
 
     let mut best: Option<PackedStage> = None;
     let mut last_err: Option<String> = None;
-    for policy in [RematPolicy::KeepAllLoads, RematPolicy::KeepMultiUseLoads, RematPolicy::RematAllLoads] {
+    for policy in [RematPolicy::KeepAllLoads, RematPolicy::KeepMultiUseLoads,
+                   RematPolicy::PerBlock, RematPolicy::RematAllLoads] {
         match pack_program_with_policy(&cleaned, policy, true) {
             Ok(stage) => {
-                // `KeepAllLoads` already fitting in <= 4 work regs is globally optimal (max occupancy + min loads).
-                if policy == RematPolicy::KeepAllLoads && stage.work_reg_count <= 4 {
-                    return Ok(stage);
-                }
                 best = Some(match best {
-                    Some(prev) => pick_better(prev, stage),
+                    Some(prev) => PackedStage::prefer(prev, stage),
                     None => stage,
                 });
-                // Once we already hit <= 4 regs, no lower-load tier can improve occupancy further.
-                if best.as_ref().is_some_and(|s| s.work_reg_count <= 4) {
-                    break;
-                }
             }
             Err(e) => last_err = Some(e),
         }
     }
+    // Keep staging room available when possible. A full work file leaves
+    // nowhere to pack a varying, coordinate or writeout.
+    let full = usize::from(reg::WORK_MAX) * 4;
     if let Some(stage) = best {
-        return Ok(stage);
+        if stage.peak_live_lanes < full { return Ok(stage); }
+        best = Some(stage);
     }
 
-    // Emergency minimum-pressure fallback: disable ALU CSE, load CSE, UBO merging, and vector
-    // select grouping so even giant shaders fit comfortably inside Midgard's 64 scalar lanes!
-    let low1 = crate::opt::simplify_mir(prog, 0, false, false);
+    // Try minimum pressure without CSE and vector select grouping.
+    let low1 = crate::opt::simplify_mir(prog, 0, false);
     let mut low_dce1 = dce_mir(&low1);
     crate::opt::lower_selects(&mut low_dce1, 1);
-    let low2 = crate::opt::simplify_mir(&low_dce1, 0, false, false);
+    let low2 = crate::opt::simplify_mir(&low_dce1, 0, false);
     let low_cleaned = dce_mir(&low2);
-    pack_program_with_policy(&low_cleaned, RematPolicy::RematAllLoads, true)
-        .or_else(|_| pack_program_with_policy(&low_cleaned, RematPolicy::RematAllLoads, false))
-        .or_else(|e| Err(last_err.unwrap_or(e)))
+    let low = pack_program_with_policy(&low_cleaned, RematPolicy::RematAllLoads, true)
+        .or_else(|_| pack_program_with_policy(&low_cleaned, RematPolicy::RematAllLoads, false));
+    match (best, low) {
+        (Some(_), Ok(low)) if low.peak_live_lanes < full => Ok(low),
+        (Some(stage), _) => Ok(stage),
+        (None, res) => res.map_err(|e| last_err.unwrap_or(e)),
+    }
 }
 
 fn pack_program_with_policy(
@@ -317,56 +368,62 @@ fn pack_program_with_policy(
     policy: RematPolicy,
     enable_fma: bool,
 ) -> Result<PackedStage, String> {
+    use crate::opt::{order_defs, DefOrder};
     let mut optimized = optimize_mir(cleaned, policy);
-    crate::opt::sink_pure_defs(&mut optimized);
-    crate::opt::sethi_ullman_order(&mut optimized);
+    let split = policy == RematPolicy::PerBlock;
+    order_defs(&mut optimized, DefOrder::Sink, split);
+    order_defs(&mut optimized, DefOrder::Local, split);
     if enable_fma {
         crate::opt::fuse_outmod_and_fma(&mut optimized);
     }
-    // Forward `Mov`s created by OutMod fusion and fold constants WITHOUT re-running load/ALU CSE
-    // (which would undo `RematAllLoads`!).
-    let simp = crate::opt::simplify_mir(&optimized, 0, false, false);
-    let final_prog = dce_mir(&simp);
+    // After scheduling the uses, the per-block policy can rejoin their lanes
+    // without extending an input across either side of a branch.
+    let simp = crate::opt::simplify_mir(&optimized, 0, split);
+    let mut final_prog = dce_mir(&simp);
+    let allocation = match allocate_lanes(&final_prog) {
+        Ok(allocation) => allocation,
+        Err(err) if policy == RematPolicy::RematAllLoads => {
+            if order_defs(&mut final_prog, DefOrder::Uniform, false) == 0 { return Err(err); }
+            allocate_lanes(&final_prog)?
+        }
+        Err(err) => return Err(err),
+    };
+    let peak_live_lanes = allocation.peak();
+    let Allocation { map: mut alloc_map, regs: alloc_regs, first, last, mut live_at } = allocation;
     let prog = &final_prog;
-    let (alloc_map, alloc_regs, first, last) = allocate_lanes(prog)?;
     let mut max_work_reg = alloc_regs.saturating_sub(1);
+
+    // A writeout bundle must not read `r0`. When the color sits in `r0` alone, renumber `r0` and
+    // `r1` so that the bundle can still take it directly.
+    let color_in_r0 = prog.ops.iter().any(|op| {
+        matches!(op, MirOp::FragWriteOut { rgba } if rgba.iter().flatten().all(|v| alloc_map[v.0 as usize].reg == 0))
+    });
+    if color_in_r0 {
+        for lane in alloc_map.iter_mut().filter(|lane| lane.reg <= 1) {
+            lane.reg ^= 1;
+        }
+        for mask in &mut live_at {
+            *mask = (*mask & !0xffff) | ((*mask & 0xff) << 8) | ((*mask >> 8) & 0xff);
+        }
+        max_work_reg = max_work_reg.max(1);
+    }
 
     let mut raw_bundles: Vec<RawItem> = Vec::with_capacity(prog.ops.len() + 4);
     let phys = |v: VReg| -> PhysLane { alloc_map[v.0 as usize] };
 
-    // Each allocated half-lane belongs to at most one interval at a time. XOR its
-    // endpoints to obtain the live half-lanes between adjacent MIR ops in linear time.
-    let mut live_after = vec![0u128; prog.ops.len()];
-    for (v, &start) in first.iter().enumerate() {
-        if start != usize::MAX && start < last[v] {
-            let mask = alloc_map[v].half_mask();
-            live_after[start] ^= mask;
-            live_after[last[v]] ^= mask;
-        }
-    }
-    let mut live = 0u128;
-    for mask in &mut live_after {
-        live ^= *mask;
-        *mask = live;
-    }
-
     // Pick a persistent 128-bit work register (`r0..r15`) free at `op_idx` for LDST/TEX/writeout
-    // staging so ALU instructions NEVER read `r27` (reading `r27` from ALU triggers
-    // `InstrOperandFault 0x53` on Mali-T860 r2p0, proven `T31`!) and `r27` is always written in
-    // ONE bundle.
-    let pick_scratch = |max_wr: &mut u8, op_idx: usize, touch: [Option<VReg>; 4]| -> Result<u8, String> {
-        let mut lanes = live_after[op_idx];
+    // staging. `r27` lasts one bundle and an arithmetic unit that reads it faults (`0x53`), so it
+    // is written whole in the bundle before the store (`docs/hw-specs/rk3399-mali-t860-midgard.md`
+    // section 6.2).
+    let pick_scratch = |max_wr: &mut u8, op_idx: usize| -> Result<u8, String> {
+        let mut lanes = live_at[op_idx];
         let mut busy = 0u16;
         while lanes != 0 {
             let r = lanes.trailing_zeros() / 8;
             busy |= 1u16 << r;
             lanes &= !(0xFFu128 << (8 * r));
         }
-        let mut touch_mask = 0u16;
-        for v in touch.into_iter().flatten() {
-            touch_mask |= 1u16 << alloc_map[v.0 as usize].reg;
-        }
-        let avail = !(busy | touch_mask);
+        let avail = !busy;
         if avail != 0 {
             let r = avail.trailing_zeros() as u8;
             if r < reg::WORK_MAX {
@@ -375,17 +432,13 @@ fn pack_program_with_policy(
             }
         }
         Err(format!(
-            "Midgard register pressure: no free scratch work register at op {op_idx} (busy={busy:#06x} touch={touch_mask:#06x})"
+            "Midgard register pressure: no free scratch work register at op {op_idx} (busy={busy:#06x})"
         ))
     };
 
-    // Pick a free 64-bit half-register `(reg, upper)` not live across `op_idx` and not colliding
-    // with `touch` (used for `StoreVaryVec4(F16)` staging without demanding a full 128-bit reg).
-    let pick_scratch_half = |max_wr: &mut u8, op_idx: usize, touch: [Option<VReg>; 4]| -> Option<(u8, bool)> {
-        let mut busy_h16 = live_after[op_idx];
-        for v in touch.into_iter().flatten() {
-            busy_h16 |= alloc_map[v.0 as usize].half_mask();
-        }
+    // A half-register is sufficient for a 16-bit varying.
+    let pick_scratch_half = |max_wr: &mut u8, op_idx: usize| -> Option<(u8, bool)> {
+        let busy_h16 = live_at[op_idx];
         for hr in 0..(reg::WORK_MAX * 2) {
             if ((busy_h16 >> (hr * 4)) & 0xF) == 0 {
                 let r = hr / 2;
@@ -396,13 +449,9 @@ fn pack_program_with_policy(
         None
     };
 
-    // Helper: pick `count` free 32-bit scalar lanes `(reg, lane)` across `r0..r15` not live across
-    // `op_idx` and not colliding with `touch` (used when all 16 vec4 registers have live lanes).
-    let pick_free_lanes = |max_wr: &mut u8, op_idx: usize, touch: [Option<VReg>; 4], count: usize| -> Result<Vec<PhysLane>, String> {
-        let mut busy_slots = live_after[op_idx];
-        for v in touch.into_iter().flatten() {
-            busy_slots |= alloc_map[v.0 as usize].half_mask();
-        }
+    // A select can still stage its intermediates when no whole register is free.
+    let pick_free_lanes = |max_wr: &mut u8, op_idx: usize, count: usize| -> Result<Vec<PhysLane>, String> {
+        let busy_slots = live_at[op_idx];
         let mut out = Vec::with_capacity(count);
         for s in 0..64u8 {
             if (busy_slots & (0b11u128 << (s * 2))) == 0 {
@@ -599,7 +648,7 @@ fn pack_program_with_policy(
                         }
                         let written_h16 = u128::from(expand_mask4_to_h16(word_mask4)) << (r * 8);
                         let clobber = written_h16 & !own_h16;
-                        if (live_after[op_idx] & clobber) == 0 {
+                        if (live_at[op_idx] & clobber) == 0 {
                             raw_bundles.push(RawItem::Bundle(Bundle::Ldst(LdstBundle::single(
                                 LdstWord::ld_vary_16(r, vary_index, word_mask4, interp),
                             ))));
@@ -609,10 +658,10 @@ fn pack_program_with_policy(
                     if own_h16 != 0 {
                         // Fallback when destinations were scattered or a buddy lane is live:
                         // stage `LD_VARY_16` into a free half-reg and unpack lane-by-lane.
-                        let (sr, su) = if let Some(hr) = pick_scratch_half(&mut max_work_reg, op_idx, dsts) {
+                        let (sr, su) = if let Some(hr) = pick_scratch_half(&mut max_work_reg, op_idx) {
                             hr
                         } else {
-                            (pick_scratch(&mut max_work_reg, op_idx, dsts)?, false)
+                            (pick_scratch(&mut max_work_reg, op_idx)?, false)
                         };
                         let mut word_mask4 = 0u8;
                         if dsts[0].is_some() || dsts[1].is_some() {
@@ -737,7 +786,7 @@ fn pack_program_with_policy(
                         raw_bundles.push(RawItem::Bundle(Bundle::Ldst(LdstBundle::single(
                             LdstWord::st_vary_16(reg::LDST_DATA, vary_index, st_mask4),
                         ))));
-                    } else if let Some((sr, su)) = pick_scratch_half(&mut max_work_reg, op_idx, srcs) {
+                    } else if let Some((sr, su)) = pick_scratch_half(&mut max_work_reg, op_idx) {
                         emit_pack_f16_half(&mut raw_bundles, sr, su, srcs, &alloc_map);
                         let mov = VectorAlu {
                             unit: AluUnit::Vmul,
@@ -807,10 +856,9 @@ fn pack_program_with_policy(
                         raw_bundles.push(RawItem::Bundle(Bundle::Ldst(LdstBundle::single(
                             LdstWord::st_vary(reg::LDST_DATA, vary_index, mask4),
                         ))));
-                    } else if let Ok(scratch) = pick_scratch(&mut max_work_reg, op_idx, srcs) {
-                        // PROVEN T34/T51: `r27` (`LDST_DATA`) is a 1-bundle pipeline register, so
-                        // assemble all 4 lanes in persistent `scratch`, then move `scratch -> r27` in
-                        // ONE vec4 ALU bundle right before `ST_VARY_32` (`hw_reg = 1`).
+                    } else if let Ok(scratch) = pick_scratch(&mut max_work_reg, op_idx) {
+                        // `r27` lasts one bundle: assemble the lanes in `scratch`, then move all of
+                        // them to `r27` in the bundle before the store.
                         emit_pack_reg(&mut raw_bundles, scratch, srcs, &alloc_map);
                         raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle::single(
                             mov_vec4(reg::LDST_DATA, scratch, Swizzle::XYZW),
@@ -837,14 +885,11 @@ fn pack_program_with_policy(
                 }
             }
             MirOp::Unary { op, dst, src, mod1, outmod } => {
-                // Midgard unary operand placement (verified against Midgard ISA + Mali-T860 r2p0):
-                // - Only `Fmov`/`Imov` have `QUIRK_FLIPPED_R24` (`src1 = UNUSED`, `src2 = input`).
-                // - `Inot` (`0x72 = inand`) computes `~(src1 & src2)`, so mirror `input` into BOTH
-                //   `src1` and `src2` (`~(x & x) == ~x`).
-                // - `VLUT` ops (`Frcp`, `Frsqrt`, `Fsqrt`, `Fexp2`, `Flog2`, `Fsin`, `Fcos`) mirror
-                //   `input` into both `src1` and `src2` (avoids `src1 = 31` fault `0x53`), always `Bits32`.
-                // - All other unary ops (`Ffloor`, `Fceil`, `Fround`, `Ftrunc`, `F2i`, `F2u`,
-                //   `I2f`, `U2f`) read their operand from `src1` and take `src2 = UNUSED`.
+                // Operand placement (`docs/hw-specs/rk3399-mali-t860-midgard.md` section 7.2):
+                // - the two moves read source 2;
+                // - `Inot` is `~(a & b)`, so both sources name the operand;
+                // - every other operation reads source 1. The lookup unit gets the operand in both
+                //   sources, and 32-bit lanes only.
                 let (d, s) = (phys(dst), phys(src));
                 let unit = op.preferred_unit();
                 let pure_f16 = d.prec == MirPrecision::F16
@@ -942,13 +987,14 @@ fn pack_program_with_policy(
             }
             MirOp::BinaryImm { op, dst, a, mod_a, imm_bits, outmod } => {
                 let (d, pa) = (phys(dst), phys(a));
-                if d.prec == MirPrecision::F16 && pa.prec == MirPrecision::F16 && op.supports_f16() {
-                    let imm16 = if op.is_integer_out() {
-                        (imm_bits & 0xFFFF) as u16
-                    } else {
-                        f32_to_f16(f32::from_bits(imm_bits))
-                    };
+                // Half literals are stored widened in MIR, including the
+                // selected value in a bitwise mask operation. A comparison's
+                // full-word mask supplies identical bits in either half.
+                let mask = matches!(op, AluOp::Iand | AluOp::Ior | AluOp::Ixor);
+                if d.prec == MirPrecision::F16 && op.supports_f16() && (pa.prec == MirPrecision::F16 || mask) {
+                    let imm16 = f32_to_f16(f32::from_bits(imm_bits));
                     let du = d.is_upper_half();
+                    let (lane, upper) = pa.f16_lane_as_half();
                     let alu = VectorAlu {
                         unit: op.preferred_unit(),
                         op,
@@ -959,9 +1005,9 @@ fn pack_program_with_policy(
                         src2: reg::INLINE_CONST,
                         has_inline_const: true,
                         mask: WriteMask(1u8 << d.lane),
-                        swizzle1: Swizzle::splat(pa.lane4()),
+                        swizzle1: Swizzle::splat(lane),
                         swizzle2: Swizzle::XXXX,
-                        mod1: src_f16_mod(mod_a, du, pa.is_upper_half()),
+                        mod1: src_f16_mod(mod_a, du, upper),
                         mod2: SrcMod { rep_low: du, ..SrcMod::NONE },
                         outmod,
                     };
@@ -993,147 +1039,90 @@ fn pack_program_with_policy(
                 }
             }
             MirOp::Fma { dst, a, b, mod_a, mod_b, c, mod_c, outmod } => {
-                // 1-cycle Midgard hardware FMA: `VMUL` writes `r24` (`PIPE_VMUL`), and `VADD`
-                // in the exact same bundle reads `r24` and adds `c` (register or inline const)!
-                let (d, pa, pb) = (phys(dst), phys(a), phys(b));
-                let c_is_f16 = match c {
-                    FmaC::Reg(vc) => phys(vc).prec == MirPrecision::F16,
-                    FmaC::Imm(_) => true,
-                };
-                if d.prec == MirPrecision::F16
-                    && pa.prec == MirPrecision::F16
-                    && pb.prec == MirPrecision::F16
-                    && c_is_f16
-                {
-                    let mask = WriteMask(1u8 << d.lane);
-                    let du = d.is_upper_half();
-                    let vmul = VectorAlu {
-                        unit: AluUnit::Vmul,
-                        op: AluOp::Fmul,
-                        reg_mode: RegMode::Bits16,
-                        dest_override: DestOverride::None,
-                        dst: reg::PIPE_VMUL,
-                        src1: pa.reg,
-                        src2: pb.reg,
-                        has_inline_const: false,
-                        mask,
-                        swizzle1: Swizzle::splat(pa.lane4()),
-                        swizzle2: Swizzle::splat(pb.lane4()),
-                        mod1: src_f16_mod(mod_a, du, pa.is_upper_half()),
-                        mod2: src_f16_mod(mod_b, du, pb.is_upper_half()),
-                        outmod: OutMod::None,
-                    };
-                    let (src2, swizzle2, mod2, has_ic, inline_const) = match c {
-                        FmaC::Reg(vc) => {
-                            let pc = phys(vc);
-                            (
-                                pc.reg,
-                                Swizzle::splat(pc.lane4()),
-                                src_f16_mod(mod_c, du, pc.is_upper_half()),
-                                false,
-                                None,
-                            )
-                        }
-                        FmaC::Imm(bits) => {
-                            let h = f32_to_f16(f32::from_bits(bits));
-                            (
-                                reg::INLINE_CONST,
-                                Swizzle::XXXX,
-                                SrcMod { abs: mod_c.abs, neg: mod_c.neg, rep_low: du, ..SrcMod::NONE },
-                                true,
-                                Some([u32::from(h), 0, 0, 0]),
-                            )
-                        }
-                    };
-                    let vadd = VectorAlu {
-                        unit: AluUnit::Vadd,
-                        op: AluOp::Fadd,
-                        reg_mode: RegMode::Bits16,
-                        dest_override: DestOverride::None,
-                        dst: d.reg,
-                        src1: reg::PIPE_VMUL,
-                        src2,
-                        has_inline_const: has_ic,
-                        mask,
-                        swizzle1: Swizzle::splat(d.lane4()),
-                        swizzle2,
-                        mod1: SrcMod::NONE,
-                        mod2,
-                        outmod,
-                    };
-                    raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle {
-                        vmul: Some(vmul),
-                        vadd: Some(vadd),
-                        vlut: None,
-                        branch: None,
-                        inline_const,
-                    })));
+                // Forward the product in r24. Both units can read from
+                // the same r26, using separate lanes for distinct literals.
+                let (d, pa) = (phys(dst), phys(a));
+                let half = d.prec == MirPrecision::F16 && pa.prec == MirPrecision::F16
+                    && [b, c].into_iter().filter_map(FmaSrc::reg).all(|v| phys(v).prec == MirPrecision::F16);
+                let (reg_mode, mask) = if half {
+                    (RegMode::Bits16, WriteMask(1u8 << d.lane))
                 } else {
-                    let mask = WriteMask::single_lane(d.lane4());
-                    let vmul = VectorAlu {
-                        unit: AluUnit::Vmul,
-                        op: AluOp::Fmul,
-                        reg_mode: RegMode::Bits32,
-                        dest_override: DestOverride::None,
-                        dst: reg::PIPE_VMUL,
-                        src1: pa.reg,
-                        src2: pb.reg,
-                        has_inline_const: false,
-                        mask,
-                        swizzle1: Swizzle::splat(pa.lane4()),
-                        swizzle2: Swizzle::splat(pb.lane4()),
-                        mod1: src_widen_mod(mod_a, pa),
-                        mod2: src_widen_mod(mod_b, pb),
-                        outmod: OutMod::None,
-                    };
-                    let (src2, swizzle2, mod2, has_ic, inline_const) = match c {
-                        FmaC::Reg(vc) => {
-                            let pc = phys(vc);
-                            (pc.reg, Swizzle::splat(pc.lane4()), src_widen_mod(mod_c, pc), false, None)
+                    (RegMode::Bits32, WriteMask::single_lane(d.lane4()))
+                };
+                let source_mod = |m, lane: PhysLane| {
+                    if half { src_f16_mod(m, d.is_upper_half(), lane.is_upper_half()) }
+                    else { src_widen_mod(m, lane) }
+                };
+                let mut inline_const = None;
+                let mut rhs = |src: FmaSrc, m: SrcMod, lane: u8| match src {
+                    FmaSrc::Reg(v) => {
+                        let p = phys(v);
+                        (p.reg, Swizzle::splat(p.lane4()), source_mod(m, p))
+                    }
+                    FmaSrc::Imm(bits) => {
+                        let values = inline_const.get_or_insert([0; 4]);
+                        if half {
+                            set_const_h16(values, lane as usize, f32_to_f16(f32::from_bits(bits)));
+                        } else {
+                            values[lane as usize] = bits;
                         }
-                        FmaC::Imm(bits) => (
-                            reg::INLINE_CONST,
-                            Swizzle::XXXX,
-                            SrcMod { abs: mod_c.abs, neg: mod_c.neg, ..SrcMod::NONE },
-                            true,
-                            Some([bits, 0, 0, 0]),
-                        ),
-                    };
-                    let vadd = VectorAlu {
-                        unit: AluUnit::Vadd,
-                        op: AluOp::Fadd,
-                        reg_mode: RegMode::Bits32,
-                        dest_override: dest_ov(d),
-                        dst: d.reg,
-                        src1: reg::PIPE_VMUL,
-                        src2,
-                        has_inline_const: has_ic,
-                        mask,
-                        swizzle1: Swizzle::splat(d.lane4()),
-                        swizzle2,
-                        mod1: SrcMod::NONE,
-                        mod2,
-                        outmod,
-                    };
-                    raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle {
-                        vmul: Some(vmul),
-                        vadd: Some(vadd),
-                        vlut: None,
-                        branch: None,
-                        inline_const,
-                    })));
-                }
+                        let m = SrcMod { abs: m.abs, neg: m.neg, rep_low: half && d.is_upper_half(), ..SrcMod::NONE };
+                        (reg::INLINE_CONST, Swizzle::splat(lane), m)
+                    }
+                };
+                let (src2, swizzle2, mod2) = rhs(b, mod_b, 0);
+                let vmul = VectorAlu {
+                    unit: AluUnit::Vmul,
+                    op: AluOp::Fmul,
+                    reg_mode,
+                    dest_override: DestOverride::None,
+                    dst: reg::PIPE_VMUL,
+                    src1: pa.reg,
+                    src2,
+                    has_inline_const: src2 == reg::INLINE_CONST,
+                    mask,
+                    swizzle1: Swizzle::splat(pa.lane4()),
+                    swizzle2,
+                    mod1: source_mod(mod_a, pa),
+                    mod2,
+                    outmod: OutMod::None,
+                };
+                let distinct = matches!(b, FmaSrc::Imm(_)) && b != c;
+                let (src2, swizzle2, mod2) = rhs(c, mod_c, u8::from(distinct));
+                let vadd = VectorAlu {
+                    unit: AluUnit::Vadd,
+                    op: AluOp::Fadd,
+                    reg_mode,
+                    dest_override: if half { DestOverride::None } else { dest_ov(d) },
+                    dst: d.reg,
+                    src1: reg::PIPE_VMUL,
+                    src2,
+                    has_inline_const: src2 == reg::INLINE_CONST,
+                    mask,
+                    swizzle1: Swizzle::splat(d.lane4()),
+                    swizzle2,
+                    mod1: SrcMod::NONE,
+                    mod2,
+                    outmod,
+                };
+                raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle {
+                    vmul: Some(vmul),
+                    vadd: Some(vadd),
+                    vlut: None,
+                    branch: None,
+                    inline_const,
+                })));
             }
             MirOp::Select { dst, cond, a, b } => {
                 // Fallback branchless select (normally lowered earlier by `opt::lower_selects`).
                 let (d, pc, pa, pb) = (phys(dst), phys(cond), phys(a), phys(b));
-                let (s0, s1) = if let Ok(s) = pick_scratch(&mut max_work_reg, op_idx, [Some(cond), Some(a), Some(b), None]) {
+                let (s0, s1) = if let Ok(s) = pick_scratch(&mut max_work_reg, op_idx) {
                     (
                         PhysLane { reg: s, lane: 0, prec: MirPrecision::F32 },
                         PhysLane { reg: s, lane: 1, prec: MirPrecision::F32 },
                     )
                 } else {
-                    let lanes = pick_free_lanes(&mut max_work_reg, op_idx, [Some(cond), Some(a), Some(b), Some(dst)], 2)?;
+                    let lanes = pick_free_lanes(&mut max_work_reg, op_idx, 2)?;
                     (lanes[0], lanes[1])
                 };
                 let mk_cmp = |op: AluOp, dst_pl: PhysLane| VectorAlu {
@@ -1293,7 +1282,13 @@ fn pack_program_with_policy(
                 extra,
                 dsts,
             } => {
-                let in_srcs = [Some(coord_x), Some(coord_y), extra, None];
+                // A plain 2D sample consumes only xy. Fill the unused pair with the same
+                // swizzle so r28 is fully defined without a second move of inline zero.
+                let in_srcs = if op == TexOp::Sample2dImplicit && extra.is_none() {
+                    [coord_x, coord_y, coord_x, coord_y].map(Some)
+                } else {
+                    [Some(coord_x), Some(coord_y), extra, None]
+                };
                 emit_pack_reg(&mut raw_bundles, reg::TEX_IO_0, in_srcs, &alloc_map);
                 let mask4 = 0xF;
                 raw_bundles.push(RawItem::Bundle(Bundle::Tex(TexBundle {
@@ -1310,7 +1305,8 @@ fn pack_program_with_policy(
                 emit_unpack_reg(&mut raw_bundles, reg::TEX_IO_0, dsts, &alloc_map);
             }
             MirOp::Deriv { dy, dst, src } => {
-                // Hardware Midgard screen-space derivative on T-pipe (`op=13 derivative, mode=0 DFDX / 1 DFDY`)!
+                // Derivative on the texture pipeline (`docs/hw-specs/rk3399-mali-t860-midgard.md`
+                // section 7.5).
                 let (pd, ps) = (phys(dst), phys(src));
                 raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle::single(
                     VectorAlu {
@@ -1350,36 +1346,44 @@ fn pack_program_with_policy(
             }
             MirOp::Jump(target) => {
                 raw_bundles.push(RawItem::Branch {
-                    cond: BranchCond::Always,
-                    target,
-                    cmp: None,
+                    cond: BranchCond::Always, target, alu: AluBundle::empty(),
                 });
             }
             MirOp::BranchIf { cond, jump_if_zero, target } => {
-                // Midgard conditional branch: `VADD` writes `r31` (`reg::SELECT`) and `BranchExtended`
-                // (`cond16 = 0x5555` `IfFalse` or `0xAAAA` `IfTrue`) reads `r31` in the same bundle!
-                let pc = phys(cond);
-                let cmp = VectorAlu {
-                    unit: AluUnit::Vadd,
-                    op: if jump_if_zero { AluOp::Ine } else { AluOp::Ieq },
-                    reg_mode: RegMode::Bits32,
-                    dest_override: DestOverride::None,
-                    dst: reg::SELECT,
-                    src1: pc.reg,
-                    src2: reg::INLINE_CONST,
-                    has_inline_const: true,
-                    mask: WriteMask::XYZW,
-                    swizzle1: Swizzle::splat(pc.lane),
-                    swizzle2: Swizzle::XXXX,
-                    mod1: SrcMod::NONE,
-                    mod2: SrcMod::NONE,
-                    outmod: OutMod::None,
+                // A scalar comparison emits one VADD with splatted inputs. When its
+                // entire lifetime ends here it can set all of r31 directly (§7.4).
+                let k = cond.0 as usize;
+                let direct = jump_if_zero && op_idx > 0 && first[k] == op_idx - 1 && last[k] == op_idx
+                    && prog.prec(cond) == MirPrecision::F32
+                    && matches!(prog.ops[op_idx - 1],
+                        MirOp::Binary { op, dst, .. } | MirOp::BinaryImm { op, dst, .. }
+                        if dst == cond && op.is_comparison());
+                let alu = if direct {
+                    let Some(RawItem::Bundle(Bundle::Alu(mut alu))) = raw_bundles.pop() else { unreachable!() };
+                    let cmp = alu.vadd.as_mut().unwrap();
+                    cmp.dst = reg::SELECT;
+                    cmp.mask = WriteMask::XYZW;
+                    alu
+                } else {
+                    let pc = phys(cond);
+                    AluBundle::single(VectorAlu {
+                        unit: AluUnit::Vadd,
+                        op: if jump_if_zero { AluOp::Ine } else { AluOp::Ieq },
+                        reg_mode: RegMode::Bits32,
+                        dest_override: DestOverride::None,
+                        dst: reg::SELECT,
+                        src1: pc.reg,
+                        src2: reg::INLINE_CONST,
+                        has_inline_const: true,
+                        mask: WriteMask::XYZW,
+                        swizzle1: Swizzle::splat(pc.lane),
+                        swizzle2: Swizzle::XXXX,
+                        mod1: SrcMod::NONE,
+                        mod2: SrcMod::NONE,
+                        outmod: OutMod::None,
+                    }, Some([0; 4]))
                 };
-                raw_bundles.push(RawItem::Branch {
-                    cond: BranchCond::IfFalse,
-                    target,
-                    cmp: Some(cmp),
-                });
+                raw_bundles.push(RawItem::Branch { cond: BranchCond::IfFalse, target, alu });
             }
             MirOp::Discard => {
                 let mut b = AluBundle::empty();
@@ -1395,6 +1399,7 @@ fn pack_program_with_policy(
                         && pg.prec == MirPrecision::F32
                         && pb.prec == MirPrecision::F32
                         && pa.prec == MirPrecision::F32
+                        && pr.reg != 0
                         && pr.reg == pg.reg
                         && pr.reg == pb.reg
                         && pr.reg == pa.reg
@@ -1409,6 +1414,7 @@ fn pack_program_with_policy(
                         && pg.prec == MirPrecision::F16
                         && pb.prec == MirPrecision::F16
                         && pa.prec == MirPrecision::F16
+                        && pr.reg != 0
                         && pr.half_reg() == pg.half_reg()
                         && pr.half_reg() == pb.half_reg()
                         && pr.half_reg() == pa.half_reg()
@@ -1421,61 +1427,22 @@ fn pack_program_with_policy(
                         continue;
                     }
                 }
-                // General path with `r0` overlap guard: if `rgba` mixes precisions or reads `F16`
-                // lanes from `r0`, stage into a disjoint register so widening to 32-bit `r0` never
-                // clobbers another half-lane in `r0` before it is read.
-                let any_f16_in_r0 = rgba
-                    .into_iter()
-                    .flatten()
-                    .any(|v| {
-                        let p = phys(v);
-                        p.reg == 0 && p.prec == MirPrecision::F16
-                    });
-                if any_f16_in_r0 {
-                    // `WriteOut` exits the shader, so any register disjoint from `rgba` is safe;
-                    // prefer a free register within `0..=max_work_reg` so occupancy tier never regresses.
-                    let mut touch_mask = 0u16;
-                    for v in rgba.into_iter().flatten() {
-                        touch_mask |= 1u16 << phys(v).reg;
-                    }
-                    let mut lanes = live_after[op_idx];
-                    let mut busy = 0u16;
-                    while lanes != 0 {
-                        let r = lanes.trailing_zeros() / 8;
-                        busy |= 1u16 << r;
-                        lanes &= !(0xFFu128 << (8 * r));
-                    }
-                    let stage_reg = (0..=max_work_reg)
-                        .find(|&r| ((busy | touch_mask) & (1u16 << r)) == 0)
-                        .or_else(|| (0..=max_work_reg).find(|&r| (touch_mask & (1u16 << r)) == 0))
-                        .or_else(|| {
-                            let r = (!(busy | touch_mask)).trailing_zeros() as u8;
-                            if r < reg::WORK_MAX {
-                                max_work_reg = max_work_reg.max(r);
-                                Some(r)
-                            } else {
-                                let r2 = (!touch_mask).trailing_zeros() as u8;
-                                if r2 < reg::WORK_MAX {
-                                    max_work_reg = max_work_reg.max(r2);
-                                    Some(r2)
-                                } else {
-                                    None
-                                }
-                            }
-                        })
-                        .unwrap_or(0);
-                    emit_pack_reg(&mut raw_bundles, stage_reg, rgba, &alloc_map);
-                    raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle::writeout_from(
-                        stage_reg,
-                        Swizzle::BGRA,
-                    ))));
-                } else {
-                    emit_pack_reg(&mut raw_bundles, 0, rgba, &alloc_map);
-                    raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle::writeout_from(
-                        0,
-                        Swizzle::BGRA,
-                    ))));
+                // General path: gather the color in a staging register other than `r0`. The shader
+                // ends here, so only the color's own registers matter. Prefer an unused register,
+                // then one of the color's: `emit_pack_reg` gathers in place unless `F16` lanes
+                // there would be widened over each other.
+                let (mut color, mut f16_color) = (1u16, 0u16);
+                for p in rgba.into_iter().flatten().map(phys) {
+                    color |= 1 << p.reg;
+                    f16_color |= u16::from(p.prec == MirPrecision::F16) << p.reg;
                 }
+                let outside = |mask: u16| (1..=max_work_reg).find(|r| mask & (1 << r) == 0);
+                let stage_reg = outside(color)
+                    .or_else(|| outside(f16_color))
+                    .unwrap_or_else(|| color.trailing_ones() as u8);
+                max_work_reg = max_work_reg.max(stage_reg);
+                emit_pack_reg(&mut raw_bundles, stage_reg, rgba, &alloc_map);
+                raw_bundles.push(RawItem::Bundle(Bundle::Alu(AluBundle::writeout_from(stage_reg, Swizzle::BGRA))));
             }
         }
     }
@@ -1483,6 +1450,7 @@ fn pack_program_with_policy(
 
     // Local Midgard VLIW coalescing: pair independent LDST loads (2 ops/bundle) and pack
     // independent VMUL + VADD + VLUT ALU ops + multi-lane inline constants into shared bundles!
+    prune_reloads(&mut raw_bundles);
     let alu_coalesced = coalesce_raw_bundles(raw_bundles, false);
     let scheduled = list_schedule(alu_coalesced);
     let mut raw_bundles = coalesce_raw_bundles(scheduled, true);
@@ -1497,81 +1465,58 @@ fn pack_program_with_policy(
 
     // Pass 1: compute quadword offset and tag of every emitted bundle and resolve label positions.
     let mut label_qw: Vec<Option<(usize, BundleTag)>> = vec![None; prog.next_label as usize];
-    let mut concrete: Vec<(usize, BundleKind)> = Vec::with_capacity(raw_bundles.len());
+    let mut finalized = Vec::with_capacity(raw_bundles.len());
+    let mut fixups = Vec::new();
     let mut cur_qw = 0usize;
     let mut pending_labels: Vec<Label> = Vec::new();
 
     for item in raw_bundles {
-        match item {
-            RawItem::Label(lbl) => pending_labels.push(lbl),
-            RawItem::Bundle(b) => {
-                let tag = b.tag();
-                for lbl in pending_labels.drain(..) {
-                    label_qw[lbl.0 as usize] = Some((cur_qw, tag));
-                }
-                let qw = b.quadwords();
-                concrete.push((cur_qw, BundleKind::Ready(b)));
-                cur_qw += qw;
+        let bundle = match item {
+            RawItem::Label(lbl) => {
+                pending_labels.push(lbl);
+                continue;
             }
-            RawItem::Branch { cond, target, cmp } => {
-                // Alu4 (1 qw) for unconditional jump, Alu12 (3 qw: VMUL+Branch+inline_const) for BranchIf.
-                let (qw, tag) = if cmp.is_some() {
-                    (3usize, BundleTag::Alu12)
-                } else {
-                    (1usize, BundleTag::Alu4)
-                };
-                for lbl in pending_labels.drain(..) {
-                    label_qw[lbl.0 as usize] = Some((cur_qw, tag));
-                }
-                concrete.push((cur_qw, BundleKind::Branch { cond, target, cmp, qw }));
-                cur_qw += qw;
+            RawItem::Bundle(b) => b,
+            RawItem::Branch { cond, target, mut alu } => {
+                // The inline payload, if any, is part of the branch's size and tag.
+                alu.branch = Some(BranchExtended {
+                    op: BranchOp::Jump, cond, dest_tag: BundleTag::Invalid, offset: 0,
+                });
+                fixups.push((finalized.len(), cur_qw + alu.quadwords(), target));
+                Bundle::Alu(alu)
             }
+        };
+        for lbl in pending_labels.drain(..) {
+            label_qw[lbl.0 as usize] = Some((cur_qw, bundle.tag()));
         }
+        cur_qw += bundle.quadwords();
+        finalized.push(bundle);
     }
     // Any trailing label resolves to a clean trailing NOP/exit bundle.
     if !pending_labels.is_empty() {
         let nop = Bundle::Alu(AluBundle::single(mov_lane(reg::UNUSED, 0, 0, 0), None));
-        let tag = nop.tag();
-        for lbl in pending_labels.drain(..) {
-            label_qw[lbl.0 as usize] = Some((cur_qw, tag));
+        for lbl in pending_labels {
+            label_qw[lbl.0 as usize] = Some((cur_qw, nop.tag()));
         }
-        concrete.push((cur_qw, BundleKind::Ready(nop)));
+        finalized.push(nop);
     }
 
-    // Pass 2: materialize branches with exact signed quadword displacement and target tag.
-    let mut finalized: Vec<Bundle> = Vec::with_capacity(concrete.len());
-    for (my_qw, kind) in concrete {
-        match kind {
-            BundleKind::Ready(b) => finalized.push(b),
-            BundleKind::Branch { cond, target, cmp, qw } => {
-                let (dst_qw, dst_tag) = label_qw
-                    .get(target.0 as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| format!("unresolved branch label {:?}", target))?;
-                // Midgard `BranchExtended.offset` is relative to the NEXT bundle (`my_qw + qw`).
-                let base_qw = my_qw + qw;
-                let disp = (dst_qw as isize - base_qw as isize) as i32;
-                let mut alu = AluBundle::empty();
-                if let Some(c) = cmp {
-                    alu.vadd = Some(c);
-                    alu.inline_const = Some([0, 0, 0, 0]);
-                }
-                alu.branch = Some(BranchExtended {
-                    op: BranchOp::Jump,
-                    cond,
-                    dest_tag: dst_tag,
-                    offset: disp,
-                });
-                finalized.push(Bundle::Alu(alu));
-            }
-        }
+    // Pass 2: the signed displacement counts from the end of the branch bundle.
+    for (index, base_qw, target) in fixups {
+        let (dst_qw, dst_tag) = label_qw.get(target.0 as usize).copied().flatten()
+            .ok_or_else(|| format!("unresolved branch label {:?}", target))?;
+        let Bundle::Alu(alu) = &mut finalized[index] else { unreachable!() };
+        let branch = alu.branch.as_mut().unwrap();
+        branch.dest_tag = dst_tag;
+        branch.offset = (dst_qw as isize - base_qw as isize) as i32;
     }
 
     // Pass 3: chain lookahead `next_tag` across all bundles and terminate with `END_OF_SHADER`.
     let first_tag = finalized[0].tag();
     let mut code_bytes = Vec::with_capacity(finalized.len() * 16);
+    let mut ldst_bundle_count = 0;
     for i in 0..finalized.len() {
+        ldst_bundle_count += usize::from(matches!(finalized[i], Bundle::Ldst(_)));
         let next_tag = if i + 1 < finalized.len() {
             finalized[i + 1].tag()
         } else {
@@ -1584,7 +1529,7 @@ fn pack_program_with_policy(
     decode_stream(first_tag, &code_bytes)?;
 
     Ok(PackedStage {
-        peak_live_lanes: interval_peak_half_lanes(prog.ops.len(), prog, &first, &last).div_ceil(2),
+        peak_live_lanes,
         code_bytes,
         first_tag,
         work_reg_count,
@@ -1593,18 +1538,14 @@ fn pack_program_with_policy(
         uses_discard: prog.uses_discard,
         reads_fragcoord: prog.reads_fragcoord,
         bundle_count: finalized.len(),
+        ldst_bundle_count,
     })
 }
 
 enum RawItem {
     Label(Label),
     Bundle(Bundle),
-    Branch { cond: BranchCond, target: Label, cmp: Option<VectorAlu> },
-}
-
-enum BundleKind {
-    Ready(Bundle),
-    Branch { cond: BranchCond, target: Label, cmp: Option<VectorAlu>, qw: usize },
+    Branch { cond: BranchCond, target: Label, alu: AluBundle },
 }
 
 #[inline]
@@ -1646,8 +1587,8 @@ const fn dest_ov(d: PhysLane) -> DestOverride {
     }
 }
 
-fn is_safe_coalesce_alu(a: &VectorAlu) -> bool {
-    if a.dst >= reg::WORK_MAX {
+fn is_safe_coalesce_alu(a: &VectorAlu, forwards_mul: bool) -> bool {
+    if a.dst >= reg::WORK_MAX && !(forwards_mul && a.unit == AluUnit::Vmul && a.dst == reg::PIPE_VMUL) {
         return false;
     }
     let ok_src = |r: u8| r < 24 || r == reg::UNUSED || r == reg::INLINE_CONST;
@@ -2119,39 +2060,11 @@ fn try_merge_fma_simd(dst: &mut AluBundle, next: &AluBundle) -> bool {
     if dst.vlut.is_some() || next.vlut.is_some() || dst.branch.is_some() || next.branch.is_some() {
         return false;
     }
-    let (Some(mut dm), Some(mut da), Some(nm), Some(mut na)) = (dst.vmul, dst.vadd, next.vmul, next.vadd) else {
+    let (Some(dm), Some(da), Some(nm), Some(na)) = (dst.vmul, dst.vadd, next.vmul, next.vadd) else {
         return false;
     };
-    if dm.dst != reg::PIPE_VMUL
-        || nm.dst != reg::PIPE_VMUL
-        || da.src1 != reg::PIPE_VMUL
-        || na.src1 != reg::PIPE_VMUL
-        || dm.reg_mode != nm.reg_mode
-        || da.reg_mode != na.reg_mode
-        || dm.reg_mode != da.reg_mode
-        || dm.dest_override != nm.dest_override
-        || da.dest_override != na.dest_override
-        || dm.mask != da.mask
-        || nm.mask != na.mask
-        || (dm.mask.0 & nm.mask.0) != 0
-    {
-        return false;
-    }
-    if dm.op != nm.op
-        || dm.src1 != nm.src1
-        || dm.src2 != nm.src2
-        || dm.outmod != nm.outmod
-        || dm.has_inline_const
-        || nm.has_inline_const
-    {
-        return false;
-    }
-    if da.op != na.op
-        || da.dst != na.dst
-        || da.dst >= reg::WORK_MAX
-        || da.src2 != na.src2
-        || da.outmod != na.outmod
-        || da.has_inline_const != na.has_inline_const
+    if dm.dst != reg::PIPE_VMUL || da.src1 != reg::PIPE_VMUL || da.dst >= reg::WORK_MAX
+        || dm.reg_mode != da.reg_mode || dm.mask != da.mask || nm.mask != na.mask
     {
         return false;
     }
@@ -2169,64 +2082,16 @@ fn try_merge_fma_simd(dst: &mut AluBundle, next: &AluBundle) -> bool {
         }
     }
 
-    let merged_const = if dm.reg_mode == RegMode::Bits16 {
-        let Some((msw1, mm1)) = try_merge_src16(dm.mask.0, dm.swizzle1, dm.mod1, nm.mask.0, nm.swizzle1, nm.mod1) else {
-            return false;
-        };
-        let Some((msw2, mm2)) = try_merge_src16(dm.mask.0, dm.swizzle2, dm.mod2, nm.mask.0, nm.swizzle2, nm.mod2) else {
-            return false;
-        };
-        let Some((asw1, am1)) = try_merge_src16(da.mask.0, da.swizzle1, da.mod1, na.mask.0, na.swizzle1, na.mod1) else {
-            return false;
-        };
-        let (asw2, am2, mc) = if da.has_inline_const {
-            if da.src2 != reg::INLINE_CONST || da.mod2.float_bits() != na.mod2.float_bits() {
-                return false;
-            }
-            let (Some(dc), Some(nc)) = (dst.inline_const, next.inline_const) else {
-                return false;
-            };
-            let mut req = [None; 8];
-            collect_const16_req(&da, &dc, &mut req);
-            collect_const16_req(&na, &nc, &mut req);
-            let Some((sw, m, c)) = place_const16_lanes(None, 0, &req, da.mod2.float_bits()) else {
-                return false;
-            };
-            (sw, m, Some(c))
-        } else {
-            let Some((sw, m)) = try_merge_src16(da.mask.0, da.swizzle2, da.mod2, na.mask.0, na.swizzle2, na.mod2) else {
-                return false;
-            };
-            (sw, m, dst.inline_const)
-        };
-        dm.mask = WriteMask(dm.mask.0 | nm.mask.0);
-        dm.swizzle1 = msw1;
-        dm.mod1 = mm1;
-        dm.swizzle2 = msw2;
-        dm.mod2 = mm2;
-        da.mask = WriteMask(da.mask.0 | na.mask.0);
-        da.swizzle1 = asw1;
-        da.mod1 = am1;
-        da.swizzle2 = asw2;
-        da.mod2 = am2;
-        mc
-    } else {
-        if dm.mod1 != nm.mod1 || dm.mod2 != nm.mod2 || da.mod1 != na.mod1 || da.mod2 != na.mod2 {
-            return false;
-        }
-        let used = op_const_used_h16(&da);
-        let Some(mc) = remap_inline_const_lanes(dst.inline_const, used, &mut na, next.inline_const) else {
-            return false;
-        };
-        let dm4 = dm.mask.to_mask4();
-        let nm4 = nm.mask.to_mask4();
-        dm.mask = WriteMask(dm.mask.0 | nm.mask.0);
-        dm.swizzle1 = merge_swizzle(dm.swizzle1, dm4, nm.swizzle1, nm4);
-        dm.swizzle2 = merge_swizzle(dm.swizzle2, dm4, nm.swizzle2, nm4);
-        da.mask = WriteMask(da.mask.0 | na.mask.0);
-        da.swizzle1 = merge_swizzle(da.swizzle1, dm4, na.swizzle1, nm4);
-        da.swizzle2 = merge_swizzle(da.swizzle2, dm4, na.swizzle2, nm4);
-        mc
+    // Place both sets of literals in r26. While packing the multiplier
+    // preserve lanes still in use by the adder, then reserve the result.
+    let add_used = op_const_used_h16(&da);
+    let used = op_const_used_h16(&dm) | add_used;
+    let Some((dm, values)) = try_merge_vec_op(&dm, &nm, dst.inline_const, next.inline_const, used, add_used) else {
+        return false;
+    };
+    let mul_used = op_const_used_h16(&dm);
+    let Some((da, merged_const)) = try_merge_vec_op(&da, &na, values, next.inline_const, mul_used | add_used, mul_used) else {
+        return false;
     };
 
     let mut trial = dst.clone();
@@ -2248,24 +2113,40 @@ fn try_merge_alu_bundle(dst: &mut AluBundle, next: &AluBundle) -> bool {
     if try_merge_fma_simd(dst, next) {
         return true;
     }
-    // Extract single ALU op from `next` (only single-op bundles are merged into `dst`).
-    let mut next_ops = [next.vmul, next.vadd, next.vlut].into_iter().flatten();
-    let Some(mut op_b) = next_ops.next() else {
-        return false;
+    let single = |bundle: &AluBundle| {
+        let mut ops = [bundle.vmul, bundle.vadd, bundle.vlut].into_iter().flatten();
+        let op = ops.next()?;
+        ops.next().is_none().then_some(op)
     };
-    if next_ops.next().is_some() {
+    if let Some(op) = single(next) {
+        return try_add_alu(dst, op, next.inline_const);
+    }
+    // A ready instruction may precede an already packed group. In either
+    // order require independence in both directions before changing slots.
+    let Some(op) = single(dst) else { return false };
+    let mut trial = next.clone();
+    if !try_add_alu(&mut trial, op, dst.inline_const) {
         return false;
     }
-    if !is_safe_coalesce_alu(&op_b) {
+    *dst = trial;
+    true
+}
+
+fn try_add_alu(dst: &mut AluBundle, mut op_b: VectorAlu, constants: Option<[u32; 4]>) -> bool {
+    if !is_safe_coalesce_alu(&op_b, false) {
         return false;
     }
+    // A multiply forwarded to the adder is private to this bundle. VLUT
+    // can still use its own slot if it touches neither side of the pair.
+    let forwards_mul = op_b.unit == AluUnit::Vlut
+        && dst.vadd.is_some_and(|a| a.src1 == reg::PIPE_VMUL && a.op == AluOp::Fadd);
 
     // Check half-lane-exact RAW, WAW, and WAR hazard freedom against every op already in `dst`.
     let b_write = (op_b.dst, alu_write_h16(&op_b));
     let b_reads = alu_read_lanes_h16(&op_b);
     let mut all_used_h16 = 0u8;
     for existing in [dst.vmul, dst.vadd, dst.vlut].into_iter().flatten() {
-        if !is_safe_coalesce_alu(&existing) {
+        if !is_safe_coalesce_alu(&existing, forwards_mul) {
             return false;
         }
         let a_write = (existing.dst, alu_write_h16(&existing));
@@ -2287,7 +2168,7 @@ fn try_merge_alu_bundle(dst: &mut AluBundle, next: &AluBundle) -> bool {
         let other_used = dst.vadd.map_or(0, |a| op_const_used_h16(&a))
             | dst.vlut.map_or(0, |a| op_const_used_h16(&a));
         if let Some((merged, merged_const)) =
-            try_merge_vec_op(&ex, &op_b, dst.inline_const, next.inline_const, all_used_h16, other_used)
+            try_merge_vec_op(&ex, &op_b, dst.inline_const, constants, all_used_h16, other_used)
         {
             let mut trial = dst.clone();
             trial.vmul = Some(merged);
@@ -2302,7 +2183,7 @@ fn try_merge_alu_bundle(dst: &mut AluBundle, next: &AluBundle) -> bool {
         let other_used = dst.vmul.map_or(0, |a| op_const_used_h16(&a))
             | dst.vlut.map_or(0, |a| op_const_used_h16(&a));
         if let Some((merged, merged_const)) =
-            try_merge_vec_op(&ex, &op_b, dst.inline_const, next.inline_const, all_used_h16, other_used)
+            try_merge_vec_op(&ex, &op_b, dst.inline_const, constants, all_used_h16, other_used)
         {
             let mut trial = dst.clone();
             trial.vadd = Some(merged);
@@ -2333,7 +2214,7 @@ fn try_merge_alu_bundle(dst: &mut AluBundle, next: &AluBundle) -> bool {
     };
 
     let Some(merged_const) =
-        remap_inline_const_lanes(dst.inline_const, all_used_h16, &mut op_b, next.inline_const)
+        remap_inline_const_lanes(dst.inline_const, all_used_h16, &mut op_b, constants)
     else {
         return false;
     };
@@ -2375,10 +2256,6 @@ impl LaneMask {
 
     fn insert_f32(&mut self, r: u8, mask4: u8) {
         self.insert_h16(r, expand_mask4_to_h16(mask4));
-    }
-
-    fn intersects(self, other: Self) -> bool {
-        self.work & other.work != 0 || self.special & other.special != 0
     }
 
     fn visit(self, mut f: impl FnMut(usize)) {
@@ -2425,18 +2302,139 @@ fn ldst_masks(w: LdstWord) -> (LaneMask, LaneMask) {
     (reads, writes)
 }
 
-fn pair_loads(a: &LdstBundle, b: &LdstBundle) -> bool {
-    let single_load = |l: &LdstBundle| {
-        l.op1.op == LdstOp::Nop
-            && l.op0.reg < reg::WORK_MAX
-            && !matches!(l.op0.op, LdstOp::Nop | LdstOp::StVary32 | LdstOp::StVary16)
-    };
-    if !single_load(a) || !single_load(b) || a.op0.reg == b.op0.reg {
-        return false;
+fn work_load(w: LdstWord) -> bool {
+    w.reg < reg::WORK_MAX && !matches!(w.op, LdstOp::Nop | LdstOp::StVary32 | LdstOp::StVary16)
+}
+
+/// Prove that every fragment written has alpha exactly 1.0. Trace the required
+/// work-register words backwards through plain moves. At a control-flow split
+/// both successors must hold. Unknown producers or loops keep blending enabled.
+pub fn opaque_writeouts(code: &[(usize, BundleTag, Bundle)]) -> bool {
+    let mut entry = vec![0u64; code.len()];
+    let mut needed = 0u64;
+    let mut wrote = false;
+    for (i, &(off, tag, ref bundle)) in code.iter().enumerate().rev() {
+        match bundle {
+            Bundle::Tex(_) => {} // Texture results are outside the work registers.
+            Bundle::Ldst(ld) => for w in [ld.op0, ld.op1] {
+                if work_load(w) && needed & (u64::from(w.mask4) << (4 * w.reg)) != 0 { return false; }
+            }
+            Bundle::Alu(a) => {
+                if let Some(b) = a.branch {
+                    match b.op {
+                        BranchOp::WriteOut => {
+                            // A retry must reproduce the same r0 from an unchanged source.
+                            let Some(mov) = a.vmul else { return false };
+                            if !tag.is_writeout() || b.cond != BranchCond::Always || b.dest_tag != tag
+                                || b.offset != -(a.quadwords() as i32) || mov.dst != 0 || mov.src2 == 0
+                                || mov.mask != WriteMask(0xbf) || a.vadd.is_some() || a.vlut.is_some() {
+                                return false;
+                            }
+                            wrote = true;
+                            needed = 1 << 3;
+                        }
+                        BranchOp::Discard => {
+                            if b.cond == BranchCond::Always { needed = 0; }
+                        }
+                        BranchOp::Jump => {
+                            let Some(dest) = (off + tag.byte_len()).checked_add_signed(b.offset as isize * 16) else { return false };
+                            let Ok(j) = code.binary_search_by_key(&dest, |b| b.0) else { return false };
+                            if j <= i || code[j].1 != b.dest_tag { return false; }
+                            if b.cond == BranchCond::Always { needed = 0; }
+                            needed |= entry[j];
+                        }
+                    }
+                }
+                let mut writes = 0;
+                let mut reads = 0;
+                for op in [a.vmul, a.vadd, a.vlut].into_iter().flatten() {
+                    if op.dst >= reg::WORK_MAX { continue; }
+                    let shift = 4 * op.dst;
+                    let mask = WriteMask(alu_write_h16(&op)).to_mask4();
+                    let relevant = needed & (u64::from(mask) << shift);
+                    if relevant == 0 { continue; }
+                    if op.op != AluOp::Fmov || op.reg_mode != RegMode::Bits32 || op.dest_override != DestOverride::None
+                        || op.mod2 != SrcMod::NONE || op.outmod != OutMod::None || writes & relevant != 0
+                        || (!a.is_writeout() && op.mask.0 != expand_mask4_to_h16(mask)) {
+                        return false;
+                    }
+                    writes |= relevant;
+                    for lane in 0..4 {
+                        if relevant & (1 << (shift + lane)) == 0 { continue; }
+                        let src = op.swizzle2.lane(lane);
+                        if op.src2 < reg::WORK_MAX {
+                            reads |= 1 << (4 * op.src2 + src);
+                        } else if op.src2 != reg::INLINE_CONST
+                            || a.inline_const.is_none_or(|c| c[src as usize] != 1.0f32.to_bits()) {
+                            return false;
+                        }
+                    }
+                }
+                // Independent units all read the state before this bundle.
+                needed = (needed & !writes) | reads;
+            }
+        }
+        entry[i] = needed;
     }
-    let (ar, aw) = ldst_masks(a.op0);
-    let (br, bw) = ldst_masks(b.op0);
-    !aw.intersects(bw) && !aw.intersects(br) && !ar.intersects(bw)
+    wrote && needed == 0
+}
+
+/// Rematerialization can put the same input word back into an untouched lane.
+/// Track exact contents before scheduling, when each load still has its own bundle.
+fn prune_reloads(raw: &mut Vec<RawItem>) {
+    let mut known = [[None; 4]; reg::WORK_MAX as usize];
+    raw.retain_mut(|item| {
+        match item {
+            RawItem::Bundle(Bundle::Ldst(l)) if work_load(l.op0) && l.op1.op == LdstOp::Nop => {
+                let w = &mut l.op0;
+                for lane in 0..4 {
+                    if w.mask4 & (1 << lane) == 0 { continue; }
+                    let key = (w.op, w.index, w.offset, w.interp, w.swizzle.lane(lane));
+                    if known[w.reg as usize][lane as usize].replace(key) == Some(key) {
+                        w.mask4 &= !(1 << lane);
+                    }
+                }
+                return w.mask4 != 0;
+            }
+            RawItem::Bundle(Bundle::Alu(a)) if a.branch.is_none() => {
+                for op in [a.vmul, a.vadd, a.vlut].into_iter().flatten() {
+                    let Some(words) = known.get_mut(op.dst as usize) else { continue };
+                    let written = alu_write_h16(&op);
+                    for (i, word) in words.iter_mut().enumerate() {
+                        if written & (3 << (2 * i)) != 0 { *word = None; }
+                    }
+                }
+            }
+            RawItem::Bundle(Bundle::Tex(_)) => {}
+            _ => known.fill([None; 4]),
+        }
+        true
+    });
+}
+
+/// Independent destinations can use the two load slots. For the same destination,
+/// combine disjoint words of the same source into one masked, swizzled load (§7.3).
+fn merge_loads(a: &LdstBundle, b: &LdstBundle) -> Option<LdstBundle> {
+    let next = b.op0;
+    if b.op1.op != LdstOp::Nop || !work_load(next) || !work_load(a.op0)
+        || (a.op1.op != LdstOp::Nop && !work_load(a.op1)) {
+        return None;
+    }
+    let mut joined = *a;
+    let w = if a.op0.reg == next.reg {
+        &mut joined.op0
+    } else if a.op1.op == LdstOp::Nop {
+        return Some(LdstBundle::pair(a.op0, next));
+    } else {
+        &mut joined.op1
+    };
+    if w.mask4 & next.mask4 != 0
+        || *w != (LdstWord { mask4: w.mask4, swizzle: w.swizzle, ..next }) {
+        return None;
+    }
+    w.swizzle = merge_swizzle(w.swizzle, w.mask4, next.swizzle, next.mask4);
+    w.mask4 |= next.mask4;
+    Some(joined)
 }
 
 enum SchedPayload {
@@ -2544,8 +2542,8 @@ fn schedule_window(window: &mut Vec<SchedNode>, out: &mut Vec<RawItem>) {
                     let mut joined = prev.clone();
                     try_merge_alu_bundle(&mut joined, a).then_some(Bundle::Alu(joined))
                 }
-                (Some(Bundle::Ldst(prev)), SchedPayload::Single(Bundle::Ldst(l))) if pair_loads(prev, l) =>
-                    Some(Bundle::Ldst(LdstBundle::pair(prev.op0, l.op0))),
+                (Some(Bundle::Ldst(prev)), SchedPayload::Single(Bundle::Ldst(l))) =>
+                    merge_loads(prev, l).map(Bundle::Ldst),
                 _ => None,
             };
             let key = (trial.is_some(), height[i], core::cmp::Reverse(i));
@@ -2605,8 +2603,8 @@ fn coalesce_raw_bundles(raw: Vec<RawItem>, pair_ldst: bool) -> Vec<RawItem> {
         match item {
             RawItem::Bundle(Bundle::Ldst(next_ls)) if pair_ldst => {
                 if let Some(RawItem::Bundle(Bundle::Ldst(prev_ls))) = out.last_mut() {
-                    if pair_loads(prev_ls, &next_ls) {
-                        *prev_ls = LdstBundle::pair(prev_ls.op0, next_ls.op0);
+                    if let Some(joined) = merge_loads(prev_ls, &next_ls) {
+                        *prev_ls = joined;
                         continue;
                     }
                 }
@@ -2941,22 +2939,18 @@ pub(crate) fn alu_sig(prog: &MirProg, op: &MirOp) -> Option<(u32, VReg)> {
             dst,
         )),
         MirOp::Fma { dst, a, b, mod_a, mod_b, mod_c, outmod, c } => {
-            let imm_bit = u32::from(matches!(c, FmaC::Imm(_)));
-            let cp = match c {
-                FmaC::Reg(vc) => p(vc),
-                FmaC::Imm(_) => p(dst),
-            };
+            let imm_bits = u32::from(matches!(c, FmaSrc::Imm(_))) | (u32::from(matches!(b, FmaSrc::Imm(_))) << 1);
             Some((
                 0x4000
-                    | (imm_bit << 10)
+                    | (imm_bits << 10)
                     | ((mod_a.float_bits() as u32) << 6)
                     | ((mod_b.float_bits() as u32) << 4)
                     | ((mod_c.float_bits() as u32) << 2)
                     | (outmod as u32)
                     | (p(dst) << 16)
                     | (p(a) << 17)
-                    | (p(b) << 18)
-                    | (cp << 19),
+                    | (p(b.reg().unwrap_or(dst)) << 18)
+                    | (p(c.reg().unwrap_or(dst)) << 19),
                 dst,
             ))
         }
@@ -2976,11 +2970,7 @@ fn can_simd8_alu(prog: &MirProg, op: &MirOp) -> bool {
         }
         MirOp::BinaryImm { op: b, dst, a, .. } => f16(dst) && f16(a) && b.supports_f16(),
         MirOp::Fma { dst, a, b, c, .. } => {
-            let c_ok = match c {
-                FmaC::Reg(vc) => f16(vc),
-                FmaC::Imm(_) => true,
-            };
-            f16(dst) && f16(a) && f16(b) && c_ok
+            f16(dst) && f16(a) && [b, c].into_iter().filter_map(FmaSrc::reg).all(f16)
         }
         _ => false,
     }
@@ -3021,7 +3011,7 @@ fn any_free_f32_slot(free_mask: u128) -> Option<u8> {
 #[inline]
 fn pick_ungrouped_f16_slot(
     free_mask: u128,
-    f16_hr_counts: &[u8; 32],
+    half_regs: u32,
     reserved_mask: u128,
     max_regs: u8,
 ) -> Option<u8> {
@@ -3043,7 +3033,7 @@ fn pick_ungrouped_f16_slot(
         }
         // 2. Next prefer a 64-bit half-reg that already holds `F16` values (keeping `F32` regs intact).
         for hr in 0..(max_regs * 2) {
-            if f16_hr_counts[hr as usize] > 0 {
+            if (half_regs >> hr) & 1 != 0 {
                 let hmask = ((cand >> (hr * 4)) & 0xF) as u8;
                 if hmask != 0 {
                     return Some(hr * 4 + hmask.trailing_zeros() as u8);
@@ -3057,13 +3047,58 @@ fn pick_ungrouped_f16_slot(
     try_from(free_mask & !reserved_mask).or_else(|| try_from(free_mask))
 }
 
+struct Allocation {
+    map: Vec<PhysLane>,
+    regs: u8,
+    first: Vec<usize>,
+    last: Vec<usize>,
+    /// Occupied physical half-lanes including both inputs and outputs of each op.
+    live_at: Vec<u128>,
+}
+
+impl Allocation {
+    fn peak(&self) -> usize {
+        self.live_at.iter().map(|m| m.count_ones() as usize).max().unwrap_or(0).div_ceil(2)
+    }
+}
+
+/// Split lifetimes at definitions and unconditional transfers in an acyclic
+/// program. All successors have been visited by the time a branch is reached.
+/// Both arms still use the same physical lane for a value live at their join.
+fn branch_ranges(prog: &MirProg) -> Vec<Vec<(usize, usize)>> {
+    let mut ranges = vec![Vec::new(); prog.next_vreg as usize];
+    let mut labels: Vec<Vec<usize>> = vec![Vec::new(); prog.next_label as usize];
+    let mut ends = std::collections::BTreeMap::<usize, usize>::new();
+    for (i, op) in prog.ops.iter().enumerate().rev() {
+        if matches!(op, MirOp::Jump(_) | MirOp::Discard | MirOp::FragWriteOut { .. }) {
+            for (v, end) in core::mem::take(&mut ends) {
+                ranges[v].push((i + 1, end));
+            }
+        }
+        match *op {
+            MirOp::Label(l) => labels[l.0 as usize].extend(ends.keys().copied()),
+            MirOp::BranchIf { target, .. } | MirOp::Jump(target) => {
+                for &v in &labels[target.0 as usize] { ends.entry(v).or_insert(i); }
+            }
+            _ => {}
+        }
+        visit_defs(op, |v| {
+            let k = v.0 as usize;
+            ranges[k].push((i, ends.remove(&k).unwrap_or(i)));
+        });
+        visit_uses(op, |v| { ends.entry(v.0 as usize).or_insert(i); });
+    }
+    for (v, end) in ends { ranges[v].push((0, end)); }
+    ranges
+}
+
 /// Linear-scan liveness allocator over Midgard's 128 × 16-bit half-lanes (`r0.h0..r15.h7`),
 /// where `F32` values occupy aligned pairs `(2k, 2k+1)` and `F16` values occupy single half-lanes
 /// with buddy-packing, 64-bit `hr` affinity, and 128-bit 8-wide `F16` SIMD affinity.
 ///
 /// Handles loops conservatively by extending any value live across a backward branch to the
 /// end of that loop so loop-carried variables are never clobbered.
-fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<usize>), String> {
+fn allocate_lanes(prog: &MirProg) -> Result<Allocation, String> {
     let n = prog.next_vreg as usize;
     let (first, last, back_edges) = live_intervals(prog, prog.ops.iter());
 
@@ -3241,11 +3276,12 @@ fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<
         }
     }
 
-    let try_alloc = |max_regs: u8| -> Option<(Vec<PhysLane>, u8)> {
+    let try_alloc = |max_regs: u8, split: &[Vec<(usize, usize)>]| {
         let max_h16 = usize::from(max_regs) * 8;
-        let mut active: Vec<(usize, u128, Option<u8>)> = Vec::new(); // (last_idx, half_mask, f16_hr)
-        let mut free_mask: u128 = if max_h16 >= 128 { u128::MAX } else { (1u128 << max_h16) - 1 };
-        let mut f16_hr_counts = [0u8; 32];
+        let available = if max_h16 >= 128 { u128::MAX } else { (1u128 << max_h16) - 1 };
+        let mut live_at = vec![0u128; prog.ops.len()];
+        let mut half_regs = vec![0u32; prog.ops.len()];
+        let mut retiring = vec![0u128; prog.ops.len()];
         let mut group_target: Vec<Option<u8>> = vec![None; group_kind.len()];
         let mut group_rem = group_live_count.clone();
         let mut hr_open = [0u16; 32];
@@ -3255,25 +3291,33 @@ fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<
         let mut max_reg = 0u8;
 
         for &v in &order {
-            let start = first[v];
-            // Expire intervals that ended strictly before `start`.
-            let mut idx = 0;
-            while idx < active.len() {
-                if active[idx].0 < start {
-                    let (_, mask, hr_opt) = active.swap_remove(idx);
-                    free_mask |= mask;
-                    if let Some(hr) = hr_opt {
-                        f16_hr_counts[hr as usize] = f16_hr_counts[hr as usize].saturating_sub(1);
-                    }
-                } else {
-                    idx += 1;
+            // The register file bounds how many live spans cross an op.
+            // Count source and destination endpoints separately.
+            let prec = prog.prec(VReg(v as u32));
+            let full = [(first[v], last[v])];
+            let spans = split.get(v).map_or(full.as_slice(), Vec::as_slice);
+            let mut free_mask = available;
+            let mut half_busy = 0u32;
+            for &(start, end) in spans {
+                let mut initial = live_at[start];
+                // One ALU bundle reads its sources before writing its
+                // single result, including a product forwarded through r24.
+                if let MirOp::Mov { dst, .. } | MirOp::Unary { dst, .. }
+                     | MirOp::Binary { dst, .. } | MirOp::BinaryImm { dst, .. }
+                     | MirOp::Fma { dst, .. } = prog.ops[start]
+                {
+                    if dst.0 as usize == v { initial &= !retiring[start]; }
+                }
+                free_mask &= !initial;
+                for &mask in &live_at[start + 1..end + 1] { free_mask &= !mask; }
+                if prec == MirPrecision::F16 {
+                    for &mask in &half_regs[start..=end] { half_busy |= mask; }
                 }
             }
             if free_mask == 0 {
                 return None;
             }
 
-            let prec = prog.prec(VReg(v as u32));
             let gid = vec_group[v];
             let pl_phys = if prec == MirPrecision::F32 {
                 let mut chosen: Option<u8> = None; // s32 in 0..64
@@ -3407,7 +3451,7 @@ fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<
                 }
                 let s16 = match chosen {
                     Some(s) => s,
-                    None => pick_ungrouped_f16_slot(free_mask, &f16_hr_counts, reserved_mask, max_regs)?,
+                    None => pick_ungrouped_f16_slot(free_mask, half_busy, reserved_mask, max_regs)?,
                 };
                 if gid != u32::MAX {
                     let g = gid as usize;
@@ -3447,29 +3491,34 @@ fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<
             };
 
             let mask = pl_phys.half_mask();
-            free_mask &= !mask;
-            let hr_opt = if prec == MirPrecision::F16 {
-                let hr = pl_phys.half_reg();
-                f16_hr_counts[hr as usize] += 1;
-                Some(hr)
-            } else {
-                None
-            };
-            map[v] = pl_phys;
-            if pl_phys.reg > max_reg {
-                max_reg = pl_phys.reg;
+            for &(start, end) in spans {
+                for busy in &mut live_at[start..=end] { *busy |= mask; }
+                if start < end { retiring[end] |= mask; }
+                if prec == MirPrecision::F16 {
+                    let bit = 1u32 << pl_phys.half_reg();
+                    for busy in &mut half_regs[start..=end] { *busy |= bit; }
+                }
             }
-            active.push((last[v], mask, hr_opt));
+            map[v] = pl_phys;
+            max_reg = max_reg.max(pl_phys.reg);
         }
 
         let work_regs = (max_reg + 1).clamp(1, reg::WORK_MAX);
-        Some((map, work_regs))
+        Some((map, work_regs, live_at))
     };
 
-    let (map, work_regs) = try_alloc(4)
-        .or_else(|| try_alloc(8))
-        .or_else(|| try_alloc(reg::WORK_MAX - 1))
-        .or_else(|| try_alloc(reg::WORK_MAX))
+    let (map, regs, live_at) = try_alloc(4, &[])
+        .or_else(|| {
+            let ranges = if back_edges == 0 && prog.ops.iter().any(|op| matches!(op, MirOp::BranchIf { .. })) {
+                branch_ranges(prog)
+            } else {
+                Vec::new()
+            };
+            let compact = if ranges.is_empty() { None } else { try_alloc(4, &ranges) };
+            compact.or_else(|| try_alloc(8, &ranges))
+                .or_else(|| try_alloc(reg::WORK_MAX - 1, &ranges))
+                .or_else(|| try_alloc(reg::WORK_MAX, &ranges))
+        })
         .ok_or_else(|| {
             let peak_h = interval_peak_half_lanes(prog.ops.len(), prog, &first, &last);
             format!(
@@ -3478,7 +3527,7 @@ fn allocate_lanes(prog: &MirProg) -> Result<(Vec<PhysLane>, u8, Vec<usize>, Vec<
                 back_edges,
             )
         })?;
-    Ok((map, work_regs, first, last))
+    Ok(Allocation { map, regs, first, last, live_at })
 }
 
 fn visit_vregs(op: &MirOp, mut f: impl FnMut(VReg)) {
@@ -3497,10 +3546,7 @@ fn visit_vregs(op: &MirOp, mut f: impl FnMut(VReg)) {
         }
         MirOp::Fma { dst, a, b, c, .. } => {
             f(a);
-            f(b);
-            if let FmaC::Reg(vc) = c {
-                f(vc);
-            }
+            for src in [b, c].into_iter().filter_map(FmaSrc::reg) { f(src); }
             f(dst);
         }
         MirOp::Binary { dst, a, b, .. } => {
@@ -3673,6 +3719,7 @@ pub(crate) fn dce_mir(prog: &MirProg) -> MirProg {
         ubo_count: prog.ubo_count,
         uses_discard: prog.uses_discard,
         reads_fragcoord: prog.reads_fragcoord,
+        packed_attributes: prog.packed_attributes.clone(),
     }
 }
 
@@ -3770,7 +3817,7 @@ fn optimize_mir(prog: &MirProg, policy: RematPolicy) -> MirProg {
                 .into_iter()
                 .flatten()
                 .any(|v| def_count[v.0 as usize] == 1 && use_count[v.0 as usize] >= 2),
-            RematPolicy::RematAllLoads => true,
+            RematPolicy::PerBlock | RematPolicy::RematAllLoads => true,
         }
     };
 
@@ -3838,6 +3885,7 @@ fn optimize_mir(prog: &MirProg, policy: RematPolicy) -> MirProg {
         ubo_count: prog.ubo_count,
         uses_discard: prog.uses_discard,
         reads_fragcoord: prog.reads_fragcoord,
+        packed_attributes: prog.packed_attributes.clone(),
     };
 
     // Guard any non-remat vreg that is genuinely read before its first write.
@@ -3946,6 +3994,15 @@ fn optimize_mir(prog: &MirProg, policy: RematPolicy) -> MirProg {
                         let rhs_rew = rewrite(rhs);
                         MirOp::Binary { op: b, dst, a: a_rew, b: rhs_rew, mod_a, mod_b, outmod }
                     }
+                } else if matches!(b, AluOp::Flt | AluOp::Fle)
+                    && matches!(remat[ra.0 as usize], Some(Remat::Const(_)))
+                {
+                    // c < x and -x < -c agree even for signed zeros and unordered
+                    // operands. Keep the constant on the inline side of the compare.
+                    let Some(Remat::Const(bits)) = remat[ra.0 as usize] else { unreachable!() };
+                    let imm_bits = fold_float_mod(bits, mod_a) ^ 0x8000_0000;
+                    let mod_a = SrcMod { neg: !mod_b.neg, ..mod_b };
+                    MirOp::BinaryImm { op: b, dst, a: rewrite(rhs), mod_a, imm_bits, outmod }
                 } else if is_commutative_alu(b)
                     && can_fold_imm(rb, ra)
                     && matches!(remat[ra.0 as usize], Some(Remat::Const(_)))
@@ -3966,11 +4023,8 @@ fn optimize_mir(prog: &MirProg, policy: RematPolicy) -> MirProg {
             }
             MirOp::Fma { dst, a, b, mod_a, mod_b, c, mod_c, outmod } => {
                 let a = rewrite(a);
-                let b = rewrite(b);
-                let c = match c {
-                    FmaC::Reg(vc) => FmaC::Reg(rewrite(vc)),
-                    FmaC::Imm(bits) => FmaC::Imm(bits),
-                };
+                let b = b.map(&mut rewrite);
+                let c = c.map(&mut rewrite);
                 MirOp::Fma { dst, a, b, mod_a, mod_b, c, mod_c, outmod }
             }
             MirOp::Select { dst, cond, a, b } => {
@@ -4094,10 +4148,7 @@ pub(crate) fn visit_uses(op: &MirOp, mut f: impl FnMut(VReg)) {
         }
         MirOp::Fma { a, b, c, .. } => {
             f(a);
-            f(b);
-            if let FmaC::Reg(vc) = c {
-                f(vc);
-            }
+            for src in [b, c].into_iter().filter_map(FmaSrc::reg) { f(src); }
         }
         MirOp::Select { cond, a, b, .. } => {
             f(cond);
@@ -4154,6 +4205,63 @@ mod tests {
     }
 
     #[test]
+    fn both_forwarding_units_keep_their_literals_when_r26_fills() {
+        let pair = |lane: u8, scale: u32, bias: u32| {
+            let mask = WriteMask::single_lane(lane);
+            let mut mul = alu(AluOp::Fmul, reg::PIPE_VMUL, 0, reg::INLINE_CONST, mask);
+            let mut add = alu(AluOp::Fadd, 1, reg::PIPE_VMUL, reg::INLINE_CONST, mask);
+            mul.swizzle2 = Swizzle::XXXX;
+            add.swizzle2 = Swizzle::splat(1);
+            AluBundle {
+                vmul: Some(mul), vadd: Some(add), vlut: None, branch: None,
+                inline_const: Some([scale, bias, 0, 0]),
+            }
+        };
+        let mut group = pair(0, 11, 12);
+        assert!(try_merge_alu_bundle(&mut group, &pair(1, 21, 22)));
+        let full = group.clone();
+        assert!(!try_merge_alu_bundle(&mut group, &pair(2, 22, 32)));
+        assert_eq!(group, full);
+        assert!(try_merge_alu_bundle(&mut group, &pair(2, 22, 11)));
+        assert!(try_merge_alu_bundle(&mut group, &pair(3, 12, 21)));
+        let values = group.inline_const.unwrap();
+        let unpack = |op: VectorAlu| [0, 1, 2, 3].map(|i| values[op.swizzle2.lane(i) as usize]);
+        assert_eq!(unpack(group.vmul.unwrap()), [11, 21, 22, 12]);
+        assert_eq!(unpack(group.vadd.unwrap()), [12, 22, 11, 21]);
+    }
+
+    #[test]
+    fn vlut_can_share_a_forwarded_multiply_and_add_in_either_order() {
+        let pair = AluBundle {
+            vmul: Some(alu(AluOp::Fmul, reg::PIPE_VMUL, 0, 1, WriteMask::X)),
+            vadd: Some(alu(AluOp::Fadd, 2, reg::PIPE_VMUL, reg::INLINE_CONST, WriteMask::X)),
+            vlut: None,
+            inline_const: Some([7, 0, 0, 0]),
+            branch: None,
+        };
+        for (src, dst, mask, ok) in [
+            (3, 4, WriteMask::X, true),
+            (2, 4, WriteMask::X, false),
+            (3, 0, WriteMask::X, false),
+            (3, 1, WriteMask::X, false),
+            (3, 2, WriteMask::X, false),
+            (2, 0, WriteMask::Y, true),
+        ] {
+            let lut = AluBundle::single(alu(AluOp::Frcp, dst, src, src, mask), None);
+            for (first, second) in [(&pair, &lut), (&lut, &pair)] {
+                let mut joined = first.clone();
+                assert_eq!(try_merge_alu_bundle(&mut joined, second), ok);
+                if ok {
+                    assert_eq!(joined, AluBundle { vlut: lut.vlut, ..pair.clone() });
+                    assert!(joined.quadwords() <= 4);
+                } else {
+                    assert_eq!(joined, *first);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn merge_remaps_inline_consts_per_active_lane() {
         let chunk = |mask, sw, constants| {
             let mut op = alu(AluOp::Fadd, 1, 0, reg::INLINE_CONST, mask);
@@ -4199,6 +4307,151 @@ mod tests {
 
     fn load(r: u8) -> RawItem {
         RawItem::Bundle(Bundle::Ldst(LdstBundle::single(LdstWord::ld_attr(r, r.into(), 15))))
+    }
+
+    #[test]
+    fn opaque_alpha_must_be_one_on_every_path_and_after_every_lane_write() {
+        let literal = |bits| {
+            let v = mov_lane(3, 1, reg::INLINE_CONST, 2);
+            Bundle::Alu(AluBundle::single(v, Some([0, 0, bits, 0])))
+        };
+        let one = literal(1.0f32.to_bits());
+        let end = Bundle::Alu(AluBundle::writeout_from(3, Swizzle::lanes(2, 0, 3, 1)));
+        let check = |items: &[Bundle]| {
+            let mut off = 0;
+            let code: Vec<_> = items.iter().map(|b| {
+                let item = (off, b.tag(), b.clone());
+                off += b.tag().byte_len();
+                item
+            }).collect();
+            opaque_writeouts(&code)
+        };
+        let jump = |offset| Bundle::Alu(AluBundle {
+            branch: Some(BranchExtended { op: BranchOp::Jump, cond: BranchCond::IfFalse, dest_tag: end.tag(), offset }),
+            ..AluBundle::empty()
+        });
+        let skip = jump(one.quadwords() as i32);
+        assert!(check(&[one.clone(), end.clone()]));
+        assert!(check(&[one.clone(), skip.clone(), one.clone(), end.clone()]));
+        assert!(!check(&[skip.clone(), one.clone(), end.clone()]));
+        assert!(!check(&[one.clone(), skip, literal(0x3f7f_ffff), end.clone()]));
+        assert!(!check(&[one.clone(), jump(-1), end.clone()]));
+        let load = |mask| Bundle::Ldst(LdstBundle::single(LdstWord::ld_vary(3, 2, mask, VaryInterp::Flat)));
+        assert!(check(&[one.clone(), load(0xd), end.clone()]));
+        assert!(!check(&[one.clone(), load(2), end.clone()]));
+        let mut half = mov_lane(3, 0, 4, 0);
+        half.reg_mode = RegMode::Bits16;
+        half.mask = WriteMask(1 << 3);
+        assert!(!check(&[one.clone(), Bundle::Alu(AluBundle::single(half, None)), end.clone()]));
+        let mut neg = mov_lane(3, 1, 3, 1);
+        neg.mod2 = SrcMod::NEG;
+        assert!(!check(&[one, Bundle::Alu(AluBundle::single(neg, None)), end]));
+        assert!(!check(&[]));
+    }
+
+    #[test]
+    fn register_tiers_account_for_the_cost_of_repeated_loads() {
+        let stage = |r, bundles, loads| PackedStage {
+            code_bytes: Vec::new(), first_tag: BundleTag::EndOfShader, work_reg_count: r,
+            uniform_reg_count: 0, ubo_count: 0, uses_discard: false, reads_fragcoord: false,
+            bundle_count: bundles, ldst_bundle_count: loads, peak_live_lanes: 0,
+        };
+        for (compact, wide, expected) in [
+            (stage(4, 197, 43), stage(8, 138, 9), 8),
+            (stage(4, 253, 63), stage(8, 178, 13), 8),
+            (stage(4, 154, 16), stage(7, 130, 6), 4),
+            (stage(4, 96, 64), stage(8, 98, 1), 4),
+            (stage(8, 775, 95), stage(16, 500, 35), 8),
+            (stage(8, 8000, 1000), stage(15, 7240, 7), 15),
+        ] {
+            assert_eq!(PackedStage::prefer(compact.clone(), wide.clone()).work_reg_count, expected);
+            assert_eq!(PackedStage::prefer(wide, compact).work_reg_count, expected);
+        }
+    }
+
+    #[test]
+    fn split_inputs_load_each_vector_once_per_path() {
+        let mut p = MirProg::default();
+        let end = p.label();
+        let [x, y, flag] = core::array::from_fn(|_| p.vreg());
+        p.push(MirOp::LoadAttrVec4 {
+            dsts: [Some(x), Some(y), None, None], attr_index: 1,
+        });
+        p.push(MirOp::LoadAttrVec4 {
+            dsts: [Some(flag), None, None, None], attr_index: 2,
+        });
+        for i in 0..2 {
+            let a = p.vreg();
+            p.push(MirOp::Binary {
+                op: AluOp::Fadd, dst: a, a: x, b: y, mod_a: SrcMod::NONE, mod_b: SrcMod::NONE, outmod: OutMod::None,
+            });
+            p.push(MirOp::StoreVaryVec4 {
+                srcs: [x, a, y, x].map(Some), vary_index: i, prec: MirPrecision::F32,
+            });
+            if i == 0 { p.push(MirOp::BranchIf { cond: flag, jump_if_zero: true, target: end }); }
+        }
+        p.push(MirOp::Label(end));
+        let stage = pack_program_with_policy(&p, RematPolicy::PerBlock, true).unwrap();
+        let code = decode_stream(stage.first_tag, &stage.code_bytes).unwrap();
+        let mut loads = [0; 2];
+        let mut path = 0;
+        for (_, _, bundle) in code {
+            match bundle {
+                Bundle::Alu(a) if a.branch.is_some() => path += 1,
+                Bundle::Ldst(l) => for w in [l.op0, l.op1] {
+                    if w.op == LdstOp::LdAttr32 && w.index == 1 {
+                        assert_eq!(w.mask4.count_ones(), 2);
+                        loads[path] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(loads, [1, 1]);
+    }
+
+    #[test]
+    fn masked_loads_merge_only_for_compatible_sources() {
+        let x = LdstWord::ld_vary(3, 5, 1, VaryInterp::Flat);
+        let z = LdstWord { swizzle: Swizzle::YYYY, mask4: 4, ..x };
+        let other = LdstWord::ld_ubo(4, 0, 16);
+        let a = LdstBundle::single(x);
+        let b = LdstBundle::single(z);
+        let merged = merge_loads(&a, &b).unwrap();
+        assert_eq!(merged.op0.mask4, 5);
+        assert_eq!((merged.op0.swizzle.lane(0), merged.op0.swizzle.lane(2)), (0, 1));
+        assert_eq!(merged.op1, LdstWord::nop());
+        for pair in [LdstBundle::pair(x, other), LdstBundle::pair(other, x)] {
+            let l = merge_loads(&pair, &b).unwrap();
+            assert!([l.op0, l.op1].contains(&merged.op0));
+            assert!([l.op0, l.op1].contains(&other));
+        }
+        for incompatible in [
+            x, LdstWord { index: 4, ..z }, LdstWord { interp: VaryInterp::Perspective, ..z },
+            LdstWord { op: LdstOp::LdVary16, ..z }, LdstWord::st_vary(reg::LDST_DATA, 1, 4),
+        ] {
+            assert!(merge_loads(&a, &LdstBundle::single(incompatible)).is_none());
+        }
+        let lo = LdstBundle::single(LdstWord { mask4: 3, ..other });
+        let hi = LdstBundle::single(LdstWord { mask4: 12, offset: 32, ..other });
+        assert!(merge_loads(&lo, &hi).is_none());
+    }
+
+    #[test]
+    fn reloads_respect_half_writes_swizzles_and_control_flow() {
+        let mut raw = vec![
+            load(0), load(0), single(alu16(AluOp::Fadd, 0, 2, 3, 1 << 5)), load(0),
+            RawItem::Bundle(Bundle::Ldst(LdstBundle::single(LdstWord {
+                swizzle: Swizzle::lanes(0, 2, 2, 3), ..LdstWord::ld_attr(0, 0, 15)
+            }))),
+            load(0), RawItem::Label(Label(0)), load(0),
+        ];
+        prune_reloads(&mut raw);
+        let masks: Vec<_> = raw.iter().filter_map(|item| match item {
+            RawItem::Bundle(Bundle::Ldst(l)) => Some(l.op0.mask4),
+            _ => None,
+        }).collect();
+        assert_eq!(masks, [15, 4, 2, 2, 15]);
     }
 
     #[test]
@@ -4274,6 +4527,83 @@ mod tests {
     }
 
     #[test]
+    fn only_a_dying_source_can_supply_the_destination_of_one_alu_bundle() {
+        for prec in [MirPrecision::F32, MirPrecision::F16] {
+            for later_use in [false, true] {
+                let mut p = MirProg::default();
+                let count = if prec == MirPrecision::F32 { 16 } else { 32 };
+                let mut values: Vec<_> = (0..count).map(|i| {
+                    let v = p.vreg_with_prec(prec);
+                    p.push(MirOp::Const { dst: v, bits: (i as f32).to_bits() });
+                    v
+                }).collect();
+                let input = values[0];
+                let dst = p.vreg_with_prec(prec);
+                p.push(MirOp::BinaryImm {
+                    op: AluOp::Fadd, dst, a: input, mod_a: SrcMod::NONE,
+                    imm_bits: 0.5f32.to_bits(), outmod: OutMod::None,
+                });
+                values[0] = dst;
+                if later_use { values.push(input); }
+                for part in values.chunks(4) {
+                    p.push(MirOp::StoreVaryVec4 {
+                        srcs: core::array::from_fn(|i| part.get(i).copied()), vary_index: 1, prec,
+                    });
+                }
+                let alloc = allocate_lanes(&p).unwrap();
+                assert_eq!(alloc.regs, if later_use { 5 } else { 4 });
+                assert_eq!(alloc.map[input.0 as usize] == alloc.map[dst.0 as usize], !later_use);
+                let width = if prec == MirPrecision::F32 { 2 } else { 1 };
+                assert_eq!(alloc.live_at[count].count_ones(), 32 + u32::from(later_use) * width);
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_arms_share_lanes_but_the_join_preserves_live_inputs() {
+        let mut p = MirProg::default();
+        let other = p.label();
+        let join = p.label();
+        let cond = p.vreg();
+        let carry = p.vreg();
+        p.push(MirOp::LoadAttrVec4 { dsts: [Some(cond), Some(carry), None, None], attr_index: 0 });
+        p.push(MirOp::BranchIf { cond, jump_if_zero: true, target: other });
+        let result: [_; 4] = core::array::from_fn(|_| p.vreg());
+        for v in result { p.push(MirOp::Const { dst: v, bits: 0 }); }
+        p.push(MirOp::Jump(join));
+        p.push(MirOp::Label(other));
+        let temp: [_; 15] = core::array::from_fn(|_| {
+            let v = p.vreg();
+            p.push(MirOp::Const { dst: v, bits: 1.0f32.to_bits() });
+            v
+        });
+        for part in temp.chunks(4) {
+            p.push(MirOp::StoreVaryVec4 {
+                srcs: core::array::from_fn(|i| part.get(i).copied()), vary_index: 1, prec: MirPrecision::F32,
+            });
+        }
+        for v in result { p.push(MirOp::Const { dst: v, bits: 2.0f32.to_bits() }); }
+        p.push(MirOp::Label(join));
+        p.push(MirOp::StoreVaryVec4 { srcs: result.map(Some), vary_index: 2, prec: MirPrecision::F32 });
+        p.push(MirOp::StoreVaryVec4 {
+            srcs: [Some(carry), None, None, None], vary_index: 3, prec: MirPrecision::F32,
+        });
+        let Allocation { map, regs, .. } = allocate_lanes(&p).unwrap();
+        assert_eq!(regs, 4);
+        let occupied = |values: &[VReg]| {
+            let mut used = map[carry.0 as usize].half_mask();
+            for v in values {
+                let lanes = map[v.0 as usize].half_mask();
+                assert_eq!(used & lanes, 0);
+                used |= lanes;
+            }
+            used
+        };
+        assert_eq!(occupied(&temp).count_ones(), 32);
+        assert_eq!(occupied(&result).count_ones(), 10);
+    }
+
+    #[test]
     fn allocates_128_f16_half_lanes_without_fragmenting_f32_pairs() {
         // Part 1: 128 simultaneously live F16 scalars must allocate cleanly into all 16 work regs
         // with zero overlapping half-lanes.
@@ -4293,7 +4623,7 @@ mod tests {
                 prec: MirPrecision::F16,
             });
         }
-        let (map128, regs128, _, _) = allocate_lanes(&p128).expect("128 live F16 half-lanes must fit in 16 regs");
+        let Allocation { map: map128, regs: regs128, .. } = allocate_lanes(&p128).expect("128 live F16 half-lanes must fit in 16 regs");
         assert_eq!(regs128, 16);
         let mut used128 = 0u128;
         for &v in &f16_vs {
@@ -4334,7 +4664,7 @@ mod tests {
                 prec: MirPrecision::F32,
             });
         }
-        let (map_mix, regs_mix, _, _) =
+        let Allocation { map: map_mix, regs: regs_mix, .. } =
             allocate_lanes(&pmix).expect("64 F16 + 32 F32 interleaved must pack into 16 regs without fragmentation");
         assert_eq!(regs_mix, 16);
         let mut used_mix = 0u128;
@@ -4364,7 +4694,7 @@ mod tests {
                 prec: MirPrecision::F16,
             });
         }
-        let (_, regs32, _, _) = allocate_lanes(&p32).expect("32 live F16 must fit in 4 work regs");
+        let Allocation { regs: regs32, .. } = allocate_lanes(&p32).expect("32 live F16 must fit in 4 work regs");
         assert_eq!(regs32, 4);
     }
 

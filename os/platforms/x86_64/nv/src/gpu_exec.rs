@@ -7,7 +7,7 @@ use crate::mmu::VramAllocator;
 use crate::pushbuf::{PushBuf, FENCE_TAIL_WORDS, SUBCH_3D};
 use crate::qmd::QmdV5;
 use crate::surface::{Surface3d, SurfaceFormat, PITCH_TARGET_ALIGN};
-use crate::tic::{self, Tic, Tsc, TscAddress, TscFilter, TIC_BYTES, TSC_BYTES};
+use crate::tic::{self, Tic, TicFormat, Tsc, TscAddress, TscFilter, TIC_BYTES, TSC_BYTES};
 use crate::transport::{DmaChunks, MAX_CONTIGUOUS_DMA_BYTES};
 use crate::{ce, cmd, launch, DomainChannelId, GpuPtr, NvDevice, NvError,
     NvKernel, NvTransport, PinnedId, Ring, DOMAIN_3D_PUSHBUF_BYTES, DOMAIN_CBUF0_RING_BYTES,
@@ -194,12 +194,13 @@ impl TextureWrites {
         if (ptr.0 | u64::from(tex.row_pitch)) % u64::from(tic::TIC_PITCH_ALIGN) != 0 {
             return Err(GpuError::InvalidAlignment)
         }
-        let mut header = Tic::rgba8(ptr, tex.row_pitch, tex.width, tex.height);
-        match tex.format {
-            ImageFormat::Rgba8 => {}
-            ImageFormat::Bgra8 => header.swizzle.swap(0, 2),
+        let format = match tex.format {
+            ImageFormat::Rgba8 | ImageFormat::Bgra8 => TicFormat::Rgba8,
+            ImageFormat::Rgba16F => TicFormat::Rgba16F,
             ImageFormat::D32F => return Err(GpuError::Unsupported),
-        }
+        };
+        let mut header = Tic::pitch(ptr, tex.row_pitch, tex.width, tex.height, format);
+        if tex.format == ImageFormat::Bgra8 { header.swizzle.swap(0, 2); }
         let filter = |f| match f {
             FilterMode::Nearest => TscFilter::Point,
             FilterMode::Linear => TscFilter::Linear,
@@ -573,8 +574,10 @@ trait Bindings {
         let format = match target.format {
             ImageFormat::Rgba8 => SurfaceFormat::Rgba8,
             ImageFormat::Bgra8 => SurfaceFormat::Bgra8,
+            ImageFormat::Rgba16F => SurfaceFormat::Rgba16F,
             ImageFormat::D32F => return Err(GpuError::Unsupported),
         };
+        if target.samples != Samples::One { return Err(GpuError::Unsupported) }
         let allocation = self.base_va(target.mem, target.offset, target.byte_len()?)?;
         let ptr = GpuPtr(allocation + target.offset);
         if ptr.0 % u64::from(PITCH_TARGET_ALIGN) != 0 || target.row_pitch % PITCH_TARGET_ALIGN != 0 {
@@ -597,13 +600,24 @@ trait Bindings {
         Ok(DomainCmd::Copy2d { src, src_pitch, dst, dst_pitch, width_bytes: region.width_bytes, height: rect[3] })
     }
 
+    fn copy_image(&self, src: Target, dst: Target, region: ImageRegion) -> Result<DomainCmd<'static>, GpuError> {
+        region.check(&src, &dst, ImageOp::Copy)?;
+        let [from, to] = region.rects();
+        let (a, b) = (src.copy_region(from, src.row_pitch)?, dst.copy_region(to, dst.row_pitch)?);
+        Ok(DomainCmd::Copy2d {
+            src: GpuPtr(self.base_va(src.mem, src.offset, src.byte_len()?)? + a.image_offset), src_pitch: src.row_pitch,
+            dst: GpuPtr(self.base_va(dst.mem, dst.offset, dst.byte_len()?)? + b.image_offset), dst_pitch: dst.row_pitch,
+            width_bytes: a.width_bytes, height: from[3],
+        })
+    }
+
     fn resolve_draw<'b>(&'b self, draw: &Cmd<'b>, writes: &mut TextureWrites, rebase: bool) -> Result<DomainDraw<'b>, GpuError> {
         let Cmd::Draw { prog, vertex, index, state, params, textures, count, instances, first, base_vertex, first_instance } = *draw
             else { return Err(GpuError::Unsupported) };
         let program = self.programs().get(prog.0.wrapping_sub(1) as usize).ok_or(GpuError::InvalidHandle)?;
         let [x, y, w, h, near, far] = state.viewport;
         if (base_vertex != 0 && (!rebase || index.is_none())) || !state.front_ccw || state.depth_test || state.depth_write
-            || near != 0. || far != 1. || (first_instance != 0 && program.reads_instance_id) {
+            || state.samples != Samples::One || state.alpha_to_coverage || near != 0. || far != 1. || (first_instance != 0 && program.reads_instance_id) {
             return Err(GpuError::Unsupported)
         }
         let top = if h < 0. { y + h } else { y };
@@ -621,7 +635,13 @@ trait Bindings {
                 Cull::Back => eng3d::Cull::Back,
             },
             depth_test: false, depth_write: false, depth_func: eng3d::Compare::Less,
-            blend: state.blend.then_some(eng3d::Blend::PREMUL_OVER), color_mask: 0xf,
+            blend: match state.blend {
+                Blend::Replace => None,
+                Blend::Over => Some(eng3d::Blend::PREMUL_OVER),
+                Blend::Add => Some(eng3d::Blend::ADD),
+                Blend::Max => Some(eng3d::Blend::MAX),
+            },
+            color_mask: 0xf,
         };
         let index = if let Some(binding) = index {
             let size = binding.ty.byte_len();
@@ -688,7 +708,9 @@ impl<'a, T: NvTransport> NvGpuContext<'a, T> {
         let (id, _) = device.lock().unwrap().issue_domain_channel().map_err(gpu_error)?;
         let mut ctx = Self {
             device, tx, id, physical, spill_charge: 0, caps: GpuCaps {
-                family: GpuFamily::Nv, image_alignment: u64::from(PITCH_TARGET_ALIGN), max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32, ..GpuCaps::default()
+                family: GpuFamily::Nv, image_alignment: u64::from(PITCH_TARGET_ALIGN), max_draw_bytes: DOMAIN_CBUF0_RING_BYTES as u32,
+                // RGBA16F is encoded but unproven on hardware.
+                images: ImageCaps::default(), ..GpuCaps::default()
             },
             budget: Budget { cap, used: 0 }, heaps: Vec::new(), kernels: Vec::new(), programs: Vec::new(),
             next_mem: 1, memory: BTreeMap::new(), pending: BTreeMap::new(), idle_host: BTreeMap::new(),
@@ -991,9 +1013,9 @@ impl<T: NvTransport> GpuContext for NvGpuContext<'_, T> {
                     DomainCmd::Dispatch { kernel: k, grid: groups, params }
                 }
                 Cmd::Barrier => DomainCmd::Barrier,
-                Cmd::BeginPass { color, depth, clear } => {
+                Cmd::BeginPass { color, depth, clear, resolve } => {
                     // This class can only attach block-linear depth surfaces.
-                    if depth.is_some() || clear.depth.is_some() { return Err(GpuError::Unsupported) }
+                    if resolve.is_some() || depth.is_some() || clear.depth.is_some() { return Err(GpuError::Unsupported) }
                     in_pass = true;
                     DomainCmd::BeginPass { color: self.color_target(color)?, clear: clear.color }
                 }
@@ -1015,6 +1037,9 @@ impl<T: NvTransport> GpuContext for NvGpuContext<'_, T> {
                 Cmd::BufferToImage { src, src_off, row_pitch, dst, rect } => {
                     self.copy_rows(dst, rect, src, src_off, row_pitch, true)?
                 }
+                Cmd::ImageToImage { src, dst, op: ImageOp::Copy, region } => self.copy_image(src, dst, region)?,
+                // Resolves and scaled blits need a shader, and `caps` reports neither.
+                Cmd::ImageToImage { .. } => return Err(GpuError::Unsupported),
             };
             // Even the shortest method sequence (a launch) takes four words.
             if resolved.len() >= (DOMAIN_3D_PUSHBUF_BYTES / 4 - FENCE_TAIL_WORDS) / 4 {
@@ -1206,10 +1231,11 @@ mod tests {
             tic::entry_words(&raw)
         };
         assert_eq!((entry(0), entry(TSC_OFFSET)), ([0; 8], [0; 8]));
-        let color = Target { mem: mem.id, offset: 0, width: 4, height: 4, row_pitch: 128, format: ImageFormat::Rgba8 };
+        let color = Target { mem: mem.id, offset: 0, width: 4, height: 4, row_pitch: 128, format: ImageFormat::Rgba8, samples: Samples::One };
         let state = DrawState {
             viewport: [0., 0., 4., 4., 0., 1.], scissor: [0, 0, 4, 4], cull: Cull::None,
-            front_ccw: true, depth_test: false, depth_write: false, blend: false,
+            front_ccw: true, depth_test: false, depth_write: false, depth_compare: CompareOp::Less, blend: Blend::Replace,
+            samples: Samples::One, alpha_to_coverage: false,
         };
         let tex = TextureBind {
             mem: mem.id, offset: 512, width: 3, height: 2, row_pitch: 32, format: ImageFormat::Rgba8,
@@ -1217,18 +1243,30 @@ mod tests {
                 wrap_u: WrapMode::Repeat, wrap_v: WrapMode::ClampToEdge },
             handle_cbuf_off: 0, size_cbuf_off: None,
         };
-        let mut submit = |offset| ctx.try_submit(&[
-            Cmd::BeginPass { color, depth: None, clear: Clear { color: None, depth: None } },
+        let draw = |ctx: &mut NvGpuContext<'_, SimNvTransport>, color, state: DrawState, tex: [TextureBind; 2]| ctx.try_submit(&[
+            Cmd::BeginPass { color, depth: None, clear: Clear { color: None, depth: None }, resolve: None },
             Cmd::Draw {
                 prog, state: &state, params: &[0; DOMAIN_CBUF0_RING_BYTES], vertex: &[], index: None,
-                textures: &[tex, TextureBind { offset, format: ImageFormat::Bgra8, handle_cbuf_off: 4, ..tex }],
+                textures: &tex,
                 count: 1, instances: 1, first: 0, first_instance: 0, base_vertex: 0,
             },
             Cmd::EndPass,
         ]);
-        assert_eq!(submit(528), Err(GpuError::InvalidAlignment));
-        assert_eq!(submit(PAGE - 32), Err(GpuError::OutOfBounds));
-        let seq = submit(640).unwrap().unwrap();
+        let second = |offset, format| [tex, TextureBind { offset, format, handle_cbuf_off: 4, ..tex }];
+        let half = Target { format: ImageFormat::Rgba16F, ..color };
+        let four = Samples::Four;
+        for (color, state, format) in [
+            (Target { samples: four, ..color }, DrawState { samples: four, ..state }, ImageFormat::Rgba8),
+            (color, DrawState { samples: four, ..state }, ImageFormat::Rgba8),
+            (color, DrawState { alpha_to_coverage: true, ..state }, ImageFormat::Rgba8),
+            (color, DrawState { depth_test: true, ..state }, ImageFormat::Rgba8),
+            (Target { format: ImageFormat::D32F, ..color }, state, ImageFormat::Rgba8),
+            (color, state, ImageFormat::D32F),
+        ] { assert_eq!(draw(&mut ctx, color, state, second(640, format)), Err(GpuError::Unsupported)); }
+        let submit = |ctx: &mut _, offset| draw(ctx, color, state, second(offset, ImageFormat::Bgra8));
+        assert_eq!(submit(&mut ctx, 528), Err(GpuError::InvalidAlignment));
+        assert_eq!(submit(&mut ctx, PAGE - 32), Err(GpuError::OutOfBounds));
+        let seq = submit(&mut ctx, 640).unwrap().unwrap();
         let header = Tic::decode(&entry(TIC_BYTES)).unwrap();
         assert_eq!(header.ptr, GpuPtr(mem.va + 640));
         assert_eq!(header.swizzle, [tic::TicSource::B, tic::TicSource::G, tic::TicSource::R, tic::TicSource::A]);
@@ -1242,12 +1280,28 @@ mod tests {
             dom.chan.sem.buf.write_u64(0, value).unwrap();
         };
         set_fence(seq - 1);
-        assert_eq!(submit(768), Ok(None));
+        assert_eq!(submit(&mut ctx, 768), Ok(None));
         assert_eq!(Tic::decode(&entry(TIC_BYTES)), Ok(header));
         set_fence(seq);
-        assert_eq!(submit(768), Ok(Some(seq + 1)));
+        assert_eq!(submit(&mut ctx, 768), Ok(Some(seq + 1)));
         assert_eq!(ctx.poll(), Progress { done: seq + 1, fault: None });
         assert_eq!(Tic::decode(&entry(TIC_BYTES)).unwrap().ptr, GpuPtr(mem.va + 768));
+        set_fence(seq + 1);
+        for (n, blend) in [Blend::Replace, Blend::Over, Blend::Add, Blend::Max].into_iter().enumerate() {
+            let seq = seq + 2 + n as u64;
+            let state = DrawState { blend, ..state };
+            assert_eq!(draw(&mut ctx, half, state, second(1024, ImageFormat::Rgba16F)), Ok(Some(seq)));
+            assert_eq!(Tic::decode(&entry(TIC_BYTES)).unwrap(), Tic::pitch(GpuPtr(mem.va + 1024), 32, 3, 2, TicFormat::Rgba16F));
+            set_fence(seq);
+        }
+        let region = ImageRegion { src: [1, 0, 3, 2], dst: [0, 1, 2, 3] };
+        let copy = |op| Cmd::ImageToImage { src: half, dst: Target { offset: 2048, ..half }, op, region };
+        assert!(matches!(ctx.copy_image(half, Target { offset: 2048, ..half }, region), Ok(DomainCmd::Copy2d {
+            src, dst, src_pitch: 128, dst_pitch: 128, width_bytes: 16, height: 2,
+        }) if (src, dst) == (GpuPtr(mem.va + 8), GpuPtr(mem.va + 2048 + 128))));
+        assert_eq!(ctx.try_submit(&[copy(ImageOp::Blit(FilterMode::Nearest))]), Err(GpuError::Unsupported));
+        assert_eq!(ctx.try_submit(&[copy(ImageOp::Copy)]), Ok(Some(seq + 6)));
+        set_fence(seq + 6);
         drop(pages);
         let bytes = 3 * PAGE + (NvConfig::mock().staging_bytes + DOMAIN_TEXTURE_POOL_BYTES) as u64;
         assert_eq!(Box::new(ctx).destroy(), Teardown { reclaimed_bytes: bytes, quarantined_bytes: 0 });

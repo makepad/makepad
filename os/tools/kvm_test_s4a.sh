@@ -7,7 +7,7 @@
 # windows as 2D copies, a floating window through `wm_blend_rect`), and read back into the
 # composited frame and the screen. Needs what kvm_test_s3f.sh needs, and python3 on the host.
 #
-# Static audits: as kvm_test_s2b.sh (makepad-jit: 0 undefined symbols and 0 AVX instructions;
+# Static audits: as kvm_test_s2b.sh (makepad-relax: 0 undefined symbols and 0 AVX instructions;
 # 0 crates from outside this repository and 0 nightly features under os; 0 SIMD or
 # x87 in the kernel; makepad-os-wm depends on nothing and forbids unsafe code), and neither the
 # window manager's sources nor any of its six domain programs holds the word `unsafe`.
@@ -80,25 +80,25 @@ trap finish EXIT
 
 PROD_TARGET="$OS/kernel/target/production"
 VMM_TARGET="$OS/kvm_run/target"
-JIT_TARGET="$OS/jit_host/target"
+JIT_TARGET="$OS/relax_host/target"
 (cd "$OS/kernel"   && cargo build --release --target x86_64-unknown-none --target-dir "$PROD_TARGET")
 (cd "$OS/kvm_run"  && cargo build --release --target-dir "$VMM_TARGET")
-(cd "$OS/jit_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
+(cd "$OS/relax_host" && cargo build --release --target x86_64-unknown-linux-gnu --features selftest --target-dir "$JIT_TARGET")
 
 KERNEL="$PROD_TARGET/x86_64-unknown-none/release/makepados"
-JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-jit"
+JIT="$JIT_TARGET/x86_64-unknown-linux-gnu/release/makepad-relax"
 VMM="$VMM_TARGET/release/makepad-kvm"
 if [ ! -x "$VMM" ]; then
   VMM="$(find "$VMM_TARGET" -maxdepth 3 -type f -name makepad-kvm -path '*/release/*' | head -n 1)"
 fi
 test -x "$VMM" || { echo "ERROR: makepad-kvm was not built under $VMM_TARGET" >&2; exit 2; }
 test -f "$KERNEL" || { echo "ERROR: the kernel was not built under $PROD_TARGET" >&2; exit 2; }
-test -f "$JIT" || { echo "ERROR: makepad-jit was not built under $JIT_TARGET" >&2; exit 2; }
+test -f "$JIT" || { echo "ERROR: makepad-relax was not built under $JIT_TARGET" >&2; exit 2; }
 
 # --- static audits -----------------------------------------------------------------------------
 
 nm -u "$JIT" > "$UNDEFINED"
-test ! -s "$UNDEFINED" || fail "makepad-jit has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
+test ! -s "$UNDEFINED" || fail "makepad-relax has $(wc -l < "$UNDEFINED") undefined symbols (first: $(head -n 3 "$UNDEFINED" | tr -s ' \n' ' '))"
 
 objdump -d --no-show-raw-insn "$JIT" | awk '
   /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
@@ -112,7 +112,7 @@ objdump -d --no-show-raw-insn "$JIT" | awk '
     plain = (m ~ /^(verr|verw|vmcall|vmlaunch|vmresume|vmxoff|vmxon|vmread|vmwrite|vmptrld|vmptrst|vmclear|vmfunc|vmrun|vmload|vmsave|vmmcall)$/)
     if (line ~ /[yz]mm[0-9]/ || (m ~ /^v/ && !plain)) print "AVX " fn " " line
   }' > "$AVX"
-test ! -s "$AVX" || fail "makepad-jit holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
+test ! -s "$AVX" || fail "makepad-relax holds $(wc -l < "$AVX") AVX instructions (first: $(head -n 1 "$AVX"))"
 
 OUTSIDE="$(awk '
   FNR == 1 { deps = 0 }
@@ -128,7 +128,7 @@ for app in $APPS; do test -f "$WM/domain/$app.rs" || fail "the domain program $a
 UNSAFE="$(grep -nw unsafe "$WM"/src/*.rs "$WM/domain/main.rs" "$WM/domain/demo_live.rs" "$WM/domain/demo_input.rs" "$WM/domain/demo_crash.rs" "$WM/domain/demo_gpu.rs" "$WM/domain/demo_gpu_crash.rs" || true)"
 test -z "$UNSAFE" || fail "the window manager or an app holds unsafe code: $UNSAFE"
 # The live patch runs with no hold on the GPU (the mock GPU's doorbells are asynchronous).
-if grep -q "hold_gpu" "$OS/jit_host/src/nv_bridge.rs" "$OS/jit_host/src/main.rs"; then fail "the image still holds the GPU around the live patch (hold_gpu)"; fi
+if grep -q "hold_gpu" "$OS/relax_host/src/nv_bridge.rs" "$OS/relax_host/src/main.rs"; then fail "the image still holds the GPU around the live patch (hold_gpu)"; fi
 FEATURES="$(grep -rnE '^[[:space:]]*#!\[feature\(' --include='*.rs' "$OS" || true)"
 test -z "$FEATURES" || fail "a nightly feature is turned on under os: $FEATURES"
 bash "$TOOLS/check_no_simd.sh" "$KERNEL"

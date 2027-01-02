@@ -573,7 +573,8 @@ pub const AVE_STAGE1_DEV_ID_T8132: u32 = 0x1a;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AveStage1Config {
     pub core_id: u32,
-    pub dev_id: u32,
+    /// `None` for a chip without a known device ID: the config is then refused.
+    pub dev_id: Option<u32>,
     pub sve_num: u32,
     pub num_per_group: u32,
     pub dev_sub_id_flag: u64,
@@ -582,12 +583,13 @@ pub struct AveStage1Config {
 }
 
 impl AveStage1Config {
-    /// Returns the live-verified `AVE` Stage-1 config for a given Apple chip ID (`§9.10`).
+    /// The `AVE` Stage-1 config of an Apple chip ID (`§9.10`).
     pub const fn for_chip(chip: u16, fw_log_mask: u32) -> Self {
         let (dev_id, sve_num) = match chip {
-            0x6040 => (0x1bu32, 1u32),
-            0x6041 => (0x1cu32, 2u32),
-            _ => (AVE_STAGE1_DEV_ID_T8132, 1u32),
+            0x8132 => (Some(AVE_STAGE1_DEV_ID_T8132), 1u32),
+            0x6040 => (Some(0x1b), 1),
+            0x6041 => (Some(0x1c), 2),
+            _ => (None, 0),
         };
         Self {
             core_id: 0,
@@ -603,6 +605,7 @@ impl AveStage1Config {
 
 /// Populates the 52-byte Stage-1 `AVE` boot config struct (`§9.10`) inside `cfg_mem` at `cfg_off`
 /// and initializes the `0x20200`-byte `FwLog` buffer (`fw_log_dva`) before CPU release.
+/// Writes nothing and returns `MissingHardware` for a chip without a known device ID.
 pub fn init_ave_stage1_config(
     cfg: &AveStage1Config,
     log_mem: &impl DmaMem,
@@ -610,6 +613,7 @@ pub fn init_ave_stage1_config(
     cfg_mem: &impl DmaMem,
     cfg_off: usize,
 ) -> Result<(), AveError> {
+    let dev_id = cfg.dev_id.ok_or(AveError::MissingHardware)?;
     if log_mem.len() < AVE_FW_LOG_BYTES as usize || cfg_off + 0x40 > cfg_mem.len() {
         return Err(AveError::InvalidSurface);
     }
@@ -617,7 +621,7 @@ pub fn init_ave_stage1_config(
     log_mem.w32(0, AVE_FW_LOG_BYTES);
     zero_dma(cfg_mem, cfg_off, 0x40);
     cfg_mem.w32(cfg_off + 0x00, cfg.core_id);
-    cfg_mem.w32(cfg_off + 0x04, cfg.dev_id);
+    cfg_mem.w32(cfg_off + 0x04, dev_id);
     cfg_mem.w32(cfg_off + 0x08, cfg.sve_num);
     cfg_mem.w32(cfg_off + 0x0c, cfg.num_per_group);
     write_u64_le(cfg_mem, cfg_off + 0x10, cfg.dev_sub_id_flag);
@@ -1945,6 +1949,17 @@ mod tests {
             }
         }
         fn w64(&self, _off: u32, _v: u64) {}
+    }
+
+    #[test]
+    fn stage1_config_refuses_a_chip_without_a_device_id() {
+        let mem = SimMem(RefCell::new(vec![0xa5u8; 0x2_8000]));
+        for chip in [0, 0x8103, 0x8122, 0x8140, 0x8142, 0x6050, 0x8152, 0x9999] {
+            let cfg = AveStage1Config::for_chip(chip, 0);
+            assert_eq!(init_ave_stage1_config(&cfg, &mem, 0, &mem, 0x2_4000), Err(AveError::MissingHardware), "{chip:x}");
+        }
+        assert!(mem.0.borrow().iter().all(|&b| b == 0xa5), "a refused chip writes nothing");
+        assert_eq!([0x8132, 0x6040, 0x6041].map(|c| AveStage1Config::for_chip(c, 0).dev_id), [Some(0x1a), Some(0x1b), Some(0x1c)]);
     }
 
     #[test]

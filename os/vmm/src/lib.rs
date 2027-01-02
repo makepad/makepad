@@ -15,9 +15,13 @@
 //!   chosen host partitions and nothing else.
 //! * [`hyperv`], [`rtc`] and [`vtpm`]: the Hyper-V guest interface, the CMOS clock and a TPM 2.0.
 //! * [`acpi`]: firmware tables for x86_64 and ARM64 guests.
+//! * [`boot_uefi`]: a machine that starts UEFI firmware at the reset vector, for Windows. Its
+//!   devices are [`pflash`] (the firmware's variables), [`fw_cfg`] (the ACPI, memory and
+//!   [`smbios`] tables it asks for) and [`gop`] (a framebuffer display).
 //! * [`virtio_gpu`] and [`venus`]: GPU resources, timelines and Vulkan command streams.
 //! * [`virtio_mmio`]: the VirtIO-MMIO v2 transport and split virtqueues; the devices are
 //!   [`virtio_blk`], [`virtio_console`], [`virtio_vsock`], [`virtio_net`], [`virtio_fs`] and [`virtio_input`].
+//! * [`virtio_balloon`]: gives RAM the guest does not use back to the host.
 //! * [`machine`]: the machines that tie them together and the vCPU run loops.
 //! * [`snapshot`]: the state saved alongside a frozen VM's guest RAM.
 //! * [`vsock_bridge`]: the host services behind the guest's vsock ports (agent protocol,
@@ -35,22 +39,29 @@ pub mod acpi;
 pub mod arm64;
 pub mod boot_linux;
 pub mod boot_linux_arm64;
+pub mod boot_uefi;
 pub mod cow_block;
 pub mod e1000e;
+mod fast_hash;
+pub mod fw_cfg;
+pub mod gop;
 pub mod guest_mem;
 pub mod hyperv;
 pub mod irqchip;
 pub mod machine;
 pub mod nvme;
 pub mod pci;
+pub mod pflash;
 pub mod rtc;
 pub mod serial;
+pub mod smbios;
 pub mod snapshot;
 pub mod src_pack_fs;
 #[cfg(test)]
 mod test_bus;
 pub mod venus;
 pub mod vgpt;
+pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_fs;
@@ -68,12 +79,12 @@ pub mod vsock_gate;
 pub mod vtpm;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use makepad_os_core::elf::ElfError;
-use makepad_os_core::hv::{HvCaps, IrqInject, VcpuRegs, VcpuRunState, VcpuSregs, VcpuXstate, HV_ABI_VERSION, HV_MAX_MEM_SLOTS, HV_MAX_MEM_SLOT_BYTES, HV_MAX_VCPUS_PER_VM};
-pub use makepad_os_core::hv::{HvSharedFrame, VcpuRegsArm64};
+use makepad_os_core::hv::{HvCaps, IrqInject, VcpuRegs, VcpuRunState, VcpuSregs, VcpuXstate, HV_ABI_VERSION, HV_DISCARD_MAX, HV_MAX_MEM_SLOTS, HV_MAX_MEM_SLOT_BYTES, HV_MAX_VCPUS_PER_VM};
+pub use makepad_os_core::hv::{HvMemRange, HvRamStats, HvSharedFrame, VcpuRegsArm64};
 
 pub use guest_mem::{GuestMemory, MemFault, RamBacking};
 pub use makepad_os_core::hv::HvBackendKind;
@@ -201,9 +212,20 @@ pub trait VmFrames: std::any::Any + Send + Sync {
     fn record_fault(&self, rc: i32);
 }
 
+/// Demand RAM of one VM (`VM_MEM_DEMAND`): what it holds, and pages it no longer needs. Like
+/// [`VmFrames`], the handle keeps the VM alive.
+pub trait RamControl: Send + Sync {
+    /// The unit in which RAM goes back.
+    fn page_size(&self) -> u64;
+    /// Gives back at most `HV_DISCARD_MAX` ranges of whole pages, all of them demand RAM. They
+    /// read as zero or, where the VM still borrows from its template, as the template's.
+    fn discard(&self, ranges: &[HvMemRange]) -> Result<(), VmmError>;
+    fn stats(&self) -> Result<HvRamStats, VmmError>;
+}
+
 /// The hypervisor as the VMM uses it: one VM, created when the backend is.
 ///
-/// In MakepadOS `jit_host` implements it over the PAL v6 entries (`vm_map_mem`, `vm_vcpu_ctl`,
+/// In MakepadOS `relax_host` implements it over the PAL v6 entries (`vm_map_mem`, `vm_vcpu_ctl`,
 /// `vm_vcpu_run`, `vm_inject_irq`); host tests use [`MockHypervisor`].
 pub trait HypervisorBackend {
     /// Consume the requested physical function after private guest RAM is
@@ -213,6 +235,9 @@ pub trait HypervisorBackend {
     }
     /// Absent on backends without revocable second-stage mappings.
     fn shared_frames(&self) -> Option<Arc<dyn VmFrames>> { None }
+    /// Offered if this VM can have demand RAM. The machine then maps its RAM so, and gives the
+    /// guest a balloon. A clone of a VM that had one must offer it too.
+    fn ram_control(&self) -> Option<Arc<dyn RamControl>> { None }
     fn caps(&mut self) -> Result<HvCaps, VmmError>;
     /// Maps `len` bytes of zeroed RAM at `gpa` (`VM_MEM_*` flags) and returns the host view.
     fn map_ram(&mut self, gpa: u64, len: u64, flags: u32) -> Result<Box<dyn RamBacking>, VmmError>;
@@ -324,6 +349,37 @@ impl VmTemplate for MockTemplate {
     }
 }
 
+/// Records what a machine gives back.
+pub struct MockRamControl {
+    page: u64,
+    pub discarded: Mutex<Vec<HvMemRange>>,
+    pub calls: AtomicU32,
+    pub fail: AtomicBool,
+    pub stats: Mutex<HvRamStats>,
+}
+
+impl MockRamControl {
+    pub fn new(page: u64) -> Self {
+        Self { page, discarded: Mutex::default(), calls: AtomicU32::new(0), fail: AtomicBool::new(false), stats: Mutex::default() }
+    }
+}
+
+impl RamControl for MockRamControl {
+    fn page_size(&self) -> u64 { self.page }
+
+    fn discard(&self, ranges: &[HvMemRange]) -> Result<(), VmmError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail.load(Ordering::Relaxed) || ranges.is_empty() || ranges.len() > HV_DISCARD_MAX
+            || ranges.iter().any(|r| r.len == 0 || (r.gpa | r.len) % self.page != 0) {
+            return Err(VmmError::Hv(-22));
+        }
+        self.discarded.lock().unwrap().extend_from_slice(ranges);
+        Ok(())
+    }
+
+    fn stats(&self) -> Result<HvRamStats, VmmError> { Ok(*self.stats.lock().unwrap()) }
+}
+
 /// A scripted hypervisor for host tests. Each `run` returns the next exit queued
 /// for that vCPU (`Hlt` when none is left).
 pub struct MockHypervisor {
@@ -332,6 +388,7 @@ pub struct MockHypervisor {
     pub gic: Option<arm64::gic::Version>,
     /// An injected provider belongs to this VM only. A template never copies it.
     pub frames: Option<Arc<dyn VmFrames>>,
+    pub ram_control: Option<Arc<dyn RamControl>>,
     pub assigned: Option<Box<dyn pci::AssignedDevice>>,
     pub mapped: Vec<(u64, u64, u32)>,
     pub vcpus: Vec<MockVcpu>,
@@ -346,6 +403,8 @@ pub struct MockVcpu {
     pub sregs: VcpuSregs,
     pub xstate: VcpuXstate,
     pub exits: VecDeque<VcpuRunState>,
+    /// What entries with a completion exit with, before they see a kick. Empty: they go on.
+    pub completions: VecDeque<VcpuRunState>,
     /// The `run` state as each `run` call received it (completions, IRQ window requests).
     pub entries: Vec<VcpuRunState>,
     pub injected: Vec<IrqInject>,
@@ -369,7 +428,7 @@ impl MockHypervisor {
             phys_addr_bits: 48,
             _pad: 0,
         };
-        Self { caps, gic: Some(arm64::gic::Version::V3), frames: None, assigned: None, mapped: Vec::new(), vcpus: Vec::new(), ram: Vec::new(), taken: 0 }
+        Self { caps, gic: Some(arm64::gic::Version::V3), frames: None, ram_control: None, assigned: None, mapped: Vec::new(), vcpus: Vec::new(), ram: Vec::new(), taken: 0 }
     }
 
     pub fn vcpu(&mut self, vcpu_id: u32) -> Result<&mut MockVcpu, VmmError> {
@@ -394,6 +453,8 @@ impl HypervisorBackend for MockHypervisor {
     }
 
     fn shared_frames(&self) -> Option<Arc<dyn VmFrames>> { self.frames.clone() }
+
+    fn ram_control(&self) -> Option<Arc<dyn RamControl>> { self.ram_control.clone() }
 
     fn caps(&mut self) -> Result<HvCaps, VmmError> {
         Ok(self.caps)
@@ -530,6 +591,12 @@ impl VcpuHandle for MockVcpu {
 
     fn run(&mut self, run: &mut VcpuRunState) -> Result<(), VmmError> {
         self.entries.push(*run);
+        if run.complete_pending != 0 {
+            if let Some(exit) = self.completions.pop_front() {
+                *run = exit;
+                return Ok(());
+            }
+        }
         if self.kicked.swap(false, Ordering::AcqRel) {
             self.kicks += 1;
             *run = VcpuRunState {

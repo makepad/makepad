@@ -590,6 +590,93 @@ impl Drop for RtModeGuard<'_> {
     }
 }
 
+/// Many producers notify a service worker. Changes during a pass prevent
+/// sleep. Once the worker arms its wait, only the first change needs a wake.
+///
+/// One word holds the whole protocol: bit 0 is the arm bit, the bits above it
+/// count notifications, so a carry never reaches the arm bit.
+/// - A notification adds 2 and takes the arm bit; whoever took it set wakes.
+/// - Only a notification clears the arm bit. A waiter that times out or gives
+///   up leaves it set: that costs one spurious wake, where clearing it could
+///   lose another waiter's.
+/// - One waiter per word ([`Self::wait`]), or a producer that wakes all of
+///   them, each arming from its own [`Self::observe`].
+/// - The word lives inside this value, in memory the notifying side owns: an
+///   interrupt handler writes it. There is no constructor over a borrowed
+///   word, and a guest waits through a system call, never on its own page.
+/// - A device writes memory, not this word. Before parking on its interrupt,
+///   unmask it, complete the write (`dsb` and a read-back), and only then look
+///   at the ring once more: [`Self::wait_device`].
+/// - The count wraps after 2^31 notifications. A waiter that slept through
+///   exactly that many would see no change, so a wait keeps a timeout.
+#[derive(Default)]
+pub struct ServiceWake {
+    word: AtomicU32,
+    /// The count the worker's current pass started at. Only the worker writes it.
+    seen: AtomicU32,
+}
+
+impl ServiceWake {
+    const ARMED: u32 = 1;
+    const STEP: u32 = 2;
+
+    pub const fn new() -> Self { Self { word: AtomicU32::new(0), seen: AtomicU32::new(0) } }
+
+    /// Call after publishing the change. `wake` wakes the word's waiter, or
+    /// every one of them if there may be several.
+    pub fn notify(&self, wake: impl FnOnce(*const u32)) {
+        if self.word.fetch_add(Self::STEP, Ordering::AcqRel) & Self::ARMED != 0
+            && self.word.fetch_and(!Self::ARMED, Ordering::AcqRel) & Self::ARMED != 0
+        {
+            wake(self.word.as_ptr());
+        }
+    }
+
+    /// The count of notifications so far. Look for work after this, then
+    /// [`Self::arm_from`] it.
+    pub fn observe(&self) -> u32 {
+        self.word.load(Ordering::Acquire) & !Self::ARMED
+    }
+
+    /// Arms the wait unless something was notified since `seen`. Returns the
+    /// value to park on: the wait must compare the word with it on entry, or
+    /// latch notifications.
+    pub fn arm_from(&self, seen: u32) -> Option<u32> {
+        let armed = seen | Self::ARMED;
+        match self.word.compare_exchange(seen, armed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Some(armed),
+            // Still armed from a wait that timed out.
+            Err(word) => (word == armed).then_some(armed),
+        }
+    }
+
+    /// The consumer observes every change up to this point in the new pass.
+    pub fn begin_pass(&self) {
+        self.seen.store(self.observe(), Ordering::Relaxed);
+    }
+
+    /// Whether the worker may sleep: nothing was notified since `begin_pass`.
+    /// Call `begin_pass` before consuming work, even after a timeout.
+    pub fn arm(&self) -> bool {
+        self.arm_from(self.seen.load(Ordering::Relaxed)).is_some()
+    }
+
+    pub fn wait(&self, park: impl FnOnce(*const u32, u32)) {
+        self.wait_device(|| {}, || false, park);
+    }
+
+    /// [`Self::wait`] for work a device completes in memory. `unmask` enables
+    /// its interrupt and completes that write before returning; `ready` then
+    /// looks at the ring, for a completion whose interrupt came before.
+    pub fn wait_device(&self, unmask: impl FnOnce(), ready: impl FnOnce() -> bool, park: impl FnOnce(*const u32, u32)) {
+        if let Some(armed) = self.arm_from(self.seen.load(Ordering::Relaxed)) {
+            unmask();
+            if !ready() { park(self.word.as_ptr(), armed); }
+        }
+        self.begin_pass();
+    }
+}
+
 /// A lock-free queue of variable-length byte records for one producer and one consumer, over
 /// storage attached at run time. Neither side ever waits for the other: `push` reports a full
 /// ring, `pop` an empty one.
@@ -600,6 +687,14 @@ pub struct SpscByteRing {
     cap: AtomicUsize,
     head: AtomicUsize, // next byte the consumer reads (free-running)
     tail: AtomicUsize, // next byte the producer writes (free-running)
+}
+
+/// A failed `SpscByteRing::try_pop` leaves the ring and destination unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopError {
+    Empty,
+    /// The next record needs this many bytes.
+    TooSmall(usize),
 }
 
 impl SpscByteRing {
@@ -663,29 +758,41 @@ impl SpscByteRing {
         true
     }
 
-    /// Consumer: the length of the next record, if there is one.
-    pub fn peek_len(&self) -> Option<usize> {
+    // The consumer owns this record until it releases head. Without a
+    // destination, only read its length, even for a zero-byte record.
+    fn read_record(&self, out: Option<&mut [u8]>) -> Result<usize, PopError> {
         let buf = self.buf.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Relaxed);
         if buf.is_null() || self.tail.load(Ordering::Acquire) == head {
-            return None;
+            return Err(PopError::Empty);
         }
+        let cap = self.cap.load(Ordering::Relaxed);
         let mut len = [0u8; 4];
-        Self::copy_out(buf, self.cap.load(Ordering::Relaxed), head, &mut len);
-        Some(u32::from_le_bytes(len) as usize)
+        Self::copy_out(buf, cap, head, &mut len);
+        let len = u32::from_le_bytes(len) as usize;
+        let Some(out) = out else { return Ok(len); };
+        if out.len() < len {
+            return Err(PopError::TooSmall(len));
+        }
+        Self::copy_out(buf, cap, head.wrapping_add(4), &mut out[..len]);
+        self.head.store(head.wrapping_add(4 + len), Ordering::Release);
+        Ok(len)
+    }
+
+    /// Consumer: the length of the next record, if there is one.
+    pub fn peek_len(&self) -> Option<usize> {
+        self.read_record(None).ok()
+    }
+
+    /// Copies one whole record, distinguishing an empty ring from a short destination.
+    pub fn try_pop(&self, out: &mut [u8]) -> Result<usize, PopError> {
+        self.read_record(Some(out))
     }
 
     /// Consumer: moves the next record into `out` and returns its length. `None` when the ring
     /// is empty or `out` is shorter than the record (which then stays; see `peek_len`).
     pub fn pop(&self, out: &mut [u8]) -> Option<usize> {
-        let len = self.peek_len()?;
-        if out.len() < len {
-            return None;
-        }
-        let head = self.head.load(Ordering::Relaxed);
-        Self::copy_out(self.buf.load(Ordering::Acquire), self.cap.load(Ordering::Relaxed), head.wrapping_add(4), &mut out[..len]);
-        self.head.store(head.wrapping_add(4 + len), Ordering::Release);
-        Some(len)
+        self.try_pop(out).ok()
     }
 }
 
@@ -701,6 +808,94 @@ mod tests {
     use crate::hal::VirtAddr;
     use std::{sync::mpsc, thread, time::{Duration, Instant}};
     use std::vec::Vec;
+
+    #[test]
+    fn service_kick_never_waits_behind_a_poll_timeout() {
+        let service = ServiceWake::new();
+        for _ in 0..32 {
+            service.notify(|_| panic!("worker is draining"));
+        }
+        service.wait(|_, _| panic!("pending kick must skip sleep"));
+        let mut wakes = 0;
+        service.wait(|word, expected| {
+            assert_eq!(service.word.load(Ordering::Acquire), expected);
+            for _ in 0..32 {
+                service.notify(|addr| { assert_eq!(addr, word); wakes += 1; });
+            }
+            assert_ne!(service.word.load(Ordering::Acquire), expected);
+        });
+        assert_eq!(wakes, 1);
+        let mut parked = false;
+        service.wait(|_, _| parked = true);
+        assert!(parked);
+        // The wait timed out and left its arm bit: one wake too many, once.
+        for _ in 0..32 { service.notify(|_| wakes += 1); }
+        assert_eq!(wakes, 2);
+        service.wait(|_, _| panic!("kick after timeout must skip sleep"));
+    }
+
+    #[test]
+    fn a_cancelled_waiter_never_costs_another_its_wake() {
+        let service = ServiceWake::new();
+        // Two waiters of one word: the producer wakes all of them.
+        let (a, b) = (service.observe(), service.observe());
+        let armed = service.arm_from(a).unwrap();
+        assert_eq!((armed, service.arm_from(b)), (1, Some(1)), "bit 0 arms");
+        // The first times out and goes on; the second is still parked.
+        assert_eq!(service.observe(), a);
+        let mut wakes = 0;
+        service.notify(|_| wakes += 1);
+        assert_eq!((wakes, service.word.load(Ordering::Relaxed)), (1, 2), "the producer took the arm bit and moved the count");
+        assert_eq!(service.arm_from(b), None, "a change since the look");
+
+        // The count wraps without touching the arm bit.
+        let service = ServiceWake { word: AtomicU32::new(u32::MAX - 1), seen: AtomicU32::new(u32::MAX - 1) };
+        assert!(service.arm());
+        service.notify(|_| wakes += 1);
+        assert_eq!((wakes, service.word.load(Ordering::Relaxed), service.arm()), (2, 0, false));
+        service.begin_pass();
+        assert!(service.arm());
+    }
+
+    #[test]
+    fn a_device_completion_before_its_unmask_is_seen_by_the_recheck() {
+        use core::cell::Cell;
+        let service = ServiceWake::new();
+        let (unmasked, done) = (Cell::new(false), Cell::new(false));
+        // The device finished while its interrupt was masked, so nothing notified.
+        done.set(true);
+        service.wait_device(|| unmasked.set(true), || { assert!(unmasked.get()); done.get() }, |_, _| panic!("the ring has work"));
+        done.set(false);
+        let mut parked = 0;
+        service.wait_device(|| {}, || done.get(), |_, _| parked += 1);
+        assert_eq!(parked, 1);
+    }
+
+    #[test]
+    fn no_wake_is_lost_between_two_threads() {
+        const ROUNDS: u32 = 2_000;
+        let service = ServiceWake::new();
+        let work = AtomicU32::new(0);
+        let (kick, kicked) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| {
+                let kick = kick;
+                for _ in 0..ROUNDS {
+                    work.fetch_add(1, Ordering::Relaxed);
+                    service.notify(|_| kick.send(()).unwrap());
+                }
+            });
+            let mut taken = 0;
+            while taken < ROUNDS {
+                service.begin_pass();
+                taken += work.swap(0, Ordering::Relaxed);
+                if taken < ROUNDS && service.arm() {
+                    // A stale kick only costs a pass; a missing one fails here.
+                    kicked.recv_timeout(Duration::from_secs(5)).expect("lost wake");
+                }
+            }
+        });
+    }
 
     macro_rules! mock_arch {
         ($name:ident, $hook:block) => {
@@ -785,8 +980,14 @@ mod tests {
         let ring = SpscByteRing::new();
         assert!(!ring.push(&[b"early"]), "no storage yet: a push is refused, not lost in the dark");
         assert_eq!(ring.pop(&mut [0; 8]), None);
+        assert_eq!(ring.try_pop(&mut []), Err(PopError::Empty));
         let mut storage = [0u8; 64];
         unsafe { ring.attach(storage.as_mut_ptr(), storage.len()) };
+
+        assert!(ring.push(&[b""]));
+        assert_eq!(ring.peek_len(), Some(0));
+        assert_eq!(ring.try_pop(&mut []), Ok(0));
+        assert_eq!(ring.try_pop(&mut []), Err(PopError::Empty));
 
         // Records of several parts, a wrap of the storage, full and empty.
         assert!(ring.push(&[b"abc", b"", b"defgh"]));
@@ -795,12 +996,16 @@ mod tests {
         let mut out = [0u8; 64];
         assert_eq!(ring.pop(&mut out).map(|n| &out[..n]), Some(&b"abcdefgh"[..]));
         assert_eq!((ring.pop(&mut out), ring.peek_len()), (None, None));
+        // A 27-byte stride visits all 64 offsets, wrapping both headers and payloads.
         for round in 0..40u8 {
             let rec = [round; 23];
             assert!(ring.push(&[&rec[..10], &rec[10..]]), "round {round}");
             assert!(ring.push(&[&rec]), "two records of 27 bytes fit 64");
             assert!(!ring.push(&[&rec]), "a third does not, and is refused whole");
-            assert_eq!(ring.pop(&mut out), Some(23));
+            let mut short = [0xa5; 22];
+            assert_eq!(ring.try_pop(&mut short), Err(PopError::TooSmall(23)));
+            assert_eq!(short, [0xa5; 22]);
+            assert_eq!(ring.try_pop(&mut out), Ok(23));
             assert_eq!(out[..23], rec, "round {round}: bytes intact across the wrap");
             assert_eq!(ring.pop(&mut out), Some(23));
             assert_eq!(ring.pop(&mut out), None);

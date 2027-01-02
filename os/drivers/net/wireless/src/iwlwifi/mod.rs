@@ -7,7 +7,9 @@
 //! blocks without a deadline. Encryption is the supplicant's (software CCMP): every frame is sent
 //! with hardware encryption off.
 //!
-//! Boot, as Linux `iwlwifi` does it for these families:
+//! Register, command and descriptor definitions and the boot order follow Intel's `iwlwifi`,
+//! used under its BSD-3-Clause option: `THIRD_PARTY_NOTICES.md` at the repo root lists the files
+//! and holds the notice. Boot:
 //!
 //! 1. [`IwlNic::power_up`]: software reset, power-on init (`INIT_DONE`, or `MAC_INIT` on Bz)
 //!    until `MAC_CLOCK_READY`, the hardware revision, and the factory MAC address out of the

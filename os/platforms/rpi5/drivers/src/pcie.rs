@@ -71,6 +71,20 @@ impl Window {
         (self.valid() && bytes != 0 && offset.checked_add(bytes)? <= self.len).then(|| self.cpu + offset)
     }
 
+    /// The memory windows of a PCI host's `ranges` or `dma-ranges` below a bus with two address
+    /// cells: three child cells (the first says which space), two parent and two size cells.
+    pub fn from_dtb(value: &[u8]) -> impl Iterator<Item = Self> + '_ {
+        const CELLS: usize = 7;
+        const MEMORY: u32 = 2 << 24;
+        let whole = if value.len() % (4 * CELLS) == 0 { value } else { &[] };
+        whole.chunks_exact(4 * CELLS).filter_map(|entry| {
+            let cell = |i: usize| u32::from_be_bytes([entry[4 * i], entry[4 * i + 1], entry[4 * i + 2], entry[4 * i + 3]]);
+            let wide = |i| u64::from(cell(i)) << 32 | u64::from(cell(i + 1));
+            let window = Self { bus: wide(1), cpu: wide(3), len: wide(5) };
+            (cell(0) & MEMORY != 0 && window.valid()).then_some(window)
+        })
+    }
+
     pub(crate) fn bar(ranges: &[Self], bus: u64, len: u64) -> Result<Self, HalError> {
         if !len.is_power_of_two() || bus & (len - 1) != 0 {
             return Err(HalError::UnalignedAddress);
@@ -355,6 +369,7 @@ impl<M: Mmio> ConfigAccess for Config<'_, M> {
 mod tests {
     use super::*;
     use crate::mock::{Regs, Timer};
+    use std::vec::Vec;
 
     #[test]
     fn dma_round_trip_and_aperture_limits() {
@@ -375,6 +390,23 @@ mod tests {
         let broken = Window { cpu: 0, bus: u64::MAX - 1, len: 4096 };
         assert_eq!(broken.cpu_to_bus(0, 1), None);
         assert_eq!(broken.bus_to_cpu(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn dtb_windows_keep_memory_entries_only() {
+        let bytes = |cells: &[u32]| cells.iter().flat_map(|c| c.to_be_bytes()).collect::<Vec<_>>();
+        let outbound = [0x0200_0000, 0, 0, 0x1f, 0, 0, 0xffff_fffc];
+        let wide = [0x4300_0000, 4, 0, 0x1c, 0, 3, 0];
+        let io = [0x0100_0000, 0, 0, 0x1f, 0, 0, 0x1_0000];
+        let empty = [0x0200_0000, 0, 0, 0x1f, 0, 0, 0];
+        let all = bytes(&[outbound, wide, io, empty].concat());
+        assert_eq!(Window::from_dtb(&all).collect::<Vec<_>>(), [
+            Window { cpu: 0x1f_0000_0000, bus: 0, len: 0xffff_fffc },
+            Window { cpu: 0x1c_0000_0000, bus: 0x4_0000_0000, len: 0x3_0000_0000 },
+        ]);
+        let inbound = bytes(&[0x0200_0000, 0x10, 0, 0, 0, 0x10, 0]);
+        assert_eq!(Window::from_dtb(&inbound).next(), Some(RP1_DMA));
+        assert_eq!(Window::from_dtb(&all[..all.len() - 4]).count(), 0);
     }
 
     #[test]

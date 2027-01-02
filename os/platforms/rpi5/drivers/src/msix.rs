@@ -2,11 +2,11 @@
 //! The board owns MIP and GIC setup. Service the peripheral before IACK,
 //! then write the original IAR to the GIC end-of-interrupt register.
 
-use makepad_os_core::drv::Mmio;
+use makepad_os_core::drv::{Clock, Mmio};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::pci::{self, ConfigAccess};
 use crate::pcie::RootPort;
-use crate::rp1::{Irq, APBS_CLR, APBS_SET, PCIE_APBS};
+use crate::rp1::{Alias, Irq, APBS_CLR, APBS_SET, ETH_CFG, PCIE_APBS};
 use crate::dsb;
 
 const ENABLE: u32 = 1;
@@ -14,6 +14,12 @@ const TEST: u32 = 1 << 1;
 const IACK: u32 = 1 << 2;
 const IACK_EN: u32 = 1 << 3;
 const MASK: u32 = ENABLE | IACK_EN | TEST;
+
+/// ETH_CFG.INTE, RP1 datasheet §7.1: the MAC's interrupt passes this enable, clear after
+/// reset, before it reaches its vector.
+const ETH_INTE: u32 = ETH_CFG + 0x20;
+const ETH_INTE_MAC: u32 = 1;
+const PROOF_NS: u64 = 10_000_000;
 
 fn cfg(irq: Irq) -> u32 { PCIE_APBS + 8 + 4 * irq as u32 }
 
@@ -41,6 +47,12 @@ impl Route {
     pub fn intid(self, irq: Irq) -> Option<u16> {
         Some(self.spi(irq)? + 32)
     }
+
+    /// The source behind a GIC interrupt.
+    pub fn source(self, intid: u32) -> Option<Irq> {
+        let index = intid.checked_sub(u32::from(self.spi_base) + 32)?;
+        Irq::from_index(u8::try_from(index).ok()?)
+    }
 }
 
 pub struct Rp1Msix<M> {
@@ -52,11 +64,33 @@ pub struct Rp1Msix<M> {
 impl<M: Mmio> Rp1Msix<M> {
     /// Quiesce firmware routing before polling. No BAR0 or MIP access needed.
     pub fn polling(bar1: M) -> Self {
+        let mut msix = Self { bar1, route: None, enabled: 0 };
+        msix.stop();
+        msix
+    }
+
+    /// Back to polling: no source raises a message any more.
+    pub fn stop(&mut self) {
         for irq in Irq::ALL {
-            bar1.w32(cfg(irq) + APBS_CLR, MASK);
+            self.bar1.w32(cfg(irq) + APBS_CLR, MASK);
         }
         dsb();
-        Self { bar1, route: None, enabled: 0 }
+        self.route = None;
+        self.enabled = 0;
+    }
+
+    /// Sends a test message for an enabled source and waits until the interrupt handler has seen
+    /// it. Whether the firmware left the path from the doorbell to the MIP open is not
+    /// documented, so a silent path falls back to polling.
+    pub fn prove(&mut self, irq: Irq, clock: &impl Clock, seen: impl Fn() -> bool) -> bool {
+        let sent = self.test(irq);
+        let start = clock.now_ns();
+        while sent && !seen() && clock.now_ns().wrapping_sub(start) < PROOF_NS {
+            clock.wait(10_000);
+        }
+        let proven = sent && seen();
+        if proven { self.acknowledge(irq); } else { self.stop(); }
+        proven
     }
 
     /// Set up a fresh table before routing any peripheral. The BAR0 mapping
@@ -132,6 +166,9 @@ impl<M: Mmio> Rp1Msix<M> {
             return false;
         }
         self.enabled |= 1 << irq as u8;
+        if let (Irq::Eth, Some(set)) = (irq, Alias::Set.offset(ETH_INTE)) {
+            self.bar1.w32(set, ETH_INTE_MAC);
+        }
         self.bar1.w32(cfg(irq) + APBS_SET, ENABLE | if irq.is_level() { IACK_EN } else { 0 });
         dsb();
         true
@@ -162,12 +199,10 @@ impl<M: Mmio> Rp1Msix<M> {
     }
 
     pub fn dispatch(&self, intid: u16, service: impl FnOnce(Irq)) -> bool {
-        let Some(route) = self.route else { return false };
-        let Some(index) = intid.checked_sub(route.spi_base + 32) else { return false };
-        if index >= Irq::ALL.len() as u16 || self.enabled & (1 << index) == 0 {
+        let Some(irq) = self.route.and_then(|route| route.source(intid.into())) else { return false };
+        if self.enabled & (1 << irq as u8) == 0 {
             return false;
         }
-        let irq = Irq::ALL[index as usize];
         service(irq);
         self.acknowledge(irq);
         true
@@ -177,7 +212,7 @@ impl<M: Mmio> Rp1Msix<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::Regs;
+    use crate::mock::{Regs, Timer};
     use crate::pcie::Port;
 
     fn endpoint() -> Regs {
@@ -224,6 +259,7 @@ mod tests {
         assert!(!msix.dispatch(166, |_| panic!()));
         assert!(msix.enable(Irq::Eth));
         assert_eq!(apb.r32(0x10_8820), 9);
+        assert_eq!(apb.r32(0x10_6020), 1, "the MAC's own enable, by its atomic alias");
         assert!(msix.test(Irq::Eth));
         assert_eq!(apb.r32(0x10_8820), 2);
         assert!(msix.dispatch(166, |irq| {
@@ -238,6 +274,38 @@ mod tests {
         assert_eq!(apb.writes.borrow().last(), Some(&(0x10_8894, 1)));
         assert!(!msix.dispatch(159, |_| panic!()));
         assert!(!msix.dispatch(221, |_| panic!()));
+    }
+
+    #[test]
+    fn every_source_has_its_mip0_spi_and_back() {
+        for irq in Irq::ALL {
+            let intid = 160 + irq as u16;
+            assert_eq!(Route::MIP0.intid(irq), Some(intid));
+            assert_eq!(Route::MIP0.source(intid.into()), Some(irq));
+        }
+        for intid in [0, 32, 159, 221, 160 + 256, u32::MAX] {
+            assert_eq!(Route::MIP0.source(intid), None);
+        }
+    }
+
+    #[test]
+    fn a_silent_path_goes_back_to_polling() {
+        for arrives in [true, false] {
+            let regs = endpoint();
+            let mut rc = RootPort::new(Port::Pcie2, &regs);
+            let (table, apb, clock) = (Regs::default(), Regs::default(), Timer::default());
+            let mut msix = Rp1Msix::polling(&apb);
+            assert!(!msix.prove(Irq::Eth, &clock, || true), "not installed");
+            msix.install(&mut rc, &table, 0x4000, Route::MIP0).unwrap();
+            assert!(msix.enable(Irq::Eth));
+            let seen = || arrives && clock.now_ns() >= 50_000;
+            assert_eq!(msix.prove(Irq::Eth, &clock, seen), arrives);
+            assert_eq!(msix.mode(), if arrives { Mode::Msix } else { Mode::Polling });
+            assert!(clock.now_ns() <= PROOF_NS);
+            let last = *apb.writes.borrow().last().unwrap();
+            assert_eq!(last, if arrives { (0x10_8820, IACK) } else { (cfg(Irq::VbusCtrl) + APBS_CLR, MASK) });
+            assert_eq!(msix.enable(Irq::Eth), arrives);
+        }
     }
 
     #[test]

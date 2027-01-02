@@ -8,20 +8,24 @@
 //!   and exposed via a GuestRam view until freeze. Clones have only the nested mapping.
 //! - A template owns its backing frames until the last clone releases it. Clones free only
 //!   private pages and their own page tables.
+//! - A `VM_MEM_DEMAND` slot starts as read-only views of one permanent zero block, borrowed as a
+//!   template's pages are. The first write to a page gives the VM its own, a discard takes it back.
 //! - Host-visible BAR pages belong to one live VM. They never enter a template
 //!   or a RAM view, and stay pinned until every cached guest mapping is retired.
 
 mod frames;
 mod assigned;
+pub(crate) mod events;
 
 use super::context::{fpu_save, FpuState};
 use super::percpu::{self, cpu};
 use super::time::monotonic_ns;
-use super::{apic, cpuid, idt, phys_addr_bits, rdmsr, read_cr4, svm, vmx, write_cr4, wrmsr, CR0_PG, CR4_PAE, CR4_VMXE, EFER_LMA, EFER_SVME, RankedKLock, MSR_EFER, MSR_VM_HSAVE_PA};
+use super::{apic, cpuid, idt, phys_addr_bits, rdmsr, read_cr4, svm, vmx, write_cr4, wrmsr, CR0_PG, CR0_WP, CR4_PAE, CR4_VMXE, EFER_LMA, EFER_SVME, RankedKLock, MSR_EFER, MSR_VM_HSAVE_PA};
 use crate::mm::vmm::{self as host_vmm, KernelPtMem, HUGE_ORDER, HUGE_SIZE};
-use crate::mm::{self, phys_to_virt, PAGE_SIZE};
+use crate::mm::{self, phys_to_virt, FrameClass, PAGE_SIZE};
 use crate::sched;
 use crate::sched::mutex::KMutex;
+pub(crate) use events::IrqQueue;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -29,13 +33,14 @@ use makepad_os_core::hal::{CoreRole, HalError, PhysAddr};
 use makepad_os_core::hv::{
     is_mmio_frame, is_shared_frame, shared_frame_bar, HvSharedFrame, HV_FEAT_SHARED_FRAME,
     VCPU_CTL_ALLOC_FRAME, VCPU_CTL_FREE_FRAME, VCPU_CTL_IMPORT_FRAME, VCPU_CTL_REVOKE_FRAMES,
-    guest_ram_read, guest_ram_write, NPT_EPT_READONLY, NPT_EPT_SHARED, VcpuXstate, VCPU_CTL_GET_XSTATE, VCPU_CTL_SET_XSTATE,
+    demand_ram, HvMemRange, HvRamStats, HV_DISCARD_MAX, HV_FEAT_DEMAND_RAM, VCPU_CTL_DISCARD_RAM, VCPU_CTL_RAM_STATS,
+    guest_ram_read, guest_ram_write, xstate_format_known, NPT_EPT_READONLY, NPT_EPT_SHARED, VcpuXstate, VCPU_CTL_GET_XSTATE, VCPU_CTL_SET_XSTATE,
     HvBackendKind, HvCaps, IrqInject, NestedPageTable, NestedPerms, NestedPtFormat, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuSregs, HV_ABI_VERSION, HV_FEAT_HUGE_2M,
     HV_FEAT_NESTED_PAGING, HV_FEAT_NRIPS_OR_DECODE, HV_FEAT_UNRESTRICTED_GUEST, HV_FEAT_VPID_OR_ASID_FLUSH, HV_MAX_MEM_SLOTS, HV_MAX_MEM_SLOT_BYTES, HV_MAX_VCPUS_PER_VM, HV_MAX_VMS,
     VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_GET_SREGS, VCPU_CTL_KICK, VCPU_CTL_QUERY_CAPS, VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS,
 };
-use makepad_os_core::hv_decode::{self, MmioOp};
-use makepad_os_core::paging::PTE_ADDR_MASK;
+use makepad_os_core::hv_decode::{self, CodeSize, MmioOp, StringInsn, StringKind, StringMem, StringNext, StringPage, StringRead};
+use makepad_os_core::paging::{PTE_ADDR_MASK, PTE_USER, PTE_WRITABLE};
 use makepad_os_core::rt::MAX_CPUS;
 use makepad_os_core::safe_hw::poll_bounded;
 
@@ -70,67 +75,10 @@ pub(crate) trait ArchVcpu: Send {
 pub(crate) enum PendingCompletion {
     None,
     IoIn { size: u8, next_rip: u64 },
-    StringIoIn { size: u8, dst_gva: u64, rep: bool, next_rip: u64 },
+    String { width: u8, read: StringRead },
     MmioRead { op: MmioOp, dst_width: u8, next_rip: u64 },
     Cpuid { leaf: u32, subleaf: u32, next_rip: u64 },
     Rdmsr { next_rip: u64 },
-}
-
-/// Small lock-free-friendly IRQ FIFO (4 entries) used both for cross-thread `vm_inject_irq`
-/// and per-vCPU queued interrupts.
-#[derive(Clone, Copy)]
-pub(crate) struct IrqQueue {
-    buf: [IrqInject; 4],
-    head: u8,
-    len: u8,
-}
-
-impl IrqQueue {
-    pub(crate) const fn new() -> Self {
-        Self { buf: [IrqInject { vector: 0, kind: 0, has_error_code: 0, _pad: 0, error_code: 0 }; 4], head: 0, len: 0 }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub(crate) fn push(&mut self, irq: IrqInject) -> Result<(), HalError> {
-        if self.len as usize >= self.buf.len() {
-            return Err(HalError::NoSpace);
-        }
-        let idx = (self.head as usize + self.len as usize) % self.buf.len();
-        self.buf[idx] = irq;
-        self.len += 1;
-        Ok(())
-    }
-
-    pub(crate) fn peek(&self) -> Option<IrqInject> {
-        if self.len == 0 {
-            None
-        } else {
-            Some(self.buf[self.head as usize])
-        }
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<IrqInject> {
-        if self.len == 0 {
-            return None;
-        }
-        let irq = self.buf[self.head as usize];
-        self.head = ((self.head as usize + 1) % self.buf.len()) as u8;
-        self.len -= 1;
-        Some(irq)
-    }
-
-    /// Re-inserts an undelivered event (from `exit_int_info` / `IDT_VECTORING_INFO`) at the front.
-    pub(crate) fn push_front(&mut self, irq: IrqInject) {
-        if self.len as usize >= self.buf.len() {
-            return;
-        }
-        self.head = ((self.head as usize + self.buf.len() - 1) % self.buf.len()) as u8;
-        self.buf[self.head as usize] = irq;
-        self.len += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -162,7 +110,7 @@ pub fn query_caps() -> HvCaps {
         DetectedBackend::Svm(s) => {
             let mut features = HV_FEAT_HUGE_2M;
             if s.has_npt {
-                features |= HV_FEAT_NESTED_PAGING | pins | assigned::FEATURE;
+                features |= HV_FEAT_NESTED_PAGING | HV_FEAT_DEMAND_RAM | pins | assigned::FEATURE;
             }
             if s.has_nrips || s.has_decode_assists {
                 features |= HV_FEAT_NRIPS_OR_DECODE;
@@ -181,7 +129,7 @@ pub fn query_caps() -> HvCaps {
             }
         }
         DetectedBackend::Vmx(v) => {
-            let mut features = HV_FEAT_NESTED_PAGING | pins | assigned::FEATURE;
+            let mut features = HV_FEAT_NESTED_PAGING | HV_FEAT_DEMAND_RAM | pins | assigned::FEATURE;
             if v.has_ept_2m {
                 features |= HV_FEAT_HUGE_2M;
             }
@@ -418,7 +366,7 @@ fn writable_page(vm: &VmSlot, npt: &NestedPageTable, page: u64) -> Result<Option
             continue;
         }
 
-        let new = mm::alloc_order(0).ok_or(HalError::OutOfMemory)?;
+        let new = mm::alloc_order_for(FrameClass::Guest, 0).ok_or(HalError::OutOfMemory)?;
         // SAFETY: the shared source is immutable, the new frame still private.
         unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(old.0), phys_to_virt(new.0), PAGE_SIZE as usize) };
         let replacement = new.0 | (flags & !NPT_EPT_SHARED) | write;
@@ -436,6 +384,7 @@ fn writable_page(vm: &VmSlot, npt: &NestedPageTable, page: u64) -> Result<Option
         let won = unsafe { npt.replace_leaf_4k(&KernelPtMem, page, old.0 | flags, replacement) }.is_ok();
         if won {
             vm.npt_generation.fetch_add(1, Ordering::SeqCst);
+            vm.resident_pages.fetch_add(1, Ordering::Relaxed);
         }
         vm.publishers.fetch_sub(1, Ordering::SeqCst);
         if won {
@@ -443,6 +392,20 @@ fn writable_page(vm: &VmSlot, npt: &NestedPageTable, page: u64) -> Result<Option
         }
         mm::free_order(new, 0)?;
     }
+}
+
+/// The words of a guest RAM page.
+///
+/// # Safety
+/// `hpa` is a RAM page mapped by a VM that stays pinned for `'a`.
+unsafe fn page_words<'a>(hpa: PhysAddr) -> Result<&'a [AtomicU64], HalError> {
+    let end_hpa = hpa.0.checked_add(PAGE_SIZE).ok_or(HalError::InvalidArg)?;
+    if end_hpa > mm::hhdm_limit() {
+        return Err(HalError::InvalidArg);
+    }
+    // SAFETY: the mapped page is aligned, initialized and wholly in the HHDM.
+    // All host aliases (including the PAL window) use aligned atomic words.
+    Ok(unsafe { core::slice::from_raw_parts(phys_to_virt(hpa.0).cast::<AtomicU64>(), PAGE_SIZE as usize / 8) })
 }
 
 /// Visit each translated guest page while the VM is pinned. All host writers,
@@ -454,7 +417,6 @@ fn guest_pages(
     writer: Option<&VmSlot>,
     mut visit: impl FnMut(&[AtomicU64], usize, core::ops::Range<usize>),
 ) -> Result<(), HalError> {
-    let limit = mm::hhdm_limit();
     gpa.checked_add(len as u64).ok_or(HalError::InvalidArg)?;
     let mut off = 0usize;
     while off < len {
@@ -469,13 +431,8 @@ fn guest_pages(
             if is_shared_frame(flags) || is_mmio_frame(flags) { return Err(HalError::NotMapped); }
             pa
         };
-        let end_hpa = hpa.0.checked_add(PAGE_SIZE).ok_or(HalError::InvalidArg)?;
-        if end_hpa > limit {
-            return Err(HalError::InvalidArg);
-        }
-        // SAFETY: the mapped page is aligned, initialized and wholly in the HHDM.
-        // All host aliases (including the PAL window) use aligned atomic words.
-        let words = unsafe { core::slice::from_raw_parts(phys_to_virt(hpa.0).cast::<AtomicU64>(), PAGE_SIZE as usize / 8) };
+        // SAFETY: the page came from this VM's tables, and the pin outlives the visit.
+        let words = unsafe { page_words(hpa) }?;
         visit(words, page_off, off..off + chunk);
         gpa += chunk as u64;
         off += chunk;
@@ -483,7 +440,7 @@ fn guest_pages(
     Ok(())
 }
 
-pub(crate) fn guest_read_phys(npt: &NestedPageTable, gpa: u64, dst: &mut [u8]) -> Result<(), HalError> {
+fn guest_read_phys(npt: &NestedPageTable, gpa: u64, dst: &mut [u8]) -> Result<(), HalError> {
     guest_pages(npt, gpa, dst.len(), None, |words, offset, range| guest_ram_read(words, offset, &mut dst[range]))
 }
 
@@ -504,9 +461,12 @@ fn read_guest_u32(npt: &NestedPageTable, gpa: u64) -> Result<u32, HalError> {
 }
 
 /// Translates a guest virtual address `gva` to a guest physical address using guest `CR0/CR3/CR4/EFER`.
-pub(crate) fn translate_guest_va_to_gpa(npt: &NestedPageTable, cr0: u64, cr3: u64, cr4: u64, efer: u64, gva: u64) -> Result<u64, HalError> {
+/// Also returns the `PTE_WRITABLE` and `PTE_USER` bits that all levels of the walk allow.
+fn translate_guest_va_to_gpa(npt: &NestedPageTable, sregs: &VcpuSregs, gva: u64) -> Result<(u64, u64), HalError> {
+    let VcpuSregs { cr0, cr3, cr4, efer, .. } = *sregs;
+    let mut rights = PTE_WRITABLE | PTE_USER;
     if cr0 & CR0_PG == 0 {
-        return Ok(gva);
+        return Ok((gva, rights));
     }
     if efer & EFER_LMA != 0 && cr4 & CR4_PAE != 0 {
         // 4-level 64-bit paging
@@ -521,10 +481,11 @@ pub(crate) fn translate_guest_va_to_gpa(npt: &NestedPageTable, cr0: u64, cr3: u6
             if entry & 1 == 0 {
                 return Err(HalError::NotMapped);
             }
+            rights &= entry;
             if level == 0 || (level <= 2 && entry & (1 << 7) != 0) {
                 let size = 1u64 << (12 + 9 * level);
                 let base = entry & PTE_ADDR_MASK & !(size - 1);
-                return Ok(base + (gva & (size - 1)));
+                return Ok((base + (gva & (size - 1)), rights));
             }
             table_gpa = entry & PTE_ADDR_MASK;
         }
@@ -543,15 +504,17 @@ pub(crate) fn translate_guest_va_to_gpa(npt: &NestedPageTable, cr0: u64, cr3: u6
         if pde & 1 == 0 {
             return Err(HalError::NotMapped);
         }
+        // A PDPTE has neither bit here.
+        rights &= pde;
         if pde & (1 << 7) != 0 {
-            return Ok((pde & PTE_ADDR_MASK & !(HUGE_SIZE - 1)) + (gva32 & (HUGE_SIZE - 1)));
+            return Ok(((pde & PTE_ADDR_MASK & !(HUGE_SIZE - 1)) + (gva32 & (HUGE_SIZE - 1)), rights));
         }
         let pt_base = pde & PTE_ADDR_MASK;
         let pte = read_guest_u64(npt, pt_base + ((gva32 >> 12) & 0x1FF) * 8)?;
         if pte & 1 == 0 {
             return Err(HalError::NotMapped);
         }
-        return Ok((pte & PTE_ADDR_MASK) + (gva32 & 0xFFF));
+        return Ok(((pte & PTE_ADDR_MASK) + (gva32 & 0xFFF), rights & pte));
     }
     // 32-bit legacy 2-level paging (PD -> PT, optional 4 MiB PSE pages)
     let pd_base = cr3 & 0xFFFF_F000;
@@ -559,27 +522,32 @@ pub(crate) fn translate_guest_va_to_gpa(npt: &NestedPageTable, cr0: u64, cr3: u6
     if pde & 1 == 0 {
         return Err(HalError::NotMapped);
     }
+    rights &= u64::from(pde);
     if cr4 & (1 << 4) != 0 && pde & (1 << 7) != 0 {
         let base = u64::from(pde & 0xFFC0_0000);
-        return Ok(base + (gva32 & 0x3F_FFFF));
+        return Ok((base + (gva32 & 0x3F_FFFF), rights));
     }
     let pt_base = u64::from(pde & 0xFFFF_F000);
     let pte = read_guest_u32(npt, pt_base + ((gva32 >> 12) & 0x3FF) * 4)?;
     if pte & 1 == 0 {
         return Err(HalError::NotMapped);
     }
-    Ok(u64::from(pte & 0xFFFF_F000) + (gva32 & 0xFFF))
+    Ok((u64::from(pte & 0xFFFF_F000) + (gva32 & 0xFFF), rights & u64::from(pte)))
 }
 
 /// Fetches up to 15 guest instruction bytes starting at `rip` (handling page boundary crossing).
-pub(crate) fn fetch_guest_insn_bytes(npt: &NestedPageTable, cr0: u64, cr3: u64, cr4: u64, efer: u64, rip: u64, out: &mut [u8; 15]) -> Result<usize, HalError> {
+/// Outside 64-bit mode RIP is an offset in CS, and linear addresses are 32 bits wide.
+pub(crate) fn fetch_guest_insn_bytes(npt: &NestedPageTable, sregs: &VcpuSregs, rip: u64, out: &mut [u8; 15]) -> Result<usize, HalError> {
+    let code = CodeSize::of(sregs);
+    let cs_base = if code == CodeSize::Bits64 { 0 } else { sregs.cs.base };
     let mut fetched = 0usize;
     while fetched < out.len() {
-        let cur_va = rip.wrapping_add(fetched as u64);
+        let cur_va = code.linear(cs_base, rip.wrapping_add(fetched as u64));
         let page_rem = (PAGE_SIZE - (cur_va & (PAGE_SIZE - 1))) as usize;
         let take = (out.len() - fetched).min(page_rem);
-        let gpa = match translate_guest_va_to_gpa(npt, cr0, cr3, cr4, efer, cur_va) {
-            Ok(g) => g,
+        // The processor has already checked the right to run it.
+        let gpa = match translate_guest_va_to_gpa(npt, sregs, cur_va) {
+            Ok((gpa, _)) => gpa,
             Err(e) => {
                 if fetched > 0 {
                     return Ok(fetched);
@@ -598,26 +566,115 @@ pub(crate) fn fetch_guest_insn_bytes(npt: &NestedPageTable, cr0: u64, cr3: u64, 
     Ok(fetched)
 }
 
+/// Guest memory for string instructions. The vCPU pin keeps the tables and every page for `'a`.
+struct StringGuest<'a> {
+    npt: &'a NestedPageTable,
+    vm: &'a VmSlot,
+}
+
+impl<'a> StringMem for StringGuest<'a> {
+    type Ram = &'a [AtomicU64];
+
+    fn page(&mut self, gpa: u64, write: bool) -> Result<StringPage<Self::Ram>, HalError> {
+        let page = gpa & !(PAGE_SIZE - 1);
+        // SAFETY: the pin keeps the tables alive.
+        let Some((mut hpa, flags, _)) = (unsafe { self.npt.translate(&KernelPtMem, page) }) else {
+            return Ok(StringPage::Mmio);
+        };
+        if is_shared_frame(flags) || is_mmio_frame(flags) { return Err(HalError::NotMapped); }
+        if write {
+            // A read-only slot drops the write, as it does for `MOV`.
+            let Some(own) = writable_page(self.vm, self.npt, page)? else { return Ok(StringPage::Rom) };
+            hpa = own;
+        }
+        // SAFETY: a RAM page of the pinned VM. A concurrent CoW leaves the old frame live.
+        Ok(StringPage::Ram(unsafe { page_words(hpa) }?))
+    }
+
+    fn read_ram(&mut self, page: Self::Ram, offset: usize, dst: &mut [u8]) {
+        guest_ram_read(page, offset, dst);
+    }
+
+    fn write_ram(&mut self, page: Self::Ram, offset: usize, src: &[u8]) {
+        guest_ram_write(page, offset, src);
+    }
+}
+
+/// Runs one iteration of the string instruction at `regs.rip`, and stores what the VMM has to do
+/// in `run` and `pending`.
+pub(crate) fn begin_string(
+    insn: StringInsn,
+    pending: &mut PendingCompletion,
+    regs: &mut VcpuRegs,
+    sregs: &VcpuSregs,
+    cpl: u8,
+    run: &mut VcpuRunState,
+    npt: &NestedPageTable,
+    ctx: &VcpuRunContext<'_>,
+) -> Result<StringNext, HalError> {
+    // The guest's own rights: the exit checked at most one side of a copy, and nothing for a port.
+    // `StringGuest::page` checks the nested tables.
+    let mut walk = |linear, write| {
+        let (gpa, rights) = translate_guest_va_to_gpa(npt, sregs, linear)?;
+        let user = cpl == 3;
+        let writable = rights & PTE_WRITABLE != 0 || !user && sregs.cr0 & CR0_WP == 0;
+        if user && rights & PTE_USER == 0 || write && !writable {
+            return Err(HalError::NotMapped);
+        }
+        Ok(gpa)
+    };
+    let next = insn.begin(regs, sregs, &mut walk, &mut StringGuest { npt, vm: ctx.vm })?;
+    string_exit(insn.width(), next, pending, run);
+    Ok(next)
+}
+
+/// True when `run` now holds an exit.
+fn string_exit(width: u8, next: StringNext, pending: &mut PendingCompletion, run: &mut VcpuRunState) -> bool {
+    let (reason, gpa_or_port, data) = match next {
+        StringNext::Resume => return false,
+        StringNext::Write { reason, gpa_or_port, data } => (reason, gpa_or_port, data),
+        StringNext::Read { reason, gpa_or_port, read } => {
+            *pending = PendingCompletion::String { width, read };
+            (reason, gpa_or_port, 0)
+        }
+    };
+    run.exit_reason = reason as u32;
+    run.access_size = width;
+    run.gpa_or_port = gpa_or_port;
+    run.data = data;
+    true
+}
+
+/// Fetches and decodes the string instruction at `rip`.
+pub(crate) fn fetch_string(npt: &NestedPageTable, sregs: &VcpuSregs, rip: u64) -> Result<StringInsn, HalError> {
+    let mut insn = [0u8; 15];
+    let avail = fetch_guest_insn_bytes(npt, sregs, rip, &mut insn)?;
+    hv_decode::decode_string(&insn[..avail], CodeSize::of(sregs))
+}
+
+/// Whether a memory exit may run `insn`. Such an exit checked no right to use a port, and another
+/// vCPU can change the code after it. A port exit has checked it.
+pub(crate) fn string_after_memory_exit(insn: &StringInsn, cpl: u8, rflags: u64) -> bool {
+    let iopl = (rflags >> 12 & 3) as u8;
+    !matches!(insn.kind(), StringKind::Ins | StringKind::Outs) || cpl <= iopl
+}
+
 /// Applies a completed userspace response (`complete_pending != 0`) to guest registers & RIP.
+/// True when the instruction needs a second exit, which `run` then holds. After an error the
+/// response is still pending, in `run` as well: the next entry tries it again.
 pub(crate) fn apply_pending_completion(
     pending: &mut PendingCompletion,
     regs: &mut VcpuRegs,
     run: &mut VcpuRunState,
     npt: &NestedPageTable,
-    cr0: u64,
-    cr3: u64,
-    cr4: u64,
-    efer: u64,
-    is_64bit: bool,
     ctx: &VcpuRunContext<'_>,
-) -> Result<(), HalError> {
+) -> Result<bool, HalError> {
     if run.complete_pending == 0 {
-        return Ok(());
+        return Ok(false);
     }
-    run.complete_pending = 0;
-    let item = core::mem::replace(pending, PendingCompletion::None);
-    match item {
-        PendingCompletion::None => Ok(()),
+    let mut string = None;
+    match *pending {
+        PendingCompletion::None => {}
         PendingCompletion::IoIn { size, next_rip } => {
             match size {
                 1 => regs.rax = (regs.rax & !0xFF) | (run.data & 0xFF),
@@ -625,37 +682,13 @@ pub(crate) fn apply_pending_completion(
                 _ => regs.rax = run.data & 0xFFFF_FFFF,
             }
             regs.rip = next_rip;
-            Ok(())
         }
-        PendingCompletion::StringIoIn { size, dst_gva, rep, next_rip } => {
-            let gpa = translate_guest_va_to_gpa(npt, cr0, cr3, cr4, efer, dst_gva)?;
-            let bytes = run.data.to_le_bytes();
-            let sz = (size as usize).min(4);
-            let first = sz.min((PAGE_SIZE - (dst_gva & (PAGE_SIZE - 1))) as usize);
-            guest_write_phys(ctx.vm, npt, gpa, &bytes[..first])?;
-            if first < sz {
-                let next = translate_guest_va_to_gpa(npt, cr0, cr3, cr4, efer, dst_gva.wrapping_add(first as u64))?;
-                guest_write_phys(ctx.vm, npt, next, &bytes[first..sz])?;
-            }
-            let df = (regs.rflags & (1 << 10)) != 0;
-            let step = u64::from(size);
-            let next_rdi = if df { regs.rdi.wrapping_sub(step) } else { regs.rdi.wrapping_add(step) };
-            regs.rdi = if is_64bit { next_rdi } else { next_rdi & 0xFFFF_FFFF };
-            if rep {
-                let next_rcx = if is_64bit { regs.rcx.wrapping_sub(1) } else { regs.rcx.wrapping_sub(1) & 0xFFFF_FFFF };
-                regs.rcx = next_rcx;
-                if next_rcx == 0 {
-                    regs.rip = next_rip;
-                }
-            } else {
-                regs.rip = next_rip;
-            }
-            Ok(())
+        PendingCompletion::String { width, read } => {
+            string = Some((width, read.complete(regs, &mut StringGuest { npt, vm: ctx.vm }, run.data)?));
         }
         PendingCompletion::MmioRead { op, dst_width, next_rip } => {
             hv_decode::apply_mmio_read(regs, op, dst_width, run.data);
             regs.rip = next_rip;
-            Ok(())
         }
         PendingCompletion::Cpuid { leaf, subleaf, next_rip } => {
             let eax = run.data as u32;
@@ -668,15 +701,16 @@ pub(crate) fn apply_pending_completion(
             regs.rcx = u64::from(c);
             regs.rdx = u64::from(d);
             regs.rip = next_rip;
-            Ok(())
         }
         PendingCompletion::Rdmsr { next_rip } => {
             regs.rax = run.data & 0xFFFF_FFFF;
             regs.rdx = run.data >> 32;
             regs.rip = next_rip;
-            Ok(())
         }
     }
+    *pending = PendingCompletion::None;
+    run.complete_pending = 0;
+    Ok(string.is_some_and(|(width, next)| string_exit(width, next, pending, run)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -688,12 +722,15 @@ const SLOT_ACTIVE: u32 = 1;
 const SLOT_DESTROYING: u32 = 2;
 const SLOT_TEMPLATE: u32 = 3;
 const SLOT_DYING: u32 = 4;
+/// Destroyed, with a vCPU, walker or VMCS that would not let go: the reaper finishes it.
+const SLOT_ORPHANED: u32 = 5;
 
 #[derive(Clone, Copy)]
 struct MemSlot {
     gpa: u64,
     len: u64,
     host_va: Option<u64>,
+    demand: bool,
 }
 
 struct VmCore {
@@ -792,6 +829,17 @@ impl VcpuRunContext<'_> {
         self.cpu.running_core.store(u32::MAX, Ordering::SeqCst);
     }
 
+    /// A fetch from untouched demand RAM, which executes only in 4 KiB pages. True to run the
+    /// instruction again, also when a sibling's split came first.
+    pub(crate) fn handle_fetch_fault(&self, npt: &NestedPageTable, gpa: u64) -> Result<bool, HalError> {
+        // SAFETY: the vCPU pin keeps the tables alive. The split keeps every frame.
+        let split = unsafe { npt.split_for_fetch(&mut KernelPtMem, gpa & !(PAGE_SIZE - 1)) }?;
+        // The next entry flushes, here and on a sibling with the old leaf cached. Until then the
+        // sibling reads the same zeroes through it.
+        if split { self.vm.npt_generation.fetch_add(1, Ordering::SeqCst); }
+        Ok(split)
+    }
+
     pub(crate) fn handle_write_fault(&self, npt: &NestedPageTable, gpa: u64) -> Result<bool, HalError> {
         Ok(writable_page(self.vm, npt, gpa & !(PAGE_SIZE - 1))?.is_some())
     }
@@ -806,6 +854,8 @@ struct VmSlot {
     clones: AtomicU32,
     publishers: AtomicU32,
     npt_generation: AtomicU64,
+    /// 4 KiB pages of RAM that go back to the host with this VM.
+    resident_pages: AtomicU64,
     ept: AtomicBool,
     phys_bits: AtomicU32,
     npt_root_pa: AtomicU64,
@@ -823,6 +873,7 @@ impl VmSlot {
             clones: AtomicU32::new(0),
             publishers: AtomicU32::new(0),
             npt_generation: AtomicU64::new(0),
+            resident_pages: AtomicU64::new(0),
             ept: AtomicBool::new(false),
             phys_bits: AtomicU32::new(0),
             npt_root_pa: AtomicU64::new(0),
@@ -964,8 +1015,14 @@ pub fn vm_create(flags: u32) -> Result<u32, HalError> {
 /// Reserve a slot before allocating tables. Publish only the complete VM,
 /// including its inherited mappings and reference on the template.
 fn install_vm(build: impl FnOnce(u32) -> Result<VmCore, HalError>) -> Result<u32, HalError> {
-    let (index, slot) = VM_TABLE.iter().enumerate().find(|(_, slot)| {
+    // Its page tables come out of the kernel's own frames, so a guest has to be welcome at all.
+    if !mm::admits(FrameClass::Guest, 1) { return Err(HalError::OutOfMemory); }
+    let claim = || VM_TABLE.iter().enumerate().find(|(_, slot)| {
         slot.state.compare_exchange(SLOT_FREE, SLOT_DESTROYING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    });
+    let (index, slot) = claim().or_else(|| {
+        reap_orphans();
+        claim()
     }).ok_or(HalError::NoSpace)?;
     let vm_id = (index + 1) as u32;
     let vm = match build(vm_id) {
@@ -983,6 +1040,7 @@ fn install_vm(build: impl FnOnce(u32) -> Result<VmCore, HalError>) -> Result<u32
     slot.phys_bits.store(vm.npt.phys_addr_bits(), Ordering::Relaxed);
     slot.ept.store(vm.backend == HvBackendKind::IntelVmx, Ordering::Relaxed);
     slot.npt_generation.store(0, Ordering::Relaxed);
+    slot.resident_pages.store(0, Ordering::Relaxed);
     *slot.core.lock() = Some(vm);
     slot.state.store(SLOT_ACTIVE, Ordering::SeqCst);
     Ok(vm_id)
@@ -1038,7 +1096,8 @@ pub fn vm_map_mem(vm_id: u32, gpa: u64, len: u64, flags: u32) -> Result<u64, Hal
 /// Allocates zeroed kernel-owned RAM frames for `[gpa, gpa + len)`, maps them in NPT/EPT
 /// (using 2 MiB huge pages wherever aligned and available), and exposes them through a
 /// non-unmappable `VmaKind::GuestRam { vm_id }` host VMA. Retain the returned
-/// pin through the PAL copy of the address to the caller.
+/// pin through the PAL copy of the address to the caller. A `VM_MEM_DEMAND` slot takes only
+/// page tables, has no host VMA and returns address 0.
 pub(crate) fn vm_map_mem_pinned(vm_id: u32, gpa: u64, len: u64, flags: u32) -> Result<(u64, MemoryPin), HalError> {
     if is_rt_thread() {
         return Err(HalError::Unsupported);
@@ -1048,6 +1107,7 @@ pub(crate) fn vm_map_mem_pinned(vm_id: u32, gpa: u64, len: u64, flags: u32) -> R
     }
     let end = gpa.checked_add(len).ok_or(HalError::InvalidArg)?;
     let perms = NestedPerms::from_vm_mem_flags(flags)?;
+    let demand = demand_ram(flags)?;
     let slot = vm_slot(vm_id)?;
     let mapping = MappingGuard::begin(slot)?;
     let core_guard = slot.core.lock();
@@ -1086,6 +1146,17 @@ pub(crate) fn vm_map_mem_pinned(vm_id: u32, gpa: u64, len: u64, flags: u32) -> R
 
     let caps = query_caps();
     let allow_2m = (caps.features & HV_FEAT_HUGE_2M) != 0;
+    if demand {
+        if caps.features & HV_FEAT_DEMAND_RAM == 0 { return Err(HalError::Unsupported); }
+        let zero = zero_block()?;
+        mapping.exclude_walkers()?;
+        let mut core_guard = slot.core.lock();
+        let vm = core_guard.as_mut().ok_or(HalError::NotFound)?;
+        map_zero_range(&mut vm.npt, gpa..end, zero, allow_2m, perms.exec)?;
+        vm.mem_slots[slot_idx] = Some(MemSlot { gpa, len, host_va: None, demand });
+        slot.memory_users.fetch_add(1, Ordering::SeqCst);
+        return Ok((0, MemoryPin(slot)));
+    }
 
     // Allocate backing frames (preferring 2 MiB order-9 frames where aligned).
     let mut frames: Vec<(PhysAddr, bool)> = Vec::new();
@@ -1095,13 +1166,13 @@ pub(crate) fn vm_map_mem_pinned(vm_id: u32, gpa: u64, len: u64, flags: u32) -> R
         let rem = end - cur;
         let try_huge = allow_2m && cur % HUGE_SIZE == 0 && rem >= HUGE_SIZE;
         let allocated = if try_huge {
-            if let Some(pa) = mm::alloc_zeroed_order(HUGE_ORDER) {
+            if let Some(pa) = mm::alloc_zeroed_order_for(FrameClass::Guest, HUGE_ORDER) {
                 Some((pa, true))
             } else {
-                mm::alloc_zeroed_frame().map(|pa| (pa, false))
+                mm::alloc_zeroed_order_for(FrameClass::Guest, 0).map(|pa| (pa, false))
             }
         } else {
-            mm::alloc_zeroed_frame().map(|pa| (pa, false))
+            mm::alloc_zeroed_order_for(FrameClass::Guest, 0).map(|pa| (pa, false))
         };
         let Some((pa, is_huge)) = allocated else {
             alloc_err = Some(HalError::OutOfMemory);
@@ -1167,19 +1238,115 @@ pub(crate) fn vm_map_mem_pinned(vm_id: u32, gpa: u64, len: u64, flags: u32) -> R
         }
     };
 
-    vm.mem_slots[slot_idx] = Some(MemSlot { gpa, len, host_va: Some(host_va) });
+    vm.mem_slots[slot_idx] = Some(MemSlot { gpa, len, host_va: Some(host_va), demand });
+    slot.resident_pages.fetch_add(len / PAGE_SIZE, Ordering::Relaxed);
     // Publish the read pin before reopening the mapping gate.
     slot.memory_users.fetch_add(1, Ordering::SeqCst);
     Ok((host_va, MemoryPin(slot)))
+}
+
+/// The 2 MiB of zeroes behind all untouched demand RAM. The kernel's own and never freed, so no
+/// VM's reclaim or discard has to look for the last user.
+static ZERO_BLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn zero_block() -> Result<PhysAddr, HalError> {
+    let old = ZERO_BLOCK.load(Ordering::Acquire);
+    if old != 0 { return Ok(PhysAddr(old)); }
+    let new = mm::alloc_zeroed_order_for(FrameClass::Guest, HUGE_ORDER).ok_or(HalError::OutOfMemory)?;
+    match ZERO_BLOCK.compare_exchange(0, new.0, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(new),
+        Err(won) => {
+            mm::free_order(new, HUGE_ORDER)?;
+            Ok(PhysAddr(won))
+        }
+    }
+}
+
+/// Maps untouched demand RAM, all of `range` or nothing.
+fn map_zero_range(npt: &mut NestedPageTable, range: core::ops::Range<u64>, zero: PhysAddr, allow_2m: bool, exec: bool) -> Result<(), HalError> {
+    let mut at = range.start;
+    while at < range.end {
+        let huge = allow_2m && at % HUGE_SIZE == 0 && range.end - at >= HUGE_SIZE;
+        // SAFETY: the caller excludes every walker, and nothing writes to the zero block.
+        if let Err(e) = unsafe { npt.map_zero(&mut KernelPtMem, at, zero, huge, exec) } {
+            let mut undo = range.start;
+            while undo < at {
+                // SAFETY: as above. These leaves were made here, and the block is not the VM's.
+                let Ok((_, huge)) = (unsafe { npt.unmap_leaf(&mut KernelPtMem, undo) }) else { break };
+                undo += if huge { HUGE_SIZE } else { PAGE_SIZE };
+            }
+            return Err(e);
+        }
+        at += if huge { HUGE_SIZE } else { PAGE_SIZE };
+    }
+    Ok(())
+}
+
+/// Whether `demand` slots cover all of `range`, which may cross from one into the next.
+fn in_demand_ram(slots: &[Option<MemSlot>], range: &HvMemRange) -> bool {
+    let Some(end) = range.gpa.checked_add(range.len) else { return false };
+    if range.len == 0 || (range.gpa | range.len) % PAGE_SIZE != 0 { return false; }
+    let mut at = range.gpa;
+    while at < end {
+        let Some(slot) = slots.iter().flatten().find(|s| s.demand && at.wrapping_sub(s.gpa) < s.len) else { return false };
+        at = slot.gpa + slot.len;
+    }
+    true
+}
+
+/// Keeps the ranges off the stack of every other control operation. They are not allocated: a
+/// discard has to work when memory has run out.
+#[inline(never)]
+fn discard_user_ranges(slot: &'static VmSlot, src: *const HvMemRange, count: usize) -> Result<(), HalError> {
+    let mut ranges = [HvMemRange::default(); HV_DISCARD_MAX];
+    let ranges = ranges.get_mut(..count).ok_or(HalError::InvalidArg)?;
+    for (i, range) in ranges.iter_mut().enumerate() {
+        // SAFETY: the record holds only integers. uaccess handles unaligned, faultable memory.
+        *range = unsafe { crate::pal::read_user(src.wrapping_add(i)) }.map_err(|_| HalError::InvalidArg)?;
+    }
+    discard_ram(slot, ranges)
+}
+
+/// Takes back the pages of `ranges` the VM owns. Every range is checked before any changes.
+fn discard_ram(slot: &'static VmSlot, ranges: &[HvMemRange]) -> Result<(), HalError> {
+    let mapping = wait_for_vm(|| match MappingGuard::begin(slot) {
+        Err(HalError::AlreadyMapped) => None,
+        other => Some(other),
+    })??;
+    {
+        let guard = slot.core.lock();
+        let vm = guard.as_ref().ok_or(HalError::NotFound)?;
+        // An assigned device reaches RAM past these tables.
+        if vm.assigned.is_some() || slot.retirement.load(Ordering::Acquire) != assigned::RUNNABLE { return Err(HalError::AlreadyMapped); }
+        if !ranges.iter().all(|r| in_demand_ram(&vm.mem_slots, r)) { return Err(HalError::InvalidArg); }
+    }
+    let zero = zero_block()?;
+    mapping.exclude_walkers()?;
+    let sync = || {
+        slot.npt_generation.fetch_add(1, Ordering::SeqCst);
+        flush_nested_osjit(true)
+    };
+    let mut freed = 0;
+    let mut result = Ok(());
+    // SAFETY: every vCPU and PAL walker has left the tree and the gate stays closed until this
+    // returns. Demand slots hold private pages only as 4 KiB leaves.
+    unsafe {
+        slot.nested_table().discard_private(&mut KernelPtMem, ranges, zero, sync, |pa| {
+            freed += 1;
+            if let Err(e) = mm::free_order(pa, 0) { result = Err(e); }
+        })?;
+    }
+    slot.resident_pages.fetch_sub(freed, Ordering::Relaxed);
+    result
 }
 
 // FXRSTOR raises #GP for unsupported MXCSR bits. The image's own mask
 // comes from the caller, so consult the local processor instead.
 fn valid_mxcsr(state: &VcpuXstate) -> bool {
     let mut host = FpuState::INIT;
-    // SAFETY: FpuState supplies 512 aligned bytes and OSFXSR is enabled.
+    // SAFETY: the area is writable and this core runs threads.
     unsafe { fpu_save(&mut host) };
-    let mask = u32::from_le_bytes(host.0[28..32].try_into().unwrap());
+    let mask = u32::from_le_bytes(host.fx.0[28..32].try_into().unwrap());
     let mask = if mask == 0 { 0xffbf } else { mask };
     let mxcsr = u32::from_le_bytes(state.fxsave[24..28].try_into().unwrap());
     mxcsr & !mask == 0
@@ -1207,7 +1374,7 @@ fn frame_ctl(slot: &'static VmSlot, op: u32, arg: *mut HvSharedFrame) -> Result<
     let release = |pa| mm::free_order(pa, 0);
     match op {
         VCPU_CTL_ALLOC_FRAME => {
-            let pa = mm::alloc_zeroed_frame().ok_or(HalError::OutOfMemory)?;
+            let pa = mm::alloc_zeroed_order_for(FrameClass::Guest, 0).ok_or(HalError::OutOfMemory)?;
             let result = slot.core.lock().as_mut().ok_or(HalError::NotFound)
                 .and_then(|vm| vm.frames.insert(pa, vm.npt.phys_addr_bits(), mm::hhdm_limit()));
             let pin = match result {
@@ -1278,6 +1445,16 @@ pub fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len:
             if vcpu_id != 0 || arg_len != size { return Err(HalError::InvalidArg); }
             size
         }
+        VCPU_CTL_DISCARD_RAM => {
+            let size = core::mem::size_of::<HvMemRange>();
+            if vcpu_id != 0 || arg_len == 0 || arg_len % size != 0 || arg_len / size > HV_DISCARD_MAX { return Err(HalError::InvalidArg); }
+            arg_len
+        }
+        VCPU_CTL_RAM_STATS => {
+            let size = core::mem::size_of::<HvRamStats>();
+            if vcpu_id != 0 || arg_len != size { return Err(HalError::InvalidArg); }
+            size
+        }
         VCPU_CTL_CREATE | VCPU_CTL_KICK => 0,
         _ => return Err(HalError::InvalidArg),
     };
@@ -1295,6 +1472,12 @@ pub fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len:
     match op {
         VCPU_CTL_ALLOC_FRAME | VCPU_CTL_IMPORT_FRAME | VCPU_CTL_REVOKE_FRAMES | VCPU_CTL_FREE_FRAME =>
             frame_ctl(vm_ref.slot, op, arg_ptr.cast()),
+        VCPU_CTL_DISCARD_RAM => discard_user_ranges(vm_ref.slot, arg_ptr.cast(), arg_len / core::mem::size_of::<HvMemRange>()),
+        VCPU_CTL_RAM_STATS => {
+            let configured_bytes = vm_ref.slot.core.lock().as_ref().ok_or(HalError::NotFound)?.mem_slots.iter().flatten().map(|s| s.len).sum();
+            let stats = HvRamStats { configured_bytes, resident_bytes: vm_ref.slot.resident_pages.load(Ordering::Relaxed) * PAGE_SIZE };
+            unsafe { crate::pal::write_user(arg_ptr.cast(), &stats) }.map_err(|_| HalError::InvalidArg)
+        }
         VCPU_CTL_CREATE => {
             let _mapping = wait_for_vm(|| match MappingGuard::begin(vm_ref.slot) {
                 Err(HalError::AlreadyMapped) => None,
@@ -1307,8 +1490,8 @@ pub fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len:
                 return Err(HalError::AlreadyMapped);
             }
             let boxed: Box<dyn ArchVcpu> = match backend {
-                HvBackendKind::AmdSvm => Box::new(svm::SvmVcpu::new(vcpu_id)?),
-                HvBackendKind::IntelVmx => Box::new(vmx::VmxVcpu::new(vcpu_id)?),
+                HvBackendKind::AmdSvm => mm::try_box(svm::SvmVcpu::new(vcpu_id)?).map_err(|_| HalError::OutOfMemory)?,
+                HvBackendKind::IntelVmx => mm::try_box(vmx::VmxVcpu::new(vcpu_id)?).map_err(|_| HalError::OutOfMemory)?,
                 _ => return Err(HalError::Unsupported),
             };
             *guard = Some(boxed);
@@ -1342,6 +1525,9 @@ pub fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len:
                 let mut state = vcpu.get_xstate();
                 let mut queued = *vcpu.pending_irqs();
                 let mut inbox = *vslot.irq_inbox.lock();
+                // The record holds 8. With both FIFOs full and more ahead of them, the vCPU has
+                // to run on before it can be saved.
+                if queued.len() + inbox.len() > state.pending.len() { return Err(HalError::NoSpace); }
                 while let Some(irq) = queued.pop().or_else(|| inbox.pop()) {
                     state.pending[state.pending_len as usize] = irq;
                     state.pending_len += 1;
@@ -1351,7 +1537,8 @@ pub fn vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len:
             } else {
                 let state = unsafe { crate::pal::read_user(ptr) }.map_err(|_| HalError::InvalidArg)?;
                 let pending = state.pending.get(..state.pending_len as usize).ok_or(HalError::InvalidArg)?;
-                if state.dr6 >> 32 != 0 || state.dr7 >> 32 != 0 || !valid_mxcsr(&state) {
+                // A record in a layout this kernel does not know may hold state it would drop.
+                if !xstate_format_known(&state) || state.dr6 >> 32 != 0 || state.dr7 >> 32 != 0 || !valid_mxcsr(&state) {
                     return Err(HalError::InvalidArg);
                 }
                 let mut queued = IrqQueue::new();
@@ -1406,8 +1593,9 @@ pub fn vm_vcpu_run(vm_id: u32, vcpu_id: u32, run: &mut VcpuRunState) -> Result<(
     let result = vcpu.run_once(vm_ref.slot.nested_table(), run, &ctx);
     vslot.in_run.store(false, Ordering::Release);
     if result == Err(HalError::OutOfMemory) {
-        // This includes allocation failure during a string input completion.
-        // Leave RIP on the faulting instruction and fail just this guest.
+        // This includes allocation failure during a string input completion, whose
+        // value stays pending in `run` and in the vCPU. Leave RIP on the faulting
+        // instruction and fail just this guest.
         run.exit_reason = VcpuExitReason::InternalError as u32;
         run.raw_exit_code = u64::from_le_bytes(*b"COW_OOM\0");
         run.guest_rip = vcpu.get_regs().rip;
@@ -1435,12 +1623,19 @@ enum CloseMode {
     Destroy,
 }
 
-/// Close admission before checking pins. Do not hold the lifecycle lock
-/// while draining the mapper, vCPU users, or remote VMCS owners. A failed
-/// drain leaves the complete VM available for retry.
-fn close_vm(slot: &VmSlot, mode: CloseMode) -> Result<(), HalError> {
+enum CloseError {
+    /// Nothing changed: the VM is in use in a way its owner has to end first.
+    Refused(HalError),
+    /// The VM is closed for good, but somebody inside did not leave in time.
+    NotDrained(HalError),
+}
+
+/// Close admission before checking pins. A refused close, and a freeze that
+/// did not drain, leave the complete VM available for retry. A destroy that
+/// did not drain passes to the reaper: its caller has given the VM up.
+fn close_vm(slot: &VmSlot, mode: CloseMode) -> Result<(), CloseError> {
     slot.state.compare_exchange(SLOT_ACTIVE, SLOT_DESTROYING, Ordering::SeqCst, Ordering::Acquire)
-        .map_err(|_| HalError::NotFound)?;
+        .map_err(|_| CloseError::Refused(HalError::NotFound))?;
     let result = (|| {
         if slot.mapping.load(Ordering::SeqCst) != MAP_IDLE {
             return Err(HalError::AlreadyMapped);
@@ -1457,42 +1652,92 @@ fn close_vm(slot: &VmSlot, mode: CloseMode) -> Result<(), HalError> {
             }
             !vm.frames.is_empty()
         };
-        if owns_pins && matches!(mode, CloseMode::Freeze) {
+        if matches!(mode, CloseMode::Freeze) && (owns_pins || slot.has_users()) {
             return Err(HalError::AlreadyMapped);
-        }
-        match mode {
-            CloseMode::Freeze if slot.has_users() => return Err(HalError::AlreadyMapped),
-            CloseMode::Freeze => {}
-            CloseMode::Destroy => {
-                for v in &slot.vcpus {
-                    v.kick();
-                }
-                wait_for_vm(|| (!slot.has_users()).then_some(()))?;
-            }
-        }
-        // Every VMCS must be clear before any vCPU or mapping is retired.
-        for v in &slot.vcpus {
-            if let Some(vcpu) = v.vcpu.lock().as_mut() {
-                vcpu.release_from_core()?;
-            }
-        }
-        if owns_pins {
-            // No vCPU or walker can enter again before these tables are
-            // destroyed. A failed broadcast preserves every mapping for retry.
-            slot.npt_generation.fetch_add(1, Ordering::SeqCst);
-            flush_nested_osjit(true)?;
-        }
-        slot.core.lock().as_mut().ok_or(HalError::NotFound)?.detach_host_views()?;
-        for v in &slot.vcpus {
-            v.clear_inbox();
-            drop(v.vcpu.lock().take());
         }
         Ok(())
     })();
-    if result.is_err() {
-        slot.state.store(SLOT_ACTIVE, Ordering::SeqCst);
+    let result = result.map_err(CloseError::Refused).and_then(|()| retire_vcpus(slot).map_err(CloseError::NotDrained));
+    match (&result, mode) {
+        (Ok(()), _) => {}
+        (Err(CloseError::NotDrained(_)), CloseMode::Destroy) => slot.state.store(SLOT_ORPHANED, Ordering::SeqCst),
+        (Err(_), _) => slot.state.store(SLOT_ACTIVE, Ordering::SeqCst),
     }
     result
+}
+
+/// With admission closed, waits for whoever is still inside and lets go of every vCPU and host
+/// view. Do not hold the lifecycle lock while draining the vCPU users or remote VMCS owners. A
+/// failure keeps everything not yet released, and this can be called again.
+fn retire_vcpus(slot: &VmSlot) -> Result<(), HalError> {
+    // An idle vCPU of a VM that stays, after all, keeps no stale kick.
+    for v in slot.vcpus.iter().filter(|v| v.active_users.load(Ordering::SeqCst) != 0) {
+        v.kick();
+    }
+    wait_for_vm(|| (!slot.has_users()).then_some(()))?;
+    // Every VMCS must be clear before any vCPU or mapping is retired.
+    for v in &slot.vcpus {
+        if let Some(vcpu) = v.vcpu.lock().as_mut() {
+            vcpu.release_from_core()?;
+        }
+    }
+    let owns_pins = !slot.core.lock().as_ref().ok_or(HalError::NotFound)?.frames.is_empty();
+    if owns_pins {
+        // No vCPU or walker can enter again before these tables are
+        // destroyed. A failed broadcast preserves every mapping for retry.
+        slot.npt_generation.fetch_add(1, Ordering::SeqCst);
+        flush_nested_osjit(true)?;
+    }
+    slot.core.lock().as_mut().ok_or(HalError::NotFound)?.detach_host_views()?;
+    for v in &slot.vcpus {
+        v.clear_inbox();
+        drop(v.vcpu.lock().take());
+    }
+    Ok(())
+}
+
+/// Between two attempts of the reaper at the VMs it owns.
+const REAP_INTERVAL_NS: u64 = 1_000_000_000;
+static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+/// Changes with every VM the reaper is given, which wakes it.
+static REAPER_WORK: AtomicU32 = AtomicU32::new(0);
+
+/// One attempt at every orphaned VM. True when none is left.
+fn reap_orphans() -> bool {
+    let mut left = false;
+    for (index, slot) in VM_TABLE.iter().enumerate() {
+        if slot.state.compare_exchange(SLOT_ORPHANED, SLOT_DESTROYING, Ordering::SeqCst, Ordering::Acquire).is_err() {
+            continue;
+        }
+        match retire_vcpus(slot) {
+            Ok(()) => {
+                let result = reclaim(slot);
+                kprintln!("[hv] VM {} reaped: its slot and memory are free again ({:?})", index + 1, result);
+            }
+            Err(_) => {
+                slot.state.store(SLOT_ORPHANED, Ordering::SeqCst);
+                left = true;
+            }
+        }
+    }
+    !left
+}
+
+fn reaper(_: usize) {
+    loop {
+        let work = REAPER_WORK.load(Ordering::Acquire);
+        let retry = if reap_orphans() { None } else { Some(REAP_INTERVAL_NS) };
+        sched::futex::futex_wait(&REAPER_WORK, work, retry);
+    }
+}
+
+fn wake_reaper() {
+    REAPER_WORK.fetch_add(1, Ordering::Release);
+    if !REAPER_STARTED.swap(true, Ordering::AcqRel) && sched::spawn(reaper, 0, None).is_none() {
+        // No memory for a thread: the next VM that finds no slot free does its work.
+        REAPER_STARTED.store(false, Ordering::Release);
+    }
+    sched::futex::futex_wake(&REAPER_WORK, 1);
 }
 
 pub fn vm_freeze(vm_id: u32) -> Result<u32, HalError> {
@@ -1500,7 +1745,7 @@ pub fn vm_freeze(vm_id: u32) -> Result<u32, HalError> {
         return Err(HalError::Unsupported);
     }
     let slot = vm_slot(vm_id)?;
-    close_vm(slot, CloseMode::Freeze)?;
+    close_vm(slot, CloseMode::Freeze).map_err(|(CloseError::Refused(e) | CloseError::NotDrained(e))| e)?;
     if slot.ept.load(Ordering::Relaxed) {
         let _ = flush_nested_osjit(false);
     }
@@ -1621,13 +1866,25 @@ pub fn vm_destroy(vm_id: u32) -> Result<(), HalError> {
         return Err(HalError::Unsupported);
     }
     let slot = vm_slot(vm_id)?;
-    close_vm(slot, CloseMode::Destroy)?;
-    reclaim(slot)
+    match close_vm(slot, CloseMode::Destroy) {
+        Ok(()) => reclaim(slot),
+        Err(CloseError::Refused(e)) => Err(e),
+        Err(CloseError::NotDrained(e)) => {
+            // The handle is dead either way, and the caller has nothing left to retry with.
+            kprintln!("[hv] VM {} did not let go of its vCPUs ({:?}): the reaper finishes its destruction", vm_id, e);
+            wake_reaper();
+            Ok(())
+        }
+    }
 }
 
 /// Leaves SVM / VMX mode on the calling core before kexec hands memory to the next kernel, so no
-/// stale HSAVE / VMXON physical address survives into the next epoch.
+/// stale HSAVE / VMXON physical address survives into the next epoch. The boot core, the last to
+/// leave, also ends the steady-state watch, which the next kernel would not renew.
 pub fn quiesce_this_core() {
+    if percpu::core_id() == 0 {
+        super::watchdog::end_steady_for_handoff();
+    }
     let efer = rdmsr(MSR_EFER);
     if efer & EFER_SVME != 0 {
         // SAFETY: Called with interrupts masked at kexec quiesce when no VMRUN is active.

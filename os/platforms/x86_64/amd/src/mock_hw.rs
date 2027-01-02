@@ -139,6 +139,10 @@ struct MockInner {
     hqds: BTreeMap<u32, MockHqd>,
     /// Doorbells are recorded but the MEC does not run until released.
     hold_mec: bool,
+    /// RB0 runs nothing and reports busy until a soft reset, which works only if `resettable`.
+    hung: bool,
+    resettable: bool,
+    resets: u32,
     held_mec_wptrs: BTreeMap<u32, u64>,
     mec_dispatches: Vec<ExecutedMecDispatch>,
     /// Execution telemetry for test assertions.
@@ -857,6 +861,9 @@ impl MockAmdHw {
             grbm_select: 0,
             hqds: BTreeMap::new(),
             hold_mec: false,
+            hung: false,
+            resettable: true,
+            resets: 0,
             held_mec_wptrs: BTreeMap::new(),
             mec_dispatches: Vec::new(),
             hdp_flushes: 0,
@@ -923,6 +930,17 @@ impl MockAmdHw {
                 s.run_sdma(wptr);
             }
         }
+    }
+
+    /// Hangs CP GFX RB0. A soft reset ends it, or changes nothing if not `resettable`.
+    pub fn hang_gfx(&self, resettable: bool) {
+        let mut s = self.inner.borrow_mut();
+        (s.hung, s.resettable) = (true, resettable);
+    }
+
+    /// Soft resets asked for.
+    pub fn resets(&self) -> u32 {
+        self.inner.borrow().resets
     }
 
     pub fn sdma_traps(&self) -> u64 {
@@ -1013,6 +1031,9 @@ impl Mmio for MockAmdHw {
         if s.is_hqd_reg(off) {
             return s.hqds.get(&s.grbm_select).and_then(|h| h.regs.get(&off)).copied().unwrap_or(0);
         }
+        if off == RegBases::reg(s.bases.gc_seg0, cp::GRBM_STATUS_DW) {
+            return if s.hung { cp::GUI_ACTIVE } else { 0 };
+        }
         s.regs.get(&off).copied().unwrap_or(0)
     }
     fn w8(&self, off: u32, v: u8) {
@@ -1035,6 +1056,21 @@ impl Mmio for MockAmdHw {
         s.regs.insert(off, v);
         if off == RegBases::reg(s.bases.gc_seg0, mec::GRBM_GFX_CNTL_DW) {
             s.grbm_select = v;
+            return;
+        }
+
+        // A reset forgets the ring positions and what was held back.
+        if off == RegBases::reg(s.bases.gc_seg0, cp::GRBM_SOFT_RESET_DW) && v != 0 {
+            s.resets += 1;
+            if s.resettable {
+                (s.hung, s.hold_mec, s.gfx_rptr_dwords) = (false, false, 0);
+                s.hqds.clear();
+                s.held_mec_wptrs.clear();
+            }
+            return;
+        }
+        if off == RegBases::reg(s.bases.sdma0_seg0, sdma0::F32_CNTL_DW) && v & sdma0::F32_HALT != 0 {
+            (s.hold_sdma, s.held_sdma_wptr, s.sdma_rptr_bytes) = (false, None, 0);
             return;
         }
 
@@ -1135,7 +1171,7 @@ impl Mmio for MockAmdDoorbell {
             s.held_sdma_wptr = Some(v);
         } else if off == sdma_db {
             s.run_sdma(v);
-        } else if off == gfx_db {
+        } else if off == gfx_db && !s.hung {
             s.run_gfx(v);
         }
     }
@@ -1623,6 +1659,67 @@ mod tests {
         assert!(matches!(result, Err(AmdError::OutOfMemory)));
         assert!(hw.live_allocations().is_empty());
         assert!(!hw.inner.borrow().vm_enabled[0]);
+    }
+
+    #[test]
+    fn engine_reset_ends_a_hang_and_keeps_rings_mappings_and_fence_numbers() {
+        use crate::MecPriority::Low;
+        let (hw, db, alloc, id) = MockAmdHw::new(AmdGpuFamily::Gfx11Rdna3, 1024 * 1024, 0, 0);
+        let clock = FakeClock::default();
+        let mut dev = AmdDevice::init(hw.clone(), db, &clock, alloc, id).unwrap();
+        let mut page = |flags| {
+            let buf = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+            dev.map_identity_and_flush(&clock, buf.pa, buf.len, flags).unwrap();
+            buf
+        };
+        let (code, scratch, rt, stale) = (page(VmFlags::SHADER_RX), page(VmFlags::DMA_RW), page(VmFlags::DMA_RW), page(VmFlags::DMA_RO));
+        let dispatch = AmdComputeDispatch {
+            shader: AmdStageCode { code_va: code.pa, rsrc1: 2, rsrc2: 4, ..Default::default() },
+            grid: [1; 3], workgroup: [64, 1, 1], user_data: &[], param_va: scratch.pa,
+        };
+        let vmid = dev.create_domain_vm(&clock).unwrap();
+        dev.map_domain_range(&clock, vmid, 0x10_0000, scratch.pa, PAGE_SIZE, VmFlags::DMA_RW).unwrap();
+        dev.submit_async_compute(&clock, Low, false, &dispatch).unwrap();
+        let target = RenderTarget { gpu_va: rt.pa, width: 16, height: 16, stride_bytes: 256,
+            format: ColorTargetFormat::Bgra8888Linear };
+
+        // Every engine has work it never finishes.
+        hw.hang_gfx(false);
+        hw.hold_sdma(true);
+        hw.hold_mec(true);
+        let copy = Copy2d { dst_va: scratch.pa, src_va: rt.pa, dst_pitch: 256, src_pitch: 256, row_bytes: 256, rows: 1 };
+        dev.submit_copy_2d_async(&copy, None).unwrap();
+        let compute = dev.submit_async_compute(&clock, Low, false, &dispatch).unwrap();
+        let hang = dev.submit_clear(&clock, target, [1.0; 4]).unwrap_err();
+        assert_eq!(hang, AmdError::Timeout("CP GFX fence"));
+        let next = dev.submit_clear(&clock, target, [1.0; 4]).unwrap_err();
+        assert!(dev.is_hung(&hang) && dev.is_hung(&next));
+        let hung_fence = dev.gfx.next_fence - 1;
+        assert!(dev.release_gart_buffers(&clock, [stale]).is_err());
+
+        // A reset that is not confirmed leaves the rings as the engines may still read them.
+        let wptr = dev.gfx.wptr_dwords;
+        assert_eq!(dev.reset_engines(&clock), Err(AmdError::Timeout("GRBM soft reset")));
+        assert_eq!((dev.gfx.wptr_dwords, dev.gfx.is_idle(&dev.alloc)), (wptr, false));
+        assert!(hw.live_allocations().contains(&stale));
+
+        hw.hang_gfx(true);
+        dev.reset_engines(&clock).unwrap();
+        assert_eq!(hw.resets(), 2);
+        assert!(!hw.live_allocations().contains(&stale), "what waited for the fence is reclaimed");
+        assert_eq!(dev.wait_async_compute(&clock, Low, compute, 0), Ok(()));
+        assert_eq!(hw.probe_vm_access(vmid, 0x10_0000, VmAccessKind::Write), Some(scratch.pa));
+        let clears = hw.executed_clears().len();
+        assert!(dev.submit_clear(&clock, target, [1.0; 4]).unwrap() > hung_fence);
+        assert_eq!(hw.executed_clears().len(), clears + 1);
+        dev.sdma_fill(&clock, scratch.pa, 7, 64).unwrap();
+        assert_eq!(dev.alloc.read_u32(&scratch, 60), 7);
+        let compute = dev.submit_async_compute(&clock, Low, false, &dispatch).unwrap();
+        dev.wait_async_compute(&clock, Low, compute, 1_000_000).unwrap();
+        assert!(hw.vm_faults().is_empty());
+        dev.release_gart_buffers(&clock, [code, scratch, rt]).unwrap();
+        drop(dev);
+        assert_eq!(hw.live_allocations(), []);
     }
 
     #[test]

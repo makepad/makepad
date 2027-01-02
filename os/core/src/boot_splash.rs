@@ -711,6 +711,18 @@ impl LaunchPhases {
     }
 }
 
+/// What a launch view says of an app's first calls: `total` functions so far, linked from the
+/// pool or compiled from source.
+#[cfg(any(test, feature = "alloc"))]
+pub fn demand_progress(pooled: bool, total: u32) -> alloc::string::String {
+    if pooled { alloc::format!("Linking   +{total} functions") } else { alloc::format!("JIT   +{total} functions of this app") }
+}
+
+/// The report while a running app waits for its code. The WM shows what follows `jit-busy: `.
+pub const fn demand_busy(pooled: bool) -> &'static str {
+    if pooled { "jit-busy: linking code…" } else { "jit-busy: JIT compiling…" }
+}
+
 /// One launch's bar in permille. It stands at the start of the phase reached and moves inside
 /// it only for a count with a known total. It never moves back, and the launch's first end is
 /// its result: nothing moves it after that.
@@ -821,7 +833,7 @@ const GATE_DRAWING: u32 = 1;
 const GATE_CLOSED: u32 = 2;
 const GATE_CLOSING: u32 = 3;
 
-/// Blocking wait/wake backend for [`DirectFbGate`] (e.g. kernel futexes in `jit_host`).
+/// Blocking wait/wake backend for [`DirectFbGate`] (e.g. kernel futexes in `relax_host`).
 pub trait GateWait {
     /// Sleeps while `word.load(Ordering::Acquire) == expected`.
     fn wait(&self, word: &AtomicU32, expected: u32);
@@ -1565,6 +1577,15 @@ mod tests {
         assert_eq!(bands, [(0, 100), (100, 200), (200, 800), (800, 900), (900, 1000)]);
         assert_eq!(PHASES.band(9), (1000, 1000), "past the last phase");
         assert_eq!(LaunchPhases(&[]).band(0), (0, 0));
+    }
+
+    #[test]
+    fn only_code_compiled_from_source_is_called_jit() {
+        assert_eq!(demand_progress(true, 1226), "Linking   +1226 functions");
+        assert_eq!(demand_progress(false, 7), "JIT   +7 functions of this app");
+        // The WM strips the marker, which is not shown.
+        let shown = |pooled| demand_busy(pooled).strip_prefix("jit-busy: ").unwrap();
+        assert_eq!([shown(true), shown(false)], ["linking code…", "JIT compiling…"]);
     }
 
     #[test]

@@ -220,8 +220,8 @@ script_mod! {
             }
             files_error := Muted{visible: false width: Fill draw_text.wrap: Words draw_text.color: #f2bd8a text: ""}
             rigol_key_row := Row{
-                Key{text: "Scope key"}
-                rigol_ota_key := Field{is_password: true empty_text: "This scope's key"}
+                Key{text: "Scope phrase"}
+                rigol_ota_key := Field{is_password: true empty_text: "Six words (optional for installs)"}
             }
             rigol_backup_row := Row{
                 Key{text: "Backup folder"}
@@ -237,10 +237,42 @@ script_mod! {
                 Spacer{}
                 rigol_boot_run := QuietButton{text: "Switch Boot OS"}
             }
+            rigol_wifi_row := View{
+                width: Fill height: Fit flow: Down spacing: 6
+                Row{
+                    Key{text: "USB Wi-Fi"}
+                    rigol_wifi_fw := Tick{width: Fill flow: Right{wrap: true} align: Align{y: 0.5} text: "Include USB Wi-Fi firmware (Realtek RTL8822BU / Archer T3U)"}
+                }
+                Row{
+                    Key{text: ""}
+                    Muted{width: Fill draw_text.wrap: Words text: "Downloads rtw8822b_fw.bin and the RTL8822B radio tables (2.4 and 5 GHz) from kernel.org at install time. The scope gets them in /firmware/rtw88/."}
+                }
+                rigol_wifi_now := Row{
+                    Key{text: ""}
+                    Muted{width: Fill draw_text.wrap: Words text: "Scope already runs MakepadOS? Add it now."}
+                    rigol_wifi_install := QuietButton{text: "Install Wi-Fi Firmware"}
+                }
+            }
             usb_actions := Row{
                 usb_confirm := Tick{width: Fill flow: Right{wrap: true} align: Align{y: 0.5} text: "Erase this stick"}
                 usb_spacer := Spacer{}
                 usb_create := MintButton{text: "Create USB Stick"}
+            }
+            x86_part_row := Row{
+                x86_partitions := Tick{width: Fill flow: Right{wrap: true} align: Align{y: 0.5} text: "Give MakepadOS partitions of its own (Windows makes room from its own partition)"}
+            }
+            x86_size_row := Row{
+                visible: false
+                Key{text: "Sizes in GiB"}
+                Muted{text: "Store"}
+                x86_store_gb := TextInput{width: 80 height: 32 empty_text: "512"}
+                Muted{text: "AI models"}
+                x86_home_gb := TextInput{width: 80 height: 32 empty_text: "None"}
+                x86_shared_home := Tick{text: "Show in Windows"}
+            }
+            x86_adopt_row := Row{
+                visible: false
+                x86_adopt := Tick{width: Fill flow: Right{wrap: true} align: Align{y: 0.5} text: "Install into the MakepadOS partitions already here and keep the files in them"}
             }
             pc_actions := Row{
                 x86_boot_next := Tick{text: "Start MakepadOS on the next restart"}

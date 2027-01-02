@@ -46,30 +46,56 @@ fn take<'a>(src: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
     Ok(data)
 }
 
-/// Include a linked block's history in its first literal run so it can use the same
-/// checked block decoder as independent blocks. Match offsets are unchanged.
-fn prepend_history(src: &[u8], history: &[u8], buf: &mut Vec<u8>) -> Result<(), &'static str> {
-    let mut rest = src;
-    let token = take(&mut rest, 1)?[0];
-    let mut literals = usize::from(token >> 4);
-    if literals == 15 {
+/// The value of a 4-bit length field and its extension bytes.
+fn length(src: &mut &[u8], nibble: u8) -> Result<usize, &'static str> {
+    let mut n = usize::from(nibble);
+    if nibble == 15 {
         loop {
-            let n = take(&mut rest, 1)?[0];
-            literals += usize::from(n);
-            if n != 255 { break; }
+            let more = take(src, 1)?[0];
+            n = n.checked_add(usize::from(more)).ok_or("invalid LZ4 length")?;
+            if more != 255 { break; }
         }
     }
-    if literals > rest.len() { return Err("invalid LZ4 literals"); }
-    let len = history.len() + literals;
-    buf.clear();
-    buf.try_reserve(1 + len / 255 + 1 + history.len() + rest.len()).map_err(|_| "out of memory for LZ4 history")?;
-    buf.push((len.min(15) as u8) << 4 | (token & 15));
-    if len >= 15 {
-        buf.resize(1 + (len - 15) / 255, 255);
-        buf.push(((len - 15) % 255) as u8);
+    Ok(n)
+}
+
+/// Decode a linked block at the end of `out`, which is also its history. Offsets are 16 bits,
+/// so they reach at most 65535 bytes back. The work is linear in the input and output bytes.
+fn append_linked(mut src: &[u8], out: &mut Vec<u8>, space: usize, limit: usize) -> Result<(), &'static str> {
+    const OVERSIZED: &str = "invalid or oversized LZ4 block";
+    let end = out.len() + space;
+    loop {
+        let token = take(&mut src, 1)?[0];
+        let n = length(&mut src, token >> 4)?;
+        let literals = take(&mut src, n)?;
+        if n > end - out.len() { return Err(OVERSIZED); }
+        reserve(out, n, limit)?;
+        out.extend_from_slice(literals);
+        if src.is_empty() {
+            return if token & 15 == 0 { Ok(()) } else { Err("truncated LZ4 block") };
+        }
+        let offset = usize::from(u16::from_le_bytes(take(&mut src, 2)?.try_into().unwrap()));
+        if offset == 0 || offset > out.len() { return Err("LZ4 offset outside the history window"); }
+        let mut n = length(&mut src, token & 15)?.checked_add(4).ok_or(OVERSIZED)?;
+        if n > end - out.len() { return Err(OVERSIZED); }
+        reserve(out, n, limit)?;
+        // An overlapping match repeats its period, which doubles with every copy.
+        let from = out.len() - offset;
+        while n != 0 {
+            let run = n.min(out.len() - from);
+            out.extend_from_within(from..from + run);
+            n -= run;
+        }
     }
-    buf.extend_from_slice(history);
-    buf.extend_from_slice(rest);
+}
+
+/// Grow geometrically, but never past `limit` bytes in total.
+fn reserve(out: &mut Vec<u8>, more: usize, limit: usize) -> Result<(), &'static str> {
+    let end = out.len() + more;
+    if end > out.capacity() {
+        let capacity = end.max(out.capacity().saturating_mul(2)).min(limit);
+        out.try_reserve_exact(capacity - out.len()).map_err(|_| "out of memory for LZ4 store")?;
+    }
     Ok(())
 }
 
@@ -101,7 +127,6 @@ pub fn decode(
         out.try_reserve_exact(size).map_err(|_| "out of memory for LZ4 store")?;
     }
     let limit = declared.unwrap_or(max_bytes);
-    let mut linked = Vec::new();
     let mut decoded = Vec::new();
     loop {
         kick();
@@ -109,40 +134,89 @@ pub fn decode(
         if size == 0 { break; }
         let bytes = (size & 0x7fff_ffff) as usize;
         if bytes > block_size { return Err("oversized LZ4 block"); }
-        let mut data = take(&mut src, bytes)?;
+        let data = take(&mut src, bytes)?;
         if flags & 0x10 != 0 && word(take(&mut src, 4)?) != checksum(data, &mut kick) {
             return Err("invalid LZ4 block checksum");
         }
         let start = out.len();
         let space = block_size.min(limit - start);
-        let block = if size >> 31 != 0 {
+        if size >> 31 != 0 {
             if bytes > space { return Err("LZ4 store exceeds size limit"); }
-            data
+            reserve(&mut out, bytes, limit)?;
+            out.extend_from_slice(data);
+        } else if flags & 0x20 == 0 {
+            append_linked(data, &mut out, space, limit)?;
         } else {
-            let history = if flags & 0x20 == 0 { start.min(65535) } else { 0 };
-            if history != 0 {
-                prepend_history(data, &out[start - history..], &mut linked)?;
-                data = &linked;
-            }
             // Reuse a block buffer; a short decoded block must not zero several MiB per iteration.
-            let room = history + space;
-            if decoded.len() < room {
-                decoded.try_reserve_exact(room - decoded.len()).map_err(|_| "out of memory for LZ4 block")?;
-                decoded.resize(room, 0);
+            if decoded.len() < space {
+                decoded.try_reserve_exact(space - decoded.len()).map_err(|_| "out of memory for LZ4 block")?;
+                decoded.resize(space, 0);
             }
-            let n = block_decode(data, &mut decoded[..room]).map_err(|_| "invalid or oversized LZ4 block")?;
-            decoded.get(history..n).filter(|_| n <= room).ok_or("invalid decoded LZ4 length")?
-        };
-        let end = start + block.len();
-        if end > out.capacity() {
-            let capacity = end.max(out.capacity().saturating_mul(2)).min(limit);
-            out.try_reserve_exact(capacity - start).map_err(|_| "out of memory for LZ4 store")?;
+            let n = block_decode(data, &mut decoded[..space]).map_err(|_| "invalid or oversized LZ4 block")?;
+            let block = decoded[..space].get(..n).ok_or("invalid decoded LZ4 length")?;
+            reserve(&mut out, n, limit)?;
+            out.extend_from_slice(block);
         }
-        out.extend_from_slice(block);
     }
     if flags & 4 != 0 && word(take(&mut src, 4)?) != checksum(&out, &mut kick) {
         return Err("invalid LZ4 content checksum");
     }
     if !src.is_empty() || declared.is_some_and(|n| n != out.len()) { return Err("invalid LZ4 frame length"); }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn frame(blocks: &[&[u8]]) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        let descriptor = [0x40, 0x40]; // linked blocks of up to 64 KiB
+        out.extend(descriptor);
+        out.push((checksum(&descriptor, &mut || {}) >> 8) as u8);
+        for block in blocks {
+            out.extend((block.len() as u32).to_le_bytes());
+            out.extend(*block);
+        }
+        out.extend([0; 4]);
+        out
+    }
+
+    fn unpack(blocks: &[&[u8]], max: usize) -> Result<Vec<u8>, &'static str> {
+        decode(&frame(blocks), max, |_, _| panic!("linked blocks decode in place"), || {})
+    }
+
+    #[test]
+    fn linked_blocks_read_the_window_and_nothing_before_it() {
+        let abc: &[u8] = b"\x30abc";
+        // Five bytes from three back, then the literal `!`.
+        assert_eq!(unpack(&[abc, b"\x01\x03\0\x10!"], 9).unwrap(), b"abcabcab!");
+        assert_eq!(unpack(&[abc, b"\x01\x03\0\x10!"], 8), Err("invalid or oversized LZ4 block"));
+        for (block, error) in [
+            (&b"\x01\x04\0\x10!"[..], "LZ4 offset outside the history window"),
+            (b"\x01\0\0\x10!", "LZ4 offset outside the history window"),
+            (b"\x01\xff\xff\x10!", "LZ4 offset outside the history window"),
+            (b"\x01\x03", "truncated LZ4 frame"),
+            (b"\x01\x03\0", "truncated LZ4 frame"),
+            (b"\xf0\xff", "truncated LZ4 frame"),
+            (b"\x31abc", "truncated LZ4 block"),
+        ] {
+            assert_eq!(unpack(&[abc, block], 1 << 20), Err(error), "{block:?}");
+        }
+        // The farthest offset a block can name, once the history is longer than that.
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i * i >> 7) as u8).collect();
+        let mut long = [&[0xf0][..], &[255; 156], &[205]].concat();
+        long.extend(&data);
+        let out = unpack(&[&long, &long, b"\0\xff\xff\x10!"], 1 << 20).unwrap();
+        assert_eq!(out[80_000..80_004], out[80_000 - 65535..80_004 - 65535]);
+        assert_eq!(out.len(), 80_005);
+    }
+
+    #[test]
+    fn many_tiny_linked_blocks_cost_their_own_size() {
+        // With a copied window this is 13 GB of memory traffic.
+        let blocks = vec![&b"\x10x"[..]; 200_000];
+        assert_eq!(unpack(&blocks, 1 << 20).unwrap(), vec![b'x'; 200_000]);
+    }
 }

@@ -5,11 +5,11 @@ use super::RacyCell;
 use core::arch::asm;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use makepad_os_apple_core::apple_silicon::{fast_ipi_target, timer_fiq_pending, AicGen, AicLayout, AicNode};
-use makepad_os_core::hal::{HalError, IrqController};
+use makepad_os_core::{hal::{HalError, IrqController}, timer::SpuriousIrqs};
 
 static LIVE_IPI_PTR: AtomicPtr<IpiTarget> = AtomicPtr::new(core::ptr::null_mut());
 static LIVE_IPI_LEN: AtomicUsize = AtomicUsize::new(0);
-static FIQ_SPURIOUS: [AtomicU64; super::MAX_CPUS] = [const { AtomicU64::new(0) }; super::MAX_CPUS];
+static FIQ_SPURIOUS: [SpuriousIrqs; super::MAX_CPUS] = [const { SpuriousIrqs::new() }; super::MAX_CPUS];
 
 /// Registers the active Apple fast-IPI target table so `sched_arm64` can deliver reschedule/kick IPIs.
 pub fn register_live_ipi_targets(targets: &'static [IpiTarget]) {
@@ -231,16 +231,13 @@ fn handle_fiq(frame: &mut super::vectors::TrapFrame) {
     apple_smp::stop_if_requested(slot);
     let sources = take_fiq(true);
     if !sources.ipi && !sources.physical_timer && !sources.virtual_timer {
-        if slot < super::MAX_CPUS {
-            let n = FIQ_SPURIOUS[slot].fetch_add(1, Ordering::Relaxed) + 1;
-            if n >= 64 {
-                apple_wdt::fatal_fiq_storm(slot, frame.elr);
-            }
+        if slot < super::MAX_CPUS && FIQ_SPURIOUS[slot].note(super::timer::monotonic_ns()) {
+            apple_wdt::fatal_fiq_storm(slot, frame.elr);
         }
         return;
     }
     if slot < super::MAX_CPUS {
-        FIQ_SPURIOUS[slot].store(0, Ordering::Relaxed);
+        FIQ_SPURIOUS[slot].served();
     }
     if sources.ipi {
         let ptr = LIVE_IPI_PTR.load(Ordering::Acquire);
@@ -248,13 +245,14 @@ fn handle_fiq(frame: &mut super::vectors::TrapFrame) {
         if !ptr.is_null() && slot < len {
             // SAFETY: `register_live_ipi_targets` stores a `'static` slice.
             let target = unsafe { &*ptr.add(slot) };
-            target.take_vectors(|_| {});
+            // `after_irq` looks at every other request, whichever vector brought it.
+            target.take_vectors(|vector| if vector == super::irq::SGI_RESCHED { super::sched_arm64::request_resched() });
         }
-        super::sched_arm64::request_resched();
     }
     if sources.physical_timer {
         super::timer::on_tick();
     }
+    super::apple_boot::apple_jit::note_clock_demand();
     super::sched_arm64::after_irq(frame);
 }
 

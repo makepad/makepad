@@ -4,7 +4,7 @@
 //! SMC telemetry, USB-C device console and the staged bring-up of
 //! `apple_bringup` (secondary CPUs, PCIe Ethernet and xHCI, USB-C hosts, the ANS2 store), each
 //! non-fatal.
-use super::{apple_aic, apple_uart::AppleUart, mm_heap, timer, apple_mmu};
+use super::{apple_aic, apple_uart::AppleUart, mm_heap, timer, update, apple_mmu};
 use alloc::{format, rc::Rc, string::String, vec::Vec};
 use apple_hid_display::pcon::{self, PconBus, PconError, PconKey, PconReport};
 use apple_rtkit::{rtkit, BufferProvider, Mailbox, MailboxKind, MboxMsg, Rtkit};
@@ -77,7 +77,7 @@ mod apple_wm;
 pub(super) mod apple_jit;
 #[path = "apple_boot_policy.rs"]
 mod apple_boot_policy;
-use apple_boot_policy::{boot_action, BootAction, Recovery, SlotHandoff};
+use apple_boot_policy::{boot_action, trial_restart, BootAction, Recovery, SlotHandoff};
 
 // Before translation, the bytes of a device tree can be unaligned and Rust constants can
 // contain high-half pointers. This leaf reads only aligned words and individual bytes,
@@ -966,14 +966,18 @@ fn media_boot(
     Ok(MediaBoot::Chain(staging))
 }
 
+/// How long a boot that cannot confirm a trial stays reachable before it restarts.
+const TRIAL_RESTART_NS: u64 = apple_m0_contract::WDT_RECOVERY_SECS as u64 * 1_000_000_000;
+
 /// What follows slot selection on a mounted store. A `Restart` comes back only once its
 /// marker is on disk, so a refused handoff restarts the machine at most once.
 fn resident_boot(handoff: SlotHandoff, trial: bool, console: &mut Console) -> BootAction {
     let resident = apple_jit::stored_resident(console);
     let retried = handoff == SlotHandoff::Refused && apple_jit::handoff_retried();
-    let mut action = boot_action(handoff, resident, trial, retried);
+    let pending_self = apple_jit::on_trial();
+    let mut action = boot_action(handoff, resident, trial, pending_self, retried);
     if action == BootAction::Restart && apple_jit::record_handoff_retry(true).is_err() {
-        action = boot_action(handoff, resident, trial, true);
+        action = boot_action(handoff, resident, trial, pending_self, true);
     }
     if action == BootAction::Launch || handoff == SlotHandoff::Here {
         let _ = apple_jit::record_handoff_retry(false);
@@ -1020,10 +1024,10 @@ fn temperature(key: apple_smc::SmcKey, milli: i64) -> String {
     format!("{name} {}.{}C", milli / 1000, (milli % 1000).abs() / 100)
 }
 
-/// Restarts through the enabled SMC (watchdog only on t8132).
+/// Restarts through an SMC proven for writes, else through the watchdog.
 fn restart(console: &mut Console, chip: u16, smc: Option<&mut apple_hw::SmcTelemetry>) -> ! {
     let _ = writeln!(console, "[boot] hardware restart");
-    if chip == 0x8132 { apple_wdt::reboot_now(1); }
+    if !AppleSupport::for_chip(chip).smc.allows_writes() { apple_wdt::reboot_now(1); }
     if let Some(smc) = smc {
         match smc.restart() {
             Ok(()) => timer::delay_us(2_000_000),
@@ -1418,11 +1422,12 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
         }
     }
     // The AIC sends IPIs by slot: every CPU of the FDT when the heap can hold the list.
-    let chip = info.soc.and_then(|s| u16::from_str_radix(s.compatible.strip_prefix("apple,t")?, 16).ok()).unwrap_or(0);
-    if chip == 0x8132 {
+    let chip = info.soc.map_or(0, |s| s.chip);
+    let support = AppleSupport::for_chip(chip);
+    if support.watchdog.allows_writes() {
         let _ = apple_wdt::arm_recovery(apple_m0_contract::WDT_RECOVERY_SECS);
     }
-    let policy = apple_bringup::stage2_policy(chip);
+    let policy = apple_bringup::BringupPolicy::for_chip(chip);
     let mut smp = (heap.is_ok() && policy.smp).then(|| apple_smp::Smp::prepare(&dtb, &info, apple_aic::current_mpidr()));
     if let Some(s) = &smp {
         apple_aic::register_live_ipi_targets(s.targets);
@@ -1432,7 +1437,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     let aic = info.aic.and_then(|node| unsafe {
         let aic = apple_aic::AppleAic::probe(node, online)?;
         aic.init().ok()?;
-        if chip == 0x8132 && heap.is_ok() {
+        if support.aic.allows_writes() && heap.is_ok() {
             aic.publish_controller();
         }
         let _ =
@@ -1542,7 +1547,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
         let _ = apple_wdt::arm_recovery(apple_m0_contract::WDT_RECOVERY_SECS);
         smc_state = String::from("offline");
         let mut smc_free = true;
-        if policy.smc && chip == 0x8132 {
+        if policy.smc && support.hdmi_power.allows_writes() {
             (pcon, smc_free) = power_hdmi_converter(&dtb, &mut console);
         }
         if policy.smc && !smc_free {
@@ -1595,6 +1600,8 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     bringup.allow_store_upload = allow_uploads;
     // A recovery the boot chose keeps the console up; see `console_held`.
     let mut hold = false;
+    // An unresolved trial restarts, screen or not, unless a host turns up to repair it.
+    let mut trial_restart_at: Option<u64> = None;
     // A mounted store to start the resident from, and whether a trial there is unresolved.
     let mounted = match media {
         Ok(MediaBoot::Chain(rx)) => {
@@ -1625,21 +1632,43 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
             None
         }
     };
+    // The key of the store serves recovery too, before one Stage-1 passed.
+    if let Some(text) = update::stored_ota_key(update::UpdateCaller::Background, false) {
+        bringup.set_net_ota_key(update::derived_ota_key(&text));
+    }
     let nvme_boot_ready = match mounted.map(|trial| resident_boot(slot, trial, &mut console)) {
         None => false,
-        Some(BootAction::Launch) => true,
+        Some(BootAction::Launch) => match apple_jit::resident_verdict(&mut console) {
+            apple_jit::house_policy::BootVerdict::Launch { count } => {
+                if count > 1 { let _ = writeln!(console, "[boot] resident start {count} in a row without a stable run"); }
+                true
+            }
+            apple_jit::house_policy::BootVerdict::Hold => {
+                let _ = writeln!(console, "[boot] holding recovery (USB-C, Ethernet): asked for, or the resident kept resetting. The next boot starts it again");
+                hold = true;
+                false
+            }
+        },
         Some(BootAction::Restart) => {
             let _ = writeln!(console, "[boot-ab] slot handoff refused; retrying it once from a hardware restart");
             reboot_handoff(chip, &mut bringup, &mut usb, &mut smc, aic.as_ref(), &mut console);
         }
         Some(BootAction::Recover(recovery)) => {
-            hold = recovery.holds();
+            // A hotloaded kernel leaves the trial's count to the boot after it.
+            let progress = usb_hotload || apple_jit::trial_recorded();
+            // An operator's hold comes before a trial's restart.
+            hold = recovery.holds(progress) || apple_jit::resident_verdict(&mut console) == apple_jit::house_policy::BootVerdict::Hold;
             let _ = match recovery {
-                Recovery::Trial => writeln!(console, "[boot-ab] unresolved trial, keeping USB recovery available"),
-                Recovery::NoResident => writeln!(console, "[apple-jit] no /sys/makepad-jit.elf: staying in recovery (USB-C, Ethernet)"),
+                Recovery::Trial if !progress => writeln!(console, "[boot-ab] this boot could not record its try of the pending trial, so a restart would not end it: holding recovery (USB-C, Ethernet)"),
+                Recovery::Trial if hold => writeln!(console, "[boot-ab] this boot cannot confirm the pending trial: holding recovery as asked"),
+                Recovery::Trial => {
+                    trial_restart_at = Some(TRIAL_RESTART_NS);
+                    writeln!(console, "[boot-ab] this boot cannot confirm the pending trial: restarting in {} s to spend a try, unless a host connects over USB-C or sends a signed request over Ethernet", TRIAL_RESTART_NS / 1_000_000_000)
+                }
+                Recovery::NoResident => writeln!(console, "[apple-jit] no stored resident: staying in recovery (USB-C, Ethernet)"),
                 Recovery::Pal(pal) => writeln!(
                     console,
-                    "[apple-jit] /sys/makepad-jit.elf needs PAL v{pal}, this kernel provides v{}: not starting it, staying in recovery (USB-C, Ethernet)",
+                    "[apple-jit] the stored resident needs PAL v{pal}, this kernel provides v{}: not starting it, staying in recovery (USB-C, Ethernet)",
                     makepad_os_core::abi::KERNEL_PAL_VERSION
                 ),
             };
@@ -1690,7 +1719,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     let mut nvme_auto_boot_at = nvme_boot_ready.then(|| {
         let wait_ns = if allow_uploads && usb.is_some() { 2_000_000_000 } else { 0 };
         if smp_ready {
-            let _ = writeln!(console, "[apple-jit] persistent /sys/makepad-jit.elf ready (auto-boot in {}s unless USB override)", wait_ns / 1_000_000_000);
+            let _ = writeln!(console, "[apple-jit] persistent resident ready (auto-boot in {}s unless USB override)", wait_ns / 1_000_000_000);
         }
         timer::monotonic_ns().saturating_add(wait_ns)
     });
@@ -1705,6 +1734,8 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     // WD1 sends a headless rescue loop back to Stage-1 unless this boot means to stay: a screen,
     // a recovery it chose, or a host command. Enumeration or an open serial port is no command.
     let mut console_held = !headless || hold;
+    // The time a host has starts now that it can reach this kernel.
+    trial_restart_at = trial_restart_at.map(|wait| timer::monotonic_ns().saturating_add(wait));
     let mut next_kick = 0;
     if let Some(d) = dash.as_mut() {
         let soc = info.soc.map_or(String::from("unknown SoC"), |s| format!("{} {:?} {:?}", s.compatible, s.gen, s.tier));
@@ -1735,6 +1766,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
     let mut scanout_shown = false;
     let mut usb_ota_hold_until: Option<u64> = None;
     let mut host_attach_held = false;
+    let mut net_repair = false;
     loop {
         apple_smp::stop_if_requested(0);
         let mut tick_now = false;
@@ -1884,7 +1916,12 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
             usb_hid_ports: bringup.usb_hid_ready_count(),
         };
         let usb_receiving = usb.as_ref().is_some_and(UsbConsole::receiving_blob);
-        console_held |= host_contact || usb_receiving;
+        let net_contact = bringup.take_net_host_contact();
+        console_held |= host_contact || usb_receiving || net_contact;
+        // A started GPU owns DMA, and that ends the kernel upload the trial's repair may need.
+        net_repair |= net_contact && trial_restart_at.is_some();
+        trial_restart_at = trial_restart(trial_restart_at, host_contact || usb_receiving, net_contact);
+        if trial_restart_at.is_some_and(|at| timer::monotonic_ns() >= at) { pending_reboot = true; }
         let usb_ota_held = usb_ota_hold_until.is_some_and(|t| timer::monotonic_ns() < t);
         // Decide auto-boot before `display.poll()`: a multi-second DCP mode-set must not
         // let the deadline pass without a fresh USB poll.
@@ -1905,7 +1942,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
                 console_held = true;
                 continue;
             }
-            let _ = writeln!(console, "[apple-jit] auto-booting persistent MakepadOS-Store (/sys/makepad-jit.elf)");
+            let _ = writeln!(console, "[apple-jit] auto-booting persistent MakepadOS-Store");
             apple_jit::launch_from_mounted_store(
                 chip,
                 ram as u64,
@@ -1941,7 +1978,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64, entry_el: u64) -> ! {
             .is_some_and(|at| at.poll(usb.as_ref().is_some_and(UsbConsole::terminal_open)));
         #[cfg(not(any(feature = "video-selftest", feature = "avd-selftest")))]
         let run_gpu = true;
-        let pause_gpu = usb_receiving || usb_ota_held || nvme_auto_boot_at.is_some();
+        let pause_gpu = usb_receiving || usb_ota_held || nvme_auto_boot_at.is_some() || trial_restart_at.is_some() || net_repair;
         if smp_ready && run_gpu && gpu.poll(&mut display, &mut bringup, hw_telem, pause_gpu) {
             pending_reboot = true;
         }

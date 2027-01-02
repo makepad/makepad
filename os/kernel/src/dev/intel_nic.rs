@@ -3,7 +3,7 @@
 //!
 //! All register/descriptor logic lives in the `#![deny(unsafe_code)]` crate `intel_nic`; this
 //! thin kernel shim finds the PCIe function, maps BAR0 uncached, binds DMA and the single
-//! MSI-X/MSI interrupt, and exposes a lock-free `quiesce()` for kexec.
+//! MSI-X/MSI interrupt to a worker core, and exposes a lock-free `quiesce()` for kexec.
 
 use super::mmio::{BarMmio, KClock, KDma, KDmaBuf};
 use super::pci;
@@ -107,7 +107,7 @@ pub fn init() -> Result<[u8; 6], HalError> {
     FAMILY.store(encode_family(spec.family), Ordering::Release);
     BASE.store(base, Ordering::Release);
 
-    let started = pci::enable_irq(index, 0).and_then(|handle| {
+    let started = pci::enable_irq_on(index, 0, pci::Affinity::Worker).and_then(|handle| {
         let word = pci::irq_seq_word(handle).ok_or(HalError::Io)?;
         let nic = IntelNic::start(spec, mmio, &mut KDma, &KClock::new(word))?;
         Ok((handle, nic))

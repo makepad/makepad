@@ -18,12 +18,15 @@
 
 use super::*;
 
-pub const T8132_PMGR_MISC_CORES_OFF: u64 = 0x34000;
 pub const T8132_ECPU0_DVFS_BASE: u64 = 0x2_10e2_0000;
 pub const T8132_PCPU0_DVFS_BASE: u64 = 0x2_11e2_0000;
 pub const MAX_USB_PORTS: usize = 8;
 pub const MAX_PCIE_PORTS: usize = 8;
 pub const MAX_PCIE_RANGES: usize = 8;
+/// Message vectors of one root port. The ports' follow each other in port order.
+const MSI_VECTORS_PER_PORT: u32 = 32;
+/// An AIC event names a line of one die in 16 bits.
+const AIC_DIE_LINES: u32 = 1 << 16;
 /// Inline capacity of one DART instance's `dart-tunables-instance-N` update list. t8132 lists
 /// up to 25 updates (`dart-sio`), 22 to 24 on its media DARTs (`dart-avd`, `dart-ave`, `dart-scaler`).
 pub const MAX_DART_TUNABLES: usize = 32;
@@ -680,6 +683,7 @@ impl AdtView<'_> {
         } else {
             pmgr_dev_id(&n).and_then(|id| self.resolve_pmgr_ps_reg(id))
         };
+        let (msi_aic_base, msi_count) = msi_lines(&n);
         Ok(Some(AdtPcie {
             ecam: reg(&n, &p, APCIE_REG_ECAM)?,
             rc: reg(&n, &p, APCIE_REG_RC)?,
@@ -693,8 +697,8 @@ impl AdtView<'_> {
             lane_cfg: n.u32("lane-cfg").unwrap_or(0),
             ports,
             ranges: pcie_ranges(&n, &p)?,
-            msi_aic_base: n.u32("msi-vector-offset").unwrap_or(0),
-            msi_count: n.u32("#msi-vectors").map_or(0, |v| v.min(32) as u16),
+            msi_aic_base,
+            msi_count,
             pmgr_ps_reg,
             pmgr_chain,
             pmgr_chain_len: pmgr_chain_len as u8,
@@ -703,6 +707,12 @@ impl AdtView<'_> {
             bt_board_len,
             bt_reg_on,
         }))
+    }
+
+    /// The first AIC line of the root complex's message vectors and their number, of all ports
+    /// together. `(0, 0)` without a root complex.
+    pub fn pcie_msi_lines(&self) -> Result<(u32, u16)> {
+        Ok(self.apcie_node()?.map_or((0, 0), |(n, _)| msi_lines(&n)))
     }
 
     /// ANS2/ANS3 NVMe and its SART, or None when the ADT has no `ans`.
@@ -804,6 +814,13 @@ impl AdtView<'_> {
     }
 }
 
+/// The vectors `apcie` describes, as far as the ports this parser keeps and one die's AIC lines go.
+fn msi_lines(n: &AdtNode) -> (u32, u16) {
+    let base = n.u32("msi-vector-offset").unwrap_or(0);
+    let limit = (MSI_VECTORS_PER_PORT * MAX_PCIE_PORTS as u32).min(AIC_DIE_LINES.saturating_sub(base));
+    (base, n.u32("#msi-vectors").unwrap_or(0).min(limit) as u16)
+}
+
 /// The root complex's outbound windows: 3 child cells (`phys.hi`, then the PCI address as a
 /// little-endian `u64`), the parent's address cells and 2 size cells. Configuration and I/O
 /// windows are kept too (the driver skips them). Another layout reads as no windows.
@@ -824,4 +841,70 @@ fn pcie_ranges(n: &AdtNode, p: &Path) -> Result<[Option<PcieRangeSpec>; MAX_PCIE
         *slot = Some(PcieRangeSpec { pci_hi, pci_addr, cpu_addr: cpu.base, size });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use makepad_os_core::dtb::DtbView;
+
+    fn node(name: &str, props: &[(&str, Vec<u8>)], children: &[Vec<u8>]) -> Vec<u8> {
+        let name = ("name", [name.as_bytes(), b"\0"].concat());
+        let mut b = [props.len() as u32 + 1, children.len() as u32].map(u32::to_le_bytes).concat();
+        for (key, value) in core::iter::once(&name).chain(props) {
+            let mut field = [0; 32];
+            field[..key.len()].copy_from_slice(key.as_bytes());
+            b.extend(field);
+            b.extend((value.len() as u32).to_le_bytes());
+            b.extend(value);
+            b.resize(b.len().next_multiple_of(4), 0);
+        }
+        b.extend(children.concat());
+        b
+    }
+
+    /// A `t8132` with three root ports and the given vectors.
+    fn tree(base: u32, vectors: u32) -> Vec<u8> {
+        let u = |v: u32| v.to_le_bytes().to_vec();
+        let words = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let regs: Vec<u64> = (0..31).flat_map(|i| [0x9000_0000 + i * 0x10_0000, 0x4000]).collect();
+        let apcie = node("apcie", &[
+            ("compatible", b"apcie,t8132\0".to_vec()), ("reg", words(&regs)), ("#ports", u(3)),
+            ("msi-vector-offset", u(base)), ("#msi-vectors", u(vectors)),
+        ], &[]);
+        node("device-tree", &[("compatible", b"J773gAP\0apple,arm-platform\0".to_vec())], &[
+            node("chosen", &[("chip-id", u(0x8132))], &[]),
+            node("cpus", &[("#address-cells", u(1)), ("#size-cells", u(0))], &[node("cpu0", &[("reg", u(0))], &[])]),
+            node("arm-io", &[("compatible", b"arm-io,t8132\0".to_vec()), ("ranges", words(&[0, 0x3_8000_0000, 0x1_0000_0000]))], &[apcie]),
+        ])
+    }
+
+    #[test]
+    fn every_port_keeps_its_message_vectors() {
+        let bytes = tree(0x5e2, 96);
+        let adt = AdtView::parse(&bytes).unwrap();
+        assert_eq!(adt.pcie_msi_lines(), Ok((0x5e2, 96)));
+        let pcie = adt.pcie().unwrap().unwrap();
+        assert_eq!((pcie.msi_aic_base, pcie.msi_count), (0x5e2, 96));
+        // Port 0 and the ports after it: each has its whole run inside the range, and no two share a line.
+        let lines: Vec<_> = pcie.ports.iter().enumerate().filter(|(_, p)| p.is_some())
+            .map(|(i, _)| i as u32 * MSI_VECTORS_PER_PORT..(i as u32 + 1) * MSI_VECTORS_PER_PORT).collect();
+        assert_eq!(lines, [0..32, 32..64, 64..96]);
+        assert!(lines.iter().all(|run| run.end <= u32::from(pcie.msi_count)));
+
+        let mut out = alloc::vec![0; 64 << 10];
+        let len = synthesize_apple_fdt(&adt, None, 0x8_0000_0000, 1 << 30, &[], &mut out).unwrap();
+        let dtb = DtbView::parse(&out[..len]).unwrap();
+        let range = dtb.find_by_compatible("apple,pcie").unwrap().prop("apple,msi-range").unwrap().value;
+        assert_eq!(range, [0u32, 0x5e2, 96].map(u32::to_be_bytes).concat());
+    }
+
+    #[test]
+    fn message_vectors_stop_at_the_ports_and_the_interrupt_controller() {
+        for (base, described, kept) in [(0x5e2, 32, 32), (0x5e2, u32::MAX, 256), (0xfff0, 96, 16), (1 << 16, 96, 0), (0x5e2, 0, 0)] {
+            let bytes = tree(base, described);
+            assert_eq!(AdtView::parse(&bytes).unwrap().pcie_msi_lines(), Ok((base, kept)));
+        }
+    }
 }

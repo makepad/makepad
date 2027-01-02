@@ -126,15 +126,18 @@ unsafe fn fill_file_stat(out: *mut Stat64, path: &[u8], file: &RamFile, birth: &
 }
 
 unsafe fn fill_dir_stat(out: *mut Stat64, path: &[u8], birth: &mut Option<i64>) -> c_int {
+    let stamp = FS.lock().dir_mtimes.get(path).copied();
     if is_home(path) {
         match vfs_record::header(path) {
-            Ok(Some(h)) => return fill_home_stat(out, fs_store_lazy::ino(path, 0), h, birth),
+            Ok(Some(mut h)) => {
+                h.mtime_ns = stamp.unwrap_or(h.mtime_ns);
+                return fill_home_stat(out, fs_store_lazy::ino(path, 0), h, birth);
+            }
             Err(e) => return fail(e),
             Ok(None) => {}
         }
     }
-    let ns = FS.lock().dir_mtimes.get(path).copied().unwrap_or(FILE_TIME * NS_PER_SEC);
-    fill_ram_stat(out, fs_store_lazy::ino(path, 0), S_IFDIR, 0, ns)
+    fill_ram_stat(out, fs_store_lazy::ino(path, 0), S_IFDIR, 0, stamp.unwrap_or(FILE_TIME * NS_PER_SEC))
 }
 
 unsafe fn fill_stat_vfs(out: *mut Stat64, mount_id: u32, st: &mnt::VfsStat) -> c_int {
@@ -221,13 +224,28 @@ pub unsafe extern "C" fn stat64(path: *const c_char, out: *mut Stat64) -> c_int 
 }
 
 #[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat64) -> c_int {
+    stat64(path, out)
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn lstat64(path: *const c_char, out: *mut Stat64) -> c_int {
     stat_path(AT_FDCWD, path, out, false, &mut None)
 }
 
 #[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat64) -> c_int {
+    lstat64(path, out)
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn fstat64(fd: c_int, out: *mut Stat64) -> c_int {
     stat_fd(fd, out, &mut None)
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat64) -> c_int {
+    fstat64(fd, out)
 }
 
 unsafe fn stat_fd(fd: c_int, out: *mut Stat64, birth: &mut Option<i64>) -> c_int {
@@ -264,6 +282,7 @@ unsafe fn stat_fd(fd: c_int, out: *mut Stat64, birth: &mut Option<i64>) -> c_int
             }
         }
         Node::Socket(_) | Node::LocalStream(_) => fill_stat(out, &file.path, S_IFSOCK, 0),
+        Node::EventFd(_) | Node::Epoll(_) => fill_stat(out, &file.path, 0o600, 0), // no type, as on Linux
     }
 }
 

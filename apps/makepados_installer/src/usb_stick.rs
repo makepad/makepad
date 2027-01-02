@@ -598,9 +598,16 @@ pub fn win_quote(arg: &str) -> String {
     out
 }
 
-/// A PowerShell single-quoted string.
+/// A PowerShell single-quoted string. The curly single quotes end one too, so each is doubled.
 pub fn ps_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "''"))
+    let mut out = String::from("'");
+    for c in arg.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out + "'"
 }
 
 /// An AppleScript string.

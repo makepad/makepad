@@ -2,9 +2,8 @@
 use crate::Result;
 pub use dho900_pkg::entries::unpack_mkplz4;
 use makepad_os_core::lz4_boot::{
-    self, encode_block_entry, Lz4BootHeader, ELF_MERKLE_BLOCK_SIZE, MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT,
-    MKPLZ4_DEFAULT_BLOCK_SIZE, MKPLZ4_FLAG_ARM64_BRANCHES, MKPLZ4_FLAG_BLOCK_CRC, MKPLZ4_FLAG_BLOCK_SHA256,
-    MKPLZ4_FLAG_SHA256, MKPLZ4_HEADER_LEN, MKPLZ4_MAX_BLOCK_SIZE, MKPLZ4_MIN_BLOCK_SIZE, MKPLZ4_VERSION,
+    self, ELF_MERKLE_BLOCK_SIZE, MKPLZ4_DEFAULT_BLOCK_SIZE, MKPLZ4_FLAG_ARM64_BRANCHES, MKPLZ4_FLAG_BLOCK_SHA256,
+    MKPLZ4_MAX_BLOCK_SIZE, MKPLZ4_MIN_BLOCK_SIZE,
 };
 use makepad_os_core::ota::Sha256;
 
@@ -197,50 +196,7 @@ fn encode_blocks(raw: &[u8], block_size: u32, hc_level: i32, extra_flags: u32) -
         "MKPLZ401 block_size {block_size} must be a power of 2 in {MKPLZ4_MIN_BLOCK_SIZE}..={MKPLZ4_MAX_BLOCK_SIZE}"
     );
 
-    let bs = block_size as usize;
-    let block_count = if raw.is_empty() { 0 } else { raw.len().div_ceil(bs) };
-    let payload_sha256 = Sha256::digest(raw);
-    let hdr = Lz4BootHeader {
-        version: MKPLZ4_VERSION,
-        flags: MKPLZ4_FLAG_SHA256 | MKPLZ4_FLAG_BLOCK_CRC | extra_flags,
-        uncompressed_len: raw.len() as u64,
-        block_size,
-        block_count: block_count as u32,
-        payload_sha256,
-    };
-    let mut hdr_bytes = [0u8; MKPLZ4_HEADER_LEN];
-    hdr.write_to(&mut hdr_bytes);
-
-    let hashes = extra_flags & MKPLZ4_FLAG_BLOCK_SHA256 != 0;
-    let mut table = Vec::with_capacity(block_count * (MKPLZ4_BLOCK_ENTRY_LEN + if hashes { 32 } else { 0 }));
-    let mut data = Vec::with_capacity(raw.len() / 2 + 64);
-
-    let mut scratch = Vec::new();
-    for (index, chunk) in raw.chunks(bs).enumerate() {
-        let input = if extra_flags & MKPLZ4_FLAG_ARM64_BRANCHES != 0 {
-            scratch.clear();
-            scratch.extend_from_slice(chunk);
-            lz4_boot::arm64_branches(&mut scratch, index * bs, true);
-            scratch.as_slice()
-        } else { chunk };
-        let compressed = compress_lz4_hc_block(input, hc_level);
-        let (stored, flag) =
-            if compressed.len() < chunk.len() { (compressed.as_slice(), 0) } else { (chunk, MKPLZ4_COMP_RAW_BIT) };
-        let crc = lz4_boot::crc32_ieee(stored);
-        table.extend_from_slice(&encode_block_entry(stored.len() as u32 | flag, chunk.len() as u32, crc));
-        data.extend_from_slice(stored);
-    }
-    if hashes {
-        for chunk in raw.chunks(bs) {
-            table.extend_from_slice(&Sha256::digest(chunk));
-        }
-    }
-
-    let mut out = Vec::with_capacity(MKPLZ4_HEADER_LEN + table.len() + data.len());
-    out.extend_from_slice(&hdr_bytes);
-    out.extend_from_slice(&table);
-    out.extend_from_slice(&data);
-    out
+    lz4_boot::encode_image(raw, block_size, extra_flags, |block| Some(compress_lz4_hc_block(block, hc_level)))
 }
 
 pub fn compress_mkplz4_verified(raw: &[u8]) -> Result<Vec<u8>> {
@@ -274,6 +230,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_os_core::lz4_boot::{MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT, MKPLZ4_HEADER_LEN};
     #[test]
     fn arm64_boot_blocks_restore_before_publication() {
         let mut data = Vec::new();

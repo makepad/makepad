@@ -1,19 +1,37 @@
 //! Space is indexed by start for coalescing and by size class for selection.
 //! Only extra incoming edges are persisted. A shared node owns its children
 //! exactly once, independently of how many roots point at that node.
-use crate::{btree::{Node, Row, FANOUT}, format::*, Error, Mpfs, MpfsBlockDevice, Result};
+//!
+//! Deleting needs space too: new tree paths, and a commit writes both indexes
+//! anew. Allocations that grow the volume therefore stop at `Space::reserve`,
+//! and those that shrink it at what the next commit needs.
+use crate::{btree::{Node, Rec, FANOUT}, format::*, Error, Mpfs, MpfsBlockDevice, Result};
 use alloc::{collections::{BTreeMap, BTreeSet}, sync::Arc, vec, vec::Vec};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Free {
     // start -> (length, position in bucket)
     spans: BTreeMap<u64, (u64, usize)>,
-    buckets: BTreeMap<u32, Vec<u64>>,
+    // The starts of the ranges of each size class, `len.ilog2()`.
+    buckets: [Vec<u64>; 64],
     mask: u64,
     pub count: u64,
 }
 
+impl Default for Free {
+    fn default() -> Self {
+        Self { spans: BTreeMap::new(), buckets: [const { Vec::new() }; 64], mask: 0, count: 0 }
+    }
+}
+
 impl Free {
+    #[cfg(test)]
+    pub fn ranges(&self) -> usize { self.spans.len() }
+
+    pub fn contains(&self, b: u64) -> bool {
+        self.spans.range(..=b).next_back().is_some_and(|(&start, &(len, _))| b < start + len)
+    }
+
     pub fn occupied(&self, total: u64) -> impl Iterator<Item = u64> + '_ {
         let mut pos = SLOTS;
         self.spans.iter().map(|(&start, &(len, _))| (start, len))
@@ -27,7 +45,7 @@ impl Free {
     fn remove(&mut self, start: u64) {
         let (len, slot) = self.spans.remove(&start).unwrap();
         let class = len.ilog2();
-        let bucket = self.buckets.get_mut(&class).unwrap();
+        let bucket = &mut self.buckets[class as usize];
         bucket.swap_remove(slot);
         if slot < bucket.len() {
             self.spans.get_mut(&bucket[slot]).unwrap().1 = slot;
@@ -55,7 +73,7 @@ impl Free {
             }
         }
         let class = len.ilog2();
-        let bucket = self.buckets.entry(class).or_default();
+        let bucket = &mut self.buckets[class as usize];
         self.spans.insert(start, (len, bucket.len()));
         bucket.push(start);
         self.mask |= 1 << class;
@@ -69,7 +87,7 @@ impl Free {
         if self.mask == 0 { return Err(Error::NoSpace) }
         let fit = self.mask & (u64::MAX << want.next_power_of_two().ilog2());
         let class = if fit == 0 { self.mask.ilog2() } else { fit.trailing_zeros() };
-        let start = *self.buckets[&class].last().unwrap();
+        let start = *self.buckets[class as usize].last().unwrap();
         let len = self.spans[&start].0;
         let n = want.min(len);
         self.remove(start);
@@ -86,16 +104,45 @@ pub(crate) struct Space {
     pub index: Vec<u64>,
     ref_index: Vec<u64>,
     refs_dirty: bool,
-    pub deferred_free: BTreeSet<u64>,
+    /// Blocks only the committed trees use: free once the next commit is durable.
+    pub deferred_free: Free,
     fresh: BTreeSet<u64>,
     added: BTreeSet<u64>,
+    /// What the running operation leaves free.
+    hold: u64,
 }
 
+/// Blocks for the tree paths of a few operations that free space.
+const PATHS: u64 = 64;
+
 impl Space {
+    /// The most blocks the next commit can need: both indexes.
+    fn commit_need(&self) -> u64 {
+        let free = self.free.spans.len() + self.deferred_free.spans.len()
+            + self.index.len() + self.ref_index.len();
+        // Taking the index's own pages can split a range each.
+        (pages(free + free / FANOUT + 8) + pages(self.refs.len())) as u64
+    }
+
+    /// Kept from anything that grows the volume: the next commit, the free index at its worst
+    /// (every other block free takes 1/368 of the volume) and tree paths.
+    pub fn reserve(&self, total: u64) -> u64 {
+        self.commit_need() + total / 256 + PATHS.min(total / 16)
+    }
+
     pub fn allocate(&mut self, n: u64) -> Result<(u64, u64)> {
-        let (start, len) = self.free.take(n)?;
+        let room = self.free.count.saturating_sub(self.hold);
+        if room == 0 { return Err(Error::NoSpace) }
+        let (start, len) = self.free.take(n.min(room))?;
         self.added.extend(start..start + len);
         Ok((start, len))
+    }
+
+    /// Gives a block of the running operation back, if it is one.
+    pub fn unstage(&mut self, b: u64) -> Result<bool> {
+        if !self.added.remove(&b) { return Ok(false) }
+        self.free.insert(b, 1)?;
+        Ok(true)
     }
 
     fn count(&self, b: u64) -> u32 {
@@ -115,19 +162,19 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
                 ensure(seen.insert(b))?;
                 let node = self.node(id, b)?;
                 if id == REFS { space.ref_index.push(b) } else { space.index.push(b) }
-                if node.level > 0 {
-                    for row in node.rows.iter().rev() { work.push(row.ptr()?) }
+                if node.level() > 0 {
+                    for row in node.recs().rev() { work.push(row.ptr()?) }
                     continue
                 }
-                for row in &node.rows {
-                    let start = int(&row.key, 0)?;
-                    let len = if id == FREE { row.ptr()? } else { int32(&row.value, 0)? as u64 };
+                for row in node.recs() {
+                    let start = int(row.key, 0)?;
+                    let len = if id == FREE { row.ptr()? } else { int32(row.value, 0)? as u64 };
                     ensure(start >= end && len > 0 && len <= self.sb.total_blocks.saturating_sub(start))?;
                     end = start + len;
                     if id == FREE {
                         space.free.insert(start, len)?;
                     } else {
-                        let count = int32(&row.value, 4)?;
+                        let count = int32(row.value, 4)?;
                         ensure(count >= 2 && row.value.len() == 8)?;
                         for p in start..end { space.refs.insert(p, count); }
                     }
@@ -145,15 +192,15 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
         Ok(())
     }
 
-    pub(crate) fn stage(&mut self, node: Node) -> Result<u64> {
+    pub(crate) fn stage(&mut self, node: Arc<Node>) -> Result<u64> {
         let (block, _) = self.space.as_mut().unwrap().allocate(1)?;
-        self.dirty.insert(block, Arc::new(node));
+        self.dirty.insert(block, node);
         Ok(block)
     }
 
     // Apply additions before removals so moving a subtree never visits its
     // contents. Collect the entire delta before publishing any ref changes.
-    fn transition(&mut self, old: &Superblock) -> Result<()> {
+    fn transition(&mut self, old: &Superblock) -> Result<BTreeMap<u64, u32>> {
         let mut counts = BTreeMap::new();
         for adding in [true, false] {
             let sb = if adding { &self.sb } else { old };
@@ -174,6 +221,11 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
                 }
             }
         }
+        Ok(counts)
+    }
+
+    fn publish(&mut self, counts: BTreeMap<u64, u32>) -> Result<()> {
+        let mut retired = (0, 0);
         let space = self.space.as_mut().unwrap();
         for b in core::mem::take(&mut space.added) {
             if counts.contains_key(&b) {
@@ -194,35 +246,73 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
                 if space.fresh.remove(&b) {
                     self.dirty.remove(&b);
                     space.free.insert(b, 1)?;
+                } else if retired.0 + retired.1 == b {
+                    retired.1 += 1;
                 } else {
-                    space.deferred_free.insert(b);
+                    if retired.1 > 0 { space.deferred_free.insert(retired.0, retired.1)? }
+                    retired = (b, 1);
                 }
             }
+        }
+        if retired.1 > 0 { space.deferred_free.insert(retired.0, retired.1)? }
+        Ok(())
+    }
+
+    fn discard(&mut self, old: Superblock) -> Result<()> {
+        self.sb = old;
+        let space = self.space.as_mut().unwrap();
+        for b in core::mem::take(&mut space.added) {
+            self.dirty.remove(&b);
+            space.free.insert(b, 1)?;
         }
         Ok(())
     }
 
+    /// The free space in memory contradicts itself: nothing may be allocated from it any
+    /// more. The disk still holds the last commit, which the next mount reads.
+    fn distrust(&mut self) -> Error {
+        self.poisoned = true;
+        Error::NeedsRemount
+    }
+
     pub(crate) fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.operation(false, f)
+    }
+
+    /// Like `atomic`, for what frees space: it may use all but what a commit needs.
+    pub(crate) fn freeing<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.operation(true, f)
+    }
+
+    pub(crate) fn operation<T>(&mut self, frees: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.poisoned { return Err(Error::NeedsRemount) }
         self.load_space()?;
         if self.reclaim {
             self.reclaim = false;
-            if let Err(e) = self.atomic(Self::reap_orphans) {
+            if let Err(e) = self.reap_each() {
                 self.reclaim = true;
                 return Err(e)
             }
         }
+        let total = self.sb.total_blocks;
+        let space = self.space.as_mut().unwrap();
+        space.hold = if frees {
+            // A volume filled before there was a reserve can still try.
+            space.commit_need().min(space.free.count / 2)
+        } else {
+            space.reserve(total)
+        };
         let old = self.sb.clone();
-        let result = f(self).and_then(|v| self.transition(&old).map(|_| v));
-        if result.is_err() {
-            self.sb = old;
-            let space = self.space.as_mut().unwrap();
-            for b in core::mem::take(&mut space.added) {
-                self.dirty.remove(&b);
-                space.free.insert(b, 1)?;
-            }
+        match f(self).and_then(|v| Ok((v, self.transition(&old)?))) {
+            Ok((v, counts)) => match self.publish(counts) {
+                Ok(()) => Ok(v),
+                Err(_) => Err(self.distrust()),
+            },
+            Err(e) => match self.discard(old) {
+                Ok(()) => Err(e),
+                Err(_) => Err(self.distrust()),
+            },
         }
-        result
     }
 
     /// The future free tree includes retired blocks but its own pages
@@ -232,6 +322,11 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
         if self.poisoned { return Err(Error::NeedsRemount) }
         if self.reclaim { self.atomic(|_| Ok(()))? }
         self.load_space()?;
+        // What is read here was checked before: only the free space in memory can be wrong.
+        self.write_txg().map_err(|e| if e == Error::Corrupt { self.distrust() } else { e })
+    }
+
+    fn write_txg(&mut self) -> Result<u64> {
         let mut next = self.sb.clone();
         next.txg = next.txg.checked_add(1).ok_or(Error::TooLarge)?;
         let space = self.space.as_ref().unwrap();
@@ -243,7 +338,8 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
             next.refcount_tree_root = pack(&mut self.dev, next.txg, REFS, refs, &ref_index)?;
         }
         let mut future = safe.clone();
-        for &b in space.deferred_free.iter().chain(&space.index) { future.insert(b, 1)? }
+        for (&start, &(len, _)) in &space.deferred_free.spans { future.insert(start, len)? }
+        for &b in &space.index { future.insert(b, 1)? }
         if !ref_index.is_empty() {
             for &b in &space.ref_index { future.insert(b, 1)? }
         }
@@ -257,10 +353,10 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
             if b + 1 < start + len { future.insert(b + 1, start + len - b - 1)? }
             index.push(b);
         }
-        let free = future.spans.iter().map(|(&b, &(len, _))| Row::link(b.to_le_bytes().to_vec(), len)).collect();
+        let free = future.spans.iter().map(|(&b, &(len, _))| link(b, len)).collect();
         next.used_blocks = next.total_blocks - future.count;
         for (&b, node) in &self.dirty {
-            self.dev.write_block(b, &node.encode(b, next.txg)?)?;
+            self.dev.write_block(b, &node.sealed(b, next.txg))?;
         }
         next.alloc_tree_root = pack(&mut self.dev, next.txg, FREE, free, &index)?;
         self.dev.flush()?;
@@ -273,18 +369,23 @@ impl<D: MpfsBlockDevice> Mpfs<D> {
         // blocks of the old one for other contents.
         for (b, node) in core::mem::take(&mut self.dirty) { self.clean.insert(b, node) }
         let space = self.space.as_mut().unwrap();
-        for &b in &space.deferred_free { self.clean.remove(b) }
+        self.clean.retain(|b| !space.deferred_free.contains(b));
         space.free = future;
         space.index = index;
         if !ref_index.is_empty() { space.ref_index = ref_index }
         space.refs_dirty = false;
         space.fresh.clear();
-        space.deferred_free.clear();
+        space.deferred_free = Free::default();
         Ok(self.sb.txg)
     }
 }
 
-fn ref_rows(counts: &BTreeMap<u64, u32>) -> Vec<Row> {
+/// A record of the space indexes: two numbers, as they are stored.
+type Link = [[u8; 8]; 2];
+
+fn link(key: u64, value: u64) -> Link { [key.to_le_bytes(), value.to_le_bytes()] }
+
+fn ref_rows(counts: &BTreeMap<u64, u32>) -> Vec<Link> {
     let mut rows = Vec::new();
     let mut iter = counts.iter().peekable();
     while let Some((&start, &count)) = iter.next() {
@@ -293,9 +394,8 @@ fn ref_rows(counts: &BTreeMap<u64, u32>) -> Vec<Row> {
             iter.next();
             len += 1;
         }
-        let mut value = len.to_le_bytes().to_vec();
-        value.extend_from_slice(&count.to_le_bytes());
-        rows.push(Row::new(start.to_le_bytes().to_vec(), value));
+        let value = u64::from(len) | u64::from(count) << 32;
+        rows.push(link(start, value));
     }
     rows
 }
@@ -309,7 +409,7 @@ fn pages(mut records: usize) -> usize {
     }
 }
 
-fn pack(dev: &mut impl MpfsBlockDevice, txg: u64, id: u8, mut rows: Vec<Row>,
+fn pack(dev: &mut impl MpfsBlockDevice, txg: u64, id: u8, mut rows: Vec<Link>,
     blocks: &[u64]) -> Result<u64> {
     let mut next = blocks.iter();
     let mut level = 0;
@@ -319,14 +419,13 @@ fn pack(dev: &mut impl MpfsBlockDevice, txg: u64, id: u8, mut rows: Vec<Row>,
         // parent uses the already reserved block without leaking it.
         for chunk in rows.chunks(FANOUT).chain((rows.is_empty()).then_some(&[][..])) {
             let &b = next.next().ok_or(Error::Corrupt)?;
-            let node = Node { id, level, rows: chunk.to_vec() };
-            dev.write_block(b, &node.encode(b, txg)?)?;
-            let key = chunk.first().map_or_else(|| vec![0; 8], |r| r.key.clone());
-            parents.push(Row::link(key, b));
+            let node = Node::new(id, level, chunk.iter().map(|[key, value]| Rec { key, value }))?;
+            dev.write_block(b, &node.sealed(b, txg))?;
+            parents.push([chunk.first().map_or([0; 8], |r| r[0]), b.to_le_bytes()]);
         }
         if next.len() == 0 {
             ensure(parents.len() == 1)?;
-            return parents[0].ptr()
+            return Ok(u64::from_le_bytes(parents[0][1]))
         }
         level += 1;
         if level > crate::btree::MAX_LEVEL { return Err(Error::TooLarge) }

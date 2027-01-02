@@ -1,6 +1,6 @@
 # Standalone workspace: clean-room bare-metal ARM Mali-T860 MP4 (Midgard v5, r2p0) GPU driver
 # for MakepadOS (`#![no_std]` + `alloc`, zero external crates). Used directly by both the
-# bare-metal `aarch64-unknown-none` kernel on RK3399 (Rigol DHO924S) and `makepad-jit`.
+# bare-metal `aarch64-unknown-none` kernel on RK3399 (Rigol DHO924S) and `makepad-relax`.
 [workspace]
 
 [package]

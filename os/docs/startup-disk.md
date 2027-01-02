@@ -50,7 +50,7 @@ passwords out of command lines and the USB console.
 
 ## What the restart does
 
-The [resident WM host](../jit_host/src/app_boot.rs) checks the board, boot
+The [resident WM host](../relax_host/src/app_boot.rs) checks the board, boot
 domain and main thread before allowing the request. The Apple kernel accepts
 only a normal restart. Its [service loop](../kernel/src/arch/arm64/board/apple/apple_jit.rs)
 quiesces I/O, flushes the runtime store and resets the machine. Firmware

@@ -1104,11 +1104,12 @@ pub fn build_apple9_bg_clear_shader(
     code.extend_from_slice(&encode_tile_access(0x80c)?);
     code.extend_from_slice(&encode_literal32(0, words[0])?);
     code.extend_from_slice(&encode_literal32(1, 1)?); // sample mask = 1 (1x MSAA)
-    code.extend_from_slice(&encode_tile_store(0, 1, false, 0, 0)?);
+    // Every store but the last keeps the mask alive for the next one.
+    code.extend_from_slice(&encode_tile_store(0, 1, count > 1, 0, 0)?);
     for (i, &word) in words.iter().enumerate().take(count).skip(1) {
         let reg = 1 + i as u8;
         code.extend_from_slice(&encode_literal32(reg, word)?);
-        code.extend_from_slice(&encode_tile_store(reg, 1, false, i as u8, 0)?);
+        code.extend_from_slice(&encode_tile_store(reg, 1, i + 1 < count, i as u8, 0)?);
     }
     code.extend_from_slice(&encode_tile_fence(0x020c, 0)?);
     code.extend_from_slice(&encode_halt());

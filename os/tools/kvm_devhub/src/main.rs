@@ -4,6 +4,7 @@
 //! protocol through a loopback forward, then run and edit native test domains.
 #![forbid(unsafe_code)]
 
+mod everyday;
 mod inputs;
 mod linux;
 mod program;
@@ -233,10 +234,15 @@ impl Guest {
     }
 
     fn ship_file(&self, id: &str, path: &str, edit: Option<&str>) -> Result<String> {
-        let paths = if let Some(text) = edit {
+        self.ship_files(id, edit.map(|text| (path, text)).as_slice())
+    }
+
+    /// `edits` are the lease's whole overlay on its pin.
+    fn ship_files(&self, id: &str, edits: &[(&str, &str)]) -> Result<String> {
+        for (path, text) in edits {
             self.request("ship-put", &format!("{id} 0 {} 1 0 {} {}", text.len(), b64(path.as_bytes()), b64(text.as_bytes())))?;
-            format!(r#""{path}""#)
-        } else { String::new() };
+        }
+        let paths = edits.iter().map(|(path, _)| format!(r#""{path}""#)).collect::<Vec<_>>().join(",");
         let overlay = format!(r#"{{"shipped":[{paths}],"deleted":[]}}"#);
         let done = self.request("ship-done", &format!("{id} {}", b64(overlay.as_bytes())))?;
         Ok(done.get("source_id").and_then(Value::as_str).ok_or("missing source ID")?.into())
@@ -363,11 +369,12 @@ impl Guest {
     }
 }
 
-/// A complete two-file workspace without host paths or registry dependencies.
+/// A complete workspace, a library and one integration test, without host paths or registry dependencies.
 fn fixture() -> (String, Vec<u8>) {
     workspace(&[
-        ("Cargo.toml", "[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n[workspace]\n[profile.release-checks]\ninherits=\"release\"\ndebug-assertions=true\noverflow-checks=true\n"),
+        ("Cargo.toml", "[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n[[test]]\nname=\"flat\"\npath=\"flat.rs\"\n[workspace]\n[profile.release-checks]\ninherits=\"release\"\ndebug-assertions=true\noverflow-checks=true\n"),
         ("lib.rs", "#[test] fn pinned_source() { assert_eq!(8 * 8, 64); println!(\"view={}\", std::env::var(\"DEVHUB_SOURCE_ID\").unwrap()); }\n"),
+        ("flat.rs", "#[test] fn pinned_flat() { assert_eq!(8 * 8, 64); }\n"),
     ])
 }
 
@@ -422,6 +429,7 @@ fn main() -> Result<()> {
     let edited = guest.run("second", &rev, None, Some(edit))?;
     assert_ne!(original, edited);
     println!("KVM_DEVHUB_DOMAIN_PASS");
+    guest.everyday(&rev)?;
     guest.live(&rev, &original, edit, &edited)?;
     guest.program(listener)
 }

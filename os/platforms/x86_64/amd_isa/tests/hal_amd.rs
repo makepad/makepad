@@ -1,4 +1,4 @@
-//! Host integration tests for `os/jit_host/src/hal_amd.rs`, driving the real
+//! Host integration tests for `os/relax_host/src/hal_amd.rs`, driving the real
 //! `AmdBackend` on `makepad_os_amd::mock_hw::MockAmdHw` with compiled `MKPAMD1` `DrawQuad`
 //! shaders, `CmdWriter` `FramePacket`s, double-buffered DCN scanout flips, and pointer input.
 //!
@@ -7,9 +7,9 @@
 #![cfg(makepad_os)]
 
 #[allow(dead_code)]
-#[path = "../../../../jit_host/src/hal_amd.rs"]
+#[path = "../../../../relax_host/src/hal_amd.rs"]
 mod hal_amd;
-#[path = "../../../../jit_host/src/hal_pci_window.rs"]
+#[path = "../../../../relax_host/src/hal_pci_window.rs"]
 mod hal_pci_window;
 
 use std::collections::VecDeque;
@@ -33,6 +33,24 @@ use makepad_os_core::drv::Mmio;
 use makepad_script::shader_backend::ShaderBackend;
 use makepad_script::shader_ir_draw::{compile_draw_shader_ir_with, IrCompileOptions};
 use makepad_script::{ScriptMod, ScriptVm, ScriptVmBase, ScriptVmHost};
+
+thread_local!(static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+struct Counting;
+
+// SAFETY: every call goes to the system allocator unchanged.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        std::alloc::System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// Single-threaded host test adapter making `Rc`-backed mock hardware `Send` for `Backend`.
 struct TestSend<T>(T);
@@ -601,6 +619,29 @@ fn amd_backend_runs_across_gfx9_rdna2_and_rdna3() {
         assert_eq!(hw_probe.executed_draws().len(), 1, "{family:?}: draw missing");
         let px = hal.window_pixels(sid, Some(win)).expect("pixels");
         assert!(px.rgba[1] >= 220 && px.rgba[3] == 255, "{family:?}: unexpected clear pixel");
+
+        // Frames of draws in two instance ranges each, on a backend that has seen as many.
+        let mut costs = [0; 3];
+        for (cost, (frame, draws)) in costs.iter_mut().zip([(2, 33), (3, 1), (4, 33)]) {
+            let mut cw = CmdWriter::new(sid);
+            cw.frame_begin(frame, FrameMeta::default());
+            let uniforms = cw.put_uniform_bytes(&uni_bytes);
+            cw.pass(Pass { kind: pass_kind::DRAW, color: [Id::NONE; 4], depth: Id::NONE, load, clear,
+                viewport: [0.0, 0.0, w as f32, h as f32], dpi: 1.0, samples: 1, uniforms, ..Default::default() });
+            for _ in 0..draws {
+                let inst_ranges = cw.put_pairs(&[[0, 1], [0, 1]]);
+                cw.draw(Draw { pipeline: pipe, vb, ib: Id::NONE, index: [0, 3], inst: Inst::buffer(inst, 0, 1),
+                    inst_ranges, scissor: [f32::NAN; 4], ..Default::default() });
+            }
+            cw.frame_end(win, target::WINDOW);
+            let cmds = cw.buf();
+            let before = ALLOCATIONS.get();
+            hal.submit(&cmds);
+            *cost = ALLOCATIONS.get() - before;
+        }
+        assert_eq!(hw_probe.executed_draws().len(), 1 + 2 * (33 + 1 + 33), "{family:?}");
+        let [_, one, many] = costs;
+        assert!(many < one + 32, "{family:?}: 32 more draws took {} allocations", many - one);
         assert!(hal.close(sid));
         hal.before_exit();
     }

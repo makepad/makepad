@@ -85,6 +85,51 @@ pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, len: usiz
     dst
 }
 
+/// The block `dc zva` zeroes, from `DCZID_EL0`: `None` where the instruction is prohibited
+/// (`DZP`) or the block is smaller than the 16-byte stores that lead up to it.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn zva_block(dczid: u64) -> Option<usize> {
+    let block = 4usize << (dczid & 15);
+    (dczid & 1 << 4 == 0 && block >= 16).then_some(block)
+}
+
+/// Zeroes the start of a long range by whole `dc zva` blocks and returns how many bytes are
+/// done, 0 where that does not apply. `dc zva` faults on Device memory and with the MMU off.
+/// This library runs only behind the MMU, and the kernel maps the lower half as Normal memory
+/// alone: device windows, and the upper-half direct map beside them, take the plain stores.
+///
+/// # Safety
+/// `dst..dst + len` must be writable.
+#[cfg(target_arch = "aarch64")]
+unsafe fn zero_blocks(dst: *mut u8, len: usize) -> usize {
+    const LOWER_HALF_END: usize = 1 << 48;
+    // Apple cores stall about 100 ns on `dc zva` of a line they just stored to, which a small
+    // buffer zeroed over and over would pay each time. From a page up the blocks win it back.
+    const MIN: usize = 4096;
+    if len < MIN || !(dst as usize).checked_add(len).is_some_and(|end| end <= LOWER_HALF_END) {
+        return 0;
+    }
+    let dczid: u64;
+    core::arch::asm!("mrs {}, dczid_el0", out(reg) dczid, options(nomem, nostack, preserves_flags));
+    let Some(block) = zva_block(dczid) else { return 0 };
+    let head = (dst as usize).wrapping_neg() & (block - 1);
+    if len < head + block {
+        return 0;
+    }
+    // The last store may reach into the first block, never past it.
+    let mut at = 0;
+    while at < head {
+        (dst.add(at) as *mut u128).write_unaligned(0);
+        at += 16;
+    }
+    at = head;
+    while len - at >= block {
+        core::arch::asm!("dc zva, {}", in(reg) dst.add(at), options(nostack, preserves_flags));
+        at += block;
+    }
+    at
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut c_void, value: c_int, len: usize) -> *mut c_void {
     let d = dst as *mut u8;
@@ -112,7 +157,7 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, value: c_int, len: usize) -> *
         #[cfg(target_arch = "aarch64")]
         {
             let wide = u128::from_ne_bytes([byte; 16]);
-            let mut at = 0;
+            let mut at = if byte == 0 { zero_blocks(d, len) } else { 0 };
             while at + 16 <= len {
                 (d.add(at) as *mut u128).write_unaligned(wide);
                 at += 16;
@@ -179,4 +224,34 @@ pub unsafe extern "C" fn strnlen(text: *const c_char, max_len: usize) -> usize {
         len += 1;
     }
     len
+}
+
+#[cfg(all(test, feature = "self-tests"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zva_block_follows_dczid() {
+        assert_eq!(zva_block(4), Some(64));
+        assert_eq!(zva_block(9), Some(2048));
+        assert_eq!(zva_block(2), Some(16));
+        assert_eq!(zva_block(1), None, "smaller than a store");
+        assert_eq!(zva_block(1 << 4 | 4), None, "prohibited");
+    }
+
+    #[test]
+    fn memset_fills_its_range_and_nothing_else() {
+        let mut buf = [0u8; 4608];
+        for value in [0, 0x5A] {
+            for start in 0..130 {
+                for len in (0..100).chain([255, 256, 1023]).chain(4080..4170) {
+                    buf.fill(0xEE);
+                    // SAFETY: the range lies inside `buf`.
+                    unsafe { memset(buf[start..].as_mut_ptr() as *mut c_void, value, len) };
+                    assert!(buf[start..start + len].iter().all(|&b| b == value as u8), "{value} at {start} for {len}");
+                    assert!(buf[..start].iter().chain(&buf[start + len..]).all(|&b| b == 0xEE), "outside {start} for {len}");
+                }
+            }
+        }
+    }
 }

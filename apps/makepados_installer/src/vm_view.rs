@@ -160,22 +160,22 @@ impl VmView {
             if let Some(dialog) = action.downcast_ref::<FileDialogAction>() {
                 let id = dialog.id();
                 if let Some(path) = dialog.path() {
-                    let field = if id == live_id!(vm_kernel) { ids!(vm_kernel) }
-                        else if id == live_id!(vm_path) { ids!(vm_path) } else { continue };
+                    let field = if id == id!(vm_kernel) { ids!(vm_kernel) }
+                        else if id == id!(vm_path) { ids!(vm_path) } else { continue };
                     ui.text_input(cx, field).set_text(cx, &path.to_string_lossy());
                     self.status.clear();
                 }
             }
         }
         if ui.button(cx, ids!(vm_kernel_pick)).clicked(actions) {
-            cx.open_select_file_dialog(FileDialog::new().set_id(live_id!(vm_kernel)));
+            cx.open_select_file_dialog(FileDialog::new().set_id(id!(vm_kernel)));
         }
         if ui.button(cx, ids!(vm_open)).clicked(actions) {
-            cx.open_select_file_dialog(FileDialog::new().set_id(live_id!(vm_path))
+            cx.open_select_file_dialog(FileDialog::new().set_id(id!(vm_path))
                 .add_filter("MakepadOS image".into(), vec!["img".into()]));
         }
         if ui.button(cx, ids!(vm_save)).clicked(actions) {
-            cx.open_save_file_dialog(FileDialog::new().set_id(live_id!(vm_path))
+            cx.open_save_file_dialog(FileDialog::new().set_id(id!(vm_path))
                 .set_filename("makepados.mkpos.img".into()));
         }
         if ui.button(cx, ids!(vm_options)).clicked(actions) { self.options = !self.options; }

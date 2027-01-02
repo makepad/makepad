@@ -124,3 +124,14 @@ pub(super) fn source_path(path: &[u8]) -> bool {
 }
 
 pub(super) fn source_changed() { SOURCE_OVERLAY_GEN.fetch_add(1, Ordering::Release); }
+
+static TIME_ZONE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Advances with each change to the time zone file made through this layer.
+pub fn time_zone_gen() -> u64 { TIME_ZONE_GEN.load(Ordering::Acquire) }
+
+/// Notes that what `path` names has changed, for those who cache what they read from it.
+pub(super) fn content_changed(path: &[u8]) {
+    if source_path(path) { source_changed(); }
+    if path == TIME_ZONE_PATH.as_bytes() { TIME_ZONE_GEN.fetch_add(1, Ordering::Release); }
+}

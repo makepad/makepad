@@ -8,6 +8,10 @@
 //! A teardown that timed out quarantines the device's leases: they stay owned, and nothing
 //! returns them for freeing until a reset that stops the device's DMA clears the domain.
 //!
+//! Leases and evidence name the ledger that made them; another one refuses them. Ownership is
+//! by physical memory, so two bus aliases of one page cannot have two owners. Retiring,
+//! clearing or quarantining a generation first closes it to new grants.
+//!
 //! The ledger is cold, per-batch state behind the device's own lock: every check is an
 //! integer compare. The hot path never calls it; it consumes [`DmaLease::range`] directly.
 //!
@@ -17,12 +21,16 @@
 //! header both sides publish into, and [`ComputeRingSpec`] describes a GPU-resident persistent
 //! compute or inference queue with zero-wakeup completions, parked KV-slot leases
 //! ([`KvSlotTable`]) and reserved tool-gate tokens.
+//!
+//! [`LeasePool`] lends the slots of one pinned region per packet or frame: its single ledger
+//! lease proves the region's lifetime, and one queue owner tracks who holds each slot.
 #![forbid(unsafe_code)]
 
-use super::lifecycle::{DmaRetired, ResetScope, ResetToken};
+use super::lifecycle::{DmaRetired, GenerationFloors, IrqRetired, ResetScope, ResetToken};
 use super::resources::{AccessWidth, DeviceId, DmaCoherency, DmaWindow, Generation, WindowFault};
 use super::{DriverFlight, FlightKind};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaDirection {
@@ -105,8 +113,8 @@ impl Maintenance {
     }
 }
 
-/// The platform's cache maintenance, statically dispatched. It maps each bus range to its CPU
-/// alias; `barrier` orders everything before it against the device.
+/// The platform's cache maintenance, statically dispatched. Each range is physical memory
+/// (`bus` is its physical address), which it maps to its CPU alias; `barrier` orders everything before it against the device.
 pub trait CacheOps {
     fn clean(&mut self, range: DmaRange);
     fn invalidate(&mut self, range: DmaRange);
@@ -131,6 +139,7 @@ fn run(maintenance: Maintenance, range: DmaRange, ops: &mut impl CacheOps) {
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct CoherencyEvidence {
+    ledger: u64,
     slot: u16,
     epoch: u32,
     sequence: u32,
@@ -152,6 +161,7 @@ impl CoherencyEvidence {
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct DmaLease {
+    ledger: u64,
     slot: u16,
     epoch: u32,
     device: DeviceId,
@@ -190,10 +200,13 @@ pub enum DmaError {
     /// Non-coherent write-back memory must start and end on the maintenance granule, so a
     /// partial line never invalidates unrelated CPU bytes.
     Unaligned { granule: u64 },
-    /// Another live or quarantined lease already owns part of the range.
+    /// Another live or quarantined lease already owns part of the memory or, for the same
+    /// device, part of the bus range.
     Overlap { device: DeviceId },
+    /// The generation was retired, cleared or quarantined.
+    StaleGeneration { oldest: Generation, presented: Generation },
     Full,
-    /// The handle names a freed or reused slot.
+    /// The handle names a freed or reused slot, or another ledger's.
     StaleLease,
     WrongState { state: DmaState },
     /// The evidence is for another lease or handoff, or was already spent.
@@ -224,9 +237,17 @@ struct Grant {
     device: DeviceId,
     generation: Generation,
     range: DmaRange,
+    /// The physical address behind `range.bus`.
+    phys: u64,
     direction: DmaDirection,
     policy: CachePolicy,
     state: DmaState,
+}
+
+impl Grant {
+    const fn memory(&self) -> DmaRange {
+        DmaRange { bus: self.phys, len: self.range.len }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,13 +263,18 @@ const FREE: Slot = Slot { grant: None, epoch: 0, handoffs: 0 };
 
 /// Every granted range of the devices behind one owner, in `N` fixed slots.
 pub struct DmaLedger<const N: usize> {
+    /// Unique per ledger, taken at the first grant (0: none yet).
+    id: AtomicU64,
+    floors: GenerationFloors,
     slots: [Slot; N],
 }
+
+static NEXT_LEDGER: AtomicU64 = AtomicU64::new(1);
 
 impl<const N: usize> DmaLedger<N> {
     pub const fn new() -> Self {
         assert!(N <= 1 << 16);
-        Self { slots: [FREE; N] }
+        Self { id: AtomicU64::new(0), floors: GenerationFloors::new(), slots: [FREE; N] }
     }
 
     fn grants(&self) -> impl Iterator<Item = &Grant> + '_ {
@@ -258,13 +284,12 @@ impl<const N: usize> DmaLedger<N> {
     fn find(&self, lease: &DmaLease) -> Result<(usize, Grant), DmaError> {
         let index = usize::from(lease.slot);
         match self.slots.get(index) {
-            Some(&Slot { grant: Some(grant), epoch, .. }) if epoch == lease.epoch => Ok((index, grant)),
+            Some(&Slot { grant: Some(grant), epoch, .. }) if epoch == lease.epoch && self.id.load(Ordering::Relaxed) == lease.ledger => Ok((index, grant)),
             _ => Err(DmaError::StaleLease),
         }
     }
 
-    /// Grants `range` to `device` once the window reaches it and the policy fits the
-    /// interconnect. The lease starts CPU-owned.
+    /// [`Self::grant_at`] for a bus that addresses memory by its physical address.
     pub fn grant(
         &mut self,
         device: DeviceId,
@@ -275,9 +300,34 @@ impl<const N: usize> DmaLedger<N> {
         policy: CachePolicy,
         granule: u64,
     ) -> Result<DmaLease, DmaError> {
+        self.grant_at(device, generation, window, range, range.bus, direction, policy, granule)
+    }
+
+    /// Grants `range`, which the device's bus maps to physical memory at `phys`, to `device`
+    /// once the window reaches it and the policy fits the interconnect. The lease starts
+    /// CPU-owned. A generation this ledger retired, cleared or quarantined gets nothing.
+    pub fn grant_at(
+        &mut self,
+        device: DeviceId,
+        generation: Generation,
+        window: &DmaWindow,
+        range: DmaRange,
+        phys: u64,
+        direction: DmaDirection,
+        policy: CachePolicy,
+        granule: u64,
+    ) -> Result<DmaLease, DmaError> {
+        let oldest = self.floors.oldest(device);
+        if generation.0 < oldest.0 {
+            return Err(DmaError::StaleGeneration { oldest, presented: generation });
+        }
         window.validate().map_err(DmaError::Window)?;
         if !window.contains(range.bus, range.len) {
             return Err(DmaError::OutsideWindow { range });
+        }
+        let memory = DmaRange { bus: phys, len: range.len };
+        if memory.end().is_none() {
+            return Err(DmaError::OutsideWindow { range: memory });
         }
         let coherent = window.coherency == DmaCoherency::Coherent;
         if (policy == CachePolicy::Coherent || direction == DmaDirection::UnifiedCoherent) && !coherent {
@@ -289,16 +339,24 @@ impl<const N: usize> DmaLedger<N> {
         if !granule.is_power_of_two() {
             return Err(DmaError::BadGranule);
         }
-        if policy == CachePolicy::NonCoherentWriteBack && (range.bus | range.len) & (granule - 1) != 0 {
+        if policy == CachePolicy::NonCoherentWriteBack && (range.bus | phys | range.len) & (granule - 1) != 0 {
             return Err(DmaError::Unaligned { granule });
         }
-        if let Some(owner) = self.grants().find(|g| g.range.overlaps(&range)) {
+        if let Some(owner) = self.grants().find(|g| g.memory().overlaps(&memory) || (g.device == device && g.range.overlaps(&range))) {
             return Err(DmaError::Overlap { device: owner.device });
         }
         let index = self.slots.iter().position(|s| s.grant.is_none()).ok_or(DmaError::Full)?;
+        let ledger = match *self.id.get_mut() {
+            0 => {
+                let id = NEXT_LEDGER.fetch_add(1, Ordering::Relaxed);
+                *self.id.get_mut() = id;
+                id
+            }
+            id => id,
+        };
         let slot = &mut self.slots[index];
-        slot.grant = Some(Grant { device, generation, range, direction, policy, state: DmaState::CpuOwned });
-        Ok(DmaLease { slot: index as u16, epoch: slot.epoch, device, generation, bus: range.bus, len: range.len })
+        slot.grant = Some(Grant { device, generation, range, phys, direction, policy, state: DmaState::CpuOwned });
+        Ok(DmaLease { ledger, slot: index as u16, epoch: slot.epoch, device, generation, bus: range.bus, len: range.len })
     }
 
     fn prepare(&self, lease: &DmaLease, ops: &mut impl CacheOps, handoff: Handoff) -> Result<CoherencyEvidence, DmaError> {
@@ -311,14 +369,14 @@ impl<const N: usize> DmaLedger<N> {
             return Err(DmaError::WrongState { state: grant.state });
         }
         let maintenance = Maintenance::required(grant.direction, grant.policy, handoff);
-        run(maintenance, grant.range, ops);
-        Ok(CoherencyEvidence { slot: lease.slot, epoch: lease.epoch, sequence: self.slots[index].handoffs, maintenance, handoff })
+        run(maintenance, grant.memory(), ops);
+        Ok(CoherencyEvidence { ledger: lease.ledger, slot: lease.slot, epoch: lease.epoch, sequence: self.slots[index].handoffs, maintenance, handoff })
     }
 
     fn hand(&mut self, lease: &DmaLease, evidence: CoherencyEvidence, handoff: Handoff, from: DmaState, to: DmaState) -> Result<(), DmaError> {
         let (index, grant) = self.find(lease)?;
         let slot = &mut self.slots[index];
-        if evidence.slot != lease.slot || evidence.epoch != lease.epoch || evidence.sequence != slot.handoffs || evidence.handoff != handoff {
+        if evidence.ledger != lease.ledger || evidence.slot != lease.slot || evidence.epoch != lease.epoch || evidence.sequence != slot.handoffs || evidence.handoff != handoff {
             return Err(DmaError::StaleEvidence);
         }
         if grant.state != from {
@@ -375,6 +433,7 @@ impl<const N: usize> DmaLedger<N> {
     /// quarantined whatever its owner, and evidence prepared before goes stale. Returns how
     /// many leases moved into quarantine.
     pub fn quarantine(&mut self, device: DeviceId, through: Generation) -> usize {
+        self.floors.retire(device, through);
         let mut moved = 0;
         for slot in &mut self.slots {
             let doomed = |g: &&mut Grant| g.device == device && g.generation.0 <= through.0 && g.state != DmaState::Quarantined;
@@ -408,6 +467,7 @@ impl<const N: usize> DmaLedger<N> {
     /// device's DMA frees nothing while any of those leases is device-owned or quarantined.
     pub fn clear_after_reset(&mut self, reset: &ResetToken, mut free: impl FnMut(DmaRange)) -> Result<DmaRetired, DmaOutstanding> {
         let (device, through) = (reset.device(), Generation(reset.generation().0 - 1));
+        self.floors.retire(device, through);
         if !reset_stops_dma(reset.scope()) {
             let out = self.outstanding(device, through);
             if out.device_owned != 0 || out.quarantined != 0 {
@@ -425,8 +485,9 @@ impl<const N: usize> DmaLedger<N> {
     }
 
     /// Evidence for a clean stop: the device released every lease of generation `through` and
-    /// older.
+    /// older. Those generations get no new grant from here on, evidence or not.
     pub fn retire(&self, device: DeviceId, through: Generation) -> Result<DmaRetired, DmaOutstanding> {
+        self.floors.retire(device, through);
         let out = self.outstanding(device, through);
         if out.is_empty() { Ok(DmaRetired::new(device, through)) } else { Err(out) }
     }
@@ -563,6 +624,8 @@ pub enum RingError {
     ConsumerAhead,
     /// The producer is more than a ring ahead of the consumer.
     Lapped,
+    /// The cursors moved while they were read: look again later.
+    Retry,
 }
 
 /// A direct ring between two parties over BAR or unified memory.
@@ -725,11 +788,13 @@ impl DirectRingLease {
         Ok(u32::try_from(fresh).unwrap_or(u32::MAX))
     }
 
-    /// One party was reset and came back as `generation`: the ring starts a new epoch and the
-    /// in-flight entries are dropped. Returns how many.
+    /// One party was reset and came back as `generation`: the ring starts a new epoch with both
+    /// cursors at zero and the in-flight entries are dropped. Returns how many. The new epoch
+    /// needs its own [`RingCursors::for_epoch`] header.
     pub fn rebind(&mut self, side: RingSide, generation: Generation) -> u32 {
         let dropped = self.pending();
-        self.consumed = self.produced;
+        self.produced = 0;
+        self.consumed = 0;
         self.epoch = self.epoch.wrapping_add(1);
         self.generations[side as usize] = generation;
         dropped
@@ -738,10 +803,22 @@ impl DirectRingLease {
 
 #[repr(C, align(64))]
 #[derive(Debug)]
-struct CursorLine(AtomicU64);
+struct CursorLine {
+    cursor: AtomicU64,
+    epoch: AtomicU32,
+}
+
+impl CursorLine {
+    const fn new(epoch: u32) -> Self {
+        Self { cursor: AtomicU64::new(0), epoch: AtomicU32::new(epoch) }
+    }
+}
 
 /// The header of a zero-copy ring on unified memory: each cursor on its own cache line, so
-/// the CPU and the GPU never write the same line.
+/// the CPU and the GPU never write the same line. The producer's line carries the epoch.
+///
+/// Each epoch of a ring has a header of its own, in memory no earlier epoch used: a party
+/// left over from before a rebind keeps writing the old header, which nobody reads.
 #[repr(C)]
 #[derive(Debug)]
 pub struct RingCursors {
@@ -752,42 +829,807 @@ pub struct RingCursors {
 const _: () = assert!(core::mem::size_of::<RingCursors>() == 128 && core::mem::align_of::<RingCursors>() == 64);
 
 impl RingCursors {
+    /// The header of a ring's first epoch.
     pub const fn new() -> Self {
-        Self { produced: CursorLine(AtomicU64::new(0)), consumed: CursorLine(AtomicU64::new(0)) }
+        Self::for_epoch(0)
+    }
+
+    /// The header of `epoch`, both cursors at zero. The publisher writes it into fresh memory
+    /// before either party learns its address.
+    pub const fn for_epoch(epoch: u32) -> Self {
+        Self { produced: CursorLine::new(epoch), consumed: CursorLine::new(epoch) }
     }
 
     /// Publishes entries written before this call.
     pub fn publish_produced(&self, cursor: u64) {
-        self.produced.0.store(cursor, Ordering::Release);
+        self.produced.cursor.store(cursor, Ordering::Release);
     }
 
     /// Publishes entries finished with before this call.
     pub fn publish_consumed(&self, cursor: u64) {
-        self.consumed.0.store(cursor, Ordering::Release);
+        self.consumed.cursor.store(cursor, Ordering::Release);
     }
 
     pub fn produced(&self) -> u64 {
-        self.produced.0.load(Ordering::Acquire)
+        self.produced.cursor.load(Ordering::Acquire)
     }
 
     pub fn consumed(&self) -> u64 {
-        self.consumed.0.load(Ordering::Acquire)
+        self.consumed.cursor.load(Ordering::Acquire)
     }
 
-    /// Both cursors, the consumer's read first so the consumer never reads ahead. Rereads the
-    /// consumer a bounded number of times so the pair was true at one instant.
-    pub fn fence(&self, epoch: u32) -> RingFence {
+    /// Both cursors as they stood at one instant, under the epoch the header itself carries.
+    /// [`RingError::Retry`] when the consumer kept moving through a bounded number of reads.
+    pub fn fence(&self) -> Result<RingFence, RingError> {
+        self.fence_with(|| {})
+    }
+
+    /// `between` runs between the two reads of the consumer's cursor.
+    fn fence_with(&self, mut between: impl FnMut()) -> Result<RingFence, RingError> {
         let mut consumed = self.consumed();
-        let mut produced = self.produced();
-        for _ in 0..3 {
+        for _ in 0..4 {
+            let produced = self.produced();
+            between();
             let again = self.consumed();
             if again == consumed {
-                break;
+                return Ok(RingFence { epoch: self.produced.epoch.load(Ordering::Acquire), produced, consumed });
             }
             consumed = again;
-            produced = self.produced();
         }
-        RingFence { epoch, produced, consumed }
+        Err(RingError::Retry)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lent slots
+// ---------------------------------------------------------------------------------------------
+
+/// The cache writeback granule `CTR_EL0.CWG` reports, in bytes: the most memory one eviction
+/// may write back, so slots that different owners write never share one. An absent or reserved
+/// value means the architecture's 2 KiB maximum. The smallest line (`DminLine`) is not enough.
+pub const fn writeback_granule(ctr_el0: u64) -> u64 {
+    match ctr_el0 >> 24 & 0xF {
+        words @ 1..=9 => 4 << words,
+        _ => 2048,
+    }
+}
+
+/// An address space borrowing slots, under one lifetime of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Borrower {
+    pub domain: u32,
+    pub generation: u32,
+}
+
+/// Names one loan of one slot. Plain data: only the pool's table says whether it still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotToken {
+    slot: u16,
+    pool_incarnation: u32,
+    /// Never reused in the pool's lifetime.
+    loan_serial: u64,
+}
+
+impl SlotToken {
+    /// A token that crossed an interface as plain numbers. Any value is safe to present.
+    pub const fn from_parts(slot: u16, pool_incarnation: u32, loan_serial: u64) -> Self {
+        Self { slot, pool_incarnation, loan_serial }
+    }
+
+    pub const fn slot(&self) -> u16 {
+        self.slot
+    }
+
+    pub const fn pool_incarnation(&self) -> u32 {
+        self.pool_incarnation
+    }
+
+    pub const fn loan_serial(&self) -> u64 {
+        self.loan_serial
+    }
+}
+
+/// Descriptors posted for a transmit slot. The driver keeps it beside them and presents it
+/// with their completions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxPost {
+    token: SlotToken,
+    /// The pool's incarnation when they were posted, which may be later than the loan's.
+    ring_incarnation: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    Free,
+    /// Posted to the device, which writes it.
+    RxDevice,
+    /// Received; the queue owner has it.
+    Driver,
+    /// One borrower reads or writes it.
+    Lent(Borrower),
+    /// Read-only, one pin per reader; free when the last pin goes.
+    Frozen { readers: u32 },
+    /// Being filled for transmission, by a borrower or (`None`) the kernel itself.
+    TxOwned(Option<Borrower>),
+    /// `inflight` descriptors still point at it. Free only once acknowledged and none do: a
+    /// retransmission may be queued while the first copy is still in the ring.
+    TxDevice { inflight: u32, acked: bool },
+    /// Given up, but its borrower may still reach it: the borrower was never joined, or a
+    /// hard-RT session keeps the mapping until it reloads its address space.
+    Held(Borrower),
+    /// The device's stop is unproved; reported for every slot of the pool.
+    Quarantined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseError {
+    /// No region behind the pool, or already one.
+    NotOpen,
+    AlreadyOpen,
+    /// The ledger does not know the lease as this device's, handed over and reachable both ways.
+    BadLease,
+    /// Slot base and stride are non-zero multiples of the cache writeback granule, and the
+    /// region is exactly the lease.
+    BadGeometry,
+    /// Admission is closed for a reset or a quarantine.
+    Closed,
+    /// The owner has not stopped, or the evidence is not about this device and generation.
+    WrongEvidence,
+    NoFreeSlot,
+    /// The token's loan is over.
+    StaleToken,
+    WrongState { state: SlotState },
+    /// The borrower was not admitted, was reclaimed, or does not hold the slot.
+    NotBorrower,
+    AlreadyBorrower,
+    BorrowersFull,
+    PinsFull,
+    AlreadyPinned,
+    /// More completions than descriptors in flight, or of an earlier ring.
+    BadCompletion,
+    InUse,
+}
+
+/// What a borrower puts in the return ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnOp {
+    /// Done with a lent slot.
+    GiveBack,
+    /// Done reading a frozen slot.
+    Unpin,
+    /// A transmit slot whose bytes the peer has, or that is not to be sent again.
+    TxDone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotReturn {
+    pub from: Borrower,
+    pub token: SlotToken,
+    pub op: ReturnOp,
+}
+
+/// What the supervisor knows about a borrower whose slots it wants back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowerStop {
+    /// Every thread of the domain ended, and every callback of it on other threads.
+    Joined,
+    /// Some CPU may still run its code: only this borrower's slots stay held.
+    Unjoined,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// Returns applied from the ring before the sweep, any borrower's.
+    pub drained: u32,
+    /// Slots and pins the sweep took back.
+    pub freed: u32,
+    /// Slots and pins still charged to the borrower.
+    pub held: u32,
+}
+
+const GATE_OPEN: u32 = 0;
+const GATE_CLOSED: u32 = 1;
+const GATE_STOPPED: u32 = 2;
+
+/// The one part of a pool other threads may write: whether it admits new work.
+pub struct AdmissionGate(AtomicU32);
+
+impl AdmissionGate {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(GATE_CLOSED))
+    }
+
+    /// Stops new loans and posts. The queue owner answers with [`LeasePool::acknowledge_stop`].
+    pub fn close(&self) {
+        let _ = self.0.compare_exchange(GATE_OPEN, GATE_CLOSED, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == GATE_OPEN
+    }
+
+    /// The queue owner saw the close and writes no more descriptors or doorbells.
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == GATE_STOPPED
+    }
+}
+
+impl Default for AdmissionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A pool whose slots borrowers may hold.
+pub enum Lendable {}
+
+/// The kernel's own reserve for maintenance and recovery. It has no lending methods, so no
+/// borrower, hung or not, can hold or quarantine any of it.
+pub enum KernelReserve {}
+
+#[derive(Clone, Copy)]
+struct Region {
+    device: DeviceId,
+    generation: Generation,
+    base: u64,
+    stride: u64,
+    count: u16,
+    policy: CachePolicy,
+}
+
+#[derive(Clone, Copy)]
+struct Record {
+    pool_incarnation: u32,
+    loan_serial: u64,
+    /// `Quarantined` and the reader count are never stored; [`LeasePool::state`] reports them.
+    state: SlotState,
+    /// Whose memory a `TxDevice` slot is.
+    sender: Option<Borrower>,
+    /// The next free slot, or `NO_SLOT`.
+    next_free: u16,
+}
+
+const NO_SLOT: u16 = u16::MAX;
+const UNUSED: Record = Record { pool_incarnation: 0, loan_serial: 0, state: SlotState::Free, sender: None, next_free: NO_SLOT };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Live,
+    Unjoined,
+    /// Joined, but its hard-RT session still runs on the old address space.
+    Leaving,
+}
+
+#[derive(Clone, Copy)]
+struct Admitted {
+    borrower: Borrower,
+    standing: Standing,
+    /// The hard-RT session that maps this borrower's slots. Shootdowns skip its core.
+    rt_session: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Pin {
+    slot: u16,
+    borrower: Borrower,
+    /// Returned, and kept because the reader may still reach the slot.
+    done: bool,
+}
+
+/// The slots of one pinned region, lent for a packet or a frame at a time.
+///
+/// The region stays allocated and granted for the pool's whole life: its one [`DmaLease`]
+/// proves that lifetime and is never handed over per slot. Cache maintenance is per slot
+/// ([`Self::sync_slot`]). `N` slots, `P` reader pins and `B` borrowers fit the table.
+///
+/// The queue owner thread holds the pool (`&mut`), so it is the table's only writer. Everyone
+/// else sends it messages: borrowers a [`SlotReturn`], the supervisor a reclaim request once it
+/// closed the domain's admission and joined it. An owner that died is fenced and joined before
+/// another thread takes the pool over.
+///
+/// A device reset goes in this order: [`AdmissionGate::close`], [`Self::acknowledge_stop`] on the
+/// owner, the interrupt routes retired, the device's DMA proved stopped and cleared in the
+/// ledger, then [`Self::reopen`] with that evidence and a lease of the new generation.
+pub struct LeasePool<'g, K, const N: usize, const P: usize, const B: usize> {
+    gate: &'g AdmissionGate,
+    region: Option<(DmaLease, Region)>,
+    incarnation: u32,
+    next_serial: u64,
+    free: u16,
+    /// The device's stop is unproved.
+    quarantined: bool,
+    records: [Record; N],
+    pins: [Option<Pin>; P],
+    borrowers: [Option<Admitted>; B],
+    kind: PhantomData<K>,
+}
+
+impl<'g, K, const N: usize, const P: usize, const B: usize> LeasePool<'g, K, N, P, B> {
+    pub const fn new(gate: &'g AdmissionGate) -> Self {
+        assert!(N < NO_SLOT as usize);
+        Self {
+            gate, region: None, incarnation: 0, next_serial: 1, free: NO_SLOT, quarantined: false,
+            records: [UNUSED; N], pins: [None; P], borrowers: [None; B], kind: PhantomData,
+        }
+    }
+
+    /// Whether `lease` is a live, device-owned lease of `ledger` that the device may both read
+    /// and write, cut into `count` slots of `stride` bytes.
+    fn region<const L: usize>(ledger: &DmaLedger<L>, lease: &DmaLease, stride: u64, count: u16, granule: u64) -> Result<Region, LeaseError> {
+        let Ok((_, grant)) = ledger.find(lease) else { return Err(LeaseError::BadLease) };
+        if grant.state != DmaState::DeviceOwned || !matches!(grant.direction, DmaDirection::Bidirectional | DmaDirection::UnifiedCoherent) {
+            return Err(LeaseError::BadLease);
+        }
+        let sized = usize::from(count) <= N && count != 0 && stride.checked_mul(u64::from(count)) == Some(grant.range.len);
+        if !sized || stride == 0 || !granule.is_power_of_two() || (grant.phys | stride) & (granule - 1) != 0 {
+            return Err(LeaseError::BadGeometry);
+        }
+        Ok(Region { device: grant.device, generation: grant.generation, base: grant.phys, stride, count, policy: grant.policy })
+    }
+
+    /// Cuts `lease` into `count` slots of `stride` bytes and opens admission. `granule` is the
+    /// cache writeback granule ([`writeback_granule`]). The lease was handed to the device
+    /// once, for the pool's life.
+    pub fn open<const L: usize>(&mut self, ledger: &DmaLedger<L>, lease: DmaLease, stride: u64, count: u16, granule: u64) -> Result<(), (DmaLease, LeaseError)> {
+        if self.region.is_some() {
+            return Err((lease, LeaseError::AlreadyOpen));
+        }
+        let region = match Self::region(ledger, &lease, stride, count, granule) {
+            Ok(region) => region,
+            Err(e) => return Err((lease, e)),
+        };
+        self.region = Some((lease, region));
+        self.incarnation = self.incarnation.wrapping_add(1);
+        self.free = NO_SLOT;
+        for slot in (0..count).rev() {
+            self.records[usize::from(slot)] = Record { next_free: self.free, ..UNUSED };
+            self.free = slot;
+        }
+        self.gate.0.store(GATE_OPEN, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub const fn incarnation(&self) -> u32 {
+        self.incarnation
+    }
+
+    fn admitting(&self) -> Result<Region, LeaseError> {
+        let Some((_, region)) = &self.region else { return Err(LeaseError::NotOpen) };
+        if self.quarantined || !self.gate.is_open() {
+            return Err(LeaseError::Closed);
+        }
+        Ok(*region)
+    }
+
+    /// The slot's state; `None` outside the pool.
+    pub fn state(&self, slot: u16) -> Option<SlotState> {
+        let (_, region) = self.region.as_ref()?;
+        if slot >= region.count {
+            return None;
+        }
+        Some(match self.records[usize::from(slot)].state {
+            _ if self.quarantined => SlotState::Quarantined,
+            SlotState::Frozen { .. } => SlotState::Frozen { readers: self.pins.iter().flatten().filter(|p| p.slot == slot && !p.done).count() as u32 },
+            state => state,
+        })
+    }
+
+    /// What the device is given for the slot.
+    pub fn slot_range(&self, slot: u16) -> Option<DmaRange> {
+        let (lease, region) = self.region.as_ref()?;
+        (slot < region.count).then(|| DmaRange { bus: lease.bus + u64::from(slot) * region.stride, len: region.stride })
+    }
+
+    /// Runs the maintenance `direction` memory needs across `handoff` on this slot alone.
+    pub fn sync_slot(&self, slot: u16, direction: DmaDirection, handoff: Handoff, ops: &mut impl CacheOps) -> Result<Maintenance, LeaseError> {
+        let Some((_, region)) = &self.region else { return Err(LeaseError::NotOpen) };
+        if slot >= region.count {
+            return Err(LeaseError::BadGeometry);
+        }
+        let maintenance = Maintenance::required(direction, region.policy, handoff);
+        run(maintenance, DmaRange { bus: region.base + u64::from(slot) * region.stride, len: region.stride }, ops);
+        Ok(maintenance)
+    }
+
+    fn find(&self, token: SlotToken) -> Result<(usize, Record), LeaseError> {
+        let index = usize::from(token.slot);
+        match self.records.get(index) {
+            Some(&r) if r.loan_serial == token.loan_serial && r.pool_incarnation == token.pool_incarnation && !matches!(r.state, SlotState::Free | SlotState::Held(_)) => Ok((index, r)),
+            _ => Err(LeaseError::StaleToken),
+        }
+    }
+
+    fn wrong_state<T>(&self, index: usize) -> Result<T, LeaseError> {
+        Err(self.state(index as u16).map_or(LeaseError::NotOpen, |state| LeaseError::WrongState { state }))
+    }
+
+    /// Moves the slot into a new loan; every earlier token of it goes stale.
+    fn begin_loan(&mut self, index: usize, state: SlotState) -> SlotToken {
+        let loan_serial = self.next_serial;
+        self.next_serial += 1;
+        self.records[index] = Record { pool_incarnation: self.incarnation, loan_serial, state, sender: None, next_free: NO_SLOT };
+        SlotToken { slot: index as u16, pool_incarnation: self.incarnation, loan_serial }
+    }
+
+    fn take_free(&mut self, state: SlotState) -> Result<SlotToken, LeaseError> {
+        self.admitting()?;
+        let index = usize::from(self.free);
+        let Some(record) = self.records.get(index) else { return Err(LeaseError::NoFreeSlot) };
+        self.free = record.next_free;
+        Ok(self.begin_loan(index, state))
+    }
+
+    fn put_free(&mut self, index: usize) {
+        self.records[index] = Record { next_free: self.free, ..UNUSED };
+        self.free = index as u16;
+    }
+
+    fn standing(&self, borrower: Borrower) -> Option<&Admitted> {
+        self.borrowers.iter().flatten().find(|a| a.borrower == borrower)
+    }
+
+    /// Whether code of `borrower` may still reach memory it gave up.
+    fn may_reach(&self, borrower: Borrower) -> bool {
+        self.standing(borrower).is_some_and(|a| a.standing == Standing::Unjoined || a.rt_session.is_some())
+    }
+
+    /// The slot is done with: free, or held while `last` may still reach it.
+    fn release(&mut self, index: usize, last: Option<Borrower>) -> bool {
+        match last {
+            Some(borrower) if self.may_reach(borrower) => {
+                self.records[index].state = SlotState::Held(borrower);
+                false
+            }
+            _ => {
+                self.put_free(index);
+                true
+            }
+        }
+    }
+
+    /// `Free` → `RxDevice`: a slot for the device to fill. Post its [`Self::slot_range`].
+    pub fn arm_rx(&mut self, ops: &mut impl CacheOps) -> Result<SlotToken, LeaseError> {
+        let token = self.take_free(SlotState::RxDevice)?;
+        self.sync_slot(token.slot, DmaDirection::DeviceToHost, Handoff::ToDevice, ops)?;
+        Ok(token)
+    }
+
+    /// `RxDevice` → `Driver`, after the device's completion for this slot.
+    pub fn rx_complete(&mut self, token: SlotToken, ops: &mut impl CacheOps) -> Result<(), LeaseError> {
+        let (index, record) = self.find(token)?;
+        if record.state != SlotState::RxDevice || self.quarantined {
+            return self.wrong_state(index);
+        }
+        self.sync_slot(token.slot, DmaDirection::DeviceToHost, Handoff::ToCpu, ops)?;
+        self.records[index].state = SlotState::Driver;
+        Ok(())
+    }
+
+    /// `Driver` → `Free`.
+    pub fn recycle(&mut self, token: SlotToken) -> Result<(), LeaseError> {
+        let (index, record) = self.find(token)?;
+        if record.state != SlotState::Driver {
+            return self.wrong_state(index);
+        }
+        self.put_free(index);
+        Ok(())
+    }
+
+    /// `Free` → `TxOwned` for bytes the kernel sends itself.
+    pub fn claim_tx_kernel(&mut self) -> Result<SlotToken, LeaseError> {
+        self.take_free(SlotState::TxOwned(None))
+    }
+
+    /// `TxOwned` → `TxDevice` with `descriptors` posted; once more on a `TxDevice` slot is a
+    /// retransmission. Post them, then ring the doorbell.
+    pub fn submit_tx(&mut self, token: SlotToken, descriptors: u32, ops: &mut impl CacheOps) -> Result<TxPost, LeaseError> {
+        self.admitting()?;
+        let (index, record) = self.find(token)?;
+        let (sender, inflight) = match record.state {
+            SlotState::TxOwned(sender) => (sender, 0),
+            SlotState::TxDevice { inflight, acked: false } => (record.sender, inflight),
+            _ => return self.wrong_state(index),
+        };
+        let Some(inflight) = inflight.checked_add(descriptors).filter(|_| descriptors != 0) else { return Err(LeaseError::BadCompletion) };
+        self.sync_slot(token.slot, DmaDirection::HostToDevice, Handoff::ToDevice, ops)?;
+        self.records[index].sender = sender;
+        self.records[index].state = SlotState::TxDevice { inflight, acked: false };
+        Ok(TxPost { token, ring_incarnation: self.incarnation })
+    }
+
+    fn settle_tx(&mut self, index: usize, inflight: u32, acked: bool) -> bool {
+        self.records[index].state = SlotState::TxDevice { inflight, acked };
+        if !acked || inflight != 0 || self.quarantined {
+            return false;
+        }
+        let sender = self.records[index].sender;
+        self.release(index, sender)
+    }
+
+    /// The device is done with `descriptors` of `post`. Whether that freed the slot.
+    pub fn complete_tx(&mut self, post: TxPost, descriptors: u32) -> Result<bool, LeaseError> {
+        let (index, record) = self.find(post.token)?;
+        let SlotState::TxDevice { inflight, acked } = record.state else { return self.wrong_state(index) };
+        if self.quarantined || post.ring_incarnation != self.incarnation {
+            return Err(LeaseError::BadCompletion);
+        }
+        let inflight = inflight.checked_sub(descriptors).ok_or(LeaseError::BadCompletion)?;
+        Ok(self.settle_tx(index, inflight, acked))
+    }
+
+    /// The bytes need no further transmission: acknowledged, never sent, or given up. Whether
+    /// that freed the slot.
+    pub fn finish_tx(&mut self, token: SlotToken) -> Result<bool, LeaseError> {
+        let (index, record) = self.find(token)?;
+        match record.state {
+            SlotState::TxOwned(sender) => Ok(self.release(index, sender)),
+            SlotState::TxDevice { inflight, .. } => Ok(self.settle_tx(index, inflight, true)),
+            _ => self.wrong_state(index),
+        }
+    }
+
+    /// The queue owner saw [`AdmissionGate::close`]: from here on it writes no descriptor and
+    /// rings no doorbell. `false` while the gate is open.
+    pub fn acknowledge_stop(&mut self) -> bool {
+        self.gate.0.compare_exchange(GATE_CLOSED, GATE_STOPPED, Ordering::SeqCst, Ordering::SeqCst).is_ok() || self.gate.is_stopped()
+    }
+
+    /// The device's stop is unproved: nothing is lent or posted, and no slot the device was
+    /// given is freed, until [`Self::reopen`] proves it.
+    pub fn quarantine_device(&mut self) {
+        self.gate.close();
+        self.quarantined = true;
+    }
+
+    /// The device came back from a reset: starts a new incarnation on `lease`, the same memory
+    /// granted to the new generation. Slots the device held return; loans to CPU borrowers and
+    /// unacknowledged transmissions carry over. Until the owner stopped and both proofs cover
+    /// the old generation, nothing changes and the lease is handed back.
+    pub fn reopen<const L: usize>(&mut self, irq: &IrqRetired, dma: &DmaRetired, ledger: &DmaLedger<L>, lease: DmaLease, granule: u64) -> Result<(), (DmaLease, LeaseError)> {
+        let Some((_, old)) = &self.region else { return Err((lease, LeaseError::NotOpen)) };
+        let old = *old;
+        let proved = irq.device() == old.device && dma.device() == old.device
+            && irq.through().0 >= old.generation.0 && dma.through().0 >= old.generation.0;
+        if !self.gate.is_stopped() || !proved {
+            return Err((lease, LeaseError::WrongEvidence));
+        }
+        let region = match Self::region(ledger, &lease, old.stride, old.count, granule) {
+            Ok(region) => region,
+            Err(e) => return Err((lease, e)),
+        };
+        if region.device != old.device || region.base != old.base || region.generation.0 <= dma.through().0 {
+            return Err((lease, LeaseError::BadLease));
+        }
+        self.region = Some((lease, region));
+        self.quarantined = false;
+        self.incarnation = self.incarnation.wrapping_add(1);
+        for index in 0..usize::from(region.count) {
+            match self.records[index].state {
+                SlotState::RxDevice => self.put_free(index),
+                SlotState::TxDevice { acked, .. } => {
+                    self.settle_tx(index, 0, acked);
+                }
+                _ => {}
+            }
+        }
+        self.gate.0.store(GATE_OPEN, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Ends a stopped pool whose slots are all free, and gives its lease back.
+    pub fn close(&mut self) -> Result<DmaLease, LeaseError> {
+        let Some((_, region)) = &self.region else { return Err(LeaseError::NotOpen) };
+        let idle = self.records[..usize::from(region.count)].iter().all(|r| r.state == SlotState::Free);
+        if self.quarantined || !self.gate.is_stopped() || !idle {
+            return Err(LeaseError::InUse);
+        }
+        self.free = NO_SLOT;
+        self.gate.0.store(GATE_CLOSED, Ordering::SeqCst);
+        self.region.take().map(|(lease, _)| lease).ok_or(LeaseError::NotOpen)
+    }
+}
+
+impl<const N: usize, const P: usize, const B: usize> LeasePool<'_, Lendable, N, P, B> {
+    /// Lets `borrower` hold slots, on the supervisor's word that this lifetime of the domain
+    /// started. `rt_session`: the hard-RT session its slots are mapped into, if any. Loans to
+    /// anyone else are refused, so a request left over from a reclaimed domain gets nothing.
+    pub fn admit(&mut self, borrower: Borrower, rt_session: Option<u32>) -> Result<(), LeaseError> {
+        if self.borrowers.iter().flatten().any(|a| a.borrower.domain == borrower.domain) {
+            return Err(LeaseError::AlreadyBorrower);
+        }
+        let entry = self.borrowers.iter_mut().find(|e| e.is_none()).ok_or(LeaseError::BorrowersFull)?;
+        *entry = Some(Admitted { borrower, standing: Standing::Live, rt_session });
+        Ok(())
+    }
+
+    fn may_borrow(&self, borrower: Borrower) -> Result<(), LeaseError> {
+        match self.standing(borrower) {
+            Some(Admitted { standing: Standing::Live, .. }) => Ok(()),
+            _ => Err(LeaseError::NotBorrower),
+        }
+    }
+
+    /// `Driver` → `Lent`, under a new token for the borrower.
+    pub fn lend(&mut self, token: SlotToken, borrower: Borrower) -> Result<SlotToken, LeaseError> {
+        self.admitting()?;
+        self.may_borrow(borrower)?;
+        let (index, record) = self.find(token)?;
+        if record.state != SlotState::Driver {
+            return self.wrong_state(index);
+        }
+        Ok(self.begin_loan(index, SlotState::Lent(borrower)))
+    }
+
+    /// `Driver` → `Frozen`, or more readers of a frozen slot. All of `readers` get a pin, or
+    /// none does.
+    pub fn freeze(&mut self, token: SlotToken, readers: &[Borrower]) -> Result<(), LeaseError> {
+        self.admitting()?;
+        let (index, record) = self.find(token)?;
+        if readers.is_empty() || !matches!(record.state, SlotState::Driver | SlotState::Frozen { .. }) {
+            return self.wrong_state(index);
+        }
+        for (i, &reader) in readers.iter().enumerate() {
+            self.may_borrow(reader)?;
+            if readers[..i].contains(&reader) || self.pins.iter().flatten().any(|p| p.slot == token.slot && p.borrower == reader) {
+                return Err(LeaseError::AlreadyPinned);
+            }
+        }
+        if self.pins.iter().filter(|p| p.is_none()).count() < readers.len() {
+            return Err(LeaseError::PinsFull);
+        }
+        for (pin, &borrower) in self.pins.iter_mut().filter(|p| p.is_none()).zip(readers) {
+            *pin = Some(Pin { slot: token.slot, borrower, done: false });
+        }
+        self.records[index].state = SlotState::Frozen { readers: 0 };
+        Ok(())
+    }
+
+    /// `Free` → `TxOwned(borrower)`.
+    pub fn claim_tx(&mut self, borrower: Borrower) -> Result<SlotToken, LeaseError> {
+        self.may_borrow(borrower)?;
+        self.take_free(SlotState::TxOwned(Some(borrower)))
+    }
+
+    /// Drops `pins[at]`, freeing its slot with the last one. Whether the pin is gone.
+    fn drop_pin(&mut self, at: usize) -> bool {
+        let Some(pin) = self.pins[at] else { return false };
+        if self.may_reach(pin.borrower) {
+            self.pins[at] = Some(Pin { done: true, ..pin });
+            return false;
+        }
+        self.pins[at] = None;
+        if !self.pins.iter().flatten().any(|p| p.slot == pin.slot) {
+            self.put_free(usize::from(pin.slot));
+        }
+        true
+    }
+
+    /// Applies one entry of the return ring. A lent slot comes back as the queue owner's: the
+    /// token to lend it on, freeze it or recycle it. `None`: nothing for the owner to do.
+    pub fn apply_return(&mut self, entry: SlotReturn) -> Result<Option<SlotToken>, LeaseError> {
+        let (index, record) = self.find(entry.token)?;
+        match (entry.op, record.state) {
+            (ReturnOp::GiveBack, SlotState::Lent(holder)) if holder == entry.from => {
+                if self.may_reach(holder) {
+                    self.release(index, Some(holder));
+                    return Ok(None);
+                }
+                Ok(Some(self.begin_loan(index, SlotState::Driver)))
+            }
+            (ReturnOp::Unpin, SlotState::Frozen { .. }) => {
+                let held = |p: &Option<Pin>| p.is_some_and(|p| p.slot == entry.token.slot && p.borrower == entry.from && !p.done);
+                let at = self.pins.iter().position(held).ok_or(LeaseError::NotBorrower)?;
+                self.drop_pin(at);
+                Ok(None)
+            }
+            (ReturnOp::TxDone, SlotState::TxOwned(Some(sender))) if sender == entry.from => self.finish_tx(entry.token).map(|_| None),
+            (ReturnOp::TxDone, SlotState::TxDevice { .. }) if record.sender == Some(entry.from) => self.finish_tx(entry.token).map(|_| None),
+            (ReturnOp::GiveBack, SlotState::Lent(_)) | (ReturnOp::TxDone, SlotState::TxOwned(_) | SlotState::TxDevice { .. }) => Err(LeaseError::NotBorrower),
+            _ => self.wrong_state(index),
+        }
+    }
+
+    /// Takes back everything `borrower` holds, on the supervisor's request: it closed the
+    /// domain's admission and says how far the domain stopped. `next_return` pops the return
+    /// ring, which is drained first, so a slot the borrower already gave back is not taken
+    /// from whoever has it now. Slots given back in that drain are recycled.
+    ///
+    /// A slot the device still reads stays until its descriptors complete. An unjoined
+    /// borrower's slots, and only those, stay held until it is reclaimed again as joined;
+    /// slots a hard-RT session maps stay until [`Self::rt_session_exited`].
+    pub fn reclaim(&mut self, borrower: Borrower, stop: BorrowerStop, mut next_return: impl FnMut() -> Option<SlotReturn>) -> Result<Reclaimed, LeaseError> {
+        let mut out = Reclaimed::default();
+        while let Some(entry) = next_return() {
+            // A stale entry names a loan that is over; it moves nothing.
+            if let Ok(back) = self.apply_return(entry) {
+                out.drained += 1;
+                if let Some(token) = back {
+                    self.recycle(token)?;
+                }
+            }
+        }
+        let entry = self.borrowers.iter_mut().flatten().find(|a| a.borrower == borrower).ok_or(LeaseError::NotBorrower)?;
+        entry.standing = match stop {
+            BorrowerStop::Unjoined => Standing::Unjoined,
+            BorrowerStop::Joined => Standing::Leaving,
+        };
+        self.sweep(borrower, &mut out);
+        Ok(out)
+    }
+
+    /// `session` ended and its core reloaded its address space: what it kept mapped is free,
+    /// unless its borrower is still unjoined.
+    pub fn rt_session_exited(&mut self, session: u32) -> Reclaimed {
+        let mut out = Reclaimed::default();
+        for at in 0..B {
+            let Some(entry) = &mut self.borrowers[at] else { continue };
+            if entry.rt_session != Some(session) {
+                continue;
+            }
+            entry.rt_session = None;
+            let Admitted { borrower, standing, .. } = *entry;
+            if standing == Standing::Live {
+                self.sweep_given_up(borrower, &mut out);
+            } else {
+                self.sweep(borrower, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Slots and pins `borrower` gave up that nothing keeps any more.
+    fn sweep_given_up(&mut self, borrower: Borrower, out: &mut Reclaimed) {
+        for at in 0..P {
+            if self.pins[at].is_some_and(|p| p.borrower == borrower && p.done) {
+                if self.drop_pin(at) { out.freed += 1 } else { out.held += 1 }
+            }
+        }
+        for index in 0..N {
+            if self.records[index].state == SlotState::Held(borrower) {
+                if self.release(index, Some(borrower)) { out.freed += 1 } else { out.held += 1 }
+            }
+        }
+    }
+
+    /// Takes every slot and pin of a borrower that no longer runs, and forgets the borrower
+    /// once nothing is charged to it.
+    fn sweep(&mut self, borrower: Borrower, out: &mut Reclaimed) {
+        for pin in self.pins.iter_mut().flatten().filter(|p| p.borrower == borrower) {
+            pin.done = true;
+        }
+        for index in 0..N {
+            match self.records[index].state {
+                SlotState::Lent(holder) | SlotState::TxOwned(Some(holder)) if holder == borrower => self.records[index].state = SlotState::Held(borrower),
+                // Nobody is left to retransmit it; the descriptors still count.
+                SlotState::TxDevice { inflight, .. } if self.records[index].sender == Some(borrower) => {
+                    self.records[index].state = SlotState::TxDevice { inflight, acked: true };
+                    if inflight == 0 && !self.quarantined {
+                        self.records[index].state = SlotState::Held(borrower);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sweep_given_up(borrower, out);
+        out.held += self.records.iter().filter(|r| matches!(r.state, SlotState::TxDevice { .. }) && r.sender == Some(borrower)).count() as u32;
+        if !self.may_reach(borrower) {
+            // Descriptors in flight need no entry: a joined sender's slot frees with the last.
+            for entry in &mut self.borrowers {
+                if entry.is_some_and(|a| a.borrower == borrower && a.standing == Standing::Leaving) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
+    /// Slots and pins charged to `borrower`: its quota, and what an unjoined one withholds.
+    pub fn charged(&self, borrower: Borrower) -> u32 {
+        let slots = self.records.iter().filter(|r| match r.state {
+            SlotState::Lent(b) | SlotState::TxOwned(Some(b)) | SlotState::Held(b) => b == borrower,
+            SlotState::TxDevice { .. } => r.sender == Some(borrower),
+            _ => false,
+        });
+        (slots.count() + self.pins.iter().flatten().filter(|p| p.borrower == borrower).count()) as u32
     }
 }
 
@@ -1280,7 +2122,7 @@ mod tests {
         assert_eq!(lease.consume(1, Generation(5)), Err(RingError::StaleConsumer { current: Generation(6), presented: Generation(5) }));
         assert_eq!(lease.observe(RingFence { epoch: 0, produced: 220, consumed: 210 }), Err(RingError::StaleEpoch { current: 1, presented: 0 }));
         assert_eq!(lease.produce(4, Generation(2)), Err(RingError::StaleProducer { current: Generation(3), presented: Generation(2) }));
-        assert_eq!(lease.produce(4, Generation(3)), Ok(RingSpan { first: 210, count: 4, epoch: 1 }));
+        assert_eq!(lease.produce(4, Generation(3)), Ok(RingSpan { first: 0, count: 4, epoch: 1 }), "a new epoch starts at zero");
         assert_eq!((ring.slot(210), ring.entry_bus(210)), (210, 0x40_0000_1000 + 210 * 64));
         assert_eq!((ring.slot(256 + 3), lease.contract().ring), (3, ring));
     }
@@ -1307,8 +2149,397 @@ mod tests {
         cursors.publish_produced(span.first + u64::from(span.count));
         assert_eq!(cursors.produced(), 4);
         cursors.publish_consumed(3);
-        assert_eq!(lease.observe(cursors.fence(lease.fence().epoch)), Ok(0));
+        assert_eq!(cursors.fence().and_then(|fence| lease.observe(fence)), Ok(0));
         assert_eq!((lease.pending(), lease.free_entries(), cursors.consumed()), (1, 63, 3));
+    }
+
+    #[test]
+    fn a_retired_generation_gets_no_new_grant() {
+        use CachePolicy::Coherent;
+        use DmaDirection::Bidirectional;
+        let w = window(DmaCoherency::Coherent);
+        let mut ledger = DmaLedger::<4>::new();
+        let life = DriverLifecycle::new(NIC, 3);
+        let active = life.activate(life.probe_passed(life.begin_probe().unwrap()).unwrap()).unwrap();
+        let old = active.generation();
+        let grant = |ledger: &mut DmaLedger<4>, generation, bus| ledger.grant(NIC, generation, &w, range(bus, 0x1000), Bidirectional, Coherent, 64).map(|l| l.range().bus);
+        grant(&mut ledger, old, 0x1000).unwrap();
+        // The worker that comes back late, after each way a generation ends.
+        assert_eq!(ledger.quarantine(NIC, old), 1);
+        let stale = |oldest, presented| Err(DmaError::StaleGeneration { oldest, presented });
+        assert_eq!(grant(&mut ledger, old, 0x2000), stale(old.next(), old));
+        let reset = life.begin_reset(old, ResetScope::Function).unwrap();
+        let new = reset.generation();
+        let evidence = ledger.clear_after_reset(&reset, |_| {}).unwrap();
+        assert_eq!(grant(&mut ledger, old, 0x2000), stale(new, old), "the evidence stays true");
+        assert_eq!(evidence.through(), old);
+        assert_eq!(grant(&mut ledger, new, 0x2000), Ok(0x2000));
+        assert!(ledger.retire(NIC, new).is_err(), "a lease is out");
+        assert_eq!(grant(&mut ledger, new, 0x3000), stale(new.next(), new), "a refused retirement closes the generation too");
+        let gpu = ledger.grant(GPU, G1, &w, range(0x9000, 0x1000), Bidirectional, Coherent, 64);
+        assert!(gpu.is_ok(), "floors are per device");
+    }
+
+    #[test]
+    fn leases_and_evidence_belong_to_their_own_ledger() {
+        use CachePolicy::Coherent;
+        use DmaDirection::Bidirectional;
+        let w = window(DmaCoherency::Coherent);
+        let (mut a, mut b) = (DmaLedger::<2>::new(), DmaLedger::<2>::new());
+        let mut ops = Recorder::default();
+        // Same slot, epoch and range in both.
+        let in_a = a.grant(NIC, G1, &w, range(0x1000, 0x1000), Bidirectional, Coherent, 64).unwrap();
+        let in_b = b.grant(NIC, G1, &w, range(0x1000, 0x1000), Bidirectional, Coherent, 64).unwrap();
+        assert_eq!((b.state(&in_a), b.prepare_for_device(&in_a, &mut ops).err()), (None, Some(DmaError::StaleLease)));
+        let from_a = a.prepare_for_device(&in_a, &mut ops).unwrap();
+        assert_eq!(b.hand_to_device(&in_b, from_a), Err(DmaError::StaleEvidence));
+        let (in_a, err) = b.release(in_a).unwrap_err();
+        assert_eq!((err, b.state(&in_b)), (DmaError::StaleLease, Some(DmaState::CpuOwned)));
+        assert_eq!(a.release(in_a).ok(), Some(range(0x1000, 0x1000)));
+    }
+
+    #[test]
+    fn two_bus_aliases_of_one_page_have_one_owner() {
+        use CachePolicy::NonCoherentWriteBack;
+        use DmaDirection::Bidirectional;
+        let w = window(DmaCoherency::NonCoherent);
+        let mut ledger = DmaLedger::<4>::new();
+        let mut grant = |device, bus, phys| ledger.grant_at(device, G1, &w, range(bus, 0x1000), phys, Bidirectional, NonCoherentWriteBack, 64);
+        let nic = grant(NIC, 0x10_0000, 0x8000_0000).unwrap();
+        assert_eq!(grant(GPU, 0x50_0000, 0x8000_0800).err(), Some(DmaError::Overlap { device: NIC }), "same memory, other bus address");
+        assert_eq!(grant(NIC, 0x10_0000, 0x9000_0000).err(), Some(DmaError::Overlap { device: NIC }), "one device's bus address names one page");
+        assert!(grant(GPU, 0x10_0000, 0x9000_0000).is_ok(), "another device's address space may reuse it");
+        assert_eq!(grant(GPU, 0x60_0000, 0xA000_0010).err(), Some(DmaError::Unaligned { granule: 64 }));
+        assert!(matches!(grant(GPU, 0x60_0000, u64::MAX - 63), Err(DmaError::OutsideWindow { .. })));
+        // Maintenance runs on the memory, whatever the bus calls it.
+        let mut ops = Recorder::default();
+        let _evidence = ledger.prepare_for_device(&nic, &mut ops).unwrap();
+        assert_eq!(ops.take(), [Op::CleanInvalidate(range(0x8000_0000, 0x1000)), Op::Barrier]);
+    }
+
+    #[test]
+    fn ring_headers_carry_their_own_epoch_and_never_a_torn_pair() {
+        use core::cell::Cell;
+        let uma = DmaWindow { bus_base: 0, len: 1 << 32, address_bits: 32, coherency: DmaCoherency::Coherent, isolation: DmaIsolation::IsolatedAddressSpace };
+        let gpu = RingParty::Device { device: GPU, generation: G1, window: uma };
+        let ring = RingGeometry { base: 0x1000, entry_bytes: 64, entries: 64 };
+        let mut lease = PeerRingContract { producer: gpu, consumer: RingParty::Cpu, memory: RingMemory::Unified(uma), ring }.validate().unwrap();
+        let old = RingCursors::new();
+        old.publish_produced(40);
+        assert_eq!(lease.observe(old.fence().unwrap()), Ok(40));
+
+        // The producer is reset: its new header starts at zero, and the old one never counts.
+        assert_eq!(lease.rebind(RingSide::Producer, Generation(2)), 40);
+        assert_eq!(lease.fence(), RingFence { epoch: 1, produced: 0, consumed: 0 });
+        old.publish_produced(60);
+        assert_eq!(lease.observe(old.fence().unwrap()), Err(RingError::StaleEpoch { current: 1, presented: 0 }));
+        let new = RingCursors::for_epoch(lease.fence().epoch);
+        new.publish_produced(3);
+        assert_eq!(lease.observe(new.fence().unwrap()), Ok(3), "a new producer counts from zero");
+
+        // A consumer that moves during every read gives no pair; one that settles gives a true one.
+        let moved = Cell::new(0);
+        let step = |until: u64| if moved.get() < until { moved.set(moved.get() + 1); new.publish_consumed(moved.get()); };
+        assert_eq!(new.fence_with(|| step(u64::MAX)), Err(RingError::Retry));
+        let settled = new.fence_with(|| step(moved.get().min(5) + u64::from(moved.get() < 5))).unwrap();
+        assert_eq!((settled.epoch, settled.consumed), (1, moved.get()));
+    }
+
+    const APP: Borrower = Borrower { domain: 1, generation: 1 };
+    const NET: Borrower = Borrower { domain: 2, generation: 7 };
+    const SLOT: u64 = 0x800;
+    type Pool<'g> = LeasePool<'g, Lendable, 8, 4, 3>;
+
+    /// A NIC with a non-coherent region of eight slots at bus 0x10_0000, physical 0x8010_0000.
+    struct Nic {
+        life: DriverLifecycle,
+        ledger: DmaLedger<2>,
+        irqs: crate::drv::irq::IrqRegistry<1>,
+        ops: Recorder,
+    }
+
+    impl Nic {
+        fn new() -> (Self, DmaLease) {
+            let life = DriverLifecycle::new(NIC, 8);
+            let active = life.activate(life.probe_passed(life.begin_probe().unwrap()).unwrap()).unwrap();
+            let mut nic = Self { life, ledger: DmaLedger::new(), irqs: crate::drv::irq::IrqRegistry::new(), ops: Recorder::default() };
+            let lease = nic.lease(active.generation());
+            (nic, lease)
+        }
+
+        /// The region's lifetime lease, handed to the device once.
+        fn lease(&mut self, generation: Generation) -> DmaLease {
+            let lease = self.ledger.grant_at(NIC, generation, &window(DmaCoherency::NonCoherent), range(0x10_0000, 8 * SLOT), 0x8010_0000,
+                DmaDirection::Bidirectional, CachePolicy::NonCoherentWriteBack, SLOT).unwrap();
+            let evidence = self.ledger.prepare_for_device(&lease, &mut self.ops).unwrap();
+            self.ledger.hand_to_device(&lease, evidence).unwrap();
+            self.ops.take();
+            lease
+        }
+
+        /// A function reset, up to the proofs and the new generation's lease.
+        fn reset(&mut self) -> (IrqRetired, DmaRetired, DmaLease) {
+            let (_, generation) = self.life.state();
+            let token = self.life.begin_reset(generation, ResetScope::Function).unwrap();
+            let irq = self.irqs.retire_device(NIC, generation).unwrap();
+            let dma = self.ledger.clear_after_reset(&token, |_| {}).unwrap();
+            let lease = self.lease(token.generation());
+            (irq, dma, lease)
+        }
+
+        fn open<'g>(&mut self, lease: DmaLease, gate: &'g AdmissionGate) -> Pool<'g> {
+            let mut pool = Pool::new(gate);
+            pool.open(&self.ledger, lease, SLOT, 8, SLOT).unwrap();
+            pool.admit(APP, None).unwrap();
+            pool.admit(NET, None).unwrap();
+            pool
+        }
+
+        fn received(&mut self, pool: &mut Pool<'_>) -> SlotToken {
+            let token = pool.arm_rx(&mut self.ops).unwrap();
+            pool.rx_complete(token, &mut self.ops).unwrap();
+            token
+        }
+    }
+
+    fn back(from: Borrower, token: SlotToken, op: ReturnOp) -> SlotReturn {
+        SlotReturn { from, token, op }
+    }
+
+    #[test]
+    fn lease_pools_check_their_region_and_sync_one_slot() {
+        // CWG 0b1001 is 512 words; zero and reserved values mean the 2 KiB maximum.
+        assert_eq!([0x0400_0000u64, 0x0900_0000, 0, 0x0F00_0000].map(writeback_granule), [64, 2048, 2048, 2048]);
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = Pool::new(&gate);
+        assert_eq!(pool.arm_rx(&mut nic.ops), Err(LeaseError::NotOpen));
+        let (lease, e) = pool.open(&nic.ledger, lease, SLOT, 7, SLOT).unwrap_err();
+        assert_eq!(e, LeaseError::BadGeometry, "the slots are the region");
+        let (lease, e) = pool.open(&nic.ledger, lease, SLOT / 2, 16, SLOT / 2).unwrap_err();
+        assert_eq!(e, LeaseError::BadGeometry, "more slots than the table");
+        let (lease, e) = pool.open(&nic.ledger, lease, SLOT, 8, 2 * SLOT).unwrap_err();
+        assert_eq!(e, LeaseError::BadGeometry, "two slots would share a writeback granule");
+        let (lease, e) = pool.open(&DmaLedger::<2>::new(), lease, SLOT, 8, SLOT).unwrap_err();
+        assert_eq!(e, LeaseError::BadLease, "another ledger's lease");
+        pool.open(&nic.ledger, lease, SLOT, 8, SLOT).unwrap();
+
+        // Each handoff maintains one slot of physical memory; the device gets the bus address.
+        let first = pool.arm_rx(&mut nic.ops).unwrap();
+        let second = pool.arm_rx(&mut nic.ops).unwrap();
+        assert_eq!(pool.slot_range(second.slot()), Some(range(0x10_0800, SLOT)));
+        nic.ops.take();
+        pool.rx_complete(second, &mut nic.ops).unwrap();
+        assert_eq!(nic.ops.take(), [Op::Invalidate(range(0x8010_0800, SLOT)), Op::Barrier]);
+        assert_eq!((pool.state(first.slot()), pool.state(8)), (Some(SlotState::RxDevice), None));
+        assert_eq!(pool.sync_slot(8, DmaDirection::DeviceToHost, Handoff::ToCpu, &mut nic.ops), Err(LeaseError::BadGeometry));
+    }
+
+    #[test]
+    fn a_received_slot_is_lent_to_one_borrower_at_a_time() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let rx = nic.received(&mut pool);
+        assert_eq!(pool.lend(rx, Borrower { generation: 2, ..APP }), Err(LeaseError::NotBorrower));
+        let loan = pool.lend(rx, APP).unwrap();
+        assert_eq!(pool.recycle(rx), Err(LeaseError::StaleToken), "the owner's token ended with the loan");
+        assert_eq!(pool.apply_return(back(NET, loan, ReturnOp::GiveBack)), Err(LeaseError::NotBorrower));
+        assert_eq!((pool.state(loan.slot()), pool.charged(APP)), (Some(SlotState::Lent(APP)), 1));
+        let mine = pool.apply_return(back(APP, loan, ReturnOp::GiveBack)).unwrap().unwrap();
+        assert_eq!(pool.apply_return(back(APP, loan, ReturnOp::GiveBack)), Err(LeaseError::StaleToken), "a loan is returned once");
+        assert!(mine.loan_serial() > loan.loan_serial());
+        pool.recycle(mine).unwrap();
+        assert_eq!(pool.state(loan.slot()), Some(SlotState::Free));
+        for _ in 0..8 { let _ = pool.arm_rx(&mut nic.ops).unwrap(); }
+        assert_eq!(pool.arm_rx(&mut nic.ops), Err(LeaseError::NoFreeSlot));
+    }
+
+    #[test]
+    fn a_transmit_slot_is_free_only_acknowledged_and_out_of_the_ring() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let tx = pool.claim_tx(APP).unwrap();
+        let slot = tx.slot();
+        nic.ops.take();
+        let first = pool.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        assert_eq!(nic.ops.take(), [Op::Clean(range(0x8010_0000, SLOT)), Op::Barrier]);
+        // Retransmitted while the first copy is still in the ring, then acknowledged.
+        let again = pool.submit_tx(tx, 2, &mut nic.ops).unwrap();
+        assert_eq!(pool.apply_return(back(NET, tx, ReturnOp::TxDone)), Err(LeaseError::NotBorrower));
+        assert_eq!(pool.apply_return(back(APP, tx, ReturnOp::TxDone)), Ok(None));
+        assert_eq!(pool.state(slot), Some(SlotState::TxDevice { inflight: 3, acked: true }));
+        assert_eq!(pool.submit_tx(tx, 1, &mut nic.ops).err(), Some(LeaseError::WrongState { state: SlotState::TxDevice { inflight: 3, acked: true } }));
+        assert_eq!(pool.complete_tx(first, 1), Ok(false), "a retransmission still points at it");
+        assert_eq!(pool.complete_tx(again, 3), Err(LeaseError::BadCompletion));
+        assert_eq!(pool.complete_tx(again, 2), Ok(true));
+        assert_eq!((pool.state(slot), pool.complete_tx(again, 1)), (Some(SlotState::Free), Err(LeaseError::StaleToken)));
+
+        // The other order: every descriptor done, but the peer may still ask for the bytes.
+        let tx = pool.claim_tx(APP).unwrap();
+        let post = pool.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        assert_eq!(pool.complete_tx(post, 1), Ok(false));
+        assert_eq!(pool.state(slot), Some(SlotState::TxDevice { inflight: 0, acked: false }));
+        assert_eq!(pool.finish_tx(tx), Ok(true));
+    }
+
+    #[test]
+    fn reclaiming_one_reader_leaves_the_others_reading() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let frame = nic.received(&mut pool);
+        assert_eq!(pool.freeze(frame, &[APP, APP]), Err(LeaseError::AlreadyPinned));
+        assert_eq!(pool.state(frame.slot()), Some(SlotState::Driver), "a refused freeze pins nobody");
+        pool.freeze(frame, &[APP, NET]).unwrap();
+        let other = nic.received(&mut pool);
+        pool.freeze(other, &[APP]).unwrap();
+        // The same domain's next lifetime is not the one reclaimed.
+        assert_eq!(pool.reclaim(Borrower { generation: 2, ..APP }, BorrowerStop::Joined, || None), Err(LeaseError::NotBorrower));
+        assert_eq!(pool.reclaim(APP, BorrowerStop::Joined, || None), Ok(Reclaimed { drained: 0, freed: 2, held: 0 }));
+        assert_eq!(pool.state(frame.slot()), Some(SlotState::Frozen { readers: 1 }), "the other reader's pin stands");
+        assert_eq!(pool.state(other.slot()), Some(SlotState::Free));
+        assert_eq!(pool.apply_return(back(APP, frame, ReturnOp::Unpin)), Err(LeaseError::NotBorrower), "a dead reader's late return");
+        assert_eq!(pool.apply_return(back(NET, frame, ReturnOp::Unpin)), Ok(None));
+        assert_eq!(pool.state(frame.slot()), Some(SlotState::Free));
+        // A request of the reclaimed lifetime gets nothing; the next lifetime is admitted.
+        assert_eq!(pool.claim_tx(APP), Err(LeaseError::NotBorrower));
+        assert_eq!(pool.admit(Borrower { generation: 2, ..APP }, None), Ok(()));
+    }
+
+    #[test]
+    fn reclaim_drains_the_return_ring_before_it_sweeps() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let returned = nic.received(&mut pool);
+        let returned = pool.lend(returned, APP).unwrap();
+        let kept = nic.received(&mut pool);
+        let kept = pool.lend(kept, APP).unwrap();
+        let theirs = nic.received(&mut pool);
+        let theirs = pool.lend(theirs, NET).unwrap();
+        // Returned just before the domain died, twice, along with another domain's return.
+        let mut ring = [back(APP, returned, ReturnOp::GiveBack), back(APP, returned, ReturnOp::GiveBack), back(NET, theirs, ReturnOp::GiveBack)].into_iter();
+        assert_eq!(pool.reclaim(APP, BorrowerStop::Joined, || ring.next()), Ok(Reclaimed { drained: 2, freed: 1, held: 0 }));
+        assert!([returned, kept, theirs].iter().all(|t| pool.state(t.slot()) == Some(SlotState::Free)));
+        // Every slot is on the free list exactly once.
+        let mut seen: Vec<u16> = (0..8).map(|_| pool.arm_rx(&mut nic.ops).unwrap().slot()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(pool.arm_rx(&mut nic.ops), Err(LeaseError::NoFreeSlot));
+    }
+
+    #[test]
+    fn a_stuck_borrower_withholds_its_own_slots_only() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let (a, b) = (nic.received(&mut pool), nic.received(&mut pool));
+        let stuck = pool.lend(a, APP).unwrap();
+        pool.freeze(b, &[APP, NET]).unwrap();
+        let tx = pool.claim_tx(APP).unwrap();
+        let post = pool.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        assert_eq!(pool.reclaim(APP, BorrowerStop::Unjoined, || None), Ok(Reclaimed { drained: 0, freed: 0, held: 3 }));
+        assert_eq!((pool.state(stuck.slot()), pool.charged(APP)), (Some(SlotState::Held(APP)), 3));
+        assert_eq!(pool.complete_tx(post, 1), Ok(false), "it may still write the bytes");
+        assert_eq!(pool.apply_return(back(NET, b, ReturnOp::Unpin)), Ok(None));
+        assert_eq!(pool.state(b.slot()), Some(SlotState::Frozen { readers: 0 }), "it may still read the frame");
+        assert_eq!(pool.admit(Borrower { generation: 2, ..APP }, None), Err(LeaseError::AlreadyBorrower));
+        // Everyone else carries on.
+        let rx = nic.received(&mut pool);
+        let loan = pool.lend(rx, NET).unwrap();
+        assert!(pool.apply_return(back(NET, loan, ReturnOp::GiveBack)).unwrap().is_some());
+        // Joined at last.
+        assert_eq!(pool.reclaim(APP, BorrowerStop::Joined, || None), Ok(Reclaimed { drained: 0, freed: 3, held: 0 }));
+        assert_eq!((pool.charged(APP), pool.state(b.slot())), (0, Some(SlotState::Free)));
+    }
+
+    #[test]
+    fn hard_rt_mappings_hold_their_slots_until_the_session_exits() {
+        const RT: Borrower = Borrower { domain: 3, generation: 1 };
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        pool.admit(RT, Some(5)).unwrap();
+        let (a, b, c) = (nic.received(&mut pool), nic.received(&mut pool), nic.received(&mut pool));
+        let returned = pool.lend(a, RT).unwrap();
+        let kept = pool.lend(b, RT).unwrap();
+        pool.freeze(c, &[RT, NET]).unwrap();
+        assert_eq!(pool.apply_return(back(RT, returned, ReturnOp::GiveBack)), Ok(None), "still mapped on the session's core");
+        assert_eq!(pool.state(returned.slot()), Some(SlotState::Held(RT)));
+        assert_eq!(pool.reclaim(RT, BorrowerStop::Joined, || None), Ok(Reclaimed { drained: 0, freed: 0, held: 3 }));
+        assert_eq!(pool.rt_session_exited(4), Reclaimed::default(), "another session");
+        assert_eq!(pool.rt_session_exited(5), Reclaimed { drained: 0, freed: 3, held: 0 });
+        assert_eq!((pool.state(kept.slot()), pool.state(c.slot())), (Some(SlotState::Free), Some(SlotState::Frozen { readers: 1 })));
+        assert_eq!(pool.admit(RT, None), Ok(()), "nothing is charged to it any more");
+    }
+
+    #[test]
+    fn a_reset_closes_admission_before_it_moves_a_slot() {
+        let (mut nic, lease) = Nic::new();
+        let gate = AdmissionGate::new();
+        let mut pool = nic.open(lease, &gate);
+        let posted = pool.arm_rx(&mut nic.ops).unwrap();
+        let rx = nic.received(&mut pool);
+        let loan = pool.lend(rx, APP).unwrap();
+        let tx = pool.claim_tx(APP).unwrap();
+        let post = pool.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        let acked = pool.claim_tx(NET).unwrap();
+        let _ = pool.submit_tx(acked, 1, &mut nic.ops).unwrap();
+        assert!(!pool.acknowledge_stop(), "nobody asked");
+
+        // The device never confirmed its stop: the whole pool is quarantined.
+        pool.quarantine_device();
+        assert!((0..8).all(|slot| pool.state(slot) == Some(SlotState::Quarantined)));
+        assert_eq!((pool.arm_rx(&mut nic.ops), pool.claim_tx(APP)), (Err(LeaseError::Closed), Err(LeaseError::Closed)));
+        assert_eq!(pool.complete_tx(post, 1), Err(LeaseError::BadCompletion), "nothing it reports counts");
+        assert_eq!(pool.apply_return(back(NET, acked, ReturnOp::TxDone)), Ok(None), "an acknowledgement is kept");
+
+        // The proofs are not enough while the owner may still ring a doorbell.
+        let (irq, dma, lease) = nic.reset();
+        let (lease, e) = pool.reopen(&irq, &dma, &nic.ledger, lease, SLOT).unwrap_err();
+        assert_eq!(e, LeaseError::WrongEvidence);
+        assert!(pool.acknowledge_stop() && gate.is_stopped());
+        let short = DmaRetired::new(NIC, Generation::ZERO);
+        let (lease, e) = pool.reopen(&irq, &short, &nic.ledger, lease, SLOT).unwrap_err();
+        assert_eq!((e, pool.state(0)), (LeaseError::WrongEvidence, Some(SlotState::Quarantined)));
+        pool.reopen(&irq, &dma, &nic.ledger, lease, SLOT).unwrap();
+
+        assert_eq!((pool.incarnation(), gate.is_open()), (2, true));
+        assert_eq!((pool.state(posted.slot()), pool.state(acked.slot())), (Some(SlotState::Free), Some(SlotState::Free)));
+        assert_eq!(pool.rx_complete(posted, &mut nic.ops), Err(LeaseError::StaleToken), "a completion of the old ring");
+        // CPU loans outlive the reset, and unacknowledged bytes can be sent again.
+        assert!(pool.apply_return(back(APP, loan, ReturnOp::GiveBack)).unwrap().is_some());
+        let again = pool.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        assert_eq!(pool.complete_tx(post, 1), Err(LeaseError::BadCompletion), "posted to the old ring");
+        assert_eq!((pool.finish_tx(tx), pool.complete_tx(again, 1)), (Ok(false), Ok(true)));
+    }
+
+    #[test]
+    fn the_kernel_reserve_outlives_a_hung_borrower() {
+        // `KernelReserve` has no `admit`, `lend`, `freeze` or `claim_tx` to call.
+        let (mut app_nic, app_lease) = Nic::new();
+        let (mut nic, lease) = Nic::new();
+        let (app_gate, gate) = (AdmissionGate::new(), AdmissionGate::new());
+        let mut lent = app_nic.open(app_lease, &app_gate);
+        let mut reserve = LeasePool::<KernelReserve, 8, 1, 1>::new(&gate);
+        reserve.open(&nic.ledger, lease, SLOT, 8, SLOT).unwrap();
+        for _ in 0..8 { let _ = lent.claim_tx(APP).unwrap(); }
+        assert_eq!(lent.reclaim(APP, BorrowerStop::Unjoined, || None).map(|r| r.held), Ok(8));
+        assert_eq!(lent.arm_rx(&mut app_nic.ops), Err(LeaseError::NoFreeSlot));
+
+        let rx = reserve.arm_rx(&mut nic.ops).unwrap();
+        reserve.rx_complete(rx, &mut nic.ops).unwrap();
+        reserve.recycle(rx).unwrap();
+        let tx = reserve.claim_tx_kernel().unwrap();
+        let post = reserve.submit_tx(tx, 1, &mut nic.ops).unwrap();
+        assert_eq!((reserve.finish_tx(tx), reserve.complete_tx(post, 1)), (Ok(false), Ok(true)));
+        assert_eq!(reserve.close().err(), Some(LeaseError::InUse), "the owner has not stopped");
+        gate.close();
+        assert!(reserve.acknowledge_stop());
+        let lease = reserve.close().unwrap();
+        assert_eq!(nic.ledger.state(&lease), Some(DmaState::DeviceOwned));
     }
 
     #[test]

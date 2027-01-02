@@ -1,0 +1,18 @@
+[package]
+name = "makepad-os-driver-usb-dwc3-gadget"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS DWC3 USB 2.0 device: CDC-ECM Ethernet and a CDC-ACM serial port, without alloc"
+publish = false
+
+[lib]
+name = "usb_dwc3_gadget"
+
+[dependencies]
+makepad-os-core = { path = "../../../core" }
+
+# The host's side of both functions: the tests let our own class drivers use the gadget.
+[dev-dependencies]
+makepad-os-driver-usb-cdc-acm = { path = "../usb_cdc_acm" }
+makepad-os-driver-usb-cdc-net = { path = "../usb_cdc_net" }

@@ -2,7 +2,8 @@
 //!
 //! [`Machine::tables`] builds a complete set: RSDP, XSDT, FADT, MADT (local APICs or GICv3),
 //! MCFG and a DSDT with the processors, the PCI root and the board's devices, plus FACS, HPET,
-//! GTDT and TPM2 where the machine has what they describe. The Linux boot loader uses the same
+//! GTDT and TPM2 where the machine has what they describe. [`Machine::firmware_files`] is the
+//! same set for a firmware that places the tables itself. The Linux boot loader uses the same
 //! builders with its own short list.
 
 use std::ops::Range;
@@ -400,6 +401,66 @@ pub enum Platform {
     Arm64(Arm64),
 }
 
+/// The names of [`FirmwareFiles`] in the firmware configuration device.
+pub const RSDP_FILE: &str = "etc/acpi/rsdp";
+pub const TABLES_FILE: &str = "etc/acpi/tables";
+pub const LOADER_FILE: &str = "etc/table-loader";
+
+pub struct FirmwareFiles {
+    pub rsdp: Vec<u8>,
+    pub tables: Vec<u8>,
+    /// The commands that link the other two, 128 bytes each.
+    pub loader: Vec<u8>,
+}
+
+/// A table that points at others: its place, and the offset and width of each pointer.
+struct Linked {
+    start: usize,
+    len: usize,
+    pointers: Vec<(usize, u8)>,
+}
+
+struct Body {
+    bytes: Vec<u8>,
+    xsdt: u64,
+    linked: Vec<Linked>,
+}
+
+/// Commands of the table loader. Integers are little-endian, file names NUL-padded to 56 bytes.
+#[derive(Default)]
+struct Loader(Vec<u8>);
+
+impl Loader {
+    const ANYWHERE: u8 = 1;
+    /// The segment at `0xF_0000`, where an operating system looks for an RSDP.
+    const BIOS_AREA: u8 = 2;
+
+    fn command(&mut self, code: u32, files: &[&str], fields: &[u8]) {
+        const LEN: usize = 128;
+        const NAME: usize = 56;
+        let end = self.0.len() + LEN;
+        self.0.extend(code.to_le_bytes());
+        for file in files {
+            self.0.extend(file.bytes().chain(std::iter::repeat(0)).take(NAME));
+        }
+        self.0.extend(fields);
+        self.0.resize(end, 0);
+    }
+
+    fn allocate(&mut self, file: &str, align: u32, zone: u8) {
+        self.command(1, &[file], &[&align.to_le_bytes()[..], &[zone]].concat());
+    }
+
+    /// Adds the address of the tables file to the pointer at `at`.
+    fn add_pointer(&mut self, file: &str, at: usize, size: u8) {
+        self.command(2, &[file, TABLES_FILE], &[&(at as u32).to_le_bytes()[..], &[size]].concat());
+    }
+
+    fn add_checksum(&mut self, file: &str, at: usize, start: usize, len: usize) {
+        self.command(3, &[file], &[at, start, len].map(|v| (v as u32).to_le_bytes()).concat());
+    }
+}
+
 /// What the tables describe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machine {
@@ -417,20 +478,33 @@ pub struct Machine {
 impl Machine {
     /// All tables for guest memory at `gpa` (aligned to 64 bytes), the RSDP first.
     pub fn tables(&self, gpa: u64) -> Vec<u8> {
-        let mut image = vec![0; ALIGN]; // the RSDP's place
+        let body = self.body(gpa + ALIGN as u64);
+        let mut image = rsdp(body.xsdt);
+        image.resize(ALIGN, 0);
+        image.extend(body.bytes);
+        image
+    }
+
+    /// Every table but the RSDP, for guest memory at `gpa`.
+    fn body(&self, gpa: u64) -> Body {
+        let mut bytes = Vec::new();
         let mut place = |table: Vec<u8>| {
-            let at = gpa + image.len() as u64;
-            image.extend(table);
-            image.resize(image.len().next_multiple_of(ALIGN), 0);
+            let at = gpa + bytes.len() as u64;
+            bytes.extend(table);
+            bytes.resize(bytes.len().next_multiple_of(ALIGN), 0);
             at
         };
         let dsdt = place(self.dsdt(None));
-        let mut tables = match &self.platform {
+        let (fadt, fadt_pointers, mut tables) = match &self.platform {
             Platform::X86 { vcpus, rtc } => {
                 let facs = place(facs());
-                vec![place(fadt_x86_desktop(dsdt, facs, *rtc)), place(madt_x86(*vcpus))]
+                let fadt = place(fadt_x86_desktop(dsdt, facs, *rtc));
+                (fadt, &[(36, 4), (40, 4), (140, 8)][..], vec![fadt, place(madt_x86(*vcpus))])
             }
-            Platform::Arm64(arm) => vec![place(fadt_arm64(dsdt, arm.psci_hvc)), place(madt_arm64(arm)), place(gtdt())],
+            Platform::Arm64(arm) => {
+                let fadt = place(fadt_arm64(dsdt, arm.psci_hvc));
+                (fadt, &[(140, 8)][..], vec![fadt, place(madt_arm64(arm)), place(gtdt())])
+            }
         };
         tables.push(place(mcfg(self.ecam)));
         if let Some((base, id)) = self.hpet {
@@ -439,9 +513,37 @@ impl Machine {
         if let Some(base) = self.tpm {
             tables.push(place(tpm2(base)));
         }
+        let xsdt_pointers = (0..tables.len()).map(|n| (36 + 8 * n, 8)).collect();
         let xsdt = place(xsdt(&tables));
-        put(&mut image, 0, &rsdp(xsdt));
-        image
+        let linked = vec![
+            Linked { start: (fadt - gpa) as usize, len: FADT_LEN, pointers: fadt_pointers.to_vec() },
+            Linked { start: (xsdt - gpa) as usize, len: 36 + 8 * tables.len(), pointers: xsdt_pointers },
+        ];
+        Body { bytes, xsdt, linked }
+    }
+
+    /// The same tables for a firmware that chooses their addresses itself: pointers count from
+    /// the start of the tables file, and checksums that depend on them are zero, until the
+    /// firmware runs the loader's commands.
+    pub fn firmware_files(&self) -> FirmwareFiles {
+        let Body { bytes: mut tables, xsdt, linked } = self.body(0);
+        let mut loader = Loader::default();
+        loader.allocate(TABLES_FILE, ALIGN as u32, Loader::ANYWHERE);
+        loader.allocate(RSDP_FILE, 16, Loader::BIOS_AREA);
+        for table in linked {
+            for (at, size) in table.pointers {
+                loader.add_pointer(TABLES_FILE, table.start + at, size);
+            }
+            tables[table.start + 9] = 0;
+            loader.add_checksum(TABLES_FILE, table.start + 9, table.start, table.len);
+        }
+        let mut rsdp = rsdp(xsdt);
+        loader.add_pointer(RSDP_FILE, 24, 8);
+        for (at, len) in [(8, 20), (32, rsdp.len())] {
+            rsdp[at] = 0;
+            loader.add_checksum(RSDP_FILE, at, 0, len);
+        }
+        FirmwareFiles { rsdp, tables, loader: loader.0 }
     }
 
     pub(crate) fn dsdt(&self, prefetchable: Option<Range<u64>>) -> Vec<u8> {
@@ -505,7 +607,7 @@ impl Machine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guest_mem::{ACPI_RSDP_GPA, ECAM_BASE, HIMEM_START};
     use crate::vtpm::{TPM_BASE, TPM_CONTROL_AREA};
@@ -622,6 +724,56 @@ mod tests {
         let plain = Machine { platform: Platform::X86 { vcpus: 1, rtc: false }, pci_memory: Vec::new(), tpm: None, hpet: None, ..machine }.tables(0x8000);
         assert!(find(&plain, 0x8000, b"TPM2").is_none() && find(&plain, 0x8000, b"HPET").is_none());
         assert_ne!(find(&plain, 0x8000, b"FACP").unwrap()[109] & BOOT_NO_RTC as u8, 0);
+    }
+
+    /// Does what a firmware does with the loader's commands, for files at the addresses `place` gives.
+    pub(crate) fn link(files: &FirmwareFiles, place: impl Fn(&str) -> u64) -> [Vec<u8>; 2] {
+        let mut blobs = [files.rsdp.clone(), files.tables.clone()];
+        let index = |name: &str| [RSDP_FILE, TABLES_FILE].iter().position(|&f| f == name).unwrap();
+        let mut allocated = Vec::new();
+        assert_eq!(files.loader.len() % 128, 0);
+        for command in files.loader.chunks(128) {
+            let name = |at: usize| std::str::from_utf8(&command[at..at + 56]).unwrap().trim_end_matches('\0');
+            let file = name(4);
+            match u32_at(command, 0) {
+                1 => {
+                    assert_eq!((place(file) % u64::from(u32_at(command, 60)), matches!(command[64], 1 | 2)), (0, true));
+                    allocated.push(file.to_string());
+                }
+                2 => {
+                    assert!([file, name(60)].iter().all(|f| allocated.iter().any(|a| a == f)));
+                    let (at, size) = (u32_at(command, 116) as usize, command[120] as usize);
+                    let pointer = &mut blobs[index(file)][at..at + size];
+                    let mut value = [0; 8];
+                    value[..size].copy_from_slice(pointer);
+                    assert!(u64::from_le_bytes(value) < files.tables.len() as u64);
+                    pointer.copy_from_slice(&(u64::from_le_bytes(value) + place(name(60))).to_le_bytes()[..size]);
+                }
+                3 => {
+                    let [at, start, len] = [60, 64, 68].map(|n| u32_at(command, n) as usize);
+                    let blob = &mut blobs[index(file)];
+                    assert_eq!(blob[at], 0);
+                    blob[at] = 0u8.wrapping_sub(checksum8(&blob[start..start + len]));
+                }
+                code => panic!("command {code}"),
+            }
+        }
+        blobs
+    }
+
+    #[test]
+    fn a_firmware_links_the_same_tables_wherever_it_puts_them() {
+        let machine = Machine {
+            platform: Platform::X86 { vcpus: 4, rtc: true }, ecam: 0xE000_0000,
+            pci_memory: vec![0xC000_0000..0xE000_0000], tpm: Some(TPM_BASE), hpet: None,
+        };
+        let files = machine.firmware_files();
+        for at in [ACPI_RSDP_GPA, 0x7F00_0000] {
+            let [mut image, tables] = link(&files, |file| if file == RSDP_FILE { at } else { at + 64 });
+            image.resize(64, 0);
+            image.extend(tables);
+            assert!(image == machine.tables(at), "at {at:#x}");
+        }
     }
 
     #[test]

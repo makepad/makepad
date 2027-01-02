@@ -144,6 +144,12 @@ pub fn flush_persistent_cache() -> Result<usize, i32> {
             }
         }
     }
+    // The folder stamps `touch_parent` left in RAM.
+    let stamped: Vec<Vec<u8>> = FS.lock().dir_mtimes.keys().filter(|path| is_home(path)).cloned().collect();
+    for path in stamped {
+        let _ns = PERSIST_NS.lock();
+        if let Err(e) = sync_dir_stamp(&path) { first_err.get_or_insert(e); }
+    }
     if let Err(e) = mnt::flush_all() { first_err.get_or_insert(e); }
     match first_err {
         Some(e) => Err(e),

@@ -145,13 +145,14 @@ pub fn scratch_dir(tag: &str) -> Result<PathBuf, String> {
 
 /// Staged images and source packs can contain private code.
 pub fn create_private_dir(dir: &Path) -> Result<(), String> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let made = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir).map_err(|e| format!("{}: {e}", dir.display()))
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let made = std::fs::create_dir(dir);
+    made.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 fn regular_len(path: &Path) -> Result<u64, String> {
@@ -1031,28 +1032,35 @@ pub struct StagedFile {
 }
 
 /// A checked copy of a payload in this app's scratch folder: every write reads from it, so what
-/// was checked is what is written. The worker that made it removes it.
+/// was checked is what is written. Whoever made it removes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StagedPayload {
+pub struct StagedFiles {
     /// The folder or image it came from.
     pub source: PathBuf,
     pub dir: PathBuf,
     pub payload: Payload,
     pub files: Vec<StagedFile>,
-    /// The bootable stick image: the source itself when it is one, else one built from the
-    /// payload in `dir`.
+}
+
+/// Staged files with the bootable stick image: the source itself when it is one, else one built
+/// from the payload in `dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedPayload {
+    pub staged: StagedFiles,
     pub image: ImageInfo,
     pub image_is_source: bool,
+}
+
+impl std::ops::Deref for StagedPayload {
+    type Target = StagedFiles;
+    fn deref(&self) -> &StagedFiles {
+        &self.staged
+    }
 }
 
 impl StagedPayload {
     pub fn bytes(&self) -> u64 {
         self.payload.bytes()
-    }
-
-    /// What the files take on a FAT volume with 4 KiB clusters, and a folder entry to spare.
-    pub fn esp_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.len.next_multiple_of(4096)).sum::<u64>() + 64 * 1024
     }
 
     pub fn detail(&self) -> String {
@@ -1090,28 +1098,43 @@ fn copy_hashed(src: &Path, dst: &Path) -> Result<String, String> {
 pub const STAGED_IMAGE: &str = "makepados-x86.img";
 
 /// Checks a payload folder or image and copies its payload into a new scratch folder, with the
-/// SHA-256 of every file; a folder's payload is also built into a stick image there. A failed
-/// check leaves no folder behind.
-pub fn stage_payload(source: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<StagedPayload, String> {
+/// SHA-256 of every file. A failed check leaves no folder behind.
+pub fn stage_files(source: &Path) -> Result<StagedFiles, String> {
     let meta = std::fs::metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let dir = scratch_dir("x86-payload")?;
     let staged = (|| {
-        let (image, image_is_source, payload) = if meta.is_dir() {
+        let payload = if meta.is_dir() {
             for f in Payload::from_dir(source)?.files {
                 copy_hashed(&f.source, &dir.join(f.name))?;
             }
-            let payload = Payload::from_dir(&dir)?;
-            (build_image(&payload, &dir.join(STAGED_IMAGE), None, progress)?, false, payload)
+            Payload::from_dir(&dir)?
         } else {
-            (verify_image(source)?, true, extract_payload(source, &dir)?)
+            extract_payload(source, &dir)?
         };
         let files = payload.files.iter().map(|f| Ok(StagedFile { name: f.name, len: f.len, sha256: sha256_file(&f.source, &mut |_, _| {})? })).collect::<Result<_, String>>()?;
-        Ok(StagedPayload { source: source.to_path_buf(), dir: dir.clone(), payload, files, image, image_is_source })
+        Ok(StagedFiles { source: source.to_path_buf(), dir: dir.clone(), payload, files })
     })();
     if staged.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     staged
+}
+
+/// `stage_files`, and the stick image: a folder's payload is built into one in the scratch folder.
+pub fn stage_payload(source: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<StagedPayload, String> {
+    let staged = stage_files(source)?;
+    let image_is_source = !source.is_dir();
+    let image = match image_is_source {
+        true => verify_image(source),
+        false => build_image(&staged.payload, &staged.dir.join(STAGED_IMAGE), None, progress),
+    };
+    match image {
+        Ok(image) => Ok(StagedPayload { staged, image, image_is_source }),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged.dir);
+            Err(e)
+        }
+    }
 }
 
 /// Publishes a staged image as a new file at `out` and checks the copy's SHA-256.
@@ -1255,7 +1278,7 @@ pub(crate) mod tests {
         assert_eq!((from_dir.image.path.clone(), from_dir.image.bytes), (from_dir.dir.join(STAGED_IMAGE), MIN_MEGABYTES * MIB));
         assert_eq!(from_dir.files.len(), 5);
         assert_eq!(from_dir.files[0].sha256, hex(&dho900_pkg::sha256(&test_efi(70_000))));
-        assert!(from_dir.esp_bytes() > from_dir.bytes() && from_dir.detail().starts_with("Folder ") && from_dir.detail().contains("→ stick image 48.0 MiB"));
+        assert!(from_dir.detail().starts_with("Folder ") && from_dir.detail().contains("→ stick image 48.0 MiB"));
         let out = dir.join("stick.img");
         build_image(&from_dir.payload, &out, Some(36), &mut |_, _| {}).unwrap();
         let from_image = stage_payload(&out, &mut |_, _| {}).unwrap();

@@ -8,8 +8,11 @@
 //!
 //! Cost: one bring-up per boot, bounded by the timeouts below (a few seconds). Afterwards
 //! [`Live::poll`] services the DCP when its mailbox receive interrupt fires. It polls once per
-//! millisecond only while a phase runs on timers or before that interrupt has proven itself,
-//! and otherwise checks for a missed wake every [`IRQ_SWAP_GUARD_NS`] or [`IRQ_IDLE_GUARD_NS`].
+//! millisecond only while a phase runs on timers, and while messages arrive that the interrupt
+//! has not proven to announce. Otherwise it checks for a missed wake every [`IRQ_SWAP_GUARD_NS`]
+//! while a swap is in flight, else at the pace of [`IrqTrust::interval`]. Without a monitor
+//! nothing is due, and the mailbox is as quiet as the DCP. `apple-svc` sleeps
+//! until that deadline.
 use super::*;
 use alloc::{borrow::Cow, collections::VecDeque, format};
 use apple_hid_display::dcplink::{self, DcpLink, LinkError, LinkPort};
@@ -20,6 +23,7 @@ use apple_hid_display::iomfb::{self, calls, sel, IomfbState, PresentWatch, Relay
 use makepad_os_core::boot_splash;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+use super::super::apple_jit::{self, house_policy::{IrqTrust, Verdict, DOUBT_LIMIT, GUARD_NS}};
 use crate::arch::arm64::apple_aic::media::{self, Engine};
 use makepad_os_core::abi::{FramebufferInfo, PixelFormat};
 use makepad_os_core::safe_hw::{poll_bounded, PollError};
@@ -94,10 +98,6 @@ const MODE_FRAME_NS: u64 = 1_500 * MS;
 /// Once the mailbox receive interrupt has proven itself, a pass still runs this often while a
 /// swap is in flight, so a lost wake delays a `D590` by one 60 Hz frame at most.
 const IRQ_SWAP_GUARD_NS: u64 = 16 * MS;
-/// The same safety net while no swap is in flight.
-const IRQ_IDLE_GUARD_NS: u64 = 100 * MS;
-/// Consecutive passes that contradict the receive interrupt before the pipe goes back to polling.
-const IRQ_DOUBT_LIMIT: u8 = 8;
 /// A swap without its `D590` this long, while a newer frame waits, is given up.
 const SWAP_OVERDUE_NS: u64 = 2_000 * MS;
 /// Quiets repetitive per-frame `D006`/`D590` logs once steady-state swapchain flipping is active.
@@ -141,35 +141,26 @@ struct RxIrq {
     /// [`Hub::drains`] when it was last armed.
     drains: u32,
     armed: bool,
-    /// A wake has found a message waiting: passes may wait for the interrupt.
-    live: bool,
-    doubt: u8,
-    off: bool,
+    trust: IrqTrust,
 }
 
 impl RxIrq {
     fn fired(&self) -> bool { self.armed && media::hits(Engine::Dcp) != self.seen }
 
-    /// Weighs a pass against the line. A wake that finds a message proves it. A message the
-    /// line never announced, or a wake that finds nothing though nothing drained the mailbox
-    /// since the arm, counts against it; enough in a row and the pipe goes back to polling.
-    fn judge(&mut self, woken: bool, pending: bool, drains: u32) {
-        if !self.armed { return; }
-        if woken && pending {
-            if !self.live {
-                let _ = writeln!(LogWriter, "[disp] hdmi: mailbox receive interrupt {:#x} live", self.line);
-            }
-            self.live = true;
-            self.doubt = 0;
-        } else if pending || (woken && drains == self.drains) {
-            self.doubt += 1;
-            if self.doubt >= IRQ_DOUBT_LIMIT {
-                self.off = true;
+    /// Weighs a pass against the line. A wake that finds nothing counts against it only if
+    /// nothing drained the mailbox since the arm. True when that wake was useful.
+    fn judge(&mut self, woken: bool, pending: bool, drains: u32, now: u64) -> bool {
+        let work = pending || (woken && drains != self.drains);
+        match self.trust.judge(woken, work, now) {
+            Verdict::Same => {}
+            Verdict::Live => { let _ = writeln!(LogWriter, "[disp] hdmi: mailbox receive interrupt {:#x} live", self.line); }
+            Verdict::Off => {
                 self.armed = false;
-                let _ = writeln!(LogWriter, "[disp] hdmi: mailbox interrupt {:#x} {} {IRQ_DOUBT_LIMIT} times in a row; polling every 1 ms",
+                let _ = writeln!(LogWriter, "[disp] hdmi: mailbox interrupt {:#x} {} {DOUBT_LIMIT} times in a row; polling",
                     self.line, if pending { "missed a message" } else { "fired with nothing to read" });
             }
         }
+        !woken || work
     }
 }
 
@@ -1627,6 +1618,8 @@ pub(super) struct Live {
     /// The last [`Self::step_scanout`] left a phase running, which advances on the timer.
     stepping: bool,
     rx_irq: Option<RxIrq>,
+    /// The pace of a mailbox without an interrupt.
+    unrouted: IrqTrust,
     /// The colour mode and timing of the last `A413` the pipe runs.
     mode: Option<(iomfb::ColorMode, iomfb::Timing)>,
     change: Option<ModeChange>,
@@ -1849,7 +1842,7 @@ impl Live {
         let irqs = asc_interrupts(asc_base);
         let rx_irq = mailbox_rx_line(&irqs)
             .filter(|&line| media::register_engine(Engine::Dcp, &[line], Some(super::super::apple_jit::svc_sleep_word())))
-            .map(|line| RxIrq { line, seen: 0, drains: 0, armed: false, live: false, doubt: 0, off: false });
+            .map(|line| RxIrq { line, seen: 0, drains: 0, armed: false, trust: IrqTrust::new(true, TimerClock.now_ns()) });
         let _ = writeln!(LogWriter, "[disp] hdmi: mailbox interrupts {irqs:#x?}, receive line {:#x?}", rx_irq.as_ref().map(|irq| irq.line));
         let hub = Hub {
             kit, fw: fw.clone(), svcs: Vec::new(), link_words: VecDeque::new(), phy, hpd, ports: Vec::new(), watch: PortWatch::default(),
@@ -1908,7 +1901,7 @@ impl Live {
             hub: Rc::new(RefCell::new(hub)), asc, fw, scan, scan16, scan_l2: [scan_l2_0, scan_l2_16], dart_disp_regs, link: None, iomfb, swaps: SwapTracker::default(),
             free_frames: Vec::new(), swapchain_buffers: None, swapchain_enabled: false, tearing_down: false, flip_modes: None, export_seen: None, watch: PresentWatch::new(SWAP_OVERDUE_NS), flips_submitted: 0, flips_completed: 0,
             retained: Vec::new(), checks, phy_boot, handoff: None, rtkit_ok, iomfb_ok: false, stayed_off_gen: None, unusable_exports: None,
-            scanout: ScanoutPhase::Idle, scanout_ready_ns: 0, status: "HDMI: DCP RTKit boot failed", displayed: false, output_width: 0, output_height: 0, attempts: 0, last_poll: 0,
+            scanout: ScanoutPhase::Idle, scanout_ready_ns: 0, status: "HDMI: DCP RTKit boot failed", displayed: false, output_width: 0, output_height: 0, attempts: 0, last_poll: 0, unrouted: IrqTrust::new(false, TimerClock.now_ns()),
             stepping: false, rx_irq, mode: None, change: None, change_result: None, mode_changes: 0, idle: Vec::new(), next_buffer: BOOT_SWAPCHAIN_BUFFERS, disp_slots: 0,
         };
         if rtkit_ok { live.bring_up(); }
@@ -2922,6 +2915,13 @@ impl Live {
     /// the waiting frame until the display owner claims it for submission.
     /// Held presents are logged once per reason, and an overdue swap is given up.
     pub(super) fn service_swapchain(&mut self, exchange: &iomfb::ScanoutExchange<4>) -> core::result::Result<bool, &'static str> {
+        let result = self.swapchain_pass(exchange);
+        // A frame or a mode change just started brings the next pass forward.
+        self.publish_deadline();
+        result
+    }
+
+    fn swapchain_pass(&mut self, exchange: &iomfb::ScanoutExchange<4>) -> core::result::Result<bool, &'static str> {
         if self.change.is_some() {
             return self.step_mode_change(exchange);
         }
@@ -2943,9 +2943,11 @@ impl Live {
             return Ok(false);
         }
         self.check_swap_in_flight(exchange);
+        let mut offered = false;
         for frame in &self.free_frames {
-            exchange.offer(frame.slot);
+            offered |= exchange.offer(frame.slot);
         }
+        if offered { super::super::apple_jit::scanout_offered(); }
         self.present_queued(exchange)
     }
 
@@ -3261,17 +3263,17 @@ impl Live {
         }
     }
 
-    /// The longest gap between passes when no mailbox interrupt arrives: 1 ms until the
-    /// interrupt has proven itself, and while a phase, a mode change or a queued AFK send
-    /// advances on the timer.
-    fn poll_interval(&self) -> u64 {
-        let trusted = self.rx_irq.as_ref().is_some_and(|irq| irq.armed && irq.live);
-        if !trusted || self.stepping || self.change.is_some() || self.hub.borrow().tx_queued() {
-            MS
-        } else if self.swaps.pending() != 0 {
-            IRQ_SWAP_GUARD_NS
-        } else {
-            IRQ_IDLE_GUARD_NS
+    /// The longest gap between passes when no mailbox interrupt arrives: 1 ms while a phase, a
+    /// mode change or a queued AFK send advances on the timer, else what the interrupt has earned.
+    fn poll_interval(&self, now: u64) -> u64 {
+        if self.stepping || self.change.is_some() || self.hub.borrow().tx_queued() { return MS; }
+        let trusted = self.rx_irq.as_ref().is_some_and(|irq| irq.armed && irq.trust.is_live());
+        if self.swaps.pending() != 0 { return if trusted { IRQ_SWAP_GUARD_NS } else { MS }; }
+        match &self.rx_irq {
+            // Messages have no timers behind them: a proven line needs no pace after the last one.
+            Some(_) if trusted => GUARD_NS,
+            Some(irq) => irq.trust.interval(false, now),
+            None => self.unrouted.interval(false, now),
         }
     }
 
@@ -3280,12 +3282,19 @@ impl Live {
     pub(super) fn poll(&mut self) {
         let now = TimerClock.now_ns();
         let woken = self.rx_irq.as_ref().is_some_and(RxIrq::fired);
-        if !woken && now.wrapping_sub(self.last_poll) < self.poll_interval() { return; }
-        self.last_poll = now;
-        if let Some(irq) = self.rx_irq.as_mut() {
-            let hub = self.hub.borrow();
-            irq.judge(woken, hub.inbox_pending(), hub.drains);
+        if !woken && now.wrapping_sub(self.last_poll) < self.poll_interval(now) {
+            self.publish_deadline();
+            return;
         }
+        self.last_poll = now;
+        let useful = {
+            let hub = self.hub.borrow();
+            let pending = hub.inbox_pending();
+            match self.rx_irq.as_mut() {
+                Some(irq) => irq.judge(woken, pending, hub.drains, now),
+                None => { self.unrouted.judge(false, pending, now); true }
+            }
+        };
         if !self.iomfb.dart_faulted && self.checks.iter().any(|c| c.fault().is_some()) {
             let errs: Vec<_> = self.checks.iter().filter_map(|c| c.fault().map(|f| (c.name, f))).collect();
             let _ = writeln!(LogWriter, "[disp] hdmi: DART fault during poll {errs:x?}");
@@ -3320,7 +3329,7 @@ impl Live {
         self.stepping = self.step_scanout();
         // Only under the scheduler, where the interrupt wakes `apple-svc`; boot loops poll.
         let scheduled = crate::arch::arm64::sched_arm64::thread_current() != 0;
-        if let Some(irq) = self.rx_irq.as_mut().filter(|irq| scheduled && !irq.off) {
+        if let Some(irq) = self.rx_irq.as_mut().filter(|irq| scheduled && !irq.trust.is_off()) {
             let hub = self.hub.borrow();
             // The source is level-sensitive: arm only once the mailbox is drained, else the
             // next pass comes on the 1 ms timer.
@@ -3328,9 +3337,15 @@ impl Live {
             if !hub.inbox_pending() {
                 irq.seen = media::hits(Engine::Dcp);
                 irq.drains = hub.drains;
-                irq.armed = media::arm(Engine::Dcp);
+                irq.armed = media::arm_after(Engine::Dcp, useful);
             }
+            irq.trust.set_armed(irq.armed);
         }
+        self.publish_deadline();
+    }
+
+    fn publish_deadline(&self) {
+        apple_jit::note_deadline(self.last_poll.saturating_add(self.poll_interval(TimerClock.now_ns())));
     }
 
     fn off_confirmed(

@@ -54,7 +54,7 @@ pub mod reg {
     pub const INTR_CLEAR0: u32 = 0x0284;
     pub const INTR_STATUS0: u32 = 0x0288;
     pub const INTR_RAW_STATUS0: u32 = 0x028c;
-    pub const LINE_FLAG: u32 = 0x0290;
+    pub const LINE_FLAG: u32 = 0x02a0;
 }
 
 pub mod bits {
@@ -76,6 +76,17 @@ pub mod bits {
     pub const INTR_FS_NEW: u32 = 1 << 1;
     pub const INTR_LINE_FLAG: u32 = 1 << 3;
     pub const INTR_BUS_ERROR: u32 = 1 << 5;
+    /// A window's line buffer, or the buffer behind the overlay, ran dry: the memory reads did
+    /// not keep up with the pixel clock.
+    pub const INTR_WIN0_EMPTY: u32 = 1 << 6;
+    pub const INTR_WIN2_EMPTY: u32 = 1 << 8;
+    pub const INTR_POST_BUF_EMPTY: u32 = 1 << 11;
+    /// DSP_CTRL1 [15:8]: layers 0..3 show windows 0..3, the reset order.
+    pub const LAYERS_IN_ORDER: u32 = 0xe4 << 8;
+    /// DSP_CTRL0 output mode [3:0]: 24-bit RGB packed at the bottom of the output bus, or 10 bits
+    /// a colour, each in a lane of its own.
+    pub const OUT_MODE_P888: u32 = 0;
+    pub const OUT_MODE_RGB_AAA: u32 = 15;
     /// Pin polarity field: bit 0 hsync positive, bit 1 vsync positive, bit 2 data-enable negative.
     pub const POL_HSYNC_POS: u32 = 1;
     pub const POL_VSYNC_POS: u32 = 2;
@@ -96,6 +107,14 @@ impl Output {
             Output::Hdmi => bits::HDMI_OUT_EN,
             Output::Edp => bits::EDP_OUT_EN,
             Output::Dp => bits::DP_OUT_EN,
+        }
+    }
+    /// The HDMI transmitter takes each colour from its own lane of VOPB's 30-bit bus (TRM part 3,
+    /// figure 3-15); a 24-bit packed bus would mix the colours.
+    const fn out_mode(self) -> u32 {
+        match self {
+            Output::Hdmi => bits::OUT_MODE_RGB_AAA,
+            Output::Mipi | Output::Edp | Output::Dp => bits::OUT_MODE_P888,
         }
     }
     /// Shift of the output's polarity field in DSP_CTRL1.
@@ -121,6 +140,10 @@ pub struct Framebuffer {
 impl Framebuffer {
     pub const fn packed(bus: u32, width: u32, height: u32) -> Self {
         Self { bus, width, height, stride_bytes: width * 4 }
+    }
+    /// Rows start on a GPU cache line, whatever the width.
+    pub const fn gpu_aligned(bus: u32, width: u32, height: u32) -> Self {
+        Self { bus, width, height, stride_bytes: (width * 4).next_multiple_of(64) }
     }
     pub const fn len(&self) -> usize {
         (self.stride_bytes * self.height) as usize
@@ -149,6 +172,37 @@ pub const fn timing_words(t: &Timing) -> [u32; 4] {
     [t.htotal() << 16 | t.hsync, hact_st << 16 | (hact_st + t.hactive), t.vtotal() << 16 | t.vsync, vact_st << 16 | (vact_st + t.vactive)]
 }
 
+/// `CRU_CLKSEL_CON47` (VOPB) and `CON48` (VOPL), RK3399 TRM part 1: aclk divider - 1 in [4:0],
+/// aclk source in [7:6] (0 VPLL, 1 CPLL, 2 GPLL, 3 NPLL), hclk divider - 1 (from aclk) in [12:8].
+pub const VOP_CLKSEL_MASK: u16 = 0x1fdf;
+const VOP_CLKSEL_DIVIDERS: u16 = 0x1f1f;
+const VOP_CLKSEL_GPLL: u16 = 2 << 6;
+/// The bus clocks the stock system runs both VOPs at on this board.
+pub const VOP_ACLK_MAX_HZ: u64 = 400_000_000;
+pub const VOP_HCLK_MAX_HZ: u64 = 100_000_000;
+
+/// `(mask, value)` hiword writes, in order, that put a VOP's bus clocks on GPLL. The reset source
+/// is VPLL, which HDMI reprograms to the pixel clock: at 148.5 MHz / 3 the 128-bit bus has little
+/// left over a 1080p60 window's 498 MB/s. The dividers go to their slowest around the switch, so
+/// neither clock overshoots. `None`: GPLL gives no usable rate.
+pub fn vop_bus_clock_writes(gpll_hz: u64) -> Option<[(u16, u16); 3]> {
+    if gpll_hz < VOP_HCLK_MAX_HZ { return None; }
+    let aclk_div = gpll_hz.div_ceil(VOP_ACLK_MAX_HZ);
+    let hclk_div = (gpll_hz / aclk_div).div_ceil(VOP_HCLK_MAX_HZ);
+    if aclk_div > 32 { return None; }
+    let dividers = (hclk_div - 1) << 8 | (aclk_div - 1);
+    Some([(VOP_CLKSEL_DIVIDERS, VOP_CLKSEL_DIVIDERS), (VOP_CLKSEL_MASK & !VOP_CLKSEL_DIVIDERS, VOP_CLKSEL_GPLL), (VOP_CLKSEL_DIVIDERS, dividers as u16)])
+}
+
+/// How often a look at the VOP found one of its scan-out faults raised since the look before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanoutFaults {
+    pub post_empty: u32,
+    pub win0_empty: u32,
+    pub win2_empty: u32,
+    pub bus_error: u32,
+}
+
 impl Timing {
     pub const fn frame_ns(self) -> u64 {
         (self.htotal() as u64 * self.vtotal() as u64 * 1_000_000_000).div_ceil(self.pixel_hz)
@@ -159,17 +213,19 @@ pub struct Vop<M: Mmio> {
     pub m: M,
     mode: Option<Timing>,
     synchronous: bool,
+    /// WIN0_CTRL0 as `set_window` wrote it.
+    win0_ctrl: u32,
 }
 
 impl<M: Mmio> Vop<M> {
     pub fn new(m: M) -> Self {
-        Self { m, mode: None, synchronous: false }
+        Self { m, mode: None, synchronous: false, win0_ctrl: 0 }
     }
 
     /// For an emulated display that applies CFG_DONE synchronously and exposes
     /// only FS. Silicon has separate bus and pixel clocks and uses [`Self::new`].
     pub fn synchronous(m: M) -> Self {
-        Self { m, mode: None, synchronous: true }
+        Self { m, mode: None, synchronous: true, win0_ctrl: 0 }
     }
 
     pub fn version(&self) -> u32 {
@@ -180,8 +236,8 @@ impl<M: Mmio> Vop<M> {
     /// `commit` to take effect.
     pub fn set_mode(&mut self, t: &Timing, out: Output) {
         let pol = (t.hsync_high as u32) * bits::POL_HSYNC_POS | (t.vsync_high as u32) * bits::POL_VSYNC_POS;
-        self.m.w32(reg::DSP_CTRL0, 0); // out mode 0: parallel RGB888
-        self.m.w32(reg::DSP_CTRL1, pol << out.pol_shift());
+        self.m.w32(reg::DSP_CTRL0, out.out_mode());
+        self.m.w32(reg::DSP_CTRL1, pol << out.pol_shift() | bits::LAYERS_IN_ORDER);
         self.m.w32(reg::DSP_BG, 0);
         let w = timing_words(t);
         self.m.w32(reg::POST_DSP_HACT_INFO, w[1]);
@@ -218,8 +274,16 @@ impl<M: Mmio> Vop<M> {
         self.m.w32(reg::WIN0_SCL_OFFSET, 0);
         self.m.w32(reg::WIN0_SRC_ALPHA_CTRL, 0);
         self.m.w32(reg::WIN0_DST_ALPHA_CTRL, 0);
-        self.m.w32(reg::WIN0_CTRL0, bits::WIN_FMT_ARGB8888 | lb_mode | bits::WIN_EN);
+        self.win0_ctrl = bits::WIN_FMT_ARGB8888 | lb_mode | bits::WIN_EN;
+        self.m.w32(reg::WIN0_CTRL0, self.win0_ctrl);
         Ok(())
+    }
+
+    /// WIN0 on or off from the next frame start, as [`Self::set_window`] left it otherwise. Off, it
+    /// reads no memory and the background shows; the display timing runs on.
+    pub fn enable_window(&self, on: bool) {
+        self.m.w32(reg::WIN0_CTRL0, if on { self.win0_ctrl } else { self.win0_ctrl & !bits::WIN_EN });
+        self.commit();
     }
 
     /// Stage a premultiplied BGRA8 layer on WIN2 above WIN0. All writes are shadowed,
@@ -238,8 +302,8 @@ impl<M: Mmio> Vop<M> {
         {
             return Err(VopError::BadFramebuffer);
         }
-        // DSP_CTRL1 layer selectors 0,1,2,3 in order. Preserve the output polarities.
-        self.m.w32(reg::DSP_CTRL1, (self.m.r32(reg::DSP_CTRL1) & !0xff00) | 0xe400);
+        // Keep the output polarities.
+        self.m.w32(reg::DSP_CTRL1, (self.m.r32(reg::DSP_CTRL1) & !0xff00) | bits::LAYERS_IN_ORDER);
         self.m.w32(reg::WIN2_VIR0_1, fb.stride_bytes / 4);
         self.m.w32(reg::WIN2_MST0, fb.bus);
         self.m.w32(reg::WIN2_DSP_INFO0, (fb.height - 1) << 16 | (fb.width - 1));
@@ -322,6 +386,18 @@ impl<M: Mmio> Vop<M> {
             if clock.now_ns() == now { return event(); }
         }
         true
+    }
+
+    /// Takes the scan-out faults raised since the last call and adds them to `seen`.
+    pub fn take_faults(&self, seen: &mut ScanoutFaults) {
+        let faults = bits::INTR_POST_BUF_EMPTY | bits::INTR_WIN0_EMPTY | bits::INTR_WIN2_EMPTY | bits::INTR_BUS_ERROR;
+        let raised = self.m.r32(reg::INTR_RAW_STATUS0) & faults;
+        if raised == 0 { return; }
+        self.m.w32(reg::INTR_CLEAR0, hiword(raised, raised));
+        seen.post_empty += u32::from(raised & bits::INTR_POST_BUF_EMPTY != 0);
+        seen.win0_empty += u32::from(raised & bits::INTR_WIN0_EMPTY != 0);
+        seen.win2_empty += u32::from(raised & bits::INTR_WIN2_EMPTY != 0);
+        seen.bus_error += u32::from(raised & bits::INTR_BUS_ERROR != 0);
     }
 
     pub(crate) fn clear_frame_events(&self) {
@@ -474,7 +550,8 @@ mod tests {
         v.set_window(&fb).unwrap();
         v.commit();
         assert_eq!(s.get(reg::SYS_CTRL), bits::MIPI_OUT_EN, "MIPI out, not in standby");
-        assert_eq!(s.get(reg::DSP_CTRL1), 0, "panel syncs are active low");
+        assert_eq!(s.get(reg::DSP_CTRL0), 0, "24-bit RGB to the panel");
+        assert_eq!(s.get(reg::DSP_CTRL1), 0xe400, "panel syncs are active low, each layer its own window");
         assert_eq!((s.get(reg::WIN0_VIR), s.get(reg::WIN0_ACT_INFO), s.get(reg::WIN0_DSP_ST)), (1024, 599 << 16 | 1023, 14 << 16 | 40));
         assert_eq!(s.get(reg::WIN0_CTRL0), bits::WIN_LB_RGB_1280X8 | 1, "WIN0 on, XRGB8888, LB_RGB_1280X8");
         assert_eq!(s.writes().last(), Some(&(reg::REG_CFG_DONE, 0xffff_ffff)), "commit is the last write");
@@ -488,7 +565,11 @@ mod tests {
 
         let mut h = Vop::new(RegSim::new());
         h.set_mode(&Timing::CEA_1080P60, Output::Hdmi);
-        assert_eq!(h.m.get(reg::DSP_CTRL1), 3 << 20, "HDMI with positive syncs");
+        assert_eq!(h.m.get(reg::DSP_CTRL1), 3 << 20 | 0xe400, "HDMI with positive syncs");
+        assert_eq!(h.m.get(reg::DSP_CTRL0), 15, "a lane a colour to the HDMI transmitter");
+        h.set_window(&Framebuffer::gpu_aligned(0x2000_0000, 1366, 768)).unwrap();
+        assert_eq!((h.m.get(reg::WIN0_VIR), h.m.get(reg::WIN0_ACT_INFO)), (1376, 767 << 16 | 1365), "rows padded, the padding not shown");
+        assert_eq!(Framebuffer::gpu_aligned(0, 1920, 1080), Framebuffer::packed(0, 1920, 1080));
         h.standby(true);
         assert_eq!(h.m.get(reg::SYS_CTRL), bits::HDMI_OUT_EN | bits::STANDBY);
     }
@@ -529,6 +610,44 @@ mod tests {
         assert!(!sc.poll_latched(&v), "unqualified FS can straddle the commit");
         v.m.set(reg::INTR_RAW_STATUS0, bits::INTR_FS);
         assert!(sc.poll_latched(&v));
+    }
+
+    #[test]
+    fn vop_bus_clocks_leave_the_pixel_clock_pll_without_overshooting() {
+        // The reset value on a VPLL at 148.5 MHz, stock's value, and one on the 68 MHz CPLL.
+        for start in [0x0102u32, 0x0381, 0x0140] {
+            let mut con = start;
+            for (mask, value) in vop_bus_clock_writes(800_000_000).unwrap() {
+                con = crate::mmio::apply_hiword(con, hiword(u32::from(mask), u32::from(value)));
+                let source = [148_500_000u64, 68_000_000, 800_000_000, 600_000_000][(con >> 6 & 3) as usize];
+                let aclk = source / u64::from((con & 0x1f) + 1);
+                let hclk = aclk / u64::from((con >> 8 & 0x1f) + 1);
+                assert!(aclk <= VOP_ACLK_MAX_HZ && hclk <= VOP_HCLK_MAX_HZ, "{start:#x}: {con:#x}");
+            }
+            assert_eq!(con, 0x0381, "GPLL / 2 = 400 MHz, / 4 = 100 MHz");
+        }
+        assert_eq!(vop_bus_clock_writes(594_000_000).unwrap()[2].1, 0x0201, "297 MHz, 99 MHz");
+        assert_eq!((vop_bus_clock_writes(0), vop_bus_clock_writes(24_000_000)), (None, None), "GPLL off or in slow mode");
+    }
+
+    #[test]
+    fn scanout_faults_are_counted_once_and_leave_the_frame_events() {
+        let v = Vop::new(RegSim::new());
+        v.m.on_write(|r, off, w| {
+            if off == reg::INTR_CLEAR0 {
+                r.set(reg::INTR_RAW_STATUS0, r.get(reg::INTR_RAW_STATUS0) & !(w >> 16 & w));
+            }
+            false
+        });
+        let mut seen = ScanoutFaults::default();
+        v.m.set(reg::INTR_RAW_STATUS0, bits::INTR_FS | 1 << 4 | 1 << 6 | 1 << 8 | 1 << 11);
+        v.take_faults(&mut seen);
+        v.take_faults(&mut seen);
+        assert_eq!(seen, ScanoutFaults { post_empty: 1, win0_empty: 1, win2_empty: 1, bus_error: 0 });
+        assert_eq!(v.m.get(reg::INTR_RAW_STATUS0), bits::INTR_FS | 1 << 4, "a frame start and line flag 1 stay");
+        v.m.set(reg::INTR_RAW_STATUS0, bits::INTR_BUS_ERROR);
+        v.take_faults(&mut seen);
+        assert_eq!(seen.bus_error, 1);
     }
 
     #[test]

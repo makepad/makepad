@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use makepad_os_core::{
     abi::{StoreHoldRecord, StoreHolds}, arm64::heap_ram_store_bytes,
     block_cache::{CacheStats, CachedBlockDevice}, hal::HalError, lockdep::rank,
-    store::{workspace_len, BlockDevice, Store, StoreSuperblock, STORE_BLOCK_SIZE}, sync::IrqSpinLock,
+    ota::Sha256, store::{workspace_len, BlockDevice, Store, StoreSuperblock, STORE_BLOCK_SIZE},
+    store_update::{self, RunningKernel}, sync::IrqSpinLock,
 };
 use makepad_os_usb_class::telemetry::STORE_IO;
 
@@ -80,9 +81,10 @@ pub(super) fn try_cache_stats() -> Option<CacheStats> {
 }
 
 pub(super) fn recover_store_corrupt(store: &mut Store<'_, StoreDev>) -> Result<bool, HalError> {
-    store.device().invalidate_cache();
+    let StoreDev::Sd(sd) = store.device() else { return Ok(false) };
+    let result = sd.reconfigure_inner(|sd| sd.recover());
     store.forget_index();
-    Ok(store.device().is_persistent())
+    result.map(|()| true)
 }
 
 pub(super) fn with_home<T>(_: impl FnOnce(&mut dyn BlockDevice) -> Result<T, HalError>) -> Result<T, HalError> {
@@ -108,6 +110,18 @@ fn install(mut store: Mount) {
     boot_prof::mark("store_mounted");
 }
 
+/// This kernel by its text, which leads its flat Image. The firmware starts it, and no other after it.
+fn running_kernel() -> RunningKernel<'static> {
+    extern "C" {
+        static __kernel_start: u8;
+        static __text_end: u8;
+    }
+    let start = &raw const __kernel_start;
+    // SAFETY: the linker's bounds of the text, mapped read-only for the whole boot.
+    let text = unsafe { core::slice::from_raw_parts(start, (&raw const __text_end).addr() - start.addr()) };
+    RunningKernel { sha256: Sha256::digest(text), len: text.len() as u64, images: &super::update::SLOTS, hands_over: false }
+}
+
 pub(super) fn mount(sd: SdStore) -> Result<(), HalError> {
     let writable = sd.is_writable();
     let mut device = StoreDev::Sd(CachedBlockDevice::new(sd, 32 << 20, true));
@@ -120,9 +134,10 @@ pub(super) fn mount(sd: SdStore) -> Result<(), HalError> {
         Ok(mut store) => {
             // Still private: no store lock, mmap pins or JIT readers yet. The OTA service's
             // staged update commits here, with the watchdog kicked across it.
+            if store.bitmap_rebuilt() { kprintln!("[store] the block bitmap was damaged: rebuilt from the tables"); }
             if writable {
                 store.enable_index();
-                makepad_os_core::store_update::apply_pending(&mut store, timer::monotonic_ns,
+                store_update::apply_pending(&mut store, &running_kernel(), timer::monotonic_ns,
                     super::board::rpi5::boot_progress, |line| kprintln!("{}", line));
             }
             install(store)

@@ -1,6 +1,6 @@
 #![cfg(all(makepad_os, feature = "std"))]
 //! Compile the unhooked backend against the real HAL and PAL interfaces.
-#[path = "../../../../jit_host/src/hal_v3d.rs"]
+#[path = "../../../../relax_host/src/hal_v3d.rs"]
 pub mod hal_v3d;
 
 use hal_v3d::{Display, Program, Stage, Uniform, V3dBackend, V3dShaderCompiler};
@@ -39,9 +39,14 @@ fn open(compiler: impl V3dShaderCompiler + 'static) -> (World, u32, V3dBackend<H
     let dev = Device::new(Hardware::default(),Allocator::default(),false).unwrap();
     let display = Display { pa: 0x4_0000_0000, size: [512,256], pitch: 2048, bgra: true };
     let mut backend = V3dBackend::from_device(dev,Allocator { next_pa: 0x8_0000_0000 },
-        Arc::new(compiler),10,Some(display),Arc::new(|_,_| {}),1000).unwrap();
+        Arc::new(compiler),10,Some(display),makepad_hal::SessionBells::heard().0,1000).unwrap();
     backend.session_opened(&mut world,sid);
     (world,sid,backend)
+}
+
+/// A window's pixels, behind everything the backend queued before.
+fn read_window(backend: &mut V3dBackend<Hardware,Allocator>, world: &mut World, sid: u32, window: Id) -> Option<makepad_hal::Pixels> {
+    backend.begin_window_read(world,sid,Some(window))?.wait(std::time::Duration::from_secs(5))
 }
 
 fn texture(format: u32, w: u32, h: u32) -> TextureObj {
@@ -65,7 +70,7 @@ fn atlas_subrect_readback_precedes_retirement() {
     backend.texture_readback(s,id,7,[62,16,9,7]);
     backend.texture_destroy(sid,id);
     // Host-only window read is ordered after the readback and destroy.
-    assert!(backend.window_pixels(&mut world,sid,Some(id)).is_none());
+    assert!(read_window(&mut backend,&mut world,sid,id).is_none());
     backend.step(&mut world,sid);
     let mut seen = 0;
     world.session_mut(sid).unwrap().events.drain_with(|event, payload| {
@@ -92,7 +97,7 @@ fn buffer_transfer_and_ordered_readback_across_pages() {
     backend.buffer_clear(s,dst,4095,2);
     backend.buffer_readbacks(s,18,&[BufferReadRange { id: dst,offset: 4091,len: 9 }]);
     backend.buffer_destroy(sid,dst);
-    assert!(backend.window_pixels(&mut world,sid,Some(dst)).is_none());
+    assert!(read_window(&mut backend,&mut world,sid,dst).is_none());
     backend.step(&mut world,sid);
     let mut seen = 0;
     world.session_mut(sid).unwrap().events.drain_with(|event, payload| {
@@ -116,9 +121,10 @@ fn embedded_surface_tracks_parent_alias_and_dpi() {
     let mut previous = Id::NONE;
     for (frame,w,h) in [(1,48,32),(2,72,48)] {
         if frame == 2 { assert!(world.resize_embedded(sid,win,[48.,32.],1.5,1)); }
-        let alias = world.session(sid).unwrap().windows.get(sid,win).unwrap().val.embedded.unwrap().alias;
-        assert_ne!(previous,alias);
-        previous = alias;
+        let surface = world.session(sid).unwrap().windows.get(sid,win).unwrap().val.embedded.unwrap();
+        let alias = surface.alias;
+        assert_ne!(previous,surface.tex,"a new size is a new image under the same alias");
+        previous = surface.tex;
         let mut cmd = CmdWriter::new(sid);
         cmd.frame_begin(frame,Default::default());
         cmd.pass(Pass { viewport: [0.,0.,w as f32,h as f32], load: [pass_load::CLEAR;5], ..Default::default() });
@@ -126,12 +132,15 @@ fn embedded_surface_tracks_parent_alias_and_dpi() {
         let buf = cmd.buf();
         // SAFETY: cmd owns all backing arrays until submit returns.
         backend.submit(&mut world,sid,&unsafe { buf.view() }.unwrap());
-        backend.texture_readback(world.session_mut(parent).unwrap(),alias,7,[0,0,w,h]);
-        let image = backend.window_pixels(&mut world,sid,Some(win)).unwrap();
+        let image = read_window(&mut backend,&mut world,sid,win).unwrap();
         assert_eq!((image.w,image.h),(w,h));
         backend.step(&mut world,sid);
         assert_eq!(world.session(sid).unwrap().last_frame_done,frame);
         assert_eq!(world.session(sid).unwrap().stats.bad_args,0);
+        // the alias stands for the image from the frame's completion on
+        backend.texture_readback(world.session_mut(parent).unwrap(),alias,7,[0,0,w,h]);
+        read_window(&mut backend,&mut world,sid,win).unwrap();
+        backend.step(&mut world,parent);
         let mut seen = 0;
         world.session_mut(parent).unwrap().events.drain_with(|event, payload| {
             if event.tag == makepad_hal::events::event_tag::Readback {
@@ -144,7 +153,7 @@ fn embedded_surface_tracks_parent_alias_and_dpi() {
         assert_eq!(seen,1);
     }
     backend.window_closed(sid,win);
-    assert!(backend.window_pixels(&mut world,sid,Some(win)).is_none());
+    assert!(read_window(&mut backend,&mut world,sid,win).is_none());
 }
 
 #[test]
@@ -179,7 +188,7 @@ fn indexed_instanced_draw_resize_and_session_retirement() {
         // SAFETY: cmd and all of its backing arrays are live through frame().
         let view = unsafe { buf.view() }.unwrap();
         assert!(backend.frame(s,sid,win,target::WINDOW,0,&view,0).unwrap().window);
-        let image = backend.window_pixels(&mut world,sid,Some(win)).unwrap();
+        let image = read_window(&mut backend,&mut world,sid,win).unwrap();
         assert_eq!((image.w,image.h,image.rgba.len()),(w,h,(w*h*4) as usize));
         backend.step(&mut world,sid);
         let s = world.session(sid).unwrap();
@@ -188,7 +197,7 @@ fn indexed_instanced_draw_resize_and_session_retirement() {
     }
     backend.session_closed(&mut world,sid);
     backend.session_opened(&mut world,sid);
-    assert!(backend.window_pixels(&mut world,sid,Some(win)).is_none());
+    assert!(read_window(&mut backend,&mut world,sid,win).is_none());
     backend.before_exit();
 }
 
@@ -258,7 +267,7 @@ fn isa_textured_quad_reaches_window() {
     // SAFETY: cmd owns all backing arrays until frame returns.
     let view = unsafe { buf.view() }.unwrap();
     assert!(backend.frame(s,sid,win,target::WINDOW,0,&view,0).unwrap().window);
-    let pixels = backend.window_pixels(&mut world,sid,Some(win)).unwrap();
+    let pixels = read_window(&mut backend,&mut world,sid,win).unwrap();
     assert_eq!((pixels.w,pixels.h),(64,64));
     backend.step(&mut world,sid);
     let s = world.session(sid).unwrap();

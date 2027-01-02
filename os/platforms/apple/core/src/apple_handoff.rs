@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Binary kernel -> `makepad-jit` hardware handoff envelope (`MKPAPL01`) for Apple Silicon.
+//! Binary kernel -> `makepad-relax` hardware handoff envelope (`MKPAPL01`) for Apple Silicon.
 //!
 //! Written to `/sys/apple-handoff` in the mounted store by the bare-metal Apple Silicon kernel
-//! before launching `/sys/makepad-jit.elf`, avoiding any `KernelPalTable` ABI churn.
+//! before launching the stored resident, avoiding any `KernelPalTable` ABI churn.
 
 use makepad_os_core::crc32::crc32_ieee;
 
@@ -11,6 +11,9 @@ pub const APPLE_HANDOFF_MAGIC: [u8; 8] = *b"MKPAPL01";
 pub const APPLE_HANDOFF_VERSION: u32 = 1;
 pub const MAX_CARVEOUT_WINDOWS: usize = 14;
 pub const MAX_SCANOUT_BUFFERS: usize = 4;
+/// Released through `hdmi_release_fn` in place of a slot: the GPU is lost for good. The kernel
+/// starts its GPU deadline, which nothing stops any more, whether or not a buffer is free.
+pub const APPLE_GPU_LOST_SLOT: u32 = u32::MAX;
 
 pub const APPLE_FB_FORMAT_BGRA8: u32 = 0;
 pub const APPLE_FB_FORMAT_RGBA8: u32 = 1;
@@ -70,7 +73,7 @@ pub struct AppleHandoff {
     /// Kernel-owned HDMI swapchain helpers:
     /// - `hdmi_acquire_fn`: `extern "C" fn() -> i32` (`>= 0` slot, `-1` busy)
     /// - `hdmi_present_fn`: `extern "C" fn(slot: u32) -> i32` (`0` ok, `< 0` err)
-    /// - `hdmi_release_fn`: `extern "C" fn(slot: u32)`
+    /// - `hdmi_release_fn`: `extern "C" fn(slot: u32)` (or [`APPLE_GPU_LOST_SLOT`])
     pub hdmi_acquire_fn: u64,
     pub hdmi_present_fn: u64,
     pub hdmi_release_fn: u64,

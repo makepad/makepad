@@ -100,7 +100,7 @@ fn map_linux_sched(nice: c_int, policy: c_int) -> (u32, u32) {
         (3, _) | (_, 8..) => (SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY),
         (_, ..=0) => (SCHED_CLASS_UI, CORE_PREF_PREFER_BIG),
         (_, 1) => (SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG),
-        _ => (SCHED_CLASS_NORMAL, CORE_PREF_LITTLE_ONLY),
+        _ => (SCHED_CLASS_NORMAL, CORE_PREF_ANY),
     }
 }
 
@@ -384,5 +384,21 @@ pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize
         178 => c_long::from(gettid()),
         278 => getrandom(a1 as *mut c_void, a2, a3 as u32) as c_long,
         _ => c_long::from(fail(ENOSYS)),
+    }
+}
+
+#[cfg(all(test, feature = "self-tests"))]
+mod tests {
+    use super::map_linux_sched;
+    use makepad_os_core::abi::*;
+
+    #[test]
+    fn mildly_nice_threads_may_run_on_any_core() {
+        for nice in 2..=7 { assert_eq!(map_linux_sched(nice, 0), (SCHED_CLASS_NORMAL, CORE_PREF_ANY), "nice {nice}"); }
+        assert_eq!(map_linux_sched(1, 0), (SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG));
+        assert_eq!(map_linux_sched(8, 0), (SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY));
+        // SCHED_BATCH and SCHED_IDLE keep to the little cores whatever the nice value.
+        assert_eq!(map_linux_sched(2, 3), (SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY));
+        assert_eq!(map_linux_sched(2, 5), (SCHED_CLASS_IDLE, CORE_PREF_LITTLE_ONLY));
     }
 }

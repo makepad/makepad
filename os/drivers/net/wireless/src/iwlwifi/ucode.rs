@@ -5,6 +5,9 @@
 //! [`IwlError::FirmwareMissing`] that names the newest expected file name, and the NIC stays
 //! quiescent; nothing else fails.
 //!
+//! The format is Intel's, used under the BSD-3-Clause option of its driver
+//! (`THIRD_PARTY_NOTICES.md` at the repo root).
+//!
 //! Layout (little-endian): a 88-byte header (`zero`, `magic`, 64 bytes of human-readable
 //! version, `ver`, `build`, 8 ignored bytes), then TLVs of `type: u32`, `length: u32` and
 //! `length` bytes padded to 4. A section TLV's first 4 bytes are its load address. Every length

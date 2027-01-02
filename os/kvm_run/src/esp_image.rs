@@ -14,9 +14,7 @@ use makepad_os_core::abi::{crc32_ieee, BootSlotConfig, NetBootCfg};
 use makepad_os_core::gpt::{self, GptEntry, LbaWrite, NsGeometry};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::lz4_boot::{
-    self, encode_block_entry, Lz4BootHeader, MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT,
-    MKPLZ4_DEFAULT_BLOCK_SIZE, MKPLZ4_FLAG_BLOCK_CRC, MKPLZ4_FLAG_SHA256, MKPLZ4_HEADER_LEN,
-    MKPLZ4_MAGIC, MKPLZ4_MAX_BLOCK_SIZE, MKPLZ4_MIN_BLOCK_SIZE, MKPLZ4_VERSION,
+    self, MKPLZ4_DEFAULT_BLOCK_SIZE, MKPLZ4_MAGIC, MKPLZ4_MAX_BLOCK_SIZE, MKPLZ4_MIN_BLOCK_SIZE,
 };
 use makepad_os_core::ota::Sha256;
 use std::fs::{File, OpenOptions};
@@ -250,52 +248,10 @@ pub fn encode_mkplz4(raw: &[u8], block_size: u32, hc_level: i32) -> Vec<u8> {
         "MKPLZ401 block_size {block_size} must be a power of 2 in {MKPLZ4_MIN_BLOCK_SIZE}..={MKPLZ4_MAX_BLOCK_SIZE}"
     );
 
-    let bs = block_size as usize;
-    let block_count = if raw.is_empty() { 0 } else { raw.len().div_ceil(bs) };
-    let payload_sha256 = Sha256::digest(raw);
-    let hdr = Lz4BootHeader {
-        version: MKPLZ4_VERSION,
-        flags: MKPLZ4_FLAG_SHA256 | MKPLZ4_FLAG_BLOCK_CRC,
-        uncompressed_len: raw.len() as u64,
-        block_size,
-        block_count: block_count as u32,
-        payload_sha256,
-    };
-    let mut hdr_bytes = [0u8; MKPLZ4_HEADER_LEN];
-    hdr.write_to(&mut hdr_bytes);
-
-    let mut table = Vec::with_capacity(block_count * MKPLZ4_BLOCK_ENTRY_LEN);
-    let mut data = Vec::with_capacity(raw.len() / 2 + 64);
-
-    for chunk in raw.chunks(bs) {
-        let compressed = if hc_level <= 1 {
-            makepad_lz4::compress_default(chunk).ok()
-        } else {
-            Some(compress_lz4_hc_block(chunk, hc_level))
-        };
-        match compressed {
-            Some(comp) if comp.len() < chunk.len() => {
-                let crc = lz4_boot::crc32_ieee(&comp);
-                table.extend_from_slice(&encode_block_entry(comp.len() as u32, chunk.len() as u32, crc));
-                data.extend_from_slice(&comp);
-            }
-            _ => {
-                let crc = lz4_boot::crc32_ieee(chunk);
-                table.extend_from_slice(&encode_block_entry(
-                    (chunk.len() as u32) | MKPLZ4_COMP_RAW_BIT,
-                    chunk.len() as u32,
-                    crc,
-                ));
-                data.extend_from_slice(chunk);
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(MKPLZ4_HEADER_LEN + table.len() + data.len());
-    out.extend_from_slice(&hdr_bytes);
-    out.extend_from_slice(&table);
-    out.extend_from_slice(&data);
-    out
+    lz4_boot::encode_image(raw, block_size, 0, |block| match hc_level {
+        ..=1 => makepad_lz4::compress_default(block).ok(),
+        _ => Some(compress_lz4_hc_block(block, hc_level)),
+    })
 }
 
 fn hex_sha256(digest: &[u8; 32]) -> String {
@@ -1241,6 +1197,9 @@ pub fn command(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makepad_os_core::lz4_boot::{
+        encode_block_entry, Lz4BootHeader, MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT, MKPLZ4_FLAG_BLOCK_CRC, MKPLZ4_FLAG_SHA256, MKPLZ4_HEADER_LEN, MKPLZ4_VERSION,
+    };
 
     /// A fresh directory for one test's files, removed when the test ends (also a failed one).
     struct Scratch(PathBuf);

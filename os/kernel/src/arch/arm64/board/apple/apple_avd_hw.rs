@@ -1,5 +1,5 @@
 //! Bare-metal Apple Silicon Direct-AP `AVD v4` (`t8132`) hardware H.264 decoder engine,
-//! `/sys/apple-avd-handoff` (`MKPAVD01`) C-ABI bridge for `makepad-jit`, and isolated
+//! `/sys/apple-avd-handoff` (`MKPAVD01`) C-ABI bridge for `makepad-relax`, and isolated
 //! `avd-selftest` hardware verification gate.
 //!
 //! Written strictly against `docs/hw-specs/apple-m4-avd-decode.md`:
@@ -7,32 +7,34 @@
 //!   `APIODMA 5.0`, and only `dart-avd` `SID 0`.
 //! - Maps only 5 compact MMIO sub-windows (128 KiB total instead of 20 MiB).
 //! - Outputs cropped pitch-linear NV12 directly from `SWR` (`OUTPUT_FMT = 0x0030_003a`).
-use super::super::{apple_mmu, mmu::phys_to_virt, timer};
+use super::super::{apple_aic::media::{self, Engine}, apple_mmu, mmu::phys_to_virt, sched_arm64, timer};
 use super::apple_dma::{AppleDma, AppleDmaBuf, ResidentMedia};
 use super::apple_hw::{self, Regs, TimerClock};
 use super::apple_wdt;
 use alloc::{
     boxed::Box,
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     format,
     string::String,
     vec::Vec,
 };
 #[cfg(feature = "avd-selftest")]
 use alloc::vec;
-use apple_avd::direct::AvdCmdStream;
+#[cfg(feature = "avd-selftest")]
+use apple_avd::bprobe::{count_mbs, ProbeCase, ProbePatch, COLOC_MB_BYTES, HW_INTRA_SLOT, PROBE_CASES, PROBE_H, PROBE_W};
+use apple_avd::direct::{direct_submit_words_with_wait, int_status, AvdCmdStream, AVD_CH_MCTL, AVD_CTULAST, AVD_FAB_ACTIVE_GATE, AVD_FAB_LINK_ACTIVE};
 use apple_avd::{
-    build_h264_cmdbuf, direct_drain_and_idle, direct_init_avd_v4, direct_submit_words,
+    build_h264_cmdbuf, direct_drain_axi, direct_idle, direct_init_avd_v4, direct_was_reset,
     init_avd_dart_direct, power_down_avd, power_up_and_reset_avd, AvdDpbSlotDvas, AvdError,
-    AvdH264BufferLayout, AvdH264Parser, AvdH264SliceType, AvdSessionAddresses, AvdStreamRole,
+    AvdH264BufferLayout, AvdH264Parser, AvdH264SliceType, AvdOutputQueue, AvdSessionAddresses, AvdStreamRole,
     PreparedH264Picture, AVD_CH_AVP0,
 };
 use apple_dart::{layout::{t8020, t8110}, Dart, DartFault, DartGen, IoProt};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 use makepad_os_apple_core::apple_adt::{AdtAvd, AdtMediaDart, AdtMediaGraph, AdtView};
 use makepad_os_apple_core::apple_dart::{DartStreamMapper, IovaAllocator};
-use makepad_os_apple_core::apple_pmgr::{pulse_arst_reset, PmgrBus};
+use makepad_os_apple_core::apple_pmgr::PmgrBus;
 use makepad_os_core::arm64::PteFlags;
 use makepad_os_core::drv::{DmaAlloc, DmaMem, Mmio};
 use makepad_os_core::dtb::DtbMemRegion;
@@ -45,7 +47,15 @@ macro_rules! alog {
 const PAGE_16K: u64 = 16384;
 const MAX_DART_TRADS: usize = 3;
 const FRAME_TIMEOUT_NS: u64 = 500_000_000;
+/// A `128x96` probe picture decodes in about 50 us.
+#[cfg(feature = "avd-selftest")]
+const PROBE_TIMEOUT_NS: u64 = 10_000_000;
+/// Head of the VP->BE FIFO the probe clears before a picture and prints after it.
+#[cfg(feature = "avd-selftest")]
+const PROBE_FIFO_BYTES: usize = 96 * 4;
 const MAX_CHUNK_BYTES: usize = 2 << 20;
+/// IOVA window of one session: 17 DPB slots at 4K, each with its colocated-MV store, take 254 MiB.
+const SESSION_IOVA_BYTES: u64 = 512 << 20;
 
 const EIO: i32 = 5;
 const ENOMEM: i32 = 12;
@@ -57,7 +67,7 @@ const EOPNOTSUPP: i32 = 95;
 pub(super) use makepad_os_apple_core::video_handoff::APPLE_AVD_HANDOFF_KEY;
 use makepad_os_apple_core::video_handoff::AppleAvdHandoff;
 
-/// Codec IDs matching `jit_host::hwdec_bridge`.
+/// Codec IDs matching `relax_host::hwdec_bridge`.
 const CODEC_H264: u32 = 1;
 const CODEC_MASK_H264: u32 = 1 << 0;
 
@@ -514,7 +524,6 @@ struct AvdH264SessionBuffers {
     scratch_c_dva: u64,
     scratch_d_dva: u64,
     coloc_a_dva: u64,
-    coloc_b_dva: u64,
     dpb_spans: Vec<MappedDmaSpan>,
     dpb_dvas: Vec<AvdDpbSlotDvas>,
     out_span: MappedDmaSpan,
@@ -545,8 +554,7 @@ impl AvdH264SessionBuffers {
             + layout.scratch_b_bytes
             + layout.scratch_c_bytes
             + layout.scratch_d_bytes
-            + layout.coloc_a_bytes
-            + layout.coloc_b_bytes;
+            + layout.coloc_a_bytes;
         let work_span = MappedDmaSpan::alloc_and_map(dart, &mut alloc, work_bytes)?;
         let mut off = 0u64;
         let mut carve = |sz: usize| -> u64 {
@@ -561,12 +569,11 @@ impl AvdH264SessionBuffers {
         let scratch_c_dva = carve(layout.scratch_c_bytes);
         let scratch_d_dva = carve(layout.scratch_d_bytes);
         let coloc_a_dva = carve(layout.coloc_a_bytes);
-        let coloc_b_dva = carve(layout.coloc_b_bytes);
 
         let mut dpb_spans = Vec::with_capacity(dpb_slots);
         let mut dpb_dvas = Vec::with_capacity(dpb_slots);
         for _ in 0..dpb_slots {
-            match MappedDmaSpan::alloc_and_map(dart, &mut alloc, layout.dpb_slot_total_bytes) {
+            match MappedDmaSpan::alloc_and_map(dart, &mut alloc, layout.dpb_slot_span_bytes()) {
                 Ok(span) => {
                     dpb_dvas.push(AvdDpbSlotDvas::from_contiguous(span.iova, &layout));
                     dpb_spans.push(span);
@@ -630,7 +637,6 @@ impl AvdH264SessionBuffers {
             scratch_c_dva,
             scratch_d_dva,
             coloc_a_dva,
-            coloc_b_dva,
             dpb_spans,
             dpb_dvas,
             out_span,
@@ -667,6 +673,40 @@ impl AvdH264SessionBuffers {
         Ok(())
     }
 
+    /// Every working buffer besides the FIFO, bitstream and output.
+    #[cfg(feature = "avd-selftest")]
+    fn probe_areas(&self) -> Vec<ProbeArea> {
+        let l = &self.layout;
+        let read = |span: &MappedDmaSpan, off: usize, len: usize| {
+            let mut buf = vec![0u8; len];
+            span.read_at(off, &mut buf);
+            buf
+        };
+        let work = [
+            ("pipe0", self.scratch_pipe0_dva, l.scratch_pipe0_bytes),
+            ("scratch_A", self.scratch_a_dva, l.scratch_a_bytes),
+            ("scratch_B", self.scratch_b_dva, l.scratch_b_bytes),
+            ("scratch_C", self.scratch_c_dva, l.scratch_c_bytes),
+            ("scratch_D", self.scratch_d_dva, l.scratch_d_bytes),
+            ("coloc_A", self.coloc_a_dva, l.coloc_a_bytes),
+        ];
+        let mut areas: Vec<ProbeArea> = work
+            .into_iter()
+            .map(|(name, dva, len)| ProbeArea {
+                name: String::from(name),
+                slot: None,
+                bytes: read(&self.work_span, (dva - self.work_span.iova) as usize, len),
+            })
+            .collect();
+        for (i, span) in self.dpb_spans.iter().enumerate() {
+            let recon = read(span, 0, l.dpb_slot_total_bytes);
+            let coloc = read(span, l.dpb_slot_total_bytes, l.coloc_b_bytes);
+            areas.push(ProbeArea { name: format!("recon[{i}]"), slot: Some(i), bytes: recon });
+            areas.push(ProbeArea { name: format!("coloc_B[{i}]"), slot: Some(i), bytes: coloc });
+        }
+        areas
+    }
+
     fn free(self, dart: &mut AvdDart) {
         self.work_span.free(dart);
         for s in self.dpb_spans {
@@ -677,11 +717,26 @@ impl AvdH264SessionBuffers {
     }
 }
 
-struct QueuedNv12Frame {
-    epoch: u64,
-    poc: i32,
-    meta: AvdFrameMetaC,
-    nv12: Vec<u8>,
+/// Content of one working buffer, and the DPB slot it belongs to.
+#[cfg(feature = "avd-selftest")]
+struct ProbeArea {
+    name: String,
+    slot: Option<usize>,
+    bytes: Vec<u8>,
+}
+
+/// The probe picture being decoded.
+#[cfg(feature = "avd-selftest")]
+struct ProbePic {
+    patch: ProbePatch,
+    /// Its exact NV12.
+    want: Vec<u8>,
+    /// Its DPB slot, the only one it may write.
+    slot: usize,
+    /// [`AvdH264SessionBuffers::probe_areas`] right before the submit.
+    before: Vec<ProbeArea>,
+    /// It changed another slot's picture or motion store.
+    clobbered: bool,
 }
 
 struct AvdH264Session {
@@ -692,10 +747,12 @@ struct AvdH264Session {
     buffers: Option<AvdH264SessionBuffers>,
     bitstream_buf: Vec<u8>,
     cmd: AvdCmdStream,
-    reorder_buf: Vec<QueuedNv12Frame>,
-    ready_queue: VecDeque<QueuedNv12Frame>,
-    reorder_delay: usize,
-    epoch: u64,
+    /// Pictures decoded since the last fault, by type (`I`, `P`, `B`).
+    decoded: [u32; 3],
+    output: AvdOutputQueue<AvdFrameMetaC>,
+    /// The next picture, while the B-picture probe runs.
+    #[cfg(feature = "avd-selftest")]
+    probe: Option<ProbePic>,
 }
 
 impl AvdH264Session {
@@ -708,11 +765,19 @@ impl AvdH264Session {
             buffers: None,
             bitstream_buf: Vec::new(),
             cmd: AvdCmdStream::default(),
-            reorder_buf: Vec::new(),
-            ready_queue: VecDeque::new(),
-            reorder_delay: 0,
-            epoch: 0,
+            decoded: [0; 3],
+            output: AvdOutputQueue::default(),
+            #[cfg(feature = "avd-selftest")]
+            probe: None,
         }
+    }
+
+    fn frame_timeout_ns(&self) -> u64 {
+        #[cfg(feature = "avd-selftest")]
+        if self.probe.is_some() {
+            return PROBE_TIMEOUT_NS;
+        }
+        FRAME_TIMEOUT_NS
     }
 
     fn ensure_buffers(
@@ -752,6 +817,16 @@ impl AvdH264Session {
         Ok(())
     }
 
+    /// Zeroes one DPB slot's colocated-MV store.
+    fn clear_coloc(&self, slot: usize) {
+        let Some(bufs) = self.buffers.as_ref() else { return };
+        let zeros = [0u8; 4096];
+        let end = bufs.layout.dpb_slot_span_bytes();
+        for off in (bufs.layout.dpb_slot_total_bytes..end).step_by(zeros.len()) {
+            bufs.dpb_spans[slot].write_at(off, &zeros);
+        }
+    }
+
     /// Writes the prepared slice payloads (plus 16 zero bytes guarding the hardware bitstream
     /// prefetch) to the bitstream span and builds the picture's command stream.
     fn stage_picture(&mut self, prep: &PreparedH264Picture) -> Result<(), i32> {
@@ -762,15 +837,24 @@ impl AvdH264Session {
         }
         bufs.bs_span.write_at(0, &self.bitstream_buf);
         bufs.bs_span.write_at(self.bitstream_buf.len(), &[0u8; 16]);
-        build_h264_cmdbuf(&prep.pic_params, &mut self.cmd).map_err(|_| -EINVAL)
-    }
-
-    fn drain_reorder_into_ready(&mut self) {
-        self.reorder_buf
-            .sort_by_key(|f| (f.epoch, f.poc));
-        for f in self.reorder_buf.drain(..) {
-            self.ready_queue.push_back(f);
+        #[cfg(feature = "avd-selftest")]
+        if let Some(probe) = self.probe.as_mut() {
+            bufs.work_span.write_at((bufs.vp_fifo_dva - bufs.work_span.iova) as usize, &[0u8; PROBE_FIFO_BYTES]);
+            // Mark what the picture should write, so a partial decode shows how far it came.
+            bufs.out_span.write_at(0, &vec![PROBE_MARK; bufs.out_span.len]);
+            bufs.work_span.write_at((bufs.coloc_a_dva - bufs.work_span.iova) as usize, &vec![PROBE_MARK; bufs.layout.coloc_a_bytes]);
+            let coloc_off = bufs.layout.dpb_slot_total_bytes;
+            bufs.dpb_spans[prep.cur_dpb_slot].write_at(coloc_off, &vec![PROBE_MARK; bufs.layout.coloc_b_bytes]);
+            for &slot in prep.clear_coloc_slots.iter().filter(|_| probe.patch.hw_intra) {
+                let mut intra = [0u8; COLOC_MB_BYTES];
+                bufs.dpb_spans[HW_INTRA_SLOT].read_at(coloc_off, &mut intra);
+                bufs.dpb_spans[slot].write_at(coloc_off, &intra.repeat(PROBE_W * PROBE_H / 256));
+            }
+            probe.slot = prep.cur_dpb_slot;
+            probe.before = bufs.probe_areas();
+            return probe.patch.build(&prep.pic_params, &mut self.cmd).map_err(|_| -EINVAL);
         }
+        build_h264_cmdbuf(&prep.pic_params, &mut self.cmd).map_err(|_| -EINVAL)
     }
 
     fn free(mut self, dart: &mut AvdDart) {
@@ -788,19 +872,24 @@ fn vui_matrix_code(matrix_coefficients: u8) -> u32 {
     }
 }
 
+/// Bytes of a tightly packed NV12 picture.
+fn nv12_len(display_w: u32, display_h: u32) -> usize {
+    let (dw, dh) = (display_w as usize, display_h as usize);
+    dw * dh + dw * (dh / 2)
+}
+
+/// Copies the picture out of the output surface to `dst`, which has [`nv12_len`] bytes.
 fn copy_cropped_nv12(
     bufs: &AvdH264SessionBuffers,
     display_w: u32,
     display_h: u32,
     crop_left: u32,
     crop_top: u32,
-    dst: &mut Vec<u8>,
+    dst: &mut [u8],
 ) {
     let dw = display_w as usize;
     let dh = display_h as usize;
     let y_bytes = dw * dh;
-    let uv_bytes = dw * (dh / 2);
-    dst.resize(y_bytes + uv_bytes, 0);
 
     let y_stride = bufs.layout.out_y_stride as usize;
     let uv_stride = bufs.layout.out_uv_stride as usize;
@@ -829,21 +918,45 @@ fn copy_cropped_nv12(
 }
 
 fn pop_ready_into(
-    queue: &mut VecDeque<QueuedNv12Frame>,
+    queue: &mut AvdOutputQueue<AvdFrameMetaC>,
     out_nv12: &mut [u8],
     out_meta: &mut AvdFrameMetaC,
 ) -> Result<usize, i32> {
-    let Some(front) = queue.front() else {
-        return Ok(0);
-    };
-    *out_meta = front.meta;
-    if out_nv12.len() < front.nv12.len() {
-        return Err(-ENOSPC);
+    // On `-ENOSPC` the metadata says how much room the picture needs.
+    queue.pop_into(out_nv12, out_meta).map_err(|_| -ENOSPC)
+}
+
+/// One picture's wait: on the decoder's interrupt, else a short spin for a tiny picture and then
+/// sleeps that grow with the time it takes.
+struct DecodeWait {
+    irq: Option<media::Wait>,
+    start_ns: u64,
+    nap_ns: Cell<i64>,
+}
+
+impl DecodeWait {
+    /// A lost interrupt costs this, [`media::Wait`] times in a row at most.
+    const GUARD_NS: i64 = 50_000_000;
+    const SPIN_NS: u64 = 50_000;
+    const NAP_NS: i64 = 50_000;
+    const MAX_NAP_NS: i64 = 500_000;
+
+    fn new() -> Self {
+        Self { irq: media::Wait::arm(Engine::Avd), start_ns: timer::monotonic_ns(), nap_ns: Cell::new(Self::NAP_NS) }
     }
-    let frame = queue.pop_front().unwrap();
-    let n = frame.nv12.len();
-    out_nv12[..n].copy_from_slice(&frame.nv12);
-    Ok(n)
+
+    fn sleep(&self) {
+        // The self-test decodes before there is a thread to put to sleep.
+        if sched_arm64::thread_current() == 0 || sched_arm64::thread_is_rt() != 0 { return timer::delay_us(5); }
+        match &self.irq {
+            Some(irq) if irq.trusted() => irq.sleep_for(Self::GUARD_NS, || Self::NAP_NS),
+            _ if timer::monotonic_ns().saturating_sub(self.start_ns) < Self::SPIN_NS => timer::delay_us(5),
+            Some(irq) => irq.sleep_for(Self::GUARD_NS, || self.nap()),
+            None => { media::wait(Engine::Avd, media::sequence(Engine::Avd), self.nap()); }
+        }
+    }
+
+    fn nap(&self) -> i64 { self.nap_ns.replace((self.nap_ns.get() * 2).min(Self::MAX_NAP_NS)) }
 }
 
 /// Live bare-metal Direct-AP `AVD v4` H.264 decoder engine managing `dart-avd` `SID 0` and
@@ -891,23 +1004,25 @@ impl AppleAvdEngine {
         let mut dart = match AvdDart::open(&dart_desc, chip) {
             Ok(d) => d,
             Err(e) => {
-                let _ = direct_drain_and_idle(&mmio, &TimerClock);
+                let _ = direct_drain_axi(&mmio, &TimerClock);
+                direct_idle(&mmio);
                 let _ = power_down_avd(&desc, &pmgr, &TimerClock);
                 return Err(e);
             }
         };
         if let Err(e) = init_avd_dart_direct(&desc, &mut dart) {
-            if direct_drain_and_idle(&mmio, &TimerClock).is_err() || dart.disable_main().is_err() {
+            if direct_drain_axi(&mmio, &TimerClock).is_err() || dart.disable_main().is_err() {
                 apple_hw::mark_dma_owner(apple_hw::DMA_OWNER_AVD);
                 return Err(format!("init_avd_dart_direct: {e:?}, DART retained until reset"));
             }
+            direct_idle(&mmio);
             let _ = power_down_avd(&desc, &pmgr, &TimerClock);
             return Err(format!("init_avd_dart_direct: {e:?}"));
         }
 
         let vm_size = dart_desc.vm_size;
-        let max_sessions = ((vm_size / (256 << 20)) as usize).clamp(1, 4);
-        let slot_iova_size = (vm_size / max_sessions as u64).min(256 << 20) & !(PAGE_16K - 1);
+        let max_sessions = ((vm_size / SESSION_IOVA_BYTES) as usize).clamp(1, 4);
+        let slot_iova_size = (vm_size / max_sessions as u64).min(SESSION_IOVA_BYTES) & !(PAGE_16K - 1);
         alog!(
             "[avd] Direct-AP AVD v4 ready: ver={avd_version:#010x} caps={avd_caps:#010x} mctl={mctl_status:#x} sessions={max_sessions}x{}MiB (M3 held in reset)",
             slot_iova_size >> 20,
@@ -934,71 +1049,82 @@ impl AppleAvdEngine {
         self.healthy && self.dart.quarantine.is_empty()
     }
 
+    /// Stops AXI, disables the stream and idles the engine. `dart-avd` sits behind the `AVD` fabric,
+    /// so it goes before the fabric sleeps.
     fn drain_and_disable(&mut self) -> Result<(), String> {
-        direct_drain_and_idle(&self.mmio, &TimerClock).map_err(|e| format!("AVD AXI drain: {e:?}"))?;
-        self.dart.disable_main().map_err(|e| format!("AVD DART disable: {e:?}"))
+        direct_drain_axi(&self.mmio, &TimerClock).map_err(|e| format!("AVD AXI drain: {e:?}"))?;
+        self.dart.disable_main().map_err(|e| format!("AVD DART disable: {e:?}"))?;
+        direct_idle(&self.mmio);
+        Ok(())
     }
 
-    /// Frees every session's DMA and DPB, pulses `ARST`, and re-initializes `dart-avd` and the
-    /// Direct-AP engine (`apple-m4-avd-decode.md` §4.3.5), retrying once before giving up.
+    /// Frees every session's DMA and DPB, power-cycles `AVD_SYS`, and re-initializes the Direct-AP
+    /// engine and `dart-avd` (`apple-m4-avd-decode.md` §4.3.5). `ARST` alone never reaches a wedged
+    /// engine, and one stuck inside a picture passes for a reset one, so recovery goes straight to
+    /// the power cycle and checks that the fabric really came back from it.
     fn recover_after_fault(&mut self, reason: &str) {
-        alog!("[avd] hardware fault ({reason}); running AXI drain + ARST + DART/Direct-AP re-init");
-        // Stop AXI and disable the stream before freeing any in-flight frame.
+        alog!("[avd] hardware fault ({reason}); running AXI drain + power cycle + Direct-AP/DART re-init");
+        // `serror_pending` latches, so the first step that reads `true` is the one that raised it.
+        let serr_fault = apple_hw::serror_pending();
         if let Err(e) = self.drain_and_disable() {
             alog!("[avd] {e}, retaining sessions for reboot");
             self.healthy = false;
             return;
         }
+        let serr_idle = apple_hw::serror_pending();
         for sess in self.sessions.values_mut() {
             if let Some(bufs) = sess.buffers.take() {
                 bufs.free(&mut self.dart);
             }
             sess.parser.reset_dpb();
+            sess.decoded = [0; 3];
         }
         for attempt in 1..=2 {
-            if let Err(e) = self.reset_avd_and_dart() {
-                alog!("[avd] recovery FAILED: {e}; marking AVD unhealthy");
-                self.healthy = false;
-                return;
-            }
-            match direct_init_avd_v4(&self.mmio, &TimerClock) {
-                Ok((_, _, st)) => {
-                    alog!("[avd] recovery complete: attempt={attempt} mctl={st:#x} serr={}", apple_hw::serror_pending());
+            match self.power_cycle() {
+                Ok(state) => {
+                    alog!("[avd] recovery complete: attempt={attempt} {state} (before: fault={serr_fault} idle={serr_idle})");
                     self.healthy = true;
                     return;
                 }
-                Err(e) => alog!("[avd] recovery attempt {attempt}: direct_init_avd_v4: {e:?}"),
-            }
-            // The engine init woke the fabric: drain it before another `ARST` (or before giving up).
-            if let Err(e) = self.drain_and_disable() {
-                alog!("[avd] {e}, retaining sessions for reboot");
-                break;
+                Err(e) => alog!("[avd] recovery attempt {attempt}: {e}"),
             }
         }
         alog!("[avd] recovery FAILED; marking AVD unhealthy");
         self.healthy = false;
     }
 
-    /// `ARST` pulse plus `dart-avd` re-init; the fabric stays asleep until `direct_init_avd_v4`.
-    fn reset_avd_and_dart(&mut self) -> Result<(), String> {
-        match self.desc.reset_ps_reg {
-            Some(reset_pa) => pulse_arst_reset(&self.pmgr, &TimerClock, reset_pa)
-                .map_err(|e| format!("ARST {reset_pa:#x}: {e:?}"))?,
-            None => alog!("[avd] no ARST register in ADT; re-initializing without a reset pulse"),
+    /// Takes `AVD_SYS` through power-off and brings it up in the order of [`Self::open`]: domain,
+    /// engine init (which wakes the fabric), then `dart-avd` behind it. The engine must be idle, and
+    /// is idle again on failure. Returns what the registers read, for the log.
+    fn power_cycle(&mut self) -> Result<String, String> {
+        power_down_avd(&self.desc, &self.pmgr, &TimerClock).map_err(|e| format!("power down: {e:?}"))?;
+        power_up_and_reset_avd(&self.desc, &self.pmgr, &TimerClock).map_err(|e| format!("power up: {e:?}"))?;
+        let serr_power = apple_hw::serror_pending();
+        let gates = format!("gates={:#x}/{:#x}", self.mmio.r32(AVD_FAB_ACTIVE_GATE), self.mmio.r32(AVD_FAB_LINK_ACTIVE));
+        if !direct_was_reset(&self.mmio) {
+            return Err(format!("the power cycle did not reset AVD: {gates}"));
         }
-        timer::delay_us(100);
-        let dart_desc = self.desc.dart.ok_or_else(|| String::from("dart-avd absent in ADT"))?;
-        if let Some(fpag) = dart_desc.fpag_reg {
-            for &slice in &dart_desc.fpag_slices[..usize::from(dart_desc.fpag_slice_count)] {
-                makepad_os_apple_core::apple_pmgr::set_fpag_clock_protect(&self.pmgr, fpag.base, slice, true)
-                    .map_err(|e| format!("FPAG slice {slice}: {e:?}"))?;
+        let mctl = match direct_init_avd_v4(&self.mmio, &TimerClock) {
+            Ok((_, _, st)) => st,
+            Err(e) => {
+                direct_idle(&self.mmio);
+                return Err(format!("{gates} direct_init_avd_v4: {e:?}"));
             }
-        }
+        };
+        let serr_init = apple_hw::serror_pending();
+        let (avp0, mctl13) = (self.mmio.r32(int_status(AVD_CH_AVP0)), self.mmio.r32(int_status(AVD_CH_MCTL)));
+        let ctulast = self.mmio.r32(AVD_CTULAST);
+        let dart_desc = self.desc.dart.ok_or_else(|| String::from("dart-avd absent in ADT"))?;
         // Retain even a partially initialized DART for shutdown to disable.
         self.dart = AvdDart::open(&dart_desc, self.chip_id as u16)?;
-        init_avd_dart_direct(&self.desc, &mut self.dart)
-            .map(|_| ())
-            .map_err(|e| format!("DART re-init: {e:?}"))
+        if let Err(e) = init_avd_dart_direct(&self.desc, &mut self.dart) {
+            let idle = self.drain_and_disable();
+            return Err(format!("{gates} DART re-init: {e:?} (idle={idle:?})"));
+        }
+        Ok(format!(
+            "{gates} mctl={mctl:#x} avp0={avp0:#x} mctl13={mctl13:#x} ctulast={ctulast:#x} serr: power={serr_power} init={serr_init} dart={}",
+            apple_hw::serror_pending(),
+        ))
     }
 
     pub(super) fn open_session(&mut self, codec: u32) -> Result<u64, i32> {
@@ -1045,12 +1171,12 @@ impl AppleAvdEngine {
         out_meta: &mut AvdFrameMetaC,
     ) -> Result<usize, i32> {
         let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
-        sess.drain_reorder_into_ready();
-        pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta)
+        sess.output.release_all();
+        pop_ready_into(&mut sess.output, out_nv12, out_meta)
     }
 
     /// Decodes one H.264 Annex-B access unit on `AVD v4` (`AVP0`, `ch = 4`).
-    /// If `pkt` is empty, pops the next already-queued frame from `ready_queue` (useful after
+    /// If `pkt` is empty, pops the next already-queued frame (useful after
     /// resizing on `-ENOSPC` or draining multiple frames after an IDR).
     pub(super) fn decode_packet(
         &mut self,
@@ -1065,11 +1191,11 @@ impl AppleAvdEngine {
         }
         if pkt.is_empty() {
             let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
-            return pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta);
+            return pop_ready_into(&mut sess.output, out_nv12, out_meta);
         }
 
         // Step 1: Parse parameter sets first so we can lazily allocate/resize `SID 0` buffers.
-        let (mb_w, mb_h, max_refs, reorder_hint) = {
+        let (mb_w, mb_h, max_refs) = {
             let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
             let sps_opt = match sess.parser.ingest_parameter_sets(pkt) {
                 Ok(s) => s,
@@ -1077,13 +1203,12 @@ impl AppleAvdEngine {
                 Err(_) => return Err(-EINVAL),
             };
             let Some(sps) = sps_opt else {
-                return pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta);
+                return pop_ready_into(&mut sess.output, out_nv12, out_meta);
             };
             (
                 sps.pic_width_in_mbs,
                 sps.pic_height_in_mbs,
                 usize::from(sps.max_num_ref_frames),
-                sps.max_num_reorder_frames,
             )
         };
 
@@ -1111,7 +1236,6 @@ impl AppleAvdEngine {
                 scratch_c: bufs.scratch_c_dva,
                 scratch_d: bufs.scratch_d_dva,
                 coloc_a: bufs.coloc_a_dva,
-                coloc_b: bufs.coloc_b_dva,
                 dpb_slots: &bufs.dpb_dvas,
                 out_y: bufs.out_y_dva,
                 out_y_stride: bufs.layout.out_y_stride,
@@ -1125,10 +1249,13 @@ impl AppleAvdEngine {
                 .prepare_access_unit(pkt, &addrs, &mut sess.bitstream_buf)
             {
                 Ok(Some(p)) => p,
-                Ok(None) => return pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta),
+                Ok(None) => return pop_ready_into(&mut sess.output, out_nv12, out_meta),
                 Err(AvdError::UnsupportedCodec) => return Err(-EOPNOTSUPP),
                 Err(_) => return Err(-EINVAL),
             };
+            for &slot in &prep.clear_coloc_slots {
+                sess.clear_coloc(slot);
+            }
             if let Err(e) = sess.stage_picture(&prep) {
                 if prep.is_ref {
                     sess.parser.reset_dpb();
@@ -1141,7 +1268,8 @@ impl AppleAvdEngine {
         // Step 3: Submit `CMDBUF[4]` words to `AVP0` and wait for hardware completion.
         let submit_res = {
             let sess = self.sessions.get(&session_id).ok_or(-EINVAL)?;
-            direct_submit_words(
+            let wait = DecodeWait::new();
+            direct_submit_words_with_wait(
                 &self.mmio,
                 AVD_CH_AVP0,
                 0,
@@ -1149,16 +1277,25 @@ impl AppleAvdEngine {
                 vp_fifo_bytes,
                 &sess.cmd,
                 &TimerClock,
-                FRAME_TIMEOUT_NS,
+                sess.frame_timeout_ns(),
+                || wait.sleep(),
             )
         };
+        #[cfg(feature = "avd-selftest")]
+        if let Some(sess) = self.sessions.get(&session_id) {
+            // Before recovery frees the buffers this reads.
+            let clobbered = self.log_probe_state(sess, submit_res.is_ok());
+            if let Some(probe) = self.sessions.get_mut(&session_id).and_then(|s| s.probe.as_mut()) {
+                probe.clobbered = clobbered;
+            }
+        }
 
         let dart_fault = self.dart.take_fault();
         let res = match (submit_res, dart_fault) {
             (Ok(r), None) => r,
             (Err(e), df) => {
                 if let Some(sess) = self.sessions.get(&session_id) {
-                    self.log_submit_diag(&e, df.as_ref(), &sess.cmd, &prepared);
+                    self.log_submit_diag(&e, df.as_ref(), sess, &prepared);
                 }
                 // Recovery frees every session's buffers and resets every DPB.
                 self.recover_after_fault(&format!("submit={e:?} dart={df:?}"));
@@ -1173,70 +1310,57 @@ impl AppleAvdEngine {
         let sess = self.sessions.get_mut(&session_id).ok_or(-EINVAL)?;
         sess.parser.commit_picture(&prepared);
 
-        // Step 4: Read cropped pitch-linear NV12 from `SWR` output and apply POC reorder.
-        if prepared.is_idr {
-            sess.drain_reorder_into_ready();
-            sess.epoch = sess.epoch.wrapping_add(1);
-        }
+        // Step 4: Read cropped pitch-linear NV12 from `SWR` output, in output order.
+        let len = nv12_len(prepared.display_width, prepared.display_height);
+        sess.output.start_picture(prepared.starts_order, prepared.drops_waiting, len);
         let has_b = prepared
             .pic_params
             .slices
             .iter()
             .any(|s| s.slice_type == AvdH264SliceType::B);
-        if let Some(r) = reorder_hint {
-            sess.reorder_delay = usize::from(r);
-        } else if has_b && sess.reorder_delay == 0 {
-            sess.reorder_delay = max_refs.clamp(1, 4);
-        }
+        sess.decoded[if has_b { 2 } else { usize::from(!prepared.pic_params.refs.is_empty()) }] += 1;
 
-        let mut nv12 = Vec::new();
-        {
-            let bufs = sess.buffers.as_ref().ok_or(-ENOMEM)?;
+        let bufs = sess.buffers.as_ref().ok_or(-ENOMEM)?;
+        let copy_to = |dst: &mut [u8]| {
             copy_cropped_nv12(
                 bufs,
                 prepared.display_width,
                 prepared.display_height,
                 prepared.crop_left_px,
                 prepared.crop_top_px,
-                &mut nv12,
-            );
-        }
+                dst,
+            )
+        };
         let meta = AvdFrameMetaC {
             width: prepared.display_width,
             height: prepared.display_height,
             pts_100ns,
             matrix: vui_matrix_code(prepared.matrix_coefficients),
             full_range: u32::from(prepared.full_range),
-            nv12_bytes: nv12.len() as u32,
+            nv12_bytes: len as u32,
             decode_us: (res.elapsed_ns / 1000) as u32,
         };
-        let frame = QueuedNv12Frame {
-            epoch: sess.epoch,
-            poc: prepared.poc,
-            meta,
-            nv12,
-        };
-
-        if sess.reorder_delay == 0 {
-            sess.ready_queue.push_back(frame);
-        } else {
-            sess.reorder_buf.push(frame);
-            if sess.reorder_buf.len() > sess.reorder_delay {
-                sess.reorder_buf.sort_by_key(|f| (f.epoch, f.poc));
-                let earliest = sess.reorder_buf.remove(0);
-                sess.ready_queue.push_back(earliest);
+        if sess.output.is_next(prepared.output_poc, prepared.reorder_depth) {
+            if let Some(dst) = out_nv12.get_mut(..len) {
+                copy_to(dst);
+                *out_meta = meta;
+                return Ok(len);
             }
         }
-        pop_ready_into(&mut sess.ready_queue, out_nv12, out_meta)
+        let mut nv12 = sess.output.buffer();
+        copy_to(&mut nv12);
+        sess.output.push(prepared.output_poc, meta, nv12, prepared.reorder_depth);
+        pop_ready_into(&mut sess.output, out_nv12, out_meta)
     }
 
     /// One-line picture + engine snapshot for a failed submit. `fe_next` is the first command word
     /// `AVP0` has not consumed, exact once every word was pushed (a `HardwareFault`).
-    fn log_submit_diag(&self, err: &AvdError, dart: Option<&DartFault>, cmd: &AvdCmdStream, prep: &PreparedH264Picture) {
+    fn log_submit_diag(&self, err: &AvdError, dart: Option<&DartFault>, sess: &AvdH264Session, prep: &PreparedH264Picture) {
         use apple_avd::direct::{
-            cmdbuf_cap, cmdbuf_ctrl, cmdbuf_used, fifo_flag, fifo_rp, fifo_wp, int_enable, int_status,
-            AVD_CH_MCTL, AVD_CTULAST, AVD_MCTL_STATUS,
+            cmdbuf_cap, cmdbuf_ctrl, cmdbuf_used, fifo_flag, fifo_rp, fifo_wp, int_enable,
+            AVD_DMA_STATUS_CLR, AVD_MCTL_STATUS,
         };
+        let cmd = &sess.cmd;
         let pic = &prep.pic_params;
         let types: String = pic
             .slices
@@ -1280,6 +1404,126 @@ impl AppleAvdEngine {
             apple_hw::seam_faults(),
             apple_hw::serror_pending(),
         );
+        if let Some(s) = pic.slices.first() {
+            alog!(
+                "[avd] submit diag: decoded_ipb={:?} l0={:?} l1={:?} temporal={} l1_0_lt={} coloc_cleared={:?} bs_len={} qp={} cabac_init={} t8x8={} d8x8={} poc_diffs={:?} vp_dma={:#x} be_dma=({:#x},{:#x})",
+                sess.decoded,
+                s.ref_list_l0,
+                s.ref_list_l1,
+                s.temporal_direct,
+                s.b_l1_0_lt,
+                prep.clear_coloc_slots,
+                s.bs_len,
+                s.slice_qp,
+                s.cabac_init_idc,
+                pic.transform_8x8_mode_flag,
+                pic.direct_8x8_inference_flag,
+                pic.refs.iter().map(|r| r.poc_diff).collect::<Vec<_>>(),
+                self.mmio.r32(AVD_DMA_STATUS_CLR),
+                self.mmio.r32(0x0110_e80c),
+                self.mmio.r32(0x0110_e810),
+            );
+        }
+        for (row, words) in cmd.words.chunks(16).enumerate() {
+            alog!("[avd] cmdbuf[{:3}] {words:08x?}", row * 16);
+        }
+    }
+
+    /// What a probe submit left behind: completion state, macroblocks in the output surface, which
+    /// working buffers changed, and the first two macroblocks' motion as stored. A picture that did not
+    /// come out right also prints the stream `AVP0` wrote to the VP->BE FIFO. Returns whether the
+    /// picture changed a DPB slot other than its own.
+    #[cfg(feature = "avd-selftest")]
+    fn log_probe_state(&self, sess: &AvdH264Session, ok: bool) -> bool {
+        use apple_avd::direct::{fifo_flag, fifo_rp, fifo_wp, AVD_DMA_STATUS_CLR, AVD_MCTL_STATUS};
+        let (Some(probe), Some(bufs)) = (sess.probe.as_ref(), sess.buffers.as_ref()) else { return false };
+        let r = |off: u32| self.mmio.r32(off);
+        let words = |raw: &[u8]| -> Vec<u32> {
+            raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let mut out = vec![0; nv12_len(PROBE_W as u32, PROBE_H as u32)];
+        copy_cropped_nv12(bufs, PROBE_W as u32, PROBE_H as u32, 0, 0, &mut out);
+        let (exact, touched) = count_mbs(&out, &probe.want, PROBE_MARK);
+        alog!(
+            "[avd-probe]   ok={ok} words={} slot={} wp={:#x} rp={:#x} fl={:#x} avp0={:#x} mctl={:#x} mctl_st={:#x} ctulast={:#x} vp_dma={:#x} be_dma={:#x}/{:#x} out_mbs: exact={exact} touched={touched} of {}",
+            sess.cmd.words.len(),
+            probe.slot,
+            r(fifo_wp(0)),
+            r(fifo_rp(0)),
+            r(fifo_flag(0)),
+            r(int_status(AVD_CH_AVP0)),
+            r(int_status(AVD_CH_MCTL)),
+            r(AVD_MCTL_STATUS),
+            r(AVD_CTULAST),
+            r(AVD_DMA_STATUS_CLR),
+            r(0x0110_e80c),
+            r(0x0110_e810),
+            PROBE_W * PROBE_H / 256,
+        );
+        if let Some(at) = (0..out.len()).find(|&i| out[i] != probe.want[i]) {
+            alog!("[avd-probe]   out: first wrong byte {at:#x}: {:02x?} want {:02x?}", &out[at..out.len().min(at + 8)], &probe.want[at..out.len().min(at + 8)]);
+            let mut raw = [0u8; PROBE_FIFO_BYTES];
+            bufs.work_span.read_at((bufs.vp_fifo_dva - bufs.work_span.iova) as usize, &mut raw);
+            for (row, w) in words(&raw).chunks(16).enumerate() {
+                alog!("[avd-probe]   fifo[{:3}] {w:08x?}", row * 16);
+            }
+        }
+        let mut changes = String::new();
+        let mut clobbered = false;
+        let areas = bufs.probe_areas();
+        for (now, was) in areas.iter().zip(&probe.before) {
+            let differs = |i: &usize| now.bytes[*i] != was.bytes[*i];
+            let Some(first) = (0..now.bytes.len()).find(differs) else { continue };
+            let last = (0..now.bytes.len()).rfind(differs).unwrap_or(first);
+            let bytes = (first..=last).filter(differs).count();
+            let _ = write!(changes, " {}={bytes}@{first:#x}..{:#x}", now.name, last + 1);
+            clobbered |= now.slot.is_some_and(|slot| slot != probe.slot);
+        }
+        alog!("[avd-probe]   changed bytes:{changes}{}", if clobbered { " CLOBBERED A REFERENCE" } else { "" });
+        let mut own = [0u8; 2 * COLOC_MB_BYTES];
+        bufs.dpb_spans[probe.slot].read_at(bufs.layout.dpb_slot_total_bytes, &mut own);
+        for (mb, raw) in own.chunks(COLOC_MB_BYTES).enumerate() {
+            alog!("[avd-probe]   coloc_B[{}] mb{mb} {:08x?}", probe.slot, words(raw));
+        }
+        clobbered
+    }
+
+    /// Decodes one probe case in a session of its own. Its verdict is that of the first picture that
+    /// did not come out right: `EXACT`, `PIXELS` (it decoded to another picture), `CLOBBER` (it
+    /// changed another DPB slot), `HANG` or `ERROR`; `SETUP` when no session opened.
+    #[cfg(feature = "avd-selftest")]
+    fn run_probe_case(&mut self, case: &ProbeCase) -> &'static str {
+        let clip = case.shape.clip();
+        let Ok(sid) = self.open_session(CODEC_H264) else { return "SETUP" };
+        let mut verdict = "EXACT";
+        for (k, (au, want)) in clip.aus.iter().zip(clip.nv12).enumerate() {
+            let mut nv12 = vec![0u8; want.len()];
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                let want = want.clone();
+                sess.probe = Some(ProbePic { patch: case.patch, want, slot: 0, before: Vec::new(), clobbered: false });
+            }
+            let mut meta = AvdFrameMetaC::default();
+            let mut res = self.decode_packet(sid, au, k as i64, &mut nv12, &mut meta);
+            if res == Ok(0) {
+                res = self.flush_session(sid, &mut nv12, &mut meta); // a B waits in the reorder queue
+            }
+            let clobbered = self.sessions.get(&sid).and_then(|s| s.probe.as_ref()).is_some_and(|p| p.clobbered);
+            verdict = match res {
+                Err(e) if e == -EIO => "HANG",
+                Ok(n) if n != want.len() => "ERROR",
+                Err(_) => "ERROR",
+                Ok(_) if clobbered => "CLOBBER",
+                Ok(_) if nv12 != want => "PIXELS",
+                Ok(_) => "EXACT",
+            };
+            let wrong = nv12.iter().zip(&want).filter(|(a, b)| a != b).count();
+            alog!("[avd-probe]   {} pic {k}: {verdict} res={res:?} dec={}us wrong_bytes={wrong}", case.name, meta.decode_us);
+            if verdict != "EXACT" {
+                break;
+            }
+        }
+        let _ = self.close_session(sid);
+        verdict
     }
 
     pub(super) fn build_handoff(&self) -> AppleAvdHandoff {
@@ -1415,7 +1659,7 @@ extern "C" fn avd_handoff_close(ctx: u64, session_id: u64) -> i32 {
 }
 
 /// Opens the resident Direct-AP `AVD v4` H.264 decoder engine, pins it on the kernel heap for
-/// `makepad-jit`, and returns its `MKPAVD01` handoff.
+/// `makepad-relax`, and returns its `MKPAVD01` handoff.
 pub(super) fn open_resident_decoder(
     chip: u16,
     reserved: &[DtbMemRegion],
@@ -1427,6 +1671,9 @@ pub(super) fn open_resident_decoder(
     let opening = RESIDENT_AVD_CTX.begin_open().ok_or("resident decoder unavailable")?;
     let t0 = timer::monotonic_ns();
     let engine = AppleAvdEngine::open(chip, &graph)?;
+    let lines = &engine.desc.irqs[..usize::from(engine.desc.irq_count)];
+    let routed = media::boot_allows() && media::register_engine(Engine::Avd, lines, None);
+    alog!("[avd] completion interrupts {lines:#x?} {}", if routed { "ready" } else { "off; polling" });
     let open_ms = timer::monotonic_ns().saturating_sub(t0) / 1_000_000;
     let ptr = Box::into_raw(Box::new(engine));
     // SAFETY: the Box is private until publication, and stays pinned until drain.
@@ -1461,13 +1708,31 @@ pub(super) fn quiesce_resident_decoder() {
 /// - Gate D2: Live `1920x1080` High-Profile CABAC (`AVE` -> `AVD v4`) loopback proving 8 color
 ///   bars in decoded pitch-linear `1920x1080` NV12, live decode latency in µs, and simultaneous
 ///   `SCALER0 + AVE + AVD` coexistence with `0` faults & clean teardown.
+/// - Gate D3: Synthetic `128x96` I/P/B clips ([`PROBE_CASES`]) with pixel-exact expectations, each in
+///   a fresh session: every kind of B picture with the shipping command words, and no picture may
+///   touch another one's reconstruction or motion store. Two comparison cases do not count.
 #[cfg(feature = "avd-selftest")]
 pub(super) struct AvdSelftest {
     chip: u16,
     reserved: Vec<DtbMemRegion>,
     ready_since: Option<u64>,
     done: bool,
+    probe: Option<ProbeRun>,
 }
+
+/// Gate D3 in progress. Each `poll` runs one case, so the console drains the 64 KiB log ring before
+/// the next.
+#[cfg(feature = "avd-selftest")]
+struct ProbeRun {
+    engine: AppleAvdEngine,
+    verdicts: Vec<&'static str>,
+    next_at: u64,
+    seam_pre: u32,
+    serror_pre: bool,
+}
+
+#[cfg(feature = "avd-selftest")]
+const PROBE_MARK: u8 = 0xa5;
 
 #[cfg(feature = "avd-selftest")]
 mod selftest_clip {
@@ -1539,11 +1804,12 @@ mod selftest_clip {
 #[cfg(feature = "avd-selftest")]
 impl AvdSelftest {
     pub(super) fn new(chip: u16, reserved: &[DtbMemRegion]) -> Self {
-        Self { chip, reserved: reserved.to_vec(), ready_since: None, done: false }
+        Self { chip, reserved: reserved.to_vec(), ready_since: None, done: false, probe: None }
     }
 
     pub(super) fn poll(&mut self, console_ready: bool) -> bool {
         if self.done {
+            self.poll_probe();
             return true;
         }
         if !console_ready {
@@ -1631,9 +1897,10 @@ impl AvdSelftest {
         // Gate D2: Live `1920x1080` High-Profile CABAC (`AVE` -> `AVD v4`) loopback + coexistence.
         #[cfg(feature = "board-apple")]
         if graph.scalers[0].is_some() && graph.ave.is_some() {
+            use apple_ave::AveCodec;
             const W: u32 = 1920;
             const H: u32 = 1080;
-            match super::apple_video::open_resident_pipeline(self.chip, &self.reserved, W, H, 60, 12_000) {
+            match super::apple_video::open_resident_pipeline(self.chip, &self.reserved, AveCodec::H264, W, H, 60, 12_000) {
                 Ok(vid_handoff) => {
                     let vctx = vid_handoff.ctx;
                     let enc_rgbx_addr = vid_handoff.encode_rgbx_fn;
@@ -1649,7 +1916,55 @@ impl AvdSelftest {
                     if let Ok(sid) = engine.open_session(CODEC_H264) {
                         let mut d2_ok = true;
                         let mut total_dec_us = 0u64;
-                        for f in 0..4u32 {
+                        // The encoder's SPS says nothing of reordering, so the decoder holds pictures back: they
+                        // come with later calls or the flush, and `pts_100ns` tells which one it is.
+                        const FRAMES: usize = 4;
+                        const FRAME_100NS: i64 = 166_667;
+                        let mut shown = 0usize;
+                        let mut check = |nv12: &[u8], meta: &AvdFrameMetaC| {
+                            let frame = shown;
+                            shown += 1;
+                            if meta.pts_100ns != frame as i64 * FRAME_100NS {
+                                alog!("[avd-test] D2 1080p picture#{frame} FAIL: pts={}", meta.pts_100ns);
+                                d2_ok = false;
+                            }
+                            total_dec_us += u64::from(meta.decode_us);
+                            // Sample center row `y = 540` across all 8 bars (offset by shift) for both Y and UV.
+                            let row = 540usize * W as usize;
+                            let uv_row = y_len + 270usize * W as usize;
+                            let mut bar_y = [0u8; 8];
+                            let mut bar_u = [0u8; 8];
+                            let mut bar_v = [0u8; 8];
+                            for bar in 0..8usize {
+                                let cx = ((bar * 240 + 120 + W as usize) - frame * 32) % W as usize;
+                                bar_y[bar] = nv12[row + cx];
+                                let uv_x = cx & !1;
+                                bar_u[bar] = nv12[uv_row + uv_x];
+                                bar_v[bar] = nv12[uv_row + uv_x + 1];
+                            }
+                            // Limited-range BT.709 targets for r/g/b in {24, 220}:
+                            // Bar 0 = Dark (Y~37), Bar 1 = Red (Y~72, U~109, V~216),
+                            // Bar 2 = Green (Y~157), Bar 4 = Blue (Y~49, U~215, V~120),
+                            // Bar 7 = White (Y~205).
+                            let bars_valid = bar_y[0] < 50
+                                && bar_y[7] > 190
+                                && bar_y[2] > bar_y[4]
+                                && bar_v[1] > 180
+                                && bar_u[4] > 180
+                                && bar_u[1] < 120
+                                && bar_v[4] <= 124;
+                            if !bars_valid {
+                                d2_ok = false;
+                            }
+                            let y_sum: u64 = nv12[..y_len].iter().map(|&b| u64::from(b)).sum();
+                            alog!(
+                                "[avd-test] D2 1080p CABAC frame#{frame} dec={}us y_sum={y_sum} y={bar_y:?} u1/4={}/{} v1/4={}/{} ok={bars_valid}",
+                                meta.decode_us,
+                                bar_u[1], bar_u[4], bar_v[1], bar_v[4],
+                            );
+                        };
+                        let mut fed_ok = true;
+                        for f in 0..FRAMES as u32 {
                             // Fill 8 vertical color bars shifted slightly per frame so P-frames have motion.
                             let shift = (f as usize) * 32;
                             for x in 0..W as usize {
@@ -1676,58 +1991,40 @@ impl AvdSelftest {
                             );
                             if enc_rc <= 0 {
                                 alog!("[avd-test] D2 AVE encode frame#{f} FAIL rc={enc_rc}");
-                                d2_ok = false;
+                                fed_ok = false;
                                 break;
                             }
                             let au_len = enc_rc as usize;
+                            alog!("[avd-test] D2 1080p CABAC frame#{f} key={is_key} au={au_len}B");
                             let mut meta = AvdFrameMetaC::default();
-                            match engine.decode_packet(sid, &au_buf[..au_len], i64::from(f) * 166_667, &mut nv12, &mut meta) {
-                                Ok(n) if n == nv12.len() => {
-                                    total_dec_us += u64::from(meta.decode_us);
-                                    // Sample center row `y = 540` across all 8 bars (offset by shift) for both Y and UV.
-                                    let row = 540usize * W as usize;
-                                    let uv_row = y_len + 270usize * W as usize;
-                                    let mut bar_y = [0u8; 8];
-                                    let mut bar_u = [0u8; 8];
-                                    let mut bar_v = [0u8; 8];
-                                    for bar in 0..8usize {
-                                        let cx = ((bar * 240 + 120 + W as usize) - shift) % W as usize;
-                                        bar_y[bar] = nv12[row + cx];
-                                        let uv_x = cx & !1;
-                                        bar_u[bar] = nv12[uv_row + uv_x];
-                                        bar_v[bar] = nv12[uv_row + uv_x + 1];
-                                    }
-                                    // Limited-range BT.709 targets for r/g/b in {24, 220}:
-                                    // Bar 0 = Dark (Y~37), Bar 1 = Red (Y~72, U~109, V~216),
-                                    // Bar 2 = Green (Y~157), Bar 4 = Blue (Y~49, U~215, V~120),
-                                    // Bar 7 = White (Y~205).
-                                    let bars_valid = bar_y[0] < 50
-                                        && bar_y[7] > 190
-                                        && bar_y[2] > bar_y[4]
-                                        && bar_v[1] > 180
-                                        && bar_u[4] > 180
-                                        && bar_u[1] < 120
-                                        && bar_v[4] <= 124;
-                                    if !bars_valid {
-                                        d2_ok = false;
-                                    }
-                                    let y_sum: u64 = nv12[..y_len].iter().map(|&b| u64::from(b)).sum();
-                                    alog!(
-                                        "[avd-test] D2 1080p CABAC frame#{f} key={is_key} au={au_len}B dec={}us y_sum={y_sum} y={bar_y:?} u1/4={}/{} v1/4={}/{} ok={bars_valid}",
-                                        meta.decode_us,
-                                        bar_u[1], bar_u[4], bar_v[1], bar_v[4],
-                                    );
-                                }
+                            match engine.decode_packet(sid, &au_buf[..au_len], i64::from(f) * FRAME_100NS, &mut nv12, &mut meta) {
+                                Ok(0) => {}
+                                Ok(n) if n == nv12.len() => check(&nv12, &meta),
                                 other => {
                                     alog!("[avd-test] D2 1080p AVD decode frame#{f} FAIL: {other:?}");
-                                    d2_ok = false;
+                                    fed_ok = false;
                                     break;
                                 }
                             }
                         }
+                        while fed_ok {
+                            let mut meta = AvdFrameMetaC::default();
+                            match engine.flush_session(sid, &mut nv12, &mut meta) {
+                                Ok(0) => break,
+                                Ok(n) if n == nv12.len() => check(&nv12, &meta),
+                                other => {
+                                    alog!("[avd-test] D2 1080p AVD flush FAIL: {other:?}");
+                                    fed_ok = false;
+                                }
+                            }
+                        }
+                        if shown != FRAMES {
+                            alog!("[avd-test] D2 1080p FAIL: {shown} of {FRAMES} pictures came out");
+                        }
+                        let d2_ok = d2_ok && fed_ok && shown == FRAMES;
                         let _ = engine.close_session(sid);
                         if d2_ok {
-                            let avg_us = total_dec_us / 4;
+                            let avg_us = total_dec_us / FRAMES as u64;
                             let fps_x10 = if avg_us > 0 { 10_000_000 / avg_us } else { 0 };
                             alog!(
                                 "[avd-test] GATE D2 (1920x1080 CABAC AVE->AVD loopback, 4f): PASS avg={avg_us}us (~{}.{} FPS)",
@@ -1744,6 +2041,35 @@ impl AvdSelftest {
             }
         }
 
+        let _ = apple_wdt::arm_recovery(30);
+        self.probe = Some(ProbeRun { engine, verdicts: Vec::new(), next_at: 0, seam_pre, serror_pre });
+        true
+    }
+
+    /// Gate D3: one case, or the summary and shutdown after the last.
+    fn poll_probe(&mut self) {
+        let Some(run) = self.probe.as_mut() else { return };
+        if timer::monotonic_ns() < run.next_at {
+            return;
+        }
+        let _ = apple_wdt::arm_recovery(30);
+        let i = run.verdicts.len();
+        if let Some(case) = PROBE_CASES.get(i).filter(|_| run.engine.is_healthy()) {
+            alog!("[avd-probe] case {i:02} {}", case.name);
+            let verdict = run.engine.run_probe_case(case);
+            alog!("[avd-probe] case {i:02} {} -> {verdict}", case.name);
+            run.verdicts.push(verdict);
+            run.next_at = timer::monotonic_ns() + 100_000_000;
+            return;
+        }
+        let Some(ProbeRun { engine, verdicts, seam_pre, serror_pre, .. }) = self.probe.take() else { return };
+        alog!("[avd-probe] SUMMARY {i}/{} cases healthy={}", PROBE_CASES.len(), engine.is_healthy());
+        for (i, (case, verdict)) in PROBE_CASES.iter().zip(&verdicts).enumerate() {
+            alog!("[avd-probe] SUMMARY {i:02} {verdict:7} {}{}", case.name, if case.ships() { "" } else { " (comparison)" });
+        }
+        let shipping_ok = PROBE_CASES.iter().enumerate().all(|(i, c)| !c.ships() || verdicts.get(i) == Some(&"EXACT"));
+        alog!("[avd-test] GATE D3 (128x96 I/P/B GOPs, every B kind with the shipping words): {}", if shipping_ok { "PASS" } else { "FAIL" });
+
         let sd = engine.shutdown();
         alog!(
             "[avd-test] shutdown={sd:?} seam={seam_pre}->{} serror={serror_pre}->{}",
@@ -1754,6 +2080,5 @@ impl AvdSelftest {
         // Keep a rolling 20 s AP watchdog armed after selftest so any host/teardown stall
         // automatically returns cleanly to Stage-1 instead of hanging.
         let _ = apple_wdt::arm_recovery(20);
-        true
     }
 }

@@ -4,9 +4,9 @@
 //! RAM. Its per-frame state (one byte per frame between the aligned base and end of RAM) is carved from the
 //! largest usable range.
 //!
-//! Heap: power-of-two size classes carved from whole frames, each class
-//! a free list threaded through its free chunks; anything larger is a buddy block of its own.
-//! Every operation is O(1) apart from the buddy's split and merge.
+//! Heap: power-of-two size classes carved from whole frames; anything larger is a buddy block of
+//! its own. Each core allocates and frees small chunks through its own magazines and goes to the
+//! shared free lists, under `HEAP`, for half a magazine at a time.
 //!
 //! A kernel block of a MiB or more that the buddy cannot hand out contiguously (past
 //! `MAX_ORDER`, or with RAM fragmented) takes its frames from anywhere instead, mapped back to
@@ -15,14 +15,16 @@
 //! itself: DMA buffers come from `alloc_frames`, and every PAL block keeps to the direct map
 //! (`guest_layout`), where uaccess and the guest's DMA expect it.
 
-use super::mmu::phys_to_virt;
+use super::{mmu::phys_to_virt, RacyCell, MAX_CPUS};
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use makepad_os_core::abi::{PhysMemKind, PhysMemRegion, VA_WC_BASE};
 use makepad_os_core::buddy::{BuddyAllocator, BuddyNode, PhysNodeAccess};
 use makepad_os_core::dtb::DtbMemRegion;
-use makepad_os_core::hal::PhysAddr;
+use makepad_os_core::hal::{Arch, PhysAddr};
+use makepad_os_core::lockdep::assert_alloc_allowed;
 use makepad_os_core::reclaim::Watermarks;
+use makepad_os_core::slab::{chunk_mag_cap, ChunkLists, Magazine};
 use makepad_os_core::sync::IrqSpinLock;
 
 #[cfg(feature = "board-apple")]
@@ -50,8 +52,49 @@ impl PhysNodeAccess for Hhdm {
         (phys_to_virt((pfn as u64) * (page_size as u64)) as *mut BuddyNode).write(node)
     }
     unsafe fn zero_frames(&self, pfn: usize, count: usize, page_size: usize) {
-        core::ptr::write_bytes(phys_to_virt((pfn as u64) * (page_size as u64)) as *mut u8, 0, count * page_size)
+        zero_frames((pfn as u64) * (page_size as u64), count * page_size)
     }
+}
+
+/// Zeroes `len` bytes of frames through the direct map, which holds RAM as Normal memory and is
+/// up before the first frame is handed out: `dc zva` applies where `DCZID_EL0` permits it.
+///
+/// # Safety
+/// The caller owns the frames.
+pub(super) unsafe fn zero_frames(pa: u64, len: usize) {
+    let dczid: u64;
+    core::arch::asm!("mrs {}, dczid_el0", out(reg) dczid, options(nomem, nostack, preserves_flags));
+    let (va, block) = (phys_to_virt(pa), 4usize << (dczid & 15));
+    // `DZP` prohibits the instruction. A frame is a whole number of the blocks, 2 KiB at most.
+    if dczid & 1 << 4 != 0 || (va as usize | len) & (block - 1) != 0 {
+        core::ptr::write_bytes(va as *mut u8, 0, len);
+        return;
+    }
+    for at in (va..va + len as u64).step_by(block) {
+        core::arch::asm!("dc zva, {}", in(reg) at, options(nostack, preserves_flags));
+    }
+}
+
+/// One zeroed frame the caller has not mapped yet. Goes back when dropped.
+pub(super) struct SpareFrame(u64);
+
+impl SpareFrame {
+    pub(super) fn zeroed() -> Option<Self> {
+        let pa = alloc_frames(0)?;
+        // SAFETY: a fresh frame.
+        unsafe { zero_frames(pa, PAGE) };
+        Some(Self(pa))
+    }
+
+    pub(super) fn take(self) -> u64 {
+        let pa = self.0;
+        core::mem::forget(self);
+        pa
+    }
+}
+
+impl Drop for SpareFrame {
+    fn drop(&mut self) { free_frames(self.0, 0); }
 }
 
 /// IRQs and FIQs stay masked while held: an interrupt on this core never spins on its own
@@ -132,7 +175,7 @@ pub fn alloc_frames_below(order: usize, limit: u64) -> Option<u64> {
 }
 
 /// `2^order` contiguous frames, each an order-0 allocation of its own: freed one by one.
-fn alloc_run(order: usize) -> Option<u64> {
+pub(super) fn alloc_run(order: usize) -> Option<u64> {
     take(1 << order, |b| b.alloc_contiguous(&Hhdm, 1 << order))
 }
 
@@ -160,6 +203,12 @@ pub fn free_frame_count() -> u64 {
     BUDDY.lock().as_ref().map_or(0, |b| b.free_frames() as u64)
 }
 
+/// Non-blocking snapshot for hard-IRQ diagnostics; returns `None` if `BUDDY` is contended.
+#[cfg(feature = "board-rk3566")]
+pub fn try_free_frame_count() -> Option<u64> {
+    BUDDY.try_lock().map(|g| g.as_ref().map_or(0, |b| b.free_frames() as u64))
+}
+
 pub fn total_frame_count() -> u64 {
     TOTAL_FRAMES.load(Ordering::Relaxed)
 }
@@ -181,13 +230,53 @@ const CLASSES: usize = 8;
 const MIN_CLASS_SHIFT: u32 = 4; // 16 B
 const MAX_SMALL: usize = 1 << (CLASSES - 1 + MIN_CLASS_SHIFT as usize);
 
-struct Heap {
-    /// Direct-map address of the first free chunk of each class, 0 when empty.
-    free: [u64; CLASSES],
+/// The free chunks no core holds, by their direct-map address.
+static HEAP: IrqSpinLock<ChunkLists<CLASSES>, super::Arm64> = IrqSpinLock::new(ChunkLists::new());
+/// Blocks past the small classes. The small ones count on the core that handled them.
+static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// One core's side of the heap, on cache lines of its own.
+#[repr(align(128))]
+struct CoreHeap {
+    /// Touched only by this core with interrupts masked, so no lock guards them.
+    mags: RacyCell<[Magazine; CLASSES]>,
+    /// Bytes handed out less bytes taken back here: wraps where other cores' chunks come home.
+    bytes: AtomicU64,
 }
 
-static HEAP: IrqSpinLock<Heap, super::Arm64> = IrqSpinLock::new(Heap { free: [0; CLASSES] });
-static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+static CORES: [CoreHeap; MAX_CPUS] = [const {
+    CoreHeap { mags: RacyCell::new([const { Magazine::new() }; CLASSES]), bytes: AtomicU64::new(0) }
+}; MAX_CPUS];
+
+/// Runs `f` on this core's magazine of `class`, interrupts masked, and adds `bytes` to its count
+/// when it succeeds.
+fn with_magazine<T>(class: usize, bytes: u64, f: impl FnOnce(&mut Magazine) -> Option<T>) -> Option<T> {
+    let saved = super::Arm64::disable_irqs();
+    let core = &CORES[super::core_index()];
+    // SAFETY: only this core gets here for this slot, and nothing interrupts it. `f` allocates
+    // nothing from the heap.
+    let result = f(unsafe { &mut (*core.mags.get())[class] });
+    if result.is_some() {
+        // No other core writes the counter, so it needs no atomic update.
+        core.bytes.store(core.bytes.load(Ordering::Relaxed).wrapping_add(bytes), Ordering::Relaxed);
+    }
+    super::Arm64::restore_irqs(saved);
+    result
+}
+
+/// Refills an empty magazine from the shared list, or from a fresh frame when that is empty too.
+fn refill(class: usize, mag: &mut Magazine) -> Option<()> {
+    let chunk = 1usize << (class as u32 + MIN_CLASS_SHIFT);
+    let mut heap = HEAP.lock();
+    if heap.is_empty(class) {
+        let base = phys_to_virt(alloc_frames(0)?) as usize;
+        // Lowest first off the list.
+        // SAFETY: the chunks of a fresh frame.
+        for i in (0..PAGE / chunk).rev() { unsafe { heap.push(class, base + i * chunk) }; }
+    }
+    heap.fill(class, mag, chunk_mag_cap(chunk).div_ceil(2));
+    Some(())
+}
 
 fn class_of(size: usize) -> usize {
     let size = size.max(1 << MIN_CLASS_SHIFT).next_power_of_two();
@@ -197,7 +286,6 @@ fn class_of(size: usize) -> usize {
 // Thread::new requests exactly one Vec<u128> of STACK_SIZE bytes. Give
 // this entire layout class a guarded kernel VA. The PA selects the slot,
 // so no extra allocator, bookkeeping or permanent VA consumption is needed.
-#[cfg(not(feature = "board-apple"))]
 fn guarded(layout: Layout) -> bool {
     layout.size() == super::entry::STACK_SIZE && layout.align() == core::mem::align_of::<u128>()
 }
@@ -211,31 +299,40 @@ pub(super) fn guest_layout(layout: Layout) -> Layout {
     layout.align_to(PAGE).unwrap_or(layout)
 }
 
-#[cfg(not(feature = "board-apple"))]
 mod stacks {
     use super::{free_frames, PAGE};
-    use super::super::{entry::STACK_SIZE, mmu};
-    use makepad_os_core::{abi::VA_KERNEL_BASE, arm64::PteFlags};
+    use super::super::{board::vm, entry::STACK_SIZE};
+    use makepad_os_core::arm64::PteFlags;
 
-    // One slot per aligned buddy block, below the kernel image and above
-    // the MMIO windows and the large window. No linker or guest mapping uses this interval.
+    // One slot per aligned buddy block in 0xffff_e000_0000_0000..0xffff_f000_0000_0000, above the
+    // large window and below what the board keeps near the top of the high half. Stride is
+    // 2 * STACK_SIZE: the lower half is an unmapped guard (bit STACK_SHIFT == 0) and the upper
+    // half is the mapped stack (bit STACK_SHIFT == 1), so vectors::MKP_VENTRY detects stack
+    // overflow in constant time without touching any system register.
     const BASE: u64 = 0xffff_e000_0000_0000;
-    const STRIDE: u64 = (STACK_SIZE + PAGE) as u64;
+    const END: u64 = 0xffff_f000_0000_0000;
+    #[cfg(feature = "board-apple")]
+    const _: () = assert!(END <= super::super::apple_mmu::APPLE_JIT_RX_BASE && END <= super::super::apple_mmu::DEVICES);
+    #[cfg(not(feature = "board-apple"))]
+    const _: () = assert!(END <= makepad_os_core::abi::VA_KERNEL_BASE);
+    const STRIDE: u64 = (STACK_SIZE * 2) as u64;
     const _: () = assert!(STACK_SIZE.is_power_of_two() && STACK_SIZE % PAGE == 0);
+    const _: () = assert!(BASE == 0xffff_e000_0000_0000 && END == 0xffff_f000_0000_0000);
     const _: () = assert!(super::LARGE_END <= BASE);
 
     pub(super) fn map(pa: u64) -> Option<u64> {
+        debug_assert_eq!(pa % STACK_SIZE as u64, 0);
         let slot = pa / STACK_SIZE as u64;
-        if slot >= (VA_KERNEL_BASE - BASE) / STRIDE { return None; }
-        let va = BASE + slot * STRIDE + PAGE as u64;
+        if slot >= (END - BASE) / STRIDE { return None; }
+        let va = BASE + slot * STRIDE + STACK_SIZE as u64;
         let pages: [_; STACK_SIZE / PAGE] = core::array::from_fn(|i| (pa + (i * PAGE) as u64, false));
-        mmu::map_pages_owned(va, &pages, PteFlags::KernelRw).ok()?;
+        vm::map_pages_owned(va, &pages, PteFlags::KernelRw).ok()?;
         Some(va)
     }
 
     pub(super) fn release(va: u64, order: usize) {
         let pa = (va - BASE) / STRIDE * STACK_SIZE as u64;
-        mmu::unmap_range_batched(va, STACK_SIZE as u64, |_| {});
+        vm::unmap_range_batched(va, STACK_SIZE as u64, |_| {});
         free_frames(pa, order);
     }
 }
@@ -536,18 +633,25 @@ mod window {
     }
 }
 
-/// Allocate kernel metadata without invoking the global OOM handler.
-pub(super) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, T> {
+/// Room for a `T`, for `Box::write` to fill, without invoking the global OOM handler. Taken before a
+/// device starts, it keeps what owns the device from failing for want of memory afterwards.
+pub(super) fn try_room<T>() -> Option<alloc::boxed::Box<core::mem::MaybeUninit<T>>> {
     use alloc::boxed::Box;
     let layout = Layout::new::<T>();
-    if layout.size() == 0 { return Ok(Box::new(value)); }
-    // SAFETY: the global allocation matches Box<T> exactly. Initialize it
-    // once before transferring ownership. Return ownership on failure.
+    if layout.size() == 0 { return Some(Box::new_uninit()); }
+    // SAFETY: the layout is not empty, and the global allocation matches the box exactly. Its
+    // content may be uninitialized.
     unsafe {
-        let ptr = alloc::alloc::alloc(layout).cast::<T>();
-        if ptr.is_null() { return Err(value); }
-        ptr.write(value);
-        Ok(Box::from_raw(ptr))
+        let ptr = alloc::alloc::alloc(layout).cast::<core::mem::MaybeUninit<T>>();
+        if ptr.is_null() { None } else { Some(Box::from_raw(ptr)) }
+    }
+}
+
+/// Allocate kernel metadata without invoking the global OOM handler.
+pub(super) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, T> {
+    match try_room() {
+        Some(room) => Ok(alloc::boxed::Box::write(room, value)),
+        None => Err(value),
     }
 }
 
@@ -555,31 +659,20 @@ pub struct KernelHeap;
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        assert_alloc_allowed::<super::Arm64>();
         let size = layout.size().max(layout.align());
         if size <= MAX_SMALL {
             let class = class_of(size);
-            let chunk = 1usize << (class as u32 + MIN_CLASS_SHIFT);
-            let mut heap = HEAP.lock();
-            if heap.free[class] == 0 {
-                let Some(pa) = alloc_frames(0) else { return core::ptr::null_mut() };
-                let base = phys_to_virt(pa);
-                // Thread the new frame's chunks onto the list, lowest first.
-                for i in (0..PAGE / chunk).rev() {
-                    let c = base + (i * chunk) as u64;
-                    (c as *mut u64).write(heap.free[class]);
-                    heap.free[class] = c;
-                }
-            }
-            let c = heap.free[class];
-            heap.free[class] = (c as *const u64).read();
-            HEAP_BYTES.fetch_add(chunk as u64, Ordering::Relaxed);
-            return c as *mut u8;
+            let chunk = 1u64 << (class as u32 + MIN_CLASS_SHIFT);
+            return with_magazine(class, chunk, |mag| {
+                if mag.is_empty() { refill(class, mag)?; }
+                mag.pop()
+            }).map_or(core::ptr::null_mut(), |c| c as *mut u8);
         }
         let order = order_for(layout.size(), layout.align());
         match alloc_frames(order) {
             Some(pa) => {
                 let va = phys_to_virt(pa);
-                #[cfg(not(feature = "board-apple"))]
                 let va = if guarded(layout) {
                     let Some(mapped) = stacks::map(pa) else {
                         free_frames(pa, order);
@@ -600,6 +693,7 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        assert_alloc_allowed::<super::Arm64>();
         if large::contains(ptr) {
             HEAP_BYTES.fetch_sub(window::mapped_len(layout.size(), PAGE), Ordering::Relaxed);
             large::free(ptr as u64, layout.size());
@@ -608,15 +702,17 @@ unsafe impl GlobalAlloc for KernelHeap {
         let size = layout.size().max(layout.align());
         if size <= MAX_SMALL {
             let class = class_of(size);
-            let mut heap = HEAP.lock();
-            (ptr as *mut u64).write(heap.free[class]);
-            heap.free[class] = ptr as u64;
-            HEAP_BYTES.fetch_sub(1 << (class as u32 + MIN_CLASS_SHIFT), Ordering::Relaxed);
+            let chunk = 1usize << (class as u32 + MIN_CLASS_SHIFT);
+            let cap = chunk_mag_cap(chunk);
+            with_magazine(class, (chunk as u64).wrapping_neg(), |mag| {
+                // SAFETY: the magazine holds only free chunks of its class.
+                if mag.len() >= cap { unsafe { HEAP.lock().drain(class, mag, cap.div_ceil(2)) }; }
+                mag.push(ptr as usize).then_some(())
+            });
             return;
         }
         let order = order_for(layout.size(), layout.align());
         HEAP_BYTES.fetch_sub((PAGE << order) as u64, Ordering::Relaxed);
-        #[cfg(not(feature = "board-apple"))]
         if guarded(layout) {
             stacks::release(ptr as u64, order);
             return;
@@ -627,6 +723,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 
     /// A window block of a MiB or more resizes where it is; anything else moves.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        assert_alloc_allowed::<super::Arm64>();
         if large::contains(ptr) && new_size >= LARGE_MIN && large::resize(ptr as u64, layout.size(), new_size) {
             HEAP_BYTES.fetch_add(window::mapped_len(new_size, PAGE), Ordering::Relaxed);
             HEAP_BYTES.fetch_sub(window::mapped_len(layout.size(), PAGE), Ordering::Relaxed);
@@ -645,5 +742,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 
 /// Bytes the heap has handed out and not had back.
 pub fn heap_bytes() -> u64 {
-    HEAP_BYTES.load(Ordering::Relaxed)
+    let sum = CORES.iter().fold(HEAP_BYTES.load(Ordering::Relaxed), |sum, c| sum.wrapping_add(c.bytes.load(Ordering::Relaxed)));
+    // A chunk that moves between cores during the walk can count as freed alone.
+    (sum as i64).max(0) as u64
 }

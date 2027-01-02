@@ -1,6 +1,6 @@
 //! Controlq and shared-memory transport (venus-wire.md §3).
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64};
 
 const IDLE: u32 = 1;
 const FATAL: u32 = 2;
@@ -8,6 +8,12 @@ const ALIVE: u32 = 4;
 const CREATE: u32 = 1000384000;
 const MONITOR: u32 = 1000384006;
 const PRIORITY: u32 = 1000384007;
+/// Shortest wait between two heartbeats, or the guest could keep the host spinning.
+const MIN_HEARTBEAT: Duration = Duration::from_millis(1);
+/// How often an empty ring is read before it is reported idle: at first, and
+/// after a long time without work. Even an endless idleTimeout costs little.
+const FAST_POLL: Duration = Duration::from_micros(20);
+const SLOW_POLL: Duration = Duration::from_millis(1);
 
 struct Stream {
     memory: SharedBlob,
@@ -47,6 +53,8 @@ struct Consumer {
     // Never replay its completed inner commands or repeat their reply seeks.
     indirect: Option<(usize, usize)>,
     progress: bool,
+    /// The last command or notification, until the ring is idle.
+    active: Option<Instant>,
 }
 
 pub(super) struct Ring {
@@ -59,6 +67,10 @@ pub(super) struct Ring {
     extra: u64,
     extra_len: u64,
     heartbeat: Option<Duration>,
+    /// The guest notifies at most once in this time, even if the ring is idle.
+    /// Reporting idle any sooner would lose the commands it wrote meanwhile.
+    awake: Duration,
+    notified: AtomicBool,
     // Never trust a guest write to the consumer cursor to retire a fence.
     consumed: AtomicU32,
     virtqueue: AtomicU64,
@@ -74,14 +86,14 @@ impl Ring {
             let value = r.u32()?;
             if ty == MONITOR {
                 ensure(value > 0)?;
-                heartbeat = Some(Duration::from_micros(u64::from(value.div_ceil(2))));
+                heartbeat = Some(Duration::from_micros(u64::from(value.div_ceil(2))).max(MIN_HEARTBEAT));
             }
         }
         ensure(r.u32()? == 0)?;
         let mem = shared.blob(r.u32()?)?;
         let offset = r.u64()?;
         let size = r.u64()?;
-        r.u64()?; // idleTimeout; this consumer parks as soon as the ring is empty
+        let awake = Duration::from_nanos(r.u64()?);
         ensure(offset & 3 == 0 && offset.checked_add(size).is_some_and(|end| end <= mem.len()))?;
         let (head, tail, status) = (r.u64()?, r.u64()?, r.u64()?);
         let (buffer, len, extra, extra_len) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -101,7 +113,8 @@ impl Ring {
         Ok(Self {
             mem, head: offset + head, tail: offset + tail, status: offset + status,
             buffer: offset + buffer, capacity: len as u32, extra: offset + extra, extra_len,
-            heartbeat, consumed: AtomicU32::new(cursor), virtqueue: AtomicU64::new(0),
+            heartbeat, awake, notified: AtomicBool::new(false),
+            consumed: AtomicU32::new(cursor), virtqueue: AtomicU64::new(0),
             closed: AtomicBool::new(false), consumer: Mutex::default(),
         })
     }
@@ -121,8 +134,13 @@ impl Ring {
         let tail = self.mem.word(self.tail)?;
         let status = self.mem.word(self.status)?;
         if self.heartbeat.is_some() { status.fetch_or(ALIVE, Ordering::Release); }
+        if self.notified.swap(false, Ordering::AcqRel) { consumer.active = Some(Instant::now()); }
         let mut end = tail.load(Ordering::Acquire);
         if head == end {
+            if let Some(quiet) = consumer.active.map(|at| at.elapsed()).filter(|&quiet| quiet < self.awake) {
+                return Ok((false, Some((quiet / 4).clamp(FAST_POLL, SLOW_POLL))))
+            }
+            consumer.active = None;
             // Pair with the producer's SeqCst tail store and IDLE load.
             status.fetch_or(IDLE, Ordering::SeqCst);
             end = tail.load(Ordering::SeqCst);
@@ -147,6 +165,7 @@ impl Ring {
             self.mem.word(self.head)?.store(cursor, Ordering::Release);
             self.consumed.store(cursor, Ordering::Release);
         }
+        consumer.active = Some(Instant::now());
         Ok((true, None))
     }
 
@@ -245,6 +264,7 @@ impl Vulkan {
                 let (progress, retry) = ring.drain(self)?;
                 active |= progress;
                 delay = delay.into_iter().chain(retry).chain(ring.heartbeat).min();
+                fence(Ordering::SeqCst);
                 if before != ring.consumed.load(Ordering::Acquire) || ring.closed.load(Ordering::Acquire) {
                     (self.wake)();
                 }
@@ -263,14 +283,22 @@ impl Vulkan {
 pub(super) struct Wait {
     pub timeline: u8,
     pub fence: u64,
-    goals: Vec<(Arc<Ring>, Option<u32>)>,
+    goals: Vec<Goal>,
 }
+
+/// A ring and the position it must reach, or None until it has closed.
+type Goal = (Arc<Ring>, Option<u32>);
 
 impl Wait {
     pub fn ready(&self) -> bool {
         self.goals.iter().all(|(ring, goal)| match goal {
             Some(target) => ring.reached(*target),
-            None => ring.consumer.try_lock().is_ok(),
+            None => {
+                // Pairs with the fence in `consume`: either the decoder has let
+                // go of the ring, or it sees the close and wakes the device.
+                fence(Ordering::SeqCst);
+                ring.consumer.try_lock().is_ok()
+            }
         })
     }
 }
@@ -278,7 +306,10 @@ impl Wait {
 impl Context {
     pub(super) fn control(&mut self, timeline: u8, fence: Option<u64>, cs: &[u8]) -> Result<bool> {
         let mut r = Reader::new(cs);
-        let mut goals = Vec::new();
+        let mut goals: Vec<Goal> = Vec::new();
+        // The goal of each ring. However often a stream waits for a ring, only
+        // its furthest target counts.
+        let mut waiting = FastMap::default();
         while r.remaining() > 0 {
             let (op, reply) = r.command()?;
             ensure(!reply)?;
@@ -294,15 +325,17 @@ impl Context {
             let ring = self.shared.rings.lock().map_err(|_| Fatal)?.get(&id).cloned().ok_or(Fatal)?;
             match op {
                 189 => {
-                    ensure(!self.waits.iter().any(|w| w.goals.iter()
-                        .any(|(other, target)| Arc::ptr_eq(other, &ring) && target.is_some_and(|s| !ring.reached(s)))))?;
+                    ensure(!self.waits.iter().flat_map(|w| &w.goals).chain(&goals)
+                        .any(|(other, target)| Arc::ptr_eq(other, &ring) && target.is_some_and(|s| !ring.reached(s))))?;
                     ring.closed.store(true, Ordering::Release);
                     self.shared.rings.lock().map_err(|_| Fatal)?.remove(&id);
+                    waiting.remove(&id);
                     goals.push((ring, None));
                 }
                 190 => {
                     r.u32()?; // producer cursor is advisory, tail is authoritative
                     ensure(r.u32()? == 0)?;
+                    ring.notified.store(true, Ordering::Release);
                 }
                 191 => {
                     let offset = r.u64()?;
@@ -318,7 +351,14 @@ impl Context {
                     let head = ring.consumed.load(Ordering::Acquire);
                     if head.wrapping_sub(target) >= 1 << 31 {
                         ensure(target.wrapping_sub(head) <= ring.capacity)?;
-                        goals.push((ring, Some(target)));
+                        match waiting.entry(id).or_insert(goals.len()) {
+                            &mut n if n < goals.len() => {
+                                // Both targets are ahead of the cursor by at most the capacity.
+                                let furthest = goals[n].1.get_or_insert(target);
+                                if target.wrapping_sub(*furthest) < 1 << 31 { *furthest = target; }
+                            }
+                            _ => goals.push((ring, Some(target))),
+                        }
                     }
                 }
                 _ => return Err(Fatal),
@@ -327,8 +367,14 @@ impl Context {
         self.wake();
         let wait = Wait { timeline, fence: fence.unwrap_or(0), goals };
         if wait.ready() { return Ok(true) }
-        ensure(fence.is_some())?;
-        self.waits.push(wait);
+        if fence.is_some() {
+            self.waits.push(wait);
+        } else {
+            // Linux sends the wait of a blob request without a fence. The
+            // device holds that request, and all others, until this has passed.
+            ensure(self.barrier.is_none())?;
+            self.barrier = Some(wait);
+        }
         Ok(false)
     }
 }
@@ -385,6 +431,38 @@ mod wait_tests {
     }
 
     #[test]
+    fn an_empty_ring_is_idle_only_after_its_timeout() {
+        let mut vk = Vulkan::soft().unwrap();
+        let mut ring = ring(&vk, 1, &[]);
+        ring.awake = Duration::from_secs(3600);
+        // A slow machine may read a little later than the test expects.
+        let polls = |ring: &Ring, vk: &mut Vulkan, first: Duration|
+            matches!(ring.drain(vk), Ok((false, Some(period))) if (first..=SLOW_POLL).contains(&period));
+        let idle = |ring: &Ring| ring.mem.word(ring.status).unwrap().load(Ordering::SeqCst) & IDLE != 0;
+        assert_eq!((ring.drain(&mut vk), idle(&ring)), (Ok((false, None)), true));
+
+        // The guest sends no second notification, so its next command must be seen without one.
+        let mut query = Writer::default();
+        query.words(&[252, 0]);
+        query.u64(0);
+        for n in 1..3 {
+            ring.mem.write(ring.buffer + 16 * (n - 1), &query.0).unwrap();
+            ring.mem.word(ring.tail).unwrap().store(16 * n as u32, Ordering::SeqCst);
+            assert_eq!((ring.drain(&mut vk), idle(&ring)), (Ok((true, None)), false));
+            assert!(polls(&ring, &mut vk, FAST_POLL) && !idle(&ring));
+        }
+        // It takes ever fewer looks at a quiet ring, but never too few.
+        ring.consumer.lock().unwrap().active = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(polls(&ring, &mut vk, SLOW_POLL) && !idle(&ring));
+        ring.awake = Duration::ZERO;
+        assert_eq!((ring.drain(&mut vk), idle(&ring)), (Ok((false, None)), true));
+        // A notification alone starts the time again.
+        ring.awake = Duration::from_secs(3600);
+        ring.notified.store(true, Ordering::Release);
+        assert!(polls(&ring, &mut vk, FAST_POLL));
+    }
+
+    #[test]
     fn cumulative_wait_cannot_pass_an_earlier_wait_on_another_ring() {
         let vk = Vulkan::soft().unwrap();
         let a = Arc::new(ring(&vk, 1, &[]));
@@ -394,13 +472,60 @@ mod wait_tests {
             timeline, fence, goals: vec![(ring.clone(), Some(16))],
         };
         backend.contexts.insert(1, Context {
-            shared: vk.shared.clone(), decoder: None, reported: false,
+            shared: vk.shared.clone(), decoder: None, barrier: None, reported: false,
             waits: vec![wait(&a, 1, 7), wait(&b, 1, 8), wait(&b, 2, 9)],
         });
         b.consumed.store(16, Ordering::Release);
         assert_eq!(backend.service(), [(1, 2, 9)]);
         a.consumed.store(16, Ordering::Release);
         assert_eq!(backend.service(), [(1, 1, 7), (1, 1, 8)]);
+    }
+
+    #[test]
+    fn repeated_waits_for_a_ring_keep_one_goal() {
+        let vk = Vulkan::soft().unwrap();
+        let mut context = Context { shared: vk.shared.clone(), decoder: None, barrier: None, reported: false, waits: Vec::new() };
+        for id in [1, 2] {
+            let ring = Arc::new(ring(&vk, id, &[]));
+            vk.shared.rings.lock().unwrap().insert(id.into(), ring);
+        }
+        let wait = |cs: &mut Writer, id: u64, target: u64| {
+            cs.words(&[253, 0]);
+            cs.u64(id);
+            cs.u64(target);
+        };
+        let mut cs = Writer::default();
+        for n in 0..5000 {
+            wait(&mut cs, 1, [16, 64, 32][n % 3]);
+            wait(&mut cs, 2, 8);
+        }
+        assert_eq!(context.control(0, Some(1), &cs.0), Ok(false));
+        let targets: Vec<_> = context.waits[0].goals.iter().map(|(_, target)| *target).collect();
+        assert_eq!(targets, [Some(64), Some(8)]);
+
+        // A stream cannot close a ring that it still waits for.
+        let mut cs = Writer::default();
+        wait(&mut cs, 1, 16);
+        cs.words(&[189, 0]);
+        cs.u64(1);
+        context.waits.clear();
+        assert_eq!(context.control(0, Some(2), &cs.0), Err(Fatal));
+        assert!(vk.shared.rings.lock().unwrap().contains_key(&1));
+    }
+
+    #[test]
+    fn heartbeat_period_has_a_floor() {
+        let vk = Vulkan::soft().unwrap();
+        vk.shared.registry.lock().unwrap().blobs.insert(1, SharedBlob::new(4096).unwrap());
+        for (micros, period) in [(1, MIN_HEARTBEAT), (3_000_000, Duration::from_millis(1500))] {
+            let mut create = Writer::default();
+            create.u64(1);
+            create.chain(CREATE, &[MONITOR]);
+            create.words(&[micros, 0, 1]);
+            for x in [0, 4096, 0, 0, 64, 128, 192, 1024, 1216, 4] { create.u64(x); }
+            let ring = Ring::create(&vk.shared, &mut Reader::new(&create.0)).unwrap();
+            assert_eq!(ring.heartbeat, Some(period));
+        }
     }
 
     #[test]

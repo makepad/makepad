@@ -1,6 +1,6 @@
 //! Native host symbol names and signatures included in JIT cache identities.
 
-/// Trusted native service call exported by `os/jit_host/src/service_host.rs` on every board.
+/// Trusted native service call exported by `os/relax_host/src/service_host.rs` on every board.
 pub const SERVICE_HOST_C_ABI_EXPORT: (&str, &str) = (
     "mkp_service_call",
     "unsafe extern \"C\" fn(*const u64, *const u8, usize, *mut u8, usize, *mut u64) -> i32",
@@ -18,6 +18,7 @@ pub const DHO900_HOST_C_ABI_EXPORTS: &[(&str, &str)] = &[
     ("__mkp_dho900_capture", "extern \"C\" fn(u8, *mut u16, u32, *mut u32, *mut u8) -> i64"),
     ("__mkp_dho900_configure", "extern \"C\" fn(u8, u64, u32, f64, u8, u8, f64, u8) -> i32"),
     ("__mkp_dho900_panel_read", "extern \"C\" fn(*mut u8, usize) -> isize"),
+    ("__mkp_dho900_panel_wait", "extern \"C\" fn(u32) -> i32"),
     ("__mkp_dho900_panel_write", "extern \"C\" fn(*const u8, usize) -> isize"),
     ("__mkp_dho900_reboot_to_stock", "extern \"C\" fn(u64) -> i32"),
 ];
@@ -55,6 +56,7 @@ const X86_WM_EXPORTS: &[(&str, &str)] = &[
     ("mkp_jit_prewarm_status", "extern \"C\" fn(*mut u8, usize) -> i64"),
     ("mkp_monotonic_ns", "extern \"C\" fn() -> u64"),
     ("mkp_net_mac", "extern \"C\" fn(*mut u8) -> i32"),
+    ("mkp_net_notify_ready", "extern \"C\" fn(u32, i16)"),
     ("mkp_net_register_ops", "extern \"C\" fn(*const NetSocketOps) -> i32"),
     ("mkp_net_rx_frame", "extern \"C\" fn(*mut u8, usize, i64) -> i64"),
     ("mkp_net_tx_frame", "extern \"C\" fn(*const u8, usize) -> i32"),

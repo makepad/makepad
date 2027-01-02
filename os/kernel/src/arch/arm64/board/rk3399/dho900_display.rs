@@ -6,17 +6,18 @@
 //! HDMI head through a shared page following the PAL scanout rows.
 
 use super::{mm_heap, mmu, rk3399_boot::{pmu_power_up_and_unidle, soc_mmio}, boot_store::STORE, sched_arm64, timer};
-use super::dho900_hw::SleepClock;
+use super::dho900_hw::{DeviceLine, SleepClock, ETIMEDOUT};
 use super::vectors::uaccess;
 use makepad_os_core::lockdep::rank;
 use super::sched_arm64::KMutex;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::VA_MMIO_BASE;
-use makepad_os_core::drv::Mmio;
+use makepad_os_core::drv::{irq::Progress, resources::Generation, Mmio};
+use makepad_os_core::dtb::DtbMemRegion;
 use makepad_os_rk3399_soc::{
     cru_grf::{
-        hiword, Grf, PinFunc, Pull, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE,
+        hiword, Cru, Grf, PinFunc, PllId, Pull, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE,
         PLL_CON0_FBDIV_MASK, PLL_CON1_MASK, PLL_CON2_FRAC_MASK, PLL_CON2_LOCK,
         PLL_CON3_DSMPD, PLL_CON3_PWRDOWN, PLL_CON3_WORK_MODE_MASK, PMUCRU_BASE,
         PMUCRU_CLKGATE_CON0, PMUGRF_BASE, PMUGRF_GPIO0A_IOMUX, PMU_BASE,
@@ -29,13 +30,13 @@ use makepad_os_rk3399_soc::{
 use makepad_os_core::edid::{DisplayMode, MAX_EDID_MODES};
 use rk3399_display::{
     board::{DisplayBoard, Pin},
-    hdmi::{timing_from_mode, Hdmi, HdmiError, TmdsPhyConfig, DDC_IOMUX_FUNC, DDC_PINS, HDMI_BASE},
+    hdmi::{bits, reg, timing_from_mode, Hdmi, HdmiError, PhySnapshot, DDC_IOMUX_FUNC, DDC_PINS, HDMI_BASE, RK3399_TMDS_PHY},
     mipi_dsi::{panel_on, Dsi, DSI_BASE},
     multi_head::{
-        rk3399_vpll_dclk, HdmiAnswer, HdmiMailbox, HdmiOutputMode, HdmiRequestGate, HdmiSwapchain, HotplugEvent,
-        Rk3399DualDisplay, HDMI_FB_MAX_BYTES, HDMI_MODE_FILTER, HEAD_HDMI, HPD_POLL_NS, VOPB_ID,
+        hdmi_framebuffer, rk3399_vpll_dclk, HdmiAnswer, HdmiMailbox, HdmiOutputMode, HdmiRequestGate, HdmiSwapchain, HotplugEvent, MultiHeadError,
+        PanelPower, Rk3399DualDisplay, HDMI_BUFFERS, HDMI_FB_MAX_BYTES, HDMI_MODE_FILTER, HEAD_HDMI, HPD_POLL_NS, LCD_BACKLIGHT_PERMILLE, VOPB_ID,
     },
-    vop::{Framebuffer, Vop, VOPB_BASE, VOPL_BASE},
+    vop::{self, Framebuffer, ScanoutFaults, Vop, VOPB_BASE, VOPL_BASE},
 };
 
 pub const WIDTH: usize = 1024;
@@ -46,19 +47,15 @@ const VOPL_IOMMU_BASE: u64 = 0xFF8F_3F00;
 const VOPB_IOMMU_BASE: u64 = 0xFF90_3F00;
 const DISPLAY_BYTES: usize = FB_BYTES + core::mem::size_of::<HdmiMailbox>();
 const _: () = assert!(DISPLAY_BYTES <= 4096 << FB_ALLOC_ORDER && FB_BYTES % core::mem::align_of::<HdmiMailbox>() == 0);
-/// Two independently allocated DMA32 framebuffers. Each fits every advertised mode.
+/// Independently allocated DMA32 framebuffers ([`HDMI_BUFFERS`]). Each fits every advertised mode.
 const HDMI_FB_ALLOC_ORDER: usize = 11;
 const _: () = assert!((1u64 << HDMI_FB_ALLOC_ORDER) * 4096 >= HDMI_FB_MAX_BYTES);
 /// VPLL (`CRU_VPLL_CON0..3`) feeds VOPB's `dclk_vop0`; `CLKSEL_CON49`: [7:0] divider,
 /// [9:8] source (0 = VPLL), [11] 0 = divider (not fractional) output.
 const CRU_VPLL_CON0: u64 = 0xC0;
 const CRU_CLKSEL_DCLK_VOP0: u16 = 49;
-/// The DHO924S's DW-HDMI TMDS PHY settings by pixel clock, as `hdmi::tmds_phy_for` reads them.
-/// Empty until they are read back from this board at 74.25 and 148.5 MHz (the `[UNKNOWN]` entry
-/// in `os/docs/hw/dho900/rk3399-soc-io-map.md`; `dump_hdmi_phy_and_clocks` logs the registers).
-/// Until then a sink is detected, its EDID read, logged and published with every mode VOPB
-/// could scan out, and reported as not driven, while VOPB, VPLL and the PHY are left untouched.
-static DHO_TMDS_PHY: [(u64, TmdsPhyConfig); 0] = [];
+/// The bus clocks of VOPB and VOPL (`vop::vop_bus_clock_writes`).
+const CRU_CLKSEL_VOP_BUS: [u64; 2] = [47, 48];
 /// Power domains PD_VIO (20), PD_VO (21) and PD_HDCP (24, the DW-HDMI's domain, a child of
 /// PD_VIO), in `PMU_PWRDN_CON` / `PMU_PWRDN_ST`.
 const PD_VIO_VO: u32 = PD_VIO | PD_VO;
@@ -68,8 +65,12 @@ const IDLE_HDCP: u32 = 1 << 22;
 /// `CRU_SOFTRST_CON17`: VOPB's axi/ahb/dclk resets (bits 2, 6, 8) and VOPL's (3, 7, 9).
 const SOFTRST_VOPB: u16 = (1 << 2) | (1 << 6) | (1 << 8);
 const SOFTRST_VOPL: u16 = (1 << 3) | (1 << 7) | (1 << 9);
+/// `CRU_SOFTRST_CON16`: resetn_hdmi_ctrl (4) and resetn_hdcp_ctrl (5).
+const CRU_SOFTRST_CON16: u64 = CRU_BASE + CRU_SOFTRST_CON0 + 16 * 4;
+const SOFTRST_HDMI: u16 = (1 << 4) | (1 << 5);
 /// `GRF_SOC_CON20`: bit 6 picks the VOP feeding HDMI (0 = VOPB).
 const GRF_SOC_CON20: u64 = 0x6250;
+const RK_MMU_DTE_ADDR: u64 = 0x00;
 const RK_MMU_STATUS: u64 = 0x04;
 const RK_MMU_COMMAND: u64 = 0x08;
 const RK_MMU_CMD_DISABLE_PAGING: u32 = 1;
@@ -161,6 +162,7 @@ impl DisplayBoard for Dho900Board {
         }
         io.write32(con3, hiword(PLL_CON3_WORK_MODE_MASK, 0x0100));
         io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 4 * u64::from(CRU_CLKSEL_DCLK_VOP0), hiword(0x0bff, p.div - 1));
+        kprintln!("[hdmi] VPLL locked: {} Hz for {} Hz (fbdiv {} refdiv {} postdiv {}x{} div {})", p.hz, hz, p.fbdiv, p.refdiv, p.postdiv1, p.postdiv2, p.div);
         p.hz
     }
 }
@@ -172,6 +174,28 @@ fn power_up_and_unidle(pd: u32, idle: u32) {
     if !pmu_power_up_and_unidle(pd, idle) {
         kprintln!("[disp] PMU: domains {:#x} / bus idle {:#x} did not come up", pd, idle);
     }
+}
+
+/// Both VOPs' bus clocks off whatever the loader left them on and onto GPLL. Call with the VOPs
+/// held in reset.
+fn set_vop_bus_clocks() {
+    let io = soc_mmio();
+    let gpll = Cru::new(io).pll_status(PllId::Gpll);
+    let con = |n: u64| CRU_BASE + CRU_CLKSEL_CON0 + 4 * n;
+    let before = CRU_CLKSEL_VOP_BUS.map(|n| io.read32(con(n)));
+    match vop::vop_bus_clock_writes(gpll.hz).filter(|_| gpll.locked) {
+        Some(writes) => {
+            for n in CRU_CLKSEL_VOP_BUS {
+                for (mask, value) in writes {
+                    io.write32(con(n), hiword(mask, value));
+                    timer::delay_us(1);
+                }
+            }
+        }
+        None => kprintln!("[disp] GPLL at {} Hz (locked {}): VOP bus clocks left alone", gpll.hz, gpll.locked),
+    }
+    let after = CRU_CLKSEL_VOP_BUS.map(|n| io.read32(con(n)));
+    kprintln!("[disp] VOP bus clocks: CON47={:#x}->{:#x} CON48={:#x}->{:#x} (GPLL {} Hz)", before[0], after[0], before[1], after[1], gpll.hz);
 }
 
 fn enable_display_clocks_and_power() {
@@ -201,11 +225,14 @@ fn enable_display_clocks_and_power() {
 
     // Pulse both VOPs' axi/ahb/dclk resets (CON17) cleanly so any prior Linux DRM/IOMMU
     // scanout is quiesced before touching a VOP or its IOMMU, then deassert DSI0 apb reset
-    // (CON15 bit 11). VOPB is first programmed only when an HDMI sink attaches.
+    // (CON15 bit 11) and the HDMI and HDCP controllers' resets (CON16 bits 4, 5). VOPB is
+    // first programmed only when an HDMI sink attaches.
     let vop_rst = SOFTRST_VOPL | SOFTRST_VOPB;
     io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 17 * 4, hiword(vop_rst, vop_rst));
     timer::delay_us(20);
+    set_vop_bus_clocks();
     io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 15 * 4, hiword(1 << 11, 0));
+    io.write32(CRU_SOFTRST_CON16, hiword(SOFTRST_HDMI, 0));
     io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 17 * 4, hiword(vop_rst, 0));
     timer::delay_us(20);
 
@@ -254,6 +281,159 @@ fn bypass_vop_iommu(base: u64, name: &str) {
     }
     let st1 = io.read32(base + RK_MMU_STATUS);
     kprintln!("[disp] {} IOMMU status {:#x} -> {:#x}", name, st0, st1);
+}
+
+/// SPI 118 (INTID 150), level high, of `vop@ff900000` in the board's device tree. VOPB's IOMMU
+/// shares it, and leaves its interrupts masked while it is bypassed.
+pub(super) static HDMI_LINE: DeviceLine = DeviceLine::new("vopb", "ff900000", 118, vopb_irq);
+const FRAME_START: u32 = vop::bits::INTR_FS | vop::bits::INTR_FS_NEW;
+
+/// The status stays for the worker, whose swapchain takes its flips from it, so the line goes
+/// low by the enables: all of them, as the fault bits are read from the raw status too.
+#[cfg_attr(relax, makepad::irq_context)]
+fn vopb_irq(_: Generation) -> Progress {
+    let vopb = KernelMmio::new(VOPB_BASE);
+    let raised = vopb.r32(vop::reg::INTR_STATUS0) & 0xffff != 0;
+    vopb.w32(vop::reg::INTR_EN0, hiword(0xffff, 0));
+    vopb.r32(vop::reg::INTR_EN0);
+    HDMI_LINE.fire();
+    if raised { Progress::Useful(1) } else { Progress::Empty }
+}
+
+/// Sleeps until VOPB starts a frame, `timeout_ns` at most. False if one had started already.
+fn sleep_until_frame_start(timeout_ns: u64) -> bool {
+    let vopb = KernelMmio::new(VOPB_BASE);
+    HDMI_LINE.park(timeout_ns, || {
+        vopb.w32(vop::reg::INTR_EN0, hiword(FRAME_START as u16, FRAME_START as u16));
+        // SAFETY: a barrier; the read-back completes the write at VOPB.
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        vopb.r32(vop::reg::INTR_EN0);
+    }, || vopb.r32(vop::reg::INTR_RAW_STATUS0) & FRAME_START != 0)
+}
+
+/// VOPL's, SPI 119 (INTID 151), level high: `vop@ff8f0000`, whose bypassed IOMMU shares it. The
+/// guest flips the panel and sleeps on its frame starts through the PAL.
+pub(super) static VOPL_LINE: DeviceLine = DeviceLine::new("vopl", "ff8f0000", 119, vopl_irq);
+
+/// As `vopb_irq`: the guest's swapchain takes its flips from the raw status.
+#[cfg_attr(relax, makepad::irq_context)]
+fn vopl_irq(_: Generation) -> Progress {
+    let vopl = KernelMmio::new(VOPL_BASE);
+    let raised = vopl.r32(vop::reg::INTR_STATUS0) & 0xffff != 0;
+    vopl.w32(vop::reg::INTR_EN0, hiword(0xffff, 0));
+    vopl.r32(vop::reg::INTR_EN0);
+    VOPL_LINE.fire();
+    if raised { Progress::Useful(1) } else { Progress::Empty }
+}
+
+/// Lets the panel's next frame start raise its line, one that waits at once.
+pub(super) fn arm_panel_frame_start() {
+    let vopl = KernelMmio::new(VOPL_BASE);
+    vopl.w32(vop::reg::INTR_EN0, hiword(FRAME_START as u16, FRAME_START as u16));
+    // SAFETY: a barrier; the read-back completes the write at VOPL.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+    vopl.r32(vop::reg::INTR_EN0);
+}
+
+pub(super) fn panel_frame_started() -> bool {
+    KernelMmio::new(VOPL_BASE).r32(vop::reg::INTR_RAW_STATUS0) & FRAME_START != 0
+}
+
+/// The HDMI transmitter's, SPI 23 (INTID 55), level high: `hdmi@ff940000`. Only a hot-plug change
+/// raises it (`Hdmi::init_irqs`).
+pub(super) static HPD_LINE: DeviceLine = DeviceLine::new("hdmi-hpd", "ff940000", 23, hpd_irq);
+/// `hdmi_worker`'s thread, 0 before it runs.
+static HDMI_THREAD: AtomicU64 = AtomicU64::new(0);
+
+/// The change stays for the worker, muted until it sleeps again. The worker sleeps on a word of
+/// the guest's, which the kernel does not write: the kick keeps for a sleep not begun yet.
+#[cfg_attr(relax, makepad::irq_context)]
+fn hpd_irq(_: Generation) -> Progress {
+    let hdmi = Hdmi::new(KernelMmio::new(HDMI_BASE));
+    let changed = hdmi.hotplug_pending();
+    hdmi.mute_irqs(true);
+    let _ = hdmi.rd(reg::IH_MUTE);
+    HPD_LINE.fire();
+    sched_arm64::thread_kick(HDMI_THREAD.load(Ordering::Acquire));
+    if changed { Progress::Useful(1) } else { Progress::Empty }
+}
+
+// --- what a handoff must not overwrite ------------------------------------------------------------
+//
+// The VOPs scan on through a kexec, so the screen keeps its picture until the next kernel has its
+// own. They only read, but an image copied over what they show is on screen as noise, and one
+// copied over the translation tables of an IOMMU sends them anywhere.
+
+/// This kernel has begun to set the VOPs up.
+static DISPLAY_OWNED: KMutex<bool, { rank::KMUTEX_HW_BUS }> = KMutex::new(false);
+/// Head 1's buffers, for as long as the kernel runs.
+static HDMI_FB_PA: [AtomicU64; HDMI_BUFFERS] = [const { AtomicU64::new(0) }; HDMI_BUFFERS];
+/// The panel's and head 1's buffers, two windows of each VOP, and each IOMMU's directory.
+pub(super) const SCANOUT_REGIONS: usize = 1 + HDMI_BUFFERS + 2 * 3;
+const NO_REGION: DtbMemRegion = DtbMemRegion { base: 0, size: 0 };
+
+/// What a window scans: `stride_words` 32-bit words a line (`WIN*_VIR`) and the size register's
+/// height. Nothing while it is off.
+const fn window_region(on: bool, mst: u32, stride_words: u32, size: u32) -> DtbMemRegion {
+    if !on { return NO_REGION; }
+    let lines = (size >> 16 & 0x1fff) as u64 + 1;
+    DtbMemRegion { base: mst as u64, size: (stride_words & 0xffff) as u64 * 4 * lines }
+}
+
+const _: () = {
+    // The panel's 1024x600 picture at 0x1000_0000, and the last line of a 1080p one.
+    let panel = window_region(true, 0x1000_0000, 1024, 599 << 16 | 1023);
+    assert!(panel.base == 0x1000_0000 && panel.size == 1024 * 600 * 4);
+    let hdmi = window_region(true, 0x2000_0000, 1920, 1079 << 16 | 1919);
+    assert!(hdmi.base + hdmi.size == 0x2000_0000 + 1920 * 1080 * 4);
+    assert!(window_region(false, 0x1000_0000, 1024, 599 << 16 | 1023).size == 0);
+};
+
+/// The registers of both VOPs and their IOMMUs answer: domains and buses up, everything
+/// `enable_display_clocks_and_power` ungates for them still ungated, out of reset.
+fn vops_reachable() -> bool {
+    let io = soc_mmio();
+    io.read32(PMU_BASE + PMU_PWRDN_ST) & PD_VIO_VO == 0
+        && bus_idle(&io) & IDLE_VIO_VOPB_VOPL == 0
+        && clkgate(10) & 0xffff == 0
+        && clkgate(28) & 0x00ff == 0
+        && io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 17 * 4) & u32::from(SOFTRST_VOPL | SOFTRST_VOPB) == 0
+}
+
+/// The memory the VOPs may be reading, which no kexec destination may touch: every buffer this
+/// kernel gave them, and what their registers name, whoever set those. A display this kernel has
+/// not begun to set up still shows the last one's buffers, at addresses nobody vouches for: it
+/// is stopped, by holding the VOPs in the reset the next kernel starts with anyway.
+pub(super) fn scanout_for_handoff() -> [DtbMemRegion; SCANOUT_REGIONS] {
+    let mut regions = [NO_REGION; SCANOUT_REGIONS];
+    {
+        let owned = DISPLAY_OWNED.lock();
+        if !*owned {
+            let vop_rst = SOFTRST_VOPL | SOFTRST_VOPB;
+            soc_mmio().write32(CRU_BASE + CRU_SOFTRST_CON0 + 17 * 4, hiword(vop_rst, vop_rst));
+            timer::delay_us(20);
+            return regions;
+        }
+    }
+    let mut slots = regions.iter_mut();
+    let mut add = |region| if let Some(slot) = slots.next() { *slot = region };
+    let whole = |pa: u64, order: usize| if pa == 0 { NO_REGION } else { DtbMemRegion { base: pa, size: 4096 << order } };
+    add(whole(FB_PA.load(Ordering::Acquire), FB_ALLOC_ORDER));
+    for pa in &HDMI_FB_PA {
+        add(whole(pa.load(Ordering::Acquire), HDMI_FB_ALLOC_ORDER));
+    }
+    if vops_reachable() {
+        for (base, iommu) in [(VOPL_BASE, VOPL_IOMMU_BASE), (VOPB_BASE, VOPB_IOMMU_BASE)] {
+            use vop::{bits::WIN_EN, reg};
+            let m = KernelMmio::new(base);
+            add(window_region(m.r32(reg::WIN0_CTRL0) & WIN_EN != 0, m.r32(reg::WIN0_YRGB_MST), m.r32(reg::WIN0_VIR), m.r32(reg::WIN0_ACT_INFO)));
+            add(window_region(m.r32(reg::WIN2_CTRL0) & WIN_EN != 0, m.r32(reg::WIN2_MST0), m.r32(reg::WIN2_VIR0_1), m.r32(reg::WIN2_DSP_INFO0)));
+            let io = soc_mmio();
+            let paging = io.read32(iommu + RK_MMU_STATUS) & 1 != 0;
+            add(if paging { DtbMemRegion { base: u64::from(io.read32(iommu + RK_MMU_DTE_ADDR)), size: 4096 } } else { NO_REGION });
+        }
+    }
+    regions
 }
 
 static FB_PA: AtomicU64 = AtomicU64::new(0);
@@ -583,6 +763,7 @@ pub fn refresh_chrome() {
 /// Allocate the early framebuffer and bind VOPL to the boot splash. Call this before spawning `makepad-dso` so `pal.fb` is immediately valid and VOPL
 /// stops scanning any prior kernel's framebuffer before `panel_on()` completes in parallel.
 pub fn init_fb_early(epoch: u64, boot_ms: u64, cpu_mc: Option<i32>) -> bool {
+    *DISPLAY_OWNED.lock() = true;
     enable_display_clocks_and_power();
     bypass_vop_iommu(VOPL_IOMMU_BASE, "VOPL");
 
@@ -622,7 +803,7 @@ pub fn init_fb_early(epoch: u64, boot_ms: u64, cpu_mc: Option<i32>) -> bool {
 
     // Head 0: VOPL on the panel timing, scanning this buffer; the dual-head state keeps the
     // layout for the HDMI head that may join it.
-    let mut dual = Rk3399DualDisplay::new(Vop::new(KernelMmio::new(VOPL_BASE)), Vop::new(KernelMmio::new(VOPB_BASE)), Hdmi::new(KernelMmio::new(HDMI_BASE)), &DHO_TMDS_PHY);
+    let mut dual = Rk3399DualDisplay::new(Vop::new(KernelMmio::new(VOPL_BASE)), Vop::new(KernelMmio::new(VOPB_BASE)), Hdmi::new(KernelMmio::new(HDMI_BASE)), &RK3399_TMDS_PHY);
     let fb_desc = Framebuffer::packed(pa as u32, WIDTH as u32, HEIGHT as u32);
     if let Err(e) = dual.start_lcd(&fb_desc) {
         kprintln!("[disp] VOPL start failed: {:?}", e);
@@ -685,8 +866,10 @@ pub fn draw_safe_mode_notice(strikes: u8) {
 }
 
 static DUAL: KMutex<Option<Rk3399DualDisplay<KernelMmio>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
-/// Persistent board preference, separate from the live display protocol.
+/// Persistent board preferences, separate from the live display protocol. The running system
+/// writes them.
 const HDMI_MODE_KEY: &[u8] = b"/cache/dho900_hdmi_mode";
+const PANEL_KEY: &[u8] = b"/cache/dho900_panel";
 
 fn clkgate(reg: u64) -> u32 {
     soc_mmio().read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * reg)
@@ -695,100 +878,214 @@ fn clkgate(reg: u64) -> u32 {
 /// The power, clocks and bus-idle state the HDMI controller's registers need: PD_VIO, PD_VO and
 /// PD_HDCP powered; VIO/VOPB/VOPL/HDCP out of bus idle; `clk_hdmi_sfr` and the HDCP pre-clocks
 /// (CLKGATE_CON11 bits 0, 3..5), `pclk_hdmi_ctrl` and `pclk_vio_grf` (CLKGATE_CON29 bits 6,
-/// 12) ungated. An access to an unclocked or unpowered block would stall the bus, so none is
-/// made until then.
+/// 12) ungated; the HDMI and HDCP controllers out of reset (SOFTRST_CON16 bits 4, 5). An access
+/// to an unclocked or unpowered block would stall the bus, so none is made until then.
 fn hdmi_reachable() -> bool {
     let io = soc_mmio();
     let powered = io.read32(PMU_BASE + PMU_PWRDN_ST) & (PD_VIO_VO | PD_HDCP) == 0;
     let idle = bus_idle(&io) & (IDLE_VIO_VOPB_VOPL | IDLE_HDCP) != 0;
     let gated = clkgate(11) & 0x0039 != 0 || clkgate(29) & ((1 << 6) | (1 << 12)) != 0;
-    powered && !idle && !gated
+    let reset = io.read32(CRU_SOFTRST_CON16) & u32::from(SOFTRST_HDMI) != 0;
+    powered && !idle && !gated && !reset
 }
 
-/// Logs the HDMI path's power, clock and routing state and the TMDS PHY's live registers (PHY
-/// I2C slave 0x69), as needed to measure the board's `DHO_TMDS_PHY` settings. Reads only; the
-/// PHY registers are skipped while the controller is unreachable. Runs on the HDMI worker only.
-fn dump_hdmi_phy_and_clocks() {
-    use rk3399_display::hdmi::phy_reg::*;
+/// Logs the HDMI path's power, clock, reset and routing state, once, before its first access.
+fn log_hdmi_clocks() {
     let io = soc_mmio();
-    // The soft resets of CON15..17 too: which bits hold DW-HDMI and HDCP is still to be read
-    // off a live system, so `hdmi_reachable` cannot check them yet.
-    let srst = |con: u64| io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * con);
     kprintln!(
-        "[hdmi] pwrdn_st={:#x} idle_st={:#x} idle_ack={:#x} g10={:#x} g11={:#x} g28={:#x} g29={:#x} grf_soc_con20={:#x} srst15/16/17={:#x}/{:#x}/{:#x}",
+        "[hdmi] pwrdn_st={:#x} idle_st={:#x} idle_ack={:#x} g11={:#x} g29={:#x} srst16={:#x} srst17={:#x} grf_soc_con20={:#x}",
         io.read32(PMU_BASE + PMU_PWRDN_ST),
         io.read32(PMU_BASE + PMU_BUS_IDLE_ST),
         io.read32(PMU_BASE + PMU_BUS_IDLE_ACK),
-        clkgate(10),
         clkgate(11),
-        clkgate(28),
         clkgate(29),
-        io.read32(GRF_BASE + GRF_SOC_CON20),
-        srst(15),
-        srst(16),
-        srst(17)
+        io.read32(CRU_SOFTRST_CON16),
+        io.read32(CRU_SOFTRST_CON16 + 4),
+        io.read32(GRF_BASE + GRF_SOC_CON20)
     );
-    if !hdmi_reachable() {
-        kprintln!("[hdmi] controller unreachable: PHY registers not read");
-        return;
-    }
-    let hdmi = Hdmi::new(KernelMmio::new(HDMI_BASE));
-    if !hdmi.connected() { return; }
+}
+
+/// Logs what the HDMI transmitter and its PHY report; `when` names the state change.
+fn log_hdmi_state(dual: &Rk3399DualDisplay<KernelMmio>, when: &str) {
+    let h = &dual.hdmi;
+    let stat = h.rd(reg::PHY_STAT0);
+    kprintln!(
+        "[hdmi] {}: hpd={} phy_lock={} PHY_STAT0={:#04x} PHY_CONF0={:#04x} IH_PHY_STAT0={:#04x} MC_PHYRSTZ={:#x} MC_CLKDIS={:#04x} MC_LOCKONCLOCK={:#04x}",
+        when,
+        u32::from(stat) & bits::PHY_HPD != 0,
+        u32::from(stat) & bits::PHY_TX_LOCK != 0,
+        stat,
+        h.rd(reg::PHY_CONF0),
+        h.rd(reg::IH_PHY_STAT0),
+        h.rd(reg::MC_PHYRSTZ),
+        h.rd(reg::MC_CLKDIS),
+        h.rd(reg::MC_LOCKONCLOCK)
+    );
+}
+
+/// Logs the PHY's registers read back after a mode set, on one line.
+fn log_hdmi_phy(dual: &Rk3399DualDisplay<KernelMmio>) {
+    use core::fmt::Write;
+    use rk3399_display::hdmi::phy_reg::*;
+    let mut line = alloc::string::String::new();
     for r in [CKCALCTRL, CPCE_CTRL, CKSYMTXCTRL, VLEVCTRL, CURRCTRL, PLLPHBYCTRL, GMPCTRL, TXTERM] {
-        match hdmi.phy_i2c_read(&SleepClock, r) {
-            Ok(v) => kprintln!("[hdmi] phy[{:#04x}] = {:#06x}", r, v),
-            Err(e) => {
-                kprintln!("[hdmi] phy[{:#04x}] read failed: {:?}", r, e);
-                if matches!(e, HdmiError::PhyI2cNack { .. }) { break; }
-            }
+        let _ = match dual.hdmi.phy_i2c_read(&SleepClock, r) {
+            Ok(v) => write!(line, " {r:#04x}={v:#06x}"),
+            Err(e) => write!(line, " {r:#04x}:{e:?}"),
+        };
+    }
+    kprintln!("[hdmi] PHY registers:{}", line);
+}
+
+/// Logs why the PHY's PLL did not lock: its state while still powered, and the pixel clock's path
+/// from VPLL through VOPB (now in standby again, SYS_CTRL bit 22).
+fn log_hdmi_no_lock(dual: &Rk3399DualDisplay<KernelMmio>, s: &PhySnapshot) {
+    use core::fmt::Write;
+    let clocks = u32::from(s.clocks);
+    kprintln!(
+        "[hdmi] no lock, powered: phy_type={:#04x} PHY_STAT0={:#04x} PHY_CONF0={:#04x} PHY_TST0={:#04x} MC_PHYRSTZ={:#x} MC_CLKDIS={:#04x} MC_LOCKONCLOCK={:#04x} (pixel clock {}, TMDS clock {})",
+        s.phy_type, s.phy_stat0, s.phy_conf0, s.phy_tst0, s.phyrstz, s.clkdis, s.clocks,
+        clocks & bits::CLOCK_PIXEL != 0,
+        clocks & bits::CLOCK_TMDS != 0
+    );
+    let mut line = alloc::string::String::new();
+    for (r, v) in s.regs.iter().enumerate() {
+        let _ = match v {
+            Some(v) => write!(line, " {r:02x}={v:04x}"),
+            None => write!(line, " {r:02x}=?"),
+        };
+    }
+    kprintln!("[hdmi] no lock, PHY registers:{}", line);
+    let io = soc_mmio();
+    let vpll = |n: u64| io.read32(CRU_BASE + CRU_VPLL_CON0 + 4 * n);
+    kprintln!(
+        "[hdmi] no lock, pixel clock path: VPLL_CON0..3={:#x},{:#x},{:#x},{:#x} CLKSEL_CON49={:#x} CLKGATE_CON10={:#x} GRF_SOC_CON20={:#x} VOPB SYS_CTRL={:#x} DSP_CTRL0={:#x} DSP_CTRL1={:#x}",
+        vpll(0), vpll(1), vpll(2), vpll(3),
+        io.read32(CRU_BASE + CRU_CLKSEL_CON0 + 4 * u64::from(CRU_CLKSEL_DCLK_VOP0)),
+        clkgate(10),
+        io.read32(GRF_BASE + GRF_SOC_CON20),
+        dual.vopb.m.r32(vop::reg::SYS_CTRL),
+        dual.vopb.m.r32(vop::reg::DSP_CTRL0),
+        dual.vopb.m.r32(vop::reg::DSP_CTRL1)
+    );
+}
+
+/// When VOPB's scan-out is reported after a mode goes live, and from then on.
+const HDMI_HEALTH_FIRST_NS: u64 = 5_000_000_000;
+const HDMI_HEALTH_NS: u64 = 60_000_000_000;
+
+/// VOPB's scan-out since the last report: a line soon after each mode set, then once a minute
+/// while frames flip or faults show.
+#[derive(Default)]
+struct HdmiHealth {
+    generation: Option<u64>,
+    faults: ScanoutFaults,
+    flips: u64,
+    since: u64,
+    due: u64,
+    first: bool,
+}
+
+impl HdmiHealth {
+    fn check(&mut self, dual: &Rk3399DualDisplay<KernelMmio>, flips: u64) {
+        if !dual.hdmi_live() { return; }
+        dual.vopb.take_faults(&mut self.faults);
+        let now = timer::monotonic_ns();
+        let generation = Some(dual.hdmi_generation());
+        if self.generation != generation {
+            // What the mode set itself raised is not the picture's.
+            *self = Self { generation, flips, since: now, due: now + HDMI_HEALTH_FIRST_NS, first: true, ..Self::default() };
+            return;
         }
+        if now < self.due { return; }
+        let f = self.faults;
+        if self.first || flips != self.flips || f != ScanoutFaults::default() {
+            kprintln!(
+                "[hdmi] scan-out over {} ms: {} flips; polls seeing fault: POST_BUF_EMPTY {}, WIN0_EMPTY {}, WIN2_EMPTY {}, BUS_ERROR {}",
+                (now - self.since) / 1_000_000, flips - self.flips, f.post_empty, f.win0_empty, f.win2_empty, f.bus_error
+            );
+        }
+        *self = Self { generation, flips, since: now, due: now + HDMI_HEALTH_NS, ..Self::default() };
     }
 }
 
-/// The pair stays mapped until shutdown, including across mode changes. The worker
+/// The buffers stay mapped until shutdown, including across mode changes. The worker
 /// only prepares a new mode once the renderer has returned its offer.
 #[derive(Default)]
 struct HdmiWorker {
-    buses: [u32; 2],
+    buses: [u32; HDMI_BUFFERS],
+    health: HdmiHealth,
     swap: HdmiSwapchain,
     gate: HdmiRequestGate,
     published: Option<(u64, HdmiAnswer)>,
     started: bool,
     preference_loaded: bool,
+    /// Read but not applied yet.
+    preference: Option<HdmiOutputMode>,
+}
+
+/// A new black buffer for head 1, as VOPB and the GPU address it.
+fn hdmi_buffer() -> Option<u32> {
+    let pa = mm_heap::alloc_frames_below(HDMI_FB_ALLOC_ORDER, 1 << 32)?;
+    let Ok(va) = mmu::map_dma_nc(pa, HDMI_FB_MAX_BYTES) else {
+        mm_heap::free_frames(pa, HDMI_FB_ALLOC_ORDER);
+        return None;
+    };
+    // SAFETY: this new, exclusively owned NC allocation is not yet visible to either device.
+    unsafe { core::ptr::write_bytes(va as *mut u8, 0, HDMI_FB_MAX_BYTES as usize) };
+    Some(pa as u32)
+}
+
+fn kv_str(len: Option<usize>, buf: &[u8]) -> Option<&str> {
+    core::str::from_utf8(buf.get(..len?)?).ok()
+}
+
+/// Lights or darkens the built-in screen as the monitor's state asks.
+fn sync_panel(dual: &mut Rk3399DualDisplay<KernelMmio>) {
+    if dual.sync_panel(&mut Dho900Board) {
+        kprintln!("[disp] built-in screen {}", if dual.panel_dark() { "off" } else { "on" });
+    }
 }
 
 impl HdmiWorker {
     fn framebuffer(&mut self, mode: &DisplayMode, active: Option<Framebuffer>) -> Option<Framebuffer> {
-        let (w, h) = (mode.hactive, mode.vactive);
-        if u64::from(w) * u64::from(h) * 4 > HDMI_FB_MAX_BYTES { return None; }
-        for bus in &mut self.buses {
+        let fb = hdmi_framebuffer(0, mode.hactive, mode.vactive)?;
+        for (i, bus) in self.buses.iter_mut().enumerate() {
             if *bus != 0 { continue; }
-            let pa = mm_heap::alloc_frames_below(HDMI_FB_ALLOC_ORDER, 1 << 32)?;
-            let Ok(va) = mmu::map_dma_nc(pa, HDMI_FB_MAX_BYTES) else {
-                mm_heap::free_frames(pa, HDMI_FB_ALLOC_ORDER);
-                return None;
+            *bus = match hdmi_buffer() {
+                Some(bus) => {
+                    HDMI_FB_PA[i].store(u64::from(bus), Ordering::Release);
+                    bus
+                }
+                None if i < 2 => return None,
+                // Two buffers still flip, at a lower rate.
+                None => {
+                    kprintln!("[hdmi] no memory for buffer {} of {}", i + 1, HDMI_BUFFERS);
+                    break;
+                }
             };
-            // SAFETY: this new, exclusively owned NC allocation is not yet visible to either device.
-            unsafe { core::ptr::write_bytes(va as *mut u8, 0, HDMI_FB_MAX_BYTES as usize) };
-            *bus = pa as u32;
         }
         // SAFETY: retire NC stores before arming scanout.
         unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
         bypass_vop_iommu(VOPB_IOMMU_BASE, "VOPB");
         let index = usize::from(active.is_some_and(|fb| fb.bus == self.buses[0]));
-        Some(Framebuffer::packed(self.buses[index], w, h))
+        Some(Framebuffer { bus: self.buses[index], ..fb })
     }
 
-    /// The persisted setting is read once when the store becomes ready. All live requests
-    /// and reports use the mailbox, including when the store is read-only.
-    fn initial_preference(&mut self) -> Option<HdmiOutputMode> {
+    /// The persisted settings are read once when the store becomes ready; the panel's applies
+    /// here. All live requests and reports use the mailbox, including when the store is read-only.
+    fn initial_preference(&mut self, dual: &mut Rk3399DualDisplay<KernelMmio>) -> Option<HdmiOutputMode> {
         if self.preference_loaded { return None; }
         let mut guard = STORE.try_lock()?;
         let store = guard.as_mut()?;
         self.preference_loaded = true;
         let mut buf = [0; 32];
-        let n = store.get_kv(HDMI_MODE_KEY, &mut buf).ok()?;
-        HdmiOutputMode::from_str(core::str::from_utf8(buf.get(..n)?).ok()?)
+        if let Some(power) = kv_str(store.get_kv(PANEL_KEY, &mut buf).ok(), &buf).and_then(PanelPower::from_str) {
+            dual.set_panel_power(power);
+            kprintln!("[disp] built-in screen beside a monitor: {}", power.as_str());
+        }
+        let mut buf = [0; 32];
+        kv_str(store.get_kv(HDMI_MODE_KEY, &mut buf).ok(), &buf).and_then(HdmiOutputMode::from_str)
     }
 
     fn publish(&mut self, dual: &Rk3399DualDisplay<KernelMmio>, page: &HdmiMailbox) {
@@ -828,17 +1125,34 @@ fn tick_hdmi_hotplug(dual: &mut Rk3399DualDisplay<KernelMmio>, link: &mut HdmiWo
         if !hdmi_reachable() {
             return;
         }
-        // The PHY as the firmware left it, before any mode set resets it.
-        dump_hdmi_phy_and_clocks();
+        log_hdmi_clocks();
         // GRF_SOC_CON20 bit 6: HDMI fed by VOPB (0), not VOPL.
         soc_mmio().write32(GRF_BASE + GRF_SOC_CON20, hiword(1 << 6, 0));
         dual.start_hotplug();
         link.started = true;
         let id = dual.hdmi.id();
-        kprintln!("[hdmi] DW-HDMI id {:02x?}, hot-plug polling every {} ms", id, HPD_POLL_NS / 1_000_000);
+        kprintln!("[hdmi] DW-HDMI id {:02x?}, hot-plug by interrupt or every {} ms", id, HPD_POLL_NS / 1_000_000);
+        log_hdmi_state(dual, "detection on");
     }
-    if !link.swap.quiescent(dual, page) { return; }
-    if let Some(mode) = link.initial_preference() {
+    // Before anything that waits: an unplugged monitor lights the panel in the turn that sees it.
+    sync_panel(dual);
+    // A live head with nothing to change only passes frames on. Anything else waits until the
+    // renderer and VOPB have let go of every buffer but the one on screen.
+    if link.preference.is_none() {
+        link.preference = link.initial_preference(dual);
+    }
+    if link.preference.is_none() && dual.hdmi_settled() && !page.request_pending() {
+        link.swap.service(dual, page);
+        link.health.check(dual, link.swap.flips());
+        link.publish(dual, page);
+        link.swap.offer(dual, page, link.buses);
+        return;
+    }
+    if !link.swap.quiescent(dual, page) {
+        link.publish(dual, page);
+        return;
+    }
+    if let Some(mode) = link.preference.take() {
         let _ = dual.set_hdmi_output_mode(mode);
         kprintln!("[hdmi] output mode: {}", mode.as_str());
     }
@@ -846,13 +1160,25 @@ fn tick_hdmi_hotplug(dual: &mut Rk3399DualDisplay<KernelMmio>, link: &mut HdmiWo
     match dual.poll_hotplug(&mut board, &SleepClock, |mode| link.framebuffer(mode, None)) {
         Some(HotplugEvent::Attached { mode, fb }) => {
             log_hdmi_sink(dual);
+            log_hdmi_state(dual, "attached, VOPB frame starts seen");
+            log_hdmi_phy(dual);
             let b = dual.layout.virtual_bounds();
             kprintln!("[hdmi] head {} live: {}x{} @ {} mHz, fb {:#x}, desktop {}x{}", HEAD_HDMI, mode.hactive, mode.vactive, mode.refresh_mhz(), fb.bus, b.w, b.h);
         }
-        Some(HotplugEvent::Detached { .. }) => kprintln!("[hdmi] head {} unplugged, VOPB in standby", HEAD_HDMI),
+        Some(HotplugEvent::Detached { .. }) => {
+            kprintln!("[hdmi] head {} unplugged, VOPB in standby", HEAD_HDMI);
+            log_hdmi_state(dual, "detached");
+        }
         Some(HotplugEvent::Failed { error, .. }) => {
             log_hdmi_sink(dual);
             kprintln!("[hdmi] sink not driven: {}", error);
+            log_hdmi_state(dual, "failed");
+            // Past the frame start check, the PHY's own settings are the question.
+            match &error {
+                MultiHeadError::Hdmi(HdmiError::PhyNoLock(s)) => log_hdmi_no_lock(dual, s),
+                MultiHeadError::Hdmi(_) if dual.hdmi_edid().is_some() => log_hdmi_phy(dual),
+                _ => {}
+            }
         }
         None => {}
     }
@@ -860,8 +1186,10 @@ fn tick_hdmi_hotplug(dual: &mut Rk3399DualDisplay<KernelMmio>, link: &mut HdmiWo
         let active = dual.hdmi_framebuffer();
         let answer = dual.apply_hdmi_request(&mut board, &SleepClock, &request, |m| link.framebuffer(m, active));
         kprintln!("[hdmi] mode request {:?}: {} {}", request.ask, if answer.ok { "set" } else { "refused:" }, answer.text);
+        log_hdmi_state(dual, "after the request");
         link.gate.answered(answer);
     }
+    sync_panel(dual);
     link.publish(dual, page);
     link.swap.offer(dual, page, link.buses);
 }
@@ -875,7 +1203,7 @@ pub fn finish_panel_on() {
     let mut board = Dho900Board;
     let clock = SleepClock;
     let pa = FB_PA.load(Ordering::Acquire);
-    match panel_on(&mut dsi, &mut board, &clock, 900) {
+    match panel_on(&mut dsi, &mut board, &clock, LCD_BACKLIGHT_PERMILLE) {
         Ok(pll) => {
             vop.commit();
             DISP_READY.store(true, Ordering::Release);
@@ -897,7 +1225,21 @@ static HDMI_WORKER: AtomicBool = AtomicBool::new(false);
 /// Fallback deadline sleep before the resident has registered its notification word.
 static HDMI_SLEEP: AtomicU32 = AtomicU32::new(0);
 
-/// Starts the HDMI hot-plug poller once, pinned to an OS core other than core 0.
+impl HdmiWorker {
+    /// How long the worker may sleep once a turn is done, unless the renderer wakes it or, with
+    /// `hpd`, the hot-plug interrupt.
+    fn wait_ns(&self, dual: &Rk3399DualDisplay<KernelMmio>, page: &HdmiMailbox, hpd: bool) -> u64 {
+        if self.swap.pending() {
+            return dual.hdmi_active_mode().map_or(HPD_POLL_NS, |mode| timing_from_mode(&mode).frame_ns());
+        }
+        // The settings wait for the store, and a report not taken yet for its reader.
+        if !hpd || !self.started || !self.preference_loaded || self.preference.is_some() || page.report_pending() { return HPD_POLL_NS; }
+        let health = if dual.hdmi_live() { self.health.due.saturating_sub(timer::monotonic_ns()).max(1) } else { u64::MAX };
+        dual.hotplug_wait_ns().unwrap_or(HPD_LINE.idle_ns()).min(health)
+    }
+}
+
+/// Starts the HDMI hot-plug worker once, pinned to an OS core other than core 0.
 fn start_hdmi_worker() {
     if HDMI_WORKER.swap(true, Ordering::AcqRel) {
         return;
@@ -913,10 +1255,14 @@ fn start_hdmi_worker() {
 
 extern "C" fn hdmi_worker(_: *mut u8) {
     let Some(mut dual) = DUAL.lock().take() else { return };
+    HDMI_THREAD.store(sched_arm64::thread_current(), Ordering::Release);
     let va = FB_VA.load(Ordering::Acquire);
     // SAFETY: init_fb_early published this permanent page before starting the worker.
     let page = unsafe { &*((va + FB_BYTES as u64) as *const HdmiMailbox) };
     let mut link = HdmiWorker::default();
+    // The last turn waited for a frame start that was there already: `tick_hdmi_hotplug` may
+    // have left it, and the timed wait below keeps that from spinning.
+    let mut stale = false;
     loop {
         let key = page.request_key.load(Ordering::Acquire);
         // SAFETY: the static guest notification word is read only through the lower-half
@@ -928,17 +1274,25 @@ extern "C" fn hdmi_worker(_: *mut u8) {
         if page.report_pending() {
             sched_arm64::futex_wake_user(page.report_key.load(Ordering::Acquire) as *const u32, 1);
         }
-        let timeout = if link.swap.pending() {
-            dual.hdmi_active_mode().map_or(HPD_POLL_NS, |mode| timing_from_mode(&mode).frame_ns())
-        } else {
-            HPD_POLL_NS
-        };
-        if let Some(seq) = expected {
-            if sched_arm64::futex_wait_user(key as *const u32, seq, timeout as i64) != uaccess::EFAULT {
-                continue;
-            }
+        let hpd = link.started && HPD_LINE.can_park();
+        let timeout = link.wait_ns(&dual, page, hpd);
+        if timeout == 0 { continue; }
+        // A flip on its way lands at the next frame start, and only then is there a buffer to
+        // move, so that is all this turn waits for.
+        if link.swap.pending() && !stale && HDMI_LINE.can_park() {
+            stale = !sleep_until_frame_start(timeout);
+            continue;
         }
-        sched_arm64::futex_wait(HDMI_SLEEP.as_ptr(), 0, timeout as i64);
+        stale = false;
+        let fired = HPD_LINE.fired();
+        if hpd {
+            dual.hdmi.mute_irqs(false);
+            // A change the line was muted for; the turn above took any before it.
+            if dual.hdmi.hotplug_pending() { continue; }
+        }
+        let slept = expected.map(|seq| sched_arm64::futex_wait_user(key as *const u32, seq, timeout as i64));
+        let slept = slept.filter(|&r| r != uaccess::EFAULT).unwrap_or_else(|| sched_arm64::futex_wait(HDMI_SLEEP.as_ptr(), 0, timeout as i64));
+        if hpd { HPD_LINE.waited(fired, slept == ETIMEDOUT, dual.hdmi.hotplug_pending()); }
     }
 }
 
@@ -948,15 +1302,23 @@ pub fn init(epoch: u64, boot_ms: u64, cpu_mc: Option<i32>) {
     }
 }
 
+/// The pace of the kernel's own diagnostic UI.
+pub(super) const FRAME_NS: u64 = 33_000_000;
+
+/// Whether the kernel's own diagnostic UI is on the panel, which `tick_frame` animates.
+pub(super) fn draws_frames() -> bool {
+    !USER_OWNS_FB.load(Ordering::Acquire) && DISP_READY.load(Ordering::Acquire)
+}
+
 /// Animates the live oscilloscope traces at ~30 FPS without blocking Ethernet OTA polling. Runs
 /// on core 0: no HDMI here (`hdmi_worker`).
 pub fn tick_frame() {
-    if USER_OWNS_FB.load(Ordering::Acquire) || !DISP_READY.load(Ordering::Acquire) {
+    if !draws_frames() {
         return;
     }
     let now = timer::monotonic_ns();
     let last = LAST_FRAME_NS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 33_000_000 {
+    if now.saturating_sub(last) < FRAME_NS {
         return;
     }
     let Some(owner) = KERNEL_DRAW.try_lock() else { return };

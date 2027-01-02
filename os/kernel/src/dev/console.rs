@@ -254,15 +254,13 @@ impl Screen {
     }
 }
 
-struct Console {
-    ring: TextRing<RING_LEN>,
-    screen: Option<Screen>,
-}
-
 static CONSOLE_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
 static SERIAL_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
 static SINKS: KMutex<(), { rank::KMUTEX_CONSOLE }> = KMutex::new(());
-static CONSOLE: RacyCell<Console> = RacyCell::new(Console { ring: TextRing::new(), screen: None });
+/// The text so far, under `SINKS`. All zeros at the start, so it is in `.bss`; `SCREEN` is not.
+static RING: RacyCell<TextRing<RING_LEN>> = RacyCell::new(TextRing::new());
+/// The screen that shows it, under `SINKS`.
+static SCREEN: RacyCell<Option<Screen>> = RacyCell::new(None);
 
 const FATAL_OWNER_NONE: u32 = u32::MAX;
 const FATAL_OWNER_EARLY: u32 = u32::MAX - 1;
@@ -280,16 +278,16 @@ const FATAL: FatalConsoleState<'static> = FatalConsoleState {
 };
 
 fn drain_pending_under_sinks(_guard: &KMutexGuard<'_, (), { rank::KMUTEX_CONSOLE }>) {
-    let console = unsafe { &mut *CONSOLE.get() };
+    let (ring, screen) = unsafe { (&mut *RING.get(), &mut *SCREEN.get()) };
     let mut scratch = [0; LINE_MAX];
     while !FATAL_ACTIVE.load(Ordering::Acquire) {
         let Some((len, flags)) = CONSOLE_RING.try_pop_chunk(&mut scratch) else { break };
         let bytes = &scratch[..len];
         let ring_only = flags & CHUNK_RING_ONLY != 0;
         if !ring_only { SERIAL_RING.push_chunk(bytes); }
-        console.ring.push(bytes);
+        ring.push(bytes);
         if !ring_only && !FATAL_ACTIVE.load(Ordering::Acquire) {
-            if let Some(screen) = &mut console.screen { screen.write(bytes); }
+            if let Some(screen) = screen { screen.write(bytes); }
         }
     }
 }
@@ -384,18 +382,17 @@ pub fn attach_framebuffer() {
     if crate::boot_info().net.watchdog_secs() != 0 {
         screen.reserve_status();
     }
-    let console = unsafe { &mut *CONSOLE.get() };
-    let (older, newer) = console.ring.text();
+    let (older, newer) = unsafe { &*RING.get() }.text();
     screen.write(older);
     screen.write(newer);
-    console.screen = Some(screen);
+    unsafe { *SCREEN.get() = Some(screen) };
 }
 
 pub fn release_framebuffer() {
     let guard = SINKS.lock();
     drain_pending_under_sinks(&guard);
     if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
-    if let Some(screen) = unsafe { &mut (*CONSOLE.get()).screen } {
+    if let Some(screen) = unsafe { &mut *SCREEN.get() } {
         screen.release();
     }
 }
@@ -406,7 +403,7 @@ pub fn with_ring<R>(f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
     }
     let guard = SINKS.lock();
     drain_pending_under_sinks(&guard);
-    let (older, newer) = unsafe { &*CONSOLE.get() }.ring.text();
+    let (older, newer) = unsafe { &*RING.get() }.text();
     f(older, newer)
 }
 
@@ -414,7 +411,7 @@ pub fn with_ring<R>(f: impl FnOnce(&[u8], &[u8]) -> R) -> R {
 pub fn ring_written() -> u64 {
     let guard = SINKS.lock();
     drain_pending_under_sinks(&guard);
-    unsafe { &*CONSOLE.get() }.ring.written()
+    unsafe { &*RING.get() }.written()
 }
 
 #[cfg(feature = "selftest")]
@@ -449,7 +446,7 @@ pub fn fatal_begin() {
         // Lines published before the fatal that no sink holder drained yet go into the ring
         // ahead of the fatal text; other writers stop publishing once the fatal is active.
         // SAFETY: the terminal owner now holds a permanent SINKS lease.
-        let ring = unsafe { &mut (*CONSOLE.get()).ring };
+        let ring = unsafe { &mut *RING.get() };
         let mut scratch = [0; LINE_MAX];
         while let Some((len, _)) = CONSOLE_RING.try_pop_chunk(&mut scratch) {
             ring.push(&scratch[..len]);
@@ -470,7 +467,7 @@ pub fn fatal_write(text: &str, on_screen: bool) {
     FATAL.write(fatal_caller_id, on_screen,
         || { CONSOLE_RING.push_chunk_with_flags(bytes, CHUNK_RING_ONLY); },
         // The terminal owner holds a permanent SINKS lease and excludes re-entry.
-        || unsafe { (*CONSOLE.get()).ring.push(bytes) },
+        || unsafe { (*RING.get()).push(bytes) },
         || { if let Some(screen) = unsafe { &mut *FATAL_SCREEN.get() } { screen.write(bytes); } },
     );
 }
@@ -482,7 +479,7 @@ pub fn fatal_ring_text<R>(f: impl FnOnce(&[u8], &[u8]) -> R) -> Option<R> {
         && FATAL_HAS_CONSOLE.load(Ordering::Acquire);
     // SAFETY: only the terminal owner writes the ring now (`fatal_write`), and it is the caller.
     owner.then(|| {
-        let (older, newer) = unsafe { &*CONSOLE.get() }.ring.text();
+        let (older, newer) = unsafe { &*RING.get() }.text();
         f(older, newer)
     })
 }

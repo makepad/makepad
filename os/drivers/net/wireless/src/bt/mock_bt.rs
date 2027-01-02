@@ -145,6 +145,9 @@ impl State {
             }
             SIG_CONNECTION_RESPONSE => {
                 let (host_cid, peer_cid, result) = (le16(d, 0), le16(d, 2), le16(d, 4));
+                if result == CONN_PENDING {
+                    return;
+                }
                 assert_eq!(result, CONN_SUCCESS, "the host accepts HID channels");
                 let c = self.chans.iter_mut().find(|c| c.peer_cid == peer_cid).expect("answer to our request");
                 c.host_cid = host_cid;
@@ -412,7 +415,8 @@ fn bt_pairing_policy_link_keys_and_unencrypted_hid_ignored() {
     st.borrow_mut().auth_ok = false;
     let intr = open_hid(&mut bt, &st);
     assert_eq!(bt.links(), [Link { handle: KBD_HANDLE, addr: KBD, encrypted: false }]);
-    assert!(hid_report(&mut bt, &st, intr, &[0xA1, 1, 0, 0, 0x04, 0, 0, 0, 0, 0]).is_empty(), "no typing from an unencrypted link");
+    assert_eq!(host_cid_of(&st, intr), 0, "no channel opens on an unencrypted link");
+    assert!(bt.l2cap.channels().iter().all(|c| matches!(c.state, ChannelState::Held { .. })));
 
     let last_cmd = |st: &Rc<RefCell<State>>| st.borrow().commands.last().cloned().unwrap();
     let ask = |bt: &mut BtController<UsbHciTransport<MockBt>>, code: u8, params: &[u8]| {
@@ -438,6 +442,15 @@ fn bt_pairing_policy_link_keys_and_unencrypted_hid_ignored() {
     st.borrow_mut().event(hci::EVT_ENCRYPTION_CHANGE, &[0, KBD_HANDLE as u8, 0, 1]);
     settle(&mut bt, &st);
     assert_eq!(hid_report(&mut bt, &st, intr, &[0xA1, 1, 0, 0, 0x04, 0, 0, 0, 0, 0]), [key(30, 1), syn()], "typing once encrypted");
+
+    // A link that fails to authenticate or encrypt is closed; the controller goes on.
+    let closed = (HCI_DISCONNECT, vec![KBD_HANDLE as u8, 0, ERR_AUTHENTICATION_FAILURE]);
+    assert_eq!(ask(&mut bt, hci::EVT_AUTHENTICATION_COMPLETE, &[0x05, KBD_HANDLE as u8, 0]), closed);
+    st.borrow_mut().commands.clear();
+    assert_eq!(ask(&mut bt, hci::EVT_ENCRYPTION_CHANGE, &[0x06, KBD_HANDLE as u8, 0, 0]), closed);
+    let mut released = Vec::new();
+    bt.release_input(&mut |e| released.push(e));
+    assert_eq!(released, [key(30, 0), syn()], "a controller that is given up holds no key");
 }
 
 #[test]

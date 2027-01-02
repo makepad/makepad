@@ -18,6 +18,8 @@ pub struct UsbCdcNetDevice<D: UsbDeviceCap> {
     function: desc::Function,
     mac: [u8; 6],
     rx: Vec<u8>,
+    /// No read stays armed: each `receive` is a timed read of its own.
+    timed: bool,
     discarding: bool,
     ncm: Option<ncm::Ncm>,
 }
@@ -37,11 +39,9 @@ pub fn usb_cdc_net_probe<D: UsbDeviceCap>(mut dev: D) -> Result<UsbCdcNetDevice<
             return Err(e);
         }
     }
-    let size = ncm.as_ref().map_or_else(
-        || (f.max_frame + 1).next_multiple_of(usize::from(f.input.max_packet_size())),
-        ncm::Ncm::input_size,
-    );
-    Ok(UsbCdcNetDevice { dev, function: f, mac, rx: vec![0; size], discarding: false, ncm })
+    // Whole packets, so that an armed read holds the longest transfer.
+    let size = ncm.as_ref().map_or(f.max_frame + 1, ncm::Ncm::input_size).next_multiple_of(usize::from(f.input.max_packet_size()));
+    Ok(UsbCdcNetDevice { dev, function: f, mac, rx: vec![0; size], timed: true, discarding: false, ncm })
 }
 
 impl<D: UsbDeviceCap> UsbCdcNetDevice<D> {
@@ -74,10 +74,24 @@ impl<D: UsbDeviceCap> UsbCdcNetDevice<D> {
         Ok(1)
     }
 
-    /// Receive one bulk transfer. Frame slices borrow the reusable RX buffer
-    /// only for the callback. A discarded ECM transfer delivers zero frames.
+    /// The driver needs `receive` on a timer: its reads are timed ones. Otherwise a read stays
+    /// armed, and `receive` has nothing to do until it completes.
+    pub fn needs_polling(&self) -> bool {
+        self.timed
+    }
+
+    /// Receive one bulk transfer, if one came. Frame slices borrow the reusable RX buffer
+    /// only for the callback. A discarded ECM transfer delivers zero frames. `timeout_ms` is
+    /// for a host that cannot keep a read armed.
     pub fn receive(&mut self, timeout_ms: u32, emit: impl FnMut(&[u8])) -> Result<usize, UsbError> {
-        let n = self.dev.bulk_in(self.function.input.address, &mut self.rx, timeout_ms)?;
+        let polled = self.dev.poll_interrupt_in(self.function.input.address, &mut self.rx);
+        self.timed = matches!(polled, Err(UsbError::PermissionDenied | UsbError::InvalidArg));
+        let n = if self.timed {
+            self.dev.bulk_in(self.function.input.address, &mut self.rx, timeout_ms)?
+        } else {
+            let Some(n) = polled? else { return Ok(0) };
+            n
+        };
         if let Some(ncm) = &mut self.ncm {
             let bytes = self.rx.get(..n).ok_or(UsbError::Overflow)?;
             ncm.receive(bytes, self.function.max_frame, emit)
