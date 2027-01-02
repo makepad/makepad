@@ -79,12 +79,7 @@ fn gpu_composite(op:CompositeOp)->Option<wt::GpuCompositeOp> {
 fn unit_rgba(c:Color)->[f32;4] {[c.r,c.g,c.b,c.a].map(|v|f32::from(v)/255.)}
 
 pub(crate) fn canvas_attribute_dimensions(data: &makepad_web_dom::ElementData) -> (u32,u32) {
-    let side = |name, default| data.attr(name).and_then(|v| {
-        let trimmed = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let v = trimmed.strip_prefix('+').unwrap_or(trimmed);
-        let digits = v.bytes().take_while(u8::is_ascii_digit);
-        digits.map(|c| u32::from(c - b'0')).reduce(|n,d| n.saturating_mul(10).saturating_add(d))
-    }).unwrap_or(default);
+    let side = |name, default| data.attr(name).and_then(crate::html_controls::parse_unsigned).unwrap_or(default);
     (side("width",300),side("height",150))
 }
 
@@ -492,6 +487,10 @@ impl Damage {
     pub fn pending(self)->bool { self.clear || self.bounds.is_some() || self.present }
 }
 
+/// Loss is visible until restoration, including during dispatch and after cancellation.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum ContextLoss { None, Pending, Reported }
+
 pub(crate) struct CanvasSurface {
     pub handle:CanvasHandle,pub width:u32,pub height:u32,pixels:Backing,pub damage:Damage,
     pub state:Canvas2dState,pub stack:Vec<Canvas2dState>,path:Path,
@@ -515,8 +514,7 @@ pub(crate) struct CanvasSurface {
     pub(crate) gpu:Option<CanvasGpu>,
     /// The GPU canvas `image_source` pinned for the `drawImage` about to run here.
     pub(crate) gpu_image:Option<GpuImage>,
-    /// The GPU lost the bitmap: `contextlost` is due at the canvas.
-    pub(crate) context_lost:bool,
+    pub(crate) context_loss:ContextLoss,
     /// Moves of the bitmap back from the GPU since it was made.
     demotions:u8,
 }
@@ -537,7 +535,7 @@ impl CanvasSurface {
         Self {handle,width,height,pixels:Backing::Srgb8(Vec::new()),damage:Damage::CLEAR,
             state:Default::default(),stack:vec![],path:Path::default(),origin_clean:true,
             attributes:Default::default(),inherited_rtl:false,inherited_turkic:false,faces:None,bitmap_renderer:false,layers:vec![],
-            residency:Residency::Empty,gpu:None,gpu_image:None,context_lost:false,demotions:0}
+            residency:Residency::Empty,gpu:None,gpu_image:None,context_loss:ContextLoss::None,demotions:0}
     }
     /// Fixes the context's settings on a surface nothing has been drawn on.
     pub fn set_attributes(&mut self,attributes:ContextAttributes) {
@@ -556,7 +554,8 @@ impl CanvasSurface {
     /// Nothing has been drawn since the bitmap was made or cleared.
     pub fn is_empty(&self)->bool {self.residency==Residency::Empty}
     /// The GPU lost the bitmap or failed its surface: the next commit says so to the page.
-    pub(crate) fn gpu_failed(&self)->bool {self.context_lost || self.gpu.as_ref().is_some_and(CanvasGpu::failed)}
+    pub(crate) fn gpu_failed(&self)->bool {self.context_loss==ContextLoss::Pending || self.gpu.as_ref().is_some_and(CanvasGpu::failed)}
+    pub(crate) fn is_context_lost(&self)->bool {self.context_loss==ContextLoss::Reported || self.gpu_failed()}
     fn wide(&self)->bool {self.attributes.wide()}
     /// The cleared bitmap in CPU memory.
     fn blank(&self)->Backing {
@@ -606,7 +605,7 @@ impl CanvasSurface {
                     _=>{
                         self.pixels=self.blank();
                         self.gpu=None;
-                        self.context_lost=true;
+                        self.context_loss=ContextLoss::Pending;
                         self.damage=Damage::CLEAR;
                     }
                 }
@@ -699,7 +698,7 @@ impl CanvasSurface {
             self.pixels=Backing::Srgb8(Vec::new());
             self.residency=Residency::Empty;
             self.damage=Damage::CLEAR;
-            self.context_lost=true;
+            self.context_loss=ContextLoss::Pending;
         }
     }
     /// The bitmap as 8-bit sRGB: the page's picture of it.

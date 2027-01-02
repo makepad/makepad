@@ -11,7 +11,7 @@
 //! change note arrives.
 use crate::cache_js::CacheJsState;
 use crate::csp::{Destination, Request};
-use crate::events_js::{event_handlers, LiveEvent};
+use crate::events_js::{event_handlers, fire_simple};
 use crate::fetch_js::{option, Capability};
 use crate::js_host::{accessor, arg, method, own, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, illegal, transfer_arg};
@@ -89,6 +89,10 @@ fn is_client(vm: &Vm, h: &WebHost) -> bool { crate::frames_nav::realm_origin(vm,
 fn target(vm: &Vm, h: &mut WebHost, t: JsValue) -> Option<Target> {
     let tid = h.try_id(vm, t, HostClass::EventTargetObj)?;
     page(h)?.targets.get(&tid).copied()
+}
+
+pub(crate) fn is_service_worker(vm: &Vm, h: &mut WebHost, t: JsValue) -> bool {
+    matches!(target(vm, h, t), Some(Target::Worker(_)))
 }
 
 fn new_target(vm: &mut Vm, h: &mut WebHost, proto: &str, what: Target) -> ObjId {
@@ -328,13 +332,6 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         jobs: HashMap::new(), ready: None, controller,
     });
     bind_client(h);
-}
-
-/// Fires a plain `kind` event at `target`.
-fn fire_simple(cx: &mut JsContext, target: ObjId, kind: &str) -> JsResult<()> {
-    let ev = with_host(cx, |vm, h| Ok(h.new_event(vm, "Event", LiveEvent::new(kind, false, false, JsValue::NULL)).1))?;
-    cx.root(ev);
-    crate::events_js::dispatch(cx, JsValue::from_obj(target), ev).map(|_| ())
 }
 
 /// After a change note: `updatefound`, `statechange`, `controllerchange`, then `ready`.

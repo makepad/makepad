@@ -13,8 +13,12 @@ use std::time::{Duration, Instant};
 
 const HOME: &str = "https://www.google.com/";
 const HTML: &str = "text/html; charset=utf-8";
-const WAIT: Duration = Duration::from_secs(4);
+/// How long a page may take to get where a test waits for it, on a JIT that compiles it meanwhile.
+const WAIT: Duration = Duration::from_secs(20);
 
+/// A site and the network timing its responses report. Such a response takes some real time too:
+/// a resource entry's duration is the time between its request and its response, in clock steps
+/// of 125 µs, and zero when both fall in one.
 struct Site(Arc<MockTransport>, Option<NetTiming>);
 impl NetTransport for Site {
     fn round_trip(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
@@ -22,7 +26,10 @@ impl NetTransport for Site {
     }
     fn round_trip_timed(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<(RawHttpResponse, NetTiming), NetError> {
         match self.1 {
-            Some(timing) => Ok((self.round_trip(request, limits)?, timing)),
+            Some(timing) => {
+                std::thread::sleep(Duration::from_millis(1));
+                Ok((self.round_trip(request, limits)?, timing))
+            }
             None => self.0.round_trip_timed(request, limits),
         }
     }
@@ -41,7 +48,7 @@ fn routes_mock(routes: &[Route<'_>]) -> MockTransport {
     let mut mock = MockTransport::default();
     for &(url, headers, body) in routes {
         let mut response = RawHttpResponse::new(200, body.as_bytes());
-        response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         mock.insert("GET", &Url::parse(url).unwrap(), response);
     }
     mock

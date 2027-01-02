@@ -585,9 +585,11 @@ return function (hooks) {
       // Throws for a receiver that is not an EventTarget.
       addListener.call(target, "", null);
       required(arguments, 1);
+      // Resolve the receiver's realm before argument conversion can navigate it.
+      const Constructor = hooks.observableFor(target);
       const name = String(type);
       const capture = !!(options && options.capture), passive = options ? options.passive : undefined;
-      return new Observable(subscriber => {
+      return new Constructor(subscriber => {
         if (subscriber.signal.aborted) return;
         const settings = { capture, signal: subscriber.signal };
         if (passive !== undefined) settings.passive = !!passive;
@@ -605,6 +607,7 @@ return function (hooks) {
       Object.defineProperty(target, key, descriptor);
     }
   };
+  hooks.Observable = Observable;
   enumerate(Observable, ["length", "name", "prototype"]);
   for (const Class of [Observable, Subscriber]) {
     enumerate(Class.prototype, ["constructor"]);

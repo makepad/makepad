@@ -62,7 +62,7 @@ fn fixture(method: &str, path: &str, alt_port: Option<u16>) -> RawHttpResponse {
     let mut res = RawHttpResponse::new(status, if method == "HEAD" { &[][..] } else { body });
     res.headers = vec![
         ("content-type".into(), mime.into()),
-        ("content-length".into(), body.len().to_string()),
+        ("content-length".into(), body.len().to_string().into()),
         ("cache-control".into(), "no-store".into()),
     ];
     if path == "/" && status == 200 {
@@ -75,7 +75,7 @@ fn fixture(method: &str, path: &str, alt_port: Option<u16>) -> RawHttpResponse {
         res.headers.push(("allow".into(), "GET, HEAD".into()));
     }
     if let Some(port) = alt_port {
-        res.headers.push(("alt-svc".into(), format!("h3=\":{port}\"; ma=60")));
+        res.headers.push(("alt-svc".into(), format!("h3=\":{port}\"; ma=60").into()));
     }
     res
 }
@@ -191,7 +191,7 @@ impl Capture {
             path: string(field("path")?)?,
             sni,
             alpn: array(field("alpn")?)?.iter().map(string).collect::<io::Result<_>>()?,
-            headers,
+            headers: headers.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
             h3_settings,
         })
     }

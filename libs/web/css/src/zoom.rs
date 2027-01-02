@@ -106,7 +106,7 @@ impl ComputedStyle {
                 s.blur *= scale;
                 s.spread *= scale;
             }
-            z.layers(&mut p.background_images, &mut p.background_pictures, &mut p.background_sizes, &mut p.background_positions);
+            z.layers(&mut p.background_images, &mut p.background_pictures, p.background_sizes.set_values_mut(), p.background_positions.set_values_mut());
         }
         if let Some(s) = &mut b.first_letter { Arc::make_mut(s).zoom_for_layout(scale); }
         if let Some(e) = &mut b.ext {

@@ -4,7 +4,7 @@
 //! circular close & new-tab buttons), with a red dot on a tab whose page uses
 //! the camera or microphone and a speaker (crossed when muted) that mutes it.
 
-use crate::loading::DrawTabSpinner;
+use crate::loading::{DrawTabSpinner, LoadTicker};
 use crate::tabs::{TabId, TabSummary};
 use makepad_widgets::image::DrawImage;
 use makepad_widgets::*;
@@ -257,6 +257,8 @@ pub struct TabStrip {
     #[live]
     color_tab_ground: Vec4f,
     #[rust]
+    draw_list: Option<DrawList2d>,
+    #[rust]
     tabs: Vec<TabSummary>,
     #[rust]
     hits: Vec<TabHit>,
@@ -269,11 +271,9 @@ pub struct TabStrip {
     #[rust]
     hover_plus: bool,
     #[rust]
-    spinner_frame: NextFrame,
+    pub spinner: LoadTicker,
     #[rust]
-    spinner_phase: f32,
-    #[rust]
-    spinner_last_time: Option<f64>,
+    pub spinner_phase: f32,
 }
 
 fn tabs_equal(a: &[TabSummary], b: &[TabSummary]) -> bool {
@@ -303,22 +303,13 @@ impl TabStrip {
         self.tabs.iter().any(|t| t.loading)
     }
 
-    #[cfg(test)]
-    pub(crate) fn spinner_state(&self) -> (f32, NextFrame) {
-        (self.spinner_phase, self.spinner_frame)
-    }
-
     pub fn set_tabs(&mut self, cx: &mut Cx, tabs: Vec<TabSummary>) {
         let changed = !tabs_equal(&self.tabs, &tabs);
         self.tabs = tabs;
         if self.any_loading() {
-            if !cx.next_frame_is_pending(self.spinner_frame) {
-                self.spinner_last_time = None;
-                self.spinner_frame = cx.new_next_frame();
-            }
+            if !self.spinner.running() { self.spinner.start(cx, 0.0); }
         } else {
-            self.spinner_last_time = None;
-            self.spinner_frame = NextFrame::default();
+            self.spinner.stop();
         }
         if changed {
             self.redraw(cx);
@@ -457,22 +448,7 @@ impl TabStrip {
         }
         let text_width = (text_right - text_x).max(0.0);
         if text_width > 4.0 {
-            let title = if tab.loading && tab.title.is_empty() {
-                "Loading…".to_string()
-            } else {
-                tab.title.clone()
-            };
-            let title_w = if tab.active {
-                self.draw_text
-                    .prepare_single_line_run(cx, &title)
-                    .map(|r| r.width_in_lpxs as f64)
-                    .unwrap_or(0.0)
-            } else {
-                self.draw_text_dim
-                    .prepare_single_line_run(cx, &title)
-                    .map(|r| r.width_in_lpxs as f64)
-                    .unwrap_or(0.0)
-            };
+            let title = if tab.loading && tab.title.is_empty() { "Loading…" } else { &tab.title };
             cx.begin_turtle(
                 Walk {
                     abs_pos: Some(dvec2(text_x, content_y)),
@@ -487,13 +463,9 @@ impl TabStrip {
                     ..Layout::default()
                 },
             );
-            if tab.active {
-                self.draw_text
-                    .draw_walk(cx, Walk::fit(), Align::default(), &title);
-            } else {
-                self.draw_text_dim
-                    .draw_walk(cx, Walk::fit(), Align::default(), &title);
-            }
+            let draw_text = if tab.active { &mut self.draw_text } else { &mut self.draw_text_dim };
+            let (_, laid) = draw_text.draw_walk_keep(cx, Walk::fit(), Align::default(), title);
+            let title_w = laid.rows.first().map_or(0.0, |row| (row.width_in_lpxs * draw_text.font_scale) as f64);
             cx.end_turtle();
 
             // Smooth Chrome-style right fade when the title overflows.
@@ -541,20 +513,9 @@ impl TabStrip {
 
 impl Widget for TabStrip {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        if let Some(ne) = self.spinner_frame.is_event(event) {
-            if self.any_loading() {
-                let dt = self
-                    .spinner_last_time
-                    .map(|prev| (ne.time - prev).clamp(0.0, 0.1))
-                    .unwrap_or(1.0 / 60.0);
-                self.spinner_last_time = Some(ne.time);
-                self.spinner_phase = (self.spinner_phase + dt as f32) % 1000.0;
-                self.spinner_frame = cx.new_next_frame();
-                self.redraw(cx);
-            } else {
-                self.spinner_last_time = None;
-                self.spinner_frame = NextFrame::default();
-            }
+        if let Some(dt) = self.spinner.tick(cx, event) {
+            self.spinner_phase = (self.spinner_phase + dt.clamp(0.0, 0.2) as f32) % 1000.0;
+            self.redraw(cx);
         }
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
@@ -589,6 +550,12 @@ impl Widget for TabStrip {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        // A turning spinner records the strip alone.
+        let list = self.draw_list.get_or_insert_with(|| DrawList2d::new(cx));
+        if list.begin(cx, walk).is_not_redrawing() {
+            cx.walk_turtle(walk);
+            return DrawStep::done();
+        }
         cx.begin_turtle(walk, self.layout);
         let strip = cx.turtle().rect();
         self.hits.clear();
@@ -613,7 +580,7 @@ impl Widget for TabStrip {
         let tabs_left = strip.pos.x + Self::LEFT_PAD;
         let y = strip.pos.y + Self::TOP_GAP;
 
-        let tabs = self.tabs.clone();
+        let tabs = std::mem::take(&mut self.tabs);
         let mut active_slot: Option<(usize, Rect)> = None;
         let mut hits = vec![
             TabHit {
@@ -706,8 +673,10 @@ impl Widget for TabStrip {
         };
         cx.begin_turtle(Walk::abs_rect(interactive_rect), Layout::default());
         cx.end_turtle_with_area(&mut self.area);
+        self.tabs = tabs;
 
         cx.end_turtle();
+        self.draw_list.as_mut().unwrap().end(cx);
         DrawStep::done()
     }
 }

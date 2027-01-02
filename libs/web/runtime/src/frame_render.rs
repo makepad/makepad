@@ -19,8 +19,8 @@ use crate::frames::FrameState;
 use crate::js_host::{HostAction, WebHost};
 use crate::session_ext::CorsSetting;
 use crate::page::frame_view::FrameView;
-use crate::tree_build::{layout_id, presentational_hints, ImageState, Sheets, Styles};
-use makepad_web_css::{parse_media_query_list, tokenizer::tokenize, BackgroundImage, ComputedStyle, CssRule, MediaRule, RuleOriginKind, StyleEngine, Stylesheet};
+use crate::tree_build::{layout_id, presentational_hint_css, ImageState, Sheets, Styles};
+use makepad_web_css::{parse_media_query_list, parse_stylesheet, tokenizer::tokenize, BackgroundImage, ComputedStyle, CssRule, MediaRule, RuleOriginKind, StyleEngine, Stylesheet};
 use makepad_web_dom::{Namespace, NodeId};
 use makepad_web_layout::{LayoutNodeId, PaintNode, PaintableTree};
 use makepad_web_net::Url;
@@ -63,6 +63,8 @@ pub(crate) struct FrameRenderState {
     pub sheet_cache: HashMap<String, (String, Url)>,
     pub requested_css: HashSet<String>,
     pub hints: Stylesheet,
+    /// The text `hints` were parsed from.
+    hint_css: String,
     pub style_engine: StyleEngine,
     pub styles: Styles,
     /// Sparse un-animated base styles for elements currently targeted by CSS/Web animations in this frame.
@@ -107,7 +109,7 @@ impl FrameRenderState {
     pub(crate) fn new(anim_tag: u32) -> Self {
         Self {
             sheets: Sheets::default(), sheet_specs: Vec::new(), sheet_cors: HashMap::new(), sheet_cache: HashMap::new(),
-            requested_css: HashSet::new(), hints: Stylesheet::default(), style_engine: StyleEngine::new(),
+            requested_css: HashSet::new(), hints: Stylesheet::default(), hint_css: String::new(), style_engine: StyleEngine::new(),
             styles: Styles::default(), base_styles: Styles::default(), animations: AnimationEngine::with_tag(anim_tag),
             has_rendered_once: false, paint_tree: Arc::default(), owners: HashMap::new(),
             pseudo_boxes: HashMap::new(), layout_count: 0,
@@ -196,7 +198,7 @@ struct SheetLoad<'a> {
 impl SheetLoad<'_> {
     /// Parses one sheet and expands its `@import`s in place (as the top-level loader does),
     /// asking for every linked sheet not fetched yet.
-    fn load(&mut self, slot: usize, depth: u8, css: &str, base: &Url, path: &mut HashSet<String>) -> Stylesheet {
+    fn load(&mut self, slot: usize, depth: u8, css: &str, base: &Url, path: &mut Vec<String>) -> Stylesheet {
         let mut sheet = crate::view_transitions_css::parse_stylesheet(css);
         rebase(&mut sheet, base);
         if sheet.imports().next().is_none() { return sheet; }
@@ -216,19 +218,23 @@ impl SheetLoad<'_> {
         sheet
     }
 
-    fn link(&mut self, slot: usize, depth: u8, url: Url, path: &mut HashSet<String>) -> Option<Stylesheet> {
+    fn link(&mut self, slot: usize, depth: u8, url: Url, path: &mut Vec<String>) -> Option<Stylesheet> {
         let key = url.to_string();
-        if !path.insert(key.clone()) { return None; }
-        let Some((css, final_url)) = self.render.sheet_cache.get(&key).cloned() else {
-            if self.render.requested_css.insert(key.clone()) {
+        if path.contains(&key) { return None; }
+        // The text is out of the cache while its imports are read: `path` keeps them from asking
+        // for this sheet again.
+        let Some(cached) = self.render.sheet_cache.remove(&key) else {
+            if self.render.requested_css.insert(key) {
                 let kind = ResourceKind::FrameStylesheet { iframe_id: self.iframe_id, load_id: self.load_id, slot, depth };
                 self.actions.push(HostAction::Resource(kind, url));
             }
-            path.remove(&key);
             return None;
         };
-        let sheet = self.load(slot, depth, &css, &final_url, path);
-        path.remove(&key);
+        path.push(key);
+        let (css, final_url) = &cached;
+        let sheet = self.load(slot, depth, css, final_url, path);
+        let key = path.pop().expect("pushed above");
+        self.render.sheet_cache.insert(key, cached);
         Some(sheet)
     }
 }
@@ -402,8 +408,9 @@ impl WebHost {
             render.generation = Some(generation);
         }
         if std::mem::take(&mut render.dirty_engine) {
-            let base = render.view.base.clone().expect("the document was read");
+            let base = render.view.base.take().expect("the document was read");
             self.rebuild_frame_engine(&mut render, iframe, load_id, &base);
+            render.view.base = Some(base);
             self.shadow.adopt_registry(doc, &render.style_engine);
             render.dirty_style = true;
         }
@@ -457,10 +464,10 @@ impl WebHost {
     /// Reads a frame's style sheets, presentational hints, language and `<img>`s out of its
     /// document. O(frame nodes); restyles nothing when none of them changed.
     fn read_frame_document(&mut self, render: &mut FrameRenderState, iframe: NodeId, doc: NodeId) {
-        let url = self.frames.by_iframe[&iframe].url.clone();
+        let url = &self.frames.by_iframe[&iframe].url;
         // An `about:srcdoc` document resolves against its container's address.
         let base = if url.scheme() == "about" { self.document_base(doc) }
-            else { crate::frames_nav::frame_base(&self.page.dom, doc, &url) };
+            else { crate::frames_nav::frame_base(&self.page.dom, doc, url) };
         let FrameScan { specs, images, shadow_styles } = scan_frame_doc(self, doc, &base);
         self.shadow.set_style_sources(doc, shadow_styles);
         for (img, src, cors) in images {
@@ -475,9 +482,10 @@ impl WebHost {
             render.dirty_engine = true;
         }
         self.sync_shadow_hints(doc);
-        let hints = presentational_hints(&self.page.dom, doc);
-        if hints != render.hints {
-            render.hints = hints;
+        let hint_css = presentational_hint_css(&self.page.dom, doc);
+        if hint_css != render.hint_css {
+            render.hints = parse_stylesheet(&hint_css);
+            render.hint_css = hint_css;
             if !render.dirty_engine {
                 render.style_engine.set_presentational_hints(render.hints.clone());
                 render.dirty_style = true;
@@ -577,7 +585,7 @@ impl WebHost {
 
     fn rebuild_frame_engine(&mut self, render: &mut FrameRenderState, iframe: NodeId, load_id: u64, base: &Url) {
         render.sheets = Sheets::default();
-        let specs = render.sheet_specs.clone();
+        let specs = std::mem::take(&mut render.sheet_specs);
         render.sheet_cors = specs.iter().enumerate().map(|(slot, spec)| (slot, spec.cors)).collect();
         let max_depth = self.config.max_import_depth;
         let mut load = SheetLoad {
@@ -586,16 +594,17 @@ impl WebHost {
         let mut loaded = Vec::with_capacity(specs.len());
         for (slot, spec) in specs.iter().enumerate() {
             let sheet = match &spec.source {
-                FrameSheetSource::Inline(css) => Some(load.load(slot, 0, css, base, &mut HashSet::new())),
-                FrameSheetSource::Link(href) => Url::parse(href).ok().and_then(|url| load.link(slot, 0, url, &mut HashSet::new())),
+                FrameSheetSource::Inline(css) => Some(load.load(slot, 0, css, base, &mut Vec::new())),
+                FrameSheetSource::Link(href) => Url::parse(href).ok().and_then(|url| load.link(slot, 0, url, &mut Vec::new())),
             };
             loaded.push(sheet);
         }
-        for (spec, sheet) in specs.into_iter().zip(loaded) {
-            let media = spec.media.map(|m| parse_media_query_list(&tokenize(&m)));
+        for (spec, sheet) in specs.iter().zip(loaded) {
+            let media = spec.media.as_deref().map(|m| parse_media_query_list(&tokenize(m)));
             let slot = render.sheets.add(None, media, base.clone(), None);
             render.sheets.slots[slot].sheet = sheet.map(Arc::new);
         }
+        render.sheet_specs = specs;
         let mut next_engine = render.sheets.engine(&render.hints);
         // A shadow tree's sheets are read with its engine.
         render.view.reset_traits();

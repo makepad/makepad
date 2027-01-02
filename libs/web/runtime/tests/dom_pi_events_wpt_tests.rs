@@ -30,6 +30,22 @@ fn eval(page: &mut PageSession, source: &str) -> String {
 }
 
 #[test]
+fn processing_instruction_constructor_uses_the_same_validation_and_node_document() {
+    let mut p = page("<!doctype html><body></body>");
+    let got = eval(&mut p, r#"
+        class Marker extends ProcessingInstruction {}
+        const pi = new Marker("mark", undefined);
+        const log = [ProcessingInstruction.length, pi instanceof Marker, pi.ownerDocument === document, pi.target, pi.data];
+        for (const create of [() => new ProcessingInstruction(), () => ProcessingInstruction("t"),
+                () => new Marker("bad target"), () => new Marker("t", "?>")]) {
+            try { create() } catch (e) { log.push(e.name) }
+        }
+        log.join('|')
+    "#);
+    assert_eq!(got, "1|true|true|mark||TypeError|TypeError|InvalidCharacterError|InvalidCharacterError");
+}
+
+#[test]
 fn processing_instruction_attributes_follow_the_data() {
     let mut p = page("<!doctype html><body></body>");
     let got = eval(&mut p, r#"
@@ -50,6 +66,22 @@ fn processing_instruction_attributes_follow_the_data() {
     "#);
     assert_eq!(got, "a,x|b&A|false|26|a=\"&lt;&quot;\" x=\"yy\"|a|a=\"&lt;&quot;\"|false|\
 InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError");
+}
+
+#[test]
+fn parser_preserves_quoted_delimiters_and_in_scope_attribute_prefixes() {
+    let mut p = page("<!doctype html><body></body>");
+    let got = eval(&mut p, r#"
+        const div = document.createElement('div');
+        div.innerHTML = '<?pi a=">"?>after';
+        const xml = new DOMParser().parseFromString(
+            '<r xmlns:p="urn:one"><a p:q="x" xmlns:p="urn:two"/><b p:q="y" q="z"/></r>', 'application/xml');
+        const [a, b] = xml.documentElement.children;
+        const attr = b.getAttributeNodeNS('urn:one', 'q');
+        [div.firstChild.data, div.lastChild.data, a.getAttributeNS('urn:two','q'),
+         attr.prefix, attr.name, attr.value, b.getAttributeNS(null, 'q'), b.getAttributeNames()].join('|')
+    "#);
+    assert_eq!(got, "a=\">\"|after|x|p|p:q|y|z|p:q,q");
 }
 
 #[test]

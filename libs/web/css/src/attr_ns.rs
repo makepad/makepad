@@ -186,7 +186,7 @@ pub(crate) fn parse_attr_head(head: &[Token]) -> Option<(String, AttrType)> {
         i += 1;
     }
     let Token::Ident(raw_name) = head.get(i)? else { return None };
-    let attr_name = raw_name.clone();
+    let attr_name = raw_name.to_string();
     i += 1;
     let rest = trim(&head[i..]);
     if rest.is_empty() {

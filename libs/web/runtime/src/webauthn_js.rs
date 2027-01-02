@@ -81,9 +81,9 @@ impl WebAuthnRequest {
         if rp.len() > 253 || rp.split('.').any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-')) {
             return Err(err);
         }
-        if host != rp && !host.strip_suffix(rp.as_str()).is_some_and(|p| p.ends_with('.')) { return Err(err); }
+        if rp != host && !host.strip_suffix(rp.as_str()).is_some_and(|p| p.ends_with('.')) { return Err(err); }
         if rp != "localhost" && registrable_domain(rp).is_none() { return Err(err); }
-        Ok(rp.clone())
+        Ok(rp.to_string())
     }
 }
 

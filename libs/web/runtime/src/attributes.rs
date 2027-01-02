@@ -158,10 +158,10 @@ impl Attributes {
             dom.element_data(el).map_or_else(Vec::new, |e| {
                 e.attrs.iter().map(|a| {
                     let (ns, prefix, local_name) = dom_attr_parts(a);
-                    let node = if ns.is_none() { self.by_element.get(&el).and_then(|m| m.get(&a.name).copied()) } else { None };
+                    let node = if ns.is_none() { self.by_element.get(&el).and_then(|m| m.get(a.name.as_str()).copied()) } else { None };
                     NsAttr {
                         ns: ns.map(str::to_owned), prefix: prefix.map(str::to_owned),
-                        local_name: local_name.to_owned(), value: a.value.clone(), node,
+                        local_name: local_name.to_owned(), value: a.value.to_string(), node,
                     }
                 }).collect()
             })
@@ -251,6 +251,7 @@ impl WebHost {
     pub fn attr_node_ns(&mut self, vm: &mut Vm, doc: NodeId, el: Option<NodeId>, ns: Option<String>, prefix: Option<String>, local_name: String) -> JsResult<JsValue> {
         let qname = match &prefix { Some(p) => format!("{p}:{local_name}"), None => local_name.clone() };
         if let Some(el) = el {
+            if ns.is_some() { self.attrs.ensure_list(&self.page.dom, el); }
             if let Some(list) = self.attrs.ns_attrs.get(&el) {
                 if let Some(n) = list.iter().find(|a| a.ns == ns && a.local_name == local_name).and_then(|a| a.node) {
                     return Ok(self.wrap_node(vm, n));
@@ -325,6 +326,7 @@ impl WebHost {
             if let Some(attr) = slot.node.and_then(|n| self.attrs.nodes.get_mut(&n)) { attr.value = value.to_owned(); }
             if slot.ns.is_some() { return Ok(()); }
         }
+        if key == "open" { self.queue_handled(vm); }
         self.change_plain_attr(el, &key, Some(value));
         Ok(())
     }
@@ -535,7 +537,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     macro_rules! prop {($($k:literal),+) => {$(accessor(vm,attr,$k,Some(|cx,t,_|get(cx,t,$k)),None);)+};}
     prop!("name", "ownerElement", "localName", "specified", "namespaceURI", "prefix");
     accessor(vm, attr, "value", Some(|cx, t, _| get(cx, t, "value")), Some(|cx, t, a| {
-        let v = crate::trusted_types_js::verify_sink(cx, t, "nodeValue", arg(a, 0))?;
+        let v = crate::trusted_types_js::verify_attr_node(cx, t, arg(a, 0))?;
         let s = cx.to_string(v)?.to_string();
         with_dom_node(cx, t, |vm, h, n| {
             if !h.attrs.nodes.contains_key(&n) { return Err(vm.type_error("Expected Attr")); }
@@ -550,12 +552,17 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
 /// check that writing it there takes.
 pub(crate) fn verify_attr_node(cx: &mut JsContext, el: JsValue, attr: JsValue) -> JsResult<()> {
     let Some((n, ns, local, value)) = with_dom_node(cx, attr, |_, h, n| {
-        Ok(h.attrs.nodes.get(&n).filter(|a| a.element.is_none()).map(|a| (n, a.ns.clone().unwrap_or_default(), a.local_name.clone(), a.value.clone())))
+        Ok(h.attrs.nodes.get(&n).map(|a| (n, a.ns.clone().unwrap_or_default(), a.local_name.clone(), h.attr_value(a).to_owned())))
     })? else { return Ok(()) };
     let given = cx.vm.new_string(&value);
     let verified = crate::trusted_types_js::verify_attr_of(cx, el, Some(&ns), &local, given)?;
     let verified = cx.to_string(verified)?.to_string();
-    if verified != value { with_host(cx, |_, h| { h.attr_set(n, &verified); Ok(()) })?; }
+    // The policy callback may have attached the Attr elsewhere. Its new owner
+    // must not receive the result of a policy check made for this element.
+    with_host(cx, |_, h| {
+        if let Some(a) = h.attrs.nodes.get_mut(&n).filter(|a| a.element.is_none()) { a.value = verified; }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -577,13 +584,8 @@ fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
 pub(crate) fn get_attr_node_qualified(vm: &mut Vm, h: &mut WebHost, el: NodeId, raw: &str) -> JsResult<JsValue> {
     let key = h.normalize_attr_name(el, raw);
     let doc = h.owner_document(el);
-    if let Some((ns, prefix, local)) = h.attrs.ns_attrs.get(&el).and_then(|l| {
-        l.iter().find(|a| a.view().named(&key)).map(|a| (a.ns.clone(), a.prefix.clone(), a.local_name.clone()))
-    }) {
-        return h.attr_node_ns(vm, doc, Some(el), ns, prefix, local);
-    }
-    if !h.page.dom.has_attr(el, &key) { return Ok(JsValue::NULL); }
-    h.attr_node(vm, doc, Some(el), key.into_owned())
+    let Some(a) = h.attrs.iter(&h.page.dom, el).find(|a| a.named(&key)) else { return Ok(JsValue::NULL) };
+    h.attr_node_ns(vm, doc, Some(el), a.ns.map(str::to_owned), a.prefix.map(str::to_owned), a.local.to_owned())
 }
 
 pub(crate) fn get_attr_node_ns(vm: &mut Vm, h: &mut WebHost, el: NodeId, ns: Option<&str>, local: &str) -> JsResult<JsValue> {

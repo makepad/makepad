@@ -35,6 +35,17 @@ impl NetTransport for Server {
             }
             "/denied" => res.headers.clear(),
             "/cached" => field("Cache-Control", "max-age=3600"),
+            "/changing.css" | "/fresh.css" => {
+                let path = req.url.path();
+                field("Content-Type", "text/css");
+                field("Cache-Control", if path == "/fresh.css" { "max-age=3600" } else { "no-store" });
+                let count = self.requests.lock().unwrap().iter().filter(|r| r.url.path() == path).count();
+                res.body = format!("p {{ width: {}px }}", count * 10).into_bytes();
+            }
+            "/record" => {
+                field("Content-Type", "application/json");
+                res.body = br#"{"value":1}"#.to_vec();
+            }
             "/cookie" => field("Set-Cookie", "seen=yes; Path=/"),
             "/worker.js" => {
                 field("Content-Type", "text/javascript");
@@ -145,11 +156,118 @@ fn header<'a>(request: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn opening_a_navigating_document_aborts_its_outstanding_requests() {
+    let mut t = Tab::new("https://page.test/");
+    assert_eq!(t.run(r#"
+        function xhr(w) {
+            return new Promise(resolve => {
+                const req = new w.XMLHttpRequest();
+                req.open('GET', '/data');
+                req.onabort = req.onerror = req.onload = e => resolve(e.type);
+                req.send();
+            });
+        }
+        function get(w) { return w.fetch('/data').then(r => r.status, e => e.name); }
+        const results = [xhr(window), get(window)];
+        for (const kind of ['src', 'location', 'link', 'stop', 'idle']) {
+            const frame = document.createElement('iframe');
+            if (kind === 'src') frame.src = '/slow';
+            document.body.appendChild(frame);
+            const w = frame.contentWindow;
+            results.push(xhr(w), get(w));
+            if (kind === 'location') w.location.href = 'https://page.test/slow';
+            if (kind === 'link') {
+                const link = w.document.body.appendChild(w.document.createElement('a'));
+                link.href = '/slow';
+                link.click();
+            }
+            if (kind === 'stop') w.stop();
+            else w.document.open();
+            results.push(get(w));
+        }
+        return Promise.all(results);
+    "#), "load,200,abort,AbortError,200,abort,AbortError,200,abort,AbortError,200,abort,AbortError,200,load,200,200");
+    assert!(t.sent("/slow").is_empty());
+}
+
+#[test]
+fn get_form_replaces_query_of_opaque_action_in_the_selected_encoding() {
+    let mut t = Tab::new("https://page.test/");
+    assert_eq!(t.run(r#"
+        const frame = document.createElement('iframe');
+        frame.name = 'result';
+        document.body.appendChild(frame);
+        const form = document.body.appendChild(document.createElement('form'));
+        form.acceptCharset = 'iso-2022-jp';
+        form.target = frame.name;
+        const script = '<script>parent.postMessage(location.search + location.hash, "*")</script>';
+        form.action = 'data:text/html;charset=iso-2022-jp,' + encodeURIComponent(script) + '?old#result';
+        const field = form.appendChild(document.createElement('input'));
+        field.name = 'q';
+        field.value = '星🌟';
+        return new Promise(resolve => {
+            onmessage = e => { if (e.source === frame.contentWindow) resolve(e.data); };
+            form.submit();
+        });
+    "#), "?q=%1B%24B%401%1B%28B%26%23127775%3B#result");
+}
+
+#[test]
+fn stylesheet_links_consult_http_cache_and_keep_their_own_response() {
+    let mut t = Tab::new("https://page.test/");
+    assert_eq!(t.run(r#"
+        function link(href) {
+            return new Promise((resolve, reject) => {
+                const node = document.createElement('link');
+                node.rel = 'stylesheet';
+                node.href = href;
+                node.onload = () => resolve(node);
+                node.onerror = reject;
+                document.head.appendChild(node);
+            });
+        }
+        const target = document.body.appendChild(document.createElement('p'));
+        const width = () => getComputedStyle(target).width;
+        const first = await link('/changing.css');
+        const second = await link('/changing.css');
+        const after = width();
+        second.remove();
+        const before = width();
+        const a = await link('/fresh.css');
+        const b = await link('/fresh.css');
+        a.sheet.insertRule('body { height: 7px }', 1);
+        return [after, before, first.sheet.cssRules.length, a.sheet.cssRules.length, b.sheet.cssRules.length];
+    "#), "20px,10px,1,2,1");
+    assert_eq!(t.sent("/changing.css").len(), 2);
+    assert_eq!(t.sent("/fresh.css").len(), 1);
+}
+
+#[test]
+fn a_buffered_fetch_reports_timing_before_the_body_is_consumed() {
+    let mut t = Tab::new("https://page.test/");
+    assert_eq!(t.run(r#"
+        performance.setResourceTimingBufferSize(0);
+        const timing = new Promise(resolve => {
+            new PerformanceObserver((list, observer, options) => {
+                observer.disconnect();
+                resolve([list.getEntries()[0].initiatorType, options.droppedEntriesCount]);
+            }).observe({type:'resource'});
+        });
+        const response = await fetch('/record');
+        const result = await timing;
+        return [...result, response.bodyUsed, (await response.json()).value].join();
+    "#), "fetch,1,false,1");
+}
+
+#[test]
 fn fetch_response_type_body_and_url() {
     let mut t = Tab::new("https://page.test/");
     assert_eq!(t.run("const r = await fetch('/away'); return [r.type, r.redirected].join()"), "cors,true");
     assert_eq!(t.run("const r = await fetch('/data#part', {method: 'HEAD'}); return [r.type, r.body, r.url].join()"),
         "basic,,https://page.test/data");
+    assert_eq!(t.run("return (await fetch('https://other.test/record', {mode:'no-cors'})).type"), "threw TypeError");
+    assert_eq!(t.run("return (await fetch('https://other.test/record')).json().then(r => r.value)"), "1");
+    assert_eq!(t.run("return (await fetch('https://other.test/data', {mode:'no-cors'})).type"), "opaque");
 }
 
 #[test]
@@ -303,7 +421,7 @@ fn xhr_request_headers_keep_their_spelling_and_fix_the_charset() {
         await send('b');
         await send(new DOMParser().parseFromString('<a/>', 'application/xml'));
         await send(new URLSearchParams('a=1'), 'text/x;charset=ascii');");
-    let types: Vec<(String, String)> = t.sent("/data").iter()
+    let types: makepad_web_net::Headers = t.sent("/data").iter()
         .map(|r| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).unwrap().clone())
         .collect();
     let expected = [
@@ -312,7 +430,7 @@ fn xhr_request_headers_keep_their_spelling_and_fix_the_charset() {
         ("Content-Type", "application/xml;charset=UTF-8"),
         ("Content-type", "text/x;charset=UTF-8"),
     ];
-    assert_eq!(types, expected.map(|(k, v)| (k.to_string(), v.to_string())));
+    assert_eq!(types, expected.map(|(k, v)| (k.into(), v.into())));
 }
 
 #[test]

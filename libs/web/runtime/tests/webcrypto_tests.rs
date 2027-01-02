@@ -185,6 +185,16 @@ fn subtle_buffers_curves_and_error_order() {
         const raw=new Uint8Array(16);
         const key=await s.importKey("raw-secret",raw,{get name(){raw[0]=9; return "AES-GCM"}},true,["encrypt"]);
         check(new Uint8Array(await s.exportKey("raw",key))[0]===9,"bytes after the getter");
+        const shared=new WebAssembly.Memory({shared:true,initial:1,maximum:1}).buffer;
+        const resizable=new ArrayBuffer(16,{maxByteLength:32});
+        for(const buffer of [shared,resizable]){
+            for(const source of [buffer,new Uint8Array(buffer,1,12),new DataView(buffer,2,12)]){
+                await rejects(s.digest("SHA-256",source),"TypeError");
+                await rejects(s.encrypt({name:"AES-GCM",iv:source},key,raw),"TypeError");
+                await rejects(s.encrypt({name:"AES-GCM",iv:raw,additionalData:source},key,raw),"TypeError");
+                await rejects(s.encrypt({name:"AES-GCM",iv:raw},key,source),"TypeError");
+            }
+        }
         await rejects(s.generateKey({name:"AES-GCM",length:128},true,["encapsulateKey"]),"SyntaxError");
         await rejects(s.importKey("jwk",{kty:"oct",k:"AAAAAAAAAAAAAAAAAAAAAA",key_ops:["encrypt","encrypt"]},"AES-GCM",true,["encrypt"]),"DataError");
         await s.importKey("jwk",{kty:"oct",k:"AAAAAAAAAAAAAAAAAAAAAA",key_ops:["encrypt","other"]},"AES-GCM",true,["encrypt"]);

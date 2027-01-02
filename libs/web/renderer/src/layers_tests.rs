@@ -337,12 +337,12 @@ fn svg_tiles_debit_the_budget() {
         let items = &harness.cx.draw_lists[harness.draws.draw_list_id()].draw_items;
         let direct = items[items.len() - 1].kind.draw_call().expect("direct SVG in the page pass");
         let uniforms = &harness.cx.draw_shaders[direct.draw_shader_id.index].mapping.dyn_uniforms;
-        for (id, expected) in [(live_id!(bg_rect), [0., 0., 1., 1.]), (live_id!(bg_radii), [0.25; 4])] {
+        for (id, expected) in [(id!(bg_rect), [0., 0., 1., 1.]), (id!(bg_radii), [0.25; 4])] {
             let at = uniforms.find(id).expect("SVG background clip uniform").offset;
             assert_eq!(direct.dyn_uniforms[at..at + 4], expected, "the direct tile is clipped to its rounded background");
         }
-        let view = uniforms.find(live_id!(view_size)).expect("SVG viewport clip uniform").offset;
-        let background = uniforms.find(live_id!(bg_rect)).expect("SVG background clip uniform").offset;
+        let view = uniforms.find(id!(view_size)).expect("SVG viewport clip uniform").offset;
+        let background = uniforms.find(id!(bg_rect)).expect("SVG background clip uniform").offset;
         assert_eq!(direct.dyn_uniforms[view..view + 2], [3., 3.], "the direct tile is clipped to its own viewport");
 
         // An image whose paths leave its viewBox (a slanted edge cut off by the image's side)

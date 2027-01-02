@@ -336,7 +336,11 @@ fn take<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 
 fn text(input: &mut &[u8]) -> Result<String> {
-    String::from_utf8(take(input)?.to_vec()).map_err(|_| invalid())
+    Ok(text_str(input)?.to_owned())
+}
+
+fn text_str<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(take(input)?).map_err(|_| invalid())
 }
 
 /// Fields of a broker message, little-endian, byte strings length-prefixed.
@@ -431,12 +435,12 @@ fn decode_http(mut input: &[u8], limits: &NetLimits) -> Result<(String, String, 
     let second = text(&mut input)?;
     let mut headers = Vec::new();
     loop {
-        let name = text(&mut input)?;
+        let name = text_str(&mut input)?;
         if name.is_empty() { break; }
-        let value = text(&mut input)?;
+        let value = text_str(&mut input)?;
         if headers.len() >= limits.max_headers || total - input.len() > limits.max_head_bytes
-            || !net::is_valid_header_name(&name) || !net::is_valid_header_value(&value) { return Err(invalid()); }
-        headers.push((name, value));
+            || !net::is_valid_header_name(name) || !net::is_valid_header_value(value) { return Err(invalid()); }
+        headers.push((name.into(), value.into()));
     }
     if input.len() > limits.max_body_bytes || total - input.len() > limits.max_head_bytes { return Err(invalid()); }
     Ok((first, second, headers, input.to_vec()))
@@ -646,7 +650,7 @@ impl RendererBrokerChannel for Client {
         let (status, reason, headers, ip) = self.call(NET_STREAM, bytes)
             .and_then(|b| decode_http(&b, &req.limits)).map_err(|_| NetError::Aborted)?;
         let head = net::StreamHead { status: status.parse().map_err(|_| NetError::Aborted)?,
-            status_text: (!reason.is_empty()).then_some(reason), headers,
+            status_text: (!reason.is_empty()).then(|| reason.into()), headers,
             peer_ip: std::str::from_utf8(&ip).ok().and_then(|s| s.parse().ok()) };
         self.pump.send(BodyPump { client: self.clone(), stream, writer, cancel, registration }).map_err(|_| NetError::Aborted)?;
         Ok(net::StreamResponse { head, body })
@@ -657,7 +661,7 @@ impl RendererBrokerChannel for Client {
             .and_then(|b| self.call(NET_REQUEST, b)).and_then(|b| decode_http(&b, limits))
             .map_err(|_| NetError::Aborted)?;
         Ok(RawHttpResponse { status: status.parse().map_err(|_| NetError::Aborted)?,
-            status_text: (!reason.is_empty()).then_some(reason), headers, body })
+            status_text: (!reason.is_empty()).then(|| reason.into()), headers, body })
     }
 }
 
@@ -921,7 +925,7 @@ impl Authority {
             }
             return Ok(out);
         }
-        let req = RawHttpRequest { method, url, headers, body };
+        let req = RawHttpRequest { method: method.into(), url, headers, body };
         let res = net::with_initiator(space, || self.net.round_trip(&req, &limits)).map_err(crash)?;
         let out = encode_http(&res.status.to_string(), res.status_text.as_deref().unwrap_or(""), &res.headers, &res.body)?;
         if hold(res.status) {
@@ -934,8 +938,8 @@ impl Authority {
         if url.scheme() == "data" {
             let (bytes, content_type) = crate::data_url::parse_data_url_whatwg(&url.as_str(), MAX_PACKET).map_err(crash)?;
             let mime = crate::frames_nav::sniff_mime(Some(&content_type), url);
-            return Ok(FetchedDocument { bytes, headers: vec![("Content-Type".into(), content_type.clone())],
-                final_url: url.clone(), status: 200, content_type: Some(content_type), mime, timing: None });
+            return Ok(FetchedDocument { bytes, headers: vec![("Content-Type".into(), content_type.as_str().into())],
+                final_url: url.clone(), status: 200, content_type: Some(content_type), mime, timing: None, rest: None });
         }
         let HeldResponse { url, response } = {
             let mut docs = self.documents.lock().unwrap();
@@ -950,7 +954,7 @@ impl Authority {
             net::decode::decode_body(response.body, &encoding, NetLimits::default().max_decompressed_bytes).map_err(crash)?
         };
         let mime = crate::frames_nav::sniff_mime(content_type.as_deref(), &url);
-        Ok(FetchedDocument { bytes, headers: response.headers, final_url: url, status: response.status, content_type, mime, timing: None })
+        Ok(FetchedDocument { bytes, headers: response.headers, final_url: url, status: response.status, content_type: content_type.map(String::from), mime, timing: None, rest: None })
     }
 
     fn embed(&self, wire: u64, mut meta: &[u8]) -> Result<()> {
@@ -963,7 +967,7 @@ impl Authority {
         let doc = self.claim(wire, &url)?;
         let pending = crate::session::Pending { url: doc.final_url.clone(), intent: crate::session::Intent::Push,
             restore: None, referrer: None, referrer_policy: Default::default() };
-        inbox.put_from_transport(key, parent, SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(doc) })));
+        inbox.put_from_transport(key, parent, SiteLoad::Transfer(Arc::new(NavigationTransfer { pending, response: Ok(doc), started: None })));
         Ok(())
     }
 }
@@ -1472,7 +1476,7 @@ pub(crate) fn run_renderer(channels: Channels, sandboxed: bool) -> Result<()> {
                     let raw = std::str::from_utf8(&packet.bytes).map_err(|_| invalid())?;
                     Some(client.storage(net::origin::StorageKey::parse(raw).ok_or_else(invalid)?))
                 };
-                inboxes.insert(packet.id, placements.register(packet.id, storage));
+                inboxes.insert(packet.id, placements.register_remote(packet.id, storage));
             }
             IDB_WAKE => {
                 if let Some(engine) = inboxes.get(&packet.id).and_then(|inbox| inbox.storage.as_ref())
@@ -2276,7 +2280,7 @@ mod tests {
         let _placement = authority.placements.register(1, Some(grant.client()));
         let send = |kind, wire, bytes| authority.request(Packet::new(kind, wire, bytes));
         let get = |wire, url: &Url, origin: Origin| {
-            let headers = vec![("Origin".to_string(), origin.to_string()), ("Sec-Fetch-Dest".to_string(), "iframe".to_string())];
+            let headers = vec![("Origin".into(), origin.to_string().into()), ("Sec-Fetch-Dest".into(), "iframe".into())];
             send(NET_REQUEST, wire, encode_http("GET", &url.as_str(), &headers, &[]).unwrap())
         };
         assert!(get(2, &url, url.origin()).is_err());

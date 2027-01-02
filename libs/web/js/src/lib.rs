@@ -10,6 +10,7 @@
 //! fuel-metered regular expression engine.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(relax, relax(hot))]
 
 pub mod ast;
 pub mod atom;
@@ -75,6 +76,7 @@ pub use builtins::shared_buffer::SharedBlock;
 pub use bytecode::JsBudget;
 pub use error::{BudgetLimit, ErrorKind, JsException};
 pub use gc::{GcTracer, HeapStats, HostTraceHook};
+pub use js_string::StrBuf;
 pub use object::{DataViewInfo, HostClassDef, HostClassId, ObjectKind, PropFlags, ProxyInfo, TypedArrayInfo};
 pub use object_class::ObjectClass;
 pub use value::{JsValue, ObjId, StrId, SymId};
@@ -184,6 +186,7 @@ pub(crate) fn compile_script_closure(vm: &mut Vm, source: &str, filename: &str) 
     let func = match compiled {
         Ok(f) => f,
         Err(e) => {
+            vm.exception_line = e.line;
             let message = format!("{} ({}:{})", e.message, filename, e.line);
             let exc = vm.throw_error(ErrorKind::SyntaxError, &message);
             if let JsException::Thrown(v) = exc {
@@ -323,6 +326,14 @@ impl JsRuntime {
         JsRuntime { vm: Vm::new(budget) }
     }
 
+    /// Whether this thread's next runtime has the built-ins to install first, as its first two
+    /// do: [`prepare_next`](Self::prepare_next) helps.
+    pub fn next_is_unprepared() -> bool { vm::snapshot::is_unprepared() }
+
+    /// Installs the built-ins of this thread's next runtime now, in time nobody waits for: the
+    /// next [`with_budget`](Self::with_budget) takes them, whatever its budget.
+    pub fn prepare_next() { vm::snapshot::prepare() }
+
     /// Captures a pristine snapshot of an idle runtime for fast cloning.
     pub fn capture_template(&self) -> Option<VmTemplate> {
         VmTemplate::capture(&self.vm)
@@ -347,6 +358,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsException> {
         self.eval_inner(source, filename, Some(host))
     }
+
+    /// One-based line of the error that escaped the last script evaluation, if known.
+    pub fn exception_line(&self) -> u32 { self.vm.exception_line }
 
     fn eval_inner(
         &mut self,
@@ -375,6 +389,7 @@ impl JsRuntime {
         vm.fuel = vm.budget.ops_remaining;
         vm.run_deadline = vm.budget.max_run_time.map(|limit| std::time::Instant::now() + limit);
         vm.budget_limit = None;
+        vm.exception_line = 0;
         let script = compile_script_closure(vm, source, filename).map_err(|e| (EvalPhase::Parse, e))?;
         let this = JsValue::from_obj(vm.global_this());
         self.enter(host, |cx| cx.call(JsValue::from_obj(script), this, &[])).map_err(|e| (EvalPhase::Runtime, e))
@@ -592,7 +607,13 @@ impl JsRuntime {
     /// it in the second list of a later call (`rejectionhandled`). A promise
     /// that got a handler before this call is in neither.
     pub fn take_promise_rejections(&mut self) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
-        self.vm.take_promise_rejections()
+        self.vm.take_promise_rejections(false)
+    }
+
+    /// A host that dispatches notifications as tasks marks each outstanding
+    /// promise with Vm::finish_rejection_report only after event delivery.
+    pub fn defer_promise_rejections(&mut self) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
+        self.vm.take_promise_rejections(true)
     }
 
     pub fn has_pending_rejections(&self) -> bool {

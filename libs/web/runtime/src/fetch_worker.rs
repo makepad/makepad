@@ -67,7 +67,7 @@ pub struct FetchJob {
     pub origin: Option<Origin>,
     pub allow_file: bool,
     pub method: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
@@ -80,7 +80,7 @@ pub struct NavFetchJob {
     pub fetch_id: FetchId,
     pub url: Url,
     pub method: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
     /// The initiating document; `None` for a load the user started (omnibox, reload).
     pub origin: Option<Origin>,
@@ -107,7 +107,7 @@ pub struct BeaconJob {
     pub origin: Origin,
     pub referrer: Option<Url>,
     pub referrer_policy: ReferrerPolicy,
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     pub body: Vec<u8>,
     pub mode: RequestMode,
 }
@@ -206,9 +206,10 @@ struct QueuedJob {
     preloaded: Option<Arc<Preloaded>>,
     /// What it is in [`PoolQueue::shared`], when it has an entry there.
     shared: Option<SharedKey>,
-    /// The top-level site it loads for, when that is not the shown document's: what a 103 answer
-    /// of a navigation names loads before its document is there.
-    top_site: Option<Arc<SchemefulSite>>,
+}
+
+impl QueuedJob {
+    fn keepalive(&self) -> bool { self.exchange.as_ref().is_some_and(|e| e.keepalive) }
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +225,7 @@ pub(crate) enum PreloadSource {
 struct SharedKey {
     url: String,
     origin: Option<Origin>,
+    top_level: Option<Origin>,
     destination: u8,
     mode: u8,
     credentials: u8,
@@ -249,6 +251,7 @@ impl SharedKey {
         (shares && matches!(job.url.scheme(), "http" | "https") && job.method == "GET" && job.headers.is_empty() && job.redirect == RedirectMode::Follow)
             .then(|| Self {
                 url: job.url.without_fragment(), origin: job.origin.clone(),
+                top_level: meta.top_level.as_ref().filter(|o| Some(*o) != job.origin.as_ref()).cloned(),
                 destination: destination as u8, mode: job.mode as u8, credentials: job.credentials as u8,
                 // Equal first-hop headers can diverge on a cross-origin redirect.
                 policy: meta.referrer_policy as u8,
@@ -278,8 +281,7 @@ impl Preloaded {
         };
         2 * (key.url.len() + key.referrer.as_ref().map_or(0, String::len)) + body + self.telemetry.preview.as_ref().map_or(0, String::capacity)
             + self.telemetry.redirects.as_deref().unwrap_or_default().iter().map(|u| u.as_str().len()).sum::<usize>()
-            + headers.iter().chain(&self.telemetry.request_headers).chain(&self.telemetry.response_headers)
-                .map(|(name, value)| name.capacity() + value.capacity()).sum::<usize>()
+            + [headers, &self.telemetry.request_headers, &self.telemetry.response_headers].map(crate::headers_js::heap_bytes).iter().sum::<usize>()
     }
 
     fn take(self, telemetry: &mut FetchTelemetry) -> Result<DecodedPayload, String> {
@@ -383,7 +385,7 @@ impl PictureSamples {
 pub enum DecodedPayload {
     Font { sfnt_bytes: Vec<u8> },
     Bytes {
-        bytes: Vec<u8>, headers: Vec<(String, String)>, content_type: Option<String>,
+        bytes: Vec<u8>, headers: Headers, content_type: Option<String>,
         final_url: Url, status: u16, status_text: Option<String>, redirected: bool, manual_redirect: bool, same_origin_chain: bool,
     },
     /// Upright display pixels, their intrinsic layout size and the original response for restoration.
@@ -492,6 +494,8 @@ struct Navigation<'a> {
     sink: Option<&'a crate::DownloadSink>,
     control: DownloadControl,
     started: AtomicBool,
+    /// Where the body goes when another placement's page takes it over.
+    live: std::sync::OnceLock<std::sync::Weak<LiveBodyState>>,
 }
 
 impl Navigation<'_> {
@@ -702,9 +706,26 @@ impl Navigation<'_> {
             return None;
         }
         Some(crate::site_wire::FetchedDocument {
-            bytes: Vec::new(), headers: response.headers.clone(), content_type: Some(ty.clone()), mime: "text/html".into(),
-            final_url: response.url.clone(), status: response.status, timing: Some((timing, redirects, 0)),
+            bytes: Vec::new(), headers: response.headers.clone(), content_type: Some(ty.to_string()), mime: "text/html".into(),
+            final_url: response.url.clone(), status: response.status, timing: Some((timing, redirects, 0)), rest: None,
         })
+    }
+
+    /// Lets the page another placement makes for `head` have it now, and its body as it arrives.
+    /// The response no longer ends with this page's requests, but with whoever holds the body.
+    fn hand_over(&self, head: &mut Option<crate::site_wire::FetchedDocument>) {
+        let Some(inbox) = &self.pool.config.frame_responses else { return };
+        let Some(mut document) = head.take_if(|head| inbox.hands_over(&head.final_url)) else { return };
+        let mut q = self.pool.queue.lock().unwrap();
+        if q.shutdown || self.nav_id.0 < q.min_nav_id || q.cancelled_fetches.contains(&self.fetch_id) { return; }
+        q.cancels.remove(&self.fetch_id);
+        let body = Arc::new(LiveBodyState { cancel: self.control.cancel.clone(), pipe: Arc::default(), end: Mutex::default() });
+        let _ = self.live.set(Arc::downgrade(&body));
+        document.rest = Some(LiveBody(body));
+        // Under the lock: a later navigation of this page takes the record back.
+        inbox.record_live(self.nav_id.0, document.clone());
+        drop(q);
+        self.publish(&Arc::default(), Some(document), None, std::borrow::Cow::Borrowed(&[]));
     }
 
     /// Keep the original representation for cache, DevTools and site transfer.
@@ -715,6 +736,7 @@ impl Navigation<'_> {
         let Some(content_type) = head.as_ref().and_then(|h| h.content_type.clone()) else {
             return body.collect(limit, |_, _| {});
         };
+        self.hand_over(&mut head);
         let pipe = Arc::default();
         let mut encoding = None;
         let mut consumed = 0;
@@ -745,7 +767,11 @@ impl Navigation<'_> {
                     Cow::Owned(text.into_bytes())
                 }
             };
-            if !chunk.is_empty() { self.publish(&pipe, head.take(), encoding, chunk); }
+            if chunk.is_empty() { return; }
+            match self.live.get() {
+                Some(body) => if let Some(body) = body.upgrade() { body.push(encoding, chunk); },
+                None => self.publish(&pipe, head.take(), encoding, chunk),
+            }
         })
     }
 
@@ -908,12 +934,12 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<upload::Transport<T>> 
                 self.limits.max_body_bytes.min(config.max_font_bytes)
             } else { self.limits.max_body_bytes };
             let (bytes, mime) = read_file(&job.url, limit)?;
-            let headers = mime.iter().map(|m| ("Content-Type".into(), m.clone())).collect();
+            let headers = mime.iter().map(|m| ("Content-Type".into(), m.into())).collect();
             (bytes, headers, mime, job.url, 200, Some("OK".into()), false, false, false)
         } else if job.url.scheme() == "data" {
             let (mut bytes, mime) = parse_data_url_whatwg(&job.url.as_str(), self.limits.max_body_bytes)?;
             if job.method == "HEAD" { bytes.clear(); }
-            let headers = vec![("Content-Type".into(), mime.clone())];
+            let headers = vec![("Content-Type".into(), mime.as_str().into())];
             (bytes, headers, Some(mime), job.url, 200, Some("OK".into()), false, false, true)
         } else if let Some(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, status_text, redirected, manual_redirect, same_origin_chain })
             = match preloaded { None => crate::sw_registry::intercept_job(&job, &meta, config)?, preloaded => preloaded } {
@@ -984,7 +1010,7 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<upload::Transport<T>> 
             if let Some((mut request, meta, auth)) = retry {
                 if response.status == 401 && !response.redirected && response.headers.iter().any(|(k,v)|
                     k.eq_ignore_ascii_case("www-authenticate") && v.split_ascii_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("basic"))) {
-                    request.headers.push(("Authorization".into(), auth.clone()));
+                    request.headers.push(("Authorization".into(), auth.as_str().into()));
                     let url = request.url.clone();
                     response = fetch(request, meta)?;
                     if response.status != 401 {
@@ -997,6 +1023,11 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<upload::Transport<T>> 
                     let token = seen.exchange.as_ref().unwrap().cancel.clone();
                     let head = Instant::now();
                     let mut body = ResponseBody::new(source, token, raw).map_err(|e| e.to_string())?;
+                    // A completed transfer can publish its timing and cache entry
+                    // independently of whether script ever reads the response.
+                    let buffered = matches!(kind, ResourceKind::JsFetch { .. }) && body.decoder.is_none()
+                        && body.source.reader.buffered_len().is_some_and(|len| len <= config.max_js_heap_bytes
+                            && body.remaining.is_none_or(|n| n == len));
                     let encoded = if let Some(nav) = seen.navigation {
                         let length = body.remaining.filter(|_| body.decoder.is_none()).map(|n| n as u64);
                         if nav.begin(&method, &response.url, sent, response.status, raw, length).map_err(|e| e.to_string())? {
@@ -1009,7 +1040,7 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<upload::Transport<T>> 
                             body.cache_complete(Some(&response.body));
                         }
                         body.encoded
-                    } else if seen.synchronous || integrity.is_some() || seen.exchange.as_ref().is_some_and(|e| e.cancel.is_cancelled()) {
+                    } else if buffered || seen.synchronous || integrity.is_some() || seen.exchange.as_ref().is_some_and(|e| e.cancel.is_cancelled()) {
                         response.body = body.collect(config.max_js_heap_bytes, |_, _| {}).map_err(|e| e.to_string())?;
                         body.cache_complete(Some(&response.body));
                         body.encoded
@@ -1029,8 +1060,8 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<upload::Transport<T>> 
                 let size=response.body.len();
                 let range=blob_range(&value,size).ok_or("Unsatisfiable blob range")?;
                 response.headers.retain(|(k,_)|!k.eq_ignore_ascii_case("content-length"));
-                response.headers.push(("Content-Length".into(),range.len().to_string()));
-                response.headers.push(("Content-Range".into(),format!("bytes {}-{}/{}",range.start,range.end-1,size)));
+                response.headers.push(("Content-Length".into(),format_args!("{}", range.len()).into()));
+                response.headers.push(("Content-Range".into(),format_args!("bytes {}-{}/{}",range.start,range.end-1,size).into()));
                 response.body.copy_within(range.clone(),0);
                 response.body.truncate(range.len());
                 response.status=206;
@@ -1167,6 +1198,75 @@ pub(crate) struct HtmlProgress {
 
 type HtmlPipe = Arc<Mutex<Option<HtmlProgress>>>;
 
+/// The body of a navigation's answer that belongs to another placement, on its way to the page
+/// that takes it over. What arrives before that waits here. The response ends with its last owner.
+#[derive(Clone)]
+pub(crate) struct LiveBody(Arc<LiveBodyState>);
+
+struct LiveBodyState {
+    cancel: CancelToken,
+    pipe: HtmlPipe,
+    /// Who takes the body, and the final answer until someone does.
+    end: Mutex<(Option<BodyTaker>, Option<FetchCompleted>)>,
+}
+
+struct BodyTaker {
+    done: Sender<Answer>,
+    wake: Option<crate::WakeFn>,
+    nav_id: NavId,
+    fetch_id: FetchId,
+}
+
+impl BodyTaker {
+    fn send(&self, answer: Answer) {
+        if self.done.send(answer).is_ok() {
+            if let Some(wake) = &self.wake { wake(); }
+        }
+    }
+
+    fn finish(&self, mut done: FetchCompleted) {
+        (done.nav_id, done.fetch_id) = (self.nav_id, self.fetch_id);
+        self.send(Answer::Head(done));
+    }
+}
+
+impl std::fmt::Debug for LiveBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LiveBody") }
+}
+
+impl Drop for LiveBodyState {
+    fn drop(&mut self) { self.cancel.cancel(); }
+}
+
+impl LiveBodyState {
+    fn push(&self, encoding: Option<charset::Charset>, bytes: std::borrow::Cow<'_, [u8]>) {
+        let end = self.end.lock().unwrap();
+        let mut unread = self.pipe.lock().unwrap();
+        if let Some(progress) = unread.as_mut() {
+            progress.encoding = encoding;
+            progress.bytes.extend_from_slice(&bytes);
+            return;
+        }
+        let (nav_id, fetch_id) = end.0.as_ref().map_or((NavId(0), FetchId(0)), |to| (to.nav_id, to.fetch_id));
+        *unread = Some(HtmlProgress { nav_id, fetch_id, head: None, encoding, bytes: bytes.into_owned() });
+        drop(unread);
+        if let Some(to) = &end.0 { to.send(Answer::Html(self.pipe.clone())); }
+    }
+
+    fn finish(&self, done: FetchCompleted) {
+        let mut end = self.end.lock().unwrap();
+        if let Some(to) = &end.0 { to.finish(done); } else { end.1 = Some(done); }
+    }
+
+    fn take_over(&self, to: BodyTaker) {
+        let mut end = self.end.lock().unwrap();
+        let waiting = self.pipe.lock().unwrap().as_mut().map(|progress| (progress.nav_id, progress.fetch_id) = (to.nav_id, to.fetch_id));
+        if waiting.is_some() { to.send(Answer::Html(self.pipe.clone())); }
+        if let Some(done) = end.1.take() { to.finish(done); }
+        end.0 = Some(to);
+    }
+}
+
 enum Answer {
     Html(HtmlPipe),
     Head(FetchCompleted),
@@ -1220,6 +1320,7 @@ struct PoolQueue {
     bodies: HashMap<FetchId, Box<ResponseBody>>,
     cancels: HashMap<FetchId, (NavId, CancelToken)>,
     workers: usize,
+    burst: Burst,
     nav_queue: VecDeque<QueuedJob>,
     /// Consumers with verified bytes need a worker but no network slot.
     ready_blocking: VecDeque<QueuedJob>,
@@ -1255,7 +1356,44 @@ struct PoolQueue {
     shutdown: bool,
 }
 
+/// The size of a pool that grew past its own workers: at the end of each `window` it shrinks to
+/// the most that were busy at once in it. It is the pool's, not a thread's: the condition variable
+/// wakes idle threads in turn, so a trickle of work would keep each of a hundred from timing out.
+struct Burst {
+    window: Duration,
+    ends: Instant,
+    peak: usize,
+    keep: usize,
+}
+
+impl Default for Burst {
+    fn default() -> Self { Self { window: BURST_WINDOW, ends: Instant::now(), peak: 0, keep: 0 } }
+}
+
+/// A burst's idle threads end one to two of these after it.
+const BURST_WINDOW: Duration = Duration::from_secs(10);
+
 impl PoolQueue {
+    /// Work not yet taken by a worker.
+    fn queued(&self) -> usize {
+        self.ready_blocking.len() + self.ready_sub.len() + self.transfers.len() + self.blocking_queue.len()
+            + self.sub_queue.len() + self.nav_queue.len()
+    }
+
+    /// Whether the pool, `core` of whose workers stay, no longer needs the idle worker asking.
+    fn surplus(&mut self, core: usize, now: Instant) -> bool {
+        if self.workers <= core { return false; }
+        let busy = self.busy_pool_workers;
+        // The last worker that is not busy waits for what is due next.
+        let idle = self.queued() == 0 && (self.timed.is_empty() || self.workers > busy + 1);
+        let burst = &mut self.burst;
+        if now >= burst.ends {
+            burst.keep = burst.peak.max(core);
+            (burst.peak, burst.ends) = (busy, now + burst.window);
+        }
+        idle && self.workers > burst.keep.max(burst.peak)
+    }
+
     fn next_lasting(&mut self) -> Option<Box<LastingRequest>> {
         if !self.timed.is_empty() {
             let now = Instant::now();
@@ -1319,7 +1457,11 @@ impl PoolQueue {
 
     /// Queues a load that is no navigation, or has it wait for the preload of the same resource.
     fn push(&mut self, mut queued: QueuedJob, priority: FetchPriority) {
-        let key = if queued.shared.is_none() && queued.preloaded.is_none() { SharedKey::of(&queued.job, &queued.meta) } else { None };
+        // A keepalive request has its own lifetime. It must not be discarded
+        // along with a speculative load that still has no response.
+        let key = if queued.shared.is_none() && queued.preloaded.is_none() && !queued.keepalive() {
+            SharedKey::of(&queued.job, &queued.meta)
+        } else { None };
         if let Some(key) = key {
             let mut shares = matches!(queued.job.kind, ResourceKind::Stylesheet { .. } | ResourceKind::Script { .. } | ResourceKind::Module { .. } | ResourceKind::Font { .. });
             match self.shared.remove(&key) {
@@ -1425,9 +1567,14 @@ struct PoolState {
     capture: NetCapture,
 }
 
+impl RuntimeConfig {
+    /// The workers a pool keeps once started.
+    fn pool_size(&self) -> usize { self.fetch_workers.clamp(1, 8) }
+}
+
 impl PoolState {
     fn process(&self, queued: QueuedJob, overflow: bool) {
-        let QueuedJob { mut exchange, job, may_embed, mut meta, reply, basic_auth, integrity, navigation, preloaded, shared, redirects, top_site } = queued;
+        let QueuedJob { mut exchange, job, may_embed, mut meta, reply, basic_auth, integrity, navigation, preloaded, shared, redirects } = queued;
         self.display.stamp(&mut meta);
         // Whether it loaded and, for a preload, what.
         let (mut loaded, mut kept, mut hops) = (false, None, None);
@@ -1437,7 +1584,9 @@ impl PoolState {
         let stale = |q: &PoolQueue| q.shutdown || nav_id.0 < q.min_nav_id || q.cancelled_fetches.contains(&fetch_id);
         let mut body = None;
         let mut queue = self.queue.lock().unwrap();
-        let publish = if stale(&queue) {
+        // The network operation may outlive its owner, delivery of the answer cannot.
+        let keepalive = exchange.as_ref().is_some_and(|e| e.keepalive);
+        let publish = if stale(&queue) && (!keepalive || queue.cancelled_fetches.contains(&fetch_id)) {
             drop(queue);
             None
         } else {
@@ -1461,7 +1610,7 @@ impl PoolState {
             let navigation = navigation.map(|request| Navigation {
                 pool: self, requested_url: &requested_url, nav_id, fetch_id, request,
                 sink: self.config.download_sink.as_ref(),
-                control: DownloadControl::new(exchange.as_ref().unwrap().cancel.clone()), started: AtomicBool::new(false),
+                control: DownloadControl::new(exchange.as_ref().unwrap().cancel.clone()), started: AtomicBool::new(false), live: Default::default(),
             });
             let mut body_error = None;
             let seen = Seen { synchronous: reply.is_some(), exchange: exchange.as_mut(), body: &mut body, telemetry: &mut telemetry, capture: &self.capture, navigation: navigation.as_ref(), body_error: &mut body_error };
@@ -1471,17 +1620,17 @@ impl PoolState {
             });
             let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let preloaded = preloaded?;
-                let queued_for = top_site.is_some();
                 let site = if self.config.embedded_document { None } else if kind == ResourceKind::Document {
                     SchemefulSite::from_origin(&job.url.origin()).map(Arc::new)
+                } else if let Some(top) = &meta.top_level {
+                    SchemefulSite::from_origin(top).map(Arc::new)
                 } else {
-                    top_site.or_else(|| self.doc_ctx.lock().unwrap().site.clone())
+                    self.doc_ctx.lock().unwrap().site.clone()
                 };
-                // The top-level site whose SameSite rules and CHIPS partition the request's cookies
-                // follow: the one it was queued for, else the shown page's. A document load is a
-                // top-level navigation, whose own URL is its top-level site.
+                // A request without explicit context takes the shown page's site only
+                // when this pool serves a single top-level browsing context.
                 let top_level = site.as_deref()
-                    .filter(|_| kind != ResourceKind::Document && (queued_for || !self.hosts_windows.load(Ordering::Acquire)))
+                    .filter(|_| meta.top_level.is_none() && kind != ResourceKind::Document && !self.hosts_windows.load(Ordering::Acquire))
                     .and_then(|site| Url::parse(site.as_str()).ok()).map(|top| top.origin());
                 let fetch = || self.client.execute(job, meta, &self.config, basic_auth, Some(seen), integrity.as_ref(), preloaded, redirects.as_deref());
                 let fetch = || match cancel {
@@ -1509,13 +1658,20 @@ impl PoolState {
             if let (Some(error), ResourceKind::JsFetch { fetch_id, .. }, false) = (body_error, kind, preload) {
                 self.body_errors.lock().unwrap().insert(fetch_id, error);
             }
-            if let Some(nav) = navigation.filter(|n| n.started.load(Ordering::Acquire)) {
+            if let Some(nav) = navigation.as_ref().filter(|n| n.started.load(Ordering::Acquire)) {
                 let id = nav.control.id;
                 let _ = nav.send(match result {
                     Ok(_) if !nav.control.is_canceled() => RuntimeEvent::DownloadFinished { id },
                     Ok(_) => RuntimeEvent::DownloadFailed { id, error: "Canceled".into() },
                     Err(error) => RuntimeEvent::DownloadFailed { id, error },
                 });
+                None
+            } else if let Some(body) = navigation.as_ref().and_then(|n| n.live.get()) {
+                if let Ok(payload) = &result { telemetry.decoded(payload); }
+                telemetry.finished = std::time::Instant::now();
+                if let Some(body) = body.upgrade() {
+                    body.finish(FetchCompleted { nav_id, fetch_id, kind, requested_url, result, telemetry: Some(telemetry), script_permit: None });
+                }
                 None
             } else {
                 if kind == ResourceKind::Document {
@@ -1623,7 +1779,11 @@ impl PoolState {
             let job = loop {
                 if let Some(job) = q.nav_queue.pop_front() { break Work::Fetch(job); }
                 if let Some(request) = q.next_lasting() { break Work::Lasting(request); }
-                if q.shutdown { return; }
+                if q.shutdown {
+                    // Only detached keepalive requests remain.
+                    let Some(job) = q.sub_queue.pop_front() else { return };
+                    break Work::Fetch(job);
+                }
                 // A writer feeds an existing request. Leave room for its
                 // reader even in a one-request pool with a full upload pipe.
                 let limit = self.config.max_inflight_fetches;
@@ -1659,13 +1819,22 @@ impl PoolState {
                         if let Some(hint) = q.hints.pop_front() { break Work::Warm(hint); }
                     }
                 }
-                let due = q.timed.iter().map(|(due, _)| *due).min();
+                let core = self.config.pool_size();
+                if q.surplus(core, Instant::now()) {
+                    q.workers -= 1;
+                    // This worker may have been the one waiting for what is due next.
+                    if !q.timed.is_empty() { self.ready.notify_one(); }
+                    return;
+                }
+                let shrink = (q.workers > core).then_some(q.burst.ends);
+                let due = q.timed.iter().map(|(due, _)| *due).chain(shrink).min();
                 q = match due {
                     Some(due) => self.ready.wait_timeout(q, due.saturating_duration_since(Instant::now())).unwrap().0,
                     None => self.ready.wait(q).unwrap(),
                 };
             };
             q.busy_pool_workers += 1;
+            q.burst.peak = q.burst.peak.max(q.busy_pool_workers);
             if let Work::Fetch(queued) = &job {
                 q.document_workers += usize::from(queued.job.kind == ResourceKind::Document);
                 q.decoding += usize::from(queued.preloaded.is_some());
@@ -1736,14 +1905,14 @@ pub struct FetchPool {
     rx: Receiver<Answer>,
     pending_heads: RefCell<VecDeque<FetchCompleted>>,
     html: RefCell<VecDeque<HtmlProgress>>,
+    /// The body of the shown document, when another page's navigation asked for it.
+    taken_over: RefCell<Option<LiveBody>>,
     transfers: RefCell<VecDeque<Transfer>>,
     early_hints: RefCell<VecDeque<EarlyHint>>,
     pool_size: usize,
     next_handle: Cell<u64>,
     /// `Audio` or `Video`: the element each media load that is about to be queued is for.
     media: RefCell<HashMap<u64, RequestDestination>>,
-    /// Whether a dedicated worker has yet to ask this pool, which is its own, for what it runs.
-    starts_worker: Cell<bool>,
 }
 
 pub type FetchWorkerHandle = FetchPool;
@@ -1785,15 +1954,9 @@ impl FetchPool {
             queue: Mutex::default(), ready: Condvar::new(), config: config.clone(), signals: ProfileSignals::of(&config.profile_id), done, client,
             doc_ctx: Mutex::default(), display, hosts_windows: AtomicBool::new(false), overrides: Mutex::default(), body_errors: Mutex::default(), capture: NetCapture::new(),
         });
-        let mut pool_size = 0;
-        for i in 0..config.fetch_workers.clamp(1, 8) {
-            let worker = state.clone();
-            if std::thread::Builder::new().name(format!("web-fetch-{i}")).spawn(move || worker.work()).is_ok() {
-                pool_size += 1;
-            }
-        }
-        state.queue.lock().unwrap().workers = pool_size;
-        Self { state, rx, pending_heads: RefCell::default(), html: RefCell::default(), transfers: RefCell::default(), early_hints: RefCell::default(), pool_size, next_handle: Cell::new(0), media: RefCell::default(), starts_worker: Cell::new(false) }
+        // Its threads start with the first work for them ([`Self::staff`]).
+        let pool_size = config.pool_size();
+        Self { state, rx, pending_heads: RefCell::default(), html: RefCell::default(), taken_over: RefCell::default(), transfers: RefCell::default(), early_hints: RefCell::default(), pool_size, next_handle: Cell::new(0), media: RefCell::default() }
     }
 
     /// What a worker thread of this document fetches through: the same client and configuration.
@@ -1851,11 +2014,6 @@ impl FetchPool {
         }
     }
 
-    pub(crate) fn submit_with_reply(&self, job: FetchJob, reply: Option<Sender<FetchCompleted>>, basic_auth: Option<String>) -> Result<(), String> {
-        let meta = self.document_metadata(&job);
-        self.submit_with_meta(job, meta, reply, basic_auth)
-    }
-
     /// Queues `job`, first applying the request URL modifiers the page registered for it.
     pub(crate) fn submit_with_meta(&self, job: FetchJob, meta: FetchMetadata, reply: Option<Sender<FetchCompleted>>,
         basic_auth: Option<String>) -> Result<(), String> {
@@ -1886,11 +2044,38 @@ impl FetchPool {
         self.dispatch(&mut q);
     }
 
+    /// Starts the pool's own workers as work comes, `coming` jobs of it on their way to the
+    /// queue: one more than are busy with it, up to [`Self::pool_size`]. `false` when no worker
+    /// runs and none can be started.
+    fn staff(&self, q: &mut PoolQueue, coming: usize) -> bool {
+        let work = q.busy_pool_workers + coming + q.queued();
+        while q.workers < self.pool_size && q.workers <= work {
+            if let Err(e) = self.start_thread(q) {
+                if q.workers == 0 { eprintln!("web: no fetch worker: {e}"); }
+                break;
+            }
+        }
+        q.workers != 0
+    }
+
+    fn start_thread(&self, q: &mut PoolQueue) -> std::io::Result<()> {
+        let state = self.state.clone();
+        std::thread::Builder::new().name(format!("web-fetch-{}", q.workers)).spawn(move || state.work())?;
+        q.workers += 1;
+        if q.workers > self.pool_size {
+            let now = Instant::now();
+            if q.workers == self.pool_size + 1 || now >= q.burst.ends { (q.burst.peak, q.burst.ends) = (q.busy_pool_workers, now + q.burst.window); }
+            q.burst.keep = q.burst.keep.max(q.workers);
+        }
+        Ok(())
+    }
+
     // A transport pull can block in the OS. Grow the reusable pool on demand
     // up to the configured concurrent requests, allowing a paired upload writer.
     fn dispatch(&self, q: &mut PoolQueue) {
+        self.staff(q, 0);
         let ready = q.ready_blocking.len() + q.ready_sub.len();
-        let work = ready + q.transfers.len() + q.blocking_queue.len() + q.sub_queue.len() + q.nav_queue.len();
+        let work = q.queued();
         let paired = q.workers == 1 && matches!(q.transfers.front(), Some(Work::Write(..)));
         let limit = self.state.config.max_inflight_fetches;
         // Leave a worker for a ready consumer when all network slots are
@@ -1898,20 +2083,19 @@ impl FetchPool {
         let writers = if q.transfers.is_empty() { q.upload_writers } else { limit };
         let capacity = limit.saturating_add(writers).saturating_add(q.document_workers).saturating_add(usize::from(ready != 0));
         if (paired || q.busy_pool_workers + work > q.workers) && q.workers < capacity {
-            let state = self.state.clone();
-            let name = format!("web-fetch-{}", q.workers);
-            match std::thread::Builder::new().name(name).spawn(move || state.work()) {
-                Ok(_) => q.workers += 1,
-                Err(e) => eprintln!("web: keeping request queued: {e}"),
-            }
+            if let Err(e) = self.start_thread(q) { eprintln!("web: keeping request queued: {e}"); }
         }
         self.state.ready.notify_one();
     }
 
-    /// [`Self::submit_with_meta`], following only the redirects that `redirects` allows: for an
-    /// answer nobody looks at, and so nobody checks afterwards.
+    /// [`Self::submit_with_meta`], following only the redirects that `redirects` allows.
     pub(crate) fn submit_checked(&self, job: FetchJob, meta: FetchMetadata, redirects: Option<Box<crate::csp::RedirectCheck>>) -> Result<(), String> {
-        let mut queued = self.prepare(job, meta, None, None);
+        self.submit_checked_with_reply(job, meta, redirects, None)
+    }
+
+    pub(crate) fn submit_checked_with_reply(&self, job: FetchJob, meta: FetchMetadata,
+        redirects: Option<Box<crate::csp::RedirectCheck>>, reply: Option<Sender<FetchCompleted>>) -> Result<(), String> {
+        let mut queued = self.prepare(job, meta, reply, None);
         queued.redirects = redirects;
         self.submit_queued(queued, FetchPriority::Normal)
     }
@@ -1940,9 +2124,9 @@ impl FetchPool {
 
     /// `site`: the top-level site the connection is for, when that is not the shown document's.
     pub(crate) fn warm_connection(&self, nav: NavId, initiator: Origin, url: Url, kind: ConnectionHint, site: Option<Arc<SchemefulSite>>) {
-        if self.pool_size == 0 || self.state.config.max_inflight_fetches <= 1 { return; }
+        if self.state.config.max_inflight_fetches <= 1 { return; }
         let mut q = self.state.queue.lock().unwrap();
-        if q.shutdown || nav.0 < q.min_nav_id { return; }
+        if q.shutdown || nav.0 < q.min_nav_id || !self.staff(&mut q, 1) { return; }
         let id = FetchId(self.handle());
         let cancel = CancelToken::new();
         q.cancels.insert(id, (nav, cancel.clone()));
@@ -1976,7 +2160,7 @@ impl FetchPool {
             q.early.preloads.push((hop.without_fragment(), queued.job.fetch_id, key));
         }
         queued.redirects = redirects;
-        queued.top_site = SchemefulSite::from_origin(&hop.origin()).map(Arc::new);
+        queued.meta.top_level = Some(hop.origin());
         let _ = self.preload(queued, PreloadSource::Scanner { priority, element: false });
     }
 
@@ -2036,7 +2220,7 @@ impl FetchPool {
             return Ok(());
         };
         let mut q = self.state.queue.lock().unwrap();
-        if self.pool_size == 0 || q.shutdown || self.state.config.max_inflight_fetches == 0 {
+        if q.shutdown || self.state.config.max_inflight_fetches == 0 || !self.staff(&mut q, 1) {
             return Err("no fetch worker available".into());
         }
         q.scanning |= link.is_none();
@@ -2094,10 +2278,8 @@ impl FetchPool {
 
     fn prepare(&self, mut job: FetchJob, mut meta: FetchMetadata, reply: Option<Sender<FetchCompleted>>,
         basic_auth: Option<String>) -> QueuedJob {
-        match job.kind {
-            ResourceKind::Media { media_id } => if let Some(element) = self.media.borrow_mut().remove(&media_id) { meta.destination = element; },
-            ResourceKind::Script { .. } | ResourceKind::Module { .. } if self.starts_worker.take() => self.start_worker(&mut job, &mut meta),
-            _ => {}
+        if let ResourceKind::Media { media_id } = job.kind {
+            if let Some(element) = self.media.borrow_mut().remove(&media_id) { meta.destination = element; }
         }
         let integrity = ResourceOverrideKey::of(job.kind, &job.url).and_then(|key| {
             let mut overrides = self.state.overrides.lock().unwrap();
@@ -2106,15 +2288,7 @@ impl FetchPool {
             if queue.is_empty() { overrides.remove(&key); }
             next
         }).and_then(|o| o.apply(&mut job, &mut meta));
-        QueuedJob { exchange: None, job, may_embed: false, meta, reply, basic_auth, integrity, navigation: None, preloaded: None, shared: None, redirects: None, top_site: None }
-    }
-
-    /// The first script a worker asks for is the one it runs (HTML §10.2.4, "run a worker"), unless
-    /// it had that one already, as from a `blob:` URL: then it is one that script imports.
-    fn start_worker(&self, job: &mut FetchJob, meta: &mut FetchMetadata) {
-        if !self.state.doc_ctx.lock().unwrap().url.as_ref().is_some_and(|worker| worker.eq_excluding_fragment(&job.url)) { return; }
-        meta.destination = RequestDestination::Worker;
-        if matches!(job.url.scheme(), "http" | "https") { job.mode = RequestMode::SameOrigin; }
+        QueuedJob { exchange: None, job, may_embed: false, meta, reply, basic_auth, integrity, navigation: None, preloaded: None, shared: None, redirects: None }
     }
 
     /// Registers the element the load `media_id` is for, before that load is queued.
@@ -2169,8 +2343,8 @@ impl FetchPool {
             body: nav.body, mode: RequestMode::Navigate, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
         let navigation = navigation.filter(|_| !self.state.config.embedded_document && matches!(job.url.scheme(), "http" | "https"));
-        let exchange = navigation.as_ref().map(|_| Exchange { cancel: CancelToken::new(), upload: None, last_id: None });
-        self.submit_queued(QueuedJob { exchange, job, may_embed, navigation, meta, reply: None, basic_auth: None, integrity: None, preloaded: None, shared: None, redirects: None, top_site: None }, FetchPriority::Normal)
+        let exchange = navigation.as_ref().map(|_| Exchange { cancel: CancelToken::new(), keepalive: false, upload: None, last_id: None });
+        self.submit_queued(QueuedJob { exchange, job, may_embed, navigation, meta, reply: None, basic_auth: None, integrity: None, preloaded: None, shared: None, redirects: None }, FetchPriority::Normal)
     }
 
     /// Queues a beacon; false when no worker can take it.
@@ -2178,7 +2352,7 @@ impl FetchPool {
 
     pub(crate) fn submit_lasting(&self, request: LastingRequest) -> bool {
         let mut q = self.state.queue.lock().unwrap();
-        if self.pool_size == 0 || q.shutdown || q.lasting_queue.len() >= MAX_QUEUED_BEACONS {
+        if q.shutdown || q.lasting_queue.len() >= MAX_QUEUED_BEACONS || !self.staff(&mut q, 1) {
             return false;
         }
         q.lasting_queue.push_back(Box::new(request));
@@ -2190,6 +2364,7 @@ impl FetchPool {
     /// given up before.
     pub(crate) fn send_deferred(&self, request: &Arc<DeferredRequest>, delay: Duration) {
         let mut q = self.state.queue.lock().unwrap();
+        self.staff(&mut q, 1);
         if delay.is_zero() {
             q.lasting_queue.extend(request.end(Deferral::Sent));
         } else if let Some(due) = Instant::now().checked_add(delay) {
@@ -2214,15 +2389,24 @@ impl FetchPool {
     fn submit_queued(&self, job: QueuedJob, priority: FetchPriority) -> Result<(), String> {
         let mut q = self.state.queue.lock().unwrap();
         let document = job.job.kind == ResourceKind::Document;
-        if self.pool_size == 0 || q.shutdown || (!document && self.state.config.max_inflight_fetches == 0) {
+        if q.shutdown || (!document && self.state.config.max_inflight_fetches == 0) {
             return Err("no fetch worker available".into());
         }
+        // A document whose address holds it takes no I/O: a new tab's page needs no worker.
+        let inline = document && matches!(job.job.url.scheme(), "about" | "data");
+        if !inline && !self.staff(&mut q, 1) { return Err("no fetch worker available".into()); }
         let id = job.job.fetch_id;
         q.outstanding.insert(id);
-        if let Some(exchange) = &job.exchange {
+        // AbortSignal retains the cancel token for explicit aborts. Navigation and
+        // pool shutdown cancel only requests whose owner must stay alive.
+        if let Some(exchange) = job.exchange.as_ref().filter(|e| !e.keepalive) {
             q.cancels.insert(id, (job.job.nav_id, exchange.cancel.clone()));
         }
-        if document && q.busy_pool_workers >= self.pool_size && q.overflow_workers < 8 {
+        if inline {
+            q.overflow_workers += 1;
+            drop(q);
+            self.state.process(job, true);
+        } else if document && q.busy_pool_workers >= self.pool_size && q.overflow_workers < 8 {
             q.overflow_workers += 1;
             let state = self.state.clone();
             drop(q);
@@ -2253,6 +2437,7 @@ impl FetchPool {
         // Registered overrides and media elements belong to the document being left.
         self.state.overrides.lock().unwrap().clear();
         self.media.borrow_mut().clear();
+        self.taken_over.take();
         q.hints.clear();
         q.transfers.retain(|work| !matches!(work, Work::Verify(observer, _) if observer.done.nav_id.0 < nav_id.0));
         // So do what it preloaded and what waits for that.
@@ -2266,8 +2451,9 @@ impl FetchPool {
         }
         let PoolQueue { nav_queue, blocking_queue, sub_queue, ready_blocking, ready_sub, outstanding, cancelled_fetches, min_nav_id, .. } = &mut *q;
         for queue in [nav_queue, blocking_queue, sub_queue, ready_blocking, ready_sub] {
-            queue.retain(|QueuedJob { job, .. }| {
-                if job.nav_id.0 >= *min_nav_id { return true; }
+            queue.retain(|queued| {
+                let job = &queued.job;
+                if job.nav_id.0 >= *min_nav_id || queued.keepalive() { return true; }
                 outstanding.remove(&job.fetch_id);
                 cancelled_fetches.remove(&job.fetch_id);
                 false
@@ -2317,6 +2503,12 @@ impl FetchPool {
                 Answer::EarlyHints(hint) => self.early_hints.borrow_mut().push_back(hint),
             }
         }
+    }
+
+    /// The rest of `body` comes to this page, as the answer to its request `fetch_id`.
+    pub(crate) fn take_over(&self, body: LiveBody, nav_id: NavId, fetch_id: FetchId) {
+        body.0.take_over(BodyTaker { done: self.state.done.clone(), wake: self.state.config.wake.clone(), nav_id, fetch_id });
+        self.taken_over.replace(Some(body));
     }
 
     /// Taken before the corresponding terminal head, even when both arrived in one turn.
@@ -2414,13 +2606,12 @@ impl WorkerFetchClient {
     /// A dedicated worker's own pool.
     pub(crate) fn spawn_pool(&self, wake: Option<crate::WakeFn>) -> FetchPool {
         let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), ..self.config.clone() };
-        let pool = FetchPool::spawn_with_client(self.client.clone(), &config, self.display.clone());
-        pool.starts_worker.set(true);
-        pool
+        FetchPool::spawn_with_client(self.client.clone(), &config, self.display.clone())
     }
-    /// A service worker's own pool: what it fetches never goes through a service worker again.
+    /// A service worker's own pool, as large as a page's, whose loads it may all proxy: what it
+    /// fetches never goes through a service worker again.
     pub(crate) fn spawn_pool_no_sw(&self, wake: Option<crate::WakeFn>) -> FetchPool {
-        let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), skip_service_worker: true, ..self.config.clone() };
+        let config = RuntimeConfig { wake, skip_service_worker: true, ..self.config.clone() };
         FetchPool::spawn_with_client(self.client.clone(), &config, self.display.clone())
     }
     /// One fetch on the caller's thread around every service worker (a worker script's load).
@@ -2450,7 +2641,7 @@ impl Drop for FetchPool {
         q.ready_blocking.clear();
         q.ready_sub.clear();
         q.blocking_queue.clear();
-        q.sub_queue.clear();
+        q.sub_queue.retain(QueuedJob::keepalive);
         q.shared.clear();
         q.preload_lru.clear();
         q.scanning = false;
@@ -2645,6 +2836,135 @@ mod tests {
     use crate::{site_wire::codec, SiteEvent};
 
     #[test]
+    fn threads_start_with_the_first_load_that_needs_the_network() {
+        let url = Url::parse("https://a.test/").unwrap();
+        let mut mock = makepad_web_net::MockTransport::default();
+        mock.insert("GET", &url, makepad_web_net::RawHttpResponse::new(200, b"<p>net".to_vec()));
+        let config = RuntimeConfig { fetch_workers: 2, ..Default::default() };
+        let mut page = crate::PageSession::with_transport(makepad_web_types::Size::new(100., 100.), config, mock);
+        let mut show = |url: &str| {
+            let m = &mut makepad_web_types::FixedTextMeasurer;
+            page.handle_command(makepad_web_types::PageCommand::Navigate { url: url.into() }, m);
+            page.poll_until_idle(m, Duration::from_secs(5));
+            let dom = page.dom();
+            let threads = page.worker.state.queue.lock().unwrap().workers;
+            (dom.document_element(page.host.page.doc).map_or(String::new(), |root| dom.text_content(root)), threads)
+        };
+        assert_eq!(show("about:blank"), (String::new(), 0));
+        assert_eq!(show("data:text/html,<p>inline"), ("inline".into(), 0));
+        assert_eq!(show("https://a.test/"), ("net".into(), 2));
+        assert_eq!(show("about:blank"), (String::new(), 2));
+    }
+
+    #[test]
+    fn a_burst_grows_the_pool_and_a_trickle_of_work_does_not_keep_it_grown() {
+        /// Answers `/held` once the gate opens, and counts those that wait there.
+        struct Gate(Arc<(Mutex<(usize, bool)>, Condvar)>);
+        impl NetTransport for Gate {
+            fn round_trip(&self, req: &makepad_web_net::RawHttpRequest, _: &NetLimits)
+                -> Result<makepad_web_net::RawHttpResponse, makepad_web_net::NetError> {
+                if req.url.path() == "/held" {
+                    let mut gate = self.0.0.lock().unwrap();
+                    gate.0 += 1;
+                    self.0.1.notify_all();
+                    while !gate.1 { gate = self.0.1.wait(gate).unwrap(); }
+                }
+                let mut reply = makepad_web_net::RawHttpResponse::new(200, req.url.query().unwrap_or("").as_bytes().to_vec());
+                reply.headers.push(("Cache-Control".into(), "no-store".into()));
+                Ok(reply)
+            }
+        }
+        const BURST: u64 = 20;
+        let gate = Arc::new((Mutex::new((0, false)), Condvar::new()));
+        let config = RuntimeConfig { fetch_workers: 2, ..Default::default() };
+        let pool = FetchPool::spawn_with_transport(Gate(gate.clone()), &config, NetLimits::default());
+        let window = Duration::from_millis(40);
+        pool.state.queue.lock().unwrap().burst.window = window;
+        let workers = || pool.state.queue.lock().unwrap().workers;
+        let (send, done) = channel();
+        let load = |id: u64, path: &str| {
+            let url = Url::parse(&format!("https://a.test/{path}?{id}")).unwrap();
+            let job = FetchJob {
+                nav_id: NavId(1), fetch_id: FetchId(id), kind: ResourceKind::Xhr { id, upload_listeners: false }, origin: Some(url.origin()), url,
+                allow_file: false, method: "GET".into(), headers: vec![], body: vec![],
+                mode: RequestMode::Cors, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
+            };
+            let meta = pool.document_metadata(&job);
+            pool.submit_with_meta(job, meta, Some(send.clone()), None).unwrap();
+        };
+        let answer = || {
+            let done = done.recv_timeout(Duration::from_secs(5)).expect("no job is lost");
+            let Ok(DecodedPayload::Bytes { bytes, .. }) = done.result else { panic!("a load failed") };
+            assert_eq!(bytes, done.fetch_id.0.to_string().into_bytes());
+            done.fetch_id.0
+        };
+        for round in 0..2 {
+            for id in 1..=BURST { load(round * 1000 + id, "held"); }
+            let mut held = gate.0.lock().unwrap();
+            while held.0 < BURST as usize {
+                let (next, timeout) = gate.1.wait_timeout(held, Duration::from_secs(5)).unwrap();
+                assert!(!timeout.timed_out(), "every request of the burst runs at once");
+                held = next;
+            }
+            assert!(workers() >= BURST as usize);
+            // Busy workers stay, however long they are.
+            drop(gate.1.wait_timeout_while(held, window * 3, |_| true).unwrap());
+            assert!(workers() >= BURST as usize);
+            *gate.0.lock().unwrap() = (0, true);
+            gate.1.notify_all();
+            let mut ids: Vec<_> = (0..BURST).map(|_| answer()).collect();
+            ids.sort();
+            assert!(ids.into_iter().eq((1..=BURST).map(|id| round * 1000 + id)));
+            // Loads keep coming, one at a time.
+            let (deadline, mut id) = (Instant::now() + Duration::from_secs(5), round * 1000 + BURST);
+            while workers() > 2 {
+                assert!(Instant::now() < deadline, "{} workers are left", workers());
+                id += 1;
+                load(id, "quick");
+                assert_eq!(answer(), id);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(window * 3);
+            assert_eq!(workers(), 2, "the pool's own workers stay");
+            gate.0.lock().unwrap().1 = false;
+        }
+
+        // The pool shrinks while its own workers are busy: one more stays for what is due later.
+        gate.0.lock().unwrap().0 = 0;
+        for id in 1..=2 { load(id, "held"); }
+        let mut held = gate.0.lock().unwrap();
+        while held.0 < 2 { held = gate.1.wait_timeout(held, Duration::from_secs(5)).unwrap().0; }
+        drop(held);
+        let url = Url::parse("https://a.test/later").unwrap();
+        let job = FetchJob {
+            nav_id: NavId(1), fetch_id: FetchId(3), kind: ResourceKind::Xhr { id: 3, upload_listeners: false }, origin: Some(url.origin()), url,
+            allow_file: false, method: "GET".into(), headers: vec![], body: vec![],
+            mode: RequestMode::Cors, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
+        };
+        let later = DeferredRequest::new(LastingRequest { redirects: None, meta: pool.document_metadata(&job), job });
+        {
+            let mut q = pool.state.queue.lock().unwrap();
+            q.timed.push((Instant::now() + window * 6, later.clone()));
+            while q.workers < 5 { pool.start_thread(&mut q).unwrap(); }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !later.sent() {
+            assert!(Instant::now() < deadline, "no worker waits for the request");
+            assert!(workers() >= 3);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        while workers() > 2 {
+            assert!(Instant::now() < deadline, "the last waiter ends once nothing is due");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        gate.0.lock().unwrap().1 = true;
+        gate.1.notify_all();
+        let mut ids = [answer(), answer()];
+        ids.sort();
+        assert_eq!(ids, [1, 2]);
+    }
+
+    #[test]
     fn body_transfer_stays_runnable_after_checking_for_response_heads() {
         let config = RuntimeConfig { fetch_workers: 1, ..Default::default() };
         let page = crate::PageSession::with_transport(
@@ -2684,7 +3004,9 @@ mod tests {
         };
         let (send, done) = channel();
         let loaded = |id| {
-            pool.submit_with_reply(xhr(id), Some(send.clone()), None).unwrap();
+            let job = xhr(id);
+            let meta = pool.document_metadata(&job);
+            pool.submit_with_meta(job, meta, Some(send.clone()), None).unwrap();
             assert!(done.recv_timeout(Duration::from_secs(5)).unwrap().result.is_ok());
             let mut keys: Vec<_> = jar.lock().unwrap().cookies_for_host("accounts.example").into_iter().filter_map(|c| c.partition_key).collect();
             keys.sort();
@@ -2701,7 +3023,7 @@ mod tests {
     #[test]
     fn unused_preloads_evict_the_oldest_answer_and_release_its_budget() {
         let mut pool = PoolQueue::default();
-        let key = |n: usize| SharedKey { url: format!("https://example.test/{n}"), origin: None, destination: 0, mode: 0, credentials: 0, referrer: None, policy: 0, embedder: 0 };
+        let key = |n: usize| SharedKey { url: format!("https://example.test/{n}"), origin: None, top_level: None, destination: 0, mode: 0, credentials: 0, referrer: None, policy: 0, embedder: 0 };
         let kind = ResourceKind::JsFetch { fetch_id: FetchId(1), stream_body: false, cache: CacheMode::Default };
         for i in 0..=DEFAULT_CACHE_MAX_ENTRIES {
             let answer = DecodedPayload::Bytes {

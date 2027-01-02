@@ -6,6 +6,7 @@ description = "Pure-Rust ES2023+ JavaScript engine (QuickJS architecture) for th
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-bigint = { path = "../../bigint", version = "0.1.0" }
 
 [[bin]]
 name = "test262"

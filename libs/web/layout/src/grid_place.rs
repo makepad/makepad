@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Grid line resolution, item placement and occupied slots.
 
+use makepad_compact_str::CompactStr;
 use crate::box_tree::BoxNode;
 use makepad_web_css::{GridAutoFlow, GridLine, MAX_GRID_LINE, MAX_GRID_TRACKS};
 use makepad_web_types::{EdgeSizes, Rect};
@@ -21,7 +22,7 @@ pub(crate) struct GridAbsInfo {
     pub y_start: Vec<f32>,
     pub y_end: Vec<f32>,
     pub explicit: [Range<usize>; 2],
-    pub names: [Vec<(String, usize)>; 2],
+    pub names: [Vec<(CompactStr, usize)>; 2],
     pub padding: EdgeSizes,
     pub width: f32,
     pub height: f32,
@@ -85,9 +86,20 @@ pub(crate) struct Request {
     pub(crate) count: usize,
 }
 
+fn first_line(names: &[(CompactStr, usize)], is: impl Fn(&str) -> bool) -> Option<i32> {
+    names.iter().filter(|(m, _)| is(m)).map(|(_, l)| *l as i32).min()
+}
+
+/// The line a bare `name` picks: the edge `<name>-start` or `<name>-end` of an area first.
+fn area_line(names: &[(CompactStr, usize)], name: &str, side: &str, explicit: usize) -> i32 {
+    first_line(names, |m| m.strip_suffix(side).and_then(|m| m.strip_suffix('-')) == Some(name))
+        .or_else(|| first_line(names, |m| m == name))
+        .unwrap_or(explicit as i32 + 1)
+}
+
 /// The 0-based index of the `n`th line named `name` (from the end when
 /// `n < 0`). Lines past the explicit grid carry every name (Grid 1 §8.3).
-fn named_line(names: &[(String, usize)], name: &str, n: i32, explicit: usize) -> i32 {
+fn named_line(names: &[(CompactStr, usize)], name: &str, n: i32, explicit: usize) -> i32 {
     let mut lines: Vec<i32> = names.iter().filter(|(m, _)| m == name).map(|(_, l)| *l as i32).collect();
     lines.sort_unstable();
     lines.dedup();
@@ -101,7 +113,7 @@ fn named_line(names: &[(String, usize)], name: &str, n: i32, explicit: usize) ->
 }
 
 /// The line `n` lines named `name` away from line `from`, searching forwards or backwards.
-fn span_to(names: &[(String, usize)], name: &str, n: u16, from: i32, forward: bool, explicit: usize) -> i32 {
+fn span_to(names: &[(CompactStr, usize)], name: &str, n: u16, from: i32, forward: bool, explicit: usize) -> i32 {
     let mut lines: Vec<i32> = names.iter().filter(|(m, _)| m == name).map(|(_, l)| *l as i32).collect();
     lines.sort_unstable();
     lines.dedup();
@@ -115,16 +127,12 @@ fn span_to(names: &[(String, usize)], name: &str, n: u16, from: i32, forward: bo
     }
 }
 
-pub(crate) fn request(start: &GridLine, end: &GridLine, explicit: usize, names: &[(String, usize)]) -> Request {
+pub(crate) fn request(start: &GridLine, end: &GridLine, explicit: usize, names: &[(CompactStr, usize)]) -> Request {
     let limit = MAX_GRID_LINE;
     let line = |l: &GridLine, side: &str| match l {
         GridLine::Line(n) if *n > 0 => Some(n.min(&limit) - 1),
         GridLine::Line(n) if *n < 0 => Some(explicit as i32 + 1 + n.max(&-limit)),
-        // A bare name finds `<name>-start`/`-end` (an area's edge) first.
-        GridLine::Named(name, 0) => {
-            let edge = format!("{name}-{side}");
-            Some(if names.iter().any(|(m, _)| *m == edge) { named_line(names, &edge, 1, explicit) } else { named_line(names, name, 1, explicit) })
-        }
+        GridLine::Named(name, 0) => Some(area_line(names, name, side, explicit)),
         GridLine::Named(name, n) => Some(named_line(names, name, *n, explicit)),
         _ => None,
     };
@@ -155,19 +163,12 @@ pub(crate) fn abspos_span(
     explicit: usize,
     leading: usize,
     total: usize,
-    names: &[(String, usize)],
+    names: &[(CompactStr, usize)],
 ) -> (Option<usize>, Option<usize>) {
     let line = |l: &GridLine, side: &str| match l {
         GridLine::Line(n) if *n > 0 => Some(*n - 1),
         GridLine::Line(n) if *n < 0 => Some(explicit as i32 + 1 + *n),
-        GridLine::Named(name, 0) => {
-            let edge = format!("{name}-{side}");
-            if names.iter().any(|(m, _)| *m == edge) {
-                Some(named_line(names, &edge, 1, explicit))
-            } else {
-                Some(named_line(names, name, 1, explicit))
-            }
-        }
+        GridLine::Named(name, 0) => Some(area_line(names, name, side, explicit)),
         GridLine::Named(name, n) => Some(named_line(names, name, *n, explicit)),
         _ => None,
     };

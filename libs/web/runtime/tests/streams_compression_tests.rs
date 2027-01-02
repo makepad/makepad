@@ -87,6 +87,35 @@ fn transform_stream_identity_and_async_transform_flush() {
         const reason = Error('transform failed');
         const failed = source([1]).pipeThrough(new TransformStream({ async transform() { throw reason; } }));
         check(await failed.getReader().read().catch(e => e) === reason, 'same rejection on readable');
+
+        const interrupted = new TransformStream({
+            transform(chunk, c) { c.enqueue(chunk); c.terminate(); throw reason; }
+        }, undefined, {highWaterMark: 1});
+        const writer2 = interrupted.writable.getWriter();
+        const reader2 = interrupted.readable.getReader();
+        const closed2 = reader2.closed.catch(e => e);
+        check(await writer2.write(1).catch(e => e) === reason, 'write rejects with transform exception');
+        check(await closed2 === reason, 'queued output cannot hide an exception after terminate');
+    "#);
+}
+
+#[test]
+fn retained_stream_endpoints_settle_after_removing_their_frame() {
+    run(r#"
+        for (const name of ['TransformStream', 'TextEncoderStream', 'TextDecoderStream']) {
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const stream = new frame.contentWindow[name]();
+            const reader = stream.readable.getReader();
+            const writer = stream.writable.getWriter();
+            const next = reader.read();
+            if (name !== 'TransformStream') await writer.ready;
+            frame.remove();
+            await writer.write(name === 'TextDecoderStream' ? new Uint8Array([65]) : 'A');
+            const item = await next;
+            check(!item.done && (name === 'TextEncoderStream' ? item.value[0] === 65 : item.value === 'A'), name);
+            await writer.close();
+            await Promise.all([reader.closed, writer.closed]);
+        }
     "#);
 }
 

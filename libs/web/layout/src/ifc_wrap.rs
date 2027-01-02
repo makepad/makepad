@@ -400,7 +400,7 @@ impl<'a, 's> Lines<'a, 's> {
     }
 
     /// Places pieces one by one, cutting splittable words where the line ends.
-    pub(crate) fn place_split(&mut self, ctx: &mut Ctx, pieces: Vec<Piece>) {
+    pub(crate) fn place_split(&mut self, ctx: &mut Ctx, pieces: &[Piece]) {
         let allow_break_before_space = pieces
             .iter()
             .any(|p| matches!(p.split, SPLIT_OVERFLOW | SPLIT_OVERFLOW_MIN));
@@ -466,7 +466,7 @@ impl<'a, 's> Lines<'a, 's> {
                 let room = self.room() - self.width - ls_adj;
                 let rest_ls = trailing_letter_spacing(&self.segs.fonts[font].font, &self.segs.buf[start..end]);
                 // A lam whose alef follows first tries the intact pair: one ligature, half each.
-                let ahead = Self::next_text(&pieces, idx).and_then(|a| self.split_pair(ctx, &rest, &pieces[a]).map(|w| (a, w)));
+                let ahead = Self::next_text(pieces, idx).and_then(|a| self.split_pair(ctx, &rest, &pieces[a]).map(|w| (a, w)));
                 let pair_end = |a: usize| match pieces[a].kind { PieceKind::Text { end, .. } => end, _ => end };
                 if let Some((a, (lam_w, alef_w))) = ahead.filter(|&(a, (lam_w, alef_w))| {
                     lam_w + alef_w - trailing_letter_spacing(&self.segs.fonts[font].font, &self.segs.buf[start..pair_end(a)]) <= room + EPS
@@ -643,8 +643,10 @@ impl<'a, 's> Lines<'a, 's> {
                 let (_, room) = self.floats.band_for_line(self.origin, self.y, atomic, self.full_width, self.line_float_count);
                 self.avail = self.avail.min(room);
             }
-            self.place_hyphenated(ctx, pieces, soft, ov_breaks, pairs, needed, end);
+            pieces = self.place_hyphenated(ctx, pieces, soft, ov_breaks, pairs, needed, end);
         }
+        // The next chunk fills the same list.
+        chunk.pieces = pieces;
         for (child, owner) in deferred_floats {
             self.place_inline_float_now(ctx, child, owner);
         }
@@ -671,7 +673,8 @@ impl<'a, 's> Lines<'a, 's> {
     }
 
     /// While the chunk does not fit, breaks it at a soft hyphen, an overflow
-    /// inter-span break, or inside splittable words. Then places the rest.
+    /// inter-span break, or inside splittable words. Then places the rest and returns the
+    /// emptied piece list.
     pub(crate) fn place_hyphenated(
         &mut self,
         ctx: &mut Ctx,
@@ -681,7 +684,7 @@ impl<'a, 's> Lines<'a, 's> {
         mut pairs: Vec<SplitPair>,
         mut needed: f32,
         end: LineEnd,
-    ) {
+    ) -> Vec<Piece> {
         let mut tail_ls = trailing_ls_of(self.segs, &pieces, false) + self.fit_hang(ctx, &pieces, end == LineEnd::Last);
         let mut ls_adj = self.ls_adj_with(&pieces);
         while !soft.is_empty() && self.width + needed + ls_adj - tail_ls > self.room() + EPS {
@@ -797,12 +800,15 @@ impl<'a, 's> Lines<'a, 's> {
             if self.width + needed + ls_adj - tail_ls > self.room() + EPS
                 && pieces.iter().any(|p| matches!(p.split, SPLIT_OVERFLOW | SPLIT_OVERFLOW_MIN))
             {
-                return self.place_split(ctx, pieces);
+                self.place_split(ctx, &pieces);
+                pieces.clear();
+                return pieces;
             }
         }
-        for p in pieces {
+        for p in pieces.drain(..) {
             self.push_piece(p);
         }
+        pieces
     }
 }
 

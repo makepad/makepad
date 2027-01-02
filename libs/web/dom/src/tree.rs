@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
 use std::collections::{HashMap, TryReserveError};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +21,10 @@ use crate::snapshot::ElementSnapshotStore;
 use crate::soa::node_dirty::{DIRTY_ATTR, DIRTY_DESCENDANTS, DIRTY_PSEUDO, DIRTY_SELF, DIRTY_TEXT};
 use crate::markers::Markers;
 use crate::node_index::NodeIndex;
-use crate::soa::DomSoa;
+use crate::soa::{DomSoa, NodeIdHashBuilder};
+
+/// A table keyed by node.
+type NodeMap<V> = HashMap<NodeId, V, NodeIdHashBuilder>;
 
 /// The next [`Dom::dom_id`]: every arena of the process gets its own.
 static NEXT_DOM_ID: AtomicU64 = AtomicU64::new(1);
@@ -80,20 +84,22 @@ pub struct Dom {
     /// Elements by their `id` attribute, connected or not. A lookup keeps the
     /// ones under the asked root, so connecting and disconnecting a subtree
     /// costs the index nothing.
-    pub(crate) id_index: HashMap<String, Vec<NodeId>>,
+    pub(crate) id_index: HashMap<CompactStr, Vec<NodeId>>,
     /// Elements listed by what they are (see `node_index.rs`).
     pub(crate) index: NodeIndex,
     /// One lazily populated assignment index per named shadow root.
-    pub(crate) named_slots: HashMap<NodeId, crate::shadow::SlotAssignments>,
+    pub(crate) named_slots: NodeMap<crate::shadow::SlotAssignments>,
     /// Manual slot assignments (`slot` -> manually assigned slottables in order).
-    pub(crate) manual_slots: HashMap<NodeId, Vec<NodeId>>,
+    pub(crate) manual_slots: NodeMap<Vec<NodeId>>,
     /// Reverse index for manual slot assignments (`slottable` -> `slot`).
-    pub(crate) manual_slot_of: HashMap<NodeId, NodeId>,
+    pub(crate) manual_slot_of: NodeMap<NodeId>,
     /// Per-document language (HTML §3.2.6.2, from HTTP `Content-Language` or
     /// `<meta http-equiv="content-language">`), keyed by document `NodeId`.
-    pub(crate) doc_languages: HashMap<NodeId, String>,
+    pub(crate) doc_languages: NodeMap<String>,
     /// The `ElementInternals.states` of the custom elements that have any, for `:state()`.
-    pub(crate) custom_states: HashMap<NodeId, Vec<String>>,
+    pub(crate) custom_states: NodeMap<Vec<String>>,
+    /// Explicit HTML reflected-element associations are weak and survive moves between trees.
+    pub(crate) attr_targets: NodeMap<HashMap<&'static str, Vec<NodeHandle>>>,
     /// The comment nodes that are `<template for>` marker instructions.
     pub(crate) markers: Markers,
     pub(crate) events: EventState,
@@ -127,12 +133,13 @@ impl Dom {
             in_doc: InDocCache::default(),
             id_index: HashMap::new(),
             index: NodeIndex::default(),
-            named_slots: HashMap::new(),
-            manual_slots: HashMap::new(),
-            manual_slot_of: HashMap::new(),
-            doc_languages: HashMap::new(),
-            custom_states: HashMap::new(),
+            named_slots: NodeMap::default(),
+            manual_slots: NodeMap::default(),
+            manual_slot_of: NodeMap::default(),
+            doc_languages: NodeMap::default(),
+            custom_states: NodeMap::default(),
             markers: Markers::default(),
+            attr_targets: NodeMap::default(),
             events: EventState::default(),
         };
         let doc = dom.create_document();
@@ -234,13 +241,14 @@ impl Dom {
         let html = ns == Namespace::Html;
         let el = self.alloc(NodeData::Element(ElementData {
             ns,
-            tag: tag.to_string(),
+            tag: tag.into(),
             attrs: Vec::new(),
             classes: Vec::new(),
             pseudo: PseudoState::default(),
             form: (html && is_form_associated(tag)).then(FormControlState::default),
             template_content: None,
             parser_inserted: false,
+            script_line: 1,
             already_started: false,
             closed_by_eof: false,
             shadow_root: None,
@@ -263,6 +271,13 @@ impl Dom {
         self.alloc(NodeData::Text(data.to_string()))
     }
 
+    /// A text node with room for `more` bytes to be appended to it.
+    pub(crate) fn create_text_with_room(&mut self, data: &str, more: usize) -> NodeId {
+        let mut text = String::with_capacity(data.len() + more);
+        text.push_str(data);
+        self.alloc(NodeData::Text(text))
+    }
+
     pub fn create_comment(&mut self, data: &str) -> NodeId {
         self.alloc(NodeData::Comment(data.to_string()))
     }
@@ -273,9 +288,9 @@ impl Dom {
 
     pub fn create_doctype(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
         self.alloc(NodeData::Doctype(DoctypeData {
-            name: name.to_string(),
-            public_id: public_id.to_string(),
-            system_id: system_id.to_string(),
+            name: name.into(),
+            public_id: public_id.into(),
+            system_id: system_id.into(),
         }))
     }
 
@@ -728,6 +743,7 @@ impl Dom {
             self.markers.forget(id);
             self.doc_languages.remove(&id);
             self.custom_states.remove(&id);
+            self.attr_targets.remove(&id);
             self.events.forget_node(id);
             self.element_snapshots.forget(id);
             self.journal_forget(id);

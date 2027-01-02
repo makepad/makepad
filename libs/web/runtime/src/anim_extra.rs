@@ -602,7 +602,7 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, pro
             Blend::Mix(p).bg_axis(&a.box_style, &b.box_style, &mut out.box_style, prop == P::BackgroundPositionY);
         }
         P::BackgroundSize => {
-            out.box_style.paint_mut().background_sizes = Blend::Mix(p).bg_sizes(&a.box_style.paint.background_sizes, &b.box_style.paint.background_sizes);
+            out.box_style.paint_mut().background_sizes = Blend::Mix(p).bg_sizes(&a.box_style.paint.background_sizes, &b.box_style.paint.background_sizes).into();
         }
         P::ObjectPosition => {
             out.box_style.misc_mut().object_position = ObjectPosition {
@@ -737,28 +737,28 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, pro
         P::FlexWrap => out.box_style.flex_wrap = pick.box_style.flex_wrap,
         P::BackfaceVisibility => out.box_style.fx_mut().backface_hidden = pick.box_style.fx.backface_hidden,
         P::BackgroundClip => {
-            out.box_style.paint_mut().background_clips = pick.box_style.paint.background_clips.clone();
+            out.box_style.paint_mut().background_clips.clone_from(&pick.box_style.paint.background_clips);
             let c = pick.box_style.ext.as_ref().and_then(|e| e.bg_clips_css.clone());
             if c.is_some() || out.box_style.ext.is_some() { out.box_style.ext.get_or_insert_with(Default::default).bg_clips_css = c; }
         }
-        P::BackgroundOrigin => out.box_style.paint_mut().background_origins = pick.box_style.paint.background_origins.clone(),
-        P::BackgroundRepeat => out.box_style.paint_mut().background_repeats = pick.box_style.paint.background_repeats.clone(),
+        P::BackgroundOrigin => out.box_style.paint_mut().background_origins.clone_from(&pick.box_style.paint.background_origins),
+        P::BackgroundRepeat => out.box_style.paint_mut().background_repeats.clone_from(&pick.box_style.paint.background_repeats),
         P::BackgroundImage => {
             // A `cross-fade()` layer keeps its blend beside the image list, which holds its fallback.
-            out.box_style.paint_mut().background_images = pick.box_style.paint.background_images.clone();
+            out.box_style.paint_mut().background_images.clone_from(&pick.box_style.paint.background_images);
             let c = pick.box_style.ext.as_ref().and_then(|e| e.bg_cross_fades.clone());
             if c.is_some() || out.box_style.ext.is_some() { out.box_style.ext.get_or_insert_with(Default::default).bg_cross_fades = c; }
             copy_ext_prop(pick, out, prop);
         }
-        P::GridAutoColumns => out.box_style.grid_mut().grid_auto_columns = pick.box_style.grid.grid_auto_columns.clone(),
-        P::GridAutoRows => out.box_style.grid_mut().grid_auto_rows = pick.box_style.grid.grid_auto_rows.clone(),
+        P::GridAutoColumns => out.box_style.grid_mut().grid_auto_columns.clone_from(&pick.box_style.grid.grid_auto_columns),
+        P::GridAutoRows => out.box_style.grid_mut().grid_auto_rows.clone_from(&pick.box_style.grid.grid_auto_rows),
         P::GridAutoFlow => out.box_style.grid_mut().grid_auto_flow = pick.box_style.grid.grid_auto_flow,
-        P::GridColumnStart => out.box_style.grid_mut().grid_column_start = pick.box_style.grid.grid_column_start.clone(),
-        P::GridColumnEnd => out.box_style.grid_mut().grid_column_end = pick.box_style.grid.grid_column_end.clone(),
-        P::GridRowStart => out.box_style.grid_mut().grid_row_start = pick.box_style.grid.grid_row_start.clone(),
-        P::GridRowEnd => out.box_style.grid_mut().grid_row_end = pick.box_style.grid.grid_row_end.clone(),
+        P::GridColumnStart => out.box_style.grid_mut().grid_column_start.clone_from(&pick.box_style.grid.grid_column_start),
+        P::GridColumnEnd => out.box_style.grid_mut().grid_column_end.clone_from(&pick.box_style.grid.grid_column_end),
+        P::GridRowStart => out.box_style.grid_mut().grid_row_start.clone_from(&pick.box_style.grid.grid_row_start),
+        P::GridRowEnd => out.box_style.grid_mut().grid_row_end.clone_from(&pick.box_style.grid.grid_row_end),
         P::GridTemplateAreas => {
-            out.box_style.grid_mut().grid_template_areas = pick.box_style.grid.grid_template_areas.clone();
+            out.box_style.grid_mut().grid_template_areas.clone_from(&pick.box_style.grid.grid_template_areas);
             let dims = pick.box_style.ext.as_ref().and_then(|e| e.grid_areas_dims);
             if dims.is_some() || out.box_style.ext.is_some() {
                 out.box_style.ext.get_or_insert_with(Default::default).grid_areas_dims = dims;
@@ -820,11 +820,11 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, pro
             Arc::make_mut(&mut out.inherited).font_italic = italic;
             set_ext_prop(out, prop, css);
         }
-        P::FontFamily => Arc::make_mut(&mut out.inherited).font_family = pick.inherited.font_family.clone(),
-        P::Content => out.box_style.misc_mut().content = pick.box_style.misc.content.clone(),
-        P::CounterReset => out.box_style.misc_mut().counter_reset = pick.box_style.misc.counter_reset.clone(),
-        P::CounterIncrement => out.box_style.misc_mut().counter_increment = pick.box_style.misc.counter_increment.clone(),
-        P::CounterSet => out.box_style.misc_mut().counter_set = pick.box_style.misc.counter_set.clone(),
+        P::FontFamily => Arc::make_mut(&mut out.inherited).font_family.clone_from(&pick.inherited.font_family),
+        P::Content => out.box_style.misc_mut().content.clone_from(&pick.box_style.misc.content),
+        P::CounterReset => out.box_style.misc_mut().counter_reset.clone_from(&pick.box_style.misc.counter_reset),
+        P::CounterIncrement => out.box_style.misc_mut().counter_increment.clone_from(&pick.box_style.misc.counter_increment),
+        P::CounterSet => out.box_style.misc_mut().counter_set.clone_from(&pick.box_style.misc.counter_set),
         P::MaskPosition | P::MaskSize | P::MaskImage | P::MaskMode | P::MaskRepeat
         | P::MaskOrigin | P::MaskClip | P::MaskComposite => {
             let mask = Arc::make_mut(out.box_style.fx_mut().mask.get_or_insert_with(Default::default));

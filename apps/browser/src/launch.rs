@@ -113,6 +113,14 @@ fn initial_urls_from(mut args: impl Iterator<Item = String>) -> Vec<String> {
     urls
 }
 
+/// The pages this profile opens with when the launch names none: its `startup-pages` file, one
+/// address a line, as the omnibox takes them. Blank lines and `#` lines are left out.
+pub fn startup_pages(profile: Option<&std::path::Path>) -> Vec<String> {
+    let text = profile.and_then(|dir| std::fs::read_to_string(dir.join("startup-pages")).ok()).unwrap_or_default();
+    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(tabs::resolve_omnibox).collect()
+}
+
 /// The pages keep their profile (cookies, logins) at
 /// `~/.makepad-cef/makepad-app-browser` (browser_view's profile for this
 /// app). The binary was `browser` before it became `makepad-app-browser`: an
@@ -143,6 +151,17 @@ pub fn adopt_renamed_profile() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_profile_names_the_pages_it_opens_with() {
+        let dir = std::env::temp_dir().join(format!("browser-startup-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(startup_pages(None).is_empty() && startup_pages(Some(&dir)).is_empty());
+        std::fs::write(dir.join("startup-pages"), "# mine\n\n  https://example.test/a \r\nhttps://example.test/b\n").unwrap();
+        let pages = startup_pages(Some(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(pages, ["https://example.test/a", "https://example.test/b"]);
+    }
+
     #[test]
     fn fps_flag_and_environment_enable_the_hud() {
         let args = ["--fps".to_string()];

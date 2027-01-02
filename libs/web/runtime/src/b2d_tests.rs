@@ -46,7 +46,7 @@ fn page_on_wire(files: &[(&str, &str, &str)], html: &str) -> (PageSession, Arc<M
 /// The `name` header of each request for `path`, in the order sent.
 fn sent(wire: &MockTransport, path: &str, name: &str) -> Vec<String> {
     wire.requests().iter().filter(|r| r.url.path() == path)
-        .map(|r| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or("-".into(), |(_, v)| v.clone())).collect()
+        .map(|r| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or("-".into(), |(_, v)| v.to_string())).collect()
 }
 
 /// The value of `source`, which must not throw.

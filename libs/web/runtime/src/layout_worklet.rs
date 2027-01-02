@@ -9,6 +9,7 @@ mod scope;
 
 use crate::js_host::{accessor, arg, field, method, own, report_throw, host_parts, with_host, WebHost};
 use crate::page::Page;
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::module::ModuleHooks;
 use makepad_js::vm::Vm;
@@ -21,6 +22,7 @@ use makepad_web_types::TextMeasurer;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 const WORKLET: &str = "LayoutWorklet";
 
@@ -38,7 +40,7 @@ struct Definition {
 }
 
 struct Worklet {
-    definitions: HashMap<String, Definition>,
+    definitions: HashMap<CompactStr, Definition>,
     scope: RefCell<Scope>,
 }
 
@@ -46,8 +48,11 @@ struct Scope {
     js: JsRuntime,
     host: Box<WebHost>,
     dispatch: ObjId,
-    modules: HashMap<String, (ModuleId, Vec<String>)>,
+    modules: HashMap<CompactStr, Module>,
 }
+
+/// A compiled module and the URLs it imports, shared by every URL that names it.
+type Module = (ModuleId, Rc<[CompactStr]>);
 
 pub(crate) fn active(h: &WebHost) -> bool {
     !h.layouts.documents.is_empty() && h.frames.frame_protos.contains_key(&(h.page.doc, WORKLET))
@@ -148,7 +153,7 @@ fn document(vm: &mut Vm, h: &WebHost, a: &[JsValue]) -> JsResult<NodeId> {
 }
 
 fn resolve(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let input = cx.to_string(arg(a, 1))?.to_string();
+    let input = cx.to_string(arg(a, 1))?;
     let (vm, h) = host_parts(cx)?;
     let doc = document(vm, h, a)?;
     let url = Url::parse_with_base(&input, &h.document_base(doc))
@@ -158,7 +163,7 @@ fn resolve(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 }
 
 fn compile(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let mut text = |i| cx.to_string(arg(a, i)).map(|s| s.to_string());
+    let mut text = |i| cx.to_string(arg(a, i));
     let (key, address, source, mime) = (text(1)?, text(2)?, text(3)?, text(4)?);
     let url = Url::parse(&address).map_err(|e| cx.vm.type_error(&e.to_string()))?;
     let (vm, h) = host_parts(cx)?;
@@ -173,28 +178,28 @@ fn compile(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     }
     let w = h.layouts.documents.get_mut(&doc).unwrap();
     let scope = w.scope.get_mut();
-    let (id, deps) = if let Some(module) = scope.modules.get(&address) { module.clone() } else {
+    let (id, deps) = if let Some(module) = scope.modules.get(&*address) { module.clone() } else {
         let (id, requests) = scope.js.compile_module(&source, &address).map_err(|_| vm.throw_error(makepad_js::ErrorKind::SyntaxError, "Invalid layout module"))?;
         if scope.js.module_request_attributes(id).iter().any(|a| !a.is_empty()) {
             return Err(vm.type_error("Unsupported module attributes"));
         }
         let map = crate::import_map::ImportMap::default();
-        let deps = requests.iter().map(|r| map.resolve(r, &url, None).map(|u| u.to_string())
-            .map_err(|message| vm.type_error(&message))).collect::<JsResult<Vec<_>>>()?;
-        scope.modules.insert(address, (id, deps.clone()));
+        let deps = requests.iter().map(|r| map.resolve(r, &url, None).map(|u| CompactStr::from(format_args!("{u}")))
+            .map_err(|message| vm.type_error(&message))).collect::<JsResult<Rc<[_]>>>()?;
+        scope.modules.insert((&*address).into(), (id, Rc::clone(&deps)));
         (id, deps)
     };
-    scope.modules.insert(key, (id, deps.clone()));
-    let mut urls = Vec::new();
-    for dep in deps {
-        if let Ok(url) = Url::parse(&dep) { h.check_worklet_module(vm, doc, &url)?; }
-        urls.push(vm.new_string(&dep));
+    scope.modules.insert((&*key).into(), (id, Rc::clone(&deps)));
+    let mut urls = Vec::with_capacity(deps.len());
+    for dep in deps.iter() {
+        if let Ok(url) = Url::parse(dep) { h.check_worklet_module(vm, doc, &url)?; }
+        urls.push(vm.new_string(dep));
     }
     Ok(JsValue::from_obj(vm.new_array(urls)))
 }
 
 fn evaluate(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let root = cx.to_string(arg(a, 1))?.to_string();
+    let root = cx.to_string(arg(a, 1))?;
     let (vm, h) = host_parts(cx)?;
     let doc = document(vm, h, a)?;
     let Some(mut worklet) = h.layouts.documents.remove(&doc) else { return Err(vm.type_error("No module graph")) };
@@ -209,7 +214,7 @@ fn evaluate(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> 
                 frame.render.dirty_style = true;
             }
         }
-        worklet.definitions.extend(pending.drain());
+        worklet.definitions.extend(pending.drain().map(|(name, definition)| (name.into(), definition)));
         h.mark_layout_dirty_for(doc);
     }
     scope.flush(&mut h.events_out);
@@ -255,7 +260,7 @@ impl Scope {
         while let Some((parent, deps)) = pending.pop() {
             if !seen.insert(*parent) { continue; }
             for (i, url) in deps.iter().enumerate() {
-                let Some(dep) = self.modules.get(url) else { return false };
+                let Some(dep) = self.modules.get(url.as_str()) else { return false };
                 self.js.set_module_dependency(*parent, i, dep.0);
                 pending.push(dep);
             }

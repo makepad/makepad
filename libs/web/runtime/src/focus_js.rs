@@ -12,7 +12,7 @@ use makepad_web_dom::{Namespace, NodeId};
 
 /// Whether `n` is a focusable area: an element that takes the focus by itself, by `tabindex` or
 /// as an editing host, while it is rendered, enabled and not inert. Walks its ancestors.
-fn is_focusable(h: &WebHost, n: NodeId) -> bool {
+pub(crate) fn is_focusable(h: &WebHost, n: NodeId) -> bool {
     let dom = &h.page.dom;
     let Some(e) = dom.element_data(n) else { return false };
     if delegates(h, n) || is_disabled(dom, n) { return false; }

@@ -7,6 +7,10 @@
 //! like items, not one per item. Boxes after text that touch none of its pixels join the box
 //! call before it (see `crate::draw_order`).
 //!
+//! A GPU that prefers SDF text is a small tiled one, where a pixel costs what its program does:
+//! there the common boxes, pictures and runs go to light shaders of their own, and the same
+//! rule lets a box join the last call of its shader. Other GPUs keep all boxes in one call.
+//!
 //! Every draw carries its composed local-to-viewport affine. Group opacity is folded into each
 //! item's alpha. Axis-aligned rounded clips mask boxes and textures in viewport coordinates.
 //!
@@ -17,10 +21,11 @@
 
 pub use crate::affine::Affine;
 use crate::affine::ColorMatrix;
-use crate::draw_web_box::{premultiplied, DrawWebBox, DrawWebSvg, DrawWebText, DrawWebTexture, RoundedClip};
-use crate::draw_web_calls::relative_clip;
+use crate::draw_web_box::{premultiplied, BoxProbe, DrawWebBox, DrawWebImagePlain, DrawWebRoundedFill, DrawWebSolid, DrawWebSolidOpaque,
+    DrawWebSvg, DrawWebText, DrawWebTextPlain, DrawWebTexture, LightBox, RoundedClip};
+use crate::draw_web_calls::{clip_misses, on_pixels, relative_clip};
 use crate::draw_order::{GlyphSlots, InkGuard, UNKNOWN};
-use crate::draw_web_nv12::DrawWebNv12;
+use crate::draw_web_nv12::{DrawWebNv12, DrawWebNv12Plain};
 use crate::image_store::{oriented_placement, WebResourceStore, WebSvg, WebTexture, WebVideoFrame, WebVideoTextures};
 use crate::layers::{SharedList, Subtree};
 use crate::paint_plan::{is_empty, snap_rect};
@@ -47,10 +52,28 @@ enum DrawKind {
     #[default]
     None,
     Box,
+    Solid,
+    SolidOpaque,
+    Rounded,
     Text,
+    TextPlain,
     Image,
+    ImagePlain,
     Video,
+    VideoPlain,
     Svg,
+}
+
+impl DrawKind {
+    fn is_text(self) -> bool { matches!(self, Self::Text | Self::TextPlain) }
+    fn is_box(self) -> bool { matches!(self, Self::Box | Self::Solid | Self::SolidOpaque | Self::Rounded) }
+}
+
+/// An open batch, in the draw call its kind last started.
+struct Lane {
+    kind: DrawKind,
+    /// What the calls after its own cover. A box that misses it can join the batch.
+    over: Option<InkGuard>,
 }
 
 /// Values baked into a picture's geometry and shader. A change to any of them
@@ -140,7 +163,10 @@ pub struct SurfaceRefreshStats {
 #[derive(Clone, Copy)]
 enum OpacityField {
     Texture,
+    TexturePlain,
     Video,
+    /// Drawn opaque only: there is no opacity to patch.
+    VideoPlain,
     Layer,
     /// Boxes bake their colors after filtering and premultiplication. Retain the
     /// source bytes so every step rounds exactly as it does on a fresh paint.
@@ -165,11 +191,12 @@ impl OpacityCall {
         let inputs = &cx.draw_shaders[shader.index].mapping.instances;
         let offset = |id, slots| inputs.find(id).filter(|i| i.slots == slots && i.offset + slots <= inputs.total_slots).map(|i| i.offset);
         let offset = match field {
-            OpacityField::Texture | OpacityField::Video => offset(live_id!(xf_txty_op), 4)? + 2,
-            OpacityField::Layer => offset(live_id!(opacity), 1)?,
+            OpacityField::Texture | OpacityField::Video => offset(id!(xf_txty_op), 4)? + 2,
+            OpacityField::Layer | OpacityField::TexturePlain => offset(id!(opacity), 1)?,
+            OpacityField::VideoPlain => 0,
             OpacityField::Colors(_) => {
-                let first = offset(live_id!(color0), 4)?;
-                for (i, id) in [live_id!(color1), live_id!(color2), live_id!(color3)].into_iter().enumerate() {
+                let first = offset(id!(color0), 4)?;
+                for (i, id) in [id!(color1), id!(color2), id!(color3)].into_iter().enumerate() {
                     if offset(id, 4)? != first + (i + 1) * 4 { return None; }
                 }
                 first
@@ -189,7 +216,12 @@ impl OpacityCall {
         let Some(call) = item.draw_call() else { return false };
         let vars = match self.field {
             OpacityField::Texture => &painter.draw_image.draw_vars,
-            OpacityField::Video => &painter.draw_video.draw_vars,
+            OpacityField::TexturePlain => &painter.draw_image_plain.draw_vars,
+            OpacityField::Video => match &painter.draw_video {
+                Some(draw) => &draw.draw_vars,
+                None => return false,
+            },
+            OpacityField::VideoPlain => &painter.draw_video_plain.draw_vars,
             OpacityField::Layer => &painter.draw_layer.draw_vars,
             OpacityField::Colors(_) => &painter.draw_box.draw_vars,
         };
@@ -244,6 +276,18 @@ pub(crate) struct PaintViewport {
     pub committed: wt::Size,
 }
 
+/// Sends the draws of `vars` through homography `plane` (row-major), or leaves them flat.
+fn plane_vars(cx: &mut Cx2d, vars: &mut DrawVars, plane: Option<[f32; 9]>) {
+    let m = plane.unwrap_or(IDENTITY3);
+    vars.set_uniform(cx.cx.cx, id!(plane_x), &[m[0], m[1], m[2], 0.0]);
+    vars.set_uniform(cx.cx.cx, id!(plane_y), &[m[3], m[4], m[5], 0.0]);
+    vars.set_uniform(cx.cx.cx, id!(plane_w), &[m[6], m[7], m[8], 0.0]);
+    vars.set_uniform(cx.cx.cx, id!(plane_on), &[if plane.is_some() { 1.0 } else { 0.0 }]);
+    // A plane's depth is its z·w divided back per vertex, so equal-depth draws in it
+    // differ by an ulp; its draws are ordered by the plan and do not write depth.
+    vars.options.depth_write = plane.is_none();
+}
+
 /// Renders a `DisplayList` into Makepad draw calls. See the module comment.
 #[derive(Script, ScriptHook)]
 pub struct DisplayListPainter {
@@ -253,8 +297,21 @@ pub struct DisplayListPainter {
     pub draw_text: DrawWebText,
     #[live]
     pub draw_image: DrawWebTexture,
+    /// Made by the first video frame that is not RGBA.
+    #[rust]
+    draw_video: Option<Box<DrawWebNv12>>,
     #[live]
-    pub draw_video: DrawWebNv12,
+    pub draw_solid: DrawWebSolid,
+    #[live]
+    pub draw_solid_opaque: DrawWebSolidOpaque,
+    #[live]
+    pub draw_rounded: DrawWebRoundedFill,
+    #[live]
+    pub draw_text_plain: DrawWebTextPlain,
+    #[live]
+    pub draw_image_plain: DrawWebImagePlain,
+    #[live]
+    pub draw_video_plain: DrawWebNv12Plain,
     #[live]
     pub fonts: WebFonts,
     #[rust]
@@ -275,6 +332,10 @@ pub struct DisplayListPainter {
     #[live]
     pub draw_layer: crate::layers::DrawWebLayer,
     #[live]
+    pub draw_layer_plain: crate::layers::DrawWebLayerPlain,
+    #[live]
+    pub draw_layer_opaque: crate::layers::DrawWebLayerOpaque,
+    #[live]
     pub draw_blend: crate::draw_web_blend::DrawWebBlend,
     #[live]
     pub draw_fx: crate::draw_web_fx::DrawWebFx,
@@ -287,15 +348,19 @@ pub struct DisplayListPainter {
     /// for flat draws.
     #[rust]
     plane: Option<[f32; 9]>,
-    /// Whether the box and the text batch are open, each in the draw call its kind last started.
+    /// The open batches in the order of their draw calls, at most one of a kind. The last is of
+    /// `last_kind`.
     #[rust]
-    box_open: bool,
+    lanes: Vec<Lane>,
+    /// This GPU takes the light shaders.
     #[rust]
-    text_open: bool,
-    /// While a text call follows the open box call: what the text drawn into it since covers.
-    /// A box that misses it joins the box call.
+    light: bool,
+    /// The item being drawn may take them: it is flat, and no later opacity is written into it.
     #[rust]
-    under_text: Option<InkGuard>,
+    light_item: bool,
+    /// Scratch: the light boxes of the item being drawn.
+    #[rust]
+    light_boxes: Vec<LightBox>,
     /// Where glyph quads sit in the text shader's instances, and its antialiasing pad in device
     /// pixels, for this paint; `None` keeps every box after text in a call of its own.
     #[rust]
@@ -624,7 +689,9 @@ impl DisplayListPainter {
         self.missing_resources = 0;
         self.background_inset = None;
         self.last_kind = DrawKind::None;
-        (self.box_open, self.text_open, self.under_text) = (false, false, None);
+        self.lanes.clear();
+        self.light = cx.prefers_sdf_text();
+        self.light_item = self.light;
         self.text_ink = None;
         self.draw_text.begin_deferred_slug_flush();
         self.svg_draws.retain(|id, (generation, _)| res.svg(*id).is_some_and(|svg| svg.generation == *generation));
@@ -636,8 +703,8 @@ impl DisplayListPainter {
         let root = plan.layers.first().is_some_and(|layer| layer.kind == LayerKind::Root && layer.layered);
         let background = |painter: &mut Self, cx: &mut Cx2d, rect: wt::Rect| {
             if list.background.a > 0 && !is_empty(rect) {
-                painter.begin(cx, DrawKind::Box);
-                painter.draw_box.draw_fill(cx, Affine::IDENTITY, rect, wt::BorderRadii::ZERO, premultiplied(list.background, 1.0), None);
+                painter.draw_boxes(cx, |b, cx|
+                    b.draw_fill(cx, Affine::IDENTITY, rect, wt::BorderRadii::ZERO, premultiplied(list.background, 1.0), None));
             }
         };
         // A root effect can read the background. Keep the two exposed strips
@@ -650,7 +717,19 @@ impl DisplayListPainter {
         if clipped {
             cx.push_clip_rect(to_makepad_rect(viewport));
         }
-        if !root {
+        // Keep independently animated pictures and compositor overrides in the
+        // ordinary plan, whose draw calls can be patched between recordings.
+        let static_root = target == list.viewport && layers.is_some_and(|l| l.overrides.pinch.is_none() && l.overrides.values.is_empty())
+            && !res.has_animated_images();
+        let mut tiles = None;
+        // Tiles that hold the background need none under them where they lie edge to edge.
+        let mut covered = crate::paint_plan::hides_background(list, &plan, wt::Rect { x: 0., y: 0., ..viewport });
+        if static_root {
+            let groups = matches!(shared, Some(SharedList::Scene(_)));
+            tiles = crate::paint_plan::scroll_tiles(list, &plan, origin, cx.current_dpi_factor(), groups, &mut self.stats);
+            covered |= list.background.a == 255 && matches!(tiles, Some((_, true)));
+        }
+        if !root && !covered {
             background(self, cx, viewport);
         }
         res.begin_paint_frame();
@@ -662,21 +741,22 @@ impl DisplayListPainter {
         let mut layer_planes: Vec<Option<[f32; 9]>> = Vec::new();
         self.recording_root = None;
         let mut cursor = 0;
-        // Keep independently animated pictures and compositor overrides in the
-        // ordinary plan, whose draw calls can be patched between recordings.
-        let static_root = target == list.viewport && layers.is_some_and(|l| l.overrides.pinch.is_none() && l.overrides.values.is_empty())
-            && !res.has_animated_images();
-        let tiles = if static_root {
-            crate::paint_plan::scroll_tiles(list, &plan, origin, cx.current_dpi_factor(), &mut self.stats)
-        } else { None };
-        if let Some(tiles) = tiles {
+        if let Some((tiles, _)) = tiles {
             self.flush_batch(cx);
             for tile in &tiles {
                 let tree = Subtree { id: 0, tile: Some(tile), source: false, start: 0, ops: &tile.ops,
                     plan: &plan, list, shared: shared.as_ref(), layers, resources: res, fonts };
                 let (layer, inner) = self.begin_layer(cx, &tile.layer, origin, None, None, &tree);
                 if !layer.kept() {
-                    for op in &tile.ops {
+                    if let Some(ground) = tile.ground {
+                        let rect = offset_rect(tile.layer.extent, inner);
+                        self.draw_boxes(cx, |b, cx| b.draw_fill(cx, Affine::IDENTITY, rect, wt::BorderRadii::ZERO, premultiplied(ground, 1.), None));
+                    }
+                    // The groups open around the op, and the origin of its pass.
+                    let (mut groups, mut inner, mut at) = (Vec::new(), inner, 0);
+                    while at < tile.ops.len() {
+                        let op = &tile.ops[at];
+                        at += 1;
                         match op {
                             PlanOp::Draw(draw) => self.draw_item(cx, inner, draw, list, &list.items[draw.item], res),
                             PlanOp::PushClip(rect) => {
@@ -684,7 +764,21 @@ impl DisplayListPainter {
                                 cx.push_clip_rect(to_makepad_rect(offset_rect(*rect, inner)));
                             }
                             PlanOp::PopClip => { self.flush_batch(cx); cx.pop_clip_rect(); }
-                            _ => unreachable!("scroll tiles contain only clipped ink"),
+                            PlanOp::BeginLayer(id) => {
+                                self.flush_batch(cx);
+                                let end = at + tile.ops[at..].iter().position(|op| *op == PlanOp::EndLayer(*id)).unwrap();
+                                let tree = Subtree { id: *id, tile: None, source: false, start: at, ops: &tile.ops[at..end],
+                                    plan: &plan, list, shared: shared.as_ref(), layers, resources: res, fonts };
+                                let (group, origin) = self.begin_layer(cx, &plan.layers[*id as usize], inner, None, None, &tree);
+                                if group.kept() { at = end; }
+                                groups.push(group);
+                                inner = origin;
+                            }
+                            PlanOp::EndLayer(id) => {
+                                self.flush_batch(cx);
+                                inner = self.end_layer(cx, &plan.layers[*id as usize], groups.pop().unwrap(), list, res);
+                            }
+                            _ => unreachable!("scroll tiles contain only ink, clips and opacity groups"),
                         }
                     }
                     self.flush_batch(cx);
@@ -791,11 +885,12 @@ impl DisplayListPainter {
                     };
                     // Each replaceable binding owns its call, including consecutive appearances
                     // of a single video and RGBA pictures next to ordinary images.
-                    if surface.is_some() && matches!(self.last_kind, DrawKind::Image | DrawKind::Video) {
+                    if surface.is_some() && matches!(self.last_kind, DrawKind::Image | DrawKind::ImagePlain | DrawKind::Video | DrawKind::VideoPlain) {
                         self.last_kind = DrawKind::None;
                     }
                     let missing = self.missing_resources;
                     self.box_start = None;
+                    self.light_item = self.light && !patchable && self.plane.is_none();
                     self.draw_item(cx, origin, planned, list, item, res);
                     if patchable || surface.is_some() {
                         let draw = if missing == self.missing_resources { self.draw_opacity_call(cx, item) } else { None };
@@ -812,6 +907,7 @@ impl DisplayListPainter {
             }
         }
         if self.plane.is_some() { self.set_plane(cx, None); }
+        self.light_item = false;
         res.end_paint_frame();
         self.layers.trim(cx, &self.stats);
         self.flush_batch(cx);
@@ -839,12 +935,17 @@ impl DisplayListPainter {
     fn draw_opacity_call(&self, cx: &Cx2d, item: &wt::DisplayItem) -> Option<OpacityCall> {
         use wt::DisplayItem::*;
         let texture = |vars: &DrawVars| OpacityCall::new(cx, vars.area(), vars, OpacityField::Texture);
+        let plain = |vars: &DrawVars, field| OpacityCall::new(cx, vars.area(), vars, field);
         let colors = match item {
+            DrawCanvas { .. } | DrawVideo { .. } if self.last_kind == DrawKind::ImagePlain =>
+                return plain(&self.draw_image_plain.draw_vars, OpacityField::TexturePlain),
+            DrawVideo { .. } if self.last_kind == DrawKind::VideoPlain =>
+                return plain(&self.draw_video_plain.draw_vars, OpacityField::VideoPlain),
             DrawImage { .. } | DrawCanvas { .. } => return texture(&self.draw_image.draw_vars),
             FillImage(f) if matches!(f.picture, wt::PictureRef::Image(_)) && !is_empty(f.rect) && !is_empty(f.tile) =>
                 return texture(&self.draw_image.draw_vars),
             DrawVideo { .. } if self.last_kind == DrawKind::Video => {
-                let vars = &self.draw_video.draw_vars;
+                let vars = &self.draw_video.as_ref()?.draw_vars;
                 return OpacityCall::new(cx, vars.area(), vars, OpacityField::Video);
             }
             DrawVideo { .. } => return texture(&self.draw_image.draw_vars),
@@ -910,119 +1011,186 @@ impl DisplayListPainter {
     /// scroll must not pin its last offscreen target or video picture.
     fn clear_texture_bindings(&mut self) {
         self.draw_image.draw_vars.texture_slots.fill(None);
-        self.draw_video.draw_vars.texture_slots.fill(None);
+        self.draw_image_plain.draw_vars.texture_slots.fill(None);
+        if let Some(video) = &mut self.draw_video { video.draw_vars.texture_slots.fill(None); }
+        self.draw_video_plain.draw_vars.texture_slots.fill(None);
         self.draw_layer.draw_vars.texture_slots.fill(None);
+        self.draw_layer_plain.draw_vars.texture_slots.fill(None);
+        self.draw_layer_opaque.draw_vars.texture_slots.fill(None);
         self.draw_fx.draw_vars.texture_slots.fill(None);
         self.draw_blend.draw_vars.texture_slots.fill(None);
     }
 
     /// Closes the open `many_instances` batches before a clip, pass, or draw-kind transition.
     pub(crate) fn flush_batch(&mut self, cx: &mut Cx2d) {
-        self.under_text = None;
-        if std::mem::take(&mut self.box_open) {
-            self.draw_box.end_many_instances(cx);
-        }
-        if std::mem::take(&mut self.text_open) {
-            self.draw_text.end_many_instances(cx);
+        while let Some(lane) = self.lanes.pop() { self.close_batch(cx, lane.kind); }
+    }
+
+    fn close_batch(&mut self, cx: &mut Cx2d, kind: DrawKind) {
+        match kind {
+            DrawKind::Text => self.draw_text.end_many_instances(cx),
+            DrawKind::TextPlain => self.draw_text_plain.end_many_instances(cx),
+            _ => self.box_quad(kind).end_many_instances(cx),
         }
     }
+
+    fn box_quad(&mut self, kind: DrawKind) -> &mut DrawQuad {
+        match kind {
+            DrawKind::Box => &mut self.draw_box,
+            DrawKind::Solid => &mut self.draw_solid,
+            DrawKind::SolidOpaque => &mut self.draw_solid_opaque,
+            DrawKind::Rounded => &mut self.draw_rounded,
+            _ => unreachable!("{kind:?} is no box"),
+        }
+    }
+
+    /// No homography applies to the next draw.
+    pub(crate) fn flat(&self) -> bool { self.plane.is_none() }
 
     /// Draws from here on go through homography `plane` (row-major), or are flat. The next draw
     /// starts a draw call of its own, which carries it.
     fn set_plane(&mut self, cx: &mut Cx2d, plane: Option<[f32; 9]>) {
         self.plane = plane;
-        let m = plane.unwrap_or(IDENTITY3);
-        let rows = [[m[0], m[1], m[2], 0.0], [m[3], m[4], m[5], 0.0], [m[6], m[7], m[8], 0.0]];
-        let on = [if plane.is_some() { 1.0 } else { 0.0 }];
         for vars in [&mut self.draw_box.draw_vars, &mut self.draw_text.draw_vars, &mut self.draw_image.draw_vars,
-            &mut self.draw_video.draw_vars, &mut self.draw_layer.draw_vars] {
-            vars.set_uniform(cx.cx.cx, live_id!(plane_x), &rows[0]);
-            vars.set_uniform(cx.cx.cx, live_id!(plane_y), &rows[1]);
-            vars.set_uniform(cx.cx.cx, live_id!(plane_w), &rows[2]);
-            vars.set_uniform(cx.cx.cx, live_id!(plane_on), &on);
-            // A plane's depth is its z·w divided back per vertex, so equal-depth draws in it
-            // differ by an ulp; its draws are ordered by the plan and do not write depth.
-            vars.options.depth_write = plane.is_none();
+            &mut self.draw_layer.draw_vars].into_iter().chain(self.draw_video.as_mut().map(|video| &mut video.draw_vars)) {
+            plane_vars(cx, vars, plane);
         }
         self.last_kind = DrawKind::None;
     }
 
     /// The pass being drawn changed: the next draw starts a draw call of its own.
     pub(crate) fn pass_changed(&mut self) {
-        debug_assert!(!self.box_open && !self.text_open, "batch must be flushed before switching render passes");
+        debug_assert!(self.lanes.is_empty(), "batch must be flushed before switching render passes");
         self.last_kind = DrawKind::None;
     }
 
     /// Keeps draws in list order: a draw of another kind than the last starts a new draw call,
     /// so it is not batched into an earlier call of its own shader, under what came between.
-    /// Text after boxes leaves their batch open for [`Self::draw_boxes`].
+    /// The batches that a later box may still join stay open (see [`Self::begin_box`]).
     fn begin(&mut self, cx: &mut Cx2d, kind: DrawKind) {
         if self.last_kind != kind {
-            if kind == DrawKind::Text && self.text_ink.is_none() {
+            if kind.is_text() && self.text_ink.is_none() {
                 // The shader is lazy. Resolve its instance layout on the first run, including the first frame.
                 self.draw_text.draw_vars.ensure_shader_ready(cx);
                 let aa_pad = self.draw_text.get_aa_pad_px(cx.cx.cx);
                 self.text_ink = GlyphSlots::of(cx, &self.draw_text.draw_vars).map(|slots| (slots, aa_pad));
             }
-            let text_ink = self.text_ink.filter(|_| kind == DrawKind::Text && self.last_kind == DrawKind::Box && self.plane.is_none());
-            match text_ink {
-                // A clip change closed the batch: it reopens in the box call just drawn.
-                Some(_) => self.open_batch(cx, DrawKind::Box),
-                None => self.flush_batch(cx),
+            let joinable = self.plane.is_none() && if kind.is_text() {
+                self.text_ink.is_some() && (self.last_kind.is_box() || self.light && self.last_kind.is_text())
+            } else {
+                self.light && kind.is_box() && (self.last_kind.is_box() || self.last_kind.is_text())
+            };
+            if joinable {
+                // A clip change closed the batches: the last reopens in the call just drawn.
+                self.open_batch(cx, self.last_kind);
+                if let Some(at) = self.lanes.iter().position(|lane| lane.kind == kind) {
+                    self.lanes.remove(at);
+                    self.close_batch(cx, kind);
+                }
+            } else {
+                self.flush_batch(cx);
             }
             self.last_kind = kind;
             match kind {
-                DrawKind::Box => self.draw_box.new_draw_call(cx),
-                DrawKind::Text => {
+                DrawKind::Text | DrawKind::TextPlain => {
                     // new_draw_call already bound the font atlases and the pass uniforms.
                     // Only reopening after a clip change needs to bind them again.
-                    let text = &mut self.draw_text.draw_super;
+                    let text = if kind == DrawKind::Text { &mut self.draw_text.draw_super } else { &mut self.draw_text_plain.draw_super.draw_super };
                     text.new_draw_call(cx);
                     text.many_instances = cx.begin_many_aligned_instances(&mut text.draw_vars);
-                    self.text_open = true;
+                    self.lanes.push(Lane { kind, over: None });
                 }
                 DrawKind::Image => self.draw_image.new_draw_call(cx),
-                DrawKind::Video => self.draw_video.new_draw_call(cx),
+                DrawKind::ImagePlain => self.draw_image_plain.new_draw_call(cx),
+                DrawKind::Video => self.video(cx).new_draw_call(cx),
+                DrawKind::VideoPlain => self.draw_video_plain.new_draw_call(cx),
                 // Each SVG mesh is its own draw call already.
                 DrawKind::Svg | DrawKind::None => {}
+                _ => self.box_quad(kind).new_draw_call(cx),
             }
-            self.under_text = text_ink.filter(|_| self.draw_box.many_instances.is_some())
-                .map(|(_, aa_pad)| InkGuard::new(cx.current_dpi_factor() as f32, aa_pad));
         }
         self.open_batch(cx, kind);
     }
 
     fn open_batch(&mut self, cx: &mut Cx2d, kind: DrawKind) {
+        if self.lanes.iter().any(|lane| lane.kind == kind) { return; }
         match kind {
-            DrawKind::Box if !self.box_open => {
-                self.draw_box.draw_vars.append_group_id = cx.draw_call_group_background().0;
-                self.draw_box.begin_many_instances(cx);
-                self.box_open = true;
+            DrawKind::Text => self.draw_text.begin_many_instances(cx),
+            DrawKind::TextPlain => self.draw_text_plain.begin_many_instances(cx),
+            _ if kind.is_box() => {
+                let quad = self.box_quad(kind);
+                quad.draw_vars.append_group_id = cx.draw_call_group_background().0;
+                quad.begin_many_instances(cx);
             }
-            DrawKind::Text if !self.text_open => {
-                self.draw_text.begin_many_instances(cx);
-                self.text_open = true;
-            }
-            _ => {}
+            _ => return,
+        }
+        self.lanes.push(Lane { kind, over: None });
+    }
+
+    /// Opens the batch for boxes of `kind` that cover `ink`. When they cover no pixel drawn since
+    /// that kind's open batch they join it: under those draws, where list order puts them over,
+    /// changes no pixel. Others start a call after them.
+    fn begin_box(&mut self, cx: &mut Cx2d, kind: DrawKind, ink: Option<wt::Rect>) {
+        let at = self.lanes.iter().position(|lane| lane.kind == kind);
+        let joins = at.is_some_and(|at| at + 1 == self.lanes.len()
+            || self.lanes[at].over.as_ref().is_none_or(|over| over.clear_of(ink)) && self.box_quad(kind).many_instances.is_some());
+        if !joins { self.begin(cx, kind); }
+        self.cover(cx, kind, ink);
+    }
+
+    /// Notes a draw of `kind` that covers `ink`, for the batches whose calls come before its own.
+    fn cover(&mut self, cx: &Cx2d, kind: DrawKind, ink: Option<wt::Rect>) {
+        let (dpi, aa_pad) = (cx.current_dpi_factor() as f32, self.text_ink.map_or(1., |(_, aa_pad)| aa_pad));
+        for lane in self.lanes.iter_mut().take_while(|lane| lane.kind != kind) {
+            lane.over.get_or_insert_with(|| InkGuard::new(dpi, aa_pad)).add(ink);
         }
     }
 
-    /// Draws an item's boxes with `draw`. While text follows the open box call, boxes that
-    /// cover no pixel the text drawn since covers join that call: under that text, where list
-    /// order puts them over it, changes no pixel. Others start a box call after the text.
+    /// Draws an item's boxes with `draw`: with the light shaders when those draw all of them,
+    /// else with `DrawWebBox`.
     pub(crate) fn draw_boxes(&mut self, cx: &mut Cx2d, mut draw: impl FnMut(&mut DrawWebBox, &mut Cx2d)) {
-        if let Some(guard) = &self.under_text {
-            self.draw_box.probe = Some(None);
+        let mut ink = None;
+        if self.light || self.lanes.len() > 1 {
+            let boxes = self.light_item.then(|| std::mem::take(&mut self.light_boxes));
+            self.draw_box.probe = Some(BoxProbe { ink: None, light: boxes });
             draw(&mut self.draw_box, cx);
-            let ink = self.draw_box.probe.take().flatten();
-            if !guard.clear_of(ink) {
-                self.begin(cx, DrawKind::Box);
+            let probe = self.draw_box.probe.take().unwrap();
+            if let Some(mut boxes) = probe.light {
+                for b in boxes.drain(..) { self.draw_light_box(cx, b); }
+                self.light_boxes = boxes;
+                return;
             }
-        } else {
-            self.begin(cx, DrawKind::Box);
+            ink = probe.ink;
         }
+        self.begin_box(cx, DrawKind::Box, ink);
         self.box_start = self.draw_box.many_instances.as_ref().map(|batch| batch.instances.len());
         draw(&mut self.draw_box, cx);
+    }
+
+    fn draw_light_box(&mut self, cx: &mut Cx2d, LightBox { rect, radii, color }: LightBox) {
+        let kind = if radii != Vec4f::default() { DrawKind::Rounded } else if color.w >= 1. { DrawKind::SolidOpaque } else { DrawKind::Solid };
+        self.begin_box(cx, kind, Some(rect));
+        match kind {
+            DrawKind::Rounded => (self.draw_rounded.color, self.draw_rounded.radii) = (color, radii),
+            DrawKind::SolidOpaque => self.draw_solid_opaque.color = color,
+            _ => self.draw_solid.color = color,
+        }
+        self.box_quad(kind).draw_abs(cx, to_makepad_rect(rect));
+    }
+
+    /// Draws `texture` over `rect` with the light picture shader, or answers false when it needs
+    /// `DrawWebTexture`.
+    fn draw_plain_picture(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, texture: &Texture, flip_y: bool, ink: ItemColors<'_>,
+        clip: Option<RoundedClip>) -> bool {
+        let dpi = cx.current_dpi_factor() as f32;
+        if !self.light_item || ink.matrix.is_some() || self.draw_image.nearest > 0.5 { return false; }
+        let Some(rect) = on_pixels(xf, dpi, rect).filter(|&rect| clip_misses(clip, dpi, rect)) else { return false };
+        self.draw_image_plain.draw_vars.set_texture(0, texture);
+        self.begin(cx, DrawKind::ImagePlain);
+        self.draw_image_plain.opacity = ink.opacity;
+        self.draw_image_plain.flip_y = if flip_y { 1.0 } else { 0.0 };
+        self.draw_image_plain.draw_abs(cx, to_makepad_rect(rect));
+        true
     }
 
     /// Draws `item` of `list` (whose text a run's is) as `planned`.
@@ -1217,6 +1385,7 @@ impl DisplayListPainter {
             let Some((tex, px)) = self.svg_raster(cx.cx.cx, svg, source, (pw, ph), budget) else {
                 return;
             };
+            if background.is_none() && self.draw_plain_picture(cx, xf, rect, &tex, false, ink, clip) { return; }
             self.draw_image.draw_vars.set_texture(0, &tex);
             self.begin(cx, DrawKind::Image);
             self.draw_image.set_filter(ink.matrix);
@@ -1262,7 +1431,7 @@ impl DisplayListPainter {
             entry.set_background_clip(cx, shifted_tile, scale, Some(clip_box));
             if slice {
                 // `bg_rect` carries the exact viewport clip; relax `view_size` so slice can overflow into it.
-                entry.draw_vars.set_uniform(cx.cx.cx, live_id!(view_size), &[0.0, 0.0]);
+                entry.draw_vars.set_uniform(cx.cx.cx, id!(view_size), &[0.0, 0.0]);
             }
             let mapped_ox = axes.x * ox + axes.z * oy;
             let mapped_oy = axes.y * ox + axes.w * oy;
@@ -1363,6 +1532,7 @@ impl DisplayListPainter {
     }
 
     fn draw_texture(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, texture: &WebTexture, ink: ItemColors<'_>, clip: Option<RoundedClip>) {
+        if self.draw_plain_picture(cx, xf, rect, &texture.texture, texture.flip_y, ink, clip) { return; }
         self.bind_texture(cx, texture, ink);
         self.draw_picture(cx, xf, rect, wt::Size::new(texture.width as f32, texture.height as f32), ink.opacity, clip);
         self.draw_image.flip_y = 0.0;
@@ -1412,17 +1582,27 @@ impl DisplayListPainter {
         true
     }
 
-    fn bind_video(&mut self, frame: &WebVideoFrame) {
+    fn video(&mut self, cx: &mut Cx2d) -> &mut DrawWebNv12 {
+        let plane = self.plane;
+        self.draw_video.get_or_insert_with(|| {
+            let mut draw = Box::new(cx.with_vm(DrawWebNv12::script_new_with_default));
+            plane_vars(cx, &mut draw.draw_vars, plane);
+            draw
+        })
+    }
+
+    fn bind_video(&mut self, cx: &mut Cx2d, frame: &WebVideoFrame) {
+        let video = self.video(cx);
         match &frame.textures {
             WebVideoTextures::Rgba { .. } | WebVideoTextures::Deferred { .. } => unreachable!(),
             WebVideoTextures::TightNv12 { tex } => {
-                self.draw_video.set_nv12(tex, frame.width, frame.height, frame.color);
+                video.set_nv12(tex, frame.width, frame.height, frame.color);
             }
             WebVideoTextures::BiplanarGpu { y, uv, full_chroma } => {
-                self.draw_video.set_planes(y, uv, frame.width, frame.height, frame.color, *full_chroma);
+                video.set_planes(y, uv, frame.width, frame.height, frame.color, *full_chroma);
             }
             WebVideoTextures::ExternalGpu { tex } => {
-                self.draw_video.set_external(tex, frame.width, frame.height, frame.color);
+                video.set_external(tex, frame.width, frame.height, frame.color);
             }
         }
     }
@@ -1430,15 +1610,27 @@ impl DisplayListPainter {
     fn draw_video_frame(&mut self, cx: &mut Cx2d, xf: Affine, rect: wt::Rect, frame: &WebVideoFrame, ink: ItemColors<'_>, clip: Option<RoundedClip>) {
         let (xf, rect) = oriented_placement(frame.orientation, xf, rect);
         if let WebVideoTextures::Rgba { tex } = &frame.textures {
+            if self.draw_plain_picture(cx, xf, rect, tex, false, ink, clip) { return; }
             self.draw_image.draw_vars.set_texture(0, tex);
             self.begin(cx, DrawKind::Image);
             self.draw_image.set_filter(ink.matrix);
             self.draw_picture(cx, xf, rect, wt::Size::new(frame.width as f32, frame.height as f32), ink.opacity, clip);
         } else {
-            self.bind_video(frame);
+            self.bind_video(cx, frame);
+            let dpi = cx.current_dpi_factor() as f32;
+            if self.light_item && ink.matrix.is_none() && ink.opacity == 1. {
+                if let Some(rect) = on_pixels(xf, dpi, rect).filter(|&rect| clip_misses(clip, dpi, rect)) {
+                    if self.draw_video.as_ref().is_some_and(|video| self.draw_video_plain.take(video)) {
+                        self.begin(cx, DrawKind::VideoPlain);
+                        self.draw_video_plain.draw_abs(cx, to_makepad_rect(rect));
+                        return;
+                    }
+                }
+            }
             self.begin(cx, DrawKind::Video);
-            self.draw_video.set_filter(ink.matrix);
-            self.draw_video.draw_video(cx, xf, rect, ink.opacity, clip);
+            let video = self.video(cx);
+            video.set_filter(ink.matrix);
+            video.draw_video(cx, xf, rect, ink.opacity, clip);
         }
     }
 
@@ -1450,52 +1642,58 @@ impl DisplayListPainter {
     }
 
     /// One run of glyphs, masked by `clip`, in `font`: font `font_id` of the painted list when
-    /// there is an id. Rotated, skewed, mirrored, filtered or extremely scaled runs always draw
+    /// there is an id. Rotated, skewed, mirrored, filtered, extremely scaled or 3D runs always draw
     /// as GPU vector (slug) outlines; an axis-aligned run follows the fonts' `GlyphRendering`
-    /// policy, so a hybrid policy can put it on the glyph atlas.
+    /// policy, so a hybrid policy can put it on the glyph atlas. On a GPU that prefers SDF text
+    /// every run does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn text_at(&mut self, cx: &mut Cx2d, res: &WebResourceStore, xf: Affine, at: wt::Point, font: &wt::FontSpec,
         font_id: Option<wt::FontTableId>, color: wt::Color, ink: ItemColors<'_>, text: &str, control_clip: Option<wt::Rect>,
         clip: Option<RoundedClip>) {
         let scale = xf.raster_scale();
         let anchor = xf.map_point(at);
-        self.begin(cx, DrawKind::Text);
+        let axes = xf.normalized_axes(scale);
+        let plain = self.light_item && axes == vec4(1., 0., 0., 1.) && ink.matrix.is_none() && ink.opacity == 1.
+            && control_clip.is_none() && clip.is_none();
+        let kind = if plain { DrawKind::TextPlain } else { DrawKind::Text };
+        self.begin(cx, kind);
         // Beyond the raster scale's clamp an atlas glyph would be resampled.
         let axis_aligned_unskewed = (xf.b == 0.0 && xf.c == 0.0)
             && xf.a >= 0.1 && xf.a <= 8.0 && xf.d > 0.0
-            && (xf.a - xf.d).abs() < 1e-4 && ink.matrix.is_none();
-        self.draw_text.force_slug = !axis_aligned_unskewed;
-        self.draw_text.xf_abcd = xf.normalized_axes(scale);
-        self.draw_text.xf_anchor = vec2(anchor.x, anchor.y);
-        self.draw_text.run_clip = control_clip.map_or(vec4(0.0, 0.0, -1.0, -1.0), |r|
+            && (xf.a - xf.d).abs() < 1e-4 && ink.matrix.is_none() && self.plane.is_none();
+        let draw_text = if plain { &mut self.draw_text_plain.draw_super } else { &mut self.draw_text };
+        draw_text.force_slug = !axis_aligned_unskewed && !cx.prefers_sdf_text();
+        draw_text.xf_abcd = axes;
+        draw_text.xf_anchor = vec2(anchor.x, anchor.y);
+        draw_text.run_clip = control_clip.map_or(vec4(0.0, 0.0, -1.0, -1.0), |r|
             vec4((r.x - at.x) * scale, (r.y - at.y) * scale, (r.right() - at.x) * scale, (r.bottom() - at.y) * scale));
-        (self.draw_text.clip_rect, self.draw_text.clip_radii) = relative_clip(clip, self.draw_text.xf_anchor);
+        (draw_text.clip_rect, draw_text.clip_radii) = relative_clip(clip, draw_text.xf_anchor);
         // DrawText owns the style it uses for layout. Lend it the slot for this draw.
         let style = self.text_styles.resolve_text_style(font, font_id, || resolve_run_style(&mut self.fonts, cx, font, res));
-        std::mem::swap(style, &mut self.draw_text.text_style);
-        self.draw_text.font_scale = scale;
-        self.draw_text.color = ink.straight(color);
-        self.draw_text.set_filter(ink.matrix);
-        self.draw_text.bitmap_opacity = ink.opacity;
-        let start = self.draw_text.many_instances.as_ref().map(|batch| batch.instances.len());
-        self.draw_text.draw_abs(cx, dvec2(anchor.x as f64, anchor.y as f64), text);
-        std::mem::swap(style, &mut self.draw_text.text_style);
+        std::mem::swap(style, &mut draw_text.text_style);
+        draw_text.font_scale = scale;
+        draw_text.color = ink.straight(color);
+        draw_text.set_filter(ink.matrix);
+        draw_text.bitmap_opacity = ink.opacity;
+        let start = draw_text.many_instances.as_ref().map(|batch| batch.instances.len());
+        draw_text.draw_abs(cx, dvec2(anchor.x as f64, anchor.y as f64), text);
+        std::mem::swap(style, &mut draw_text.text_style);
         // Upright, unclipped glyphs can use their own origins without a run offset.
-        if control_clip.is_some() || clip.is_some() || self.draw_text.xf_abcd != vec4(1., 0., 0., 1.) {
-            let origin = self.draw_text.xf_anchor;
-            if let (Some((slots, _)), Some(batch), Some(start)) = (self.text_ink, &mut self.draw_text.many_instances, start) {
+        if control_clip.is_some() || clip.is_some() || draw_text.xf_abcd != vec4(1., 0., 0., 1.) {
+            let origin = draw_text.xf_anchor;
+            if let (Some((slots, _)), Some(batch), Some(start)) = (self.text_ink, &mut draw_text.many_instances, start) {
                 slots.set_run_offsets(&mut batch.instances[start..], origin);
             }
         }
-        if let (Some(guard), Some((slots, _))) = (&mut self.under_text, self.text_ink) {
+        if self.lanes.len() > 1 {
             // A turned or skewed vector glyph grows past its quad by more than the margin.
-            let batch = self.draw_text.many_instances.as_ref().filter(|_| xf.b == 0.0 && xf.c == 0.0);
-            let ink = match (batch, start) {
-                (Some(batch), Some(start)) => batch.instances.as_slice().get(start..)
-                    .map_or(Some(UNKNOWN), |glyphs| slots.ink(glyphs, self.draw_text.xf_abcd, self.draw_text.xf_anchor)),
+            let batch = draw_text.many_instances.as_ref().filter(|_| xf.b == 0.0 && xf.c == 0.0);
+            let ink = match (batch, start, self.text_ink) {
+                (Some(batch), Some(start), Some((slots, _))) => batch.instances.as_slice().get(start..)
+                    .map_or(Some(UNKNOWN), |glyphs| slots.ink(glyphs, draw_text.xf_abcd, draw_text.xf_anchor)),
                 _ => Some(UNKNOWN),
             };
-            guard.add(ink);
+            self.cover(cx, kind, ink);
         }
     }
 

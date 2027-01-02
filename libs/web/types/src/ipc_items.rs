@@ -13,7 +13,7 @@ use crate::{
     BackdropFilterData, BlendMode, BorderData, BorderStyle, BoxShadowData, CanvasHandle, ClipShape, DecorationStyle,
     DisplayItem, DisplayList, FillGradientData, FillImageData, FilterOp, FontSpec, FontTableId, FormControlData,
     FormControlKind, GradientFill, GradientKind, GradientStop, ImageHandle, PictureRef, Plane3DData, PushFilterData,
-    ScrollId, SvgClipPathData, SvgFilterData, SvgHandle, SvgMaskData, TextDecoration, TextSpan, Transform3DData,
+    ScrollId, ScrollTrack, Scrollbars, SvgClipPathData, SvgFilterData, SvgHandle, SvgMaskData, TextDecoration, TextSpan, Transform3DData,
     VideoHandle,
 };
 
@@ -358,6 +358,32 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
     }
 }
 
+fn put_scrollbars(out: &mut Vec<u8>, bars: &Scrollbars) {
+    for track in bars.tracks {
+        put_u8(out, match track { ScrollTrack::Auto => 0, ScrollTrack::Always => 1, ScrollTrack::Never => 2 });
+    }
+    put_f32(out, bars.thickness);
+    put_bool(out, bars.colors.is_some());
+    for color in bars.colors.into_iter().flatten() { put_color(out, color); }
+    put_bool(out, bars.left);
+    put_size(out, bars.gutters);
+    for reversed in bars.reversed { put_bool(out, reversed); }
+}
+
+fn get_scrollbars(r: &mut Reader) -> Result<Scrollbars, IpcError> {
+    let mut track = || Ok(match r.u8()? {
+        0 => ScrollTrack::Auto,
+        1 => ScrollTrack::Always,
+        2 => ScrollTrack::Never,
+        tag => return Err(IpcError::InvalidTag { what: "scroll track", tag }),
+    });
+    let tracks = [track()?, track()?];
+    let bars = Scrollbars { tracks, thickness: r.f32()?, colors: if r.bool()? { Some([r.color()?, r.color()?]) } else { None },
+        left: r.bool()?, gutters: r.size()?, reversed: [r.bool()?, r.bool()?] };
+    if !bars.is_valid() { return Err(IpcError::InvalidTag { what: "scrollbar geometry", tag: 0 }); }
+    Ok(bars)
+}
+
 /// Header, then the font table, then the text arena, then the items: a text run carries only
 /// indices into the two tables, so each string and each font crosses the wire once per frame.
 pub(crate) fn put_display_list(out: &mut Vec<u8>, list: &DisplayList) {
@@ -365,6 +391,7 @@ pub(crate) fn put_display_list(out: &mut Vec<u8>, list: &DisplayList) {
     put_size(out, list.viewport);
     put_size(out, list.content_size);
     put_color(out, list.background);
+    put_scrollbars(out, &list.scrollbars);
     put_len(out, list.fonts.len());
     for font in &list.fonts {
         put_font(out, font);
@@ -668,6 +695,7 @@ pub(crate) fn get_display_list(r: &mut Reader) -> Result<DisplayList, IpcError> 
     let viewport = r.size()?;
     let content_size = r.size()?;
     let background = r.color()?;
+    let scrollbars = get_scrollbars(r)?;
     // The smallest font is a family count, size, weight, italic flag and two spacings: 19 bytes.
     let (font_count, mut fonts) = r.list_header("fonts", 19)?;
     for _ in 0..font_count {
@@ -712,7 +740,7 @@ pub(crate) fn get_display_list(r: &mut Reader) -> Result<DisplayList, IpcError> 
     if layer_slots.iter().any(|slot| slot.item >= count) {
         return Err(IpcError::InvalidTag { what: "layer item", tag: 0 });
     }
-    Ok(DisplayList { viewport, content_size, background, items, fonts, text_arena, layer_slots, compositor_anims })
+    Ok(DisplayList { viewport, content_size, background, scrollbars, items, fonts, text_arena, layer_slots, compositor_anims })
 }
 
 fn get_track(r: &mut Reader) -> Result<CompositorAnimTrack, IpcError> {

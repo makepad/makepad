@@ -52,10 +52,10 @@ fn live_resize_keeps_committed_ink_unscaled_and_exposes_only_the_canvas() {
                 if !item.draw_call().is_some_and(|c| c.draw_shader_id == shader) { continue; }
                 for instance in item.instances.as_ref().unwrap().chunks_exact(fields.total_slots) {
                     let field = |id| &instance[offset(id)..offset(id) + 4];
-                    if field(live_id!(color0)) != [color.x, color.y, color.z, color.w] { continue; }
-                    assert_eq!(field(live_id!(xf_abcd)), [1., 0., 0., 1.]);
-                    let r = field(live_id!(box_rect));
-                    let p = offset(live_id!(rect_pos));
+                    if field(id!(color0)) != [color.x, color.y, color.z, color.w] { continue; }
+                    assert_eq!(field(id!(xf_abcd)), [1., 0., 0., 1.]);
+                    let r = field(id!(box_rect));
+                    let p = offset(id!(rect_pos));
                     exposed.push((instance[p] + r[0], instance[p+1] + r[1], r[2], r[3]));
                 }
             }

@@ -33,6 +33,7 @@ use makepad_app_host::{forward_hit, ChildEvent, ChildSpec, Children, Forwarded, 
 use makepad_cef_locate::Search;
 use makepad_error_log::log;
 use makepad_platform::*;
+use makepad_platform::web_reach::WebReach;
 use makepad_studio_protocol::AppToStudio;
 
 pub use makepad_app_host::{AudioRecord, AudioRingPacket, RingFrameInfo, RingLease, RingShown};
@@ -64,6 +65,7 @@ pub struct ViewState {
     pub error: Option<String>,
     window: Option<usize>,
     popups: Vec<String>,
+    refused: Vec<String>,
     console: Vec<ConsoleLine>,
     evaluations: Vec<(u64, Result<String, String>)>,
     /// Sent once the host is connected.
@@ -254,6 +256,13 @@ impl BrowserViews {
     /// Check the installation and open a page. The host starts at the next
     /// `service`. On failure, `availability` holds the reason for the page.
     pub fn open(&mut self, url: &str, dark: bool, background: u32) -> Option<ViewId> {
+        self.open_within(url, dark, background, WebReach::Any)
+    }
+
+    /// [`Self::open`] for a page that loads nothing outside `reach`: no
+    /// document, no redirect, and none of what its documents ask for. What a
+    /// service worker asks for and WebSockets are not seen by the host.
+    pub fn open_within(&mut self, url: &str, dark: bool, background: u32, reach: WebReach) -> Option<ViewId> {
         if Self::check_availability(&self.search).is_err() {
             return None;
         }
@@ -263,7 +272,7 @@ impl BrowserViews {
         let id = ViewId(self.next_view);
         self.next_view += 1;
         let mut state = ViewState { url: url.to_string(), loading: true, ..ViewState::default() };
-        state.queued.push(ViewOp::Open { url: url.to_string(), dark, background });
+        state.queued.push(ViewOp::Open { url: url.to_string(), dark, background, reach });
         self.views.push(View::new(id, state));
         self.send_queued();
         Some(id)
@@ -365,6 +374,11 @@ impl BrowserViews {
 
     pub fn take_popups(&mut self, id: ViewId) -> Vec<String> {
         self.view_mut(id).map(|view| std::mem::take(&mut view.state.popups)).unwrap_or_default()
+    }
+
+    /// Addresses outside the page's reach that it was to go to.
+    pub fn take_refused(&mut self, id: ViewId) -> Vec<String> {
+        self.view_mut(id).map(|view| std::mem::take(&mut view.state.refused)).unwrap_or_default()
     }
 
     pub fn take_console(&mut self, id: ViewId) -> Vec<ConsoleLine> {
@@ -669,6 +683,7 @@ impl BrowserViews {
                 state.can_go_forward = can_go_forward;
             }
             ViewEvent::Popup { url } => state.popups.push(url),
+            ViewEvent::Refused { url } => state.refused.push(url),
             ViewEvent::Console { level, message, source, line } => {
                 state.console.push(ConsoleLine { level, message, source, line });
                 return false;

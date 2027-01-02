@@ -186,8 +186,7 @@ impl SourcesPane {
             self.document.columns = 100;
         }
         self.document.load(text, &self.query);
-        self.view.label(cx, ids!(no_source)).set_visible(cx, self.selected.is_none());
-        self.view.widget(cx, ids!(lines)).set_visible(cx, self.selected.is_some());
+        self.view.ui(cx).show(id!(no_source), self.selected.is_none()).show(id!(lines), self.selected.is_some());
         self.view.portal_list(cx, ids!(lines)).set_first_id_and_scroll(0, 0.);
         self.show_hit(cx);
         self.redraw(cx);
@@ -215,32 +214,24 @@ impl SourcesPane {
             self.view.portal_list(cx, ids!(lines)).set_first_id_and_scroll(row, 0.);
         }
         let total = self.document.hits.len();
-        self.view.label(cx, ids!(search_count)).set_text(
-            cx,
-            &if self.query.is_empty() {
-                String::new()
-            } else {
-                format!("{}/{}", if total == 0 { 0 } else { self.document.current + 1 }, total)
-            },
-        );
+        let hit = if total == 0 { 0 } else { self.document.current + 1 };
+        self.view.ui(cx).text(id!(search_count), if self.query.is_empty() { String::new() } else { format!("{hit}/{total}") });
         self.redraw(cx);
     }
     pub fn actions(&mut self, cx: &mut Cx, a: &Actions, w: &mut WebView) {
-        for (i, item) in self.view.portal_list(cx, ids!(resources)).items_with_actions(a) {
-            if item.as_button().clicked(a) {
-                match self.tree.get(i).copied() {
-                    Some(Ok(index)) => {
-                        self.selected = Some(self.entries[index].id);
-                        self.load(cx, w);
-                        self.redraw(cx);
-                    }
-                    Some(Err(g)) => {
-                        self.closed[g] = !self.closed[g];
-                        self.tree();
-                        self.redraw(cx);
-                    }
-                    None => {}
+        for (i, _) in self.view.portal_list(cx, ids!(resources)).row_clicks(cx, a) {
+            match self.tree.get(i).copied() {
+                Some(Ok(index)) => {
+                    self.selected = Some(self.entries[index].id);
+                    self.load(cx, w);
+                    self.redraw(cx);
                 }
+                Some(Err(g)) => {
+                    self.closed[g] = !self.closed[g];
+                    self.tree();
+                    self.redraw(cx);
+                }
+                None => {}
             }
         }
         let input = self.view.text_input(cx, ids!(find_source));
@@ -271,40 +262,27 @@ impl Widget for SourcesPane {
         while let Some(step) = self.view.draw_walk(cx, s, w).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
                 if list.widget_uid() == resources {
-                    list.set_item_range(cx, 0, self.tree.len());
-                    while let Some(i) = list.next_visible_item(cx) {
-                        let Some(row) = self.tree.get(i) else { continue };
-                        let (kind, title) = match *row {
-                            Ok(j) if Some(self.entries[j].id) == self.selected => {
-                                (id!(Active), self.entries[j].name.clone())
-                            }
-                            Ok(j) => (id!(Entry), self.entries[j].name.clone()),
-                            Err(g) => (id!(Group), format!("{} {}", if self.closed[g] { "▸" } else { "▾" }, GROUPS[g])),
-                        };
-                        let item = list.item(cx, i, kind);
-                        item.set_text(cx, &title);
-                        item.draw_all(cx, s);
-                    }
+                    let template = |i: usize| match self.tree[i] {
+                        Ok(j) if Some(self.entries[j].id) == self.selected => id!(Active),
+                        Ok(_) => id!(Entry),
+                        Err(_) => id!(Group),
+                    };
+                    list.draw_rows_with(cx, s, self.tree.len(), template, |ui, i| match self.tree[i] {
+                        Ok(j) => ui.root().set_text(ui.cx, &self.entries[j].name),
+                        Err(g) => ui.root().set_text(ui.cx, &format!("{} {}", if self.closed[g] { "▸" } else { "▾" }, GROUPS[g])),
+                    });
                 } else {
-                    list.set_item_range(cx, 0, self.document.rows.len());
                     let hit = self.document.hit_row();
-                    while let Some(i) = list.next_visible_item(cx) {
-                        let Some((line, range)) = self.document.rows.get(i) else { continue };
-                        let item = list.item(cx, i, id!(Line));
-                        let n = if self.document.lines[*line].start == range.start {
-                            format!("{}", line + 1)
-                        } else {
-                            "↪".into()
-                        };
-                        item.label(cx, ids!(number)).set_text(cx, &n);
-                        if let Some(mut view) = item.as_view().borrow_mut() {
+                    list.draw_rows(cx, s, self.document.rows.len(), id!(Line), |ui, i| {
+                        let (line, range) = &self.document.rows[i];
+                        let first = self.document.lines[*line].start == range.start;
+                        ui.text(id!(number), if first { format!("{}", line + 1) } else { "↪".into() });
+                        if let Some(mut view) = ui.root().as_view().borrow_mut() {
                             let on = if hit == Some(i) { 1.0 } else { 0.0 };
-                            view.draw_bg.draw_vars.set_dyn_instance(cx, id!(hit), &[on]);
+                            view.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(hit), &[on]);
                         }
-                        let code = item.label(cx, ids!(code));
-                        code.set_text(cx, &self.document.text[range.clone()]);
-                        item.draw_all(cx, s);
-                    }
+                        ui.text(id!(code), &self.document.text[range.clone()]);
+                    });
                 }
             }
         }

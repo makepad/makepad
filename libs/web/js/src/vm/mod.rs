@@ -22,7 +22,13 @@ pub type NativeCallback = fn(&mut JsContext<'_>, JsValue, &[JsValue]) -> Result<
 pub type ClockHook = Box<dyn FnMut() -> f64>;
 
 /// Host permission and source conversion for eval and dynamic function construction.
-pub type CompileStringsHook = fn(&mut JsContext<'_>, JsValue, &'static str, bool) -> JsResult<Option<StrId>>;
+pub enum StringCompilation<'a> {
+    Eval(JsValue),
+    /// Extract a trusted argument's internal string before ordinary ToString.
+    FunctionArgument(JsValue),
+    Function { trusted: bool, source: &'a str },
+}
+pub type CompileStringsHook = fn(&mut JsContext<'_>, StringCompilation<'_>) -> JsResult<Option<StrId>>;
 
 pub type ConsoleHook = Box<dyn FnMut(&str, &str)>;
 
@@ -350,6 +356,8 @@ pub struct Vm {
     /// by a `%TypedArray%.prototype` method that runs `Array.prototype`'s.
     pub typed_length_once: Option<ObjId>,
     pub last_exception: JsValue,
+    /// Source line of an exception escaping script, even when the value is a primitive.
+    pub exception_line: u32,
     /// Called once when a deferred compile creates children for the host to tag.
     pub lazy_children_hook: Option<fn(&mut JsContext<'_>, FuncId)>,
     pub compile_strings_hook: Option<CompileStringsHook>,
@@ -694,7 +702,7 @@ impl Vm {
             native_new_target: JsValue::UNDEFINED,
             native_caller_realm: None,
             typed_length_once: None,
-            last_exception: JsValue::UNDEFINED,
+            last_exception: JsValue::UNDEFINED, exception_line: 0,
             lazy_children_hook: None,
             compile_strings_hook: None,
             clock_hook: None,

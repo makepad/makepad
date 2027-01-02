@@ -551,7 +551,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
                         meta.timing.set_connect(connected.dial, connected.reused);
                         meta.peer_ip = Some(connected.peer_ip);
                     }
-                    return Ok(RawHttpResponse { status, status_text: Some(String::new()), headers, body });
+                    return Ok(RawHttpResponse { status, status_text: Some(Default::default()), headers, body });
                 }
                 Err(Attempt::Tcp(timing)) => tcp_dial = Some(timing),
                 Err(Attempt::Unavailable) => {}
@@ -614,7 +614,7 @@ impl<T: NetTransport> NetTransport for AltSvcTransport<T> {
                     timing.set_connect(connected.dial, connected.reused);
                     timing.total_us = micros(start.elapsed());
                     self.service.record(&origin, &headers);
-                    let head = StreamHead { status, status_text: Some(String::new()), headers, peer_ip: Some(connected.peer_ip) };
+                    let head = StreamHead { status, status_text: Some(Default::default()), headers, peer_ip: Some(connected.peer_ip) };
                     let window = req.window.max(1);
                     let (mut chunk, mut at) = (Vec::new(), 0);
                     let body = IncomingBody::new(cancel, move || {
@@ -759,14 +759,14 @@ mod tests {
                                         c.send_stream(id, &frame::encode(frame::HEADERS, &block)?, true)?;
                                     }
                                     "/many-headers" => {
-                                        let extra = (0..4).map(|i| (format!("x-{i}"), "a".into())).collect();
+                                        let extra = (0..4).map(|i| (format_args!("x-{i}").into(), "a".into())).collect();
                                         h3.respond(c, id, 200, &extra, true)?;
                                     }
                                     "/large-header" => {
-                                        h3.respond(c, id, 200, &vec![("x-large".into(), "a".repeat(200 * 1024))], true)?;
+                                        h3.respond(c, id, 200, &vec![("x-large".into(), "a".repeat(200 * 1024).into())], true)?;
                                     }
                                     "/huge-header" => {
-                                        h3.respond(c, id, 200, &vec![("x-huge".into(), "0123456789".repeat(60))], true)?;
+                                        h3.respond(c, id, 200, &vec![("x-huge".into(), "0123456789".repeat(60).into())], true)?;
                                     }
                                     // The final head waits until the client has taken the hints.
                                     "/hinted" => {
@@ -781,7 +781,7 @@ mod tests {
                             }
                             (H3Event::Finished(id), Serve::Answer(body)) => {
                                 f.requests.fetch_add(1, Relaxed);
-                                h3.respond(c, id, 200, &vec![("content-length".into(), body.len().to_string())], false)?;
+                                h3.respond(c, id, 200, &vec![("content-length".into(), body.len().to_string().into())], false)?;
                                 h3.data(c, id, body, true)?;
                             }
                             _ => {}
@@ -999,7 +999,7 @@ mod tests {
         }));
         let mut res = t.round_trip_stream(req, CancelToken::new()).map_err(io::Error::other)?;
         assert_eq!(res.head.status, 200);
-        assert_eq!(*lock(&seen), [vec![("link".to_string(), "</app.css>; rel=preload; as=style".to_string())]]);
+        assert_eq!(*lock(&seen), [vec![("link".into(), "</app.css>; rel=preload; as=style".into())]]);
         assert_eq!(res.body.collect_bounded(64).map_err(io::Error::other)?, b"styled");
         stop(vec![a])
     }
@@ -1119,7 +1119,7 @@ mod tests {
         assert_session_reused(&t, &dials, &limits, "/warm", b"ok")?;
         for method in ["GET", "POST"] {
             let mut req = request(method, "/big");
-            req.headers.push(("x-big".into(), "a".repeat(300)));
+            req.headers.push(("x-big".into(), "a".repeat(300).into()));
             let result = t.round_trip(&req, &limits);
             assert!(matches!(result, Err(NetError::HeadersTooLarge)), "{method}: {result:?}");
         }

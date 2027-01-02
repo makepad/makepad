@@ -9,7 +9,7 @@ fn url(s: &str) -> Url {
 fn headers(pairs: &[(&str, &str)]) -> Headers {
     pairs
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| ((*k).into(), (*v).into()))
         .collect()
 }
 fn header<'a>(fields: &'a Headers, k: &str) -> Option<&'a str> {
@@ -124,7 +124,7 @@ fn url_parse_and_relative_resolution() {
     assert_eq!(
         q,
         [("?a", "1"), ("x", "a b"), ("x", "+"), ("bad", "�"), ("flag", "")]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k.into(), v.into()))
     );
     let mut params = UrlSearchParams::parse("?x=1&k=2&x=3");
     params.set("x", "a b+");

@@ -11,7 +11,7 @@ script_mod! {
     // A faint full-width track with rounded, gap-separated phase segments.
     let Waterfall = set_type_default() do #(WaterfallBar::register_widget(vm)){
         width: Fill height: 18
-        draw_text +: {text_style: theme.font_code{font_size: 8} color: mod.browser_theme.tab_text_inactive}
+        draw_text +: {ink_centered: true text_style: theme.font_code{font_size: 8.5} color: mod.browser_theme.tab_text_inactive}
         track_color: mod.browser_theme.dt_badge_bg
         ink +: {
             pixel: fn() {
@@ -23,11 +23,20 @@ script_mod! {
         }
     }
     let Pill = RoundedView{
-        width: Fit height: 15 padding: Inset{left: 6 right: 6} align: Align{y: 0.5}
-        draw_bg +: {color: mod.browser_theme.dt_badge_bg border_radius: 3.75}
+        height: 18 align: Align{x: 0.5 y: 0.5}
+        draw_bg +: {color: mod.browser_theme.dt_badge_bg border_radius: 4.5}
     }
+    // The header and every row lay out these same columns, so they line up at any width.
+    // `NetworkPane` sizes the waterfall column to the list.
+    let StatusCol = View{width: 52 height: Fill align: Align{y: 0.5}}
+    let UrlCol = View{width: Fill height: Fill align: Align{y: 0.5}}
+    let ProtoCol = View{width: 60 height: Fill align: Align{y: 0.5} margin: Inset{left: 8}}
+    let SizeCol = View{width: 60 height: Fill align: Align{x: 1.0 y: 0.5}}
+    let TimeCol = View{width: 240 height: Fill align: Align{y: 0.5} margin: Inset{left: 12}}
+    // One line of text, as tall as its ink: a cell or a pill centres it.
+    let Cell = DtMuted{width: Fit padding: 0 max_lines: 1}
     let HeadBar = SolidView{
-        width: Fill height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 8 right: 10 bottom: 1}
+        width: Fill height: 22 flow: Right align: Align{y: 0.5} padding: Inset{left: 8 right: 8 bottom: 1}
         draw_bg +: {
             color: mod.browser_theme.console_bg
             line: uniform(mod.browser_theme.dt_hairline)
@@ -41,7 +50,16 @@ script_mod! {
         width: Fill height: Fill flow: Down
         DtBar{
             filter := DtField{empty_text: "Filter URL, method or status"}
-            preserve := CheckBox{text: "Preserve log" height: 22 margin: Inset{left: 6}
+            preserve := CheckBox{text: "Preserve log" height: 22 margin: Inset{left: 6} padding: Inset{left: 5 right: 5} align: Align{y: 0.5}
+                // The words' ink sits low in their line: lift it to the middle of the box.
+                label_walk +: {margin: Inset{left: 13 right: 4 bottom: 2}}
+                draw_bg +: {
+                    color: mod.browser_theme.dt_input_bg color_hover: mod.browser_theme.dt_input_bg
+                    color_focus: mod.browser_theme.dt_input_bg color_active: mod.browser_theme.dt_input_bg
+                    border_color: mod.browser_theme.toolbar_icon_muted border_color_hover: mod.browser_theme.tab_text
+                    border_color_focus: mod.browser_theme.omnibox_ring border_color_active: mod.browser_theme.omnibox_ring
+                    mark_color_active: mod.browser_theme.omnibox_ring mark_color_active_hover: mod.browser_theme.omnibox_ring
+                }
                 draw_text +: {
                     color: mod.browser_theme.tab_text color_hover: mod.browser_theme.tab_text
                     color_down: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text
@@ -61,15 +79,17 @@ script_mod! {
         net_body := View{width: Fill height: Fill flow: Right
             View{width: Fill height: Fill flow: Down
                 HeadBar{
-                    DtMuted{width: 48 text: "Status"}
-                    DtMuted{width: Fill text: "Method / URL"}
-                    DtMuted{width: Fit text: "Proto · Size · Waterfall"}
+                    StatusCol{Cell{text: "Status"}}
+                    UrlCol{Cell{text: "Method / URL"}}
+                    ProtoCol{Cell{text: "Proto"}}
+                    SizeCol{Cell{text: "Size"}}
+                    time_head := TimeCol{Cell{text: "Waterfall"}}
                 }
                 requests := PortalList{width: Fill height: Fill flow: Down
                     // Rows tint softly under the pointer; the selected row gets
                     // an accent fill and a 2px accent edge.
-                    Row := View{width: Fill height: 44 flow: Down cursor: MouseCursor.Hand
-                        padding: Inset{left: 8 right: 8 top: 2 bottom: 3}
+                    Row := View{width: Fill height: 28 flow: Right align: Align{y: 0.5} cursor: MouseCursor.Hand
+                        padding: Inset{left: 8 right: 8 bottom: 1}
                         show_bg: true
                         draw_bg +: {
                             hover: instance(0.0)
@@ -99,21 +119,24 @@ script_mod! {
                                 on: AnimatorState{from: {all: Forward{duration: 0.0}} apply: {draw_bg: {down: 0.5}}}
                             }
                         }
-                        View{width: Fill height: 21 flow: Right align: Align{y: 0.5}
-                            status_pill := RoundedView{width: 40 height: 16 margin: Inset{right: 8} align: Align{x: 0.5 y: 0.5}
-                                draw_bg +: {color: mod.browser_theme.dt_badge_bg border_radius: 4.0}
-                                code := DtCode{width: Fit max_lines: 1 draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
+                        StatusCol{
+                            status_pill := Pill{width: 44
+                                code := Cell{draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
                             }
-                            request := DtButton{width: Fill height: 21 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 0 right: 4}
+                        }
+                        UrlCol{
+                            request := DtButton{width: Fill align: Align{x: 0.0 y: 0.5} padding: 0
                                 draw_text +: {text_style: theme.font_code{font_size: 9}}
                                 draw_bg +: {color_hover: #0000 color_down: #0000}
                             }
                         }
-                        View{width: Fill height: 18 flow: Right align: Align{y: 0.5} padding: Inset{left: 48}
-                            Pill{protocol := DtMuted{width: Fit max_lines: 1 draw_text +: {text_style: theme.font_code{font_size: 8}}}}
-                            bytes := DtMuted{width: 66 margin: Inset{left: 8} max_lines: 1}
-                            phases := Waterfall{}
+                        ProtoCol{
+                            proto_pill := Pill{width: Fit padding: Inset{left: 7 right: 7}
+                                protocol := Cell{draw_text +: {text_style: theme.font_code{font_size: 8.5}}}
+                            }
                         }
+                        SizeCol{bytes := Cell{}}
+                        time_cell := TimeCol{phases := Waterfall{}}
                     }
                 }
             }
@@ -133,15 +156,18 @@ script_mod! {
     }
 }
 
-const PILLS: [(&[LiveId], Option<Category>); 7] = [
-    (ids!(all), None),
-    (ids!(doc), Some(Category::Doc)),
-    (ids!(css), Some(Category::Css)),
-    (ids!(js), Some(Category::Js)),
-    (ids!(xhr), Some(Category::FetchXhr)),
-    (ids!(img), Some(Category::Img)),
-    (ids!(font), Some(Category::Font)),
+const PILLS: [(LiveId, Option<Category>); 7] = [
+    (id!(all), None),
+    (id!(doc), Some(Category::Doc)),
+    (id!(css), Some(Category::Css)),
+    (id!(js), Some(Category::Js)),
+    (id!(xhr), Some(Category::FetchXhr)),
+    (id!(img), Some(Category::Img)),
+    (id!(font), Some(Category::Font)),
 ];
+
+const DETAILS: [(LiveId, Detail); 3] =
+    [(id!(headers), Detail::Headers), (id!(timing), Detail::Timing), (id!(response), Detail::Response)];
 
 fn matches(
     category: Category,
@@ -166,6 +192,19 @@ fn size_label(bytes: usize) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// The room a duration takes at the end of the waterfall column.
+const DURATION_WIDTH: f64 = 66.;
+
+/// The waterfall column's share of a list `width` wide: a narrow list keeps only the duration
+/// and leaves the rest to the address.
+fn waterfall_width(width: f64) -> f64 {
+    if width < 560. { DURATION_WIDTH } else { (width * 0.3).min(320.) }
+}
+
+fn duration_label(ms: f64) -> String {
+    if ms >= 1000. { format!("{:.2} s", ms / 1000.) } else { format!("{ms:.1} ms") }
 }
 
 fn status_label(status: Option<u16>, failed: bool) -> String {
@@ -242,10 +281,12 @@ impl Widget for WaterfallBar {
     fn handle_event(&mut self, _: &mut Cx, _: &Event, _: &mut Scope) {}
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let r = cx.walk_turtle(walk);
-        let width = (r.size.x - 56.).max(0.);
+        let width = (r.size.x - DURATION_WIDTH).max(0.);
         let y = (r.size.y - 6.) * 0.5;
-        self.ink.color = self.track_color;
-        self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(0., y), size: dvec2(width, 6.) });
+        if width > 0. {
+            self.ink.color = self.track_color;
+            self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(0., y), size: dvec2(width, 6.) });
+        }
         // DNS, TCP, TLS, TTFB, download: mid-tones that read on dark and light.
         let colors = [0x26a69aff, 0xffa726ff, 0xab47bcff, 0x66bb6aff, 0x42a5f5ff];
         for ((x, w), color) in self.timing.segments(self.scale, width).into_iter().zip(colors) {
@@ -255,13 +296,11 @@ impl Widget for WaterfallBar {
                 self.ink.draw_abs(cx, Rect { pos: r.pos + dvec2(x, y), size: dvec2(w, 6.) });
             }
         }
-        let label = format!("{:.1} ms", self.timing.duration);
-        self.draw_text.draw_walk(
-            cx,
-            Walk::abs_rect(Rect { pos: r.pos + dvec2(width, 0.), size: dvec2(r.size.x - width, r.size.y) }),
-            Align { x: 1., y: 0.5 },
-            &label,
-        );
+        let label = duration_label(self.timing.duration);
+        let end = Rect { pos: r.pos + dvec2(width, 0.), size: dvec2(r.size.x - width, r.size.y) };
+        cx.begin_turtle(Walk::abs_rect(end), Layout::flow_right().with_align_x(1.).with_align_y(0.5));
+        self.draw_text.draw_walk(cx, Walk::fit(), Align::default(), &label);
+        cx.end_turtle();
         DrawStep::done()
     }
 }
@@ -385,14 +424,8 @@ impl NetworkPane {
                 });
             }
         }
-        let empty = self.view.label(cx, ids!(net_empty));
-        empty.set_visible(cx, self.rows.is_empty());
-        if self.rows.is_empty() {
-            empty.set_text(
-                cx,
-                if entries.is_empty() { "No requests recorded" } else { "No matching requests" },
-            );
-        }
+        let empty = if entries.is_empty() { "No requests recorded" } else { "No matching requests" };
+        self.view.ui(cx).text_or_hide(id!(net_empty), self.rows.is_empty().then_some(empty));
         self.scale = self.rows.iter().map(|r| r.timing.start + r.timing.duration).fold(1., f64::max);
         self.details(cx, page);
         self.redraw(cx);
@@ -402,8 +435,7 @@ impl NetworkPane {
     /// shown, and the page's previews go with it.
     pub fn clear_detail(&mut self, cx: &mut Cx) {
         (self.selected, self.revision) = (None, None);
-        self.view.widget(cx, ids!(detail)).set_visible(cx, false);
-        self.view.label(cx, ids!(info)).set_text(cx, "");
+        self.view.ui(cx).show(id!(detail), false).text(id!(info), "");
     }
     /// The selected request's detail; it stays as it is until the page answers.
     fn details(&mut self, cx: &mut Cx, page: &mut WebView) {
@@ -414,10 +446,9 @@ impl NetworkPane {
             }
             None => None,
         };
-        self.view.widget(cx, ids!(detail)).set_visible(cx, entry.is_some());
+        self.view.ui(cx).show(id!(detail), entry.is_some());
         if let Some(e) = entry {
-            let (info, text) = (self.view.label(cx, ids!(info)), self.detail.describe(&e));
-            if info.text() != text { info.set_text(cx, &text); }
+            self.view.ui(cx).text(id!(info), self.detail.describe(&e));
         } else {
             self.selected = None;
         }
@@ -438,10 +469,20 @@ impl NetworkPane {
             self.revision = None;
         }
         let mut filter = false;
-        for (path, cat) in PILLS {
-            if self.view.button(cx, path).clicked(a) {
+        let mut changed = false;
+        for id in self.view.clicks(cx, a) {
+            if let Some(cat) = choice_of(&PILLS, id) {
                 self.category = cat;
                 filter = true;
+            } else if let Some(kind) = choice_of(&DETAILS, id) {
+                self.detail = kind;
+                changed = true;
+                for (p, k) in DETAILS {
+                    crate::devtools::mark_button(cx, self.view.button(cx, &[p]), k == kind);
+                }
+            } else if id == id!(dismiss) {
+                self.selected = None;
+                changed = true;
             }
         }
         if let Some(q) = self.view.text_input(cx, ids!(filter)).changed(a) {
@@ -453,10 +494,9 @@ impl NetworkPane {
             self.selected = None;
             self.view.portal_list(cx, ids!(requests)).set_first_id_and_scroll(0, 0.);
             for (path, cat) in PILLS {
-                crate::devtools::mark_button(cx, self.view.button(cx, path), self.category == cat);
+                crate::devtools::mark_button(cx, self.view.button(cx, &[path]), self.category == cat);
             }
         }
-        let mut changed = false;
         for (i, item) in self.view.portal_list(cx, ids!(requests)).items_with_actions(a) {
             if item.button(cx, ids!(request)).clicked(a)
                 || item.as_view().finger_up(a).is_some_and(|e| e.is_over && e.was_tap())
@@ -464,23 +504,6 @@ impl NetworkPane {
                 self.selected = self.rows.get(i).map(|r| r.key);
                 changed = true;
             }
-        }
-        for (path, kind) in
-            [(ids!(headers), Detail::Headers), (ids!(timing), Detail::Timing), (ids!(response), Detail::Response)]
-        {
-            if self.view.button(cx, path).clicked(a) {
-                self.detail = kind;
-                changed = true;
-                for (p, k) in
-                    [(ids!(headers), Detail::Headers), (ids!(timing), Detail::Timing), (ids!(response), Detail::Response)]
-                {
-                    crate::devtools::mark_button(cx, self.view.button(cx, p), k == kind);
-                }
-            }
-        }
-        if self.view.button(cx, ids!(dismiss)).clicked(a) {
-            self.selected = None;
-            changed = true;
         }
         if changed {
             self.details(cx, page);
@@ -494,7 +517,13 @@ impl Widget for NetworkPane {
         self.view.handle_event(cx, e, s);
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, s: &mut Scope, walk: Walk) -> DrawStep {
-        let stacked = cx.peek_walk_turtle(walk).size.x < 680.;
+        let width = cx.peek_walk_turtle(walk).size.x;
+        let stacked = width < 680.;
+        let beside = !stacked && self.view.view(cx, ids!(detail)).visible();
+        let time_width = Size::Fixed(waterfall_width(if beside { width * 0.5 } else { width }));
+        if let Some(mut head) = self.view.view(cx, ids!(time_head)).borrow_mut() {
+            head.walk.width = time_width;
+        }
         if let Some(mut body) = self.view.view(cx, ids!(net_body)).borrow_mut() {
             body.layout.flow = if stacked { Flow::Down } else { Flow::right() };
         }
@@ -508,30 +537,29 @@ impl Widget for NetworkPane {
         let dark = crate::palette_appearance().0;
         while let Some(step) = self.view.draw_walk(cx, s, walk).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
-                list.set_item_range(cx, 0, self.rows.len());
-                while let Some(i) = list.next_visible_item(cx) {
-                    let Some(r) = self.rows.get(i) else { continue };
-                    let item = list.item(cx, i, id!(Row));
-                    item.button(cx, ids!(request)).set_text(cx, &r.title);
+                list.draw_rows(cx, s, self.rows.len(), id!(Row), |ui, i| {
+                    let r = &self.rows[i];
                     let tint = status_color(r.code, r.failed, dark);
-                    let status = item.label(cx, ids!(code));
-                    status.set_text(cx, &status_label(r.code, r.failed));
-                    status.set_text_color(cx, tint);
-                    if let Some(mut pill) = item.view(cx, ids!(status_pill)).borrow_mut() {
-                        pill.draw_bg.draw_vars.set_dyn_instance(cx, id!(color), &[tint.x, tint.y, tint.z, 0.16]);
+                    ui.text(id!(request), &r.title).text(id!(code), status_label(r.code, r.failed));
+                    ui.text(id!(protocol), r.protocol).text(id!(bytes), size_label(r.bytes));
+                    // A request that never connected has no protocol to name.
+                    ui.show(id!(proto_pill), !r.protocol.is_empty());
+                    ui.at(id!(code)).as_label().set_text_color(ui.cx, tint);
+                    if let Some(mut pill) = ui.at(id!(status_pill)).as_view().borrow_mut() {
+                        pill.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(color), &[tint.x, tint.y, tint.z, 0.16]);
                     }
-                    if let Some(mut row) = item.as_view().borrow_mut() {
+                    if let Some(mut row) = ui.root().as_view().borrow_mut() {
                         let sel = if self.selected == Some(r.key) { 1.0 } else { 0.0 };
-                        row.draw_bg.draw_vars.set_dyn_instance(cx, id!(sel), &[sel]);
+                        row.draw_bg.draw_vars.set_dyn_instance(ui.cx, id!(sel), &[sel]);
                     }
-                    item.label(cx, ids!(protocol)).set_text(cx, r.protocol);
-                    item.label(cx, ids!(bytes)).set_text(cx, &size_label(r.bytes));
-                    if let Some(mut bar) = item.widget(cx, ids!(phases)).borrow_mut::<WaterfallBar>() {
+                    if let Some(mut time) = ui.at(id!(time_cell)).as_view().borrow_mut() {
+                        time.walk.width = time_width;
+                    }
+                    if let Some(mut bar) = ui.at(id!(phases)).borrow_mut::<WaterfallBar>() {
                         bar.scale = self.scale;
                         bar.timing = r.timing;
                     }
-                    item.draw_all(cx, s);
-                }
+                });
             }
         }
         DrawStep::done()
@@ -566,6 +594,15 @@ mod tests {
         assert!(Waterfall::default().segments(0., 0.).iter().all(|&(x, w)| x == 0. && w == 0.));
     }
     #[test]
+    fn waterfall_column_leaves_the_address_room_at_every_width() {
+        // The other columns take 52 + 68 + 60, the waterfall's margin 12 and the row's padding 16.
+        for width in [320., 440., 559., 560., 900., 2400.] {
+            let time = waterfall_width(width);
+            assert!(time >= DURATION_WIDTH, "the duration fits at {width}");
+            assert!(width - 208. - time >= 44., "the address keeps room at {width}");
+        }
+    }
+    #[test]
     fn devtools_network_row_formats_status_size_and_duration() {
         assert_eq!(status_label(Some(200), false), "200");
         assert_eq!(status_label(Some(404), true), "404");
@@ -573,6 +610,7 @@ mod tests {
         assert_eq!(size_label(42), "42 B");
         assert_eq!(size_label(1536), "1.5 KB");
         assert_eq!(size_label(2 << 20), "2.0 MB");
+        assert_eq!([0.31, 866.1, 12_345.].map(duration_label), ["0.3 ms", "866.1 ms", "12.35 s"]);
         let ok = status_color(Some(200), false, false);
         let redirect = status_color(Some(302), false, false);
         let fail = status_color(Some(404), false, false);

@@ -58,7 +58,7 @@ impl MediaDecoderSession for MockSession {
 impl MediaDecodeBackend for MockAudioBackend {
     fn capabilities(&self) -> MediaCodecSupport {
         MediaCodecSupport {
-            h264: CodecCapability::default(), hevc: CodecCapability::default(), vp9: CodecCapability::default(),
+            h264: CodecCapability::default(), hevc: CodecCapability::default(), vp8: CodecCapability::default(), vp9: CodecCapability::default(),
             av1: CodecCapability::default(), aac: true, opus: true, vorbis: true, mp3: true, flac: true,
         }
     }
@@ -101,7 +101,7 @@ impl NetTransport for Server {
         let mut res = RawHttpResponse::new(200, self.0.clone());
         res.headers.extend([
             ("Content-Type".into(), "audio/webm".into()),
-            ("Content-Length".into(), self.0.len().to_string()),
+            ("Content-Length".into(), self.0.len().to_string().into()),
             ("Access-Control-Allow-Origin".into(), "*".into()),
         ]);
         Ok(res)

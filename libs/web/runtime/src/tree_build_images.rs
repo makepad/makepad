@@ -104,10 +104,10 @@ fn function(c: &[Token]) -> Option<(&str, &[Token])> {
 /// A `url(...)` (either form) or a bare string.
 fn url_of(c: &[Token]) -> Option<String> {
     match c {
-        [Token::Url(u)] | [Token::String(u)] => Some(u.clone()),
+        [Token::Url(u)] | [Token::String(u)] => Some(u.to_string()),
         _ => match function(c)? {
             (name, inner) if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") => {
-                inner.iter().find_map(|t| if let Token::String(s) = t { Some(s.clone()) } else { None })
+                inner.iter().find_map(|t| if let Token::String(s) = t { Some(s.to_string()) } else { None })
             }
             _ => None,
         },

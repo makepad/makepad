@@ -396,11 +396,18 @@ fn webcodecs_aac_reports_platform_support_and_roundtrips_stereo() {
     use makepad_web_rtc::video::{AacStreamEncoder, AudioStreamDecoder};
     let encode = AacStreamEncoder::new(48000, 2, 128000).is_ok();
     let decode = AudioStreamDecoder::decodes_aac();
-    let supported = format!("const encode = {encode}, decode = {decode};");
+    let most = AudioStreamDecoder::MAX_AAC_CHANNELS;
+    let supported = format!("const encode = {encode}, decode = {decode}, most = {most};");
     run(&(supported + r#"
         const cfg = {codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2,bitrate:128000};
         check((await AudioEncoder.isConfigSupported(cfg)).supported === encode, 'AAC encoder probe');
         check((await AudioDecoder.isConfigSupported(cfg)).supported === decode, 'AAC decoder probe');
+        for (const numberOfChannels of [1, 2, 3, 6, 8, 9])
+            check((await AudioDecoder.isConfigSupported({...cfg, numberOfChannels})).supported === (decode && numberOfChannels <= most), 'AAC channels '+numberOfChannels);
+        // The description tells what the stream is, whatever numberOfChannels says: 5.1, stereo, mono.
+        for (const [description, channels] of [[[0x11, 0xb0], 6], [[0x11, 0x90], 2], [[0x11, 0x88], 1]])
+            for (const numberOfChannels of [2, 6, 9])
+                check((await AudioDecoder.isConfigSupported({...cfg, numberOfChannels, description: new Uint8Array(description)})).supported === (decode && channels <= most), 'AAC description of '+channels+', declared '+numberOfChannels);
         if (!encode || !decode) return;
         const errors = [], encoded = [], decoded = [];
         const error = e => errors.push(e.message);
@@ -419,7 +426,7 @@ fn webcodecs_aac_reports_platform_support_and_roundtrips_stereo() {
         check(encoded.length >= 8 && encoded[0].timestamp === 45000, 'AAC frames '+encoded.length);
         check(new Uint8Array(description.description).join() === '17,144', 'AAC AudioSpecificConfig');
         const decoder = new AudioDecoder({error,output:a=>decoded.push(a)});
-        decoder.configure(description);
+        decoder.configure({...description, numberOfChannels: 6});
         for (const chunk of encoded) decoder.decode(chunk);
         await decoder.flush();
         decoder.close();

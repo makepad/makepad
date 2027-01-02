@@ -135,6 +135,15 @@ impl HalHost {
         }
     }
 
+    /// What the AGX HAL says of itself, over buffers in this process.
+    #[cfg(test)]
+    pub(crate) fn agx_in_process() -> Self {
+        let formats = [hal_fmt::RGBA8, hal_fmt::BGRA8, hal_fmt::R8, hal_fmt::RG8, hal_fmt::RGBA16F, hal_fmt::R32UINT, hal_fmt::DEPTH32F].iter().fold(0, |bits, f| bits | 1u64 << f);
+        let info = HalInfo { backend: backend_id::AGX, dialect: hal_dialect::AGX, formats, ..headless_hal_info() };
+        Self { backend_id: backend_id::AGX, info, backend_name: backend_name_for(backend_id::AGX), in_process_headless: true,
+            parked_session: Mutex::new(None) }
+    }
+
     pub fn backend_id(&self) -> u32 {
         self.backend_id
     }
@@ -251,6 +260,12 @@ pub struct HalSession {
     awaited_share: Option<(HalId, bool)>,
     imported_textures: HashMap<HalId, bool>,
     readbacks: HashMap<u32, (u32, Vec<u8>)>,
+    /// What a session without a driver answers every texture readback with.
+    #[cfg(test)]
+    pub(crate) texels: Option<(u32, Vec<u8>)>,
+    /// The image copies it was asked for.
+    #[cfg(test)]
+    pub(crate) copies: Vec<(HalId, HalId, TextureCopyParams)>,
     buffer_reads: HashMap<u32, (u32, Vec<Vec<u8>>)>,
     /// Writable storage views the prepared render pass writes: copied back into their
     /// buffers in submission order, or merged where they overlap (see `draws`).
@@ -284,6 +299,10 @@ impl HalSession {
             awaited_share: None,
             imported_textures: HashMap::new(),
             readbacks: HashMap::new(),
+            #[cfg(test)]
+            texels: None,
+            #[cfg(test)]
+            copies: Vec::new(),
             buffer_reads: HashMap::new(),
             render_copy_backs: Vec::new(),
             render_merges: Vec::new(),
@@ -480,7 +499,18 @@ impl HalSession {
     }
 
     pub fn clear_buffer(&mut self, id: HalId, offset: u64, len: u64) {
-        if len > 0 {
+        if self.is_agx() {
+            // The HAL has no buffer clears. Each piece leaves before the next is written, so a
+            // large buffer's zeros are never all in the command stream.
+            static ZEROS: [u8; 256 << 10] = [0; 256 << 10];
+            let mut at = 0;
+            while at < len {
+                if at > 0 { self.flush(); }
+                let n = (len - at).min(ZEROS.len() as u64);
+                self.update_buffer(id, offset + at, &ZEROS[..n as usize]);
+                at += n;
+            }
+        } else if len > 0 {
             match &mut self.transport {
                 SessionTransport::GlobalHal(_) => { self.transfers_pending = true; self.writer.buffer_clear(id, offset, len); }
                 SessionTransport::Headless(store) => store.clear(id, offset, len),
@@ -507,8 +537,13 @@ impl HalSession {
         }
     }
 
+    /// Whether the session is the Apple AGX HAL's (see [`crate::agx`]).
+    pub(crate) fn is_agx(&self) -> bool { self.info.dialect == hal_dialect::AGX }
+
     pub fn create_texture(&mut self, usage: u16, format: u32, w: u32, h: u32, depth: u32, mips: u32) -> HalId {
         let id = self.alloc_texture_id();
+        // See `crate::agx`: the device refuses what would reach another level.
+        let mips = if self.is_agx() { 1 } else { mips };
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
             self.writer.texture_create(id, usage, format, w, h, [depth as u16, mips as u16], Attr::default());
         }
@@ -544,7 +579,10 @@ impl HalSession {
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
             self.transfers_pending = true;
             self.writer.texture_copy_params(src, dst, params);
+            return;
         }
+        #[cfg(test)]
+        self.copies.push((src, dst, params));
     }
 
     pub fn generate_mips(&mut self, id: HalId) {
@@ -678,7 +716,10 @@ impl HalSession {
     pub fn begin_texture_readback(&mut self, id: HalId, rect: [u32; 4]) -> u32 {
         let req = self.next_req_id();
         if matches!(self.transport, SessionTransport::Headless(_)) {
-            self.readbacks.insert(req, (readback::NO_RASTER, Vec::new()));
+            let answer = (readback::NO_RASTER, Vec::new());
+            #[cfg(test)]
+            let answer = self.texels.clone().unwrap_or(answer);
+            self.readbacks.insert(req, answer);
         } else {
             self.writer.texture_readback(id, req, rect);
             self.flush();

@@ -237,6 +237,7 @@ pub(crate) fn parse_function_flags(
     atoms: &mut AtomTable,
     is_async: bool,
     is_generator: bool,
+    host_name: Option<&str>,
 ) -> PResult<(Ast, FuncNodeId)> {
     // CreateDynamicFunction wraps `params` after `(` with no leading line
     // terminator, so a leading `-->` is not an HTML close comment (Annex B).
@@ -257,18 +258,13 @@ pub(crate) fn parse_function_flags(
     }
     let ctx = p.funcs.pop().unwrap();
     p.check_params(None, &names, &ctx, FuncKind::Normal)?;
-    let prefix = match (is_async, is_generator) {
-        (true, true) => "async function*",
-        (true, false) => "async function",
-        (false, true) => "function*",
-        (false, false) => "function",
-    };
-    let text = FnSource::Text(Rc::from(format!("{prefix} anonymous({params}\n) {{\n{body_src}\n}}")));
+    let name = host_name.map_or(Atom::ANONYMOUS, |name| p.atoms.intern(name));
+    let text = FnSource::Text(Rc::from(function_source(params, body_src, is_async, is_generator, host_name)));
     let root = p.ast.add_func(FuncNode {
         class_initializer: false,
         is_async,
         is_generator,
-        name: Some(Atom::ANONYMOUS),
+        name: Some(name),
         code: FuncCode::new(names, body, ctx.var_names),
         source: Some(text),
         kind: FuncKind::Normal,
@@ -283,6 +279,21 @@ pub(crate) fn parse_function_flags(
     });
     p.check_function(root, LC_IN_FUNCTION, true, &[], None)?;
     Ok((p.ast, root))
+}
+
+/// The exact source text both the host's compilation check and Function.prototype.toString see.
+pub(crate) fn function_source(params: &str, body_src: &str, is_async: bool, is_generator: bool, host_name: Option<&str>) -> String {
+    let prefix = match (is_async, is_generator) {
+        (true, true) => "async function*",
+        (true, false) => "async function",
+        (false, true) => "function*",
+        (false, false) => "function",
+    };
+    let (label, separator) = match host_name {
+        Some(name) => (name, ""),
+        None => ("anonymous", "\n"),
+    };
+    format!("{prefix} {label}({params}{separator}) {{\n{body_src}\n}}")
 }
 
 impl<'a> Parser<'a> {

@@ -12,7 +12,7 @@ use crate::a11y_diff::format_option_json;
 use crate::dom_adapter::{is_checked, is_disabled, is_link};
 use crate::elem_bindings::client_bounds;
 use crate::form_build::{
-    collapsed, control_value, input_type, is_range, is_text_control, options, range_params,
+    collapsed, control_value, input_type_name, is_range, is_text_control, options, range_params,
     selected_option, SelectOption,
 };
 use crate::interaction::{is_labelable, labelled_control};
@@ -23,6 +23,7 @@ use crate::tree_build::{
     base_style_engine, build_input, compute_styles, dom_node, flat_kids, layout_id, presentational_hints,
     BuildContext, ImageState, Pictures, Styles,
 };
+use makepad_compact_str::CompactStr;
 use makepad_web_css::{parse_stylesheet, ClipPath, Display, EffectsGroup, LengthPercentage, Overflow, TransformOp, ViewportCtx, Visibility};
 use makepad_web_dom::{Dom, ElementData, Namespace, NodeData, NodeId, PseudoState, MAX_TREE_DEPTH};
 use makepad_web_layout::{compute_layout, LayoutNodeId, PaintableTree};
@@ -152,7 +153,7 @@ pub(crate) fn probe_hit_point(
             let Some(ph) = hit_test_indexed(&host.paint_tree, paint_index, pt)
                 .and_then(|h| element_from_layout_in(dom, &host.owners, h.node)) else { continue };
             if ph != ifr && !dom.is_host_including_inclusive_ancestor(ifr, ph) {
-                last_occluder = dom.element_data(ph).map(|e| e.tag.clone());
+                last_occluder = dom.element_data(ph).map(|e| e.tag.to_string());
                 continue;
             }
             if let Some(fl) = frame_layout {
@@ -161,14 +162,14 @@ pub(crate) fn probe_hit_point(
                     .and_then(|h| element_from_layout_in(dom, &fl.owners, h.node))
                 {
                     if hit_matches_target(dom, frame_doc, node, fh) { return Ok(pt); }
-                    last_occluder = dom.element_data(fh).map(|e| e.tag.clone());
+                    last_occluder = dom.element_data(fh).map(|e| e.tag.to_string());
                 }
             } else { return Ok(pt); }
         } else if let Some(hit_dom) = hit_test_indexed(&host.paint_tree, paint_index, pt)
             .and_then(|h| element_from_layout_in(dom, &host.owners, h.node))
         {
             if hit_matches_target(dom, frame_doc, node, hit_dom) { return Ok(pt); }
-            last_occluder = dom.element_data(hit_dom).map(|e| e.tag.clone());
+            last_occluder = dom.element_data(hit_dom).map(|e| e.tag.to_string());
         }
     }
     Err(last_occluder)
@@ -200,7 +201,7 @@ pub(crate) fn is_focusable_el(dom: &Dom, node: NodeId, data: &ElementData) -> bo
     }
     data.ns == Namespace::Html && match data.tag.as_str() {
         "button" | "select" | "textarea" | "summary" | "iframe" => true,
-        "input" => input_type(data) != "hidden",
+        "input" => input_type_name(data) != "hidden",
         "a" | "area" => data.attr("href").is_some(),
         _ => false,
     }
@@ -217,7 +218,7 @@ fn has_global_aria_prop(data: &ElementData) -> bool {
 }
 
 pub(crate) fn is_protected_field(data: &ElementData, role: WebA11yRole) -> bool {
-    role == WebA11yRole::PasswordBox || (data.is_html("input") && input_type(data) == "password")
+    role == WebA11yRole::PasswordBox || (data.is_html("input") && input_type_name(data) == "password")
 }
 
 fn is_clickable_leaf(host: &WebHost, node: NodeId, data: &ElementData) -> bool {
@@ -263,7 +264,7 @@ fn implicit_role(dom: &Dom, node: NodeId, data: &ElementData) -> WebA11yRole {
         "a" | "area" => if is_link(data) { WebA11yRole::Link } else { WebA11yRole::Generic },
         "button" => if data.attr("aria-pressed").is_some() { WebA11yRole::ToggleButton } else { WebA11yRole::Button },
         "summary" => WebA11yRole::DisclosureButton,
-        "input" => match input_type(data).as_str() {
+        "input" => match input_type_name(data) {
             "button" | "submit" | "reset" | "image" => WebA11yRole::Button,
             "checkbox" => WebA11yRole::CheckBox,
             "radio" => WebA11yRole::Radio,
@@ -339,7 +340,7 @@ fn is_excluded_subtree(styles: &Styles, node: NodeId, data: &ElementData) -> boo
         if matches!(data.tag.as_str(), "script" | "style" | "noscript" | "template" | "head" | "meta" | "link" | "title" | "base" | "param" | "source" | "track" | "wbr" | "datalist") {
             return true;
         }
-        if (data.tag == "input" && input_type(data) == "hidden") || (data.tag == "dialog" && data.attr("open").is_none()) {
+        if (data.tag == "input" && input_type_name(data) == "hidden") || (data.tag == "dialog" && data.attr("open").is_none()) {
             return true;
         }
     }
@@ -524,21 +525,18 @@ impl NameCtx<'_> {
         // 1. aria-labelledby (non-transitive, cycle-safe)
         if !in_lb {
             if let Some(raw_ids) = data.attr("aria-labelledby") {
-                let root = self.dom.subtree_root(node);
                 let mut parts = Vec::new();
                 visited.insert(node);
-                for id in raw_ids.split_ascii_whitespace() {
-                    if let Some(target) = self.dom.get_element_by_id(root, id) {
-                        let part = if target == node {
-                            self.accname_after_lb(node, data, role, clickable, true, visited, depth + 1)
-                        } else if visited.insert(target) {
-                            let tr = self.dom.element_data(target).map_or(WebA11yRole::Generic, |d| implicit_role(self.dom, target, d));
-                            let s = self.compute_accname(target, tr, false, true, visited, depth + 1);
-                            visited.remove(&target);
-                            s
-                        } else { String::new() };
-                        if !part.is_empty() { parts.push(part); }
-                    }
+                for target in self.dom.attr_targets(node, "aria-labelledby", raw_ids, true) {
+                    let part = if target == node {
+                        self.accname_after_lb(node, data, role, clickable, true, visited, depth + 1)
+                    } else if visited.insert(target) {
+                        let tr = self.dom.element_data(target).map_or(WebA11yRole::Generic, |d| implicit_role(self.dom, target, d));
+                        let s = self.compute_accname(target, tr, false, true, visited, depth + 1);
+                        visited.remove(&target);
+                        s
+                    } else { String::new() };
+                    if !part.is_empty() { parts.push(part); }
                 }
                 visited.remove(&node);
                 let joined = collapsed(&parts.join(" "));
@@ -587,7 +585,7 @@ impl NameCtx<'_> {
         // Neither its picture nor the text it draws by itself can be read.
         let unseen = self.labels_by_for.cut.contains_key(&node) || self.labels_by_for.emptied.contains(&node);
         if data.ns == Namespace::Html {
-            if !unseen && (matches!(data.tag.as_str(), "img" | "area") || (data.tag == "input" && input_type(data) == "image")) {
+            if !unseen && (matches!(data.tag.as_str(), "img" | "area") || (data.tag == "input" && input_type_name(data) == "image")) {
                 if let Some(c) = data.attr("alt").map(collapsed).filter(|s| !s.is_empty()) { return c; }
             }
             for (parent_tag, child_tag) in [("fieldset", "legend"), ("table", "caption"), ("figure", "figcaption")] {
@@ -599,7 +597,7 @@ impl NameCtx<'_> {
                 }
             }
             if data.tag == "input" && !unseen {
-                match input_type(data).as_str() {
+                match input_type_name(data) {
                     "submit" => return data.attr("value").map(collapsed).filter(|s| !s.is_empty()).unwrap_or_else(|| "Submit".into()),
                     "reset" => return data.attr("value").map(collapsed).filter(|s| !s.is_empty()).unwrap_or_else(|| "Reset".into()),
                     "button" => if let Some(v) = data.attr("value").map(collapsed).filter(|s| !s.is_empty()) { return v; },
@@ -839,11 +837,11 @@ struct TreeBuilder<'a> {
 }
 
 impl<'a> TreeBuilder<'a> {
-    fn clean(&self, text: &str, max_bytes: usize) -> String {
+    fn clean(&self, text: &str, max_bytes: usize) -> CompactStr {
         match self.reader {
             Reader::Ai => sanitize_untrusted(text, max_bytes),
             Reader::Assistive => spoken_text(text),
-        }
+        }.into()
     }
 
     fn walk_frame(
@@ -898,9 +896,9 @@ impl<'a> TreeBuilder<'a> {
                     else if bounds.width > 0.0 && bounds.height > 0.0 { states.insert(WebA11yStates::OFFSCREEN); }
                     self.try_push_node(WebA11yNode {
                         stable_key: stable_key(self.doc_id, text_node), ref_id: None, parent_key, depth,
-                        role: WebA11yRole::StaticText, tag: "#text".into(), input_type: String::new(),
-                        name: clean, description: String::new(), value: String::new(), placeholder: String::new(),
-                        href: String::new(), states, toggle: WebA11yToggle::None, live: WebA11yLive::Off,
+                        role: WebA11yRole::StaticText, tag: "#text".into(), input_type: Default::default(),
+                        name: clean, description: CompactStr::new(), value: CompactStr::new(), placeholder: CompactStr::new(),
+                        href: Default::default(), states, toggle: WebA11yToggle::None, live: WebA11yLive::Off,
                         level: 0, range: None, options: Vec::new(), bounds, clipped_bounds: clipped,
                         hit_point: None, is_captcha: in_captcha,
                     }, None);
@@ -974,9 +972,10 @@ impl<'a> TreeBuilder<'a> {
                             tag: data.tag.to_ascii_lowercase(), role, is_captcha: now_captcha,
                         }));
                         let mut a11y_node = WebA11yNode {
-                            stable_key: sk, ref_id, parent_key, depth, role, tag: data.tag.to_ascii_lowercase(),
-                            input_type: if data.is_html("input") { input_type(data) } else { String::new() },
-                            name, description, value: String::new(), placeholder, href, states,
+                            stable_key: sk, ref_id, parent_key, depth, role,
+                            tag: data.tag.chars().map(|c| c.to_ascii_lowercase()).collect(),
+                            input_type: if data.is_html("input") { input_type_name(data).into() } else { Default::default() },
+                            name, description, value: CompactStr::new(), placeholder, href: href.into(), states,
                             toggle: compute_toggle(data, role), live, level: heading_level(data, role),
                             range: compute_range(data, role), options: Vec::new(),
                             bounds, clipped_bounds: clipped, hit_point, is_captcha: now_captcha,
@@ -1073,7 +1072,7 @@ impl<'a> TreeBuilder<'a> {
             let base = Self::estimated_bytes(out);
             let mut encoded = String::new();
             for (i, o) in opts.iter().enumerate().skip(self.option_offset) {
-                let (value, label) = label(o).map_or((String::new(), "[hidden]".into()), |l|
+                let (value, label) = label(o).map_or((CompactStr::new(), "[hidden]".into()), |l|
                     (self.clean(&o.value, max_bytes), self.clean(&l, self.limits.max_name_bytes)));
                 let option = WebA11yOptionSummary { value, label, selected: sel == Some(i), disabled: is_disabled(dom, o.node) };
                 if self.reader == Reader::Ai {
@@ -1099,7 +1098,7 @@ impl<'a> TreeBuilder<'a> {
             let mut value = control_value(dom, node);
             if let Some(part) = part.filter(|_| !value.is_empty()) { value = part.clone(); }
             // Assistive technology edits by position in the value, which is therefore left as it is.
-            out.value = if self.reader == Reader::Ai { sanitize_untrusted(&value, max_bytes) } else { value };
+            out.value = if self.reader == Reader::Ai { sanitize_untrusted(&value, max_bytes).into() } else { value.into() };
         } else if is_contenteditable(data) {
             out.value = self.clean(&ctx.collect_text(node, None, false, 0), max_bytes);
         } else if let Some(av) = data.attr("aria-valuetext").or_else(|| data.attr("aria-valuenow")) {

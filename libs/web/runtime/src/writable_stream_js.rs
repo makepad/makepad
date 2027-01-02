@@ -227,13 +227,13 @@ fn stream_id(cx: &mut JsContext, stream: JsValue) -> JsResult<u64> {
     with_host(cx, |vm, h| h.receiver_id(vm, stream, HostClass::WritableStream))
 }
 
-fn resolved(cx: &mut JsContext) -> JsResult<JsValue> { Capability::from_result(cx, Ok(JsValue::UNDEFINED)) }
-fn rejected(cx: &mut JsContext, reason: JsValue) -> JsResult<JsValue> { Capability::from_result(cx, Err(JsException::Thrown(reason))) }
+fn resolved(cx: &mut JsContext) -> JsResult<JsValue> { Capability::from_stream_result(cx, Ok(JsValue::UNDEFINED)) }
+fn rejected(cx: &mut JsContext, reason: JsValue) -> JsResult<JsValue> { Capability::from_stream_result(cx, Err(JsException::Thrown(reason))) }
 
 fn settle(cx: &mut JsContext, cap: Option<Capability>, outcome: Result<(), JsValue>) -> JsResult<()> {
     if let Some(cap) = cap {
         cap.root(cx);
-        cap.settle(cx, outcome.map(|()| JsValue::UNDEFINED).map_err(JsException::Thrown))?;
+        cap.settle_stream(cx, outcome.map(|()| JsValue::UNDEFINED).map_err(JsException::Thrown))?;
     }
     Ok(())
 }
@@ -290,7 +290,7 @@ pub(crate) fn alloc_writable(vm: &mut Vm, h: &mut WebHost, sink: JsValue, strate
 
 /// Marks the sink started once `start`'s result settles.
 pub(crate) fn start_writable(cx: &mut JsContext, stream: JsValue, start: JsValue) -> JsResult<()> {
-    let p = Capability::from_result(cx, Ok(start))?;
+    let p = Capability::from_stream_result(cx, Ok(start))?;
     react(cx, p, |cx, _, a| {
         let sid = stream_id(cx, arg(a, 0))?;
         state(cx, sid, |_, s| s.started = true)?;
@@ -380,6 +380,10 @@ pub(crate) fn error_if_needed(cx: &mut JsContext, sid: u64, error: JsValue) -> J
 /// The stored error of a stream on its way to `errored`.
 pub(crate) fn erroring_reason(cx: &mut JsContext, sid: u64) -> JsResult<Option<JsValue>> {
     state(cx, sid, |_, s| (s.status == WritableStatus::Erroring).then_some(s.stored_error))
+}
+
+pub(crate) fn abort_pending(cx: &mut JsContext, sid: u64) -> JsResult<bool> {
+    state(cx, sid, |_, s| s.pending_abort.as_ref().is_some_and(|a| !a.was_erroring))
 }
 
 pub(crate) fn errored_reason(cx: &mut JsContext, sid: u64) -> JsResult<Option<JsValue>> {
@@ -1005,7 +1009,7 @@ fn finalize(cx: &mut JsContext, pid: u64, error: Option<JsValue>) -> JsResult<()
     readable::release_reader(cx, j.reader)?;
     if !j.abort_listener.is_undefined() { signal_listener(cx, j.signal, j.abort_listener, false)?; }
     let result = match error { Some(e) => Err(JsException::Thrown(e)), None => Ok(JsValue::UNDEFINED) };
-    j.cap.settle(cx, result)?;
+    j.cap.settle_stream(cx, result)?;
     Ok(())
 }
 

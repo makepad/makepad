@@ -16,7 +16,7 @@ impl Site {
     fn route(&mut self, path: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
         let url = Url::parse_with_base(path, &Url::parse(BASE).unwrap()).unwrap();
         let mut response = RawHttpResponse::new(status, body);
-        response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         self.mock.insert("GET", &url, response);
     }
     fn js(&mut self, path: &str, source: &str) {
@@ -161,6 +161,48 @@ fn m6b_p1_caught_dynamic_import_zero_errors_and_no_temp_roots_leak() {
     t.page.collect_garbage();
     let after = t.page.js_heap_stats().unwrap().objects;
     assert!(after <= objects + 16, "heap grew across caught imports: {objects} -> {after}");
+    t.clean();
+}
+
+#[test]
+fn posted_tasks_run_their_microtasks_before_rejection_notification() {
+    let mut t = Site::default().page(r#"<script>
+        var log = [], pending;
+        onunhandledrejection = e => { log.push(e.reason); e.preventDefault() };
+        onmessage = e => {
+            if (e.data === 1) {
+                pending = Promise.reject('caught');
+                Promise.reject('reported');
+                queueMicrotask(() => log.push('microtask'));
+            } else {
+                log.push('second');
+                pending.catch(() => {});
+            }
+        };
+        postMessage(1, '*');
+        postMessage(2, '*');
+    </script>"#);
+    t.until("log.includes('reported')");
+    assert_eq!(t.eval("log.join()"), "microtask,second,reported");
+    t.clean();
+}
+
+#[test]
+fn rejection_handlers_can_suppress_pending_reports_in_the_same_batch() {
+    let mut t = Site::default().page(r#"<script>
+        var log = [];
+        onunhandledrejection = e => {
+            e.preventDefault();
+            log.push(e.reason);
+            e.promise.catch(() => {});
+            later.catch(() => {});
+        };
+        onrejectionhandled = e => log.push('handled');
+        Promise.reject('first');
+        var later = Promise.reject('next');
+    </script>"#);
+    t.until("log.length > 0");
+    assert_eq!(t.eval("log.join()"), "first");
     t.clean();
 }
 

@@ -2,14 +2,13 @@
 
 //! `GPURenderPassEncoder` and `GPUComputePassEncoder`.
 
-use std::collections::HashMap;
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, ObjId};
 use makepad_web_types::{
     GpuBufferId, GpuBufferUsage, GpuColorAttachment, GpuCommand, GpuComputePassCmd, GpuDepthStencilAttachment,
-    GpuIndexFormat, GpuRenderPassCmd, GpuTextureFormat,
+    GpuIndexFormat, GpuRenderPassCmd, GpuTextureFormat, HandleSlab,
 };
 
 use crate::adapter_device::DeviceState;
@@ -71,7 +70,7 @@ pub(crate) struct RenderCommands {
 }
 
 impl RenderCommands {
-    pub(crate) fn flush(&mut self, groups: &HashMap<u64, BindGroupState>) {
+    pub(crate) fn flush(&mut self, groups: &HandleSlab<BindGroupState>) {
         self.commands.extend(self.bindings.flush(groups).map(GpuRenderPassCmd::SetBindings));
     }
 }
@@ -148,7 +147,7 @@ pub(crate) fn install_render_commands<const BUNDLE: bool>(vm: &mut Vm, proto: Ob
 fn rp_record(
     cx: &mut JsContext<'_>,
     pid: u64,
-    build: impl FnOnce(&mut RenderPassState, &HashMap<u64, RenderBundleState>) -> Result<Option<GpuRenderPassCmd>, String>,
+    build: impl FnOnce(&mut RenderPassState, &HandleSlab<RenderBundleState>) -> Result<Option<GpuRenderPassCmd>, String>,
 ) -> JsResult<JsValue> {
     encoder_call(cx, |s| {
         let p = s.render_passes.get_mut(&pid)?;
@@ -197,10 +196,10 @@ struct RenderCall {
 }
 
 struct PassResources<'a, Pipeline> {
-    devices: &'a HashMap<u64, DeviceState>,
-    buffers: &'a HashMap<u64, BufferState>,
-    pipelines: &'a HashMap<u64, Pipeline>,
-    bind_groups: &'a HashMap<u64, BindGroupState>,
+    devices: &'a HandleSlab<DeviceState>,
+    buffers: &'a HandleSlab<BufferState>,
+    pipelines: &'a HandleSlab<Pipeline>,
+    bind_groups: &'a HandleSlab<BindGroupState>,
 }
 
 type RenderResources<'a> = PassResources<'a, RenderPipelineState>;
@@ -496,7 +495,7 @@ fn rp_end(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsVa
 // --- GPUComputePassEncoder ---
 
 impl ComputePassState {
-    fn flush(&mut self, groups: &HashMap<u64, BindGroupState>) {
+    fn flush(&mut self, groups: &HandleSlab<BindGroupState>) {
         self.commands.extend(self.bindings.flush(groups).map(GpuComputePassCmd::SetBindings));
     }
 }
@@ -600,7 +599,7 @@ fn cp_end(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsVa
 /// A buffer a pass command names, as `(backend id, usage, size)`: one of another device than the
 /// pass's (or an invalid one) has no backend id. A destroyed one still has its own, which the
 /// submit then refuses.
-pub(crate) fn pass_buffer(buffers: &HashMap<u64, BufferState>, dev_id: Option<u64>, buf_id: u64) -> Option<(Option<GpuBufferId>, GpuBufferUsage, u64)> {
+pub(crate) fn pass_buffer(buffers: &HandleSlab<BufferState>, dev_id: Option<u64>, buf_id: u64) -> Option<(Option<GpuBufferId>, GpuBufferUsage, u64)> {
     buffers.get(&buf_id).map(|b| (b.backend_id.filter(|_| b.valid && Some(b.device_id) == dev_id), b.usage, b.size))
 }
 
@@ -624,12 +623,12 @@ fn index_range(s: &RenderResources<'_>, dev_id: u64, buf_id: u64, format: GpuInd
     bound_range(s.buffers, dev_id, buf_id, GpuBufferUsage::INDEX, offset, size).ok_or_else(|| "Invalid index buffer or range".into())
 }
 
-fn indirect_buffer(buffers: &HashMap<u64, BufferState>, dev_id: u64, buf_id: u64, offset: u64, bytes: u64) -> Option<GpuBufferId> {
+fn indirect_buffer(buffers: &HandleSlab<BufferState>, dev_id: u64, buf_id: u64, offset: u64, bytes: u64) -> Option<GpuBufferId> {
     if offset % 4 != 0 { return None; }
     bound_range(buffers, dev_id, buf_id, GpuBufferUsage::INDIRECT, offset, Some(bytes)).map(|(buffer, _)| buffer)
 }
 
-fn bound_range(buffers: &HashMap<u64, BufferState>, dev_id: u64, buf_id: u64, usage: GpuBufferUsage, offset: u64, size: Option<u64>) -> Option<(GpuBufferId, u64)> {
+fn bound_range(buffers: &HandleSlab<BufferState>, dev_id: u64, buf_id: u64, usage: GpuBufferUsage, offset: u64, size: Option<u64>) -> Option<(GpuBufferId, u64)> {
     let (buffer, has, len) = pass_buffer(buffers, Some(dev_id), buf_id)?;
     let rest = len.checked_sub(offset)?;
     let bytes = size.unwrap_or(rest);

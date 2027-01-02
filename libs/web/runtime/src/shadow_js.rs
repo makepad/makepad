@@ -247,9 +247,8 @@ impl WebHost {
         let roots: Vec<(NodeId, NodeId)> = shadow.shadow_style_sources.iter()
             .flat_map(|(&doc, trees)| trees.keys().map(move |&sr| (doc, sr))).collect();
         let connected: HashSet<NodeId> = roots.iter().map(|&(_, sr)| sr).collect();
-        let mut fonts_changed = shadow.shadow_engines.iter()
-            .any(|(n, e)| !e.font_faces().is_empty() && !connected.contains(&n));
         shadow.shadow_engines.retain(|n| connected.contains(n));
+        let mut fonts_changed = shadow.shadow_engines.take_faces_dropped();
         for (doc, sr) in roots {
             let texts = &shadow.shadow_style_sources[&doc][&sr];
             let adopted: Vec<(u64, u64)> = shadow.shadow_adopted.get(&sr).into_iter().flatten()

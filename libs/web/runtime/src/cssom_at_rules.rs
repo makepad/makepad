@@ -73,7 +73,7 @@ fn namespace(rule: &TopRule) -> Option<(String, String)> {
 }
 
 pub(super) fn string(value: &str) -> String {
-    serialize(&[Token::String(value.to_owned())])
+    serialize(&[Token::String(value.into())])
 }
 
 /// A `<page-selector>` (CSS Paged Media 3 §4): a name, then `:left`, `:right`, `:first` or
@@ -335,7 +335,7 @@ fn view_transition_prop(cx: &mut JsContext, t: JsValue, types: bool) -> JsResult
     })?.flatten();
     if !types { return Ok(vm.new_string(&found.unwrap_or_default())); }
     let names: Vec<String> = found.filter(|v| v != "none").map(|v| {
-        tokenize(&v).into_iter().filter_map(|t| match t { Token::Ident(w) => Some(w), _ => None }).collect()
+        tokenize(&v).into_iter().filter_map(|t| match t { Token::Ident(w) => Some(w.into()), _ => None }).collect()
     }).unwrap_or_default();
     let items = names.iter().map(|n| vm.new_string(n)).collect();
     let list = vm.new_array(items);
@@ -404,8 +404,8 @@ fn feature_values(tokens: &[Token], kind: &str) -> Vec<(String, Vec<f64>)> {
                     _ => None,
                 }).collect();
                 if let Some(values) = values.filter(|v| !v.is_empty()) {
-                    out.retain(|(k, _)| *k != d.name);
-                    out.push((d.name, values));
+                    out.retain(|(k, _)| d.name != *k);
+                    out.push((d.name.into(), values));
                 }
             }
         }

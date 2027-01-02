@@ -8,7 +8,7 @@
 
 use super::site_tab::{compositor_frame, frame_key, ChromeState};
 use super::site_link::Asked;
-use super::NativeBackend;
+use super::{FirstFrame, NativeBackend};
 use crate::gpu_permissions::Tab3d;
 use crate::history_store::{private_address, private_text, private_url};
 use crate::media_perm::{AudioActivity, MediaPrompt, PromptChoice};
@@ -30,7 +30,7 @@ fn wire_of(event: &SiteEvent) -> Option<u64> {
         SiteEvent::Frame(frame) => Some(frame.tab_id),
         SiteEvent::FrameNavigation { tab_id, .. } | SiteEvent::WheelResult { tab_id, .. } | SiteEvent::FrameMessage { tab_id, .. } | SiteEvent::EmbeddedFrames { tab_id, .. } | SiteEvent::Navigate { tab_id, .. } | SiteEvent::History { tab_id, .. } | SiteEvent::Resources { tab_id, .. } | SiteEvent::Page { tab_id, .. } | SiteEvent::Runtime { tab_id, .. }
         | SiteEvent::ChromeSnapshot { tab_id, .. } | SiteEvent::HoverUrl { tab_id, .. }
-        | SiteEvent::NeedsRender { tab_id, .. } | SiteEvent::RenderAck { tab_id, .. } | SiteEvent::Unresponsive { tab_id, .. }
+        | SiteEvent::NeedsRender { tab_id, .. } | SiteEvent::RenderAck { tab_id, .. } | SiteEvent::Unresponsive { tab_id, .. } | SiteEvent::Responsive { tab_id }
         | SiteEvent::Crashed { tab_id, .. } | SiteEvent::FreezeOutcome { tab_id, .. } => Some(*tab_id),
         SiteEvent::QueryReply { .. } => None,
     }
@@ -199,7 +199,11 @@ impl NativeBackend {
                 let Some(load) = tab.frame_responses.as_ref().and_then(|inbox| inbox.navigation(load)) else { return };
                 if let Some(url) = load.url(&tab.history) {
                     let key = Self::site_key_for(id, &url);
+                    // The same navigation goes on in the site that answered it.
+                    let going_on = tab.loading().then_some(tab.navigation);
                     self.place(cx, surface, id, key, load);
+                    self.show_until_run(cx, surface, id, None, true);
+                    if let Some((tab, navigation)) = self.tabs.get_mut(&id).zip(going_on) { tab.navigation = navigation; }
                 }
             }
             SiteEvent::Frame(frame) => self.install_frame(cx, surface, id, frame),
@@ -239,7 +243,8 @@ impl NativeBackend {
                 let shown = self.active == Some(id);
                 if shown { surface.compositor_mut() } else { &mut tab.compositor }.on_render_ack(nav_epoch, cycle_id);
             }
-            SiteEvent::FrameNavigation { .. } | SiteEvent::WheelResult { .. } | SiteEvent::QueryReply { .. } | SiteEvent::Unresponsive { .. } | SiteEvent::Crashed { .. }
+            SiteEvent::WheelResult { wheel_seq, remainder, .. } => tab.wheels.answered(wheel_seq, remainder, tab.zoom),
+            SiteEvent::FrameNavigation { .. } | SiteEvent::QueryReply { .. } | SiteEvent::Unresponsive { .. } | SiteEvent::Responsive { .. } | SiteEvent::Crashed { .. }
             | SiteEvent::FreezeOutcome { .. } => {}
         }
     }
@@ -267,6 +272,9 @@ impl NativeBackend {
     /// installed, the resources the page let go of before it go.
     fn install_frame(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, frame: CommittedFrame) {
         if !self.show_frame(cx, surface, id, frame) { return; }
+        if matches!(self.first_frame, FirstFrame::Awaited) && self.active == Some(id) {
+            self.first_frame = FirstFrame::Shown { tab: id, at: crate::uptime_ms() };
+        }
         let retired = self.tabs.get_mut(&id).map(|tab| std::mem::take(&mut tab.deferred_retires)).unwrap_or_default();
         for op in retired { self.resource(cx, surface, id, op); }
     }
@@ -542,7 +550,7 @@ impl NativeBackend {
                     tab.loading_event_seen = true;
                     tab.history_visit_pending = false;
                     // A navigation the UI already showed as started keeps its generation.
-                    if tab.optimistic.as_ref().is_none_or(|o| !o.loading) { tab.nav_generation += 1; }
+                    if tab.optimistic.as_ref().is_none_or(|o| !o.loading) { tab.navigation.begin(); }
                     // A link under the pointer when the load started leaves the status bar to "Loading".
                     tab.hovered_url = None;
                     tab.web3d = Tab3d::default();
@@ -652,7 +660,7 @@ impl NativeBackend {
             if next.loading && !tab.chrome.loading && !tab.loading_event_seen
                 && tab.optimistic.as_ref().is_none_or(|o| !o.loading)
             {
-                tab.nav_generation += 1;
+                tab.navigation.begin();
                 tab.hovered_url = None;
             }
             left = tab.prompt.as_ref().is_some_and(|p| crate::gpu_permissions::canonical_origin(&next.url).as_deref() != Some(p.origin.as_str()));
@@ -662,6 +670,16 @@ impl NativeBackend {
         }
         tab.loading_event_seen = false;
         self.status_changed |= set_stats(&mut tab.stats, stats) && shown;
+        match self.first_frame {
+            FirstFrame::Shown { tab: first, at } if first == id => {
+                // A document still loading has no load time yet: how long it has been at it.
+                let load = if tab.chrome.loading { tab.navigation.began.elapsed().as_millis() as u64 } else { stats.load_ms };
+                log!("browser: first page frame at {at} ms (load={load} ms, dom={} boxes={} items={})",
+                    stats.dom_nodes, stats.layout_boxes, stats.display_items);
+                self.first_frame = FirstFrame::Logged;
+            }
+            _ => {}
+        }
         if tab.history_visit_pending && !tab.chrome.loading {
             tab.history_visit_pending = false;
             crate::history_store::emit_visit(cx, self.webview_uid, &tab.chrome.url, &tab.chrome.title);
@@ -976,7 +994,7 @@ mod oauth_handoff {
         let mut wire = MockTransport::default();
         let mut route = |method, url, status, body: &str, headers: &[(&str, &str)]| {
             let mut response = RawHttpResponse::new(status, body.as_bytes().to_vec());
-            response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
             wire.insert(method, &Url::parse(url).unwrap(), response);
         };
         route("GET", "https://start.test/", 302, "", &[("Location", TARGET)]);
@@ -1056,6 +1074,29 @@ fn with_image_tab(test: impl FnOnce(&mut Cx, &mut NativeBackend, &mut WebSurface
         native.show(cx, surface, Some(id));
         test(cx, &mut native, surface, id);
     }).unwrap();
+}
+
+#[test]
+fn a_page_starts_on_the_windows_size_and_its_first_frame_is_noted_once() {
+    with_image_tab(|cx, native, surface, id| {
+        let (size, dpi) = crate::webview::page_area_before_first_draw(cx);
+        native.expect_viewport(size, dpi);
+        assert_eq!(native.viewport, Some(super::FALLBACK_VIEWPORT), "the default window's page area");
+        native.expect_viewport(dvec2(1024., 510.), 1.5);
+        assert_eq!(native.viewport, Some((1024., 510., 1.5)));
+        native.expect_viewport(dvec2(1024., -90.), 0.);
+        assert_eq!(native.viewport, Some(super::FALLBACK_VIEWPORT), "a window with no size yet");
+
+        let stats = PageStats { dom_nodes: 3, ..Default::default() };
+        native.chrome_snapshot(cx, surface, id, ChromeState::default(), stats);
+        assert!(matches!(native.first_frame, FirstFrame::Awaited), "numbers without a frame");
+        native.install_frame(cx, surface, id, CommittedFrame { frame_rev: 1, nav_epoch: 1, tab_id: 1, dpi: 1., ..Default::default() });
+        assert!(matches!(native.first_frame, FirstFrame::Shown { tab, .. } if tab == id));
+        native.chrome_snapshot(cx, surface, id, ChromeState::default(), stats);
+        assert!(matches!(native.first_frame, FirstFrame::Logged));
+        native.install_frame(cx, surface, id, CommittedFrame { frame_rev: 2, nav_epoch: 2, tab_id: 1, dpi: 1., ..Default::default() });
+        assert!(matches!(native.first_frame, FirstFrame::Logged));
+    });
 }
 
 #[test]

@@ -312,7 +312,7 @@ fn scene_resource_replacement_touches_just_its_own_block_without_a_paint_walk() 
     assert!(full.delta.is_none());
     assert_eq!(full.scene, update.scene);
 
-    // The image and a styled root thumb can change on the same frame.
+    // A styled root scrollbar is no ink: the viewport scrolls under it by its property alone.
     let mut root = sized(100., 500., Color::WHITE);
     root.ext.get_or_insert_with(Default::default).set_extra(PropId::ScrollbarWidth, Some("thin".into()));
     let mut tree = page(root);
@@ -320,13 +320,21 @@ fn scene_resource_replacement_touches_just_its_own_block_without_a_paint_walk() 
     let old = emit(&mut emitter, &fonts, &tree, PaintDamage::All);
     tree.viewport_scroll.y = 25.;
     let both = repaint(&mut emitter, &tree, 2, PaintDamage::Viewport);
-    assert_eq!((both.stats.paint_ops, both.stats.rebuilt), (1, 2));
+    assert_eq!((both.stats.paint_ops, both.stats.rebuilt), (0, 1), "only the image's resource");
+    let port = &both.scene.paint_coverage[0];
+    assert_eq!((port.covered.y, port.covered.height > tree.viewport.height), (0., true), "the ink covers the whole scroll range");
     let applied = old.scene.apply(PLACEMENT, both.delta.as_ref().unwrap(), &SceneLimits::DEFAULT).unwrap();
     assert_eq!(applied, *both.scene);
     let index = SceneIndex::new(&applied);
     let drawn = rasterize_scene(&SceneSpatial::new(&applied, &index, &live), &fonts, &resources);
     let reference = rasterize_display_list(&build_display_list(&tree, tree.viewport), &resources);
     assert!(drawn.rgba == reference.rgba);
+    let mut bs = tree.nodes[0].style.box_style.clone();
+    bs.ext.get_or_insert_with(Default::default).set_extra(PropId::ScrollbarWidth, Some("none".into()));
+    Arc::make_mut(&mut tree.nodes[0].style).box_style = bs;
+    let hidden = repaint(&mut emitter, &tree, 2, PaintDamage::Colors(&[]));
+    assert!(matches!(&hidden.delta, Some(SceneDelta::Full(scene)) if scene.scrollbars.tracks[1] == makepad_web_types::ScrollTrack::Never),
+        "a change of the bars alone reaches the compositor");
 }
 
 #[test]
@@ -760,6 +768,29 @@ fn scene_matrix_updates_move_existing_ink_and_restack_at_a_singular_sample() {
     assert!(collapsed.stats.paint_ops > 0);
     let back = step(&mut emitter, &fonts, &page(Rotate(0.01)), damage);
     assert!(back.stats.paint_ops > 0);
+}
+
+#[test]
+fn a_pulse_moves_and_fades_its_ink_without_painting() {
+    use makepad_web_css::TransformOp::Scale;
+    let fonts = catalog();
+    let page = |scale, opacity, turn| layout(&el(1, sized(100., 500., Color::WHITE), vec![
+        el(2, placed(34., 30., 30., 20., GREEN).with_fx(|g| { g.transform = vec![Scale(scale, scale)]; g.opacity = opacity; }), vec![]),
+        el(3, placed(4., 60., 30., 20., RED).with_fx(|g| g.transform = vec![Scale(turn, 1.)]), vec![]),
+        el(4, sized(50., 9., RED).with_fx(|g| g.opacity = opacity), vec![]),
+    ]), 100., 100.);
+    let mut emitter = SceneEmitter::new(SceneLimits::DEFAULT);
+    let first = emit(&mut emitter, &fonts, &page(1.1, 0.9, 1.1), PaintDamage::All);
+    let damage = PaintDamage::Effects(&[LayoutNodeId(2), LayoutNodeId(3), LayoutNodeId(4)]);
+    for (scale, opacity, turn, moved, faded) in [(1.5, 0.5, 1.5, 2, 2), (2., 0., 1.5, 1, 2), (2., 0.4, 0.5, 1, 2)] {
+        let step = step(&mut emitter, &fonts, &page(scale, opacity, turn), damage);
+        assert_eq!((step.stats.stacking_ops, step.stats.paint_ops, step.stats.rebuilt), (0, 0, 0));
+        assert!(matches!(&step.delta, Some(SceneDelta::PropertiesOnly { transform_updates, effect_updates, .. })
+            if transform_updates.len() == moved && effect_updates.len() == faded));
+        assert!(Arc::ptr_eq(&first.scene.blocks, &step.scene.blocks));
+    }
+    // Opaque again, the scope closes.
+    assert!(step(&mut emitter, &fonts, &page(2., 1., 0.5), damage).stats.paint_ops > 0);
 }
 
 #[test]
@@ -1318,7 +1349,7 @@ fn scene_wheels_over_painted_scrollers_are_settled_or_the_sites() {
     let scene = painted(&el(1, sized(100., 300., Color::WHITE), vec![el(2, clipped, vec![scroller(3)])]));
     assert_eq!(scene.property_tree.scrolls.len(), 1, "the viewport alone is a scroll node");
     let over = route(&scene, Point::new(25., 20.));
-    assert_eq!((keys(&over), over.handling), (vec![0], Some(WheelHandling::Cancelable)));
+    assert_eq!((keys(&over), over.handling), (vec![0], Some(WheelHandling::SiteScroll)));
 }
 
 #[test]

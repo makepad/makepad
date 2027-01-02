@@ -11,6 +11,7 @@ default = []
 cts-3d = ["makepad-web-runtime/web-3d", "makepad-web-runtime/audio", "makepad-web-runtime/rtc", "dep:makepad-web-gpu-core", "dep:makepad-web-media-host", "dep:makepad-web-rtc"]
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }
 makepad-fast-inflate = { path = "../../fast_inflate" }
 makepad-image-decode = { path = "../../image_decode" }
 makepad-web-types = { path = "../types" }

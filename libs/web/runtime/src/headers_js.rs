@@ -1,15 +1,16 @@
 //! Fetch `Headers` (backed by `makepad_web_net` header/CORS/MIME primitives).
 use crate::js_host::{arg, method, host_parts, with_host, HostClass, WebHost};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
 use makepad_web_net::{
     is_forbidden_request_header, is_forbidden_response_header,
     is_no_cors_safelisted_request_header, is_valid_header_name,
-    normalize_header_value,
+    lowercase, normalize_header_value,
 };
 
-pub(crate) type HeaderList = Vec<(String, String)>;
+pub(crate) type HeaderList = makepad_web_net::Headers;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum HeaderGuard {
@@ -76,7 +77,7 @@ pub(crate) struct HeaderData {
     sorted: Vec<HeaderRow>,
     pub guard: HeaderGuard,
     /// The spelling of each name in `list` that was first given with capitals.
-    spellings: Vec<String>,
+    spellings: Vec<CompactStr>,
 }
 
 impl HeaderData {
@@ -96,7 +97,7 @@ impl HeaderData {
                 let (name, value) = &list[first.index];
                 let (key, extra) = &list[next.index];
                 if key != name || key == "set-cookie" { return false; }
-                let combined = first.combined.get_or_insert_with(|| value.clone());
+                let combined = first.combined.get_or_insert_with(|| value.to_string());
                 combined.push_str(", ");
                 combined.push_str(extra);
                 true
@@ -115,7 +116,7 @@ impl HeaderData {
         if !known {
             self.spellings.retain(|s| !s.eq_ignore_ascii_case(name));
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
-                self.spellings.push(name.to_owned());
+                self.spellings.push(name.into());
             }
         }
     }
@@ -129,34 +130,43 @@ impl HeaderData {
     }
 }
 
+/// What a list's texts hold outside of the list itself.
+pub(crate) fn heap_bytes(list: &[(CompactStr, CompactStr)]) -> usize {
+    list.iter().flat_map(|(k, v)| [k, v]).filter(|text| !text.is_inline()).map(|text| text.len()).sum()
+}
+
 /// A request's header list as it goes out: one line per name, in the first one's spelling.
 /// Safelisted names stay apart, as CORS judges each value on its own.
 pub(crate) fn combined_for_wire(list: HeaderList) -> HeaderList {
     let mut out = HeaderList::with_capacity(list.len());
-    let mut at = std::collections::HashMap::<String, usize>::new();
+    let mut at = std::collections::HashMap::<CompactStr, usize>::new();
+    // Lines that repeat a name grow in one buffer each.
+    let mut joined = std::collections::HashMap::<usize, String>::new();
     for (name, value) in list {
-        let lower = name.to_ascii_lowercase();
+        let lower = lowercase(&name);
         if no_cors_name(&lower) || lower == "range" {
             out.push((name, value));
         } else if let Some(&i) = at.get(&lower) {
-            out[i].1.push_str(", ");
-            out[i].1.push_str(&value);
+            let line = joined.entry(i).or_insert_with(|| out[i].1.to_string());
+            line.push_str(", ");
+            line.push_str(&value);
         } else {
             at.insert(lower, out.len());
             out.push((name, value));
         }
     }
+    for (i, line) in joined { out[i].1 = line.into(); }
     out
 }
 
-fn normalized(vm: &mut Vm, name: &str, value: &str) -> JsResult<(String, String)> {
+fn normalized(vm: &mut Vm, name: &str, value: &str) -> JsResult<(CompactStr, CompactStr)> {
     if !is_valid_header_name(name) {
         return Err(vm.type_error("Invalid HTTP header"));
     }
     let Some(v) = normalize_header_value(value) else {
         return Err(vm.type_error("Invalid HTTP header"));
     };
-    Ok((name.to_owned(), v))
+    Ok((name.into(), v))
 }
 
 pub(crate) fn header_init(cx: &mut JsContext, v: JsValue) -> JsResult<HeaderList> {
@@ -180,7 +190,7 @@ pub(crate) fn headers_obj(
     for (k, v) in list {
         if guard.allows(&k, &v) {
             data.spell(&k);
-            data.list.push((k.to_ascii_lowercase(), v));
+            data.list.push((lowercase(&k), v));
         }
     }
     h.host_headers.insert(id, data);
@@ -196,7 +206,7 @@ fn header_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResul
     let key = cx.to_string(a[0])?;
     let value = if write { cx.to_string(arg(a, 1))? } else { "".into() };
     let (name, value) = normalized(cx.vm, &key, &value)?;
-    let key = name.to_ascii_lowercase();
+    let key = lowercase(&name);
     let (vm, h) = host_parts(cx)?;
     let data = h.host_headers.get_mut(&id).unwrap();
     if write || op == "delete" {

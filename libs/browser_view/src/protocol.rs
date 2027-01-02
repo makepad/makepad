@@ -3,6 +3,7 @@
 //! down, `AppToStudio::Custom` up). Every message names its view.
 
 use makepad_platform::makepad_micro_serde::*;
+use makepad_platform::web_reach::WebReach;
 
 /// The registry id of the browser host app.
 pub const HOST_APP: &str = "browser_host";
@@ -14,8 +15,9 @@ pub const PROFILE_ENV: &str = "MAKEPAD_CEF_PROFILE_DIR";
 /// From the owner to the browser host.
 #[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
 pub enum ViewOp {
-    /// Make the view (a window of the host) and load `url`.
-    Open { url: String, dark: bool, background: u32 },
+    /// Make the view (a window of the host) and load `url`. Nothing outside
+    /// `reach` is loaded in it, whatever asks for it.
+    Open { url: String, dark: bool, background: u32, reach: WebReach },
     Navigate { url: String },
     Back,
     Forward,
@@ -60,6 +62,8 @@ pub enum ViewEvent {
     State { title: String, url: String, loading: bool, can_go_back: bool, can_go_forward: bool, epoch: u64 },
     /// The page asked for a new window.
     Popup { url: String },
+    /// The view was to go to an address outside its reach; it did not.
+    Refused { url: String },
     /// A line the page wrote to its console.
     Console { level: i32, message: String, source: String, line: i32 },
     /// The answer to `ViewOp::Eval`: the value as JSON, or the exception.
@@ -111,7 +115,7 @@ mod tests {
     #[test]
     fn ops_round_trip() {
         for op in [
-            ViewOp::Open { url: "https://makepad.nl/?a=\"b\"".into(), dark: true, background: 0xff102030 },
+            ViewOp::Open { url: "https://makepad.nl/?a=\"b\"".into(), dark: true, background: 0xff102030, reach: WebReach::PublicAnd { origin: "http://localhost:8010/".into() } },
             ViewOp::Back,
             ViewOp::Focus { on: true },
             ViewOp::Eval { id: 7, expression: "1 + 1".into() },
@@ -129,6 +133,7 @@ mod tests {
             ViewEvent::Window { window_id: 2 },
             ViewEvent::State { title: "t".into(), url: "u".into(), loading: true, can_go_back: false, can_go_forward: true, epoch: 3 },
             ViewEvent::Evaluated { id: 7, ok: true, value: "2".into() },
+            ViewEvent::Refused { url: "http://localhost/".into() },
             ViewEvent::Closed,
         ] {
             let json = event_to_json(5, &event);

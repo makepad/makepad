@@ -1,10 +1,11 @@
 use crate::{http::header_items, quic::QuicEndpoint, Origin, Url};
+use makepad_compact_str::CompactStr;
 use std::collections::HashMap;
 use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alternative {
-    pub host: String,
+    pub host: CompactStr,
     pub port: u16,
     pub expires: u64,
 }
@@ -57,7 +58,7 @@ impl AltSvcCache {
                 }
                 let Ok(url) = Url::parse(&format!("https://{name}:{port}/")) else { continue };
                 let Some(host) = url.host() else { continue };
-                host.to_string()
+                host.to_compact()
             };
             let mut age = None;
             let mut valid = true;

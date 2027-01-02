@@ -308,7 +308,8 @@ pub(crate) fn gl_generate_mipmap(cx: &mut JsContext<'_>, this: JsValue, args: &[
         }
         ctx.flush_pending_pass();
         let usage = texture_usage_for(ctx, image.format);
-        if let Err(e) = ctx.textures.get_mut(&tex_id).unwrap().generate_levels(ctx.device.as_mut(), image, usage) {
+        let generated = ctx.redefine_images(tex_id, |ctx| ctx.textures.get_mut(&tex_id).unwrap().generate_levels(ctx.device.as_mut(), image, usage));
+        if let Err(e) = generated {
             ctx.record_gpu_error(e);
         }
         Ok(JsValue::UNDEFINED)

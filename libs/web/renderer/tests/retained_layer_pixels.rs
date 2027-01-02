@@ -253,6 +253,56 @@ fn centered_input_matches_paint_at_final_origin() {
     cx.hal_close_session();
 }
 
+// A 1x display draws text of up to 32 device pixels from native coverage images. Links and
+// body text must show in their own colour there, upright and scaled, and above that size too.
+#[test]
+fn page_text_shows_in_its_own_colour_at_every_size_on_a_1x_display() {
+    let state = Rc::new(RefCell::new(None));
+    let Some((mut cx, info)) = start_scene(&state) else { return };
+    let side = Hal::global().window_pixels(info.session, None).unwrap().w as usize;
+    let link = |list: &mut wt::DisplayList, x: f32, y: f32, size_px: f32, color| {
+        let font = wt::FontSpec { size_px, ..Default::default() };
+        list.push_text_run(Point::new(x, y), 150., "save notes", &font, color, Default::default());
+    };
+    let settled = |cx: &mut Cx, list| {
+        state.borrow_mut().as_mut().unwrap().fixed = Some(list);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            cx.redraw_all();
+            let (pixels, _) = frame(cx, info.session);
+            if !cx.pending_async_loads().iter().any(|&(kind, _)| matches!(kind, "font" | "glyph" | "resource")) { return pixels; }
+            assert!(Instant::now() < deadline, "pending loads: {:?}", cx.pending_async_loads());
+        }
+    };
+    for (paper, ink) in [([255; 3], [0, 0, 238]), ([18, 18, 18], [158, 158, 255]), ([255; 3], [200, 30, 0])] {
+        let rgb = |c: [u8; 3]| Color::rgb(c[0], c[1], c[2]);
+        let mut list = wt::DisplayList::new(VIEW, VIEW, rgb(paper));
+        link(&mut list, 4., 2., 13., rgb(ink));
+        link(&mut list, 4., 22., 18., rgb(ink));
+        list.push(PushTransform([1.5, 0., 0., 1.5, 0., 0.]));
+        link(&mut list, 4., 32., 14., rgb(ink));
+        list.push(PopTransform);
+        link(&mut list, 4., 72., 34., rgb(ink));
+        let pixels = settled(&mut cx, list);
+        for (name, rows) in [("13px", 2..20), ("18px", 22..46), ("14px at 1.5", 48..71), ("34px", 74..111)] {
+            // The strongest pixel of the row is nearly solid ink: right colour, not just some mark.
+            let off = |at: usize| (0..3).map(|c| pixels[at + c].abs_diff(ink[c]) as u32).max().unwrap();
+            let best = rows.flat_map(|y| (4..150).map(move |x| (y * side + x) * 4)).map(off).min().unwrap();
+            assert!(best < 48, "{name} text in {ink:?} on {paper:?}: the closest pixel is {best} away");
+        }
+    }
+    // Baselines step by whole pixels; along the line an outline keeps the page's fraction.
+    let mut at = |size, x, y| {
+        let mut list = wt::DisplayList::new(VIEW, VIEW, Color::WHITE);
+        link(&mut list, x, y, size, Color::BLACK);
+        settled(&mut cx, list)
+    };
+    let small: Vec<_> = [20., 20.25, 20.5, 20.75].map(|y| at(18., 4., y)).into();
+    assert!(small.windows(2).filter(|w| w[0] != w[1]).count() <= 1, "small text steps by whole pixels");
+    assert!(at(34., 4., 20.) != at(34., 4.25, 20.), "large text moves along the line by fractions of a pixel");
+    cx.hal_close_session();
+}
+
 fn opacity_frames(cx: &mut Cx, session: u32, state: &RefCell<Option<Scene>>) {
     let mut page = wt::DisplayList::new(VIEW, Size::new(VIEW.width, 240.), Color::rgb(10, 19, 42));
     let glow = Rect::new(8., 10., 132., 84.);

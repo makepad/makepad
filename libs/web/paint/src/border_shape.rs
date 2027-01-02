@@ -292,9 +292,8 @@ fn shade(color: Color, by: f32) -> Color {
     Color { r: to(color.r), g: to(color.g), b: to(color.b), ..color }
 }
 
-/// The stroke width and colour of the first drawn side in the order block-start,
-/// inline-start, block-end, inline-end. Two shapes take their colour from the block-start side
-/// when no side is drawn.
+/// The first logical side whose style is not `none` determines the stroke.
+/// A hidden or zero-width side still selects a zero-width stroke.
 fn relevant_side(style: &ComputedStyle, filled: bool) -> (f32, Color) {
     let space = style.inherited.writing_space();
     let w = style.box_style.border_width;
@@ -302,10 +301,21 @@ fn relevant_side(style: &ComputedStyle, filled: bool) -> (f32, Color) {
     let paint = &style.box_style.paint;
     let order = [LogicalEdge::BlockStart, LogicalEdge::InlineStart, LogicalEdge::BlockEnd, LogicalEdge::InlineEnd]
         .map(|edge| space.physical_side(edge));
-    let drawn = order.into_iter().find(|&i| widths[i] > 0.0 && !matches!(paint.border_style[i], BorderStyle::None | BorderStyle::Hidden));
-    match drawn {
+    match order.into_iter().find(|&i| paint.border_style[i] != BorderStyle::None) {
         Some(i) => (widths[i], paint.border_color[i]),
         None => (0.0, if filled { paint.border_color[order[0]] } else { Color::TRANSPARENT }),
+    }
+}
+
+#[test]
+fn shaped_stroke_changes_sides_only_when_the_style_becomes_none() {
+    let mut style = ComputedStyle::default();
+    style.box_style.border_width.top = 0.;
+    style.box_style.border_width.left = 12.;
+    style.box_style.paint_mut().border_style[3] = BorderStyle::Solid;
+    for (top, width) in [(BorderStyle::Hidden, 0.), (BorderStyle::Solid, 0.), (BorderStyle::None, 12.)] {
+        style.box_style.paint_mut().border_style[0] = top;
+        assert_eq!(relevant_side(&style, false).0, width);
     }
 }
 

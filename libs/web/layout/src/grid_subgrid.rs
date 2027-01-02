@@ -2,6 +2,7 @@
 //! CSS Grid 2 §9. A subgrid has ordinary grid items, but a shared axis has
 //! exactly the lines of the item's parent span. During sizing, project its
 //! descendants onto that span. During layout, slice the resolved geometry.
+use makepad_compact_str::CompactStr;
 use crate::bfc::{box_edges, layout_box, Constraint, Ctx, WidthMode};
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::grid::{lanes, Grid};
@@ -24,8 +25,8 @@ type Baselines<'a> = (&'a [f32], &'a [f32]);
 pub(crate) struct SubgridAxis {
     pub tracks: Vec<Track>,
     pub positions: Option<Positions>,
-    pub names: Vec<(String, usize)>,
-    pub areas: Vec<(String, Range<usize>)>,
+    pub names: Vec<(CompactStr, usize)>,
+    pub areas: Vec<(CompactStr, Range<usize>)>,
     pub gap: f32,
     parent_span: Range<usize>,
     reverse: bool,
@@ -128,7 +129,7 @@ pub(crate) fn clamp_request(req: &mut Request, count: usize) {
 /// The CSS parser provides a canonical list of bracket groups and one-level
 /// repeats. Reserve the suffix before expanding auto-fill. Even an empty
 /// bracket consumes one line, and an auto-repeat can have zero repetitions.
-fn add_names(mut css: &str, lines: usize, names: &mut Vec<(String, usize)>) {
+fn add_names(mut css: &str, lines: usize, names: &mut Vec<(CompactStr, usize)>) {
     fn brackets(css: &str) -> impl Iterator<Item = &str> {
         css.split('[')
             .skip(1)
@@ -163,7 +164,7 @@ fn add_names(mut css: &str, lines: usize, names: &mut Vec<(String, usize)>) {
         let count = count.unwrap_or_else(|| lines.saturating_sub(fixed) / groups.len());
         let slots = count.saturating_mul(groups.len()).min(lines - line);
         for group in groups.iter().cycle().take(slots) {
-            names.extend(group.split_whitespace().map(|name| (name.to_owned(), line)));
+            names.extend(group.split_whitespace().map(|name| (name.into(), line)));
             line += 1;
         }
     }

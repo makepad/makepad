@@ -8,12 +8,13 @@
 //! runs with no ops budget; `terminate()` stops it through the runtime's abort flag, which is
 //! read every 4096 safepoints and by a blocking `Atomics.wait`.
 use crate::fetch_worker::{DecodedPayload, FetchId, FetchJob, NavId, ResourceKind};
-use crate::js_host::{field, with_host, WebHost};
+use crate::js_host::{with_host, WebHost};
 use crate::session::{Events, PageSession};
-use crate::worker_js::{WorkerLink, WorkerSpawnSpec, WorkerType, MAX_WORKER_TASKS_PER_TURN};
+use crate::worker_js::{WorkerCreator, WorkerLink, WorkerSpawnSpec, WorkerType, MAX_WORKER_TASKS_PER_TURN};
 use crate::worker_wire::{MainToWorker, WorkerToMain};
 use crate::{RuntimeConfig, RuntimeEvent, WakeFn};
-use makepad_web_net::{CredentialsMode, RedirectMode, RequestMode, Url};
+use makepad_compact_str::CompactStr;
+use makepad_web_net::{CredentialsMode, FetchMetadata, Headers, RedirectMode, RequestDestination, RequestMode, Url};
 use makepad_js::JsValue;
 use makepad_web_types::{PageEvent, Size};
 use std::collections::VecDeque;
@@ -45,23 +46,54 @@ pub(crate) fn spawn(spec: WorkerSpawnSpec) -> std::io::Result<()> {
         .spawn(move || run(spec)).map(|_| ())
 }
 
-fn is_js_mime(content_type: Option<&str>) -> bool {
-    let essence = content_type.unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    essence.is_empty() || essence.contains("javascript") || essence.contains("ecmascript")
-        || matches!(&*essence, "text/jscript" | "text/livescript")
+pub(crate) struct ClassicScript {
+    pub source: String,
+    pub url: Url,
+    pub muted: bool,
+    headers: Headers,
 }
 
-/// A classic script, fetched synchronously through the document's pool: its text and final URL.
-/// Gives up when `stop` is set or `timeout` passes.
-pub(crate) fn fetch_script(h: &WebHost, url: &Url, mode: RequestMode, credentials: CredentialsMode,
-    stop: &AtomicBool) -> Result<(String, Url), String> {
+impl WebHost {
+    /// Once the global script is fetched, the worker's own URL and response policies
+    /// govern relative URLs, dynamic imports, timers and Trusted Types sinks.
+    pub(crate) fn adopt_worker_script(&mut self, url: &Url, headers: &[(CompactStr, CompactStr)]) {
+        self.set_document_url(url.clone());
+        if matches!(url.scheme(), "http" | "https") {
+            self.adopt(Some(crate::page::DocMeta::from_response(headers, crate::charset::Charset::Utf8, None, None, Default::default(), url)));
+        }
+    }
+}
+
+/// A classic worker script or import, fetched synchronously on the worker thread.
+pub(crate) fn fetch_script(h: &WebHost, url: &Url, blob: Option<crate::blob_js::BlobData>,
+    creator: Option<&WorkerCreator>, stop: &AtomicBool) -> Result<ClassicScript, String> {
+    use crate::csp::{Destination, RedirectCheck, Request};
+    let (meta, origin, mode, credentials, policy, destination) = if let Some(creator) = creator {
+        (creator.meta.clone(), creator.origin.clone(), RequestMode::SameOrigin, CredentialsMode::SameOrigin,
+            Some(&creator.csp), Destination::Worker)
+    } else {
+        if !h.csp_allows_request(h.page.doc, &Request::new(url, Destination::Script), None) {
+            return Err("Content-Security-Policy refused the imported script".into());
+        }
+        let meta = FetchMetadata { destination: RequestDestination::Script, referrer: Some(h.page.url.clone()),
+            top_level: h.fetch_top_level(h.page.doc), referrer_policy: h.page.referrer_policy, embedder_policy: h.page.coep, ..Default::default() };
+        (meta, h.page.origin.clone(), RequestMode::NoCors, CredentialsMode::Include, h.csp(h.page.doc), Destination::Script)
+    };
+    if let Some(blob) = blob {
+        if creator.is_none() && !crate::modules_js::is_js_mime(Some(&blob.mime), "blob") {
+            return Err("The imported blob has a non-JavaScript MIME type".into());
+        }
+        let bytes = blob.read_all_bytes().map_err(|e| e.to_string())?;
+        return Ok(ClassicScript { source: String::from_utf8_lossy(&bytes).into_owned(), url: url.clone(), muted: false, headers: Vec::new() });
+    }
     let (tx, rx) = channel();
     let job = FetchJob {
         nav_id: NavId(u64::MAX), fetch_id: FetchId(h.worker.handle()), kind: ResourceKind::Script { script_id: 0 },
-        url: url.clone(), origin: Some(h.page.origin.clone()), allow_file: h.page.is_file, method: "GET".into(),
+        url: url.clone(), origin: Some(origin), allow_file: false, method: "GET".into(),
         headers: vec![], body: vec![], mode, credentials, redirect: RedirectMode::Follow,
     };
-    h.worker.submit_with_reply(job, Some(tx), None)?;
+    let redirects = policy.map(|csp| RedirectCheck::new(csp, &Request::new(url, destination)));
+    h.worker.submit_checked_with_reply(job, meta, redirects, Some(tx))?;
     let deadline = Instant::now() + h.config.sync_xhr_timeout;
     let done = loop {
         if stop.load(Ordering::Acquire) { return Err("The worker was terminated".into()); }
@@ -72,12 +104,14 @@ pub(crate) fn fetch_script(h: &WebHost, url: &Url, mode: RequestMode, credential
         }
     };
     match done.result {
-        Ok(DecodedPayload::Bytes { bytes, content_type, status, final_url, .. }) => {
+        Ok(DecodedPayload::Bytes { bytes, content_type, status, final_url, same_origin_chain, headers, .. }) => {
             if !(200..300).contains(&status) { return Err(format!("Failed to load the script {url}: HTTP {status}")); }
-            if !is_js_mime(content_type.as_deref()) {
+            // Only the classic worker's own non-HTTP script is exempt from strict MIME checking.
+            if (creator.is_none() || matches!(final_url.scheme(), "http" | "https"))
+                && !crate::modules_js::is_js_mime(content_type.as_deref(), final_url.scheme()) {
                 return Err(format!("Refused to run the script {url}: its MIME type '{}' is not JavaScript", content_type.unwrap_or_default()));
             }
-            Ok((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+            Ok(ClassicScript { source: String::from_utf8_lossy(&bytes).into_owned(), url: final_url, muted: !same_origin_chain, headers })
         }
         Ok(_) => Err(format!("Failed to load the script {url}")),
         Err(e) => Err(format!("Failed to load the script {url}: {e}")),
@@ -100,6 +134,7 @@ impl WorkerRuntime {
 
     pub(crate) fn turn(&mut self, events: &mut Events) {
         let s = &mut self.bindings;
+        s.begin_task_slice();
         let mut tasks = s.service_realm(None);
         if s.host.media_playback.has_pending_work() {
             s.host.media_playback.scanned_initial_media = true;
@@ -119,6 +154,7 @@ impl WorkerRuntime {
         if let Some(js) = &mut s.js { js.poll_async_waiters(); }
         s.microtasks(&mut tasks);
         if !s.host.actions.is_empty() { s.after_turn(&mut tasks); }
+        s.report_violations(&mut tasks);
         // Workers have no page paint phase. Publish transferred canvases here,
         // including a pending frame when the document wakes a blocked producer.
         if s.host.gpu3d.offscreen.has_bound_canvases() {
@@ -154,18 +190,9 @@ impl WorkerRuntime {
                 vm.temp_roots.push(port);
                 crate::worker_js::track_connection(vm, h, port, crate::worker_js::Connection::Remote(client));
                 let ports = crate::messaging_js::take_ports(h, &[id]);
-                let (_, ev) = h.new_event(vm, "MessageEvent", crate::events_js::LiveEvent::new("connect", false, false, JsValue::NULL));
-                vm.temp_roots.push(ev);
-                let o = ev.as_obj().unwrap();
                 let empty = vm.new_string("");
-                field(vm, o, "data", empty);
-                field(vm, o, "lastEventId", empty);
-                let origin = vm.new_string(&h.page.origin.to_string());
-                field(vm, o, "origin", origin);
-                field(vm, o, "source", port);
-                let ports = crate::messaging_js::frozen_ports(vm, &ports);
-                field(vm, o, "ports", ports);
-                vm.temp_roots.pop();
+                let fields = crate::events_js::MessageFields::received(vm, empty, &h.page.origin.to_string(), port, &ports);
+                let (_, ev) = h.new_message_event(vm, "connect", fields);
                 vm.temp_roots.pop();
                 Ok(ev)
             })?;
@@ -181,42 +208,43 @@ impl WorkerRuntime {
 fn run_classic(session: &mut PageSession, source: &str, url: &str, events: &mut Events) {
     session.set_fuel(session.config.script_ops_budget);
     let Some(js) = &mut session.js else { return };
-    let result = js.with_context(Some(&mut session.host), |cx| crate::worker_scope::eval_classic(cx, source, url));
+    let result = js.with_context(Some(&mut session.host), |cx| {
+        let script = match crate::worker_scope::compile_classic(cx.vm, source, url) {
+            Ok(script) => script,
+            Err(makepad_js::JsException::Thrown(_)) => {
+                session.config.worker_scope.as_ref().expect("classic worker").fail_startup();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        cx.call(script, JsValue::from_obj(cx.vm.global), &[]).map(|_| ())
+    });
     session.record_ops();
     if let Err(e) = result { session.report_script_error(e, url, 1, 1); }
     session.microtasks(events);
 }
 
-/// Sends the turn's console lines to the document. When script threw (`js_errors` grew), the
-/// last error line is the uncaught exception: it goes as an `error` for the `Worker`.
-fn forward(link: &WorkerLink, filename: &str, js_errors: usize, errors_seen: &mut usize, events: &mut Events) {
-    let console = |e: &RuntimeEvent| matches!(e, RuntimeEvent::Page(PageEvent::Console { level: 3, .. }));
-    let uncaught = (js_errors > *errors_seen).then(|| events.iter().rposition(console)).flatten();
-    *errors_seen = js_errors;
-    for (i, e) in events.drain(..).enumerate() {
-        let RuntimeEvent::Page(PageEvent::Console { level, message }) = e else { continue };
-        link.send_to_main(if Some(i) == uncaught {
-            WorkerToMain::Error { message, filename: filename.into(), lineno: 0, colno: 0 }
-        } else {
-            WorkerToMain::Console { level, message }
-        });
+/// Runtime exceptions are reported directly while their source locations are available.
+fn forward(link: &WorkerLink, events: &mut Events) {
+    for e in events.drain(..) {
+        if let RuntimeEvent::Page(PageEvent::Console { level, message }) = e {
+            link.send_to_main(WorkerToMain::Console { level, message });
+        }
     }
 }
 
 fn run(spec: WorkerSpawnSpec) {
-    let WorkerSpawnSpec { timezone, scope, fetch_client, config, quota_lease, created_ms, .. } = spec;
+    let WorkerSpawnSpec { timezone, scope, blob, fetch_client, config, quota_lease, created_ms, .. } = spec;
     let link = scope.link.clone();
     let weak = Arc::downgrade(&link);
     let wake: WakeFn = Arc::new(move || if let Some(l) = weak.upgrade() { l.to_worker.notify() });
     let jit_enabled = config.effective_jit_enabled();
     let url = scope.script_url.clone();
-    let href = url.to_string();
     let config = RuntimeConfig { wake: Some(wake.clone()), fetch_workers: 1, jit_enabled, ..on_worker_stack(config) };
     let mut runtime = WorkerRuntime::new(timezone, config, fetch_client.spawn_pool(Some(wake)));
     let session = &mut runtime.bindings;
     let mut events = Events::new();
     session.host.clock.start_after(created_ms);
-    let mut errors_seen = session.host.js_errors;
     let global = match &mut session.js {
         Some(js) => {
             js.set_can_block(true);
@@ -225,27 +253,26 @@ fn run(spec: WorkerSpawnSpec) {
         None => None,
     };
     let Some(global) = global else { return };
+    if matches!(url.scheme(), "data" | "blob") {
+        let creator = scope.creator.as_ref().expect("worker creator");
+        if let Some(policy) = session.host.documents.policies.get_mut(&session.host.page.doc) {
+            policy.csp = blob.as_ref().map_or_else(|| creator.csp.clone(), |entry| entry.creator_csp.clone());
+        }
+    }
+    let blob = blob.map(|entry| entry.blob);
     if scope.worker_type == WorkerType::Module {
-        // The module graph loader associates its external script callbacks
-        // with a detached script node, without parsing a document.
-        let dom = &mut session.host.page.dom;
-        let node = dom.create_element(makepad_web_dom::Namespace::Html, "script");
-        if scope.credentials == CredentialsMode::Include { dom.set_attr(node, "crossorigin", "use-credentials"); }
-        session.prepare_module_script(node, false, true, Some(&href), &mut events);
+        session.prepare_worker_module(url, scope.credentials, blob, &mut events);
     } else {
-        let mode = if matches!(url.scheme(), "http" | "https") { RequestMode::SameOrigin } else { RequestMode::NoCors };
-        match fetch_script(&session.host, &url, mode, CredentialsMode::SameOrigin, &link.terminate) {
-            Ok((source, final_url)) => {
+        match fetch_script(&session.host, &url, blob, scope.creator.as_ref(), &link.terminate) {
+            Ok(script) => {
                 let desired = session.config.effective_jit_enabled();
                 if desired != session.jit_enabled() { session.set_local_jit_enabled(desired); }
-                // A redirected script's requests are made from where it was found.
-                if final_url.to_string() != href { session.host.set_document_url(final_url.clone()); }
-                run_classic(session, &source, &final_url.to_string(), &mut events);
+                session.host.adopt_worker_script(&script.url, &script.headers);
+                run_classic(session, &script.source, &script.url.to_string(), &mut events);
             }
             Err(message) => {
-                link.send_to_main(WorkerToMain::Error { message, filename: href, lineno: 0, colno: 0 });
-                link.send_to_main(WorkerToMain::Closed);
-                return;
+                link.send_to_main(WorkerToMain::Console { level: 3, message });
+                scope.fail_startup();
             }
         }
     }
@@ -267,7 +294,7 @@ fn run(spec: WorkerSpawnSpec) {
                 let Some(payload) = pending_messages.pop_front() else { break };
                 match payload {
                     MainToWorker::Connect { port, client } => runtime.connect(port, client, &mut events),
-                    MainToWorker::Message(payload) => runtime.bindings.deliver_worker_message(global, payload, &mut events),
+                    MainToWorker::Message(payload) => runtime.bindings.deliver_worker_message(runtime.bindings.host.page.doc, global, payload, &mut events),
                     _ => unreachable!("only message tasks wait for module startup"),
                 }
                 if stopped() { break; }
@@ -275,13 +302,14 @@ fn run(spec: WorkerSpawnSpec) {
         }
         if !stopped() { runtime.turn(&mut events); }
         events.append(&mut runtime.bindings.host.events_out);
-        forward(&link, &href, runtime.bindings.host.js_errors, &mut errors_seen, &mut events);
+        forward(&link, &mut events);
         // A module graph may have finished, leaving messages ready to run.
         if stopped() || (!runtime.bindings.host.modules.has_script_loads() && !pending_messages.is_empty()) { continue; }
         link.to_worker.wait(runtime.next_wakeup());
     }
     let closed_itself = !link.terminate.load(Ordering::Acquire);
     link.to_worker.clear();
+    runtime.bindings.flush_keepalive_fetches(&mut events);
     // Dropping the session tears down its nested workers, ports, sockets and fetches.
     drop(runtime);
     if closed_itself { link.send_to_main(WorkerToMain::Closed); }

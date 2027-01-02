@@ -20,7 +20,7 @@ use makepad_web_net::{
     is_bad_port, is_blocked_port, is_potentially_trustworthy, parse_form_data, CredentialsMode,
     FetchClient, FetchMetadata, FetchRequest, FormDataValue, Headers, NetError, NetLimits,
     NetTransport, Origin, RawHttpRequest, RawHttpResponse, ReferrerPolicy, RequestDestination,
-    RequestMode, Url, WsConnection, WsError, WsHandshakeRequest, WsLimits, WsStream, WsTransport,
+    RequestMode, Url, WireProfile, WsConnection, WsError, WsHandshakeRequest, WsLimits, WsStream, WsTransport,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ fn url(s: &str) -> Url {
 fn headers(pairs: &[(&str, &str)]) -> Headers {
     pairs
         .iter()
-        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .map(|(k, v)| ((*k).into(), (*v).into()))
         .collect()
 }
 
@@ -175,6 +175,7 @@ fn w9_fetch_client_blocks_bad_ports_initial_and_redirect_before_transport() {
             protocols: vec![],
             cookie: None,
             user_agent: String::new(),
+            wire_profile: WireProfile::SafariMacOs,
             random_bytes: |buf| {
                 buf.fill(0x42);
                 Ok(())

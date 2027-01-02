@@ -10,6 +10,7 @@ use makepad_web_types::{
     BlendMode, DisplayItem, DisplayList, FontTableId, InternedFontId, PaintBlock, PropertyRef, PropertyTree, ScrollId, Size, Transform3DData,
     TransformOp,
 };
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::scene_emit::UNBOUNDED_INK;
@@ -237,6 +238,7 @@ pub fn flatten_scene_with_blocks(
 ) -> DisplayList {
     let scene = spatial.scene();
     let mut list = DisplayList::new(scene.viewport, content_size(spatial), scene.background);
+    list.scrollbars = scene.scrollbars;
     let mut table = BlockFonts::default();
     walk(spatial, show, |wrappers, next| {
         list.items.append(wrappers);
@@ -251,9 +253,10 @@ pub fn flatten_scene_with_blocks(
 
 fn content_size(spatial: &SceneSpatial<'_>) -> Size {
     let scene = spatial.scene();
-    scene.property_tree.scrolls.iter().find(|node| node.key.scroll_node == 0).map_or(scene.viewport, |root| {
+    let port = scene.scrollbars.port(scene.viewport);
+    scene.property_tree.scrolls.iter().find(|node| node.key.scroll_node == 0).map_or(port, |root| {
         let s = root.wheel_range();
-        Size::new(scene.viewport.width + s.max.x - s.min.x, scene.viewport.height + s.max.y - s.min.y)
+        Size::new(port.width + s.max.x - s.min.x, port.height + s.max.y - s.min.y)
     })
 }
 
@@ -277,8 +280,8 @@ pub fn refresh_scene_properties(
     opacity: &mut Vec<usize>,
 ) -> SceneRefresh {
     let scene = spatial.scene();
-    let header = (scene.viewport, content_size(spatial), scene.background);
-    let mut fade = (list.viewport, list.content_size, list.background) == header;
+    let header = (scene.viewport, content_size(spatial), scene.background, scene.scrollbars);
+    let mut fade = (list.viewport, list.content_size, list.background, list.scrollbars) == header;
     opacity.clear();
     let mut ranges = ranges.iter();
     let mut cursor = 0;
@@ -308,7 +311,7 @@ pub fn refresh_scene_properties(
         true
     });
     if !updated || ranges.next().is_some() { return SceneRefresh::Rebuild; }
-    (list.viewport, list.content_size, list.background) = header;
+    (list.viewport, list.content_size, list.background, list.scrollbars) = header;
     if fade { SceneRefresh::Opacity } else { SceneRefresh::Updated }
 }
 
@@ -362,9 +365,8 @@ fn splice_edges(
     if !list.text_arena.is_char_boundary(text_head) || !list.text_arena.is_char_boundary(text_end) { return false; }
     list.items.truncate(end);
     list.text_arena.truncate(text_end);
-    let mut prefix = DisplayList::default();
-    let mut table = BlockFonts::default();
-    let mut new_ranges = Vec::with_capacity(ranges.len());
+    let mut scratch = SPLICE.take();
+    let SpliceScratch { prefix, table, ranges: new_ranges } = &mut scratch;
     let (mut new_head, mut cursor, mut text_at, mut old) = (0, 0, 0, lo);
     let updated = walk(spatial, show.iter().copied(), |wrappers, next| {
         let Some((at, block)) = next else {
@@ -372,7 +374,7 @@ fn splice_edges(
             return true;
         };
         if at < first || at > last {
-            let into = if at < first { &mut prefix } else { &mut *list };
+            let into = if at < first { &mut *prefix } else { &mut *list };
             into.items.append(wrappers);
             new_ranges.push((into.items.len(), at));
             table.append(into, block, fonts);
@@ -388,7 +390,7 @@ fn splice_edges(
             text_at = prefix.text_arena.len();
             list.items.splice(..head, prefix.items.drain(..));
             list.text_arena.replace_range(..text_head, &prefix.text_arena);
-            list.fonts = std::mem::take(&mut prefix.fonts);
+            std::mem::swap(&mut list.fonts, &mut prefix.fonts);
         } else {
             let Some(start) = new_head.checked_add(start - head) else { return false };
             let Some(slots) = list.items.get_mut(cursor..start) else { return false };
@@ -412,24 +414,72 @@ fn splice_edges(
         text_at += block.text.len();
         true
     });
-    if !updated || old != hi + 1 { return false; }
-    *ranges = new_ranges;
-    (list.viewport, list.content_size, list.background) = (scene.viewport, content_size(spatial), scene.background);
+    let updated = updated && old == hi + 1;
+    if updated { std::mem::swap(ranges, new_ranges); }
+    scratch.clear();
+    SPLICE.set(scratch);
+    if !updated { return false; }
+    (list.viewport, list.content_size, list.background, list.scrollbars) = (scene.viewport, content_size(spatial), scene.background, scene.scrollbars);
     true
+}
+
+/// What a splice at the list's edges gathers. Its storage is kept for the next: a scroll
+/// splices every frame.
+#[derive(Default)]
+struct SpliceScratch {
+    /// What goes ahead of the kept run: items, their fonts and characters.
+    prefix: DisplayList,
+    table: BlockFonts,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl SpliceScratch {
+    fn clear(&mut self) {
+        self.prefix.items.clear();
+        self.prefix.fonts.clear();
+        self.prefix.text_arena.clear();
+        self.table.ids.clear();
+        self.table.resolved.clear();
+        self.ranges.clear();
+    }
+}
+
+/// The scopes [`walk`] has open and what it is about to emit, kept from walk to walk.
+#[derive(Default)]
+struct WalkScratch {
+    target: Path,
+    opened: Vec<(Entry, usize)>,
+    wrappers: Vec<DisplayItem>,
+    closers: Vec<DisplayItem>,
+}
+
+thread_local! {
+    static SPLICE: Cell<SpliceScratch> = Cell::default();
+    static WALK: Cell<WalkScratch> = Cell::default();
 }
 
 /// Visit property boundaries and the blocks between them. The last visit
 /// closes the scopes still open around the last visible block.
 fn walk(spatial: &SceneSpatial<'_>, show: impl IntoIterator<Item = usize>,
+    visit: impl FnMut(&mut Vec<DisplayItem>, Option<(usize, &Arc<PaintBlock>)>) -> bool) -> bool {
+    let mut scratch = WALK.take();
+    let done = walk_with(&mut scratch, spatial, show, visit);
+    scratch.opened.clear();
+    scratch.wrappers.clear();
+    scratch.closers.clear();
+    WALK.set(scratch);
+    done
+}
+
+fn walk_with(scratch: &mut WalkScratch, spatial: &SceneSpatial<'_>, show: impl IntoIterator<Item = usize>,
     mut visit: impl FnMut(&mut Vec<DisplayItem>, Option<(usize, &Arc<PaintBlock>)>) -> bool) -> bool {
     let scene = spatial.scene();
     let tree = &*scene.property_tree;
     let root = root_scroll(tree);
-    let (mut target, mut current) = (Path::default(), None);
-    let mut opened: Vec<(Entry, usize)> = Vec::new();
-    let (mut wrappers, mut closers) = (Vec::new(), Vec::new());
-    // A blank window, or one containing only viewport decorations, still
-    // needs the root offset for its thumb, input and zoom.
+    let WalkScratch { target, opened, wrappers, closers } = scratch;
+    let mut current = None;
+    // A blank window still needs the root offset for its scrollbars, input
+    // and zoom.
     let root_scope = |wrappers: &mut Vec<DisplayItem>, closers: &mut Vec<DisplayItem>| {
         if let Some(at) = root {
             open(spatial, tree, Entry::Transform(at), wrappers, closers);
@@ -439,9 +489,9 @@ fn walk(spatial: &SceneSpatial<'_>, show: impl IntoIterator<Item = usize>,
     for at in show {
         let Some(block) = scene.blocks.get(at) else { return false };
         if current != Some(block.property) {
-            path(spatial, tree, root, block.property, &mut target);
+            path(spatial, tree, root, block.property, target);
             if current.is_none() && root.is_some_and(|at| !target.entries.contains(&Entry::Transform(at))) {
-                root_scope(&mut wrappers, &mut closers);
+                root_scope(wrappers, closers);
             }
             let keep = opened.iter().zip(&target.entries).take_while(|((entry, _), want)| entry == *want).count();
             if let Some(&(_, start)) = opened.get(keep) {
@@ -450,18 +500,42 @@ fn walk(spatial: &SceneSpatial<'_>, show: impl IntoIterator<Item = usize>,
             }
             for &entry in &target.entries[keep..] {
                 opened.push((entry, closers.len()));
-                open(spatial, tree, entry, &mut wrappers, &mut closers);
+                open(spatial, tree, entry, wrappers, closers);
             }
             current = Some(block.property);
         }
-        if !visit(&mut wrappers, Some((at, block))) { return false; }
+        if !visit(wrappers, Some((at, block))) { return false; }
     }
-    if current.is_none() { root_scope(&mut wrappers, &mut closers); }
-    wrappers.extend(closers.into_iter().rev());
-    visit(&mut wrappers, None)
+    if current.is_none() { root_scope(wrappers, closers); }
+    wrappers.extend(closers.drain(..).rev());
+    visit(wrappers, None)
 }
 
 /// The scene at `spatial`'s live values, drawn whole by the software rasterizer.
 pub fn rasterize_scene(spatial: &SceneSpatial<'_>, fonts: &ShaperCatalog, resources: &SoftwareResources) -> RgbaFramebuffer {
     rasterize_display_list(&flatten_scene(spatial, fonts, None), resources)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn splice_and_walk_storage_is_kept_and_starts_empty() {
+        let mut scratch = SPLICE.take();
+        scratch.prefix.items.extend([DisplayItem::PopClip, DisplayItem::PopScroll]);
+        scratch.prefix.text_arena.push_str("text");
+        scratch.prefix.intern_font(&Default::default());
+        scratch.table.ids.push(FontTableId(0));
+        scratch.ranges.push((0, 0));
+        let (items, ranges) = (scratch.prefix.items.as_ptr(), scratch.ranges.as_ptr());
+        scratch.clear();
+        SPLICE.set(scratch);
+        let mut again = SPLICE.take();
+        assert_eq!(again.prefix, DisplayList::default());
+        assert!(again.table.ids.is_empty() && again.table.resolved.is_empty() && again.ranges.is_empty());
+        again.prefix.items.push(DisplayItem::PopClip);
+        again.ranges.push((1, 1));
+        assert_eq!((again.prefix.items.as_ptr(), again.ranges.as_ptr()), (items, ranges), "no new allocation");
+    }
 }

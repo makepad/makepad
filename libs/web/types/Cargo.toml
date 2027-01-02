@@ -6,3 +6,4 @@ description = "Shared frozen geometry, text measurement, display list, and page 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }

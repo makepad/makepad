@@ -125,6 +125,19 @@ pub fn projected_bounds(m: &Mat4, r: Rect) -> Option<Rect> {
     (b.x.is_finite() && b.y.is_finite() && b.width.is_finite() && b.height.is_finite()).then_some(b)
 }
 
+/// Bounds of the visible part of a plane, in local and projected space.
+/// Clip before perspective division so points behind the eye never
+/// appear on the opposite side of the viewport.
+pub fn clipped_projection(m: &Mat4, local: Rect, clip: Rect) -> Option<(Rect, Rect)> {
+    let points = visible_polygon(m, local, [clip.x, clip.y, clip.right(), clip.bottom()].map(f64::from));
+    let part = bounding_box(points.iter().copied())?;
+    let projected = bounding_box(points.into_iter().map(|(x, y)| {
+        let p = project(m, x, y);
+        (p[0] / p[3], p[1] / p[3])
+    }))?;
+    Some((part, projected))
+}
+
 /// The local point of `m`'s plane seen at device point `p`, and its depth there (larger is
 /// nearer), when the plane is in front of the viewer at `p`.
 pub fn unproject(m: &Mat4, p: Point) -> Option<(Point, f64)> {

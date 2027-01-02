@@ -106,7 +106,7 @@ pub(crate) fn serve_http2(stash: &Stash, conn: &mut BufReader<TcpStream>, origin
     let url = origin(&authority).filter(|_| (method.as_str(), protocol.as_str(), scheme.as_str()) == ("CONNECT", "websocket", "https"))
         .and_then(|origin| Url::parse(&format!("{origin}{path}")).ok());
     let Some(url) = url else { return tunnel.answer(400, &[]) };
-    handle(stash, &RawHttpRequest { method, url, headers, body: Vec::new() }, Wire::Http2(tunnel))
+    handle(stash, &RawHttpRequest { method: method.into(), url, headers, body: Vec::new() }, Wire::Http2(tunnel))
 }
 
 fn handle(stash: &Stash, req: &RawHttpRequest, mut wire: Wire) -> io::Result<()> {
@@ -457,7 +457,7 @@ fn stash_response(py: &Py) -> Option<String> {
 mod tests {
     use super::*;
     use crate::cts_web_server::{CtsServeConfig, CtsServer};
-    use makepad_web_net::{WsConnection, WsEvent, WsHandshakeRequest, WsMessage, WsTransport};
+    use makepad_web_net::{WireProfile, WsConnection, WsEvent, WsHandshakeRequest, WsMessage, WsTransport};
     use std::io::BufRead;
     use std::sync::{mpsc, Arc};
 
@@ -479,6 +479,7 @@ mod tests {
                 protocols: protocols.iter().map(|p| p.to_string()).collect(),
                 cookie: Some("session=value".into()),
                 user_agent: "cts".into(),
+                wire_profile: WireProfile::SafariMacOs,
                 random_bytes: |b| { b.fill(42); Ok(()) },
             };
             let (tx, rx) = mpsc::channel();

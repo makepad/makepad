@@ -25,6 +25,7 @@ rtc = ["dep:makepad-web-rtc"]
 jit = ["dep:makepad-web-wasm-jit", "dep:makepad-web-js-jit"]
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }
 makepad-strict-json = { path = "../../strict_json" }
 makepad-lock-free = { path = "../../lock_free" }
 makepad-fast-inflate = { path = "../../fast_inflate" }
@@ -57,6 +58,8 @@ makepad-web-wasm-jit = { path = "../wasm_jit", optional = true }
 makepad-web-js-jit = { path = "../js_jit", optional = true }
 
 [dev-dependencies]
+# MakepadOS's table of time zones, which must agree with the pages'.
+makepad-os-abi = { path = "../../../os/abi" }
 # The page-load example runs a pinned TLS peer on loopback.
 makepad-os-net = { path = "../../../os/net" }
 makepad-network = { path = "../../../platform/network", features = ["pure-rust-tls"] }

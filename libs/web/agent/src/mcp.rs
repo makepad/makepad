@@ -606,7 +606,7 @@ pub(crate) fn notices(notices: &[AiSecurityNotice], prefix: Option<u64>) -> Vec<
         .map(|n| match n {
             AiSecurityNotice::CaptchaDetected { kind, container_ref, message } => obj(vec![
                 ("type", s("captcha_detected")),
-                ("kind", s(kind)),
+                ("kind", s(kind.as_str())),
                 ("container_ref", optional(*container_ref, |r| s(prefix.map_or_else(|| r.format_tag(), |f| format!("f{f}:e{}", r.0))))),
                 ("message", s(message)),
             ]),
@@ -614,7 +614,7 @@ pub(crate) fn notices(notices: &[AiSecurityNotice], prefix: Option<u64>) -> Vec<
                 ("type", s("permission_prompt_pending")),
                 ("prompt_id", integer(*prompt_id)),
                 ("kind", s(kind.as_str())),
-                ("origin", s(origin)),
+                ("origin", s(origin.as_str())),
             ]),
         })
         .collect()

@@ -416,6 +416,24 @@ fn focus_moves_with_events_that_name_the_other_element() {
 }
 
 #[test]
+fn access_key_label_follows_the_live_keyboard_shortcut() {
+    let mut page = page_with("<input type=checkbox id=box accesskey=b><button accesskey='two keys' id=bad></button>", &[]);
+    let press = |page: &mut PageSession| {
+        let key = WebInputEvent::KeyDown { key: "B".into(), code: "KeyB".into(), shift: true, ctrl: false, alt: true, meta: false };
+        page.handle_command(PageCommand::Input(key), &mut FixedTextMeasurer);
+    };
+    assert_eq!(eval(&mut page, "[box.accessKeyLabel,bad.accessKeyLabel].join()"), "Alt+Shift+B,");
+    press(&mut page);
+    assert_eq!(eval(&mut page, "[document.activeElement.id,box.checked].join()"), "box,true");
+    eval(&mut page, "box.addEventListener('keydown', e => e.preventDefault(), {once:true})");
+    press(&mut page);
+    assert_eq!(eval(&mut page, "box.checked"), "true");
+    eval(&mut page, "box.accessKey='x'");
+    press(&mut page);
+    assert_eq!(eval(&mut page, "[box.accessKeyLabel,box.checked].join()"), "Alt+Shift+X,true");
+}
+
+#[test]
 fn keys_and_labels_find_their_element() {
     let mut page = page_with("<label id=l>x<input id=i></label><script>window.log = [];
         document.addEventListener('keydown', e => log.push(e.target.tagName));</script>", &[("https://home.test/a", "<iframe id=n src='about:blank'></iframe>")]);

@@ -211,17 +211,34 @@ impl Vm {
         Some(self.alloc_view(proto, None, buffer, byte_offset, byte_len, false))
     }
 
+    /// Whether a view follows the length of its resizable backing buffer.
+    pub fn view_tracks_length(&self, buffer: ObjId, view: ObjId) -> bool {
+        self.heap.length_tracking(buffer, view)
+    }
+
+    /// Restore a length-tracking view, deriving its current length from the buffer.
+    pub fn try_alloc_tracking_view(&mut self, kind: Option<TypedArrayKind>, buffer: ObjId, byte_offset: usize) -> Option<ObjId> {
+        self.heap.max_byte_length(buffer)?;
+        let width = kind.map_or(1, |k| k.elem_size());
+        if byte_offset % width != 0 { return None; }
+        let len = self.buffer_len(buffer)?.checked_sub(byte_offset)? / width;
+        u32::try_from(byte_offset).ok()?;
+        u32::try_from(len).ok()?;
+        let proto = kind.map_or(self.realm.data_view_proto, |k| self.realm.typed_protos[k as usize]);
+        Some(self.alloc_view(proto, kind, buffer, byte_offset, len, true))
+    }
+
     /// Checks that a view's backing buffer is currently attached and its
     /// aligned range fits inside that buffer.
     pub fn view_range_valid(&self, obj: ObjId) -> bool {
         match self.heap.obj(obj).kind {
             ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
                 let width = kind.elem_size();
-                (byte_offset as usize) % width == 0
+                (byte_offset as usize) % width == 0 && !self.heap.out_of_bounds(buffer, obj)
                     && self.view_fits(buffer, byte_offset as usize, width, len as usize)
             }
             ObjectKind::DataView { buffer, byte_offset, byte_len } => {
-                self.view_fits(buffer, byte_offset as usize, 1, byte_len as usize)
+                !self.heap.out_of_bounds(buffer, obj) && self.view_fits(buffer, byte_offset as usize, 1, byte_len as usize)
             }
             _ => false,
         }

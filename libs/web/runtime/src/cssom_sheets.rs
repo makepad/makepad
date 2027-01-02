@@ -68,7 +68,7 @@ pub(super) fn link_sheet(h: &WebHost, n: NodeId) -> Option<Option<(String, &crat
     Some(url.and_then(|url| {
         let request = crate::fetch_worker::ResourceFetchOverride::for_link(e);
         let key = crate::page::sheet_key(&url, request.as_ref());
-        h.page.sheet_cache.get(&key).map(|sheet| (key, sheet))
+        h.external_sheet(Some(n), &key).map(|sheet| (key, sheet.as_ref()))
     }))
 }
 
@@ -113,7 +113,7 @@ pub(super) fn import_rule(rule: &TopRule) -> Option<ImportParts> {
     if !matches!(rule.kind, RuleKind::Import { .. }) { return None; }
     let tokens = tokenize(&rule.text);
     let url = tokens.iter().find_map(|t| match t {
-        Token::Url(url) | Token::String(url) => Some(url.clone()),
+        Token::Url(url) | Token::String(url) => Some(url.to_string()),
         _ => None,
     })?;
     let supports = tokens.iter().position(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("supports")))
@@ -341,7 +341,7 @@ fn media_query(tokens: &[Token]) -> String {
             Token::Whitespace => { space = true; continue; }
             // Custom property names keep their case.
             Token::Ident(s) if s.starts_with("--") => serialize(&[Token::Ident(s.clone())]),
-            Token::Ident(s) => serialize(&[Token::Ident(s.to_ascii_lowercase())]),
+            Token::Ident(s) => serialize(&[Token::Ident(s.to_ascii_lowercase().into())]),
             Token::Function(s) => format!("{}(", s.to_ascii_lowercase()),
             // A `<ratio>`'s slash has a space on each side.
             Token::Delim('/') if out.ends_with(|c: char| c.is_ascii_digit())
@@ -351,7 +351,7 @@ fn media_query(tokens: &[Token]) -> String {
                 continue;
             }
             Token::Dimension { value, unit, is_integer, has_sign } => serialize(&[Token::Dimension {
-                value: *value, unit: unit.to_ascii_lowercase(), is_integer: *is_integer, has_sign: *has_sign,
+                value: *value, unit: unit.to_ascii_lowercase().into(), is_integer: *is_integer, has_sign: *has_sign,
             }]),
             Token::Colon => { out.push(':'); space = true; continue; }
             other => serialize(std::slice::from_ref(other)),

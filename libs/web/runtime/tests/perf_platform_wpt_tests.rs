@@ -34,6 +34,43 @@ fn all_true(checks: &[&str]) {
 }
 
 #[test]
+fn largest_text_paint_is_buffered_for_observers_and_uses_visible_geometry() {
+    let mut page = PageSession::with_transport(Size::new(480., 320.), RuntimeConfig::default(), MockTransport::default());
+    let html = "<body><p id=small>A</p><p id=large>Visible text</p>
+        <div style='overflow:hidden;height:0'>More text than the measured block</div>
+        <p style='opacity:0'>Even more text than the measured block</p><iframe></iframe>";
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+    check(&mut page, &[
+        "(() => { const o = new PerformanceObserver(() => {}); o.observe({type:'largest-contentful-paint', buffered:true});
+            const e = o.takeRecords().pop();
+            return e instanceof LargestContentfulPaint && e.element === large && e.id === 'large' && e.size > 0 &&
+                e.renderTime === e.startTime && e.loadTime === 0 && e.url === '' &&
+                e.navigationId === performance.getEntriesByType('navigation')[0].navigationId })()",
+        "performance.getEntriesByType('largest-contentful-paint').length === 0",
+    ]);
+}
+
+#[test]
+fn animation_frames_have_document_counters_and_tree_order() {
+    let mut page = PageSession::with_transport(Size::new(480., 320.), RuntimeConfig::default(), MockTransport::default());
+    page.handle_command(PageCommand::LoadHtml {
+        base_url: "https://timing.test/".into(),
+        html: "<body><iframe></iframe><script>
+            var calls = [], last = frames[0], first = document.createElement('iframe');
+            document.body.prepend(first);
+            var ids = [last.requestAnimationFrame(() => calls.push('last')),
+                first.contentWindow.requestAnimationFrame(() => calls.push('first')),
+                requestAnimationFrame(() => calls.push('parent'))];
+            clearTimeout(setTimeout(() => {}, 10));
+            ids.push(requestAnimationFrame(() => calls.push('again')));
+            last.cancelAnimationFrame(2);
+        </script>".into(),
+    }, &mut FixedTextMeasurer);
+    page.advance_time(std::time::Duration::from_millis(17), true, &mut FixedTextMeasurer);
+    check(&mut page, &["ids.join() === '1,1,1,2'", "calls.join() === 'parent,again,first,last'"]);
+}
+
+#[test]
 fn epoch_and_monotonic_clocks_in_new_windows() {
     let config = RuntimeConfig { deterministic_clock: true, ..Default::default() };
     let mut page = PageSession::with_transport(Size::new(480., 320.), config, MockTransport::default());
@@ -52,24 +89,67 @@ fn epoch_and_monotonic_clocks_in_new_windows() {
     check(&mut page, &[
         "performance.now() === 7.125 && w.performance.now() === 7.125 && Date.now() === performance.timeOrigin + 7",
         "(() => { const frame = document.createElement('iframe'); document.body.appendChild(frame); \
-          const p = frame.contentWindow.performance; return p.timeOrigin === performance.timeOrigin + performance.now() \
-            && p.now() === 0 && p.timing.navigationStart === Date.now() })()",
+          const p = frame.contentWindow.performance; return p.timeOrigin === performance.timeOrigin + 7 \
+            && p.now() === 0.125 && p.timing.navigationStart === Date.now() })()",
         "(() => { const p = document.querySelectorAll('iframe')[1].contentWindow.performance; \
           return p.timeOrigin > 1e12 && Math.abs(p.timeOrigin + p.now() - Date.now()) < 1 \
-            && Math.abs(p.timeOrigin - p.timing.navigationStart) < 1 && p.getEntriesByType('navigation')[0].name === 'about:srcdoc' })()",
+            && p.timeOrigin === p.timing.navigationStart && p.getEntriesByType('navigation')[0].name === 'about:srcdoc' })()",
         "(() => { const child = frames[1]; return performance.getEntriesByType.call(child.performance, 'navigation')[0] instanceof child.PerformanceNavigationTiming })()",
         "['fetchStart','responseStart','responseEnd','domLoading','domInteractive','domContentLoadedEventStart', \
           'domContentLoadedEventEnd','domComplete','loadEventStart','loadEventEnd'].every(k => \
           performance.timing[k] > 1e12 && performance.measure('elapsed', 'navigationStart', k).duration === \
           performance.timing[k] - performance.timing.navigationStart && thrown(() => performance.mark(k)) === 'SyntaxError')",
     ]);
-    // A window made 7.75 ms in: its legacy navigation start is the millisecond its time origin falls in.
+    // A window made 7.75 ms in: its time origin is the millisecond that falls in, and so is its
+    // legacy navigation start. Its clock and its parent's still tell the same time.
     page.advance_time(std::time::Duration::from_micros(625), false, &mut FixedTextMeasurer);
     check(&mut page, &[
         "(() => { const frame = document.createElement('iframe'); document.body.appendChild(frame); \
           const p = frame.contentWindow.performance, start = p.timing.navigationStart; \
-          return p.timeOrigin === performance.timeOrigin + 7.75 && start === Math.floor(p.timeOrigin) \
-            && start <= p.timeOrigin && start === Date.now() && p.timing.fetchStart >= start })()",
+          return p.timeOrigin === performance.timeOrigin + 7 && start === p.timeOrigin \
+            && p.timeOrigin + p.now() === performance.timeOrigin + performance.now() && start === Date.now() && p.timing.fetchStart >= start })()",
+    ]);
+}
+
+/// Real clocks start anywhere in a millisecond, so this loads many pages: what `Date.now()` and
+/// `navigationStart` are past the time origin is always a time a mark takes.
+#[test]
+fn epoch_times_never_precede_the_time_origin() {
+    for _ in 0..20 {
+        let mut page = PageSession::with_transport(Size::new(480., 320.), RuntimeConfig::default(), MockTransport::default());
+        page.handle_command(PageCommand::LoadHtml {
+            base_url: "https://timing.test/".into(), html: "<body><iframe></iframe>".into(),
+        }, &mut FixedTextMeasurer);
+        check(&mut page, &[
+            "[performance, w.performance].every(p => Date.now() - p.timeOrigin >= 0 && Number.isInteger(p.timeOrigin) \
+                && p.mark('now', { startTime: Date.now() - p.timeOrigin }).startTime >= 0 \
+                && p.mark('start', { startTime: p.timing.navigationStart - p.timeOrigin }).startTime === 0)",
+            "(() => { const at = performance.timeOrigin + performance.now(); return at <= Date.now() + 1 && Date.now() - at < 1000 })()",
+        ]);
+    }
+}
+
+#[test]
+fn iframe_time_origin_includes_the_network_navigation() {
+    use makepad_web_net::{RawHttpResponse, Url};
+    use std::time::Duration;
+    let mut transport = MockTransport::default();
+    let mut response = RawHttpResponse::new(200, b"<!doctype html><title>child</title>".to_vec());
+    response.headers.push(("Content-Type".into(), "text/html".into()));
+    transport.insert("GET", &Url::parse("https://timing.test/child").unwrap(), response);
+    let config = RuntimeConfig { deterministic_clock: true, ..Default::default() };
+    let mut page = PageSession::with_transport(Size::new(480., 320.), config, transport);
+    page.handle_command(PageCommand::LoadHtml {
+        base_url: "https://timing.test/".into(),
+        html: "<body><iframe src=/child></iframe>".into(),
+    }, &mut FixedTextMeasurer);
+    page.advance_time(Duration::from_millis(50), false, &mut FixedTextMeasurer);
+    // It returns once idle; a cold JIT needs more than a second to get there.
+    page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(20));
+    check(&mut page, &[
+        "w.document.title === 'child'",
+        "w.performance.timeOrigin === performance.timeOrigin",
+        "w.performance.now() === performance.now() && w.performance.now() >= 50",
     ]);
 }
 
@@ -85,8 +165,8 @@ fn each_window_has_its_own_timeline() {
         "performance.mark.call(w.performance, 'called') && w.performance.getEntriesByName('called').length === 1",
         "w.performance.getEntriesByType.call(performance, 'navigation')[0] instanceof PerformanceNavigationTiming",
         "w.performance.timeOrigin >= performance.timeOrigin",
-        "[performance, w.performance].every(p => p.timeOrigin > 1e12 && p.timeOrigin % 0.125 === 0 \
-            && p.timing.navigationStart === Math.floor(p.timeOrigin) && p.now() >= 0)",
+        "[performance, w.performance].every(p => p.timeOrigin > 1e12 && Number.isInteger(p.timeOrigin) \
+            && p.timing.navigationStart === p.timeOrigin && p.now() >= 0)",
         "Object.getOwnPropertyDescriptor(Performance.prototype, 'navigation').get.call(w.performance) === w.performance.navigation",
         "thrown(() => Object.getOwnPropertyDescriptor(Performance.prototype, 'navigation').get.call({})) === 'TypeError'",
         "thrown(() => PerformanceNavigation.prototype.type) === 'TypeError' && thrown(() => PerformanceNavigation.prototype.toJSON.call({})) === 'TypeError'",
@@ -148,6 +228,9 @@ fn performance_mark_constructor() {
 #[test]
 fn timeline_and_observers_share_the_original_user_timing_entries() {
     all_true(&[
+        "PerformanceObserver.prototype.observe.length === 0",
+        "thrown(() => new PerformanceObserver(() => {}).observe({entryTypes: 'mark'})) === 'TypeError'",
+        "thrown(() => new PerformanceObserver(() => {}).observe({entryTypes: ['mark'], buffered: true})) === 'TypeError'",
         "(() => { const o = new PerformanceObserver(() => {}); o.observe({ entryTypes: ['mark', 'measure'] }); \
           const m = performance.mark('a', { startTime: 3, detail: [1] }), d = performance.measure('b', { start: 'a', end: 7 }); \
           m.startTime = 20; const same = performance.getEntriesByName('a')[0] === m && performance.getEntriesByType('measure')[0] === d; \
@@ -167,8 +250,10 @@ fn performance_entry_attributes_and_observers_use_the_original_values() {
     page.handle_command(PageCommand::LoadHtml {
         base_url: "https://timing.test/".into(),
         html: "<body><iframe></iframe><script>
-            var observed;
-            new PerformanceObserver(list => observed = list).observe({ entryTypes: ['mark', 'measure'] });
+            var observed, drops;
+            new PerformanceObserver((list, obs, options) => {
+                observed = list; drops = options.droppedEntriesCount;
+            }).observe({ entryTypes: ['mark', 'measure'] });
             var mark = performance.mark('later', { startTime: 9 });
             Object.defineProperty(mark, 'name', { value: 'shadow' });
             mark.extra = true;
@@ -177,7 +262,8 @@ fn performance_entry_attributes_and_observers_use_the_original_values() {
     }, &mut FixedTextMeasurer);
     page.advance_time(std::time::Duration::ZERO, false, &mut FixedTextMeasurer);
     check(&mut page, &[
-        "['name','entryType','startTime','duration'].every(key => { \
+        "drops === 0 && mark.navigationId > 0 && measure.toJSON().navigationId === mark.navigationId",
+        "['name','entryType','startTime','duration','navigationId'].every(key => { \
           const d = Object.getOwnPropertyDescriptor(PerformanceEntry.prototype, key); \
           return d.enumerable && !d.set && d.get.call(measure) === measure[key] && thrown(() => d.get.call({})) === 'TypeError' })",
         "thrown(() => PerformanceEntry.prototype.toJSON.call(Object.create(PerformanceEntry.prototype))) === 'TypeError'",

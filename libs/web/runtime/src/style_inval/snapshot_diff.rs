@@ -187,7 +187,7 @@ impl DescendantTargets {
                 SimpleSelector::Attr { name, .. } => (&mut self.attrs, name),
                 _ => { self.other.add_simple(simple); continue; }
             };
-            let targets = match by_name.get_mut(name) {
+            let targets = match by_name.get_mut(name.as_str()) {
                 Some(targets) => targets,
                 None => by_name.entry(name.to_ascii_lowercase()).or_default(),
             };
@@ -385,7 +385,7 @@ pub(crate) fn is_style_inert_attr(e: &ElementData, name: &str) -> bool {
                 | "part" | "exportparts" | "slot" | "name" | "is" | "xmlns" | "disabled"
                 | "bgcolor" | "background" | "align" | "valign" | "marginwidth" | "marginheight"
                 | "text" | "link" | "alink" | "vlink" | "width" | "height" | "border" | "clear"
-                | "rules" | "reversed" | "size" | "sizes" | "src" | "srcset" | "type")
+                | "rules" | "overflow" | "reversed" | "size" | "sizes" | "src" | "srcset" | "type")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -699,8 +699,8 @@ impl AttrInvalidator {
         // A removed key is absent from the live tree. Its own snapshot still
         // invalidates its former anchor, including in a batch with tree edits.
         snap.is_some_and(|old| {
-            old.id.as_ref().is_some_and(|id| keys.ids.contains(id))
-                || old.classes.iter().any(|c| keys.classes.contains(c))
+            old.id.as_deref().is_some_and(|id| keys.ids.contains(id))
+                || old.classes.iter().any(|c| keys.classes.contains(c.as_str()))
                 || old.attrs.iter().any(|(_, name, value)| value.as_ref().is_some_and(|v|
                     keys.attrs.iter().any(|key| key.matches(name, v))))
         }) || std::iter::once(node).chain(dom.ancestors(node))
@@ -832,8 +832,8 @@ fn dependency_names_fold_ascii_but_target_keys_keep_their_case() {
     let mut deps = SelectorDeps::default();
     for selector in &list.selectors { deps.scan(selector); }
     assert_eq!(deps.used.attrs, HashSet::from(["data-x".to_owned()]));
-    assert_eq!(deps.used.ids, HashSet::from(["item".to_owned()]));
-    assert_eq!(deps.descendants.classes["Érow"].ids, HashSet::from(["Item".to_owned(), "item".to_owned()]));
-    assert_eq!(deps.descendants.classes["érow"].classes, HashSet::from(["Cell".to_owned()]));
+    assert_eq!(deps.used.ids, HashSet::from(["item".into()]));
+    assert_eq!(deps.descendants.classes["Érow"].ids, HashSet::from(["Item".into(), "item".into()]));
+    assert_eq!(deps.descendants.classes["érow"].classes, HashSet::from(["Cell".into()]));
     assert_eq!(deps.descendants.attrs["data-x"].ids.len(), 2);
 }

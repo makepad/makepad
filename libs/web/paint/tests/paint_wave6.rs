@@ -179,11 +179,11 @@ fn infinite_and_nan_gradient_stops_do_not_produce_black() {
             "div",
             BoxStyle { display: Display::Block, width: LengthOrAuto::px(40.0), height: LengthOrAuto::px(40.0), ..Default::default() }.with_paint(|grp| {
                 grp.background_images = vec![BackgroundImage::Gradient(g)];
-                grp.background_sizes = vec![BackgroundSize::Auto];
-                grp.background_positions = vec![BackgroundPosition::default()];
-                grp.background_repeats = vec![BackgroundRepeat::default()];
-                grp.background_clips = vec![BackgroundClip::BorderBox];
-                grp.background_origins = vec![BackgroundClip::BorderBox];
+                grp.background_sizes = vec![BackgroundSize::Auto].into();
+                grp.background_positions = vec![BackgroundPosition::default()].into();
+                grp.background_repeats = vec![BackgroundRepeat::default()].into();
+                grp.background_clips = vec![BackgroundClip::BorderBox].into();
+                grp.background_origins = vec![BackgroundClip::BorderBox].into();
             }),
             vec![],
         )

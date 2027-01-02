@@ -21,7 +21,9 @@ pub use makepad_widgets;
 use makepad_app_host::{AudioRecord, AudioRingPacket, AudioRingSetup, ProducerAudioRing, ProducerRing, RingSetup};
 use makepad_browser_view::cef_input;
 use makepad_browser_view::protocol::{self, ViewEvent, ViewOp};
-use makepad_cef::{AudioCaptureConfig, AudioEvent, BootstrapResult, Browser, CaptureTimestamp, FrameSink, SinkTarget};
+use makepad_cef::{Admission, AudioCaptureConfig, AudioEvent, BootstrapResult, Browser, BrowserOptions, RequestGuard, RequestKind, CaptureTimestamp, FrameSink, SinkTarget};
+use makepad_widgets::makepad_platform::thread::{Class, TaskPool};
+use makepad_widgets::makepad_platform::web_reach::{self, WebLoad, WebReach};
 use makepad_widgets::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -61,6 +63,8 @@ struct Page {
     size: Option<(Vec2d, f64)>,
     /// What to load once the page exists (it needs its size first).
     url: Option<String>,
+    /// What the page may load, whoever asks for it; none: anything.
+    guard: Option<Arc<dyn RequestGuard>>,
     error: Option<String>,
     shown: Option<Shown>,
     error_sent: bool,
@@ -85,6 +89,37 @@ struct Page {
     audio: Option<ProducerAudioRing>,
     audio_start: bool,
     audio_backlog: VecDeque<AudioRecord>,
+}
+
+/// A page's reach as CEF's guard: an address that is not written as a private one is still resolved,
+/// and waits for that, before anything is loaded from it.
+struct ReachGuard {
+    reach: WebReach,
+    pool: TaskPool,
+}
+
+impl RequestGuard for ReachGuard {
+    fn admit(&self, url: &str, kind: RequestKind) -> Admission {
+        let load = match kind {
+            RequestKind::MainFrame => WebLoad::Page,
+            RequestKind::SubFrame => WebLoad::Frame,
+            RequestKind::Resource => WebLoad::Resource,
+        };
+        if !self.reach.allows(url, load) {
+            return Admission::Refuse;
+        }
+        let Some((host, port)) = self.reach.host_to_resolve(url) else { return Admission::Allow };
+        let reach = self.reach.clone();
+        // A name that leads nowhere is refused too: asked again, it could lead to this computer.
+        Admission::Ask(Box::new(move || reach.allows_resolved(&host, port, web_reach::resolve).unwrap_or(false)))
+    }
+
+    fn run(&self, work: Box<dyn FnOnce() + Send>) {
+        // A closed pool drops the work, and the request is refused with it.
+        if let Ok(task) = self.pool.submit_named(Class::Interactive, "web-reach", work) {
+            task.detach();
+        }
+    }
 }
 
 /// A frame ring as CEF's frame sink.
@@ -132,6 +167,7 @@ impl Page {
             browser: None,
             size: None,
             url: None,
+            guard: None,
             error: None,
             shown: None,
             error_sent: false,
@@ -165,7 +201,7 @@ impl Page {
         }
         let Some((width, height, dpi)) = self.pixels() else { return };
         let Some(url) = self.url.take() else { return };
-        match Browser::new(&url, width, height, dpi) {
+        match Browser::new_guarded(&url, width, height, dpi, BrowserOptions::default(), self.guard.clone()) {
             Ok(browser) => {
                 self.browser = Some(browser);
                 for op in std::mem::take(&mut self.commands) { self.command(op); }
@@ -344,7 +380,7 @@ impl App {
     }
 
     fn op(&mut self, cx: &mut Cx, view: u64, op: ViewOp) {
-        if let ViewOp::Open { url, dark, background } = op {
+        if let ViewOp::Open { url, dark, background, reach } = op {
             makepad_cef::set_background_color(background);
             makepad_cef::set_application_dark_mode(dark);
             let at = match self.pages.iter().position(|page| page.view.is_none()) {
@@ -361,6 +397,7 @@ impl App {
             page.error_sent = false;
             page.dark = Some(dark);
             page.hidden = Some(false);
+            page.guard = (reach != WebReach::Any).then(|| Arc::new(ReachGuard { reach, pool: cx.task_pool() }) as Arc<dyn RequestGuard>);
             page.navigate(&url);
             Self::send(view, ViewEvent::Window { window_id: page.window.window_id().id() });
             return;
@@ -517,9 +554,9 @@ impl App {
                     can_go_forward: cef.can_go_forward(),
                     epoch: cef.navigation_epoch(),
                 };
-                (started, shown, cef.take_popup_requests(), cef.take_console_messages(), cef.take_evaluations())
+                (started, shown, (cef.take_popup_requests(), cef.take_refused_navigations()), cef.take_console_messages(), cef.take_evaluations())
             });
-            let Some((started, shown, popups, console, evaluations)) = polled else {
+            let Some((started, shown, (popups, refused), console, evaluations)) = polled else {
                 // No page yet (it waits for its size): keep what waits.
                 page.evals = evals;
                 continue;
@@ -558,6 +595,9 @@ impl App {
             }
             for url in popups {
                 Self::send(view, ViewEvent::Popup { url });
+            }
+            for url in refused {
+                Self::send(view, ViewEvent::Refused { url });
             }
             for line in console {
                 Self::send(view, ViewEvent::Console { level: line.level, message: line.message, source: line.source, line: line.line });

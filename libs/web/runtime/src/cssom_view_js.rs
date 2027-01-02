@@ -661,32 +661,45 @@ fn range_client_rects(h: &mut WebHost, r: LiveRange) -> Vec<Rect> {
     rects
 }
 
-pub(crate) fn inner_text(cx: &mut JsContext, t: JsValue) -> JsResult<JsValue> {
-    let (vm, h, n) = node_parts(cx, t)?;
+pub(crate) fn has_text_transform_pseudo(style: &makepad_web_css::ComputedStyle) -> bool {
+    let b = &style.box_style;
+    [b.first_letter.as_deref(), b.ext.as_ref().and_then(|e| e.first_line.as_deref())]
+        .into_iter().flatten().any(|p| p.inherited.text_transform != style.inherited.text_transform)
+}
+
+pub(crate) fn inner_text(cx: &mut JsContext, n: NodeId) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
     if !h.is_in_active_doc(n) {
         return Ok(vm.new_string(&h.page.dom.text_content(n)));
     }
-    // The text walk uses the DOM and computed styles. Only container
-    // queries and skipped contents in its branch need measured boxes.
+    // Container queries, skipped contents and text transforms that depend
+    // on the first formatted line need measured boxes in this branch.
     // A frame or slot can take those inputs from outside the DOM branch.
     if h.has_rendered_once && h.page.dom.subtree_root(n) == h.page.doc {
         h.prepare_style_only();
         let dom = &h.page.dom;
         if h.dirty.layout_pending() && std::iter::once(n).chain(dom.ancestors(n)).chain(dom.descendants(n)).any(|a| {
             dom.shadow_root(a).is_some() || h.styles.containers.contains_key(&a)
-                || h.styles.elements.get(&a).is_some_and(|s| crate::tree_build::auto_boundary(s) || crate::tree_build::skips_children(s))
+                || h.styles.elements.get(&a).is_some_and(|s| crate::tree_build::auto_boundary(s)
+                    || crate::tree_build::skips_children(s) || has_text_transform_pseudo(s))
         }) {
             h.ensure_layout_for_js();
         }
     } else {
         h.ensure_layout_for_js();
     }
-    if h.holder_styles(n).and_then(|s| s.elements.get(&n)).is_some_and(|s| s.box_style.display == Display::None) {
-        return Ok(vm.new_string(&h.page.dom.text_content(n)));
+    let dom = &h.page.dom;
+    let styles = h.holder_styles(n).unwrap_or(&h.styles);
+    for a in std::iter::once(n).chain(crate::shadow_js::flat_ancestors(dom, n)) {
+        if styles.elements.get(&a).is_some_and(|s| s.box_style.display == Display::None) {
+            return Ok(vm.new_string(&dom.text_content(n)));
+        }
+        if crate::cssom_extra::skips_text(h, a) { return Ok(vm.new_string("")); }
     }
-    let parent = |n: NodeId| crate::shadow_js::flat_tree_parent(&h.page.dom, &h.shadow, n);
-    if std::iter::successors(parent(n), |&a| parent(a)).any(|a| crate::cssom_extra::skips_text(h, a)) {
-        return Ok(vm.new_string(""));
+    // Outside the flat tree and inside a replaced element's fallback
+    // content there are no rendered text boxes. Options are an exception.
+    if !styles.elements.contains_key(&n) && !dom.element_data(n).is_some_and(|e| e.is_html("option") || e.is_html("optgroup")) {
+        return Ok(vm.new_string(&dom.text_content(n)));
     }
     Ok(vm.new_string(&crate::cssom_extra::inner_text_transformed(h, n)))
 }

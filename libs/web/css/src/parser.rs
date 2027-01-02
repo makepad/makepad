@@ -6,6 +6,7 @@ mod cascade_ext;
 pub use cascade_ext::{cssom_rules, cssom_selector, is_page_margin, page_size_keywords, CssomRule, RuleContext, RuleKind};
 
 use crate::selector::SelectorList;
+use makepad_compact_str::CompactStr;
 use crate::tokenizer::{block_end, component_end, tokenize, tokenize_spans, Token};
 pub(crate) use crate::shorthand::trim as trim_ws;
 pub use crate::function::{FunctionParameter, FunctionSignature};
@@ -30,7 +31,7 @@ pub(crate) fn rebase_value(value: &mut [Token], resolve: &mut dyn FnMut(&str) ->
         };
         if let Token::Url(url) | Token::String(url) = &mut value[at] {
             if !url.is_empty() && !url.starts_with('#') {
-                if let Some(absolute) = resolve(url) { *url = absolute; }
+                if let Some(absolute) = resolve(url) { *url = absolute.into(); }
             }
         }
     }
@@ -186,7 +187,7 @@ impl StyleRule {
     /// without exposing a synthetic selector or property to authors.
     pub(crate) fn marker(kind: &str, head: &[Token], body: &[Token]) -> Self {
         let field = |name: &str, value: &[Token]| Declaration {
-            name: name.to_owned(), value: value.to_vec(), important: false, raw: None,
+            name: name.into(), value: value.to_vec(), important: false, raw: None,
         };
         Self { selectors: Default::default(), custom_urls: None, declarations: vec![field(kind, head), field("@body", body)] }
     }
@@ -298,13 +299,15 @@ pub struct Keyframe {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
     /// Lowercase, except for custom properties (`--x`), which keep their case.
-    pub name: String,
+    pub name: CompactStr,
     pub value: Vec<Token>,
     pub important: bool,
     /// Original spelling for custom values with significant trivia, and for
     /// every pending-substitution value (CSS Variables 1 §3: it serializes as written).
     pub raw: Option<std::sync::Arc<str>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Declaration>() <= 72);
 
 impl Declaration {
     /// The value as `cssText` writes it. An identifier whose decoded name needs
@@ -329,10 +332,10 @@ impl Declaration {
                 let escaped: Vec<Token> = self.value.iter().enumerate().map(|(i, t)| match t {
                     Token::Ident(s) if Some(i) == last && s.ends_with(' ') => {
                         let text = crate::cssom::css_escape(s);
-                        Token::Ident(format!("{}\\20", text.strip_suffix("\\ ").unwrap_or(&text)))
+                        Token::Ident(format_args!("{}\\20", text.strip_suffix("\\ ").unwrap_or(&text)).into())
                     }
-                    Token::Ident(s) => Token::Ident(crate::cssom::css_escape(s)),
-                    Token::Function(s) => Token::Function(crate::cssom::css_escape(s)),
+                    Token::Ident(s) => Token::Ident(crate::cssom::css_escape(s).into()),
+                    Token::Function(s) => Token::Function(crate::cssom::css_escape(s).into()),
                     t => t.clone(),
                 }).collect();
                 crate::tokenizer::serialize(&escaped).into()
@@ -619,7 +622,7 @@ impl Parser<'_> {
         let list = if top_level { List::Sheet } else { List::Group };
         for item in items(tokens, list) {
             if let [Token::AtKeyword(name), prelude @ ..] = item.head {
-                self.parse_at_rule(&name.to_ascii_lowercase(), prelude, item.body, &mut rules, &mut imports_allowed);
+                self.parse_at_rule(&crate::values::lowercase(name), prelude, item.body, &mut rules, &mut imports_allowed);
             } else if let Some(block) = item.body {
                 if crate::nesting::parse_style_rule(item.head, block, &mut rules, self.src, self.mixins) {
                     imports_allowed = false;
@@ -692,7 +695,7 @@ impl Parser<'_> {
                 *imports_allowed = false;
                 if let Some(name) = crate::counter_style::rule_name(trim_ws(prelude)) {
                     let mut declarations = parse_declaration_list_in(b, self.src);
-                    declarations.insert(0, Declaration { name: "@counter-style".into(), value: vec![Token::Ident(name)], important: false, raw: None });
+                    declarations.insert(0, Declaration { name: "@counter-style".into(), value: vec![Token::Ident(name.into())], important: false, raw: None });
                     rules.push(CssRule::Style(StyleRule { selectors: SelectorList::default(), declarations, custom_urls: None }));
                 }
             }
@@ -704,7 +707,7 @@ impl Parser<'_> {
                         let mut declarations = parse_declaration_list_in(b, self.src);
                         declarations.retain(|d| !d.important);
                         let name = crate::tokenizer::serialize(std::slice::from_ref(t));
-                        let value = vec![Token::Ident(name)];
+                        let value = vec![Token::Ident(name.into())];
                         declarations.insert(0, Declaration { name: POSITION_TRY.into(), value, important: false, raw: None });
                         rules.push(CssRule::Style(StyleRule { selectors: SelectorList::default(), declarations, custom_urls: None }));
                     }
@@ -763,7 +766,7 @@ pub(crate) fn layer_name(t: &[Token]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for (i, tok) in t.iter().enumerate() {
         match (i % 2, tok) {
-            (0, Token::Ident(n)) => out.push(n.clone()),
+            (0, Token::Ident(n)) => out.push(n.to_string()),
             (1, Token::Delim('.')) => {}
             _ => return None,
         }
@@ -831,7 +834,7 @@ fn parse_import(prelude: &[Token]) -> Option<ImportRule> {
 fn import_condition(prelude: &[Token]) -> Option<(ImportRule, bool)> {
     let p = trim_ws(prelude);
     let (url, request, mut rest) = match p {
-        [Token::String(u), rest @ ..] | [Token::Url(u), rest @ ..] => (u.clone(), None, rest),
+        [Token::String(u), rest @ ..] | [Token::Url(u), rest @ ..] => (u.to_string(), None, rest),
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src") => {
             let end = block_end(p, 0);
             let request = crate::url_mod::parse_url_request(&p[..(end + 1).min(p.len())])?;
@@ -961,8 +964,26 @@ pub(crate) fn parse_declaration_list_in(tokens: &[Token], src: Option<Source>) -
 }
 
 fn declaration_list(tokens: &[Token], src: Option<Source>, list: List) -> Vec<Declaration> {
-    items(tokens, list).filter(|item| item.body.is_none())
-        .filter_map(|item| parse_declaration(item.head, src)).collect()
+    let mut out = Vec::with_capacity(declaration_bound(tokens));
+    out.extend(items(tokens, list).filter(|item| item.body.is_none())
+        .filter_map(|item| parse_declaration(item.head, src)));
+    out
+}
+
+/// The most declarations a block of only declarations can hold; 0, for no estimate, when it
+/// has a `{}` block.
+pub(crate) fn declaration_bound(tokens: &[Token]) -> usize {
+    let (mut ends, mut colons) = (0, 0);
+    let tokens = trim_ws(tokens);
+    for token in tokens {
+        match token {
+            Token::LeftBrace => return 0,
+            Token::Semicolon => ends += 1,
+            Token::Colon => colons += 1,
+            _ => {}
+        }
+    }
+    (ends + usize::from(tokens.last() != Some(&Token::Semicolon))).min(colons)
 }
 
 /// True when the `{}` block at `open` is all of the value of the declaration starting at
@@ -1004,7 +1025,7 @@ pub(crate) fn parse_declaration(tokens: &[Token], src: Option<Source>) -> Option
     if value.is_empty() && !custom && !raw_name.eq_ignore_ascii_case("initial-value") {
         return None;
     }
-    let name = if custom { raw_name.clone() } else { raw_name.to_ascii_lowercase() };
+    let name = if custom { raw_name.clone() } else { crate::values::lowercase(raw_name).into() };
     let mut val_vec = if name == "src" {
         crate::font_face::source_value(value)?
     } else if !crate::values::valid_declaration_value(value, false) {

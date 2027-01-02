@@ -10,6 +10,7 @@ use crate::{
         reserved_header, single, token, values, CREDENTIAL_FIELDS,
     },
     http_cache::{self, CacheKey, CacheStats, HttpCache, Lookup},
+    origin::StorageKey,
     schemes::fetch_local,
     tls_stream::{initiator, with_initiator, AddressSpace},
     BlobRegistry, ClientDisplay, ClientProfile, CookieJar, CredentialsMode, Headers, HttpProtocol, NetError, NetLimits,
@@ -137,6 +138,8 @@ impl FetchRequest {
 #[derive(Clone, Debug, Default)]
 pub struct FetchMetadata {
     pub destination: RequestDestination,
+    /// The top-level context of this request when a client hosts multiple windows.
+    pub top_level: Option<Origin>,
     /// The URL of the document that makes the request (its referrer source).
     pub referrer: Option<Url>,
     pub referrer_policy: ReferrerPolicy,
@@ -159,6 +162,7 @@ impl FetchMetadata {
             } else {
                 RequestDestination::Empty
             },
+            top_level: None,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             user_activated: is_nav && req.origin.is_none(),
@@ -523,8 +527,10 @@ impl<T: NetTransport> SharedFetchClient<T> {
         let response = run.execute(req, meta)?;
         if let Some((request, meta)) = again.filter(|_| served_stale) {
             let mut stale = self.stale.lock().unwrap_or_else(|e| e.into_inner());
-            if !stale.iter().any(|(queued, ..)| queued.url == request.url && queued.origin == request.origin) {
-                stale.push((request, meta, TOP_LEVEL.with_borrow(Clone::clone)));
+            let top = TOP_LEVEL.with_borrow(Clone::clone);
+            if !stale.iter().any(|(queued, settings, site)| queued.url == request.url && queued.origin == request.origin
+                && settings.top_level.as_ref().or(site.as_ref()) == meta.top_level.as_ref().or(top.as_ref())) {
+                stale.push((request, meta, top));
             }
         }
         let redirect_count = response.url_list.len().saturating_sub(1).min(u8::MAX as usize) as u8;
@@ -731,14 +737,15 @@ pub fn is_forbidden_request_header(name: &str, value: &str) -> bool {
             && header_items(value).any(is_forbidden_method))
 }
 
-/// Drops what follows the `Content-Length` bytes of an unframed body.
-fn trim_to_length(headers: &Headers, body: &mut Vec<u8>) -> Result<(), NetError> {
+/// Discard bytes past the declared message boundary and report premature EOF.
+pub(crate) fn trim_to_length(headers: &Headers, body: &mut Vec<u8>) -> Result<bool, NetError> {
     if values(headers, "transfer-encoding").next().is_none() {
         if let Some(len) = parse_content_length(headers)? {
             body.truncate(len);
+            return Ok(body.len() < len);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 impl<T: NetTransport> Fetch<'_, T> {
@@ -788,7 +795,7 @@ impl<T: NetTransport> Fetch<'_, T> {
                 return Err(NetError::InvalidHttp("forbidden fetch header"));
             }
         }
-        let FetchMetadata { destination, mut referrer, mut referrer_policy, user_activated, embedder_policy, display } = meta;
+        let FetchMetadata { destination, top_level, mut referrer, mut referrer_policy, user_activated, embedder_policy, display } = meta;
         // RFC 6265bis' "top-level navigation": cross-site SameSite=Lax cookies are sent and
         // SameSite cookies stored only for it.
         let top_level_navigation = mode == RequestMode::Navigate && destination == RequestDestination::Document;
@@ -802,7 +809,7 @@ impl<T: NetTransport> Fetch<'_, T> {
         };
         // RFC 6265bis §5.2.1: a nested document's "site for cookies" is its top-level site, or
         // none when the document is cross-site with it, which makes every request of it cross-site.
-        let top_level_site = TOP_LEVEL.with_borrow(Clone::clone).filter(|_| !top_level_navigation);
+        let top_level_site = top_level.or_else(|| TOP_LEVEL.with_borrow(Clone::clone)).filter(|_| !top_level_navigation);
         let mut cookie_chain = top_level_site.as_ref()
             .is_none_or(|top| self.cookies.with(|jar| jar.same_site(&document, top)));
         // A page may only embed a URL with credentials when it was loaded with the same ones; a load
@@ -815,7 +822,7 @@ impl<T: NetTransport> Fetch<'_, T> {
         }
         let mut wire_origin = document.clone();
         let mut wire = RawHttpRequest {
-            method,
+            method: method.into(),
             url,
             headers: vec![],
             body,
@@ -978,9 +985,10 @@ impl<T: NetTransport> Fetch<'_, T> {
                     CacheMode::Default if conditional => CacheMode::NoStore,
                     mode => mode,
                 };
-                let mut cache_key = (matches!(wire.method.as_str(), "GET" | "POST" | "PATCH") && cache_mode != CacheMode::NoStore
-                    && http_cache::request_cacheable(&wire.headers)).then(|| CacheKey {
-                    url: wire.url.without_fragment(), origin: document.clone(), credentials, credentialed: send_credentials,
+                let partition = StorageKey::from_origins(top_level, &document);
+                let mut cache_key = partition.as_ref().filter(|_| matches!(wire.method.as_str(), "GET" | "POST" | "PATCH")
+                    && cache_mode != CacheMode::NoStore && http_cache::request_cacheable(&wire.headers)).map(|key| CacheKey {
+                    url: wire.url.without_fragment(), partition: key.clone(), credentials, credentialed: send_credentials,
                 });
                 let request_time = if cache_key.is_some() { makepad_civil_time::now_secs() } else { 0 };
                 // Writes can supply a representation but must always reach the server.
@@ -999,8 +1007,13 @@ impl<T: NetTransport> Fetch<'_, T> {
                 // A pull reader needs the whole representation from byte zero
                 // and doesn't have access to the profile's shared dictionaries.
                 let streaming = self.detail.as_ref().is_some_and(|d| d.stream_cache.is_some());
-                let dictionaries = !streaming && secure && (mode != RequestMode::NoCors || origin_chain);
-                let partition = if mode == RequestMode::Navigate { &target } else { &document };
+                let dictionary_key = if streaming || !secure || (mode == RequestMode::NoCors && !origin_chain) {
+                    None
+                } else if mode == RequestMode::Navigate {
+                    StorageKey::from_origins(top_level, &target)
+                } else {
+                    partition
+                };
                 let mut prefix = None;
                 let (fresh, mut cached) = match lookup {
                     Lookup::Resume(stored) => {
@@ -1035,7 +1048,7 @@ impl<T: NetTransport> Fetch<'_, T> {
                     };
                     wire.headers.splice(at..at, fields);
                 }
-                let offer = if fresh.is_none() && dictionaries {
+                let offer = if let Some(partition) = dictionary_key.as_ref().filter(|_| fresh.is_none()) {
                     let now = makepad_civil_time::now_secs();
                     self.cache.with(|c| c.dictionary(partition, &wire.url, destination, send_credentials, now))
                         .filter(|offer| offer.add_to(&mut wire.headers))
@@ -1202,10 +1215,14 @@ impl<T: NetTransport> Fetch<'_, T> {
                     };
                     let allowed = check_access(&res.headers);
                     let request = selecting.as_ref().unwrap_or(&wire.headers);
-                    let defer = streaming && revalidated.is_none();
+                    // A followed redirect hands its reader back before the next hop.
+                    // Only a response known to be complete can be stored at headers.
+                    let empty_redirect = matches!(res.status, 301 | 302 | 303 | 307 | 308)
+                        && values(&res.headers, "transfer-encoding").next().is_none()
+                        && matches!(parse_content_length(&res.headers), Ok(Some(0)));
+                    let defer = streaming && revalidated.is_none() && !matches!(res.status, 204 | 205) && !empty_redirect;
                     let mut entry = cache_key.as_ref().filter(|_| allowed.is_ok()
-                        && (!defer || wire.method == "GET" && res.status == 200
-                            && (mode == RequestMode::Navigate || origin_chain))).and_then(|key| {
+                        && (!streaming || revalidated.is_some() || mode == RequestMode::Navigate || origin_chain)).and_then(|key| {
                         http_cache::Entry::new(
                             key, request, &wire, &res,
                             || match &cached {
@@ -1215,22 +1232,24 @@ impl<T: NetTransport> Fetch<'_, T> {
                             decoded, request_time, makepad_civil_time::now_secs(),
                         )
                     });
+                    if let Some((entry, partition)) = entry.as_mut().zip(dictionary_key.as_ref()) {
+                        entry.offer_as_dictionary(&wire.url, partition, self.limits.max_decompressed_bytes);
+                    }
+                    let write = !matches!(wire.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+                    let mut publish_epoch = Some(epoch);
+                    if write && res.status < 400 {
+                        // RFC 9111 §4.4: invalidate even if CORS hides the response.
+                        let urls = http_cache::invalidated_by(&wire.url, &res.headers);
+                        let complete = if defer { None } else { entry.take() };
+                        publish_epoch = self.cache.with(|c| c.after_write(&urls, complete, epoch));
+                    }
                     if let Some(WireDetail { stream_cache: Some(cache), pending, .. }) = self.detail.as_deref_mut().filter(|_| defer) {
-                        if let Some(entry) = entry.take() {
-                            *pending = Some(Box::new(http_cache::StreamCacheWrite::new(cache.clone(), entry, request.clone(), epoch)));
+                        if let Some((entry, version)) = entry.take().zip(publish_epoch) {
+                            *pending = Some(Box::new(http_cache::StreamCacheWrite::new(cache.clone(), entry, request.clone(), version)));
                             return Ok(res);
                         }
                     }
-                    if let Some(entry) = entry.as_mut().filter(|_| dictionaries) {
-                        entry.offer_as_dictionary(&wire.url, partition, self.limits.max_decompressed_bytes);
-                    }
-                    if !matches!(wire.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") {
-                        // RFC 9111 §4.4: invalidate even if CORS hides the response.
-                        if res.status < 400 {
-                            let urls = http_cache::invalidated_by(&wire.url, &res.headers);
-                            self.cache.with(|c| c.after_write(&urls, entry, epoch));
-                        }
-                    } else if let Some(key) = &cache_key {
+                    if let Some(key) = cache_key.as_ref().filter(|_| !write) {
                         self.cache.with(|c| c.record(key, request, entry, revalidated, epoch));
                     }
                     allowed?;
@@ -1389,7 +1408,7 @@ impl<T: NetTransport> Fetch<'_, T> {
             filter_response(&mut headers, cors_chain, credentials);
             let response = FetchResponse {
                 status,
-                status_text,
+                status_text: status_text.map(Into::into),
                 url: wire.url,
                 headers,
                 body,

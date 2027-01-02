@@ -66,6 +66,8 @@ pub enum PaintDamage<'a> {
     /// Only 2D transform values changed inside established scopes. The
     /// caller checked layout, stacking, overflow and inner scrolls.
     Transforms(&'a [LayoutNodeId]),
+    /// Transforms and opacities changed as in the two above, on one box or on several.
+    Effects(&'a [LayoutNodeId]),
     /// Empty absolute boxes moved within their unchanged containing
     /// block. Existing 2D transforms can also have changed in place.
     Positions { leaves: &'a [LayoutNodeId], transforms: &'a [LayoutNodeId] },
@@ -82,7 +84,7 @@ impl PaintDamage<'_> {
     /// confined to paint values leaves every inner port where it was.
     pub fn scrolls_to_check(self, scene: &Scene) -> &[ScrollNode] {
         let ports = &scene.property_tree.scrolls;
-        if matches!(self, Self::Viewport | Self::Opacities(_) | Self::Transforms(_) | Self::Positions { .. } | Self::Colors(_))
+        if matches!(self, Self::Viewport | Self::Opacities(_) | Self::Transforms(_) | Self::Effects(_) | Self::Positions { .. } | Self::Colors(_))
             && ports.first().is_some_and(|p| p.key.scroll_node == 0) {
             &ports[..1]
         } else {
@@ -179,8 +181,6 @@ enum MarkKind {
     Extend,
     Pop,
     Leaf,
-    /// The viewport's scrollbars, after everything.
-    Tail,
 }
 
 /// One paint op and where its items start.
@@ -222,14 +222,14 @@ struct KeptRun {
 }
 
 impl Leaf {
-    fn new(op: Option<Op>) -> Self {
+    fn new(op: Op) -> Self {
         let index = |i| u32::try_from(i).ok();
         match op {
-            Some(Op::Decor(i)) => index(i).map(Self::Decor),
-            Some(Op::Content(i)) => index(i).map(Self::Content),
-            Some(Op::Marker(i)) => index(i).map(Self::Marker),
-            Some(Op::TableEdges(i)) => index(i).map(Self::TableEdges),
-            Some(Op::Text { block, line, item } | Op::InlineDecor { block, line, item }) =>
+            Op::Decor(i) => index(i).map(Self::Decor),
+            Op::Content(i) => index(i).map(Self::Content),
+            Op::Marker(i) => index(i).map(Self::Marker),
+            Op::TableEdges(i) => index(i).map(Self::TableEdges),
+            Op::Text { block, line, item } | Op::InlineDecor { block, line, item } =>
                 index(block).zip(index(line)).zip(index(item)).map(|((b, l), i)| Self::Line(b, l, i)),
             _ => None,
         }.unwrap_or(Self::Other)
@@ -301,40 +301,37 @@ impl Occurrences {
     }
 }
 
-fn mark_of(tree: &PaintableTree, op: Option<Op>, at: usize) -> Mark {
+fn mark_of(tree: &PaintableTree, op: Op, at: usize) -> Mark {
     let line_node = |block: usize, line: usize, item: usize| match tree.nodes[block].lines[line].items[item] {
         LineItem::Text(ref t) => t.owner,
         LineItem::InlineBox { node, .. } | LineItem::Atomic { node } => node,
     };
     let (kind, node, ink) = match op {
-        None => (MarkKind::Tail, Some(0), None),
-        Some(op) => match op {
-            Op::PushRootScroll => (MarkKind::Push(Push::RootScroll), None, None),
-            Op::PushFixed => (MarkKind::Push(Push::Fixed), None, None),
-            Op::PushSticky(i) => (MarkKind::Push(Push::Sticky), Some(i), None),
-            Op::PushTransform(i) => (MarkKind::Push(Push::Transform), Some(i), None),
-            Op::PushScene3D => (MarkKind::Push(Push::Scene3D), None, None),
-            Op::PushClip(i) => (MarkKind::Push(Push::Clip), Some(i), None),
-            Op::PushLineClampFloatClip(i) => (MarkKind::Push(Push::LineClamp), Some(i), None),
-            Op::PushScroll(i) => (MarkKind::Push(Push::Scroll), Some(i), None),
-            Op::PushOpacity(i) => (MarkKind::Push(Push::Opacity), Some(i), None),
-            Op::PushFilter(i) | Op::PushInlineFilter { node: i, .. } => (MarkKind::Push(Push::Filter), Some(i), None),
-            Op::PushClipPath(i) | Op::PushMask(i) | Op::PushInlineClipPath { node: i, .. }
-            | Op::PushInlineMask { node: i, .. } => (MarkKind::Push(Push::Shape), Some(i), None),
-            Op::ExtendInlineMask { .. } => (MarkKind::Extend, None, None),
-            Op::PushBlend(i) => (MarkKind::Push(Push::Blend), Some(i), None),
-            Op::PushIsolate => (MarkKind::Push(Push::Isolate), None, None),
-            Op::PushBackdropHost => (MarkKind::Push(Push::BackdropHost), None, None),
-            Op::Pop => (MarkKind::Pop, None, None),
-            Op::Decor(i) | Op::TableEdges(i) | Op::Scrollbars(i) | Op::Marker(i) | Op::Content(i)
-            | Op::Outline { node: i, .. } => (MarkKind::Leaf, Some(i), None),
-            Op::InlineDecor { block, line, item } | Op::Text { block, line, item } => {
-                (MarkKind::Leaf, Some(line_node(block, line, item)), Some(block))
-            }
-        },
+        Op::PushRootScroll => (MarkKind::Push(Push::RootScroll), None, None),
+        Op::PushFixed => (MarkKind::Push(Push::Fixed), None, None),
+        Op::PushSticky(i) => (MarkKind::Push(Push::Sticky), Some(i), None),
+        Op::PushTransform(i) => (MarkKind::Push(Push::Transform), Some(i), None),
+        Op::PushScene3D => (MarkKind::Push(Push::Scene3D), None, None),
+        Op::PushClip(i) => (MarkKind::Push(Push::Clip), Some(i), None),
+        Op::PushLineClampFloatClip(i) => (MarkKind::Push(Push::LineClamp), Some(i), None),
+        Op::PushScroll(i) => (MarkKind::Push(Push::Scroll), Some(i), None),
+        Op::PushOpacity(i) => (MarkKind::Push(Push::Opacity), Some(i), None),
+        Op::PushFilter(i) | Op::PushInlineFilter { node: i, .. } => (MarkKind::Push(Push::Filter), Some(i), None),
+        Op::PushClipPath(i) | Op::PushMask(i) | Op::PushInlineClipPath { node: i, .. }
+        | Op::PushInlineMask { node: i, .. } => (MarkKind::Push(Push::Shape), Some(i), None),
+        Op::ExtendInlineMask { .. } => (MarkKind::Extend, None, None),
+        Op::PushBlend(i) => (MarkKind::Push(Push::Blend), Some(i), None),
+        Op::PushIsolate => (MarkKind::Push(Push::Isolate), None, None),
+        Op::PushBackdropHost => (MarkKind::Push(Push::BackdropHost), None, None),
+        Op::Pop => (MarkKind::Pop, None, None),
+        Op::Decor(i) | Op::TableEdges(i) | Op::Scrollbars(i) | Op::Marker(i) | Op::Content(i)
+        | Op::Outline { node: i, .. } => (MarkKind::Leaf, Some(i), None),
+        Op::InlineDecor { block, line, item } | Op::Text { block, line, item } => {
+            (MarkKind::Leaf, Some(line_node(block, line, item)), Some(block))
+        }
     };
     let index = |i: Option<usize>| i.map_or(NONE, |i| i as u32);
-    Mark { at, kind, node: index(node), ink: index(ink), bars: matches!(op, None | Some(Op::Scrollbars(_))) }
+    Mark { at, kind, node: index(node), ink: index(ink), bars: matches!(op, Op::Scrollbars(_)) }
 }
 
 /// The property nodes open at a point of the walk, as indices of the tables being built.
@@ -594,7 +591,6 @@ impl<'a> Walk<'a> {
             (Push::RootScroll, &DisplayItem::PushScroll { offset, .. }) => {
                 let container = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
                 let scroll = self.scroll(0, container, crate::root_scroll_bounds(tree), offset, root_wheel_policy(tree))?;
-                self.shows_only[scroll as usize] = tree.nodes.first().is_some_and(crate::painter_box::styled_scrollbar);
                 let transform = self.transform(NONE, push, self.cur.transform, TransformOp::Scroll(ScrollNodeId(scroll)), false);
                 self.root = Some((transform, scroll));
                 (state.transform, state.scroll) = (Some(transform), Some(scroll));
@@ -835,12 +831,12 @@ impl<'a> Walk<'a> {
                     }
                     None => {}
                 },
-                MarkKind::Leaf | MarkKind::Tail => {
+                MarkKind::Leaf => {
                     let owner = self.owner(node as usize);
                     self.extend(k, at..next, owner, node, false);
                     self.note(node, owner);
                     let tree = self.tree;
-                    if let Some(n) = tree.nodes.get(node as usize).filter(|_| kind == MarkKind::Leaf && !tree.subframes.is_empty()) {
+                    if let Some(n) = tree.nodes.get(node as usize).filter(|_| !tree.subframes.is_empty()) {
                         let scrolls = n.id.and_then(|id| tree.subframes.get(&id)).is_some_and(|sub| frame_wheel_range(sub).is_some());
                         if scrolls { self.site_wheel(n.content_rect()); }
                     }
@@ -850,15 +846,6 @@ impl<'a> Walk<'a> {
         self.close();
         next_kept == kept.len()
     }
-}
-
-/// A nested scroller can hold baked ink without preventing a viewport
-/// scroll. The viewport's own styled tracks form an independent last run.
-#[derive(Clone, Copy)]
-enum RootRefresh {
-    Held(Point),
-    Property,
-    Scrollbars(usize),
 }
 
 fn coverage(node: &ScrollNode, shows_only: bool) -> ScrollportCoverage {
@@ -889,7 +876,9 @@ struct Retained {
     scroll_sig: Option<u64>,
     /// All scroll-dependent ink is represented by property nodes.
     scrollable: bool,
-    root_refresh: RootRefresh,
+    /// The viewport's scroll when ink outside the property nodes depends on it.
+    /// A nested scroller can hold such ink without preventing a viewport scroll.
+    root_held: Option<Point>,
     placement_id: u64,
     targets: Targets,
     listeners: Box<[(LayoutNodeId, WheelHandling)]>,
@@ -1297,8 +1286,8 @@ impl SceneEmitter {
             if !isolate.is_empty() || items.len() != old.items.len() { return None; }
             let bounds = if matches!(inputs.damage, PaintDamage::Positions { .. }) {
                 if old.local_bounds == UNBOUNDED_INK || inputs.index.own_bounds.len() != tree.nodes.len() { return None; }
-                let marks = ops.iter().map(|&op| mark_of(tree, Some(op), 0));
-                Self::span_bounds(viewport, marks, 0, &items, inputs)
+                let marks = ops.iter().map(|&op| mark_of(tree, op, 0));
+                Self::span_bounds(marks, inputs)
             } else { old.local_bounds };
             let block = Self::finish(old.stacking_owner, old.property, bounds, items, &texts, inputs);
             if block.text != old.text || block.fonts != old.fonts || block.resource_gens != old.resource_gens
@@ -1346,18 +1335,19 @@ impl SceneEmitter {
     fn refresh(&mut self, tree: &PaintableTree, viewport: Size, inputs: &SceneInputs<'_>, paint_ops: &mut usize) -> Option<SceneEmission> {
         let retained = self.prev.as_mut()?;
         if (!retained.scrollable && matches!(inputs.damage, PaintDamage::Nodes(_)))
-            || matches!(retained.root_refresh, RootRefresh::Held(at) if at != tree.viewport_scroll)
+            || retained.root_held.is_some_and(|at| at != tree.viewport_scroll)
             || retained.placement_id != inputs.placement_id
             || (retained.scene.viewport, retained.scene.dpi) != (viewport, inputs.dpi)
             || retained.nodes != tree.nodes.len() || retained.content_size != tree.content_size
             || retained.scene.background != crate::painter::list_background(tree)
+            || retained.scene.scrollbars != crate::painter_box::root_scrollbars(tree, viewport)
             || retained.font_gen != inputs.fonts.face_generation()
             || inputs.wheel_listeners != &*retained.listeners || inputs.embedded_frames != &*retained.embedded {
             return None;
         }
         let mut scrolls = Vec::new();
         let matrices;
-        let (mut changes, matrix_nodes) = match inputs.damage {
+        let (changes, matrix_nodes) = match inputs.damage {
             PaintDamage::Colors(ids) => (Self::repaint_runs(retained, tree, inputs, ids, paint_ops)?, &[][..]),
             PaintDamage::Positions { leaves, transforms } => {
                 matrices = Self::position_transforms(tree, inputs, leaves, transforms)?;
@@ -1366,7 +1356,6 @@ impl SceneEmitter {
             PaintDamage::Transforms(ids) => (Vec::new(), ids),
             _ => (Vec::new(), &[][..]),
         };
-        let mut root_coverage = None;
         for (i, node) in inputs.damage.scrolls_to_check(&retained.scene).iter().enumerate() {
             let offset = match node.key.scroll_node.checked_sub(1) {
                 None => tree.viewport_scroll,
@@ -1378,24 +1367,14 @@ impl SceneEmitter {
             if !(s.min.x <= offset.x && offset.x <= s.max.x && s.min.y <= offset.y && offset.y <= s.max.y) {
                 return None;
             }
-            if let RootRefresh::Scrollbars(at) = retained.root_refresh {
-                let old = &retained.scene.blocks[at];
-                let mut block = (**old).clone();
-                block.items.clear();
-                crate::painter_box::scrollbars(tree, 0, viewport, &mut block.items);
-                *paint_ops += 1;
-                if block.items.len() != old.items.len() { return None; }
-                if block.items != old.items {
-                    block.local_bounds = Self::span_bounds(viewport, [mark_of(tree, None, 0)], 0, &block.items, inputs);
-                    changes.push((at, block));
-                }
-                root_coverage = Some(i);
-            }
             let state = ScrollRangeAndOffset { offset, ..s };
             scrolls.push((i, node.key, state));
         }
         let mut transforms = Vec::new();
-        for id in matrix_nodes {
+        let effects_of = if let PaintDamage::Effects(ids) = inputs.damage { ids } else { &[] };
+        let moved = effects_of.iter().filter(|id| retained.targets.contains_key(&(id.0, Table::Transform))
+            || tree.find(**id).is_none_or(|n| n.style.has_transform()));
+        for id in matrix_nodes.iter().chain(moved) {
             let target = retained.targets.get(&(id.0, Table::Transform))?.as_ref()?;
             let node = tree.find(*id)?;
             let m = crate::effects::node_paint_transform(node)?;
@@ -1409,10 +1388,14 @@ impl SceneEmitter {
             transforms.push((target.slot as usize, target.key, to));
         }
         let mut effects = Vec::new();
-        if let PaintDamage::Opacities(nodes) = inputs.damage {
+        if let PaintDamage::Opacities(nodes) | PaintDamage::Effects(nodes) = inputs.damage {
             for id in nodes {
-                let target = retained.targets.get(&(id.0, Table::Effect))?.as_ref()?;
                 let opacity = tree.find(*id)?.style.box_style.fx.opacity;
+                let target = match retained.targets.get(&(id.0, Table::Effect)) {
+                    // A box without an opacity scope only moved.
+                    None if opacity == 1. && !effects_of.is_empty() => continue,
+                    target => target?.as_ref()?,
+                };
                 let from = &retained.scene.property_tree.effects[target.slot as usize].value;
                 if opacity == from.opacity { continue; }
                 if !(0.0..1.0).contains(&opacity) || !(0.0..1.0).contains(&from.opacity) { return None; }
@@ -1452,8 +1435,7 @@ impl SceneEmitter {
         let blocks = retained.scene.blocks.len();
         let mut stats = EmitStats { blocks, kept_clean: blocks, display_items: retained.display_items, paint_ops: *paint_ops, ..Default::default() };
         let mut ops = Vec::new();
-        // Emit replacements in base order. When resources change the only
-        // simultaneous repaint here can be the root scrollbar at the end.
+        // Emit replacements in base order.
         if retained.resource_rev != inputs.resource_rev {
             let revision = |r: &ResourceGenRef| (inputs.resource_gen)(r.resource).max(1);
             for i in 0..blocks {
@@ -1479,13 +1461,10 @@ impl SceneEmitter {
             Arc::make_mut(&mut scene.blocks)[i] = block.clone();
             ops.push(BlockSpliceOp::ReplaceRange { start: i as u32, end: i as u32 + 1, blocks: vec![block] });
         }
-        if !ops.is_empty() || root_coverage.is_some() {
+        if !ops.is_empty() {
             stats.kept_clean -= ops.len();
             stats.rebuilt = ops.len();
             let scene = Arc::make_mut(&mut retained.scene);
-            if let Some(i) = root_coverage {
-                Arc::make_mut(&mut scene.paint_coverage)[i] = coverage(&scene.property_tree.scrolls[i], true);
-            }
             if !scene.embedded_surfaces.is_empty() {
                 scene.embedded_surfaces = embedded_placements(&scene.blocks, inputs.embedded_frames);
             }
@@ -1503,7 +1482,8 @@ impl SceneEmitter {
         let prev = self.prev.as_ref()?;
         let nodes = match inputs.damage {
             PaintDamage::Viewport => &[][..],
-            PaintDamage::Nodes(nodes) | PaintDamage::Opacities(nodes) | PaintDamage::Colors(nodes) | PaintDamage::Transforms(nodes) => nodes,
+            PaintDamage::Nodes(nodes) | PaintDamage::Opacities(nodes) | PaintDamage::Colors(nodes) | PaintDamage::Transforms(nodes)
+                | PaintDamage::Effects(nodes) => nodes,
             PaintDamage::All | PaintDamage::Positions { .. } | PaintDamage::Splice { .. } => return None,
         };
         // A change of global paint coordinates can affect a run without
@@ -1543,36 +1523,27 @@ impl SceneEmitter {
             .collect();
         if !inside.is_empty() { items = crate::frame_isolation::isolate_cross_origin(items, &inside); }
 
-        let local_bounds = Self::local_bounds(walk, run, &items, inputs);
+        let local_bounds = Self::local_bounds(walk, run, inputs);
         Self::finish(LayoutBoxId { slot: walk.id(run.owner as u32), gen: 0 }, walk.property(run.state),
             local_bounds, items, texts, inputs)
     }
 
-    fn local_bounds(walk: &Walk<'_>, run: &Run, items: &[DisplayItem], inputs: &SceneInputs<'_>) -> Rect {
+    fn local_bounds(walk: &Walk<'_>, run: &Run, inputs: &SceneInputs<'_>) -> Rect {
         if run.unbounded || inputs.index.own_bounds.len() != walk.tree.nodes.len() {
             UNBOUNDED_INK
         } else {
-            Self::span_bounds(walk.viewport, walk.marks[run.marks.clone()].iter().copied(), run.items.start, items, inputs)
+            Self::span_bounds(walk.marks[run.marks.clone()].iter().copied(), inputs)
         }
     }
 
-    fn span_bounds(viewport: Size, marks: impl IntoIterator<Item = Mark>, start: usize, items: &[DisplayItem], inputs: &SceneInputs<'_>) -> Rect {
+    fn span_bounds(marks: impl IntoIterator<Item = Mark>, inputs: &SceneInputs<'_>) -> Rect {
         let own = &inputs.index.own_bounds;
         let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut join = |b: [f32; 4]| (x0, y0, x1, y1) = (x0.min(b[0]), y0.min(b[1]), x1.max(b[2]), y1.max(b[3]));
         for mark in marks {
-            match mark.kind {
-                MarkKind::Leaf => for node in [mark.node, mark.ink] {
-                    if let Some(b) = own.get(node as usize) { join([b.x0, b.y0, b.x1, b.y1]); }
-                },
-                // The viewport's scrollbars are plain fills along its edges.
-                MarkKind::Tail => for item in items.get(mark.at.saturating_sub(start)..).unwrap_or(&[]) {
-                    match item {
-                        DisplayItem::FillRect { rect, .. } => join([rect.x, rect.y, rect.right(), rect.bottom()]),
-                        _ => join([0.0, 0.0, viewport.width, viewport.height]),
-                    }
-                },
-                _ => {}
+            if mark.kind != MarkKind::Leaf { continue; }
+            for node in [mark.node, mark.ink] {
+                if let Some(b) = own.get(node as usize) { join([b.x0, b.y0, b.x1, b.y1]); }
             }
         }
         if x1 < x0 || y1 < y0 {
@@ -1667,7 +1638,7 @@ impl SceneEmitter {
     pub fn emit(&mut self, tree: &PaintableTree, viewport: Size, inputs: &SceneInputs<'_>) -> SceneEmission {
         let mut paint_ops = 0;
         if !self.verify && matches!(inputs.damage, PaintDamage::Viewport | PaintDamage::Nodes([]) | PaintDamage::Opacities(_)
-            | PaintDamage::Colors(_) | PaintDamage::Transforms(_) | PaintDamage::Positions { .. }) {
+            | PaintDamage::Colors(_) | PaintDamage::Transforms(_) | PaintDamage::Effects(_) | PaintDamage::Positions { .. }) {
             if let Some(emission) = self.refresh(tree, viewport, inputs, &mut paint_ops) { return emission; }
         }
         let mut texts = DisplayList::new(viewport, tree.content_size, crate::painter::list_background(tree));
@@ -1702,8 +1673,8 @@ impl SceneEmitter {
         if replayed != 0 {
             assert_eq!(ops, crate::stacking::build_ops_with(tree, crate::stacking_order::StickyOps::All));
         }
-        let (mut isolate, mut marks) = (Vec::new(), Vec::with_capacity(ops.len() + 1));
-        let leaves: Box<[_]> = ops.iter().copied().map(Some).chain([None]).map(Leaf::new).collect();
+        let (mut isolate, mut marks) = (Vec::new(), Vec::with_capacity(ops.len()));
+        let leaves: Box<[_]> = ops.iter().copied().map(Leaf::new).collect();
         // Ranges close in stacking order, including nested groups.
         // Exclude scopes, outlines and any other non-replayable sources
         // without scanning a nested group twice.
@@ -1720,7 +1691,7 @@ impl SceneEmitter {
         let mut kept = splice_base.filter(|_| !anchors).map_or_else(Vec::new,
             |(p, parent, tail, moved)| p.splice_runs(tree, parent, tail, moved, &leaves));
         let mut pending = &kept[..];
-        let items = crate::painter::build_items_observed(tree, viewport, 0, &mut isolate, &mut texts, &ops,
+        let items = crate::painter::paint_ops(tree, viewport, 0, &mut isolate, &mut texts, &ops,
             &mut |op, at| {
                 let k = marks.len();
                 marks.push(mark_of(tree, op, at));
@@ -1810,7 +1781,7 @@ impl SceneEmitter {
                     self.next_block += 1;
                     let block = Arc::make_mut(&mut placed);
                     block.block_id = PaintBlockId(self.next_block);
-                    block.local_bounds = Self::local_bounds(&walk, run, &block.items, inputs);
+                    block.local_bounds = Self::local_bounds(&walk, run, inputs);
                     prints.push(fingerprint(block));
                     blocks.push(placed);
                     stats.rebuilt += 1;
@@ -1836,13 +1807,7 @@ impl SceneEmitter {
                     if clean && dirty.as_ref().is_some_and(|d| d.contains(&id)
                         || (mark.ink != NONE && d.contains(&walk.id(mark.ink)))) { clean = false; }
                     if mark.bars {
-                        // The viewport thumb can move independently of this
-                        // run's last stacking signature. Compare its fills.
-                        if mark.kind == MarkKind::Tail && prev.is_some_and(|p| matches!(p.root_refresh, RootRefresh::Scrollbars(_))) {
-                            clean = false;
-                        }
-                        let at = tree.nodes.get(mark.node as usize).filter(|_| mark.kind != MarkKind::Tail)
-                            .map_or(tree.viewport_scroll, |n| n.effective_scroll_offset());
+                        let at = tree.nodes[mark.node as usize].effective_scroll_offset();
                         (at.x.to_bits(), at.y.to_bits()).hash(&mut h);
                     }
                 }
@@ -1934,25 +1899,14 @@ impl SceneEmitter {
             }
         }
         let scrollable = !held && !walk.scroll_ink && !walk.shows_only.contains(&true);
-        let root_refresh = match walk.root {
-            Some((_, root)) if !root_held => {
-                if !walk.shows_only[root as usize] {
-                    RootRefresh::Property
-                } else if walk.runs.last().is_some_and(|run| run.marks == (marks.len() - 1..marks.len())) {
-                    RootRefresh::Scrollbars(walk.runs.len() - 1)
-                } else {
-                    RootRefresh::Held(tree.viewport_scroll)
-                }
-            }
-            _ => RootRefresh::Held(tree.viewport_scroll),
-        };
+        let root_held = (root_held || walk.root.is_none()).then_some(tree.viewport_scroll);
         let scene = Arc::new(Scene {
-            viewport, dpi: inputs.dpi, background: texts.background, blocks: blocks.into(),
+            viewport, dpi: inputs.dpi, background: texts.background, scrollbars: crate::painter_box::root_scrollbars(tree, viewport), blocks: blocks.into(),
             property_tree: Arc::new(std::mem::take(&mut walk.props)), wheel_regions: wheel_regions.into(),
             embedded_surfaces: embedded, anim_tracks: tracks.into(), paint_coverage: coverage.into(),
         });
         let delta = match prev.filter(|prev| prev.placement_id == inputs.placement_id).map(|prev| &*prev.scene) {
-            Some(old) if (old.viewport, old.dpi, old.background) == (scene.viewport, scene.dpi, scene.background) => {
+            Some(old) if (old.viewport, old.dpi, old.background, old.scrollbars) == (scene.viewport, scene.dpi, scene.background, scene.scrollbars) => {
                 let same_blocks = old.blocks.len() == scene.blocks.len()
                     && old.blocks.iter().zip(scene.blocks.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
                 let same_tables = old.wheel_regions == scene.wheel_regions && old.embedded_surfaces == scene.embedded_surfaces
@@ -1988,7 +1942,7 @@ impl SceneEmitter {
         (self.keys, self.next_key) = (keys, next_key);
         self.prev = Some(Retained {
             scene: scene.clone(), display_items: stats.display_items, sigs, prints, owner_of, edges, font_gen: inputs.fonts.face_generation(),
-            resource_rev: inputs.resource_rev, scroll_sig, scrollable, root_refresh, placement_id: inputs.placement_id,
+            resource_rev: inputs.resource_rev, scroll_sig, scrollable, root_held, placement_id: inputs.placement_id,
             targets, links, runs, leaves, flows: flows.into(), outputs, nodes: tree.nodes.len(), content_size: tree.content_size,
             listeners: inputs.wheel_listeners.into(), embedded: inputs.embedded_frames.into(),
         });

@@ -279,9 +279,12 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             let fetch = name != "textureSize";
             let coord = if fetch { Some(self.lower_expr(c_arg)?) } else { None };
             let lod_expr = self.lower_expr(if fetch { &args[2] } else { c_arg })?;
-            let lod_local = self.f.local(shader_ident_id("query_lod"), 0, TY_I32, false, LocalKind::Temp);
-            self.stmts.push(Stmt::Local(lod_local, lod_expr));
-            let lod = self.f.expr(ExprKind::Local(lod_local), TY_I32);
+            // A literal stays one: some backends have a texture's first level alone.
+            let lod = if matches!(self.f.exprs[lod_expr as usize].kind, ExprKind::Lit(_)) { lod_expr } else {
+                let lod_local = self.f.local(shader_ident_id("query_lod"), 0, TY_I32, false, LocalKind::Temp);
+                self.stmts.push(Stmt::Local(lod_local, lod_expr));
+                self.f.expr(ExprKind::Local(lod_local), TY_I32)
+            };
             let zero = self.f.expr(ExprKind::Lit(IrLit::I32(0)), TY_I32);
             let one = self.f.expr(ExprKind::Lit(IrLit::I32(1)), TY_I32);
             // The shift itself must also be defined when the requested LOD is out of range.

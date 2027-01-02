@@ -39,6 +39,7 @@ fn w2a_bfcache_budget_and_eviction() {
     assert!(tab.bfcache_bytes() > 0);
     tab.handle_command(PageCommand::Back, &mut FixedTextMeasurer);
     assert_eq!(tab.title(), "8");
+    assert_eq!(eval(&mut tab, "var prior = performance.mark('prior'); prior.navigationId > 0"), "true");
     assert_eq!(eval(&mut tab, "[next(),scrollY,events.join('|')].join()"), "2,120,show:false|hide:true|show:true");
     tab.handle_command(PageCommand::Back, &mut FixedTextMeasurer);
     tab.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(2));
@@ -46,6 +47,7 @@ fn w2a_bfcache_budget_and_eviction() {
     assert_eq!(eval(&mut tab, "next()"), "1");
     tab.handle_command(PageCommand::Forward, &mut FixedTextMeasurer);
     assert_eq!(eval(&mut tab, "next()"), "3");
+    assert_eq!(eval(&mut tab, "performance.mark('restored').navigationId > prior.navigationId"), "true");
     // Restoring a live realm preserves its original performance timeline.
     // The legacy and current APIs must describe the same navigation.
     assert_eq!(eval(&mut tab, "[performance.getEntriesByType('navigation')[0].type,performance.navigation.type].join()"), "navigate,0");

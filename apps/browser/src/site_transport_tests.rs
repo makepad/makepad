@@ -208,12 +208,12 @@ fn an_inactive_video_releases_its_old_queue_without_drawing_or_taking_a_new_pict
 }
 
 #[test]
-fn sites_browse_as_chrome_on_macos() {
+fn sites_browse_under_the_browsers_own_name() {
     with_native(|_, view| {
         let services = view.native.as_ref().unwrap().services();
         let profile = services.config.client_profile();
         assert_eq!(profile.wire_profile, makepad_web_net::WireProfile::ChromiumMacOs);
-        assert_eq!(services.config.effective_user_agent(), makepad_web_net::CHROMIUM_USER_AGENT);
+        assert_eq!(services.config.effective_user_agent(), makepad_web_net::BROWSER_USER_AGENT);
         assert!(profile.ua_client_hints.is_some() && profile.send_fetch_metadata);
     });
 }
@@ -671,7 +671,7 @@ fn a_crashed_or_stuck_site_is_contained_and_reload_recovers_it() {
         view.after_native(cx);
         let info = view.active_status_info();
         assert_eq!(info.site_status.as_deref(), Some("Page unresponsive — click Stop to terminate"));
-        assert!(info.loading, "the stuck page shows as loading so Stop is offered");
+        assert!(info.can_stop && !info.loading, "Stop is offered for the stuck page, which is not loading");
 
         let native = view.native.as_mut().unwrap();
         let surface = &mut view.native_surface;
@@ -2034,6 +2034,23 @@ fn embedded_surface_input_repaint_retirement_and_partitioned_storage() {
         n.wheel_scroll(cx,s,at.x,at.y,0.,-20.);
         until(cx,n,s,"child takes reversal", |_,s| s.resources().surface_compositor(wire).unwrap().displayed_scroll.y == bottom - 20.);
         assert_eq!(s.compositor().local_scroll.y,0.);
+        // A smooth notch over the child: its site hears it, then takes the glide's steps.
+        let notch = wt::Point::new(0.,-20.);
+        assert_eq!(n.start_glide(s,at,notch), crate::scroll_coalesce::WheelStart::Ask);
+        n.wheel_step(cx,s,at.x,at.y,0.,-20.,Some(notch),WheelAct::Ask);
+        let mut allowed = None;
+        for _ in 0..500 {
+            allowed = n.next_allowed_wheel(s);
+            if allowed.is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            n.drain_events(cx,s);
+        }
+        let (w,_) = allowed.expect("child lets the notch through");
+        assert_eq!((w.x,w.y,w.dx,w.dy), (at.x,at.y,0.,-20.));
+        assert_eq!(s.resources().surface_compositor(wire).unwrap().displayed_scroll.y, bottom - 20., "asking scrolls nothing");
+        for _ in 0..4 { n.glide_step(cx,s,crate::scroll_coalesce::PendingWheel { dy: -5., ..w },None); }
+        until(cx,n,s,"child glides", |_,s| s.resources().surface_compositor(wire).unwrap().displayed_scroll.y == bottom - 40.);
+        assert_eq!(s.compositor().local_scroll.y,0.);
         send(cx,n,s,id,"write");
         wait_for(cx,n,s,"storage write", |n| page_logged(n,id,"saved"));
         n.render_frame(cx,s,16_000_000);
@@ -2126,5 +2143,69 @@ fn a_rejected_retry_does_not_strand_the_next_render() {
         native.retry_sends(surface);
         assert!(surface.compositor().in_flight_cycle.is_none());
         native.transports.get_mut(&key).unwrap().transport = live;
+    });
+}
+
+/// A redirect to another site brings the open response along: what has arrived shows there while
+/// the server still writes, as the one navigation it is.
+#[test]
+fn a_redirected_page_shows_in_its_own_site_while_its_body_still_arrives() {
+    use makepad_web_net::{BodyWriter, CancelToken, IncomingBody, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse,
+        StreamHead, StreamRequest, StreamResponse};
+    use std::sync::{mpsc, Mutex};
+
+    static OPENED: Mutex<Option<mpsc::Sender<(BodyWriter, CancelToken)>>> = Mutex::new(None);
+    struct Server;
+    impl NetTransport for Server {
+        fn round_trip(&self, _: &RawHttpRequest, _: &NetLimits) -> Result<RawHttpResponse, NetError> { Err(NetError::NoMockRoute) }
+
+        fn round_trip_stream(&self, req: StreamRequest, cancel: CancelToken) -> Result<StreamResponse, NetError> {
+            let (writer, body) = IncomingBody::pipe(req.window, cancel.clone())?;
+            let (status, field) = match req.url.as_str().as_str() {
+                "http://bare.test/" => (302, ("Location", "https://www.bare.test/")),
+                "https://www.bare.test/" => (200, ("Content-Type", "text/html;charset=utf-8")),
+                _ => return Err(NetError::NoMockRoute),
+            };
+            if status == 200 { OPENED.lock().unwrap().as_ref().unwrap().send((writer, cancel)).unwrap(); } else { writer.finish(Vec::new())?; }
+            let headers = vec![(field.0.into(), field.1.into())];
+            Ok(StreamResponse { head: StreamHead { status, status_text: None, headers, peer_ip: None }, body })
+        }
+    }
+
+    let (sender, opened) = mpsc::channel();
+    *OPENED.lock().unwrap() = Some(sender);
+    with_native(|cx, view| {
+        view.native.as_mut().unwrap().create_session = |size, config| PageSession::with_transport(size, config, Server);
+        let mut open = |view: &mut WebView| {
+            let id = view.new_tab(cx, "http://bare.test/", true);
+            let native = view.native.as_mut().unwrap();
+            let generation = native.tabs[&id].navigation.generation;
+            let (mut writer, cancel) = opened.recv_timeout(Duration::from_secs(5)).unwrap();
+            writer.write(b"<!doctype html><title>half</title><p>First paragraph</p>").unwrap();
+            wait_for(cx, native, &mut view.native_surface, "the first half", |n| {
+                n.tabs[&id].chrome.title == "half" && n.tabs[&id].latest_frame.is_some()
+            });
+            let tab = &native.tabs[&id];
+            assert_eq!((tab.chrome.url.as_str(), &tab.site_key), ("https://www.bare.test/", &SiteKey::from_url("https://www.bare.test/")));
+            assert!(tab.loading(), "the server has not finished");
+            assert_eq!(tab.navigation.generation, generation, "one navigation, whichever site shows it");
+            (id, writer, cancel)
+        };
+        let (whole, mut writer, _) = open(view);
+        let (stopped, _open, cancel) = open(view);
+        let (left, _open, gone) = open(view);
+
+        let native = view.native.as_mut().unwrap();
+        writer.write(b"<p>Second</p><script>document.title = document.querySelectorAll('p').length</script>").unwrap();
+        writer.finish(Vec::new()).unwrap();
+        native.command(cx, &mut view.native_surface, stopped, wt::PageCommand::Stop);
+        wait_for(cx, native, &mut view.native_surface, "the end of both", |n| {
+            !n.tabs[&whole].loading() && n.tabs[&whole].chrome.title == "2" && !n.tabs[&stopped].loading() && cancel.is_cancelled()
+        });
+        assert!(!gone.is_cancelled());
+        view.close_tab(cx, left);
+        let native = view.native.as_mut().unwrap();
+        wait_for(cx, native, &mut view.native_surface, "the closed tab's response", |_| gone.is_cancelled());
+        assert!(opened.try_recv().is_err(), "no document was asked for twice");
     });
 }

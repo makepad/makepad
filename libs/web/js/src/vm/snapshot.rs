@@ -322,22 +322,98 @@ impl VmTemplate {
     }
 }
 
-thread_local! {
-    static DEFAULT_TEMPLATE: RefCell<Option<VmTemplate>> = const { RefCell::new(None) };
+/// What this thread has made so far of the pristine post-`builtins::install` realm.
+enum Pristine {
+    Unused,
+    /// The first `Vm`, made ahead of its need ([`prepare`]).
+    Prepared(Box<Vm>),
+    /// One `Vm`, made directly: many threads never need another.
+    Once,
+    Template(VmTemplate),
 }
 
-/// Creates a fresh `Vm` by cloning the thread-local pristine post-`builtins::install`
-/// template (bootstrapping it lazily on first call per thread).
+thread_local! {
+    static PRISTINE: RefCell<Pristine> = const { RefCell::new(Pristine::Unused) };
+}
+
+fn default_template() -> VmTemplate {
+    VmTemplate::capture(&Vm::new_cold(JsBudget::default())).expect("pristine Vm must be capturable")
+}
+
+/// Whether the thread's next `Vm` installs the built-ins, which [`prepare`] does ahead.
+pub(crate) fn is_unprepared() -> bool {
+    PRISTINE.with_borrow(|pristine| matches!(pristine, Pristine::Unused | Pristine::Once))
+}
+
+/// Makes the thread's first `Vm` now, or the template of its later ones, for
+/// [`new_from_default_template`] to hand out.
+pub(crate) fn prepare() {
+    PRISTINE.with_borrow_mut(|pristine| match pristine {
+        Pristine::Unused => *pristine = Pristine::Prepared(Box::new(Vm::new_cold(JsBudget::default()))),
+        Pristine::Once => *pristine = Pristine::Template(default_template()),
+        Pristine::Prepared(_) | Pristine::Template(_) => {}
+    });
+}
+
+/// Creates a fresh `Vm`: the thread's first directly or as [`prepare`]d, and each later one as a
+/// clone of the template the second captures.
 pub(crate) fn new_from_default_template(budget: JsBudget) -> Vm {
-    DEFAULT_TEMPLATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if let Some(tmpl) = guard.as_ref() {
-            return tmpl.instantiate(budget);
+    PRISTINE.with(|cell| {
+        let mut pristine = cell.borrow_mut();
+        match &*pristine {
+            Pristine::Unused | Pristine::Prepared(_) => {
+                let mut vm = match std::mem::replace(&mut *pristine, Pristine::Once) {
+                    Pristine::Prepared(vm) => *vm,
+                    _ => Vm::new_cold(budget),
+                };
+                (vm.budget, vm.fuel) = (budget, budget.ops_remaining);
+                vm.heap.update_gc_threshold(budget.max_heap_bytes);
+                if !budget.enable_shared_array_buffer {
+                    vm.set_shared_array_buffer_exposed(false);
+                }
+                // As a clone starts: what the built-ins asked for is done with.
+                vm.heap.safepoint_threshold.set(if vm.safepoint_needed() { u32::MAX } else { 0 });
+                vm
+            }
+            Pristine::Once => {
+                let tmpl = default_template();
+                let vm = tmpl.instantiate(budget);
+                *pristine = Pristine::Template(tmpl);
+                vm
+            }
+            Pristine::Template(tmpl) => tmpl.instantiate(budget),
         }
-        let cold = Vm::new_cold(JsBudget::default());
-        let tmpl = VmTemplate::capture(&cold).expect("pristine Vm must be capturable");
-        let vm = tmpl.instantiate(budget);
-        *guard = Some(tmpl);
-        vm
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{JsBudget, JsRuntime};
+
+    #[test]
+    fn the_first_realm_of_a_thread_is_like_the_later_ones() {
+        // A thread of its own has made no realm yet.
+        std::thread::spawn(|| {
+            let open = JsBudget::default();
+            // The last has less room than the built-ins take.
+            for (budget, runs) in [(open, true), (JsBudget { enable_shared_array_buffer: false, ..open }, true),
+                (JsBudget { max_heap_bytes: 1 << 16, ..open }, false)] {
+                let seen: Vec<_> = (0..4).map(|i| {
+                    // Cold, made ahead, by a template made ahead, then by the same one.
+                    if i < 2 { super::PRISTINE.set(super::Pristine::Unused); }
+                    assert_eq!(JsRuntime::next_is_unprepared(), i < 3);
+                    if i > 0 { JsRuntime::prepare_next(); }
+                    let mut rt = JsRuntime::with_budget(budget);
+                    let pending = rt.vm.heap.safepoint_threshold.get();
+                    let names = rt.eval("Object.getOwnPropertyNames(globalThis).join() + typeof SharedArrayBuffer", "a.js")
+                        .map(|names| rt.vm.str_of(names.as_str_id().unwrap()).to_owned()).map_err(|e| format!("{e:?}"));
+                    (pending, rt.vm.budget.max_heap_bytes, names)
+                }).collect();
+                assert_eq!(seen[0], seen[1]);
+                assert_eq!(seen[1], seen[2]);
+                assert_eq!(seen[2], seen[3]);
+                assert_eq!(seen[0].2.is_ok(), runs);
+            }
+        }).join().unwrap();
+    }
 }

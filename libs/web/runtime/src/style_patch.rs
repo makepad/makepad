@@ -223,6 +223,17 @@ fn stable_transform(n: &PaintNode, new: &ComputedStyle) -> bool {
             b.motion_path().is_none() && !b.transform_list().iter().any(|op| op.is_3d()))
 }
 
+/// Two samples of a transform, an opacity or both, inside the same scopes.
+fn stable_effects(n: &PaintNode, new: &ComputedStyle) -> bool {
+    if stable_transform(n, new) || opacity_scope(n, new) { return true; }
+    let mut moved = new.clone();
+    let (from, to) = (&n.style.box_style.fx, moved.box_style.fx_mut());
+    (to.opacity, to.animated_opacity) = (from.opacity, from.animated_opacity);
+    let mut faded = (*n.style).clone();
+    copy_transform_props(&mut faded.box_style, &new.box_style);
+    stable_transform(n, &moved) && opacity_values(n, new) && same_except_opacity(&faded, new)
+}
+
 /// Neither the stacking order nor a visible opacity scope changes shape.
 pub(crate) fn stable_opacity(n: &PaintNode, new: &ComputedStyle) -> bool {
     // The windowed list may have skipped edits below an invisible parent.
@@ -231,13 +242,14 @@ pub(crate) fn stable_opacity(n: &PaintNode, new: &ComputedStyle) -> bool {
 
 /// A scene keeps all of the ink under an opacity scope, including at zero.
 fn opacity_scope(n: &PaintNode, new: &ComputedStyle) -> bool {
+    opacity_values(n, new) && same_except_opacity(&n.style, new)
+}
+
+fn opacity_values(n: &PaintNode, new: &ComputedStyle) -> bool {
     let (from, to) = (n.style.box_style.fx.opacity, new.box_style.fx.opacity);
-    if !(0.0..1.0).contains(&from) || !(0.0..1.0).contains(&to) || from == to
-        || n.style.inherited.visibility != makepad_web_css::Visibility::Visible
-        || n.fragment_count > 1 || n.content == PaintContent::Inline {
-        return false;
-    }
-    same_except_opacity(&n.style, new)
+    (0.0..1.0).contains(&from) && (0.0..1.0).contains(&to) && from != to
+        && n.style.inherited.visibility == makepad_web_css::Visibility::Visible
+        && n.fragment_count <= 1 && n.content != PaintContent::Inline
 }
 
 /// Changing RGB leaves an existing paint run's sources in place. A
@@ -817,6 +829,8 @@ pub(crate) fn patch_paint_nodes(host: &mut WebHost, patches: &[(NodeId, usize, C
     } else if !bounds_roots.is_empty() {
         if patches.iter().all(|(_, idx, new, text)| !text && stable_transform(&host.paint_tree.nodes[*idx], new)) {
             SceneChange::Transforms
+        } else if patches.iter().all(|(_, idx, new, text)| !text && stable_effects(&host.paint_tree.nodes[*idx], new)) {
+            SceneChange::Effects
         } else {
             SceneChange::Nodes
         }
@@ -848,7 +862,7 @@ pub(crate) fn patch_paint_nodes(host: &mut WebHost, patches: &[(NodeId, usize, C
         // without changing any of its ink. Scroll ranges, masks, filters
         // and 3D surfaces can read that overflow directly. Wheel regions
         // are checked against the listeners at scene publication.
-        let overflow_inks = !overflow_moved.is_empty() && (change != SceneChange::Transforms
+        let overflow_inks = !overflow_moved.is_empty() && (!matches!(change, SceneChange::Transforms | SceneChange::Effects)
             || overflow_moved.iter().any(|&at| {
                 let n = &host.paint_tree.nodes[at];
                 let b = &n.style.box_style;

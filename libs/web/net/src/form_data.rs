@@ -48,7 +48,7 @@ pub fn parse_form_data(content_type: &str, body: &[u8]) -> Result<Vec<FormDataEn
             Ok(params
                 .0
                 .into_iter()
-                .map(|(name, v)| FormDataEntry { name, value: FormDataValue::Text(v) })
+                .map(|(name, v)| FormDataEntry { name: name.into(), value: FormDataValue::Text(v.into()) })
                 .collect())
         }
         "multipart/form-data" => {

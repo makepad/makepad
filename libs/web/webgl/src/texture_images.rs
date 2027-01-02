@@ -5,6 +5,7 @@ use makepad_web_types::{GpuDevice, GpuError, GpuTextureAspect, GpuTextureCopyEnd
     GpuTextureCopyOp, GpuTextureDesc, GpuTextureDimension, GpuTextureFormat, GpuTextureId, GpuTextureUsage};
 use crate::constants as gl;
 use crate::resources::GlTexture;
+use crate::state::WebGlContext;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TextureImage {
@@ -41,9 +42,28 @@ impl TextureImage {
     }
 }
 
+impl WebGlContext {
+    /// Redefines images of texture `id` as one step. While `edit` runs, no image of the texture is
+    /// destroyed. If it fails, the texture is again what it was and only the images `edit` made go;
+    /// otherwise the images it replaced go. A pending pass that uses the texture is submitted first:
+    /// a refused pass gives its attachments' first clears back, and that is part of what the texture was.
+    pub(crate) fn redefine_images<T, E>(&mut self, id: u64, edit: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        self.flush_if_pass_uses_images(id);
+        let before = self.textures[&id].clone();
+        let result = edit(self);
+        let t = self.textures.get_mut(&id).unwrap();
+        let dropped = if result.is_ok() { before } else { std::mem::replace(t, before) };
+        let kept = t.image_ids();
+        for image in dropped.image_ids() {
+            if !kept.contains(&image) { self.device.destroy_texture(image); }
+        }
+        result
+    }
+}
+
+/// The methods that redefine images destroy none: call them in [`WebGlContext::redefine_images`].
 impl GlTexture {
-    /// Update the primary allocation and its dimensions together. The caller
-    /// releases or keeps the old images according to the kind of redefinition.
+    /// Update the primary allocation and its dimensions together.
     pub(crate) fn set_storage(
         &mut self, id: GpuTextureId, format: GpuTextureFormat, internal: u32, size: [u32; 3], levels: u32,
     ) {
@@ -68,30 +88,33 @@ impl GlTexture {
             height: (self.height >> level).max(1), format: self.format, internal: self.gl_internal_format })
     }
 
-    fn release_unused(&self, device: &mut dyn GpuDevice, id: GpuTextureId) {
-        if self.gpu_id != Some(id) && !self.separate_images.values().any(|i| i.id == id) { device.destroy_texture(id); }
+    /// Every allocation that holds an image, once.
+    fn image_ids(&self) -> Vec<GpuTextureId> {
+        let mut ids: Vec<_> = self.separate_images.values().map(|i| i.id).chain(self.gpu_id).collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        ids
     }
 
-    fn remove_separate(&mut self, device: &mut dyn GpuDevice, key: (u32, u32)) {
-        if let Some(old) = self.separate_images.remove(&key) { self.release_unused(device, old.id); }
-    }
-
-    pub(crate) fn define_empty(&mut self, device: &mut dyn GpuDevice, level: u32, face: u32, image: EmptyImage) {
+    pub(crate) fn define_empty(&mut self, level: u32, face: u32, image: EmptyImage) {
         self.empty_images.insert((level, face), image);
-        self.remove_separate(device, (level, face));
+        self.separate_images.remove(&(level, face));
         self.upload_types.remove(&(level, face));
         self.defined[face as usize] &= !(1 << level);
         self.uninit_ds.retain(|p| *p != (level, face));
     }
 
     pub(crate) fn release_images(&mut self, device: &mut dyn GpuDevice) {
+        for id in self.image_ids() { device.destroy_texture(id); }
+        self.forget_images();
+    }
+
+    /// Leaves the texture without images.
+    pub(crate) fn forget_images(&mut self) {
         self.empty_images.clear();
         self.upload_types.clear();
-        let mut ids: Vec<_> = self.separate_images.drain().map(|(_, i)| i.id).collect();
-        ids.extend(self.gpu_id.take());
-        ids.sort_unstable_by_key(|id| id.0);
-        ids.dedup();
-        for id in ids { device.destroy_texture(id); }
+        self.separate_images.clear();
+        self.gpu_id = None;
     }
 
     /// The caller orders this allocation with prior draws and initializes the returned image.
@@ -101,7 +124,7 @@ impl GlTexture {
         let same_shape = |i: &TextureImage| (i.width, i.height, i.format, i.internal) == (width, height, format, internal);
         if let Some(image) = self.primary_image(level, face).filter(same_shape) {
             self.empty_images.remove(&key);
-            self.remove_separate(device, key);
+            self.separate_images.remove(&key);
             self.define(level, face);
             return Ok((image, false));
         }
@@ -114,8 +137,7 @@ impl GlTexture {
         }).min_by_key(|(l, _)| *l);
         if let Some((_, image)) = parent {
             self.empty_images.remove(&key);
-            let previous = self.separate_images.insert(key, image);
-            if let Some(previous) = previous { self.release_unused(device, previous.id); }
+            self.separate_images.insert(key, image);
             self.defined[face as usize] &= !(1 << level);
             return Ok((image, false));
         }
@@ -130,14 +152,12 @@ impl GlTexture {
         self.empty_images.remove(&key);
         let image = TextureImage { id, mip: 0, layer: face, width, height, format, internal };
         if level != 0 || (cube && face != 0 && self.gpu_id.is_some()) {
-            self.remove_separate(device, key);
             self.separate_images.insert(key, image);
             self.defined[face as usize] &= !(1 << level);
             self.collect_mip_images(device, level, image)?;
             return Ok((image, true));
         }
-        // Keep the images of the previous allocation alive until redefined or copied.
-        let old = self.gpu_id;
+        // The other images of the previous allocation stay until redefined or copied.
         for l in 0..self.mip_levels {
             for f in 0..layers {
                 if (l, f) != key && self.is_defined(l, f) {
@@ -146,10 +166,8 @@ impl GlTexture {
             }
         }
         self.set_storage(id, format, internal, [width, height, layers], mips);
-        let separate = self.separate_images.remove(&key);
+        self.separate_images.remove(&key);
         self.define(level, face);
-        if let Some(i) = separate.filter(|i| Some(i.id) != old) { self.release_unused(device, i.id); }
-        if let Some(old) = old { self.release_unused(device, old); }
         self.collect_mip_images(device, level, image)?;
         Ok((image, true))
     }
@@ -163,57 +181,82 @@ impl GlTexture {
             let to = root.sublevel(level - base, face);
             if (from.width, from.height, from.format, from.internal) != (to.width, to.height, to.format, to.internal) { continue; }
             from.copy_to(device, to, 1)?;
-            self.store_image(device, level, face, to);
+            self.store_image(level, face, to);
         }
         Ok(())
     }
 
-    fn store_image(&mut self, device: &mut dyn GpuDevice, level: u32, face: u32, image: TextureImage) {
+    fn store_image(&mut self, level: u32, face: u32, image: TextureImage) {
         self.empty_images.remove(&(level, face));
-        let old = if self.gpu_id == Some(image.id) {
+        if self.gpu_id == Some(image.id) {
             self.define(level, face);
-            self.separate_images.remove(&(level, face))
+            self.separate_images.remove(&(level, face));
         } else {
             self.defined[face as usize] &= !(1 << level);
-            self.separate_images.insert((level, face), image)
-        };
-        if let Some(i) = old { self.release_unused(device, i.id); }
+            self.separate_images.insert((level, face), image);
+        }
     }
 
-    pub(crate) fn generate_levels(&mut self, device: &mut dyn GpuDevice, root: TextureImage, usage: GpuTextureUsage) -> Result<(), GpuError> {
+    /// Fills the levels after `root`, the base level. Other levels keep their texels, and a refusal
+    /// changes no level: unless the device fills the whole allocation in one step, a new one replaces it.
+    pub(crate) fn generate_levels(&mut self, device: &mut dyn GpuDevice, mut root: TextureImage, usage: GpuTextureUsage) -> Result<(), GpuError> {
         let (base, last) = (self.base_image_level(), self.last_image_level());
         if last <= base { return Ok(()); }
         let volume = self.target == Some(gl::TEXTURE_3D);
         let cube = self.target == Some(gl::TEXTURE_CUBE_MAP);
         let array = self.target == Some(gl::TEXTURE_2D_ARRAY);
-        let layers = if cube { 6 } else if volume { (self.depth_or_layers >> base).max(1) } else { self.depth_or_layers.max(1) };
+        let faces = if cube { 6 } else { 1 };
+        let depth = if cube { 6 } else { self.depth_or_layers.max(1) };
+        let slices = |level: u32| if volume { (depth >> level).max(1) } else { depth };
         let levels = last - base + 1;
-        let capacity = if self.gpu_id == Some(root.id) { self.mip_levels } else { 32 - root.width.max(root.height).leading_zeros() };
+        let primary = self.gpu_id == Some(root.id);
+        let capacity = if primary { self.mip_levels } else { 32 - root.width.max(root.height).leading_zeros() };
         if root.mip == 0 && levels == capacity {
             device.generate_mipmaps(root.id)?;
         } else {
-            // HAL generates a whole chain. Isolate the specified range to preserve levels outside it.
-            let temp = device.create_texture(GpuTextureDesc {
-                width: root.width, height: root.height, depth_or_array_layers: layers, mip_level_count: levels, sample_count: 1,
+            let own: Vec<_> = (0..32).filter_map(|level| {
+                let image = (0..faces).find_map(|f| self.image(level, f).filter(|i| i.id == root.id))?;
+                Some((level, TextureImage { layer: 0, ..image }))
+            }).collect();
+            // A separate allocation starts at its first level still in use.
+            let top = if primary { self.primary_image(0, 0) } else { own.first().map(|(_, i)| *i) }.unwrap_or(root);
+            let mips = if primary { self.mip_levels } else { 32 - top.width.max(top.height).leading_zeros() };
+            let desc = |size: TextureImage, depth_or_array_layers, mip_level_count| GpuTextureDesc {
+                width: size.width, height: size.height, depth_or_array_layers, mip_level_count, sample_count: 1,
                 dimension: if volume { GpuTextureDimension::D3 } else { GpuTextureDimension::D2 },
                 format: root.format, usage, is_cubemap: cube, is_array: array, label: None,
-            })?;
+            };
+            // HAL generates a whole chain. Isolate the specified range to preserve levels outside it.
+            let temp = device.create_texture(desc(root, slices(base), levels))?;
             let scratch = TextureImage { id: temp, mip: 0, layer: 0, ..root };
-            let result = (|| {
-                root.copy_to(device, scratch, layers)?;
-                device.generate_mipmaps(temp)?;
-                for delta in 1..levels {
-                    let slices = if volume { (layers >> delta).max(1) } else { layers };
-                    scratch.sublevel(delta, 0).copy_to(device, root.sublevel(delta, 0), slices)?;
+            let result = device.create_texture(desc(top, depth, mips)).and_then(|id| {
+                let moved = |image: TextureImage| TextureImage { id, mip: image.mip - top.mip, ..image };
+                let filled = (|| {
+                    root.copy_to(device, scratch, slices(base))?;
+                    device.generate_mipmaps(temp)?;
+                    for &(level, image) in own.iter().filter(|(l, _)| *l <= base || *l > last) {
+                        image.copy_to(device, moved(image), slices(level))?;
+                    }
+                    for delta in 1..levels {
+                        scratch.sublevel(delta, 0).copy_to(device, moved(root).sublevel(delta, 0), slices(base + delta))?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = filled {
+                    device.destroy_texture(id);
+                    return Err(error);
                 }
+                if primary { self.gpu_id = Some(id); }
+                for image in self.separate_images.values_mut().filter(|i| i.id == root.id) { *image = moved(*image); }
+                root = moved(root);
                 Ok(())
-            })();
+            });
             device.destroy_texture(temp);
             result?;
         }
         for level in base+1..=last {
-            for face in 0..if cube { 6 } else { 1 } {
-                self.store_image(device, level, face, root.sublevel(level - base, face));
+            for face in 0..faces {
+                self.store_image(level, face, root.sublevel(level - base, face));
                 if let Some(ty) = self.upload_types.get(&(base, face)).copied() { self.upload_types.insert((level, face), ty); }
                 else { self.upload_types.remove(&(level, face)); }
             }

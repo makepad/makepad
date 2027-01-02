@@ -84,7 +84,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
         }
         N::Img(id, css, w, h) => LayoutInputNode::Element {
             id: LayoutNodeId(*id),
-            tag: "img".to_string(),
+            tag: "img".into(),
             style: engine.compute_style(El("img"), parent, &parse_inline_style(css), vp).into(),
             children: Vec::new(),
             table_span: makepad_web_layout::TableSpan::ONE,

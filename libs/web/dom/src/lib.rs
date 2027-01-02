@@ -2,7 +2,7 @@
 
 //! The DOM of the MakepadOS web browser: an arena tree, the WHATWG HTML
 //! tokenizer and tree builder that fill it, HTML serialization, and event
-//! and mutation-observer bookkeeping. It depends on `std` alone; script
+//! and mutation-observer bookkeeping. It depends on `std` and `CompactStr` alone; script
 //! callbacks are opaque ids the script runtime resolves.
 
 pub mod atom;

@@ -299,8 +299,8 @@ fn rebase(value: &mut [Token], base: &Url, referrers: &mut HashMap<String, Url>)
         if let Some(Token::Url(url) | Token::String(url)) = url_at(value, i).map(|at| &mut value[at]) {
             if !url.is_empty() && !url.starts_with('#') {
                 if let Ok(absolute) = Url::parse_with_base(url, base) {
-                    *url = absolute.to_string();
-                    referrers.entry(url.clone()).or_insert_with(|| base.clone());
+                    *url = absolute.to_string().into();
+                    referrers.entry(url.to_string()).or_insert_with(|| base.clone());
                 }
             }
         }

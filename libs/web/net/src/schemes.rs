@@ -62,8 +62,8 @@ impl BlobRegistry {
             status: 200,
             status_text: Some("OK".into()),
             headers: vec![
-                ("Content-Length".into(), blob.data.len().to_string()),
-                ("Content-Type".into(), mime),
+                ("Content-Length".into(), format_args!("{}", blob.data.len()).into()),
+                ("Content-Type".into(), mime.into()),
             ],
             body: blob.data.clone(),
         })
@@ -74,7 +74,7 @@ fn response(mime: String, body: Vec<u8>) -> RawHttpResponse {
     RawHttpResponse {
         status: 200,
         status_text: Some("OK".into()),
-        headers: vec![("Content-Type".into(), mime)],
+        headers: vec![("Content-Type".into(), mime.into())],
         body,
     }
 }

@@ -26,7 +26,7 @@ impl NetTransport for Server {
         match req.url.path() {
             "/policy" => response.headers.push(("Permissions-Policy".into(), "battery=(), ch-ua-high-entropy-values=()".into())),
             "/challenge" => {
-                response.headers.push(("Accept-CH".into(), fields.join(", ")));
+                response.headers.push(("Accept-CH".into(), fields.join(", ").into()));
                 response.headers.push(("Critical-CH".into(), "Sec-CH-UA-Arch".into()));
             }
             _ => {}

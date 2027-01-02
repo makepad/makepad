@@ -30,6 +30,8 @@ pub(crate) struct ShadowEngines {
     engines: Vec<Option<StyleEngine>>,
     /// The engines other trees with the same inputs may take.
     shared: HashMap<Arc<EngineInputs>, usize>,
+    /// A tree lost an engine with `@font-face` rules: the document's faces are stale.
+    faces_dropped: bool,
 }
 
 impl ShadowEngines {
@@ -37,6 +39,10 @@ impl ShadowEngines {
     pub fn get(&self, root: &NodeId) -> Option<&StyleEngine> {
         self.engines[self.trees.get(root)?.0].as_ref()
     }
+
+    /// A handle that stays the same for as long as the tree at `root` keeps its engine.
+    #[cfg(test)]
+    pub fn build_of(&self, root: &NodeId) -> Arc<EngineInputs> { Arc::clone(&self.trees[root].1) }
 
     pub fn inputs(&self, root: &NodeId) -> Option<&EngineInputs> {
         self.trees.get(root).map(|(_, inputs)| &**inputs)
@@ -85,12 +91,23 @@ impl ShadowEngines {
 
     /// Takes the engine from the tree at `root`; a build gives it another.
     pub fn remove(&mut self, root: &NodeId) {
+        self.faces_dropped |= self.get(root).is_some_and(|e| !e.font_faces().is_empty());
         self.trees.remove(root);
     }
 
+    /// Whether an engine with `@font-face` rules was taken from a tree since this was last asked.
+    pub fn take_faces_dropped(&mut self) -> bool { std::mem::take(&mut self.faces_dropped) }
+
     /// Keeps the trees `keep` holds for and the engines they use.
     pub fn retain(&mut self, keep: impl Fn(&NodeId) -> bool) {
-        self.trees.retain(|root, _| keep(root));
+        let engines = &self.engines;
+        let mut faces_dropped = false;
+        self.trees.retain(|root, (slot, _)| {
+            let kept = keep(root);
+            faces_dropped |= !kept && engines[*slot].as_ref().is_some_and(|e| !e.font_faces().is_empty());
+            kept
+        });
+        self.faces_dropped |= faces_dropped;
         let used: HashSet<usize> = self.trees.values().map(|&(slot, _)| slot).collect();
         self.shared.retain(|_, slot| used.contains(slot));
         for (slot, engine) in self.engines.iter_mut().enumerate() {

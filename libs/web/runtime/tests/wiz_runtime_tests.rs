@@ -20,7 +20,7 @@ fn navigate(config: RuntimeConfig, url: &str, routes: &[(&str, &str, &[(&str, &s
     for (address, mime, headers, body) in routes {
         let redirect = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"));
         let mut response = RawHttpResponse::new(if redirect { 302 } else { 200 }, body.as_bytes().to_vec());
-        response.headers = [("content-type", *mime)].iter().chain(headers.iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = [("content-type", *mime)].iter().chain(headers.iter()).map(|(k, v)| ((*k).into(), (*v).into())).collect();
         mock.insert("GET", &Url::parse(address).unwrap(), response);
     }
     let mut page = PageSession::with_transport(Size::new(800., 600.), config, mock);
@@ -300,7 +300,7 @@ fn performance_observer_buffered_mark_measure_resource_navigation_paint_longtask
         ("https://cdn2.test/c.js", "text/javascript", &[("timing-allow-origin", "*")], "window.c = 4;"),
     ]);
     assert_eq!(eval(&mut page, "window.a + window.b + window.c"), "7");
-    assert_eq!(eval(&mut page, "PerformanceObserver.supportedEntryTypes.join()"), "longtask,mark,measure,navigation,paint,resource");
+    assert_eq!(eval(&mut page, "PerformanceObserver.supportedEntryTypes.join()"), "largest-contentful-paint,longtask,mark,measure,navigation,paint,resource");
     eval(&mut page, r#"
         window.seen = []; window.live = []; window.life = [];
         performance.mark('early');

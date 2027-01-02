@@ -4,7 +4,7 @@
 use crate::engine::TransactionLease;
 use crate::*;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
@@ -337,6 +337,9 @@ fn value_bytes<B>(value: &IdbValue<B>, blob: fn(&B) -> usize) -> usize {
         IdbNode::Array { entries, props: p, .. } => props(p) + entries.capacity() * size_of::<(u32, IdbAtom)>()
             + entries.iter().map(|(_, a)| atom(a)).sum::<usize>(),
         IdbNode::Date(_) | IdbNode::View { .. } => 0,
+        IdbNode::Geometry { values, .. } => values.capacity() * size_of::<f64>(),
+        IdbNode::FileList(files) => files.capacity() * size_of::<u32>(),
+        IdbNode::ImageData { space, .. } => space.capacity(),
         IdbNode::Buffer(v) => v.capacity(),
         IdbNode::Map(v) => v.capacity() * size_of::<(IdbAtom, IdbAtom)>()
             + v.iter().map(|(a, b)| atom(a) + atom(b)).sum::<usize>(),
@@ -676,11 +679,22 @@ enum Role { Control, Disk, Backfill, Broker }
 struct Lane {
     queue: Mutex<Dispatch>,
     work: Condvar,
+    /// Disk workers, besides the thread for controls.
+    disks: usize,
+    staffed: Once,
+    backfill: Once,
+}
+
+/// How many commands run at once on a machine of `cores`.
+fn disk_workers(cores: usize) -> usize {
+    if cores <= 6 { cores.clamp(1, 2) } else { 4 }
 }
 
 impl Lane {
-    fn start(count: usize) -> Arc<Self> {
-        let lane = Arc::new(Self {
+    /// A lane without threads: its first request starts them ([`Self::staff`]).
+    fn new(disks: usize) -> Arc<Self> {
+        Arc::new(Self {
+            disks, staffed: Once::new(), backfill: Once::new(),
             queue: Mutex::new(Dispatch {
                 next_id: 0, ports: HashMap::new(), databases: HashMap::new(), commands: Queue::new(BYTE_BUDGET, COMMANDS),
                 backfills: Queue::new(BYTE_BUDGET, COMMANDS), controls: VecDeque::new(),
@@ -688,11 +702,16 @@ impl Lane {
                 packets: Queue::new(BYTE_BUDGET, COMMANDS), sweep: false, outstanding: 0, charged: 0,
             }),
             work: Condvar::new(),
+        })
+    }
+
+    /// The threads for what is about to be queued, a `backfill` or anything else.
+    fn staff(self: &Arc<Self>, backfill: bool) {
+        self.staffed.call_once(|| {
+            self.start_thread("idb-control", Role::Control);
+            for _ in 0..self.disks { self.start_thread("idb-worker", Role::Disk); }
         });
-        lane.start_thread("idb-control", Role::Control);
-        for _ in 0..count { lane.start_thread("idb-worker", Role::Disk); }
-        lane.start_thread("idb-backfill", Role::Backfill);
-        lane
+        if backfill { self.backfill.call_once(|| self.start_thread("idb-backfill", Role::Backfill)); }
     }
 
     fn start_thread(self: &Arc<Self>, name: &str, role: Role) {
@@ -815,20 +834,26 @@ impl Lane {
 
 pub(crate) struct WorkerPool {
     lane: Arc<Lane>,
-    broker: std::sync::OnceLock<()>,
+    broker: OnceLock<()>,
     pending: Arc<Mutex<HashMap<[u8; 16], Job>>>,
-    maintenance: mpsc::SyncSender<Job>,
+    maintenance: OnceLock<mpsc::SyncSender<Job>>,
 }
 
 impl WorkerPool {
     pub(crate) fn new() -> Self {
-        let count = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        // One coalesced maintenance batch and final profile cleanup.
-        let (maintenance, jobs) = mpsc::sync_channel::<Job>(2);
-        thread::Builder::new().name("idb-maintenance".into()).spawn(move || {
-            for job in jobs { job(); }
-        }).expect("IndexedDB maintenance");
-        Self { lane: Lane::start(count), broker: Default::default(), maintenance, pending: Arc::default() }
+        let disks = disk_workers(thread::available_parallelism().map_or(1, |n| n.get()));
+        Self { lane: Lane::new(disks), broker: Default::default(), maintenance: OnceLock::new(), pending: Arc::default() }
+    }
+
+    fn maintenance(&self) -> &mpsc::SyncSender<Job> {
+        self.maintenance.get_or_init(|| {
+            // One coalesced maintenance batch and final profile cleanup.
+            let (maintenance, jobs) = mpsc::sync_channel::<Job>(2);
+            thread::Builder::new().name("idb-maintenance".into()).spawn(move || {
+                for job in jobs { job(); }
+            }).expect("IndexedDB maintenance");
+            maintenance
+        })
     }
 
     pub(crate) fn dispatch(&self, bytes: usize, work: impl FnOnce(PacketCredit, &mut Grants) + Send + 'static) -> Result<(), IdbError> {
@@ -862,7 +887,7 @@ impl WorkerPool {
             let jobs = std::mem::take(&mut *batch.lock().unwrap());
             for job in jobs.into_values() { job(); }
         };
-        if self.maintenance.try_send(Box::new(drain)).is_err() {
+        if self.maintenance().try_send(Box::new(drain)).is_err() {
             eprintln!("IndexedDB maintenance unavailable");
             self.pending.lock().unwrap().clear();
         }
@@ -870,7 +895,7 @@ impl WorkerPool {
 
     pub(crate) fn retire(&self, drop_stores: impl FnOnce() + Send + 'static) {
         // The retiring owner cannot have any active worker sessions.
-        if let Err(error) = self.maintenance.try_send(Box::new(drop_stores)) {
+        if let Err(error) = self.maintenance().try_send(Box::new(drop_stores)) {
             let job = match error {
                 mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
             };
@@ -971,6 +996,7 @@ impl IdbWorker {
                 _ => {}
             }
         }
+        self.lane.staff(cmd.backfill());
         port.pending_cmds.push(bytes, Command { cmd, callback, database });
         queue.schedule(self.id);
         let wake = queue.admit();
@@ -1008,6 +1034,13 @@ impl IdbWorker {
 
     pub(crate) fn submit_control(&self, control: Control, callback: Option<Callback>) {
         let mut queue = self.lane.queue.lock().unwrap();
+        if matches!(control, Control::Disconnect) && callback.is_none() && !self.lane.staffed.is_completed() {
+            // It asked for nothing: there is nothing to end, and no thread to end it.
+            let port = queue.ports.remove(&self.id);
+            drop(queue);
+            return drop(port);
+        }
+        self.lane.staff(false);
         let port = queue.ports.get_mut(&self.id).unwrap();
         if matches!(control, Control::Disconnect) { port.closing = true; }
         port.controls.push_back((control, callback));
@@ -1044,6 +1077,25 @@ mod tests {
     use super::*;
     use makepad_web_net::Origin;
     use std::time::Duration;
+
+    #[test]
+    fn threads_start_with_the_first_request() {
+        assert_eq!([1, 2, 6, 8].map(disk_workers), [1, 2, 2, 4]);
+        let engine = Arc::new(IdbEngine::default());
+        let site = Origin::Tuple { scheme: "https".into(), host: "idle.example".into(), port: 443 };
+        let (send, wakes) = mpsc::channel();
+        let wake: Wake = Arc::new(move || { let _ = send.send(()); });
+        let idle = IdbWorker::new(engine.clone(), StorageKey::from(&site), None);
+        let mut client = IdbWorker::new(engine, StorageKey::from(&site), Some(wake));
+        let lane = client.lane.clone();
+        drop(idle);
+        assert_eq!(lane.queue.lock().unwrap().ports.len(), 1, "a client that asked for nothing leaves at once");
+        assert!(!lane.staffed.is_completed());
+        client.try_send(WorkerCmd::List(1)).unwrap();
+        wakes.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(matches!(client.receive(), Some(WorkerEvent::List(1, Ok(_)))));
+        assert!(lane.staffed.is_completed() && !lane.backfill.is_completed(), "no index is being made");
+    }
 
     #[test]
     fn fifo_capacity_wakes_and_oversized_progress_in_both_directions() {

@@ -9,6 +9,7 @@ use crate::{
     http::latin1,
     Headers, NetError, NetLimits,
 };
+use makepad_compact_str::CompactStr;
 use std::collections::VecDeque;
 const BAD: NetError = NetError::InvalidHttp("invalid QPACK field section");
 fn entry(index: usize) -> Result<(&'static str, &'static str), NetError> {
@@ -25,12 +26,12 @@ pub(crate) fn encode_with(fields: &Headers, guard: bool) -> Result<Vec<u8>, NetE
         }
         let sensitive = guard && credential_field(name.as_bytes());
         if !sensitive {
-            if let Some(i) = STATIC_TABLE.iter().position(|&(k, v)| k == name && v == value) {
+            if let Some(i) = STATIC_TABLE.iter().position(|&(k, v)| name == k && value == v) {
                 write_int(&mut out, 0xc0, 6, i);
                 continue;
             }
         }
-        if let Some(i) = STATIC_TABLE.iter().position(|&(k, _)| k == name) {
+        if let Some(i) = STATIC_TABLE.iter().position(|&(k, _)| name == k) {
             write_int(&mut out, 0x50 | (u8::from(sensitive) << 5), 4, i);
         } else {
             let tag = 0x20 | (u8::from(sensitive) << 4);
@@ -66,7 +67,7 @@ pub(crate) struct Decoder {
     capacity: usize,
     size: usize,
     /// Oldest first.
-    entries: VecDeque<(String, String)>,
+    entries: VecDeque<(CompactStr, CompactStr)>,
     inserted: u64,
     /// The insert count the peer knows to have arrived.
     reported: u64,
@@ -84,7 +85,7 @@ impl Decoder {
         if self.limit != 0 { write_int(&mut self.feedback, 0x40, 6, id as usize); }
     }
 
-    fn entry(&self, absolute: u64) -> Option<&(String, String)> {
+    fn entry(&self, absolute: u64) -> Option<&(CompactStr, CompactStr)> {
         let first = self.inserted - self.entries.len() as u64;
         self.entries.get(usize::try_from(absolute.checked_sub(first)?).ok()?)
     }
@@ -121,13 +122,13 @@ impl Decoder {
             let (name, indexed) = match first {
                 0xc0.. => {
                     let (n, v) = entry(read_int(&mut b, 6)?)?;
-                    (n.to_owned(), Some(v.to_owned()))
+                    (CompactStr::from_static(n), Some(CompactStr::from_static(v)))
                 }
                 0x80.. => {
                     let (n, v) = dynamic(before(read_int(&mut b, 6)?))?.clone();
                     (n, Some(v))
                 }
-                0x40.. if first & 0x10 != 0 => (entry(read_int(&mut b, 4)?)?.0.to_owned(), None),
+                0x40.. if first & 0x10 != 0 => (CompactStr::from_static(entry(read_int(&mut b, 4)?)?.0), None),
                 0x40.. => (dynamic(before(read_int(&mut b, 4)?))?.0.clone(), None),
                 0x20.. => {
                     let name = read_prefixed_string(&mut b, 3, budget, BAD)?
@@ -135,7 +136,7 @@ impl Decoder {
                     if !name.is_ascii() {
                         return Err(BAD);
                     }
-                    (String::from_utf8(name).map_err(|_| BAD)?, None)
+                    (latin1(&name), None)
                 }
                 0x10.. => {
                     let (n, v) = dynamic(after(read_int(&mut b, 4)?))?.clone();
@@ -146,7 +147,7 @@ impl Decoder {
             budget = budget.checked_sub(name.len()).ok_or(NetError::HeadersTooLarge)?;
             let value = match indexed {
                 Some(value) => value,
-                None => latin1(read_string(&mut b, budget)?.ok_or(NetError::HeadersTooLarge)?),
+                None => latin1(&read_string(&mut b, budget)?.ok_or(NetError::HeadersTooLarge)?),
             };
             budget = budget.checked_sub(value.chars().count()).ok_or(NetError::HeadersTooLarge)?;
             fields.push((name, value));
@@ -179,7 +180,7 @@ impl Decoder {
             self.inserted.checked_sub(n as u64).and_then(|n| n.checked_sub(1)).and_then(|at| self.entry(at)).ok_or(BAD)
         };
         let name = match first {
-            0xc0.. => entry(n)?.0.to_owned(),
+            0xc0.. => CompactStr::from_static(entry(n)?.0),
             0x80.. => relative(n)?.0.clone(),
             0x40.. => match self.text(&mut b, n, first & 0x20 != 0)? {
                 Some(name) if name.is_ascii() => name,
@@ -205,15 +206,14 @@ impl Decoder {
         Ok(Some(input.len() - b.len()))
     }
 
-    fn text(&self, b: &mut &[u8], n: usize, huffman: bool) -> Result<Option<String>, NetError> {
+    fn text(&self, b: &mut &[u8], n: usize, huffman: bool) -> Result<Option<CompactStr>, NetError> {
         // No string that fits the table is longer, even at Huffman's 30 bits for a byte.
         if n / 4 > self.capacity { return Err(BAD); }
         let Some(bytes) = b.split_off(..n) else { return Ok(None) };
-        let bytes = if huffman { huffman::decode(bytes, self.capacity)?.ok_or(BAD)? } else { bytes.to_vec() };
-        Ok(Some(latin1(bytes)))
+        Ok(Some(if huffman { latin1(&huffman::decode(bytes, self.capacity)?.ok_or(BAD)?) } else { latin1(bytes) }))
     }
 
-    fn insert(&mut self, name: String, value: String) -> Result<(), NetError> {
+    fn insert(&mut self, name: CompactStr, value: CompactStr) -> Result<(), NetError> {
         let size = entry_size(&name, &value);
         self.evict(self.capacity.checked_sub(size).ok_or(BAD)?);
         self.size += size;
@@ -264,7 +264,7 @@ pub(crate) fn feedback(buf: &mut Vec<u8>) -> Result<(), NetError> {
 mod tests {
     use super::*;
 
-    fn fields(decoder: &mut Decoder, id: u64, section: &[u8]) -> Result<Vec<(String, String)>, NetError> {
+    fn fields(decoder: &mut Decoder, id: u64, section: &[u8]) -> Result<Headers, NetError> {
         match decoder.decode(id, section, &NetLimits::default())? {
             Section::Fields(fields, _) => Ok(fields),
             Section::Blocked(n) => panic!("blocked on insert {n}"),
@@ -280,7 +280,7 @@ mod tests {
         assert!(buf.is_empty());
         Ok(())
     }
-    fn pair(name: &str, value: &str) -> (String, String) { (name.into(), value.into()) }
+    fn pair(name: &str, value: &str) -> (CompactStr, CompactStr) { (name.into(), value.into()) }
 
     #[test]
     fn literal_prefixes_and_latin1_octets() -> Result<(), NetError> {

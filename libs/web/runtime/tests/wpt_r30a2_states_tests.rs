@@ -86,3 +86,35 @@ fn computed_role_and_name_follow_aria_and_html_aam() {
     assert_eq!(computed(&mut s, &at(17)).0, "generic");
     assert!(s.a11y_computed(&[1, 1, 99], &mut FixedTextMeasurer).is_err());
 }
+
+#[test]
+fn aria_references_follow_tree_scope_and_feed_accessible_names() {
+    let mut s = session("<!doctype html><body><input aria-labelledby='a missing'><span id=a>First</span><div></div>");
+    assert_eq!(eval(&mut s, r#"
+        const [input, a, host] = document.body.children;
+        const byId = input.ariaLabelledByElements;
+        const b = document.createElement('span');
+        b.textContent = 'Second';
+        input.ariaLabelledByElements = [b, a];
+        const shown = input.ariaLabelledByElements;
+        [byId[0] === a, shown.length, Object.isFrozen(shown), shown === input.ariaLabelledByElements,
+            input.getAttribute('aria-labelledby')].join()
+    "#), "true,1,true,true,");
+    assert_eq!(computed(&mut s, &[1, 1, 0]).1, "First");
+    eval(&mut s, "document.body.append(b)");
+    assert_eq!(computed(&mut s, &[1, 1, 0]).1, "Second First");
+    assert_eq!(eval(&mut s, r#"
+        const shadow = host.attachShadow({mode:'open'});
+        shadow.append(b);
+        b.ariaActiveDescendantElement = input;
+        const log = [input.ariaLabelledByElements.length, b.ariaActiveDescendantElement === input];
+        try { input.ariaLabelledByElements = [a, 'invalid'] } catch (e) { log.push(e.name) }
+        log.push(input.ariaLabelledByElements[0] === a);
+        input.setAttribute('aria-labelledby', '');
+        log.push(input.ariaLabelledByElements.length);
+        input.ariaLabelledByElements = null;
+        log.push(input.ariaLabelledByElements === null, input.hasAttribute('aria-labelledby'));
+        log.join()
+    "#), "1,true,TypeError,true,0,true,false");
+    assert_eq!(computed(&mut s, &[1, 1, 0]).1, "");
+}

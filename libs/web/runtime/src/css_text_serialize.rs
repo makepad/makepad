@@ -71,7 +71,7 @@ pub(super) fn serialize_declarations(kept: &[Declaration], css_props: &[bool]) -
             items.push(Item { name, important: d.important, value, origin });
         };
         match longhands.as_slice() {
-            [] => set(d.name.clone(), raw()),
+            [] => set(d.name.to_string(), raw()),
             // A logical longhand stays itself: only a legacy alias names the property it aliases.
             [one] if is_longhand_decl(d, one) => set(if legacy_alias(&lower) { one.clone() } else { lower }, raw()),
             _ => for name in longhands {

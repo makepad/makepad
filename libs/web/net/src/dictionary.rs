@@ -7,7 +7,8 @@ use crate::decode::{decode_body, zstd_frames};
 use crate::http_cache::Stored;
 use crate::structured::{dictionary, Item, Member};
 use crate::url_pattern::UrlPattern;
-use crate::{shared_brotli, Headers, NetError, Origin, RequestDestination, Url};
+use crate::origin::StorageKey;
+use crate::{shared_brotli, Headers, NetError, RequestDestination, Url};
 use makepad_network::digest::{base64_encode, sha256_hash};
 use std::sync::Arc;
 
@@ -16,8 +17,8 @@ const MAX_ID_CHARS: usize = 1024;
 
 /// What `Use-As-Dictionary` says about the stored response that carries it.
 pub(crate) struct Dictionary {
-    /// The origin whose documents may use it.
-    pub partition: Origin,
+    /// The top-level site and origin whose documents may use it.
+    pub partition: StorageKey,
     pattern: UrlPattern,
     pattern_len: usize,
     /// The destinations it is for; empty for any.
@@ -29,7 +30,7 @@ pub(crate) struct Dictionary {
 impl Dictionary {
     /// The dictionary that the response to `url` offers, `body` being its content with every
     /// coding undone.
-    pub(crate) fn new(headers: &Headers, url: &Url, partition: &Origin, body: impl FnOnce() -> Option<Vec<u8>>) -> Option<Self> {
+    pub(crate) fn new(headers: &Headers, url: &Url, partition: &StorageKey, body: impl FnOnce() -> Option<Vec<u8>>) -> Option<Self> {
         let (mut pattern, mut destinations, mut id) = (None, Vec::new(), String::new());
         for (key, value) in dictionary(headers, "use-as-dictionary")? {
             match (key.as_str(), value) {
@@ -84,7 +85,7 @@ impl Offer {
         let id = self.id.replace('\\', "\\\\").replace('"', "\\\"");
         let fields = [("available-dictionary", format!(":{}:", base64_encode(&self.hash))), ("dictionary-id", format!("\"{id}\""))];
         let at = headers.iter().rposition(|(k, _)| !k.eq_ignore_ascii_case("priority")).map_or(0, |last| last + 1);
-        headers.splice(at..at, fields.into_iter().take(if id.is_empty() { 1 } else { 2 }).map(|(k, v)| (k.to_owned(), v)));
+        headers.splice(at..at, fields.into_iter().take(if id.is_empty() { 1 } else { 2 }).map(|(k, v)| (k.into(), v.into())));
         true
     }
 
@@ -167,7 +168,7 @@ mod tests {
 
     fn respond(client: &mut FetchClient<MockTransport>, path: &str, fields: &[(&str, &str)], body: &[u8]) {
         let mut response = RawHttpResponse::new(200, body);
-        response.headers = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = fields.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         client.transport.insert("GET", &url(path), response);
     }
 
@@ -184,7 +185,7 @@ mod tests {
     /// The dictionary fields the last request had, and its `Accept-Encoding`.
     fn offered(client: &FetchClient<MockTransport>) -> (Option<String>, Option<String>, String) {
         let last = client.transport.requests().pop().unwrap();
-        let field = |name: &str| last.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        let field = |name: &str| last.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string());
         (field("available-dictionary"), field("dictionary-id"), field("accept-encoding").unwrap())
     }
 
@@ -233,6 +234,8 @@ mod tests {
         assert_eq!(offered(&client), (None, None, "identity".into()), "a range");
 
         let other = Url::parse("https://other.test/").unwrap().origin();
+        crate::fetch::with_top_level_site(Some(other.clone()), || client.fetch(FetchRequest::cors(url("data"), url("").origin()))).unwrap();
+        assert_eq!(last_offer(&client), None, "another top-level site");
         let anonymous = |path| FetchRequest { mode: RequestMode::Cors, ..FetchRequest::no_cors(url(path), other.clone()) };
         respond(&mut client, "data", &[("Access-Control-Allow-Origin", "*")], b"plain");
         client.fetch(anonymous("data")).unwrap();

@@ -29,7 +29,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
-use makepad_web_paint::{SceneSpatial, WheelDelta};
+use makepad_web_paint::{SceneSpatial, WheelDelta, WheelStep};
 
 use crate::scene_cull::CommitAcks;
 use crate::wt::input::advance_scroll_axis;
@@ -375,22 +375,43 @@ impl ScrollState {
         let geometry = geometry();
         let spatial: &SceneSpatial<'a> = geometry.borrow();
         let route = spatial.wheel_route(point, delta);
-        if route.handling == Some(WheelHandling::Cancelable) { return decides(WheelToSite::Listener); }
+        if matches!(route.handling, Some(WheelHandling::Cancelable | WheelHandling::SiteScroll)) { return decides(WheelToSite::Listener); }
         if route.site_targets { return decides(WheelToSite::Target); }
 
+        let site = if route.handling == Some(WheelHandling::Observed) { SiteWheel::Observes } else { SiteWheel::Unheard };
+        self.place(&route.steps, spatial, point, delta, site)
+    }
+
+    /// Where a wheel goes that `from` and the containers around it keep, whatever `point` is
+    /// over now and whichever wheels the site has out: the next step of a glide they started.
+    pub fn plan_wheel_from(&self, spatial: &SceneSpatial<'_>, from: ScrollKey, point: Point, delta: Point) -> WheelPlan {
+        self.place(&spatial.wheel_steps_from(from, point, delta), spatial, point, delta, SiteWheel::Unheard)
+    }
+
+    /// The container a glide by `delta` at `point` starts from once no listener canceled it;
+    /// `None` when only the site can place it.
+    pub fn glide_start(&self, spatial: &SceneSpatial<'_>, point: Point, delta: Point) -> Option<ScrollKey> {
+        let route = spatial.wheel_route(point, delta);
+        let site = route.site_targets || route.handling == Some(WheelHandling::SiteScroll) || route.steps.iter().any(|step| step.held);
+        route.steps.first().filter(|_| !site).map(|step| step.scroll)
+    }
+
+    fn place(&self, steps: &[WheelStep], spatial: &SceneSpatial<'_>, point: Point, delta: Point, site: SiteWheel) -> WheelPlan {
         let mut moves = Vec::new();
         let mut wheel = WheelDelta::new(delta);
-        for step in &route.steps {
+        for step in steps {
             let Some(container) = self.containers.get(&step.scroll) else { continue };
             let port = ScrollRangeAndOffset { offset: container.at, ..container.range };
             let to = wheel.advance(port, step.chain, |_| Some(step.delta), || spatial.wheel_axes(step.scroll, point));
             if to != container.at {
-                if step.held { return decides(WheelToSite::HeldDisplacement); }
+                if step.held {
+                    let site = SiteWheel::Decides { wheel_seq: self.wheel_seq + 1, why: WheelToSite::HeldDisplacement };
+                    return WheelPlan { moves: Vec::new(), site, unused: Point::ZERO };
+                }
                 moves.push((step.scroll, to));
             }
             if wheel.remaining() == Point::ZERO { break; }
         }
-        let site = if route.handling == Some(WheelHandling::Observed) { SiteWheel::Observes } else { SiteWheel::Unheard };
         WheelPlan { moves, site, unused: wheel.remaining() }
     }
 

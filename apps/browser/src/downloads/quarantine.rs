@@ -38,7 +38,7 @@ pub fn redacted(raw: &str) -> String {
 
 pub fn host(raw: &str) -> String {
     match origin(raw) {
-        Some(Origin::Tuple { host, .. }) => host,
+        Some(Origin::Tuple { host, .. }) => host.into(),
         _ if raw.starts_with("data:") => "Inline data".into(),
         _ => "Unknown origin".into(),
     }

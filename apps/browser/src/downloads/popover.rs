@@ -201,41 +201,35 @@ impl DownloadItem {
         }
     }
 
-    fn bind(&self, cx: &mut Cx, row: &WidgetRef, index: usize, transfer: Option<&Progress>) {
+    fn bind(&self, ui: &mut Ui, index: usize, transfer: Option<&Progress>) {
         let kind = Path::new(&self.filename).extension().and_then(|s| s.to_str())
             .filter(|s| s.len() <= 4 && s.bytes().all(|c| c.is_ascii_alphanumeric())).unwrap_or("file");
-        row.label(cx, ids!(kind)).set_text(cx, &kind.to_ascii_uppercase());
-        row.label(cx, ids!(filename)).set_text(cx, &self.filename);
-        row.label(cx, ids!(source_host)).set_text(cx, &quarantine::host(&self.url));
+        ui.text(id!(kind), kind.to_ascii_uppercase()).text(id!(filename), &self.filename).text(id!(source_host), quarantine::host(&self.url));
         let active = self.state == DownloadState::InProgress;
         let pausable = active && transfer.is_some_and(|p| p.control.can_pause());
         let paused = transfer.is_some_and(|p| p.control.is_paused());
         let speed = transfer.map_or(0, |p| p.bytes_per_sec.load(std::sync::atomic::Ordering::Relaxed));
-        row.label(cx, ids!(details)).set_text(cx, &self.detail(speed, paused));
-        if pausable { row.button(cx, ids!(pause)).set_text(cx, if paused { "Resume" } else { "Pause" }); }
+        ui.text(id!(details), self.detail(speed, paused)).show(id!(progress), active);
+        if pausable { ui.text(id!(pause), if paused { "Resume" } else { "Pause" }); }
         let done = self.completed_path().is_some();
-        if let Some(mut view) = row.as_view().borrow_mut() {
+        if let Some(mut view) = ui.root().as_view().borrow_mut() {
             view.cursor = done.then_some(MouseCursor::Hand);
         }
-        let progress = row.view(cx, ids!(progress));
-        progress.set_visible(cx, active);
         if active {
             let frac = self.total_bytes.filter(|&n| n > 0)
                 .map_or(if paused { 0. } else { -1. }, |total| (self.received_bytes as f64 / total as f64).min(1.));
-            let bar = row.progress_bar(cx, ids!(transfer_bar));
-            if bar.value() != frac { bar.set_value(cx, frac); }
+            let bar = ui.at(id!(transfer_bar)).as_progress_bar();
+            if bar.value() != frac { bar.set_value(ui.cx, frac); }
         }
         // Button presses snapshot the download id even if inserting a new row
         // changes which file is under the pointer before release.
         for (path, show, operation) in [
-            (ids!(pause), pausable, Operation::SetPaused(!paused)),
-            (ids!(cancel), active, Operation::Cancel),
-            (ids!(quick), done, Operation::QuickLook),
-            (ids!(reveal), done, Operation::Reveal),
+            (id!(pause), pausable, Operation::SetPaused(!paused)),
+            (id!(cancel), active, Operation::Cancel),
+            (id!(quick), done, Operation::QuickLook),
+            (id!(reveal), done, Operation::Reveal),
         ] {
-            let button = row.button(cx, path);
-            button.set_visible(cx, show);
-            button.set_action_data(RowAction { index, id: self.id, operation });
+            ui.show(path, show).at(path).as_button().set_action_data(RowAction { index, id: self.id, operation });
         }
     }
 }
@@ -271,15 +265,11 @@ impl Widget for DownloadPanel {
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(mut list) = step.borrow_mut::<PortalList>() else { continue };
             let Some(downloads) = scope.data.get::<DownloadManager>() else { continue };
-            list.set_item_range(cx, 0, count);
-            while let Some(i) = list.next_visible_item(cx) {
-                if i >= count { continue; }
+            list.draw_rows(cx, &mut Scope::empty(), count, id!(Row), |ui, i| {
                 let index = count - 1 - i;
                 let file = &downloads.items()[index];
-                let row = list.item(cx, i, id!(Row));
-                file.bind(cx, &row, index, downloads.progress(file.id));
-                row.draw_all(cx, &mut Scope::empty());
-            }
+                file.bind(ui, index, downloads.progress(file.id));
+            });
         }
         popup.end(cx);
         DrawStep::done()
@@ -366,20 +356,18 @@ impl crate::App {
             else { Some(((received / total.max(1.)) as f32).clamp(0.02, 1.)) };
         pop.ring(cx, toolbar);
         let empty = items.is_empty();
-        self.ui.label(cx, ids!(download_empty)).set_visible(cx, empty);
-        self.ui.view(cx, ids!(download_list)).set_visible(cx, !empty);
-        self.ui.button(cx, ids!(download_clear)).set_visible(cx, items.len() > pop.active.len());
+        self.ui.ui(cx).show(id!(download_empty), empty).show(id!(download_list), !empty).show(id!(download_clear), items.len() > pop.active.len());
         if pop.open { self.ui.widget(cx, ids!(download_panel)).redraw(cx); }
     }
 
     fn set_downloads_open(&mut self, cx: &mut Cx, open: bool) {
+        if open { crate::lazy_panel::ensure(cx, &self.ui, id!(download_layer)); }
         let pop = &mut self.download_popover;
         pop.open = open;
         pop.confirm_preview = None;
         pop.drag = None;
         pop.pressed = false;
-        self.ui.label(cx, ids!(download_notice)).set_visible(cx, false);
-        self.ui.view(cx, ids!(download_panel)).set_visible(cx, open);
+        self.ui.ui(cx).show(id!(download_notice), false).show(id!(download_panel), open);
         if open {
             self.set_menu_open(cx, false);
             self.ui.portal_list(cx, ids!(download_rows)).set_first_id_and_scroll(0, 0.);
@@ -467,20 +455,22 @@ impl crate::App {
             }
             return;
         }
-        if self.ui.button(cx, ids!(toolbar_downloads)).clicked(actions) {
-            return self.set_downloads_open(cx, !self.download_popover.open);
-        }
-        if !self.download_popover.open { return; }
-        if self.ui.button(cx, ids!(download_dismiss)).clicked(actions) {
-            return self.set_downloads_open(cx, false);
-        }
-        if self.ui.button(cx, ids!(download_clear)).clicked(actions) {
-            self.downloads.clear_finished();
-            if self.shown_url == crate::history_store::DOWNLOADS {
-                self.navigate_from_omnibox(cx, crate::history_store::DOWNLOADS);
+        let open = self.download_popover.open;
+        for id in self.ui.clicks(cx, actions) {
+            match id {
+                id!(toolbar_downloads) => return self.set_downloads_open(cx, !open),
+                id!(download_dismiss) if open => return self.set_downloads_open(cx, false),
+                id!(download_clear) if open => {
+                    self.downloads.clear_finished();
+                    if self.shown_url == crate::history_store::DOWNLOADS {
+                        self.navigate_from_omnibox(cx, crate::history_store::DOWNLOADS);
+                    }
+                    return self.set_downloads_open(cx, !self.downloads.items().is_empty());
+                }
+                _ => {}
             }
-            return self.set_downloads_open(cx, !self.downloads.items().is_empty());
         }
+        if !open { return; }
         for (_, row) in self.ui.portal_list(cx, ids!(download_rows)).items_with_actions(actions) {
             let Some(down) = row.as_view().finger_down(actions) else { continue };
             if !down.device.is_primary_hit() || down.device.is_touch() { continue; }
@@ -503,9 +493,7 @@ impl crate::App {
                     let Some(path) = file.completed_path() else { continue };
                     if file.requires_confirmation() && self.download_popover.confirm_preview != Some(file.id) {
                         self.download_popover.confirm_preview = Some(file.id);
-                        let notice = self.ui.label(cx, ids!(download_notice));
-                        notice.set_text(cx, "This file may run code. Click preview again to confirm.");
-                        notice.set_visible(cx, true);
+                        self.ui.ui(cx).text_or_hide(id!(download_notice), Some("This file may run code. Click preview again to confirm."));
                         self.ui.widget(cx, ids!(download_panel)).redraw(cx);
                         continue;
                     }
@@ -519,9 +507,7 @@ impl crate::App {
                     if makepad_wm_api::send(cx, &req) {
                         self.set_downloads_open(cx, false);
                     } else {
-                        let notice = self.ui.label(cx, ids!(download_notice));
-                        notice.set_text(cx, "Reveal in Files needs a window manager.");
-                        notice.set_visible(cx, true);
+                        self.ui.ui(cx).text_or_hide(id!(download_notice), Some("Reveal in Files needs a window manager."));
                     }
                 }
             }
@@ -556,16 +542,16 @@ mod tests {
         let mut app = cx.with_vm(|vm| App::from_script_mod(vm, <App as AppMain>::script_mod));
         let dir = std::env::temp_dir().join(format!("browser-download-panel-{}", std::process::id()));
         app.downloads = DownloadManager::load(dir.clone(), None);
-        let panel = app.ui.widget(&cx, ids!(download_panel));
         let click = |cx: &mut Cx, app: &mut App, path: &[LiveId]| {
             let uid = app.ui.button(cx, path).widget_uid();
             let actions = cx.capture_actions(|cx| cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default())));
             app.handle_actions(cx, &actions);
         };
         app.sync_download_bar(&mut cx);
-        assert!(!panel.visible());
+        assert!(app.ui.widget(&cx, ids!(download_panel)).is_empty());
         click(&mut cx, &mut app, ids!(toolbar_downloads));
-        assert!(panel.visible() && app.ui.label(&cx, ids!(download_empty)).visible());
+        let panel = app.ui.widget(&cx, ids!(download_panel));
+        assert!(!panel.is_empty() && panel.visible() && app.ui.label(&cx, ids!(download_empty)).visible());
         app.downloads.save_completed("https://example.test/first", "first.txt", "text/plain", b"x", 1);
         app.sync_download_bar(&mut cx);
         assert!(panel.visible() && !app.ui.label(&cx, ids!(download_empty)).visible());

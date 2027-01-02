@@ -84,6 +84,34 @@ fn wait_for_with(tabs: &mut [&mut Tab], message: &str, mut record: impl FnMut(&m
 }
 
 #[test]
+fn js_idb_platform_objects_preserve_interfaces_and_shared_views() {
+    let mut tab = Tab::new(config(), "https://idb.test/clone", r#"
+        const request = indexedDB.open('platform', 1);
+        request.onupgradeneeded = () => {
+            const store = request.result.createObjectStore('data');
+            const image = new ImageData(2, 1);
+            image.data[3] = 123;
+            const input = document.createElement('input');
+            input.type = 'file';
+            const matrix = new DOMMatrixReadOnly([2,0,0,1,0,4]);
+            store.put({image, pixels:image.data, matrix, again:matrix, files:input.files}, 1);
+            image.data[3] = 0;
+        };
+        request.onsuccess = () => {
+            const store = request.result.transaction('data').objectStore('data');
+            store.get(1).onsuccess = e => {
+                const {image,pixels,matrix,again,files} = e.target.result;
+                console.log([image instanceof ImageData, image.width, image.data === pixels, pixels[3],
+                    matrix instanceof DOMMatrixReadOnly, matrix === again, matrix.a, matrix.f,
+                    files instanceof FileList, files.length].join());
+                request.result.close();
+            };
+        };
+    "#);
+    wait_for(&mut [&mut tab], "true,2,true,123,true,true,2,4,true,0");
+}
+
+#[test]
 fn js_idb_open_upgrade_crud_and_versionchange_blocked() {
     let config = config();
     let mut editor = Tab::new(

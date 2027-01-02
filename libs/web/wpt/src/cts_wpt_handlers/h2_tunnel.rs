@@ -5,6 +5,7 @@
 //! serves a single stream, and takes back the credit for bytes only once they are read: a
 //! handler that does not read holds the browser up, as over TCP.
 
+use makepad_compact_str::CompactStr;
 use makepad_web_net::{h3::qpack, Headers, NetLimits};
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
@@ -90,7 +91,7 @@ fn write_int(out: &mut Vec<u8>, tag: u8, n: u32, mut value: usize) {
 }
 
 /// A string literal (RFC 7541 §5.2), one `char` for each byte.
-fn read_string(b: &mut &[u8], limits: &NetLimits) -> Option<String> {
+fn read_string(b: &mut &[u8], limits: &NetLimits) -> Option<CompactStr> {
     let huffman = b.first()? & 128 != 0;
     let len = read_int(b, 7)?;
     let (bytes, rest) = b.split_at_checked(len)?;
@@ -108,11 +109,11 @@ fn read_string(b: &mut &[u8], limits: &NetLimits) -> Option<String> {
 /// The fields of a connection's first header block. The client's dynamic table starts empty
 /// with it, newest entry first.
 fn read_fields(mut b: &[u8], limits: &NetLimits) -> Option<Headers> {
-    let mut table: VecDeque<(String, String)> = VecDeque::new();
+    let mut table: VecDeque<(CompactStr, CompactStr)> = VecDeque::new();
     let mut fields = Headers::new();
     while let Some(&first) = b.first() {
-        let entry = |index: usize, table: &VecDeque<(String, String)>| match index.checked_sub(1)? {
-            i if i < STATIC.len() => Some((STATIC[i].0.to_owned(), STATIC[i].1.to_owned())),
+        let entry = |index: usize, table: &VecDeque<(CompactStr, CompactStr)>| match index.checked_sub(1)? {
+            i if i < STATIC.len() => Some((CompactStr::from_static(STATIC[i].0), CompactStr::from_static(STATIC[i].1))),
             i => table.get(i - STATIC.len()).cloned(),
         };
         let (index, keep) = match first {
@@ -190,10 +191,10 @@ impl<'a> Tunnel<'a> {
         };
         let mut fields = read_fields(&block, &NetLimits::default()).ok_or_else(|| bad("header block"))?;
         // RFC 9113 §8.2.3: a cookie may come in crumbs.
-        let crumbs: Vec<String> = fields.iter().filter(|(k, _)| k == "cookie").map(|(_, v)| v.clone()).collect();
+        let crumbs: Vec<CompactStr> = fields.iter().filter(|(k, _)| k == "cookie").map(|(_, v)| v.clone()).collect();
         if crumbs.len() > 1 {
             fields.retain(|(k, _)| k != "cookie");
-            fields.push(("cookie".into(), crumbs.join("; ")));
+            fields.push(("cookie".into(), crumbs.join("; ").into()));
         }
         Ok((tunnel, fields))
     }
@@ -393,18 +394,18 @@ mod tests {
         let huffman = b"\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff";
         let plain = b"\x82\x86\x84\x41\x0fwww.example.com";
         let request = [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")]
-            .map(|(k, v)| (k.to_owned(), v.to_owned()));
+            .map(|(k, v)| (CompactStr::from_static(k), CompactStr::from_static(v)));
         assert_eq!(read_fields(huffman, &limits).unwrap(), request);
         assert_eq!(read_fields(plain, &limits).unwrap(), request);
         // A table size of 200, then a field kept and referred to twice, whole and by name.
         let kept = b"\x3f\xa9\x01\x40\x01a\x01b\xbe\x7e\x01c\xbf";
-        let expected = [("a", "b"), ("a", "b"), ("a", "c"), ("a", "b")].map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let expected = [("a", "b"), ("a", "b"), ("a", "c"), ("a", "b")].map(|(k, v)| (CompactStr::from_static(k), CompactStr::from_static(v)));
         assert_eq!(read_fields(kept, &limits).unwrap(), expected);
         for broken in [&b"\x80"[..], b"\xbe", b"\x40\x02a", b"\xff\xff\xff\xff\xff\xff"] {
             assert_eq!(read_fields(broken, &limits), None, "{broken:?}");
         }
         let long = "v".repeat(300);
         let block = write_fields(&[(":status", "200"), ("Set-Cookie", &long)]);
-        assert_eq!(read_fields(&block, &limits).unwrap(), [(":status".into(), "200".into()), ("set-cookie".into(), long)]);
+        assert_eq!(read_fields(&block, &limits).unwrap(), [(":status".into(), "200".into()), ("set-cookie".into(), long.into())]);
     }
 }

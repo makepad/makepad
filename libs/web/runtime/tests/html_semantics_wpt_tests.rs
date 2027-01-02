@@ -388,6 +388,23 @@ fn template_for_patches_a_marker_made_by_script() {
 }
 
 #[test]
+fn unsafe_fragment_scripts_run_only_on_request_after_replacement() {
+    let mut p = page("<!doctype html><body><div id=box></div>");
+    let order = eval(&mut p, r#"var log = [];
+        box.setHTMLUnsafe('<script>log.push("inert")</script>');
+        box.setHTMLUnsafe('<script>log.push(document.getElementById("last").id);document.getElementById("skip").remove()</script>'
+            + '<script id=skip>log.push("removed")</script><div id=last></div>', {runScripts:true});
+        box.setHTMLUnsafe('<div><template shadowrootmode=open><script>log.push("shadow")</script></template></div>', {runScripts:true});
+        box.firstChild.shadowRoot.setHTMLUnsafe('<script>log.push("root")</script>', {runScripts:true});
+        log.join()"#);
+    assert_eq!(order, "last,shadow,root");
+    assert_eq!(eval(&mut p, r#"try {
+        box.setHTMLUnsafe('<script>log.push("filtered")</script>', {runScripts:true,sanitizer:{removeElements:["script"]}});
+    } catch (e) { log.push(e.name) }
+    log.join()"#), "last,shadow,root,NotSupportedError");
+}
+
+#[test]
 fn stream_html_writables_parse_chunks_into_place() {
     let mut p = page("<!doctype html><body><div id=d><?start name=\"x\"?>old<?end?></div><div id=e><b>1</b></div></body>");
     eval(&mut p, "window.done = (async () => { \
@@ -416,6 +433,32 @@ fn image_priorities_and_contextual_instructions() {
 }
 
 #[test]
+fn element_reflection_uses_the_interface_and_live_content_attributes() {
+    check("<table id=tbl><tr><td id=cell></td></tr></table><ol id=list><li id=item></li></ol><q id=quote></q>", &[
+        ("cell.ch='x'; cell.chOff=7; cell.noWrap='false'; [cell.getAttribute('char'), cell.getAttribute('charoff'), cell.hasAttribute('nowrap')].join()", "x,7,true"),
+        ("tbl.cellPadding=null; tbl.border=null; cell.bgColor=undefined; [tbl.getAttribute('cellpadding')==='', tbl.border, cell.bgColor].join()", "true,null,undefined"),
+        ("const d=Object.getOwnPropertyDescriptor(HTMLTableCellElement.prototype,'ch'); [d.enumerable,d.configurable,d.get.length,d.set.length].join()", "true,true,0,1"),
+        ("Object.getOwnPropertyDescriptor(HTMLTableCellElement.prototype,'ch').set.call(tbl,{toString(){throw new RangeError()}})", "throw TypeError"),
+        ("Object.getOwnPropertyDescriptor(HTMLTableCellElement.prototype,'ch').get.call(Object.create(HTMLTableCellElement.prototype))", "throw TypeError"),
+        ("list.setAttribute('start',' -7px'); item.value=4294967294; [list.start,item.value,item.getAttribute('value')].join()", "-7,-2,-2"),
+        ("list.setAttribute('start','2147483648'); list.reversed=true; [list.start,list.getAttribute('reversed')===''].join()", "1,true"),
+        ("const before=quote.cite; quote.cite=''; const base=quote.cite; quote.cite='x'; [before,base,quote.cite,quote.getAttribute('cite')].join()", ",https://app.example/,https://app.example/x,x"),
+    ]);
+}
+
+#[test]
+fn reflected_keywords_sizes_and_numbers_preserve_web_idl_conversions() {
+    check("<img id=im><video id=vid></video><textarea id=ta></textarea><progress id=bar></progress><canvas id=cv></canvas>", &[
+        ("im.decoding='SYNC'; im.loading='later'; vid.loading='LAZY'; [im.decoding,im.loading,vid.loading,vid.getAttribute('loading')].join()", "sync,eager,lazy,LAZY"),
+        ("vid.crossOrigin=''; const v=vid.crossOrigin; vid.crossOrigin=undefined; [v,vid.crossOrigin===null,vid.hasAttribute('crossorigin')].join()", "anonymous,true,false"),
+        ("ta.cols=0; ta.rows=-1; vid.width=-1; cv.height=-1; [ta.getAttribute('cols'),ta.getAttribute('rows'),vid.getAttribute('width'),cv.getAttribute('height')].join()", "20,2,0,150"),
+        ("cv.setAttribute('width','-0'); vid.setAttribute('height',' +24px'); [cv.width,vid.height].join()", "0,24"),
+        ("bar.setAttribute('max',' +1.e2%'); bar.setAttribute('value','2e-'); [bar.max,bar.value].join()", "100,2"),
+        ("let n=0; bar.max={valueOf(){return ++n}}; [n,bar.max].join()", "1,1"),
+    ]);
+}
+
+#[test]
 fn reflected_attributes_keep_conversion_order_defaults_and_presence() {
     check(
         "<script id=sc></script><img id=im><source id=src><iframe id=fr></iframe><input id=box value=abcde>",
@@ -425,12 +468,14 @@ fn reflected_attributes_keep_conversion_order_defaults_and_presence() {
                 "use-credentials,no-referrer"),
             ("sc.crossOrigin=' use-credentials '; sc.referrerPolicy='invalid'; [sc.crossOrigin, sc.referrerPolicy].join()", "anonymous,"),
             ("sc.charset=null; sc.crossOrigin=null; [sc.charset, sc.hasAttribute('crossorigin')].join()", "null,false"),
-            ("im.crossOrigin='x'; im.referrerPolicy='Y'; src.media='print'; [im.crossOrigin, im.getAttribute('referrerpolicy'), src.media].join()", "x,Y,print"),
+            ("im.crossOrigin='x'; im.referrerPolicy='Y'; src.media='print'; [im.crossOrigin, im.getAttribute('crossorigin'), im.referrerPolicy, im.getAttribute('referrerpolicy'), src.media].join()", "anonymous,x,,Y,print"),
             ("fr.frameBorder=0; fr.referrerPolicy='X'; [fr.getAttribute('frameborder'), fr.getAttribute('referrerpolicy')].join()", "0,X"),
             ("box.inert='false'; box.autofocus=true; box.inert=0; [box.inert, box.hasAttribute('autofocus')].join()", "false,true"),
             ("box.selectionEnd=4; box.selectionStart=2; box.selectionDirection='backward'; box.selectionEnd=1;               [box.selectionStart,box.selectionEnd,box.selectionDirection].join()", "1,1,backward"),
             ("box.setSelectionRange(1,5,'forward'); box.selectionDirection='other'; box.selectionStart=null;               [box.selectionStart,box.selectionEnd,box.selectionDirection].join()", "0,5,none"),
-            ("Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'charset').set.call({},               {toString(){ throw new RangeError() }})", "throw RangeError"),
+            ("Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'charset').set.call({}, {toString(){ throw new RangeError() }})", "throw TypeError"),
+            ("Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'charset').set.call(sc, {toString(){ throw new RangeError() }})", "throw RangeError"),
+            ("[document.createElement('applet').name, 'name' in Element.prototype, box.name].join()", ",false,"),
             ("Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,'charset').get.call({})", "throw TypeError"),
         ],
     );

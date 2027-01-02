@@ -20,6 +20,8 @@ impl PageSession {
         self.host.page.pending_link_clicks.clear();
         self.host.page.pending_refresh = None;
         if let Some(js) = &mut self.js { js.clear_microtasks(); }
+        // Release the outgoing realm's promises without cancelling keepalive transfers.
+        self.host.pending_fetches.retain(|_, pending| !pending.keepalive);
         self.cancel_page_requests();
         self.host.xhrs.abandon(self.nav_id);
         self.host.discard_mutations();
@@ -43,8 +45,12 @@ impl PageSession {
         }
         self.next_nav_meta = None;
         self.outstanding = 0;
+        self.host.page.render_scripts.clear();
+        self.host.page.expected_elements = None;
         self.resume_fetches = false;
         self.pending_stylesheets = 0;
+        self.host.page.sheet_inflight.clear();
+        self.host.page.sheet_queue.clear();
     }
 
     /// The start of a navigation.
@@ -77,7 +83,7 @@ impl PageSession {
         if self.config.embedded_document {
             if matches!(job.url.scheme(), "http" | "https") {
                 self.frame_navigation = Some(crate::site_wire::FrameNavigation { url: job.url, method: job.method,
-                    content_type: job.headers.into_iter().find(|(k,_)| k.eq_ignore_ascii_case("content-type")).map(|(_,v)|v),
+                    content_type: job.headers.into_iter().find(|(k,_)| k.eq_ignore_ascii_case("content-type")).map(|(_,v)|v.into()),
                     body: job.body });
             }
             return;
@@ -219,6 +225,7 @@ impl PageSession {
         self.save_scroll();
         if self.pending.is_some() {
             self.abandon();
+            self.go_on_with_scripts();
             self.loading = false;
             page_event(events, PageEvent::LoadingChanged(false));
         }
@@ -276,6 +283,28 @@ impl PageSession {
         true
     }
 
+    /// Ends the page's parser where it is and drops the scripts that wait for it, for a response,
+    /// for each other or for the next time slice. Gives whether the page was being parsed.
+    pub(crate) fn drop_parser_and_scripts(&mut self) -> bool {
+        self.forget_yielded_scripts();
+        self.host.documents.xml_steps.remove(&self.host.page.doc);
+        let page = &mut self.host.page;
+        page.parser_blocked_on = None;
+        page.style_blocked = None;
+        page.parser_sheets.clear();
+        page.render_scripts.clear();
+        page.expected_elements = None;
+        page.parser_sheet_script = None;
+        page.blocking_script = None;
+        page.written_scripts.clear();
+        page.pending_writes.clear();
+        page.script_sources.clear();
+        page.defer_queue.clear();
+        page.ordered_scripts.clear();
+        page.async_scripts.clear();
+        page.parser.take().is_some()
+    }
+
     pub(super) fn stop(&mut self, events: &mut Events) {
         let was_pending = self.pending.is_some();
         self.cancel_font_loads(events);
@@ -283,6 +312,11 @@ impl PageSession {
         self.cancel_module_loads();
         self.loading = false;
         self.restore = None;
+        // A navigation that never came leaves the page it would have replaced to go on.
+        if was_pending { self.go_on_with_scripts(); } else {
+            let deferred = !self.host.page.defer_queue.is_empty();
+            if self.drop_parser_and_scripts() || deferred { self.host.ready_state = crate::scripts::ReadyState::Complete; }
+        }
         if was_pending {
             let shown = self.history.current().map_or_else(String::new, |e| e.url.clone());
             self.url = shown.clone();
@@ -368,14 +402,22 @@ impl PageSession {
         let crate::fetch_worker::HtmlProgress { nav_id, fetch_id, head, encoding, bytes } = progress;
         if nav_id != self.nav_id { return; }
         if let Some(mut head) = head {
-            // A cross-site redirect is committed only by the destination site,
-            // using the complete response, without another navigation request.
-            if !self.can_commit_here(&head.final_url) { return; }
+            // A cross-site redirect is committed only by the destination site, which takes this
+            // response, without another navigation request: at once when its body can follow it
+            // there, else once it is complete.
+            let here = self.can_commit_here(&head.final_url);
+            if !here && head.rest.is_none() { return; }
             let Some(pending) = self.pending.take() else { return };
             self.host.input.download_hint = None;
+            if !here {
+                self.worker.settle_early_hints(None);
+                let transfer = crate::site_wire::NavigationTransfer { pending, response: Ok(head), started: Some(self.load_started) };
+                self.site_navigation = Some(crate::site_wire::SiteLoad::Transfer(std::sync::Arc::new(transfer)));
+                return;
+            }
             self.streaming_document = Some(StreamingDocument { fetch_id, encoding });
             head.bytes = bytes;
-            return self.commit_response(crate::site_wire::NavigationTransfer { pending, response: Ok(head) }, events);
+            return self.commit_response(crate::site_wire::NavigationTransfer { pending, response: Ok(head), started: Some(self.load_started) }, events);
         }
         let Some(stream) = self.streaming_document.as_mut().filter(|s| s.fetch_id == fetch_id) else { return };
         if let Some(enc) = encoding.filter(|_| stream.encoding.is_none()) {
@@ -437,12 +479,12 @@ impl PageSession {
                         return self.start_download(final_url, filename, mime, bytes, events);
                     }
                 }
-                Ok(crate::site_wire::FetchedDocument { bytes, headers, content_type, mime, final_url, status, timing: document_net })
+                Ok(crate::site_wire::FetchedDocument { bytes, headers, content_type, mime, final_url, status, timing: document_net, rest: None })
             }
             Ok(_) => Err("not a document".into()),
             Err(err) => Err(err),
         };
-        let navigation = crate::site_wire::NavigationTransfer { pending, response };
+        let navigation = crate::site_wire::NavigationTransfer { pending, response, started: Some(self.load_started) };
         if !self.can_commit_here(navigation.destination()) {
             self.worker.settle_early_hints(None);
             self.site_navigation = Some(crate::site_wire::SiteLoad::Transfer(std::sync::Arc::new(navigation)));
@@ -460,21 +502,27 @@ impl PageSession {
             Ok(document) => document,
             Err(reason) => return self.show_error(url, &address, &reason, intent, events),
         };
-        let crate::site_wire::FetchedDocument { bytes, headers, content_type, mime, final_url, status, timing: document_net } = document;
+        let crate::site_wire::FetchedDocument { bytes, headers, content_type, mime, final_url, status, timing: document_net, rest } = document;
+        if let Some(rest) = rest {
+            let fetch_id = FetchId(self.handle());
+            self.streaming_document = Some(StreamingDocument { fetch_id, encoding: None });
+            self.worker.take_over(rest, self.nav_id, fetch_id);
+        }
         if status >= 400 && bytes.is_empty() && self.streaming_document.is_none() {
             let reason = format!("the server answered with HTTP status {status}");
             return self.show_error(final_url, &address, &reason, intent, events);
         }
         let content_type = content_type.as_deref();
+        let encoding = charset::document_encoding(&bytes, &mime, content_type, None);
         let html = match mime.as_str() {
             "text/html" if self.streaming_document.is_some() => String::new(),
-            "" | "text/html" | "application/xhtml+xml" => charset::decode_html(&bytes, content_type),
+            "" | "text/html" | "application/xhtml+xml" => charset::decode_document(&bytes, &mime, encoding),
             "image/svg+xml" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
             | "image/x-icon" => {
                 format!("<!doctype html><body style=\"margin:0\"><img src=\"{}\">", escape(&final_url.to_string()))
             }
             m if m.starts_with("text/") || m.ends_with("json") || m.ends_with("javascript") || m.ends_with("xml") => {
-                format!("<!doctype html><pre>\n{}</pre>", escape(&charset::decode_text(&bytes, content_type)))
+                format!("<!doctype html><pre>\n{}</pre>", escape(&charset::decode_document(&bytes, &mime, encoding)))
             }
             other => {
                 let reason = format!("this browser cannot show content of type {other}");
@@ -486,7 +534,7 @@ impl PageSession {
             self.url = shown.clone();
             page_event(events, PageEvent::UrlChanged(shown));
         }
-        let mut meta = DocMeta::from_response(&headers, &bytes, content_type, referrer.as_ref(), referrer_policy, &final_url);
+        let mut meta = DocMeta::from_response(&headers, encoding, content_type, referrer.as_ref(), referrer_policy, &final_url);
         // Streaming input is already UTF-8. Preserve the wire encoding for
         // document.characterSet, URL queries and form submissions.
         if let Some(enc) = self.streaming_document.and_then(|stream| stream.encoding) { meta.charset_name = enc.name(); }
@@ -520,6 +568,7 @@ impl PageSession {
             self.url = shown.clone();
             page_event(events, PageEvent::UrlChanged(shown));
         }
+        self.go_on_with_scripts();
         self.loading = false;
         self.restore = None;
         page_event(events, PageEvent::LoadingChanged(false));

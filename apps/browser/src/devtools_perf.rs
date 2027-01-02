@@ -282,8 +282,7 @@ impl PerformancePane {
             self.selected = None;
         }
         self.revision = Some(key);
-        self.view.button(cx, ids!(record)).set_visible(cx, !recording);
-        self.view.button(cx, ids!(stop)).set_visible(cx, recording);
+        self.view.ui(cx).show(id!(record), !recording).show(id!(stop), recording);
         if !recording && self.trace.is_none() {
             self.trace = w.devtools_perf_last_trace();
         }
@@ -292,24 +291,12 @@ impl PerformancePane {
             trace.map(|t| (t.frames.as_slice(), t.stats)).unwrap_or((rolling.frames.as_slice(), rolling.stats));
         let offset = self.frames_from_end.min(frames.len().saturating_sub(WINDOW));
         let end = frames.len() - offset;
-        self.view.button(cx, ids!(older)).set_visible(cx, trace.is_some() && end > WINDOW);
-        self.view.button(cx, ids!(newer)).set_visible(cx, trace.is_some() && offset > 0);
+        let ui = &mut self.view.ui(cx);
+        ui.show(id!(older), trace.is_some() && end > WINDOW).show(id!(newer), trace.is_some() && offset > 0).show(id!(export), trace.is_some());
         let frames = &frames[end.saturating_sub(WINDOW)..end];
         let frame = self.selected.and_then(|seq| frames.iter().find(|f| f.frame_seq == seq)).or_else(|| frames.last());
-        self.view.label(cx, ids!(status)).set_text(
-            cx,
-            &format!(
-                "{} · {:.1} FPS",
-                if recording {
-                    "Recording"
-                } else if trace.is_some() {
-                    "Recorded"
-                } else {
-                    "Live"
-                },
-                stats.fps
-            ),
-        );
+        let status = if recording { "Recording" } else if trace.is_some() { "Recorded" } else { "Live" };
+        ui.text(id!(status), format_args!("{status} · {:.1} FPS", stats.fps));
         self.rows.clear();
         self.rows.push(Diagnostic::Text(counters(stats)));
         if let Some(f) = frame {
@@ -350,7 +337,7 @@ impl PerformancePane {
                 ))
             }));
         }
-        self.view.button(cx, ids!(export)).set_visible(cx, trace.is_some());
+
         if let Some(mut g) = self.view.widget(cx, ids!(graph)).borrow_mut::<FrameGraphWidget>() {
             g.frames.clear();
             g.frames.extend_from_slice(frames);
@@ -408,11 +395,9 @@ impl PerformancePane {
                 self.revision = None;
             }
         }
-        for (i, item) in self.view.portal_list(cx, ids!(diagnostics)).items_with_actions(a) {
-            if item.as_button().clicked(a) {
-                if let Some(Diagnostic::Slow(n, _)) = self.rows.get(i) {
-                    cx.widget_action(self.widget_uid(), PerfAction::Reveal(*n));
-                }
+        for (i, _) in self.view.portal_list(cx, ids!(diagnostics)).row_clicks(cx, a) {
+            if let Some(Diagnostic::Slow(n, _)) = self.rows.get(i) {
+                cx.widget_action(self.widget_uid(), PerfAction::Reveal(*n));
             }
         }
         None
@@ -424,7 +409,7 @@ impl PerformancePane {
                     Ok(path) => format!("Saved {path}"),
                     Err(e) => format!("Export failed: {e}"),
                 };
-                self.view.label(cx, ids!(status)).set_text(cx, &msg);
+                self.view.ui(cx).text(id!(status), msg);
             }
             let Some(answer) = a.downcast_ref::<FileDialogAction>().filter(|d| d.id() == id!(browser_perf_trace))
             else {
@@ -440,7 +425,7 @@ impl PerformancePane {
                 });
                 match job {
                     Ok(h) => h.detach(),
-                    Err(e) => self.view.label(cx, ids!(status)).set_text(cx, &format!("Export failed: {e:?}")),
+                    Err(e) => { self.view.ui(cx).text(id!(status), format_args!("Export failed: {e:?}")); }
                 }
             }
         }

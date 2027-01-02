@@ -94,6 +94,9 @@ pub enum WireNode {
     ResizableArrayBuffer { bytes: Vec<u8>, max_byte_length: usize },
     TypedArray { kind: u8, buffer_node: u32, byte_offset: usize, len: usize },
     DataView { buffer_node: u32, byte_offset: usize, byte_len: usize },
+    /// A view created without an explicit length on a resizable buffer.
+    TrackingView { kind: Option<u8>, buffer_node: u32, byte_offset: usize },
+    FileList(Vec<WireValue>),
     Map(Vec<(WireValue, WireValue)>),
     Set(Vec<WireValue>),
     Error { kind: String, name: String, message: String, cause: Option<Box<WireValue>> },
@@ -131,7 +134,7 @@ enum ClusterObject {
     SharedArrayBuffer(Arc<makepad_js::SharedBlock>),
 }
 
-fn isolated(h: &WebHost) -> bool {
+pub(crate) fn isolated(h: &WebHost) -> bool {
     h.config.worker_scope.as_ref().map_or_else(|| h.page.cross_origin_isolated(), |s| s.cross_origin_isolated)
 }
 
@@ -275,6 +278,7 @@ struct Writer {
 enum Shape {
     Plain, Array(u32), Date(f64), Boxed(JsValue), RegExp, Buffer(usize), Error, Host,
     Typed(TypedArrayKind, ObjId, usize, usize), View(ObjId, usize, usize), Map(bool),
+    FileList(Vec<JsValue>),
     SharedArrayBuffer(Arc<makepad_js::SharedBlock>),
 }
 
@@ -331,7 +335,8 @@ impl Writer {
             }
         }
         let shape = match cx.vm.object_class(src) {
-            ObjectClass::Ordinary => Shape::Plain,
+            ObjectClass::Ordinary => with_host(cx, |vm, h| Ok(crate::blob_js::file_list_contents(vm, h, v)))?
+                .map_or(Shape::Plain, Shape::FileList),
             ObjectClass::Array => Shape::Array(cx.vm.array_len(src).unwrap()),
             ObjectClass::Date => Shape::Date(cx.vm.date_value(src).unwrap()),
             ObjectClass::BoxedPrimitive => Shape::Boxed(cx.vm.boxed_primitive(src).unwrap()),
@@ -344,6 +349,9 @@ impl Writer {
                     let Some(bytes) = cx.vm.array_buffer_bytes(src) else { return clone_error(cx, "Cannot serialize this value") };
                     Shape::Buffer(bytes.len())
                 }
+            }
+            ObjectClass::TypedArray | ObjectClass::DataView if !cx.vm.view_range_valid(src) => {
+                return clone_error(cx, "Cannot clone an out-of-bounds view");
             }
             ObjectClass::TypedArray => {
                 let view = cx.vm.typed_array_info(src).unwrap();
@@ -403,11 +411,20 @@ impl Writer {
             }
             Shape::Typed(kind, buffer, byte_offset, len) => {
                 let buffer_node = self.buffer_ref(cx, buffer, depth)?;
-                WireNode::TypedArray { kind: kind as u8, buffer_node, byte_offset, len }
+                if cx.vm.view_tracks_length(buffer, src) {
+                    WireNode::TrackingView { kind: Some(kind as u8), buffer_node, byte_offset }
+                } else { WireNode::TypedArray { kind: kind as u8, buffer_node, byte_offset, len } }
             }
             Shape::View(buffer, byte_offset, byte_len) => {
                 let buffer_node = self.buffer_ref(cx, buffer, depth)?;
-                WireNode::DataView { buffer_node, byte_offset, byte_len }
+                if cx.vm.view_tracks_length(buffer, src) {
+                    WireNode::TrackingView { kind: None, buffer_node, byte_offset }
+                } else { WireNode::DataView { buffer_node, byte_offset, byte_len } }
+            }
+            Shape::FileList(files) => {
+                let mut entries = Vec::with_capacity(files.len());
+                for file in files { entries.push(self.value(cx, file, depth + 1)?); }
+                WireNode::FileList(entries)
             }
             Shape::Map(is_map) => {
                 let entries: Vec<(JsValue, JsValue)> = cx.vm.collection_entries(src).unwrap().iter().flatten().copied().collect();
@@ -705,11 +722,12 @@ fn deserialize_rooted(cx: &mut JsContext<'_>, payload: Cow<'_, WirePayload>, end
     for &p in &ports { cx.root(p); }
     cx.vm.check_alloc(nodes.len().saturating_mul(64))?;
     let mut objs: Vec<Option<ObjId>> = vec![None; nodes.len()];
-    // Objects first, views after the buffers they look into.
+    // Allocate buffers and files before the views and lists that refer to them.
     for pass in 0..2 {
         for i in 0..nodes.len() {
-            let is_view = matches!(nodes[i], WireNode::TypedArray { .. } | WireNode::DataView { .. });
-            if is_view != (pass == 1) { continue; }
+            let dependent = matches!(nodes[i], WireNode::TypedArray { .. } | WireNode::DataView { .. }
+                | WireNode::TrackingView { .. } | WireNode::FileList(_));
+            if dependent != (pass == 1) { continue; }
             // A unicast receiver can take the storage. Broadcast receivers borrow
             // the complete graph and copy only buffers that need local JS storage.
             let owned = match &mut nodes {
@@ -818,6 +836,28 @@ fn materialize(cx: &mut JsContext, node: &WireNode, owned: Option<Vec<u8>>, objs
                 }
             }
             buffer
+        }
+        WireNode::FileList(items) => {
+            let mut files = Vec::with_capacity(items.len());
+            for item in items {
+                let file = value_of(cx, item, objs)?;
+                let id = with_host(cx, |vm, h| Ok(crate::blob_js::as_file(vm, h, file).map(|(id, _)| id)))?;
+                let Some(id) = id else { return clone_error(cx, "Invalid FileList entry"); };
+                files.push(id);
+            }
+            with_host(cx, |vm, h| {
+                if h.file_list_slot.is_none() || h.try_proto(vm, "FileList").is_none() {
+                    return Err(h.dom_exception(vm, "DataCloneError", "FileList is not available in this context"));
+                }
+                Ok(crate::blob_js::file_list(vm, h, &files))
+            })?
+        }
+        &WireNode::TrackingView { kind, buffer_node, byte_offset } => {
+            let buffer = view_buffer(cx, objs, buffer_node)?;
+            let kind = kind.map(|k| TYPED_KINDS.get(k as usize).copied()
+                .ok_or_else(|| cx.vm.type_error("Corrupt typed array"))).transpose()?;
+            cx.vm.try_alloc_tracking_view(kind, buffer, byte_offset)
+                .ok_or_else(|| cx.vm.type_error("Corrupt length-tracking view"))?
         }
         &WireNode::TypedArray { kind, buffer_node, byte_offset, len } => {
             let buffer = view_buffer(cx, objs, buffer_node)?;

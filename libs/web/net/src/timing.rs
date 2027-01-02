@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
+
 crate::http::http_tokens! {
     HttpProtocol {
         #[default]
@@ -85,7 +87,7 @@ pub(crate) fn micros(d: std::time::Duration) -> u32 {
 }
 
 /// The header block's size as HTTP/1.1 would frame it (`name: value\r\n`).
-pub(crate) fn header_bytes(headers: &[(String, String)]) -> usize {
+pub(crate) fn header_bytes(headers: &[(CompactStr, CompactStr)]) -> usize {
     headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum()
 }
 
@@ -199,7 +201,7 @@ mod tests {
         ] {
             let mut mock = MockTransport::default();
             let mut hop = RawHttpResponse::new(302, []);
-            hop.headers = vec![("Location".into(), source.to_string()), ("Timing-Allow-Origin".into(), first.into())];
+            hop.headers = vec![("Location".into(), source.to_string().into()), ("Timing-Allow-Origin".into(), first.into())];
             mock.insert("GET", &start, hop);
             let mut end = RawHttpResponse::new(200, []);
             end.headers.push(("Timing-Allow-Origin".into(), last.into()));

@@ -58,7 +58,8 @@ fn canvas_side(cx:&mut JsContext,t:JsValue,key:&str,value:Option<JsValue>)->JsRe
             if crate::offscreen_js::placeholder_locked(h,n) {
                 return Err(h.dom_exception(vm,"InvalidStateError","The canvas transferred its control to an OffscreenCanvas"));
             }
-            h.page.dom.set_attr(n,key,&v.to_string());changed(h,n,key);Ok(JsValue::UNDEFINED)
+            let v=crate::html_controls::unsigned_or(v,if key=="width" {300} else {150});
+            h.change_plain_attr(n,key,Some(&v.to_string()));Ok(JsValue::UNDEFINED)
         } else {
             let (w,height)=bitmap::canvas_attribute_dimensions(data);
             Ok(JsValue::number(f64::from(if key=="width" {w} else {height})))
@@ -315,9 +316,15 @@ pub(crate) fn install_canvas(vm:&mut Vm,h:&mut WebHost) {
     macro_rules! paths { ($($key:literal:$count:literal),+) => { $(method(vm,ctx,$key,$count,
         |cx,t,a|canvas_path(cx,t,a,$key,$count)));+ }; }
     paths!("reset":0,"save":0,"restore":0,"beginPath":0,"closePath":0,"resetTransform":0,"moveTo":2,"lineTo":2,
-        "translate":2,"scale":2,"rotate":1,"transform":6,"setTransform":6,"clearRect":4,"fillRect":4,"strokeRect":4,
+        "translate":2,"scale":2,"rotate":1,"transform":6,"clearRect":4,"fillRect":4,"strokeRect":4,
         "rect":4,"roundRect":4,"quadraticCurveTo":4,"bezierCurveTo":6,"arc":5,"arcTo":5,"ellipse":7,
         "fill":0,"stroke":0,"clip":0);
+    method(vm,ctx,"setTransform",0,|cx,t,a|canvas_path(cx,t,a,"setTransform",6));
+    method(vm,ctx,"isContextLost",0,|cx,t,_|with_host(cx,|vm,h| {
+        let n=h.node(vm,t,HostClass::CanvasContext2d)?;
+        let Some(surface)=h.canvases.get(&n).filter(|s|!s.bitmap_renderer) else {return Err(vm.type_error("Illegal invocation"))};
+        Ok(JsValue::from_bool(surface.is_context_lost()))
+    }));
     macro_rules! gradients { ($($key:literal:$count:literal),+) => { $(method(vm,ctx,$key,$count,
         |cx,t,a|paint_js::create_gradient(cx,t,a,$key,$count)));+ }; }
     gradients!("createLinearGradient":4,"createRadialGradient":6,"createConicGradient":3);
@@ -365,7 +372,7 @@ pub(crate) fn install_canvas(vm:&mut Vm,h:&mut WebHost) {
     paint_js::install(vm,h,ctx);
     method(vm,ctx,"getImageData",4,|cx,t,a|crate::js_host::in_receiver_realm(cx,t,|cx|get_image(cx,t,a)));
     method(vm,ctx,"putImageData",3,put_image);
-    method(vm,ctx,"createImageData",2,|cx,t,a| crate::js_host::in_receiver_realm(cx,t,|cx| {
+    method(vm,ctx,"createImageData",1,|cx,t,a| crate::js_host::in_receiver_realm(cx,t,|cx| {
         let n=with_host(cx,|vm,h|h.node(vm,t,HostClass::CanvasContext2d))?;
         if a.is_empty() {return Err(cx.vm.type_error("createImageData requires a size or an ImageData"))}
         let (w,h,space,float)=if a.len()==1 {
@@ -379,11 +386,7 @@ pub(crate) fn install_canvas(vm:&mut Vm,h:&mut WebHost) {
         };
         new_image(cx,w,h,None,space,float)
     }));
-    let proto=h.bootstrap_root_proto("ImageData");
-    let ctor=vm.new_native_fn("ImageData",2,image_ctor,true);
-    vm.define_value(ctor,makepad_js::Atom::PROTOTYPE,JsValue::from_obj(proto),PropFlags::NONE);
-    field(vm,proto,"constructor",JsValue::from_obj(ctor));
-    field(vm, vm.global, "ImageData", JsValue::from_obj(ctor));
+    let proto=crate::messaging_js::define_constructor(vm,h,"ImageData","",2,image_ctor);
     for (name,get) in IMAGE_SLOTS.into_iter().zip([
         (|cx,t,_|image_attribute(cx,t,0)) as NativeCallback,
         |cx,t,_|image_attribute(cx,t,1),

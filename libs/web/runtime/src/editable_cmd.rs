@@ -164,7 +164,7 @@ fn sanitize(dom: &mut Dom, root: NodeId) {
             if dom.remove_child(parent, n).is_ok() { dom.free_subtree(n); }
             continue;
         }
-        let bad: Vec<String> = e.attrs.iter().filter(|a| {
+        let bad: Vec<_> = e.attrs.iter().filter(|a| {
             let name = a.name.to_ascii_lowercase();
             let url: String = a.value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect::<String>().to_ascii_lowercase();
             name.starts_with("on") || name == "srcdoc"
@@ -282,7 +282,7 @@ pub(crate) fn query_value(h: &WebHost, name: &str) -> String {
     let Some((_, f)) = anchor_focus(h) else { return String::new() };
     let b = block_of(&h.page.dom, host, f.node);
     if b == host { return String::new(); }
-    h.page.dom.element_data(b).map_or(String::new(), |e| e.tag.clone())
+    h.page.dom.element_data(b).map_or(String::new(), |e| e.tag.to_string())
 }
 
 // ----- the user's keys, text, presses and composition -----

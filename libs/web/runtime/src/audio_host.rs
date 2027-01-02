@@ -973,17 +973,11 @@ fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
         Note::Fault(obj, f) => {
             let ev = with_host(cx, |vm, h| {
                 let mut live = LiveEvent::new("processorerror", false, false, JsValue::UNDEFINED);
-                live.trusted = true;
+                live.exception = Some(Box::new(crate::events_js::ExceptionFields::Error {
+                    message: vm.new_string(&f.message), filename: vm.new_string(&f.filename),
+                    lineno: f.lineno, colno: f.colno, error: JsValue::NULL,
+                }));
                 let ev = h.new_event(vm, "ErrorEvent", live).1;
-                if let Some(o) = ev.as_obj() {
-                    vm.temp_roots.push(ev);
-                    let (message, filename) = (vm.new_string(&f.message), vm.new_string(&f.filename));
-                    crate::js_host::field(vm, o, "message", message);
-                    crate::js_host::field(vm, o, "filename", filename);
-                    crate::js_host::field(vm, o, "lineno", JsValue::number(f64::from(f.lineno)));
-                    crate::js_host::field(vm, o, "colno", JsValue::number(f64::from(f.colno)));
-                    vm.temp_roots.pop();
-                }
                 Ok(ev)
             })?;
             dispatch(cx, JsValue::from_obj(obj), ev).map(|_| ())

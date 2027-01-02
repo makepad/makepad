@@ -109,19 +109,21 @@ impl WindowFeatures {
     }
 }
 
-/// `locationbar`, `menubar` and the other `BarProp`s of one window: all hidden once it is gone.
-pub(crate) fn install_bars(vm: &mut Vm, h: &crate::js_host::WebHost, window: ObjId, visible: bool) {
-    let mark = vm.temp_roots.len();
-    let proto = vm.new_object();
-    vm.temp_roots.push(JsValue::from_obj(proto));
-    vm.define_tag(proto, "BarProp");
-    let (shown, of) = (vm.atoms.intern("__visible"), vm.atoms.intern("__window"));
+pub(crate) fn install_bar_interface(vm: &mut Vm, h: &mut crate::js_host::WebHost) {
+    let proto = crate::js_host::nonconstructible(vm, h, "BarProp", "");
     crate::js_host::accessor(vm, proto, "visible", Some(|cx, t, _| {
         let Some(bar) = t.as_obj() else { return Err(cx.vm.type_error("Illegal invocation")) };
         let (shown, window) = (own(cx.vm, bar, "__visible"), own(cx.vm, bar, "__window"));
         let closed = crate::frames_nav::window_gone(cx, window)?;
         Ok(JsValue::from_bool(!closed && shown.as_bool() == Some(true)))
     }), None);
+}
+
+/// `locationbar`, `menubar` and the other `BarProp`s of one window: all hidden once it is gone.
+pub(crate) fn install_bars(vm: &mut Vm, h: &crate::js_host::WebHost, window: ObjId, visible: bool) {
+    let mark = vm.temp_roots.len();
+    let proto = h.proto(vm, "BarProp");
+    let (shown, of) = (vm.atoms.intern("__visible"), vm.atoms.intern("__window"));
     for name in ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"] {
         let bar = vm.alloc_ordinary(Some(proto));
         vm.temp_roots.push(JsValue::from_obj(bar));

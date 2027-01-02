@@ -449,7 +449,7 @@ fn receive(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         Ok(document(vm, h, feature(spec.kind)).is_ok() && doc.policy.allows(Some(spec.kind), false))
     })?;
     if !live { return destroy(cx, t); }
-    let data = own(cx.vm, a[2].as_obj().unwrap(), "data");
+    let data = crate::events_extra::message_data(cx, a[2])?;
     if let Some(n) = data.as_number() {
         let result = match n as i32 {
             -2 => Err(WindowAiError::QuotaExceeded), -3 => Err(WindowAiError::Timeout),

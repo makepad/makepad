@@ -22,17 +22,18 @@ use makepad_web_renderer::{wt, CompositorScrollResult, FontCatalog, ScrollFallba
 use makepad_web_runtime::protocol_check::{ProtocolEvent, ProtocolViolation};
 use makepad_web_runtime::opfs_store::{attach_profile_opfs, OpfsStore};
 use makepad_web_runtime::protocol_check::TraceRecorder;
-use makepad_web_runtime::site_wire::WheelDispatch;
+use makepad_web_runtime::site_wire::{WheelAct, WheelDispatch};
 use makepad_web_runtime::{
-    CacheStorageHub, IdbEngine, IdbStorageProvider, NavigationInitiator, OriginStorage, PageSession, PageStats,
+    CacheStorageHub, IdbEngine, NavigationInitiator, OriginStorage, PageSession, PageStats,
     PerfFrameSample, ServiceWorkerRegistry, SharedCookieJar, SiteCommand, SiteError, SiteKey, SiteQuery,
     SiteReply,
 };
 use makepad_widgets::*;
+use makepad_widgets::makepad_platform::hardware_budgets::hardware_budgets_current;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
 
 #[cfg(feature = "web-ai")]
@@ -48,6 +49,8 @@ pub(crate) mod preconnect;
 mod site_events;
 #[path = "site_scene.rs"]
 mod site_scene;
+#[path = "wheel_glide.rs"]
+mod wheel_glide;
 #[path = "site_link.rs"]
 mod site_link;
 #[path = "site_tab.rs"]
@@ -63,14 +66,31 @@ use site_tab::Optimistic;
 /// Used by hosts without a drawable page area.
 const FALLBACK_VIEWPORT: (f32, f32, f32) = (1280.0, 770.0, 1.0);
 
+/// `known` with the parts of a measured page area that can be one.
+fn measured_viewport(known: (f32, f32, f32), size: Vec2d, dpi: f64) -> (f32, f32, f32) {
+    let (width, height, dpi) = (size.x as f32, size.y as f32, dpi as f32);
+    let sized = width.is_finite() && width > 0. && height.is_finite() && height > 0.;
+    let (w, h) = if sized { (width, height) } else { (known.0, known.1) };
+    (w, h, if dpi.is_finite() && dpi > 0. { dpi } else { known.2 })
+}
+
+/// The first document the user sees, for the startup log: its frame comes before its numbers.
+#[derive(Clone, Copy, Default)]
+pub(super) enum FirstFrame { #[default] Awaited, Shown { tab: TabId, at: u128 }, Logged }
+
 /// A document being read for printing: the answer is the log entry that starts with `marker`.
 struct PendingPrint { tab: TabId, wire_id: u64, marker: String }
 
 #[derive(Clone)]
 pub struct ConsoleEntry { pub seq: u64, pub from_page: bool, pub level: u8, pub text: Rc<str> }
 
+/// A page that needs the profile (its cookies, its HTTPS-only sites), and how it was to start.
+struct Held { tab: TabId, key: SiteKey, start: Start }
+
 pub struct NativeBackend {
     pub(crate) download_sink: Option<makepad_web_runtime::DownloadSink>,
+    /// While the profile is still being opened: the pages that wait for it.
+    held: Option<Vec<Held>>,
     timezone: Option<String>,
     pub(crate) perf_hud_active: bool,
     pub(crate) inspector: Option<crate::devtools::DevToolsTab>,
@@ -93,6 +113,11 @@ pub struct NativeBackend {
     #[cfg(feature = "web-ai")]
     captions: Option<live_captions::HostAiBridge>,
     audio_installed: bool,
+    /// Pages ask for sound here; the output starts with the first that does.
+    sound: Arc<SoundDemand>,
+    /// The device list that came before the output did.
+    initial_outputs: Option<makepad_widgets::makepad_platform::audio::AudioDevicesEvent>,
+    pub(super) first_frame: FirstFrame,
     next_eval: u64,
     print_pending: Option<PendingPrint>,
     pub(crate) tabs: HashMap<TabId, NativeTab>,
@@ -183,15 +208,17 @@ pub(crate) fn default_profile_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".makepad-native-browser"))
 }
 
-fn profile_idb(root: &Path) -> std::io::Result<IdbEngine> {
-    let owner = storage::profile(root).map_err(std::io::Error::other)?;
-    let legacy = root.join("indexeddb");
-    let legacy = if legacy.try_exists()? {
-        Some(Arc::new(paged::StdFs::existing(legacy)?) as Arc<dyn paged::StorageFs>)
-    } else { None };
-    let config = paged::ProfileConfig { page_budget: owner.page_budget() };
-    IdbEngine::with_filesystem(Arc::new(paged::StdFs::new(root.join("idb"))?), legacy,
-        Default::default(), config).map_err(std::io::Error::other)
+/// The profile's databases, opened when a page first uses one.
+fn profile_idb(root: PathBuf) -> IdbEngine {
+    IdbEngine::deferred(move || {
+        let owner = storage::profile(&root).map_err(std::io::Error::other)?;
+        let legacy = root.join("indexeddb");
+        let legacy = if legacy.try_exists()? {
+            Some(Arc::new(paged::StdFs::existing(legacy)?) as Arc<dyn paged::StorageFs>)
+        } else { None };
+        let config = paged::ProfileConfig { page_budget: owner.page_budget() };
+        Ok((Arc::new(paged::StdFs::new(root.join("idb"))?), legacy, config))
+    }, Default::default())
 }
 
 impl Drop for NativeBackend {
@@ -223,6 +250,8 @@ pub(crate) struct NativeProfile {
 impl NativeProfile {
     pub(crate) fn open(profile: Arc<ProfileWriter>) -> Self {
         let profile_dir = profile.dir().map(Path::to_path_buf);
+        let memory = bfcache_host::CacheShares::of(&hardware_budgets_current());
+        memory.pages.set_default();
         PageSession::set_diag_enabled(crate::launch::diag_enabled());
         let timezone = PageSession::detect_host_timezone();
         let sw = (Arc::new(profile_dir.clone().map(CacheStorageHub::profile).unwrap_or_default()),
@@ -244,7 +273,9 @@ impl NativeProfile {
         let storage = Arc::new(storage);
         let saved = (cookies.clone(), storage.clone());
         let script_cache = Arc::new(makepad_web_runtime::ScriptCache::new(profile_dir.clone(), profile.wake_sender()));
+        script_cache.limit_memory(memory.scripts);
         if let Some(cache) = network.clone() {
+            cache.limit_cache_memory(memory.responses);
             cache.defer_cache_writes(profile.wake_sender());
             let scripts = script_cache.clone();
             cache.on_cache_clear(move |origin| scripts.clear(origin));
@@ -265,12 +296,7 @@ impl NativeProfile {
         let profile_id = Arc::new(makepad_web_runtime::ProfileId(namespace));
         let opfs = attach_profile_opfs(&profile_id, profile_dir.clone().map(OpfsStore::profile).unwrap_or_else(OpfsStore::memory));
         profile.add("OPFS", move || opfs.flush_pending());
-        let idb = profile_dir.map_or_else(IdbEngine::default, |dir| {
-            profile_idb(&dir).unwrap_or_else(|e| {
-                log!("browser: IndexedDB open failed, deferring until first access: {e}");
-                IdbEngine::new(IdbStorageProvider::profile(dir), Default::default())
-            })
-        });
+        let idb = profile_dir.map_or_else(IdbEngine::default, profile_idb);
         Self { profile, profile_id, cookies, network, storage, script_cache, idb, sw, rtc, timezone, settings }
     }
 }
@@ -285,17 +311,16 @@ impl NativeBackend {
         let NativeProfile { profile, profile_id, cookies, network, storage, script_cache, idb, sw, rtc, timezone, settings } = opened;
         let media_host = Arc::new(HostMediaBackend::new());
         #[cfg(feature = "rtc")]
-        let media_devices = rtc.0.capture.then(|| crate::media_devices::BrowserMediaDeviceHost::new(
-            rtc.1.clone(), Some(media_host.mixer().clone()), Arc::new(SignalToUI::set_ui_signal)));
+        let media_devices = Self::media_devices(&rtc, &media_host);
         let mut backend = NativeBackend {
             network, script_cache,
-            download_sink: None,
+            download_sink: None, held: None,
             timezone,
             perf_hud_active: false,
             inspector: None, inspector_revision: None, inspector_sent: None,
             webview_uid,
             #[cfg(test)]
-            create_session: PageSession::new,
+            create_session: PageSession::with_realm_on_demand,
             _passkeys: makepad_web_webauthn::attach_platform(&profile_id),
             profile_id,
             profile,
@@ -310,7 +335,8 @@ impl NativeBackend {
             unresponsive_threshold: Duration::from_secs(3),
             #[cfg(test)]
             settle_each_turn: true,
-            media_host, audio_installed: false,
+            sound: Arc::new(SoundDemand { host: media_host.clone(), wanted: AtomicBool::new(false) }),
+            media_host, audio_installed: false, initial_outputs: None,
             #[cfg(feature = "web-ai")]
             captions: None,
             active: None,
@@ -321,11 +347,12 @@ impl NativeBackend {
             settings,
             jit_gate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             viewport: Some(FALLBACK_VIEWPORT),
+            first_frame: FirstFrame::default(),
             changed: false,
             hover_changed: false,
             status_changed: false,
             popup_groups: HashMap::new(), popup_members: HashMap::new(), storage_events: std::sync::mpsc::channel(),
-            worker_quota: Arc::default(), cache_budget: Arc::default(),
+            worker_quota: Arc::default(), cache_budget: Arc::new(makepad_web_runtime::BfCacheBudget::new(hardware_budgets_current().retained_snapshot_bytes)),
             hubs: (makepad_web_runtime::BroadcastHub::new(), makepad_web_runtime::PortHub::new()),
             clipboard: Arc::default(), sw, rtc,
             #[cfg(feature = "rtc")]
@@ -336,18 +363,93 @@ impl NativeBackend {
             preconnect: Default::default(),
             bfcache: Default::default(),
         };
-        // The launch's flag, else the person's saved switch: starting with it saves nothing.
-        let jit = crate::launch::js_jit_override().or(backend.settings.jit).unwrap_or(crate::launch::JS_JIT_DEFAULT);
-        if jit && backend.engine_switch(crate::settings_page::EngineSwitch::Jit).editable {
-            backend.set_jit_enabled(true);
-        }
+        if backend.starts_with_jit() { backend.set_jit_enabled(true); }
         backend
+    }
+
+    /// The launch's flag, else the person's saved switch: starting with it saves nothing.
+    fn starts_with_jit(&self) -> bool {
+        crate::launch::js_jit_override().or(self.settings.jit).unwrap_or(crate::launch::JS_JIT_DEFAULT)
+            && self.engine_switch(crate::settings_page::EngineSwitch::Jit).editable
+    }
+
+    #[cfg(feature = "rtc")]
+    fn media_devices(rtc: &(RtcFlags, Arc<MediaPermStore>), media_host: &HostMediaBackend) -> Option<Arc<crate::media_devices::BrowserMediaDeviceHost>> {
+        rtc.0.capture.then(|| crate::media_devices::BrowserMediaDeviceHost::new(
+            rtc.1.clone(), Some(media_host.mixer().clone()), Arc::new(SignalToUI::set_ui_signal)))
+    }
+
+    /// A backend for the start page while the profile is being opened: whatever else is asked for
+    /// waits for [`Self::adopt`].
+    pub(crate) fn before_profile(webview_uid: WidgetUid, dark: bool) -> Self {
+        let mut backend = Self::from_profile(webview_uid, dark, NativeProfile::open(Default::default()));
+        backend.held = Some(Vec::new());
+        backend
+    }
+
+    pub(crate) fn awaits_profile(&self) -> bool { self.held.is_some() }
+
+    /// Takes on the opened profile and starts the pages that waited for it. The start page keeps
+    /// its thread, which no other page is ever put on ([`Self::pool_key`]).
+    pub(crate) fn adopt(&mut self, cx: &mut Cx, surface: &mut WebSurface, opened: NativeProfile) {
+        let NativeProfile { profile, profile_id, cookies, network, storage, script_cache, idb, sw, rtc, timezone, mut settings } = opened;
+        // A switch turned meanwhile is what the person wants now.
+        let switched = (self.jit_enabled != self.starts_with_jit()).then_some(self.jit_enabled);
+        if let Some(on) = switched { settings.set_jit(on); }
+        #[cfg(feature = "rtc")]
+        { self.media_devices = Self::media_devices(&rtc, &self.media_host); }
+        self._passkeys = makepad_web_webauthn::attach_platform(&profile_id);
+        self.idb = Arc::new(idb);
+        (self.profile, self.profile_id, self.cookies, self.network) = (profile, profile_id, cookies, network);
+        (self.storage, self.script_cache, self.sw, self.rtc, self.settings) = (storage, script_cache, sw, rtc, settings);
+        self.set_timezone(timezone);
+        let jit = switched.unwrap_or_else(|| self.starts_with_jit());
+        self.set_jit_enabled(jit);
+        self.changed = true;
+        for Held { tab, key, start } in self.held.take().unwrap_or_default() {
+            match start {
+                // Again from the top: the profile may know the site as HTTPS only.
+                Start::Navigate { url, initiator } => self.open(cx, surface, tab, &url, initiator),
+                start => {
+                    self.place(cx, surface, tab, key, start);
+                    self.show_until_run(cx, surface, tab, None, true);
+                }
+            }
+        }
+    }
+
+    /// Leaves the tab as it is, loading, until the profile is there.
+    fn hold(&mut self, id: TabId, key: SiteKey, start: Start) {
+        self.drop_held(id);
+        let Some((held, tab)) = self.held.as_mut().zip(self.tabs.get_mut(&id)) else { return };
+        let url = start.url(&tab.history);
+        if !tab.loading() { tab.navigation.begin(); }
+        // No answer carries fence 0.
+        tab.optimistic = Some(Optimistic { fence: 0, url, loading: true });
+        held.push(Held { tab: id, key, start });
+        self.changed = true;
+    }
+
+    /// Forgets what the tab was to load; whether there was such a page.
+    fn drop_held(&mut self, id: TabId) -> bool {
+        let waited = self.held.as_mut().is_some_and(|held| held.extract_if(.., |h| h.tab == id).count() > 0);
+        if let Some(tab) = self.tabs.get_mut(&id).filter(|_| waited) { tab.optimistic = None; }
+        waited
+    }
+
+    fn holds(&self, id: TabId) -> bool { self.held.as_ref().is_some_and(|held| held.iter().any(|h| h.tab == id)) }
+
+    /// The address a held tab opens has become `url`.
+    pub(crate) fn readdress_held(&mut self, id: TabId, url: &str) {
+        for held in self.held.iter_mut().flatten().filter(|h| h.tab == id) {
+            held.start = Start::Navigate { url: url.into(), initiator: None };
+        }
     }
 
     /// The host behind `navigator.mediaDevices`; without one every `getUserMedia` is refused.
     fn media_device_host(&self) -> Option<Arc<dyn wt::rtc::MediaDeviceHost>> {
         #[cfg(feature = "rtc")]
-        return self.media_devices.clone().map(|host| host as Arc<dyn wt::rtc::MediaDeviceHost>);
+        return self.media_devices.clone().map(|host| Arc::new(DevicesWithSound { host, sound: self.sound.clone() }) as Arc<dyn wt::rtc::MediaDeviceHost>);
         #[cfg(not(feature = "rtc"))]
         None
     }
@@ -423,16 +525,13 @@ impl NativeBackend {
     pub fn open(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, url: &str, initiator: Option<NavigationInitiator>) {
         #[cfg(feature = "web-ai")]
         if self.active == Some(id) { self.set_live_captions(cx, false); }
-        if !self.audio_installed {
-            self.media_host.install_audio_output(cx);
-            self.audio_installed = true;
-        }
         let upgraded = url.get(..5).filter(|s| s.eq_ignore_ascii_case("http:")).and_then(|_| {
             let parsed = makepad_web_net::Url::parse(url).ok()?;
             makepad_web_net::HstsStore::preload_upgrade(&parsed).or_else(||
                 self.network.as_ref()?.hsts.upgrade_cached(&parsed, makepad_civil_time::now_secs())).map(|u| u.as_str())
         });
         let url = upgraded.as_deref().unwrap_or(url);
+        self.refresh_timezone();
         if let Some(from) = &initiator {
             if from.noopener || from.opener_tab_id.is_some() {
                 let group = if from.noopener { id.0 } else { from.opener_group_id.unwrap_or_default() };
@@ -456,13 +555,14 @@ impl NativeBackend {
     }
 
     /// Shows the tab as loading (or stopped) at once, until the site has run the command just sent.
-    fn show_until_run(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, url: Option<String>, loading: bool) {
+    pub(super) fn show_until_run(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, url: Option<String>, loading: bool) {
+        if self.holds(id) { return; }
         let settled = self.tabs.get(&id).is_none_or(|tab| tab.crashed.is_some());
         if settled { return; }
         let fence = self.alloc_req(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
             if loading && !tab.loading() {
-                tab.nav_generation += 1;
+                tab.navigation.begin();
                 tab.hovered_url = None;
             }
             tab.optimistic = Some(Optimistic { fence, url, loading });
@@ -479,6 +579,7 @@ impl NativeBackend {
             | wt::PageCommand::Forward | wt::PageCommand::Reload | wt::PageCommand::SetMuted(true)) {
             self.set_live_captions(cx, false);
         }
+        if matches!(command, wt::PageCommand::Reload) { self.refresh_timezone(); }
         // A navigation changes what the chrome shows even when it says little.
         self.changed |= !matches!(command, wt::PageCommand::Input(_) | wt::PageCommand::SetDarkMode(_));
         if matches!(&command, wt::PageCommand::Input(wt::WebInputEvent::MouseDown {..} | wt::WebInputEvent::MouseUp {..}
@@ -487,6 +588,7 @@ impl NativeBackend {
                 | wt::WebInputEvent::Paste {..} | wt::WebInputEvent::Cut)) {
             self.invalidate_parts(id);
         }
+        if matches!(command, wt::PageCommand::Stop) && self.drop_held(id) { return; }
         let live = self.has_live_placement(id);
         let Some(tab) = self.tabs.get(&id) else { return };
         let (crashed, unresponsive) = (tab.crashed.is_some(), tab.unresponsive_ms.is_some());
@@ -544,6 +646,7 @@ impl NativeBackend {
         #[cfg(feature = "web-ai")]
         if self.active == Some(id) { self.set_live_captions(cx, false); }
         self.changed = true;
+        self.refresh_timezone();
         self.forget_foreign_favicon(id, url);
         let key = Self::site_key_for(id, url);
         if self.needs_placement(id, &key, url) {
@@ -781,22 +884,23 @@ impl NativeBackend {
     /// numbered (`pending_wheel_seq`) so wheels over inner scrollers wait for it to be taken in.
     /// O(wheel regions + fixed and sticky boxes); never waits on the site.
     pub fn wheel_scroll(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32) {
-        self.wheel_step(cx, surface, x, y, dx, dy, Some(wt::Point::new(dx, dy)));
+        self.wheel_step(cx, surface, x, y, dx, dy, Some(wt::Point::new(dx, dy)), WheelAct::Scroll);
     }
 
-    /// [`Self::wheel_scroll`] by one step of a smooth glide. The page's passive listeners hear
-    /// `heard` (surface points): the whole notch the step starts, or nothing for a later step,
-    /// which leaves the site's wheel transaction as it was.
-    pub(crate) fn wheel_step(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, heard: Option<wt::Point>) {
+    /// [`Self::wheel_scroll`] of all of a wheel, by one step of a smooth glide, or only asking the
+    /// page whether it cancels it (`act`). The page's passive listeners hear `heard` (surface
+    /// points): the whole notch a step starts, or nothing for a later step, which leaves the
+    /// site's wheel transaction as it was.
+    pub(crate) fn wheel_step(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, heard: Option<wt::Point>, act: WheelAct) {
         let Some(id) = self.active else { return };
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let at = wt::Point::new(x, y);
         let point = wt::Point::new(x / tab.zoom, y / tab.zoom);
         let c = surface.compositor_mut();
-        if !c.begin_wheel(std::time::Instant::now()) { tab.wheel_site = None; }
+        if heard.is_some() && !c.begin_wheel(std::time::Instant::now()) { tab.wheel_site = None; }
         let held = c.cancelable_wheel == Some(point);
-        if !held { c.cancelable_wheel = None; }
-        if !held && surface.hit_surface(at).is_some_and(|hit| tab.embedded_wheel(hit, at, dx, dy)) {
+        if !held && heard.is_some() { c.cancelable_wheel = None; }
+        if !held && surface.hit_surface(at).is_some_and(|hit| tab.embedded_wheel(hit, at, dx, dy, act)) {
             return;
         }
         // Only a physical wheel targeted at the parent can start its
@@ -805,7 +909,11 @@ impl NativeBackend {
         let dispatch = if site != Some((wt::SurfaceId::LOCAL, point)) { WheelDispatch::Start }
             else { WheelDispatch::continuation(tab.wheel_coalescing()) };
         let before = surface.compositor().pending_wheel_seq;
-        self.root_wheel(cx, surface, x, y, dx, dy, dispatch, heard);
+        if act == WheelAct::Ask {
+            self.ask_wheel(cx, surface, id, at, wt::Point::new(dx, dy), dispatch);
+        } else {
+            self.root_wheel(cx, surface, x, y, dx, dy, dispatch, heard, act);
+        }
         let c = surface.compositor_mut();
         if c.pending_wheel_seq <= before { return; }
         let Some(tab) = self.tabs.get(&id) else { return };
@@ -823,7 +931,7 @@ impl NativeBackend {
 
     /// A wheel the shown page's root document places, `heard` by its passive listeners (see
     /// [`Self::wheel_step`]).
-    fn root_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, dispatch: WheelDispatch, heard: Option<wt::Point>) {
+    fn root_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, x: f32, y: f32, dx: f32, dy: f32, dispatch: WheelDispatch, heard: Option<wt::Point>, act: WheelAct) {
         let Some(id) = self.active else { return };
         let Some(zoom) = self.tabs.get(&id).filter(|tab| tab.latest_frame.is_some()).map(|tab| tab.zoom) else { return };
         let (x, y, dx, dy) = (x / zoom, y / zoom, dx / zoom, dy / zoom);
@@ -837,13 +945,13 @@ impl NativeBackend {
             surface.compositor_mut().fallback_scroll_hits += 1;
             CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::CannotShift }
         } else {
-            if self.scene_wheel(cx, surface, id, wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, heard) { return; }
+            if self.scene_wheel(cx, surface, id, wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, heard, act) { return; }
             surface.apply_compositor_scroll(cx, x, y, dx, dy, zoom)
         };
         if let Some(heard) = heard.filter(|_| !pending && matches!(result, CompositorScrollResult::AsyncShifted { .. }
             | CompositorScrollResult::FallbackToSite { reason: ScrollFallbackReason::OutsideOverscan { .. } })
             && self.tabs.get(&id).and_then(|tab| tab.latest_frame.as_ref()).is_some_and(|f| f.observes_wheel)) {
-            self.send_wheel(cx, surface, id, None, wt::Point::new(x, y), heard, dispatch, None);
+            self.send_wheel(cx, surface, id, None, wt::Point::new(x, y), heard, dispatch, None, act);
         }
         match result {
             CompositorScrollResult::AsyncShifted { scroll_seq, target, needs_refill } if !pending => {
@@ -878,7 +986,7 @@ impl NativeBackend {
                 c.pending_wheel_seq += 1;
                 if let Some(view) = self.tabs.get_mut(&id).and_then(|tab| tab.scene.as_mut()) { view.share_numbering(c); }
                 let wheel_seq = c.pending_wheel_seq;
-                self.send_wheel(cx, surface, id, Some(wheel_seq), wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, prediction);
+                self.send_wheel(cx, surface, id, Some(wheel_seq), wt::Point::new(x, y), wt::Point::new(dx, dy), dispatch, prediction, act);
             }
         }
     }
@@ -886,15 +994,15 @@ impl NativeBackend {
     /// A numbered wheel awaits the page's decision. A passive notification
     /// precedes the compositor's offset update so the site hit-tests at the
     /// pre-scroll position. Both target the document on screen.
-    fn send_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, seq: Option<u64>, at: wt::Point, delta: wt::Point,
-        dispatch: WheelDispatch, prediction: Option<(u64, wt::Point)>) {
+    pub(super) fn send_wheel(&mut self, cx: &mut Cx, surface: &mut WebSurface, id: TabId, seq: Option<u64>, at: wt::Point, delta: wt::Point,
+        dispatch: WheelDispatch, prediction: Option<(u64, wt::Point)>, act: WheelAct) {
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let Some(frame) = tab.latest_frame.as_ref() else { return };
         if !dispatch.is_chained() { tab.wheel_site = Some((wt::SurfaceId::LOCAL, at)); }
         let (nav_epoch, doc_incarnation) = (frame.nav_epoch, frame.doc_incarnation);
         let (x, y, dx, dy) = (at.x, at.y, delta.x, delta.y);
         self.send_tab(cx, surface, id, |tab_id| match seq {
-            Some(wheel_seq) => SiteCommand::Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq, dispatch, prediction, x, y, dx, dy },
+            Some(wheel_seq) => SiteCommand::Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq, dispatch, act, prediction, x, y, dx, dy },
             None => SiteCommand::ObserveWheel { tab_id, nav_epoch, doc_incarnation, dispatch, x, y, dx, dy },
         });
     }
@@ -1028,6 +1136,7 @@ impl NativeBackend {
             std::mem::swap(surface.compositor_mut(), &mut old.compositor);
             old.compositor.cancelable_wheel = None;
             old.wheel_site = None;
+            old.wheels = Default::default();
             std::mem::swap(surface.resources(), &mut old.resources);
             old.resources.shed_background_memory();
         }
@@ -1080,6 +1189,7 @@ impl NativeBackend {
             });
         }
         self.leave_group(id);
+        self.drop_held(id);
         if self.active == Some(id) {
             self.show(cx, surface, None);
         }
@@ -1091,19 +1201,21 @@ impl NativeBackend {
         (self.tab_urls.remove(&id), self.favicon_origins.remove(&id));
     }
 
-    /// Windowed hosts know the page's actual size and scale only at the first draw.
+    /// The size and scale pages start with until the first draw measures the page area. A side
+    /// that is not known (zero or less) keeps the fallback's.
+    pub fn expect_viewport(&mut self, size: Vec2d, dpi: f64) {
+        self.viewport = Some(measured_viewport(FALLBACK_VIEWPORT, size, dpi));
+    }
+
+    /// Holds every page back until the page area is measured.
+    #[cfg(test)]
     pub fn wait_for_first_viewport(&mut self) {
         self.viewport = None;
     }
 
     /// Tells the shown page the size of the page area, before it is drawn.
     pub fn sync_viewport(&mut self, cx: &mut Cx, surface: &mut WebSurface, size: Vec2d, dpi: f64) {
-        let (width, height, dpi) = (size.x as f32, size.y as f32, dpi as f32);
-        let mut raw = self.viewport.unwrap_or(FALLBACK_VIEWPORT);
-        if width.is_finite() && width > 0. && height.is_finite() && height > 0. {
-            (raw.0, raw.1) = (width, height);
-        }
-        if dpi.is_finite() && dpi > 0. { raw.2 = dpi; }
+        let raw = measured_viewport(self.viewport.unwrap_or(FALLBACK_VIEWPORT), size, dpi);
         if self.viewport.replace(raw).is_none() {
             // PlaceTab always leads the queue for a new wire, including for background tabs.
             for tab in self.tabs.values_mut() {
@@ -1141,14 +1253,14 @@ impl NativeBackend {
         }
     }
 
-    /// Copies what the chrome shows of the tab into the model; an unresponsive page counts as
-    /// loading, so Stop is there to end it.
+    /// Copies what the chrome shows of the tab into the model.
     pub fn sync_tab(&self, model: &mut Tab, pages: &crate::chrome::ProfilePages) {
         let Some(tab) = self.tabs.get(&model.id) else { return };
         model.set_url(tab.url(), pages);
         model.title = tab.chrome.title.clone();
-        model.loading = tab.loading() || tab.unresponsive_ms.is_some();
-        model.nav_generation = tab.nav_generation;
+        model.loading = tab.loading();
+        model.unresponsive = tab.unresponsive_ms.is_some();
+        model.navigation = tab.navigation;
         model.can_go_back = tab.history.can_go_back();
         model.can_go_forward = tab.history.can_go_forward();
         model.capture = tab.capture;
@@ -1266,8 +1378,14 @@ impl NativeBackend {
         if self.captions.is_some() && matches!(event, Event::Signal | Event::Draw(_)) {
             self.update_live_captions(cx);
         }
+        if !self.audio_installed && self.sound.wanted.load(Ordering::Acquire) {
+            self.audio_installed = true;
+            self.media_host.install_audio_output(cx);
+            if let Some(ev) = self.initial_outputs.take() { select_audio_output_devices(cx, &ev, &mut self.last_audio_outputs); }
+        }
         if let Event::AudioDevices(ev) = event {
-            select_audio_output_devices(cx, ev, &mut self.last_audio_outputs);
+            if self.audio_installed { select_audio_output_devices(cx, ev, &mut self.last_audio_outputs); }
+            else { self.initial_outputs = Some(ev.clone()); }
         }
         #[cfg(feature = "rtc")]
         if let Some(host) = self.media_devices.clone() {
@@ -1326,6 +1444,66 @@ impl NativeBackend {
     pub fn deliver_clipboard_read(&mut self, event: &makepad_widgets::makepad_platform::clipboard_read::ClipboardEvent) -> bool { self.clipboard.deliver(event) }
 }
 
+/// The browser's media backend, as the sites get it: the first media element, `AudioContext` or
+/// remote track that opens on it asks the UI thread for the audio output. Until then no output
+/// device runs.
+struct SoundDemand {
+    host: Arc<HostMediaBackend>,
+    wanted: AtomicBool,
+}
+
+impl SoundDemand {
+    fn ask(&self) {
+        if !self.wanted.swap(true, Ordering::AcqRel) { SignalToUI::set_ui_signal(); }
+    }
+}
+
+impl wt::media::MediaDecodeBackend for SoundDemand {
+    fn capabilities(&self) -> wt::media::MediaCodecSupport { self.host.capabilities() }
+
+    fn create_session(&self, video: wt::VideoHandle, wake: Arc<dyn Fn() + Send + Sync>)
+        -> Result<Box<dyn wt::media::MediaDecoderSession>, wt::media::MediaDecodeError> {
+        self.ask();
+        self.host.create_session(video, wake)
+    }
+
+    fn attach_audio_render(&self, source: Box<dyn wt::media::AudioRenderSource>) -> Option<wt::media::AudioOutputHandle> {
+        self.ask();
+        self.host.attach_audio_render(source)
+    }
+}
+
+/// The browser's cameras and microphones, whose remote tracks play through its audio output.
+#[cfg(feature = "rtc")]
+struct DevicesWithSound {
+    host: Arc<crate::media_devices::BrowserMediaDeviceHost>,
+    sound: Arc<SoundDemand>,
+}
+
+#[cfg(feature = "rtc")]
+impl wt::rtc::MediaDeviceHost for DevicesWithSound {
+    fn enumerate_raw_devices(&self) -> Vec<wt::rtc::RawMediaDeviceInfo> { self.host.enumerate_raw_devices() }
+    fn cached_permission(&self, origin: &str, kind: wt::rtc::MediaDeviceKind) -> Option<wt::rtc::PermissionScope> {
+        self.host.cached_permission(origin, kind)
+    }
+    fn set_origin_permission(&self, origin: &str, kind: wt::rtc::MediaDeviceKind, scope: wt::rtc::PermissionScope) {
+        self.host.set_origin_permission(origin, kind, scope)
+    }
+    fn open_video_capture(&self, params: &wt::rtc::VideoCaptureParams, wake: Arc<dyn Fn() + Send + Sync>)
+        -> Result<Box<dyn wt::rtc::VideoCaptureHandle>, String> { self.host.open_video_capture(params, wake) }
+    fn open_audio_capture(&self, params: &wt::rtc::AudioCaptureParams, wake: Arc<dyn Fn() + Send + Sync>)
+        -> Result<Box<dyn wt::rtc::AudioCaptureHandle>, String> { self.host.open_audio_capture(params, wake) }
+    fn open_display_capture(&self, video: &wt::rtc::VideoCaptureParams, audio: Option<&wt::rtc::AudioCaptureParams>,
+        wake: Arc<dyn Fn() + Send + Sync>) -> Result<wt::rtc::DisplayCapture, wt::rtc::MediaDeviceError> {
+        self.host.open_display_capture(video, audio, wake)
+    }
+    fn open_audio_output(&self) -> Option<Box<dyn wt::rtc::LiveAudioOutputSink>> {
+        self.sound.ask();
+        self.host.open_audio_output()
+    }
+    fn on_capture_state_changed(&self, state: wt::rtc::ActiveCaptureState) { self.host.on_capture_state_changed(state) }
+}
+
 trait AudioOutputSink {
     fn use_audio_outputs(&mut self, devices: &[makepad_widgets::makepad_platform::audio::AudioDeviceId]);
 }
@@ -1364,14 +1542,14 @@ mod audio_output_tests {
 
     #[test]
     fn audio_devices_selects_default_output_and_webaudio_starts_allowed() {
-        let default_out = AudioDeviceId(live_id!(default_spk));
+        let default_out = AudioDeviceId(id!(default_spk));
         let desc = |device_id, device_type, is_default| AudioDeviceDesc {
             device_id, device_type, is_default, has_failed: false, channel_count: 2, name: "dev".into(),
         };
         let ev = AudioDevicesEvent {
             descs: vec![
-                desc(AudioDeviceId(live_id!(mic)), AudioDeviceType::Input, true),
-                desc(AudioDeviceId(live_id!(other_spk)), AudioDeviceType::Output, false),
+                desc(AudioDeviceId(id!(mic)), AudioDeviceType::Input, true),
+                desc(AudioDeviceId(id!(other_spk)), AudioDeviceType::Output, false),
                 desc(default_out, AudioDeviceType::Output, true),
             ],
         };
@@ -1392,6 +1570,12 @@ mod audio_output_tests {
             assert!(native.web_audio.1.default_allow());
             assert!(native.web_audio.1.is_allowed(native.web_audio.0, "https://a.test"));
             native.media_event(cx, &mut view.native_surface, &Event::AudioDevices(ev));
+            assert!(!native.audio_installed && native.last_audio_outputs.is_none(), "no page has asked for sound");
+            let backend: &dyn wt::media::MediaDecodeBackend = &*native.sound;
+            let _session = backend.create_session(wt::VideoHandle(1), Arc::new(|| {}));
+            native.media_event(cx, &mut view.native_surface, &Event::Signal);
+            assert!(native.audio_installed && native.initial_outputs.is_none());
+            assert_eq!(native.last_audio_outputs, Some(vec![default_out]), "the output takes the list that came before it");
         }).unwrap();
     }
 }

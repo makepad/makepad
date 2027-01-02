@@ -134,7 +134,7 @@ pub(crate) fn name_and_arguments(text: &str) -> Option<(String, Vec<String>)> {
     }
     parts.push(text[part..].trim().to_owned());
     let [Token::Ident(name)] = &tokenize(&parts.remove(0))[..] else { return None };
-    Some((name.clone(), parts))
+    Some((name.to_string(), parts))
 }
 
 /// Three bytes of the call's text to a colour stop.

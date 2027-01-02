@@ -53,14 +53,7 @@ fn profile_startup_keeps_pending_tabs_and_attaches_the_saved_http_cache() {
         assert!(view.native_surface.area().is_valid(cx));
         assert!(view.native.is_none() && view.active_info().media.unwrap().audio.muted);
     }).unwrap();
-    // The test waits for the pool away from the UI handler, without racing a sleep.
-    let task = app.opening.take().unwrap();
-    let (done, ready) = std::sync::mpsc::sync_channel(1);
-    cx.task_pool().submit(makepad_platform::thread::Class::Background, move || {
-        let _ = done.try_send(task.join());
-    }).unwrap().detach();
-    let opened = ready.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-    app.attach_profile(&mut cx, opened);
+    attach_opened(&mut cx, &mut app);
     app.with_webview(&mut cx, |cx, view| {
         assert!(!view.smooth_scroll());
         let native = view.native.as_ref().unwrap();
@@ -71,6 +64,58 @@ fn profile_startup_keeps_pending_tabs_and_attaches_the_saved_http_cache() {
         let offline = client(MockTransport::default(), native.cookies.clone());
         assert_eq!(offline.fetch(FetchRequest::get(url)).unwrap().body, b"saved");
         assert_eq!(offline.cache_stats().hits, 1);
+        view.shutdown_all(cx);
+    }).unwrap();
+}
+
+/// Attaches the profile being opened. The wait is the pool's, away from the UI handler, without racing a sleep.
+fn attach_opened(cx: &mut Cx, app: &mut crate::App) {
+    let task = app.opening.take().unwrap();
+    let (done, ready) = std::sync::mpsc::sync_channel(1);
+    cx.task_pool().submit(makepad_platform::thread::Class::Background, move || {
+        let _ = done.try_send(task.join());
+    }).unwrap().detach();
+    let opened = ready.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    app.attach_profile(cx, opened);
+}
+
+#[test]
+fn the_start_page_runs_before_the_profile_and_every_other_page_waits_for_it() {
+    let profile = crate::persist::TestProfile::new("start-page");
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    app.open_profile(&mut cx, crate::EngineMode::Native, Some(profile.dir.clone()));
+    let start = crate::theme::native_welcome_url(&crate::palette());
+    let [first, held, stopped, closed] = app.with_webview(&mut cx, |cx, view| {
+        view.start_before_profile(cx);
+        let first = view.new_tab(cx, &start, true);
+        let native = view.native.as_mut().unwrap();
+        assert!(native.awaits_profile());
+        native.sync_viewport(cx, &mut view.native_surface, dvec2(900., 600.), 1.);
+        assert_ne!(native.tabs[&first].wire_id, 0, "the start page has its site");
+        wait_for(cx, native, &mut view.native_surface, "the start page", |n| !n.tabs[&first].loading());
+
+        let held = view.new_tab(cx, "data:text/html,<title>Held</title>", false);
+        let closed = view.new_tab(cx, "https://closed.example/", false);
+        view.close_tab(cx, closed);
+        let stopped = view.new_tab(cx, "https://stopped.example/", true);
+        view.stop(cx);
+        view.activate(cx, first);
+        let native = view.native.as_ref().unwrap();
+        for id in [held, stopped] { assert_eq!(native.tabs[&id].wire_id, 0, "no page but the start page has a site yet"); }
+        assert!(native.tabs[&held].loading());
+        [first, held, stopped, closed]
+    }).unwrap();
+    attach_opened(&mut cx, &mut app);
+    app.with_webview(&mut cx, |cx, view| {
+        let native = view.native.as_mut().unwrap();
+        assert!(!native.awaits_profile());
+        assert_ne!(native.tabs[&held].wire_id, 0, "the held page opened with the profile");
+        wait_for(cx, native, &mut view.native_surface, "the held page", |n| !n.tabs[&held].loading());
+        assert_eq!(native.tabs[&stopped].wire_id, 0, "Stop let go of its page");
+        assert!(!native.tabs.contains_key(&closed));
+        assert_eq!(native.tabs[&first].url(), start, "the start page went on");
         view.shutdown_all(cx);
     }).unwrap();
 }
@@ -129,6 +174,32 @@ fn hidden_tabs_get_no_animation_frames_but_still_receive_messages() {
         native.render_frame(cx, surface, 2);
         assert!(logged(native, "animation frame"), "the first foreground frame runs the callback");
         assert!(!native.has_pending_raf(surface), "the callback ran; no further frame is asked for");
+    }).unwrap();
+}
+
+#[test]
+fn a_new_time_zone_reaches_the_site_that_runs_and_the_next_one() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    app.with_webview(&mut cx, |cx, view| {
+        view.native = Some(NativeBackend::new(view.widget_uid(), false, Default::default()));
+        let first = view.new_tab(cx, "about:blank", true);
+        let second = view.new_tab(cx, "about:blank", false);
+        let native = view.native.as_mut().unwrap();
+        let surface = &mut view.native_surface;
+        let load = |base: &str| wt::PageCommand::LoadHtml { base_url: base.into(),
+            html: "<script>const zone = () => console.log(Intl.DateTimeFormat().resolvedOptions().timeZone); zone()</script>".into() };
+        let logged = |native: &NativeBackend, id: TabId, zone: &str| native.tabs[&id].log.iter().any(|e| e.text.as_ref() == zone);
+        native.set_timezone(Some("Europe/Amsterdam".into()));
+        native.command(cx, surface, first, load("https://one.test/"));
+        wait_for(cx, native, surface, "the first zone", |n| logged(n, first, "Europe/Amsterdam"));
+
+        native.set_timezone(Some("Asia/Tokyo".into()));
+        native.eval_js(cx, surface, first, "zone()".into());
+        wait_for(cx, native, surface, "the new zone in a loaded page", |n| logged(n, first, "Asia/Tokyo"));
+        native.command(cx, surface, second, load("https://two.test/"));
+        wait_for(cx, native, surface, "the new zone in a new site", |n| logged(n, second, "Asia/Tokyo"));
     }).unwrap();
 }
 

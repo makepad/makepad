@@ -11,6 +11,7 @@ use std::time::Instant;
 
 pub(crate) struct Exchange {
     pub cancel: CancelToken,
+    pub keepalive: bool,
     pub upload: Option<IncomingBody>,
     pub last_id: Option<String>,
 }
@@ -84,6 +85,8 @@ pub(crate) fn fetch<T: NetTransport>(client: &SharedFetchClient<Transport<T>>, r
         else { request.origin.as_ref().map_or(AddressSpace::Public, |o| client.address_spaces().of(o)) };
     let transport = HeadTransport {
         origin: request.origin.clone(), space,
+        no_cors: request.mode == RequestMode::NoCors,
+        cross_origin: request.origin.as_ref().is_some_and(|o| !o.same_origin(&asked.origin())),
         credentials: request.credentials, force_preflight, follow: request.redirect == RedirectMode::Follow,
         cancel: exchange.cancel.clone(), last_id: exchange.last_id.clone(), hints,
         hop: Hop { upload: exchange.upload.take(), preflight: None, body: None, auth: None },
@@ -94,6 +97,7 @@ pub(crate) fn fetch<T: NetTransport>(client: &SharedFetchClient<Transport<T>>, r
             // The next hop can be a cache hit with no transport call.
             OPERATION.with_borrow_mut(|op| {
                 let Some(Operation::Head(t)) = op else { return false };
+                t.cross_origin |= t.origin.as_ref().is_some_and(|o| !o.same_origin(&next.origin()));
                 if let Some(previous) = t.hop.body.take() {
                     t.hop.auth = previous.auth;
                     if let Some(auth) = &mut t.hop.auth {
@@ -105,12 +109,17 @@ pub(crate) fn fetch<T: NetTransport>(client: &SharedFetchClient<Transport<T>>, r
         }));
     let (detail, pending) = result?;
     let Operation::Head(mut transport) = op else { unreachable!() };
-    let mut body = transport.hop.body.take();
-    if let Some(b) = &mut body {
-        if let Some(auth) = &mut b.auth { auth.expose_response(true)?; }
-        b.cache = pending;
+    let Some(mut body) = transport.hop.body.take() else { return Ok((detail, None)) };
+    if let Some(auth) = &mut body.auth { auth.expose_response(true)?; }
+    if transport.no_cors && transport.cross_origin && body.reader.trailers().is_some() {
+        if let Some(auth) = &mut body.auth {
+            auth.integrity(&body.reader, !transport.cancel.is_cancelled())?;
+            auth.cache(false)?;
+        }
+        return Ok((detail, None));
     }
-    Ok((detail, body))
+    body.cache = pending;
+    Ok((detail, Some(body)))
 }
 
 struct Hop {
@@ -122,6 +131,8 @@ struct Hop {
 
 struct HeadTransport {
     origin: Option<Origin>,
+    no_cors: bool,
+    cross_origin: bool,
     space: AddressSpace,
     credentials: CredentialsMode,
     force_preflight: bool,
@@ -140,7 +151,7 @@ impl HeadTransport {
     fn send(&self, transport: &impl NetTransport, req: &RawHttpRequest, limits: &NetLimits, upload: Option<IncomingBody>,
         preflight: bool) -> Result<(RawHttpResponse, Option<Body>, ResponseMetadata), NetError> {
         if self.cancel.is_cancelled() { return Err(NetError::Aborted); }
-        let mut wire = StreamRequest::new(&req.method, req.url.clone());
+        let mut wire = StreamRequest::new(req.method.clone(), req.url.clone());
         // A pull crosses the worker boundary and runs a JS checkpoint.
         // Let live bodies return a download-sized window of ready data.
         wire.window = crate::fetch_worker::DOWNLOAD_CHUNK_BYTES;
@@ -148,7 +159,7 @@ impl HeadTransport {
         wire.headers = req.headers.clone();
         if !preflight {
             if let Some(id) = self.last_id.as_deref().filter(|s| !s.is_empty()) {
-                wire.headers.push(("Last-Event-ID".into(), id.to_owned()));
+                wire.headers.push(("Last-Event-ID".into(), id.into()));
             }
             if let Some(hints) = &self.hints {
                 let (hints, hop) = (hints.clone(), req.url.clone());
@@ -218,12 +229,22 @@ impl HeadTransport {
         let mut auth = self.hop.auth.take().unwrap_or_else(|| RequestAuthRecord::new(req.url.clone()));
         auth.dispatch(!self.cancel.is_cancelled())?;
         let upload = self.hop.upload.take();
-        let (response, mut body, meta) = self.send(transport, req, limits, upload, false)?;
+        let (mut response, mut body, meta) = self.send(transport, req, limits, upload, false)?;
         // Offline transports have no endpoint. Do not invent a peer for them.
         if let (Some(peer), Some(body)) = (meta.peer_ip, &mut body) {
             auth.endpoint(peer, AddressSpace::of(peer) >= self.space)?;
             auth.connection(false, !self.cancel.is_cancelled())?;
             body.auth = Some(auth);
+        }
+        // An opaque body is never streamed to script. Fetch must run ORB on
+        // the actual decoded representation, not a head's empty placeholder.
+        let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308)
+            && response.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"));
+        if self.no_cors && self.cross_origin && !redirect && req.method != "HEAD"
+            && !matches!(response.status, 101 | 103 | 204 | 205 | 304) {
+            if let Some(body) = &mut body {
+                response.body = body.reader.collect_bounded(limits.max_body_bytes)?;
+            }
         }
         // A 304 uses the previously verified body in the profile cache.
         if response.status != 304 {

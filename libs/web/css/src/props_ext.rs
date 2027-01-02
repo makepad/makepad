@@ -728,7 +728,7 @@ fn dynamic_range_limit(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     let mut spec = one.to_vec();
     for token in &mut spec {
         match token {
-            Token::Function(s) | Token::Ident(s) => s.make_ascii_lowercase(),
+            Token::Function(s) | Token::Ident(s) => *s = crate::values::lowercase(s).into(),
             _ => {}
         }
     }

@@ -122,6 +122,11 @@ impl Shared {
     }
 }
 
+/// How many dials wait on the network at once, on a machine of `cores`.
+fn dial_threads(cores: usize) -> usize {
+    if cores <= 6 { cores.div_ceil(2).min(2) } else { (cores / 2).min(4) }
+}
+
 /// The dialing threads, started with the first ask.
 pub(crate) struct Preconnector {
     shared: Arc<Shared>,
@@ -141,7 +146,7 @@ impl Preconnector {
     /// Queues `ask` and returns; a waiting ask of its slot gives way to it.
     pub(crate) fn ask(&self, ask: Ask) {
         self.started.get_or_init(|| {
-            let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 4);
+            let threads = dial_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
             for i in 0..threads {
                 let shared = self.shared.clone();
                 if let Err(e) = std::thread::Builder::new().name(format!("preconnect-{i}")).spawn(move || shared.work()) {
@@ -290,6 +295,11 @@ mod tests {
         let mut busy = State { inflight: MAX_INFLIGHT_PRECONNECTS, ..State::default() };
         busy.ask(ask(&network, "https://late.test/", Slot::Press, t0));
         assert!(matches!(busy.next(t0), Next::Wait(None)), "a finished dial wakes it");
+    }
+
+    #[test]
+    fn a_small_machine_dials_with_two_threads_at_most() {
+        assert_eq!([1, 2, 4, 6, 8, 16].map(dial_threads), [1, 1, 2, 2, 4, 4]);
     }
 
     #[test]

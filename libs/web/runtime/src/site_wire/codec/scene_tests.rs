@@ -168,6 +168,8 @@ fn scene(ids: &[u64]) -> Scene {
     };
     Scene {
         viewport: Size::new(300., 200.), dpi: 2., background: Color::WHITE, blocks: blocks(ids).into(), property_tree: Arc::new(tree()),
+        scrollbars: wt::Scrollbars { tracks: [wt::ScrollTrack::Never, wt::ScrollTrack::Always], thickness: 6., colors: Some([Color::WHITE, Color::BLACK]),
+            left: true, gutters: Size::new(6., 0.), reversed: [true, false] },
         wheel_regions: Arc::from([WheelRegion { rect: Rect::new(0., 0., 300., 50.), property: property(), handling: WheelHandling::Cancelable }]),
         embedded_surfaces: Arc::from([wt::scene::EmbeddedSurfacePlacement {
             surface_id: SurfaceId(12), frame_id: 4, content_rect: Rect::new(1., 2., 30., 40.), clip_radii: BorderRadii::all(2.),

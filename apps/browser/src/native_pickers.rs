@@ -335,7 +335,7 @@ fn keyboard_scrolls_to_the_last_enabled_option_and_commits_it_once() {
         viewport: Rect { pos: dvec2(0., 0.), size: dvec2(320., 196.) },
         kind: "select".into(), value: "0".into(), editing: false,
         rows: (0..137).map(|i| WebA11yOptionSummary {
-            value: i.to_string(), label: format!("Item {i}"), selected: i == 0, disabled: i == 136,
+            value: format_args!("{i}").into(), label: format_args!("Item {i}").into(), selected: i == 0, disabled: i == 136,
         }).collect(),
         selected: Some(0), first: 0, hovered: None,
     });

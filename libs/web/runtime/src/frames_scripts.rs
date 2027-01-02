@@ -5,33 +5,34 @@
 //!
 //! Cost: every step is O(1) bookkeeping per script element besides the parse and the scripts
 //! themselves; deferred scripts drain in document order once parsing is done.
-use super::{discover_iframes, eval_in_frame, install_frame_window};
+use super::{discover_iframes, install_frame_window};
 use crate::charset;
 use crate::csp::{Destination, RedirectCheck, Request};
 use crate::doc_policy::has_token;
 use crate::dom_bindings::reserve;
-use crate::dom_extra_js::parse_xml;
 use crate::events_js::EventInit;
 use crate::fetch_worker::{DecodedPayload, FetchId, FetchJob, ResourceKind};
 use crate::frames_nav::reset_frame_doc_static;
 use crate::js_host::with_host;
 use crate::page::DocMeta;
-use crate::scripts::ReadyState;
+use crate::scripts::{ClassicScript, ExternalScript, ReadyState, ScriptInput, ScriptKind, ScriptOptions};
 use crate::session::{Events, PageSession};
 use crate::session_ext::CorsSetting;
 use crate::shadow_js::node_id;
-use makepad_web_dom::{HtmlParser, Namespace, NodeId, ParseStep};
+use crate::timers::{AsyncScript, ScriptQueue};
+use makepad_compact_str::CompactStr;
+use makepad_web_dom::{HtmlParser, NodeId, ParseStep};
 use makepad_web_net::{CredentialsMode, FetchMetadata, Origin, RedirectMode, ReferrerPolicy, RequestDestination, RequestMode, Url};
 
 /// What an arrived frame script was waiting as.
 enum ScriptSlot {
-    Blocking(NodeId),
-    Async(NodeId),
+    Blocking,
+    Async,
     Defer,
 }
 
 /// A script's text and final URL, or why it could not be loaded.
-type ScriptSource = Result<(String, String), String>;
+type ScriptSource = Result<ExternalScript, String>;
 
 impl PageSession {
     pub(crate) fn complete_frame_doc(&mut self, iframe_id: u64, load_id: u64, result: Result<DecodedPayload, String>, events: &mut Events) {
@@ -94,14 +95,18 @@ impl PageSession {
                 self.install_blocked_frame_doc(iframe, load_id, events);
             } else {
                 self.release_frame_load(iframe);
-                self.fire_node(iframe, "load", "Event", false, false, EventInit::default(), events);
+                self.fire_frame_element_load(iframe, events);
             }
             return;
         };
         // Repeated `Content-Type` fields decide together, as `fetch()` reads them.
         let content_type = Some(crate::form_data::extract_mime_type(&headers)).filter(|s| !s.is_empty()).or(content_type);
         let mime = crate::frames_nav::sniff_mime(content_type.as_deref(), &final_url);
-        let meta = DocMeta::from_response(&headers, &bytes, content_type.as_deref(), None, Default::default(), &final_url);
+        let parent = self.host.owner_document(iframe);
+        let inherited = (!self.host.frames.popups.contains_key(&iframe) && self.host.document_origin(parent).same_origin(&final_url.origin()))
+            .then(|| self.host.document_charset(parent));
+        let encoding = charset::document_encoding(&bytes, &mime, content_type.as_deref(), inherited);
+        let meta = DocMeta::from_response(&headers, encoding, content_type.as_deref(), None, Default::default(), &final_url);
         if let Some(reason) = self.iframe_embed_block_reason(iframe, &final_url, &meta) {
             crate::session::console(events, format!("Blocked iframe {}: {reason}", final_url));
             if let Some(inbox) = &inbox { inbox.discard(request); }
@@ -129,14 +134,14 @@ impl PageSession {
         }
         let is_xml = matches!(mime.as_str(), "application/xml" | "text/xml" | "application/xhtml+xml" | "image/svg+xml");
         let text = if is_xml || mime == "text/html" || mime.is_empty() {
-            charset::decode_html(&bytes, content_type.as_deref())
+            charset::decode_document(&bytes, &mime, encoding)
         } else if crate::frames_nav::image_doc::is_image_document_mime(&mime) {
             crate::frames_nav::image_doc::image_document_html(&final_url)
         } else {
-            format!("<!doctype html><pre>{}</pre>", crate::session::escape(&charset::decode_text(&bytes, content_type.as_deref())))
+            format!("<!doctype html><pre>{}</pre>", crate::session::escape(&charset::decode_document(&bytes, &mime, encoding)))
         };
         match headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("refresh")) {
-            Some((_, value)) => self.host.frames.refresh_headers.insert(iframe, value.clone()),
+            Some((_, value)) => self.host.frames.refresh_headers.insert(iframe, value.to_string()),
             None => self.host.frames.refresh_headers.remove(&iframe),
         };
         self.fetch_header_links(&headers, &final_url, meta.referrer_policy, iframe, load_id);
@@ -147,7 +152,7 @@ impl PageSession {
     /// What uses the resource asks for it again, from the cache. The frame's `load` waits for its
     /// icons and style sheets, and nothing for the rest. The document is not there yet, but its
     /// policies are, and hold for these requests and for where redirects lead them.
-    fn fetch_header_links(&mut self, headers: &[(String, String)], base: &Url, referrer_policy: ReferrerPolicy, iframe: NodeId, load_id: u64) {
+    fn fetch_header_links(&mut self, headers: &[(CompactStr, CompactStr)], base: &Url, referrer_policy: ReferrerPolicy, iframe: NodeId, load_id: u64) {
         let Some((doc, csp)) = self.host.frames.by_iframe.get(&iframe)
             .map(|f| (f.doc, f.next.seed.as_ref().map(|s| s.policy.csp.clone()).unwrap_or_default())) else { return };
         let no_origin = |list: &str| !has_token(list, "allow-same-origin");
@@ -186,6 +191,7 @@ impl PageSession {
                 referrer: Some(base.clone()),
                 referrer_policy,
                 user_activated: false,
+                top_level: self.host.fetch_top_level(doc),
                 embedder_policy: self.host.document_coep(doc),
                 ..Default::default()
             };
@@ -341,32 +347,20 @@ impl PageSession {
             self.release_frame_load(iframe);
             return;
         };
-        if let Some(policy) = policy {
-            self.host.frames.by_iframe.get_mut(&iframe).unwrap().referrer_policy = policy;
-        }
-        if is_xml {
-            let max = self.config.max_dom_nodes;
-            if let Err(msg) = parse_xml(&mut self.host.page.dom, &mut self.host.documents, doc, source, max) {
-                let freed = self.host.page.dom.descendants(doc).collect();
-                self.host.documents.prune(&freed);
-                while let Some(c) = self.host.page.dom.first_child(doc) {
-                    self.host.page.dom.detach(c);
-                    self.host.page.dom.free_subtree(c);
-                }
-                let err_el = self.host.page.dom.create_element(Namespace::Html, "parsererror");
-                let text = self.host.page.dom.create_text(&msg);
-                let _ = self.host.page.dom.append_child(err_el, text);
-                let _ = self.host.page.dom.append_child(doc, err_el);
-            }
-            crate::frames::parser_meta_checkpoint(&mut self.host, iframe, true);
-            self.finish_frame_load(iframe, load_id, page_doc, events);
-            return;
-        }
+        let frame = self.host.frames.by_iframe.get_mut(&iframe).unwrap();
+        if let Some(policy) = policy { frame.referrer_policy = policy; }
+        // The parent's `load` waits for a document that came without a request too: its parser
+        // and scripts may go on in later turns.
+        if !std::mem::replace(&mut frame.counting_load, true) { self.outstanding += 1; }
         let mut parser = HtmlParser::new(doc);
         parser.set_max_nodes(Some(self.config.max_dom_nodes));
         parser.set_scripting(self.config.enable_js && self.host.scripts_allowed(doc));
-        parser.feed(source);
-        parser.set_eof();
+        if is_xml {
+            self.parse_xml_page(doc, source);
+        } else {
+            parser.feed(source);
+            parser.set_eof();
+        }
         if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) {
             frame.parser = Some(parser);
         }
@@ -375,14 +369,23 @@ impl PageSession {
 
     pub(crate) fn resume_frame_parser(&mut self, iframe: NodeId, load_id: u64, events: &mut Events) {
         let page_doc = self.document;
+        // What is parsed before the first script counts too.
+        self.task_slice_spent();
         while self.document == page_doc {
+            if self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.active && f.load_id == load_id && f.blocking_script.is_none() && f.parser.is_some())
+                && self.script_waits(ScriptQueue::Frame { iframe, load_id }) { return; }
             let step = {
                 let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) else { return };
                 if !frame.active || frame.load_id != load_id || frame.blocking_script.is_some() {
                     return;
                 }
                 let Some(parser) = frame.parser.as_mut() else { return };
-                parser.step(&mut self.host.page.dom)
+                if self.host.documents.xml.contains(&frame.doc) {
+                    let doc = frame.doc;
+                    self.next_xml_step(doc)
+                } else {
+                    parser.step(&mut self.host.page.dom)
+                }
             };
             let frame_doc = self.host.frames.by_iframe[&iframe].doc;
             crate::events_js::parser_handlers_for(&mut self.host, frame_doc);
@@ -398,12 +401,22 @@ impl PageSession {
                 }
                 ParseStep::ExecuteScript(n) => {
                     crate::frames::parser_meta_checkpoint(&mut self.host, iframe, false);
-                    if self.prepare_frame_script(iframe, load_id, n, events) || self.document != page_doc { return; }
+                    let options = self.parser_script_options(frame_doc, n, events);
+                    if self.document != page_doc || !self.host.frames.by_iframe.get(&iframe)
+                        .is_some_and(|f| f.active && f.load_id == load_id && f.parser.is_some()) { return; }
+                    if let Some(options) = options {
+                        self.note_script();
+                        if self.prepare_frame_script(iframe, load_id, options, events) || self.document != page_doc { return; }
+                    }
                     crate::frames::after_frame_script(&mut self.host, iframe, load_id);
                     let leaves = self.host.leaves_document(iframe);
                     if let Some(f) = self.host.frames.by_iframe.get_mut(&iframe) {
                         // A document its script navigates away from is not parsed to its end.
-                        if leaves { f.parser = None; return; }
+                        if leaves {
+                            f.parser = None;
+                            self.host.documents.xml_steps.remove(&frame_doc);
+                            return;
+                        }
                         if let Some(p) = f.parser.as_mut() { p.script_done(); }
                     }
                 }
@@ -414,50 +427,43 @@ impl PageSession {
     /// Prepares a parser-inserted `<script>` of the frame: an inline classic script runs now,
     /// `defer` and `async` sources are fetched without blocking the parser, any other external
     /// classic script blocks it. Returns whether the parser now waits for that script.
-    fn prepare_frame_script(&mut self, iframe: NodeId, load_id: u64, n: NodeId, events: &mut Events) -> bool {
-        let already = self.host.page.dom.element_data(n).is_some_and(|e| e.already_started);
-        // A sandbox without `allow-scripts` on the way up keeps every script of the frame inert.
-        if !self.config.enable_js || already || !self.host.scripts_allowed(self.host.owner_document(n)) { return false; }
-        self.host.page.dom.set_script_flags(n, true, true);
-        // Moved to another document before preparation: it never runs.
-        if self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.doc != self.host.owner_document(n)) { return false; }
-        let dom = &self.host.page.dom;
-        let ty = dom.get_attr(n, "type").map(str::trim);
-        if ty.is_some_and(|t| t.eq_ignore_ascii_case("importmap")) {
-            self.parse_import_map_script(n, events);
-            return false;
+    fn prepare_frame_script(&mut self, iframe: NodeId, load_id: u64, options: ScriptOptions, events: &mut Events) -> bool {
+        let n = options.node;
+        match options.kind {
+            ScriptKind::ImportMap => {
+                self.parse_import_map_script(n, &options.input, events);
+                return false;
+            }
+            ScriptKind::Module => {
+                self.prepare_module_script(n, true, options.asynchronous, options.input, events);
+                return false;
+            }
+            ScriptKind::Inert => return false,
+            ScriptKind::Classic => {}
         }
-        if ty.is_some_and(|t| t.eq_ignore_ascii_case("module")) {
-            // Fetched without blocking the parser; it runs with the deferred scripts, or as
-            // soon as its graph is in when `async`.
-            let (src, is_async) = (dom.get_attr(n, "src").map(|s| s.trim().to_owned()), dom.has_attr(n, "async"));
-            self.prepare_module_script(n, true, is_async, src.as_deref(), events);
-            return false;
-        }
-        if !crate::scripts::is_classic_script(dom, n) || dom.has_attr(n, "nomodule") { return false; }
-        let Some(src) = dom.get_attr(n, "src").map(|s| s.trim().to_owned()) else {
-            let code = dom.text_content(n);
-            let doc = self.host.owner_document(n);
-            if !self.host.csp_allows_inline(None, doc, Some(n), crate::csp::Inline::Script, &code) { return false; }
-            self.run_frame_script(iframe, n, &code, None, events);
-            return false;
+        let src = match options.input {
+            ScriptInput::Inline(code) => {
+                let doc = self.host.owner_document(n);
+                if !self.host.csp_allows_inline(None, doc, Some(n), crate::csp::Inline::Script, &code) { return false; }
+                self.run_script(n, ClassicScript::Inline(&code), events);
+                return false;
+            }
+            ScriptInput::External(src) => src,
         };
-        let (is_async, defer_attr) = (dom.has_attr(n, "async"), dom.has_attr(n, "defer"));
-        let is_defer = !is_async && defer_attr;
-        let cors = CorsSetting::from_attr(dom.get_attr(n, "crossorigin"));
-        let (doc, url) = {
-            let f = &self.host.frames.by_iframe[&iframe];
-            (f.doc, f.url.clone())
-        };
-        let base = crate::frames_nav::frame_base(&self.host.page.dom, doc, &url);
+        let (is_async, cors) = (options.asynchronous, options.cors);
+        let is_defer = !is_async && options.defer;
+        let doc = self.host.frames.by_iframe[&iframe].doc;
+        // A srcdoc document inherits its container's fallback base, including
+        // when sandboxing gives it an opaque origin.
+        let base = self.host.document_base(doc);
         let Some(mut script_url) = (!src.is_empty()).then(|| Url::parse_with_base(&src, &base).ok()).flatten() else {
-            self.host.page.pending_script_errors.push_back(n);
+            self.host.page.dom_tasks.push_back(crate::events_extra::DomTask::ScriptError(n));
             return false;
         };
         self.host.settle_meta_policies(doc);
         self.host.upgrade_insecure(doc, &mut script_url);
         if !self.host.csp_allows_script(n, &script_url, false) {
-            self.host.page.pending_script_errors.push_back(n);
+            self.host.page.dom_tasks.push_back(crate::events_extra::DomTask::ScriptError(n));
             return false;
         }
         if self.pending.is_some() { return false; }
@@ -482,31 +488,8 @@ impl PageSession {
             return false;
         }
         if is_async { f.async_scripts.remove(&script_id); } else { f.blocking_script = None; }
-        self.host.page.pending_script_errors.push_back(n);
+        self.host.page.dom_tasks.push_back(crate::events_extra::DomTask::ScriptError(n));
         false
-    }
-
-    fn run_frame_script(&mut self, iframe: NodeId, script_node: NodeId, source: &str, source_url: Option<&str>, events: &mut Events) {
-        self.set_fuel(self.config.script_ops_budget);
-        let Some(js) = &mut self.js else { return };
-        let (doc, frame_url) = self.host.frames.by_iframe.get(&iframe).map(|f| (f.doc, f.url.to_string()))
-            .unwrap_or((self.host.page.doc, String::new()));
-        let url = source_url.map_or(frame_url, str::to_owned);
-        let old = self.host.current_script.replace((doc, script_node));
-        if let Some((_, p)) = old { self.host.pinned_nodes.push(p); }
-        let prev_ip = self.host.frames.insertion_point_doc.replace(doc);
-        crate::modules_js::install_import_hook(js);
-        let outer_base = self.host.enter_classic_script(doc, source_url);
-        self.stats.scripts_executed += 1;
-        let result = js.with_context(Some(&mut self.host), |cx| eval_in_frame(cx, iframe, source, &url));
-        self.record_ops();
-        if let Err(e) = result { self.report_error(e); }
-        self.host.frames.insertion_point_doc = prev_ip;
-        self.host.current_script = old;
-        self.host.leave_classic_script(doc, outer_base);
-        if old.is_some() { self.host.pinned_nodes.pop(); }
-        self.microtasks(events);
-        self.after_turn(events);
     }
 
     /// Runs an arrived external frame script (or reports its failure), then fires `load` or
@@ -518,8 +501,8 @@ impl PageSession {
             && self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.doc != self.host.owner_document(node)) { return; }
         self.host.pinned_nodes.push(node);
         let event = match source {
-            Ok((text, url)) => {
-                self.run_frame_script(iframe, node, &text, Some(&url), events);
+            Ok(script) => {
+                self.run_script(node, ClassicScript::External(&script), events);
                 "load"
             }
             Err(error) => {
@@ -549,11 +532,10 @@ impl PageSession {
             let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) else { return };
             if !frame.active || frame.load_id != load_id { return; }
             asked_cors |= frame.modules.classic.asked_cors.remove(&script_id);
-            if frame.blocking_script.as_ref().is_some_and(|b| b.0 == script_id) {
-                let (_, node, url) = frame.blocking_script.take().unwrap();
-                (ScriptSlot::Blocking(node), node, url)
-            } else if let Some((node, url)) = frame.async_scripts.remove(&script_id) {
-                (ScriptSlot::Async(node), node, url)
+            if let Some((_, node, url)) = frame.blocking_script.clone().filter(|b| b.0 == script_id) {
+                (ScriptSlot::Blocking, node, url)
+            } else if let Some((node, url)) = frame.async_scripts.get(&script_id).cloned() {
+                (ScriptSlot::Async, node, url)
             } else if let Some((node, url)) = frame.defer_scripts.iter().find_map(|d| match d {
                 crate::frames::FrameDeferItem::Classic { id, node, url } if *id == script_id => Some((*node, url.clone())),
                 _ => None,
@@ -570,10 +552,11 @@ impl PageSession {
                 Err(format!("Content-Security-Policy refused the script {final_url}")),
             Ok(DecodedPayload::Bytes { bytes, same_origin_chain, final_url, .. }) if !self.host.script_is_intact(node, asked_cors, same_origin_chain, &bytes) =>
                 Err(format!("Failed integrity check for {final_url}")),
-            Ok(DecodedPayload::Bytes { bytes, content_type, headers, final_url, .. }) =>
+            Ok(DecodedPayload::Bytes { bytes, content_type, headers, final_url, same_origin_chain, .. }) =>
                 match Self::refused_script_type(&headers, content_type.as_deref(), &final_url) {
                     Some(refused) => Err(refused),
-                    None => Ok((charset::decode_text(&bytes, content_type.as_deref()), final_url.to_string())),
+                    None => Ok(ExternalScript { source: charset::decode_text(&bytes, content_type.as_deref()),
+                        url: final_url.to_string(), permit: None, muted_errors: !asked_cors && !same_origin_chain }),
                 },
             Ok(_) => Err("Could not load script".into()),
             Err(err) => {
@@ -583,28 +566,84 @@ impl PageSession {
                 Err(err)
             }
         };
-        let page_doc = self.document;
-        let parsed = |s: &PageSession| s.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.parser.is_none());
+        if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) { frame.script_sources.insert(script_id, source); }
         match slot {
-            ScriptSlot::Blocking(node) => {
-                self.exec_frame_script(iframe, node, source, events);
-                if self.document != page_doc { return; }
-                crate::frames::after_frame_script(&mut self.host, iframe, load_id);
-                if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) {
-                    if frame.active && frame.load_id == load_id {
-                        if let Some(p) = frame.parser.as_mut() { p.script_done(); }
-                    }
-                }
-                self.resume_frame_parser(iframe, load_id, events);
+            ScriptSlot::Blocking => self.finish_frame_blocking_script(iframe, load_id, events),
+            ScriptSlot::Async => self.run_async_script(AsyncScript::Frame { iframe, load_id, script_id }, events),
+            ScriptSlot::Defer => self.finish_frame_load(iframe, load_id, self.document, events),
+        }
+    }
+
+    /// Runs the script the frame's parser waits for, if it is there and there is time for it.
+    fn finish_frame_blocking_script(&mut self, iframe: NodeId, load_id: u64, events: &mut Events) {
+        let page_doc = self.document;
+        if !self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.active && f.load_id == load_id
+            && f.blocking_script.as_ref().is_some_and(|b| f.script_sources.contains_key(&b.0))) { return; }
+        if !self.takes_script(ScriptQueue::Frame { iframe, load_id }) { return; }
+        let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) else { return };
+        let Some((id, node, _)) = frame.blocking_script.take() else { return };
+        let Some(source) = frame.script_sources.remove(&id) else { return };
+        self.exec_frame_script(iframe, node, source, events);
+        if self.document != page_doc { return; }
+        crate::frames::after_frame_script(&mut self.host, iframe, load_id);
+        if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) {
+            if frame.active && frame.load_id == load_id {
+                if let Some(p) = frame.parser.as_mut() { p.script_done(); }
             }
-            ScriptSlot::Async(node) => {
-                self.exec_frame_script(iframe, node, source, events);
-                if self.document == page_doc && parsed(self) { self.finish_frame_load(iframe, load_id, page_doc, events); }
+        }
+        self.resume_frame_parser(iframe, load_id, events);
+    }
+
+    pub(crate) fn run_async_frame_script(&mut self, iframe: NodeId, load_id: u64, script_id: u64, events: &mut Events) {
+        let page_doc = self.document;
+        let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe).filter(|f| f.active && f.load_id == load_id) else { return };
+        let (Some((node, _)), Some(source)) = (frame.async_scripts.remove(&script_id), frame.script_sources.remove(&script_id)) else { return };
+        self.exec_frame_script(iframe, node, source, events);
+        if self.document == page_doc { self.finish_frame_load(iframe, load_id, page_doc, events); }
+    }
+
+    /// Goes on with a frame's document that an earlier slice left, if it still shows that one.
+    pub(crate) fn resume_frame(&mut self, iframe: NodeId, load_id: u64, events: &mut Events) {
+        let Some(frame) = self.host.frames.by_iframe.get(&iframe).filter(|f| f.active && f.load_id == load_id) else { return };
+        if frame.blocking_script.is_some() { self.finish_frame_blocking_script(iframe, load_id, events); }
+        else if frame.parser.is_some() { self.resume_frame_parser(iframe, load_id, events); }
+        else { self.finish_frame_load(iframe, load_id, self.document, events); }
+    }
+
+    /// A navigation of the page that never came canceled what its frames were asking for. Documents
+    /// on their way are dropped. In those that are there, classic scripts still to come have failed,
+    /// nothing else that was asked for is waited for, and the page's `load` waits for them again.
+    pub(crate) fn go_on_with_frames(&mut self) {
+        let mut frames: Vec<NodeId> = self.host.frames.by_iframe.iter().filter(|(_, f)| f.active).map(|(&iframe, _)| iframe).collect();
+        frames.sort_unstable_by_key(|iframe| iframe.0);
+        for iframe in frames {
+            self.cancel_frame_modules(iframe);
+            let frame = self.host.frames.by_iframe.get_mut(&iframe).unwrap();
+            if frame.pending_doc_url.is_some() {
+                // The count it held went with the requests.
+                frame.counting_load = false;
+                self.abandon_frame_load(iframe);
+                continue;
             }
-            ScriptSlot::Defer => {
-                if let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe) { frame.script_sources.insert(script_id, source); }
-                if parsed(self) { self.finish_frame_load(iframe, load_id, page_doc, events); }
+            if frame.ready_state == ReadyState::Complete || frame.remote.is_some() {
+                frame.counting_load = false;
+                continue;
             }
+            let load_id = frame.load_id;
+            let mut late: Vec<u64> = frame.async_scripts.keys().copied().filter(|id| !frame.script_sources.contains_key(id)).collect();
+            late.sort_unstable();
+            self.host.timers.async_ready.extend(late.iter().map(|&script_id| AsyncScript::Frame { iframe, load_id, script_id }));
+            let deferred = frame.defer_scripts.iter().filter_map(|item| match item {
+                crate::frames::FrameDeferItem::Classic { id, .. } => Some(*id),
+                crate::frames::FrameDeferItem::Module { .. } => None,
+            });
+            for id in late.into_iter().chain(deferred).chain(frame.blocking_script.as_ref().map(|b| b.0)) {
+                frame.script_sources.entry(id).or_insert_with(|| Err("The request was canceled by a navigation".to_owned()));
+            }
+            frame.held_links = (0, 0);
+            self.outstanding += usize::from(frame.counting_load);
+            self.host.frames.pending_images.remove(&iframe);
+            self.yield_scripts(ScriptQueue::Frame { iframe, load_id });
         }
     }
 
@@ -616,25 +655,61 @@ impl PageSession {
         if frame.held_links.1 == 0 { self.finish_frame_load(iframe, load_id, self.document, events); }
     }
 
+    /// Hand off a script-created parser to the normal frame loader. A
+    /// subsequent open or navigation can supersede an already queued step.
+    pub(crate) fn continue_written_frame(&mut self, doc: NodeId, serial: u64, script: Option<ScriptOptions>, events: &mut Events) {
+        let Some(iframe) = self.host.frames.frame_of_doc(doc) else { return };
+        let Some(frame) = self.host.frames.by_iframe.get(&iframe)
+            .filter(|f| f.open_serial == serial && f.pending_doc_url.is_none()) else { return };
+        if self.host.leaves_document(iframe) { return; }
+        let load_id = frame.load_id;
+        if let Some(script) = script {
+            let blocking = !script.asynchronous && !script.defer;
+            if self.prepare_frame_script(iframe, load_id, script, events) || !blocking { return; }
+            if let Some(p) = self.host.frames.by_iframe.get_mut(&iframe).and_then(|f| f.parser.as_mut()) { p.script_done(); }
+        }
+        if self.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.parser.is_some()) {
+            self.resume_frame_parser(iframe, load_id, events);
+        } else {
+            self.finish_frame_load(iframe, load_id, self.document, events);
+        }
+    }
+
     /// Parsing is done: runs the arrived deferred scripts in order, then fires
     /// `DOMContentLoaded`, then the frame's `load` once no script or picture is outstanding.
     pub(crate) fn finish_frame_load(&mut self, iframe: NodeId, load_id: u64, page_doc: u64, events: &mut Events) {
-        let live = |s: &PageSession| s.document == page_doc
-            && s.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.active && f.load_id == load_id);
-        {
+        let (serial, parsed) = {
             let Some(frame) = self.host.frames.by_iframe.get_mut(&iframe)
                 .filter(|f| f.active && f.load_id == load_id && f.parser.is_none()) else { return };
-            if frame.ready_state == ReadyState::Loading {
+            if self.host.documents.open_parsers.contains_key(&frame.doc) { return; }
+            let parsed = frame.ready_state == ReadyState::Loading;
+            if parsed {
                 frame.ready_state = ReadyState::Interactive;
                 frame.timing.interactive(self.host.clock.now());
             }
             if frame.pending_defer_drain { return; }
             frame.pending_defer_drain = true;
+            (frame.open_serial, parsed.then_some(frame.doc))
+        };
+        let live = |s: &PageSession| s.document == page_doc && s.host.frames.by_iframe.get(&iframe)
+            .is_some_and(|f| f.active && f.load_id == load_id && f.open_serial == serial);
+        if let Some(doc) = parsed {
+            self.fire_readiness_change(doc, crate::documents::DocumentPhase::Parsed, events);
+            if !live(self) { return; }
         }
         // Classic and module scripts in document order; a module script waits for its graph,
         // and the next one for its evaluation (a top-level `await`) to settle.
         enum Next { Classic(NodeId, ScriptSource), Module(u64, NodeId), Gone }
         loop {
+            let ready = self.host.frames.by_iframe.get(&iframe).is_some_and(|f| !f.modules.evaluating_defer && match f.defer_scripts.front() {
+                Some(crate::frames::FrameDeferItem::Classic { id, .. }) => f.script_sources.contains_key(id),
+                Some(crate::frames::FrameDeferItem::Module { graph_id, .. }) => f.modules.is_ready(*graph_id),
+                None => false,
+            });
+            if ready && !self.takes_script(ScriptQueue::Frame { iframe, load_id }) {
+                if let Some(f) = self.host.frames.by_iframe.get_mut(&iframe) { f.pending_defer_drain = false; }
+                return;
+            }
             let next = self.host.frames.by_iframe.get_mut(&iframe).and_then(|f| {
                 let (id, node, classic) = match f.defer_scripts.front()? {
                     crate::frames::FrameDeferItem::Classic { id, node, .. } => (*id, *node, true),
@@ -670,7 +745,7 @@ impl PageSession {
             crate::events_js::parser_handlers_for(&mut self.host, doc);
             discover_iframes(&mut self.host, doc);
             if let Some(f) = self.host.frames.by_iframe.get_mut(&iframe) { f.timing.dcl_start(self.host.clock.now()); }
-            self.fire_node(doc, "DOMContentLoaded", "Event", true, false, EventInit::default(), events);
+            self.fire_content_loaded(doc, events);
             if !live(self) { return; }
             if let Some(f) = self.host.frames.by_iframe.get_mut(&iframe) {
                 f.timing.dcl_end(self.host.clock.now());

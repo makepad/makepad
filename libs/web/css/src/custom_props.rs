@@ -21,7 +21,7 @@ type Value = Arc<Vec<Token>>;
 /// Ranges of tokens that retain their source spelling through substitution.
 /// A repeated variable shares the source bytes even for a long interior comment.
 pub(crate) type Spelling = Arc<Vec<(std::ops::Range<usize>, Arc<str>)>>;
-type Spellings = HashMap<String, Spelling>;
+pub(crate) type Spellings = HashMap<Arc<str>, Spelling>;
 /// One layer's entry for a name: its value, or `None` to hide the name of every layer below.
 type Slot = Option<Value>;
 
@@ -328,7 +328,7 @@ impl CustomProperties {
             self.own.remove(&name);
         } else {
             if let Some(text) = spelling {
-                self.spellings.get_or_insert_with(Default::default).insert(name.to_string(), text);
+                self.spellings.get_or_insert_with(Default::default).insert(Arc::clone(&name), text);
             }
             self.own.insert(name, slot);
         }

@@ -5,18 +5,18 @@
 //! Both feed the same WebSocket frame parser and message state machine.
 //!
 //! The worker sleeps on one thing alone, its own thread being unparked: by a command, by room in
-//! the event queue, by its turn to open, and by the watcher of its socket when there is something
-//! to read. An idle connection costs two sleeping threads and wakes none of them.
-use crate::h2::watch_socket;
+//! the event queue, by its turn to open, and by the process's socket reactor when there is
+//! something to read. An idle connection costs one sleeping thread and never wakes it.
 use crate::h3::TlsForHost;
 use crate::tls_stream::{apply_browser_tls_compress, tls_hello_profile, BrowserStream, Dial};
 use crate::{H2Profile, Host, NetworkContext, Origin, Url, WireProfile};
+use makepad_core_util::reactor::{Interest, SocketReactor, Waker, Watch};
 use makepad_network::digest::{base64_encode, Sha1};
 use makepad_os_net::tls13::TlsClientConfig;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc, Arc, MutexGuard, PoisonError,
@@ -90,13 +90,9 @@ pub struct WsHandshakeRequest {
     pub protocols: Vec<String>,
     pub cookie: Option<String>,
     pub user_agent: String,
+    /// The browser whose handshake this one follows, whatever name `user_agent` gives.
+    pub wire_profile: WireProfile,
     pub random_bytes: fn(&mut [u8]) -> io::Result<()>,
-}
-impl WsHandshakeRequest {
-    /// The browser the user agent string names, whose handshake this one follows.
-    fn profile(&self) -> WireProfile {
-        if self.user_agent.contains(" Chrome/") { WireProfile::ChromiumMacOs } else { WireProfile::SafariMacOs }
-    }
 }
 #[derive(Clone, Debug)]
 pub struct WsHandshakeResponse {
@@ -341,10 +337,7 @@ pub fn accept_key(key: &str) -> String {
     base64_encode(&hash.finalise())
 }
 fn upgrade(req: &WsHandshakeRequest, key: &str) -> Vec<u8> {
-    let mut host = req.url.host().unwrap().to_string();
-    if let Some(port) = req.url.port() {
-        host.push_str(&format!(":{port}"));
-    }
+    let host = crate::http::authority(&req.url).unwrap();
     let mut head = format!("GET {} HTTP/1.1\r\nHost: {host}\r\n", req.url.target()).into_bytes();
     for (name, value) in handshake_fields(req, Some(key)) {
         head.extend_from_slice(name.as_bytes());
@@ -364,13 +357,13 @@ fn handshake_fields(req: &WsHandshakeRequest, key: Option<&str>) -> crate::Heade
         if value.is_empty() || (key.is_none() && matches!(name, "Upgrade" | "Connection")) {
             return;
         }
-        let name = if key.is_some() { name.to_owned() } else { name.to_ascii_lowercase() };
-        fields.push((name, value.to_owned()));
+        let name = if key.is_some() { name.into() } else { crate::http::lowercase(name) };
+        fields.push((name, value.into()));
     };
     let origin = req.origin.as_ref().map_or_else(String::new, Origin::to_string);
     let cookie = req.cookie.as_deref().unwrap_or_default();
     let protocols = req.protocols.join(", ");
-    match req.profile() {
+    match req.wire_profile {
         WireProfile::SafariMacOs => {
             push("Upgrade", "websocket");
             push("Connection", "Upgrade");
@@ -480,7 +473,7 @@ fn verify(head: &[u8], key: &str, req: &WsHandshakeRequest, limit: usize) -> Res
         if !crate::http::token(name) || value.bytes().any(|b| (b < 32 && b != b'\t') || b == 127) {
             return Err(invalid());
         }
-        headers.push((name.to_owned(), value.to_owned()));
+        headers.push((name.into(), value.into()));
     }
     verify_fields(&headers, Some(key), req)
 }
@@ -512,7 +505,7 @@ fn verify_fields(headers: &crate::Headers, key: Option<&str>, req: &WsHandshakeR
     let extensions = field("sec-websocket-extensions")?;
     if protocol.is_some_and(|value| !req.protocols.iter().any(|p| p == value))
         || (protocol.is_none() && !req.protocols.is_empty())
-        || extensions.is_some_and(|v| req.profile() != WireProfile::ChromiumMacOs || !accepts_deflate(v))
+        || extensions.is_some_and(|v| req.wire_profile != WireProfile::ChromiumMacOs || !accepts_deflate(v))
     {
         return Err(invalid());
     }
@@ -648,32 +641,17 @@ impl Drop for Opening<'_> {
 
 /// Tells when a socket has something to read, by unparking the worker.
 struct Readiness {
+    /// Goes before the socket that it watches.
+    watch: Watch,
     tcp: TcpStream,
     readable: Arc<AtomicBool>,
-    /// Asks the watcher to wait for the next bytes.
-    rearm: mpsc::Sender<()>,
 }
 impl Readiness {
     fn watch(tcp: TcpStream) -> io::Result<Self> {
-        let watched = tcp.try_clone()?;
         let readable = Arc::new(AtomicBool::new(true));
-        let (rearm, armed) = mpsc::channel();
-        let (worker, flag) = (thread::current(), readable.clone());
-        thread::Builder::new().name("websocket-readiness".into()).spawn(move || {
-            watch_socket(&watched, armed, |_| {
-                // The worker's own read finds out how the socket ended.
-                flag.store(true, Ordering::Release);
-                worker.unpark();
-                true
-            });
-        })?;
-        Ok(Self { tcp, readable, rearm })
-    }
-}
-impl Drop for Readiness {
-    /// Ends the watcher's wait too, which holds the socket open.
-    fn drop(&mut self) {
-        let _ = self.tcp.shutdown(Shutdown::Both);
+        let waker = Waker::FlagUnpark { flag: readable.clone(), thread: thread::current() };
+        let watch = SocketReactor::shared()?.watch(&tcp, waker);
+        Ok(Self { watch, tcp, readable })
     }
 }
 
@@ -691,7 +669,7 @@ struct Awaited {
 impl Awaited {
     fn new(stream: Box<dyn WsStream>, poll: Duration) -> io::Result<Self> {
         let readiness = stream.socket().map(Readiness::watch).transpose()?;
-        // The watcher waits as long as it takes.
+        // The reactor waits as long as it takes.
         let timeout = readiness.is_none().then_some(poll);
         stream.set_read_timeout(timeout)?;
         Ok(Self { stream, readiness, poll, patience: Cell::new(timeout), full: false })
@@ -704,7 +682,7 @@ impl Awaited {
 }
 impl Read for Awaited {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let Some(Readiness { tcp, readable, rearm }) = &self.readiness else { return self.stream.read(out) };
+        let Some(Readiness { watch, tcp, readable }) = &self.readiness else { return self.stream.read(out) };
         if !readable.load(Ordering::Acquire) {
             if !self.full {
                 match self.patience.get() {
@@ -719,7 +697,7 @@ impl Read for Awaited {
         tcp.set_nonblocking(false)?;
         if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
             readable.store(false, Ordering::Release);
-            let _ = rearm.send(());
+            watch.arm(Interest::Read)?;
         }
         result
     }
@@ -951,7 +929,7 @@ impl Worker {
             }
             thread::park();
         }
-        let connected = transport.connect_profiled(&self.req.url, self.limits.connect_timeout, self.req.profile().h2_profile());
+        let connected = transport.connect_profiled(&self.req.url, self.limits.connect_timeout, self.req.wire_profile.h2_profile());
         if self.stopped() {
             if let Ok(mut stream) = connected {
                 stream.shutdown();
@@ -1005,7 +983,7 @@ impl Worker {
         &self, s: &mut dyn WsStream, pending: &mut VecDeque<WsMessage>, opening: &mut Option<Opening>,
     ) -> Result<bool, WsError> {
         s.set_read_timeout(Some(self.limits.connect_timeout))?;
-        let mut tunnel = crate::h2::Tunnel::new(s, self.req.profile().h2_profile())?;
+        let mut tunnel = crate::h2::Tunnel::new(s, self.req.wire_profile.h2_profile())?;
         let request = crate::RawHttpRequest {
             url: self.req.url.clone(), method: "CONNECT".into(),
             headers: handshake_fields(&self.req, None), body: Vec::new(),
@@ -1263,6 +1241,7 @@ mod tests {
             url: Url::parse("ws://example.test/").unwrap(),
             origin: None,
             user_agent: String::new(),
+            wire_profile: WireProfile::SafariMacOs,
             cookie: None,
             protocols: vec![],
             random_bytes: |b| {
@@ -1311,8 +1290,8 @@ mod tests {
         req.cookie = Some("sid=1".into());
         req.protocols = vec!["chat".into()];
         req.origin = Some(Url::parse("https://example.test/").unwrap().origin());
-        for agent in [crate::SAFARI_USER_AGENT, crate::CHROMIUM_USER_AGENT] {
-            req.user_agent = agent.to_owned();
+        for (profile, agent) in [(WireProfile::SafariMacOs, crate::SAFARI_USER_AGENT), (WireProfile::ChromiumMacOs, crate::CHROMIUM_USER_AGENT)] {
+            (req.wire_profile, req.user_agent) = (profile, agent.to_owned());
             let head = String::from_utf8(upgrade(&req, "KEY")).unwrap();
             assert!(head.starts_with("GET /chat?a HTTP/1.1\r\nHost: example.test:8443\r\n"));
             assert!(head.contains("\r\nAuthorization: Basic Zm9vOmJhcg==\r\n"));
@@ -1404,15 +1383,17 @@ mod tests {
     #[test]
     fn chromium_handshake_order_and_compressed_messages() {
         let mut req = request();
-        req.user_agent = crate::CHROMIUM_USER_AGENT.into();
+        // The profile decides, not the name: this one claims no compatibility with Chrome.
+        req.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Makepad/9.9".into();
+        req.wire_profile = WireProfile::ChromiumMacOs;
         req.url = Url::parse("wss://example.test/chat?a").unwrap();
         req.origin = Some(Url::parse("https://example.test/").unwrap().origin());
         req.cookie = Some("sid=1".into());
-        assert_eq!(String::from_utf8(upgrade(&req, "KEY")).unwrap(), format!("GET /chat?a HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\n\
-            Pragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: {}\r\nUpgrade: websocket\r\n\
+        assert_eq!(String::from_utf8(upgrade(&req, "KEY")).unwrap(), "GET /chat?a HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\n\
+            Pragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) Makepad/9.9\r\nUpgrade: websocket\r\n\
             Origin: https://example.test\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\
             Accept-Language: en-US,en;q=0.9\r\nCookie: sid=1\r\nSec-WebSocket-Key: KEY\r\n\
-            Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n", req.user_agent));
+            Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n");
 
         let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
         let deflate = format!("{accept}\r\nSec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=15");
@@ -1694,6 +1675,7 @@ mod tests {
                 url: Url::parse("ws://example.test/").unwrap(),
                 origin: None,
                 user_agent: String::new(),
+                wire_profile: WireProfile::SafariMacOs,
                 cookie: None,
                 protocols: vec![],
                 random_bytes: |b| {

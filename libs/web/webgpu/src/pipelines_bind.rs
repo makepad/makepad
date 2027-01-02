@@ -2,7 +2,6 @@
 
 //! `GPURenderPipeline`, `GPUComputePipeline`, `create*PipelineAsync`, and `getBindGroupLayout`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use makepad_js::error::JsResult;
@@ -13,7 +12,7 @@ use makepad_web_types::{
     GpuComputePipelineDesc, GpuComputePipelineId, GpuCullMode, GpuDepthStencilState, GpuError,
     GpuFrontFace, GpuIndexFormat, GpuPrimitiveTopology, GpuRenderPipelineDesc, GpuRenderPipelineId, GpuShaderId, GpuShaderStage,
     GpuStencilFaceState, GpuStencilOperation, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexStepMode,
-    GpuTextureAspect, GpuTextureFormat, GpuTextureSampleType,
+    GpuTextureAspect, GpuTextureFormat, GpuTextureSampleType, HandleSlab,
 };
 
 use crate::adapter_device::{record_device_error, record_gpu_error, DeviceState};
@@ -36,9 +35,13 @@ use crate::helpers::{
 use crate::parse::{parse_blend_state, parse_stencil_face, DescriptorEnum};
 use crate::{creation_result, GpuErrorKind, HostClass, WebGpuHostState};
 
+/// The pipeline whose automatic layout a bind group layout came from. Render and compute
+/// pipelines number their handles apart.
+pub(crate) type ExclusivePipeline = (HostClass, u64);
+
 /// Immutable group layouts shared with encoders that have this pipeline set.
 pub(crate) struct PipelineGroups {
-    pub exclusive_pipeline: Option<u64>,
+    pub exclusive_pipeline: Option<ExclusivePipeline>,
     pub entries: Vec<Vec<GpuBindGroupLayoutEntry>>,
     pub access: Vec<GroupAccess>,
 }
@@ -46,8 +49,8 @@ pub(crate) struct PipelineGroups {
 type Layout = (Vec<Vec<GpuBindGroupLayoutEntry>>, Vec<GroupAccess>);
 
 impl PipelineGroups {
-    fn new((entries, access): Layout, explicit: Option<u64>, id: u64) -> Arc<Self> {
-        Arc::new(Self { entries, access, exclusive_pipeline: explicit.is_none().then_some(id) })
+    fn new((entries, access): Layout, explicit: Option<u64>, pipeline: ExclusivePipeline) -> Arc<Self> {
+        Arc::new(Self { entries, access, exclusive_pipeline: explicit.is_none().then_some(pipeline) })
     }
 }
 
@@ -90,7 +93,7 @@ impl StageDescriptor {
         Ok(Self { module, entry, constants: read_number_record(cx, constants)? })
     }
 
-    fn resolve<'a>(&self, modules: &'a HashMap<u64, ShaderModuleState>, device: u64, stage: GpuShaderStage) -> StageUse<'a> {
+    fn resolve<'a>(&self, modules: &'a HandleSlab<ShaderModuleState>, device: u64, stage: GpuShaderStage) -> StageUse<'a> {
         let m = self.module.and_then(|id| modules.get(&id));
         StageUse {
             shader: m.filter(|m| m.device_id == device).and_then(|m| m.backend_id),
@@ -486,7 +489,7 @@ fn create_render_pipeline(cx: &mut JsContext<'_>, this: JsValue, desc: JsValue) 
                 device_id: dev_id,
                 device_obj: dev_obj,
                 backend_id,
-                groups: PipelineGroups::new(layout, explicit_pl, id),
+                groups: PipelineGroups::new(layout, explicit_pl, (HostClass::GpuRenderPipeline, id)),
                 inputs,
                 attachments,
                 writes_depth,
@@ -543,7 +546,7 @@ fn create_compute_pipeline(cx: &mut JsContext<'_>, this: JsValue, desc: JsValue)
                 device_id: dev_id,
                 device_obj: dev_obj,
                 backend_id,
-                groups: PipelineGroups::new(layout, explicit_pl, id),
+                groups: PipelineGroups::new(layout, explicit_pl, (HostClass::GpuComputePipeline, id)),
                 valid: error.is_none(),
                 label,
             },
@@ -578,7 +581,7 @@ fn pipeline_get_bgl<const COMPUTE: bool>(cx: &mut JsContext<'_>, this: JsValue, 
         } else {
             (Vec::new(), GroupAccess::new(), None)
         };
-        let id = s.fresh_id();
+        let id = s.bind_group_layouts.reserve();
         s.bind_group_layouts.insert(
             id,
             BindGroupLayoutState { device_id: dev_id, exclusive_pipeline, entries, access, valid, label: String::new() },

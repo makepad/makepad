@@ -1,5 +1,5 @@
-//! The browser's identity as script sees it: `navigator` (a desktop Chrome or Safari on a Mac,
-//! as the wire profile says, with its built-in PDF viewer's `plugins` and `mimeTypes`),
+//! The browser's identity as script sees it: `navigator` (a desktop Chrome, a Safari on a Mac or
+//! this browser itself, as the wire profile and the user agent say, with its built-in PDF viewer's `plugins` and `mimeTypes`),
 //! Chrome's `navigator.userAgentData` and `window.chrome`, `navigator.sendBeacon`,
 //! `window.opener`.
 //!
@@ -237,8 +237,8 @@ fn ua_hints(cx: &mut JsContext, this: JsValue) -> JsResult<(UaClientHints, NodeI
 }
 
 /// `NavigatorUABrandVersion` dictionaries, as a frozen array for the `brands` attribute.
-fn brand_list(vm: &mut Vm, brands: [(&str, &str); 3], frozen: bool) -> ObjId {
-    let items = brands.iter().map(|&(brand, version)| {
+fn brand_list(vm: &mut Vm, brands: Vec<(&str, &str)>, frozen: bool) -> ObjId {
+    let items = brands.into_iter().map(|(brand, version)| {
         let item = vm.new_object();
         strings(vm, item, &[("brand", brand), ("version", version)]);
         JsValue::from_obj(item)
@@ -437,6 +437,20 @@ pub(crate) fn navigator_getter(vm: &mut Vm, h: &mut WebHost, name: &str, value: 
     accessor(vm, h.bootstrap_root_proto("Navigator"), name, Some(getter), None);
 }
 
+/// `navigator.hardwareConcurrency`: this machine's processors, as [`coarse_processors`] tells them.
+/// A page on a deterministic clock is told the same on every machine.
+fn hardware_concurrency(config: &crate::RuntimeConfig) -> u8 {
+    if config.deterministic_clock { return 8; }
+    static COUNT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| coarse_processors(std::thread::available_parallelism().map_or(1, |n| n.get())))
+}
+
+/// The largest common processor count that is no more than `count`, from 2 to 16: a page sizes
+/// its worker pool by it, and an unusual count would single a machine out.
+fn coarse_processors(count: usize) -> u8 {
+    [16, 12, 8, 6, 4].into_iter().find(|&n| usize::from(n) <= count).unwrap_or(2)
+}
+
 fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
     let worker = h.config.worker_scope.is_some();
     let name = if worker { "WorkerNavigator" } else { "Navigator" };
@@ -446,15 +460,14 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
     let navigator = vm.alloc_host_object(Some(proto), class, 0, vec![]);
     h.navigator_obj = Some(navigator);
     field(vm, vm.global, "navigator", JsValue::from_obj(navigator));
-    let ua = h.config.effective_user_agent().to_owned();
-    let ua = ua.as_str();
+    let profile = h.config.client_profile();
+    let ua = profile.user_agent.as_str();
     let chromium = h.config.wire_profile == WireProfile::ChromiumMacOs;
-    let vendor = if chromium { "Google Inc." } else { "Apple Computer, Inc." };
     let accept_language = h.config.accept_language.clone();
     let langs = languages(&accept_language);
     for (name, value) in [
         ("userAgent", ua), ("appVersion", ua.strip_prefix("Mozilla/").unwrap_or(ua)),
-        ("vendor", vendor), ("vendorSub", ""), ("platform", "MacIntel"), ("appName", "Netscape"),
+        ("vendor", profile.navigator_vendor()), ("vendorSub", ""), ("platform", profile.navigator_platform()), ("appName", "Netscape"),
         ("appCodeName", "Mozilla"), ("product", "Gecko"), ("productSub", "20030107"),
         ("language", langs[0]),
     ] {
@@ -467,7 +480,7 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
         navigator_getter(vm, h, key, JsValue::from_bool(on));
     }
     navigator_getter(vm, h, "maxTouchPoints", JsValue::number(0.));
-    navigator_getter(vm, h, "hardwareConcurrency", JsValue::number(8.));
+    navigator_getter(vm, h, "hardwareConcurrency", JsValue::number(hardware_concurrency(&h.config).into()));
     if chromium {
         install_connection(vm, h);
         if h.config.worker_scope.as_ref().map_or_else(|| crate::locks_js::secure_context(h), |w| w.secure_context) {
@@ -475,7 +488,7 @@ fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
             install_ua_data(vm, h);
             if !worker { install_battery(vm, h); }
         }
-        if !worker { install_chrome(vm); }
+        if !worker && !profile.is_only_makepad() { install_chrome(vm); }
     }
     if worker { return; }
     crate::webauthn_js::install(vm, h);
@@ -521,4 +534,22 @@ fn send_beacon(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsV
     }.into_request();
     request.redirects = redirects;
     Ok(JsValue::from_bool(h.worker.submit_lasting(request)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn processors_are_told_in_common_steps() {
+        let told = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 24, 128].map(super::coarse_processors);
+        assert_eq!(told, [2, 2, 2, 2, 4, 4, 6, 6, 8, 8, 12, 12, 16, 16, 16]);
+    }
+
+    #[test]
+    fn the_profile_setting_picks_the_user_agent() {
+        let default = Some(makepad_web_net::BROWSER_USER_AGENT.to_string());
+        assert_eq!([None, Some("")].map(crate::user_agent_of), [default.clone(), default]);
+        assert_eq!(crate::user_agent_of(Some("chromium")).as_deref(), Some(makepad_web_net::CHROMIUM_USER_AGENT));
+        assert_eq!(crate::user_agent_of(Some("makepad")), Some(makepad_web_net::ClientProfile::makepad().user_agent));
+        assert_eq!(crate::user_agent_of(Some("firefox")), None);
+    }
 }

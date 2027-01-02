@@ -7,11 +7,14 @@ use crate::fetch_js::Capability;
 use crate::import_map::ImportMap;
 use crate::js_host::{arg, field, report_throw, host_parts, with_host, HostAction, WebHost};
 use crate::session::{Events, PageSession};
+use crate::scripts::ScriptInput;
 use crate::{DecodedPayload, FetchId, FetchJob, ResourceKind};
+use crate::web_apis::shows_as;
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, ImportPhase, JsContext, JsException, JsRuntime, JsValue, ModuleHooks, ModuleId, ModuleType, ObjId};
-use makepad_web_dom::{Dom, NodeId};
+use makepad_web_dom::NodeId;
 use makepad_web_net::{CredentialsMode, RedirectMode, RequestMode, Url};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -77,11 +80,16 @@ impl RuntimeModuleKind {
 // never alias an inline script with that diagnostic URL.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum ModuleKey {
-    Inline(String),
-    External(String, RuntimeModuleKind),
+    Inline(CompactStr),
+    External(CompactStr, RuntimeModuleKind),
 }
 
 impl ModuleKey {
+    /// The key of the module at `url`. A copy of a key shares its text.
+    fn external(url: &Url, kind: RuntimeModuleKind) -> Self {
+        Self::External(CompactStr::from(format_args!("{url}")), kind)
+    }
+
     fn kind(&self) -> RuntimeModuleKind {
         match self {
             Self::Inline(_) => RuntimeModuleKind::JavaScript,
@@ -98,6 +106,7 @@ enum ModuleEntry {
 
 #[derive(Clone, Copy)]
 enum GraphTarget {
+    Worker,
     DeferredScript { node: NodeId, external: bool },
     AsyncScript { node: NodeId, external: bool },
     OrderedScript { node: NodeId, external: bool },
@@ -108,7 +117,7 @@ impl GraphTarget {
     fn node(self) -> Option<NodeId> {
         match self {
             Self::AsyncScript { node, .. } | Self::OrderedScript { node, .. } | Self::DeferredScript { node, .. } => Some(node),
-            Self::DynamicImport { .. } => None,
+            Self::Worker | Self::DynamicImport { .. } => None,
         }
     }
 
@@ -117,7 +126,7 @@ impl GraphTarget {
             Self::AsyncScript { external, .. }
             | Self::OrderedScript { external, .. }
             | Self::DeferredScript { external, .. } => external,
-            Self::DynamicImport { .. } => false,
+            Self::Worker | Self::DynamicImport { .. } => false,
         }
     }
 }
@@ -143,11 +152,11 @@ impl PendingGraph {
 
     /// Goes on from `module`, which has come, to what it imports: past the modules already there,
     /// up to those on their way. Returns the ones nobody has asked for yet.
-    fn follow<'a>(&mut self, module: &'a ModuleKey, entries: &'a HashMap<ModuleKey, ModuleEntry>) -> Vec<(ModuleKey, Url)> {
+    fn follow<'a>(&mut self, module: &'a ModuleKey, entries: &'a HashMap<ModuleKey, ModuleEntry>) -> Vec<(ModuleKey, Url, ModuleId)> {
         let mut missing = Vec::new();
         let mut todo = vec![module];
         while let Some(key) = todo.pop() {
-            let Some(ModuleEntry::Ready { dep_urls, .. }) = entries.get(key) else { continue };
+            let Some(ModuleEntry::Ready { id, dep_urls }) = entries.get(key) else { continue };
             for (dep, url) in dep_urls {
                 if !self.seen.insert(dep.clone()) { continue; }
                 match entries.get(dep) {
@@ -155,7 +164,7 @@ impl PendingGraph {
                     Some(_) => todo.push(dep),
                     None => {
                         self.waits_for.insert(dep.clone());
-                        missing.push((dep.clone(), url.clone()));
+                        missing.push((dep.clone(), url.clone(), *id));
                     }
                 }
             }
@@ -166,7 +175,7 @@ impl PendingGraph {
 
 /// Who asks for a module: the nonce of the script it belongs to, and whether markup put that there.
 #[derive(Clone, Default)]
-struct ModuleSource { nonce: String, parser_inserted: bool }
+struct ModuleSource { nonce: String, parser_inserted: bool, referrer: Option<ModuleId> }
 
 /// What a document knows about its classic scripts: the base URL `import()`
 /// resolves against, and where the outstanding fetches were prepared.
@@ -194,13 +203,15 @@ pub(crate) fn ok_status(status: u16) -> bool {
 #[derive(Default)]
 pub(crate) struct DocumentModules {
     pub classic: ClassicScripts,
+    /// HTML's ignore-destructive-writes counter for script elements.
+    ignore_destructive_writes: usize,
     import_map: ImportMap,
     resolved_specifiers: HashSet<String>,
     entries: HashMap<ModuleKey, ModuleEntry>,
     url_by_fetch: HashMap<u64, ModuleKey>,
     integrity_by_fetch: HashMap<u64, String>,
-    /// The graph each fetch of a dependency is for; a graph's root has the id of the graph.
-    graph_by_fetch: HashMap<u64, u64>,
+    /// The graph and immediate importer of a dependency. A root fetch has the graph's id.
+    graph_by_fetch: HashMap<u64, (u64, ModuleId)>,
     /// The nonces of the scripts that modules came with, for what those import later.
     nonce_by_module: HashMap<ModuleId, String>,
     url_by_module: HashMap<ModuleId, Url>,
@@ -214,7 +225,7 @@ pub(crate) struct DocumentModules {
     resolve_cb: Option<ObjId>,
     settled_cb: Option<ObjId>,
     dynamic_waiters: HashMap<u64, (Capability, ObjId)>,
-    script_waiters: HashMap<u64, (NodeId, bool, bool)>,
+    script_waiters: HashMap<u64, GraphTarget>,
 }
 
 impl DocumentModules {
@@ -232,7 +243,7 @@ impl DocumentModules {
 
     pub fn pin_nodes(&self, pin: &mut impl FnMut(NodeId)) {
         for graph in self.graphs.values() { if let Some(n) = graph.target.node() { pin(n); } }
-        for &(n, _, _) in self.script_waiters.values() { pin(n); }
+        for target in self.script_waiters.values() { if let Some(n) = target.node() { pin(n); } }
     }
 
     pub fn is_ready(&self, id: u64) -> bool {
@@ -250,17 +261,42 @@ impl DocumentModules {
     pub fn has_graph(&self, id: u64) -> bool { self.graphs.contains_key(&id) }
 
     pub fn has_script_loads(&self) -> bool {
-        !self.script_waiters.is_empty() || self.graphs.values().any(|g| g.target.node().is_some())
+        !self.script_waiters.is_empty() || self.graphs.values().any(|g| !matches!(g.target, GraphTarget::DynamicImport { .. }))
+    }
+
+    /// Forgets the modules still on their way, and the scripts that wait for them or for their own
+    /// evaluation. Returns the `import()` calls among them, to be rejected.
+    fn drop_loads(&mut self) -> Vec<Capability> {
+        self.url_by_fetch.clear();
+        self.integrity_by_fetch.clear();
+        self.graph_by_fetch.clear();
+        self.entries.retain(|_, entry| !matches!(entry, ModuleEntry::Fetching));
+        self.arrived.clear();
+        self.script_waiters.clear();
+        self.evaluating_defer = false;
+        self.advancing = false;
+        self.advance_again = false;
+        let mut imports = Vec::new();
+        self.graphs.retain(|_, graph| {
+            if let (false, GraphTarget::DynamicImport { cap }) = (graph.ready_to_run, graph.target) { imports.push(cap); }
+            graph.ready_to_run
+        });
+        imports
+    }
+
+    fn worker_graph(&self, fetch: u64) -> bool {
+        let id = self.graph_by_fetch.get(&fetch).map_or(&fetch, |(id, _)| id);
+        self.graphs.get(id).is_some_and(|g| matches!(g.target, GraphTarget::Worker))
+    }
+
+    fn importer_url(&self, fetch: u64) -> Option<&Url> {
+        let importer = self.graph_by_fetch.get(&fetch).map(|&(_, parent)| parent)
+            .or_else(|| self.graphs.get(&fetch)?.source.referrer)?;
+        self.url_by_module.get(&importer)
     }
 
     fn resolve(&mut self, spec: &str, base: &Url) -> Result<Url, String> {
         self.import_map.resolve(spec, base, Some(&mut self.resolved_specifiers))
-    }
-
-    /// Merges an inline `<script type="importmap">` into the document's map.
-    pub(crate) fn parse_import_map_node(&mut self, dom: &Dom, base: &Url, node: NodeId) -> Result<Vec<String>, String> {
-        if dom.has_attr(node, "src") { return Err("Import maps must be inline".into()); }
-        self.import_map.parse_and_merge(&dom.text_content(node), base, &self.resolved_specifiers)
     }
 
     /// Whether fetch `id` is the one to bring module `key`, which nobody has asked for yet. A document
@@ -288,6 +324,42 @@ macro_rules! doc_mods {
 }
 
 impl WebHost {
+    pub(crate) fn enter_external_or_module_script(&mut self, doc: NodeId) {
+        if let Some(mods) = doc_mods!(self, doc) { mods.ignore_destructive_writes += 1; }
+    }
+
+    pub(crate) fn leave_external_or_module_script(&mut self, doc: NodeId) {
+        if let Some(mods) = doc_mods!(self, doc) {
+            mods.ignore_destructive_writes = mods.ignore_destructive_writes.saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn ignores_destructive_writes(&mut self, doc: NodeId) -> bool {
+        doc_mods!(self, doc).is_some_and(|mods| mods.ignore_destructive_writes != 0)
+    }
+
+    /// Merge inline import maps during insertion, before the next import in the same turn.
+    pub(crate) fn merge_import_map(&mut self, vm: Option<&Vm>, node: NodeId, input: &ScriptInput) -> Result<(), ()> {
+        let doc = self.owner_document(node);
+        let result = if let ScriptInput::Inline(text) = input {
+            if !self.csp_allows_inline(vm, doc, Some(node), Inline::Script, text) { return Ok(()); }
+            let base = self.document_base(doc);
+            let Some(mods) = doc_mods!(self, doc) else { return Ok(()); };
+            mods.import_map.parse_and_merge(text, &base, &mods.resolved_specifiers)
+        } else { Err("Import maps must be inline".into()) };
+        match result {
+            Ok(warnings) => {
+                for msg in warnings { self.console(2, msg); }
+                Ok(())
+            }
+            Err(msg) => {
+                self.console(3, msg);
+                self.js_errors += 1;
+                Err(())
+            }
+        }
+    }
+
     /// Every module map: the page's, then its active frame documents'.
     pub(crate) fn module_maps(&self) -> impl Iterator<Item = (NodeId, &DocumentModules)> {
         std::iter::once((self.page.doc, &self.modules))
@@ -328,10 +400,10 @@ impl WebHost {
     fn calling_script_base(&mut self, vm: &Vm, doc: NodeId) -> Option<Url> {
         let location = vm.script_location()?;
         let (file, _line) = location.rsplit_once(':')?;
-        let document = self.document_url(doc).to_string();
+        let of_document = self.document_url_ref(doc).map_or(file == "about:blank", |url| shows_as(url, file));
         let mods = doc_mods!(self, doc)?;
         if file == "<eval>" { return mods.classic.running_base.clone(); }
-        if file == document { return mods.classic.inline_base.clone(); }
+        if of_document { return mods.classic.inline_base.clone(); }
         Url::parse(file).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
     }
 
@@ -354,8 +426,7 @@ fn resolve_meta(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<Js
     let (vm, host) = host_parts(cx)?;
     let doc = host.modules_doc(|m| m.url_by_module.contains_key(&mid));
     let mods = doc.and_then(|doc| doc_mods!(host, doc)).ok_or_else(|| vm.type_error("The module's document is gone"))?;
-    let base = mods.url_by_module[&mid].clone();
-    let url = mods.resolve(&spec, &base).map_err(|s| vm.type_error(&s))?;
+    let url = mods.import_map.resolve(&spec, &mods.url_by_module[&mid], Some(&mut mods.resolved_specifiers)).map_err(|s| vm.type_error(&s))?;
     Ok(vm.new_string(&url.to_string()))
 }
 
@@ -420,7 +491,7 @@ fn import_module(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, kin
     let cap = Capability::new(cx);
     cx.root_reset(mark);
     let cap = cap?;
-    let key = ModuleKey::External(url.to_string(), kind);
+    let key = ModuleKey::external(&url, kind);
     // A module that does not parse rejects at once, with no host turn.
     let failed = with_host(cx, |vm, h| Ok(match doc_mods!(h, doc).and_then(|m| { m.forget_failed_fetch(&key); m.entries.get(&key) }) {
         Some(ModuleEntry::Failed(e)) => Some(e.exception(vm)),
@@ -434,11 +505,13 @@ fn import_module(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, kin
     let (vm, h) = host_parts(cx)?;
     let graph_id = h.fresh_id();
     let script = h.current_script.map(|(_, n)| h.element_nonce(n).to_owned());
+    let credentials = h.config.worker_scope.as_ref()
+        .filter(|s| s.worker_type == crate::worker_js::WorkerType::Module)
+        .map_or(CredentialsMode::SameOrigin, |s| s.credentials);
     let mods = doc_mods!(h, doc).ok_or_else(|| vm.type_error("The document is not active"))?;
     let submitted = mods.reserve(&key, graph_id);
     let nonce = referrer.and_then(|m| mods.nonce_by_module.get(&m).cloned()).or(script).unwrap_or_default();
-    let credentials = CredentialsMode::SameOrigin;
-    mods.graphs.insert(graph_id, PendingGraph::new(key, ModuleSource { nonce, parser_inserted: false },
+    mods.graphs.insert(graph_id, PendingGraph::new(key, ModuleSource { nonce, parser_inserted: false, referrer },
         GraphTarget::DynamicImport { cap }, credentials));
     let blob = if url.scheme() == "blob" {
         h.blob_url(&url).map(|entry| entry.blob.clone())
@@ -463,19 +536,21 @@ fn settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue
         cap.settle(cx, result)?;
     } else if let Some((target, load_event)) = with_host(cx, |vm, h| {
         let Some(mods) = doc_mods!(h, doc) else { return Ok(None) };
-        let Some((node, deferred, external)) = mods.script_waiters.remove(&id) else { return Ok(None) };
+        let Some(script) = mods.script_waiters.remove(&id) else { return Ok(None) };
+        let Some(node) = script.node() else { return Ok(Some((JsValue::UNDEFINED, None))) };
+        let deferred = matches!(script, GraphTarget::DeferredScript { .. });
         if deferred { mods.evaluating_defer = false; }
         // A frame's scripts, `DOMContentLoaded` and `load` wait on its module scripts.
         if doc != h.page.doc { h.actions.push(HostAction::ModuleFrameProgress(doc)); }
         else if deferred { h.actions.push(HostAction::ModuleDeferContinue); }
         let target = h.wrap_node(vm, node);
-        let load_event = external.then(|| h.new_event(vm, "Event", LiveEvent::new("load", false, false, JsValue::NULL)).1);
+        let load_event = script.is_external().then(|| h.new_event(vm, "Event", LiveEvent::new("load", false, false, JsValue::NULL)).1);
         Ok(Some((target, load_event)))
     })? {
         cx.root(target);
         if let Some(ev) = load_event { cx.root(ev); }
         if rejected {
-            let url = with_host(cx, |_, h| Ok(if doc == h.page.doc { h.page.url.to_string() } else { h.document_url(doc).to_string() }))?;
+            let url = with_host(cx, |_, h| Ok(h.document_url_ref(doc).map_or_else(|| "about:blank".into(), Url::to_string)))?;
             crate::events_extra::report_exception_at(cx, value, &url, 1, 1)?;
         }
         if let Some(ev) = load_event {
@@ -503,38 +578,38 @@ pub(crate) fn javascript_mime(essence: &str) -> bool {
 }
 
 impl PageSession {
-    pub(crate) fn parse_import_map_script(&mut self, node: NodeId, events: &mut Events) {
-        let doc = self.host.owner_document(node);
-        let text = self.host.page.dom.text_content(node);
-        if !self.host.csp_allows_inline(None, doc, Some(node), Inline::Script, &text) { return; }
-        let base = if doc == self.host.page.doc { self.host.page.base.clone() } else { self.host.document_base(doc) };
-        let Some(mods) = doc_mods!(self.host, doc) else { return };
-        let result = mods.parse_import_map_node(&self.host.page.dom, &base, node);
-        match result {
-            Ok(warnings) => for msg in warnings { self.host.console(2, msg); },
-            Err(msg) => {
-                self.host.console(3, msg);
-                self.host.js_errors += 1;
-                self.fire(Some(node), "error", "Event", false, false, Default::default(), events);
-            }
+    pub(crate) fn parse_import_map_script(&mut self, node: NodeId, input: &ScriptInput, events: &mut Events) {
+        if self.host.merge_import_map(None, node, input).is_err() {
+            self.fire(Some(node), "error", "Event", false, false, Default::default(), events);
         }
     }
 
-    pub(crate) fn prepare_module_script(&mut self, node: NodeId, parser_inserted: bool, asynchronous: bool, src: Option<&str>, events: &mut Events) {
+    pub(crate) fn prepare_worker_module(&mut self, url: Url, credentials: CredentialsMode, blob: Option<crate::blob_js::BlobData>, events: &mut Events) {
+        let id = self.host.fresh_id();
+        let key = ModuleKey::external(&url, RuntimeModuleKind::JavaScript);
+        let mods = &mut self.host.modules;
+        mods.graphs.insert(id, PendingGraph::new(key.clone(), ModuleSource::default(), GraphTarget::Worker, credentials));
+        if mods.reserve(&key, id) { self.submit_module_fetch(id, url, credentials, false, blob, events); }
+        else { self.advance_module_graphs(events); }
+    }
+
+    pub(crate) fn prepare_module_script(&mut self, node: NodeId, parser_inserted: bool, asynchronous: bool, input: ScriptInput, events: &mut Events) {
         let id = self.host.fresh_id();
         let doc = self.host.owner_document(node);
-        if src.is_none() {
-            let text = self.host.page.dom.text_content(node);
-            if !self.host.csp_allows_inline(None, doc, Some(node), Inline::Script, &text) { return; }
+        if let ScriptInput::Inline(text) = &input {
+            if !self.host.csp_allows_inline(None, doc, Some(node), Inline::Script, text) { return; }
         }
-        let script = ModuleSource { nonce: self.host.element_nonce(node).to_owned(), parser_inserted };
+        let script = ModuleSource { nonce: self.host.element_nonce(node).to_owned(), parser_inserted, referrer: None };
+        // An inline module is compiled at once and keeps the nonce itself.
+        let inline_nonce = input.url().is_none().then(|| script.nonce.clone()).unwrap_or_default();
         let base = self.host.document_base(doc);
         // A frame document's module scripts load into its own module map and run in its realm.
         let frame = if doc == self.host.page.doc { None } else {
             let Some(iframe) = self.host.frames.frame_of_doc(doc) else { return };
             Some(iframe)
         };
-        let is_external = src.is_some();
+        let is_external = input.url().is_some();
+        self.host.block_render_for_script(node, doc);
         let target = if parser_inserted && !asynchronous {
             match frame {
                 None => self.host.page.defer_queue.push_back(DeferItem::Module { graph_id: id, node }),
@@ -550,19 +625,18 @@ impl PageSession {
         let credentials = if dom.get_attr(node, "crossorigin").is_some_and(|s| s.eq_ignore_ascii_case("use-credentials")) {
             CredentialsMode::Include
         } else { CredentialsMode::SameOrigin };
-        let external = src.map(|s| {
+        let external = input.url().map(|s| {
             if s.is_empty() { return Err("Empty module script URL".to_string()); }
             Url::parse_with_base(s, &base).map_err(|e| e.to_string())
         });
         let key = match &external {
-            Some(Ok(u)) => ModuleKey::External(u.to_string(), RuntimeModuleKind::JavaScript),
-            _ => ModuleKey::Inline(format!("{base}#inline-module-{id}")),
+            Some(Ok(u)) => ModuleKey::external(u, RuntimeModuleKind::JavaScript),
+            _ => ModuleKey::Inline(CompactStr::from(format_args!("{base}#inline-module-{id}"))),
         };
         let integrity = dom.get_attr(node, "integrity").filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        let source = external.is_none().then(|| dom.text_content(node));
         let mods = doc_mods!(self.host, doc).expect("an active document");
         mods.forget_failed_fetch(&key);
-        mods.graphs.insert(id, PendingGraph::new(key.clone(), script.clone(), target, credentials));
+        mods.graphs.insert(id, PendingGraph::new(key.clone(), script, target, credentials));
         match external {
             Some(Ok(url)) => if mods.reserve(&key, id) {
                 if let Some(int) = integrity { mods.integrity_by_fetch.insert(id, int); }
@@ -570,7 +644,10 @@ impl PageSession {
                 return self.submit_module_fetch(id, url, credentials, true, None, events);
             },
             Some(Err(error)) => mods.graphs.get_mut(&id).unwrap().error = Some(LoadError::Message(error)),
-            None => self.compile_document_module(doc, key, &source.unwrap_or_default(), base, script.nonce),
+            None => {
+                let ScriptInput::Inline(source) = input else { unreachable!() };
+                self.compile_document_module(doc, key, &source, base, inline_nonce);
+            }
         }
         self.advance_doc_modules(doc, events);
     }
@@ -615,7 +692,7 @@ impl PageSession {
                             }
                         },
                     };
-                    deps.push((ModuleKey::External(url.to_string(), kind), url));
+                    deps.push((ModuleKey::external(&url, kind), url));
                 }
                 mods.url_by_module.insert(id, base);
                 if !nonce.is_empty() { mods.nonce_by_module.insert(id, nonce); }
@@ -681,18 +758,34 @@ impl PageSession {
             let fetch_id = FetchId(self.handle());
             let top = doc == self.host.page.doc;
             let kind = ResourceKind::Module { url_id, blocks_load };
-            let job = FetchJob {
+            let mut job = FetchJob {
                 nav_id: self.nav_id, fetch_id, kind, url, credentials, redirect: RedirectMode::Follow, mode: RequestMode::Cors,
                 origin: Some(if top { self.host.page.origin.clone() } else { self.host.document_origin(doc) }),
                 // File access follows the requesting document's own URL, not the page's.
                 allow_file: self.host.page.is_file && self.host.document_url(doc).scheme() == "file",
                 method: "GET".into(), headers: vec![], body: vec![],
             };
-            // The page's loads keep the worker's document context; a frame's carry its own.
-            if top { self.worker.submit(job) } else {
+            // A worker's static graph uses the outside settings. Dynamic imports take the
+            // worker response's policy. In both cases the referring URL is the importer.
+            let importer = self.config.worker_scope.as_ref().and_then(|_| self.host.modules.importer_url(url_id));
+            if self.host.modules.worker_graph(url_id) {
+                let creator = self.config.worker_scope.as_ref().and_then(|s| s.creator.as_ref()).expect("worker graph creator");
+                let mut meta = creator.meta.clone();
+                if let Some(url) = importer {
+                    meta.destination = crate::fetch_worker::destination(kind);
+                    meta.referrer = Some(url.clone());
+                } else {
+                    job.mode = RequestMode::SameOrigin;
+                }
+                job.origin = Some(creator.origin.clone());
+                let redirects = crate::csp::RedirectCheck::new(&creator.csp, &Request::new(&job.url, Destination::Worker));
+                self.worker.submit_checked(job, meta, Some(redirects))
+            } else if top && importer.is_none() { self.worker.submit(job) } else {
                 let meta = makepad_web_net::FetchMetadata {
-                    destination: crate::fetch_worker::destination(kind), referrer: self.host.document_referrer_url(doc),
+                    destination: crate::fetch_worker::destination(kind),
+                    referrer: importer.cloned().or_else(|| self.host.document_referrer_url(doc)),
                     referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
+                    top_level: self.host.fetch_top_level(doc),
                     embedder_policy: self.host.document_coep(doc),
                     ..Default::default()
                 };
@@ -713,9 +806,15 @@ impl PageSession {
     /// Whether the policies of `doc` let the module fetch `url_id` go to `url`, or use what came
     /// from where redirects led.
     fn csp_allows_module(&mut self, doc: NodeId, url_id: u64, url: &Url, redirected_to: Option<&Url>) -> bool {
+        if self.host.modules.worker_graph(url_id) {
+            // The constructor already checked the initial URL in the creating document.
+            if redirected_to.is_none() && !self.host.modules.graph_by_fetch.contains_key(&url_id) { return true; }
+            let creator = self.config.worker_scope.as_ref().and_then(|s| s.creator.as_ref()).expect("worker graph creator");
+            return creator.allows_script(url, redirected_to);
+        }
         if self.host.csp(doc).is_none() { return true; }
         let Some(mods) = doc_mods!(self.host, doc) else { return true };
-        let graph = mods.graph_by_fetch.get(&url_id).copied().unwrap_or(url_id);
+        let graph = mods.graph_by_fetch.get(&url_id).map_or(url_id, |&(id, _)| id);
         let source = mods.graphs.get(&graph).map(|g| g.source.clone()).unwrap_or_default();
         let integrity = mods.integrity_by_fetch.get(&url_id).cloned().unwrap_or_default();
         let destination = match mods.url_by_fetch[&url_id].kind() {
@@ -741,7 +840,8 @@ impl PageSession {
         let mods = doc_mods!(self.host, doc).expect("the fetch's document");
         let key = mods.url_by_fetch.remove(&url_id).expect("the fetch's module");
         let integrity = mods.integrity_by_fetch.remove(&url_id);
-        let graph = mods.graph_by_fetch.remove(&url_id).unwrap_or(url_id);
+        let graph = mods.graph_by_fetch.remove(&url_id).map_or(url_id, |(id, _)| id);
+        let worker_root = graph == url_id && mods.worker_graph(graph);
         let nonce = mods.graphs.get(&graph).map(|g| g.source.nonce.clone()).unwrap_or_default();
         let result = match result {
             Ok(DecodedPayload::Bytes { status, final_url, .. }) if !ok_status(status) => {
@@ -757,12 +857,13 @@ impl PageSession {
         let failed = |msg: String| Some(Err(LoadError::Message(msg)));
         // A JavaScript module records itself; any other kind is a leaf `(module, final URL)`.
         let made: Option<Result<(ModuleId, Url), LoadError>> = match (key.kind(), result) {
-            (RuntimeModuleKind::JavaScript, Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. })) => {
+            (RuntimeModuleKind::JavaScript, Ok(DecodedPayload::Bytes { bytes, content_type, final_url, headers, .. })) => {
                 if !is_js_mime(content_type.as_deref(), final_url.scheme()) {
                     failed(format!("Expected a JavaScript MIME type for {final_url}"))
                 } else {
                     match String::from_utf8(bytes) {
                         Ok(source) => {
+                            if worker_root { self.host.adopt_worker_script(&final_url, &headers); }
                             self.compile_document_module(doc, key.clone(), source.strip_prefix('\u{feff}').unwrap_or(&source), final_url, nonce);
                             None
                         }
@@ -851,7 +952,7 @@ impl PageSession {
 }
 
 enum GraphState {
-    Loading { seen: HashSet<ModuleKey>, waits_for: HashSet<ModuleKey>, missing: Vec<(ModuleKey, Url)> },
+    Loading { seen: HashSet<ModuleKey>, waits_for: HashSet<ModuleKey>, missing: Vec<(ModuleKey, Url, ModuleId)> },
     Ready(Vec<(ModuleId, usize, ModuleId)>),
 }
 
@@ -870,7 +971,7 @@ impl DocumentModules {
             if !seen.insert(key) { continue; }
             match self.entries.get(key) {
                 None => match url {
-                    Some(url) => { waits_for.insert(key.clone()); missing.push((key.clone(), Url::clone(url))); }
+                    Some((url, parent)) => { waits_for.insert(key.clone()); missing.push((key.clone(), Url::clone(url), parent)); }
                     None => { net_err.get_or_insert_with(|| LoadError::Message("Module root unavailable".into())); }
                 },
                 Some(ModuleEntry::Fetching) => { waits_for.insert(key.clone()); }
@@ -880,7 +981,7 @@ impl DocumentModules {
                     for (i, (dep, _)) in dep_urls.iter().enumerate() {
                         if let Some(ModuleEntry::Ready { id: child, .. }) = self.entries.get(dep) { edges.push((*id, i, *child)); }
                     }
-                    todo.extend(dep_urls.iter().rev().map(|(dep, url)| (dep, Some(url))));
+                    todo.extend(dep_urls.iter().rev().map(|(dep, url)| (dep, Some((url, *id)))));
                 }
             }
         }
@@ -904,3 +1005,15 @@ struct ModuleFetch {
 #[path = "modules_eval.rs"]
 mod modules_eval;
 pub(crate) use modules_eval::js_str_lit;
+
+#[test]
+fn copies_of_a_module_key_share_its_text() {
+    let url = Url::parse("https://t.test/scripts/modules/a-long-module-name.js").unwrap();
+    let key = ModuleKey::external(&url, RuntimeModuleKind::JavaScript);
+    let copy = key.clone();
+    assert_eq!(key, copy);
+    assert_ne!(key, ModuleKey::external(&url, RuntimeModuleKind::Css));
+    let (ModuleKey::External(text, _), ModuleKey::External(shared, _)) = (&key, &copy) else { unreachable!() };
+    assert_eq!(text.as_str(), url.as_str());
+    assert_eq!(text.as_str().as_ptr(), shared.as_str().as_ptr());
+}

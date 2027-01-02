@@ -21,14 +21,23 @@ struct Reaction {
     no: Option<ObjId>,
     next: Capability,
 }
+#[derive(Default, PartialEq, Eq)]
+enum RejectionReport {
+    #[default]
+    Pending,
+    Notifying,
+    Reported,
+}
+
 #[derive(Default)]
 pub struct PromiseData {
     result: Option<Result<JsValue, JsValue>>,
     reactions: Vec<Reaction>,
     /// `[[PromiseIsHandled]]`: a reaction was ever attached.
     handled: bool,
-    /// Its rejection went to the host as unhandled.
-    reported_unhandled: bool,
+    report: RejectionReport,
+    realm: crate::RealmId,
+    incarnation: u64,
 }
 impl PromiseData {
     pub(crate) fn trace(&self, t: &mut GcTracer) {
@@ -85,7 +94,8 @@ impl Microtask {
 }
 impl Vm {
     pub(crate) fn pending_promise(&mut self, proto: ObjId) -> ObjId {
-        self.alloc_object(Some(proto), ObjectKind::Promise(Default::default()))
+        let data = PromiseData { realm: self.current_realm(), incarnation: self.current_realm_incarnation(), ..Default::default() };
+        self.alloc_object(Some(proto), ObjectKind::Promise(Box::new(data)))
     }
     pub(crate) fn create_promise(&mut self) -> (ObjId, ObjId, ObjId) {
         let promise = self.pending_promise(self.realm.promise_proto);
@@ -126,7 +136,7 @@ impl Vm {
 impl Vm {
     /// HostPromiseRejectionTracker: drains the rejections no handler saw
     /// (marking them reported) and those handled after their report.
-    pub(crate) fn take_promise_rejections(&mut self) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
+    pub(crate) fn take_promise_rejections(&mut self, defer: bool) -> (Vec<(ObjId, JsValue)>, Vec<(ObjId, JsValue)>) {
         let mut unhandled = std::mem::take(&mut self.unhandled_rejections);
         self.stale_rejections = 0;
         unhandled.retain(|&(o, _)| {
@@ -134,10 +144,28 @@ impl Vm {
             if d.handled {
                 return false;
             }
-            d.reported_unhandled = true;
+            d.report = if defer { RejectionReport::Notifying } else { RejectionReport::Reported };
             true
         });
-        (unhandled, std::mem::take(&mut self.handled_rejections))
+        (unhandled, self.take_handled_rejections())
+    }
+
+    /// Handlers attached after notification queue a task immediately.
+    pub fn take_handled_rejections(&mut self) -> Vec<(ObjId, JsValue)> {
+        std::mem::take(&mut self.handled_rejections)
+    }
+
+    /// The realm of a promise and whether it acquired a handler before delivery.
+    pub fn promise_notification(&self, promise: ObjId) -> Option<(crate::RealmId, bool)> {
+        let ObjectKind::Promise(d) = &self.heap.obj(promise).kind else { return None };
+        (self.realm_incarnation(d.realm) == Some(d.incarnation)).then_some((d.realm, d.handled))
+    }
+
+    /// HTML adds only still-unhandled promises to the outstanding set.
+    pub fn finish_rejection_report(&mut self, promise: ObjId) {
+        if let ObjectKind::Promise(d) = &mut self.heap.obj_mut(promise).kind {
+            if !d.handled { d.report = RejectionReport::Reported; }
+        }
     }
     /// The queued rejection of `o` got a handler. The last one queued goes at
     /// once, and the others together when they are half the list: O(1) each.
@@ -189,12 +217,11 @@ impl Vm {
             self.heap.note_alloc(std::mem::size_of::<Reaction>());
             return;
         };
-        let reported = std::mem::take(&mut d.reported_unhandled);
         if let (true, Err(v)) = (first, result) {
-            if reported {
+            if d.report == RejectionReport::Reported {
                 self.handled_rejections.push((o, v));
                 self.heap.note_alloc(std::mem::size_of::<(ObjId, JsValue)>());
-            } else {
+            } else if d.report == RejectionReport::Pending {
                 self.forget_rejection(o);
             }
         }

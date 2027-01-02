@@ -135,6 +135,25 @@ fn idb_key_ordering_and_binary_encoding_bijection() {
 }
 
 #[test]
+fn platform_value_references_are_checked_on_storage() {
+    let mut graph = IdbValue { root: IdbAtom::Ref(0), nodes: vec![
+        IdbNode::ImageData { width: 1, height: 1, space: "srgb".into(), pixels: 1 },
+        IdbNode::View { kind: Some(2), buffer: 2, offset: 0, len: 4 },
+        IdbNode::Buffer(vec![1, 2, 3, 4]),
+        IdbNode::Geometry { kind: 1, values: vec![0., 2., 1., 1.] },
+        IdbNode::FileList(vec![5]),
+        IdbNode::Blob { mime: String::new(), bytes: vec![], name: Some("a".into()), last_modified: 1 },
+    ] };
+    assert_eq!(decode_value(&encode_value(&graph).unwrap()).unwrap(), graph);
+    graph.nodes[0] = IdbNode::ImageData { width: 2, height: 1, space: "srgb".into(), pixels: 1 };
+    assert!(encode_value(&graph).is_err());
+    graph.nodes[0] = IdbNode::FileList(vec![0]);
+    assert!(encode_value(&graph).is_err());
+    graph.nodes[0] = IdbNode::Geometry { kind: 4, values: vec![] };
+    assert!(encode_value(&graph).is_err());
+}
+
+#[test]
 fn array_keys_track_identity_across_siblings_and_multi_entry_members() {
     let array = |items: &[u32]| IdbNode::Array {
         len: items.len() as u32,

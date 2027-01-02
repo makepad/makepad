@@ -552,6 +552,15 @@ impl BrowserStream {
         Dial { host, port, timeout, tickets: &Arc::default(), timing: None, cancel: None }.plain()
     }
 
+    /// The certificate the peer proved to hold in this handshake; `None` for plain TCP or a
+    /// resumed session, which shows none.
+    pub(crate) fn peer_leaf(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::PureTls13(tls, _) => tls.conn().peer_cert_chain_der().first().map(Vec::as_slice),
+        }
+    }
+
     /// The protocol the server chose in ALPN; `None` for plain TCP or no ALPN.
     pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
         match self {

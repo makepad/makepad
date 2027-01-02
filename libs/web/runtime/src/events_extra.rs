@@ -4,14 +4,14 @@
 //! full `Document.createEvent` alias mapping, `window.event`, prefixed animation/transition
 //! event handlers, and WHATWG DOM §2.9 3-phase click activation behavior.
 use crate::dom_adapter::{is_checked, is_disabled, is_link};
-use crate::events_js::{arg_or_null, dispatch, event_handlers, CloseFields, LegacyEventInit, LiveEvent, MotionFields};
+use crate::events_js::{arg_or_null, dispatch, CloseFields, ExceptionFields, LegacyEventInit, LiveEvent, MessageFields, MotionFields};
 use crate::anim_runtime::AnimKind;
 use crate::form_build::input_type;
 use crate::interaction::{form_owner, is_submit_button, labelled_control, pick_radio, set_checked};
 use crate::js_host::{accessor, arg, field, member, method, host_parts, with_host, HostAction, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjId, PropFlags};
+use makepad_js::{JsContext, JsException, JsValue, ObjId, PropFlags};
 use makepad_web_dom::{Dom, ElementData, EventPathStep, Namespace, NodeId};
 use makepad_web_net::Url;
 
@@ -88,7 +88,30 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                 Ok(())
             });
         }
-        "MessageEvent" => &["data", "lastEventId", "origin", "ports", "source"],
+        "MessageEvent" => {
+            // Web IDL reads inherited dictionary members first, then these in name order.
+            let raw = member(cx, init, "data")?;
+            let data = if raw.is_undefined() { JsValue::NULL } else { raw };
+            cx.root(data);
+            let raw = member(cx, init, "lastEventId")?;
+            let last_event_id = dom_string_or_empty(cx, raw)?;
+            cx.root(last_event_id);
+            let raw = member(cx, init, "origin")?;
+            let origin = usv_string_or_empty(cx, raw)?;
+            cx.root(origin);
+            let raw = member(cx, init, "ports")?;
+            let realm = cx.vm.current_realm();
+            let ports = message_ports(cx, raw, realm)?;
+            cx.root(ports);
+            let raw = member(cx, init, "source")?;
+            let source = message_source(cx, raw)?;
+            let (vm, h) = host_parts(cx)?;
+            let id = h.receiver_id(vm, JsValue::from_obj(obj), HostClass::Event)?;
+            h.live_events.get_mut(&id).unwrap().message = Some(Box::new(MessageFields {
+                data, last_event_id, origin, ports, source, realm,
+            }));
+            return Ok(());
+        }
         "ProgressEvent" => {
             let lcr = member(cx, init, "lengthComputable")?;
             let lc = cx.vm.truthy(lcr);
@@ -103,8 +126,31 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
             })?;
             return Ok(());
         }
-        "PromiseRejectionEvent" => &["promise", "reason"],
-        "ErrorEvent" => &["message", "filename", "lineno", "colno", "error"],
+        "PromiseRejectionEvent" | "ErrorEvent" => {
+            let fields = if class == "PromiseRejectionEvent" {
+                let promise = member(cx, init, "promise")?;
+                if !promise.is_object() { return Err(cx.vm.type_error("PromiseRejectionEvent requires a promise")); }
+                cx.root(promise);
+                ExceptionFields::Rejection { promise, reason: member(cx, init, "reason")? }
+            } else {
+                let raw = member(cx, init, "colno")?;
+                let colno = cx.to_int32(raw)? as u32;
+                let error = member(cx, init, "error")?;
+                cx.root(error);
+                let raw = member(cx, init, "filename")?;
+                let filename = usv_string_or_empty(cx, raw)?;
+                cx.root(filename);
+                let raw = member(cx, init, "lineno")?;
+                let lineno = cx.to_int32(raw)? as u32;
+                let raw = member(cx, init, "message")?;
+                let message = dom_string_or_empty(cx, raw)?;
+                ExceptionFields::Error { message, filename, lineno, colno, error }
+            };
+            let (vm, h) = host_parts(cx)?;
+            let id = h.receiver_id(vm, JsValue::from_obj(obj), HostClass::Event)?;
+            h.live_events.get_mut(&id).unwrap().exception = Some(Box::new(fields));
+            return Ok(());
+        }
         "HashChangeEvent" => &["oldURL", "newURL"],
         "StorageEvent" => &["key", "oldValue", "newValue", "url", "storageArea"],
         "PopStateEvent" => &["state", "hasUAVisualTransition"],
@@ -134,7 +180,7 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                     raw
                 }
             }
-            "relatedTarget" | "source" | "storageArea" | "submitter" | "state"
+            "relatedTarget" | "storageArea" | "submitter" | "state"
                 | "snapTargetBlock" | "snapTargetInline" => {
                 if raw.is_nullish() { JsValue::NULL } else { raw }
             }
@@ -142,19 +188,7 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
                 let s = if raw.is_undefined() { String::new() } else { cx.to_string(raw)?.to_string() };
                 cx.vm.new_string(&s)
             }
-            "data" if matches!(class, "MessageEvent" | "InputEvent") && raw.is_undefined() => JsValue::NULL,
-            "ports" if raw.is_undefined() => crate::messaging_js::frozen_ports(cx.vm, &[]),
-            "ports" => {
-                cx.root(raw);
-                let ports = cx.iterable_to_list_checked(raw, |cx, port| {
-                    if crate::messaging_js::port_of(cx, port)?.is_none() {
-                        return Err(cx.vm.type_error("Expected a MessagePort"));
-                    }
-                    Ok(())
-                })?.ok_or_else(|| cx.vm.type_error("ports must be a sequence"))?;
-                crate::messaging_js::frozen_ports(cx.vm, &ports)
-            }
-            "reason" if class == "PromiseRejectionEvent" => raw,
+            "data" if class == "InputEvent" && raw.is_undefined() => JsValue::NULL,
             "formData" => with_host(cx, |vm, h| h.receiver_id(vm, raw, HostClass::FormData).map(|_| raw))?,
             "key" if class == "StorageEvent" => if raw.is_nullish() { JsValue::NULL } else { let s = cx.to_string(raw)?; cx.vm.new_string(&s) },
             "oldValue" | "newValue" => if raw.is_nullish() { JsValue::NULL } else { let s = cx.to_string(raw)?; cx.vm.new_string(&s) },
@@ -163,7 +197,7 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
             "screenX" | "screenY" | "clientX" | "clientY" | "button" | "buttons"
                 | "location" | "charCode" | "keyCode" | "which" | "deltaMode"
                 | "offsetX" | "offsetY" | "movementX" | "movementY"
-                | "lineno" | "colno" | "pointerId" => {
+                | "pointerId" => {
                 JsValue::number(if raw.is_undefined() { 0. } else { f64::from(cx.to_int32(raw)?) })
             }
             "statusCode" => JsValue::number(if raw.is_undefined() { 0. } else { f64::from(to_uint16(cx.to_number(raw)?)) }),
@@ -176,7 +210,7 @@ pub(crate) fn init_subclass_fields(cx: &mut JsContext, obj: ObjId, class: &str, 
             "deltaX" | "deltaY" | "deltaZ" | "loaded" | "total" | "width" | "height" | "pressure" => {
                 JsValue::number(if raw.is_undefined() { 0. } else { cx.to_number(raw)? })
             }
-            "key" | "code" | "reason" | "origin" | "lastEventId" | "message" | "filename"
+            "key" | "code" | "reason"
                 | "oldURL" | "newURL" | "url" | "inputType" | "pointerType"
                 | "oldState" | "newState" | "blockedURI" | "documentURI" | "effectiveDirective" | "originalPolicy"
                 | "referrer" | "sample" | "sourceFile" | "violatedDirective" => {
@@ -220,6 +254,64 @@ fn init_motion_fields(cx: &mut JsContext, obj: ObjId, class: &str, init: JsValue
 /// WebIDL `unsigned short`: the integer part of `n`, modulo 2^16.
 fn to_uint16(n: f64) -> u16 {
     if n.is_finite() { n.trunc().rem_euclid(65536.) as u16 } else { 0 }
+}
+
+fn message_fields<'a>(vm: &mut Vm, h: &'a WebHost, t: JsValue) -> JsResult<&'a MessageFields> {
+    let id = h.receiver_id(vm, t, HostClass::Event)?;
+    h.live_events[&id].message.as_deref().ok_or_else(|| vm.type_error("Expected a MessageEvent"))
+}
+
+pub(crate) fn message_data(cx: &mut JsContext, event: JsValue) -> JsResult<JsValue> {
+    with_host(cx, |vm, h| Ok(message_fields(vm, h, event)?.data))
+}
+
+fn dom_string_or_empty(cx: &mut JsContext, v: JsValue) -> JsResult<JsValue> {
+    if v.is_undefined() { Ok(cx.vm.new_string("")) } else { cx.to_string_value(v) }
+}
+
+fn usv_string_or_empty(cx: &mut JsContext, v: JsValue) -> JsResult<JsValue> {
+    if v.is_undefined() { return Ok(cx.vm.new_string("")); }
+    let origin = cx.to_string(v)?;
+    Ok(cx.vm.new_string(&origin))
+}
+
+fn message_source(cx: &mut JsContext, v: JsValue) -> JsResult<JsValue> {
+    if v.is_nullish() { return Ok(JsValue::NULL); }
+    if crate::messaging_js::port_of(cx, v)?.is_some() { return Ok(v); }
+    let (vm, h) = host_parts(cx)?;
+    let window = h.config.worker_scope.is_none() && v.as_obj().is_some_and(|obj|
+        crate::frame_proxy::resolve_window_ctx(vm, h, v).is_some() || h.frames.remote_parent == Some(obj)
+            || h.frames.popup_proxies.values().any(|proxy| proxy.object == obj));
+    if window || crate::sw_js::is_service_worker(vm, h, v) { return Ok(v); }
+    Err(vm.type_error("Expected a WindowProxy, MessagePort or ServiceWorker"))
+}
+
+fn message_ports(cx: &mut JsContext, raw: JsValue, realm: makepad_js::RealmId) -> JsResult<JsValue> {
+    let ports = if raw.is_undefined() { Vec::new() } else {
+        cx.root(raw);
+        cx.iterable_to_list_checked(raw, |cx, port| {
+            if crate::messaging_js::port_of(cx, port)?.is_none() {
+                return Err(cx.vm.type_error("Expected a MessagePort"));
+            }
+            Ok(())
+        })?.ok_or_else(|| cx.vm.type_error("ports must be a sequence"))?
+    };
+    Ok(cx.vm.in_realm(realm, |vm| crate::messaging_js::frozen_ports(vm, &ports)))
+}
+
+fn init_message_event(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let realm = with_host(cx, |vm, h| Ok(message_fields(vm, h, t)?.realm))?;
+    let init = LegacyEventInit::parse(cx, a)?;
+    let data = arg_or_null(a, 3);
+    let origin = usv_string_or_empty(cx, arg(a, 4))?;
+    cx.root(origin);
+    let last_event_id = dom_string_or_empty(cx, arg(a, 5))?;
+    cx.root(last_event_id);
+    let source = message_source(cx, arg(a, 6))?;
+    let ports = message_ports(cx, arg(a, 7), realm)?;
+    init.apply(cx, t, |_, _, live| {
+        *live.message.as_deref_mut().unwrap() = MessageFields { data, origin, last_event_id, source, ports, realm };
+    })
 }
 
 /// Reads one attribute of a `CloseEvent`.
@@ -334,15 +426,36 @@ fn set_modifiers(vm: &mut Vm, obj: ObjId, a: &[JsValue], start: usize) {
     }
 }
 
+fn exception_attr(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
+    let (vm, h) = host_parts(cx)?;
+    let id = h.receiver_id(vm, t, HostClass::Event)?;
+    match h.live_events[&id].exception.as_deref() {
+        Some(&ExceptionFields::Error { message, filename, lineno, colno, error }) => match key {
+            "message" => Ok(message),
+            "filename" => Ok(filename),
+            "lineno" => Ok(JsValue::number(lineno as f64)),
+            "colno" => Ok(JsValue::number(colno as f64)),
+            "error" => Ok(error),
+            _ => Err(vm.type_error("Expected PromiseRejectionEvent")),
+        },
+        Some(&ExceptionFields::Rejection { promise, reason }) => match key {
+            "promise" => Ok(promise),
+            "reason" => Ok(reason),
+            _ => Err(vm.type_error("Expected ErrorEvent")),
+        },
+        None => Err(vm.type_error("Illegal invocation")),
+    }
+}
+
 pub(crate) fn install_extra(vm: &mut Vm, h: &WebHost) {
-    let et = h.bootstrap_root_proto("EventTarget");
-    event_handlers!(vm, et;
-        "onwebkitanimationstart" => "webkitAnimationStart",
-        "onwebkitanimationiteration" => "webkitAnimationIteration",
-        "onwebkitanimationend" => "webkitAnimationEnd",
-        "onwebkittransitionend" => "webkitTransitionEnd",
-        "ontoggle" => "toggle",
-    );
+    macro_rules! exception_attributes {
+        ($class:literal, $($name:literal),+) => {{
+            let proto = h.bootstrap_root_proto($class);
+            $(accessor(vm, proto, $name, Some(|cx, t, _| exception_attr(cx, t, $name)), None);)+
+        }};
+    }
+    exception_attributes!("ErrorEvent", "message", "filename", "lineno", "colno", "error");
+    exception_attributes!("PromiseRejectionEvent", "promise", "reason");
     let transition = h.bootstrap_root_proto("TransitionEvent");
     accessor(vm, transition, "propertyName", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "name")), None);
     accessor(vm, transition, "elapsedTime", Some(|cx, t, _| motion_attr(cx, t, "TransitionEvent", "elapsedTime")), None);
@@ -357,6 +470,14 @@ pub(crate) fn install_extra(vm: &mut Vm, h: &WebHost) {
     accessor(vm, close, "wasClean", Some(|cx, t, _| close_attr(cx, t, "wasClean")), None);
     accessor(vm, close, "code", Some(|cx, t, _| close_attr(cx, t, "code")), None);
     accessor(vm, close, "reason", Some(|cx, t, _| close_attr(cx, t, "reason")), None);
+    let message = h.bootstrap_root_proto("MessageEvent");
+    macro_rules! message_attributes {
+        ($($name:literal => $slot:ident),+) => {
+            $(accessor(vm, message, $name, Some(|cx, t, _| with_host(cx, |vm, h| Ok(message_fields(vm, h, t)?.$slot))), None);)+
+        };
+    }
+    message_attributes!("data" => data, "origin" => origin, "lastEventId" => last_event_id, "source" => source, "ports" => ports);
+    method(vm, message, "initMessageEvent", 1, init_message_event);
     install_window_event_accessor(vm, vm.global);
     method(vm, vm.global, "reportError", 1, report_error_call);
     let mouse = h.bootstrap_root_proto("MouseEvent");
@@ -443,6 +564,21 @@ pub(crate) fn legacy_event_type(ty: &str) -> Option<&'static str> {
     }
 }
 
+/// Web IDL callbacks report uncaught exceptions on the callback's global.
+/// The scheduler, the receiver and the thrown object may each be in another realm.
+pub(crate) fn call_and_report(cx: &mut JsContext, callback: JsValue, this: JsValue, args: &[JsValue]) -> JsResult<()> {
+    let (frame, window) = with_host(cx, |vm, h| {
+        let realm = callback.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm, h, o));
+        Ok((realm.and_then(|(doc, _)| h.frames.frame_of_doc(doc)), realm.map_or_else(|| h.frames.root_global_or(vm), |(_, w)| w)))
+    })?;
+    crate::frames::with_frame(cx, Some(frame), |cx| {
+        match cx.call(callback, this, args) {
+            Err(JsException::Thrown(e)) => report_listener_exception(cx, Some(window), e),
+            result => result.map(|_| ()),
+        }
+    })
+}
+
 /// HTML "report an exception": dispatches a cancelable `ErrorEvent("error")`
 /// on the target window; logs via `report_throw` if uncanceled.
 pub(crate) fn report_listener_exception(cx: &mut JsContext, target_win: Option<ObjId>, err: JsValue) -> JsResult<()> {
@@ -460,26 +596,26 @@ fn report_error_call(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
     let stack = if a[0].is_object() { crate::js_host::prop(cx, a[0], "stack")? } else { JsValue::UNDEFINED };
     // A value without a stack is placed where it is reported.
     let stack = if stack.as_str_id().is_some() { cx.to_string(stack)?.to_string() } else { cx.vm.capture_stack() };
-    // The first frame (`name@file:line:column`, or `at name (file:line)`) places it.
-    // Frames of the engine's own script preludes are not the page's.
-    let frame = stack.lines().map(str::trim).filter(|text| !text.contains("Prelude:")).find_map(|text| {
-        let at_form = text.starts_with("at ");
-        if !at_form && !text.contains('@') { return None; }
-        let (head, last) = text.trim_end_matches(')').rsplit_once(':')?;
+    let (file, line, column) = first_script_frame(&stack).unwrap_or_default();
+    report_exception_on(cx, Some(window), a[0], &file, line, column)?;
+    Ok(JsValue::UNDEFINED)
+}
+
+// The first frame (`name@file:line:column`, or `at name (file:line)`) places it.
+// Frames of the engine's own script preludes are not the page's.
+fn first_script_frame(stack: &str) -> Option<(String, u32, u32)> {
+    stack.lines().map(str::trim).filter(|text| !text.contains("Prelude:")).find_map(|text| {
+        let file = if let Some(frame) = text.strip_prefix("at ") {
+            frame.split_once(" (").map_or(frame, |(_, file)| file.trim_end_matches(')'))
+        } else { text.split_once('@')?.1 };
+        let (head, last) = file.rsplit_once(':')?;
         let last: u32 = last.parse().ok()?;
         let (file, line, column) = match head.rsplit_once(':') {
             Some((file, line)) if line.parse::<u32>().is_ok() => (file, line.parse().ok()?, last),
             _ => (head, last, 1),
         };
-        let file = match file.split_once('@') {
-            Some((_, file)) if !file.is_empty() && !at_form => file,
-            _ => file.rsplit([' ', '(']).next()?,
-        };
         Some((file.to_string(), line, column))
-    });
-    let (file, line, column) = frame.unwrap_or_default();
-    report_exception_on(cx, Some(window), a[0], &file, line, column)?;
-    Ok(JsValue::UNDEFINED)
+    })
 }
 
 pub(crate) fn report_exception_on(
@@ -492,9 +628,32 @@ pub(crate) fn report_exception_on(
 ) -> JsResult<()> {
     cx.with_temp_roots(|cx| {
         cx.root(err);
-        with_host(cx, |_, h| { h.events.exceptions_reported += 1; Ok(()) })?;
-        if dispatch_error(cx, target_win, ErrorReport::Exception(err), filename, lineno, colno)? {
-            crate::js_host::report_throw(cx, err)?;
+        let worker = with_host(cx, |_, h| {
+            h.events.exceptions_reported += 1;
+            Ok(h.config.worker_scope.clone())
+        })?;
+        // Read the engine's own trace without invoking a user-supplied stack getter.
+        let location = if worker.is_some() || filename.is_empty() {
+            let frame = err.as_obj().and_then(|o| cx.vm.error_stack(o)).and_then(|s| s.as_str_id())
+                .and_then(|id| first_script_frame(cx.vm.heap.str(id)))
+                .filter(|(file, _, _)| !file.starts_with('<'));
+            if frame.is_none() && filename.is_empty() {
+                let url = with_host(cx, |_, h| {
+                    let owner = target_win.map_or(h.frames.active_frame, |win| h.frames.by_window.get(&win).copied());
+                    let doc = crate::frame_proxy::context_doc(h, owner).unwrap_or(h.page.doc);
+                    Ok(h.document_url(doc).to_string())
+                })?;
+                Some((url, lineno, colno))
+            } else { frame }
+        } else { None };
+        let (filename, lineno, colno) = location.as_ref().map_or((filename, lineno, colno), |(f, l, c)| (f.as_str(), *l, *c));
+        let message = crate::js_host::format_value(cx, err).unwrap_or_else(|_| "Uncaught exception".into());
+        if dispatch_error(cx, target_win, &message, err, filename, lineno, colno)? {
+            if let Some(scope) = worker.filter(|s| s.kind == crate::worker_js::WorkerKind::Dedicated) {
+                scope.link.send_to_main(crate::worker_wire::WorkerToMain::Error { message, filename: filename.to_owned(), lineno, colno });
+            } else {
+                crate::js_host::report_throw(cx, err)?;
+            }
         }
         Ok(())
     })
@@ -502,21 +661,17 @@ pub(crate) fn report_exception_on(
 
 /// A browser-generated ErrorEvent carries a message and a null error value.
 pub(crate) fn report_error_message(cx: &mut JsContext, message: &str) -> JsResult<()> {
-    if dispatch_error(cx, None, ErrorReport::Message(message), "", 0, 0)? {
+    if dispatch_error(cx, None, message, JsValue::NULL, "", 0, 0)? {
         with_host(cx, |_, h| { h.console(3, message.to_owned()); Ok(()) })?;
     }
     Ok(())
 }
 
-enum ErrorReport<'a> {
-    Exception(JsValue),
-    Message(&'a str),
-}
-
-fn dispatch_error(
+pub(crate) fn dispatch_error(
     cx: &mut JsContext,
     target_win: Option<ObjId>,
-    report: ErrorReport<'_>,
+    message: &str,
+    err: JsValue,
     filename: &str,
     lineno: u32,
     colno: u32,
@@ -530,23 +685,13 @@ fn dispatch_error(
     })?;
     let already = with_host(cx, |_, h| Ok(h.events.reporting_error.contains(&win_id)))?;
     if already { return Ok(true); }
-    let (message, err) = match report {
-        ErrorReport::Exception(err) => (crate::js_host::format_value(cx, err).unwrap_or_else(|_| "Uncaught exception".into()), err),
-        ErrorReport::Message(message) => (message.to_owned(), JsValue::NULL),
-    };
     let setup = with_host(cx, |vm, h| {
         h.events.reporting_error.insert(win_id);
         let mut live = LiveEvent::new("error", false, true, JsValue::NULL);
-        live.trusted = true;
+        live.exception = Some(Box::new(ExceptionFields::Error {
+            message: vm.new_string(message), filename: vm.new_string(filename), lineno, colno, error: err,
+        }));
         let (_, ev) = h.new_event(vm, "ErrorEvent", live);
-        let obj = ev.as_obj().unwrap();
-        let msg_v = vm.new_string(&message);
-        let file_v = vm.new_string(filename);
-        field(vm, obj, "message", msg_v);
-        field(vm, obj, "filename", file_v);
-        field(vm, obj, "lineno", JsValue::number(f64::from(lineno)));
-        field(vm, obj, "colno", JsValue::number(f64::from(colno)));
-        field(vm, obj, "error", err);
         Ok((JsValue::from_obj(win_id), ev))
     });
     let res = setup.and_then(|(win, ev)| dispatch(cx, win, ev));
@@ -735,16 +880,16 @@ fn plan_link_navigation(h: &mut WebHost, node: NodeId, javascript: bool) {
         .filter(|(&id, f)| f.active && !target.is_empty() && f.name == target && h.is_in_active_doc(id))
         .map(|(&id, _)| id).min_by_key(|id| id.0.get());
     if let Some(frame) = frame {
-        if let Some(asked) = h.frames.by_iframe.get_mut(&frame) { asked.nav_source = Some(doc); }
         // The earlier `javascript:` navigation of that frame has not run yet.
-        h.actions.retain(|a| !matches!(a, HostAction::FrameNavigateUrl(f, url) if *f == frame && url.scheme() == "javascript"));
+        h.actions.retain(|a| !matches!(a, HostAction::FrameNavigateUrl { iframe, url, .. } if *iframe == frame && url.scheme() == "javascript"));
         let source = h.frames.frame_of_doc(doc);
         if javascript && source != Some(frame) && crate::frame_proxy::contexts_same_origin_domain(h, source, Some(frame)) {
             if let Some(url) = url {
-                h.actions.push(HostAction::FrameNavigateUrl(frame, url));
+                h.actions.push(HostAction::FrameNavigateUrl { iframe: frame, source: doc, url });
                 return;
             }
         }
+        if let Some(asked) = h.frames.by_iframe.get_mut(&frame) { asked.nav_source = Some(doc); }
     }
     h.page.pending_link_clicks.push(node);
 }
@@ -777,8 +922,9 @@ pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResul
                 // It runs in a task of the link's own document, as the URL was when clicked.
                 let url = url.clone();
                 with_host(cx, |_, h| {
-                    let action = match h.frames.frame_of_doc(h.owner_document(node)) {
-                        Some(frame) => HostAction::FrameNavigateUrl(frame, url),
+                    let source = h.owner_document(node);
+                    let action = match h.frames.frame_of_doc(source) {
+                        Some(iframe) => HostAction::FrameNavigateUrl { iframe, source, url },
                         None => HostAction::LocationNavigate { url, replace: false, user_activated: false },
                     };
                     h.actions.push(action);
@@ -827,12 +973,6 @@ pub(crate) fn post_activate(cx: &mut JsContext, plan: ActivationPlan) -> JsResul
                 crate::elem_bindings::changed(h, details, "open");
                 Ok(())
             })?;
-            let (target, ev) = with_host(cx, |vm, h| {
-                let target = h.wrap_node(vm, details);
-                let (_, ev) = h.new_event(vm, "ToggleEvent", LiveEvent::new("toggle", false, false, JsValue::NULL));
-                Ok((target, ev))
-            })?;
-            let _ = dispatch(cx, target, ev)?;
         }
         ActivationPlan::Label { control } => {
             let target = with_host(cx, |vm, h| Ok(h.wrap_node(vm, control)))?;
@@ -866,37 +1006,93 @@ pub(crate) struct EventInit<'a> {
 pub(crate) enum FireTarget {
     Window,
     Node(NodeId),
+    /// The canvas element or the OffscreenCanvas that owns its context.
+    Canvas(NodeId),
     /// Any `EventTarget` object the caller keeps alive.
     #[cfg(feature = "webgl")]
     Object(JsValue),
 }
 
+/// Tasks on the HTML DOM manipulation task source. The promise and reason
+/// stay rooted until the event runs, even across a parser pause.
+pub(crate) enum DomTask {
+    ScriptError(NodeId),
+    Toggle(NodeId, bool),
+    Rejection { promise: ObjId, reason: JsValue, handled: bool },
+}
+
+impl DomTask {
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        match *self {
+            Self::ScriptError(node) | Self::Toggle(node, _) => Some(node),
+            Self::Rejection { .. } => None,
+        }
+    }
+}
+
+impl WebHost {
+    pub(crate) fn queue_handled(&mut self, vm: &mut Vm) {
+        for (promise, reason) in vm.take_handled_rejections() {
+            self.page.dom_tasks.push_back(DomTask::Rejection { promise, reason, handled: true });
+        }
+    }
+
+    pub(crate) fn queue_details_toggle(&mut self, node: NodeId, mut was_open: bool) {
+        // Coalescing preserves the first old state and queues the latest task last.
+        if !self.events.toggling.insert(node) {
+            self.page.dom_tasks.retain(|task| {
+                if let DomTask::Toggle(n, old) = task {
+                    if *n == node { was_open = *old; return false; }
+                }
+                true
+            });
+        }
+        self.page.dom_tasks.push_back(DomTask::Toggle(node, was_open));
+    }
+}
+
 impl crate::session::PageSession {
-    /// HTML's "notify about rejected promises": `unhandledrejection` (an
-    /// uncanceled one is reported as an error) and `rejectionhandled`, on
-    /// the window. The taken promises are rooted before anything allocates.
-    pub(crate) fn report_promise_rejections(&mut self, events: &mut crate::session::Events) {
-        let Some(js) = &mut self.js else { return };
-        let (unhandled, handled) = js.take_promise_rejections();
-        if unhandled.is_empty() && handled.is_empty() { return; }
-        self.invoke_callback(|cx| {
-            for &(p, r) in unhandled.iter().chain(&handled) { cx.root(JsValue::from_obj(p)); cx.root(r); }
-            let lists = [("unhandledrejection", unhandled), ("rejectionhandled", handled)];
-            lists.into_iter().try_for_each(|(kind, list)| list.into_iter().try_for_each(|(p, r)| {
-                let ev = with_host(cx, |vm, h| {
-                    let (_, ev) = h.new_event(vm, "PromiseRejectionEvent", LiveEvent::new(kind, false, kind == "unhandledrejection", JsValue::NULL));
-                    vm.temp_roots.push(ev);
-                    let obj = ev.as_obj().unwrap();
-                    field(vm, obj, "promise", JsValue::from_obj(p));
-                    field(vm, obj, "reason", r);
-                    Ok(ev)
-                })?;
-                let window = JsValue::from_obj(cx.vm.global);
-                if dispatch(cx, window, ev)? && kind == "unhandledrejection" { crate::js_host::report_throw(cx, r)?; }
-                Ok(())
-            }))
-        });
-        events.append(&mut self.host.events_out);
+    pub(crate) fn run_dom_task(&mut self, events: &mut crate::session::Events) {
+        let Some(task) = self.host.page.dom_tasks.pop_front() else { return };
+        self.host.events.defer_dom_tasks = true;
+        match task {
+            DomTask::ScriptError(node) => {
+                self.fire_node(node, "error", "Event", false, false, Default::default(), events);
+            }
+            DomTask::Toggle(node, was_open) => {
+                self.host.events.toggling.remove(&node);
+                let state = |open| if open { "open" } else { "closed" };
+                let attrs = [("oldState", state(was_open)), ("newState", state(self.host.page.dom.has_attr(node, "open")))];
+                self.fire_node(node, "toggle", "ToggleEvent", false, false, EventInit { strings: &attrs, ..Default::default() }, events);
+            }
+            DomTask::Rejection { promise, reason, handled } => {
+                self.invoke_callback(|cx| {
+                    let p = cx.root(JsValue::from_obj(promise));
+                    cx.root(reason);
+                    let Some((realm, caught)) = cx.vm.promise_notification(promise) else { return Ok(()) };
+                    if !handled && caught { return Ok(()); }
+                    let frame = with_host(cx, |_, h| Ok(h.frames.isolated_realms.get(&realm)
+                        .filter(|r| h.is_active_doc(r.doc)).map(|r| r.iframe)))?;
+                    if realm.0 != 0 && frame.is_none() { return Ok(()); }
+                    crate::frames::with_frame(cx, Some(frame), |cx| {
+                        let kind = if handled { "rejectionhandled" } else { "unhandledrejection" };
+                        let ev = with_host(cx, |vm, h| {
+                            let mut live = LiveEvent::new(kind, false, !handled, JsValue::NULL);
+                            live.exception = Some(Box::new(ExceptionFields::Rejection { promise: p, reason }));
+                            Ok(h.new_event(vm, "PromiseRejectionEvent", live).1)
+                        })?;
+                        let window = JsValue::from_obj(cx.vm.global);
+                        let allowed = dispatch(cx, window, ev)?;
+                        if !handled {
+                            cx.vm.finish_rejection_report(promise);
+                            if allowed { crate::js_host::report_throw(cx, reason)?; }
+                        }
+                        Ok(())
+                    })
+                });
+            }
+        }
+        self.host.events.defer_dom_tasks = false;
     }
 
     pub(crate) fn fire(&mut self, node: Option<NodeId>, kind: &str, class: &str, bubbles: bool, cancelable: bool,
@@ -914,7 +1110,7 @@ impl crate::session::PageSession {
         let Some(result) = self.script_entry(|cx| {
             if silent { return Ok(true); }
             let owner_frame = match target {
-                FireTarget::Node(n) => with_host(cx, |_, h| {
+                FireTarget::Node(n) | FireTarget::Canvas(n) => with_host(cx, |_, h| {
                     let doc = h.owner_document(n);
                     Ok(if doc == h.page.doc { None } else { h.frames.frame_of_doc(doc).map(Some) })
                 })?,
@@ -925,6 +1121,9 @@ impl crate::session::PageSession {
                 let (target, event) = with_host(cx, |vm, h| {
                     let target = match target {
                         FireTarget::Node(n) => h.wrap_node(vm, n),
+                        FireTarget::Canvas(n) => h.wrapper(n, crate::js_host::WrapperKind::CanvasContext)
+                            .map(|obj| crate::js_host::internal(vm, JsValue::from_obj(obj), 0))
+                            .filter(|canvas| canvas.is_object()).unwrap_or_else(|| h.wrap_node(vm, n)),
                         FireTarget::Window => JsValue::from_obj(vm.global),
                         #[cfg(feature = "webgl")]
                         FireTarget::Object(o) => o,

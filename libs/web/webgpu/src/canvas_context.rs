@@ -168,7 +168,7 @@ pub(crate) fn present_dirty_canvases_inner(state: &mut WebGpuHostState) -> Vec<P
         .canvas_contexts
         .iter()
         .filter(|(_, c)| c.dirty && c.surface_id.is_some() && c.device_id.is_some())
-        .map(|(&id, _)| id)
+        .map(|(id, _)| id)
         .collect();
     let mut out = Vec::new();
     for ctx_id in dirty_ids {

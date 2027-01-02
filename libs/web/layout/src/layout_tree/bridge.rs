@@ -192,7 +192,7 @@ impl LayoutTree {
         let rare = b.rare();
         LayoutInputNode::Element {
             id,
-            tag: b.tag().unwrap_or_default().to_owned(),
+            tag: b.tag().unwrap_or_default().into(),
             style,
             children,
             table_span: rare.map_or(TableSpan::ONE, |r| r.table_span),

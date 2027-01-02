@@ -1,8 +1,8 @@
 use crate::blob_js::{alloc_blob, BlobData};
-use crate::events_js::{CloseFields, LiveEvent};
+use crate::events_js::{CloseFields, LiveEvent, MessageFields};
 use crate::fetch_js::{attach_abort_hook, parse_signal_opt, AbortHook};
 use crate::frames::FrameTask;
-use crate::js_host::{accessor, arg, field, method, own, prop, report_throw, host_parts, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, method, own, prop, report_throw, host_parts, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::{error::JsResult, vm::Vm};
 use makepad_js::{object::SlotValue, Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, PropFlags};
@@ -465,6 +465,7 @@ fn dial(vm: &mut Vm, h: &mut WebHost, target: Target, protocols: Vec<String>, no
         cookie: Some(h.worker.cookie_header_for_ws(&http, &top_origin)),
         origin: Some(origin),
         user_agent: h.config.effective_user_agent().to_owned(),
+        wire_profile: h.config.wire_profile,
         random_bytes: h.config.random_bytes,
     };
     let limits = message_limits(h);
@@ -1173,19 +1174,11 @@ impl PageSession {
                         if let WsEvent::Closed { code, reason, was_clean } = &event {
                             live.close = Some(Box::new(CloseFields { was_clean: *was_clean, code: *code, reason: reason.clone() }));
                         }
-                        let (_, ev) = h.new_event(vm, class, live);
-                        let obj = ev.as_obj().unwrap();
                         if let WsEvent::Message(msg) = event {
                             let data = incoming(vm, h, msg, arraybuffer)?;
-                            field(vm, obj, "data", data);
-                            let v = vm.new_string(&origin);
-                            field(vm, obj, "origin", v);
-                            let empty = vm.new_string("");
-                            field(vm, obj, "lastEventId", empty);
-                            field(vm, obj, "source", JsValue::NULL);
-                            let ports = vm.new_array(vec![]);
-                            field(vm, obj, "ports", JsValue::from_obj(ports));
+                            live.message = Some(Box::new(MessageFields::received(vm, data, &origin, JsValue::NULL, &[])));
                         }
+                        let (_, ev) = h.new_event(vm, class, live);
                         Ok(Some((target, ev)))
                     })?;
                     if let Some((target, ev)) = pair {

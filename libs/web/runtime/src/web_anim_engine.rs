@@ -16,6 +16,7 @@ use makepad_web_css::{
 };
 use makepad_web_dom::{Dom, NodeId};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Recompute only declarations that retained a currentcolor dependency.
 /// Other sampled values on the same element remain in the base of this pass.
@@ -24,7 +25,7 @@ pub(crate) fn refresh_currentcolor(style: &mut ComputedStyle, engine: &StyleEngi
     if ext.deferred_colors.is_empty() { return; }
     let decls: Vec<_> = ext.deferred_colors.iter().map(|(prop, value)| Declaration {
         raw: None,
-        name: prop.name().to_owned(), value: value.to_vec(), important: false,
+        name: prop.name().into(), value: value.to_vec(), important: false,
     }).collect();
     let mut base = style.clone();
     let important = base.box_style.ext.as_mut().unwrap();
@@ -52,7 +53,7 @@ pub(crate) fn recompute_animated_custom_vars(
     while let Some(node) = stack.pop() {
         let mut inline = dom.get_attr(node, "style").map(parse_inline_style).unwrap_or_default();
         if let Some(overrides) = changed.remove(&node) {
-            inline.extend(overrides.into_iter().map(|(name, value)| Declaration { name, value, raw: None, important: false }));
+            inline.extend(overrides.into_iter().map(|(name, value)| Declaration { name: name.into(), value, raw: None, important: false }));
         }
         let parent = dom.parent(node).and_then(|p| out.elements.get(&p));
         let fresh = engine.compute_style(DomElement::new(dom, node), parent, &inline, vp);
@@ -444,7 +445,7 @@ pub(crate) fn keyframe_css_prop(key: &str) -> Option<String> {
     Some(out)
 }
 
-fn own_enum_string_keys(cx: &mut JsContext, obj: ObjId) -> JsResult<Vec<(String, JsValue)>> {
+fn own_enum_string_keys(cx: &mut JsContext, obj: ObjId) -> JsResult<Vec<(Rc<str>, JsValue)>> {
     let keys = cx.mop_own_keys(obj)?;
     cx.root_atoms(&keys);
     let mut out = Vec::new();
@@ -452,7 +453,7 @@ fn own_enum_string_keys(cx: &mut JsContext, obj: ObjId) -> JsResult<Vec<(String,
         if cx.vm.atoms.is_symbol(key) { continue; }
         let is_enum = cx.vm.own_flags(obj, key).is_none_or(|f| f.0 & PropFlags::ENUMERABLE != 0);
         if !is_enum { continue; }
-        let name = cx.vm.atoms.to_rc(key).to_string();
+        let name = cx.vm.atoms.to_rc(key);
         let val = cx.get_v(JsValue::from_obj(obj), key)?;
         out.push((name, val));
     }
@@ -516,7 +517,7 @@ pub(crate) fn parse_keyframes(
     if is_array_like(cx, val) {
         let len = array_len(cx, val)?;
         for i in 0..len {
-            let item = prop(cx, val, &i.to_string())?;
+            let item = cx.get_index(val, i)?;
             let Some(ko) = item.as_obj() else { continue };
             let mut offset = None;
             let mut timing = None;
@@ -524,25 +525,25 @@ pub(crate) fn parse_keyframes(
             let mut decls = Vec::new();
             let mut pairs = Vec::new();
             for (k, v) in own_enum_string_keys(cx, ko)? {
-                if k == "offset" {
+                if &*k == "offset" {
                     offset = parse_offset_val(cx, v)?;
-                } else if k == "easing" {
+                } else if &*k == "easing" {
                     if !v.is_undefined() {
-                        let s = cx.to_string(v)?.to_string();
+                        let s = cx.to_string(v)?;
                         timing = parse_easing_str(&s);
                     }
-                } else if k == "composite" {
+                } else if &*k == "composite" {
                     if !v.is_nullish() {
-                        let s = cx.to_string(v)?.to_string();
+                        let s = cx.to_string(v)?;
                         if !s.eq_ignore_ascii_case("auto") {
                             composite = parse_composite_str(&s);
                         }
                     }
                 } else if let Some(css_prop) = keyframe_css_prop(&k) {
                     if v.is_nullish() { continue; }
-                    let s = cx.to_string(v)?.to_string();
+                    let s = cx.to_string(v)?;
                     decls.extend(parse_kf_decl(&css_prop, &s));
-                    pairs.push((k, s));
+                    pairs.push((k.to_string(), s.to_string()));
                 }
             }
             sort_by_priority(&mut decls);
@@ -554,48 +555,48 @@ pub(crate) fn parse_keyframes(
         let mut offsets: Vec<Option<f32>> = Vec::new();
         let mut easings: Vec<Option<TimingFunction>> = Vec::new();
         let mut composites: Vec<Option<CompositeOp>> = Vec::new();
-        let mut prop_lists: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut prop_lists: Vec<(Rc<str>, String, Vec<Rc<str>>)> = Vec::new();
         for (k, v) in entries {
-            if k == "offset" {
+            if &*k == "offset" {
                 if is_array_like(cx, v) {
                     for i in 0..array_len(cx, v)? {
-                        let item = prop(cx, v, &i.to_string())?;
+                        let item = cx.get_index(v, i)?;
                         offsets.push(parse_offset_val(cx, item)?);
                     }
                 } else if !v.is_nullish() {
                     offsets.push(parse_offset_val(cx, v)?);
                 }
-            } else if k == "easing" {
+            } else if &*k == "easing" {
                 if is_array_like(cx, v) {
                     for i in 0..array_len(cx, v)? {
-                        let item = prop(cx, v, &i.to_string())?;
-                        let s = cx.to_string(item)?.to_string();
+                        let item = cx.get_index(v, i)?;
+                        let s = cx.to_string(item)?;
                         easings.push(parse_easing_str(&s));
                     }
                 } else if !v.is_undefined() {
-                    let s = cx.to_string(v)?.to_string();
+                    let s = cx.to_string(v)?;
                     easings.push(parse_easing_str(&s));
                 }
-            } else if k == "composite" {
+            } else if &*k == "composite" {
                 if is_array_like(cx, v) {
                     for i in 0..array_len(cx, v)? {
-                        let item = prop(cx, v, &i.to_string())?;
-                        let s = cx.to_string(item)?.to_string();
+                        let item = cx.get_index(v, i)?;
+                        let s = cx.to_string(item)?;
                         composites.push(if s.eq_ignore_ascii_case("auto") { None } else { parse_composite_str(&s) });
                     }
                 } else if !v.is_nullish() {
-                    let s = cx.to_string(v)?.to_string();
+                    let s = cx.to_string(v)?;
                     composites.push(if s.eq_ignore_ascii_case("auto") { None } else { parse_composite_str(&s) });
                 }
             } else if let Some(css_prop) = keyframe_css_prop(&k) {
                 let mut vals = Vec::new();
                 if is_array_like(cx, v) {
                     for i in 0..array_len(cx, v)? {
-                        let item = prop(cx, v, &i.to_string())?;
-                        if !item.is_nullish() { vals.push(cx.to_string(item)?.to_string()); }
+                        let item = cx.get_index(v, i)?;
+                        if !item.is_nullish() { vals.push(cx.to_string(item)?); }
                     }
                 } else if !v.is_nullish() {
-                    vals.push(cx.to_string(v)?.to_string());
+                    vals.push(cx.to_string(v)?);
                 }
                 if !vals.is_empty() {
                     prop_lists.push((k, css_prop, vals));
@@ -616,8 +617,8 @@ pub(crate) fn parse_keyframes(
             for (js_k, css_prop, vs) in &prop_lists {
                 if vs.len() == max_len {
                     let s = &vs[i];
-                    decls.extend(parse_kf_decl(&css_prop, &s));
-                    pairs.push((js_k.clone(), s.clone()));
+                    decls.extend(parse_kf_decl(css_prop, s));
+                    pairs.push((js_k.to_string(), s.to_string()));
                 }
             }
             sort_by_priority(&mut decls);
@@ -633,7 +634,7 @@ pub(crate) fn parse_keyframes(
                 let timing = if easings.is_empty() { None } else { easings[j % easings.len()] };
                 let composite = if composites.is_empty() { None } else { composites[j % composites.len()] };
                 kfs.push(JsKeyframe { offset: off, decls, timing, composite });
-                raw.push((off, vec![(js_k.clone(), s.clone())]));
+                raw.push((off, vec![(js_k.to_string(), s.to_string())]));
             }
         }
     }
@@ -662,8 +663,8 @@ pub(crate) fn parse_timing(
     let dur = prop(cx, val, "duration")?;
     if !dur.is_undefined() {
         if dur.is_string() {
-            let s = cx.to_string(dur)?.to_string();
-            if s != "auto" {
+            let s = cx.to_string(dur)?;
+            if &*s != "auto" {
                 let d = s.parse::<f64>().unwrap_or(f64::NAN);
                 if d.is_nan() || d < 0.0 { return Err(cx.vm.type_error("Invalid animation duration")); }
                 spec.duration_ms = d;
@@ -705,7 +706,7 @@ pub(crate) fn parse_timing(
     }
     let easing = prop(cx, val, "easing")?;
     if !easing.is_undefined() {
-        let s = cx.to_string(easing)?.to_string();
+        let s = cx.to_string(easing)?;
         if let Some(tf) = parse_easing_str(&s) { spec.timing = tf; }
         else { return Err(cx.vm.type_error("Invalid animation easing")); }
     }

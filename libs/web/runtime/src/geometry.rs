@@ -53,7 +53,9 @@ macro_rules! lazy_methods {
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     let global = vm.global;
     lazy_globals!(vm, global, "DOMPointReadOnly", "DOMPoint", "DOMRectReadOnly", "DOMRect", "DOMQuad", "DOMMatrixReadOnly",
-        "DOMMatrix", "Path2D");
+        "DOMMatrix");
+    crate::dom_extra_js::lazy_interface(vm, "Path2D", |cx, t, _| lazy_global(cx, t, "Path2D"),
+        |cx, _, a| crate::dom_extra_js::replace_global(cx, "Path2D", arg(a, 0)));
     if h.config.worker_scope.is_some() {
         // `DOMRectList` and the legacy aliases are Window-only.
         let key = vm.atoms.intern("DOMRectList");
@@ -126,8 +128,9 @@ fn hooks(cx: &mut JsContext) -> JsResult<JsValue> {
         Ok(vm.new_array(protos))
     })?;
     field(cx.vm, hooks, "mixedIn", JsValue::from_obj(mixed_in));
-    // Path2D replays through the context's own methods (a worker realm has none).
-    if let Some(context2d) = with_host(cx, |vm, h| Ok(h.try_proto(vm, "CanvasRenderingContext2D")))? {
+    // Path2D replays through the context's own methods, including offscreen in workers.
+    let context = if window { "CanvasRenderingContext2D" } else { "OffscreenCanvasRenderingContext2D" };
+    if let Some(context2d) = with_host(cx, |vm, h| Ok(h.try_proto(vm, context)))? {
         field(cx.vm, hooks, "context2d", JsValue::from_obj(context2d));
     }
     with_host(cx, |_, h| { h.frames.frame_protos.insert((doc, HOOKS), hooks); Ok(()) })?;
@@ -179,10 +182,12 @@ pub(crate) fn deserialize(cx: &mut JsContext, kind: u8, values: &[f64]) -> JsRes
 
 /// A `DOMRect` with these coordinates, as `getBoundingClientRect()` answers.
 pub(crate) fn dom_rect(cx: &mut JsContext, r: Rect) -> JsResult<JsValue> {
-    let hooks = hooks(cx)?;
-    let make = hooks.as_obj().map_or(JsValue::UNDEFINED, |o| own(cx.vm, o, "rect"));
-    let args = [r.x, r.y, r.width, r.height].map(|v| JsValue::number(v.into()));
-    cx.call(make, JsValue::UNDEFINED, &args)
+    call_hook(cx, "rect", &[r.x, r.y, r.width, r.height].map(|v| JsValue::number(v.into())))
+}
+
+/// Observer records expose immutable snapshots of the measured rectangles.
+pub(crate) fn readonly_rect(cx: &mut JsContext, r: Rect) -> JsResult<JsValue> {
+    call_hook(cx, "readonlyRect", &[r.x, r.y, r.width, r.height].map(|v| JsValue::number(v.into())))
 }
 
 /// Calls the prelude's hook `name` with `args`, running the prelude first when needed.
@@ -540,7 +545,8 @@ class DOMRect extends DOMRectReadOnly {
 }
 const rectFrom = (C, other) => {
   const o = dict(other, "DOMRectInit");
-  return new C(member(o, "x", 0), member(o, "y", 0), member(o, "width", 0), member(o, "height", 0));
+  const h = member(o, "height", 0), w = member(o, "width", 0);
+  return new C(member(o, "x", 0), member(o, "y", 0), w, h);
 };
 
 class DOMQuad {
@@ -820,6 +826,7 @@ class Path2D {
     else if (path !== undefined) parsePathData(String(path), (name, v) => this[OPS].push([name, v]));
   }
   addPath(path, transform = undefined) {
+    if (!this[OPS]) throw new TypeError("Illegal invocation");
     if (!(path instanceof Path2D)) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
     const m = entries2D(transform);
     if (m.every(Number.isFinite)) this[OPS].push(["addPath", m, path[OPS].slice()]);
@@ -827,6 +834,7 @@ class Path2D {
 }
 for (const [name, count] of Object.entries(SEGMENTS)) {
   def(Path2D.prototype, name, { [name](...args) {
+    if (!this[OPS]) throw new TypeError("Illegal invocation");
     if (args.length < count) throw new TypeError(`Failed to execute '${name}' on 'Path2D': ${count} arguments required, but only ${args.length} present.`);
     const v = args.slice(0, count).map(num);
     if (name === "roundRect") v.push(radiiList(args[4]));
@@ -836,6 +844,7 @@ for (const [name, count] of Object.entries(SEGMENTS)) {
     if (negative !== undefined) throw new DOMException(`The radius provided (${v[negative]}) is negative.`, "IndexSizeError");
     this[OPS].push([name, v]);
   } }[name]);
+  Object.defineProperty(Path2D.prototype[name], "length", { value: count });
 }
 hooks.replayPath = (ctx, path) => {
   if (!(path instanceof Path2D)) throw new TypeError("The provided value is not of type 'Path2D'.");
@@ -970,11 +979,11 @@ const statics = {
   fromFloat64Array(array64) { return DOMMatrixReadOnly.fromFloat64Array.call(DOMMatrix, array64); },
 };
 for (const name of Object.keys(statics)) def(DOMMatrix, name, statics[name]);
-for (const C of SERIALIZABLE) for (const o of [C, C.prototype]) for (const key of Object.getOwnPropertyNames(o)) {
+const all = { DOMPointReadOnly, DOMPoint, DOMRectReadOnly, DOMRect, DOMQuad, DOMMatrixReadOnly, DOMMatrix, Path2D };
+for (const C of Object.values(all)) for (const o of [C, C.prototype]) for (const key of Object.getOwnPropertyNames(o)) {
   if (key !== "constructor" && key !== "prototype" && key !== "length" && key !== "name") Object.defineProperty(o, key, { enumerable: true });
 }
 
-const all = { DOMPointReadOnly, DOMPoint, DOMRectReadOnly, DOMRect, DOMQuad, DOMMatrixReadOnly, DOMMatrix, Path2D };
 for (const [name, C] of Object.entries(all)) { tag(C, name); def(globalThis, name, C); }
 if (hooks.window) {
   def(globalThis, "WebKitCSSMatrix", DOMMatrix);
@@ -987,6 +996,8 @@ if (hooks.window) {
   delete DOMMatrixReadOnly.prototype.toString;
 }
 hooks.rect = (x, y, w, h) => new DOMRect(x, y, w, h);
+hooks.readonlyRect = (x, y, w, h) => new DOMRectReadOnly(x, y, w, h);
+hooks.readonlyRectFrom = other => rectFrom(DOMRectReadOnly, other);
 
 // GeometryUtils (CSSOM View §7) on Element, Text, Document and CSSPseudoElement. A node's boxes come from
 // hooks.boxes as [x, y, width, height, ...map]: the box rect in the node's local coordinates

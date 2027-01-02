@@ -366,7 +366,7 @@ pub(crate) fn canvas_background(
             let origin = if attachment_at(bs, i) == BgAttachment::Fixed {
                 viewport_origin
             } else {
-                layer_box(&root.style, bs.paint.background_origins[i % bs.paint.background_origins.len()], root.border_box, root.content_box).0
+                layer_box(&root.style, *bs.paint.background_origins.at(i), root.border_box, root.content_box).0
             };
             group(out, blend_mode_at(bs, i), false, |out| image_layer(Layers::background(bs).styled(&src.style, false), i, origin, canvas, BorderRadii::ZERO, out));
         }
@@ -416,7 +416,7 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
         }
     };
     let emit_layer = |i: usize, clip_rect: Rect, clip_radii: BorderRadii, clip_edge: BackgroundClip, out: &mut Vec<DisplayItem>| {
-        let origin_edge = bs.paint.background_origins[i % bs.paint.background_origins.len()];
+        let origin_edge = *bs.paint.background_origins.at(i);
         match attachment_at(bs, i) {
             BgAttachment::Fixed => {
                 let origin = ctx.fixed_origin.unwrap_or_else(|| background_box(origin_edge).0);
@@ -457,7 +457,7 @@ fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgCo
             paint_edge(clip_edge, out, &mut |cr, r, out| emit_color(cr, r, clip_edge, out));
         }
         for i in (0..bs.paint.background_images.len()).rev() {
-            let clip_edge = bs.paint.background_clips[i % bs.paint.background_clips.len()];
+            let clip_edge = *bs.paint.background_clips.at(i);
             group(out, blend_mode_at(bs, i), false, |out| paint_edge(clip_edge, out, &mut |cr, r, out| emit_layer(i, cr, r, clip_edge, out)));
         }
         return;
@@ -584,7 +584,7 @@ mod tests {
         let picture = PictureRef::Image(ImageHandle(1));
         bs.paint_mut().background_images.push(BackgroundImage::Url("a.png".into()));
         bs.paint_mut().background_pictures.push(Some(BgPicture { picture, natural: Size::new(4.0, 2.0) }));
-        bs.paint_mut().background_positions[0].x = LengthPercentage::Percent(100.0);
+        bs.paint_mut().background_positions = vec![BackgroundPosition { x: LengthPercentage::Percent(100.0), y: LengthPercentage::Percent(0.0) }].into();
         let rect = Rect::new(1.0, 2.0, 9.0, 8.0);
         let px = LengthOrAuto::px;
         let auto = LengthOrAuto::Auto;
@@ -599,8 +599,8 @@ mod tests {
             (Auto, Space, NoRepeat, 1., 4., 2., 5., 0.),
             (Auto, Round, Repeat, 5.5, 4.5, 2.25, 4.5, 2.25),
         ] {
-            bs.paint_mut().background_sizes[0] = size;
-            bs.paint_mut().background_repeats[0] = BackgroundRepeat { x: rx, y: ry };
+            bs.paint_mut().background_sizes = vec![size].into();
+            bs.paint_mut().background_repeats = vec![BackgroundRepeat { x: rx, y: ry }].into();
             let mut items = Vec::new();
             image_layer(Layers::background(bs), 0, rect, rect, BorderRadii::ZERO, &mut items);
             assert_eq!(items, [DisplayItem::from(FillImageData {
@@ -697,16 +697,16 @@ mod tests {
         bs.border_width = EdgeSizes::all(2.0);
         bs.paint_mut().background_color = Color::WHITE;
         bs.paint_mut().background_images = vec![gradient(Color::BLACK), BackgroundImage::None, gradient(Color::WHITE)];
-        bs.paint_mut().background_clips = vec![BackgroundClip::PaddingBox, BackgroundClip::BorderBox, BackgroundClip::ContentBox];
-        bs.paint_mut().background_origins = vec![BackgroundClip::ContentBox, BackgroundClip::BorderBox];
+        bs.paint_mut().background_clips = vec![BackgroundClip::PaddingBox, BackgroundClip::BorderBox, BackgroundClip::ContentBox].into();
+        bs.paint_mut().background_origins = vec![BackgroundClip::ContentBox, BackgroundClip::BorderBox].into();
         bs.paint_mut().background_sizes = vec![
             BackgroundSize::Explicit(LengthOrAuto::px(10.0), LengthOrAuto::Auto),
             BackgroundSize::Auto, BackgroundSize::Contain,
-        ];
+        ].into();
         bs.paint_mut().background_positions = vec![BackgroundPosition {
             x: LengthPercentage::Percent(50.0), y: LengthPercentage::ZERO,
-        }];
-        bs.paint_mut().background_repeats = vec![BackgroundRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat }];
+        }].into();
+        bs.paint_mut().background_repeats = vec![BackgroundRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat }].into();
         let content = Rect::new(6.0, 6.0, 32.0, 12.0);
         let mut items = Vec::new();
         decor(&style, Rect::new(0.0, 0.0, 44.0, 24.0), content, false, false, BgContext::default(), &mut items);

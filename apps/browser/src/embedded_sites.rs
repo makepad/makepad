@@ -6,7 +6,7 @@ use makepad_web_net::Url;
 use makepad_web_renderer::{wt, WebResourceStore, WebSurface};
 use makepad_web_runtime::{
     site_host::EmbeddedHit,
-    embedded_navigation::FrameRequestId, site_wire::{EmbeddedFrameRequest, WheelDispatch},
+    embedded_navigation::FrameRequestId, site_wire::{EmbeddedFrameRequest, WheelAct, WheelDispatch},
     History, ResourceOp, SiteCommand, SiteError, SiteEvent, SiteKey, SiteTransport, StorageGrant,
 };
 use makepad_widgets::*;
@@ -22,6 +22,9 @@ struct WheelRoute {
     hops: Vec<EmbeddedHit>,
     /// A clamp at any hop can turn an identical pair into opposing deltas.
     separate: bool,
+    act: WheelAct,
+    /// The wheel an ask was about, in surface points; zero once nobody waits for the answer.
+    asked: wt::Point,
 }
 
 /// A transformed child can return a vector on an axis it never received.
@@ -37,7 +40,7 @@ fn coalesced_child_wheel_returns_each_axis_to_its_original_placement() {
         let mut commands = VecDeque::new();
         for (wheel_seq, changed) in [(1, false), (2, true), (3, false)] {
             SiteCommand::Wheel { tab_id: 1, nav_epoch: 1, doc_incarnation: 1, wheel_seq,
-                dispatch: wheel_dispatch(dispatch, changed), prediction: None,
+                dispatch: wheel_dispatch(dispatch, changed), act: WheelAct::Scroll, prediction: None,
                 x: 10., y: 20., dx: 0., dy: 100. }.queue_for_retry(&mut commands);
         }
         // Separate replies can return (50, 50) and (100, 100) to their
@@ -204,6 +207,11 @@ impl ChildSite {
         self.commands.retain(|c| !matches!(c, SiteCommand::Wheel { .. }));
     }
 
+    /// The user did something else: an answer still out moves nothing.
+    pub(super) fn drop_asks(&mut self) {
+        for (_, route) in &mut self.wheels { route.asked = wt::Point::ZERO; }
+    }
+
     fn separate_wheels(&self) -> bool { self.projected_wheels || self.displayed != self.viewport }
 
     fn wheel(&mut self, mut route: WheelRoute, p: wt::Point, delta: wt::Point, dispatch: WheelDispatch) {
@@ -211,9 +219,10 @@ impl ChildSite {
         let (dx, dy) = (delta.x, delta.y);
         self.wheel_seq += 1;
         route.separate |= self.separate_wheels();
-        let dispatch = wheel_dispatch(dispatch, route.separate || self.wheels.back().is_some_and(|(_, prev)| *prev != route));
+        // Each ask gets its own answer.
+        let dispatch = wheel_dispatch(dispatch, route.separate || route.act == WheelAct::Ask || self.wheels.back().is_some_and(|(_, prev)| *prev != route));
         let cmd = SiteCommand::Wheel { tab_id: self.wire.0, nav_epoch: self.epoch, doc_incarnation,
-            wheel_seq: self.wheel_seq, dispatch, prediction: None, x: p.x, y: p.y, dx, dy };
+            wheel_seq: self.wheel_seq, dispatch, act: route.act, prediction: None, x: p.x, y: p.y, dx, dy };
         // Keep one route per queued command under backpressure.
         let len = self.commands.len();
         cmd.queue_for_retry(&mut self.commands);
@@ -247,14 +256,17 @@ impl NativeTab {
         self.descend(&first, |_| {})
     }
 
-    pub(super) fn embedded_wheel(&mut self, first: makepad_web_renderer::SurfaceHit, root: wt::Point, dx: f32, dy: f32) -> bool {
+    pub(super) fn embedded_wheel(&mut self, first: makepad_web_renderer::SurfaceHit, root: wt::Point, dx: f32, dy: f32, act: WheelAct) -> bool {
         let mut hops = Vec::new();
         let Some((id, p)) = self.descend(&first, |hop| hops.push(hop)) else { return false };
         let delta = hops.iter().fold(first.child_delta(dx, dy), |d, hit| hit.child_delta(d));
-        let dispatch = if self.wheel_site.replace((id, p)) == Some((id, p)) { WheelDispatch::ContinueProjected } else { WheelDispatch::Start };
+        // A step leaves the transaction where the physical wheel put it.
+        let site = if act == WheelAct::Step { self.wheel_site } else { self.wheel_site.replace((id, p)) };
+        let dispatch = if site == Some((id, p)) { WheelDispatch::ContinueProjected } else { WheelDispatch::Start };
         let separate = self.wheel_coalescing() == wt::input::WheelCoalescing::Separate || first.mixes_wheel_axes()
             || hops.iter().any(|hit| hit.mixes_wheel_axes() || self.embedded[&hit.parent].separate_wheels());
-        let route = WheelRoute { root, zoom: self.zoom, first, hops, separate };
+        let route = WheelRoute { root, zoom: self.zoom, first, hops, separate, act,
+            asked: if act == WheelAct::Ask { wt::Point::new(dx, dy) } else { wt::Point::ZERO } };
         self.embedded.get_mut(&id).unwrap().wheel(route, p, delta, dispatch);
         true
     }
@@ -469,7 +481,10 @@ impl NativeBackend {
                             let rest = if shown && nav_epoch == child.epoch { remainder } else { wt::Point::ZERO };
                             while child.wheels.front().is_some_and(|&(seq, _)| seq <= wheel_seq) {
                                 let (seq, route) = child.wheels.pop_front().unwrap();
-                                if seq == wheel_seq && rest != wt::Point::ZERO {
+                                if seq != wheel_seq || rest == wt::Point::ZERO { continue; }
+                                if route.act == WheelAct::Ask {
+                                    tab.wheels.allow(0, route.root, route.asked);
+                                } else {
                                     chained.push((id, wire, nav_epoch, route, rest));
                                 }
                             }
@@ -529,8 +544,9 @@ impl NativeBackend {
                 let scale = tab.zoom / route.zoom;
                 let separate = route.separate || tab.wheel_coalescing() == wt::input::WheelCoalescing::Separate;
                 let dispatch = wheel_dispatch(WheelDispatch::Chained, separate);
+                let heard = (route.act != WheelAct::Step).then_some(wt::Point::new(delta.x * scale, delta.y * scale));
                 let delta = wt::Point::new(delta.x * scale, delta.y * scale);
-                self.root_wheel(cx, surface, route.root.x * scale, route.root.y * scale, delta.x, delta.y, dispatch, Some(delta));
+                self.root_wheel(cx, surface, route.root.x * scale, route.root.y * scale, delta.x, delta.y, dispatch, heard, route.act);
             }
         }
         for (id, root_epoch, wire, origin, message) in messages {

@@ -26,7 +26,7 @@ pub(crate) fn form_entries(h: &mut WebHost, form: NodeId, submitter: Option<Node
     }).collect();
     for node in controls {
         let Some(data) = h.page.dom.element_data(node) else { continue };
-        let kind = if data.is_html("input") { input_type(data) } else { data.tag.clone() };
+        let kind = if data.is_html("input") { input_type(data) } else { data.tag.to_string() };
         let name = data.attr("name").unwrap_or("").to_owned();
         if data.form_associated {
             entries.extend(h.custom_elements.internals.get(&node).map(|i| i.entries(&name)).unwrap_or_default());

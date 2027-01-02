@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 use crate::frames::FrameTask;
+use crate::modules_js::DeferItem;
 use crate::js_host::{accessor,arg,internal,method,prop,host_parts, with_host,HostClass,WebHost};
 use crate::session::{Events,PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
+use makepad_web_dom::NodeId;
 use makepad_js::{GcTracer,JsContext,JsException,JsValue,ObjId};
 use std::cell::Cell;
 use std::collections::{BTreeMap,BTreeSet,HashMap,VecDeque};
@@ -84,12 +86,11 @@ impl PageClock {
     /// in binary, so differences never fall short of the step by rounding.
     fn coarsen(ms: f64) -> f64 { (ms * 8.0).floor() / 8.0 }
     pub fn coarsened_now(&self) -> f64 { Self::coarsen(self.script_time()) }
-    /// Network completion on this clock. A manually stepped clock has no
-    /// mapping from a worker's wall time between steps.
-    pub(crate) fn response_end(&self, finished: Instant) -> f64 {
-        if self.manual.get().is_some() { return self.coarsened_now(); }
-        let at = self.nav_lead_ms + finished.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
-        Self::coarsen(at)
+    /// A manual clock has no mapping from a worker's wall time between steps.
+    pub(crate) fn network_time(&self, instant: Instant) -> Option<f64> {
+        if self.manual.get().is_some() { return None; }
+        let at = self.nav_lead_ms + instant.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+        Some(Self::coarsen(at))
     }
     /// Animation timeline clock (Web Animations §4.4.1): sampled once per frame/turn
     /// and held steady during synchronous JS execution to prevent mid-turn drift.
@@ -102,6 +103,8 @@ impl PageClock {
             t
         }
     }
+    /// Whether the host moves this clock itself, so that real time says nothing about the page.
+    fn is_stepped(&self) -> bool { self.manual.get().is_some() }
     /// While a visible site awaits a display frame, input, timers and decoder
     /// wakes share its previous sample. Media and timers still use `now()`.
     pub fn refresh_anim(&self) {
@@ -129,6 +132,7 @@ enum TimerAction {
 }
 
 enum PostedTask {
+    FrameNavigate(FrameTask),
     PostMessage {
         target: FrameTask,
         payload: crate::structured_wire::WirePayload,
@@ -149,6 +153,9 @@ pub(crate) struct PostedMessageQueue {
 }
 
 impl PostedMessageQueue {
+    pub(crate) fn navigate(&mut self, target: FrameTask) {
+        self.tasks.push_back(PostedTask::FrameNavigate(target));
+    }
     pub(crate) fn post(&mut self, target: FrameTask, payload: crate::structured_wire::WirePayload,
         origin: String, source_ctx: Option<makepad_web_dom::NodeId>) {
         self.tasks.push_back(PostedTask::PostMessage { target, payload, origin, source_ctx });
@@ -188,6 +195,58 @@ pub(crate) type TimerQueue = TaskQueues;
 pub(crate) struct TaskQueues {
     pub(crate) posted: PostedMessageQueue,
     deadlines: Timers,
+    /// What this turn has run so far: [`PageSession::begin_task_slice`].
+    slice: TaskSlice,
+    /// The script queues that stopped at the end of a slice, in the order they go on in.
+    yielded: Vec<ScriptQueue>,
+    /// The one of them that has its turn now.
+    turn: Option<ScriptQueue>,
+    /// The scripts in no order that can run, as they became ready.
+    pub(crate) async_ready: VecDeque<AsyncScript>,
+    /// The document was told that a budget abort dropped its promise jobs.
+    pub(crate) dropped_jobs_told: bool,
+}
+
+/// How long the task sources of one turn (messages, broadcasts, timers, scripts in order) run
+/// together before input, commands and frames get their chance: a frame's time while one is
+/// due, two otherwise. Each source runs one task a turn however long the others took.
+const FRAME_SLICE: Duration = Duration::from_millis(16);
+const IDLE_SLICE: Duration = Duration::from_millis(32);
+
+/// The slice of one turn, however often its task sources are entered.
+#[derive(Default)]
+struct TaskSlice {
+    /// When the first source began to run script.
+    began: Option<Instant>,
+    /// It was used up, and stays so for the turn: a frame no longer due does not lengthen it.
+    spent: bool,
+    /// A script ran. The parser's, the deferred, the ordered and the async ones, modules and
+    /// those of frames included, are one source.
+    script_ran: bool,
+}
+
+/// The queues of scripts. One that a slice was too short for goes on in a later turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptQueue {
+    /// The parser, then the deferred scripts.
+    Document,
+    /// Those that script inserted with `async = false`.
+    Ordered,
+    /// `TaskQueues::async_ready`.
+    Async,
+    /// The parser of a frame's document, then its deferred scripts.
+    Frame { iframe: NodeId, load_id: u64 },
+}
+
+/// A script that runs once it is there, whatever others wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsyncScript {
+    /// An `async` classic script of the page, by its id.
+    Classic(u64),
+    /// An `async` classic script of a frame's document.
+    Frame { iframe: NodeId, load_id: u64, script_id: u64 },
+    /// A module graph that is no script in order: an `async` one or a dynamic import.
+    Module(u64),
 }
 
 #[derive(Default)]
@@ -228,7 +287,7 @@ impl TaskQueues {
 
     /// How long until something is due, rounded up: a clock moved on by it has reached the timer.
     pub fn next_wakeup(&self, now: f64) -> Option<Duration> {
-        if !self.posted.tasks.is_empty() || !self.deadlines.idle.is_empty() { return Some(Duration::ZERO); }
+        if !self.yielded.is_empty() || !self.posted.tasks.is_empty() || !self.deadlines.idle.is_empty() { return Some(Duration::ZERO); }
         self.deadlines.order.first().map(|(due,_)| Duration::from_nanos(((*due as f64-now).max(0.0)*1e6).ceil() as u64))
     }
     pub fn trace(&self, tr: &mut GcTracer<'_>) {
@@ -249,7 +308,7 @@ impl TaskQueues {
     }
     pub(crate) fn retain_tasks(&mut self, live: impl Fn(FrameTask) -> bool) {
         self.posted.tasks.retain(|task| match task {
-            PostedTask::PostMessage { target, .. } | PostedTask::Storage { target, .. } => live(*target),
+            PostedTask::FrameNavigate(target) | PostedTask::PostMessage { target, .. } | PostedTask::Storage { target, .. } => live(*target),
         });
         self.deadlines.retain_tasks(live);
     }
@@ -285,9 +344,9 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     let global = vm.global;
     method(vm,global,"setTimeout",1,schedule::<false>);
     method(vm,global,"setInterval",1,schedule::<true>);
-    method(vm,global,"clearTimeout",1,cancel);
-    method(vm,global,"clearInterval",1,cancel);
-    if h.config.wire_profile == crate::WireProfile::SafariMacOs { return; }
+    method(vm,global,"clearTimeout",0,cancel);
+    method(vm,global,"clearInterval",0,cancel);
+    if h.config.worker_scope.is_some() || h.config.wire_profile == crate::WireProfile::SafariMacOs { return; }
     method(vm,global,"requestIdleCallback",1,request_idle);
     method(vm,global,"cancelIdleCallback",1,|cx, t, a| {
         let task = timer_owner(cx, t)?;
@@ -353,12 +412,19 @@ fn schedule<const INTERVAL: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue])
     let action = if cx.vm.is_callable(cb) {
         TimerAction::Callback(cb.as_obj().unwrap(), a.get(2..).unwrap_or_default().to_vec())
     } else {
-        let code = crate::trusted_types_js::verify_script(cx, cb, if INTERVAL { "Window setInterval" } else { "Window setTimeout" })?;
+        let sink = match (host_parts(cx)?.1.config.worker_scope.is_some(), INTERVAL) {
+            (true, true) => "WorkerGlobalScope setInterval",
+            (true, false) => "WorkerGlobalScope setTimeout",
+            (false, true) => "Window setInterval",
+            (false, false) => "Window setTimeout",
+        };
+        let code = crate::trusted_types_js::verify_script(cx, cb, sink)?;
         // Code the policies refuse makes no timer.
         if code.is_empty() { return Ok(JsValue::number(0.)); }
         TimerAction::Code(code)
     };
-    let delay = cx.to_integer(arg(a,1))?.clamp(0.0, f64::from(i32::MAX)) as u64;
+    // Web IDL converts the delay to a signed long before HTML clamps negative delays.
+    let delay = cx.to_int32(arg(a,1))?.max(0) as u64;
     let (vm, h) = host_parts(cx)?;
     let q = &mut h.timers.deadlines;
     let delay = if q.nesting >= 5 { delay.max(4) } else { delay };
@@ -382,6 +448,152 @@ fn cancel(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 impl PageSession {
+    /// Whether the task sources of this turn have used up its slice; the first to ask begins it.
+    /// Only a host that is woken has other work waiting in between: one that polls, or steps the
+    /// page's clock, gets the same tasks per turn however fast the machine is.
+    pub(crate) fn task_slice_spent(&mut self) -> bool {
+        if self.config.wake.is_none() || self.host.clock.is_stepped() { return false; }
+        if self.host.timers.slice.spent { return true; }
+        let began = *self.host.timers.slice.began.get_or_insert_with(Instant::now);
+        let frame_due = !self.host.raf_queue.is_empty() || self.host.dirty.style || self.host.dirty.layout_pending();
+        let length = if frame_due && !self.host.is_hidden(self.host.page.doc) { FRAME_SLICE } else { IDLE_SLICE };
+        self.host.timers.slice.spent = began.elapsed() >= length;
+        self.host.timers.slice.spent
+    }
+
+    /// A turn or a command begins: nothing of an earlier one, or of the idle time since, counts.
+    pub(crate) fn begin_task_slice(&mut self) {
+        self.host.timers.slice = TaskSlice::default();
+        self.host.timers.turn = None;
+    }
+
+    /// A script is about to run, whatever is left of the slice.
+    pub(crate) fn note_script(&mut self) {
+        self.task_slice_spent();
+        self.host.timers.slice.script_ran = true;
+    }
+
+    /// Whether the slice is used up and a script had its go in it: another one waits
+    /// for the next turn, wherever in this one it became ready.
+    pub(crate) fn scripts_spent(&mut self) -> bool { self.host.timers.slice.script_ran && self.task_slice_spent() }
+
+    /// Leaves `queue` to the next turn, which is due at once.
+    pub(crate) fn yield_scripts(&mut self, queue: ScriptQueue) {
+        let yielded = &mut self.host.timers.yielded;
+        if !yielded.contains(&queue) { yielded.push(queue); }
+    }
+
+    /// Whether `queue` has to wait, which leaves it to its next turn: the slice is used up, or
+    /// other queues wait already, which it goes behind however its scripts became ready.
+    pub(crate) fn script_waits(&mut self, queue: ScriptQueue) -> bool {
+        let timers = &self.host.timers;
+        let behind = !timers.yielded.is_empty() && timers.turn != Some(queue);
+        let waits = behind || self.scripts_spent();
+        if waits { self.yield_scripts(queue); }
+        waits
+    }
+
+    /// Whether the next script of `queue`, which is ready, runs now. Else it yields.
+    pub(crate) fn takes_script(&mut self, queue: ScriptQueue) -> bool {
+        if self.script_waits(queue) { return false; }
+        self.note_script();
+        true
+    }
+
+    /// Runs `script`, which is ready, now or in a later turn.
+    pub(crate) fn run_async_script(&mut self, script: AsyncScript, events: &mut Events) {
+        self.host.timers.async_ready.push_back(script);
+        self.drain_async(events);
+    }
+
+    fn drain_async(&mut self, events: &mut Events) {
+        let doc = self.document;
+        while self.document == doc && !self.host.timers.async_ready.is_empty() && self.takes_script(ScriptQueue::Async) {
+            match self.host.timers.async_ready.pop_front() {
+                Some(AsyncScript::Classic(id)) => if let Some(n) = self.host.page.async_scripts.remove(&id) { self.external_ready(id, n, events); },
+                Some(AsyncScript::Frame { iframe, load_id, script_id }) => self.run_async_frame_script(iframe, load_id, script_id, events),
+                Some(AsyncScript::Module(graph)) => self.run_graph(graph, events),
+                None => {}
+            }
+            // The next one waits until it is known whether the page goes.
+            if self.document == doc && self.pending.is_some() && !self.host.timers.async_ready.is_empty() {
+                self.yield_scripts(ScriptQueue::Async);
+                break;
+            }
+        }
+    }
+
+    /// What was left to a later turn is dropped with the page's scripts it was for.
+    pub(crate) fn forget_yielded_scripts(&mut self) {
+        let timers = &mut self.host.timers;
+        timers.async_ready.retain(|script| !matches!(script, AsyncScript::Classic(_)));
+        let others = !timers.async_ready.is_empty();
+        timers.yielded.retain(|queue| matches!(queue, ScriptQueue::Frame { .. }) || *queue == ScriptQueue::Async && others);
+    }
+
+    /// A navigation that never came leaves the page to go on. It canceled the page's requests:
+    /// scripts that were still on their way have failed, and those behind them get their turn.
+    pub(crate) fn go_on_with_scripts(&mut self) {
+        self.go_on_with_frames();
+        let page = &mut self.host.page;
+        let timers = &mut self.host.timers;
+        let failed = || Err("The request was canceled by a navigation".to_owned());
+        let mut late: Vec<u64> = page.async_scripts.keys().copied().filter(|id| !page.script_sources.contains_key(id)).collect();
+        late.sort_unstable();
+        timers.async_ready.extend(late.iter().map(|&id| AsyncScript::Classic(id)));
+        let ordered = page.ordered_scripts.iter().chain(&page.defer_queue).filter_map(|item| match item {
+            DeferItem::Classic { script_id, .. } => Some(*script_id),
+            DeferItem::Module { .. } => None,
+        });
+        for id in late.into_iter().chain(ordered).chain(page.parser_blocked_on) {
+            page.script_sources.entry(id).or_insert_with(failed);
+        }
+        let document = page.parser.is_some() || page.parser_blocked_on.is_some() || !page.defer_queue.is_empty();
+        for (queue, waits) in [(ScriptQueue::Document, document), (ScriptQueue::Ordered, !page.ordered_scripts.is_empty()),
+            (ScriptQueue::Async, !timers.async_ready.is_empty())] {
+            if waits && !timers.yielded.contains(&queue) { timers.yielded.push(queue); }
+        }
+    }
+
+    /// Whether an `async` script of the page is there but has not run: `load` waits for it.
+    pub(crate) fn async_script_waits(&self) -> bool {
+        self.host.timers.async_ready.iter().any(|script| matches!(script, AsyncScript::Classic(_)))
+    }
+
+    /// Goes on with the script queues earlier slices left. One that yields again goes behind
+    /// the others, so a long parse and a chain of ordered scripts take turns.
+    fn resume_yielded_scripts(&mut self, events: &mut Events) {
+        let doc = self.document;
+        for _ in 0..self.host.timers.yielded.len() {
+            if self.host.timers.yielded.is_empty() || self.scripts_spent() { return; }
+            let queue = self.host.timers.yielded.remove(0);
+            self.host.timers.turn = Some(queue);
+            match queue {
+                ScriptQueue::Document => {
+                    self.resume_document(events);
+                    if self.document == doc && self.pending.is_none() && !self.host.timers.yielded.contains(&queue) { self.drain_defer(events); }
+                }
+                ScriptQueue::Ordered => self.drain_ordered(events),
+                ScriptQueue::Async => self.drain_async(events),
+                ScriptQueue::Frame { iframe, load_id } => self.resume_frame(iframe, load_id, events),
+            }
+            self.host.timers.turn = None;
+            if self.document != doc || self.pending.is_some() { return; }
+        }
+    }
+
+    /// Goes on with the page's parser, first with the script that it stopped for if that can run.
+    fn resume_document(&mut self, events: &mut Events) {
+        if self.host.page.style_blocked.is_some() {
+            if !self.script_blocking_sheet_pending() { self.resume_style_blocked(events); }
+            return;
+        }
+        match self.host.page.parser_blocked_on.filter(|id| self.host.page.script_sources.contains_key(id)) {
+            Some(id) => self.finish_parser_blocking_script(id, events),
+            None => self.resume_parser(events),
+        }
+    }
+
     /// One idle task per event loop turn. An expired timeout can run even
     /// when a timer is due; otherwise yield to scheduled work and the next frame.
     pub(crate) fn run_idle_callback(&mut self, events: &mut Events) -> bool {
@@ -389,7 +601,7 @@ impl PageSession {
         let now = self.host.clock.now();
         let frame_pending = self.has_pending_raf();
         // An idle period starts only once the tasks page script queued have run.
-        let queued = !self.host.timers.posted.tasks.is_empty() || self.wiz_has_pending_work();
+        let queued = !self.host.timers.yielded.is_empty() || !self.host.timers.posted.tasks.is_empty() || self.wiz_has_pending_work();
         let q = &mut self.host.timers.deadlines;
         let expired = q.idle_timeouts.first().filter(|(at, _)| *at as f64 <= now);
         let (id, end) = if let Some(&(_, id)) = expired { (id, -1.) } else {
@@ -414,15 +626,23 @@ impl PageSession {
     }
 
     /// Give posted tasks their own turn budget so a queue of due timers cannot
-    /// starve message delivery and a stream of messages still yields to timers.
-    fn run_posted_messages(&mut self, events: &mut Events) {
+    /// starve message delivery and a stream of messages still yields to timers. A `cohort` is
+    /// that many tasks from the front of the queue, all of which run now.
+    fn run_posted_messages(&mut self, cohort: Option<usize>, events: &mut Events) {
         const MAX_POSTED_PER_POLL: usize = 64;
         let doc = self.document;
-        for _ in 0..MAX_POSTED_PER_POLL {
+        // A message's checkpoint runs its microtasks, then the posted task
+        // source keeps its turn. Pick up DOM manipulation tasks after the slice.
+        let deferred = std::mem::replace(&mut self.host.events.defer_dom_tasks, true);
+        for _ in 0..cohort.unwrap_or(MAX_POSTED_PER_POLL) {
             let Some(task) = self.host.timers.posted.tasks.pop_front() else { break };
             self.host.clock.refresh_anim();
             self.set_fuel(self.config.turn_ops_budget);
             match task {
+                PostedTask::FrameNavigate(target) => {
+                    let Some(frame) = target.frame.filter(|_| self.host.frame_task_live(target)) else { continue };
+                    self.host.actions.push(crate::js_host::HostAction::FrameNavigate(frame));
+                }
                 PostedTask::PostMessage { target, payload, origin, source_ctx } => {
                     if !self.host.frame_task_live(target) { continue; }
                     self.deliver_post_message(target.frame, payload, &origin, source_ctx, false, events);
@@ -433,16 +653,42 @@ impl PageSession {
                 }
             }
             self.after_turn(events);
-            if self.document != doc || self.pending.is_some() { break; }
+            if self.document != doc || self.pending.is_some() || self.task_slice_spent() && cohort.is_none() { break; }
+        }
+        if self.document == doc {
+            self.host.events.defer_dom_tasks = deferred;
+            if !deferred && !self.host.page.dom_tasks.is_empty() { self.microtasks(events); }
         }
     }
 
+    /// The last task sources of a turn: scripts left by the slice before, posted messages, timers.
     pub(crate) fn run_timers(&mut self, events: &mut Events) {
-        const MAX_TIMERS_PER_POLL: usize = 32;
         if self.pending.is_some() { return; }
         let doc = self.document;
-        self.run_posted_messages(events);
+        self.resume_yielded_scripts(events);
         if self.document != doc || self.pending.is_some() { return; }
+        // Begins the slice for a turn whose other sources had nothing to run.
+        self.task_slice_spent();
+        self.run_posted_messages(None, events);
+        if self.document != doc || self.pending.is_some() { return; }
+        self.run_due_timers(events);
+    }
+
+    /// What the page posted before a frame's next document came finds the one it came from. All
+    /// of it runs, past the slice too, as the document is installed right after; what these tasks
+    /// post in turn is not waited for. Scripts in order keep to their own time.
+    pub(crate) fn run_tasks_before_frame_document(&mut self, events: &mut Events) {
+        if self.pending.is_some() { return; }
+        let doc = self.document;
+        self.task_slice_spent();
+        self.run_posted_messages(Some(self.host.timers.posted.tasks.len()), events);
+        if self.document != doc || self.pending.is_some() { return; }
+        self.run_due_timers(events);
+    }
+
+    fn run_due_timers(&mut self, events: &mut Events) {
+        const MAX_TIMERS_PER_POLL: usize = 32;
+        let doc = self.document;
         for _ in 0..MAX_TIMERS_PER_POLL {
             let now = self.host.clock.now() as u64;
             let q = &mut self.host.timers.deadlines;
@@ -475,9 +721,9 @@ impl PageSession {
                 TimerAction::Callback(func, args) => js.with_context(Some(&mut self.host),|cx| {
                     crate::frames::with_frame(cx, frame.map(Some), |cx| {
                         let window = with_host(cx, |vm, h| Ok(crate::frames::callback_window(vm, h, frame, *func)))?;
-                        cx.call(JsValue::from_obj(*func), JsValue::from_obj(window), args)
+                        crate::events_extra::call_and_report(cx, JsValue::from_obj(*func), JsValue::from_obj(window), args)
                     })
-                }).map(|_| ()),
+                }),
                 TimerAction::Code(code) => match frame {
                     Some(f) => {
                         let frame_url = self.host.frames.by_iframe.get(&f).map_or_else(String::new, |st| st.url.to_string());
@@ -498,7 +744,7 @@ impl PageSession {
             if let Err(e) = result { self.report_script_error(e, &url, 1, 1); }
             self.microtasks_in(frame, events);
             self.after_turn(events);
-            if self.document != doc || self.pending.is_some() { break; }
+            if self.document != doc || self.pending.is_some() || self.task_slice_spent() { break; }
         }
     }
 
@@ -566,8 +812,7 @@ impl PageSession {
         from_remote_parent: bool,
         events: &mut Events,
     ) {
-        use crate::events_js::LiveEvent;
-        use crate::js_host::field;
+        use crate::events_js::MessageFields;
         use makepad_web_dom::EventPhase;
         let doc = self.document;
         let Some(js) = &mut self.js else { return };
@@ -588,20 +833,12 @@ impl PageSession {
             let res = (|| {
                 let (kind, data, ports) = crate::structured_wire::deserialize_message(cx, payload)?;
                 let (vm, h) = host_parts(cx)?;
-                let (eid, ev) = h.new_event(vm, "MessageEvent", LiveEvent::new(kind, false, false, JsValue::NULL));
-                let obj = ev.as_obj().unwrap();
-                field(vm, obj, "data", data);
-                let origin = vm.new_string(origin_str);
-                field(vm, obj, "origin", origin);
-                let empty = vm.new_string("");
-                field(vm, obj, "lastEventId", empty);
                 let source_val = if from_remote_parent { h.frames.popup_source.or(h.frames.remote_parent) }
                     else if crate::frame_proxy::context_doc(h, source_ctx).is_none() { None }
                     else { crate::frame_proxy::window_ref_for(vm, h, source_ctx, target_ctx) }
                     .map_or(JsValue::NULL, JsValue::from_obj);
-                field(vm, obj, "source", source_val);
-                let ports = crate::messaging_js::frozen_ports(vm, &ports);
-                field(vm, obj, "ports", ports);
+                let fields = MessageFields::received(vm, data, origin_str, source_val, &ports);
+                let (eid, ev) = h.new_message_event(vm, kind, fields);
                 let ids = h.events.window_listener_ids(target_ctx, kind);
                 let live = h.live_events.get_mut(&eid).unwrap();
                 live.dispatching = true;
@@ -670,4 +907,427 @@ fn posted_tasks_have_no_timer_ids_and_run_with_a_full_timer_queue() {
     // What has fired leaves room for others.
     let check = "fired === 33 && setTimeout(late, 1e6) > 0";
     assert_eq!(page.js.as_mut().unwrap().eval_with_host(check, url, &mut page.host).unwrap().as_bool(), Some(true));
+}
+
+/// A page whose host is woken for work, as a browser's is, and so runs its tasks in slices.
+#[cfg(test)]
+fn sliced_page(transport: impl makepad_web_net::NetTransport + 'static) -> PageSession {
+    let config = crate::RuntimeConfig { wake: Some(std::sync::Arc::new(|| {})), ..Default::default() };
+    PageSession::with_transport(makepad_web_types::Size::new(300., 200.), config, transport)
+}
+
+#[cfg(test)]
+fn read(page: &mut PageSession, source: &str) -> String {
+    let value = page.js.as_mut().unwrap().eval_with_host(source, "https://slice.example/", &mut page.host).unwrap();
+    page.js.as_mut().unwrap().with_context(Some(&mut page.host), |cx| Ok(cx.to_string(value)?.to_string())).unwrap()
+}
+
+/// Polls until `done` tasks ran and gives the turns it took. After each turn that left some, the
+/// next is due at once.
+#[cfg(test)]
+fn turns_until(page: &mut PageSession, done: usize) -> usize {
+    for turn in 1..=done {
+        let before: usize = read(page, "ran.length").parse().unwrap();
+        page.poll(&mut makepad_web_types::FixedTextMeasurer);
+        let ran: usize = read(page, "ran.length").parse().unwrap();
+        assert!(ran > before, "every turn gets on");
+        if ran == done { return turn; }
+        assert_eq!(page.next_wakeup(), Some(Duration::ZERO), "{ran} of {done} ran");
+    }
+    panic!("no more turns than tasks");
+}
+
+#[test]
+fn queued_tasks_share_a_time_slice_and_none_is_lost() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let mut page = sliced_page(makepad_web_net::MockTransport::default());
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://slice.example/".into(), html: String::new() }, &mut FixedTextMeasurer);
+    read(&mut page, "var ran = [], work = n => { const end = performance.now() + 2; while (performance.now() < end) {} ran.push(n) };
+        var link = new MessageChannel(), cast = [new BroadcastChannel('b'), new BroadcastChannel('b')]; 0");
+    let expected = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    for queue in [
+        "onmessage = e => work(e.data); for (let i = 0; i < 64; i++) postMessage(i, '*'); 0",
+        "for (let i = 0; i < 64; i++) setTimeout(work, 0, i); 0",
+        "link.port2.onmessage = e => work(e.data); for (let i = 0; i < 64; i++) link.port1.postMessage(i); 0",
+        "cast[1].onmessage = e => work(e.data); for (let i = 0; i < 64; i++) cast[0].postMessage(i); 0",
+    ] {
+        read(&mut page, queue);
+        // What a command before an idle time left behind does not count.
+        page.host.timers.slice = TaskSlice { spent: true, script_ran: true, ..Default::default() };
+        let turns = turns_until(&mut page, 64);
+        // 64 tasks of 2 ms are four slices of 32 ms at the least.
+        assert!((4..64).contains(&turns), "{turns} turns for {queue}");
+        assert_eq!(read(&mut page, "{ const seen = ran.join(); ran.length = 0; seen }"), expected, "{queue}");
+    }
+
+    // One source never keeps the others from their turn.
+    read(&mut page, "for (let i = 0; i < 8; i++) { link.port1.postMessage('port'); postMessage('window', '*'); setTimeout(work, 0, 'timer') } 0");
+    read(&mut page, "work = n => { const end = performance.now() + 40; while (performance.now() < end) {} ran.push(n) }; 0");
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(read(&mut page, "ran.join()"), "port,window,timer");
+}
+
+/// Opens https://slice.example/ on `html`, which finds `files` beside it.
+#[cfg(test)]
+fn open_sliced(html: &str, files: &[(&str, &str, &str)]) -> PageSession {
+    use makepad_web_net::{RawHttpResponse, Url};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let mut transport = makepad_web_net::MockTransport::default();
+    for (path, kind, body) in files.iter().chain([&("", "text/html", html)]) {
+        let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        response.headers.push(("Content-Type".into(), (*kind).into()));
+        transport.insert("GET", &Url::parse(&format!("https://slice.example/{path}")).unwrap(), response);
+    }
+    let mut page = sliced_page(transport);
+    page.handle_command(PageCommand::Navigate { url: "https://slice.example/".into() }, &mut FixedTextMeasurer);
+    page
+}
+
+/// Defines `spin(ms, name)`, a script that takes its time and notes its name in `ran`.
+#[cfg(test)]
+const SPIN: &str = "<!doctype html><script>var ran = [], spin = (ms, name) => {
+    const end = performance.now() + ms; while (performance.now() < end) {} ran.push(name) }</script>";
+
+/// Polls until `done` holds, and gives the most scripts that one turn ran.
+#[cfg(test)]
+fn poll_until(page: &mut PageSession, mut done: impl FnMut(&mut PageSession) -> bool) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut ran, mut most) = (0, 0);
+    if has_opened(page) { ran = scripts_run(page); }
+    while !done(page) {
+        assert!(Instant::now() < deadline, "the page never gets there");
+        page.poll(&mut makepad_web_types::FixedTextMeasurer);
+        let now = if has_opened(page) { scripts_run(page) } else { 0 };
+        (most, ran) = (most.max(now - ran), now);
+        if !page.host.timers.yielded.is_empty() { assert_eq!(page.next_wakeup(), Some(Duration::ZERO)); }
+    }
+    most
+}
+
+#[cfg(test)]
+fn has_opened(page: &PageSession) -> bool { page.host.page.url.to_string() == "https://slice.example/" }
+
+/// The numbered scripts in `ran`.
+#[cfg(test)]
+fn scripts_run(page: &mut PageSession) -> usize {
+    read(page, "typeof ran === 'object' ? ran.filter(n => n >= 0).length : 0").parse().unwrap()
+}
+
+#[test]
+fn deferred_scripts_and_the_parser_go_on_in_the_next_turn() {
+    let work: Vec<String> = (0..12).map(|n| format!("spin(20, {n})")).collect();
+    let mut html = format!("{SPIN}<script>addEventListener('DOMContentLoaded', () => ran.push('ready')); addEventListener('load', () => ran.push('load'))</script>");
+    for code in &work[..6] { html += &format!("<script>{code}</script>"); }
+    let paths: Vec<String> = (6..12).map(|n| format!("{n}.js")).collect();
+    for path in &paths { html += &format!("<script defer src={path}></script>"); }
+    let files: Vec<_> = paths.iter().zip(&work[6..]).map(|(path, code)| (path.as_str(), "text/javascript", code.as_str())).collect();
+    let mut page = open_sliced(&html, &files);
+    // Two scripts of 20 ms use up any slice, whichever way the second became ready.
+    let most = poll_until(&mut page, |page| !page.is_loading());
+    assert!(most <= 2, "{most} scripts in one turn");
+    assert_eq!(read(&mut page, "ran.join()"), "0,1,2,3,4,5,6,7,8,9,10,11,ready,load");
+}
+
+/// The frame the first script asks for comes before the script behind it.
+#[test]
+fn a_slow_parser_script_leaves_the_next_one_to_another_turn() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let html = format!("{SPIN}<p>shown</p><script>spin(40, 'slow'); requestAnimationFrame(() => ran.push('frame'))</script>
+        <a id=link href=/>here</a><script>ran.push('marker')</script>");
+    let mut page = open_sliced(&html, &[]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !has_opened(&page) {
+        assert!(Instant::now() < deadline);
+        page.tick(true, &mut FixedTextMeasurer);
+    }
+    assert_eq!(read(&mut page, "ran.join()"), "slow,frame");
+    assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(read(&mut page, "ran.join()"), "slow,frame,marker");
+    // A link that came after the yield knows that its page was visited.
+    let (dom, doc) = (&page.host.page.dom, page.host.page.doc);
+    let link = dom.get_element_by_id(doc, "link").unwrap();
+    assert!(dom.element_data(link).unwrap().pseudo.0 & makepad_web_dom::PseudoState::VISITED.0 != 0);
+
+    // Markup that a command hands over runs within it; a navigation's has slices without a network.
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://slice.example/".into(), html }, &mut FixedTextMeasurer);
+    assert_eq!(read(&mut page, "ran.join()"), "slow,marker");
+    let shell = "data:text/html,<script>var ran = [], end = performance.now() + 40; while (performance.now() < end) {} ran.push(1)</script><script>ran.push(2)</script>";
+    page.handle_command(PageCommand::Navigate { url: shell.into() }, &mut FixedTextMeasurer);
+    while page.host.page.url.scheme() != "data" {
+        assert!(Instant::now() < deadline);
+        page.poll(&mut FixedTextMeasurer);
+    }
+    assert_eq!(read(&mut page, "ran.join()"), "1");
+    page.poll(&mut FixedTextMeasurer);
+    assert_eq!(read(&mut page, "ran.join()"), "1,2");
+}
+
+/// Modules behind a top-level `await` are ready together, and each asks for the next as it settles.
+#[test]
+fn ready_modules_behind_a_top_level_await_run_in_slices() {
+    let mut html = format!("{SPIN}<script type=module>await new Promise(go => globalThis.go = go)</script>");
+    for n in 0..8 { html += &format!("<script type=module>await 0; spin(20, {n}); await 0</script>"); }
+    let mut page = open_sliced(&html, &[]);
+    poll_until(&mut page, |page| has_opened(page) && read(page, "typeof go") == "function");
+    assert_eq!(scripts_run(&mut page), 0);
+    read(&mut page, "go(); 0");
+    let most = poll_until(&mut page, |page| scripts_run(page) == 8);
+    assert!(most <= 2, "{most} modules in one turn");
+    assert_eq!(read(&mut page, "ran.join()"), "0,1,2,3,4,5,6,7");
+}
+
+#[test]
+fn messages_posted_before_a_frame_document_find_the_one_it_replaces() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let frame = "<script>onmessage = e => parent.ran.push(e.data + location.pathname)</script>";
+    let html = format!("{SPIN}<iframe id=b src=/first></iframe><script>
+        var at = () => b.contentWindow.location.pathname;
+        onmessage = e => {{ if (e.data === 'slow') {{ spin(40, 'slow' + at()); postMessage('again', '*') }} else ran.push(e.data + at()) }}</script>");
+    let mut page = open_sliced(&html, &[("first", "text/html", frame), ("second", "text/html", frame)]);
+    poll_until(&mut page, |page| !page.is_loading());
+    page.handle_command(PageCommand::EvalJs { id: 1, source: "b.src = '/second'; 0".into() }, &mut FixedTextMeasurer);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !page.worker.has_pending_answers() {
+        assert!(Instant::now() < deadline, "no answer");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    read(&mut page, "ran.length = 0; postMessage('slow', '*'); b.contentWindow.postMessage('frame', '*'); postMessage('page', '*'); 0");
+    page.poll(&mut FixedTextMeasurer);
+    // What a message posts is not waited for: it finds the new document.
+    assert_eq!(read(&mut page, "ran.join()"), "slow/first,frame/first,page/first,again/second");
+}
+
+#[test]
+fn stop_ends_a_parser_and_scripts_left_to_the_next_turn() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let m = &mut FixedTextMeasurer;
+    let inline: String = (0..6).map(|n| format!("<script>spin(20, {n})</script>")).collect();
+    // The files arrive while the last parser script runs: one by one they would never fill a slice.
+    let deferred = (0..6).map(|n| format!("<script defer src={n}.js></script>")).collect::<String>() + "<script>spin(60, 'parser')</script>";
+    let work: Vec<_> = (0..6).map(|n| (format!("{n}.js"), format!("spin(20, {n})"))).collect();
+    let files: Vec<_> = work.iter().map(|(path, code)| (path.as_str(), "text/javascript", code.as_str())).collect();
+    for scripts in [&inline, &deferred] {
+        let mut page = open_sliced(&format!("{SPIN}{scripts}<p id=end></p>"), &files);
+        poll_until(&mut page, |page| has_opened(page) && scripts_run(page) > 0 && !page.host.timers.yielded.is_empty());
+        let ran = read(&mut page, "addEventListener('load', () => ran.push('load')); ran.join()");
+        page.handle_command(PageCommand::Stop, m);
+        assert!(!page.is_loading() && page.host.page.parser.is_none());
+        assert_ne!(page.next_wakeup(), Some(Duration::ZERO));
+        for _ in 0..5 { page.poll(m); }
+        assert_eq!(read(&mut page, "document.readyState + ran.join()"), format!("complete{ran}"));
+    }
+
+    // Stopping a navigation that never came leaves the page on screen to go on.
+    let mut page = open_sliced(&format!("{SPIN}{inline}"), &files);
+    poll_until(&mut page, |page| has_opened(page) && scripts_run(page) > 0 && !page.host.timers.yielded.is_empty());
+    page.handle_command(PageCommand::Navigate { url: "https://slice.example/never".into() }, m);
+    page.handle_command(PageCommand::Stop, m);
+    turns_until(&mut page, 6);
+    assert_eq!(read(&mut page, "ran.join()"), "0,1,2,3,4,5");
+
+    // A script whose request the navigation canceled has failed, and the one behind it runs.
+    let holder = script_holder(&mut page);
+    let queue = &mut page.host.page.ordered_scripts;
+    queue.extend([FIRST_ID, FIRST_ID + 1].map(|script_id| DeferItem::Classic { script_id, node: holder }));
+    page.host.page.async_scripts.insert(FIRST_ID + 2, holder);
+    page.host.page.script_sources.insert(FIRST_ID + 1, Ok(ready_script("ran.push('behind')".into())));
+    page.handle_command(PageCommand::Navigate { url: "https://slice.example/never".into() }, m);
+    page.handle_command(PageCommand::Stop, m);
+    for _ in 0..5 { page.poll(m); }
+    assert_eq!(read(&mut page, "ran.slice(6).join()"), "error,behind,error");
+    assert!(page.host.page.ordered_scripts.is_empty() && page.host.page.async_scripts.is_empty());
+}
+
+/// Script ids no page of these tests gets to.
+#[cfg(test)]
+const FIRST_ID: u64 = 1 << 40;
+
+#[cfg(test)]
+fn ready_script(source: String) -> crate::scripts::ExternalScript {
+    crate::scripts::ExternalScript { source, url: "https://slice.example/x.js".into(), muted_errors: false, permit: None }
+}
+
+/// An element that scripts put in a queue by hand belong to; it notes their errors.
+#[cfg(test)]
+fn script_holder(page: &mut PageSession) -> NodeId {
+    read(page, "{ const s = document.createElement('script'); s.type = 'text/plain'; s.id = 'holder';
+        s.onerror = () => ran.push('error'); document.head.append(s) } 0");
+    page.host.page.dom.get_element_by_id(page.host.page.doc, "holder").unwrap()
+}
+
+/// All of them arrive while the last parser script runs, and so are ready in one turn.
+#[test]
+fn async_scripts_and_modules_that_arrive_together_run_in_slices() {
+    let work: Vec<_> = (0..8).map(|n| (format!("{n}.js"), format!("spin(20, {n})"))).collect();
+    let files: Vec<_> = work.iter().map(|(path, code)| (path.as_str(), "text/javascript", code.as_str())).collect();
+    for kind in ["", "type=module"] {
+        let mut html = format!("{SPIN}<script>addEventListener('load', () => ran.push('load'))</script>");
+        for (path, _) in &work { html += &format!("<script async {kind} src={path}></script>"); }
+        html += "<script>spin(60, 'parser')</script>";
+        let mut page = open_sliced(&html, &files);
+        let most = poll_until(&mut page, |page| !page.is_loading());
+        assert!(most <= 2, "{most} async scripts in one turn, {kind}");
+        assert_eq!(read(&mut page, "ran.length + ran.at(-1)"), "10load", "load waits for them, {kind}");
+        assert_eq!(scripts_run(&mut page), 8);
+    }
+
+    // One by one: a script that is ready in a spent slice, or behind another queue, waits.
+    let mut page = open_sliced(SPIN, &[]);
+    poll_until(&mut page, |page| !page.is_loading());
+    let holder = script_holder(&mut page);
+    let events = &mut Vec::new();
+    page.begin_task_slice();
+    for n in 0..3 {
+        page.host.page.async_scripts.insert(FIRST_ID + n, holder);
+        page.host.page.script_sources.insert(FIRST_ID + n, Ok(ready_script(format!("spin(40, {n})"))));
+        page.run_async_script(AsyncScript::Classic(FIRST_ID + n), events);
+    }
+    assert_eq!(read(&mut page, "ran.join()"), "0");
+    assert_eq!(page.next_wakeup(), Some(Duration::ZERO));
+    assert_eq!(turns_until(&mut page, 3), 2);
+    assert_eq!(read(&mut page, "ran.join()"), "0,1,2");
+}
+
+#[test]
+fn a_script_the_parser_waits_for_leaves_a_spent_slice_alone() {
+    let mut page = open_sliced(&format!("{SPIN}<script>spin(40, 0)</script><script>ran.push(1)</script>"), &[]);
+    poll_until(&mut page, |page| has_opened(page) && scripts_run(page) == 1);
+    let holder = script_holder(&mut page);
+    page.host.page.parser_blocked_on = Some(FIRST_ID);
+    page.host.page.blocking_script = Some(holder);
+    page.host.page.script_sources.insert(FIRST_ID, Ok(ready_script("ran.push('blocking')".into())));
+    // The turn's slice is used up as the answer comes, or its style sheet does.
+    page.host.timers.slice = TaskSlice { spent: true, script_ran: true, ..Default::default() };
+    page.host.page.style_blocked = Some(crate::page::StyleBlocked::External(FIRST_ID));
+    page.resume_style_blocked(&mut Vec::new());
+    assert_eq!(read(&mut page, "ran.join()"), "0");
+    page.poll(&mut makepad_web_types::FixedTextMeasurer);
+    assert_eq!(read(&mut page, "ran.join()"), "0,blocking,1");
+}
+
+/// Ordered scripts that arrive in every turn, ahead of the turn's other work, take turns with the parser.
+#[test]
+fn ordered_scripts_that_keep_arriving_do_not_starve_the_parser() {
+    let inline: String = (0..4).map(|_| "<script>spin(40, 'parser')</script>").collect();
+    let mut page = open_sliced(&format!("{SPIN}{inline}"), &[]);
+    poll_until(&mut page, |page| has_opened(page) && page.host.timers.yielded == [ScriptQueue::Document]);
+    let holder = script_holder(&mut page);
+    let events = &mut Vec::new();
+    for n in 0..6 {
+        page.host.page.ordered_scripts.push_back(DeferItem::Classic { script_id: FIRST_ID + n, node: holder });
+        page.host.page.script_sources.insert(FIRST_ID + n, Ok(ready_script("spin(40, 'ordered')".into())));
+        page.begin_task_slice();
+        page.drain_ordered(events);
+        page.run_timers(events);
+    }
+    assert_eq!(read(&mut page, "ran.join()"), "parser,parser,ordered,parser,ordered,parser,ordered");
+}
+
+#[test]
+fn scripts_of_a_frame_run_in_slices() {
+    let mut frame = String::from("<script>var spin = parent.spin; addEventListener('DOMContentLoaded', () => parent.ran.push('ready'))</script>");
+    for n in 0..5 { frame += &format!("<script>spin(20, {n})</script>"); }
+    for n in 5..10 { frame += &format!("<script defer src={n}.js></script>"); }
+    frame += "<script src=10.js></script>";
+    let work: Vec<_> = (5..11).map(|n| (format!("{n}.js"), format!("spin(20, {n})"))).collect();
+    let mut files: Vec<_> = work.iter().map(|(path, code)| (path.as_str(), "text/javascript", code.as_str())).collect();
+    files.push(("frame", "text/html", &frame));
+    let mut page = open_sliced(&format!("{SPIN}<iframe src=/frame onload=\"ran.push('load')\"></iframe>"), &files);
+    let most = poll_until(&mut page, |page| !page.is_loading());
+    assert!(most <= 2, "{most} frame scripts in one turn");
+    assert_eq!(read(&mut page, "ran.join()"), "0,1,2,3,4,10,5,6,7,8,9,ready,load");
+}
+
+/// The markup of a `srcdoc` document needs no request to hold the page's `load`, nor does a blank one.
+#[test]
+fn load_waits_for_the_scripts_of_an_inline_frame_document() {
+    let inline: String = (0..4).map(|n| format!("<script>parent.spin(40, {n})</script>")).collect();
+    let html = format!("{SPIN}<script>addEventListener('load', () => ran.push('load'))</script>
+        <iframe srcdoc='{inline}' onload=\"ran.push('srcdoc')\"></iframe><iframe src=about:blank onload=\"ran.push('blank')\"></iframe>");
+    let mut page = open_sliced(&html, &[]);
+    let most = poll_until(&mut page, |page| has_opened(page) && read(page, "ran.includes('load')") == "true");
+    assert_eq!(most, 1, "{most} scripts in one turn");
+    assert_eq!(read(&mut page, "ran.filter(n => n !== 'blank').join()"), "0,1,2,3,srcdoc,load");
+    assert_eq!(read(&mut page, "ran.length + ran.at(-1)"), "7load");
+    assert_eq!(page.outstanding, 0);
+}
+
+/// Answers for `/late…` only once `released` is dropped.
+#[cfg(test)]
+struct LateNetwork {
+    mock: makepad_web_net::MockTransport,
+    released: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl makepad_web_net::NetTransport for LateNetwork {
+    fn round_trip(&self, request: &makepad_web_net::RawHttpRequest, limits: &makepad_web_net::NetLimits)
+        -> Result<makepad_web_net::RawHttpResponse, makepad_web_net::NetError> {
+        if request.url.path().starts_with("/late") { let _ = self.released.lock().unwrap().recv(); }
+        self.mock.round_trip(request, limits)
+    }
+}
+
+#[test]
+fn a_frame_goes_on_when_a_stopped_navigation_canceled_its_scripts() {
+    use makepad_web_net::{RawHttpResponse, Url};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let m = &mut FixedTextMeasurer;
+    let script = |kind: &str, name: &str| format!("<script {kind} src=/late-{name}.js onerror=\"parent.ran.push(`{name}`)\"></script>");
+    let frame = script("defer", "defer") + &script("async", "async") + &script("", "blocking") + "<script>parent.ran.push(`behind`)</script>";
+    for source in ["src=/frame".to_owned(), format!("srcdoc='{frame}'")] {
+        let html = format!("{SPIN}<script>addEventListener('load', () => ran.push('load'))</script>
+            <iframe {source} onload=\"ran.push('frame')\"></iframe><iframe src=/late-frame></iframe>");
+        let mut mock = makepad_web_net::MockTransport::default();
+        for (path, body) in [("", &html), ("frame", &frame)] {
+            let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+            response.headers.push(("Content-Type".into(), "text/html".into()));
+            mock.insert("GET", &Url::parse(&format!("https://slice.example/{path}")).unwrap(), response);
+        }
+        let (release, released) = std::sync::mpsc::channel();
+        let mut page = sliced_page(LateNetwork { mock, released: released.into() });
+        page.handle_command(PageCommand::Navigate { url: "https://slice.example/".into() }, m);
+        poll_until(&mut page, |page| page.host.frames.by_iframe.values().any(|f| f.blocking_script.is_some())
+            && page.host.frames.by_iframe.values().any(|f| f.pending_doc_url.is_some()));
+        assert_eq!(read(&mut page, "ran.length"), "0");
+        page.handle_command(PageCommand::Navigate { url: "https://slice.example/never".into() }, m);
+        page.handle_command(PageCommand::Stop, m);
+        drop(release);
+        poll_until(&mut page, |page| read(page, "ran.includes('load')") == "true");
+        assert_eq!(read(&mut page, "ran.filter(n => n !== 'async').join()"), "blocking,behind,defer,frame,load");
+        assert_eq!(read(&mut page, "ran.filter(n => n === 'async').length"), "1");
+        assert!(page.host.frames.by_iframe.values().all(|f| !f.counting_load));
+        assert_eq!(page.outstanding, 0);
+    }
+}
+
+/// A module script that awaits an `import()` the navigation canceled holds nothing back any more.
+#[test]
+fn a_frame_goes_on_when_a_stopped_navigation_canceled_an_import() {
+    use makepad_web_net::{RawHttpResponse, Url};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let m = &mut FixedTextMeasurer;
+    let frame = "<script type=module>parent.ran.push(`module`); try { await import(`/late-mod.js`) } catch { parent.ran.push(`rejected`) }</script>
+        <script defer src=/defer.js></script>";
+    let html = format!("{SPIN}<script>addEventListener('load', () => ran.push('load'))</script><iframe src=/frame onload=\"ran.push('frame')\"></iframe>");
+    let mut mock = makepad_web_net::MockTransport::default();
+    for (path, kind, body) in [("", "text/html", html.as_str()), ("frame", "text/html", frame), ("defer.js", "text/javascript", "parent.ran.push('defer')")] {
+        let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
+        response.headers.push(("Content-Type".into(), kind.into()));
+        mock.insert("GET", &Url::parse(&format!("https://slice.example/{path}")).unwrap(), response);
+    }
+    let (release, released) = std::sync::mpsc::channel();
+    let mut page = sliced_page(LateNetwork { mock, released: released.into() });
+    page.handle_command(PageCommand::Navigate { url: "https://slice.example/".into() }, m);
+    poll_until(&mut page, |page| page.host.frames.by_iframe.values().any(|f| f.modules.evaluating_defer && !f.script_sources.is_empty())
+        && read(page, "ran.join()") == "module");
+    page.handle_command(PageCommand::Navigate { url: "https://slice.example/never".into() }, m);
+    page.handle_command(PageCommand::Stop, m);
+    drop(release);
+    poll_until(&mut page, |page| read(page, "ran.includes('load') && ran.includes('rejected')") == "true");
+    assert_eq!(read(&mut page, "ran.filter(n => n !== 'rejected').join()"), "module,defer,frame,load");
+    assert_eq!(read(&mut page, "ran.length"), "5");
+    assert!(page.host.frames.by_iframe.values().all(|f| !f.counting_load && !f.modules.has_script_loads()));
+    assert_eq!(page.outstanding, 0);
 }

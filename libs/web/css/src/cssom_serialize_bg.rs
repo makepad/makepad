@@ -102,19 +102,19 @@ pub(crate) fn serialize_edges_and_layers(
     }
     "background-image" => b.ext.as_ref().and_then(|e| e.extra(PropId::BackgroundImage))
         .map(str::to_owned).unwrap_or_else(|| images(&b.paint.background_images)),
-    "background-size" => list_layers(&b.paint.background_sizes, bg_size),
-    "background-position" => list_layers(&b.paint.background_positions, position),
+    "background-size" => list_layers(b.paint.background_sizes.iter(), bg_size),
+    "background-position" => list_layers(b.paint.background_positions.iter(), position),
     "background-position-x" | "background-position-y" => {
         let is_y = key == "background-position-y";
         let id = if is_y { PropId::BackgroundPositionY } else { PropId::BackgroundPositionX };
         b.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned)
             .unwrap_or_else(|| list_layers(b.bg_position_axis_iter(is_y), lp_computed))
     }
-    "background-repeat" => list_layers(&b.paint.background_repeats, bg_repeat),
-    "background-origin" => list_layers(&b.paint.background_origins, |o| keyword(*o)),
+    "background-repeat" => list_layers(b.paint.background_repeats.iter(), bg_repeat),
+    "background-origin" => list_layers(b.paint.background_origins.iter(), |o| keyword(*o)),
     "background-clip" => b.ext.as_ref().and_then(|e| e.bg_clips_css.as_ref())
         .map(|v| v.join(", "))
-        .unwrap_or_else(|| list_layers(&b.paint.background_clips, |o| keyword(*o))),
+        .unwrap_or_else(|| list_layers(b.paint.background_clips.iter(), |o| keyword(*o))),
     "mask" | "mask-image" | "mask-size" | "mask-position" | "mask-repeat" | "mask-origin" | "mask-clip" | "mask-mode"
     | "mask-composite" => mask(b, b.mask_layers(), key),
     k => {

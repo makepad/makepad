@@ -433,7 +433,7 @@ pub(crate) fn handle(stash: &Stash, req: &RawHttpRequest, path: &str, https_port
     }
     let mut out = RawHttpResponse::new(r.status, r.body);
     out.headers = r.headers;
-    out.status_text = r.reason;
+    out.status_text = r.reason.map(Into::into);
     out
 }
 

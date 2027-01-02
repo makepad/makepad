@@ -133,14 +133,15 @@ pub struct ComputePipelineEntry {
 }
 
 /// The language web shaders are compiled to for a HAL dialect. A headless session validates
-/// through SPIR-V. A dialect of the GPU's own machine code (AGX, Mali, AMD, Intel, NVIDIA)
-/// has no compiler for web shaders: nothing is sent that its driver would have to refuse.
+/// through SPIR-V, and the AGX driver compiles it to machine code (see [`crate::agx`]). The other
+/// machine code dialects (Mali, AMD, Intel, NVIDIA) have no compiler for web shaders: nothing is
+/// sent that their driver would have to refuse.
 pub fn hal_dialect_to_shader_target(hal_d: u32) -> Result<ShaderTargetDialect, GpuError> {
     match hal_d {
         hal_dialect::MSL => Ok(ShaderTargetDialect::Msl),
         hal_dialect::HLSL => Ok(ShaderTargetDialect::Hlsl),
         hal_dialect::GLSL => Ok(ShaderTargetDialect::GlslEs300),
-        hal_dialect::SPIRV | hal_dialect::NONE => Ok(ShaderTargetDialect::SpirV),
+        hal_dialect::SPIRV | hal_dialect::AGX | hal_dialect::NONE => Ok(ShaderTargetDialect::SpirV),
         _ => Err(GpuError::Unsupported("this GPU has no compiler for web shaders".into())),
     }
 }
@@ -535,14 +536,20 @@ pub fn build_hal_render_pipeline(
         }
     };
     let ProgramBinds { mut code, bindings, storage, layout, ir, interface } = program;
-    if target_dialect == hal_dialect::SPIRV {
+    if matches!(target_dialect, hal_dialect::SPIRV | hal_dialect::AGX) {
         let ir = match (shader, &ir) {
             (ShaderEntry::WebGl(prog), _) => &prog.ir,
             (_, Some(ir)) => ir,
             _ => return Err(GpuError::ShaderCompile("a render program without its IR".into())),
         };
         pdesc.storage_push_size = storage.len() as u32 * 8;
-        code = spirv_render_payload(ir, &interface, &VertexFetchLayout::of(&desc.vertex_buffers), desc.topology)?.encode();
+        let fetch = VertexFetchLayout::of(&desc.vertex_buffers);
+        code = if target_dialect == hal_dialect::AGX {
+            crate::agx::check_pipeline(outputs, color_formats[0], desc.sample_count, desc.sample_mask, desc.topology, &render_state)?;
+            crate::agx::render_program(ir, &interface, &fetch, &bindings, desc.topology)?
+        } else {
+            spirv_render_payload(ir, &interface, &fetch, desc.topology)?
+        }.encode();
     } else if target_dialect == hal_dialect::MSL {
         // The emitted MSL fetches vertex inputs from the repacked streams this layout makes.
         let mut src = msl_vertex_fetch_defines(&desc.vertex_buffers).into_bytes();
@@ -637,6 +644,9 @@ pub fn build_hal_compute_pipeline(
             })
         }
         ShaderEntry::Wgsl(module) => {
+            if target_dialect == hal_dialect::AGX {
+                return Err(GpuError::Unsupported("this GPU has no compute pipelines for web shaders".into()));
+            }
             let target = hal_dialect_to_shader_target(target_dialect)?;
             let prog = wgsl_compute_program(&module.source, desc, target, limits)?;
             Ok(BuiltComputePipeline {
@@ -672,11 +682,15 @@ fn machine_code_dialects_refuse_web_shaders_before_any_blob() {
     };
     let compute = ShaderEntry::Wgsl(WgslShader { source: "@compute @workgroup_size(1) fn main() {}".into() });
     let kernel = GpuComputePipelineDesc { shader: GpuShaderId(2), entry_point: "main".into(), constants: Vec::new(), label: None };
-    for dialect in [hal_dialect::AGX, hal_dialect::SASS, hal_dialect::MIDGARD, hal_dialect::AMDGPU, hal_dialect::INTEL_XE] {
+    for dialect in [hal_dialect::SASS, hal_dialect::MIDGARD, hal_dialect::AMDGPU, hal_dialect::INTEL_XE] {
         assert!(matches!(build_hal_render_pipeline(&render, None, &desc, dialect, &limits), Err(GpuError::Unsupported(_))));
         assert!(matches!(build_hal_compute_pipeline(&compute, &kernel, dialect, &limits), Err(GpuError::Unsupported(_))));
     }
-    assert_eq!(build_hal_render_pipeline(&render, None, &desc, hal_dialect::SPIRV, &limits).unwrap().dialect, hal_dialect::SPIRV);
+    // The AGX driver takes SPIR-V for draws alone.
+    assert!(matches!(build_hal_compute_pipeline(&compute, &kernel, hal_dialect::AGX, &limits), Err(GpuError::Unsupported(_))));
+    for dialect in [hal_dialect::SPIRV, hal_dialect::AGX] {
+        assert_eq!(build_hal_render_pipeline(&render, None, &desc, dialect, &limits).unwrap().dialect, dialect);
+    }
     assert_eq!(hal_dialect_to_shader_target(hal_dialect::NONE).unwrap(), ShaderTargetDialect::SpirV, "headless validates");
     // A kernel the host compiled for the GPU itself still goes through in its own dialect.
     let native = ShaderEntry::PrecompiledRender(PrecompiledRenderShader {

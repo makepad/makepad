@@ -7,14 +7,14 @@
 //! Only catalog construction and the installed-face loader use the UI context.
 use crate::image_store::font_dedup::WebFontBytes;
 use crate::{wt, WebFonts};
-use makepad_web_paint::shaper_catalog::{family_name, LookupHook, ScriptFace, ShaperCatalog};
-use makepad_widgets::makepad_draw::text::{font::{Font, FontId}, font_family::FontFamilyId, fonts::Fonts};
-use makepad_widgets::makepad_platform::{font_policy::LAZY_FONT_FALLBACKS, script::res::crate_resource_abs_path};
+use makepad_web_paint::shaper_catalog::{family_name, LookupHook, OnDemandFace, ScriptFace, ShaperCatalog};
+use makepad_widgets::makepad_draw::text::{font::{Font, FontId}, font_family::FontFamilyId, font_files, fonts::Fonts, system_fonts};
+use makepad_widgets::makepad_platform::{font_policy::{LazyFontFamily, LAZY_FONT_FALLBACKS}, script::res::crate_resource_abs_path, thread::SignalToUI, HostBuf};
 use makepad_widgets::Cx;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::Poll;
 use ttf_parser::{Face, GlyphId, Tag};
 
@@ -45,7 +45,7 @@ pub(crate) fn glyph_paint(face: &Face<'_>, id: u16) -> shaping::GlyphPaint {
 fn face_from_draw(font: &Font, family: &str) -> FontFaceBytes {
     let (weight, italic) = font.with_ttf_parser_face(|face|
         (face.weight().to_number(), face.is_italic() || face.is_oblique()));
-    FontFaceBytes { data: font.data().as_slice().into(), face_index: font.face().index(),
+    FontFaceBytes { data: font.data().clone(), face_index: font.face().index(),
         weight, italic, family_lower: family.into() }
 }
 
@@ -84,24 +84,58 @@ struct Given {
     settled: HashMap<FamilyKey, Arc<[FontFaceBytes]>>,
 }
 
+/// A fallback face's file, unread until a page needs one of its glyphs: MakepadOS inflates and
+/// hashes a file whole to open it.
+struct FallbackFile {
+    path: String,
+    len: u64,
+    opened: OnceLock<Option<HostBuf>>,
+}
+
+impl FallbackFile {
+    /// The resource at `path`: its file, or its bytes where they are not a file of their own.
+    fn find(cx: &Cx, path: String) -> Option<Self> {
+        if let Ok(file) = std::fs::metadata(&path) {
+            return file.is_file().then(|| Self { path, len: file.len(), opened: OnceLock::new() });
+        }
+        let bytes = cx.get_resource_font_bytes_by_path(&path)?;
+        Some(Self { path, len: bytes.as_slice().len() as u64, opened: Some(bytes).into() })
+    }
+
+    fn bytes(&self) -> Option<&HostBuf> {
+        self.opened.get_or_init(|| font_files::open(&self.path).ok()).as_ref()
+    }
+
+    /// Whether `data`, which its caller holds, is this file. Reads nothing: the file's open copy
+    /// is shared, so a copy of `data` is at hand.
+    fn holds(&self, data: &HostBuf) -> bool {
+        if self.len != data.as_slice().len() as u64 { return false; }
+        let open = self.opened.get().cloned().flatten().or_else(|| font_files::opened(&self.path));
+        open.is_some_and(|file| file.ptr_eq(data) || file.as_slice() == data.as_slice())
+    }
+}
+
 pub struct FontCatalog {
     shaper: Arc<ShaperCatalog>,
     fallback_order: FallbackOrder,
     given: RwLock<Given>,
     web_fonts: WebFontBytes,
     draw_families: Option<[FontFamilyId; 2]>,
+    /// The fallback faces' files: draw's own copies of them are no script faces.
+    fallback_files: Vec<Arc<FallbackFile>>,
     changed: RwLock<Option<ChangeHook>>,
 }
 
 impl FontCatalog {
     /// Bundled faces in CSS order: regular, bold, italic, bold italic, monospace.
     pub fn new(bundled: [FontFaceBytes; 5]) -> Arc<Self> {
-        Self::over(bundled, FallbackOrder::BundledFirst, None)
+        Self::over(bundled, FallbackOrder::BundledFirst, None, Vec::new())
     }
 
-    fn over(bundled: [FontFaceBytes; 5], fallback_order: FallbackOrder, draw_families: Option<[FontFamilyId; 2]>) -> Arc<Self> {
+    fn over(bundled: [FontFaceBytes; 5], fallback_order: FallbackOrder, draw_families: Option<[FontFamilyId; 2]>,
+        fallback_files: Vec<Arc<FallbackFile>>) -> Arc<Self> {
         Arc::new(Self { shaper: ShaperCatalog::new(bundled, fallback_order), fallback_order, given: RwLock::default(),
-            web_fonts: WebFontBytes::default(), draw_families, changed: RwLock::default() })
+            web_fonts: WebFontBytes::default(), draw_families, fallback_files, changed: RwLock::default() })
     }
 
     /// The catalog sites shape with. Its faces change through this catalog alone, which
@@ -126,15 +160,28 @@ impl FontCatalog {
             family.fonts().first().map_or_else(|| FontFaceBytes::empty(name), |font| face_from_draw(font, name))
         });
         let order = if cx.font_set().prefers_system_fonts() { FallbackOrder::SystemFirst } else { FallbackOrder::BundledFirst };
-        let catalog = Self::over(bundled, order, Some([styles[0].font_family_id(), styles[1].font_family_id()]));
-        let faces = LAZY_FONT_FALLBACKS.iter().filter_map(|fallback| {
+        let (files, faces): (Vec<_>, Vec<_>) = LAZY_FONT_FALLBACKS.iter().filter_map(|fallback| {
             let asset = fallback.asset;
             let path = cx.with_vm(|vm| crate_resource_abs_path(vm, asset.resource_path))?;
-            let data = cx.get_resource_font_bytes_by_path(&path).map(|buf| Arc::from(buf.as_slice()))?;
-            Some(FontFaceBytes { data, face_index: 0, weight: asset.weight as u16,
-                italic: false, family_lower: asset.id.into() })
-        }).collect();
-        catalog.set_fallback_faces(faces);
+            let file = Arc::new(FallbackFile::find(cx, path)?);
+            let unread = file.clone();
+            let load = move || Some(FontFaceBytes { data: unread.bytes()?.clone(), face_index: 0,
+                weight: asset.weight as u16, italic: false, family_lower: asset.id.into() });
+            let (color, draws): (_, fn(char) -> bool) = match fallback.family {
+                LazyFontFamily::Cjk => (false, |ch| LazyFontFamily::Cjk.contains(ch)),
+                LazyFontFamily::Emoji => (true, |ch| LazyFontFamily::Emoji.contains(ch)),
+            };
+            Some((file, OnDemandFace::new(color, draws, Box::new(load))))
+        }).unzip();
+        let catalog = Self::over(bundled, order, Some([styles[0].font_family_id(), styles[1].font_family_id()]), files);
+        catalog.shaper.set_on_demand_fallbacks(faces);
+        if !system_fonts::has_system_fonts() { catalog.shaper.set_no_system_fonts(); }
+        // The wake finds the new generation in `sync_from_cx`'s caller, as for a system font.
+        let arrived = Arc::downgrade(&catalog);
+        catalog.shaper.set_arrival_hook(Arc::new(move || {
+            if let Some(catalog) = arrived.upgrade() { catalog.changed(); }
+            SignalToUI::set_ui_signal();
+        }));
         catalog.sync_script_faces(cx);
         catalog
     }
@@ -172,6 +219,7 @@ impl FontCatalog {
         self.changed();
     }
 
+    /// See [`ShaperCatalog::fallback_faces`]: this reads the faces still unread.
     pub fn fallback_faces(&self) -> Arc<[FontFaceBytes]> { self.shaper.fallback_faces() }
 
     pub fn register_system_family(&self, family: &str, bold: bool, italic: bool, faces: Option<Vec<FontFaceBytes>>) {
@@ -203,7 +251,6 @@ impl FontCatalog {
             given.script.clone()
         };
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-        let fallback = self.fallback_faces();
         let mut known: HashMap<_, _> = old.iter().flat_map(|faces| faces.iter().map(|f| (f.id, f.clone()))).collect();
         let script = ids.map(|id| {
             let mut fonts = fonts.borrow_mut();
@@ -212,8 +259,8 @@ impl FontCatalog {
             drop(fonts);
             family.fonts().iter().skip(1).filter_map(|font| {
                 if let Some(face) = known.get(&font.id()) { return Some(face.clone()) }
-                let data = font.data().as_slice();
-                if fallback.iter().any(|f| f.data.as_ref() == data) { return None }
+                let data = font.data();
+                if self.fallback_files.iter().any(|file| file.holds(data)) { return None }
                 let entry = ScriptFallback { id: font.id(), face: ScriptFace { face: face_from_draw(font, ""),
                     settings: font.variation_coords().into() } };
                 known.insert(entry.id, entry.clone());
@@ -292,6 +339,7 @@ mod tests {
     use super::*;
     use crate::{MakepadTextMeasurer, WebResourceStore};
     use makepad_widgets::makepad_platform::font_policy;
+    use makepad_widgets::CxOsApi;
     use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
     use std::sync::atomic::{AtomicU64, Ordering};
     use wt::{FontSpec, TextMeasurer};
@@ -302,7 +350,7 @@ mod tests {
     }
 
     fn face(data: Arc<[u8]>) -> FontFaceBytes {
-        FontFaceBytes { data, face_index: 0, weight: 400, italic: false, family_lower: "fixture".into() }
+        FontFaceBytes { data: data.into(), face_index: 0, weight: 400, italic: false, family_lower: "fixture".into() }
     }
 
     fn test_catalog() -> Arc<FontCatalog> {
@@ -415,6 +463,33 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_file_stays_closed_until_a_glyph_needs_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| { makepad_widgets::script_mod(vm); crate::script_mod(vm); });
+        let fonts = WebFonts::new(&mut cx);
+        let catalog = FontCatalog::from_web_fonts(&mut cx, &fonts);
+        let opened = || catalog.fallback_files.iter().map(|file| file.opened.get().is_some()).collect::<Vec<_>>();
+        assert!(LAZY_FONT_FALLBACKS.iter().map(|f| f.family).eq([LazyFontFamily::Cjk, LazyFontFamily::Emoji]));
+        assert!(catalog.fallback_files.iter().all(|file| file.len > 1 << 20));
+        catalog.sync_from_cx(&mut cx);
+        let mut site = SiteTextMeasurer::new(catalog.clone());
+        let spec = FontSpec::default();
+        assert!(site.measure_width(&spec, "Hello caf\u{e9}, 0123") > 0.0);
+        assert_eq!(opened(), [false, false], "covered text opens no file");
+        assert!(site.shape_text(&spec, "\u{0641}\u{0627}").missing);
+        assert_eq!(opened(), [false, false], "nor does text neither face draws");
+        // A file slower than the text waits for brings a new generation, which draws it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for (text, expected) in [("中文", [true, false]), ("🚀", [true, true])] {
+            while site.shape_text(&spec, text).missing { assert!(std::time::Instant::now() < deadline, "{text}"); std::thread::yield_now(); }
+            assert_eq!(opened(), expected, "{text}");
+        }
+        assert!(catalog.fallback_files.iter().all(|file| file.holds(file.bytes().unwrap())
+            && file.holds(&HostBuf::from_vec(file.bytes().unwrap().as_slice().to_vec())) && !file.holds(&HostBuf::from_vec(b"other".to_vec()))));
+    }
+
+    #[test]
     fn subset_face_filters_the_cmap_before_shaping_and_isolates_instances() {
         let catalog = test_catalog();
         let mut site = SiteTextMeasurer::new(catalog.clone());
@@ -484,7 +559,10 @@ mod tests {
         on_test_cx(|| {
             let mut cx = checkout_test_cx(|vm| { makepad_widgets::script_mod(vm); crate::script_mod(vm); });
             let mut fonts = WebFonts::new(&mut cx);
-            let mut site = SiteTextMeasurer::new(FontCatalog::from_web_fonts(&mut cx, &fonts));
+            let catalog = FontCatalog::from_web_fonts(&mut cx, &fonts);
+            // Read before the text: no width depends on how fast the files open.
+            assert_eq!(catalog.fallback_faces().len(), LAZY_FONT_FALLBACKS.len());
+            let mut site = SiteTextMeasurer::new(catalog);
             let mut store = WebResourceStore::new();
             for (id, (name, data, min, max)) in [
                 ("ScriptFixture", script_fixture(), 400, 400),
@@ -562,13 +640,13 @@ mod tests {
         }));
         assert!(catalog.lookup_system_family("BrAnD", 450, false).is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 1, "one request per pending bucket");
-        assert!(!kept(&mut site, &spec, "Office"), "nothing is kept while a family is pending");
+        assert!(kept(&mut site, &spec, "Office"), "a pending family leaves the fallback's shape standing");
         catalog.register_system_family("brand", false, false, None);
         assert!(catalog.lookup_system_family("Brand", 400, false).unwrap().is_empty());
         assert!(site.catalog_generation_changed() && site.sync_generation() && !site.sync_generation());
         assert_eq!(site.measure_width(&spec, "Office"), baseline);
         assert!(kept(&mut site, &spec, "Office"));
-        assert!(!kept(&mut site, &spec, "\u{10ffff}"), "a missing non-ASCII glyph is retried");
+        assert!(kept(&mut site, &spec, "\u{10ffff}"), "a face that draws it would bring a new generation");
         let anton = fixture("sheets/resources/Anton-Regular.ttf");
         catalog.register_system_family("BRAND", false, false, Some(vec![face(anton)]));
         assert!(site.catalog_generation_changed());

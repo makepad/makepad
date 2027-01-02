@@ -504,8 +504,7 @@ fn dispatch_work(cx: &mut JsContext) -> JsResult<()> {
     Ok(())
 }
 fn complete(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let event = arg(a, 0).as_obj().unwrap();
-    if own(cx.vm, event, "data").as_bool() == Some(true) {
+    if crate::events_extra::message_data(cx, arg(a, 0))?.as_bool() == Some(true) {
         let (targets, bitmaps) = with_host(cx, |_, h| {
             Ok((std::mem::take(&mut h.sub.codecs.dequeues), std::mem::take(&mut h.sub.codecs.bitmaps_ready)))
         })?;

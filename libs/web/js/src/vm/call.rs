@@ -854,9 +854,11 @@ impl JsContext<'_> {
     /// Finds the handler of a thrown value in the frames above `entry`, or
     /// pops them all and passes the exception on.
     pub(super) fn unwind(&mut self, e: JsException, entry: usize) -> JsResult<Option<JsValue>> {
+        let mut origin = None;
         loop {
             let vm = &mut *self.vm;
             if vm.frames.len() <= entry {
+                if let Some((func, pc)) = origin { vm.exception_line = vm.heap.func(func).line_at(pc); }
                 return Err(e);
             }
             let fi = vm.frames.len() - 1;
@@ -873,6 +875,7 @@ impl JsContext<'_> {
                     vm.frames[fi].pc = h.handler_pc;
                     return Ok(None);
                 }
+                origin.get_or_insert((frame.func, frame.pc.saturating_sub(1) as usize));
             }
             let frame = vm.frames.pop().expect("frame");
             if frame.args_start != u32::MAX {
@@ -1008,7 +1011,7 @@ impl JsContext<'_> {
         }
         let arg = vm.stack.get(callee_slot + 2).copied().unwrap_or(JsValue::UNDEFINED);
         let source = match vm.compile_strings_hook {
-            Some(hook) => hook(self, arg, "eval", true)?,
+            Some(hook) => hook(self, crate::vm::StringCompilation::Eval(arg))?,
             None => arg.as_str_id(),
         };
         let vm = &mut *self.vm;

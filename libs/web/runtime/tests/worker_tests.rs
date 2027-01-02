@@ -16,7 +16,7 @@ fn page(config: RuntimeConfig, routes: &[(&str, &str, &str)]) -> PageSession {
     for (path, mime, body) in html.iter().chain(routes) {
         let mut response = RawHttpResponse::new(200, body.as_bytes().to_vec());
         response.headers = vec![
-            ("content-type".into(), mime.to_string()),
+            ("content-type".into(), (*mime).into()),
             ("cross-origin-opener-policy".into(), "same-origin".into()),
             ("cross-origin-embedder-policy".into(), "require-corp".into()),
             ("cross-origin-resource-policy".into(), "cross-origin".into()),
@@ -119,7 +119,8 @@ fn transferred_offscreen_canvas_presents_worker_pixels_on_the_document() {
 #[test]
 fn worker_animation_frames_bitmap_transfer_and_frame_relative_url() {
     let mut page = page(RuntimeConfig::default(), &[
-        ("/sub/frame.html", "text/html", "<script>new Worker('w.js').onmessage = e => parent.postMessage(e.data, '*');</script>"),
+        ("/sub/frame.html", "text/html", "<script>new Worker('w.js').onmessage = e =>
+            parent.postMessage([e.data, e instanceof MessageEvent, Object.isFrozen(e.ports)].join(), '*');</script>"),
         ("/sub/w.js", "text/javascript", "postMessage('beside the frame');"),
     ]);
     eval(&mut page, &format!(r#"{BLOB_URL}
@@ -135,7 +136,7 @@ fn worker_animation_frames_bitmap_transfer_and_frame_relative_url() {
         document.body.appendChild(Object.assign(document.createElement('iframe'), {{ src: '/sub/frame.html' }}));
     "#));
     wait_for(&mut page, "got", "1|7,11,13,255|0");
-    wait_for(&mut page, "near", "beside the frame");
+    wait_for(&mut page, "near", "beside the frame,true,true");
 }
 
 #[test]
@@ -166,6 +167,76 @@ fn worker_module_type_and_import_scripts() {
 }
 
 #[test]
+fn worker_module_redirect_referrers_and_response_policy() {
+    use makepad_web_net::{NetError, NetLimits, NetTransport, RawHttpRequest};
+    struct Site;
+    impl NetTransport for Site {
+        fn round_trip(&self, req: &RawHttpRequest, _: &NetLimits) -> Result<RawHttpResponse, NetError> {
+            let referer = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("referer")).map(|(_, v)| v.as_str()).unwrap_or("");
+            let mut response = match req.url.path() {
+                "/popup" => {
+                    let mut html = RawHttpResponse::new(200, "<script>new Worker('/ref.js', {type:'module'}).onmessage = e => opener.postMessage(e.data, '*')</script>");
+                    html.headers.push(("Content-Type".into(), "text/html".into()));
+                    html.headers.push(("Referrer-Policy".into(), "same-origin".into()));
+                    return Ok(html);
+                }
+                "/ref.js" => RawHttpResponse::new(200, format!("postMessage('{referer}')")),
+                "/start.js" => {
+                    let mut redirect = RawHttpResponse::new(302, "");
+                    redirect.headers.push(("Location".into(), "/lib/main.js".into()));
+                    redirect
+                }
+                "/lib/main.js" => {
+                    let mut main = RawHttpResponse::new(200, "import './dep.js';
+                        import('./dynamic.js').then(() => postMessage('ran'), e =>
+                            postMessage([location.pathname, self.dep, self.leaf, e.name].join()));");
+                    main.headers.push(("Content-Security-Policy".into(), "script-src 'none'".into()));
+                    main
+                }
+                "/lib/dep.js" => RawHttpResponse::new(200, format!("import './leaf.js'; self.dep = '{referer}';")),
+                "/lib/leaf.js" => RawHttpResponse::new(200, format!("self.leaf = '{referer}';")),
+                "/lib/dynamic.js" => RawHttpResponse::new(200, "export default 1;"),
+                _ => RawHttpResponse::new(404, ""),
+            };
+            response.headers.push(("Content-Type".into(), "text/javascript".into()));
+            Ok(response)
+        }
+    }
+    let mut page = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), Site);
+    page.handle_command(PageCommand::LoadHtml { base_url: format!("{ORIGIN}/"), html: "<!doctype html>".into() }, &mut FixedTextMeasurer);
+    eval(&mut page, "window.result = ''; new Worker('/start.js', {type: 'module'}).onmessage = e => result = e.data;");
+    wait_for(&mut page, "result", &format!("/lib/main.js,{ORIGIN}/lib/main.js,{ORIGIN}/lib/dep.js,TypeError"));
+    page.set_hosted_popups(true);
+    eval(&mut page, "onmessage = e => result = e.data; window.open('/popup#suffix');");
+    wait_for(&mut page, "result", &format!("{ORIGIN}/popup"));
+}
+
+#[test]
+fn worker_fetch_keepalive_survives_close_but_respects_abort() {
+    use makepad_web_net::{NetError, NetLimits, NetTransport, RawHttpRequest};
+    struct Site(std::sync::mpsc::Sender<String>);
+    impl NetTransport for Site {
+        fn round_trip(&self, req: &RawHttpRequest, _: &NetLimits) -> Result<RawHttpResponse, NetError> {
+            self.0.send(req.url.path().to_string()).unwrap();
+            Ok(RawHttpResponse::new(204, ""))
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut page = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), Site(tx));
+    page.handle_command(PageCommand::LoadHtml { base_url: format!("{ORIGIN}/"), html: "<!doctype html>".into() }, &mut FixedTextMeasurer);
+    eval(&mut page, &format!(r#"{BLOB_URL}
+        window.w = new Worker(blobUrl(`
+            const ctrl = new AbortController();
+            fetch('{ORIGIN}/aborted', {{keepalive: true, signal: ctrl.signal}}).catch(() => {{}});
+            ctrl.abort();
+            fetch('{ORIGIN}/report', {{keepalive: true}});
+            close();
+        `));
+    "#));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/report");
+}
+
+#[test]
 fn worker_fetch_sync_xhr_timers_and_crypto() {
     let mut page = page(RuntimeConfig::default(), &[
         ("/data.json", "application/json", r#"{"v": 7}"#),
@@ -189,6 +260,114 @@ fn worker_fetch_sync_xhr_timers_and_crypto() {
 }
 
 #[test]
+fn worker_scripts_pin_blob_urls_and_keep_data_origins_opaque() {
+    let mut page = page(RuntimeConfig::default(), &[]);
+    eval(&mut page, r#"
+        window.replies = [];
+        for (const type of ["classic", "module"]) {
+            const url = URL.createObjectURL(new Blob(["postMessage(self.name)"],
+                {type: type === "classic" ? "text/plain" : "text/javascript"}));
+            const worker = new Worker(url, {type, name: type});
+            URL.revokeObjectURL(url);
+            worker.onmessage = e => replies.push(e.data);
+        }
+        const shared = new SharedWorker("data:,onconnect = e => e.source.postMessage([origin,location.origin].join())");
+        shared.port.onmessage = e => replies.push(e.data);
+    "#);
+    wait_for(&mut page, "replies.slice().sort().join('|')", "classic|module|null,null");
+}
+
+#[test]
+fn sandboxed_srcdoc_loads_relative_script_and_its_blob_worker_graph() {
+    let mut page = page(RuntimeConfig::default(), &[
+        ("/dir/start.js", "text/javascript", r#"
+            const script = text => URL.createObjectURL(new Blob([text], {type:'text/javascript'}));
+            const dep = script('postMessage("loaded")');
+            const root = script('import ' + JSON.stringify(dep));
+            const worker = new Worker(root, {type:'module'});
+            URL.revokeObjectURL(root);
+            worker.onmessage = e => parent.postMessage(e.data, '*');
+        "#),
+    ]);
+    eval(&mut page, r#"
+        window.reply = '';
+        const frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.srcdoc = '<base href="/dir/"><script src="start.js"></script>';
+        document.body.appendChild(frame);
+        const child = frame.contentWindow;
+        onmessage = e => { if (e.source === child) reply = e.origin + ':' + e.data; };
+    "#);
+    wait_for(&mut page, "reply", "null:loaded");
+}
+
+#[test]
+fn blob_worker_inherits_trusted_types_and_reports_to_its_global() {
+    let mut page = page(RuntimeConfig::default(), &[]);
+    eval(&mut page, r#"
+        document.head.insertAdjacentHTML('beforeend', `<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'">`);
+        window.result = '';
+        const url = URL.createObjectURL(new Blob([`
+            const log = [];
+            self.addEventListener('securitypolicyviolation', e => postMessage(log.concat(e.effectiveDirective, e.target === self).join()));
+            try { importScripts('denied.js') } catch (e) { log.push(e.name) }
+            trustedTypes.createPolicy('default', {
+                createScriptURL(s, _, sink) { log.push(sink); return 'data:text/javascript,self.loaded=1'; },
+                createScript(s, _, sink) { log.push(sink); return s; }
+            });
+            importScripts('url');
+            clearTimeout(setTimeout('void 0')); clearInterval(setInterval('void 0'));
+            log.push(self.loaded);
+        `], {type: 'text/javascript'}));
+        const policy = trustedTypes.createPolicy('launch', {createScriptURL: s => s});
+        new Worker(policy.createScriptURL(url)).onmessage = e => result = e.data;
+    "#);
+    wait_for(&mut page, "result", "TypeError,WorkerGlobalScope importScripts,WorkerGlobalScope setTimeout,WorkerGlobalScope setInterval,1,require-trusted-types-for,true");
+}
+
+#[test]
+fn worker_load_failures_are_distinct_from_runtime_errors() {
+    let mut page = page(RuntimeConfig::default(), &[
+        ("/parse.js", "text/javascript", "const = ;"),
+        ("/module.js", "text/javascript", "import './parse.js';"),
+        ("/runtime.js", "text/javascript", "onerror = () => { throw new Error('again') };\nthrow new Error('first');"),
+    ]);
+    eval(&mut page, r#"
+        window.reports = [];
+        for (const w of [new Worker("/parse.js"), new SharedWorker("/module.js", {type: "module"})]) {
+            w.onerror = e => reports.push([e.constructor.name, e.type, e.target === w].join());
+        }
+        window.onerror = (msg, file, line) => { reports.push("window:" + line); return true };
+        new Worker("/runtime.js").onerror = e => {
+            reports.push([e.constructor.name, new URL(e.filename).pathname, e.lineno, e.error === null].join());
+            if (e.message.includes("again")) e.preventDefault();
+        };
+    "#);
+    wait_for(&mut page, "reports.slice().sort().join('|')",
+        "ErrorEvent,/runtime.js,1,true|ErrorEvent,/runtime.js,2,true|Event,error,true|Event,error,true|window:2");
+}
+
+#[test]
+fn import_scripts_preserves_local_errors_and_mutes_cross_origin_errors() {
+    let mut page = page(RuntimeConfig::default(), &[
+        ("/import.js", "text/javascript", r#"
+            const result = [];
+            for (const url of ["/bad.js", "https://cdn.example/bad.js"]) {
+                try { importScripts(url) } catch (e) { result.push(e.name) }
+            }
+            const make = s => URL.createObjectURL(new Blob([s], {type:'text/javascript'}));
+            const run = make("result.push('ran')");
+            importScripts(make("URL.revokeObjectURL(" + JSON.stringify(run) + ")"), run);
+            postMessage(result.join());
+        "#),
+        ("/bad.js", "text/javascript", "const = ;"),
+        ("https://cdn.example/bad.js", "text/javascript", "throw new Error('hidden');"),
+    ]);
+    eval(&mut page, "window.result = ''; new Worker('/import.js').onmessage = e => result = e.data;");
+    wait_for(&mut page, "result", "SyntaxError,NetworkError,ran");
+}
+
+#[test]
 fn worker_cross_origin_blocked_and_quota_enforced() {
     let quota = OriginWorkerQuota::new(4);
     let config = RuntimeConfig { worker_quota: Some(quota.clone()), max_workers_per_document: 3, ..Default::default() };
@@ -196,10 +375,15 @@ fn worker_cross_origin_blocked_and_quota_enforced() {
     let mut a = page(config.clone(), &routes);
     let errors = eval(&mut a, r#"
         window.err = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
-        [err(() => new Worker('https://other.example/w.js')), err(() => new Worker('ftp://app.example/w.js')),
-         err(() => new Worker('/idle.js', { type: 'bogus' })), err(() => new Worker('http://[bad'))].join()
+        window.blocked = [];
+        for (const url of ['https://other.example/w.js', 'ftp://app.example/w.js']) {
+            const worker = new Worker(url);
+            worker.onerror = e => blocked.push([e.type, e.constructor.name, e.isTrusted, e.target === worker].join());
+        }
+        [err(() => new Worker('/idle.js', { type: 'bogus' })), err(() => new Worker('http://[bad')), blocked.length].join()
     "#);
-    assert_eq!(errors, "SecurityError,SecurityError,TypeError,SyntaxError");
+    assert_eq!(errors, "TypeError,SyntaxError,0");
+    wait_for(&mut a, "blocked.join('|')", "error,Event,true,true|error,Event,true,true");
     eval(&mut a, r#"
         window.res = [];
         window.dw = new Worker("data:text/javascript,postMessage(self.origin + '|' + location.protocol)");
@@ -269,7 +453,7 @@ fn worker_shared_array_buffer_requires_cross_origin_isolation() {
         ("/inner.js", "text/javascript", "postMessage([self.crossOriginIsolated, typeof SharedArrayBuffer].join(','));"),
     ] {
         let mut res = RawHttpResponse::new(200, body.as_bytes().to_vec());
-        res.headers = vec![("content-type".into(), mime.to_string())];
+        res.headers = vec![("content-type".into(), mime.into())];
         mock.insert("GET", &Url::parse(&format!("{ORIGIN}{path}")).unwrap(), res);
     }
     let mut non_iso = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), mock);
@@ -305,3 +489,67 @@ fn worker_shared_array_buffer_requires_cross_origin_isolation() {
     assert_eq!(eval(&mut iso, "(c => [c.growable, c.maxByteLength, c.byteLength].join())(structuredClone(sab))"), "true,16,8");
 }
 
+
+#[test]
+fn worker_global_and_location_webidl_receivers() {
+    let mut page = page(RuntimeConfig::default(), &[("/realm.js", "text/javascript", r#"
+        const descriptor = Object.getOwnPropertyDescriptor(WorkerLocation.prototype, "href");
+        const base = WorkerGlobalScope.prototype;
+        const errors = [];
+        for (const call of [() => descriptor.get.call({}), () => postMessage(),
+            () => close.call({}), () => importScripts.call({})]) {
+            try { call() } catch (e) { errors.push(e.name) }
+        }
+        self = 4;
+        postMessage([self === globalThis, Object.hasOwn(base, "self"), Object.hasOwn(self, "onmessage"),
+            typeof HTMLCanvasElement, typeof NodeList, typeof SharedWorker, typeof requestIdleCallback,
+            clearTimeout.length, clearInterval.length, location.pathname,
+            String(location) === location.href, Object.hasOwn(location, "href"), errors.join("/")].join());
+    "#)]);
+    assert_eq!(eval(&mut page, r#"
+        const list = location.ancestorOrigins;
+        const length = Object.getOwnPropertyDescriptor(DOMStringList.prototype, "length");
+        let thrown;
+        try { length.get.call({}) } catch (e) { thrown = e.name }
+        [list.length, Object.hasOwn(list, "length"), length.enumerable, thrown].join()
+    "#), "0,false,true,TypeError");
+    assert_eq!(eval(&mut page, r#"
+        window.result = "";
+        const order = [];
+        const worker = new Worker("/realm.js", {
+            get name() { order.push("n"); return "realm" },
+            get credentials() { order.push("c"); return "same-origin" },
+            get type() { order.push("t"); return "classic" }
+        });
+        worker.onmessage = e => result = e.data;
+        for (const call of [() => new Worker(), () => new SharedWorker(), () => worker.postMessage(),
+            () => Worker.prototype.terminate.call(new EventTarget())]) {
+            try { call() } catch (e) { order.push(e.name) }
+        }
+        [Worker.length, SharedWorker.length, ...order].join()
+    "#), "1,1,c,n,t,TypeError,TypeError,TypeError,TypeError");
+    wait_for(&mut page, "result", "true,true,true,undefined,undefined,undefined,undefined,0,0,/realm.js,true,false,TypeError/TypeError/TypeError/TypeError");
+}
+
+#[test]
+fn shared_worker_option_mismatch_reports_an_async_connection_error() {
+    let mut page = page(RuntimeConfig::default(), &[("/shared.js", "text/javascript", r#"
+        onconnect = e => {
+            const port = e.ports[0];
+            port.onmessage = m => port.postMessage(m.data);
+        };
+    "#)]);
+    eval(&mut page, r#"
+        window.replies = [];
+        const first = new SharedWorker("/shared.js");
+        const other = new SharedWorker("/shared.js", {credentials: "omit"});
+        other.onerror = e => {
+            replies.push([e.constructor.name, e.type, e.target === other, e.isTrusted].join());
+            first.port.postMessage("still connected");
+        };
+        first.port.onmessage = e => replies.push(e.data);
+        other.port.onmessage = () => replies.push("unexpected connection");
+        other.port.postMessage("test");
+    "#);
+    wait_for(&mut page, "replies.join('|')", "Event,error,true,true|still connected");
+}

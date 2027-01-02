@@ -17,6 +17,7 @@ use crate::scalar::components;
 use crate::pixel_unpack::{convert_client_pixels, UnpackLayout};
 use crate::read_pixels::{decode, read_class, read_source, ReadClass, ReadSource};
 use crate::state::WebGlContext;
+use crate::tex_upload::UploadError;
 use crate::texture_ops::{cube_face_layer, gl_to_gpu_texture_format, sized_format};
 use crate::{arg, with_active_ctx};
 
@@ -70,19 +71,34 @@ pub(crate) fn copy_from_read_framebuffer(ctx: &mut WebGlContext, x: i32, y: i32,
     if image.format.is_depth_stencil() { return Err(gl::INVALID_OPERATION); }
     crate::fbo_rbo::ensure_fbo_initialized(ctx, ctx.read_framebuffer);
     let src = copy_source(ctx, Some(image.id), image.format, image.internal, image.mip, image.layer)?;
-    copy_image(ctx, src, (x, y, w, h), dst, image)
+    copy_image(ctx, src, (x, y, w, h), dst, image, false).or_else(|e| { e.record(ctx); Ok(()) })
 }
 
+/// With `zero_missed` the copy covers the whole level, whose texels the source misses become zero.
+/// The level is written in one step, so a refused copy changes none of its texels.
 fn copy_image(ctx: &mut WebGlContext, src: ReadSource, (x, y, w, h): (i32, i32, i32, i32),
-    dst: CopyDst, image: crate::texture_images::TextureImage) -> Result<(), u32> {
+    dst: CopyDst, image: crate::texture_images::TextureImage, zero_missed: bool) -> Result<(), UploadError> {
     let (dst_gpu, dst_fmt, dst_internal) = (image.id, image.format, image.internal);
     let dst_class = read_class(dst_fmt, dst_internal);
     let src_channels = if src.opaque { 0b0111 } else { channels(src.internal) };
     let (fw, fh) = (i64::from(src.width), i64::from(src.height));
     let (x0, x1) = (i64::from(x).max(0), (i64::from(x) + i64::from(w)).min(fw));
     let (y0, y1) = (i64::from(y).max(0), (i64::from(y) + i64::from(h)).min(fh));
-    if x1 <= x0 || y1 <= y0 { return Ok(()); }
+    let texel = dst_fmt.bytes_per_pixel().unwrap_or(4);
+    let write = |ctx: &mut WebGlContext, origin, [width, height]: [u32; 2], texels: &[u8]| {
+        let layout = GpuTexDataLayout {
+            offset: 0, bytes_per_row: Some(width * texel), rows_per_image: Some(height),
+            width, height, depth_or_array_layers: 1, flip_y: false, premultiply_alpha: false,
+        };
+        ctx.device.write_texture(GpuTextureWriteDst { texture: dst_gpu, mip_level: image.mip, origin, aspect: GpuTextureAspect::All }, texels, layout)
+    };
+    let zeros = || vec![0; image.width as usize * image.height as usize * texel as usize];
+    if x1 <= x0 || y1 <= y0 {
+        if zero_missed { write(ctx, [0, 0, image.layer], [image.width, image.height], &zeros())?; }
+        return Ok(());
+    }
     let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let zero_missed = zero_missed && (cw, ch) != (image.width, image.height);
     let origin = [(i64::from(dst.xoff) + x0 - i64::from(x)) as u32, (i64::from(dst.yoff) + y0 - i64::from(y)) as u32, image.layer];
     let dst_end = GpuTextureCopyEndpoint::Texture { texture: dst_gpu, mip_level: image.mip, origin, aspect: GpuTextureAspect::All };
     ctx.flush_if_pass_uses_texture(Some(dst_gpu));
@@ -91,21 +107,15 @@ fn copy_image(ctx: &mut WebGlContext, src: ReadSource, (x, y, w, h): (i32, i32, 
         let keeps_values = !matches!(dst_internal, gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::ALPHA)
             && (channels(dst_internal) & 0b1000 != 0 || src_channels & 0b1000 == 0);
         let distinct_subresources = id != dst_gpu || mip_level != image.mip;
-        if distinct_subresources && !src.top_first && !dst.cube && src.format == dst_fmt && keeps_values {
+        if !zero_missed && distinct_subresources && !src.top_first && !dst.cube && src.format == dst_fmt && keeps_values {
             ctx.flush_if_pass_uses_texture(Some(id));
             let src_end = GpuTextureCopyEndpoint::Texture { texture: id, mip_level, origin: [x0 as u32, y0 as u32, array_layer], aspect: GpuTextureAspect::All };
-            if let Err(e) = ctx.device.copy_texture(GpuTextureCopyOp { src: src_end, dst: dst_end, extent: [cw, ch, 1], linear_filter: false }) {
-                ctx.record_gpu_error(e);
-            }
-            return Ok(());
+            return Ok(ctx.device.copy_texture(GpuTextureCopyOp { src: src_end, dst: dst_end, extent: [cw, ch, 1], linear_filter: false })?);
         }
     }
     ctx.flush_pending_pass();
     let stored_y = if src.top_first { fh - y1 } else { y0 };
-    let texels = match ctx.device.readback_texture(src.target, [x0 as u32, stored_y as u32, cw, ch]) {
-        Ok(t) => t,
-        Err(e) => { ctx.record_gpu_error(e); return Ok(()); }
-    };
+    let texels = ctx.device.readback_texture(src.target, [x0 as u32, stored_y as u32, cw, ch])?;
     let texel_bytes = if matches!(src.target, ReadbackTarget::Canvas(_)) { 4 } else { src.format.bytes_per_pixel().unwrap_or(4) as usize };
     let row_bytes = cw as usize * texel_bytes;
     if texels.len() < row_bytes * ch as usize { return Ok(()); }
@@ -133,14 +143,12 @@ fn copy_image(ctx: &mut WebGlContext, src: ReadSource, (x, y, w, h): (i32, i32, 
         _ => (gl::RGBA, gl::FLOAT),
     };
     let packed = convert_client_pixels(&values, format, ty, cw, ch, 1, &UnpackLayout::default(), dst_fmt)?;
-    let texel = dst_fmt.bytes_per_pixel().unwrap_or(4);
-    let layout = GpuTexDataLayout {
-        offset: 0, bytes_per_row: Some(cw * texel), rows_per_image: Some(ch),
-        width: cw, height: ch, depth_or_array_layers: 1, flip_y: false, premultiply_alpha: false,
-    };
-    let write = GpuTextureWriteDst { texture: dst_gpu, mip_level: image.mip, origin, aspect: GpuTextureAspect::All };
-    if let Err(e) = ctx.device.write_texture(write, &packed, layout) { ctx.record_gpu_error(e); }
-    Ok(())
+    if !zero_missed { return Ok(write(ctx, origin, [cw, ch], &packed)?); }
+    let mut level = zeros();
+    let (row, level_row) = (cw as usize * texel as usize, image.width as usize * texel as usize);
+    let first = origin[1] as usize * level_row + origin[0] as usize * texel as usize;
+    for (from, to) in packed.chunks_exact(row).zip(level[first..].chunks_mut(level_row)) { to[..row].copy_from_slice(from); }
+    Ok(write(ctx, [0, 0, image.layer], [image.width, image.height], &level)?)
 }
 
 fn copy_internal_format_ok(internal: u32, webgl2: bool) -> Result<(), u32> {
@@ -194,31 +202,23 @@ fn copy_tex_image(ctx: &mut WebGlContext, target: u32, level: i32, internal: u32
         }
     }
     if w == 0 || h == 0 {
-        ctx.flush_if_pass_uses_texture(old.map(|image| image.id));
-        ctx.textures.get_mut(&tex_id).unwrap().define_empty(ctx.device.as_mut(), level, layer,
-            crate::texture_images::EmptyImage { size: [w, h], format: fmt, internal });
-        return Ok(());
+        return ctx.redefine_images(tex_id, |ctx| {
+            ctx.textures.get_mut(&tex_id).unwrap().define_empty(level, layer,
+                crate::texture_images::EmptyImage { size: [w, h], format: fmt, internal });
+            Ok(())
+        });
     }
     ctx.flush_pending_pass();
     crate::fbo_rbo::ensure_fbo_initialized(ctx, ctx.read_framebuffer);
     let usage = crate::texture_ops::texture_usage_for(ctx, fmt);
-    let (image, fresh) = match ctx.textures.get_mut(&tex_id).unwrap().define_image(ctx.device.as_mut(), level, layer, w, h, fmt, internal, usage) {
-        Ok(result) => result,
-        Err(e) => { ctx.record_gpu_error(e); return Ok(()); }
-    };
-    ctx.textures.get_mut(&tex_id).unwrap().upload_types.remove(&(level, layer));
-    let inside = x >= 0 && y >= 0 && i64::from(x) + i64::from(width) <= i64::from(src.width) && i64::from(y) + i64::from(height) <= i64::from(src.height);
-    if !fresh && !inside {
-        let bpp = fmt.bytes_per_pixel().unwrap_or(4);
-        let layout = GpuTexDataLayout {
-            offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h),
-            width: w, height: h, depth_or_array_layers: 1, flip_y: false, premultiply_alpha: false,
-        };
-        let write = GpuTextureWriteDst { texture: image.id, mip_level: image.mip, origin: [0, 0, image.layer], aspect: GpuTextureAspect::All };
-        if let Err(e) = ctx.device.write_texture(write, &vec![0; w as usize * h as usize * bpp as usize], layout) { ctx.record_gpu_error(e); }
-    }
-    let src = read_source(ctx)?;
-    copy_image(ctx, src, (x, y, width, height), CopyDst { tex_id, level, layer, xoff: 0, yoff: 0, cube }, image)
+    let copied = ctx.redefine_images(tex_id, |ctx| {
+        let (image, fresh) = ctx.textures.get_mut(&tex_id).unwrap().define_image(ctx.device.as_mut(), level, layer, w, h, fmt, internal, usage)?;
+        let src = read_source(ctx)?;
+        copy_image(ctx, src, (x, y, width, height), CopyDst { tex_id, level, layer, xoff: 0, yoff: 0, cube }, image, !fresh)?;
+        ctx.textures.get_mut(&tex_id).unwrap().upload_types.remove(&(level, layer));
+        Ok(())
+    });
+    copied.or_else(|e: UploadError| { e.record(ctx); Ok(()) })
 }
 
 /// `copyTexSubImage2D` (`VOLUME == false`) and `copyTexSubImage3D` (`zoff` picks the layer).

@@ -313,7 +313,7 @@ impl PageSession {
             };
             if let Some(PostBody { content_type, bytes }) = body {
                 job.method = "POST".into();
-                job.headers = vec![("Content-Type".into(), content_type)];
+                job.headers = vec![("Content-Type".into(), content_type.into())];
                 job.body = bytes;
             }
             if initiator.popup_action != PopupAction::Replace {
@@ -335,7 +335,7 @@ impl PageSession {
         if self.js.is_none() { return self.navigate_with(job, events); }
         let (target, features) = crate::frames_nav::element_window(&self.host, form, target);
         let body = (job.method == "POST").then(|| PostBody {
-            content_type: job.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default(),
+            content_type: job.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_string()).unwrap_or_default(),
             bytes: std::mem::take(&mut job.body),
         });
         let previous = self.switch_realm(self.node_frame(form));
@@ -433,6 +433,8 @@ impl PageSession {
             }
             SiteLoad::Transfer(transfer) => {
                 self.leave(&mut events);
+                // The load began in the session that asked, not with its arrival here.
+                if let Some(started) = transfer.started { self.load_started = started; }
                 self.commit_response(std::sync::Arc::unwrap_or_clone(transfer), &mut events);
             }
         }

@@ -129,7 +129,7 @@ impl Widget for DevToolsTabs {
         let width = cx.peek_walk_turtle(walk).size.x;
         let compact = width < 455.;
         if self.compact != Some(compact) {
-            for ((_, path, _), (name, icon)) in PANES.into_iter().zip([
+            for ((_, tab, _), (name, icon)) in PANES.into_iter().zip([
                 ("Console", ">_"),
                 ("Elements", "<>"),
                 ("Network", "⇄"),
@@ -137,13 +137,13 @@ impl Widget for DevToolsTabs {
                 ("Sources", "{}"),
                 ("Application", "▦"),
             ]) {
-                self.view.button(cx, path).set_text(cx, if compact { icon } else { name });
+                self.view.ui(cx).text(tab, if compact { icon } else { name });
             }
             self.compact = Some(compact);
         }
         let summary = width >= 545.;
         if self.summary_visible != Some(summary) {
-            self.view.label(cx, ids!(tools_summary)).set_visible(cx, summary);
+            self.view.ui(cx).show(id!(tools_summary), summary);
             self.summary_visible = Some(summary);
         }
         self.view.draw_walk(cx, scope, walk)
@@ -183,13 +183,13 @@ pub(crate) fn mark_button(cx: &mut Cx, mut button: ButtonRef, selected: bool) {
     }
 }
 
-const PANES: [(DevToolsTab, &[LiveId], &[LiveId]); 6] = [
-    (DevToolsTab::Console, ids!(tab_console), ids!(console_pane)),
-    (DevToolsTab::Elements, ids!(tab_elements), ids!(elements_pane)),
-    (DevToolsTab::Network, ids!(tab_network), ids!(network_pane)),
-    (DevToolsTab::Performance, ids!(tab_perf), ids!(perf_pane)),
-    (DevToolsTab::Sources, ids!(tab_sources), ids!(sources_pane)),
-    (DevToolsTab::Application, ids!(tab_application), ids!(application_pane)),
+const PANES: [(DevToolsTab, LiveId, LiveId); 6] = [
+    (DevToolsTab::Console, id!(tab_console), id!(console_pane)),
+    (DevToolsTab::Elements, id!(tab_elements), id!(elements_pane)),
+    (DevToolsTab::Network, id!(tab_network), id!(network_pane)),
+    (DevToolsTab::Performance, id!(tab_perf), id!(perf_pane)),
+    (DevToolsTab::Sources, id!(tab_sources), id!(sources_pane)),
+    (DevToolsTab::Application, id!(tab_application), id!(application_pane)),
 ];
 
 pub(crate) struct DockState {
@@ -206,6 +206,7 @@ impl Default for DockState {
 
 impl crate::App {
     pub(crate) fn set_devtools(&mut self, cx: &mut Cx, tab: Option<DevToolsTab>) {
+        if tab.is_some() { crate::lazy_panel::ensure(cx, &self.ui, id!(console_panel)); }
         if tab != Some(DevToolsTab::Elements) {
             self.set_picker(cx, false);
         }
@@ -237,8 +238,7 @@ impl crate::App {
             self.devtools_tab = tab;
             for (kind, button, pane) in PANES {
                 let active = kind == tab;
-                self.ui.widget(cx, pane).set_visible(cx, active);
-                let mut button = self.ui.button(cx, button);
+                let mut button = self.ui.ui(cx).show(pane, active).at(button).as_button();
                 if active {
                     script_apply_eval!(cx, button, {draw_bg +: {active: 1.0}
                         draw_text +: {color: mod.browser_theme.tab_text color_focus: mod.browser_theme.tab_text}});
@@ -247,12 +247,10 @@ impl crate::App {
                         draw_text +: {color: mod.browser_theme.tab_text_inactive color_focus: mod.browser_theme.tab_text_inactive}});
                 }
             }
-            self.ui
-                .button(cx, ids!(tools_clear))
-                .set_visible(cx, matches!(tab, DevToolsTab::Console | DevToolsTab::Network | DevToolsTab::Performance));
-            self.ui.label(cx, ids!(tools_summary)).set_text(cx, "");
+            let ui = &mut self.ui.ui(cx);
+            ui.show(id!(tools_clear), matches!(tab, DevToolsTab::Console | DevToolsTab::Network | DevToolsTab::Performance));
+            ui.text(id!(tools_summary), "").show(id!(log_loss), false);
             self.console_revision = None;
-            self.ui.view(cx, ids!(log_loss)).set_visible(cx, false);
             self.refresh_devtools(cx);
         }
         if self.focus_console_after_draw {
@@ -279,7 +277,7 @@ impl crate::App {
         };
         split.set_axis(cx, axis);
         split.set_align(cx, SplitterAlign::FromB(size));
-        self.ui.button(cx, ids!(tools_dock)).set_text(cx, label);
+        self.ui.ui(cx).text(id!(tools_dock), label);
     }
 
     pub(crate) fn toggle_picker(&mut self, cx: &mut Cx) {
@@ -297,6 +295,7 @@ impl crate::App {
             w.highlight(cx, None);
         });
         let mut button = self.ui.button(cx, ids!(picker));
+        if button.is_empty() { return; }
         if active {
             script_apply_eval!(cx, button, {draw_bg +: {active: 1.0}
                 draw_text +: {color: mod.browser_theme.dt_accent_text color_hover: mod.browser_theme.dt_accent_text
@@ -327,15 +326,12 @@ impl crate::App {
     }
 
     fn show_log_loss(&self, cx: &mut Cx, dropped: u64) {
-        self.ui.view(cx, ids!(log_loss)).set_visible(cx, dropped != 0);
+        let ui = &mut self.ui.ui(cx);
+        ui.show(id!(log_loss), dropped != 0);
         if dropped == 0 { return; }
-        let count = if self.devtools_tab == DevToolsTab::Network && dropped == u64::from(u32::MAX) {
-            format!("{dropped}+")
-        } else {
-            dropped.to_string()
-        };
+        let more = if self.devtools_tab == DevToolsTab::Network && dropped == u64::from(u32::MAX) { "+" } else { "" };
         let noun = if dropped == 1 { "entry" } else { "entries" };
-        self.ui.label(cx, ids!(loss_text)).set_text(cx, &format!("Log full · {count} older {noun} removed"));
+        ui.text(id!(loss_text), format_args!("Log full · {dropped}{more} older {noun} removed"));
     }
 
     pub(crate) fn refresh_devtools(&mut self, cx: &mut Cx) {
@@ -346,11 +342,7 @@ impl crate::App {
         match self.devtools_tab {
             DevToolsTab::Console => {
                 let node = self.with_webview(cx, |cx, w| w.devtools_inspected_node(cx)).flatten();
-                let pill = self.ui.button(cx, ids!(inspected));
-                pill.set_visible(cx, node.is_some());
-                if let Some(n) = node {
-                    pill.set_text(cx, &format!("$0 · {n}"));
-                }
+                self.ui.ui(cx).text_or_hide(id!(inspected), node.map(|n| format!("$0 · {n}")));
                 let old = self.console_revision;
                 let update = self
                     .with_webview(cx, |_, w| {
@@ -417,33 +409,25 @@ impl crate::App {
                 pane.finish_export(cx, actions);
             }
         }
-        if self.ui.button(cx, ids!(console_btn)).clicked(actions)
-            || self.ui.button(cx, ids!(menu_console)).clicked(actions)
-        {
-            self.set_menu_open(cx, false);
-            self.toggle_devtools(cx);
-            return;
+        let mut clear = false;
+        for id in self.ui.clicks(cx, actions) {
+            match id {
+                id!(console_btn) | id!(menu_console) => {
+                    self.set_menu_open(cx, false);
+                    return self.toggle_devtools(cx);
+                }
+                _ if !self.devtools_open => {}
+                id!(tools_close) => return self.set_devtools(cx, None),
+                id!(tools_dock) => return self.switch_dock(cx),
+                id!(picker) => return self.toggle_picker(cx),
+                id!(tools_clear) => clear = true,
+                _ => if let Some((tab, ..)) = PANES.iter().find(|pane| pane.1 == id) {
+                    return self.set_devtools(cx, Some(*tab));
+                }
+            }
         }
         if !self.devtools_open {
             return;
-        }
-        if self.ui.button(cx, ids!(tools_close)).clicked(actions) {
-            self.set_devtools(cx, None);
-            return;
-        }
-        if self.ui.button(cx, ids!(tools_dock)).clicked(actions) {
-            self.switch_dock(cx);
-            return;
-        }
-        if self.ui.button(cx, ids!(picker)).clicked(actions) {
-            self.toggle_picker(cx);
-            return;
-        }
-        for (tab, button, _) in PANES {
-            if self.ui.button(cx, button).clicked(actions) {
-                self.set_devtools(cx, Some(tab));
-                return;
-            }
         }
         match self.devtools_tab {
             DevToolsTab::Elements => {
@@ -456,7 +440,7 @@ impl crate::App {
                 self.refresh_devtools(cx);
             }
             DevToolsTab::Console => {
-                if self.ui.button(cx, ids!(tools_clear)).clicked(actions) {
+                if clear {
                     self.with_webview(cx, |cx, w| w.clear_console(cx));
                     self.refresh_devtools(cx);
                 }
@@ -468,7 +452,6 @@ impl crate::App {
                 });
             }
             DevToolsTab::Network => {
-                let clear = self.ui.button(cx, ids!(tools_clear)).clicked(actions);
                 let widget = self.ui.widget(cx, ids!(network_pane));
                 self.with_webview(cx, |cx, w| {
                     if let Some(mut pane) = widget.borrow_mut::<NetworkPane>() {
@@ -479,7 +462,6 @@ impl crate::App {
             }
             DevToolsTab::Performance => {
                 let widget = self.ui.widget(cx, ids!(perf_pane));
-                let clear = self.ui.button(cx, ids!(tools_clear)).clicked(actions);
                 for action in
                     actions.filter_widget_actions_cast::<crate::devtools_perf::PerfAction>(widget.widget_uid())
                 {
@@ -519,7 +501,6 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
-        let panel = app.ui.widget(&cx, ids!(console_panel));
         let split = app.ui.splitter(&cx, ids!(devtools_split));
         let visits = |split: &SplitterRef| {
             let mut ids = Vec::new();
@@ -530,9 +511,14 @@ mod tests {
         };
         app.set_devtools(&mut cx, None);
         assert_eq!(visits(&split), vec![id!(a)]);
-        assert!(!panel.visible());
+        assert!(app.ui.widget(&cx, ids!(console_panel)).is_empty(), "nothing is built for a dock that never opened");
         app.toggle_console(&mut cx);
-        assert!(panel.visible() && visits(&split).contains(&id!(console_panel)));
+        let panel = app.ui.widget(&cx, ids!(console_panel));
+        assert!(!panel.is_empty() && panel.visible() && visits(&split).contains(&id!(console_slot)));
+        app.toggle_console(&mut cx);
+        assert!(!panel.visible() && visits(&split) == vec![id!(a)]);
+        app.toggle_console(&mut cx);
+        assert!(panel.visible());
         let warning = app.ui.widget(&cx, ids!(log_loss));
         assert!(!warning.visible());
         app.show_log_loss(&mut cx, 13);

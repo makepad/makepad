@@ -140,7 +140,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         h.config.broadcast_hub = Some(h.config.shared_sw_registry.shared.broadcasts());
     }
     method(vm, vm.global, "structuredClone", 1, |cx, t, a| {
-        crate::window_attributes::receiver(cx, t, true)?;
+        let window = crate::window_attributes::receiver(cx, t, true)?;
         if a.is_empty() {
             return Err(cx.vm.type_error("Expected a value"));
         }
@@ -149,6 +149,19 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             return Err(cx.vm.type_error("Expected structured clone options"));
         }
         let transfer = if options.is_nullish() { JsValue::UNDEFINED } else { prop(cx, options, "transfer")? };
+        let realm = with_host(cx, |_, h| {
+            let frame = h.frames.by_window.get(&window).copied();
+            let doc = crate::frame_proxy::context_doc(h, frame).unwrap_or(h.page.doc);
+            Ok(h.doc_realm_id(doc))
+        })?;
+        if realm != cx.vm.current_realm() {
+            let payload = crate::structured_wire::serialize_with_transfer(cx, a[0], transfer, None)?;
+            let ports = payload.ports.clone();
+            return cx.in_realm(realm, |cx| {
+                let (copy, _) = crate::structured_wire::deserialize_wire(cx, payload)?;
+                with_host(cx, |_, h| { crate::messaging_js::take_ports(h, &ports); Ok(copy) })
+            });
+        }
         if transfer.is_undefined() { return structured_clone_value(cx, a[0]); }
         let (copy, ports) = crate::structured_wire::clone_with_ports(cx, a[0], transfer)?;
         with_host(cx, |_, h| { crate::messaging_js::take_ports(h, &ports); Ok(copy) })
@@ -221,7 +234,7 @@ fn origin_host(h: &WebHost, doc: NodeId) -> String {
     } else {
         h.document_origin(doc)
     };
-    match origin { makepad_web_net::Origin::Tuple { host, .. } => host, _ => String::new() }
+    match origin { makepad_web_net::Origin::Tuple { host, .. } => host.into(), _ => String::new() }
 }
 
 pub(crate) fn secure_context(h: &WebHost) -> bool {
@@ -367,6 +380,7 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, doc, "forms", Some(|cx, t, _| elements_by(cx, t, Lookup::Forms, "")), None);
     accessor(vm, doc, "scripts", Some(|cx, t, _| elements_by(cx, t, Lookup::Scripts, "")), None);
     accessor(vm, doc, "images", Some(|cx, t, _| elements_by(cx, t, Lookup::Images, "")), None);
+    accessor(vm, doc, "applets", Some(|cx, t, _| elements_by(cx, t, Lookup::Applets, "")), None);
     accessor(vm, doc, "links", Some(|cx, t, _| elements_by(cx, t, Lookup::Links, "")), None);
     accessor(vm, doc, "embeds", Some(|cx, t, _| elements_by(cx, t, Lookup::Embeds, "")), None);
     accessor(vm, doc, "plugins", Some(|cx, t, _| elements_by(cx, t, Lookup::Embeds, "")), None);
@@ -382,7 +396,11 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
         });
         method(vm, p, "getElementsByClassName", 1, |cx, t, a| { crate::dom_bindings::require_args(cx, a, 1)?; let s = cx.to_string(arg(a, 0))?; crate::js_host::in_receiver_realm(cx, t, |cx| elements_by(cx, t, Lookup::Class, &s)) });
     }
-    method(vm, doc, "getElementsByName", 1, |cx, t, a| { let s = cx.to_string(arg(a, 0))?; elements_by(cx, t, Lookup::Name, &s) });
+    method(vm, doc, "getElementsByName", 1, |cx, t, a| {
+        crate::dom_bindings::require_args(cx, a, 1)?;
+        let s = cx.to_string(a[0])?;
+        elements_by(cx, t, Lookup::Name, &s)
+    });
 }
 
 /// The child frame whose Window `t` is (`None` = the top-level Window); enforces same-origin
@@ -485,14 +503,14 @@ pub(crate) fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsR
     };
     let payload = crate::structured_wire::serialize_transfers(cx, msg, &transfer, None)?;
     let (vm, h) = host_parts(cx)?;
-    let source_ctx = crate::frame_proxy::caller_context(vm, h);
+    let Some(source_doc) = crate::frame_proxy::incumbent_document(vm, h) else { return Ok(JsValue::UNDEFINED) };
+    let source_ctx = crate::frame_proxy::doc_context(h, source_doc);
     let remote_child = target_ctx.and_then(|id| h.frames.by_iframe.get(&id)?.remote?.1);
     if external_parent || remote_child.is_some() {
-        let doc = crate::frame_proxy::context_doc(h, source_ctx).unwrap_or(h.page.doc);
-        if !h.document_origin(doc).same_origin(&h.page.origin) { return Ok(JsValue::UNDEFINED); }
+        if !h.document_origin(source_doc).same_origin(&h.page.origin) { return Ok(JsValue::UNDEFINED); }
         let origin = match parsed {
             Some(origin) => origin.to_string(),
-            None if target_origin == "/" => h.document_origin(doc).to_string(),
+            None if target_origin == "/" => h.document_origin(source_doc).to_string(),
             None => target_origin,
         };
         h.frames.outbound.push(crate::site_wire::FrameMessage { child: remote_child, target_origin: origin, payload });
@@ -501,7 +519,6 @@ pub(crate) fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsR
     let Some(target_doc) = crate::frame_proxy::context_doc(h, target_ctx) else {
         return Ok(JsValue::UNDEFINED);
     };
-    let source_doc = crate::frame_proxy::context_doc(h, source_ctx).unwrap_or(h.page.doc);
     // Origins compare as origins: two opaque (sandboxed) documents never match as "null".
     let target_o = h.document_origin(target_doc);
     let source_o = h.document_origin(source_doc);
@@ -538,16 +555,21 @@ pub(crate) fn metric(cx: &mut JsContext, key: &str) -> JsResult<JsValue> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Lookup { Forms, Scripts, Images, Links, Embeds, Anchors, All, Tag, Class, Name, Elements, FieldsetElements }
+enum Lookup { Forms, Scripts, Images, Applets, Links, Embeds, Anchors, All, Tag, Class, Name, Elements, FieldsetElements }
 
 /// The elements under `t` (`document.forms`, `getElementsBy*`, `form.elements`), in document order.
 fn elements_by(cx: &mut JsContext, t: JsValue, lookup: Lookup, query: &str) -> JsResult<JsValue> {
     let (vm, h, root) = node_parts(cx, t)?;
     use crate::collections_js::{query_collection, wrap_collection, wrap_html_all_collection, LiveCollection, LiveCollectionKind};
+    if !matches!(lookup, Lookup::Tag | Lookup::Class | Lookup::Elements | Lookup::FieldsetElements)
+        && !h.page.dom.node(root).is_some_and(|node| node.is_document()) {
+        return Err(vm.type_error("Expected Document"));
+    }
     let kind = match lookup {
         Lookup::Forms => LiveCollectionKind::Forms,
         Lookup::Scripts => LiveCollectionKind::Scripts,
         Lookup::Images => LiveCollectionKind::Images,
+        Lookup::Applets => LiveCollectionKind::Applets,
         Lookup::Links => LiveCollectionKind::Links,
         Lookup::Embeds => LiveCollectionKind::Embeds,
         Lookup::Anchors => LiveCollectionKind::Anchors,
@@ -723,14 +745,17 @@ pub(crate) fn fire_at(cx: &mut JsContext, node: NodeId, class: &str, kind: &str,
 /// `element.click()`: a synthetic `click` whose activation behavior runs inside
 /// `events_js::dispatch` per WHATWG DOM §2.9.
 pub(crate) fn click(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let node = with_dom_node(cx, t, |_, h, n| {
+    let node = with_dom_node(cx, t, |vm, h, n| {
+        if !crate::html_interfaces::implements(h, n, "HTMLElement") { return Err(vm.type_error("Expected HTMLElement")); }
         let dom = &h.page.dom;
         let control = dom.element_data(n).is_some_and(|e| is_listed(e) && e.tag != "object" && e.tag != "output");
-        Ok((dom.element_data(n).is_some() && !(control && is_disabled(dom, n))).then_some(n))
+        if control && is_disabled(dom, n) { return Ok(None); }
+        Ok(h.events.click_in_progress.insert(n).then_some(n))
     })?;
     let Some(node) = node else { return Ok(JsValue::UNDEFINED) };
-    let _ = fire_at(cx, node, "MouseEvent", "click", true, true)?;
-    Ok(JsValue::UNDEFINED)
+    let result = fire_at(cx, node, "MouseEvent", "click", true, true);
+    host_parts(cx)?.1.events.click_in_progress.remove(&node);
+    result.map(|_| JsValue::UNDEFINED)
 }
 
 fn clone_error<T>(cx: &mut JsContext, message: &str) -> JsResult<T> {
@@ -770,11 +795,20 @@ impl Serializer {
         cx.vm.check_alloc(128)?;
         let class = cx.vm.object_class(src);
         if class == ObjectClass::Ordinary {
+            if let Some(files) = with_host(cx, |vm, h| Ok(crate::blob_js::file_list_contents(vm, h, value)))? {
+                let mut copies = Vec::with_capacity(files.len());
+                for file in files { copies.push(self.copy(cx, file, depth + 1)?.as_obj().unwrap()); }
+                let list = with_host(cx, |vm, h| Ok(crate::blob_js::file_list(vm, h, &copies)))?;
+                return Ok(self.remember(cx, src, list));
+            }
             if let Some((kind, values)) = crate::cssom_extra::geometry::serialize(cx, src)? {
                 let copy = crate::cssom_extra::geometry::deserialize(cx, kind, &values)?;
                 let Some(copy) = copy.as_obj() else { return clone_error(cx, "Cannot clone this geometry object") };
                 return Ok(self.remember(cx, src, copy));
             }
+        }
+        if matches!(class, ObjectClass::DataView | ObjectClass::TypedArray) && !cx.vm.view_range_valid(src) {
+            return clone_error(cx, "Cannot clone an out-of-bounds view");
         }
         let r = &cx.vm.realm;
         let dest = match class {
@@ -800,16 +834,21 @@ impl Serializer {
             ObjectClass::Error => {
                 let name = prop(cx, value, "name")?;
                 let name = name.as_str_id().map_or_else(|| "Error".into(), |s| cx.vm.str_of(s).to_string());
-                let message = prop(cx, value, "message")?;
-                let message = cx.to_string(message)?;
+                let dom = with_host(cx, |vm, h| Ok(vm.object_proto(src).is_some_and(|p| h.is_dom_exception_proto(p))))?;
+                let has_message = dom || cx.vm.own_flags(src, Atom::MESSAGE).is_some_and(|f| f.0 & PropFlags::ACCESSOR == 0);
+                let message = if has_message {
+                    let msg = cx.get_v(value, Atom::MESSAGE)?;
+                    cx.to_string(msg)?.to_string()
+                } else { String::new() };
                 let dest = with_host(cx, |vm, h| {
                     let proto = vm.object_proto(src);
-                    if proto.is_some_and(|p| h.is_dom_exception_proto(p)) {
+                    if dom {
                         let JsException::Thrown(v) = h.dom_exception(vm, &name, &message) else { unreachable!() };
                         Ok(v.as_obj().unwrap())
                     } else {
                         let p = proto.filter(|p| vm.realm.error_protos.contains(p)).unwrap_or(vm.realm.error_protos[0]);
                         let o = vm.new_error_with_proto(p, &name, &message);
+                        if !has_message { vm.delete_own(o, Atom::MESSAGE); }
                         let v = vm.new_string(&name);
                         vm.define_value(o, Atom::NAME, v, PropFlags::HIDDEN);
                         Ok(o)
@@ -829,6 +868,9 @@ impl Serializer {
                     return clone_error(cx, "A MediaSourceHandle must be transferred");
                 }
                 if let Some(block) = cx.vm.shared_block(src) {
+                    if !with_host(cx, |_, h| Ok(crate::structured_wire::isolated(h)))? {
+                        return clone_error(cx, "SharedArrayBuffer requires cross-origin isolation");
+                    }
                     cx.vm.check_alloc(block.byte_len())?;
                     cx.vm.wrap_shared_buffer(block)
                 } else {
@@ -845,7 +887,10 @@ impl Serializer {
             ObjectClass::DataView => {
                 let view = cx.vm.data_view_info(src).unwrap();
                 let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
-                match cx.vm.try_alloc_data_view(b, view.byte_offset, view.byte_len) {
+                let copy = if cx.vm.view_tracks_length(view.buffer, src) {
+                    cx.vm.try_alloc_tracking_view(None, b, view.byte_offset)
+                } else { cx.vm.try_alloc_data_view(b, view.byte_offset, view.byte_len) };
+                match copy {
                     Some(o) => o,
                     None => return clone_error(cx, "Cannot serialize this value"),
                 }
@@ -853,7 +898,10 @@ impl Serializer {
             ObjectClass::TypedArray => {
                 let view = cx.vm.typed_array_info(src).unwrap();
                 let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
-                match cx.vm.try_alloc_typed_array(view.kind, b, view.byte_offset, view.len) {
+                let copy = if cx.vm.view_tracks_length(view.buffer, src) {
+                    cx.vm.try_alloc_tracking_view(Some(view.kind), b, view.byte_offset)
+                } else { cx.vm.try_alloc_typed_array(view.kind, b, view.byte_offset, view.len) };
+                match copy {
                     Some(o) => o,
                     None => return clone_error(cx, "Cannot serialize this value"),
                 }

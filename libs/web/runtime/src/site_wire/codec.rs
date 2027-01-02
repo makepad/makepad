@@ -3,6 +3,7 @@
 //! decode. Display lists and page input use the same validated codec as the renderer.
 use super::*;
 use std::sync::Arc;
+use makepad_compact_str::CompactStr;
 use makepad_web_types::domain_ipc;
 
 type Error = SiteError;
@@ -15,6 +16,8 @@ pub const SITE_WIRE_VERSION: u8 = 3;
 pub const WEBMCP_WIRE_VERSION: u8 = 6;
 /// Scene-only frames, commits and scroll synchronisation use the v7 extension.
 pub const SCENE_WIRE_VERSION: u8 = 7;
+/// Renderer init records with an additional VP8 capability.
+pub const RENDERER_INIT_WIRE_VERSION: u8 = 10;
 
 pub const WIRE_KIND_COMMAND: u8 = 0;
 pub const WIRE_KIND_EVENT: u8 = 1;
@@ -189,6 +192,12 @@ fn string<'a>(input: &mut Decoder<'a>) -> Result<&'a str> {
 impl Wire for String {
     fn put(&self, out: &mut Vec<u8>) -> Result<()> { put_str(self, out) }
     fn get(input: &mut Decoder<'_>) -> Result<Self> { Ok(string(input)?.to_owned()) }
+}
+
+/// The bytes of a `String`.
+impl Wire for CompactStr {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> { put_str(self, out) }
+    fn get(input: &mut Decoder<'_>) -> Result<Self> { Ok(string(input)?.into()) }
 }
 
 impl Wire for Arc<str> {
@@ -431,8 +440,23 @@ pub fn decode_bulk_header(bytes: &[u8]) -> Result<BulkHeader> {
     Ok(header)
 }
 
-pub fn encode_renderer_init(init: &crate::RendererInitConfig) -> Result<Vec<u8>> { encode(WIRE_KIND_RENDERER_INIT, init) }
-pub fn decode_renderer_init(bytes: &[u8]) -> Result<crate::RendererInitConfig> { decode(WIRE_KIND_RENDERER_INIT, bytes) }
+pub fn encode_renderer_init(init: &crate::RendererInitConfig) -> Result<Vec<u8>> {
+    if init.media_capabilities.vp8 == Default::default() {
+        return encode(WIRE_KIND_RENDERER_INIT, init);
+    }
+    encode_version(WIRE_KIND_RENDERER_INIT, &(init.clone(), init.media_capabilities.vp8.clone()), RENDERER_INIT_WIRE_VERSION)
+}
+
+pub fn decode_renderer_init(bytes: &[u8]) -> Result<crate::RendererInitConfig> {
+    if bytes.get(1) != Some(&RENDERER_INIT_WIRE_VERSION) {
+        return decode(WIRE_KIND_RENDERER_INIT, bytes);
+    }
+    let ((mut init, vp8), _) = decode_frame::<(crate::RendererInitConfig, wt::media::CodecCapability)>(
+        WIRE_KIND_RENDERER_INIT, 0, bytes, &[RENDERER_INIT_WIRE_VERSION], FRAME_BUDGET,
+    )?;
+    init.media_capabilities.vp8 = vp8;
+    Ok(init)
+}
 
 pub fn encode_broker_request(id: crate::CapabilityId, op: &crate::BrokerOp) -> Result<Vec<u8>> {
     encode(WIRE_KIND_BROKER_REQUEST, &(id, op.clone()))
@@ -625,11 +649,11 @@ mod tests {
         let SiteCommand::ObserveWheel { tab_id, nav_epoch, doc_incarnation, dispatch: WheelDispatch::Start, x, y, dx, dy } = decoded else { panic!() };
         assert_eq!((tab_id, nav_epoch, doc_incarnation, x, y, dx, dy), (1, 2, 3, 4., 5., 6., -7.));
         let prediction = Some((9, wt::Point::new(0., 17.)));
-        let decision = SiteCommand::Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq: 8, dispatch: WheelDispatch::Chained, prediction, x, y, dx, dy };
+        let decision = SiteCommand::Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq: 8, dispatch: WheelDispatch::Chained, act: WheelAct::Step, prediction, x, y, dx, dy };
         let mut bytes = encode_command(&decision).unwrap();
         assert!(matches!(decode_command(&bytes), Ok(SiteCommand::Wheel {
             tab_id: 1, nav_epoch: 2, doc_incarnation: 3, wheel_seq: 8, dispatch: WheelDispatch::Chained,
-            prediction: decoded, x: 4., y: 5., dx: 6., dy: -7.,
+            act: WheelAct::Step, prediction: decoded, x: 4., y: 5., dx: 6., dy: -7.,
         }) if decoded == prediction));
         bytes[4] = 32;
         bytes.drain(37..55);
@@ -649,6 +673,18 @@ mod tests {
         assert!(matches!(decode_command(&bytes), Ok(SiteCommand::SyncLayerScrolls {
             doc_incarnation: 3, root: Some(p), layers, ..
         }) if p == wt::Point::new(x, y) && layers == [(7, x, y)]));
+    }
+
+    #[test]
+    fn a_compact_text_has_the_bytes_of_a_string() {
+        for text in ["", "GET", "caf\u{e9}", &"long ".repeat(20)] {
+            let (mut compact, mut string) = (Vec::new(), Vec::new());
+            CompactStr::from(text).put(&mut compact).unwrap();
+            text.to_string().put(&mut string).unwrap();
+            assert_eq!(compact, string);
+            let mut input = Decoder { input: &string, depth: 0, collections_left: 1024, allocation_left: 1024 };
+            assert_eq!(CompactStr::get(&mut input).unwrap(), text);
+        }
     }
 
     #[test]

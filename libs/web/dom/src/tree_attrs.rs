@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
+
 use crate::dirty::{attr_affects_layout_input, attr_flags};
 use crate::events::{MutationKind, MutationRecord};
 use crate::node::{Attr, AttrNamespace, NodeId};
@@ -22,6 +24,36 @@ impl Dom {
         self.get_attr(el, name).is_some()
     }
 
+    /// After reflecting the empty content attribute, associate its explicitly
+    /// assigned elements. Ordinary attribute writes discard this association.
+    pub fn set_attr_targets(&mut self, el: NodeId, name: &'static str, targets: &[NodeId]) {
+        let handles = targets.iter().filter_map(|&t| self.handle(t)).collect();
+        self.attr_targets.entry(el).or_default().insert(name, handles);
+    }
+
+    fn clear_attr_targets(&mut self, el: NodeId, ns: AttrNamespace, name: &str) {
+        if ns != AttrNamespace::None || self.attr_targets.is_empty() { return; }
+        if let Some(attrs) = self.attr_targets.get_mut(&el) {
+            attrs.remove(name);
+            if attrs.is_empty() { self.attr_targets.remove(&el); }
+        }
+    }
+
+    /// HTML associated elements. ID references are local to the same tree.
+    /// Explicit references may also point outwards through shadow hosts.
+    pub fn attr_targets(&self, el: NodeId, name: &str, raw: &str, list: bool) -> Vec<NodeId> {
+        if let Some(targets) = self.attr_targets.get(&el).and_then(|a| a.get(name)) {
+            return targets.iter().filter_map(|&handle| self.resolve(handle))
+                .filter(|&t| self.is_shadow_including_ancestor(self.subtree_root(t), el)).collect();
+        }
+        let root = self.subtree_root(el);
+        if list {
+            raw.split_ascii_whitespace().filter_map(|id| self.get_element_by_id(root, id)).collect()
+        } else {
+            self.get_element_by_id(root, raw).into_iter().collect()
+        }
+    }
+
     /// Sets an attribute by its qualified name; a no-op on a non-element.
     pub fn set_attr(&mut self, el: NodeId, name: &str, value: &str) {
         self.set_attr_ns(el, AttrNamespace::None, name, value);
@@ -30,6 +62,13 @@ impl Dom {
     /// Sets an attribute with its namespace. An existing attribute of the
     /// same qualified name keeps its position and takes the value.
     pub fn set_attr_ns(&mut self, el: NodeId, ns: AttrNamespace, name: &str, value: &str) {
+        self.put_attr(el, Attr { ns, name: name.into(), value: value.into() });
+    }
+
+    /// [`Self::set_attr_ns`] with texts that may already be shared.
+    pub(crate) fn put_attr(&mut self, el: NodeId, attr: Attr) {
+        let (ns, attr_name, value) = (attr.ns, attr.name.clone(), attr.value.clone());
+        let name = attr_name.as_str();
         let observed = self.events.has_observers();
         let Some((flags, touches_layout)) = self
             .element_data(el)
@@ -37,6 +76,7 @@ impl Dom {
         else {
             return;
         };
+        self.clear_attr_targets(el, ns, name);
         let attached = !self.is_detached_subtree(el);
         if attached {
             self.note_attr_snapshot(el, ns, name);
@@ -46,21 +86,21 @@ impl Dom {
             return;
         };
         let old = match data.attrs.iter_mut().find(|a| a.ns == ns && a.name == name) {
-            Some(attr) => Some(std::mem::replace(&mut attr.value, value.to_string())),
+            Some(old) => Some(std::mem::replace(&mut old.value, attr.value)),
             None => {
-                data.attrs.push(Attr { ns, name: name.to_string(), value: value.to_string() });
+                data.attrs.push(attr);
                 None
             }
         };
         if ns == AttrNamespace::None && name == "class" {
-            data.classes = split_classes(value);
+            data.classes = split_classes(&value);
         }
         if ns == AttrNamespace::None && name == "id" {
             if let Some(old) = &old {
                 self.unindex_id(old, el);
             }
             if !value.is_empty() {
-                self.id_index.entry(value.to_string()).or_default().push(el);
+                self.id_index.entry(value).or_default().push(el);
             }
         }
         if old.is_none() {
@@ -72,7 +112,7 @@ impl Dom {
         self.aspects_attr(el, ns, name);
         if observed {
             self.queue_mutation(MutationRecord {
-                attribute_name: Some(name.to_string()),
+                attribute_name: Some(attr_name),
                 attribute_namespace: (ns != AttrNamespace::None).then_some(ns),
                 old_value: old,
                 ..MutationRecord::new(MutationKind::Attributes, el)
@@ -95,6 +135,7 @@ impl Dom {
         if self.element_data(el).and_then(|d| d.attr_ns(ns, name)).is_none() {
             return;
         }
+        self.clear_attr_targets(el, ns, name);
         let attached = !self.is_detached_subtree(el);
         if attached {
             self.note_attr_snapshot(el, ns, name);
@@ -126,7 +167,7 @@ impl Dom {
         self.aspects_attr(el, ns, name);
         if observed {
             self.queue_mutation(MutationRecord {
-                attribute_name: Some(name.to_string()),
+                attribute_name: Some(name.into()),
                 attribute_namespace: (ns != AttrNamespace::None).then_some(ns),
                 old_value: Some(old),
                 ..MutationRecord::new(MutationKind::Attributes, el)
@@ -170,11 +211,11 @@ impl Dom {
 
 /// The classes of a `class` value: split on ASCII whitespace, without
 /// duplicates; no allocation for a value without any.
-fn split_classes(value: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn split_classes(value: &str) -> Vec<CompactStr> {
+    let mut out: Vec<CompactStr> = Vec::with_capacity(value.split_ascii_whitespace().count());
     for class in value.split_ascii_whitespace() {
         if !out.iter().any(|c| c == class) {
-            out.push(class.to_string());
+            out.push(class.into());
         }
     }
     out

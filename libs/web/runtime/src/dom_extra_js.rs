@@ -6,6 +6,7 @@ use crate::custom_elements_js::{mutated, upgrade_new};
 use crate::dom_bindings::{detach, insert, require_args};
 use crate::js_host::{accessor, arg, field, method, own, prop, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost};
 use crate::shadow_js::node_id;
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, PropFlags};
@@ -152,8 +153,10 @@ fn adjacent(h: &WebHost, el: NodeId, position: &str) -> Option<Option<(NodeId, O
 fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) -> JsResult<JsValue> {
     require_args(cx, a, 2)?;
     let position = cx.to_string(arg(a, 0))?;
-    let text = if kind == "element" { None } else if kind == "html" { Some(crate::trusted_types_js::verify_html(cx, arg(a, 1), "Element insertAdjacentHTML")?) } else { Some(cx.to_string(arg(a, 1))?.to_string()) };
-    if let Some(text) = &text {
+    let markup = if kind == "html" { Some(crate::trusted_types_js::verify_html(cx, arg(a, 1), "Element insertAdjacentHTML")?) } else { None };
+    let plain = if kind == "text" { Some(cx.to_string(arg(a, 1))?) } else { None };
+    let text = markup.as_deref().or(plain.as_deref());
+    if let Some(text) = text {
         crate::dom_bindings::maybe_reap_dom(cx, if kind == "html" { crate::dom_bindings::markup_nodes(text) } else { 1 })?;
     }
     let value = with_dom_node(cx, t, |vm, h, el| {
@@ -168,7 +171,7 @@ fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) ->
             "element" => h.node(vm, arg(a, 1), HostClass::Node)?,
             "text" => {
                 if h.page.dom.node_count() >= h.config.max_dom_nodes { return Err(vm.range_error("DOM node limit exceeded")); }
-                let t = h.page.dom.create_text(text.as_deref().unwrap_or(""));
+                let t = h.page.dom.create_text(text.unwrap_or(""));
                 h.own_detached(t, h.owner_document(el));
                 t
             }
@@ -176,7 +179,7 @@ fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) ->
                 if h.page.dom.node(parent).is_some_and(|n| n.is_document()) {
                     return Err(h.dom_exception(vm, "NoModificationAllowedError", "Cannot insert next to the root"));
                 }
-                insertion_fragment(vm, h, parent, text.as_deref().unwrap_or(""))?
+                insertion_fragment(vm, h, parent, text.unwrap_or(""))?
             }
         };
         insert(vm, h, parent, node, before)?;
@@ -234,14 +237,22 @@ const HTML_STREAM: &str = "(function (node, id, write, close) { \
 return new WritableStream({ write(chunk) { write(id, chunk, node); }, \
 close() { close(id, false, node); }, abort() { close(id, true, node); } }); })";
 
+pub(crate) fn fragment_runs_scripts(cx: &mut JsContext, options: JsValue) -> JsResult<bool> {
+    if !options.is_object() { return Ok(false); }
+    let value = prop(cx, options, "runScripts")?;
+    if !cx.vm.truthy(value) { return Ok(false); }
+    // Never opt into execution if the caller relies on a filter we cannot apply.
+    if !prop(cx, options, "sanitizer")?.is_undefined() {
+        let (vm, h) = host_parts(cx)?;
+        return Err(h.dom_exception(vm, "NotSupportedError", "Cannot run scripts with an unsupported sanitizer"));
+    }
+    Ok(true)
+}
+
 /// `streamHTMLUnsafe` and its append, prepend, before, after and replaceWith forms: a
 /// writable whose chunks are parsed straight into their place as they arrive.
 fn stream_html(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
-    let options = arg(a, 0);
-    let run_scripts = options.is_object() && {
-        let value = prop(cx, options, "runScripts")?;
-        cx.vm.truthy(value)
-    };
+    let run_scripts = fragment_runs_scripts(cx, arg(a, 0))?;
     let id = with_dom_node(cx, t, |vm, h, el| {
         let content = h.page.dom.template_content(el).unwrap_or(el);
         let (parent, before) = match op {
@@ -340,21 +351,21 @@ fn step_html_stream(h: &mut WebHost, stream: &mut crate::documents::HtmlStream) 
 
 fn attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     if op == "toggleAttribute" { require_args(cx, a, 1)?; }
-    let name = if op == "toggleAttribute" { Some(cx.to_string(arg(a, 0))?.to_string()) } else { None };
+    let name = if op == "toggleAttribute" { Some(cx.to_string(arg(a, 0))?) } else { None };
     let force = (op == "toggleAttribute" && a.len() > 1).then(|| cx.vm.truthy(a[1]));
     let value = with_dom_node(cx, t, |vm, h, n| {
         match op {
             "hasAttributes" => Ok(JsValue::from_bool(h.attrs.iter(&h.page.dom, n).len() != 0)),
             "toggleAttribute" => {
-                let raw = name.unwrap_or_default();
-                if !crate::attributes::valid_attr_name(&raw) {
+                let raw = name.as_deref().unwrap_or("");
+                if !crate::attributes::valid_attr_name(raw) {
                     return Err(h.dom_exception(vm, "InvalidCharacterError", "Invalid attribute name"));
                 }
-                let has = h.get_attr_qualified(n, &raw).is_some();
+                let has = h.get_attr_qualified(n, raw).is_some();
                 let want = force.unwrap_or(!has);
                 if want != has {
-                    if want { h.set_attr_qualified(vm, n, &raw, "")?; }
-                    else { h.remove_attr_qualified(n, &raw); }
+                    if want { h.set_attr_qualified(vm, n, raw, "")?; }
+                    else { h.remove_attr_qualified(n, raw); }
                 }
                 Ok(JsValue::from_bool(want))
             }
@@ -469,7 +480,8 @@ fn xml_doctype(src: &str) -> Option<([&str; 3], usize)> {
 /// A small XML parser into `doc`: elements, attributes, text, CDATA and
 /// comments, processing instructions and the DOCTYPE. Element
 /// case is kept. Iterative, and bounded by depth and the node limit.
-pub(crate) fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, doc: NodeId, src: &str, max_nodes: usize) -> Result<(), String> {
+pub(crate) fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, attributes: &mut crate::attributes::Attributes,
+    doc: NodeId, src: &str, max_nodes: usize) -> Result<(), String> {
     // Keep only declarations in scope. A closing tag restores the previous
     // bindings, including the default namespace, without walking the DOM.
     let mut declarations: Vec<(&str, Cow<'_, str>)> = Vec::new();
@@ -559,29 +571,44 @@ pub(crate) fn parse_xml(dom: &mut Dom, info: &mut crate::documents::Documents, d
                 root_seen = true;
             }
             let (prefix, local) = name.split_once(':').map_or((None, name), |(p, l)| (Some(p), l));
-            let uri = attrs.iter().chain(declarations.iter().rev()).find_map(|&(key, ref value)| {
-                let declares = match prefix {
-                    Some(p) => key.strip_prefix("xmlns:") == Some(p),
-                    None => key == "xmlns",
-                };
-                declares.then_some(value.as_ref())
-            }).unwrap_or(if prefix == Some("xml") { XML_NAMESPACE } else { "" });
-            budget(dom)?;
-            let el = info.create_element(dom, uri, prefix, local);
+            // Declarations apply to every name in the tag, even those before them.
             let watermark = declarations.len();
+            declarations.extend(attrs.iter().filter(|(k, _)| *k == "xmlns" || k.starts_with("xmlns:")).cloned());
+            let resolve = |prefix: Option<&str>| match prefix {
+                Some("xml") => Some(XML_NAMESPACE),
+                Some("xmlns") => Some(makepad_web_dom::XMLNS_NAMESPACE),
+                _ => declarations.iter().rev().find_map(|(key, value)| {
+                    (key.strip_prefix("xmlns:") == prefix).then_some(value.as_ref())
+                }),
+            };
+            budget(dom)?;
+            let el = info.create_element(dom, resolve(prefix).unwrap_or(""), prefix, local);
+            let mut extended = Vec::new();
             for (key, value) in attrs {
-                let ns = if key == "xmlns" || key.starts_with("xmlns:") {
-                    AttrNamespace::Xmlns
-                } else if key.starts_with("xml:") {
-                    AttrNamespace::Xml
-                } else if key.starts_with("xlink:") {
-                    AttrNamespace::XLink
-                } else {
-                    AttrNamespace::None
+                let (prefix, local) = key.split_once(':').map_or((None, key), |(p, l)| (Some(p), l));
+                // The default namespace never applies to unprefixed attributes.
+                let uri = if key == "xmlns" { Some(makepad_web_dom::XMLNS_NAMESPACE) } else { prefix.and_then(|p| resolve(Some(p))) };
+                let ns = match uri {
+                    Some(makepad_web_dom::XMLNS_NAMESPACE) => AttrNamespace::Xmlns,
+                    Some(XML_NAMESPACE) => AttrNamespace::Xml,
+                    Some(makepad_web_dom::XLINK_NAMESPACE) => AttrNamespace::XLink,
+                    Some(uri) => {
+                        let index = dom.element_data(el).unwrap().attrs.len() + extended.len();
+                        extended.push((index, crate::attributes::NsAttr {
+                            ns: Some(uri.to_owned()), prefix: prefix.map(str::to_owned), local_name: local.to_owned(),
+                            value: value.into_owned(), node: None,
+                        }));
+                        continue;
+                    }
+                    None => AttrNamespace::None,
                 };
                 dom.set_attr_ns(el, ns, key, &value);
-                if ns == AttrNamespace::Xmlns && !self_closing { declarations.push((key, value)); }
             }
+            if !extended.is_empty() {
+                let list = attributes.ensure_list(dom, el);
+                for (i, attr) in extended { list.insert(i, attr); }
+            }
+            if self_closing { declarations.truncate(watermark); }
             dom.append_child(parent, el).map_err(|_| "bad element".to_string())?;
             if !self_closing { stack.push((dom.template_content(el).unwrap_or(el), name, watermark)); }
             i = j;
@@ -601,10 +628,10 @@ fn parse_from_string(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         }
     })?;
     let source = crate::trusted_types_js::verify_html(cx, arg(a, 0), "DOMParser parseFromString")?;
-    let mime = cx.to_string(arg(a, 1))?.to_string();
+    let mime = cx.to_string(arg(a, 1))?;
     crate::dom_bindings::maybe_reap_dom(cx, crate::dom_bindings::markup_nodes(&source))?;
     let (vm, h) = host_parts(cx)?;
-    let xml = match mime.as_str() {
+    let xml = match &*mime {
         "text/html" => false,
         "image/svg+xml" | "application/xml" | "text/xml" | "application/xhtml+xml" => true,
         _ => return Err(vm.type_error("DOMParser: unsupported type")),
@@ -618,7 +645,7 @@ fn parse_from_string(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
     h.detached_roots.insert(doc);
     h.documents.urls.insert(doc,url);
     h.documents.realms.insert(doc, realm);
-    if xml { h.documents.xml.insert(doc); h.documents.xml_documents.insert(doc); h.documents.types.insert(doc,mime); }
+    if xml { h.documents.xml.insert(doc); h.documents.xml_documents.insert(doc); h.documents.types.insert(doc,mime.to_string()); }
     if !xml {
         let mut parser = HtmlParser::new(doc);
         parser.set_scripting(false);
@@ -633,7 +660,7 @@ fn parse_from_string(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
             }
         }
         note_instructions(h, parser.take_processing_instructions());
-    } else if let Err(message) = parse_xml(dom, &mut h.documents, doc, &source, max) {
+    } else if let Err(message) = parse_xml(dom, &mut h.documents, &mut h.attrs, doc, &source, max) {
         // With no root element yet, what was read stays ahead of the error.
         if dom.document_element(doc).is_some() {
             let freed=dom.descendants(doc).filter(|&n| n != doc).collect();
@@ -702,8 +729,8 @@ pub(crate) fn build_style_handler(vm: &mut Vm) -> ObjId {
                 })))?;
             if let Some(css) = css_name(&name).filter(|_| &*name != "cssText" && !descriptor) {
                 // [LegacyNullToEmptyString]: only `null` clears; `undefined` is a value.
-                let value = if a[2].is_null() { String::new() } else { cx.to_string(a[2])?.to_string() };
-                crate::elem_bindings::css(cx, a[0], &css, Some(&value), "set", "")?;
+                let value = if a[2].is_null() { None } else { Some(cx.to_string(a[2])?) };
+                crate::elem_bindings::css(cx, a[0], &css, Some(value.as_deref().unwrap_or("")), "set", "")?;
                 return Ok(JsValue::TRUE);
             }
         }
@@ -740,7 +767,7 @@ pub(crate) fn build_style_handler(vm: &mut Vm) -> ObjId {
         let mut keys = Vec::new();
         for i in 0.. {
             if crate::cssom_js::declared_at(cx, a[0], i)?.is_undefined() { break; }
-            keys.push(cx.vm.new_string(&i.to_string()));
+            keys.push(cx.vm.new_string(&CompactStr::from(format_args!("{i}"))));
         }
         for atom in cx.vm.own_keys(a[0].as_obj().expect("style target")) { keys.push(cx.vm.atom_to_value(atom)); }
         Ok(JsValue::from_obj(cx.vm.new_array(keys)))
@@ -835,17 +862,31 @@ impl Prelude {
             Ok(JsValue::UNDEFINED)
         }), false);
         field(cx.vm, hooks, "onAbort", JsValue::from_obj(on_abort));
+        if matches!(self, Prelude::Observable) {
+            let constructor = cx.vm.new_native_fn("observableFor", 1, |cx, _, a| {
+                crate::cssom_extra::geometry::in_window_realm(cx, arg(a, 0), |cx| {
+                    Prelude::Observable.run(cx)?;
+                    with_host(cx, |vm, h| {
+                        let doc = crate::frames_nav::realm_doc(vm, h).unwrap_or(h.page.doc);
+                        let hooks = h.frames.frame_protos[&(doc, "ObservablePrelude")];
+                        Ok(own(vm, hooks, "Observable"))
+                    })
+                })
+            }, false);
+            field(cx.vm, hooks, "observableFor", JsValue::from_obj(constructor));
+        }
         let install = crate::cache_js::compile_function(cx, source, name)?;
         cx.call(JsValue::from_obj(install), JsValue::UNDEFINED, &[JsValue::from_obj(hooks)])?;
         Ok(())
     }
 }
 
-/// A global the prelude defines: an accessor until then, and replaceable.
-fn lazy_interface(vm: &mut Vm, name: &'static str, get: NativeCallback, set: NativeCallback) {
+/// A replaceable data property whose initializer installs the interface
+/// on first access, including reflection.
+pub(crate) fn lazy_interface(vm: &mut Vm, name: &'static str, get: NativeCallback, set: NativeCallback) {
     let global = vm.global;
     let key = vm.atoms.intern(name);
-    let flags = PropFlags(PropFlags::CONFIGURABLE);
+    let flags = PropFlags(PropFlags::CONFIGURABLE | PropFlags::LAZY_DATA);
     for (cb, getter) in [(get, true), (set, false)] {
         let f = vm.new_native_fn(name, u16::from(!getter), cb, false);
         vm.define_accessor(global, key, f, getter, flags);
@@ -860,7 +901,7 @@ fn prelude_global(cx: &mut JsContext, t: JsValue, prelude: Prelude, name: &str) 
     })
 }
 
-fn replace_global(cx: &mut JsContext, name: &str, value: JsValue) -> JsResult<JsValue> {
+pub(crate) fn replace_global(cx: &mut JsContext, name: &str, value: JsValue) -> JsResult<JsValue> {
     let global = cx.vm.global;
     let key = cx.vm.atoms.intern(name);
     cx.vm.define_value(global, key, value, PropFlags::HIDDEN);
@@ -955,11 +996,27 @@ fn text_with_breaks(vm: &mut Vm, h: &mut WebHost, context: NodeId, text: &str) -
     Ok(fragment)
 }
 
-fn set_inner_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let v = crate::trusted_types_js::verify_sink(cx, t, "innerText", arg(a, 0))?;
-    let text = if v.is_null() { String::new() } else { cx.to_string(v)?.to_string() };
-    with_dom_node(cx, t, |vm, h, n| {
-        let fragment = text_with_breaks(vm, h, n, &text)?;
+fn text_receiver(cx: &mut JsContext, t: JsValue) -> JsResult<NodeId> {
+    let (vm, h, n) = node_parts(cx, t)?;
+    if crate::html_interfaces::implements(h, n, "HTMLElement") {
+        Ok(n)
+    } else {
+        Err(vm.type_error("Illegal invocation"))
+    }
+}
+
+fn rendered_text(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+    let node = text_receiver(cx, t)?;
+    crate::cssom_view_js::inner_text(cx, node)
+}
+
+pub(crate) fn set_inner_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let n = text_receiver(cx, t)?;
+    let v = arg(a, 0);
+    let text = if v.is_null() { None } else { Some(cx.to_string(v)?) };
+    let text = text.as_deref().unwrap_or("");
+    with_host(cx, |vm, h| {
+        let fragment = text_with_breaks(vm, h, n, text)?;
         crate::dom_bindings::replace_all_nodes(vm, h, n, Some(fragment), true)?;
         Ok(())
     })?;
@@ -967,18 +1024,38 @@ fn set_inner_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsV
 }
 
 fn set_outer_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let n = text_receiver(cx, t)?;
     let v = arg(a, 0);
-    let text = if v.is_null() { String::new() } else { cx.to_string(v)?.to_string() };
-    with_dom_node(cx, t, |vm, h, n| {
+    let text = if v.is_null() { None } else { Some(cx.to_string(v)?) };
+    let text = text.as_deref().unwrap_or("");
+    with_host(cx, |vm, h| {
         let Some(parent) = h.page.dom.parent(n) else {
             return Err(h.dom_exception(vm, "NoModificationAllowedError", "Element has no parent"));
         };
-        let fragment = text_with_breaks(vm, h, n, &text)?;
+        let fragment = text_with_breaks(vm, h, n, text)?;
         if h.page.dom.first_child(fragment).is_none() {
             let empty = h.page.dom.create_text("");
             insert(vm, h, fragment, empty, None)?;
         }
-        crate::dom_bindings::replace(vm, h, parent, fragment, n)
+        // Join only the two seams, right first in case the same text node
+        // is both the first and the last replacement.
+        let previous = h.page.dom.prev_sibling(n);
+        let last = h.page.dom.last_child(fragment);
+        crate::dom_bindings::replace(vm, h, parent, fragment, n)?;
+        for left in [last, previous].into_iter().flatten() {
+            let Some(right) = h.page.dom.next_sibling(left) else { continue };
+            if ![left, right].iter().all(|&id| h.page.dom.node(id).is_some_and(|node| node.is_text())) { continue; }
+            if h.documents.utf16_cdata.contains_key(&left) || h.documents.utf16_cdata.contains_key(&right) {
+                let mut units = crate::character_data::units_of(h, left).unwrap();
+                units.extend(crate::character_data::units_of(h, right).unwrap());
+                crate::character_data::store_units(h, left, units);
+            } else {
+                let suffix = h.page.dom.character_data(right).unwrap().to_owned();
+                h.page.dom.append_character_data(left, &suffix);
+            }
+            detach(h, right);
+        }
+        Ok(())
     })?;
     mutated(cx, JsValue::UNDEFINED)
 }
@@ -1039,6 +1116,10 @@ fn install_html(vm: &mut Vm, h: &WebHost) {
         "enterKeyHint" => "enterkeyhint", ENTER_KEY_HINTS);
     accessor(vm, html, "accessKey", Some(|cx, t, _| crate::html_controls::get_string(cx, t, "accesskey")),
         Some(|cx, t, a| crate::html_controls::set_string(cx, t, "accesskey", arg(a, 0))));
+    accessor(vm, html, "accessKeyLabel", Some(|cx, t, _| with_dom_node(cx, t, |vm, h, n| {
+        let key = h.page.dom.get_attr(n, "accesskey").and_then(crate::interaction::access_key);
+        Ok(vm.new_string(&key.map(|key| format!("Alt+Shift+{key}")).unwrap_or_default()))
+    })), None);
     accessor(vm, html, "autocapitalize", Some(|cx, t, _| {
         let value = match attr_of(cx, t, "autocapitalize")?.as_deref() {
             None | Some("") => "",
@@ -1051,7 +1132,7 @@ fn install_html(vm: &mut Vm, h: &WebHost) {
     }), Some(|cx, t, a| crate::html_controls::set_string(cx, t, "autocapitalize", arg(a, 0))));
     accessor(vm, html, "tabIndex", Some(tab_index), Some(|cx, t, a| {
         let n = cx.to_int32(arg(a, 0))?;
-        let value = cx.vm.new_string(&n.to_string());
+        let value = cx.vm.new_string(&CompactStr::from(format_args!("{n}")));
         crate::html_controls::set_string(cx, t, "tabindex", value)
     }));
     accessor(vm, html, "translate", Some(|cx, t, _| element_is(cx, t, translate)), Some(|cx, t, a| {
@@ -1078,8 +1159,8 @@ fn install_html(vm: &mut Vm, h: &WebHost) {
         let value = cx.vm.new_string(if cx.vm.truthy(arg(a, 0)) { "true" } else { "false" });
         crate::html_controls::set_string(cx, t, "draggable", value)
     }));
-    accessor(vm, html, "innerText", None, Some(set_inner_text));
-    accessor(vm, html, "outerText", None, Some(set_outer_text));
+    accessor(vm, html, "innerText", Some(rendered_text), Some(set_inner_text));
+    accessor(vm, html, "outerText", Some(rendered_text), Some(set_outer_text));
 
     let dialog = h.bootstrap_root_proto("HTMLDialogElement");
     keep_replaced(vm, dialog, "show", REPLACED_SHOW);
@@ -1104,7 +1185,7 @@ fn instruction_attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &st
     })?;
     let name = match a.first().filter(|_| required > 0) {
         Some(&v) => {
-            let text = cx.to_string(v)?.to_string();
+            let text = cx.to_string(v)?;
             Some((v, text))
         }
         None => None,
@@ -1115,7 +1196,7 @@ fn instruction_attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &st
         if !makepad_web_dom::is_valid_xml_name_utf16(&units) { return Err(invalid_character(cx, "Invalid attribute name")); }
     }
     let new_value = if op == "setAttribute" {
-        let text = cx.to_string(a[1])?.to_string();
+        let text = cx.to_string(a[1])?;
         let units = crate::character_data::js_val_to_utf16(cx, a[1], &text)?;
         if !char::decode_utf16(units).all(|c| c.is_ok_and(makepad_web_dom::is_xml_char)) {
             return Err(invalid_character(cx, "Invalid attribute value"));
@@ -1126,7 +1207,7 @@ fn instruction_attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &st
     let mut attributes = with_host(cx, |_, h| {
         Ok(makepad_web_dom::parse_pseudo_attributes(h.page.dom.character_data(n).unwrap_or("")))
     })?;
-    let name = name.map(|(_, text)| text).unwrap_or_default();
+    let name = name.as_ref().map_or("", |(_, text)| &**text);
     let found = attributes.iter().position(|(key, _)| *key == name);
     let result = match op {
         "getAttributeNames" => return with_host(cx, |vm, _| {
@@ -1144,15 +1225,15 @@ fn instruction_attributes(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &st
         "hasAttribute" => return Ok(JsValue::from_bool(found.is_some())),
         "getAttribute" => return Ok(found.map_or(JsValue::NULL, |i| cx.vm.new_string(&attributes[i].1))),
         "setAttribute" => {
-            let value = new_value.unwrap_or_default();
-            match found { Some(i) => attributes[i].1 = value, None => attributes.push((name, value)) }
+            let value = new_value.map(|text| text.to_string()).unwrap_or_default();
+            match found { Some(i) => attributes[i].1 = value, None => attributes.push((name.to_owned(), value)) }
             JsValue::UNDEFINED
         }
         _ => {
             let want = if op == "toggleAttribute" { force.unwrap_or(found.is_none()) } else { false };
             let result = if op == "toggleAttribute" { JsValue::from_bool(want) } else { JsValue::UNDEFINED };
             if want == found.is_some() { return Ok(result); }
-            match found { Some(i) => { attributes.remove(i); } None => attributes.push((name, String::new())) }
+            match found { Some(i) => { attributes.remove(i); } None => attributes.push((name.to_owned(), String::new())) }
             result
         }
     };

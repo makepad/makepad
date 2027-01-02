@@ -65,16 +65,7 @@ pub(crate) fn caller_origin(vm: &Vm, h: &WebHost) -> Origin {
 /// The databases the calling document sees: those of its origin, kept apart under each site that
 /// embeds it.
 pub(crate) fn storage_key(vm: &Vm, h: &WebHost) -> Result<StorageKey, IdbError> {
-    use crate::frame_proxy::{caller_context, context_doc, top_context_of};
-    // A window the page opened is hosted by this page but is a top-level context of its own.
-    let top = context_doc(h, top_context_of(h, caller_context(vm, h))).unwrap_or(h.page.doc);
-    let origin = caller_origin(vm, h);
-    // A service worker outlives the page that registered it, and serves every page of its origin.
-    if top == h.page.doc && h.sub.sw_cache.scope.is_none() {
-        h.storage_key(&origin)
-    } else {
-        StorageKey::from_origins(&h.document_origin(top), &origin)
-    }.ok_or(IdbError::SecurityError)
+    h.context_storage_key(crate::frame_proxy::caller_context(vm, h), &caller_origin(vm, h)).ok_or(IdbError::SecurityError)
 }
 
 pub(crate) fn alloc_target(vm: &mut Vm, h: &mut WebHost, proto: &str, id: u64) -> JsValue {
@@ -164,13 +155,19 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let list = h.bootstrap_root_proto(STRING_LIST);
     let values = own(vm, vm.realm.array_proto, "values");
     vm.define_value(list, Atom::SYM_ITERATOR, values, PropFlags::HIDDEN);
+    accessor(vm, list, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let Some(items) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
+        Ok(JsValue::number(items.len() as f64))
+    })), None);
     method(vm, list, "contains", 1, |cx, t, a| {
+        require(cx, a, 1)?;
         let name = cx.to_string_value(arg(a, 0))?;
         let (vm, h) = host_parts(cx)?;
         let Some(entries) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
         Ok(JsValue::from_bool(entries.iter().any(|&s| vm.strict_equals(s, name))))
     });
     method(vm, list, "item", 1, |cx, t, a| {
+        require(cx, a, 1)?;
         let i = cx.to_uint32(arg(a, 0))? as usize;
         let (vm, h) = host_parts(cx)?;
         let Some(items) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
@@ -259,14 +256,17 @@ fn list_items<'a>(vm: &'a Vm, h: &WebHost, t: JsValue) -> Option<&'a [JsValue]> 
 }
 pub(crate) fn name_list(vm: &mut Vm, h: &WebHost, names: Vec<IdbName>) -> JsValue {
     let values: Vec<_> = names.into_iter().map(|n| vm.new_string_utf16(n.as_utf16())).collect();
-    let v = make_wrapper(vm, h, STRING_LIST, 0, values.clone());
-    let o = v.as_obj().unwrap();
-    vm.define_value(o, Atom::LENGTH, JsValue::number(values.len() as f64), PropFlags::NONE);
+    let proto = h.proto(vm, STRING_LIST);
+    JsValue::from_obj(string_list(vm, h, proto, values))
+}
+
+pub(crate) fn string_list(vm: &mut Vm, h: &WebHost, proto: ObjId, values: Vec<JsValue>) -> ObjId {
+    let o = vm.alloc_host_object(Some(proto), h.sub.idb.classes.list, 0, values.clone());
     for (i, s) in values.into_iter().enumerate() {
         let key = vm.atoms.intern(&i.to_string());
         vm.define_value(o, key, s, PropFlags(PropFlags::ENUMERABLE));
     }
-    v
+    o
 }
 
 pub(crate) fn name_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbName> {
@@ -683,29 +683,30 @@ fn records_op(cx: &mut JsContext, options: JsValue, store: IdbName, index: Optio
     Ok(Op::Read { store, index, range, direction, count, kind })
 }
 /// Reconstruct results in the request's realm. The worker has already read every row.
-pub(crate) fn request_result(vm: &mut Vm, h: &mut WebHost, request: JsValue, result: RequestResult) -> JsResult<JsValue> {
+pub(crate) fn request_result(cx: &mut JsContext, request: JsValue, result: RequestResult) -> JsResult<JsValue> {
     match result {
         RequestResult::Undefined => Ok(JsValue::UNDEFINED),
-        RequestResult::Key(key) => Ok(key_to_js(vm, &key)),
+        RequestResult::Key(key) => Ok(key_to_js(cx.vm, &key)),
         RequestResult::Count(n) => Ok(JsValue::number(n as f64)),
-        RequestResult::Cursor(reply) => req::cursor_result(vm, h, request, reply),
+        RequestResult::Cursor(reply) => req::cursor_result(cx, request, reply),
         RequestResult::Rows(kind, rows) => {
             let mut values = Vec::with_capacity(rows.len());
             for (row, value) in rows {
-                let v = if matches!(kind, ReadKind::GetKey | ReadKind::GetAllKeys) { key_to_js(vm, &row.primary_key) }
+                let v = if matches!(kind, ReadKind::GetKey | ReadKind::GetAllKeys) { key_to_js(cx.vm, &row.primary_key) }
                 else {
-                    let value = value.ok_or_else(|| exception(vm, h, IdbError::UnknownError))?;
-                    let value = value_to_js(vm, h, value)?;
+                    let Some(value) = value else { return fail(cx, IdbError::UnknownError) };
+                    let value = value_to_js(cx, value)?;
                     if matches!(kind, ReadKind::GetAllRecords) {
-                        vm.temp_roots.push(value);
+                        cx.root(value);
+                        let (vm, h) = host_parts(cx)?;
                         record(vm, h, &row.key, &row.primary_key, value)
                     } else { value }
                 };
-                vm.temp_roots.push(v);
+                cx.root(v);
                 values.push(v);
             }
             Ok(if matches!(kind, ReadKind::Get | ReadKind::GetKey) { values.pop().unwrap_or(JsValue::UNDEFINED) }
-            else { JsValue::from_obj(vm.new_array(values)) })
+            else { JsValue::from_obj(cx.vm.new_array(values)) })
         }
     }
 }
@@ -745,7 +746,7 @@ fn primitive(cx: &mut JsContext, v: JsValue) -> JsResult<IdbAtom> {
 }
 /// Each pending edge names its destination. Object properties are read when popped,
 /// in depth-first getter order, independent of the native stack depth.
-enum Edge { Root, Property(usize, Atom), Buffer(usize), Cause(usize), Set(usize), Map(usize, usize, bool) }
+enum Edge { Root, Property(usize, Atom), Buffer(usize), Pixels(usize), File(usize), Cause(usize), Set(usize), Map(usize, usize, bool) }
 pub(crate) fn value_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbValue> {
     let mark = cx.root_mark();
     let result = serialize(cx, v);
@@ -768,15 +769,28 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                 cx.root(v);
                 let id = record.nodes.len();
                 seen.insert(obj, id as u32);
-                let node = match cx.vm.object_class(obj) {
+                let class = cx.vm.object_class(obj);
+                let geometry = if class == ObjectClass::Ordinary { crate::cssom_extra::geometry::serialize(cx, obj)? } else { None };
+                let node = match class {
                     ObjectClass::Ordinary | ObjectClass::Array => {
-                        let keys = cx.vm.own_keys(obj); cx.root_atoms(&keys);
-                        for k in keys.into_iter().rev() {
-                            if !cx.vm.atoms.is_private(k) && !cx.vm.atoms.is_symbol(k) { work.push((v, Edge::Property(id, k))); }
-                        }
-                        match cx.vm.array_len(obj) {
-                            Some(len) => IdbNode::Array { len, entries: vec![], props: vec![] },
-                            _ => IdbNode::Object(vec![]),
+                        let files = if class == ObjectClass::Ordinary && geometry.is_none() {
+                            with_host(cx, |vm, h| Ok(crate::blob_js::file_list_contents(vm, h, v)))?
+                        } else { None };
+                        if let Some((kind, values)) = geometry {
+                            IdbNode::Geometry { kind, values }
+                        } else if let Some(files) = files {
+                            let count = files.len();
+                            for file in files.into_iter().rev() { work.push((file, Edge::File(id))); }
+                            IdbNode::FileList(Vec::with_capacity(count))
+                        } else {
+                            let keys = cx.vm.own_keys(obj); cx.root_atoms(&keys);
+                            for k in keys.into_iter().rev() {
+                                if !cx.vm.atoms.is_private(k) && !cx.vm.atoms.is_symbol(k) { work.push((v, Edge::Property(id, k))); }
+                            }
+                            match cx.vm.array_len(obj) {
+                                Some(len) => IdbNode::Array { len, entries: vec![], props: vec![] },
+                                _ => IdbNode::Object(vec![]),
+                            }
                         }
                     }
                     ObjectClass::Date => IdbNode::Date(cx.vm.date_value(obj).unwrap()),
@@ -785,6 +799,9 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                         Some(bytes) => IdbNode::Buffer(bytes.to_vec()),
                         None => return fail(cx, IdbError::DataCloneError),
                     },
+                    ObjectClass::TypedArray | ObjectClass::DataView if !cx.vm.view_range_valid(obj) => {
+                        return fail(cx, IdbError::DataCloneError);
+                    }
                     ObjectClass::TypedArray => {
                         let view = cx.vm.typed_array_info(obj).unwrap();
                         work.push((JsValue::from_obj(view.buffer), Edge::Buffer(id)));
@@ -823,6 +840,10 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                         IdbNode::Error { name, message, cause: None }
                     }
                     ObjectClass::Host => with_host(cx, |vm, h| {
+                        if let Some((data, width, height, space)) = crate::structured_wire::image_parts(vm, v) {
+                            work.push((data, Edge::Pixels(id)));
+                            return Ok(IdbNode::ImageData { width, height, space: space.name().to_owned(), pixels: 0 });
+                        }
                         let data = h.try_id(vm, v, HostClass::Blob).and_then(|id| h.host_blobs.get(&id))
                             .ok_or_else(|| exception(vm, h, IdbError::DataCloneError))?;
                         // A paged blob is read whole here: the store writes its own copy.
@@ -842,6 +863,8 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                 _ => unreachable!(),
             },
             Edge::Buffer(id) => if let (IdbNode::View { buffer, .. }, IdbAtom::Ref(i)) = (&mut record.nodes[id], atom) { *buffer = i; },
+            Edge::Pixels(id) => if let (IdbNode::ImageData { pixels, .. }, IdbAtom::Ref(i)) = (&mut record.nodes[id], atom) { *pixels = i; },
+            Edge::File(id) => if let (IdbNode::FileList(files), IdbAtom::Ref(i)) = (&mut record.nodes[id], atom) { files.push(i); },
             Edge::Cause(id) => if let IdbNode::Error { cause, .. } = &mut record.nodes[id] { *cause = Some(atom); },
             Edge::Set(id) => if let IdbNode::Set(values) = &mut record.nodes[id] { values.push(atom); },
             Edge::Map(id, i, key) => if let IdbNode::Map(rows) = &mut record.nodes[id] {
@@ -870,16 +893,22 @@ fn atom_to_js(vm: &mut Vm, h: &mut WebHost, a: &IdbAtom, objects: &[JsValue]) ->
 
 /// Allocate all object identities first, then link views and fill containers. A Map can
 /// contain itself, and any number of views may share one buffer regardless of graph order.
-pub(crate) fn value_to_js(vm: &mut Vm, h: &mut WebHost, value: IdbValue<IdbBlob>) -> JsResult<JsValue> {
-    let mark = vm.temp_roots.len();
-    let result = restore(vm, h, value);
-    vm.temp_roots.truncate(mark);
+pub(crate) fn value_to_js(cx: &mut JsContext, value: IdbValue<IdbBlob>) -> JsResult<JsValue> {
+    let mark = cx.root_mark();
+    let result = restore(cx, value);
+    cx.root_reset(mark);
     result
 }
-fn restore(vm: &mut Vm, h: &mut WebHost, mut record: IdbValue<IdbBlob>) -> JsResult<JsValue> {
+fn restore(cx: &mut JsContext, mut record: IdbValue<IdbBlob>) -> JsResult<JsValue> {
     let mut objects = Vec::with_capacity(record.nodes.len());
     for node in &mut record.nodes {
-        vm.tick()?;
+        cx.vm.tick()?;
+        if let IdbNode::Geometry { kind, values } = node {
+            let v = crate::cssom_extra::geometry::deserialize(cx, *kind, values)?;
+            objects.push(cx.root(v));
+            continue;
+        }
+        let (vm, h) = host_parts(cx)?;
         let obj = match node {
             IdbNode::Object(_) => vm.alloc_ordinary(Some(vm.realm.object_proto)),
             IdbNode::Array { len, .. } => vm.new_array_with_len(*len),
@@ -888,7 +917,8 @@ fn restore(vm: &mut Vm, h: &mut WebHost, mut record: IdbValue<IdbBlob>) -> JsRes
                 vm.check_alloc(data.len())?;
                 vm.new_array_buffer(std::mem::take(data))
             }
-            IdbNode::View { .. } => { objects.push(JsValue::UNDEFINED); continue; }
+            IdbNode::Geometry { .. } => unreachable!(),
+            IdbNode::View { .. } | IdbNode::ImageData { .. } | IdbNode::FileList(_) => { objects.push(JsValue::UNDEFINED); continue; }
             IdbNode::Map(_) => vm.alloc_map(Some(vm.realm.collection_protos[0])),
             IdbNode::Set(_) => vm.alloc_set(Some(vm.realm.collection_protos[1])),
             IdbNode::RegExp { pattern, flags } => {
@@ -921,6 +951,7 @@ fn restore(vm: &mut Vm, h: &mut WebHost, mut record: IdbValue<IdbBlob>) -> JsRes
         let v = JsValue::from_obj(obj);
         objects.push(v); vm.temp_roots.push(v);
     }
+    let (vm, h) = host_parts(cx)?;
     use TypedArrayKind::*;
     let kinds = [Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float32, Float64, BigInt64, BigUint64, Float16];
     for (i, node) in record.nodes.iter().enumerate() {
@@ -937,6 +968,35 @@ fn restore(vm: &mut Vm, h: &mut WebHost, mut record: IdbValue<IdbBlob>) -> JsRes
             let v = JsValue::from_obj(obj);
             vm.temp_roots.push(v); objects[i] = v;
         }
+    }
+    // Views and files must exist before the wrappers that reference them.
+    for (i, node) in record.nodes.iter().enumerate() {
+        let v = match node {
+            IdbNode::ImageData { width, height, space, pixels } => {
+                let data = objects[*pixels as usize];
+                let float = data.as_obj().and_then(|p| vm.typed_array_info(p)).is_some_and(|v| v.kind == Float16);
+                let space = crate::canvas2d::ColorSpace::from_name(space).ok_or_else(|| exception(vm, h, IdbError::DataCloneError))?;
+                if h.try_proto(vm, "ImageData").is_none() { return Err(exception(vm, h, IdbError::DataCloneError)); }
+                crate::structured_wire::image_wrapper(vm, h, *width, *height, data, space, float)
+            }
+            IdbNode::FileList(files) => {
+                if h.file_list_slot.is_none() || h.try_proto(vm, "FileList").is_none() {
+                    return Err(exception(vm, h, IdbError::DataCloneError));
+                }
+                let mut ids = Vec::with_capacity(files.len());
+                for &index in files {
+                    let file = objects[index as usize];
+                    let Some((obj, _)) = crate::blob_js::as_file(vm, h, file) else {
+                        return Err(exception(vm, h, IdbError::DataCloneError));
+                    };
+                    ids.push(obj);
+                }
+                JsValue::from_obj(crate::blob_js::file_list(vm, h, &ids))
+            }
+            _ => continue,
+        };
+        vm.temp_roots.push(v);
+        objects[i] = v;
     }
     for (node, v) in record.nodes.iter().zip(&objects) {
         let obj = v.as_obj().unwrap();

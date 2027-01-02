@@ -164,8 +164,7 @@ impl StylesPane {
         let (Some((computed, model)), Some(matched)) = (styles, matched) else { return };
         if self.key != key {
             self.edit = None;
-            self.view.text_input(cx, ids!(property)).set_text(cx, "");
-            self.view.text_input(cx, ids!(value)).set_text(cx, "");
+            self.view.ui(cx).text(id!(property), "").text(id!(value), "");
             self.view.portal_list(cx, ids!(declarations)).set_first_id_and_scroll(0, 0.);
         } else if self.computed == computed && self.model == model && self.matched == matched {
             return;
@@ -216,8 +215,7 @@ impl StylesPane {
             self.show_computed = computed;
             crate::devtools::mark_button(cx, self.view.button(cx, ids!(styles_tab)), !computed);
             crate::devtools::mark_button(cx, self.view.button(cx, ids!(computed_tab)), computed);
-            self.view.widget(cx, ids!(style_editor)).set_visible(cx, !computed);
-            self.view.widget(cx, ids!(computed_filter)).set_visible(cx, computed);
+            self.view.ui(cx).show(id!(style_editor), !computed).show(id!(computed_filter), computed);
             self.view.portal_list(cx, ids!(declarations)).set_first_id_and_scroll(0, 0.);
             self.rebuild(cx);
         }
@@ -230,14 +228,13 @@ impl StylesPane {
         let name = self.view.text_input(cx, ids!(property));
         let value = self.view.text_input(cx, ids!(value));
         let mut changed = false;
-        for (i, item) in self.view.portal_list(cx, ids!(declarations)).items_with_actions(a) {
+        for (i, id) in self.view.portal_list(cx, ids!(declarations)).row_clicks(cx, a) {
             let Some(StyleRow::Inline(index)) = self.rows.get(i) else { continue };
             let d = &mut editor.items[*index];
-            if item.button(cx, ids!(enabled)).clicked(a) {
+            if id == id!(enabled) {
                 d.enabled = !d.enabled;
                 changed = true;
-            }
-            if item.button(cx, ids!(edit)).clicked(a) {
+            } else if id == id!(edit) {
                 self.edit = Some(*index);
                 name.set_text(cx, &d.name);
                 value.set_text(cx, &format!("{}{}", d.value, if d.important { " !important" } else { "" }));
@@ -267,41 +264,27 @@ impl Widget for StylesPane {
     fn draw_walk(&mut self, cx: &mut Cx2d, s: &mut Scope, walk: Walk) -> DrawStep {
         while let Some(step) = self.view.draw_walk(cx, s, walk).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
-                list.set_item_range(cx, 0, self.rows.len());
-                while let Some(i) = list.next_visible_item(cx) {
-                    let Some(row) = self.rows.get(i) else { continue };
-                    let item = match row {
-                        StyleRow::Inline(index) => {
-                            let item = list.item(cx, i, id!(Inline));
-                            let d = &self.editors[&self.key.unwrap().2].items[*index];
-                            item.button(cx, ids!(enabled)).set_text(cx, if d.enabled { "☑" } else { "☐" });
-                            item.button(cx, ids!(edit)).set_text(cx, &d.css());
-                            item
-                        }
-                        StyleRow::Head(selector, origin) => {
-                            let item = list.item(cx, i, id!(Head));
-                            if let Some(mut line) = item.borrow_mut::<RuleLine>() {
-                                line.set(true, selector, origin, false, false);
-                            }
-                            item
-                        }
-                        StyleRow::Line(name, value, semi, strike) => {
-                            let item = list.item(cx, i, id!(Line));
-                            if let Some(mut line) = item.borrow_mut::<RuleLine>() {
-                                line.set(false, name, value, *semi, *strike);
-                            }
-                            item
-                        }
-                        StyleRow::Box => {
-                            let item = list.item(cx, i, id!(Box));
-                            if let Some(mut b) = item.borrow_mut::<BoxModelWidget>() {
-                                b.model.clone_from(&self.model);
-                            }
-                            item
-                        }
-                    };
-                    item.draw_all(cx, s);
-                }
+                let template = |i: usize| match self.rows[i] {
+                    StyleRow::Inline(_) => id!(Inline),
+                    StyleRow::Head(..) => id!(Head),
+                    StyleRow::Line(..) => id!(Line),
+                    StyleRow::Box => id!(Box),
+                };
+                list.draw_rows_with(cx, s, self.rows.len(), template, |ui, i| match &self.rows[i] {
+                    StyleRow::Inline(index) => {
+                        let d = &self.editors[&self.key.unwrap().2].items[*index];
+                        ui.text(id!(enabled), if d.enabled { "☑" } else { "☐" }).text(id!(edit), d.css());
+                    }
+                    StyleRow::Head(selector, origin) => if let Some(mut line) = ui.root().borrow_mut::<RuleLine>() {
+                        line.set(true, selector, origin, false, false);
+                    }
+                    StyleRow::Line(name, value, semi, strike) => if let Some(mut line) = ui.root().borrow_mut::<RuleLine>() {
+                        line.set(false, name, value, *semi, *strike);
+                    }
+                    StyleRow::Box => if let Some(mut b) = ui.root().borrow_mut::<BoxModelWidget>() {
+                        b.model.clone_from(&self.model);
+                    }
+                });
             }
         }
         DrawStep::done()

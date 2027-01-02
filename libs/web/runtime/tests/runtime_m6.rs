@@ -17,7 +17,7 @@ impl Site {
     fn route(&mut self, path: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
         let url = Url::parse_with_base(path, &Url::parse(BASE).unwrap()).unwrap();
         let mut response = RawHttpResponse::new(status, body);
-        response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        response.headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
         self.mock.insert("GET", &url, response);
     }
     fn js(&mut self, path: &str, source: &str) {
@@ -312,6 +312,24 @@ fn top_level_await_with_fetch_holds_dependent_module_and_dcl() {
 }
 
 #[test]
+fn classic_script_error_details_follow_the_fetch_mode() {
+    let mut site = Site::default();
+    site.js("https://cdn.test/opaque.js", "throw new Error('private')");
+    site.route("https://cdn.test/cors.js", 200, &[("Content-Type","text/javascript"),("Access-Control-Allow-Origin","*")],
+        b"throw new Error('public')");
+    let mut t = site.page(r#"<script>
+        var errors = [];
+        onerror = (msg, url, line, col, err) => {
+            errors.push(err ? err.message : [msg, url, line, col, err === null].join(','));
+            return true;
+        }
+    </script><script src="https://cdn.test/opaque.js"></script>
+    <script crossorigin src="https://cdn.test/cors.js"></script>"#);
+    t.idle();
+    assert_eq!(t.eval("errors.join('|')"), "Script error.,,0,0,true|public");
+}
+
+#[test]
 fn module_cors_enforcement_and_credentials_modes() {
     let mut site = Site::default();
     site.js("https://cdn.test/denied.js", "log.push('forbidden')");
@@ -519,14 +537,17 @@ fn integrated_preact_style_esm_spa() {
 }
 
 #[test]
-fn empty_and_non_javascript_external_scripts_signal_element_errors() {
+fn classic_script_type_blocking_and_empty_sources() {
     let mut site = Site::default();
-    site.route("/", 200, &[("Content-Type", "text/html")], b"<!doctype html>");
+    let strict = ("X-Content-Type-Options", "nosniff");
+    site.route("/", 200, &[("Content-Type", "text/html"), strict], b"<!doctype html>");
     for (path, mime) in [("/html", "Text/HTML; charset=UTF-8"), ("/xml", "application/xhtml+xml"),
-        ("/css", "text/css"), ("/image", "image/svg+xml")] {
-        // Valid JS is deliberately served under the wrong type.
-        site.route(path, 200, &[("Content-Type", mime)], b"ran.push('wrong type')");
+        ("/css", "text/css")] {
+        site.route(path, 200, &[("Content-Type", mime), strict], b"ran.push('wrong type')");
+        site.route(&format!("{path}-plain"), 200, &[("Content-Type", mime)], format!("ran.push('{path}')").as_bytes());
     }
+    site.route("/image", 200, &[("Content-Type", "image/svg+xml")], b"ran.push('image')");
+    site.route("/csv", 200, &[("Content-Type", "text/csv")], b"ran.push('csv')");
     site.route("/missing", 404, &[("Content-Type", "text/javascript")], b"ran.push('bad status')");
     site.route("/nosniff", 200, &[("Content-Type", "text/plain"), ("X-Content-Type-Options", "nosniff")], b"ran.push('nosniff')");
     site.js("/good", "ran.push('good')");
@@ -537,13 +558,15 @@ fn empty_and_non_javascript_external_scripts_signal_element_errors() {
         <script id=ws src="  "></script>
         <script id=html src=/html></script><script id=xml defer src=/xml></script>
         <script id=css async src=/css></script><script id=image src=/image></script>
+        <script id=csv src=/csv></script><script src=/css-plain></script>
+        <script src=/html-plain></script><script defer src=/xml-plain></script>
         <script id=missing defer src=/missing></script><script id=nosniff src=/nosniff></script><script src=/good></script>
         <script>let s=document.createElement('script'); s.src=''; s.id='dynamic';
         document.head.appendChild(s); s.onerror=() => ran.push('dynamic error');</script>"#);
     tab.idle();
-    assert_eq!(tab.eval("ran.sort().join()"), "dynamic error,good");
-    assert_eq!(tab.eval("errors.sort().join()"), "css,dynamic,empty,html,image,missing,module,nosniff,ws,xml");
-    // HTML §4.12.1.1: empty src="" never fetches, while whitespace src="  " resolves against base ("/") and errors on text/html MIME.
+    assert_eq!(tab.eval("ran.sort().join()"), "/css,/html,/xml,dynamic error,good");
+    assert_eq!(tab.eval("errors.sort().join()"), "css,csv,dynamic,empty,html,image,missing,module,nosniff,ws,xml");
+    // Whitespace resolves against the base, unlike an empty src.
     assert_eq!(tab.mock.requests().iter().filter(|r| r.url.path() == "/").count(), 1, "only whitespace src fetches base");
     assert!(!tab.console.iter().any(|(_, msg)| msg.contains("SyntaxError")), "console {:?}", tab.console);
 }

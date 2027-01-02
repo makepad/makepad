@@ -172,6 +172,43 @@ fn media_host_audio_mixer_flush_drops_stale_generation() {
 }
 
 #[test]
+fn media_host_vp8_decodes_raw_webm_packets() {
+    let backend = HostMediaBackend::new();
+    let supported = backend.capabilities().vp8.supported;
+    assert_eq!(supported, makepad_video::vp8_available());
+    if !supported { return; }
+    let (width, height) = (64, 48);
+    let mut encoder = VideoStreamEncoder::new_vp8(VideoStreamEncoderOptions {
+        width, height, bitrate_kbps: 800, ..Default::default()
+    }).unwrap();
+    let nv12 = vec![128; (width * height * 3 / 2) as usize];
+    let packets = encoder.push_frame_nv12(&nv12, 0).unwrap();
+    assert_eq!(packets.len(), 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut session = backend.create_session(VideoHandle(1), Arc::new(move || { let _ = tx.send(()); })).unwrap();
+    session.configure_video(VideoCodecConfig {
+        codec: VideoCodecKind::Vp8, width, height, bit_depth: 8, orientation: Default::default(),
+        color: VideoColorSpace::BT709, extra_data: Vec::new(), nal_length_size: 0,
+    }, 1).unwrap();
+    for pkt in packets {
+        session.push_video(EncodedVideoPacket {
+            pts_ns: 33_333_300, dts_ns: 33_333_300, duration_ns: 33_333_300,
+            is_keyframe: pkt.is_key, config_gen: 1, bytes: pkt.data,
+        }).unwrap();
+    }
+    session.end_video_input();
+    let mut frames = Vec::new();
+    while !session.video_eos_reached() {
+        rx.recv_timeout(Duration::from_secs(1)).expect("decoder wake");
+        session.poll_video_frames(&mut frames).unwrap();
+    }
+    assert_eq!(frames.len(), 1);
+    let picture = &frames[0];
+    assert_eq!((picture.width, picture.height, picture.pts_ns), (width, height, 33_333_300));
+    assert_eq!(picture.layout, VideoPixelLayout::CpuNv12);
+}
+
+#[test]
 fn media_host_h264_annexb_decode_and_lease_recycle() {
     if !VideoStreamDecoder::decodes(StreamVideoCodec::H264) {
         return;

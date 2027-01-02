@@ -27,7 +27,7 @@ impl Tab {
             let mut res = RawHttpResponse::new(200, body.as_bytes());
             let mime = if address.ends_with(".js") { "text/javascript" } else if address.ends_with(".css") { "text/css" } else { "text/html" };
             res.headers.push(("Content-Type".into(), mime.into()));
-            res.headers.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            res.headers.extend(headers.iter().map(|(k, v)| ((*k).into(), (*v).into())));
             mock.insert("GET", &Url::parse(address).unwrap(), res);
         }
         let mut page = PageSession::with_transport(Size::new(800., 600.), RuntimeConfig::default(), mock);
@@ -393,6 +393,112 @@ fn trusted_types_are_asked_for_at_every_sink_and_kept_per_document() {
         "ok,<u></u>,2,true,false,,TrustedScriptURL,TrustedHTML,");
     tab.wait_for("log.length >= 17");
     assert_eq!(tab.eval("[log[0], log.find(l => l.startsWith('trusted-types'))].join()"), "require-trusted-types-for|trusted-types-sink|Element innerHTML|<i>|enforce|#document,trusted-types|trusted-types-policy|c|enforce|#document");
+}
+
+#[test]
+fn dom_text_inserted_between_parser_writes_is_checked_at_script_preparation() {
+    let mut tab = Tab::open(&[(HOME, &[("Content-Security-Policy", "require-trusted-types-for 'script'")], r#"<body>
+        <script>
+        window.ran = [];
+        trustedTypes.createPolicy("default", {createHTML: x => x});
+        for (const tag of ["", "svg"]) {
+            document.write((tag ? "<svg>" : "") + "<script>ran.push('untrusted')");
+            const scripts = document.querySelectorAll('script');
+            scripts[scripts.length - 1].appendChild(document.createTextNode(";"));
+            document.write("<\/script><script>ran.push('parsed')<\/script>" + (tag ? "</svg>" : ""));
+        }
+        </script>"#)]);
+    assert_eq!(tab.eval("ran.join()"), "parsed,parsed");
+}
+
+#[test]
+fn trusted_literals_require_template_identity_and_normalize_only_html() {
+    let mut tab = Tab::open(&[(HOME, &[], "<!doctype html><body>")]);
+    assert_eq!(tab.eval(r#"
+        const fake = Object.freeze(Object.assign(["abc"], { raw: Object.freeze(["abc"]) }));
+        const fails = fn => { try { fn(); return false } catch (e) { return e instanceof TypeError } };
+        [TrustedHTML.fromLiteral`<i>`, TrustedScript.fromLiteral`<i>`, TrustedScriptURL.fromLiteral`/x`,
+         fails(() => TrustedHTML.fromLiteral(fake)), fails(() => TrustedScript.fromLiteral`x${1}`)].join()
+    "#), "<i></i>,<i>,/x,true,true");
+}
+
+#[test]
+fn function_policy_sees_the_whole_dynamic_source_once() {
+    let policy: &[(&str, &str)] = &[("Content-Security-Policy", "require-trusted-types-for 'script'")];
+    let mut tab = Tab::open(&[(HOME, policy, "<!doctype html><body>")]);
+    assert_eq!(tab.eval(r#"
+        const sources = [];
+        trustedTypes.createPolicy('default', {createScript: s => { sources.push(s); return s }});
+        const f = new Function("x", "y", "return x + y");
+        [sources.length, sources[0] === f.toString(), f(1,2)].join()
+    "#), "1,true,3");
+}
+
+#[test]
+fn trusted_type_checks_follow_attribute_conversion_and_precede_ownership_checks() {
+    let policy = &[("Content-Security-Policy", "require-trusted-types-for 'script'; trusted-types default checked bad?name")];
+    let mut tab = Tab::open(&[(HOME, policy, VIOLATIONS)]);
+    tab.eval("var p = trustedTypes.createPolicy('checked', { createScript: s => s }),
+        a = document.createElement('div'), b = document.createElement('div');
+        a.setAttribute('onclick', p.createScript('first'));
+        var attr = a.attributes[0], attempt = f => { try { f(); return 'ok' } catch (e) { return e.name } }");
+    assert_eq!(tab.eval("[attempt(() => b.setAttributeNode(attr)), attempt(() => a.attributes.setNamedItem(attr)),
+        attempt(() => trustedTypes.createPolicy('bad?name', {}))].join()"), "TypeError,TypeError,TypeError");
+    tab.eval("trustedTypes.createPolicy('default', { createScript: s => 'checked_' + s, createHTML: s => s })");
+    assert_eq!(tab.eval("attr.value = p.createScript('next'); b.setHTMLUnsafe(null);
+        [a.getAttribute('onclick'), b.textContent].join()"), "checked_next,null");
+}
+
+#[test]
+fn javascript_links_and_location_writes_each_use_their_own_initiator() {
+    let policy = &[("Content-Security-Policy", "require-trusted-types-for 'script'")];
+    let child = r#"<!doctype html><script>
+        trustedTypes.createPolicy('default', {createScript: s => s.replace('raw', 'checked')});
+        </script><a href="javascript:void parent.got.push('raw link')" target="_self">link</a>"#;
+    let mut tab = Tab::open(&[
+        (HOME, &[], "<!doctype html><script>var got = []</script><iframe src='/child'></iframe>"),
+        (&format!("{HOME}child"), policy, child),
+    ]);
+    tab.eval(r#"frames[0].document.querySelector('a').click();
+        frames[0].location = "javascript:void parent.got.push('raw location')";"#);
+    tab.wait_for("got.length === 2");
+    assert_eq!(tab.eval("got.join()"), "checked link,raw location");
+}
+
+#[test]
+fn observed_parser_script_text_needs_trusted_types_after_an_edit() {
+    let policy = &[("Content-Security-Policy", "require-trusted-types-for 'script'")];
+    let html = "<!doctype html><body><script>
+        var ran = [];
+        new MutationObserver(() => {
+            const target = document.querySelector('#edit');
+            if (target && !target.dataset.changed) {
+                target.dataset.changed = 'yes';
+                target.firstChild.data = \"ran.push('untrusted')\";
+            }
+        }).observe(document.body, { childList: true });
+        </script><script id=edit>ran.push('original')</script><script>ran.push('next')</script>";
+    let mut tab = Tab::open(&[(HOME, policy, html)]);
+    assert_eq!(tab.eval("ran.join()"), "next");
+}
+
+#[test]
+fn script_preparation_uses_checked_text_and_observes_policy_edits() {
+    let mut tab = Tab::open(&[(HOME, &[], "<!doctype html><body>")]);
+    tab.eval(r#"var calls = [], script = document.createElement('script');
+        document.head.insertAdjacentHTML('beforeend', `<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'">`);
+        trustedTypes.createPolicy('default', {createScript: (code, type, sink) => {
+            calls.push(sink);
+            if (code === 'module') script.type = 'module';
+            return "calls.push('checked')";
+        }});
+        Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set.call(script, 'module');"#);
+    assert_eq!(tab.eval("calls.length"), "0");
+    assert_eq!(tab.eval("document.body.appendChild(script); calls.join()"), "HTMLScriptElement text");
+    tab.wait_for("calls.length === 2");
+    assert_eq!(tab.eval("[calls, script.text].join()"), "HTMLScriptElement text,checked,module");
+    assert_eq!(tab.eval("var svg = document.createElementNS('http://www.w3.org/2000/svg', 'script');
+        try { svg.href.baseVal = 's.js'; 'accepted' } catch (e) { e.name }"), "TypeError");
 }
 
 #[test]

@@ -186,7 +186,7 @@ pub(crate) fn compose_property(
             Blend::Add.bg_axis(ub, kb, &mut out.box_style, prop == P::BackgroundPositionY);
         }
         P::BackgroundSize => {
-            out.box_style.paint_mut().background_sizes = Blend::Add.bg_sizes(&ub.paint.background_sizes, &kb.paint.background_sizes);
+            out.box_style.paint_mut().background_sizes = Blend::Add.bg_sizes(&ub.paint.background_sizes, &kb.paint.background_sizes).into();
         }
         P::BoxShadow => {
             let mut list = ub.paint.box_shadow.clone();

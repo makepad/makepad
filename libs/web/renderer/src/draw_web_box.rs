@@ -17,6 +17,76 @@ pub use crate::draw_web_calls::{fit_radii, premultiplied};
 use crate::wt;
 use makepad_widgets::*;
 
+/// What the active GPU changes in `DrawWebText`. One that prefers SDF text draws no outlines: every
+/// run, transformed or not, samples the glyph atlas, and the outline code is left out of its program.
+/// A `..` leaves a key that is already there alone: this one comes before `DrawText`'s.
+pub(crate) mod device_override {
+    use makepad_widgets::*;
+
+    mod outlines {
+        use makepad_widgets::*;
+        script_mod! {
+            mod.draw._WebTextDevice = {
+                force_slug: true
+                vertex: fn() { self.outline_vertex() }
+                pixel: fn() { return self.outline_pixel() }
+            }
+        }
+    }
+
+    mod atlas_only {
+        use makepad_widgets::*;
+        script_mod! {
+            use mod.prelude.widgets_internal.*
+
+            mod.draw._WebTextDevice = {
+                force_slug: false
+
+                vertex: fn() {
+                    let anchor = self.rect_pos - self.run_offset
+                    var glyph = vec3(self.rect_pos, 0.0)
+                    // Only an upright run lies on the device grid.
+                    if self.texture_index < -1.5 && self.plane_on < 0.5 && self.xf_abcd.y == 0.0 && self.xf_abcd.z == 0.0 {
+                        glyph = self.glyph_position(max(self.draw_pass.dpi_factor, 0.0001))
+                    }
+                    let p = glyph.xy - anchor + self.geom.pos * self.rect_size
+                    self.pos = self.geom.pos
+                    self.set_phase_uvs(self.geom.pos.xy, glyph.z)
+                    self.run_px = p
+                    self.world_px = self.xf_abcd.xy * p.x + self.xf_abcd.zw * p.y + anchor
+                    self.vertex_pos = self.place_world(self.world_px, self.glyph_depth + self.draw_call.zbias)
+                }
+
+                pixel: fn() {
+                    if self.outside_clip(self.world_px) { discard() }
+                    if self.run_clip.z >= self.run_clip.x {
+                        if self.run_px.x < self.run_clip.x || self.run_px.x >= self.run_clip.z ||
+                            self.run_px.y < self.run_clip.y || self.run_px.y >= self.run_clip.w { discard() }
+                    }
+                    var ink = vec4(0.0)
+                    if self.texture_index > 0.5 && self.texture_index < 1.5 {
+                        let half_texel = vec2(0.5) / self.color_texture.size()
+                        let c = self.filter_color(self.color_texture.sample(clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)))
+                        ink = vec4(c.rgb * c.a, c.a) * self.bitmap_opacity
+                    } else {
+                        ink = self.sample_text_pixel()
+                    }
+                    if self.clip_rect.z <= 0.0 { return ink }
+                    return ink * self.rounded_cover(self.world_px - (self.rect_pos - self.run_offset))
+                }
+            }
+        }
+    }
+
+    pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
+        if vm.cx().prefers_sdf_text() {
+            atlas_only::script_mod(vm)
+        } else {
+            outlines::script_mod(vm)
+        }
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets_internal.*
 
@@ -71,8 +141,33 @@ script_mod! {
             return self.place_world(self.world_px, self.draw_depth + self.draw_call.zbias)
         }
 
+        // The part of an upright box, in `world_px`, that no edge, corner or clip touches: a
+        // pixel there is covered whole, and that is nearly all of a page's backgrounds.
+        core: varying(vec4f)
+        solid_core: fn(translation: vec2) -> vec4 {
+            let m = self.xf_abcd
+            if self.plane_on > 0.5 || m.y != 0.0 || m.z != 0.0 || m.x <= 0.0 || m.w <= 0.0 { return vec4(1.0, 1.0, 0.0, 0.0) }
+            let r = max(max(self.radii.x, self.radii.y), max(self.radii.z, self.radii.w))
+            let origin = self.rect_pos + translation
+            var lo = max(origin + (self.box_rect.xy + r) * m.xw, max(self.draw_clip.xy, self.draw_list.view_clip.xy - self.draw_list.view_shift))
+            var hi = min(origin + (self.box_rect.xy + self.box_rect.zw - r) * m.xw, min(self.draw_clip.zw, self.draw_list.view_clip.zw - self.draw_list.view_shift))
+            if self.clip_rect.z > 0.0 {
+                let cr = max(max(self.clip_radii.x, self.clip_radii.y), max(self.clip_radii.z, self.clip_radii.w))
+                lo = max(lo, self.rect_pos + self.clip_rect.xy + cr)
+                hi = min(hi, self.rect_pos + self.clip_rect.xy + self.clip_rect.zw - cr)
+            }
+            let edge = 1.0 / max(self.draw_pass.dpi_factor, 0.0001)
+            return vec4(lo + edge, hi - edge)
+        }
+
+        in_core: fn() -> bool {
+            let p = self.world_px
+            return p.x > self.core.x && p.y > self.core.y && p.x < self.core.z && p.y < self.core.w
+        }
+
         vertex: fn() {
             self.vertex_pos = self.place_quad(self.xf_txty_aa.xy)
+            self.core = if self.params.x < 0.5 { self.solid_core(self.xf_txty_aa.xy) } else { vec4(1.0, 1.0, 0.0, 0.0) }
         }
 
         // The pass's clips are in the pass: a plane's pixel is tested where it lands.
@@ -384,6 +479,7 @@ script_mod! {
         }
 
         pixel: fn() {
+            if self.in_core() { return self.color0 }
             if self.outside_clip(self.world_px) { discard() }
             let p = self.pos * self.rect_size
             let q = p - self.box_rect.xy
@@ -435,8 +531,12 @@ script_mod! {
         cover: mod.draw.DrawWebBox.cover
         tile_cover: mod.draw.DrawWebBox.tile_cover
         rounded_cover: mod.draw.DrawWebBox.rounded_cover
+        core: varying(vec4f)
+        solid_core: mod.draw.DrawWebBox.solid_core
+        in_core: mod.draw.DrawWebBox.in_core
         vertex: fn() {
             self.vertex_pos = self.place_quad(self.xf_txty_op.xy)
+            self.core = self.solid_core(self.xf_txty_op.xy)
         }
         tile_texel: fn(i: vec2) -> vec4 {
             var t = i
@@ -472,23 +572,81 @@ script_mod! {
             if self.src_premul > 0.5 { c = vec4(c.xyz / max(c.w, 0.0001), c.w) }
             return Pal.premul(self.filter_color(c)) * cov
         }
+        picture_uv: fn() -> vec2 {
+            var uv = clamp((self.pos * self.rect_size - self.box_rect.xy) / self.box_rect.zw, vec2(0.0, 0.0), vec2(1.0, 1.0))
+            if self.flip_y > 0.5 { uv.y = 1.0 - uv.y }
+            return uv
+        }
         pixel: fn() {
+            // The middle of a plain picture is its texels.
+            if self.tile.z <= 0.0 && self.filter_enabled < 0.5 && self.in_core() {
+                return Pal.premul(self.image.sample(self.picture_uv())) * self.xf_txty_op.z
+            }
             if self.outside_clip(self.world_px) { discard() }
             let q = self.pos * self.rect_size - self.box_rect.xy
             if self.tile.z > 0.0 {
                 return self.sample_tile(q) * self.xf_txty_op.z * self.rounded_cover(self.world_px - self.rect_pos)
             }
             let inside = self.tile_cover(q, self.box_rect.zw, vec4(0.0))
-            var uv = clamp(q / self.box_rect.zw, vec2(0.0, 0.0), vec2(1.0, 1.0))
-            if self.flip_y > 0.5 { uv.y = 1.0 - uv.y }
-            let texel = self.image.sample(uv)
+            let texel = self.image.sample(self.picture_uv())
             return Pal.premul(self.filter_color(texel)) * self.xf_txty_op.z * inside * self.rounded_cover(self.world_px - self.rect_pos)
         }
     }
 
+    // The light shaders draw the common case of the general ones above: upright, unfiltered and
+    // under no rounded clip. The vertex stage cuts the quad to its clip, so no pixel tests one, and
+    // each program needs few enough registers for a tiled GPU to run all its threads.
+    mod.draw.DrawWebSolid = set_type_default() do #(DrawWebSolid::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        color: vec4(0.0, 0.0, 0.0, 0.0)
+        pixel: fn() { return self.color }
+    }
+
+    // Unblended, so what it hides behind it is not shaded.
+    mod.draw.DrawWebSolidOpaque = set_type_default() do #(DrawWebSolidOpaque::script_shader(vm)){
+        ..mod.draw.DrawWebSolid
+        alpha_blend: false
+    }
+
+    mod.draw.DrawWebRoundedFill = set_type_default() do #(DrawWebRoundedFill::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        color: vec4(0.0, 0.0, 0.0, 0.0)
+        radii: vec4(0.0, 0.0, 0.0, 0.0)
+        // From the centre, and half the size, in device pixels.
+        at: varying(vec4f)
+        vertex: fn() {
+            self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
+            let size = self.rect_size * self.draw_pass.dpi_factor
+            self.at = vec4((self.pos - vec2(0.5)) * size, size * 0.5)
+        }
+        pixel: fn() {
+            let r = self.radii
+            let side = if self.at.x < 0.0 { r.xw } else { r.yz }
+            let rr = if self.at.y < 0.0 { side.x } else { side.y }
+            let q = abs(self.at.xy) - self.at.zw + vec2(rr, rr)
+            let d = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0, 0.0))) - rr
+            return self.color * clamp(0.5 - d, 0.0, 1.0)
+        }
+    }
+
+    mod.draw.DrawWebImagePlain = set_type_default() do #(DrawWebImagePlain::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        image: texture_2d(float)
+        opacity: 1.0
+        uv: varying(vec2f)
+        vertex: fn() {
+            self.vertex_pos = self.clip_and_transform_vertex(self.rect_pos, self.rect_size)
+            self.uv = vec2(self.pos.x, mix(self.pos.y, 1.0 - self.pos.y, self.flip_y))
+        }
+        pixel: fn() {
+            let c = self.image.sample(self.uv)
+            return vec4(c.rgb * c.a, c.a) * self.opacity
+        }
+    }
+
     mod.draw.DrawWebText = set_type_default() do #(DrawWebText::script_shader(vm)){
+        ..mod.draw._WebTextDevice,
         ..mod.draw.DrawText
-        force_slug: true
         bitmap_opacity: 1.0
         filter_color: mod.draw.DrawWebTexture.filter_color
         clip_rect: vec4(0.0, 0.0, 0.0, 0.0)
@@ -506,14 +664,18 @@ script_mod! {
         rrect: mod.draw.DrawWebBox.rrect
         rounded_cover: mod.draw.DrawWebBox.rounded_cover
 
-        // No pixel snapping: a glyph lands where layout, scrolling and the transform put it, and
-        // the coverage shader antialiases it there.
-        vertex: fn() {
+        // No pixel snapping for outlines and fields: they land where layout, scrolling and the
+        // transform put them, and the shader antialiases them there. A native coverage image is
+        // already antialiased for the device grid, so it takes the grid position and phase that
+        // `DrawText` gives it. Only upright runs outside a 3D plane have one.
+        outline_vertex: fn() {
             let use_slug = if self.texture_index > 2.5 { 1.0 } else { 0.0 }
 
             // Reconstruct the run anchor from the glyph's final, aligned position.
             let anchor = self.rect_pos - self.run_offset
-            let p_raster = self.run_offset + self.geom.pos * self.rect_size
+            var glyph = vec3(self.rect_pos, 0.0)
+            if self.texture_index < -1.5 { glyph = self.glyph_position(max(self.draw_pass.dpi_factor, 0.0001)) }
+            let p_raster = glyph.xy - anchor + self.geom.pos * self.rect_size
             let world_raster = self.xf_abcd.xy * p_raster.x + self.xf_abcd.zw * p_raster.y + anchor
 
             // A slug glyph: its curves are in [0, 1]^2 over the ink box, which `DrawText` padded
@@ -560,7 +722,7 @@ script_mod! {
             let run_slug = p0_run + vec2(pos_slug.x * content_size.x, pos_slug.y * content_size.y)
 
             self.pos = mix(self.geom.pos, pos_slug, use_slug)
-            self.set_atlas_uvs(self.geom.pos.xy)
+            self.set_phase_uvs(self.geom.pos.xy, glyph.z)
             self.run_px = mix(p_raster, run_slug, use_slug)
             self.world_px = mix(world_raster, world_slug, use_slug)
             self.vertex_pos = self.place_world(self.world_px, self.glyph_depth + self.draw_call.zbias)
@@ -738,6 +900,10 @@ script_mod! {
 
         // An atlas glyph, its texture derivatives taken before any branch.
         sample_web_atlas_pixel: fn(dtdx: vec2, dtdy: vec2) -> vec4 {
+            if self.texture_index < -1.5 {
+                let c = self.get_color()
+                return self.native_coverage(self.t.xy, c) * vec4(c.rgb * c.a, c.a)
+            }
             if self.texture_index < -0.5 {
                 return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
             }
@@ -770,7 +936,7 @@ script_mod! {
             }
         }
 
-        pixel: fn() {
+        outline_pixel: fn() -> vec4 {
             let dsdx = dFdx(self.pos)
             let dsdy = dFdy(self.pos)
             let dtdx = dFdx(self.t)
@@ -788,6 +954,25 @@ script_mod! {
             }
             return self.sample_web_atlas_pixel(dtdx, dtdy) * mask
         }
+    }
+
+    // An upright run at its own scale, on a GPU whose text is all atlas glyphs. It carries the
+    // instances of `DrawWebText`, which lays both out.
+    mod.draw.DrawWebTextPlain = set_type_default() do #(DrawWebTextPlain::script_shader(vm)){
+        force_slug: false
+        vertex: fn() {
+            var glyph = vec3(self.rect_pos, 0.0)
+            if self.texture_index < -1.5 { glyph = self.glyph_position(max(self.draw_pass.dpi_factor, 0.0001)) }
+            let lo = max(self.draw_clip.xy, self.draw_list.view_clip.xy - self.draw_list.view_shift)
+            let hi = min(self.draw_clip.zw, self.draw_list.view_clip.zw - self.draw_list.view_shift)
+            let p = clamp(glyph.xy + self.geom.pos * self.rect_size, lo, hi)
+            self.pos = (p - glyph.xy) / self.rect_size
+            self.set_phase_uvs(self.pos, glyph.z)
+            let shifted = p + self.draw_list.view_shift
+            self.world = self.draw_list.view_transform * vec4(shifted.x, shifted.y, self.glyph_depth + self.draw_call.zbias, 1.0)
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        }
+        ..mod.draw.DrawText
     }
 
     set_type_default() do #(DrawWebSvg::script_shader(vm)){
@@ -892,10 +1077,9 @@ script_mod! {
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawWebBox {
-    /// While set, draws draw nothing: each adds the bounds of the quad it would draw, in the
-    /// pass's layout pixels, here instead (see `crate::draw_order`).
+    /// While set, draws draw nothing: each is noted here instead.
     #[rust]
-    pub probe: Option<Option<wt::Rect>>,
+    pub probe: Option<BoxProbe>,
     #[deref]
     pub draw_super: DrawQuad,
     #[live] pub xf_abcd: Vec4f,
@@ -937,6 +1121,60 @@ pub struct DrawWebBox {
     pub clip_radii: Vec4f,
     /// Origin relative to the painted box, then tile width and height.
     #[live] pub gradient_tile: Vec4f,
+}
+
+/// What the boxes of an item would draw (see `crate::draw_order`).
+#[derive(Default)]
+pub struct BoxProbe {
+    /// The bounds of their quads in the pass's layout pixels.
+    pub ink: Option<wt::Rect>,
+    /// The boxes themselves, while a light shader can draw every one of them. `None` when one
+    /// needs `DrawWebBox`, or when nobody asks.
+    pub light: Option<Vec<LightBox>>,
+}
+
+/// A box for `DrawWebSolid`, `DrawWebSolidOpaque` or `DrawWebRoundedFill`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightBox {
+    /// In the pass's layout pixels. A box without radii has its edges on device pixels.
+    pub rect: wt::Rect,
+    /// In device pixels.
+    pub radii: Vec4f,
+    /// Premultiplied.
+    pub color: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebSolid {
+    #[deref] pub draw_super: DrawQuad,
+    /// Premultiplied.
+    #[live] pub color: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebSolidOpaque {
+    #[deref] pub draw_super: DrawWebSolid,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebRoundedFill {
+    #[deref] pub draw_super: DrawQuad,
+    /// Premultiplied.
+    #[live] pub color: Vec4f,
+    /// In device pixels: top-left, top-right, bottom-right, bottom-left.
+    #[live] pub radii: Vec4f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebImagePlain {
+    #[deref] pub draw_super: DrawQuad,
+    #[live(1.0)] pub opacity: f32,
+    /// 1 when the texture's rows run from the bottom.
+    #[live] pub flip_y: f32,
 }
 
 #[derive(Script, ScriptHook)]
@@ -988,6 +1226,12 @@ pub struct DrawWebText {
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
+pub struct DrawWebTextPlain {
+    #[deref] pub draw_super: DrawWebText,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
 pub struct DrawWebSvg {
     #[deref] pub draw_super: DrawSvg,
 }
@@ -1011,20 +1255,20 @@ impl_color_filter!(DrawWebText);
 
 impl DrawWebSvg {
     pub(crate) fn set_effects(&mut self, cx: &Cx, matrix: Option<&crate::affine::ColorMatrix>, clip: Option<RoundedClip>) {
-        self.draw_vars.set_uniform(cx, live_id!(filter_enabled), &[if matrix.is_some() { 1.0 } else { 0.0 }]);
+        self.draw_vars.set_uniform(cx, id!(filter_enabled), &[if matrix.is_some() { 1.0 } else { 0.0 }]);
         let mut set = |id, v: Vec4f| self.draw_vars.set_uniform(cx, id, &[v.x, v.y, v.z, v.w]);
         if let Some(matrix) = matrix {
-            let ids = [live_id!(filter_r), live_id!(filter_g), live_id!(filter_b), live_id!(filter_a), live_id!(filter_bias)];
+            let ids = [id!(filter_r), id!(filter_g), id!(filter_b), id!(filter_a), id!(filter_bias)];
             for (id, row) in ids.into_iter().zip(matrix.shader_rows()) { set(id, row); }
         }
         let (rect, radii) = clip_vectors(clip);
-        set(live_id!(clip_rect), rect);
-        set(live_id!(clip_radii), radii);
+        set(id!(clip_rect), rect);
+        set(id!(clip_radii), radii);
     }
 
     pub fn set_transform(&mut self, cx: &Cx, abcd: Vec4f, txty: Vec2f) {
-        self.draw_vars.set_uniform(cx, live_id!(svg_xf_abcd), &[abcd.x, abcd.y, abcd.z, abcd.w]);
-        self.draw_vars.set_uniform(cx, live_id!(svg_xf_txty), &[txty.x, txty.y]);
+        self.draw_vars.set_uniform(cx, id!(svg_xf_abcd), &[abcd.x, abcd.y, abcd.z, abcd.w]);
+        self.draw_vars.set_uniform(cx, id!(svg_xf_txty), &[txty.x, txty.y]);
     }
 }
 
@@ -1059,9 +1303,9 @@ mod tests {
             let mapping = &cx.draw_shaders[texture.draw_vars.draw_shader_id.expect("texture shader").index].mapping;
             let instance = texture.draw_vars.as_slice();
             for (id, values) in [
-                (live_id!(filter_r), [0., 1., 2., 3.]), (live_id!(filter_g), [5., 6., 7., 8.]),
-                (live_id!(filter_b), [10., 11., 12., 13.]), (live_id!(filter_a), [15., 16., 17., 18.]),
-                (live_id!(filter_bias), [4., 9., 14., 19.]),
+                (id!(filter_r), [0., 1., 2., 3.]), (id!(filter_g), [5., 6., 7., 8.]),
+                (id!(filter_b), [10., 11., 12., 13.]), (id!(filter_a), [15., 16., 17., 18.]),
+                (id!(filter_bias), [4., 9., 14., 19.]),
             ] {
                 let input = mapping.instances.find(id).expect("texture filter instance");
                 assert_eq!(&instance[input.offset..input.offset + 4], &values);
@@ -1072,7 +1316,7 @@ mod tests {
             texture.set_filter(None);
             svg.set_effects(&cx, None, None);
             assert_eq!(texture.filter_enabled, 0.0);
-            let (enabled, _) = svg.draw_vars.uniform_range(&cx, live_id!(filter_enabled)).unwrap();
+            let (enabled, _) = svg.draw_vars.uniform_range(&cx, id!(filter_enabled)).unwrap();
             assert_eq!(svg.draw_vars.dyn_uniforms[enabled], 0.0);
             for (draw, path) in [(&texture.draw_vars, "sample_tile"), (&svg.draw_vars, "bg_rect")] {
                 let id = draw.draw_shader_id.expect("filtered shader");
@@ -1096,20 +1340,114 @@ mod tests {
                 makepad_widgets::script_mod(vm);
                 crate::script_mod(vm);
             });
-            let mut text = cx.with_vm(DrawWebText::script_new_with_default);
-            text.draw_vars.ensure_compiled(&mut cx);
-            let id = text.draw_vars.draw_shader_id.expect("web text shader");
+            web_text_compiles(&mut cx, true);
+        });
+    }
+
+    /// On a GPU that prefers SDF text the program has no outlines in it, and nothing asks for one.
+    #[test]
+    fn web_text_leaves_outlines_out_where_sdf_text_is_preferred() {
+        use makepad_widgets::makepad_platform::makepad_hal::{backend_id, info_flags, HalInfo};
+        on_test_cx(|| {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.hal_attach_session(HalInfo { backend: backend_id::MALI, flags: info_flags::PREFER_SDF_TEXT, ..Default::default() });
             cx.with_vm(|vm| {
-                let program = vm.cx().draw_shaders[id.index].mapping.source.as_object();
-                for backend in ["metal", "hlsl", "glsl", "wgsl"] {
-                    let source = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
-                    let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
-                    assert!(!source.starts_with("ERRORS:"), "{backend}: {source}");
-                    for path in ["sample_web_slug_pixel", "sample_web_atlas_pixel", "alpha_at", "web_grid_sum"] {
-                        assert!(source.contains(path), "{backend} is missing {path}");
-                    }
-                }
+                makepad_widgets::script_mod(vm);
+                crate::script_mod(vm);
             });
+            web_text_compiles(&mut cx, false);
+        });
+    }
+
+    /// Plain items take the light shaders, which all backends compile, in as few calls and in the
+    /// same order as they paint over each other.
+    #[test]
+    fn light_shaders_draw_the_plain_items_of_a_small_gpu() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_widgets::makepad_platform::makepad_hal::{backend_id, info_flags, HalInfo};
+        use wt::{BorderRadii, Color, DisplayItem::*, Rect as R};
+        on_test_cx(|| {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.hal_attach_session(HalInfo { backend: backend_id::MALI, flags: info_flags::PREFER_SDF_TEXT, ..Default::default() });
+            cx.init_cx_os();
+            let mut p = cx.with_vm(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::script_mod(vm);
+                crate::DisplayListPainter::script_new_with_default(vm)
+            });
+            let ids = [&mut p.draw_solid_opaque.draw_vars, &mut p.draw_solid.draw_vars, &mut p.draw_rounded.draw_vars,
+                &mut p.draw_text_plain.draw_vars, &mut p.draw_box.draw_vars, &mut p.draw_image_plain.draw_vars,
+                &mut p.draw_video_plain.draw_vars, &mut p.draw_layer_plain.draw_vars, &mut p.draw_layer_opaque.draw_vars].map(|vars| {
+                vars.ensure_compiled(&mut cx);
+                vars.draw_shader_id.expect("shader")
+            });
+            for id in ids {
+                cx.with_vm(|vm| {
+                    let program = vm.cx().draw_shaders[id.index].mapping.source.as_object();
+                    for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                        let source = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
+                        let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                        assert!(!source.starts_with("ERRORS:"), "{backend}: {source}");
+                    }
+                });
+            }
+
+            let fill = |rect, color, radius| FillRect { rect, color, radii: BorderRadii::all(radius) };
+            let page = R::new(0., 0., 240., 160.);
+            let mut list = wt::DisplayList { viewport: wt::Size::new(240., 160.), background: Color::TRANSPARENT, ..Default::default() };
+            list.push(fill(page, Color::WHITE, 0.));
+            list.push(fill(R::new(20., 20., 40., 40.), Color::rgba(0, 0, 0, 128), 0.));
+            list.push(fill(R::new(80., 20., 40., 40.), Color::BLACK, 8.));
+            list.push_text_run(wt::Point::new(20., 100.), 100., "go", &wt::FontSpec::default(), Color::BLACK, Default::default());
+            // Clear of all the ink since, its four sides join the page's own fill.
+            list.push(wt::BorderData { rect: R::new(140., 20., 40., 40.), widths: wt::EdgeSizes::from_sides([1.; 4]),
+                colors: [Color::BLACK; 4], styles: [wt::BorderStyle::Solid; 4], radii: BorderRadii::ZERO });
+            // No light shader blurs.
+            list.push(wt::BoxShadowData { rect: R::new(90., 30., 40., 40.), offset: wt::Point::ZERO, blur: 8., spread: 0.,
+                color: Color::BLACK, radii: BorderRadii::ZERO, inset: false });
+            let mut store = crate::WebResourceStore::new();
+            let pass = DrawPass::new(&mut cx);
+            pass.set_size(&mut cx, dvec2(240., 160.));
+            let mut draws = DrawList2d::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, Some(1.));
+            draws.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(dvec2(240., 160.), Layout::flow_down());
+            p.paint(&mut cx2d, dvec2(0., 0.), &list, &mut store);
+            cx2d.end_pass_sized_turtle();
+            draws.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+            drop(cx2d);
+            drop(draw);
+            let items = &cx.draw_lists[draws.draw_list_id()].draw_items;
+            let calls: Vec<_> = (0..items.len()).filter_map(|i| {
+                let call = items[i].kind.draw_call()?;
+                Some((call.draw_shader_id, items[i].instances.as_ref().map_or(0, |b| b.len()) / call.total_instance_slots.max(1)))
+            }).collect();
+            assert_eq!(calls, [(ids[0], 5), (ids[1], 1), (ids[2], 1), (ids[3], 2), (ids[4], 1)]);
+        });
+    }
+
+    fn web_text_compiles(cx: &mut Cx, outlines: bool) {
+        let mut text = cx.with_vm(DrawWebText::script_new_with_default);
+        assert_eq!(text.force_slug, outlines);
+        text.draw_vars.ensure_compiled(cx);
+        let id = text.draw_vars.draw_shader_id.expect("web text shader");
+        cx.with_vm(|vm| {
+            let program = vm.cx().draw_shaders[id.index].mapping.source.as_object();
+            for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                let source = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
+                let source = vm.heap().string_with(source, |_, s| s.to_string()).expect("shader source");
+                assert!(!source.starts_with("ERRORS:"), "{backend}: {source}");
+                // Native coverage images: one shared path without outlines, a function of their own with them.
+                let coverage = if outlines { "native_coverage" } else { "sample_text_pixel" };
+                assert!(source.contains(coverage), "{backend} is missing {coverage}");
+                for path in ["sample_web_slug_pixel", "sample_web_atlas_pixel", "alpha_at", "web_grid_sum"] {
+                    assert_eq!(source.contains(path), outlines, "{path} on {backend}");
+                }
+            }
         });
     }
 }

@@ -1014,8 +1014,8 @@ impl Builder<'_> {
         for (dst, src) in moves { self.mov(dst, src); }
         self.jump(header);
         self.bb = arrays.preheader;
-        let reborrow = writer.is_some() && self.f.blocks[header as usize..].iter()
-            .flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(..)));
+        let reborrow = writer.is_some() && self.f.blocks.iter().skip(header as usize)
+            .flat_map(|b| b.insts).any(|i| matches!(i, any_call!()));
         self.jump(if reborrow { fallback } else { header });
     }
 }

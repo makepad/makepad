@@ -249,17 +249,14 @@ impl NativeBackend {
     }
 }
 
-fn row_paths(kind: PermKind) -> (&'static [LiveId], &'static [LiveId]) {
-    match kind {
-        PermKind::Web3d => (ids!(perm_web3d), ids!(perm_web3d_state)),
-        PermKind::WebAudio => (ids!(perm_web_audio), ids!(perm_web_audio_state)),
-        PermKind::Camera => (ids!(perm_camera), ids!(perm_camera_state)),
-        PermKind::Microphone => (ids!(perm_mic), ids!(perm_mic_state)),
-        PermKind::ClipboardRead => (ids!(perm_clipboard), ids!(perm_clipboard_state)),
-    }
-}
-
-const KINDS: [PermKind; 5] = [PermKind::Web3d, PermKind::WebAudio, PermKind::Camera, PermKind::Microphone, PermKind::ClipboardRead];
+/// Each permission's row on the card and the button in it.
+const ROWS: [(PermKind, LiveId, LiveId); 5] = [
+    (PermKind::Web3d, id!(perm_web3d), id!(perm_web3d_state)),
+    (PermKind::WebAudio, id!(perm_web_audio), id!(perm_web_audio_state)),
+    (PermKind::Camera, id!(perm_camera), id!(perm_camera_state)),
+    (PermKind::Microphone, id!(perm_mic), id!(perm_mic_state)),
+    (PermKind::ClipboardRead, id!(perm_clipboard), id!(perm_clipboard_state)),
+];
 
 pub fn is_open(cx: &Cx, ui: &WidgetRef) -> bool {
     ui.view(cx, ids!(site_perms)).visible()
@@ -270,15 +267,26 @@ pub fn close(cx: &mut Cx, ui: &WidgetRef) {
     if card.visible() { card.set_visible(cx, false); ui.redraw(cx); }
 }
 
-/// A press at `abs`: on the page-info chip it opens the card (when the tab has a site) or closes
+/// Whether `abs` is on the page-info chip or on the address warning beside it.
+pub fn on_page_info(cx: &Cx, ui: &WidgetRef, abs: Vec2d) -> bool {
+    let warning = ui.widget(cx, ids!(address_warning));
+    let inside = |area: Area| area.is_valid(cx) && area.rect(cx).contains(abs);
+    inside(ui.view(cx, ids!(omnibox_badge)).area()) || warning.visible() && inside(warning.area())
+}
+
+/// A press at `abs`: on the page-info chip or the address warning it opens the card (when the tab has a site) or closes
 /// it; anywhere else outside the card it closes it. Whether the card opened or closed.
 pub fn handle_press(cx: &mut Cx, ui: &WidgetRef, abs: Vec2d, available: bool) -> bool {
     let inside = |cx: &Cx, area: Area| area.is_valid(cx) && area.rect(cx).contains(abs);
-    let on_badge = inside(cx, ui.view(cx, ids!(omnibox_badge)).area());
-    let card = ui.view(cx, ids!(site_perms));
+    let on_badge = on_page_info(cx, ui, abs);
+    let mut card = ui.view(cx, ids!(site_perms));
     let open = card.visible();
     let want = if on_badge { !open && available } else if open && !inside(cx, card.area()) { false } else { return false };
     if want == open { return false; }
+    if want {
+        crate::lazy_panel::ensure(cx, ui, id!(site_perms_layer));
+        card = ui.view(cx, ids!(site_perms));
+    }
     card.set_visible(cx, want);
     ui.redraw(cx);
     true
@@ -288,26 +296,23 @@ pub fn handle_press(cx: &mut Cx, ui: &WidgetRef, abs: Vec2d, available: bool) ->
 pub fn sync(cx: &mut Cx, ui: &WidgetRef, perms: Option<&SitePerms>) {
     if !is_open(cx, ui) { return; }
     let Some(perms) = perms else { return close(cx, ui) };
-    let title = ui.label(cx, ids!(site_perms_title));
-    if title.text() != perms.host { title.set_text(cx, &perms.host); }
-    ui.label(cx, ids!(site_security)).set_text(cx, perms.security.label());
-    ui.label(cx, ids!(site_cookie_count)).set_text(cx, &format!("Site cookies · {}", perms.cookie_count));
-    ui.button(cx, ids!(site_clear_cookies)).set_enabled(cx, perms.cookie_count != 0);
-    for kind in KINDS {
-        let (row, state) = row_paths(kind);
+    let ui = &mut ui.ui(cx);
+    ui.text(id!(site_perms_title), &perms.host).text(id!(site_security), perms.security.label());
+    ui.text(id!(site_cookie_count), format_args!("Site cookies · {}", perms.cookie_count)).enable(id!(site_clear_cookies), perms.cookie_count != 0);
+    for (kind, row, state) in ROWS {
         let shown = perms.rows.iter().find(|(k, _)| *k == kind).map(|(_, s)| *s);
-        let row = ui.view(cx, row);
-        if row.visible() != shown.is_some() { row.set_visible(cx, shown.is_some()); ui.redraw(cx); }
-        let button = ui.button(cx, state);
-        if let Some(text) = shown.map(PermState::label).filter(|t| button.text() != *t) { button.set_text(cx, text); }
+        if ui.at(row).visible() != shown.is_some() { ui.show(row, shown.is_some()); ui.root().redraw(ui.cx); }
+        if let Some(shown) = shown { ui.text(state, shown.label()); }
     }
 }
 
 /// The press on the card, if any.
 pub fn command(cx: &mut Cx, ui: &WidgetRef, actions: &Actions) -> Option<SitePermsCommand> {
-    if ui.button(cx, ids!(site_clear_cookies)).clicked(actions) { return Some(SitePermsCommand::ClearCookies); }
-    if ui.button(cx, ids!(site_perms_reset)).clicked(actions) { return Some(SitePermsCommand::ResetAll); }
-    KINDS.into_iter().find(|&kind| ui.button(cx, row_paths(kind).1).clicked(actions)).map(SitePermsCommand::Press)
+    ui.clicks(cx, actions).into_iter().find_map(|id| match id {
+        id!(site_clear_cookies) => Some(SitePermsCommand::ClearCookies),
+        id!(site_perms_reset) => Some(SitePermsCommand::ResetAll),
+        _ => ROWS.iter().find(|row| row.2 == id).map(|row| SitePermsCommand::Press(row.0)),
+    })
 }
 
 #[cfg(test)]
@@ -324,7 +329,7 @@ mod tests {
             "camera goes back to Ask, never to a lasting block");
         assert_eq!(pressed(Microphone, Blocked), Some(Ask));
         assert_eq!((pressed(ClipboardRead, Ask), pressed(ClipboardRead, Allowed)), (Some(Allowed), Some(Ask)), "clipboard read switches");
-        assert_eq!(KINDS.map(default_state), [Blocked, Blocked, Ask, Ask, Ask], "defaults: off and asking");
+        assert_eq!(ROWS.map(|row| default_state(row.0)), [Blocked, Blocked, Ask, Ask, Ask], "defaults: off and asking");
         assert_eq!(Allowed.label(), "Allowed");
     }
 }

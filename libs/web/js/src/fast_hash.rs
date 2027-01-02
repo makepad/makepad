@@ -24,7 +24,8 @@ impl FastHasher {
 impl Hasher for FastHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        let n = (self.hash ^ (self.hash >> 32)).wrapping_mul(K);
+        n ^ (n >> 32)
     }
 
     #[inline]

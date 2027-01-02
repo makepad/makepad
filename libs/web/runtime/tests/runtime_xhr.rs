@@ -57,7 +57,7 @@ impl NetTransport for Server {
             _ => return Err(NetError::NoMockRoute),
         };
         res.headers.extend([
-            ("Content-Length".into(), res.body.len().to_string()),
+            ("Content-Length".into(), res.body.len().to_string().into()),
             ("Content-Type".into(), "application/octet-stream".into()),
             ("Set-Cookie".into(), "hidden=1; HttpOnly".into()),
             ("X-Dup".into(), "one".into()),

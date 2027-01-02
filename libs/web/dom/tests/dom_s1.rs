@@ -516,7 +516,7 @@ fn dom_mutations_and_cycle_rejection() {
         "<body><div id=\"a\"></div><div id=\"b\"></div><span id=\"c\" class=\"x  y x\">hi</span></body>",
         "append_child and insert_before order"
     );
-    assert_eq!(dom.element_data(c).map(|e| e.classes.clone()), Some(vec!["x".to_string(), "y".to_string()]));
+    assert_eq!(dom.element_data(c).map(|e| e.classes.clone()), Some(vec!["x".into(), "y".into()]));
     assert_eq!((dom.prev_sibling(b), dom.next_sibling(b)), (Some(a), Some(c)), "sibling links");
     assert_eq!((dom.first_child(body), dom.last_child(body)), (Some(a), Some(c)), "child links");
     assert_eq!(dom.text_content(body), "hi");

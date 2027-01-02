@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Standard HTML, SVG, and MathML element interface hierarchy and live Proxy-backed `DOMTokenList`.
-use crate::collections_js::{canonical_index, eval_collection, readonly_descriptor, parse_col_index, window_named_elements, wrap_collection, LiveCollection, LiveCollectionKind};
+use crate::collections_js::{canonical_index, eval_collection, readonly_descriptor, parse_col_index, window_named_elements, wrap_collection, DocumentItem, LiveCollection, LiveCollectionKind};
 use crate::custom_elements_js::{is_valid_custom_element_name, mutated, set_attr as ce_attr};
 use crate::js_host::{accessor, arg, field, method, own, node_receiver, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost, WrapperKind, UNCACHED_TOKEN_LIST};
 use makepad_js::error::JsResult;
@@ -125,8 +125,8 @@ fn index_key(cx: &mut JsContext, key: JsValue) -> JsResult<Option<usize>> {
     Ok(parse_col_index(&cx.to_string(key)?))
 }
 
-/// Form and select proxies capture the ordinary descriptor operations at installation.
-fn indexed_handler(vm: &mut Vm) -> ObjId {
+/// Legacy platform objects capture the ordinary descriptor operations at installation.
+fn platform_handler(vm: &mut Vm) -> ObjId {
     let handler = vm.alloc_ordinary(None);
     let reflect = own(vm, vm.global, "Reflect").as_obj().unwrap();
     for (name, slot) in [("defineProperty", "define"), ("getOwnPropertyDescriptor", "descriptor")] {
@@ -138,7 +138,7 @@ fn indexed_handler(vm: &mut Vm) -> ObjId {
 
 /// The internal methods of a `<select>` wrapper: its options are its indexed properties.
 pub(crate) fn build_select_handler(vm: &mut Vm) -> ObjId {
-    let handler = indexed_handler(vm);
+    let handler = platform_handler(vm);
     method(vm, handler, "get", 3, |cx, _, a| {
         if let Some(i) = index_key(cx, a[1])? {
             return Ok(indexed_item(cx, a[0], LiveCollectionKind::Options, i)?.unwrap_or(JsValue::UNDEFINED));
@@ -260,9 +260,86 @@ fn property(vm: &mut Vm, value: JsValue, enumerable: bool) -> JsValue {
     JsValue::from_obj(desc)
 }
 
+/// Check visibility without constructing a collection or opening a frame.
+fn document_named(cx: &mut JsContext, target: JsValue, key: Atom) -> JsResult<Option<DocumentItem>> {
+    if cx.vm.atoms.is_symbol(key) || cx.vm.has_property(target.as_obj().unwrap(), key) {
+        return Ok(None);
+    }
+    let (vm, h, doc) = node_parts(cx, target)?;
+    Ok(crate::collections_js::document_item(h, doc, vm.atoms.to_rc(key)))
+}
+
+impl DocumentItem {
+    fn value(self, cx: &mut JsContext) -> JsResult<JsValue> {
+        let (vm, h) = host_parts(cx)?;
+        match self {
+            Self::Group(doc, key) => {
+                let kind = LiveCollectionKind::DocumentNamed(key.to_string());
+                Ok(crate::collections_js::query_collection(vm, h, doc, kind))
+            }
+            Self::Single(n) => {
+                if !h.page.dom.is_element(n, Namespace::Html, "iframe") { return Ok(h.wrap_node(vm, n)); }
+                let window = crate::frames::content_window(cx, n)?;
+                if !window.is_null() { return Ok(window); }
+                with_host(cx, |vm, h| Ok(h.wrap_node(vm, n)))
+            }
+        }
+    }
+}
+
+pub(crate) fn build_document_handler(vm: &mut Vm) -> ObjId {
+    let handler = platform_handler(vm);
+    method(vm, handler, "get", 3, |cx, _, a| {
+        let key = cx.to_property_key(a[1])?;
+        if let Some(item) = document_named(cx, a[0], key)? { return item.value(cx); }
+        cx.get_prop(a[0].as_obj().unwrap(), key, a[2])
+    });
+    method(vm, handler, "has", 2, |cx, _, a| {
+        let key = cx.to_property_key(a[1])?;
+        if cx.mop_has(a[0].as_obj().unwrap(), key)? { return Ok(JsValue::TRUE); }
+        if a[1].is_symbol() { return Ok(JsValue::FALSE); }
+        let (vm, h, doc) = node_parts(cx, a[0])?;
+        Ok(JsValue::from_bool(crate::collections_js::document_item(h, doc, vm.atoms.to_rc(key)).is_some()))
+    });
+    method(vm, handler, "getOwnPropertyDescriptor", 2, |cx, t, a| {
+        let key = cx.to_property_key(a[1])?;
+        if let Some(item) = document_named(cx, a[0], key)? {
+            let value = item.value(cx)?;
+            return Ok(property(cx.vm, value, true));
+        }
+        let f = own(cx.vm, t.as_obj().unwrap(), "descriptor");
+        cx.call(f, t, a)
+    });
+    method(vm, handler, "defineProperty", 3, |cx, t, a| {
+        let key = cx.to_property_key(a[1])?;
+        if document_named(cx, a[0], key)?.is_some() { return Ok(JsValue::FALSE); }
+        let f = own(cx.vm, t.as_obj().unwrap(), "define");
+        cx.call(f, t, a)
+    });
+    method(vm, handler, "deleteProperty", 2, |cx, _, a| {
+        let key = cx.to_property_key(a[1])?;
+        if document_named(cx, a[0], key)?.is_some() { return Ok(JsValue::FALSE); }
+        cx.mop_delete(a[0].as_obj().unwrap(), key).map(JsValue::from_bool)
+    });
+    method(vm, handler, "ownKeys", 1, |cx, _, a| {
+        let target = a[0].as_obj().unwrap();
+        let (_, h, doc) = node_parts(cx, a[0])?;
+        let names = crate::collections_js::document_names(h, doc);
+        let mut keys = Vec::with_capacity(names.len());
+        for name in names {
+            let key = cx.vm.atoms.intern_rc(&name);
+            if !cx.vm.has_property(target, key) { keys.push(cx.vm.new_string(&name)); }
+        }
+        for key in cx.vm.own_keys(target) { keys.push(cx.vm.atom_to_value(key)); }
+        Ok(JsValue::from_obj(cx.vm.new_array(keys)))
+    });
+    method(vm, handler, "preventExtensions", 1, |_, _, _| Ok(JsValue::FALSE));
+    handler
+}
+
 /// The internal methods of a `<form>` wrapper (WebIDL legacy platform object).
 pub(crate) fn build_form_handler(vm: &mut Vm) -> ObjId {
-    let handler = indexed_handler(vm);
+    let handler = platform_handler(vm);
     method(vm, handler, "get", 3, |cx, _, a| {
         if let Some(i) = index_key(cx, a[1])? {
             return Ok(indexed_item(cx, a[0], LiveCollectionKind::Elements, i)?.unwrap_or(JsValue::UNDEFINED));
@@ -501,6 +578,7 @@ element_interfaces! {
             "SVGTSpanElement" => "tspan",
         }
         "SVGElement" {
+            "SVGScriptElement" => "script",
             "SVGStyleElement" => "style",
             "SVGClipPathElement" => "clipPath",
             "SVGMaskElement" => "mask",
@@ -543,6 +621,19 @@ pub(crate) fn element_proto_name(h: &WebHost, n: NodeId, el: &ElementData) -> &'
         Namespace::Html => html_interface(&el.tag),
         Namespace::Svg => svg_interface(&el.tag),
         Namespace::MathMl => "MathMLElement",
+    }
+}
+
+/// Web IDL brand checks follow the element's interface, even if script
+/// replaces its JavaScript prototype or borrows an accessor across realms.
+pub(crate) fn implements(h: &WebHost, node: NodeId, interface: &str) -> bool {
+    let Some(el) = h.page.dom.element_data(node) else { return false };
+    if interface == "HTMLElement" { return el.ns == Namespace::Html && h.known_namespace(node, el.ns); }
+    let mut name = element_proto_name(h, node, el);
+    loop {
+        if name == interface { return true; }
+        let Some(parent) = element_parent(name) else { return false };
+        name = parent;
     }
 }
 

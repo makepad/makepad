@@ -5,6 +5,7 @@
 //! O(N/256) index validation, generation-cached VAO repacking, per-origin VRAM & context
 //! quotas, 3-slot zero-copy canvas swapchain export, and IPC wire framing.
 
+pub mod agx;
 pub mod bind_layout;
 pub mod bind_state;
 pub mod buffer;
@@ -218,6 +219,9 @@ impl HalGpuBackend {
             shader_limits: if api == Web3dApi::WebGpu { self.shader_limits } else { ShaderCompileLimits::WEBGL },
             compile_pool: self.compile_pool.clone(),
             compiles: HashMap::new(),
+            pass_views: bind_state::PassViews::new(ViewCharge {
+                quota: self.quota.clone(), origin: origin.to_string(), limits,
+            }),
             quota: self.quota.clone(),
             shared_lost,
             cached_lost: None,
@@ -364,6 +368,8 @@ impl GpuBackend for HalGpuBackend {
 pub struct HalGpuDevice {
     id: GpuDeviceId,
     api: Web3dApi,
+    /// The views of the running pass, charged to `origin`.
+    pass_views: bind_state::PassViews,
     origin: String,
     limits: GpuLimits,
     shader_limits: ShaderCompileLimits,
@@ -532,6 +538,10 @@ impl HalGpuDevice {
         depth_stencil_attachment: Option<&GpuDepthStencilAttachment>,
         commands: &[GpuRenderPassCmd],
     ) -> Result<(), GpuError> {
+        if self.session.is_agx() {
+            agx::check_attachments(color_attachments, depth_stencil_attachment,
+                |target| Ok(texture::target_format_samples(&self.surfaces, &self.textures, target)?.0))?;
+        }
         // Resolve every canvas to an exclusively writable slot before the
         // immutable render-pass builder can take its HAL texture.
         let targets = color_attachments.iter().flat_map(|a| std::iter::once(a.target).chain(a.resolve_target))
@@ -541,20 +551,20 @@ impl HalGpuDevice {
                 if let Some(sw) = self.surfaces.get_mut(&id) { sw.begin_draw(&mut self.session, self.limits)?; }
             }
         }
-        let charge = self.view_charge();
-        let mut views = bind_state::PassViews::immediate(&charge);
+        let views = &mut self.pass_views;
+        views.begin_immediate();
         let desc = build_render_pass_desc(
             self.limits,
             &self.surfaces,
             &mut self.textures,
             &mut self.session,
-            &mut views,
+            views,
             color_attachments,
             depth_stencil_attachment,
         ).and_then(|desc| {
             let mut prepared = self.session.prepare_render_pass_draws(
                 self.limits,
-                &mut views,
+                views,
                 desc.pass.samples,
                 &mut self.draws_this_submit,
                 &self.render_pipelines,
@@ -563,6 +573,7 @@ impl HalGpuDevice {
                 &mut self.vao_cache,
                 commands,
             )?;
+            if self.session.is_agx() { agx::check_draws(&prepared.draws)?; }
             let mut probe = RenderPassProbe {
                 samples: desc.pass.samples,
                 color: desc.colors.iter().map(|c| c.id).collect(),
@@ -608,18 +619,13 @@ impl HalGpuDevice {
         Ok(())
     }
 
-    /// The quota this device's view buffers are charged to.
-    fn view_charge(&self) -> ViewCharge {
-        ViewCharge { quota: self.quota.clone(), origin: self.origin.clone(), limits: self.limits }
-    }
-
     fn execute_compute_pass(&mut self, commands: &[GpuComputePassCmd]) -> Result<(), GpuError> {
-        let charge = self.view_charge();
-        let mut views = bind_state::PassViews::deferred(&charge);
+        let views = &mut self.pass_views;
+        views.begin_deferred();
         let segments = prepare_compute_pass(
             &mut self.session,
             self.limits,
-            &mut views,
+            views,
             &mut self.dispatches_this_submit,
             &self.compute_pipelines,
             &mut self.buffers,
@@ -643,6 +649,10 @@ impl HalGpuDevice {
             return Err(GpuError::Validation("canvas surface exceeds max_texture_dim_2d".into()));
         }
         let desc = CanvasSurfaceDesc { antialias: self.api != Web3dApi::WebGpu && desc.antialias, ..desc };
+        if desc.preserve_drawing_buffer && self.session.is_agx() {
+            // Every present would be a copy, which the HAL makes on the CPU.
+            return Err(GpuError::Unsupported("this GPU preserves no drawing buffer".into()));
+        }
         if desc.antialias && self.session.info().msaa & 4 == 0 {
             return Err(GpuError::Unsupported("four-sample drawing buffer".into()));
         }
@@ -876,6 +886,8 @@ impl GpuDevice for HalGpuDevice {
             let slice = s.cpu_shadow.as_ref().filter(|_| current).map(|sh| sh[src_off as usize..(src_off + len) as usize].to_vec());
             (s.hal_id, slice)
         };
+        // Without buffer copies the bytes come from the CPU.
+        let upload = if self.session.is_agx() && len > 0 { Some(src_bytes.clone().ok_or_else(agx::no_copies)?) } else { None };
         let dst_hal = {
             let d = self.buffers.get_mut(&dst)
                 .ok_or_else(|| GpuError::Validation("unknown destination buffer".into()))?;
@@ -889,7 +901,10 @@ impl GpuDevice for HalGpuDevice {
             }
             d.hal_id
         };
-        self.session.copy_buffer(src_hal, dst_hal, src_off, dst_off, len);
+        match upload {
+            Some(bytes) => self.session.update_buffer(dst_hal, dst_off, &bytes),
+            None => self.session.copy_buffer(src_hal, dst_hal, src_off, dst_off, len),
+        }
         Ok(())
     }
 
@@ -923,7 +938,12 @@ impl GpuDevice for HalGpuDevice {
     fn create_texture(&mut self, desc: GpuTextureDesc) -> Result<GpuTextureId, GpuError> {
         self.sync_lost()?;
         validate_texture_size(&desc, &self.limits)?;
-        let hal_format = texture_hal_format(desc.format, self.session.info().formats)?;
+        let formats = self.session.info().formats;
+        let mut hal_format = texture_hal_format(desc.format, formats)?;
+        if self.session.is_agx() {
+            agx::check_texture(&desc)?;
+            hal_format = agx::texture_format(hal_format, formats)?;
+        }
         let bytes = estimate_texture_bytes(hal_format, &desc);
         self.quota.reserve_texture(&self.origin, bytes, self.limits)?;
         let texture = TextureEntry::allocate(&mut self.session, hal_format, desc, bytes, &self.limits);
@@ -939,6 +959,9 @@ impl GpuDevice for HalGpuDevice {
         let (hal_format, stencil, packed_d24s8, written, full) = {
             let e = self.textures.get(&dst.texture)
                 .ok_or_else(|| GpuError::Validation("unknown texture id".into()))?;
+            if self.session.is_agx() && e.desc.format.is_depth_stencil() {
+                return Err(GpuError::Unsupported("this GPU takes no depth or stencil uploads".into()));
+            }
             let packed_d24s8 = dst.aspect == GpuTextureAspect::All
                 && e.desc.format == GpuTextureFormat::Depth24PlusStencil8;
             if packed_d24s8 {
@@ -959,6 +982,7 @@ impl GpuDevice for HalGpuDevice {
         if extent.contains(&0) {
             return Ok(());
         }
+        if dst.mip_level > 0 && self.session.is_agx() { return Err(agx::no_levels()); }
         texture::validate_write_footprint(data, &layout, if stencil { hal_fmt::R8 } else { hal_format })?;
         let rect = [dst.origin[0], dst.origin[1], layout.width, layout.height];
         for d in 0..layout.depth_or_array_layers {
@@ -1021,6 +1045,7 @@ impl GpuDevice for HalGpuDevice {
         self.sync_lost()?;
         let (hal_id, layers) = {
             let t = self.textures.get(&id).ok_or_else(|| GpuError::Validation("unknown texture id".into()))?;
+            if t.desc.mip_level_count > 1 && self.session.is_agx() { return Err(agx::no_levels()); }
             (t.hal_id, t.desc.depth_or_array_layers.max(1))
         };
         for layer in 0..layers {

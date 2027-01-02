@@ -7,7 +7,7 @@ fn fixture(path: &str) -> Arc<[u8]> {
 }
 
 fn face(data: Arc<[u8]>) -> FontFaceBytes {
-    FontFaceBytes { data, face_index: 0, weight: 400, italic: false, family_lower: "fixture".into() }
+    FontFaceBytes { data: data.into(), face_index: 0, weight: 400, italic: false, family_lower: "fixture".into() }
 }
 
 fn plex() -> Arc<[u8]> { fixture("resources/IBMPlexSans-Text.ttf") }
@@ -114,14 +114,14 @@ fn shaper_catalog_site_measurer_web_font_and_generation_invalidation() {
     assert!(catalog.lookup_system_family("BrAnD", 450, false).is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1, "one request per pending bucket");
     site.font_metrics(&spec);
-    assert_eq!((site.width_cache.len(), site.metrics_cache.len()), (0, 0));
+    assert_eq!((site.width_cache.len(), site.metrics_cache.len()), (1, 1), "a pending family leaves the fallback's results standing");
     catalog.register_system_family("brand", false, false, None);
     assert!(catalog.lookup_system_family("Brand", 400, false).unwrap().is_empty());
     assert!(site.catalog_generation_changed() && site.sync_generation() && !site.sync_generation());
     assert_eq!(site.measure_width(&spec, "Office"), baseline);
     assert_eq!(site.width_cache.len(), 1);
     site.measure_width(&spec, "\u{10ffff}");
-    assert_eq!(site.width_cache.len(), 1, "a missing non-ASCII glyph is retried");
+    assert_eq!(site.width_cache.len(), 2, "a face that draws a missing glyph would bring a new generation");
     catalog.register_system_family("BRAND", false, false, Some(vec![face(anton())]));
     assert!(site.catalog_generation_changed());
     let installed = site.measure_width(&spec, "Office");
@@ -288,7 +288,7 @@ fn shaper_catalog_generation_moves_with_every_face_change_and_sites_agree() {
 }
 
 #[test]
-fn settled_misses_only_make_the_already_measured_fallback_cacheable() {
+fn settled_misses_leave_the_already_measured_fallback_cached() {
     let catalog = test_catalog();
     let mut site = SiteTextMeasurer::new(catalog.clone());
     let spec = FontSpec::with_families(&["Brand", "Alternate", "sans-serif"]);
@@ -299,7 +299,7 @@ fn settled_misses_only_make_the_already_measured_fallback_cacheable() {
     let before = catalog.face_generation();
     for request in &requests {
         assert!(catalog.settle_system_family(request, Vec::new()));
-        assert!(site.catalog_generation_changed());
+        assert!(!site.catalog_generation_changed());
         assert_eq!(shape(&mut site), initial);
         assert_eq!(catalog.face_generation(), before);
     }
@@ -311,6 +311,35 @@ fn settled_misses_only_make_the_already_measured_fallback_cacheable() {
     catalog.register_system_family("Brand", false, false, None);
     assert_eq!(catalog.face_generation(), catalog.generation());
     assert_eq!(shape(&mut site), initial);
+}
+
+#[test]
+fn without_system_fonts_only_a_registered_family_is_installed_and_nothing_is_asked() {
+    let catalog = test_catalog();
+    catalog.set_no_system_fonts();
+    catalog.set_lookup_hook(Arc::new(|family, _, _| panic!("asked for {family}")));
+    let generation = catalog.generation();
+    assert!(catalog.lookup_system_family("Brand", 400, false).unwrap().is_empty());
+    let mut site = SiteTextMeasurer::new(catalog.clone());
+    assert_eq!(chain(&mut site, &FontSpec::with_families(&["Brand", "serif"])), [face_id(&plex())]);
+    assert!(catalog.pending_lookups().is_empty() && catalog.generation() == generation);
+    catalog.register_system_family("Brand", false, false, Some(vec![face(anton())]));
+    assert_eq!(catalog.lookup_system_family("Brand", 400, false).unwrap().len(), 1);
+}
+
+#[test]
+fn a_face_id_names_the_bytes_of_a_file_at_its_start_its_end_and_between() {
+    let file = anton().to_vec();
+    assert_eq!(face_id(&file), face_id(&file.clone()));
+    let last = file.len() - 1;
+    let mut ids: Vec<_> = [0, 1000, last - 500, last].map(|at| {
+        let mut other = file.clone();
+        other[at] ^= 1;
+        face_id(&other)
+    }).into();
+    ids.extend([face_id(&file), face_id(&file[..last]), face_id(&[]), face_id(b"a")]);
+    let distinct: HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len());
 }
 
 #[test]

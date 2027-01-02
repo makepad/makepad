@@ -464,7 +464,6 @@ pub(crate) fn recompute_structural_subtrees(host: &mut WebHost, roots: &[NodeId]
     let child_list = change.as_ref().map(|c| c.parent);
     if !host.has_rendered_once
         || host.paint_tree.nodes.is_empty()
-        || host.styles.has_named_counters_or_quotes
         || crate::hover_fast::focus_within_is_stale(host)
     {
         return false;
@@ -758,11 +757,15 @@ pub(crate) fn recompute_structural_subtrees(host: &mut WebHost, roots: &[NodeId]
             childless: Vec::new(),
             touched_svgs: Vec::new(),
         };
+        // Counters and quotes run on through the document. Only what is not
+        // rendered, before or after the edit, leaves the ones that follow alone.
+        let counted = host_ref.styles.has_named_counters_or_quotes;
         for &root in roots {
             if dom.element_data(root).is_none() || dom.composed_root(root) != host_ref.page.doc {
                 continue;
             }
             if outside_flat_tree(dom, root) {
+                if counted { return false; }
                 cx.left_out.push(root);
                 continue;
             }
@@ -791,6 +794,7 @@ pub(crate) fn recompute_structural_subtrees(host: &mut WebHost, roots: &[NodeId]
                 return false;
             };
             let old_display = cx.styles.elements.get(&root).map(|s| s.box_style.display);
+            if counted && old_display.is_some_and(|d| d != Display::None) { return false; }
             let (engine, walk) = scope.enter(root, Some(parent));
             cx.worker.start_in(&scope, host_ref, root);
             if cx.visit(root, engine, Some(parent_style), walk, false, false).is_err() {
@@ -806,6 +810,7 @@ pub(crate) fn recompute_structural_subtrees(host: &mut WebHost, roots: &[NodeId]
                 // prunes stale descendant styles while committing `root`'s updated style.
                 continue;
             }
+            if counted { return false; }
             // What has no box of its own (`display: contents`, a slot) shows in the box around it.
             let boxless = now_none || was_none || [old_display, new_display].contains(&Some(Display::Contents));
             let shown = cx.entries.last().filter(|e| e.node == root).map(|e| &*e.styles.style);

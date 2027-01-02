@@ -6,7 +6,11 @@ description = "Pure-Rust CSS BFC, IFC, Flexbox, Table, Grid, and positioned layo
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }
 makepad-svg = { path = "../../svg" }
 makepad-web-types = { path = "../types" }
 makepad-web-css = { path = "../css" }
 unicode-properties = { path = "../../unicode/unicode-properties" }
+
+[package.metadata.makepad.native-tests]
+"test:layout_allocs" = "counts heap allocations through its own global allocator, which the JIT does not call"

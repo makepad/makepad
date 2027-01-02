@@ -14,7 +14,7 @@ fn url(s: &str) -> Url {
 
 fn response(status: u16, fields: &[(&str, &str)], body: &[u8]) -> RawHttpResponse {
     let mut res = RawHttpResponse::new(status, body);
-    res.headers = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    res.headers = fields.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
     res
 }
 

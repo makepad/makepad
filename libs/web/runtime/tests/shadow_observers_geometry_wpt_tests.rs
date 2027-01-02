@@ -35,6 +35,23 @@ fn settle(page: &mut PageSession, expr: &str) -> String {
 const THROWS: &str = "window.throws = f => { try { f(); return 'no' } catch (e) { return e.name } };";
 
 #[test]
+fn line_breaks_between_blocks_have_client_and_intersection_rectangles() {
+    let mut p = page();
+    eval(&mut p, r#"
+        d.style.lineHeight = '20px';
+        d.innerHTML = '<div style="height:25px"></div><br><div style="height:15px"></div><br><div></div>';
+        const breaks = d.querySelectorAll('br');
+        let seen;
+        new IntersectionObserver(([entry]) => seen = entry).observe(breaks[1]);
+    "#);
+    assert_eq!(settle(&mut p, r#"
+        const a = breaks[0].getBoundingClientRect(), b = breaks[1].getBoundingClientRect();
+        [a.top - d.getBoundingClientRect().top, a.width, a.height > 0, b.top - a.bottom,
+         seen.isIntersecting, b.top === seen.boundingClientRect.top].join()
+    "#), "25,0,true,15,true,true");
+}
+
+#[test]
 fn geometry_interfaces_have_webidl_shapes_and_legacy_aliases() {
     let mut p = page();
     eval(&mut p, THROWS);
@@ -218,4 +235,194 @@ fn resize_observer_boxes_and_intersection_scroll_margin() {
         [io.rootMargin, io.scrollMargin, throws(() => new IntersectionObserver(() => {}, { scrollMargin: '1em' })),
          throws(() => ro.observe(document.body, { box: 'margin-box' }))].join('|')"#),
         "0px 0px 0px 0px|10px 5% 10px 5%|SyntaxError|TypeError");
+}
+
+#[test]
+fn intersection_state_changes_even_below_the_first_threshold() {
+    let mut p = page();
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.style.cssText = 'position:fixed;left:-120px;top:10px;width:100px;height:20px';
+        const records = [];
+        new IntersectionObserver(([e]) => records.push(e.isIntersecting), {threshold:0.5}).observe(d);
+    "#);
+    assert_eq!(settle(&mut p, "records.join()"), "false");
+    eval(&mut p, "d.style.left = '-90px'");
+    assert_eq!(settle(&mut p, "records.join()"), "false,true");
+    eval(&mut p, "d.style.left = '-80px'");
+    assert_eq!(settle(&mut p, "records.join()"), "false,true");
+}
+
+#[test]
+fn intersection_visibility_tracks_paint_order_and_defers_changed_targets() {
+    let mut p = page();
+    eval(&mut p, THROWS);
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.style.cssText = 'position:relative;width:40px;height:40px;background:green';
+        const cover = document.body.appendChild(document.createElement('div'));
+        cover.style.cssText = 'position:absolute;top:10px;left:40px;width:10px;height:10px;background:blue;opacity:0';
+        const records = [];
+        const io = new IntersectionObserver(([e]) => records.push(e), {trackVisibility:true, delay:100});
+        io.observe(d);
+    "#);
+    assert_eq!(eval(&mut p, r#"
+        cover.style.opacity = '1';
+        [io.delay, io.trackVisibility, records.length, records[0].isVisible].join()
+    "#), "100,true,1,true");
+    p.advance_time(Duration::from_millis(110), false, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, r#"
+        cover.style.zIndex = '-1';
+        [records.length, records[1].isIntersecting, records[1].isVisible, records[1].time - records[0].time >= 100].join()
+    "#), "2,true,false,true");
+    p.advance_time(Duration::from_millis(110), false, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, r#"
+        const init = {boundingClientRect:{x:1.25}, intersectionRatio:0, intersectionRect:{}, isIntersecting:false,
+                      isVisible:true, rootBounds:null, target:d, time:2.5};
+        const snapshot = new IntersectionObserverEntry(init);
+        init.boundingClientRect.x = 4;
+        [records.length, records[2].isVisible, snapshot.boundingClientRect.x, snapshot.time,
+         snapshot.rootBounds === null, snapshot.target === d, snapshot.isVisible,
+         throws(() => new IntersectionObserverEntry({...init, time:Infinity}))].join()
+    "#), "3,true,1.25,2.5,true,true,true,TypeError");
+}
+
+#[test]
+fn intersection_margins_and_clip_path_are_applied_in_the_container() {
+    let mut p = page();
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.style.cssText = 'width:100px;height:100px;overflow:hidden;clip-path:inset(10px)';
+        const child = d.appendChild(document.createElement('div'));
+        child.style.cssText = 'margin-top:100px;width:50px;height:50px';
+        const records = [];
+        const io = new IntersectionObserver(([e]) => records.push(e), {scrollMargin:'15pt', rootMargin:'1in'});
+        io.observe(child);
+    "#);
+    assert_eq!(settle(&mut p, r#"
+        [io.rootMargin, io.scrollMargin, records[0].intersectionRect.height, records[0].isVisible].join()
+    "#), "96px 96px 96px 96px,20px 20px 20px 20px,10,false");
+}
+
+#[test]
+fn intersection_maps_a_clipped_frame_back_to_the_targets_viewport() {
+    let mut p = page();
+    eval(&mut p, r#"
+        const frame = document.createElement('iframe');
+        frame.style.cssText = 'position:absolute;left:750px;top:10px;width:100px;height:100px;border:0;transform-origin:0 0';
+        frame.srcdoc = '<!doctype html><body style="margin:0"><div style="width:100px;height:40px"></div>';
+        document.body.appendChild(frame);
+    "#);
+    p.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(2));
+    eval(&mut p, r#"
+        const widths = [], explicit = [];
+        const child = frame.contentDocument.querySelector('div');
+        new IntersectionObserver(([e]) => widths.push(
+            [e.rootBounds.width, e.boundingClientRect.width, e.intersectionRect.width].join('/')
+        ), {threshold:[0,0.5]}).observe(child);
+        const io = new IntersectionObserver(entries => {
+            for (const e of entries) explicit.push([e.isIntersecting, e.boundingClientRect.width, e.rootBounds.width].join('/'));
+        }, {root:document});
+        io.observe(child);
+        io.observe(document.implementation.createHTMLDocument().body);
+    "#);
+    assert_eq!(settle(&mut p, "widths.join()"), "800/100/50");
+    assert_eq!(eval(&mut p, "explicit.join()"), "false/0/0,false/0/0");
+    eval(&mut p, "frame.style.transform = 'scale(2)'");
+    assert_eq!(settle(&mut p, "widths.join()"), "800/100/50,800/100/25");
+    eval(&mut p, "frame.style.transform = 'rotateX(90deg)'");
+    assert_eq!(settle(&mut p, "widths.join()"), "800/100/50,800/100/25,800/100/0");
+}
+
+#[test]
+fn observers_keep_svg_clips_and_filtered_ink_separate_from_layout_boxes() {
+    let mut p = page();
+    eval(&mut p, r##"
+        const d = document.getElementById('d');
+        d.style.cssText = 'position:absolute;left:8px;top:8px;width:40px;height:40px;background:green';
+        document.body.insertAdjacentHTML('beforeend', `<svg width="100" height="100"
+            style="position:absolute;top:80px;left:80px;overflow:visible">
+            <clipPath id="cp"><rect width="8" height="10"/></clipPath>
+            <g><g clip-path="url(#cp)"><rect id="paint" width="20" height="10"/></g></g></svg>`);
+        const shape = document.getElementById('paint'), widths = [], seen = [];
+        new IntersectionObserver(([e]) => widths.push(e.boundingClientRect.width, e.intersectionRect.width)).observe(shape);
+        new IntersectionObserver(([e]) => seen.push(e.isVisible), {trackVisibility:true, delay:100}).observe(d);
+    "##);
+    assert_eq!(settle(&mut p, "widths.join() + '|' + seen.join()"), "20,8|true");
+    eval(&mut p, "shape.parentNode.parentNode.style.filter = 'drop-shadow(-70px -70px blue)'");
+    p.advance_time(Duration::from_millis(110), true, &mut FixedTextMeasurer);
+    assert_eq!(eval(&mut p, "seen.join()"), "true,false");
+}
+
+#[test]
+fn resize_tracks_changes_beyond_the_first_column() {
+    let mut p = page();
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.style.cssText = 'width:200px;height:100px;columns:2;column-fill:auto;column-gap:0';
+        const child = d.appendChild(document.createElement('div'));
+        child.style.cssText = 'width:50px;height:150px';
+        const sizes = [];
+        new ResizeObserver(([e]) => sizes.push(e.contentBoxSize.map(s => s.blockSize).join('/'))).observe(child);
+    "#);
+    assert_eq!(settle(&mut p, "sizes.join()"), "100/50");
+    eval(&mut p, "child.style.height = '170px'");
+    assert_eq!(settle(&mut p, "sizes.join()"), "100/50,100/70");
+}
+
+#[test]
+fn resize_snapshots_have_readonly_geometry_and_logical_dimensions() {
+    let mut p = page();
+    eval(&mut p, THROWS);
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.style.cssText = 'width:40px;height:20px;padding:3px;zoom:2';
+        const records = [];
+        const ro = new ResizeObserver(([entry]) => records.push(entry));
+        ro.observe(d);
+    "#);
+    assert_eq!(settle(&mut p, r#"
+        const first = records[0], size = first.contentBoxSize[0], rect = first.contentRect;
+        [first instanceof ResizeObserverEntry, size instanceof ResizeObserverSize,
+         Object.isFrozen(first.contentBoxSize), rect instanceof DOMRectReadOnly, rect instanceof DOMRect,
+         rect.x, rect.width, size.inlineSize, first.borderBoxSize[0].blockSize,
+         first.devicePixelContentBoxSize[0].inlineSize,
+         throws(() => Object.getOwnPropertyDescriptor(ResizeObserverEntry.prototype, 'target').get.call({})),
+         throws(() => ro.observe(d, 1))].join()
+    "#), "true,true,true,true,false,3,40,40,26,80,TypeError,TypeError");
+    eval(&mut p, "d.style.writingMode = 'vertical-rl'");
+    assert_eq!(settle(&mut p, "records.map(e => e.contentBoxSize[0].inlineSize).join()"), "40,20");
+}
+
+#[test]
+fn observer_svg_user_units_and_transformed_client_bounds() {
+    let mut p = page();
+    eval(&mut p, THROWS);
+    eval(&mut p, r#"
+        const d = document.getElementById('d');
+        d.innerHTML = '<svg width="200" height="100" viewBox="0 0 100 50"><rect x="2" y="3" width="10" height="15"/></svg>';
+        const shape = d.querySelector("rect"), sizes = [], intersections = [];
+        const ro = new ResizeObserver(([e]) => sizes.push([e.contentRect.width, e.contentRect.height].join("/")));
+        const io = new IntersectionObserver(([e]) => intersections.push([
+            e.isIntersecting, e.boundingClientRect.width, e.rootBounds instanceof DOMRectReadOnly,
+            e.boundingClientRect.left === shape.getBoundingClientRect().left
+        ].join()), {threshold: [1, 0]});
+        ro.observe(shape);
+        io.observe(shape);
+    "#);
+    assert_eq!(settle(&mut p, "sizes.join() + '|' + intersections.join()"), "10/15|true,20,true,true");
+    assert_eq!(eval(&mut p, r#"
+        shape.setAttribute("width", "20");
+        [Object.isFrozen(io.thresholds), io.thresholds.join("/"),
+         throws(() => new IntersectionObserver(() => {}, {threshold: ["not a number"]}))].join()
+    "#), "true,0/1,TypeError");
+    assert_eq!(settle(&mut p, "sizes.join()"), "10/15,20/15");
+    eval(&mut p, r#"
+        const pixels = [];
+        new ResizeObserver(([e]) => pixels.push(e.devicePixelContentBoxSize[0].inlineSize))
+             .observe(shape, {box:'device-pixel-content-box'});
+    "#);
+    assert_eq!(settle(&mut p, "pixels.join()"), "20");
+    eval(&mut p, "d.style.zoom = '2'");
+    assert_eq!(settle(&mut p, "pixels.join()"), "20,40");
 }

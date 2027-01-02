@@ -591,4 +591,10 @@ fn w8_embedder_tells_script_compiled_functions_from_its_own() {
         cx.call(f, makepad_js::JsValue::UNDEFINED, &[])
     }).unwrap();
     assert!(rt.to_rust_string(from_host).unwrap().starts_with("<HostFunction>:"));
+    let named = rt.with_context(None, |cx| {
+        cx.compile_named_function_body("handle", "event, source", "return source")
+    }).unwrap();
+    rt.set_global("listener", named);
+    let signature = rt.eval("[listener.name, listener.length, listener(1, 2), listener.toString()].join('|')", "t.js").unwrap();
+    assert_eq!(rt.to_rust_string(signature).unwrap(), "handle|2|2|function handle(event, source) {\nreturn source\n}");
 }

@@ -411,6 +411,41 @@ fn the_build_fingerprint_is_the_same_in_every_run_and_follows_the_format() {
 }
 
 #[test]
+fn a_build_is_named_by_its_sources_else_its_executable_and_build_id_else_not_at_all() {
+    let version = wire::FORMAT_VERSION;
+    let gone = std::env::temp_dir().join(format!("makepad-js-no-sources-{}", std::process::id()));
+    assert!(!gone.exists());
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let exe = sources.join("Cargo.toml"); // any readable file
+    let gone = Some(gone.as_path());
+    // No sources and no executable, as on MakepadOS: the host's build id.
+    let by_id = |id| identity_with(version, gone, gone, id);
+    let one = by_id(Some("one")).unwrap();
+    assert_eq!(by_id(Some("one")), Some(one), "the next run reads this one's files");
+    assert_ne!(by_id(Some("two")), Some(one));
+    assert_ne!(identity_with(version + 1, gone, gone, Some("one")), Some(one));
+    // Nothing names the build: none is shared, and each run draws its own.
+    assert_eq!([by_id(None), by_id(Some("")), identity_with(version, None, None, None)], [None; 3]);
+    assert_ne!(random_key()[0], random_key()[0]);
+    // An executable will do, and a build id tells two builds under one host apart.
+    let by_exe = |id| identity_with(version, gone, Some(&exe), id).unwrap();
+    assert_eq!(by_exe(None), by_exe(None));
+    assert_ne!(by_exe(None), by_exe(Some("one")));
+    // Readable sources say it all: an update that leaves them alone keeps the scripts.
+    let by_sources = |id| identity_with(version, Some(sources), None, id).unwrap();
+    assert_eq!(by_sources(None), by_sources(Some("one")));
+    assert_ne!(by_sources(None), one);
+}
+
+#[test]
+fn the_encoding_hash_follows_an_operand_constant() {
+    let text = include_str!("../reg_bytecode.rs");
+    assert_eq!(ENCODING[0], text_hash(text));
+    let swapped = text.replacen("pub const TRUE: u8 = 2;", "pub const TRUE: u8 = 3;", 1);
+    assert!(swapped != text && text_hash(&swapped) != ENCODING[0]);
+}
+
+#[test]
 fn source_stamps_follow_edits_and_only_edits() {
     let dir = std::env::temp_dir().join(format!("makepad-js-stamp-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("src/nested")).unwrap();
@@ -423,7 +458,10 @@ fn source_stamps_follow_edits_and_only_edits() {
     };
     let before = stamp().unwrap();
     assert_eq!(stamp().unwrap(), before);
-    std::fs::write(dir.join("src/nested/mod.rs"), b"// ab").unwrap();
+    // Rewritten with the same bytes, then edited at the same length.
+    std::fs::write(dir.join("src/nested/mod.rs"), b"// a").unwrap();
+    assert_eq!(stamp().unwrap(), before);
+    std::fs::write(dir.join("src/nested/mod.rs"), b"// b").unwrap();
     let edited = stamp().unwrap();
     assert_ne!(edited, before);
     std::fs::write(dir.join("src/nested/new.rs"), b"").unwrap();

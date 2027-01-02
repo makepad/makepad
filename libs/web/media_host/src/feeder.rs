@@ -28,8 +28,12 @@ pub const AUDIO_LEAD_NS: i64 = 1_500_000_000;
 pub const AUDIO_LOW_NS: i64 = 500_000_000;
 /// The shortest sleep while only audio needs topping up: at most four wakes a second.
 pub const IDLE_WAKE_NS: u64 = 250_000_000;
-/// Packets inside the video decoder at once.
-pub const DECODER_DEPTH: usize = 8;
+/// The most pictures a stream can hold back to put them in presentation order: the frames of the
+/// largest H.264 and HEVC decoded picture buffer.
+pub const REORDER_DEPTH: usize = 16;
+/// Packets inside the video decoder at once. A decoder that puts its pictures in order itself gives the
+/// first only once it has [`REORDER_DEPTH`] more, so fewer would wait for it forever.
+pub const DECODER_DEPTH: usize = REORDER_DEPTH + 8;
 
 /// The coded media a page has buffered, as one consistent cut. Cloning is O(1).
 pub struct CodedSnapshot<C> {
@@ -123,6 +127,8 @@ impl TrackCursor {
 pub trait PlaybackDecoder {
     /// Decodes one video frame. Pictures that come out (in any order) go to `out`.
     fn push_video(&mut self, frame: &CodedFrame, out: &mut Vec<VideoFrameSurface>) -> Result<(), MediaDecodeError>;
+    /// Takes the presentation times of the frames that the last push settled without a picture.
+    fn take_lost_video(&mut self, _out: &mut Vec<i64>) {}
     /// Takes the pictures a decoder finished since the last call: a platform decoder gives a
     /// picture some time after the push that fed it. `true` while pushed frames have not come
     /// out yet, so the worker looks again soon.
@@ -208,7 +214,7 @@ impl SinkPublisher {
     pub fn new(mut sink: SurfaceSink) -> Self {
         let (playback, epoch, target_ns) = sink.playback_start();
         Self {
-            sink, order: PresentationOrder::new(2 * DECODER_DEPTH), held: VecDeque::new(), playback, epoch, target_ns,
+            sink, order: PresentationOrder::new(REORDER_DEPTH), held: VecDeque::new(), playback, epoch, target_ns,
             next_presentation_id: 0, published: 0, preroll_dropped: 0, stale_dropped: 0,
         }
     }
@@ -354,6 +360,7 @@ pub struct AutonomousPlayback<C, D: PlaybackDecoder> {
     video_finished: bool,
     audio_finished: bool,
     decoded: Vec<VideoFrameSurface>,
+    lost: Vec<i64>,
     /// Pictures taken from the decoder after their push returned.
     collected: u64,
     /// The gap to the next look at a decoder that still holds frames, and how long it gave nothing.
@@ -370,7 +377,7 @@ impl<C: Send + Sync, D: PlaybackDecoder> AutonomousPlayback<C, D> {
         Self {
             decoder, publisher, snapshots, video: TrackCursor::default(),
             audio: TrackCursor::default(), last_video_dts: None, positioned: false, video_finished: false,
-            audio_finished: false, decoded: Vec::new(), collected: 0, poll_ns: PICTURE_POLL_FIRST_NS, quiet_ns: 0,
+            audio_finished: false, decoded: Vec::new(), lost: Vec::new(), collected: 0, poll_ns: PICTURE_POLL_FIRST_NS, quiet_ns: 0,
             stats: PlaybackStats::default(),
         }
     }
@@ -434,6 +441,8 @@ impl<C: Send + Sync, D: PlaybackDecoder> AutonomousPlayback<C, D> {
             let Some(frame) = self.video.peek(&snapshot.video) else { break };
             self.publisher.submitted(frame.pts_ns);
             self.decoder.push_video(frame, &mut self.decoded)?;
+            self.decoder.take_lost_video(&mut self.lost);
+            for pts_ns in self.lost.drain(..) { self.publisher.skipped(pts_ns); }
             self.video.advance(frame);
             self.last_video_dts = Some(frame.dts_ns);
             self.stats.video_fed += 1;
@@ -572,11 +581,12 @@ mod tests {
         CodedSnapshot { revision: 1, video: index(video), audio: index(audio), ended: true }
     }
 
-    /// A decoder that gives pictures one packet late in decode order, and an audio output whose
+    /// A decoder that gives pictures `depth` packets late in decode order, and an audio output whose
     /// ring holds 680 ms and drains at the playback rate.
     #[derive(Default)]
     struct Fake {
-        late: Option<VideoFrameSurface>,
+        depth: usize,
+        late: VecDeque<VideoFrameSurface>,
         next_id: u64,
         /// Media time queued in the ring, played position, and ring state.
         queued_ns: i64,
@@ -618,15 +628,16 @@ mod tests {
     impl PlaybackDecoder for Fake {
         fn push_video(&mut self, frame: &CodedFrame, out: &mut Vec<VideoFrameSurface>) -> Result<(), MediaDecodeError> {
             let picture = self.picture(frame);
-            out.extend(self.late.replace(picture));
+            self.late.push_back(picture);
+            if self.late.len() > self.depth { out.extend(self.late.pop_front()); }
             Ok(())
         }
         fn finish_video(&mut self, out: &mut Vec<VideoFrameSurface>) -> Result<(), MediaDecodeError> {
-            out.extend(self.late.take());
+            out.extend(self.late.drain(..));
             Ok(())
         }
         fn reset_video(&mut self) {
-            self.late = None;
+            self.late.clear();
             self.resets += 1;
         }
         fn push_audio(&mut self, frame: &CodedFrame) -> Result<bool, MediaDecodeError> {
@@ -669,7 +680,7 @@ mod tests {
         let wakes = SinkWakes { decoder: wake.clone(), ..SinkWakes::none() };
         let VideoSurface { sink, source, control } = VideoSurface::new(playback(1), clock, wakes);
         let (page, snapshots) = coded_source(wake);
-        let fake = Fake { generation: 1, ..Fake::default() };
+        let fake = Fake { depth: 1, generation: 1, ..Fake::default() };
         Rig { player: AutonomousPlayback::new(fake, sink, snapshots), source, control, page, worker_wakes }
     }
 
@@ -735,6 +746,22 @@ mod tests {
         assert_eq!(rig.player.decoder().underruns, 0, "the audio never ran dry");
         assert!(rig.control.ended(), "drained, shown and played out");
         assert_eq!(rig.player.stats().preroll_dropped, 0);
+    }
+
+    /// The decoder says nothing of what it holds, as one that decodes within the push, and has the
+    /// whole picture buffer waiting before it gives the first picture.
+    #[test]
+    fn a_decoder_that_holds_a_full_picture_buffer_back_never_stalls() {
+        let mut rig = rig(SinkClockMode::Held { media_ns: 0 });
+        rig.player.decoder_mut().depth = REORDER_DEPTH;
+        rig.page.publish(media(4));
+        rig.control.set_clock(SinkClockMode::Audio { rate: 1.0 });
+        let mut shown = Vec::new();
+        run(&mut rig, 0, 4_100 * MS as u64, 16_666_667, &mut shown);
+        assert_eq!(shown, (0..100).map(|i| i * 40).collect::<Vec<_>>(), "every frame shown once, in presentation order");
+        let counts = rig.source.counts();
+        assert_eq!((counts.skipped, counts.discarded, rig.player.decoder().underruns), (0, 0, 0));
+        assert!(rig.control.ended());
     }
 
     #[test]

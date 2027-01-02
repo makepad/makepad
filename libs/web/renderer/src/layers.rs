@@ -142,6 +142,19 @@ script_mod! {
             return c * cover
         }
     }
+
+    // A layer with a texel on every device pixel under it, composited as it is.
+    mod.draw.DrawWebLayerPlain = set_type_default() do #(DrawWebLayerPlain::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        image: texture_2d(float)
+        pixel: fn() { return self.image.sample_lod(self.pos, 0.0) }
+    }
+
+    // One that hides all behind it.
+    mod.draw.DrawWebLayerOpaque = set_type_default() do #(DrawWebLayerOpaque::script_shader(vm)){
+        ..mod.draw.DrawWebLayerPlain
+        alpha_blend: false
+    }
 }
 
 #[derive(Script, ScriptHook)]
@@ -172,6 +185,18 @@ pub struct DrawWebLayer {
     #[live] pub box_scale: f32,
     #[live] pub inv_abcd: Vec4f,
     #[live] pub inv_txty: Vec2f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebLayerPlain {
+    #[deref] pub draw_super: DrawQuad,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebLayerOpaque {
+    #[deref] pub draw_super: DrawWebLayerPlain,
 }
 
 const AUX_BOX: f32 = 6.0;
@@ -476,6 +501,8 @@ pub(crate) struct OpenLayer {
     blend_backdrop: Option<(Texture, Rect)>,
     /// The cropped copy of the enclosing `PushBackdropHost` surface, inherited by nested layers.
     pub(crate) host_backdrop: Option<(Texture, Rect, DrawPassId)>,
+    /// Its content covers every pixel of it.
+    opaque: bool,
     splits: Vec<OpenSplit>,
     post: OpenChain,
 }
@@ -675,7 +702,8 @@ impl DisplayListPainter {
             ),
             None => (None, inherited_host),
         };
-        (OpenLayer { reuse, origin, rect, px, segments, splits, post, mask_content: None, blend_backdrop, host_backdrop }, inner)
+        let opaque = tree.tile.is_some_and(|tile| tile.ground.is_some());
+        (OpenLayer { reuse, origin, rect, px, segments, splits, post, mask_content: None, blend_backdrop, host_backdrop, opaque }, inner)
     }
 
     /// Opens the segments of a layer's content and what each split needs between two of them.
@@ -891,6 +919,15 @@ impl DisplayListPainter {
         match (layer.kind, &open.blend_backdrop) {
             (LayerKind::Blend(mode), Some((below, at))) => {
                 self.draw_blend.draw_group(cx, &result, (below, at.pos), open.rect, mode, opacity, clip);
+            }
+            // Nothing but the layer's own pixels, one to one.
+            _ if mask.is_none() && self.draw_layer.aux_mode == 0.0 && opacity == 1.0 && clip.is_none() && self.flat()
+                && layer.stages.is_empty() && open.post.chain.composite.is_none() =>
+            {
+                let draw: &mut DrawWebLayerPlain = if open.opaque { &mut self.draw_layer_opaque } else { &mut self.draw_layer_plain };
+                draw.draw_vars.set_texture(0, &result);
+                draw.new_draw_call(cx);
+                draw.draw_abs(cx, open.rect);
             }
             // A blended group that was handed no copy of its owner is composited source-over.
             _ => self.draw_layer.draw_layer(cx, &result, mask.as_ref(), open.rect, opacity, open.post.chain.composite.as_deref(), clip),

@@ -252,7 +252,8 @@ impl SharedBlock {
         bytes
     }
 
-    pub(crate) fn write_range(&self, start: usize, src: &[u8]) {
+    /// Write a whole byte range, leaving the block alone if it does not fit.
+    pub fn write_range(&self, start: usize, src: &[u8]) {
         let _guard = self.storage.state.lock().unwrap_or_else(|e| e.into_inner());
         if start.checked_add(src.len()).is_some_and(|end| end <= self.byte_len()) {
             self.write_locked(start, src);
@@ -455,6 +456,36 @@ impl GcHeap {
 }
 
 impl Vm {
+    /// WebIDL `AllowSharedBufferSource` without `[AllowResizable]`. A detached
+    /// buffer still passes the brand check but contributes no bytes.
+    pub fn is_fixed_buffer_source(&self, v: JsValue) -> bool {
+        v.as_obj().is_some_and(|o| self.is_buffer_source(o) && !self.is_resizable_buffer_source(o))
+    }
+
+    /// Append the bytes of a fixed-length buffer or view. Shared reads take
+    /// one atomic snapshot per word and never read the object's placeholder.
+    pub fn append_fixed_buffer_source(&mut self, v: JsValue, out: &mut Vec<u8>) -> JsResult<()> {
+        if !self.is_fixed_buffer_source(v) { return Err(self.type_error("Expected a fixed-length BufferSource")); }
+        let obj = v.as_obj().unwrap();
+        let (buffer, range) = if let Some(view) = self.byte_view_range(obj) {
+            view
+        } else {
+            (obj, 0..self.buffer_len(obj).unwrap_or(0))
+        };
+        let Some(size) = self.buffer_len(buffer) else { return Ok(()) };
+        if range.end > size { return Err(self.type_error("Invalid buffer range")); }
+        self.check_alloc(out.len().saturating_add(range.len()))?;
+        out.try_reserve_exact(range.len()).map_err(|_| self.range_error("Cannot copy buffer source"))?;
+        if let Some(block) = self.heap.shared_block(buffer) {
+            let at = out.len();
+            out.resize(at + range.len(), 0);
+            block.read(range.start, &mut out[at..]);
+        } else {
+            out.extend_from_slice(&self.bytes(buffer)[range]);
+        }
+        Ok(())
+    }
+
     /// Creates a `SharedArrayBuffer` in the current realm backed by `block`.
     pub fn wrap_shared_buffer(&mut self, block: Arc<SharedBlock>) -> ObjId {
         let len = block.byte_len();
@@ -529,9 +560,8 @@ fn require_shared(cx: &mut JsContext, v: JsValue) -> JsResult<(ObjId, Arc<Shared
 }
 
 fn shared_buffer_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    if !cx.vm.budget.enable_shared_array_buffer {
-        return Err(cx.vm.type_error("SharedArrayBuffer requires cross-origin isolation"));
-    }
+    // Isolation controls global exposure and inter-agent sharing. A Wasm
+    // memory still exposes its buffer's intrinsic constructor in this realm.
     require_new(cx)?;
     let n = index(cx, arg(a, 0))?;
     let max = resizable::max_length_option(cx, arg(a, 1))?;

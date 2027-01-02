@@ -58,7 +58,7 @@ impl Tab {
         for (path, mime, body) in routes {
             let mut res = if mime.is_empty() { RawHttpResponse::new(302, Vec::new()) } else { RawHttpResponse::new(200, body.clone()) };
             let header = if mime.is_empty() { ("Location", String::from_utf8_lossy(body).into_owned()) } else { ("Content-Type", (*mime).to_owned()) };
-            res.headers.push((header.0.into(), header.1));
+            res.headers.push((header.0.into(), header.1.into()));
             mock.insert("GET", &Url::parse_with_base(path, &Url::parse(ORIGIN).unwrap()).unwrap(), res);
         }
         let mock = Arc::new(mock);

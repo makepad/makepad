@@ -3,6 +3,46 @@
 use super::JsValue;
 use std::fmt;
 
+/// Parse the longest signed decimal prefix, after the caller skips whitespace.
+pub fn decimal_prefix(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - start
+    };
+    let mut count = digits(&mut i);
+    if i < b.len() && b[i] == b'.' {
+        let save = i;
+        i += 1;
+        let frac = digits(&mut i);
+        if count + frac == 0 {
+            i = save;
+        }
+        count += frac;
+    }
+    if count == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            i = save;
+        }
+    }
+    s[..i].parse().ok()
+}
+
 impl fmt::Debug for JsValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(n) = self.as_number() {

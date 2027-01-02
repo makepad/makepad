@@ -98,6 +98,7 @@ impl CacheReply {
 }
 
 variants!(WheelDispatch { 0 => Start, 1 => Continue, 2 => Chained, 3 => ContinueProjected, 4 => ContinueSeparate, 5 => ChainedSeparate });
+variants!(WheelAct { 0 => Scroll, 1 => Ask, 2 => Step });
 
 variants!(SiteCommand {
     0 => PlaceTab { tab_id, site, history, documents, load, viewport, dpi, dark, network_tools_open },
@@ -116,7 +117,7 @@ variants!(SiteCommand {
     30 => DeliverStorageEvent { tab_id, origin, key, old_value, new_value, url },
     33 => SyncScroll { tab_id, nav_epoch, doc_incarnation, scroll_seq, x, y },
     // Tags 27 and 32 carried no wheel transaction boundary.
-    35 => Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq, dispatch, prediction, x, y, dx, dy },
+    35 => Wheel { tab_id, nav_epoch, doc_incarnation, wheel_seq, dispatch, act, prediction, x, y, dx, dy },
     12 => RenderOpportunity { tab_id, cycle_id, vsync_ns },
     13 => SetPerfMonitoring { tab_id, enabled },
     14 => SetNetworkToolsOpen { tab_id, open },
@@ -146,9 +147,9 @@ variants!(SiteLoad {
     3 => Traverse(value), 4 => Transfer(value),
 });
 
-fields!(NavigationTransfer, pending, response);
+fields!(NavigationTransfer, pending, response; local started);
 
-fields!(FetchedDocument, bytes, headers, content_type, mime, final_url, status, timing);
+fields!(FetchedDocument, bytes, headers, content_type, mime, final_url, status, timing; local rest);
 
 variants!(SiteEvent {
     16 => FrameNavigation { tab_id, nav_epoch, navigation },
@@ -169,6 +170,7 @@ variants!(SiteEvent {
     14 => FrameMessage { tab_id, nav_epoch, message },
     13 => EmbeddedFrames { tab_id, nav_epoch, frames },
     17 => FreezeOutcome { tab_id, document, eligible, approx_bytes },
+    18 => Responsive { tab_id },
 });
 
 fields!(crate::embedded_navigation::FrameRequestId, navigation, iframe, load);
@@ -635,6 +637,7 @@ variants!(WireNode {
     23 => ImageData { width, height, space, float, data }, 24 => WasmModule(module),
     25 => ResizableArrayBuffer { bytes, max_byte_length },
     26 => BoxedUtf16(units), 27 => BoxedBigInt { neg, mag_le },
+    28 => TrackingView { kind, buffer_node, byte_offset }, 29 => FileList(files),
 });
 // A Blob leaves its process as bytes read from its backing; within one it is shared.
 impl Wire for crate::structured_wire::WireBlob {
@@ -700,7 +703,8 @@ fields!(AudioLimits, max_nodes_per_context, max_connections_per_context, max_con
     max_decoded_buffer_bytes, max_delay_time_secs, max_automation_events, max_convolver_frames,
     max_waveshaper_curve_len, max_periodic_wave_len, max_offline_frames, max_commands_per_quantum);
 fields!(wt::media::CodecCapability, supported, hardware, max_width, max_height, ten_bit);
-fields!(wt::media::MediaCodecSupport, h264, hevc, vp9, av1, aac, opus, vorbis, mp3, flac);
+// Version 3 keeps the original fixed layout. Extended init records append VP8 after the config.
+fields!(wt::media::MediaCodecSupport, h264, hevc, vp9, av1, aac, opus, vorbis, mp3, flac; local vp8);
 
 // Only these two fields vary in the sanitized HAL identity. Never intern wire strings.
 const VENDORS: &[&str] = &[wt::SanitizedAdapterInfo::DEFAULT.vendor, "", "apple", "nvidia", "amd", "intel"];
@@ -804,10 +808,11 @@ fn node_depth(nodes: &[WireNode], depths: &mut [u8], index: u32, remaining: u8) 
             for (_, v) in props { visit(v)?; }
         }
         WireNode::Map(pairs) => for (k, v) in pairs { visit(k)?; visit(v)?; },
-        WireNode::Set(values) => for v in values { visit(v)?; },
+        WireNode::Set(values) | WireNode::FileList(values) => for v in values { visit(v)?; },
         WireNode::Error { cause: Some(v), .. } => visit(v)?,
         WireNode::ImageData { data, .. } => visit(data)?,
-        WireNode::TypedArray { buffer_node, .. } | WireNode::DataView { buffer_node, .. } =>
+        WireNode::TypedArray { buffer_node, .. } | WireNode::DataView { buffer_node, .. }
+        | WireNode::TrackingView { buffer_node, .. } =>
             visit(&WireValue::NodeRef(*buffer_node))?,
         _ => {}
     }
@@ -928,7 +933,9 @@ variants!(wt::WheelHandling { 0 => Cancelable, 1 => Observed, 2 => SiteScroll })
 fields!(wt::WheelRegion, rect, property, handling);
 fields!(wt::scene::EmbeddedSurfacePlacement, surface_id, frame_id, content_rect, clip_radii, property, block, hit_test_exempt);
 fields!(wt::ScrollportCoverage, key, covered);
-fields!(wt::Scene, viewport, dpi, background, blocks, property_tree, wheel_regions, embedded_surfaces, anim_tracks,
+variants!(wt::ScrollTrack { 0 => Auto, 1 => Always, 2 => Never });
+fields!(wt::Scrollbars, tracks, thickness, colors, left, gutters, reversed);
+fields!(wt::Scene, viewport, dpi, background, scrollbars, blocks, property_tree, wheel_regions, embedded_surfaces, anim_tracks,
     paint_coverage);
 variants!(wt::BlockSpliceOp { 0 => KeepBlock(block), 1 => ReplaceRange { start, end, blocks } });
 variants!(wt::SceneDelta {
@@ -957,4 +964,12 @@ fn renderer_init_roundtrips_codec_and_gpu_capabilities() {
     let decoded = decode_renderer_init(&bytes).unwrap();
     assert_eq!(RuntimeConfig::from_renderer_init(decoded).renderer_init(), init);
     assert!(decode_renderer_init(&bytes[..bytes.len() - 1]).is_err());
+    assert_eq!(bytes[1], SITE_WIRE_VERSION);
+    init.media_capabilities.vp8 = wt::media::CodecCapability {
+        supported: true, hardware: false, max_width: 1920, max_height: 1080, ten_bit: false,
+    };
+    let extended = encode_renderer_init(&init).unwrap();
+    assert_eq!(extended[1], RENDERER_INIT_WIRE_VERSION);
+    assert_eq!(decode_renderer_init(&extended).unwrap(), init);
+    assert!(decode_renderer_init(&extended[..bytes.len()]).is_err());
 }

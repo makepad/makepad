@@ -40,7 +40,7 @@ fn resolve_text_overflow_edges(style: &ComputedStyle, ltr: bool) -> (EdgeOverflo
         use makepad_web_css::tokenizer::{tokenize, Token};
         let tokens = tokenize(pair);
         let mut edges = tokens.into_iter().filter_map(|token| match token {
-            Token::String(s) => Some(EdgeOverflow::String(s.into())),
+            Token::String(s) => Some(EdgeOverflow::String(String::from(s).into())),
             Token::Ident(s) if s == "ellipsis" => Some(EdgeOverflow::Ellipsis),
             Token::Ident(s) if s == "clip" => Some(EdgeOverflow::Clip),
             _ => None,

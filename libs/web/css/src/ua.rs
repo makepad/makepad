@@ -151,6 +151,7 @@ pub(crate) fn control_parts(el: impl crate::SelectorElement, style: &crate::Comp
 
 pub const UA_STYLESHEET: &str = r#"
 @namespace html url(http://www.w3.org/1999/xhtml);
+@namespace svg url(http://www.w3.org/2000/svg);
 :root { color: canvastext }
 html, body, address, blockquote, center, div, figure, figcaption, footer, form,
 header, hr, legend, listing, main, p, plaintext, pre, xmp, article, aside, h1,
@@ -311,6 +312,8 @@ iframe { border: 2px solid gray }
    edge. The replaced picture itself clips at its content edge in paint. */
 html|img[src], html|img[srcset], html|picture > img { overflow: clip }
 video, canvas, iframe, embed, object { overflow: clip; overflow-clip-margin: content-box }
+/* Non-root SVG viewports clip unless overflow is made visible. */
+svg|svg:not(:root):not([overflow="visible" i]) { overflow: hidden }
 /* HTML §15.4.3: an auto-sized image takes no size from the picture it selects for its width. */
 img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size !important; contain-intrinsic-size: 300px 150px }
 /* HTML §15.3.5: an element with a `dir` attribute takes its directionality as its direction
@@ -461,7 +464,7 @@ pub(crate) mod tests {
     #[test]
     fn html_ua_rules_do_not_style_foreign_elements_of_the_same_name() {
         #[derive(Clone, Copy)]
-        struct Element(&'static str, &'static str);
+        struct Element(&'static str, &'static str, bool);
         impl SelectorElement for Element {
             fn local_name(&self) -> &str { self.1 }
             fn id(&self) -> Option<&str> { None }
@@ -473,20 +476,27 @@ pub(crate) mod tests {
             fn next_element_sibling(self) -> Option<Self> { None }
             fn first_element_child(self) -> Option<Self> { None }
             fn is_empty(self) -> bool { true }
-            fn is_root(self) -> bool { false }
+            fn is_root(self) -> bool { self.2 }
             fn pseudo_state(self) -> PseudoState { PseudoState::default() }
         }
         let engine = StyleEngine::new();
-        let display = |ns| read(&engine.compute_style(Element(ns, "slot"), None, &[], Default::default()), "display");
+        let display = |ns| read(&engine.compute_style(Element(ns, "slot", false), None, &[], Default::default()), "display");
         assert_eq!(display("http://www.w3.org/1999/xhtml"), "contents");
         assert_eq!(display("http://www.w3.org/2000/svg"), "inline");
-        let decoration = |ns| read(&engine.compute_style(Element(ns, "s"), None, &[], Default::default()), "text-decoration-line");
+        let decoration = |ns| read(&engine.compute_style(Element(ns, "s", false), None, &[], Default::default()), "text-decoration-line");
         assert_eq!(decoration("http://www.w3.org/1999/xhtml"), "line-through");
         assert_eq!(decoration("urn:example"), "none");
-        let quoted = |ns| engine.compute_pseudo_style(Element(ns, "q"), crate::PseudoElement::Before,
+        let quoted = |ns| engine.compute_pseudo_style(Element(ns, "q", false), crate::PseudoElement::Before,
             &ComputedStyle::default(), Default::default()).is_some();
         assert!(quoted("http://www.w3.org/1999/xhtml"));
         assert!(!quoted("urn:example"));
+        let overflow = |root, css| {
+            let svg = Element("http://www.w3.org/2000/svg", "svg", root);
+            read(&engine.compute_style(svg, None, &parse_inline_style(css), Default::default()), "overflow-x")
+        };
+        assert_eq!(overflow(false, ""), "hidden");
+        assert_eq!(overflow(false, "overflow:visible"), "visible");
+        assert_eq!(overflow(true, ""), "visible");
     }
 
     #[test]

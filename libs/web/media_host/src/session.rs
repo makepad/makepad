@@ -203,6 +203,9 @@ impl Drop for CpuNv12Lease {
 /// still holds at the end of a stream.
 pub trait PictureDecoder {
     fn push_packet_into(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError>;
+    /// Whether the push of this key frame settles every packet before it: a picture of theirs that is
+    /// not out when the push returns never comes. Decoders that finish out of order cannot say so.
+    fn settles_earlier(&self, _annex_b: &[u8]) -> bool { false }
     fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError>;
     fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError>;
     /// Storage for a later CPU picture.
@@ -214,6 +217,9 @@ pub trait PictureDecoder {
 impl PictureDecoder for VideoStreamDecoder {
     fn push_packet_into(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         VideoStreamDecoder::push_packet_into(self, annex_b, pts_100ns, out)
+    }
+    fn settles_earlier(&self, annex_b: &[u8]) -> bool {
+        VideoStreamDecoder::settles_earlier(self, annex_b)
     }
     fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         VideoStreamDecoder::ready_into(self, out)
@@ -227,6 +233,16 @@ impl PictureDecoder for VideoStreamDecoder {
     fn allocated_buffers(&self) -> u64 {
         VideoStreamDecoder::allocated_buffers(self)
     }
+}
+
+/// Forgets the packets `inside` a decoder that a push settled without a picture: all but the one
+/// pushed, of time `own`, and those whose pictures are in `batch`. `lost` hears of each.
+pub(crate) fn forget_lost<T>(inside: &mut HashMap<i64, T>, own: i64, batch: &[DecodedFrame], mut lost: impl FnMut(&T)) {
+    inside.retain(|&pts, packet| {
+        let stays = pts == own || batch.iter().any(|picture| picture.pts_100ns == pts);
+        if !stays { lost(packet); }
+        stays
+    });
 }
 
 /// How a track's decoded pictures become frames.
@@ -663,8 +679,11 @@ impl MediaDecoderSession for HostDecoderSession {
         config: VideoCodecConfig,
         config_gen: u32,
     ) -> Result<(), MediaDecodeError> {
-        let stream_codec = map_video_codec(config.codec);
-        if !VideoStreamDecoder::decodes(stream_codec) {
+        let supported = match map_video_codec(config.codec) {
+            PacketCodec::Vp8 => makepad_video::vp8_available(),
+            PacketCodec::Stream(codec) => VideoStreamDecoder::decodes(codec),
+        };
+        if !supported {
             return Err(MediaDecodeError::UnsupportedCodec(format!(
                 "video codec {:?} not supported by current host VideoStreamDecoder",
                 config.codec
@@ -879,13 +898,17 @@ impl Drop for HostDecoderSession {
     }
 }
 
-fn map_video_codec(codec: VideoCodecKind) -> StreamVideoCodec {
-    match codec {
+// The platform exposes raw VP8 pictures through a dedicated packet decoder.
+enum PacketCodec { Stream(StreamVideoCodec), Vp8 }
+
+fn map_video_codec(codec: VideoCodecKind) -> PacketCodec {
+    PacketCodec::Stream(match codec {
         VideoCodecKind::H264 => StreamVideoCodec::H264,
         VideoCodecKind::Hevc => StreamVideoCodec::Hevc,
         VideoCodecKind::Vp9 => StreamVideoCodec::Vp9,
         VideoCodecKind::Av1 => StreamVideoCodec::Av1,
-    }
+        VideoCodecKind::Vp8 => return PacketCodec::Vp8,
+    })
 }
 
 /// Length-prefixed NAL units as Annex B. `None` when `data` does not divide into such units, or
@@ -915,6 +938,12 @@ pub(crate) fn avcc_to_annex_b(data: &[u8], len_size: usize) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// A packet inside the video decoder.
+struct PacketTime {
+    pts_ns: i64,
+    duration_ns: i64,
 }
 
 /// The unwritten part of `pcm_scratch`. Keep the packet's original timestamp
@@ -978,7 +1007,7 @@ struct WorkerState {
     video_input: Option<BufferedStream<EncodedVideoPacket>>,
     audio_input: Option<BufferedStream<EncodedAudioPacket>>,
     video_decoder: Option<Box<dyn PictureDecoder>>,
-    video_codec: Option<StreamVideoCodec>,
+    video_codec: Option<VideoCodecKind>,
     video_nal_length_size: u8,
     video_config_gen: u32,
     picture_format: PictureFormat,
@@ -993,7 +1022,8 @@ struct WorkerState {
     audio_config_gen: u32,
     recycle_tx: SyncSender<Vec<u8>>,
     recycle_rx: Receiver<Vec<u8>>,
-    pts_lookup: HashMap<i64, (i64, i64)>, // pts_100ns -> (pts_ns, duration_ns)
+    /// The packets inside the video decoder, by the 100 ns time their pictures carry.
+    pts_lookup: HashMap<i64, PacketTime>,
     decoded_batch: Vec<DecodedFrame>,
     /// The generation of the last video packet pushed.
     video_generation: u64,
@@ -1094,7 +1124,7 @@ impl WorkerState {
     /// The decoder failed a packet after its push returned, and does not tell which: the pictures
     /// inside it are lost, and those that predict from them wait for the next key frame.
     fn lose_pictures(&mut self, shared: &SharedSessionState, error: &VideoFileError) {
-        for (_, (pts_ns, _)) in self.pts_lookup.drain() {
+        for (_, PacketTime { pts_ns, .. }) in self.pts_lookup.drain() {
             if let Some(surface) = &mut self.surface { surface.skipped(pts_ns); }
         }
         // Each of these faults costs a key frame.
@@ -1135,14 +1165,14 @@ impl WorkerState {
         true
     }
 
-    fn open_video(&mut self, codec: StreamVideoCodec) -> Result<(), MediaDecodeError> {
+    fn open_video(&mut self, codec: VideoCodecKind) -> Result<(), MediaDecodeError> {
         // Without a new decoder, the pictures of the next stream must not reach the old one.
         self.video_decoder = None;
         self.video_resync = VideoResync::default();
-        let dec = if self.options.media.prefer_cpu_video {
-            VideoStreamDecoder::new(codec)
-        } else {
-            VideoStreamDecoder::new_gpu(codec)
+        let dec = match map_video_codec(codec) {
+            PacketCodec::Vp8 => VideoStreamDecoder::new_vp8(),
+            PacketCodec::Stream(codec) if self.options.media.prefer_cpu_video => VideoStreamDecoder::new(codec),
+            PacketCodec::Stream(codec) => VideoStreamDecoder::new_gpu(codec),
         }
         .map_err(|e| MediaDecodeError::DecodeFailed(format!("open video decoder: {e}")))?;
         self.video_decoder = Some(Box::new(dec));
@@ -1182,10 +1212,8 @@ impl WorkerState {
         self.follow_surface(shared);
         if !self.decoded_batch.is_empty() { self.video_resync.failed_keys = 0; }
         for frame in self.decoded_batch.drain(..) {
-            let (pts_ns, duration_ns) = self
-                .pts_lookup
-                .remove(&frame.pts_100ns)
-                .unwrap_or((frame.pts_100ns.saturating_mul(100), 0));
+            let PacketTime { pts_ns, duration_ns } = self.pts_lookup.remove(&frame.pts_100ns)
+                .unwrap_or(PacketTime { pts_ns: frame.pts_100ns.saturating_mul(100), duration_ns: 0 });
             // The runtime chooses the covering frame, including a preview at
             // the end of the clip. Keep the candidate touching that boundary.
             if generation != cur_gen || pts_ns.saturating_add(duration_ns.max(0)) < seek_target {
@@ -1524,11 +1552,11 @@ fn handle_cmd(
         WorkerCmd::Credit => state.publish_surface(shared),
         WorkerCmd::ConfigureVideo { config, config_gen, generation } => {
             state.follow_surface(shared);
-            let codec = map_video_codec(config.codec);
+            let codec = config.codec;
             state.video_nal_length_size = match codec {
-                StreamVideoCodec::H264 | StreamVideoCodec::Hevc => config.nal_length_size,
-                // VP9 and AV1 carry raw frame / OBU bytes — never run AVCC->Annex-B framing.
-                StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => 0,
+                VideoCodecKind::H264 | VideoCodecKind::Hevc => config.nal_length_size,
+                // VP8/9 and AV1 carry raw frame / OBU bytes — never run AVCC->Annex-B framing.
+                VideoCodecKind::Vp8 | VideoCodecKind::Vp9 | VideoCodecKind::Av1 => 0,
             };
             if state.video_codec != Some(codec)
                 || state.video_config_gen != config_gen
@@ -1551,7 +1579,7 @@ fn handle_cmd(
                 let layout = if config.bit_depth > 8 { VideoPixelLayout::GpuBiplanarP010 } else { VideoPixelLayout::GpuBiplanarNv12 };
                 surface.sink().set_format(config.width, config.height, layout);
             }
-            state.picture_format.vp9_hdr = (codec == StreamVideoCodec::Vp9 && config.color.transfer != VideoColorTransfer::Sdr)
+            state.picture_format.vp9_hdr = (codec == VideoCodecKind::Vp9 && config.color.transfer != VideoColorTransfer::Sdr)
                 .then_some(config.color);
         }
         WorkerCmd::ConfigureAudio { config, config_gen, generation } => {
@@ -1597,14 +1625,16 @@ fn handle_cmd(
             };
             let pts_100ns = pkt.pts_ns / 100;
             state.video_generation = generation;
-            state.pts_lookup.insert(pts_100ns, (pkt.pts_ns, pkt.duration_ns));
+            let packet = PacketTime { pts_ns: pkt.pts_ns, duration_ns: pkt.duration_ns };
+            let replaced = state.pts_lookup.insert(pts_100ns, packet);
             state.last_video_dts = pkt.dts_ns;
             if let Some(surface) = &mut state.surface {
+                if let Some(packet) = replaced { surface.skipped(packet.pts_ns); }
                 surface.submitted(pkt.pts_ns);
             }
             state.decoded_batch.clear();
             let converted = if state.video_nal_length_size > 0
-                && matches!(state.video_codec, Some(StreamVideoCodec::H264 | StreamVideoCodec::Hevc))
+                && matches!(state.video_codec, Some(VideoCodecKind::H264 | VideoCodecKind::Hevc))
             {
                 avcc_to_annex_b(&pkt.bytes, usize::from(state.video_nal_length_size))
             } else {
@@ -1613,7 +1643,15 @@ fn handle_cmd(
             let payload = converted.as_deref().unwrap_or(&pkt.bytes);
             match dec.push_packet_into(payload, pts_100ns, &mut state.decoded_batch) {
                 // Only a picture shows that the key frame decodes.
-                Ok(()) => state.video_resync.awaiting_key = false,
+                Ok(()) => {
+                    state.video_resync.awaiting_key = false;
+                    if pkt.is_keyframe && dec.settles_earlier(payload) {
+                        let surface = &mut state.surface;
+                        forget_lost(&mut state.pts_lookup, pts_100ns, &state.decoded_batch, |packet| {
+                            if let Some(surface) = surface { surface.skipped(packet.pts_ns); }
+                        });
+                    }
+                }
                 Err(e) => {
                     state.pts_lookup.remove(&pts_100ns);
                     if let Some(surface) = &mut state.surface {
@@ -1690,9 +1728,10 @@ fn handle_cmd(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audio_mixer::RING_FRAMES;
+    use crate::feeder::REORDER_DEPTH;
     use makepad_web_types::media::{AudioCodecKind, VideoSurfaceSink};
 
     // Hold the worker's inbox so a page turn has deterministic backpressure.
@@ -1841,7 +1880,7 @@ mod tests {
             let WorkerCmd::PushVideo { pkt, generation, weight, .. } = cmd else { continue };
             assert!(session.shared.begin_video_packet(generation, pkt.pts_ns, weight));
             let pts = pkt.pts_ns / 100;
-            state.pts_lookup.insert(pts, (pkt.pts_ns, pkt.duration_ns));
+            state.pts_lookup.insert(pts, PacketTime { pts_ns: pkt.pts_ns, duration_ns: pkt.duration_ns });
             state.decoded_batch.push(DecodedFrame {
                 pts_100ns: pts, width: 2, height: 2, nv12: vec![0; 6], gpu: None,
                 color: unmap_video_color(VideoColorSpace::BT709),
@@ -2259,6 +2298,125 @@ mod tests {
         state
     }
 
+    /// A decoder that puts its pictures in order within the push, as the one of MakepadOS does: it gives
+    /// the earliest once `depth` more wait. A packet of ones is an IDR that drops those still waiting.
+    pub(crate) struct OrderingDecoder { pub waiting: Vec<i64>, pub depth: usize }
+
+    impl OrderingDecoder {
+        fn give(&mut self, depth: usize, out: &mut Vec<DecodedFrame>) {
+            self.waiting.sort_unstable();
+            let ready = self.waiting.len().saturating_sub(depth);
+            out.extend(self.waiting.drain(..ready).map(|pts_100ns| DecodedFrame {
+                pts_100ns, width: 2, height: 2, nv12: vec![0; 6], gpu: None, color: unmap_video_color(VideoColorSpace::BT709),
+            }));
+        }
+    }
+
+    impl PictureDecoder for OrderingDecoder {
+        fn push_packet_into(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+            if annex_b.first() == Some(&1) { self.waiting.clear(); }
+            self.waiting.push(pts_100ns);
+            self.give(self.depth, out);
+            Ok(())
+        }
+        fn settles_earlier(&self, annex_b: &[u8]) -> bool { annex_b.first() == Some(&1) }
+        fn ready_into(&mut self, _: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> { Ok(()) }
+        fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+            self.give(0, out);
+            Ok(())
+        }
+        fn recycle(&mut self, _: Vec<u8>) {}
+        fn allocated_buffers(&self) -> u64 { 0 }
+    }
+
+    fn ordering_worker(depth: usize) -> WorkerState {
+        let mut state = delayed_worker();
+        state.video_decoder = Some(Box::new(OrderingDecoder { waiting: Vec::new(), depth }));
+        state
+    }
+
+    /// A decoder on its own threads may finish a key frame before the pictures ahead of it, which keep
+    /// their place and their duration.
+    #[test]
+    fn a_key_frame_that_finishes_first_forgets_no_earlier_picture() {
+        struct Eager(Vec<i64>);
+        impl PictureDecoder for Eager {
+            fn push_packet_into(&mut self, _: &[u8], pts_100ns: i64, _: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+                self.0.push(pts_100ns);
+                Ok(())
+            }
+            fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+                out.extend(self.0.pop().map(|pts_100ns| DecodedFrame {
+                    pts_100ns, width: 2, height: 2, nv12: vec![0; 6], gpu: None, color: unmap_video_color(VideoColorSpace::BT709),
+                }));
+                Ok(())
+            }
+            fn flush_into(&mut self, _: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> { Ok(()) }
+            fn recycle(&mut self, _: Vec<u8>) {}
+            fn allocated_buffers(&self) -> u64 { 0 }
+        }
+        let (mut session, rx, _, _, generation) = surface_session();
+        let mut state = delayed_worker();
+        state.video_decoder = Some(Box::new(Eager(Vec::new())));
+        let VideoSurfaceHandoff { mut source, control: _control } =
+            session.video_surface(surface_stamp(generation), SinkClockMode::Host { media_ns: 0, host_ns: 0, rate: 1.0 }).unwrap();
+        for i in 0..3 {
+            session.push_video(EncodedVideoPacket { is_keyframe: i != 1, ..video_packet(i, 16) }).unwrap();
+        }
+        for cmd in rx.try_iter() { assert!(handle_cmd(cmd, &mut state, &session.shared, &CloseRequest::default())); }
+        // The key frame of packet 2 comes out first.
+        assert!(state.collect_ready(&session.shared));
+        assert_eq!((state.pts_lookup.len(), state.surface.as_ref().unwrap().inside()), (2, 2));
+        assert!(source.take_due(0, None).is_none(), "it waits for those before it");
+        while state.collect_ready(&session.shared) {}
+        let shown: Vec<_> = (0..3).map(|i| {
+            let (_, frame) = source.take_due(video_packet(i, 0).pts_ns as u64, None).unwrap();
+            (frame.pts_ns, frame.duration_ns)
+        }).collect();
+        assert!(shown.into_iter().eq((0..3).map(|i| (video_packet(i, 0).pts_ns, 41_666_667))));
+    }
+
+    /// The pictures an IDR drops are forgotten as it goes in: they hold nothing back.
+    #[test]
+    fn pictures_that_a_key_frame_drops_hold_nothing_back() {
+        // The key frame after 20 pictures comes later, or at a time that one of the dropped has.
+        for first in [20, 18] {
+            let (mut session, rx, _, _, generation) = surface_session();
+            let mut state = ordering_worker(4);
+            let VideoSurfaceHandoff { mut source, control: _control } =
+                session.video_surface(surface_stamp(generation), SinkClockMode::Host { media_ns: 0, host_ns: 0, rate: 1.0 }).unwrap();
+            let mut shown = Vec::new();
+            let packets = (0..20).map(|i| (i, i == 0, 0)).chain((0..12).map(|i| (first + i, i == 0, u8::from(i == 0))));
+            for (n, (at, is_keyframe, drops)) in packets.enumerate() {
+                session.push_video(EncodedVideoPacket {
+                    pts_ns: at * 40 * MS, dts_ns: at * 40 * MS, duration_ns: 40 * MS, is_keyframe, config_gen: 1, bytes: vec![drops; 16],
+                }).unwrap();
+                work(&rx, &mut state, &session.shared);
+                assert!(state.pts_lookup.len() <= 8, "packet {n}: {} inside", state.pts_lookup.len());
+                while let Some((_, frame)) = source.take_due(at as u64 * 40 * MS as u64, None) { shown.push(frame.pts_ns / (40 * MS)); }
+                work(&rx, &mut state, &session.shared);
+            }
+            assert_eq!(state.pts_lookup.len(), 4);
+            let surface = state.surface.as_ref().unwrap();
+            assert_eq!((surface.inside(), surface.held()), (4, 0));
+            assert!(shown.iter().copied().eq((0..16).chain(first..first + 8)), "{shown:?}");
+        }
+    }
+
+    /// The decoder of a stream that may use the whole picture buffer for reordering gets its packets
+    /// without a wait that grows.
+    #[test]
+    fn a_full_reorder_buffer_does_not_slow_the_input_down() {
+        let (mut session, rx, _, _, generation) = surface_session();
+        let mut state = ordering_worker(REORDER_DEPTH);
+        let _surface = session.video_surface(surface_stamp(generation), SinkClockMode::Live).unwrap();
+        for i in 0..REORDER_DEPTH as i64 { session.push_video(video_packet(i, 16)).unwrap(); }
+        work(&rx, &mut state, &session.shared);
+        assert_eq!(state.surface.as_ref().unwrap().inside(), REORDER_DEPTH);
+        assert!(matches!(state.video_input(Some(&WorkerCmd::EndVideo { generation, epoch: state.surface.as_ref().unwrap().epoch(), serial: 0 }),
+            &session.shared, false), VideoInput::Collect(wait) if wait == Duration::from_nanos(PICTURE_POLL_FIRST_NS)));
+    }
+
     fn surface_session() -> (HostDecoderSession, Receiver<WorkerCmd>, Arc<AtomicUsize>, WorkerState, u64) {
         let (mut session, rx, wakes) = held_video_input();
         let generation = session.audio_clock().unwrap().generation + 1;
@@ -2379,6 +2537,16 @@ mod tests {
 
     #[test]
     fn buffered_pictures_follow_display_credit_past_the_compressed_lead() {
+        follow_display_credit(delayed_worker);
+    }
+
+    /// Sixty pictures within the deadline, so with no wait to speak of for a packet.
+    #[test]
+    fn buffered_pictures_flow_through_a_full_reorder_buffer() {
+        follow_display_credit(|| ordering_worker(REORDER_DEPTH));
+    }
+
+    fn follow_display_credit(worker: fn() -> WorkerState) {
         thread::scope(|scope| {
             let (mut session, rx, _) = held_video_input();
             let generation = session.audio_clock().unwrap().generation;
@@ -2391,7 +2559,7 @@ mod tests {
             let weak = Arc::downgrade(&reader);
             assert!(session.read_buffered(BufferedInput::Video(weak)).unwrap());
             let shared = session.shared.clone();
-            scope.spawn(move || drive_worker(rx, &shared, None, &CloseRequest::default(), &mut delayed_worker()));
+            scope.spawn(move || drive_worker(rx, &shared, None, &CloseRequest::default(), &mut worker()));
             let deadline = std::time::Instant::now() + Duration::from_millis(900);
             for i in 0..60 {
                 let now = i * 1_000_000_000 / 24;

@@ -41,9 +41,10 @@ mod windowed;
 mod windowed_emit;
 mod windowed_shift;
 
-pub use effects::shape_contains;
+pub use effects::{filtered_bounds, shape_contains};
 pub use hit_test::{hit_test, hit_test_excluding, hit_test_indexed, HitResult};
 pub use painter::{build_display_list, scroll_id};
+pub use painter_box::root_scrollbars;
 pub use shaper_catalog::{FallbackOrder, FontFaceBytes, FontLookupRequest, ScriptFace, ShaperCatalog, SiteTextMeasurer};
 pub use scene_emit::{
     EmbeddedFrame, EmitStats, PaintDamage, SceneEmission, SceneEmitter, SceneInputs, UNBOUNDED_INK,
@@ -53,7 +54,7 @@ pub use scene_spatial::{
     filter_reach, rounded_contains, LiveTransform, PlacedSurface, SceneHit, SceneIndex, SceneOverrides, SceneSpatial,
     ViewTransform, WheelDelta, WheelRoute, WheelStep,
 };
-pub use spatial::PaintIndex;
+pub use spatial::{clip_bounds, OcclusionIndex, PaintIndex};
 pub use windowed::{
     build_display_list_windowed, build_display_list_windowed_with_scratch, StickyTransformSlot, WindowPaintScratch,
     WindowedDisplayList,
@@ -64,7 +65,7 @@ pub use windowed_shift::{
 };
 /// The plane math of 3D paint (column-major, `m[col * 4 + row]`), for renderers that draw a
 /// list's planes themselves.
-pub use software::transform_3d::{from_affine, homography, inv3, is_singular_4x4, mul4, projected_bounds, shows_back, unproject, Mat4};
+pub use software::transform_3d::{clipped_projection, from_affine, homography, inv3, is_singular_4x4, mul4, projected_bounds, shows_back, unproject, Mat4};
 pub use software::{
     ahem_glyph_shape, diff_framebuffers, encode_ppm, is_ahem_font, parse_fuzzy_meta, rasterize_display_list,
     rasterize_surface, rasterize_svg_document, rasterize_svg_document_with_measurer, render_diff_image, rounded_rect_sdf,

@@ -476,6 +476,11 @@ pub(crate) fn filter_bounds(mut r: Rect, ops: &[FilterOp]) -> Rect {
     r
 }
 
+/// Bounds of local ink after a chain of CSS filter functions.
+pub fn filtered_bounds(rect: Rect, filters: &[Filter]) -> Rect {
+    filter_bounds(rect, &filter_ops(filters))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -632,21 +632,10 @@ impl VideoSurfaceSource for SurfaceSource {
         self.pending = Some(next);
         if !current.buffered(pts) { return None; }
         if self.preview || self.needs_preview(&current) { return Some(now_ns); }
-        let at = |media_ns: i64, host_ns: u64, rate: f64| {
-            if rate <= 0.0 || !rate.is_finite() {
-                return None;
-            }
-            let ahead = pts.saturating_sub(media_ns).max(0) as f64 / rate;
-            Some(host_ns.saturating_add(ahead.ceil() as u64).max(now_ns))
-        };
         match Self::pacing(&current, audio) {
             SinkClockMode::Live => Some(now_ns),
             SinkClockMode::Held { media_ns } => (pts <= media_ns).then_some(now_ns),
-            SinkClockMode::Host { media_ns, host_ns, rate } => at(media_ns, host_ns, rate),
-            SinkClockMode::Audio { rate } => {
-                let audio = audio?;
-                at(audio.played_pts_ns, audio.host_time_ns, rate)
-            }
+            clock => clock.host_time_ns(pts, audio).map(|due| due.max(now_ns)),
         }
     }
 

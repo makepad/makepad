@@ -6,3 +6,7 @@ description = "Pure-Rust WHATWG HTML5 parser, arena DOM, and event propagation f
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-compact-str = { path = "../../micro_serde/compact_str" }
+
+[package.metadata.makepad.native-tests]
+"test:dom_allocs" = "counts heap allocations through its own global allocator, which the JIT does not call"

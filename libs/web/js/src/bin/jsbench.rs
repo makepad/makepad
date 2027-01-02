@@ -1,5 +1,6 @@
 //! `jsbench`: standalone pure-Rust JavaScript interpreter benchmark runner.
 
+#![cfg_attr(relax, relax(hot))]
 #![forbid(unsafe_code)]
 
 fn main() {

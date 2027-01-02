@@ -125,6 +125,7 @@ pub enum VideoCodecKind {
     Hevc,
     Vp9,
     Av1,
+    Vp8,
 }
 
 /// Compressed or raw audio codec family.
@@ -425,6 +426,7 @@ pub struct CodecCapability {
 pub struct MediaCodecSupport {
     pub h264: CodecCapability,
     pub hevc: CodecCapability,
+    pub vp8: CodecCapability,
     pub vp9: CodecCapability,
     pub av1: CodecCapability,
     pub aac: bool,
@@ -621,6 +623,22 @@ impl SinkClockMode {
             Self::Held { media_ns } => Some(media_ns),
             Self::Live => None,
         }
+    }
+
+    /// The host instant when a running clock reaches a media position. A position
+    /// already covered at the anchor is due at the anchor itself.
+    pub fn host_time_ns(&self, pts_ns: i64, audio: Option<AudioClockSnapshot>) -> Option<u64> {
+        let (media_ns, host_ns, rate) = match *self {
+            Self::Host { media_ns, host_ns, rate } => (media_ns, host_ns, rate),
+            Self::Audio { rate } => {
+                let audio = audio?;
+                (audio.played_pts_ns, audio.host_time_ns, rate)
+            }
+            Self::Held { .. } | Self::Live => return None,
+        };
+        if rate <= 0.0 || !rate.is_finite() { return None; }
+        let ahead = pts_ns.saturating_sub(media_ns).max(0) as f64 / rate;
+        Some(host_ns.saturating_add(ahead.ceil() as u64))
     }
 
     /// How an element paces its frames. Playing at `rate`, it follows its audio output, or the
@@ -1046,6 +1064,11 @@ mod tests {
             "an anchor ahead of now does not run backwards");
         assert_eq!(at(SinkClockMode::Held { media_ns: 700 * MS as i64 }, Some(audio)), Some(700));
         assert_eq!(at(SinkClockMode::Live, Some(audio)), None);
+        let host = SinkClockMode::Host { media_ns: 500 * MS as i64, host_ns: 90 * MS, rate: 0.5 };
+        assert_eq!(host.host_time_ns(510 * MS as i64, None), Some(110 * MS));
+        assert_eq!(host.host_time_ns(490 * MS as i64, None), Some(90 * MS));
+        assert_eq!(SinkClockMode::Audio { rate: 2.0 }.host_time_ns(2_020 * MS as i64, Some(audio)), Some(110 * MS));
+        assert_eq!(SinkClockMode::Audio { rate: 2.0 }.host_time_ns(2_020 * MS as i64, None), None);
 
         let frame = VideoFrameSurface {
             frame_id: 1, pts_ns: 40, duration_ns: 10, width: 2, height: 2, orientation: VideoOrientation::default(),

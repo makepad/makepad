@@ -475,6 +475,7 @@ impl WebHost {
         // A captured root leaves nothing under the tree but the base colour of the canvas.
         let covered = st.drawings.get(&document).is_some_and(|d| live.images.contains_key(&d.root));
         let mut list = DisplayList::new(self.viewport, self.paint_tree.content_size, if covered { Color::WHITE } else { live.background });
+        list.scrollbars = makepad_web_paint::root_scrollbars(&self.paint_tree, self.viewport);
         (list.fonts, list.text_arena) = (live.fonts.clone(), live.text_arena.clone());
         Stage { st, taken: None, base: Some(document) }.document(&mut list, document);
         Some(list)
@@ -669,7 +670,7 @@ fn cover(n: &mut PaintNode, at: Point) {
 /// The identifiers of a serialized property value, without their escapes.
 fn unescaped(value: &str) -> String {
     if !value.contains('\\') { return value.to_owned(); }
-    let idents: Vec<String> = makepad_web_css::tokenize(value).into_iter().filter_map(|t| match t {
+    let idents: Vec<_> = makepad_web_css::tokenize(value).into_iter().filter_map(|t| match t {
         makepad_web_css::Token::Ident(name) => Some(name),
         _ => None,
     }).collect();

@@ -11,7 +11,9 @@ mod patching;
 mod preload;
 mod tables;
 
-use crate::node::{is_form_associated, AttrNamespace, Namespace, NodeId};
+use makepad_compact_str::CompactStr;
+
+use crate::node::{is_form_associated, Attr, AttrNamespace, Namespace, NodeId};
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
 use crate::tree::Dom;
 
@@ -93,6 +95,11 @@ enum Scope {
     Select,
 }
 
+#[derive(Clone, Copy)]
+enum FragmentContext<'a> {
+    Tag(&'a str, Namespace),
+    Element(NodeId),
+}
 
 /// An incremental HTML parser: the tokenizer and the tree construction state.
 #[derive(Debug)]
@@ -119,11 +126,14 @@ pub struct HtmlParser {
     foster_parenting: bool,
     /// The context element when parsing a fragment.
     context: Option<NodeId>,
+    /// Tag-only fragment callers ask for a fragment in a fixed namespace.
+    /// DOM element contexts instead use the ordinary foreign-content exit rules.
+    fixed_namespace: bool,
     /// Drop a line feed that directly follows `<pre>`, `<listing>`, `<textarea>`.
     ignore_lf: bool,
     /// Character tokens held back in the "in table text" mode, with whether
     /// each holds non-whitespace.
-    pending_table_text: Vec<(String, bool)>,
+    pending_table_text: Vec<(CompactStr, bool)>,
     stopped: bool,
     max_nodes: Option<usize>,
     node_limit_exceeded: bool,
@@ -166,6 +176,7 @@ impl HtmlParser {
             frameset_ok: true,
             foster_parenting: false,
             context: None,
+            fixed_namespace: false,
             ignore_lf: false,
             pending_table_text: Vec::new(),
             stopped: false,
@@ -193,6 +204,12 @@ impl HtmlParser {
     /// The processing instructions inserted since the last call.
     pub fn take_processing_instructions(&mut self) -> Vec<(NodeId, String)> {
         std::mem::take(&mut self.instruction_nodes)
+    }
+
+    /// An element still on the stack is not fully parsed, even if a script
+    /// has removed it from the document.
+    pub fn is_open_element(&self, node: NodeId) -> bool {
+        self.open.contains(&node)
     }
 
     /// Visits every DOM node retained by the parser between steps.
@@ -327,7 +344,7 @@ impl HtmlParser {
     /// namespace (the fragment parsing algorithm behind `innerHTML`) and
     /// returns a new document fragment holding the nodes.
     pub fn parse_fragment(dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str) -> NodeId {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, None, false, true, None)
+        Self::parse_fragment_inner(dom, FragmentContext::Tag(context_tag, context_ns), html, None, false, true, None)
             .expect("unbounded fragment")
     }
 
@@ -336,7 +353,7 @@ impl HtmlParser {
     pub fn parse_fragment_bounded(
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: usize,
     ) -> Option<NodeId> {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, Some(max_nodes), false, true, None)
+        Self::parse_fragment_inner(dom, FragmentContext::Tag(context_tag, context_ns), html, Some(max_nodes), false, true, None)
     }
 
     /// [`Self::parse_fragment_bounded`] with processing instructions on; their
@@ -346,7 +363,17 @@ impl HtmlParser {
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: usize,
         scripting: bool, instructions: &mut Vec<(NodeId, String)>,
     ) -> Option<NodeId> {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, Some(max_nodes), false, scripting, Some(instructions))
+        Self::parse_fragment_inner(dom, FragmentContext::Tag(context_tag, context_ns), html, Some(max_nodes), false, scripting, Some(instructions))
+    }
+
+    /// A fragment for an existing DOM element. Its attributes can affect
+    /// parsing, for example the encoding of MathML `annotation-xml`.
+    pub fn parse_element_fragment(
+        dom: &mut Dom, context: NodeId, html: &str, max_nodes: usize,
+        scripting: bool, instructions: &mut Vec<(NodeId, String)>,
+    ) -> Option<NodeId> {
+        dom.element_data(context)?;
+        Self::parse_fragment_inner(dom, FragmentContext::Element(context), html, Some(max_nodes), false, scripting, Some(instructions))
     }
 
     /// Like [`Self::parse_fragment_bounded`], enabling declarative shadow DOM
@@ -354,13 +381,12 @@ impl HtmlParser {
     pub fn parse_fragment_with_declarative_shadow_roots(
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, html: &str, max_nodes: Option<usize>,
     ) -> Option<NodeId> {
-        Self::parse_fragment_inner(dom, context_tag, context_ns, html, max_nodes, true, true, None)
+        Self::parse_fragment_inner(dom, FragmentContext::Tag(context_tag, context_ns), html, max_nodes, true, true, None)
     }
 
     fn parse_fragment_inner(
         dom: &mut Dom,
-        context_tag: &str,
-        context_ns: Namespace,
+        source: FragmentContext<'_>,
         html: &str,
         max_nodes: Option<usize>,
         allow_dsd: bool,
@@ -372,15 +398,19 @@ impl HtmlParser {
             return Some(dom.create_fragment());
         }
         // Holder, context (possibly with template contents) and root.
-        dom.try_reserve_nodes(3 + usize::from(context_ns == Html && context_tag == "template"), None).ok()?;
+        let private = match source {
+            FragmentContext::Tag("template", Html) => 4,
+            FragmentContext::Tag(..) => 3,
+            FragmentContext::Element(_) => 2,
+        };
+        dom.try_reserve_nodes(private, None).ok()?;
         let dirty_snap = dom.snapshot_dirty();
         // These private nodes cannot have observers. In particular, appending
         // successive text runs must not copy their growing old value.
         let events = std::mem::take(&mut dom.events);
         let start = dom.node_count();
-        let (mut parser, holder, context, root) = Self::fragment_parser(dom, context_tag, context_ns);
+        let (mut parser, holder, context, root) = Self::fragment_parser(dom, source, scripting);
         parser.allow_declarative_shadow_roots = allow_dsd;
-        parser.set_scripting(scripting);
         if instructions.is_some() {
             parser.enable_processing_instructions();
         }
@@ -401,7 +431,7 @@ impl HtmlParser {
             Some(fragment)
         };
         dom.free_subtree(holder);
-        dom.free_subtree(context);
+        if matches!(source, FragmentContext::Tag(..)) { dom.free_subtree(context); }
         if let Some(body) = parser.detached_body { dom.free_subtree(body); }
         dom.events = events;
         dom.restore_dirty(dirty_snap);
@@ -421,17 +451,23 @@ impl HtmlParser {
         while self.step(dom) != ParseStep::Done {}
     }
 
-    /// A parser for the content of a `context_tag` element, with the holder
-    /// document, context element and root it parses into.
-    fn fragment_parser(dom: &mut Dom, context_tag: &str, context_ns: Namespace) -> (HtmlParser, NodeId, NodeId, NodeId) {
+    /// A fragment parser, its holder document, context element and root.
+    fn fragment_parser(dom: &mut Dom, source: FragmentContext<'_>, scripting: bool) -> (HtmlParser, NodeId, NodeId, NodeId) {
         let holder = dom.create_document();
-        let context = dom.create_element(context_ns, context_tag);
+        let context = match source {
+            FragmentContext::Tag(tag, ns) => dom.create_element(ns, tag),
+            FragmentContext::Element(node) => node,
+        };
         let root = dom.create_element(Html, "html");
         let _ = dom.append_child(holder, root);
         let mut parser = HtmlParser::new(holder);
+        parser.set_scripting(scripting);
         parser.context = Some(context);
+        let element = dom.element_data(context).unwrap();
+        parser.fixed_namespace = matches!(source, FragmentContext::Tag(..)) && element.ns != Html;
         parser.tkz.strip_bom = false;
-        if context_ns == Html {
+        if element.ns == Html {
+            let context_tag = element.tag.as_str();
             let state = match context_tag {
                 "title" | "textarea" => State::Rcdata,
                 "style" | "xmp" | "iframe" | "noembed" | "noframes" => State::Rawtext,
@@ -458,7 +494,7 @@ impl HtmlParser {
     pub fn stream_fragment(
         dom: &mut Dom, context_tag: &str, context_ns: Namespace, parent: NodeId, before: Option<NodeId>,
     ) -> (HtmlParser, NodeId, NodeId) {
-        let (mut parser, holder, context, root) = Self::fragment_parser(dom, context_tag, context_ns);
+        let (mut parser, holder, context, root) = Self::fragment_parser(dom, FragmentContext::Tag(context_tag, context_ns), true);
         parser.stream = Some((root, parent, before));
         parser.enable_processing_instructions();
         (parser, holder, context)
@@ -508,11 +544,11 @@ impl HtmlParser {
         if self.ignore_lf {
             self.ignore_lf = false;
             if let Token::Whitespace(s) | Token::Text(s) = &mut token {
-                if s.starts_with('\n') {
-                    s.remove(0);
-                    if s.is_empty() {
+                if let Some(rest) = s.strip_prefix('\n') {
+                    if rest.is_empty() {
                         return None;
                     }
+                    *s = rest.into();
                 }
             }
         }
@@ -614,7 +650,7 @@ impl HtmlParser {
             let index = 2 + ancestors.iter().rposition(|&n| !is_html(d, n, "template"))
                 .expect("template scopes are bounded");
             if let Some(i) = self.afe_index(self.open[index]) {
-                self.afe.remove(i);
+                self.remove_format(i);
             }
             self.remove_open_at(d, index);
             self.flattened_elements += 1;
@@ -863,17 +899,21 @@ impl HtmlParser {
         }
         if equal >= 3 {
             if let Some(i) = earliest {
-                self.afe.remove(i);
+                self.remove_format(i);
             }
         }
         self.afe.push(FormatEntry::Element(node, tag));
     }
 
+    fn remove_format(&mut self, index: usize) {
+        if let FormatEntry::Element(_, mut tag) = self.afe.remove(index) {
+            self.tkz.recycle(&mut tag);
+        }
+    }
+
     fn clear_afe_to_marker(&mut self) {
-        while let Some(entry) = self.afe.pop() {
-            if matches!(entry, FormatEntry::Marker) {
-                break;
-            }
+        while let Some(FormatEntry::Element(_, mut tag)) = self.afe.pop() {
+            self.tkz.recycle(&mut tag);
         }
     }
 
@@ -898,10 +938,9 @@ impl HtmlParser {
                 self.node_limit_exceeded = true;
                 return;
             }
-            let FormatEntry::Element(_, tag) = &self.afe[i] else {
+            let FormatEntry::Element(_, tag) = std::mem::replace(&mut self.afe[i], FormatEntry::Marker) else {
                 continue;
             };
-            let tag = tag.clone();
             let node = self.insert_html(d, &tag);
             self.afe[i] = FormatEntry::Element(node, tag);
         }
@@ -965,15 +1004,17 @@ impl HtmlParser {
             _ => &tag.name,
         };
         let el = d.create_element(ns, name);
+        if let Some(e) = d.element_mut(el) {
+            e.attrs.reserve_exact(tag.attrs.len());
+        }
         for (attr, value) in &tag.attrs {
-            match ns {
-                Html => d.set_attr(el, attr, value),
-                Svg => d.set_attr_ns(el, foreign_attr_namespace(attr), svg_attr_name(attr).unwrap_or(attr), value),
-                MathMl => {
-                    let name = if attr == "definitionurl" { "definitionURL" } else { attr };
-                    d.set_attr_ns(el, foreign_attr_namespace(attr), name, value);
-                }
-            }
+            let (ns, name) = match ns {
+                Html => (AttrNamespace::None, None),
+                Svg => (foreign_attr_namespace(attr), svg_attr_name(attr)),
+                MathMl => (foreign_attr_namespace(attr), (attr == "definitionurl").then_some("definitionURL")),
+            };
+            let name = name.map_or_else(|| attr.clone(), CompactStr::from);
+            d.put_attr(el, Attr { ns, name, value: value.clone() });
         }
         if ns == Html && is_form_associated(&tag.name) {
             if let Some(form) = self.form {
@@ -1013,7 +1054,8 @@ impl HtmlParser {
         match previous {
             Some(prev) if d.node(prev).is_some_and(|n| n.is_text()) => d.append_character_data(prev, text),
             _ => {
-                let node = d.create_text(text);
+                // The words and gaps up to the next tag all join this node.
+                let node = d.create_text_with_room(text, self.tkz.text_ahead());
                 self.insert_at(d, node, (parent, before));
             }
         }
@@ -1027,7 +1069,7 @@ impl HtmlParser {
             let (_, target) = found.pop_front().unwrap();
             d.set_marker_target(node, &target);
             if self.tkz.all_instructions {
-                self.instruction_nodes.push((node, target));
+                self.instruction_nodes.push((node, target.into()));
             }
         }
         node

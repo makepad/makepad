@@ -566,7 +566,7 @@ mod tests {
 pub(crate) fn text_overflow(v: &[Token], ctx: Option<&LengthCtx>) -> Option<(crate::TextOverflow, Option<String>, Option<String>)> {
     use crate::TextOverflow;
     let marker = |t: &[Token]| match t {
-        [Token::String(s)] => Some((crate::tokenizer::serialize(t), Some(s.clone()))),
+        [Token::String(s)] => Some((crate::tokenizer::serialize(t), Some(s.to_string()))),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("clip") => Some(("clip".to_owned(), None)),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("ellipsis") => Some(("ellipsis".to_owned(), None)),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("fade") => Some(("fade".to_owned(), None)),

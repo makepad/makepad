@@ -3,6 +3,7 @@
 //! Structured field values (RFC 9651): the dictionaries that response headers carry.
 
 use crate::http::{joined_values, tchar};
+use makepad_compact_str::CompactStr;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Item {
@@ -32,7 +33,7 @@ impl Member {
 
 /// The dictionary that the fields called `name` make up, each key once with its last value and
 /// every parameter dropped. `None` without such a field, or when any of it does not parse.
-pub(crate) fn dictionary(headers: &[(String, String)], name: &str) -> Option<Vec<(String, Member)>> {
+pub(crate) fn dictionary(headers: &[(CompactStr, CompactStr)], name: &str) -> Option<Vec<(String, Member)>> {
     let joined = joined_values(headers, name, ",")?;
     let mut parser = Parser(joined.trim_matches(' '));
     let mut out: Vec<(String, Member)> = Vec::new();
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn dictionaries_parse_whole_or_not_at_all() {
         let parse = |fields: &[&str]| {
-            let headers: Vec<_> = fields.iter().map(|v| ("X-Field".to_owned(), v.to_string())).collect();
+            let headers: Vec<_> = fields.iter().map(|v| ("X-Field".into(), (*v).into())).collect();
             dictionary(&headers, "x-field")
         };
         let string = |s: &str| Item::String(s.into());

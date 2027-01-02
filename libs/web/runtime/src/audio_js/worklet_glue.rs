@@ -156,7 +156,7 @@ impl WorkletScope {
 }
 
 pub(super) fn install_worklet(vm: &mut Vm, h: &mut WebHost) {
-    define_interface(vm, h, "Worklet", "", illegal);
+    if h.try_bootstrap_root_proto("Worklet").is_none() { define_interface(vm, h, "Worklet", "", illegal); }
     let proto = define_interface(vm, h, "AudioWorklet", "Worklet", illegal);
     method(vm, proto, "contextBase", 1, |cx, _, a| with_ctx(cx, arg(a, 0), |vm, h, id| {
         let doc = h.sub.audio.ctxs[&id].doc; // A frame's worklet modules resolve against the frame.
@@ -194,16 +194,30 @@ pub(super) fn install_worklet(vm: &mut Vm, h: &mut WebHost) {
         }
         Ok(map)
     }));
-    // The bindings wrap `AudioContext.close()` to wait for a live worklet; a frame's realm,
-    // which has no `audioWorklet`, takes the native.
-    let context = h.bootstrap_root_proto("AudioContext");
-    let close = own(vm, context, "close").as_obj();
-    let mut cx = JsContext::new(vm, Some(h));
-    crate::worker_scope::eval_classic(&mut cx, include_str!("../../../audio/src/worklet_bindings.js"), "AudioWorklet")
-        .expect("install AudioWorklet WebIDL wrappers");
-    if let (Some(wrapper), Some(close)) = (own(vm, context, "close").as_obj(), close) {
-        h.frames.wrapped_natives.insert(wrapper, close);
-    }
+}
+
+/// What the bindings take from the realm. As parameters the page's own `let` and `class` of the
+/// same name do not reach them, whenever they are installed.
+const BINDINGS_USE: [&str; 13] = ["AudioWorklet", "AudioContext", "BaseAudioContext", "AudioWorkletNode", "AudioParamMap",
+    "Worklet", "Object", "Function", "WeakMap", "Map", "Symbol", "fetch", "URL"];
+
+/// The bindings wrap `AudioContext.close()` to wait for a live worklet; a frame's realm, which
+/// has no `audioWorklet`, takes the native.
+pub(super) fn install_bindings(cx: &mut JsContext) -> JsResult<()> {
+    let close = |vm: &mut Vm, h: &WebHost| own(vm, h.bootstrap_root_proto("AudioContext"), "close").as_obj();
+    let native = with_host(cx, |vm, h| Ok(close(vm, h)))?;
+    let source = format!("(function({}) {{{}}})", BINDINGS_USE.join(","), include_str!("../../../audio/src/worklet_bindings.js"));
+    cx.with_temp_roots(|cx| {
+        let bindings = JsValue::from_obj(crate::cache_js::compile_function(cx, &source, "AudioWorklet")?);
+        cx.root(bindings);
+        let global = cx.vm.global;
+        let used = BINDINGS_USE.map(|name| own(cx.vm, global, name));
+        cx.call(bindings, JsValue::UNDEFINED, &used)
+    })?;
+    with_host(cx, |vm, h| {
+        if let (Some(wrapper), Some(native)) = (close(vm, h), native) { h.frames.wrapped_natives.insert(wrapper, native); }
+        Ok(())
+    })
 }
 
 fn worklet_node(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {

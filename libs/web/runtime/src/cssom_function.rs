@@ -117,13 +117,13 @@ fn signature(rule: &CssomRule) -> Option<(String, Vec<Parameter>, String)> {
         let stop = stop.min(end);
         let at = tokens[start..stop].iter().position(|t| matches!(t, Token::Ident(_))).map(|i| start + i)?;
         let Token::Ident(name) = &tokens[at] else { return None };
-        parameters.push(Parameter { name: name.clone(), ty: type_text(&tokens[at + 1..colon.unwrap_or(stop)]),
+        parameters.push(Parameter { name: name.to_string(), ty: type_text(&tokens[at + 1..colon.unwrap_or(stop)]),
             default: colon.map(|c| serialize(&tokens[c + 1..stop]).trim().to_owned()) });
         start = stop + 1;
     }
     let returns = tokens.get(end + 1..).unwrap_or_default();
     let keyword = returns.iter().position(|t| matches!(t, Token::Ident(_))).map_or(returns.len(), |i| i + 1);
-    Some((name.clone(), parameters, type_text(&returns[keyword..])))
+    Some((name.to_string(), parameters, type_text(&returns[keyword..])))
 }
 
 /// A CSS type without its `type()` wrapper; one that is left out is `*`.

@@ -410,7 +410,7 @@ impl Site {
                 Some((bytes, ty)) => {
                     html = ty.starts_with("text/html");
                     let mut r = RawHttpResponse::new(200, bytes);
-                    r.headers.push(("Content-Type".into(), ty));
+                    r.headers.push(("Content-Type".into(), ty.into()));
                     r
                 }
                 // The server's root is a directory listing: a page with something in it.
@@ -460,7 +460,7 @@ impl Site {
         }
         // Header files and pipes are test input: the framing stays the server's, and nothing
         // that could split the head goes on the wire.
-        res.headers.iter_mut().for_each(|(_, v)| *v = v.trim_matches([' ', '\t']).to_owned());
+        res.headers.iter_mut().for_each(|(_, v)| *v = v.trim_matches([' ', '\t']).into());
         // A NUL goes out as asked: the client must refuse it.
         res.headers.retain(|(k, v)| is_valid_header_name(k) && is_valid_header_value(&v.replace('\0', ""))
             && !["content-length", "transfer-encoding", "connection"].iter().any(|n| k.eq_ignore_ascii_case(n)));
@@ -619,7 +619,7 @@ impl CtsServer {
         let url = Url::parse(&self.url(path)).ok()?;
         let req = RawHttpRequest { method: "GET".into(), url, headers: Vec::new(), body: Vec::new() };
         let res = self.site.respond(&req, &mut Trickle::for_cts());
-        let ty = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
+        let ty = res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.to_string());
         (res.status != 404).then(|| (res.body, ty.unwrap_or_default()))
     }
 }
@@ -702,7 +702,7 @@ fn serve(stream: TcpStream, site: &Site) -> Result<(), NetError> {
         if site.wptserve && field("upgrade").is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
             && (!url.path().ends_with(".py") || url.path() == "/websockets/resources/accept-handshake.py") {
             let http11 = parts.next() == Some("HTTP/1.1") && parts.next().is_none();
-            let req = RawHttpRequest { method, url, headers, body: Vec::new() };
+            let req = RawHttpRequest { method: method.into(), url, headers, body: Vec::new() };
             let result = websocket::serve(&site.stash, &req, http11, &mut conn);
             // The acceptor retains a control descriptor until the next connection.
             // End the wire stream now, including after an intentional abrupt close.
@@ -711,7 +711,7 @@ fn serve(stream: TcpStream, site: &Site) -> Result<(), NetError> {
         }
         let body = read_body(&mut conn, &headers, &limits)?;
         let mut trickle = Trickle::for_cts();
-        let req = RawHttpRequest { method, url, headers, body };
+        let req = RawHttpRequest { method: method.into(), url, headers, body };
         let res = site.respond(&req, &mut trickle);
         if res.status == DROP {
             // Not a silent close: that reads as a stale pooled connection, and is retried.
@@ -792,7 +792,7 @@ fn read_head(conn: &mut Connection, limits: &NetLimits) -> Result<Option<(String
             }
             let (k, v) = text.split_once(':').ok_or(NetError::InvalidHttp("header"))?;
             // As wptserve: whitespace after a value is the value's.
-            headers.push((k.trim().to_owned(), v.trim_start_matches([' ', '\t']).to_owned()));
+            headers.push((k.trim().into(), v.trim_start_matches([' ', '\t']).into()));
         }
     }
 }
@@ -856,7 +856,7 @@ impl CtsTransport {
         }
         let framing = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "trailer", "expect", "proxy-connection", "te", AUTHORITY];
         let mut headers: Headers = req.headers.iter().filter(|(k, _)| !framing.iter().any(|f| k.eq_ignore_ascii_case(f))).cloned().collect();
-        headers.push((AUTHORITY.into(), authority));
+        headers.push((AUTHORITY.into(), authority.into()));
         let wire = RawHttpRequest { method: req.method.clone(), url: Url::parse(&url)?, headers, body: req.body.clone() };
         TcpTransport::default().round_trip(&wire, limits)
     }
@@ -895,7 +895,7 @@ impl CtsTransport {
         if headers.iter().any(|(_, v)| v.contains(['\0', '\r'])) {
             return Err(NetError::InvalidHttp("malformed field"));
         }
-        headers.iter_mut().for_each(|(_, v)| v.truncate(v.trim_end_matches([' ', '\t']).len()));
+        headers.iter_mut().for_each(|(_, v)| *v = v.trim_end_matches([' ', '\t']).into());
         let mut parts = line.splitn(3, ' ');
         let status = parts.nth(1).and_then(|s| s.parse().ok()).ok_or(NetError::InvalidHttp("status"))?;
         let status_text = Some(parts.next().unwrap_or_default().to_owned());
@@ -907,7 +907,7 @@ impl CtsTransport {
             return Err(NetError::InvalidHttp("no response after an interim one"));
         }
         let body = if req.method == "HEAD" || matches!(status, 204 | 304) { Vec::new() } else { read_body(conn, &headers, limits)? };
-        Ok(RawHttpResponse { status, status_text, headers, body })
+        Ok(RawHttpResponse { status, status_text: status_text.map(Into::into), headers, body })
     }
 }
 
@@ -1021,7 +1021,7 @@ impl CtsTransport {
             match mode {
                 Framing::Chunked => res.headers.push(("Transfer-Encoding".into(), "chunked".into())),
                 Framing::Close => res.headers.push(("Connection".into(), "close".into())),
-                _ => res.headers.push(("Content-Length".into(), res.body.len().to_string())),
+                _ => res.headers.push(("Content-Length".into(), format_args!("{}", res.body.len()).into())),
             }
             if req.method == "HEAD" {
                 res.body.clear();
@@ -1125,7 +1125,9 @@ mod tests {
             let req = RawHttpRequest { method: method.into(), url: Url::parse(&server.url(path)).unwrap(), headers, body: Vec::new() };
             transport.round_trip(&req, &NetLimits::default()).unwrap()
         };
-        let all = |res: &RawHttpResponse, name: &str| res.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        fn all<'a>(res: &'a RawHttpResponse, name: &str) -> Vec<&'a str> {
+            res.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+        }
 
         let page = get("GET", "a/b/t.sub.html?foo=bar", &[("X-Ask", "asked")]);
         let body = String::from_utf8(page.body.clone()).unwrap();
@@ -1143,7 +1145,7 @@ mod tests {
 
         let piped = get("GET", "a/plain.txt?foo=q&pipe=status(201)|header(X-Test,ok)|header(X-Level,%20pipe)|sub|slice(0,-2)|trickle(2:d0.01:r2)", &[]);
         assert_eq!((piped.status, piped.body.as_slice()), (201, b"q01".as_slice()));
-        assert_eq!((all(&piped, "X-Test"), all(&piped, "X-Level"), all(&piped, "X-Echo")), (vec!["ok".into()], vec!["pipe".into()], vec!["q".into()]));
+        assert_eq!((all(&piped, "X-Test"), all(&piped, "X-Level"), all(&piped, "X-Echo")), (vec!["ok"], vec!["pipe"], vec!["q"]));
         assert_eq!(all(&piped, "Cache-Control"), ["no-store"]);
         let appended = get("GET", "a/plain.txt?pipe=header(X-Two,a,True)|header(X-Two,b,True)", &[]);
         assert_eq!(all(&appended, "X-Two"), ["a", "b"], "the third argument appends");
@@ -1161,7 +1163,7 @@ mod tests {
         transport.reset_wall_clock();
         get("GET", "a/plain.txt?pipe=header(Cache-Control,max-age=3600)", &[]);
         assert!(!transport.needs_wall_clock(), "one that outlives the page is fresh on any clock");
-        assert_eq!((preflight.status, all(&preflight, "Access-Control-Allow-Origin"), preflight.body.len()), (204, vec!["*".into()], 0));
+        assert_eq!((preflight.status, all(&preflight, "Access-Control-Allow-Origin"), preflight.body.len()), (204, vec!["*"], 0));
         assert_eq!(get("GET", "a/missing.txt?pipe=status(200)", &[]).status, 404);
 
         let document = get("GET", "a/x.xhtml", &[("Sec-Fetch-Dest", "document")]);
@@ -1237,7 +1239,7 @@ mod tests {
         }
         assert!(get(server.url("a/bad.asis")).is_err(), "the net parser rejects it");
         let res = get(format!("http://www1.localhost:{second}/a/host.sub.asis")).unwrap();
-        assert_eq!(res.headers, [("X-Host".to_owned(), format!("www1.localhost:{second}"))]);
+        assert_eq!(res.headers, [("X-Host".into(), format_args!("www1.localhost:{second}").into())]);
         let res = get(server.url("fetch/content-length/resources/content-length.py?length=Content-Length:%204")).unwrap();
         assert_eq!(res.body, b"Fact");
 

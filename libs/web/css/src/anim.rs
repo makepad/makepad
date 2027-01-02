@@ -273,7 +273,7 @@ fn name(v: &[Token]) -> Option<Option<String>> {
 /// CSSOM spelling of one `animation-name` entry.
 fn name_css(name: &Option<String>) -> String {
     let Some(name) = name else { return "none".into() };
-    if crate::parser::keyframes_name(&[Token::Ident(name.clone())]).is_none() {
+    if crate::parser::keyframes_name(&[Token::Ident(name.as_str().into())]).is_none() {
         format!("\"{name}\"")
     } else {
         crate::cssom::css_escape(name)
@@ -790,7 +790,7 @@ pub(crate) fn compute_keyframe_style(
                         } else { Some(Arc::new(toks)) },
                     };
                     delta.push((name, value));
-                    if !anim_tainted.iter().any(|n| n == &d.name) { anim_tainted.push(d.name.clone()); }
+                    if !anim_tainted.iter().any(|n| d.name == *n) { anim_tainted.push(d.name.to_string()); }
                 }
                 None => delta.push((name, None)),
             }

@@ -264,7 +264,7 @@ impl<'a, F: Fn(&str) -> Option<String>> SubstCtx<'a, F> {
         if let Some(raw_val) = found {
             match attr_type {
                 AttrType::LegacyString | AttrType::RawString => {
-                    return Some(vec![(Token::String(raw_val), true)]);
+                    return Some(vec![(Token::String(raw_val.into()), true)]);
                 }
                 AttrType::Number | AttrType::Percent | AttrType::Unit(_) => {
                     let toks = tokenize(&raw_val);
@@ -272,7 +272,7 @@ impl<'a, F: Fn(&str) -> Option<String>> SubstCtx<'a, F> {
                         let token = match &attr_type {
                             AttrType::Percent => Token::Percentage(*value),
                             AttrType::Unit(unit) => Token::Dimension {
-                                value: *value, unit: unit.clone(), is_integer: *is_integer, has_sign: *has_sign,
+                                value: *value, unit: unit.into(), is_integer: *is_integer, has_sign: *has_sign,
                             },
                             _ => number.clone(),
                         };
@@ -300,7 +300,7 @@ impl<'a, F: Fn(&str) -> Option<String>> SubstCtx<'a, F> {
                             let result = t.iter().cloned().map(|mut token| {
                                 if normalize {
                                     if let Token::Dimension { unit, .. } = &mut token {
-                                        unit.make_ascii_lowercase();
+                                        *unit = unit.to_ascii_lowercase().into();
                                     }
                                 }
                                 (token, true)
@@ -316,7 +316,7 @@ impl<'a, F: Fn(&str) -> Option<String>> SubstCtx<'a, F> {
             return self.substitute(fb, get_var, depth + 1);
         }
         if matches!(attr_type, AttrType::LegacyString) {
-            return Some(vec![(Token::String(String::new()), true)]);
+            return Some(vec![(Token::String(Default::default()), true)]);
         }
         None
     }
@@ -545,7 +545,7 @@ struct CustomResolver<'a, 'r, F: Fn(Stage, &str) -> Option<String>> {
     rule_registry: &'a dyn Fn(Stage) -> &'r Registry,
     if_env: crate::if_fn::IfEnv<'a>,
     declared: &'a Declarations<'a>,
-    spellings: HashMap<String, crate::custom_props::Spelling>,
+    spellings: crate::custom_props::Spellings,
     track_text: bool,
     attr: &'a F,
     graph: Option<Box<UnitGraph<'a>>>,
@@ -580,7 +580,7 @@ impl<'a, F: Fn(Stage, &str) -> Option<String>> CustomResolver<'a, '_, F> {
             if let Some((v, _)) = &result {
                 if self.parent.get(name).is_some_and(|p| Arc::ptr_eq(v, p)) {
                     if let Some(text) = self.parent.spelling(name) {
-                        self.spellings.insert(name.to_owned(), text.clone());
+                        self.spellings.insert(name.into(), text.clone());
                     }
                 }
             } else {
@@ -690,7 +690,7 @@ impl<'a, F: Fn(Stage, &str) -> Option<String>> CustomResolver<'a, '_, F> {
                 }
                 let mut replacements = Vec::new();
                 for (range, key) in spans {
-                    let text = if self.declared.contains_key(key.as_str()) { self.spellings.get(&key) }
+                    let text = if self.declared.contains_key(key.as_str()) { self.spellings.get(key.as_str()) }
                         else { self.base.spelling(&key) };
                     if let Some(text) = text {
                         replacements.extend(text.iter().map(|(r, s)| {
@@ -699,7 +699,7 @@ impl<'a, F: Fn(Stage, &str) -> Option<String>> CustomResolver<'a, '_, F> {
                     }
                 }
                 if !replacements.is_empty() {
-                    self.spellings.insert(name.to_owned(), Arc::new(replacements));
+                    self.spellings.insert(name.into(), Arc::new(replacements));
                 }
                 Some((Arc::new(toks), taint))
             } else {
@@ -707,7 +707,7 @@ impl<'a, F: Fn(Stage, &str) -> Option<String>> CustomResolver<'a, '_, F> {
             }
         } else {
             if let Some(text) = custom.spelling.as_ref().filter(|_| !raw.is_empty() && rule.is_none()) {
-                self.spellings.insert(name.to_owned(), Arc::new(vec![(0..raw.len(), text.clone())]));
+                self.spellings.insert(name.into(), Arc::new(vec![(0..raw.len(), text.clone())]));
             }
             Some((raw, None))
         };

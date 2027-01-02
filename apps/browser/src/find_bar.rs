@@ -263,6 +263,7 @@ pub fn is_open(cx: &Cx, ui: &WidgetRef) -> bool {
 
 /// Shows the bar with its query selected, ready to type over.
 pub fn open(cx: &mut Cx, ui: &WidgetRef) {
+    crate::lazy_panel::ensure(cx, ui, id!(find_bar_layer));
     ui.view(cx, ids!(find_bar)).set_visible(cx, true);
     let input = ui.text_input(cx, ids!(find_input));
     input.set_key_focus(cx);

@@ -275,7 +275,7 @@ impl MediaPrompt {
         [(1, self.video, AiPermissionKind::Camera), (2, self.audio, AiPermissionKind::Microphone)].into_iter()
             .filter(|(_, asked, _)| *asked)
             .map(|(prompt_id, _, kind)| AiPermissionPrompt {
-                prompt_id, origin: self.origin.clone(), message: format!("{} wants to use your {kind}", host(&self.origin)), kind,
+                prompt_id, origin: self.origin.as_str().into(), message: format!("{} wants to use your {kind}", host(&self.origin)), kind,
             }).collect()
     }
 

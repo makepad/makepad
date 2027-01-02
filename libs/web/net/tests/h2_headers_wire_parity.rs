@@ -97,7 +97,7 @@ fn h2_safari_and_chromium_settings_and_pseudo_header_order() {
     // Indexed GET, https, /, then literal with static name :authority.
     assert_eq!(&safari.block[..4], &[0x82, 0x87, 0x84, 0x41]);
     let chromium = first_request(H2Profile::Chromium,
-        vec![("Priority".into(), "u=2, i".into()), ("X-Large".into(), "Z".repeat(32_768))]);
+        vec![("Priority".into(), "u=2, i".into()), ("X-Large".into(), "Z".repeat(32_768).into())]);
     assert_eq!(chromium.settings, [(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)]);
     assert_eq!((chromium.window, chromium.flags), (15_663_105, 0x21));
     let (priority, block) = chromium.block.split_at(5);
@@ -115,7 +115,7 @@ fn h2_safari_and_chromium_settings_and_pseudo_header_order() {
 }
 
 fn pairs(fields: &[(&str, &str)]) -> Headers {
-    fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    fields.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn chromium_profile_emits_client_hints_zstd_priority_and_canonical_order() {
     let plain = Url::parse("http://wire.test/").unwrap();
     let other = Url::parse("https://other.test/").unwrap();
     let lang = ("Accept-Language", SAFARI_ACCEPT_LANGUAGE);
-    let ua = ("User-Agent", CHROMIUM_USER_AGENT);
+    let ua = ("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36");
     let brand = ("sec-ch-ua", r#""Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158""#);
     let platform = ("sec-ch-ua-platform", r#""macOS""#);
     let mobile = ("sec-ch-ua-mobile", "?0");
@@ -319,7 +319,7 @@ fn critical_hints_restart_safe_navigations_once_per_origin_before_cache_and_redi
         let mut res = RawHttpResponse::new(if location.is_some() { 302 } else { 200 }, []);
         res.headers = pairs(&[("Accept-CH", hint), ("Critical-CH", "unknown"), ("Critical-CH", hint),
             ("Cache-Control", "max-age=3600")]);
-        if let Some(target) = location { res.headers.push(("Location".into(), target.to_string())); }
+        if let Some(target) = location { res.headers.push(("Location".into(), target.to_string().into())); }
         client.transport.insert("GET", url, res);
     }
     let request = FetchRequest::get(first);
@@ -539,7 +539,7 @@ fn chromium_places_cache_directives_first_and_validators_before_priority() {
     client.profile = ClientProfile::chromium_macos(158);
     let mut sent = |cache_mode| {
         client.fetch_with_cache_mode(FetchRequest::cors(page.clone(), page.origin()), cache_mode).unwrap();
-        client.transport.requests().last().unwrap().headers.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        client.transport.requests().last().unwrap().headers.iter().map(|(name, _)| name.to_string()).collect::<Vec<_>>()
     };
     let first = sent(CacheMode::Default);
     assert_eq!(first.last().unwrap(), "Priority");

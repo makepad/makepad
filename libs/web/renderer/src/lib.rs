@@ -86,6 +86,7 @@ pub use web_surface::{SurfaceScrollPhase, VideoPresentation, WebSurface, WebSurf
 /// Register shaders (`DrawWebBox`) and widgets (`WebSurface`) with the Makepad Splash VM, after
 /// `makepad_widgets::script_mod`.
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
+    draw_web_box::device_override::script_mod(vm);
     draw_web_box::script_mod(vm);
     draw_web_nv12::script_mod(vm);
     draw_web_blend::script_mod(vm);

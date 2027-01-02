@@ -658,6 +658,8 @@ pub struct DisplayList {
     pub viewport: Size,
     pub content_size: Size,
     pub background: Color,
+    /// The viewport's scrollbars. They are not among `items`.
+    pub scrollbars: crate::Scrollbars,
     pub items: Vec<DisplayItem>,
     /// The fonts of the text runs, each once.
     pub fonts: Vec<FontSpec>,
@@ -671,6 +673,14 @@ impl DisplayList {
     /// An empty list of the given geometry.
     pub fn new(viewport: Size, content_size: Size, background: Color) -> Self {
         Self { viewport, content_size, background, ..Self::default() }
+    }
+
+    /// The viewport's scroll offset: that of the outermost root `PushScroll`.
+    pub fn root_scroll(&self) -> Point {
+        self.items.iter().find_map(|item| match item {
+            DisplayItem::PushScroll { id: ScrollId(0), offset } => Some(*offset),
+            _ => None,
+        }).unwrap_or(Point::ZERO)
     }
 
     pub fn push(&mut self, item: impl Into<DisplayItem>) {

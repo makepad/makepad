@@ -8,9 +8,9 @@
 //!
 //! Post is a weak upgrade, an MPSC send and a wake. GC and the per-task oldest-first scan
 //! only visit this realm's wrappers. Each task ends with a microtask checkpoint.
-use crate::events_js::LiveEvent;
+use crate::events_js::MessageFields;
 use crate::frames::FrameTask;
-use crate::js_host::{accessor, arg, field, method, prop, host_parts, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, method, prop, host_parts, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use crate::structured_wire::{deserialize_message, serialize_transfers, PortId, WirePayload};
 use crate::js_host::NO_CLASS;
@@ -386,7 +386,12 @@ pub(crate) use crate::js_host::illegal;
 /// A global interface `name` whose prototype inherits `parent`'s, set up as the built-in ones
 /// are, and copied into the windows of frames made later.
 pub(crate) fn define_interface(vm: &mut Vm, h: &mut WebHost, name: &'static str, parent: &str, ctor: NativeCallback) -> ObjId {
-    let (proto, key) = crate::js_host::install_interface(vm, h, name, parent, 0, ctor);
+    define_constructor(vm, h, name, parent, 0, ctor)
+}
+
+/// A frame-visible interface whose constructor takes required arguments.
+pub(crate) fn define_constructor(vm: &mut Vm, h: &mut WebHost, name: &'static str, parent: &str, length: u16, ctor: NativeCallback) -> ObjId {
+    let (proto, key) = crate::js_host::install_interface(vm, h, name, parent, length, ctor);
     h.frames.intrinsic_keys.push(key);
     proto
 }
@@ -567,7 +572,7 @@ fn channel_port(cx: &mut JsContext, t: JsValue, index: usize) -> JsResult<JsValu
 fn port_handler(cx: &mut JsContext, t: JsValue, kind: &str, set: Option<JsValue>) -> JsResult<JsValue> {
     with_host(cx, |vm, h| port_tid(vm, h, t))?;
     let result = crate::events_js::idl(cx, t, kind, set)?;
-    if kind == "message" && set.is_some_and(|handler| cx.vm.is_callable(handler)) {
+    if kind == "message" && set.is_some_and(|handler| handler.is_object()) {
         set_port(cx, t, true)?;
     }
     Ok(result)
@@ -636,11 +641,13 @@ impl PageSession {
         // A task can post its continuation to the same port to yield. Leave
         // new posts for the next turn so timers and input get a chance to run.
         let before = NEXT_PORT_MESSAGE.load(Ordering::Relaxed);
+        self.task_slice_spent();
         for _ in 0..MAX_PORT_TASKS_PER_TURN {
             let Some((obj, owner, env)) = self.host.sub.wiz.msg.pop_earliest(before) else { break };
             if !self.host.frame_task_live(owner) { continue; }
             self.deliver_in_realm(obj, owner, &env.origin, events, |cx| deserialize_message(cx, env.payload));
             if self.document != doc { return; }
+            if self.task_slice_spent() { break; }
             // Return to the event loop between tasks when a frame is requested.
             // A ready port keeps the next wake immediate, even between display ticks.
             if !self.host.raf_queue.is_empty() && !self.host.is_hidden(self.host.page.doc)
@@ -677,17 +684,8 @@ impl PageSession {
             crate::frames::with_frame(cx, Some(owner.frame), |cx| {
                 let (kind, data, ports) = decode(cx)?;
                 let ev = with_host(cx, |vm, h| {
-                    let (_, ev) = h.new_event(vm, "MessageEvent", LiveEvent::new(kind, false, false, JsValue::NULL));
-                    let o = ev.as_obj().unwrap();
-                    field(vm, o, "data", data);
-                    let origin = vm.new_string(origin);
-                    field(vm, o, "origin", origin);
-                    let empty = vm.new_string("");
-                    field(vm, o, "lastEventId", empty);
-                    field(vm, o, "source", JsValue::NULL);
-                    let ports = frozen_ports(vm, &ports);
-                    field(vm, o, "ports", ports);
-                    Ok(ev)
+                    let fields = MessageFields::received(vm, data, origin, JsValue::NULL, &ports);
+                    Ok(h.new_message_event(vm, kind, fields).1)
                 })?;
                 cx.root(ev);
                 crate::events_js::dispatch(cx, JsValue::from_obj(target), ev).map(|_| ())

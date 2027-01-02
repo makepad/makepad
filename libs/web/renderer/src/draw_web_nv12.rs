@@ -43,40 +43,30 @@ script_mod! {
             self.vertex_pos = self.place_quad(self.xf_txty_op.xy)
         }
 
-        nv12_taps: fn(p: vec2) -> vec4 {
-            let rows = self.nv12_size.y
-            let w = self.nv12_size.x
-            let h = floor(rows / 1.5 + 0.5)
-            let px = clamp(p.x, 0.0, w - 1.0)
-            let py = clamp(p.y, 0.0, h - 1.0)
-            let cu = floor(px * 0.5) * 2.0
-            let cv = h + floor(py * 0.5)
-            return vec4((px + 0.5) / w, (py + 0.5) / rows, (cu + 0.5) / w, (cv + 0.5) / rows)
+        // Bytes (Y, Cb, Cr) at `uv` of the picture. A chroma sample sits in the middle of the
+        // luma samples that share it, so both planes filter to the same point.
+        planar_bytes: fn(uv: vec2) -> vec3 {
+            let sub = self.nv12_size * mix(0.5, 1.0, self.chroma_full)
+            let c = self.nv12_uv.sample(uv * sub / floor(sub + vec2(0.5, 0.5)))
+            return vec3(self.nv12.sample(uv).x, c.x, c.y) * 255.0
         }
 
-        planar_bytes: fn(p: vec2) -> vec3 {
-            let w = self.nv12_size.x
-            let h = self.nv12_size.y
-            let px = clamp(p.x, 0.0, w - 1.0)
-            let py = clamp(p.y, 0.0, h - 1.0)
-            let sub = mix(0.5, 1.0, self.chroma_full)
-            let cw = floor(w * sub + 0.5)
-            let ch = floor(h * sub + 0.5)
-            let yb = floor(self.nv12.sample(vec2((px + 0.5) / w, (py + 0.5) / h)).x * 255.0 + 0.5)
-            let c = self.nv12_uv.sample(vec2((floor(px * sub) + 0.5) / cw, (floor(py * sub) + 0.5) / ch))
-            return vec3(yb, floor(c.x * 255.0 + 0.5), floor(c.y * 255.0 + 0.5))
-        }
-
-        nv12_bytes: fn(p: vec2) -> vec3 {
-            if self.planar > 0.5 {
-                return self.planar_bytes(p)
-            }
-            let t = self.nv12_taps(p)
-            let du = 1.0 / self.nv12_size.x
-            let yb = floor(self.nv12.sample(t.xy).x * 255.0 + 0.5)
-            let ub = floor(self.nv12.sample(t.zw).x * 255.0 + 0.5)
-            let vb = floor(self.nv12.sample(vec2(t.z + du, t.w)).x * 255.0 + 0.5)
-            return vec3(yb, ub, vb)
+        // The same of a picture whose planes share one texture of bytes. The pairs of its chroma
+        // rows blend across here, and down in the sampler.
+        tight_bytes: fn(uv: vec2) -> vec3 {
+            let size = self.nv12_size
+            let h = floor(size.y / 1.5 + 0.5)
+            let pairs = floor(size.x * 0.5)
+            let y = uv.y * h
+            let x = uv.x * pairs - 0.5
+            let first = clamp(floor(x), 0.0, pairs - 1.0)
+            let next = min(first + 1.0, pairs - 1.0)
+            let row = (h + clamp(y * 0.5, 0.5, size.y - h - 0.5)) / size.y
+            let at = (vec4(first, first, next, next) * 2.0 + vec4(0.5, 1.5, 0.5, 1.5)) / size.x
+            let a = vec2(self.nv12.sample(vec2(at.x, row)).x, self.nv12.sample(vec2(at.y, row)).x)
+            let b = vec2(self.nv12.sample(vec2(at.z, row)).x, self.nv12.sample(vec2(at.w, row)).x)
+            let c = mix(a, b, clamp(x - first, 0.0, 1.0))
+            return vec3(self.nv12.sample(vec2(uv.x, clamp(y, 0.5, h - 0.5) / size.y)).x, c.x, c.y) * 255.0
         }
 
         nv12_color: fn(b: vec3) -> vec3 {
@@ -95,18 +85,30 @@ script_mod! {
             if self.planar > 1.5 {
                 let s = self.ext_video.sample_video(uv)
                 yuv = vec3(floor(s.y * 255.0 + 0.5), floor(s.z * 255.0 + 0.5), floor(s.x * 255.0 + 0.5))
+            } else if self.planar > 0.5 {
+                yuv = self.planar_bytes(uv)
             } else {
-                let src_h = if self.planar > 0.5 { self.nv12_size.y } else { floor(self.nv12_size.y / 1.5 + 0.5) }
-                let s = uv * vec2(self.nv12_size.x, src_h) - vec2(0.5, 0.5)
-                let f = s - floor(s)
-                let p = floor(s)
-                let top = mix(self.nv12_bytes(p), self.nv12_bytes(p + vec2(1.0, 0.0)), f.x)
-                let bottom = mix(self.nv12_bytes(p + vec2(0.0, 1.0)), self.nv12_bytes(p + vec2(1.0, 1.0)), f.x)
-                yuv = mix(top, bottom, f.y)
+                yuv = self.tight_bytes(uv)
             }
             let rgb = self.nv12_color(yuv)
             let out = Pal.premul(self.filter_color(vec4(rgb, 1.0)))
             return out * self.xf_txty_op.z * inside * self.rounded_cover(self.world_px - self.rect_pos)
+        }
+    }
+
+    // An upright, opaque SDR picture under no filter and no rounded clip: unblended, and cut to
+    // its clip in the vertex stage.
+    mod.draw.DrawWebNv12Plain = set_type_default() do #(DrawWebNv12Plain::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        alpha_blend: false
+        nv12: texture_2d(float)
+        nv12_uv: texture_2d(float)
+        planar_bytes: mod.draw.DrawWebNv12.planar_bytes
+        tight_bytes: mod.draw.DrawWebNv12.tight_bytes
+        pixel: fn() {
+            let yuv = if self.planar > 0.5 { self.planar_bytes(self.pos) } else { self.tight_bytes(self.pos) }
+            let none = vec3(0.0, 0.0, 0.0)
+            return vec4(draw.VideoColor.display_rgb(yuv, self.yuv_r, self.yuv_g, self.yuv_b, 0.0, none, none, none), 1.0)
         }
     }
 }
@@ -139,6 +141,29 @@ pub struct DrawWebNv12 {
     #[live] pub gamut_g: Vec3f,
     #[live] pub gamut_b: Vec3f,
     #[live] pub pad_nv12: f32,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawWebNv12Plain {
+    #[deref] pub draw_super: DrawQuad,
+    #[live] pub nv12_size: Vec2f,
+    #[live] pub planar: f32,
+    #[live] pub chroma_full: f32,
+    #[live] pub yuv_r: Vec4f,
+    #[live] pub yuv_g: Vec4f,
+    #[live] pub yuv_b: Vec4f,
+}
+
+impl DrawWebNv12Plain {
+    /// Takes the picture bound to `video`, or answers false for one it cannot draw.
+    pub(crate) fn take(&mut self, video: &DrawWebNv12) -> bool {
+        if video.planar > 1.5 || video.transfer >= 0.5 { return false; }
+        self.draw_vars.texture_slots[..2].clone_from_slice(&video.draw_vars.texture_slots[..2]);
+        (self.nv12_size, self.planar, self.chroma_full) = (video.nv12_size, video.planar, video.chroma_full);
+        (self.yuv_r, self.yuv_g, self.yuv_b) = (video.yuv_r, video.yuv_g, video.yuv_b);
+        true
+    }
 }
 
 impl DrawWebNv12 {

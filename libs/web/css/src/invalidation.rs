@@ -662,7 +662,7 @@ impl Collect<'_> {
         match x {
             SimpleSelector::Id(id) => record(&mut self.index.by_id, id, t),
             SimpleSelector::Class(class) => record(&mut self.index.by_class, class, t),
-            SimpleSelector::Attr { name, .. } => record(&mut self.index.by_attr, &name.to_ascii_lowercase(), t),
+            SimpleSelector::Attr { name, .. } => record(&mut self.index.by_attr, &crate::values::lowercase(name), t),
             SimpleSelector::Type(..) | SimpleSelector::Universal(_) => {}
             SimpleSelector::Pseudo(p) | SimpleSelector::PostPseudo(p) => self.pseudo(p, t),
         }

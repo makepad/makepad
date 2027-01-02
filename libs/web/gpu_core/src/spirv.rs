@@ -21,17 +21,35 @@ use makepad_web_types::{GpuError, GpuPrimitiveTopology};
 
 use crate::pipeline::VertexFetchLayout;
 
+/// How a HAL backend that takes SPIR-V binds a draw's uniforms and instance records.
+#[derive(Clone, Copy)]
+pub(crate) enum DrawAbi<'a> {
+    /// Uniform blocks on their HAL slots, instance records in a storage buffer.
+    Vulkan,
+    /// See [`crate::agx`].
+    Agx { bindings: &'a [u32] },
+}
+
 /// The `SpirvPipeline` payload of render program `ir` with its interface and vertex streams.
 pub fn spirv_render_payload(ir: &IrModule, interface: &ShaderInterface, fetch: &VertexFetchLayout, topology: GpuPrimitiveTopology) -> Result<SpirvPipeline, GpuError> {
+    render_payload(ir, interface, fetch, topology, DrawAbi::Vulkan)
+}
+
+pub(crate) fn render_payload(ir: &IrModule, interface: &ShaderInterface, fetch: &VertexFetchLayout, topology: GpuPrimitiveTopology, abi: DrawAbi) -> Result<SpirvPipeline, GpuError> {
     let mut m = ir.clone();
     let slots = render_slots(&m, ShaderTargetDialect::SpirV);
     for (i, (g, _)) in slots.storage.iter().enumerate() {
         m.globals[*g as usize].binding = Some(i as u32);
     }
+    let mut texture_base = 0;
     for (g, slot) in &slots.ubos {
-        m.globals[*g as usize].binding = Some(*slot);
+        let binding = match abi {
+            DrawAbi::Vulkan => *slot,
+            DrawAbi::Agx { bindings } => crate::agx::uniform_source(bindings, *slot)?,
+        };
+        m.globals[*g as usize].binding = Some(binding);
+        texture_base = texture_base.max(binding + 1);
     }
-    let texture_base = slots.ubos.iter().map(|(_, s)| s + 1).max().unwrap_or(0);
     let mut textures = Vec::with_capacity(slots.textures.len());
     for (i, g) in slots.textures.iter().enumerate() {
         m.globals[*g as usize].binding = Some(texture_base + i as u32);
@@ -46,7 +64,10 @@ pub fn spirv_render_payload(ir: &IrModule, interface: &ShaderInterface, fetch: &
     }
     let sampler_textures = sampler_textures(&m, &slots.textures, sampler_count);
     let instance_binding = sampler_base + sampler_count;
-    let reads_instances = fetch_vertex_inputs(&mut m, fetch, instance_binding)?;
+    let reads_instances = fetch_vertex_inputs(&mut m, fetch, match abi {
+        DrawAbi::Vulkan => InstanceFetch::Buffer(instance_binding),
+        DrawAbi::Agx { .. } => InstanceFetch::Inputs(crate::agx::INSTANCE_LOCATION),
+    })?;
     if topology == GpuPrimitiveTopology::PointList {
         write_point_size(&mut m);
     }
@@ -205,12 +226,22 @@ fn sampler_textures(m: &IrModule, textures: &[GlobalId], sampler_count: u32) -> 
     reads.into_iter().map(|r| if r == 0 { u32::MAX } else { r }).collect()
 }
 
+/// Where the vertex entry reads the instance stream.
+#[derive(Clone, Copy, PartialEq)]
+enum InstanceFetch {
+    /// A storage buffer at this binding, by the instance index.
+    Buffer(u32),
+    /// Vertex inputs from this location, like the vertex stream's. Each stream then ends in an
+    /// input of just the words left.
+    Inputs(u32),
+}
+
 /// Rewrites the vertex entry's location inputs into reads of the repacked streams (`fetch`):
 /// the per-vertex words become the f32 lanes of vec4 inputs at locations 0.. (the HAL's vertex
-/// layout), the per-instance words come from an instance buffer at `instance_binding`. A
-/// component its attribute lacks is 0, and 1 for `w` (an input without an attribute: 0, 0, 0,
-/// 1). Whether the program reads the instance buffer.
-fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instance_binding: u32) -> Result<bool, GpuError> {
+/// layout), the per-instance words come from where `instances` says. A component its attribute
+/// lacks is 0, and 1 for `w` (an input without an attribute: 0, 0, 0, 1). Whether the program
+/// reads an instance buffer.
+fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instances: InstanceFetch) -> Result<bool, GpuError> {
     let Some(fi) = m.functions.iter().position(|f| f.entry.as_ref().is_some_and(|e| e.stage == IrStage::Vertex)) else { return Ok(false) };
     let old = m.functions[fi].entry.clone().unwrap();
     if !old.inputs.iter().any(|io| matches!(io.binding, IrIoBinding::Location(_))) {
@@ -236,16 +267,25 @@ fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instance_bin
         }
     }
     let lanes_at = inputs.len() as u32;
+    let whole = matches!(instances, InstanceFetch::Buffer(_));
     for k in 0..fetch.strides[0].div_ceil(4) {
-        inputs.push(IrEntryIo { name: format!("_mp_geom{k}"), ty: vec4, binding: IrIoBinding::Location(k) });
+        let ty = if whole { vec4 } else { lane_ty(m, fetch.strides[0], k) };
+        inputs.push(IrEntryIo { name: format!("_mp_geom{k}"), ty, binding: IrIoBinding::Location(k) });
     }
-    let reads_instances = fetch.strides[1] > 0 && attributes.iter().any(|(io, _)| {
+    let instance_lanes_at = inputs.len() as u32;
+    if let InstanceFetch::Inputs(base) = instances {
+        for k in 0..fetch.strides[1].div_ceil(4) {
+            inputs.push(IrEntryIo { name: format!("_mp_inst{k}"), ty: lane_ty(m, fetch.strides[1], k), binding: IrIoBinding::Location(base + k) });
+        }
+    }
+    let lane_tys: Vec<TyId> = inputs.iter().map(|io| io.ty).collect();
+    let reads_instances = whole && fetch.strides[1] > 0 && attributes.iter().any(|(io, _)| {
         slots(m, io).iter().any(|(loc, _)| fetch.at(*loc).is_some_and(|a| a.instance))
     });
     let instance_buffer = reads_instances.then(|| {
         let ty = m.ty(IrTy::Array(TY_U32, 0));
         let g = m.global(IrGlobalKind::InstanceBuffer, shader_ident_id("_mp_inst"), ty);
-        m.globals[g as usize].binding = Some(instance_binding);
+        m.globals[g as usize].binding = match instances { InstanceFetch::Buffer(binding) => Some(binding), InstanceFetch::Inputs(_) => None };
         g
     });
     let iid = match inputs.iter().position(|io| io.binding == IrIoBinding::Builtin(IrBuiltinIo::InstanceIndex)) {
@@ -283,7 +323,7 @@ fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instance_bin
         for ((loc, n), (column_ty, scalar)) in slots.iter().zip(columns) {
             let attr = fetch.at(*loc);
             let comps: Vec<ExprId> = (0..*n).map(|k| match attr.filter(|a| a.words > k) {
-                Some(a) if a.instance => {
+                Some(a) if a.instance && whole => {
                     let (buf, base) = (instance_buffer.unwrap(), record.unwrap());
                     let base = f.expr(ExprKind::Local(base), TY_U32);
                     let off = f.expr(ExprKind::Lit(IrLit::U32(a.offset + k)), TY_U32);
@@ -294,8 +334,10 @@ fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instance_bin
                 }
                 Some(a) => {
                     let w = a.offset + k;
-                    let lane = f.expr(ExprKind::EntryIn(lanes_at + w / 4), vec4);
-                    let x = f.expr(ExprKind::Swizzle(lane, [(w % 4) as u8, 0, 0, 0], 1), TY_F32);
+                    let input = if a.instance { instance_lanes_at } else { lanes_at } + w / 4;
+                    let ty = lane_tys[input as usize];
+                    let mut x = f.expr(ExprKind::EntryIn(input), ty);
+                    if ty != TY_F32 { x = f.expr(ExprKind::Swizzle(x, [(w % 4) as u8, 0, 0, 0], 1), TY_F32); }
                     from_f32(f, x, *scalar)
                 }
                 None => default_component(f, *scalar, k == 3),
@@ -309,6 +351,14 @@ fn fetch_vertex_inputs(m: &mut IrModule, fetch: &VertexFetchLayout, instance_bin
     f.body = prelude;
     f.entry.as_mut().unwrap().inputs = inputs;
     Ok(reads_instances)
+}
+
+/// The type of input `k` of a stream of `stride` words, four words to an input.
+fn lane_ty(m: &mut IrModule, stride: u32, k: u32) -> TyId {
+    match stride - 4 * k {
+        1 => TY_F32,
+        n => m.vec_ty(n.min(4) as u8, IrScalar::F32),
+    }
 }
 
 /// The attribute slots vertex input `io` reads, each with its component count: one for a

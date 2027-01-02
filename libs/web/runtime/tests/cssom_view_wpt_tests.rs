@@ -19,6 +19,46 @@ fn eval_on(html: &str, source: &str) -> String {
 const NAME: &str = "const name = f => { try { f(); return 'no throw'; } catch (e) { return e.name; } };\n";
 
 #[test]
+fn rendered_text_combines_block_breaks_and_keeps_explicit_breaks() {
+    let html = "<div id=d> a <div></div><p> b </p><p>c </p>\
+        <div style='white-space:pre-line'> d \n  e<br> f<br></div></div>";
+    assert_eq!(eval_on(html, "[d.innerText, d.outerText === d.innerText].join('|')"),
+        "a\n\nb\n\nc\n\nd\ne\nf\n|true");
+}
+
+#[test]
+fn rendered_text_observes_atomic_boxes_visible_descendants_and_table_cells() {
+    let html = "<div id=d>A <img> B<span style='visibility:hidden'>C<span style='visibility:visible'>D</span></span>\
+        <table><tr><td>one<td><td>three<tr><td>four</table></div>";
+    assert_eq!(eval_on(html, "d.outerText"), "A  BD\none\t\tthree\nfour");
+}
+
+#[test]
+fn rendered_text_tracks_the_first_line_after_a_width_change() {
+    let html = "<style>#d::first-line, #e::first-letter { text-transform: uppercase }</style>\
+        <div id=d>red blue</div><div id=e>green</div>";
+    let source = "const wide = d.innerText; d.style.width = '1px';
+        [wide, d.outerText, e.innerText].join('|')";
+    assert_eq!(eval_on(html, source), "RED BLUE|RED blue|Green");
+}
+
+#[test]
+fn rendered_text_cascades_into_options_but_leaves_unrendered_text_alone() {
+    let html = "<select id=s><option style='text-transform:uppercase'>red</option><option>blue</option></select>\
+        <div hidden><span id=d>  plain  text  </span></div>";
+    let source = format!("{NAME}const read = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'outerText').get;
+        [s.innerText, d.outerText, name(() => read.call(document))].join('|')");
+    assert_eq!(eval_on(html, &source), "RED\nblue|  plain  text  |TypeError");
+}
+
+#[test]
+fn outer_text_joins_only_the_two_replacement_edges() {
+    let source = "const s = document.createElement('span'); d.append('a', 'b', s, 'd', 'e');
+        s.outerText = 'c'; [...d.childNodes].map(n => n.data).join('|')";
+    assert_eq!(eval_on("<div id=d></div>", source), "a|bcd|e");
+}
+
+#[test]
 fn css_namespace_checks_its_arguments() {
     let source = format!("{NAME}[String(CSS), name(() => CSS.supports()), name(() => CSS.escape()),
         CSS.supports(' color', 'red'), CSS.supports('color', 'red')].join('|')");
@@ -209,4 +249,26 @@ fn fullscreen_and_modal_states_end_when_the_element_is_removed() {
         d.showModal(); f.requestFullscreen(); const out = [m(d), m(f)];
         d.remove(); f.remove(); document.body.append(d, f); out.concat(m(d), m(f), document.fullscreenElement).join('|')";
     assert_eq!(eval_on(html, source), "true,false|true,true|false,false|false,false|");
+}
+
+#[test]
+fn fullscreen_is_scoped_to_the_document_and_retargeted_across_shadow_roots() {
+    let source = r#"
+        'use strict';
+        const host = document.querySelector('div'), root = host.attachShadow({mode:'open'});
+        const child = document.createElement('span'), other = new Document(), seen = [];
+        root.append(child);
+        child.onfullscreenchange = () => seen.push('child');
+        document.onfullscreenchange = () => seen.push('doc');
+        child.dispatchEvent(new Event('fullscreenchange', {bubbles:true, composed:true}));
+        child.requestFullscreen();
+        document.fullscreen = false;
+        document.fullscreenElement = null;
+        seen.push(document.fullscreen, document.fullscreenElement === host, root.fullscreenElement === child,
+            other.fullscreen, other.fullscreenElement === null);
+        host.remove();
+        seen.push(document.fullscreen);
+        seen.join()
+    "#;
+    assert_eq!(eval_on("<div></div>", source), "child,doc,true,true,true,false,true,false");
 }

@@ -528,6 +528,14 @@ pub fn ensure_texture_subresource_initialized(
         let (mw, mh) = mip_extent(entry.desc.width, entry.desc.height, mip);
         (entry.hal_slice(mip, layer)?, entry.hal_format, mw, mh, entry.desc.format.is_depth_stencil(), missing, entry.desc.sample_count.max(1))
     };
+    if session.is_agx() {
+        if is_depth {
+            // The HAL has no pass without a colour attachment. `build_render_pass_desc` clears
+            // what is undefined in the next pass that has one.
+            return Err(GpuError::Unsupported("this GPU clears depth and stencil only in a pass that draws".into()));
+        }
+        if mip > 0 { return Err(crate::agx::no_levels()); }
+    }
     if is_depth {
         // WebGPU's lazy clear: depth 0.0, stencil 0, each aspect only where it is undefined
         // (a stored aspect beside a discarded one loads).
@@ -566,15 +574,20 @@ pub fn ensure_texture_subresource_initialized(
 }
 
 /// Ensures every `(mip, layer)` of `tex_id` is initialized before sampling or mipmap generation.
+/// On AGX that is the one level a colour texture has: it samples no other, and no depth.
 pub fn ensure_all_texture_mips_initialized(
     textures: &mut HashMap<GpuTextureId, TextureEntry>,
     session: &mut HalSession,
     tex_id: GpuTextureId,
 ) -> Result<(), GpuError> {
-    let uninit = textures
+    let entry = textures
         .get(&tex_id)
-        .ok_or_else(|| GpuError::Validation("unknown texture id".into()))?
-        .uninitialized_subresources();
+        .ok_or_else(|| GpuError::Validation("unknown texture id".into()))?;
+    let mut uninit = entry.uninitialized_subresources();
+    if session.is_agx() {
+        let depth = entry.desc.format.is_depth_stencil();
+        uninit.retain(|&(mip, _)| mip == 0 && !depth);
+    }
     for (mip, layer) in uninit {
         ensure_texture_subresource_initialized(textures, session, tex_id, mip, layer)?;
     }
@@ -730,7 +743,7 @@ pub struct PreparedPassDesc {
 }
 
 /// The format and sample count of a render target.
-fn target_format_samples(
+pub(crate) fn target_format_samples(
     surfaces: &HashMap<GpuSurfaceId, CanvasSwapchain>,
     textures: &HashMap<GpuTextureId, TextureEntry>,
     rt: GpuRenderTarget,
@@ -816,7 +829,7 @@ pub fn build_render_pass_desc(
     {
         return Err(GpuError::Validation("render pass has no attachments".into()));
     }
-    if let Some(ds) = depth_stencil_attachment {
+    if let Some(ds) = depth_stencil_attachment.filter(|_| !session.is_agx()) {
         // A loaded or read-only aspect (no load op) keeps what the subresource holds.
         if let GpuRenderTarget::Texture { texture, mip_level, array_layer } = ds.target {
             let format = textures.get(&texture).map(|t| t.desc.format);
@@ -934,6 +947,16 @@ pub fn build_render_pass_desc(
     }
 
     if let Some(ds) = depth_stencil_attachment {
+        // The aspects without defined contents, which this pass clears where it would load them,
+        // and the depth they get. A texture's are defined by now except on AGX.
+        let (undefined, undefined_depth) = match ds.target {
+            GpuRenderTarget::Canvas(sid) => (surfaces.get(&sid).map_or(0, |s| !s.initialized_depth_stencil), 1.0),
+            GpuRenderTarget::Texture { texture, mip_level, array_layer } if session.is_agx() => {
+                (textures.get(&texture).map_or(0, |t| t.aspects() & !t.initialized_aspects(mip_level, array_layer)), 0.0)
+            }
+            _ => (0, 0.0),
+        };
+        let force_clear = |aspect: u8| undefined & aspect != 0;
         let (d_id, w, h) = match ds.target {
             GpuRenderTarget::None => return Err(GpuError::Validation("depthStencilAttachment has no target".into())),
             GpuRenderTarget::Canvas(sid) => {
@@ -949,12 +972,13 @@ pub fn build_render_pass_desc(
                 let (id, mip, layer, w, h) = resolve_render_target(surfaces, textures, ds.target)?;
                 (pass.depth_mip, pass.depth_layer) = (mip as u16, layer);
                 // Per aspect: a stored one is defined, a discarded one reads as cleared, a
-                // read-only or absent one keeps what it had.
+                // read-only or absent one keeps what it had, or the clear it got in its place.
                 let aspects = textures.get(&texture).map_or(0, TextureEntry::aspects);
                 let mut by_op = |op: Option<GpuStoreOp>, aspect: u8| match op {
                     _ if aspects & aspect == 0 => {}
                     Some(GpuStoreOp::Store) => tex_to_mark.push((texture, mip_level, array_layer, aspect)),
                     Some(GpuStoreOp::Discard) => tex_to_discard.push((texture, mip_level, array_layer, aspect)),
+                    None if force_clear(aspect) => tex_to_mark.push((texture, mip_level, array_layer, aspect)),
                     None => {}
                 };
                 by_op(ds.depth_store_op, ASPECT_DEPTH);
@@ -972,15 +996,11 @@ pub fn build_render_pass_desc(
         pass.depth = d_id;
         // Without a load op an aspect is read-only (it loads) or absent from the format.
         let format = target_format_samples(surfaces, textures, ds.target)?.0;
-        let force_clear = |aspect| matches!(
-            ds.target,
-            GpuRenderTarget::Canvas(sid) if surfaces.get(&sid).is_some_and(|s| s.initialized_depth_stencil & aspect == 0)
-        );
         match ds.depth_load_op {
             Some(GpuLoadOp::Clear(v)) => { pass.load[4] = pass_load::CLEAR; pass.clear_depth = v; }
-            Some(GpuLoadOp::Load) if force_clear(ASPECT_DEPTH) => { pass.load[4] = pass_load::CLEAR; pass.clear_depth = 1.0; }
+            Some(GpuLoadOp::Load) if force_clear(ASPECT_DEPTH) => { pass.load[4] = pass_load::CLEAR; pass.clear_depth = undefined_depth; }
             Some(GpuLoadOp::Load) => pass.load[4] = pass_load::LOAD,
-            None if format.has_depth() && force_clear(ASPECT_DEPTH) => { pass.load[4] = pass_load::CLEAR; pass.clear_depth = 1.0; }
+            None if format.has_depth() && force_clear(ASPECT_DEPTH) => { pass.load[4] = pass_load::CLEAR; pass.clear_depth = undefined_depth; }
             None if format.has_depth() => pass.load[4] = pass_load::LOAD,
             None => pass.load[4] = pass_load::DONT_CARE,
         }

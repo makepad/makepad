@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -68,13 +68,18 @@ pub struct SiteTransportConfig {
     pub services: BrowserServicesHandle,
     pub create_session: fn(wt::Size, crate::RuntimeConfig) -> PageSession,
     pub ui_wake: Option<WakeFn>,
-    /// Gives the allocator's free pages back to the system, after a tab closes or hibernates.
+    /// Called first on the site's own thread, where the host sets its priority.
+    pub thread_started: Option<fn()>,
+    /// Gives the allocator's free pages back to the system, on the site's own thread: after a tab
+    /// closes or hibernates, and as `HeapTrim` decides.
     pub release_heap: Option<fn()>,
+    /// The least time between two releases of a site whose tabs stay.
+    pub heap_trim_interval: Duration,
 }
 
 impl SiteTransportConfig {
     pub fn new(site_key: SiteKey, services: BrowserServicesHandle) -> Self {
-        Self { site_key, services, scenes: false, create_session: PageSession::new, ui_wake: None, release_heap: None, unresponsive_threshold: Duration::from_secs(3),
+        Self { site_key, services, scenes: false, create_session: PageSession::with_realm_on_demand, ui_wake: None, thread_started: None, release_heap: None, heap_trim_interval: Duration::from_secs(20), unresponsive_threshold: Duration::from_secs(3),
             stack_size: 8 * 1024 * 1024 }
     }
 }
@@ -150,28 +155,29 @@ struct Shared {
     serialized: AtomicBool,
     inbox: Mutex<InboxState>,
     ready: Condvar,
-    watch: Condvar,
     terminated: AtomicBool,
     turn_tab_id: AtomicU64,
     turn_started_ns: AtomicU64,
-    clock: Instant,
+    /// The watchdog has reported the turn that is running.
+    turn_reported: AtomicBool,
+    /// How long a turn may take before the page counts as unresponsive.
+    threshold_ns: u64,
     events: mpsc::Sender<EventPacket>,
     ui_wake: Option<WakeFn>,
 }
 
 impl Shared {
-    fn channel(scenes: bool, ui_wake: Option<WakeFn>) -> (Arc<Self>, mpsc::Receiver<EventPacket>) {
+    fn channel(scenes: bool, ui_wake: Option<WakeFn>, threshold: Duration) -> (Arc<Self>, mpsc::Receiver<EventPacket>) {
         let (events, receiver) = mpsc::channel();
         let shared = Arc::new(Self {
             scenes, serialized: AtomicBool::new(false),
-            inbox: Mutex::default(), ready: Condvar::new(), watch: Condvar::new(),
+            inbox: Mutex::default(), ready: Condvar::new(),
             terminated: AtomicBool::new(false), turn_tab_id: AtomicU64::new(0),
-            turn_started_ns: AtomicU64::new(0), clock: Instant::now(), events, ui_wake,
+            turn_started_ns: AtomicU64::new(0), turn_reported: AtomicBool::new(false),
+            threshold_ns: threshold.as_nanos().try_into().unwrap_or(u64::MAX), events, ui_wake,
         });
         (shared, receiver)
     }
-
-    fn now_ns(&self) -> u64 { self.clock.elapsed().as_nanos() as u64 + 1 }
 
     /// False when the scene cannot travel. The caller must send a list instead.
     fn emit(&self, event: SiteEvent) -> bool {
@@ -221,7 +227,6 @@ impl Shared {
         for abort in inbox.aborts.values() { abort.store(true, Ordering::Release); }
         let pending = std::mem::take(&mut inbox.pending_queries);
         self.ready.notify_all();
-        self.watch.notify_all();
         drop(inbox);
         drop(pending);
     }
@@ -236,50 +241,162 @@ impl Shared {
         else { Ok(()) }
     }
 
-    fn turn(&self, tab_id: u64, run: impl FnOnce()) {
+    /// Runs `run` for `tab_id`; a panic ends the site. Whether it returned.
+    fn guarded(&self, tab_id: u64, run: impl FnOnce()) -> bool {
+        let Err(payload) = catch_unwind(AssertUnwindSafe(run)) else { return true };
+        let reason = payload.downcast_ref::<String>().cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "site worker panicked".into());
+        self.stop(Some(reason.clone()));
+        self.emit(SiteEvent::Crashed { tab_id, reason });
+        self.wake_ui();
+        false
+    }
+
+    /// One turn of `tab_id`'s page, reported while it takes longer than the threshold.
+    fn turn(self: &Arc<Self>, tab_id: u64, run: impl FnOnce()) {
+        let started = Watchdog::now_ns();
         {
             let _guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if self.terminated.load(Ordering::Acquire) { return; }
             self.turn_tab_id.store(tab_id, Ordering::Relaxed);
-            self.turn_started_ns.store(self.now_ns(), Ordering::Release);
-            self.watch.notify_one();
+            self.turn_started_ns.store(started, Ordering::SeqCst);
         }
-        let result = catch_unwind(AssertUnwindSafe(run));
-        {
+        WATCHDOG.expect(started.saturating_add(self.threshold_ns));
+        let outer = TURN.replace(Some(self.clone()));
+        let ran = self.guarded(tab_id, run);
+        TURN.set(outer);
+        let reported = {
             let _guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            self.turn_started_ns.store(0, Ordering::Release);
-            self.watch.notify_one();
-        }
-        if let Err(payload) = result {
-            let reason = payload.downcast_ref::<String>().cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_else(|| "site worker panicked".into());
-            self.stop(Some(reason.clone()));
-            self.emit(SiteEvent::Crashed { tab_id, reason });
+            self.turn_started_ns.store(0, Ordering::SeqCst);
+            self.turn_reported.swap(false, Ordering::Relaxed)
+        };
+        // A page with nothing more to say would stay marked as unresponsive.
+        if reported && ran {
+            self.emit(SiteEvent::Responsive { tab_id });
             self.wake_ui();
         }
     }
 
-    fn watchdog(&self, threshold: Duration) {
-        let mut warned = 0;
-        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.terminated.load(Ordering::Acquire) {
-            let start = self.turn_started_ns.load(Ordering::Acquire);
-            if start == 0 || start == warned {
-                inbox = self.watch.wait(inbox).unwrap_or_else(|e| e.into_inner());
+    /// Sets when the running turn began, zero while its clock stands still.
+    fn set_turn_clock(&self, started: u64) {
+        let _guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        self.turn_started_ns.store(started, Ordering::SeqCst);
+    }
+
+    /// When the running turn is to be reported, if one is and it was not yet.
+    fn turn_deadline(&self) -> Option<u64> {
+        let start = self.turn_started_ns.load(Ordering::SeqCst);
+        (start != 0 && !self.turn_reported.load(Ordering::Relaxed) && !self.terminated.load(Ordering::Acquire))
+            .then(|| start.saturating_add(self.threshold_ns))
+    }
+
+    /// Reports the running turn if it is overdue at `now`; whether the UI is to hear of it.
+    fn report_overdue(&self, now: u64) -> bool {
+        let _guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        // The turn may have ended, and another begun, before the lock.
+        if self.turn_deadline().is_none_or(|due| due > now) { return false; }
+        self.turn_reported.store(true, Ordering::Relaxed);
+        let elapsed_ms = (now - self.turn_started_ns.load(Ordering::SeqCst)) / 1_000_000;
+        self.emit(SiteEvent::Unresponsive { tab_id: self.turn_tab_id.load(Ordering::Relaxed), elapsed_ms })
+    }
+}
+
+thread_local! {
+    /// The site whose turn this thread is taking, until its clock was set again.
+    static TURN: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+}
+
+/// Runs the engine's own setup of a document, from which on the page's turn is timed: a slow start
+/// never says the page hangs. Once a turn at most, or a script that repeats it would never be found
+/// to hang.
+pub(crate) fn off_the_turn_clock<R>(setup: impl FnOnce() -> R) -> R {
+    let Some(site) = TURN.take().filter(|site| site.turn_started_ns.load(Ordering::SeqCst) != 0) else { return setup() };
+    site.set_turn_clock(0);
+    let made = setup();
+    let started = Watchdog::now_ns();
+    site.set_turn_clock(started);
+    WATCHDOG.expect(started.saturating_add(site.threshold_ns));
+    made
+}
+
+/// Times the turns of every site in the process on one thread. It sleeps until the earliest turn
+/// it knows of is overdue, so while pages take their turns it wakes once per threshold at most,
+/// and with no turn running it sleeps on. A turn costs its site two atomic accesses here.
+struct Watchdog {
+    sites: Mutex<WatchedSites>,
+    wake: Condvar,
+    /// When the thread looks at the turns next; zero while it is looking.
+    looks_ns: AtomicU64,
+}
+
+#[derive(Default)]
+struct WatchedSites {
+    sites: Vec<Arc<Shared>>,
+    running: bool,
+}
+
+static WATCHDOG: Watchdog = Watchdog {
+    sites: Mutex::new(WatchedSites { sites: Vec::new(), running: false }), wake: Condvar::new(), looks_ns: AtomicU64::new(0),
+};
+
+/// A site's place in the [`Watchdog`], until it is dropped.
+struct Watched(Arc<Shared>);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        WATCHDOG.sites.lock().unwrap_or_else(|e| e.into_inner()).sites.retain(|site| !Arc::ptr_eq(site, &self.0));
+    }
+}
+
+impl Watchdog {
+    /// Nanoseconds since the first call in the process, never zero.
+    fn now_ns() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    }
+
+    fn watch(&'static self, site: &Arc<Shared>) -> std::io::Result<Watched> {
+        let mut watched = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        if !watched.running {
+            thread::Builder::new().name("site-watchdog".into()).spawn(|| self.run())?;
+            watched.running = true;
+        }
+        watched.sites.push(site.clone());
+        Ok(Watched(site.clone()))
+    }
+
+    /// A turn that began, stored before this call, is overdue at `due`.
+    fn expect(&self, due: u64) {
+        if due >= self.looks_ns.load(Ordering::SeqCst) { return; }
+        // The thread holds the lock from its last look until it sleeps.
+        drop(self.sites.lock().unwrap_or_else(|e| e.into_inner()));
+        self.wake.notify_one();
+    }
+
+    fn run(&self) {
+        let mut watched = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.looks_ns.store(0, Ordering::SeqCst);
+            let now = Self::now_ns();
+            let earliest = |sites: &[Arc<Shared>]| sites.iter().filter_map(|site| site.turn_deadline()).min().unwrap_or(u64::MAX);
+            let late: Vec<_> = watched.sites.iter().filter(|site| site.turn_deadline().is_some_and(|due| due <= now) && site.report_overdue(now)).cloned().collect();
+            if !late.is_empty() {
+                // The host's wake is its own code: it may start or end a site.
+                drop(watched);
+                for site in late { let _ = catch_unwind(AssertUnwindSafe(|| site.wake_ui())); }
+                watched = self.sites.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            let elapsed = Duration::from_nanos(self.now_ns().saturating_sub(start));
-            if elapsed < threshold {
-                inbox = self.watch.wait_timeout(inbox, threshold - elapsed).unwrap_or_else(|e| e.into_inner()).0;
-                continue;
-            }
-            warned = start;
-            let tab_id = self.turn_tab_id.load(Ordering::Relaxed);
-            self.emit(SiteEvent::Unresponsive { tab_id, elapsed_ms: elapsed.as_millis() as u64 });
-            drop(inbox);
-            self.wake_ui();
-            inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let due = earliest(&watched.sites);
+            self.looks_ns.store(due, Ordering::SeqCst);
+            // A turn that began before the store did not see it.
+            if earliest(&watched.sites) < due { continue; }
+            watched = if due == u64::MAX {
+                self.wake.wait(watched).unwrap_or_else(|e| e.into_inner())
+            } else {
+                self.wake.wait_timeout(watched, Duration::from_nanos(due.saturating_sub(Self::now_ns()))).unwrap_or_else(|e| e.into_inner()).0
+            };
         }
     }
 }
@@ -293,7 +410,7 @@ pub struct ThreadSiteTransport {
     trace_enabled: AtomicBool,
     trace: Mutex<TraceRecorder>,
     worker: Option<JoinHandle<()>>,
-    watchdog: Option<JoinHandle<()>>,
+    watchdog: Option<Watched>,
 }
 
 impl ThreadSiteTransport {
@@ -304,20 +421,21 @@ impl ThreadSiteTransport {
     pub(crate) fn serialize_queues(&self) { self.shared.serialized.store(true, Ordering::Release); }
 
     pub fn spawn(config: SiteTransportConfig, measurer: Box<dyn SiteTextMeasurerOps>) -> Result<Self, SiteError> {
-        let (shared, receiver) = Shared::channel(config.scenes && measurer.shaper_catalog().is_some(), config.ui_wake);
+        let (shared, receiver) = Shared::channel(config.scenes && measurer.shaper_catalog().is_some(), config.ui_wake, config.unresponsive_threshold);
         let recorder = TraceRecorder::from_env();
         let trace_enabled = AtomicBool::new(recorder.is_enabled());
         let mut transport = Self {
             shared: shared.clone(), events: Mutex::new(receiver), refused_scenes: AtomicU64::new(0), resyncing: Mutex::default(),
             trace_enabled, trace: Mutex::new(recorder), worker: None, watchdog: None,
         };
-        let watch = shared.clone();
         let name = format!("site-{}", config.site_key.0);
-        transport.watchdog = Some(thread::Builder::new().name(format!("{name}-watchdog"))
-            .spawn(move || watch.watchdog(config.unresponsive_threshold)).map_err(|e| SiteError::Crashed(e.to_string()))?);
+        transport.watchdog = Some(WATCHDOG.watch(&shared).map_err(|e| SiteError::Crashed(e.to_string()))?);
         let stack_size = config.stack_size;
         transport.worker = Some(thread::Builder::new().name(name).stack_size(stack_size)
-            .spawn(move || SiteWorker::new(shared, config.services, config.release_heap, config.create_session, stack_size, measurer).run())
+            .spawn(move || {
+                if let Some(started) = config.thread_started { started(); }
+                SiteWorker::new(shared, config.services, HeapTrim::new(config.release_heap, config.heap_trim_interval, Instant::now()), config.create_session, stack_size, measurer).run()
+            })
             .map_err(|e| SiteError::Crashed(e.to_string()))?);
         Ok(transport)
     }
@@ -449,10 +567,10 @@ impl SiteCommand {
     /// the newest sequence, so its acknowledgement covers both commands.
     fn absorb(&mut self, previous: &Self) -> bool {
         match (self, previous) {
-            (Self::Wheel { nav_epoch, doc_incarnation, wheel_seq, dispatch, prediction, x, y, dx, dy, .. },
-                Self::Wheel { nav_epoch: nav, doc_incarnation: doc, wheel_seq: seq, dispatch: previous,
+            (Self::Wheel { nav_epoch, doc_incarnation, wheel_seq, dispatch, act, prediction, x, y, dx, dy, .. },
+                Self::Wheel { nav_epoch: nav, doc_incarnation: doc, wheel_seq: seq, dispatch: previous, act: before,
                     prediction: old, x: px, y: py, dx: sx, dy: sy, .. }) => {
-                if (*nav_epoch, *doc_incarnation) != (*nav, *doc) { return false; }
+                if (*nav_epoch, *doc_incarnation) != (*nav, *doc) || act != before { return false; }
                 // A different point can hit another scroller or a listener
                 // that cancels only one of the two wheel events.
                 if *x != *px || *y != *py || !x.is_finite() || !y.is_finite() { return false; }
@@ -607,9 +725,8 @@ impl SiteTransport for ThreadSiteTransport {
 impl Drop for ThreadSiteTransport {
     fn drop(&mut self) {
         self.terminate();
-        for thread in [self.worker.take(), self.watchdog.take()].into_iter().flatten() {
-            if thread.thread().id() != thread::current().id() { let _ = thread.join(); }
-        }
+        self.watchdog = None;
+        if let Some(thread) = self.worker.take().filter(|t| t.thread().id() != thread::current().id()) { let _ = thread.join(); }
     }
 }
 
@@ -696,8 +813,9 @@ impl ScrollRegions {
     fn prepare_list(&mut self, s: &PageSession, list: &mut wt::DisplayList) -> (bool, wt::Rect, Arc<makepad_web_paint::ScrollShiftPlan>) {
         let [x, y] = s.host.viewport_scrolling(s.host.page.doc).locked;
         let content = list.content_size;
-        if x { list.content_size.width = content.width.min(list.viewport.width); }
-        if y { list.content_size.height = content.height.min(list.viewport.height); }
+        let port = list.scrollbars.port(list.viewport);
+        if x { list.content_size.width = content.width.min(port.width); }
+        if y { list.content_size.height = content.height.min(port.height); }
         let scroll = s.paint_tree().viewport_scroll;
         let viewport_rect = wt::Rect::new(scroll.x, scroll.y, list.viewport.width, list.viewport.height);
         // The cache's window describes the list only if the list is the one it holds.
@@ -982,8 +1100,21 @@ pub(crate) struct ScenePaint {
 pub(crate) enum SceneChange {
     Opacity,
     Transforms,
+    /// Transforms and opacities, on one box or on several.
+    Effects,
     Colors,
     Nodes,
+}
+
+impl SceneChange {
+    fn and(self, other: Self) -> Self {
+        use SceneChange::{Effects, Opacity, Transforms};
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Opacity | Transforms | Effects, Opacity | Transforms | Effects) => Effects,
+            _ => Self::Nodes,
+        }
+    }
 }
 
 impl ScenePaint {
@@ -997,10 +1128,7 @@ impl ScenePaint {
 
     fn mark(&mut self, id: LayoutNodeId, change: SceneChange) {
         self.dirty.insert(id);
-        self.change = Some(match self.change {
-            Some(before) if before != change => SceneChange::Nodes,
-            _ => change,
-        });
+        self.change = Some(self.change.map_or(change, |before| before.and(change)));
     }
 
     pub(crate) fn changed(&mut self, id: LayoutNodeId) { self.mark(id, SceneChange::Nodes); }
@@ -1210,6 +1338,7 @@ impl SceneLane {
             (_, Some(None)) if !inner => makepad_web_paint::PaintDamage::Viewport,
             (_, Some(Some(SceneChange::Opacity))) if !inner => makepad_web_paint::PaintDamage::Opacities(&nodes),
             (_, Some(Some(SceneChange::Transforms))) if !inner && !wheel_bounds => makepad_web_paint::PaintDamage::Transforms(&nodes),
+            (_, Some(Some(SceneChange::Effects))) if !inner && !wheel_bounds => makepad_web_paint::PaintDamage::Effects(&nodes),
             (_, Some(Some(SceneChange::Colors))) if !inner => makepad_web_paint::PaintDamage::Colors(&nodes),
             (_, Some(_)) => makepad_web_paint::PaintDamage::Nodes(&nodes),
         };
@@ -1314,13 +1443,25 @@ struct TabState {
     evicted: bool,
     /// What the page's `pagehide` handlers did to its resources, for the browser with its thaw.
     held: Vec<RuntimeEvent>,
+    /// The document and the largest script heap seen since `freed_memory` last said so.
+    heap: (u64, usize),
 }
 
 impl TabState {
+    /// Whether the page went to another document, or its script heap shrank by much, since this
+    /// last said so. Cheap enough for every turn: it reads counters.
+    fn freed_memory(&mut self) -> bool {
+        let bytes = self.session.js_heap_stats().map_or(0, |heap| heap.allocated_bytes);
+        let (document, peak) = self.heap;
+        let freed = document != self.session.document || peak >= bytes.saturating_add(HeapTrim::DROP_BYTES);
+        self.heap = (self.session.document, if freed { bytes } else { peak.max(bytes) });
+        freed
+    }
+
     fn new(session: PageSession) -> Self {
         Self { session, webmcp: None, visible: true, scroll_seq: 0, wheel_seq: 0, cycle_id: 0, render_ack: false, deadline: None,
             fonts: Vec::new(), needs_font_reflow: false, last_frame: None, frame_rev: 0, navigation_command_seq: 0, last_render: None, last_stats: None,
-            embedded: Vec::new(), regions: ScrollRegions::default(), scene: SceneLane::new(), frozen: false, evicted: false, held: Vec::new() }
+            embedded: Vec::new(), regions: ScrollRegions::default(), scene: SceneLane::new(), frozen: false, evicted: false, held: Vec::new(), heap: (0, 0) }
     }
 
     /// The new viewport is already in use for input, but has no published
@@ -1622,6 +1763,7 @@ impl TabState {
                     shared.emit(SiteEvent::Frame(frame.clone()));
                 }
                 (answered, wake) = (true, true);
+                if let Some(report) = session.first_frame_report() { eprintln!("{report}"); }
             }
         }
         session.site_frame_gen = self.last_frame.as_ref()
@@ -1696,11 +1838,65 @@ impl wt::TextMeasurer for SiteMeasurer {
     }
 }
 
+/// When a site gives the allocator's free pages back to the system while its tabs live on. The
+/// allocator keeps what a page freed, so a site that stays open for hours holds the most it ever
+/// used. A release walks the whole heap and holds the allocator's locks meanwhile, so it waits for
+/// a pause in the site's work and never comes more than once an interval.
+struct HeapTrim {
+    release: Option<fn()>,
+    interval: Duration,
+    /// The last release; at first when the site started.
+    last: Instant,
+    /// A document was replaced or a collection freed much, at this time.
+    freed: Option<Instant>,
+    /// The time the site worked since the last release.
+    busy: Duration,
+    /// The end of the last turn.
+    quiet_since: Instant,
+}
+
+impl HeapTrim {
+    /// A script heap this much smaller than its largest is worth a release.
+    const DROP_BYTES: usize = 32 << 20;
+    /// So is work that took this long, once it ended: it built and freed much beside the script heap.
+    const HEAVY: Duration = Duration::from_millis(500);
+
+    fn new(release: Option<fn()>, interval: Duration, now: Instant) -> Self {
+        Self { release, interval, last: now, freed: None, busy: Duration::ZERO, quiet_since: now }
+    }
+
+    fn turn(&mut self, started: Instant, now: Instant, freed: bool) {
+        // Work before a release in this same turn left nothing to give back.
+        self.busy += now.duration_since(started.max(self.last));
+        self.quiet_since = now;
+        if freed { self.freed.get_or_insert(now); }
+    }
+
+    /// When to release next, if nothing else happens. A page that never pauses (it plays a video)
+    /// releases what was freed all the same, a quarter interval late.
+    fn due(&self) -> Option<Instant> {
+        self.release?;
+        let pause = self.quiet_since + self.interval / 40;
+        let at = match self.freed {
+            Some(freed) => pause.min(freed + self.interval / 4),
+            None if self.busy >= Self::HEAVY => pause,
+            None => return None,
+        };
+        Some(at.max(self.last + self.interval))
+    }
+
+    fn release(&mut self) {
+        let Some(release) = self.release else { return };
+        release();
+        (self.last, self.freed, self.busy) = (Instant::now(), None, Duration::ZERO);
+    }
+}
+
 struct SiteWorker {
     shared: Arc<Shared>,
     services: BrowserServicesHandle,
     create_session: fn(wt::Size, crate::RuntimeConfig) -> PageSession,
-    release_heap: Option<fn()>,
+    trim: HeapTrim,
     stack_size: usize,
     tabs: HashMap<u64, TabState>,
     measurer: SiteMeasurer,
@@ -1722,17 +1918,17 @@ impl Drop for RunGuard<'_> {
 }
 
 impl SiteWorker {
-    fn new(shared: Arc<Shared>, services: BrowserServicesHandle, release_heap: Option<fn()>,
+    fn new(shared: Arc<Shared>, services: BrowserServicesHandle, trim: HeapTrim,
         create_session: fn(wt::Size, crate::RuntimeConfig) -> PageSession, stack_size: usize, measurer: Box<dyn SiteTextMeasurerOps>) -> Self {
         let measurer = SiteMeasurer(Rc::new(RefCell::new(measurer)));
-        Self { shared, services, release_heap, create_session, stack_size, tabs: HashMap::new(), measurer, font_tab: None, generation: None }
+        Self { shared, services, trim, create_session, stack_size, tabs: HashMap::new(), measurer, font_tab: None, generation: None }
     }
 
     fn run(mut self) {
         let shared = self.shared.clone();
         let _guard = RunGuard(&shared);
         loop {
-            let deadline = self.tabs.values().filter_map(|tab| tab.deadline).min();
+            let deadline = self.tabs.values().filter_map(|tab| tab.deadline).chain(self.trim.due()).min();
             let (commands, mut wake_tabs) = {
                 let mut inbox = shared.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -1747,6 +1943,8 @@ impl SiteWorker {
                 (std::mem::take(&mut inbox.commands), std::mem::take(&mut inbox.wake_tabs))
             };
             if commands.len() >= INBOX_CAPACITY { shared.wake_ui(); }
+            let started = Instant::now();
+            let commanded = !commands.is_empty();
             let mut commands = commands.into_iter();
             while let Some(mut queued) = commands.next() {
                 // Sample the latest size before rAF, including when a display
@@ -1773,6 +1971,11 @@ impl SiteWorker {
                 };
                 if shared.terminated.load(Ordering::Acquire) { return; }
                 if let Some(id) = request.cmd.tab_id() {
+                    // Not the page's work yet, so not timed as its turn.
+                    if let SiteCommand::OpenTab { viewport, .. } | SiteCommand::PlaceTab { viewport, .. } = &request.cmd {
+                        let viewport = *viewport;
+                        if !shared.guarded(id, || self.make_tab(id, viewport)) { return; }
+                    }
                     shared.turn(id, || self.command(id, request));
                 } else {
                     shared.turn(0, || self.broadcast(request.cmd));
@@ -1782,6 +1985,7 @@ impl SiteWorker {
             let now = Instant::now();
             wake_tabs.extend(self.tabs.iter().filter(|(_, t)| t.deadline.is_some_and(|d| d <= now)).map(|(&id, _)| id));
             if !wake_tabs.is_empty() && self.measurer.fonts().take_delivered_faces() { self.reflow_fonts(); }
+            let ran = wake_tabs.len();
             for id in wake_tabs {
                 if shared.terminated.load(Ordering::Acquire) { return; }
                 // A frozen page's own wakes (its timers, answers, messages) wait for its thaw.
@@ -1796,13 +2000,24 @@ impl SiteWorker {
                     }
                 });
             }
+            if commanded || ran != 0 {
+                let mut freed = false;
+                for tab in self.tabs.values_mut() { freed |= tab.freed_memory(); }
+                self.trim.turn(started, Instant::now(), freed);
+            }
+            if self.trim.due().is_some_and(|due| due <= Instant::now()) { self.trim.release(); }
         }
     }
 
     fn broadcast(&mut self, cmd: SiteCommand) {
         match cmd {
             SiteCommand::MemoryPressure(level) => {
-                for tab in self.tabs.values_mut() { tab.session.memory_pressure(level); }
+                for tab in self.tabs.values_mut() {
+                    tab.session.memory_pressure(level);
+                    // What this freed goes back right here.
+                    tab.freed_memory();
+                }
+                self.trim.release();
             }
             SiteCommand::FontsChanged { generation } => {
                 let changed = self.measurer.fonts().sync_generation();
@@ -1839,6 +2054,34 @@ impl SiteWorker {
         self.font_tab = Some(id);
     }
 
+    /// Makes tab `id`'s session, unless it has one.
+    fn make_tab(&mut self, id: u64, viewport: wt::Size) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.tabs.entry(id) {
+            let mut config = self.services.config.clone();
+            // The default suits the smallest thread a page runs on; a limit under it is the caller's.
+            if config.max_native_stack_bytes >= makepad_js::JsBudget::default().max_native_stack_bytes {
+                config.max_native_stack_bytes = crate::worker_thread::script_stack_bytes(self.stack_size);
+            }
+            config.frame_responses = self.services.frame_placements.for_wire(id);
+            if let Some(inbox) = &config.frame_responses { config.storage_client = inbox.storage.clone(); }
+            config.wake = Some(self.shared.site_wake(id));
+            let mut session = self.services.for_wire(id).create_session(viewport, config, self.create_session);
+            session.host.font_catalog = self.measurer.fonts().shaper_catalog();
+            session.host.site_measurer = Some(self.measurer.clone());
+            if self.shared.scenes { session.site_paint = SitePaint::Scene; }
+            session.bfcache.budget = self.services.cache_budget.clone();
+            session.set_timezone(self.services.timezone.clone());
+            {
+                let mut inbox = self.shared.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                if self.shared.terminated.load(Ordering::Acquire) { return; }
+                let abort = session.abort_handle();
+                if inbox.pending_closes.contains_key(&id) { abort.store(true, Ordering::Release); }
+                inbox.aborts.insert(id, abort);
+            }
+            slot.insert(TabState::new(session));
+        }
+    }
+
     fn command(&mut self, id: u64, request: Request) {
         use SiteCommand::*;
         if let CloseTab { .. } = request.cmd {
@@ -1861,33 +2104,8 @@ impl SiteWorker {
                 self.shared.reply(call.req_id, SiteReply::WebMcpResult(outcome), call.sync);
             }
             self.measurer.fonts().prune_web_fonts();
-            if let Some(release) = self.release_heap { release(); }
+            self.trim.release();
             return;
-        }
-        if let OpenTab { viewport, .. } | PlaceTab { viewport, .. } = &request.cmd {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.tabs.entry(id) {
-                let mut config = self.services.config.clone();
-                // The default suits the smallest thread a page runs on; a limit under it is the caller's.
-                if config.max_native_stack_bytes >= makepad_js::JsBudget::default().max_native_stack_bytes {
-                    config.max_native_stack_bytes = crate::worker_thread::script_stack_bytes(self.stack_size);
-                }
-                config.frame_responses = self.services.frame_placements.for_wire(id);
-                if let Some(inbox) = &config.frame_responses { config.storage_client = inbox.storage.clone(); }
-                config.wake = Some(self.shared.site_wake(id));
-                let mut session = self.services.for_wire(id).create_session(*viewport, config, self.create_session);
-                session.host.site_measurer = Some(self.measurer.clone());
-                if self.shared.scenes { session.site_paint = SitePaint::Scene; }
-                session.bfcache.budget = self.services.cache_budget.clone();
-                session.set_timezone(self.services.timezone.clone());
-                {
-                    let mut inbox = self.shared.inbox.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.shared.terminated.load(Ordering::Acquire) { return; }
-                    let abort = session.abort_handle();
-                    if inbox.pending_closes.contains_key(&id) { abort.store(true, Ordering::Release); }
-                    inbox.aborts.insert(id, abort);
-                }
-                slot.insert(TabState::new(session));
-            }
         }
         self.activate_fonts(id);
         let Some(tab) = self.tabs.get_mut(&id) else {
@@ -1941,6 +2159,9 @@ impl SiteWorker {
                     let source_ctx = source.and_then(|wire| s.host.frames.by_iframe.iter().find_map(|(&id, f)|
                         (f.active && f.remote.is_some_and(|(_, slot)| slot == Some(wire))).then_some(id)));
                     if source_ctx.is_some() || (source.is_none() && s.host.frames.remote_parent.is_some()) {
+                        s.ensure_realm();
+                        // The message may bring an object of any interface.
+                        s.install_late_interfaces();
                         s.deliver_post_message(None, payload, &origin, source_ctx, source.is_none(), &mut events);
                         s.settle(m, &mut events);
                     }
@@ -1960,7 +2181,7 @@ impl SiteWorker {
                             job.method = navigation.method;
                             job.body = navigation.body;
                             if let Some(content_type) = navigation.content_type {
-                                job.headers.push(("Content-Type".into(), content_type));
+                                job.headers.push(("Content-Type".into(), content_type.into()));
                             }
                             crate::frames_nav::navigate_iframe_job(s, id, job, &mut events);
                         }
@@ -2010,12 +2231,15 @@ impl SiteWorker {
             SetScrollGestureActive { active, .. } => s.set_scroll_gesture_active(active, m),
             Popup { proxy, origin, action, .. } => {
                 let mut events = Vec::new();
+                s.ensure_realm();
                 s.popup_action(proxy, origin, action, &mut events);
                 s.settle(m, &mut events);
                 events
             }
             DeliverStorageEvent { origin, key, old_value, new_value, url, .. } => {
                 if s.host.page.origin.to_string() != origin || origin == "null" { return; }
+                // Without a realm nothing listens for it, and script to come reads the area itself.
+                if s.js.is_none() { return; }
                 s.host.timers.schedule_storage_event(crate::frames::FrameTask::root(&s.host), false,
                     crate::web_apis::StorageChange { key, old: old_value, new: new_value, url });
                 s.tick(false, m)
@@ -2084,16 +2308,17 @@ impl SiteWorker {
                 s.devtools_end_turn();
                 events
             }
-            Wheel { nav_epoch, doc_incarnation, wheel_seq, dispatch, prediction, x, y, dx, dy, .. } => {
+            Wheel { nav_epoch, doc_incarnation, wheel_seq, dispatch, act, prediction, x, y, dx, dy, .. } => {
                 tab.wheel_seq = tab.wheel_seq.max(wheel_seq);
                 if let Some((seq, _)) = prediction { tab.scroll_seq = tab.scroll_seq.max(seq); }
                 ack = true;
                 let current = |s: &PageSession| (nav_epoch, doc_incarnation) == (s.document, s.host.document_incarnation());
                 let events = if current(s) {
-                    tab.scene.wheel = true;
-                    dispatch.deliver(s, |s| s.handle_command(wt::PageCommand::Input(wt::WebInputEvent::Wheel { x, y, dx, dy }), m))
+                    // Asked, only its listeners can have scrolled the document.
+                    tab.scene.wheel |= act != WheelAct::Ask;
+                    s.handle_wheel(act, dispatch, wt::Point::new(x, y), wt::Point::new(dx, dy), m)
                 } else { Vec::new() };
-                if s.host.frames.remote_parent.is_some() {
+                if act == WheelAct::Ask || s.host.frames.remote_parent.is_some() {
                     let remainder = if current(s) { s.host.input.wheel_remainder } else { wt::Point::ZERO };
                     self.shared.emit(SiteEvent::WheelResult { tab_id: id, nav_epoch, wheel_seq, remainder });
                 }
@@ -2116,7 +2341,7 @@ impl SiteWorker {
             }
             SetNetworkToolsOpen { open, .. } => { s.devtools_set_network_open(open); Vec::new() }
             HibernateTab { .. } => {
-                if tab.hibernate() { m.fonts().prune_web_fonts(); if let Some(release) = self.release_heap { release(); } }
+                if tab.hibernate() { m.fonts().prune_web_fonts(); self.trim.release(); }
                 return;
             }
             FreezeTab { .. } => {
@@ -2130,7 +2355,7 @@ impl SiteWorker {
                     (tab.deadline, tab.last_render, tab.render_ack) = (None, None, false);
                     tab.held.extend(events.into_iter().filter(|event| matches!(event, RuntimeEvent::Resource(_))));
                     m.fonts().prune_web_fonts();
-                    if let Some(release) = self.release_heap { release(); }
+                    self.trim.release();
                 }
                 let approx_bytes = if eligible { tab.session.kept_bytes() } else { 0 };
                 self.shared.emit(SiteEvent::FreezeOutcome { tab_id: id, document, eligible, approx_bytes });
@@ -2170,6 +2395,7 @@ impl SiteWorker {
                         SiteReply::Error(SiteError::Busy)
                     } else {
                         let call_id = invocation.call_id;
+                        s.ensure_realm();
                         let Some(outcome) = s.webmcp_start(invocation, m, &mut events) else {
                             // Return to the site loop so timers, cancellation and navigation
                             // can run while the page settles an asynchronous tool.
@@ -2291,6 +2517,7 @@ fn answer(scope: wt::AiGrantScope, command_seq: u64, s: &mut PageSession, query:
             if !matches!(action.locator(), Some(wt::AiLocator::Part { .. })) {
                 return R::A11yExecute(Err(wt::AiActionError::NotAuthorized { detail: "only parts act without a grant".into() }));
             }
+            s.ensure_realm();
             let (result, changes) = s.a11y_execute(&action, m);
             *events = changes;
             R::A11yExecute(result)
@@ -2308,6 +2535,7 @@ fn answer(scope: wt::AiGrantScope, command_seq: u64, s: &mut PageSession, query:
                 return R::A11yExecute(Err(wt::AiActionError::NotAuthorized { detail: "the page has been replaced".into() }));
             }
             grant.doc_incarnation = s.host.page.dom.dom_id();
+            s.ensure_realm();
             let (result, changes) = s.a11y_execute_granted(&grant, scope, m);
             *events = changes;
             R::A11yExecute(result)
@@ -2318,8 +2546,20 @@ fn answer(scope: wt::AiGrantScope, command_seq: u64, s: &mut PageSession, query:
         }
         Q::A11yClearPermissionPrompt { prompt_id } => { s.a11y_clear_permission_prompt(prompt_id); R::Done }
         Q::RenderWork => R::RenderWork(s.render_work()),
-        Q::JitStats => R::JitStats(s.jit_stats()),
-        Q::CreateIsolatedWorld { doc_incarnation } => crate::browser_host::create_realm(s, doc_incarnation),
+        Q::JitStats => {
+            let mut stats = s.jit_stats();
+            // A document without a realm yet gets both backends with it.
+            if s.js.is_none() && s.config.enable_js {
+                let on = stats.supported && s.config.effective_jit_enabled();
+                (stats.js_backend_active, stats.wasm_backend_active) = (on, on && cfg!(feature = "wasm"));
+            }
+            R::JitStats(stats)
+        }
+        Q::CreateIsolatedWorld { doc_incarnation } => {
+            // Its limits are what the page's realm leaves over.
+            s.ensure_realm();
+            crate::browser_host::create_realm(s, doc_incarnation)
+        }
         Q::DestroyIsolatedWorld { doc_incarnation, realm_id, realm_incarnation } =>
             crate::browser_host::destroy_realm(s, doc_incarnation, realm_id, realm_incarnation),
         Q::EvalInWorld { doc_incarnation, realm_id, realm_incarnation, source } =>
@@ -2664,14 +2904,52 @@ mod scene_tests {
         scrolled_flex_page("align-self:flex-start;position:sticky;top:3px;height:40px", true);
     }
 
+    #[test]
+    fn one_watchdog_times_the_turns_of_every_site() {
+        let (patient, quiet) = Shared::channel(false, None, Duration::from_secs(3600));
+        let (hasty, news) = Shared::channel(false, None, Duration::from_millis(5));
+        let _watched = [&patient, &hasty].map(|site| WATCHDOG.watch(site).unwrap());
+        // The thread knows of a far deadline by the time a nearer one comes up.
+        patient.turn(1, || {
+            for tab in [7, 8] {
+                hasty.turn(tab, || {
+                    let packet = news.recv_timeout(Duration::from_secs(20)).expect("the turn that waits for its warning gets it");
+                    assert!(matches!(packet.event, Packet::Native(SiteEvent::Unresponsive { tab_id, elapsed_ms }) if tab_id == tab && elapsed_ms >= 5));
+                });
+                assert!(matches!(news.try_recv().unwrap().event, Packet::Native(SiteEvent::Responsive { tab_id }) if tab_id == tab));
+            }
+        });
+        assert!(news.try_recv().is_err() && quiet.try_recv().is_err(), "one warning per turn, and none for one in time");
+    }
+
+    #[test]
+    fn the_engines_setup_is_not_the_pages_turn() {
+        let (site, _news) = Shared::channel(false, None, Duration::from_secs(3600));
+        site.turn(3, || {
+            let due = site.turn_deadline().unwrap();
+            let ready = off_the_turn_clock(|| {
+                assert!(site.turn_deadline().is_none(), "nothing to report, however long it takes");
+                thread::sleep(Duration::from_millis(5));
+                Watchdog::now_ns()
+            });
+            let deadline = site.turn_deadline().unwrap();
+            assert!(deadline >= ready + 3_600_000_000_000 && deadline > due, "the page has all of its time");
+            off_the_turn_clock(|| assert_eq!(site.turn_deadline(), Some(deadline), "but only once a turn"));
+            assert_eq!(site.turn_deadline(), Some(deadline));
+        });
+        assert!(site.turn_deadline().is_none());
+        assert_eq!(off_the_turn_clock(|| 5), 5, "outside a turn it only runs");
+    }
+
     fn scene_worker() -> (SiteWorker, mpsc::Receiver<EventPacket>, Arc<ShaperCatalog>) {
         configured_scene_worker(SiteTransportConfig::default())
     }
 
     fn configured_scene_worker(config: SiteTransportConfig) -> (SiteWorker, mpsc::Receiver<EventPacket>, Arc<ShaperCatalog>) {
         let fonts = ShaperCatalog::new(std::array::from_fn(|_| FontFaceBytes::empty("")), FallbackOrder::BundledFirst);
-        let (shared, events) = Shared::channel(true, None);
-        let mut worker = SiteWorker::new(shared, config.services, None, config.create_session, config.stack_size, Box::new(Fonts(fonts.clone())));
+        let (shared, events) = Shared::channel(true, None, config.unresponsive_threshold);
+        let mut worker = SiteWorker::new(shared, config.services, HeapTrim::new(None, config.heap_trim_interval, Instant::now()), config.create_session, config.stack_size, Box::new(Fonts(fonts.clone())));
+        worker.make_tab(1, VIEW);
         worker.command(1, Request { cmd: SiteCommand::OpenTab {
             tab_id: 1, url: "about:blank".into(), viewport: VIEW, dpi: 1., dark: false, network_tools_open: false,
         }, sync: false });
@@ -2777,6 +3055,41 @@ mod scene_tests {
     }
 
     #[test]
+    fn a_pulsing_dot_repaints_nothing_while_it_grows_and_fades() {
+        let mut config = SiteTransportConfig::default();
+        config.services.config.deterministic_clock = true;
+        let (mut worker, events, fonts) = configured_scene_worker(config);
+        let html = format!("<!doctype html><style>body{{margin:0}}#dot{{position:absolute;left:40px;top:30px}}\
+            #dot::before{{content:'';display:block;position:absolute;width:40px;height:40px;background:blue;opacity:0;\
+            transform:scale(0);animation:pulse 3s linear infinite}}\
+            @keyframes pulse{{0%{{transform:scale(0);opacity:0}}50%{{transform:scale(.1);opacity:.3}}\
+            75%{{transform:scale(.5);opacity:.5}}100%{{transform:scale(1);opacity:0}}}}</style>\
+            <a id=dot></a>{}", "<section>other ink</section>".repeat(24));
+        let load = wt::PageCommand::LoadHtml { base_url: "https://a.test/".into(), html };
+        worker.command(1, Request { cmd: SiteCommand::Page { tab_id: 1, cmd: load }, sync: false });
+        let (mut applied, mut cheap) = (wt::Scene::default(), 0);
+        for i in 0..40 {
+            if i > 0 {
+                let tab = worker.tabs.get_mut(&1).unwrap();
+                let m = &mut worker.measurer;
+                let events = tab.session.advance_time(Duration::from_millis(100), true, m);
+                tab.publish(1, events, false, &mut *m.fonts(), &worker.shared);
+            }
+            let frame = events.try_iter().find_map(|packet| match packet.event {
+                Packet::Native(SiteEvent::Frame(frame)) => Some(frame),
+                _ => None,
+            });
+            let Some(frame) = frame.filter(|f| f.scene.is_some()) else { continue };
+            let tab = &worker.tabs[&1];
+            applied = checked_scene(tab, &fonts, &applied, &frame, &format!("pulse step {i}"));
+            let stats = tab.scene.last_emit;
+            if i > 1 && (stats.stacking_ops, stats.paint_ops, stats.rebuilt) == (0, 0, 0) { cheap += 1; }
+        }
+        // The dot leaves and reaches its singular scale once a cycle.
+        assert!(cheap >= 34, "{cheap} of 38 samples painted nothing");
+    }
+
+    #[test]
     fn spinning_layers_refold_overflow_without_repainting_unrelated_ink() {
         use makepad_web_paint::{build_display_list, rasterize_display_list, rasterize_scene, SceneIndex, SceneOverrides, SceneSpatial};
         for (extra, handler) in [("", ""), ("overflow:hidden", ""), ("", "onwheel='event.preventDefault()'")] {
@@ -2864,7 +3177,7 @@ mod scene_tests {
             let mut fresh = Vec::new();
             let full = flatten_scene_with_blocks(&spatial, &fonts, show.iter().copied(), |at, items| fresh.push((items.start, at)));
             if matches!(i, 1 | 2 | 4) {
-                assert_eq!((stats.stacking_ops, stats.paint_ops, stats.rebuilt), if i == 1 { (0, 0, 0) } else { (0, 1, 1) }, "{script}");
+                assert_eq!((stats.stacking_ops, stats.paint_ops, stats.rebuilt), (0, 0, 0), "{script}");
                 let mut opacity = Vec::new();
                 let result = refresh_scene_visibility(&spatial, &fonts, &show, &applied.blocks, &mut ranges, &mut list, &mut opacity);
                 assert_eq!(result, if i == 1 { SceneRefresh::Opacity } else { SceneRefresh::Updated });
@@ -2873,8 +3186,7 @@ mod scene_tests {
             }
             if matches!(i, 2 | 4) {
                 let port = scene.paint_coverage.iter().find(|port| port.key.scroll_node == 0).unwrap();
-                assert_eq!(port.covered.y, frame.scroll_offset.y);
-                assert!(scene.blocks.last().unwrap().items.len() >= 2);
+                assert!(port.covered.y == 0. && port.covered.height > VIEW.height, "the compositor can scroll the page by itself");
             }
             if i == 3 { assert!(stats.paint_ops > 1, "the inner thumb and local background must move"); }
             let reference = rasterize_display_list(&build_display_list(tab.session.paint_tree(), VIEW), &Default::default());

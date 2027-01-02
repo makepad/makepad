@@ -488,16 +488,28 @@ impl ScopeChain {
         self.eval_env_count != 0
     }
 
-    pub fn seed_eval(&mut self, site: &DirectEvalSite) -> Result<(), TooManyUpvalues> {
-        self.root_own_eval_env = site.own_eval_env_index;
-        self.eval_env_count += site.envs.len();
+    pub fn seed_object_scopes(&mut self, count: usize) -> Result<(), TooManyUpvalues> {
+        self.seed_environments((0..count).map(|k| DynamicEnv {
+            desc: UpvalueDesc { is_local: false, index: k as u16 }, is_with: true,
+        }))
+    }
+
+    fn seed_environments(&mut self, envs: impl ExactSizeIterator<Item = DynamicEnv>) -> Result<(), TooManyUpvalues> {
+        self.eval_env_count += envs.len();
         let root = self.top();
-        root.seeded_eval_envs = site.envs.len();
-        for (k, env) in site.envs.iter().enumerate() {
+        root.seeded_eval_envs = envs.len();
+        for (k, env) in envs.enumerate() {
             root.push_upvalue(UpvalueRef { key: UpvalueKey::SeededEvalEnv(k), kind: BindingKind::Temp, desc: env.desc, is_simple_catch: false })?;
             root.seeded_env_depths.push(0);
             root.seeded_is_with.push(env.is_with);
         }
+        Ok(())
+    }
+
+    pub fn seed_eval(&mut self, site: &DirectEvalSite) -> Result<(), TooManyUpvalues> {
+        self.root_own_eval_env = site.own_eval_env_index;
+        self.seed_environments(site.envs.iter().cloned())?;
+        let root = self.top();
         for b in &site.bindings {
             root.push_upvalue(UpvalueRef { key: UpvalueKey::Name(b.name), kind: b.kind,
                 desc: UpvalueDesc { is_local: b.is_local, index: b.index }, is_simple_catch: b.is_simple_catch })?;

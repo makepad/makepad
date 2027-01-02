@@ -30,6 +30,15 @@ impl Tokenizer {
         }
     }
 
+    /// Input is already newline-normalized. Count each byte at most once,
+    /// on script start tags and when discarding consumed chunks.
+    pub(crate) fn source_line(&mut self) -> u32 {
+        let lines = self.input.as_bytes()[self.line_cursor..self.pos].iter().filter(|&&b| b == b'\n').count();
+        self.line = self.line.saturating_add(lines as u32);
+        self.line_cursor = self.pos;
+        self.line
+    }
+
     fn append_decoded(&mut self, mut text: &str) {
         if self.strip_bom && !text.is_empty() {
             self.strip_bom = false;
@@ -40,6 +49,8 @@ impl Tokenizer {
         if self.pos != 0 && self.pos >= self.input.len() - self.pos
             && self.insertion_points.last().is_none_or(|&(point, _)| point >= self.pos)
         {
+            self.source_line();
+            self.line_cursor = 0;
             self.input.drain(..self.pos);
             for (at, _) in &mut self.insertion_points {
                 *at -= self.pos;
@@ -121,11 +132,16 @@ impl Tokenizer {
             None => (self.pos, &mut self.pending_write_cr),
         };
         let mut normalized = String::new();
-        append_normalized(&mut normalized, text, cr);
-        self.input.insert_str(at, &normalized);
+        let text = if *cr || text.contains('\r') {
+            append_normalized(&mut normalized, text, cr);
+            normalized.as_str()
+        } else {
+            text
+        };
+        self.input.insert_str(at, text);
         // Every outer insertion point lies at or after the innermost one.
         for (point, _) in &mut self.insertion_points {
-            *point += normalized.len();
+            *point += text.len();
         }
     }
 }

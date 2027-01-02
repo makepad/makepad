@@ -66,7 +66,7 @@ pub fn page_viewport((w, h, dpi): (f32, f32, f32), z: f32) -> (f32, f32, f32) {
     (w / z, h / z, dpi * z)
 }
 
-/// The viewport's closing scroll. Styled tracks can follow outside it.
+/// The viewport's closing scroll. Ink can follow outside it.
 fn root_scroll_end(items: &[wt::DisplayItem]) -> Option<usize> {
     if !matches!(items.first(), Some(wt::DisplayItem::PushScroll { id: wt::ScrollId(0), .. })) { return None; }
     let mut depth = 0usize;
@@ -118,6 +118,7 @@ pub(crate) fn rezoom_snapshot(list: &wt::DisplayList, from: f32, to: f32) -> wt:
         viewport: scale(list.viewport),
         content_size: scale(list.content_size),
         background: list.background,
+        scrollbars: list.scrollbars.scaled(ratio),
         items,
         fonts: list.fonts.clone(),
         text_arena: list.text_arena.clone(),
@@ -179,8 +180,10 @@ mod tests {
         assert!(z.text_runs().map(|r| (r.text, r.font)).eq([("zoom", &font)]), "runs still resolve in the zoomed list");
         list.items.push(wt::DisplayItem::FillRect { rect: wt::Rect::new(394., 0., 6., 300.),
             color: wt::Color::BLACK, radii: wt::BorderRadii::ZERO });
+        list.scrollbars = wt::Scrollbars { thickness: 6., gutters: wt::Size::new(6., 0.), left: true, ..Default::default() };
         let styled = zoomed_list(&list, 2.);
         assert_eq!(&styled.items[..z.items.len()], &z.items);
+        assert_eq!(styled.scrollbars, wt::Scrollbars { thickness: 12., gutters: wt::Size::new(12., 0.), ..list.scrollbars });
         assert_eq!(rezoom_snapshot(&styled, 2., 1.), list);
         assert_eq!(unzoom_input(wt::WebInputEvent::MouseDown { x: 40.0, y: 60.0, button: 0, clicks: 1 }, 2.0),
             wt::WebInputEvent::MouseDown { x: 20.0, y: 30.0, button: 0, clicks: 1 });

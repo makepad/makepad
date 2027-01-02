@@ -27,7 +27,15 @@ pub(crate) enum MainToWorker {
 /// What a worker sends its document.
 pub(crate) enum WorkerToMain {
     Message(WorkerPayload),
-    /// An uncaught exception, or a script that failed to load: `error` at the `Worker` object.
+    /// Fetch, parse and shared connection failures fire a plain event.
+    ConnectionFailed,
+    /// A refusal while fetching the worker's initial module graph with the outside settings.
+    PolicyViolation {
+        policy: std::sync::Arc<crate::csp::Policy>,
+        url: Box<makepad_web_net::Url>,
+        redirected_to: Option<Box<makepad_web_net::Url>>,
+    },
+    /// An uncaught exception in a dedicated worker.
     Error { message: String, filename: String, lineno: u32, colno: u32 },
     Console { level: u8, message: String },
     /// The worker closed itself or its script failed to load; its thread is ending.
@@ -63,6 +71,12 @@ impl<T> Mailbox<T> {
     }
 
     pub fn is_empty(&self) -> bool { self.lock().0.is_empty() }
+
+    /// Drops the queued items that `keep` refuses.
+    pub fn retain(&self, keep: impl FnMut(&T) -> bool) {
+        self.lock().0.retain(keep);
+        self.ready.notify_all();
+    }
 
     pub fn clear(&self) {
         self.lock().0.clear();

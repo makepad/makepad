@@ -108,9 +108,17 @@ impl WebHost {
             roots.insert(if in_doc_fast && dom.is_in_document(doc, n) { doc } else { arena_root(dom, n) });
         };
         if let Some(parser) = &self.page.parser { parser.visit_retained_nodes(&mut pin); }
+        for step in self.documents.xml_steps.values().flatten() {
+            use crate::documents::XmlStep;
+            match *step {
+                XmlStep::Insert(parent, node) => { pin(parent); pin(node); }
+                XmlStep::Run(script) => pin(script),
+            }
+        }
+        if let Some(crate::page::StyleBlocked::Inline((n, _))) = &self.page.style_blocked { pin(*n); }
         for n in self.current_script.iter().map(|&(_, s)| s).chain(self.inline_scripts.iter().copied()).chain(self.pinned_nodes.iter().copied()).chain(self.page.blocking_script.iter().copied())
             .chain(self.page.written_scripts.iter().chain(self.documents.written_deferred.values().flatten()).map(|script| script.node))
-            .chain(self.page.pending_script_errors.iter().copied()).chain(self.page.async_scripts.values().copied())
+            .chain(self.page.dom_tasks.iter().filter_map(|task| task.node())).chain(self.page.async_scripts.values().copied())
             .chain(self.page.defer_queue.iter().chain(&self.page.ordered_scripts).map(|item| *item.node())) { pin(n); }
         self.modules.pin_nodes(&mut pin);
         self.shadow.pin_nodes(&mut pin);
@@ -122,8 +130,10 @@ impl WebHost {
         }
         for action in &self.actions {
             match action {
-                HostAction::RunDynamicScript(script) => pin(script.node),
+                HostAction::RunDynamicScript(script) | HostAction::WrittenFrameScript { script, .. } => pin(script.node),
                 HostAction::FrameNavigate(iframe) => pin(*iframe),
+                HostAction::FrameDocumentClosed { doc, .. } => pin(*doc),
+                HostAction::FrameNavigateUrl { iframe, source, .. } => { pin(*iframe); pin(*source); }
                 _ => {}
             }
         }
@@ -134,9 +144,9 @@ impl WebHost {
     /// clear without a change [`ReapState`] sees; a no-op reap then is not cached.
     fn has_transient_reap_pins(&self) -> bool {
         let page = &self.page;
-        if page.parser.is_some() || self.current_script.is_some() || !self.inline_scripts.is_empty()
+        if page.parser.is_some() || page.style_blocked.is_some() || self.current_script.is_some() || !self.inline_scripts.is_empty()
             || !self.pinned_nodes.is_empty() || page.blocking_script.is_some() || !page.written_scripts.is_empty()
-            || !page.pending_script_errors.is_empty() || !page.async_scripts.is_empty() || !page.defer_queue.is_empty()
+            || !page.dom_tasks.is_empty() || !page.async_scripts.is_empty() || !page.defer_queue.is_empty()
             || !page.ordered_scripts.is_empty() || !self.documents.written_deferred.is_empty() || !self.actions.is_empty() || self.event_dispatch_depth != 0
             || self.modules.has_script_loads()
             || self.frames.by_iframe.values().any(|f| f.counting_load || f.parser.is_some() || f.blocking_script.is_some()
@@ -274,6 +284,8 @@ impl WebHost {
         }
         for obs in self.intersection_observers.values_mut() { obs.prune(&freed); }
         for obs in self.resize_observers.values_mut() { obs.prune(&freed); }
+        let trees: Vec<NodeId> = self.shadow.linked_specs.keys().copied().filter(|root| freed.contains(root)).collect();
+        self.page.sheet_url_referrers.drop_trees(trees.iter());
         self.shadow.prune_nodes(&freed);
         self.custom_elements.prune_nodes(&freed);
         self.animations.prune_nodes(&freed);

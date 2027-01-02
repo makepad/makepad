@@ -8,7 +8,7 @@
 //! slots: the attribute text its items stand for, its handler and the items. A wrapper is
 //! `[SameObject]`: the element's host slots remember it by attribute key. The element and its
 //! wrappers keep each other alive through those slots, which the VM traces.
-use super::{element_parent, element_proto_name, set_attr_val};
+use super::{element_proto_name, implements, set_attr_val};
 use crate::js_host::{accessor, arg, method, own, node_parts, with_dom_node, host_parts, with_host, HostClass, WebHost};
 use crate::messaging_js::{define_interface, illegal};
 use makepad_js::error::JsResult;
@@ -73,14 +73,6 @@ const E_MORPHOLOGY: usize = 6;
 const E_TURBULENCE: usize = 7;
 const E_STITCH: usize = 8;
 const E_UNITS: usize = 9;
-
-fn inherits(mut name: &str, interface: &str) -> bool {
-    loop {
-        if name == interface { return true; }
-        let Some(parent) = element_parent(name) else { return false };
-        name = parent;
-    }
-}
 
 /// The accessors of `interface` that return an animated wrapper: name, wrapper class, content
 /// attribute, and the wrapper's `a` and `b` (see each class's reader).
@@ -269,7 +261,10 @@ pub(super) fn install_animated(vm: &mut Vm, h: &mut WebHost) {
     }
     objects!(LEN "SVGLength", NUM_LIST NUMBERS, ASPECT "SVGPreserveAspectRatio", TRANSFORMS svg_transform_js::LIST);
 
-    accessor(vm, h.bootstrap_root_proto("SVGAElement"), "href", Some(|cx, t, _| animated(cx, t, "SVGAElement", STR, "href", LINK, 0)), None);
+    attributes!(vm, h, "SVGElement": "className" STR "class" 0, 0;);
+    attributes!(vm, h, "SVGAElement": "href" STR "href" LINK, 0;);
+    attributes!(vm, h, "SVGScriptElement": "href" STR "href" LINK, 0;);
+    attributes!(vm, h, "SVGUseElement": "href" STR "href" LINK, 0;);
 
     let length = h.bootstrap_root_proto("SVGLength");
     for (index, unit) in ["UNKNOWN", "NUMBER", "PERCENTAGE", "EMS", "EXS", "PX", "CM", "MM", "IN", "PT", "PC"].into_iter().enumerate() {
@@ -373,7 +368,7 @@ fn key(content: &str, a: usize) -> f64 {
 fn animated(cx: &mut JsContext, t: JsValue, interface: &str, class: &'static str, content: &str, a: usize, b: usize) -> JsResult<JsValue> {
     let key = key(content, a);
     let hit = with_dom_node(cx, t, |vm, h, node| {
-        if !h.page.dom.element_data(node).is_some_and(|e| inherits(element_proto_name(h, node, e), interface)) {
+        if !implements(h, node, interface) {
             return Err(vm.type_error(&format!("Expected {interface}")));
         }
         let slots = t.as_obj().and_then(|o| vm.host_internal(o)).unwrap_or_default();
@@ -433,6 +428,9 @@ fn write(cx: &mut JsContext, t: JsValue, value: JsValue, class: &str) -> JsResul
     let b = bound(cx, t, class)?;
     let result = match class {
         STR => {
+            let value = if b.a == LINK {
+                crate::trusted_types_js::verify_attr(cx, b.element, "href", value)?
+            } else { value };
             let value = cx.to_string(value)?.to_string();
             return write_string(cx, &b, &value);
         }

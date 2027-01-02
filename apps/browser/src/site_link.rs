@@ -11,7 +11,7 @@ use super::{NativeBackend, Start, FALLBACK_VIEWPORT};
 use crate::{tabs::TabId, webview::WebView};
 use makepad_web_renderer::{wt, FontCatalog, SiteTextMeasurer, WebFonts, WebSurface};
 use makepad_web_runtime::{
-    process_transport::{site_peer, HostTransportServices}, BrowserContextId, BrowserHost, IsolatedBrowserHost,
+    process_transport::{site_peer, HostTransportServices}, BrowserContextId, BrowserHost, IsolatedBrowserHost, PageSession,
     BrowserServicesHandle, HostServiceBundle, RendererInitConfig, RuntimeConfig, SiteCommand, SiteError, SiteKey, SiteQuery, SiteReply,
     site_wire::SerializingSiteTransport, SiteTextMeasurerOps, SiteTransport, SiteTransportConfig, ThreadSiteTransport, WakeFn,
 };
@@ -45,6 +45,8 @@ pub(crate) struct SiteEntry {
     pub sent_catalog_gen: u64,
     /// The JIT switch this transport has been told.
     pub sent_jit: bool,
+    /// The time zone this transport has been told.
+    pub sent_timezone: Option<String>,
 }
 
 /// The site thread's text measurer: its own shaping caches over the process' font catalog.
@@ -69,6 +71,9 @@ impl SiteTextMeasurerOps for CatalogMeasurer {
     fn shaper_catalog(&self) -> Option<Arc<makepad_web_renderer::ShaperCatalog>> { Some(self.0.catalog().shaper().clone()) }
 }
 
+/// Whether `url` is the app's own start page, which wants nothing of the profile.
+fn is_start_page(url: &str) -> bool { url == crate::theme::native_welcome_url(&crate::palette()) }
+
 impl NativeBackend {
     /// The thread a page at `url` in tab `id` runs on: its site, or the tab's own for an opaque
     /// origin (`about:`, `data:`, `file:`), so such pages never share a thread with another tab.
@@ -80,7 +85,10 @@ impl NativeBackend {
     // A popup can sever its opener on response headers, before script runs.
     // Keep its transport private from creation, including across redirects.
     fn pool_key(&self, id: TabId, site: &SiteKey) -> SiteKey {
-        if self.popup_members.contains_key(&id) && !site.0.starts_with("opaque:") {
+        // The start page's thread has no profile, so no page to come may join it.
+        if self.awaits_profile() && site.0.starts_with("opaque:") {
+            SiteKey(format!("opaque:start{}", id.0))
+        } else if self.popup_members.contains_key(&id) && !site.0.starts_with("opaque:") {
             SiteKey(format!("{}#popup-{}", site.0, id.0))
         } else { site.clone() }
     }
@@ -144,6 +152,29 @@ impl NativeBackend {
         }
     }
 
+    /// Reads the machine's time zone again as a page loads: the person may have picked another.
+    /// Every site and service worker gets the new one, so a loaded page's next date uses it too.
+    pub(crate) fn refresh_timezone(&mut self) { self.set_timezone(PageSession::detect_host_timezone()); }
+
+    pub(crate) fn set_timezone(&mut self, timezone: Option<String>) {
+        if self.timezone == timezone { return; }
+        self.sw.1.set_timezone(timezone.clone());
+        self.timezone = timezone;
+        self.send_pending_timezone();
+    }
+
+    /// Tells each site thread the time zone it has not heard; a busy one hears it on a retry.
+    fn send_pending_timezone(&mut self) {
+        for (key, entry) in self.transports.iter_mut().filter(|(_, e)| e.sent_timezone != self.timezone) {
+            match entry.transport.send(SiteCommand::SetTimezone { timezone: self.timezone.clone() }) {
+                Err(SiteError::Busy) => continue,
+                Err(err) => log!("browser: {} missed the time zone: {err}", key.0),
+                Ok(()) => {}
+            }
+            entry.sent_timezone = self.timezone.clone();
+        }
+    }
+
     pub(super) fn services(&self) -> BrowserServicesHandle {
         let init = RendererInitConfig {
             fetch_favicons: true,
@@ -166,7 +197,7 @@ impl NativeBackend {
             script_cache: Some(self.script_cache.clone()),
             worker_quota: Some(self.worker_quota.clone()),
             broadcast_hub: Some(self.hubs.0.clone()), port_hub: Some(self.hubs.1.clone()),
-            media_backend: Some(self.media_host.clone()),
+            media_backend: Some(self.sound.clone()),
             web_3d_permissions: Some(self.web3d.store.clone()),
             gpu_backend: self.web3d.backend.clone(),
             web_audio_permissions: Some(self.web_audio.1.clone()),
@@ -208,6 +239,7 @@ impl NativeBackend {
             unresponsive: false,
             sent_catalog_gen: self.catalog_generation,
             sent_jit: self.jit_enabled,
+            sent_timezone: self.timezone.clone(),
         });
         Ok(())
     }
@@ -220,6 +252,8 @@ impl NativeBackend {
         { config.create_session = self.create_session; }
         let wake: WakeFn = Arc::new(SignalToUI::set_ui_signal);
         config.ui_wake = Some(wake);
+        // The page is what the user waits for.
+        config.thread_started = Some(|| { Cx::set_thread_priority(CxThreadPriority::UserInitiated); });
         config.release_heap = Some(makepad_platform::release_unused_heap_pages);
         config.unresponsive_threshold = self.unresponsive_threshold;
         // Keep desktop sites in-process until out-of-process workers broker media decode,
@@ -294,6 +328,9 @@ impl NativeBackend {
         if let Start::Traverse(index) = start {
             if self.thaw(cx, surface, id, index) { return; }
         }
+        if self.awaits_profile() && !self.tabs.get(&id).and_then(|tab| start.url(&tab.history)).is_some_and(|url| is_start_page(&url)) {
+            return self.hold(id, key, start);
+        }
         self.leave_placement(cx, surface, id, &start);
         let site = key;
         let key = self.pool_key(id, &site);
@@ -312,6 +349,7 @@ impl NativeBackend {
         tab.reset_document();
         tab.intended_url = start.url(&tab.history).unwrap_or_default();
         tab.site_key = key.clone();
+        self.relieve_memory(cx, makepad_platform::hardware_budgets::memory_pressure());
         if let Err(err) = self.ensure_site(cx, surface, &key) {
             log!("browser: no thread for {}: {err}", key.0);
             if let Some(tab) = self.tabs.get_mut(&id) { tab.crashed = Some(format!("Page could not start — {err}")); }
@@ -365,7 +403,7 @@ impl NativeBackend {
 
     /// Whether a page for `url` has to move: another site, or no live thread behind the tab.
     pub(crate) fn needs_placement(&self, id: TabId, key: &SiteKey, url: &str) -> bool {
-        self.tabs.get(&id).is_none_or(|tab| tab.site_key != self.pool_key(id, key) || !self.has_live_placement(id)
+        self.awaits_profile() && !is_start_page(url) || self.tabs.get(&id).is_none_or(|tab| tab.site_key != self.pool_key(id, key) || !self.has_live_placement(id)
             || tab.storage_grant.as_ref().is_some_and(|g| makepad_web_net::Url::parse(url).is_ok_and(|url| g.origin() != &url.origin())))
     }
 
@@ -430,6 +468,7 @@ impl NativeBackend {
         if self.viewport.is_none() { return; }
         self.send_pending_fonts();
         self.send_pending_jit();
+        self.send_pending_timezone();
         let enabled = self.jit_enabled;
         let mut dropped = Vec::new();
         for (id, tab) in self.tabs.iter_mut().filter(|(_, tab)| !tab.retry.is_empty()) {
@@ -619,11 +658,13 @@ fn names_local_file(urls: &[String]) -> bool {
 }
 
 /// The JavaScript heap a page may fill on MakepadOS, whose small boards have no swap to fall back
-/// on: an eighth of the machine's memory, up to what every page may on a desktop. A machine that
-/// does not say how much it has is taken for a small one.
+/// on: an eighth of the machine's memory, at most 1 GiB up to 16 GiB of it, and on a larger one what
+/// every page may on a desktop. A machine that does not say how much it has is taken for a small one.
 #[cfg(any(makepad_os, test))]
 fn js_heap_limit(ram: u64) -> usize {
-    (ram / 8).clamp(256 << 20, RuntimeConfig::default().max_js_heap_bytes as u64) as usize
+    let desktop = RuntimeConfig::default().max_js_heap_bytes as u64;
+    let most = if ram <= 16 << 30 { desktop.min(1 << 30) } else { desktop };
+    (ram / 8).clamp(256 << 20, most) as usize
 }
 
 #[cfg(test)]
@@ -633,7 +674,8 @@ mod tests {
     #[test]
     fn a_page_heap_grows_with_the_machine_up_to_the_desktop_limit() {
         assert_eq!([0, 2 << 30, 4 << 30].map(js_heap_limit), [256 << 20, 256 << 20, 512 << 20]);
-        assert_eq!([16 << 30, 64 << 30].map(js_heap_limit), [RuntimeConfig::default().max_js_heap_bytes; 2]);
+        assert_eq!([8 << 30, 16 << 30].map(js_heap_limit), [1 << 30; 2]);
+        assert_eq!([24 << 30, 64 << 30].map(js_heap_limit), [RuntimeConfig::default().max_js_heap_bytes; 2]);
     }
 
     #[test]

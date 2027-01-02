@@ -759,7 +759,7 @@ fn specified_longhands(css: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for d in parse_inline_style(css) {
         let set = if d.name.starts_with("--") {
-            vec![d.name]
+            vec![d.name.into()]
         } else {
             let single = format!("{}: {}", d.name, d.declaration_value_text());
             logical_names(&d.name, declared_longhands(&single))
@@ -962,9 +962,14 @@ fn write_sheet(h: &mut WebHost, owner: SheetOwner, rules: &[TopRule]) {
         }
     };
     if let Some(link) = sheets::link_sheet(h, n) {
-        // The fetched text is the sheet: links of one URL share its edits.
+        // Editing one link's CSSStyleSheet leaves other links' responses intact.
         if let Some((key, base)) = link.map(|(key, sheet)| (key, sheet.base.clone())) {
-            h.page.cache_stylesheet(key, css, base);
+            if h.media.linked_sheets.contains_key(&n) {
+                h.media.linked_sheets.insert(n, crate::page::ExternalSheet::new(css, base));
+                h.page.sheets_changed = true;
+            } else {
+                h.page.cache_stylesheet(key, css, base);
+            }
             h.dirty.style = true;
         }
         return;

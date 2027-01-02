@@ -33,7 +33,7 @@ impl Url {
         {
             return false;
         }
-        self.scheme = scheme;
+        self.scheme = scheme.into();
         if self.port == default_port(&self.scheme) {
             self.port = None;
         }
@@ -44,7 +44,7 @@ impl Url {
         if self.cannot_have_credentials_or_port() {
             return false;
         }
-        self.username = encode(value, Encode::UserInfo);
+        self.username = encode(value, Encode::UserInfo).into();
         true
     }
 
@@ -52,7 +52,7 @@ impl Url {
         if self.cannot_have_credentials_or_port() {
             return false;
         }
-        self.password = encode(value, Encode::UserInfo);
+        self.password = encode(value, Encode::UserInfo).into();
         true
     }
 
@@ -76,7 +76,7 @@ impl Url {
         let input = &value[..end];
         if self.scheme == "file" {
             if input.is_empty() {
-                self.host = Some(Host::Domain(String::new()));
+                self.host = Some(Host::Domain(Default::default()));
                 return true;
             }
             return self.set_file_host(input).is_ok();

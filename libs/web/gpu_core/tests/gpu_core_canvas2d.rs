@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use makepad_web_gpu_core::{HalGpuBackend, HalGpuDevice, PlanarPicture, YuvColor, YuvMatrix};
 use makepad_web_types::{
     CanvasSurfaceDesc, Color, FilterOp, GpuBackend, GpuCanvas2dDraw, GpuCanvas2dOp, GpuCanvas2dShadow,
-    GpuCanvas2dSource, GpuCanvasBacking, GpuCommand, GpuDevice, GpuDeviceEvent, GpuError, GpuSurfaceId,
+    GpuCanvas2dSource, GpuCanvasBacking, GpuCommand, GpuCompositeOp, GpuDevice, GpuDeviceEvent, GpuError, GpuSurfaceId,
     GpuTexDataLayout, GpuTextureAspect, GpuTextureDesc, GpuTextureFormat, GpuTextureId, GpuTextureUsage,
     GpuTextureWriteDst, GpuUnpack, GpuUnpackColor, GpuUploadChannels, Point, ReadbackTarget, SurfacePlaneLayout,
     VideoTextureUploadDesc, Web3dApi,
@@ -44,6 +44,13 @@ fn sized(width: u32, height: u32) -> CanvasSurfaceDesc {
 fn canvas(dev: &mut HalGpuDevice, desc: CanvasSurfaceDesc) -> GpuSurfaceId { dev.create_canvas2d_surface(desc).unwrap() }
 
 fn fill(rect: [f32; 4], color: [f32; 4]) -> GpuCanvas2dOp { GpuCanvas2dOp::FillRect { rect, color, draw: GpuCanvas2dDraw::default() } }
+
+fn clear(rect: [f32; 4], transform: [f32; 6]) -> GpuCanvas2dOp {
+    GpuCanvas2dOp::FillRect { rect, color: [0.; 4], draw: GpuCanvas2dDraw { transform, composite: GpuCompositeOp::Clear, ..Default::default() } }
+}
+
+/// The AGX driver has no 16-bit integer formats, and keeps one level per texture.
+fn is_agx(backend: &HalGpuBackend) -> bool { backend.backend_name() == "hal-agx" }
 
 fn filtered(rect: [f32; 4], color: [f32; 4], filters: Vec<FilterOp>) -> GpuCanvas2dOp {
     GpuCanvas2dOp::FillRect { rect, color, draw: GpuCanvas2dDraw { filters, ..GpuCanvas2dDraw::default() } }
@@ -167,6 +174,35 @@ fn canvas2d_premultiplied_backing_reads_straight_alpha() {
             eprintln!("{format:?} canvases present through CPU memory on {}", backend.backend_name());
             for (i, (got, want)) in pixels.chunks_exact(4).zip(&rows).enumerate() {
                 check([got[0], got[1], got[2], got[3]], premultiplied(*want), 1, &format!("{format:?} frame pixel {i}, colour times alpha"));
+            }
+        }
+    }
+}
+
+#[test]
+fn canvas2d_clear_rect_erases_its_own_pixels_and_no_others() {
+    let backend = HalGpuBackend::new();
+    let Some(mut dev) = device(&backend) else { return };
+    for alpha in [true, false] {
+        let gone = if alpha { CLEAR } else { [0, 0, 0, 255] };
+        // As uploaded, straight alpha, or drawn, colour times alpha.
+        for drawn in [false, true] {
+            let id = canvas(&mut dev, CanvasSurfaceDesc { alpha, ..sized(4, 4) });
+            let texel = if drawn { [255, 0, 0, 255] } else { [200, 100, 50, if alpha { 128 } else { 255 }] };
+            let populate = if drawn { fill([0., 0., 4., 4.], RED) } else { put([0, 0, 4, 4], &[texel; 16]) };
+            for (rect, transform) in [([1., 1., 2., 2.], [1., 0., 0., 1., 0., 0.]), ([3., 3., -2., -2.], [1., 0., 0., 1., 0., 0.]),
+                ([0., 0., 1., 1.], [2., 0., 0., 2., 1., 1.])] {
+                dev.canvas2d_execute(id, &[populate.clone(), clear(rect, transform)]).unwrap();
+                for (i, px) in read(&mut dev, id, [0, 0, 4, 4]).into_iter().enumerate() {
+                    let inside = (1..3).contains(&(i % 4)) && (1..3).contains(&(i / 4));
+                    check(px, if inside { gone } else { texel }, 1, &format!("alpha {alpha} drawn {drawn} {rect:?} at ({}, {})", i % 4, i / 4));
+                }
+            }
+            // Half of the pixels in columns 0 and 2 is covered, all of column 1 and none of column 3.
+            dev.canvas2d_execute(id, &[populate, clear([0.5, 0., 2., 4.], [1., 0., 0., 1., 0., 0.])]).unwrap();
+            for (i, px) in read(&mut dev, id, [0, 0, 4, 4]).into_iter().enumerate() {
+                let half = if alpha { [texel[0], texel[1], texel[2], texel[3] / 2] } else { [texel[0] / 2, texel[1] / 2, texel[2] / 2, 255] };
+                check(px, [half, gone, half, texel][i % 4], 3, &format!("alpha {alpha} drawn {drawn} fractional, pixel {i}"));
             }
         }
     }
@@ -305,6 +341,13 @@ fn canvas2d_draws_nv12_and_p010_pictures_in_their_colours() {
         ("BT.601 video blue", SurfacePlaneLayout::BiplanarNv12, bt601, [41, 240, 110], [0, 0, 255, 255]),
     ];
     for (i, (what, layout, color, codes, want)) in cases.into_iter().enumerate() {
+        if layout == SurfacePlaneLayout::BiplanarP010 && is_agx(&backend) {
+            for format in [GpuTextureFormat::R16Uint, GpuTextureFormat::Rg16Uint] {
+                let plane = dev.create_texture(GpuTextureDesc { width: 4, height: 4, format, usage: GpuTextureUsage::TEXTURE_BINDING, ..Default::default() });
+                assert!(matches!(plane, Err(GpuError::Unsupported(_))), "{format:?}: {plane:?}");
+            }
+            continue;
+        }
         let picture = picture(&mut dev, layout, color, codes);
         let x = 4 * i as u32;
         dev.canvas2d_draw_planar(id, picture, [0., 0., 4., 4.], [x as f32, 0., 4., 4.], false, true, &GpuCanvas2dDraw::default()).unwrap();
@@ -481,9 +524,12 @@ fn canvas2d_uploads_a_leased_frame_into_a_texture_as_declared() {
         .union(GpuTextureUsage::RENDER_ATTACHMENT);
     let format = GpuTextureFormat::Rgba8Unorm;
     let texture = y.create_texture(GpuTextureDesc { width: 8, height: 8, mip_level_count: 2, format, usage, ..GpuTextureDesc::default() }).unwrap();
+    // The only level AGX has takes both uploads, side by side.
+    let agx = is_agx(&backend);
+    let level = u32::from(!agx);
     let dst = |mip_level, origin| GpuTextureWriteDst { texture, mip_level, origin, aspect: GpuTextureAspect::All };
     let flipped = VideoTextureUploadDesc {
-        source: token, source_revision: token.frame_seq, source_rect: [2, 1, 2, 2], origin_clean: true, dst: dst(1, [1, 1, 0]),
+        source: token, source_revision: token.frame_seq, source_rect: [2, 1, 2, 2], origin_clean: true, dst: dst(level, [1, 1, 0]),
         dst_size: [2, 2], format, channels: GpuUploadChannels::Rgba,
         unpack: GpuUnpack { flip_y: true, premultiply_alpha: true, color: GpuUnpackColor::Srgb },
     };
@@ -491,16 +537,20 @@ fn canvas2d_uploads_a_leased_frame_into_a_texture_as_declared() {
     let plain = VideoTextureUploadDesc { source_rect: [0, 0, 4, 4], dst: dst(0, [4, 4, 0]), dst_size: [4, 4], unpack: GpuUnpack::default(), ..flipped };
     y.upload_video_texture(plain).unwrap();
     let check_texture = |y: &mut HalGpuDevice| {
-        for (i, px) in read_texture(y, texture, 1, [0, 0, 4, 4]).into_iter().enumerate() {
-            let (tx, ty) = (i as u32 % 4, i as u32 / 4);
+        // Rows land bottom first, colour times alpha.
+        let turned = |tx: u32, ty: u32| {
             let inside = (1..3).contains(&tx) && (1..3).contains(&ty);
-            // Rows land bottom first, colour times alpha.
-            let want = if inside { premultiplied(pattern(2 + tx - 1, 1 + (2 - ty))) } else { CLEAR };
-            check(px, want, 2, &format!("level 1 at ({tx}, {ty})"));
+            if inside { premultiplied(pattern(2 + tx - 1, 1 + (2 - ty))) } else { CLEAR }
+        };
+        if !agx {
+            for (i, px) in read_texture(y, texture, 1, [0, 0, 4, 4]).into_iter().enumerate() {
+                let (tx, ty) = (i as u32 % 4, i as u32 / 4);
+                check(px, turned(tx, ty), 2, &format!("level 1 at ({tx}, {ty})"));
+            }
         }
         for (i, px) in read_texture(y, texture, 0, [0, 0, 8, 8]).into_iter().enumerate() {
             let (tx, ty) = (i as u32 % 8, i as u32 / 8);
-            let want = if tx >= 4 && ty >= 4 { pattern(tx - 4, ty - 4) } else { CLEAR };
+            let want = if tx >= 4 && ty >= 4 { pattern(tx - 4, ty - 4) } else if agx { turned(tx, ty) } else { CLEAR };
             check(px, want, 2, &format!("level 0 at ({tx}, {ty})"));
         }
     };
@@ -512,6 +562,10 @@ fn canvas2d_uploads_a_leased_frame_into_a_texture_as_declared() {
     ] {
         let refused = y.upload_video_texture(bad);
         assert!(matches!(refused, Err(GpuError::Validation(_))), "{what}: {refused:?}");
+    }
+    if agx {
+        let refused = y.upload_video_texture(VideoTextureUploadDesc { dst: dst(1, [1, 1, 0]), ..flipped });
+        assert!(matches!(refused, Err(GpuError::Unsupported(_))), "a level AGX does not keep: {refused:?}");
     }
     check_texture(&mut y);
     finish(&mut y);

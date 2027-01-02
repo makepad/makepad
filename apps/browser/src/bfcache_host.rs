@@ -7,8 +7,9 @@
 //!
 //! Nothing waits for the site: the tab parks at once, and a page the site cannot keep is let go
 //! when its `SiteEvent::FreezeOutcome` says so. At most `MAX_PARKED` placements of all tabs,
-//! `MAX_PARKED_BYTES` together, are kept, the oldest going first; a placement whose history
-//! entry is gone, whose tab closes or whose site ends goes with it.
+//! `MAX_PARKED_BYTES` together, are kept, fewer on a machine with little memory
+//! ([`parked_limits`]), the oldest going first; a placement whose history entry is gone, whose
+//! tab closes or whose site ends goes with it.
 //!
 //! Cost on the UI thread: parking and thawing are O(1) swaps plus one command; the bounds and
 //! pruning walk at most `MAX_PARKED` placements.
@@ -18,10 +19,11 @@ use super::{NativeBackend, Start, FALLBACK_VIEWPORT};
 use crate::history_store::private_url;
 use crate::tabs::TabId;
 use makepad_web_renderer::{wt, CompositorState, SceneView, WebResourceStore, WebSurface};
-use makepad_web_runtime::{CommittedFrame, PageStats, SiteCommand, SiteKey, StorageGrant};
+use makepad_web_runtime::{CommittedFrame, MemoryPressureLevel, PageStats, SiteCommand, SiteKey, StorageGrant};
 use makepad_web_runtime::embedded_navigation::FrameResponses;
 use makepad_web_runtime::protocol_check::{ProtocolEvent, ResourceId};
 use makepad_widgets::*;
+use makepad_widgets::makepad_platform::hardware_budgets::{HardwareBudgets, MemoryPressure};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +33,32 @@ pub(crate) const MAX_PARKED: usize = 4;
 /// What they hold together: the site's estimate of each page's realm and the pictures the
 /// browser keeps for it.
 pub(crate) const MAX_PARKED_BYTES: usize = 96 << 20;
+
+/// How many placements this machine keeps, and what they may hold together.
+fn parked_limits(budgets: &HardwareBudgets) -> (usize, usize) {
+    (budgets.retained_snapshot_count.min(MAX_PARKED), (budgets.retained_snapshot_bytes / 2 * 3).min(MAX_PARKED_BYTES))
+}
+
+/// How the browser divides the memory for what it can read or compile again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CacheShares {
+    /// Compiled scripts.
+    pub scripts: usize,
+    /// Bodies of responses that are on disk too.
+    pub responses: usize,
+    /// Pages of the profile's databases.
+    pub pages: makepad_web_net::storage::paged::Config,
+}
+
+impl CacheShares {
+    pub(crate) fn of(budgets: &HardwareBudgets) -> Self {
+        let eighth = budgets.rebuildable_cache_bytes / 8;
+        Self {
+            scripts: 3 * eighth, responses: 2 * eighth,
+            pages: makepad_web_net::storage::paged::Config { cache_bytes: 2 * eighth, tx_dirty_budget: eighth },
+        }
+    }
+}
 
 /// A tab's placement kept, frozen, while another site's page has the tab.
 pub(crate) struct ParkedPlacement {
@@ -267,9 +295,28 @@ impl NativeBackend {
 
     /// Keeps the parked pages within their bounds, the oldest going first.
     fn trim_parked(&mut self, cx: &mut Cx) {
-        while self.bfcache.len() > MAX_PARKED || (self.bfcache.len() > 1 && self.bfcache.bytes() > MAX_PARKED_BYTES) {
+        let (count, bytes) = parked_limits(&cx.hardware_budgets());
+        while self.bfcache.len() > count || (self.bfcache.len() > 1 && self.bfcache.bytes() > bytes) {
             let Some(oldest) = self.bfcache.parked.pop_front() else { return };
             self.drop_parked(cx, oldest);
+        }
+    }
+
+    /// Before a page starts on a machine short of memory: parked pages go, all of them or the
+    /// older half, and the sites drop their own and collect their garbage.
+    pub(super) fn relieve_memory(&mut self, cx: &mut Cx, pressure: Option<MemoryPressure>) {
+        let Some(pressure) = pressure else { return };
+        let (keep, level) = match pressure {
+            MemoryPressure::Critical => (0, MemoryPressureLevel::Critical),
+            MemoryPressure::Moderate => (self.bfcache.len() / 2, MemoryPressureLevel::Moderate),
+        };
+        while self.bfcache.len() > keep {
+            let Some(oldest) = self.bfcache.parked.pop_front() else { break };
+            self.drop_parked(cx, oldest);
+        }
+        for entry in self.transports.values_mut() {
+            // A site too busy to hear it hears it at the next page's start.
+            let _ = entry.transport.send(SiteCommand::MemoryPressure(level));
         }
     }
 
@@ -309,4 +356,23 @@ impl NativeBackend {
     /// How many placements are parked, and the bytes they hold.
     #[cfg(test)]
     pub(crate) fn parked_placements(&self) -> (usize, usize) { (self.bfcache.len(), self.bfcache.bytes()) }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use makepad_widgets::makepad_platform::hardware_budgets::{HardwareCaps, PlatformClass};
+
+    #[test]
+    fn a_four_gigabyte_board_keeps_less_and_a_desktop_what_it_did() {
+        const MIB: usize = 1 << 20;
+        let at = |ram: u64| {
+            let budgets = HardwareBudgets::from_caps(&HardwareCaps { physical_memory_bytes: ram << 30, ..HardwareCaps::unknown(PlatformClass::Desktop) });
+            let shares = CacheShares::of(&budgets);
+            (parked_limits(&budgets), [shares.scripts, shares.responses, shares.pages.cache_bytes, shares.pages.tx_dirty_budget].map(|bytes| bytes / MIB))
+        };
+        assert_eq!(at(16), ((MAX_PARKED, MAX_PARKED_BYTES), [48, 32, 32, 16]));
+        assert_eq!(at(4), ((4, 48 * MIB), [24, 16, 16, 8]));
+        assert_eq!(at(2), ((2, 48 * MIB), [12, 8, 8, 4]));
+    }
 }

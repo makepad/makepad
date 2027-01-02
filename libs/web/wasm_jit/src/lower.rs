@@ -47,23 +47,25 @@ struct Builder {
 impl Builder {
     fn new() -> Self {
         let mut f = Func::new("web_wasm".into(), 0);
-        f.keep_frames = true;
+        f.set_keep_frames(true);
         let block = f.block();
         let ctx = f.vreg(Cls::I);
-        f.params.push(ctx);
-        f.rets.push(Cls::I);
+        f.params.push(ctx.into());
+        f.push_ret(Cls::I);
         Self { f, block, ctx }
     }
     fn emit(&mut self, inst: Inst) {
-        let b = &mut self.f.blocks[self.block as usize];
-        b.insts.push(inst);
-        b.pos.push(0);
+        self.f.blocks.at_mut(self.block as usize).push(inst, 0);
+    }
+    fn emit_call(&mut self, callee: Callee, args: impl AsRef<[VReg]>, rets: impl AsRef<[VReg]>) {
+        let call = self.f.ops.call(callee, args, rets);
+        self.emit(call);
     }
     fn term(&mut self, mut t: Term) {
         // Relax propagates a branch predicate as 0 or 1 on its outgoing edges. Fuel, depth
         // and Wasm i32 conditions remain full-width values after the test.
         if let Term::Branch(value, ..) = &mut t {
-            if !matches!(self.f.blocks[self.block as usize].insts.last(),
+            if !matches!(self.f.blocks.insts(self.block as usize).last(),
                 Some(Inst::ICmp(_, _, r, ..) | Inst::ICmpI(_, _, r, ..) | Inst::FCmp(_, _, r, ..)) if *r == *value) {
                 let predicate = self.reg(Cls::I);
                 self.emit(Inst::ICmpI(Cond::Ne, false, predicate, *value, 0));
@@ -158,10 +160,10 @@ impl Builder {
         }
     }
     fn host(&mut self, h: Helper, args: Vec<VReg>) {
-        self.emit(Inst::Call(Callee::Host(h.sym()), args, vec![]));
+        self.emit_call(Callee::Host(h.sym()), args, []);
     }
     fn finish(mut self, baseline: bool) -> Option<Vec<u8>> {
-        self.f.baseline = baseline;
+        self.f.set_baseline(baseline);
         self.f.verify().ok()?;
         if !baseline {
             standalone::optimise(options(), &mut self.f, Passes::Kernel);
@@ -185,7 +187,7 @@ fn thunk(ty: &FuncType) -> Option<Vec<u8>> {
     }
     let ret = b.reg(Cls::I);
     let target = b.load(offset_of!(Ctx, entry_ptr), 8);
-    b.emit(Inst::Call(Callee::Indirect(target), args, vec![ret]));
+    b.emit_call(Callee::Indirect(target), args, [ret]);
     let status = b.load(offset_of!(Ctx, status), 4);
     if !ty.results.is_empty() {
         // A tail transfer has placed its next arguments in scratch. Preserve them.
@@ -197,7 +199,7 @@ fn thunk(ty: &FuncType) -> Option<Vec<u8>> {
         b.term(Term::Jump(done));
         b.block = done;
     }
-    b.term(Term::Ret(vec![status]));
+    b.term(Term::Ret1(status));
     b.finish(true)
 }
 
@@ -384,7 +386,7 @@ impl<'a> Lower<'a> {
                 self.b.read_word(io, off, ty)
             } else {
                 let r = self.b.reg(Cls::I);
-                self.b.f.params.push(r);
+                self.b.f.params.push(r.into());
                 self.b.from_bits(ty, r)
             };
             self.b.emit(Inst::Mov(self.locals[i], v));
@@ -399,7 +401,7 @@ impl<'a> Lower<'a> {
         self.b.block = self.propagate;
         self.flush();
         let v = self.b.load(offset_of!(Ctx, status), 4);
-        self.b.term(Term::Ret(vec![v]));
+        self.b.term(Term::Ret1(v));
         while let Some(mut pc) = self.work.pop() {
             let (block, vals) = self.targets[&pc].clone();
             self.stack = vals;
@@ -580,7 +582,7 @@ impl<'a> Lower<'a> {
                     self.b.spill_args(&self.stack);
                     self.b.int(0)
                 };
-                self.b.term(Term::Ret(vec![ret]));
+                self.b.term(Term::Ret1(ret));
                 return Some(true);
             }
             W::Call(_) | W::Indirect(..) | W::CallRef(_) | W::TailCall(_) | W::TailIndirect(..) | W::TailCallRef(_) => {
@@ -1107,6 +1109,7 @@ impl<'a> Lower<'a> {
                     let cmd = if mask[0] == 0 { VX::ZipLo(w) } else { VX::ZipHi(w) };
                     self.b.emit(Inst::VX(cmd, dst, x, y));
                 } else {
+                    let mask = self.b.f.ops.new_shuffle(mask);
                     self.b.emit(Inst::VShuffle(dst, x, y, mask));
                 }
             }
@@ -1264,7 +1267,7 @@ impl<'a> Lower<'a> {
                 }
             }
             0x6b..=0x6d | 0x8b..=0x8d | 0xab..=0xad | 0xcb..=0xcd => {
-                if let Some(&Inst::Iconst(r, k)) = self.b.f.blocks[self.b.block as usize].insts.last() {
+                if let Some(&Inst::Iconst(r, k)) = self.b.f.blocks.insts(self.b.block as usize).last() {
                     if self.stack.last().unwrap().1 == r {
                         let k = k as u8 & (width.bits() as u8 - 1);
                         let cmd = match n & 15 {
@@ -1550,7 +1553,7 @@ impl<'a> Lower<'a> {
         for &(t, v) in args {
             words.push(self.b.as_bits(t, v));
         }
-        self.b.emit(Inst::Call(Callee::Indirect(ptr), words, vec![ret]));
+        self.b.emit_call(Callee::Indirect(ptr), words, [ret]);
         self.b.store(offset_of!(Ctx, native_stack_left), 8, ns);
         self.b.emit(Inst::Load(Mem::Int(4, false), status, self.b.ctx, offset_of!(Ctx, status) as i32));
         let restore = self.b.f.block();

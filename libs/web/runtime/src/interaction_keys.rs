@@ -5,6 +5,14 @@
 
 use super::*;
 
+/// Access keys use Alt+Shift and one printable character. Multi-character
+/// bindings and whitespace do not get a shortcut.
+pub(crate) fn access_key(value: &str) -> Option<char> {
+    let mut chars = value.chars();
+    let key = chars.next()?;
+    (chars.next().is_none() && !key.is_control() && !key.is_whitespace()).then(|| key.to_ascii_uppercase())
+}
+
 /// The legacy `keyCode` / `which` of a key, as pages still test (`e.keyCode === 13`).
 pub(super) fn legacy_key_code(key: &str) -> f64 {
     let code = match key {
@@ -45,6 +53,11 @@ impl PageSession {
                     show_focus_ring(&mut self.host);
                 }
                 let mut allowed = self.fire_node(target,if down {"keydown"} else {"keyup"},"KeyboardEvent",true,true,init,events);
+                if self.document == document && down && allowed && alt && shift && !ctrl && !meta
+                    && access_key(key).is_some_and(|key| self.invoke_access_key(key, events)) {
+                    self.host.input.suppress_text = true;
+                    return;
+                }
                 // The legacy `keypress` of a key that makes a character (UI Events §A.1.2).
                 let printable = key == "Enter" || key.chars().count() == 1;
                 if self.document == document && down && allowed && printable && !ctrl && !meta {
@@ -73,6 +86,28 @@ impl PageSession {
             }
             _ => {}
         }
+    }
+
+    /// Resolve on the shortcut, so edits, removals and disabled controls
+    /// take effect immediately without maintaining a parallel key map.
+    fn invoke_access_key(&mut self, key: char, events: &mut Events) -> bool {
+        let doc = self.host.owner_document(self.key_target());
+        let dom = &self.host.page.dom;
+        let found = dom.descendants(doc).find_map(|node| {
+            let el = dom.element_data(node)?;
+            if el.ns != Namespace::Html || access_key(el.attr("accesskey")?) != Some(key) { return None; }
+            let target = if el.is_html("label") { labelled_control(dom, doc, node)? } else { node };
+            crate::focus_js::is_focusable(&self.host, target).then_some(target)
+        });
+        let Some(node) = found else { return false };
+        let document = self.document;
+        self.set_focus(Some(node), events);
+        if self.document == document && self.host.input.focus == Some(node)
+            && self.fire_node(node, "click", "MouseEvent", true, true, Default::default(), events)
+            && self.document == document && self.host.is_in_active_doc(node) && !is_disabled(&self.host.page.dom, node) {
+            self.activate(node, events);
+        }
+        true
     }
 
     /// Moves a select's choice by `step` options, round the end when `wrap`.

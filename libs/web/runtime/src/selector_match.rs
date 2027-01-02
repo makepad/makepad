@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! Matcher for DOM selector queries parsed by [`crate::selector_query`].
-use crate::dom_adapter::{directionality, is_checked, is_disabled, is_link, DomElement};
+use crate::dom_adapter::{directionality, element_lang, is_checked, is_disabled, is_link, DomElement};
 use crate::html_controls::{validity_bits, will_validate};
 use crate::js_host::WebHost;
 use crate::selector_query::QueryList;
+use makepad_compact_str::CompactStr;
 use makepad_web_css::selector::{
     attr_matches, heading_level, lang_range_matches, matches_element_state, nth_matches, AttrCase,
     ComplexSelector, Compound, NsPrefix, PseudoClass, SelectorElement, SimpleSelector, HTML_CI_ATTRS,
@@ -55,10 +56,6 @@ impl MatchCtx<'_> {
         c.simples.iter().all(|s| self.match_simple(s, el, as_host))
     }
 
-    fn parent_el(&self, n: NodeId) -> Option<NodeId> {
-        let p = self.dom.parent(n)?;
-        self.dom.element_data(p).map(|_| p)
-    }
     fn el_ns<'a>(&'a self, n: NodeId, data: &ElementData) -> &'a str {
         self.h.element_namespace(n, data.ns).0
     }
@@ -87,7 +84,7 @@ impl MatchCtx<'_> {
                     if (*ns == NsPrefix::None && namespaced) || !local.eq_ignore_ascii_case(name) { return false; }
                     let html = !self.xml_doc && self.el_ns(el, data) == HTML_NS;
                     // On an HTML element the selector's name is lowercased, not the attribute's.
-                    if html && local.bytes().any(|b| b.is_ascii_uppercase()) || !html && local != name { return false; }
+                    if html && local.bytes().any(|b| b.is_ascii_uppercase()) || !html && *name != local { return false; }
                     let fold = match case {
                         AttrCase::Insensitive => true,
                         AttrCase::Sensitive => false,
@@ -244,16 +241,26 @@ impl MatchCtx<'_> {
         makepad_web_css::selector::sibling_index(DomElement::new(self.dom, el), forward, |e| keep(e.node))
     }
 
-    fn matches_lang(&self, el: NodeId, ranges: &[String]) -> bool {
+    fn matches_lang(&self, el: NodeId, ranges: &[CompactStr]) -> bool {
         let mut cur = Some(el);
         let mut found = None;
         while let Some(n) = cur {
-            if let Some(v) = self.dom.get_attr(n, "xml:lang").or_else(|| self.dom.get_attr(n, "lang")) {
-                found = Some(v.to_ascii_lowercase());
-                break;
+            if let Some(data) = self.dom.element_data(n) {
+                let html = self.el_ns(n, data) == HTML_NS;
+                let lang = if self.h.attrs.ns_attrs.contains_key(&n) {
+                    self.h.get_attr_ns(n, Some(makepad_web_dom::XML_NAMESPACE), "lang")
+                        .or_else(|| if html { self.h.get_attr_ns(n, None, "lang") } else { None })
+                } else {
+                    element_lang(data, html)
+                };
+                if let Some(v) = lang {
+                    found = Some(v.to_ascii_lowercase());
+                    break;
+                }
             }
-            cur = self.parent_el(n);
+            cur = self.dom.parent(n).or_else(|| self.dom.shadow_host(n));
         }
+        let found = found.or_else(|| self.dom.document_language_of_node(el).map(str::to_ascii_lowercase));
         let Some(doc_lower) = found.filter(|s| !s.is_empty()) else { return false };
         ranges.iter().any(|r| lang_range_matches(r, &doc_lower))
     }

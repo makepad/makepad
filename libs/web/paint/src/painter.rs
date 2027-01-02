@@ -400,6 +400,7 @@ pub(crate) fn list_background(tree: &PaintableTree) -> Color {
 /// Cost: one walk of the tree; nothing is culled.
 pub fn build_display_list(tree: &PaintableTree, viewport: Size) -> DisplayList {
     let mut list = DisplayList::new(viewport, tree.content_size, list_background(tree));
+    list.scrollbars = crate::painter_box::root_scrollbars(tree, viewport);
     let mut isolate = Vec::new();
     let items = build_items_at_depth(tree, viewport, 0, &mut isolate, &mut list);
     list.items = crate::frame_isolation::isolate_cross_origin(items, &isolate);
@@ -412,24 +413,15 @@ pub fn build_display_list(tree: &PaintableTree, viewport: Size) -> DisplayList {
 pub(crate) fn build_items_at_depth(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
     texts: &mut DisplayList) -> Vec<DisplayItem> {
     let ops = build_ops_with(tree, StickyOps::Displaced);
-    build_items_observed(tree, viewport, depth, isolate, texts, &ops, &mut |_, _| true)
-}
-
-/// [`build_items_at_depth`], telling `observe` how many items are out before each op paints,
-/// and before the viewport's scrollbars (`None`), so a caller can cut the items by op.
-/// A false response skips a leaf that the caller retained from an earlier paint.
-pub(crate) fn build_items_observed(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
-    texts: &mut DisplayList, ops: &[Op], observe: &mut impl FnMut(Option<Op>, usize) -> bool) -> Vec<DisplayItem> {
-    let mut items = paint_ops(tree, viewport, depth, isolate, texts, ops, observe);
-    observe(None, items.len());
-    crate::painter_box::scrollbars(tree, 0, viewport, &mut items);
-    items
+    paint_ops(tree, viewport, depth, isolate, texts, &ops, &mut |_, _| true)
 }
 
 /// Paint a complete sequence of ops. A retained scene can replay an
 /// independent run through the same painter without restacking the page.
+/// `observe` learns how many items are out before each op paints, so a caller can cut the
+/// items by op. A false response skips a leaf that it retained from an earlier paint.
 pub(crate) fn paint_ops(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>,
-    texts: &mut DisplayList, ops: &[Op], observe: &mut impl FnMut(Option<Op>, usize) -> bool) -> Vec<DisplayItem> {
+    texts: &mut DisplayList, ops: &[Op], observe: &mut impl FnMut(Op, usize) -> bool) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     // The kind of each open `Push*`, to emit the matching pop.
     let mut open: Vec<DisplayItem> = Vec::new();
@@ -439,7 +431,7 @@ pub(crate) fn paint_ops(tree: &PaintableTree, viewport: Size, depth: u8, isolate
     let mut stitched = None;
     let root_wrapped = tree.nodes.first().is_some_and(root_wraps_canvas);
     for &op in ops {
-        if !observe(Some(op), items.len()) { continue; }
+        if !observe(op, items.len()) { continue; }
         match op {
             Op::PushRootScroll => {
                 items.push(DisplayItem::PushScroll { id: ScrollId(0), offset: tree.viewport_scroll });
@@ -731,7 +723,7 @@ pub(crate) fn paint_ops(tree: &PaintableTree, viewport: Size, depth: u8, isolate
                 let n = &tree.nodes[i];
                 if visible(&n.style) { table_edges(n.collapsed_edges(), &mut items); }
             }
-            Op::Scrollbars(i) => crate::painter_box::scrollbars(tree, i, viewport, &mut items),
+            Op::Scrollbars(i) => crate::painter_box::scrollbars(tree, i, &mut items),
             Op::Outline { node, rect } => outline(&tree.nodes[node].style, rect, &mut items),
         }
     }

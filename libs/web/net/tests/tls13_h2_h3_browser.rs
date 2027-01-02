@@ -532,7 +532,7 @@ fn wss_loopback_uses_pure_rust_tls13_http11_alpn() {
         url,
         origin: Some(page.origin()),
         protocols: vec![],
-        user_agent: "loopback".into(),
+        user_agent: "loopback".into(), wire_profile: WireProfile::SafariMacOs,
         random_bytes: |b| {
             b.fill(7);
             Ok(())
@@ -578,7 +578,7 @@ fn h3_server(body: &'static [u8]) -> io::Result<(u16, Arc<AtomicBool>, thread::J
                 h3.poll(c)?;
                 while let Some(e) = h3.next_event() {
                     if let H3Event::Finished(id) = e {
-                        h3.respond(c, id, 200, &vec![("content-length".into(), body.len().to_string())], false)?;
+                        h3.respond(c, id, 200, &vec![("content-length".into(), body.len().to_string().into())], false)?;
                         h3.data(c, id, body, true)?;
                     }
                 }
@@ -608,7 +608,7 @@ fn dial_dual_stack(silent: Option<SocketAddr>) -> io::Result<()> {
     let (port, stop, server) = h3_server(b"over h3")?;
     let mut mock = MockTransport::default();
     let mut res = RawHttpResponse::new(200, b"over tcp".to_vec());
-    res.headers = vec![("alt-svc".into(), format!("h3=\"dual.test:{port}\"; ma=60"))];
+    res.headers = vec![("alt-svc".into(), format!("h3=\"dual.test:{port}\"; ma=60").into())];
     mock.insert("GET", &Url::parse("https://dual.test/first").unwrap(), res);
     let (_, pin) = identity(17);
     // First a silent IPv6 peer or the discard prefix (RFC 6666), then IPv4 loopback.
@@ -679,7 +679,7 @@ fn with_h2_websocket(
         assert_eq!(cookie, "sid=1");
         let req = WsHandshakeRequest {
             url, origin: Some(page.origin()), protocols: vec!["echo".into()], cookie: Some(cookie),
-            user_agent: "loopback".into(),
+            user_agent: "loopback".into(), wire_profile: WireProfile::SafariMacOs,
             random_bytes: |b| { b.copy_from_slice(&[1, 2, 3, 4]); Ok(()) },
         };
         let (wake, ready) = std::sync::mpsc::sync_channel(1);

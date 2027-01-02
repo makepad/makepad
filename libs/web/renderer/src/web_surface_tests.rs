@@ -69,6 +69,62 @@ fn scrollbar_geometry_and_drag_math() {
 }
 
 #[test]
+fn css_scrollbars_are_the_live_bars() {
+    use wt::ScrollTrack::*;
+    let view = wt::Size::new(800., 600.);
+    let page = |bars| wt::DisplayList { scrollbars: bars, ..list((800., 600.), (1588., 2400.), None) };
+    let styled = wt::Scrollbars { thickness: 12., gutters: wt::Size::new(12., 12.), ..Default::default() };
+    // The scroll range ends where the scrollport does, not at the gutter's far edge.
+    let bars = bars_of(&page(styled), wt::Point::new(0., 1812.), view);
+    assert_eq!(bars.map(|b| b.unwrap().max_scroll), [800., 1812.]);
+    assert_eq!(bars[1].unwrap().thumb_pos + bars[1].unwrap().thumb_len, 588.);
+    // At the left edge the bar across starts after the bar down, and a right-to-left page
+    // scrolls it from its negative end.
+    let rtl = page(wt::Scrollbars { left: true, reversed: [true, false], ..styled });
+    assert_eq!(bar_tracks(&rtl, view), [Some((12., 788.)), Some((0., 588.))]);
+    let across = |x| bars_of(&rtl, wt::Point::new(x, 0.), view)[0].unwrap();
+    assert_eq!((across(-800.).thumb_pos, across(0.).thumb_pos + across(0.).thumb_len), (0., 788.));
+    // `scrollbar-width: none` and a locked axis have none, whatever overflows.
+    assert_eq!(bar_tracks(&page(wt::Scrollbars { tracks: [Never; 2], ..Default::default() }), view), [None; 2]);
+    let down = page(wt::Scrollbars { tracks: [Never, Auto], ..styled });
+    assert_eq!(bar_tracks(&down, view), [None, Some((0., 600.))]);
+    // `overflow: scroll` keeps the empty track of a gutter, but no overlay bar without a thumb.
+    let fits = |bars| wt::DisplayList { scrollbars: bars, ..list((800., 600.), (788., 588.), None) };
+    let always = wt::Scrollbars { tracks: [Never, Always], ..styled };
+    assert_eq!(bar_tracks(&fits(always), view), [None, Some((0., 600.))]);
+    assert_eq!(bars_of(&fits(always), wt::Point::ZERO, view), [None; 2]);
+    assert_eq!(bar_tracks(&fits(wt::Scrollbars { tracks: [Always; 2], ..Default::default() }), view), [None; 2]);
+}
+
+#[test]
+fn the_pointer_meets_css_scrollbars_where_they_are_drawn() {
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut surface = cx.with_vm(WebSurface::script_new_with_default);
+        let mut show = |surface: &mut WebSurface, bars| surface.set_display_list(&mut cx,
+            Rc::new(wt::DisplayList { scrollbars: bars, ..list((800., 600.), (1600., 2400.), Some((-800., 0.))) }));
+        let thin = wt::Scrollbars { thickness: 6., gutters: wt::Size::new(6., 6.), ..Default::default() };
+        show(&mut surface, thin);
+        assert_eq!([(790., 10.), (787., 10.), (10., 590.)].map(|(x, y)| surface.bar_at(x, y)), [Some(1), None, Some(0)]);
+        show(&mut surface, wt::Scrollbars { tracks: [wt::ScrollTrack::Never; 2], ..Default::default() });
+        assert_eq!([(799., 10.), (10., 599.)].map(|(x, y)| surface.bar_at(x, y)), [None; 2], "the page has its edges to itself");
+        show(&mut surface, wt::Scrollbars { left: true, reversed: [true, false], ..thin });
+        assert_eq!([(3., 10.), (797., 10.)].map(|(x, y)| surface.bar_at(x, y)), [Some(1), None]);
+        surface.press_bar(&mut cx, 0, 6.);
+        let actions = cx.capture_actions(|cx| surface.drag_bar(cx, 800.));
+        let to = actions.filter_widget_actions(surface.uid).find_map(|a| match a.cast::<WebSurfaceAction>() {
+            WebSurfaceAction::ScrollTo { x, y } => Some((x, y)),
+            _ => None,
+        });
+        assert_eq!(to, Some((0., 0.)), "dragged from the far left to the start of a right-to-left page");
+    });
+}
+
+#[test]
 fn live_resize_positions_tracks_at_the_drawable_edges_with_the_committed_scroll_range() {
     let list = list((800., 600.), (1600., 2400.), None);
     for size in [wt::Size::new(1200., 750.), wt::Size::new(400., 450.)] {

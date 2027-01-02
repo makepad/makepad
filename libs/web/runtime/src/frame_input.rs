@@ -34,6 +34,7 @@ pub(crate) fn sequential_tab_index(dom: &Dom, n: NodeId) -> Option<i32> {
     (index >= 0 && !crate::dom_adapter::is_disabled(dom, n)).then_some(index)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct DeepHit {
     /// `None` = top-level document, `Some(iframe_el)` = innermost active iframe hit.
     pub frame: Option<NodeId>,
@@ -61,6 +62,27 @@ fn element_in(dom: &Dom, owners: &HashMap<LayoutNodeId, NodeId>, layout: LayoutN
         node = dom.parent(node).or_else(|| dom.shadow_host(node))?;
     }
     Some(node)
+}
+
+impl crate::js_host::WebHost {
+    /// Where a link or form in `node`'s document goes for target name `target` (the
+    /// element's own, else its document's `<base target>`).
+    pub(crate) fn resolve_target(&self, node: NodeId, target: Option<&str>) -> NavTarget {
+        let dom = &self.page.dom;
+        let doc = self.owner_document(node);
+        let base_target = || dom.descendants(doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("base") && e.attr("target").is_some()))
+            .and_then(|b| dom.get_attr(b, "target"));
+        let name = target.or_else(base_target).unwrap_or("").trim();
+        let own = self.frames.frame_of_doc(doc);
+        let here = |f: Option<NodeId>| f.map_or(NavTarget::Top, NavTarget::Frame);
+        match name.to_ascii_lowercase().as_str() {
+            "" | "_self" => here(own),
+            "_top" => here(crate::frame_proxy::top_context_of(self, own)),
+            "_parent" => here(crate::frame_proxy::parent_context_of(self, own)),
+            "_blank" => NavTarget::NewTab,
+            _ => crate::frames_nav::named_window(self, own, name).map_or(NavTarget::NewTab, NavTarget::Frame),
+        }
+    }
 }
 
 impl PageSession {
@@ -200,25 +222,6 @@ impl PageSession {
         }
         self.host.input.wheel_remainder = wheel.remaining();
         scrolls.notify(self, events)
-    }
-
-    /// Where a link or form in `node`'s document goes for target name `target` (the
-    /// element's own, else its document's `<base target>`).
-    pub(crate) fn resolve_target(&self, node: NodeId, target: Option<&str>) -> NavTarget {
-        let dom = &self.host.page.dom;
-        let doc = self.host.owner_document(node);
-        let base_target = || dom.descendants(doc).find(|&n| dom.element_data(n).is_some_and(|e| e.is_html("base") && e.attr("target").is_some()))
-            .and_then(|b| dom.get_attr(b, "target"));
-        let name = target.or_else(base_target).unwrap_or("").trim();
-        let own = self.node_frame(node);
-        let here = |f: Option<NodeId>| f.map_or(NavTarget::Top, NavTarget::Frame);
-        match name.to_ascii_lowercase().as_str() {
-            "" | "_self" => here(own),
-            "_top" => here(crate::frame_proxy::top_context_of(&self.host, own)),
-            "_parent" => here(crate::frame_proxy::parent_context_of(&self.host, own)),
-            "_blank" => NavTarget::NewTab,
-            _ => crate::frames_nav::named_window(&self.host, own, name).map_or(NavTarget::NewTab, NavTarget::Frame),
-        }
     }
 
     /// Opens `url` in a new tab the way `window.open(url, "_blank")` does, with the page as

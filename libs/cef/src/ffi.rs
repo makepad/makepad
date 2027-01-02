@@ -701,6 +701,107 @@ pub struct cef_client_t {
 }
 
 #[repr(C)]
+pub struct cef_request_handler_t {
+    pub base: cef_base_ref_counted_t,
+    pub on_before_browse: Option<
+        unsafe extern "system" fn(
+            self_: *mut cef_request_handler_t,
+            browser: *mut cef_browser_t,
+            frame: *mut cef_frame_t,
+            request: *mut cef_request_t,
+            user_gesture: c_int,
+            is_redirect: c_int,
+        ) -> c_int,
+    >,
+    pub on_open_urlfrom_tab: cef_unused_callback_t,
+    pub get_resource_request_handler: Option<
+        unsafe extern "system" fn(
+            self_: *mut cef_request_handler_t,
+            browser: *mut cef_browser_t,
+            frame: *mut cef_frame_t,
+            request: *mut cef_request_t,
+            is_navigation: c_int,
+            is_download: c_int,
+            request_initiator: *const cef_string_t,
+            disable_default_handling: *mut c_int,
+        ) -> *mut cef_resource_request_handler_t,
+    >,
+    pub get_auth_credentials: cef_unused_callback_t,
+    pub on_certificate_error: cef_unused_callback_t,
+    pub on_select_client_certificate: cef_unused_callback_t,
+    pub on_render_view_ready: cef_unused_callback_t,
+    pub on_render_process_unresponsive: cef_unused_callback_t,
+    pub on_render_process_responsive: cef_unused_callback_t,
+    pub on_render_process_terminated: cef_unused_callback_t,
+    pub on_document_available_in_main_frame: cef_unused_callback_t,
+}
+
+pub type cef_return_value_t = c_int;
+pub const RV_CANCEL: cef_return_value_t = 0;
+pub const RV_CONTINUE: cef_return_value_t = 1;
+pub const RV_CONTINUE_ASYNC: cef_return_value_t = 2;
+
+#[repr(C)]
+pub struct cef_resource_request_handler_t {
+    pub base: cef_base_ref_counted_t,
+    pub get_cookie_access_filter: cef_unused_callback_t,
+    /// Before a request and again before each address it is redirected to.
+    pub on_before_resource_load: Option<
+        unsafe extern "system" fn(
+            self_: *mut cef_resource_request_handler_t,
+            browser: *mut cef_browser_t,
+            frame: *mut cef_frame_t,
+            request: *mut cef_request_t,
+            callback: *mut cef_callback_t,
+        ) -> cef_return_value_t,
+    >,
+    pub get_resource_handler: cef_unused_callback_t,
+    pub on_resource_redirect: cef_unused_callback_t,
+    pub on_resource_response: cef_unused_callback_t,
+    pub get_resource_response_filter: cef_unused_callback_t,
+    pub on_resource_load_complete: cef_unused_callback_t,
+    pub on_protocol_execution: cef_unused_callback_t,
+}
+
+#[repr(C)]
+pub struct cef_callback_t {
+    pub base: cef_base_ref_counted_t,
+    pub cont: Option<unsafe extern "system" fn(self_: *mut cef_callback_t)>,
+    pub cancel: Option<unsafe extern "system" fn(self_: *mut cef_callback_t)>,
+}
+
+pub type cef_resource_type_t = c_int;
+pub const RT_MAIN_FRAME: cef_resource_type_t = 0;
+pub const RT_SUB_FRAME: cef_resource_type_t = 1;
+
+#[repr(C)]
+pub struct cef_request_t {
+    pub base: cef_base_ref_counted_t,
+    pub is_read_only: cef_unused_callback_t,
+    pub get_url: Option<unsafe extern "system" fn(self_: *mut cef_request_t) -> cef_string_userfree_t>,
+    pub set_url: cef_unused_callback_t,
+    pub get_method: cef_unused_callback_t,
+    pub set_method: cef_unused_callback_t,
+    pub set_referrer: cef_unused_callback_t,
+    pub get_referrer_url: cef_unused_callback_t,
+    pub get_referrer_policy: cef_unused_callback_t,
+    pub get_post_data: cef_unused_callback_t,
+    pub set_post_data: cef_unused_callback_t,
+    pub get_header_map: cef_unused_callback_t,
+    pub set_header_map: cef_unused_callback_t,
+    pub get_header_by_name: cef_unused_callback_t,
+    pub set_header_by_name: cef_unused_callback_t,
+    pub set: cef_unused_callback_t,
+    pub get_flags: cef_unused_callback_t,
+    pub set_flags: cef_unused_callback_t,
+    pub get_first_party_for_cookies: cef_unused_callback_t,
+    pub set_first_party_for_cookies: cef_unused_callback_t,
+    pub get_resource_type: Option<unsafe extern "system" fn(self_: *mut cef_request_t) -> cef_resource_type_t>,
+    pub get_transition_type: cef_unused_callback_t,
+    pub get_identifier: cef_unused_callback_t,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct cef_audio_parameters_t {
     pub size: usize,

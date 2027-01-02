@@ -12,7 +12,7 @@ fn url(s: &str) -> Url {
 fn headers(pairs: &[(&str, &str)]) -> Headers {
     pairs
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| ((*k).into(), (*v).into()))
         .collect()
 }
 
@@ -356,7 +356,7 @@ fn cors_duplicate_headers_mime_and_max_age_hardening() {
         .transport
         .requests()
         .into_iter()
-        .map(|r| r.method)
+        .map(|r| r.method.into())
         .collect();
     assert_eq!(methods, vec!["OPTIONS", "GET"], "combined Accept > 128 bytes must preflight");
 
@@ -367,7 +367,7 @@ fn cors_duplicate_headers_mime_and_max_age_hardening() {
         let mut client = FetchClient::new(mock);
         let mut req = FetchRequest::cors(url(target), origin.clone());
         let values = vec!["a".repeat(size); count];
-        req.headers = values.iter().map(|value| ("Accept".into(), value.clone())).collect();
+        req.headers = values.iter().map(|value| ("Accept".into(), value.as_str().into())).collect();
         assert_eq!(client.fetch(req).unwrap().body, b"ok");
         let sent = client.transport.requests();
         assert_eq!(sent.len(), 1 + usize::from(preflight));
@@ -422,7 +422,7 @@ fn cors_duplicate_headers_mime_and_max_age_hardening() {
         .transport
         .requests()
         .into_iter()
-        .map(|r| r.method)
+        .map(|r| r.method.into())
         .collect();
     assert_eq!(
         methods,

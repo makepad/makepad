@@ -149,12 +149,54 @@ fn text_encoder_encodes_into_as_many_whole_code_points_as_fit() {
     assert_eq!(got, "3,5,0 97 240 159 152 128 0 0,TypeError,TypeError");
 }
 
+#[cfg(feature = "wasm")]
+#[test]
+fn text_codecs_use_shared_views_without_enabling_cross_agent_sharing() {
+    let mut page = session("");
+    let got = eval(&mut page, r#"
+        const Shared = new WebAssembly.Memory({shared: true, initial: 0, maximum: 0}).buffer.constructor;
+        const buffer = new Shared(8), bytes = new Uint8Array(buffer).fill(33);
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        const r = enc.encodeInto('a€中', bytes.subarray(2, 7));
+        const out = [crossOriginIsolated, 'SharedArrayBuffer' in self, r.read, r.written, dec.decode(buffer),
+            dec.decode(new Uint16Array(buffer, 2, 2)), dec.decode(new DataView(buffer, 3, 3))];
+        const stream = new TextDecoderStream();
+        const reader = stream.readable.getReader(), writer = stream.writable.getWriter();
+        reader.read().then(chunk => globalThis.decoded = chunk.value);
+        writer.write(bytes.subarray(2, 6));
+        const name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const port = new MessageChannel().port1;
+        const growing = new Uint8Array(new Shared(8, {maxByteLength: 16}));
+        out.push(name(() => structuredClone(buffer)), name(() => structuredClone(bytes)),
+            name(() => port.postMessage(buffer)), name(() => port.postMessage(bytes)),
+            name(() => enc.encodeInto('a', growing)), name(() => dec.decode(growing)));
+        out.join()
+    "#);
+    assert_eq!(got, "false,false,2,4,!!a€!!,a€,€,DataCloneError,DataCloneError,DataCloneError,DataCloneError,TypeError,TypeError");
+    assert_eq!(eval(&mut page, "decoded"), "a€");
+}
+
+#[test]
+fn text_decoder_validates_input_before_options_and_copies_after_them() {
+    let got = eval(&mut session(""), r#"
+        const d = new TextDecoder(), bytes = new Uint8Array([65]);
+        const out = [d.decode(bytes, {get stream() { bytes[0] = 66; return false; }})];
+        const rab = new ArrayBuffer(4, {maxByteLength: 8});
+        try { d.decode(new DataView(rab), {get stream() { throw new RangeError(); }}); }
+        catch (e) { out.push(e.name); }
+        out.push(d.decode(bytes, {get stream() { bytes.buffer.transfer(); return false; }}), d.decode(bytes));
+        out.join()
+    "#);
+    assert_eq!(got, "B,TypeError,,");
+}
+
 #[test]
 fn a_press_focuses_a_tabindex_element_but_not_over_an_editing_host() {
     let mut page = session(concat!(
         "<style>body{margin:0} div{width:100px;height:20px} #editor{width:50px}</style>",
         "<div id=tab tabindex=0></div><div id=plain></div>",
         "<div id=wrap tabindex=-1 style='height:auto'><div id=editor contenteditable>text</div></div>",
+        "<a id=link href='#'><div id=nested contenteditable>edit</div></a>",
     ));
     let mut focused = |y: f32| {
         for event in [
@@ -166,6 +208,7 @@ fn a_press_focuses_a_tabindex_element_but_not_over_an_editing_host() {
         eval(&mut page, "document.activeElement.id || document.activeElement.tagName")
     };
     assert_eq!([focused(10.0), focused(30.0), focused(50.0)], ["tab", "BODY", "editor"]);
+    assert_eq!(focused(70.0), "nested");
 }
 
 #[test]

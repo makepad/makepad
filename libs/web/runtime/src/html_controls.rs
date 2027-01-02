@@ -6,9 +6,10 @@
 use crate::collections_js::{eval_collection, wrap_collection, LiveCollection, LiveCollectionKind};
 use crate::custom_elements_js::{mutated, set_attr as ce_attr};
 use crate::dom_adapter::{is_checked, is_disabled};
-use crate::form_build::{control_value, input_type, number_to_value, sanitize, value_to_number, StepRange};
+use crate::form_build::{control_value, input_type_name, number_to_value, sanitize, value_to_number, StepRange};
 use crate::interaction::form_owner;
 use crate::js_host::{accessor, arg, field, method, prop, node_receiver, node_parts, with_dom_node, host_parts, with_host, HostAction, HostClass, WebHost};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, PropFlags};
@@ -39,9 +40,7 @@ macro_rules! reflected_attrs {
 pub(crate) use reflected_attrs;
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
-    // HTMLScriptElement: crossOrigin, referrerPolicy & charset
-    let script = h.bootstrap_root_proto("HTMLScriptElement");
-    reflected_attrs!(vm, script, get_string, set_script_attr; "charset" => "charset");
+    install_reflections(vm, h);
     let html_el = h.bootstrap_root_proto("HTMLElement");
     accessor(
         vm,
@@ -59,7 +58,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         }),
         Some(|cx, t, a| {
             let v = arg(a, 0);
-            let s = if v.is_null() { None } else { Some(cx.to_string(v)?.to_string()) };
+            let s = if v.is_null() { None } else { Some(cx.to_string(v)?) };
             let (_, h, n) = node_parts(cx, t)?;
             ce_attr(h, n, "popover", s.as_deref());
             if s.is_none() { h.media.open_popovers.remove(&n); }
@@ -83,16 +82,6 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             Ok(target.map_or(JsValue::NULL, |target| h.wrap_node(vm, target)))
         })), None);
     }
-    accessor(vm, script, "crossOrigin",
-        Some(|cx, t, _| with_dom_node(cx, t, |vm, h, n| {
-            let mode = h.page.dom.get_attr(n, "crossorigin")
-                .map(|s| if s.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" });
-            Ok(mode.map_or(JsValue::NULL, |s| vm.new_string(s)))
-        })),
-        Some(|cx, t, a| set_script_attr(cx, t, "crossorigin", arg(a, 0))));
-    accessor(vm, script, "referrerPolicy",
-        Some(|cx, t, _| get_keyword(cx, t, "referrerpolicy", REFERRER_POLICIES, "", "")),
-        Some(|cx, t, a| set_script_attr(cx, t, "referrerpolicy", arg(a, 0))));
 
     install_validation(vm, h);
     install_controls(vm, h);
@@ -103,6 +92,17 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         let window = crate::window_attributes::receiver(cx, t, true)?;
         let (_, h) = host_parts(cx)?;
         let frame = h.frames.by_window.get(&window).copied();
+        // A later open in this same script must already see the abort.
+        let (doc, parsing) = match frame.and_then(|id| h.frames.by_iframe.get(&id)) {
+            Some(f) => (f.doc, f.parser.is_some()),
+            None => (h.page.doc, h.page.parser.is_some()),
+        };
+        if h.documents.open_parsers.remove(&doc).is_some() || parsing {
+            h.documents.stopped_parsers.insert(doc, crate::documents::ParserStop::Aborted);
+            h.documents.written_deferred.remove(&doc);
+            h.modules.classic.open_write_bytes.remove(&doc);
+        }
+        if frame.is_some() { h.abort_frame_requests(doc); }
         h.actions.push(HostAction::WindowStop(frame));
         Ok(JsValue::UNDEFINED)
     });
@@ -283,8 +283,8 @@ pub(crate) fn value_missing(dom: &Dom, h: &WebHost, n: NodeId) -> bool {
     let Some(e) = dom.element_data(n) else { return false };
     if is_disabled(dom, n) || e.attr("readonly").is_some() { return false; }
     if e.is_html("input") {
-        let kind = input_type(e);
-        if matches!(kind.as_str(), "hidden" | "button" | "submit" | "reset" | "image" | "range" | "color") {
+        let kind = input_type_name(e);
+        if matches!(kind, "hidden" | "button" | "submit" | "reset" | "image" | "range" | "color") {
             return false;
         }
         if kind == "checkbox" {
@@ -306,7 +306,7 @@ pub(crate) fn value_missing(dom: &Dom, h: &WebHost, n: NodeId) -> bool {
             for c in dom.descendants(root) {
                 let Some(ce) = dom.element_data(c) else { continue };
                 if ce.is_html("input")
-                    && input_type(ce) == "radio"
+                    && input_type_name(ce) == "radio"
                     && ce.attr("name") == Some(name)
                     && form_owner(dom, doc, c) == owner
                 {
@@ -316,7 +316,7 @@ pub(crate) fn value_missing(dom: &Dom, h: &WebHost, n: NodeId) -> bool {
             }
             return any_required && !any_checked;
         }
-        return e.attr("required").is_some() && sanitize(e, &kind, control_value(dom, n)).is_empty();
+        return e.attr("required").is_some() && sanitize(e, kind, control_value(dom, n)).is_empty();
     }
     if e.is_html("textarea") {
         return e.attr("required").is_some() && control_value(dom, n).is_empty();
@@ -362,7 +362,7 @@ const OPTIONS_SLOT: &str = "\0options";
 pub(crate) fn will_validate(dom: &Dom, n: NodeId) -> bool {
     let Some(e) = dom.element_data(n) else { return false };
     let candidate = if e.is_html("input") {
-        !matches!(input_type(e).as_str(), "hidden" | "reset" | "button")
+        !matches!(input_type_name(e), "hidden" | "reset" | "button")
     } else if e.is_html("button") {
         crate::form_build::button_type(e) == "submit"
     } else {
@@ -398,21 +398,22 @@ pub(crate) fn validity_bits(h: &WebHost, n: NodeId) -> u16 {
     let custom = if h.attrs.custom_validity.contains_key(&n) { CUSTOM_ERROR } else { 0 };
     let Some(e) = dom.element_data(n) else { return custom };
     let mut bits = custom | u16::from(value_missing(dom, h, n));
-    let kind = if e.is_html("input") { input_type(e) } else { return bits };
+    let kind = if e.is_html("input") { input_type_name(e) } else { return bits };
     let raw = control_value(dom, n);
-    let value = sanitize(e, &kind, raw.clone());
+    let entered = !raw.is_empty();
+    let value = sanitize(e, kind, raw);
     if value.is_empty() {
-        if kind == "number" && !raw.is_empty() { bits |= 1 << 8; }
+        if kind == "number" && entered { bits |= 1 << 8; }
         return bits;
     }
-    let mismatch = match kind.as_str() {
+    let mismatch = match kind {
         "email" if e.attr("multiple").is_some() => !value.split(',').all(is_email),
         "email" => !is_email(&value),
         "url" => makepad_web_net::Url::parse(&value).is_err(),
         _ => false,
     };
     if mismatch { bits |= 1 << 1; }
-    if matches!(kind.as_str(), "text" | "search" | "url" | "tel" | "email" | "password") {
+    if matches!(kind, "text" | "search" | "url" | "tel" | "email" | "password") {
         if let Some(pattern) = e.attr("pattern") {
             let fails = if kind == "email" && e.attr("multiple").is_some() {
                 value.split(',').any(|part| pattern_mismatch(pattern, part))
@@ -422,7 +423,7 @@ pub(crate) fn validity_bits(h: &WebHost, n: NodeId) -> u16 {
             if fails { bits |= 1 << 2; }
         }
     }
-    if let (Some(range), Some(v)) = (StepRange::of(e, &kind), value_to_number(&kind, &value)) {
+    if let (Some(range), Some(v)) = (StepRange::of(e, kind), value_to_number(kind, &value)) {
         // A `time` range with `min` above `max` wraps midnight.
         match (range.min, range.max) {
             (Some(min), Some(max)) if kind == "time" && min > max => {
@@ -527,20 +528,20 @@ fn install_validation(vm: &mut Vm, h: &WebHost) {
         accessor(vm, p, "validationMessage", Some(|cx, t, _| with_dom_node(cx, t, |vm, h, n| {
             let bits = if will_validate(&h.page.dom, n) { validity_bits(h, n) } else { 0 };
             let message = match h.attrs.custom_validity.get(&n) {
-                Some(custom) if bits != 0 => custom.clone(),
-                _ if bits != 0 => VALIDITY_FLAGS[bits.trailing_zeros() as usize].1.to_string(),
-                _ => String::new(),
+                Some(custom) if bits != 0 => custom.as_str(),
+                _ if bits != 0 => VALIDITY_FLAGS[bits.trailing_zeros() as usize].1,
+                _ => "",
             };
-            Ok(vm.new_string(&message))
+            Ok(vm.new_string(message))
         })), None);
         method(vm, p, "setCustomValidity", 1, |cx, t, a| {
             if a.is_empty() { return Err(cx.vm.type_error("setCustomValidity requires 1 argument")); }
-            let message = cx.to_string(a[0])?.to_string();
+            let message = cx.to_string(a[0])?;
             let (_, h, n) = node_parts(cx, t)?;
             if message.is_empty() {
                 h.attrs.custom_validity.remove(&n);
             } else {
-                h.attrs.custom_validity.insert(n, message);
+                h.attrs.custom_validity.insert(n, message.to_string());
             }
             h.dirty.style = true;
             Ok(JsValue::UNDEFINED)
@@ -589,7 +590,7 @@ pub(crate) fn supports_text_selection(dom: &Dom, n: NodeId) -> bool {
     dom.element_data(n).is_some_and(|e| {
         e.is_html("textarea")
             || (e.is_html("input")
-                && matches!(input_type(e).as_str(), "text" | "search" | "url" | "tel" | "password"))
+                && matches!(input_type_name(e), "text" | "search" | "url" | "tel" | "password"))
     })
 }
 
@@ -753,7 +754,7 @@ fn record_selection(h: &mut WebHost, select: NodeId) {
 /// with a form reset.
 fn sync_selectedness(h: &mut WebHost, select: NodeId) {
     let opts = options_of(h, select);
-    let recorded = h.page.dom.element_data(select).and_then(|d| d.form.as_ref()).and_then(|f| f.value.clone());
+    let recorded = h.page.dom.element_data(select).and_then(|d| d.form.as_ref()).and_then(|f| f.value.as_deref());
     let Some(recorded) = recorded else {
         for &opt in opts.iter() { h.attrs.option_selected.remove(&opt); }
         ensure_select_reset(h, select, None);
@@ -838,21 +839,13 @@ fn set_content_attr(cx: &mut JsContext, t: JsValue, attr: &str, value: Option<&s
     mutated(cx, done)
 }
 
-fn set_script_attr(cx: &mut JsContext, t: JsValue, attr: &str, value: JsValue) -> JsResult<JsValue> {
-    let remove = attr == "crossorigin" && value.is_null();
-    let text = if remove { None } else { Some(cx.to_string(value)?.to_string()) };
-    let (_, h, n) = node_parts(cx, t)?;
-    ce_attr(h, n, attr, text.as_deref());
-    Ok(JsValue::UNDEFINED)
-}
-
 pub(crate) fn get_string(cx: &mut JsContext, t: JsValue, attr: &str) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
     Ok(vm.new_string(h.page.dom.get_attr(n, attr).unwrap_or("")))
 }
 
 pub(crate) fn set_string(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue) -> JsResult<JsValue> {
-    let value = cx.to_string(v)?.to_string();
+    let value = cx.to_string(v)?;
     set_content_attr(cx, t, attr, Some(&value))
 }
 
@@ -878,10 +871,12 @@ pub(crate) fn set_bool(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue) -
 /// An enumerated attribute limited to `keywords`; `missing` and `invalid` are its defaults.
 pub(crate) fn get_keyword(cx: &mut JsContext, t: JsValue, attr: &str, keywords: &[&str], missing: &str, invalid: &str) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
-    let keyword = h.page.dom.get_attr(n, attr).map_or(missing, |value| {
-        keywords.iter().find(|k| value.eq_ignore_ascii_case(k)).copied().unwrap_or(invalid)
-    });
-    Ok(vm.new_string(keyword))
+    Ok(vm.new_string(keyword(h.page.dom.get_attr(n, attr), keywords, missing, invalid)))
+}
+
+pub(crate) fn keyword<'a>(value: Option<&str>, keywords: &[&'a str], missing: &'a str, invalid: &'a str) -> &'a str {
+    let Some(value) = value else { return missing };
+    keywords.iter().find(|k| value.eq_ignore_ascii_case(k)).copied().unwrap_or(invalid)
 }
 
 /// The HTML rules for parsing integers.
@@ -903,28 +898,175 @@ fn get_integer(cx: &mut JsContext, t: JsValue, attr: &str, default: i64, min: i6
     Ok(JsValue::number(value as f64))
 }
 
-fn set_unsigned(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue, default: u32) -> JsResult<JsValue> {
+/// Reflected unsigned long attributes use the HTML range 0..=2^31-1.
+pub(crate) fn parse_unsigned(raw: &str) -> Option<u32> {
+    parse_integer(raw).filter(|v| (0..=i64::from(i32::MAX)).contains(v)).map(|v| v as u32)
+}
+
+pub(crate) fn unsigned_or(n: u32, default: u32) -> u32 {
+    if n > i32::MAX as u32 { default } else { n }
+}
+
+pub(crate) fn set_unsigned(cx: &mut JsContext, t: JsValue, attr: &str, v: JsValue, default: u32) -> JsResult<JsValue> {
     let n = cx.to_uint32(v)?;
-    let n = if n > i32::MAX as u32 { default } else { n };
-    set_content_attr(cx, t, attr, Some(&n.to_string()))
+    let n = unsigned_or(n, default);
+    set_content_attr(cx, t, attr, Some(&CompactStr::from(format_args!("{n}"))))
+}
+
+/// The same content attribute can have different IDL conversions on different
+/// interfaces (for example, table.border and img.border).
+enum Reflection {
+    Text,
+    NullToEmpty,
+    Url,
+    Boolean,
+    Long(i32),
+    Unsigned(u32),
+    PositiveUnsigned(u32),
+    Keywords(&'static [&'static str], &'static str),
+    CrossOrigin,
+}
+
+type Attribute = (&'static str, &'static str, Reflection);
+
+fn reflected_get(cx: &mut JsContext, t: JsValue, (interface, attr, kind): Attribute) -> JsResult<JsValue> {
+    let (vm, h, n) = node_parts(cx, t)?;
+    if !crate::html_interfaces::implements(h, n, interface) { return Err(vm.type_error("Illegal invocation")); }
+    let raw = h.page.dom.get_attr(n, attr);
+    Ok(match kind {
+        Reflection::Text | Reflection::NullToEmpty => vm.new_string(raw.unwrap_or("")),
+        Reflection::Boolean => JsValue::from_bool(raw.is_some()),
+        Reflection::Url => vm.new_string(&crate::elem_bindings::reflected_url(h, n, attr)),
+        Reflection::Long(default) => JsValue::from_i32(raw.and_then(parse_integer)
+            .and_then(|n| i32::try_from(n).ok()).unwrap_or(default)),
+        Reflection::Unsigned(default) => JsValue::number(f64::from(raw.and_then(parse_unsigned).unwrap_or(default))),
+        Reflection::PositiveUnsigned(default) => JsValue::number(f64::from(raw.and_then(parse_unsigned).filter(|&n| n != 0).unwrap_or(default))),
+        Reflection::Keywords(keys, default) => vm.new_string(keyword(raw, keys, default, default)),
+        Reflection::CrossOrigin => raw.map_or(JsValue::NULL, |s| vm.new_string(
+            if s.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" })),
+    })
+}
+
+fn reflected_set(cx: &mut JsContext, t: JsValue, (interface, attr, kind): Attribute, value: JsValue) -> JsResult<JsValue> {
+    let (vm, h, n) = node_parts(cx, t)?;
+    if !crate::html_interfaces::implements(h, n, interface) { return Err(vm.type_error("Illegal invocation")); }
+    match kind {
+        Reflection::Boolean => set_bool(cx, t, attr, value),
+        Reflection::NullToEmpty if value.is_null() => set_content_attr(cx, t, attr, Some("")),
+        Reflection::CrossOrigin if value.is_nullish() => set_content_attr(cx, t, attr, None),
+        Reflection::Long(_) => {
+            let number = cx.to_int32(value)?;
+            set_content_attr(cx, t, attr, Some(&CompactStr::from(format_args!("{number}"))))
+        }
+        Reflection::Unsigned(default) => set_unsigned(cx, t, attr, value, default),
+        Reflection::PositiveUnsigned(default) => {
+            let n = cx.to_uint32(value)?;
+            let n = if n == 0 { default } else { unsigned_or(n, default) };
+            set_content_attr(cx, t, attr, Some(&CompactStr::from(format_args!("{n}"))))
+        }
+        _ => set_string(cx, t, attr, value),
+    }
+}
+
+fn install_reflections(vm: &mut Vm, h: &WebHost) {
+    use Reflection::*;
+    macro_rules! attrs {
+        (@key $name:literal) => { $name };
+        (@key $name:literal $attr:literal) => { $attr };
+        ($interface:literal | $($more:literal)|+; $($fields:tt)+) => {{
+            attrs!($interface; $($fields)+);
+            attrs!($($more)|+; $($fields)+);
+        }};
+        ($interface:literal; $($name:literal $(as $attr:literal)? => $kind:expr),+ $(,)?) => {
+            reflected_attrs!(vm, h.bootstrap_root_proto($interface), reflected_get, reflected_set;
+                $($name => ($interface, attrs!(@key $name $($attr)?), $kind)),+)
+        };
+    }
+
+    attrs!("HTMLHtmlElement"; "version" => Text);
+    attrs!("HTMLBaseElement"; "target" => Text);
+    attrs!("HTMLMetaElement"; "httpEquiv" as "http-equiv" => Text, "media" => Text, "scheme" => Text);
+    attrs!("HTMLScriptElement"; "charset" => Text, "event" => Text, "htmlFor" as "for" => Text, "type" => Text);
+    attrs!("HTMLStyleElement"; "type" => Text);
+    attrs!("HTMLTemplateElement"; "htmlFor" as "for" => Text, "sanitize" => Text);
+    attrs!("HTMLLinkElement"; "rel" => Text, "charset" => Text, "rev" => Text, "target" => Text);
+    attrs!("HTMLAnchorElement" | "HTMLAreaElement" | "HTMLLinkElement"; "hreflang" => Text, "type" => Text);
+    attrs!("HTMLAnchorElement" | "HTMLAreaElement"; "target" => Text, "download" => Text, "rel" => Text, "ping" => Text);
+    attrs!("HTMLAnchorElement"; "coords" => Text, "charset" => Text, "name" => Text, "rev" => Text, "shape" => Text);
+    attrs!("HTMLAnchorElement" | "HTMLAreaElement" | "HTMLImageElement" | "HTMLIFrameElement" | "HTMLLinkElement" | "HTMLScriptElement";
+        "referrerPolicy" as "referrerpolicy" => Keywords(REFERRER_POLICIES, ""));
+    attrs!("HTMLImageElement" | "HTMLLinkElement" | "HTMLMediaElement" | "HTMLScriptElement";
+        "crossOrigin" as "crossorigin" => CrossOrigin);
+
+    attrs!("HTMLBodyElement"; "text" => NullToEmpty, "link" => NullToEmpty, "vLink" as "vlink" => NullToEmpty,
+        "aLink" as "alink" => NullToEmpty, "bgColor" as "bgcolor" => NullToEmpty, "background" => Text);
+    attrs!("HTMLDataElement"; "value" => Text);
+    attrs!("HTMLTimeElement" | "HTMLModElement"; "dateTime" as "datetime" => Text);
+    attrs!("HTMLQuoteElement" | "HTMLModElement"; "cite" => Url);
+    attrs!("HTMLBRElement"; "clear" => Text);
+    attrs!("HTMLHRElement"; "color" => Text, "noShade" as "noshade" => Boolean, "size" => Text, "width" => Text);
+    attrs!("HTMLPreElement"; "width" => Long(0));
+    attrs!("HTMLOListElement"; "reversed" => Boolean, "start" => Long(1));
+    attrs!("HTMLLIElement"; "value" => Long(0));
+    attrs!("HTMLLIElement" | "HTMLOListElement" | "HTMLUListElement"; "type" => Text);
+    attrs!("HTMLDirectoryElement" | "HTMLDListElement" | "HTMLMenuElement" | "HTMLOListElement" | "HTMLUListElement";
+        "compact" => Boolean);
+    attrs!("HTMLDivElement" | "HTMLHeadingElement" | "HTMLHRElement" | "HTMLParagraphElement" |
+        "HTMLInputElement" | "HTMLLegendElement" | "HTMLImageElement" | "HTMLIFrameElement" |
+        "HTMLEmbedElement" | "HTMLObjectElement" | "HTMLTableCaptionElement" | "HTMLTableElement"; "align" => Text);
+    attrs!("HTMLInputElement"; "switch" => Boolean, "useMap" as "usemap" => Text);
+    attrs!("HTMLOptGroupElement"; "label" => Text);
+    attrs!("HTMLMapElement" | "HTMLInputElement" | "HTMLButtonElement" | "HTMLSelectElement" | "HTMLTextAreaElement" |
+        "HTMLOutputElement" | "HTMLFieldSetElement" | "HTMLDetailsElement"; "name" => Text);
+    attrs!("HTMLTextAreaElement"; "rows" => PositiveUnsigned(2), "cols" => PositiveUnsigned(20));
+
+    attrs!("HTMLTableElement"; "border" => Text, "frame" => Text, "rules" => Text, "summary" => Text, "width" => Text,
+        "cellPadding" as "cellpadding" => NullToEmpty, "cellSpacing" as "cellspacing" => NullToEmpty);
+    attrs!("HTMLTableColElement" | "HTMLTableSectionElement" | "HTMLTableRowElement" | "HTMLTableCellElement";
+        "align" => Text, "ch" as "char" => Text, "chOff" as "charoff" => Text, "vAlign" as "valign" => Text);
+    attrs!("HTMLTableElement" | "HTMLTableRowElement" | "HTMLTableCellElement"; "bgColor" as "bgcolor" => NullToEmpty);
+    attrs!("HTMLTableColElement"; "width" => Text);
+    attrs!("HTMLTableCellElement"; "axis" => Text, "height" => Text, "width" => Text, "noWrap" as "nowrap" => Boolean);
+
+    attrs!("HTMLImageElement" | "HTMLIFrameElement" | "HTMLMediaElement"; "loading" => Keywords(&["lazy", "eager"], "eager"));
+    attrs!("HTMLImageElement"; "decoding" => Keywords(&["sync", "async", "auto"], "auto"), "isMap" as "ismap" => Boolean,
+        "lowsrc" => Url, "name" => Text);
+    attrs!("HTMLImageElement" | "HTMLObjectElement"; "border" => NullToEmpty);
+    attrs!("HTMLImageElement" | "HTMLEmbedElement" | "HTMLObjectElement" | "HTMLInputElement" | "HTMLMarqueeElement";
+        "hspace" => Unsigned(0), "vspace" => Unsigned(0));
+    attrs!("HTMLImageElement" | "HTMLIFrameElement" | "HTMLFrameElement"; "longDesc" as "longdesc" => Url);
+    attrs!("HTMLIFrameElement"; "allowFullscreen" as "allowfullscreen" => Boolean);
+    attrs!("HTMLIFrameElement" | "HTMLFrameElement"; "scrolling" => Text, "name" => Text,
+        "marginHeight" as "marginheight" => NullToEmpty, "marginWidth" as "marginwidth" => NullToEmpty);
+    attrs!("HTMLFrameElement"; "frameBorder" as "frameborder" => Text, "noResize" as "noresize" => Boolean);
+    attrs!("HTMLFrameSetElement"; "cols" => Text, "rows" => Text);
+    attrs!("HTMLEmbedElement" | "HTMLObjectElement"; "width" => Text, "height" => Text, "type" => Text, "name" => Text);
+    attrs!("HTMLObjectElement"; "archive" => Text, "code" => Text, "declare" => Boolean, "standby" => Text,
+        "codeBase" as "codebase" => Url, "codeType" as "codetype" => Text);
+    attrs!("HTMLParamElement"; "name" => Text, "value" => Text, "type" => Text, "valueType" as "valuetype" => Text);
+    attrs!("HTMLVideoElement"; "width" => Unsigned(0), "height" => Unsigned(0), "playsInline" as "playsinline" => Boolean);
+    attrs!("HTMLFontElement"; "color" => NullToEmpty, "face" => Text, "size" => Text);
+    attrs!("HTMLMarqueeElement"; "behavior" => Text, "direction" => Text, "bgColor" as "bgcolor" => Text,
+        "height" => Text, "width" => Text, "trueSpeed" as "truespeed" => Boolean,
+        "scrollAmount" as "scrollamount" => Unsigned(6), "scrollDelay" as "scrolldelay" => Unsigned(85));
 }
 
 // ----- controls -----
 
-fn input_kind(h: &WebHost, n: NodeId) -> String {
-    h.page.dom.element_data(n).map_or_else(|| "text".into(), input_type)
+fn input_kind(h: &WebHost, n: NodeId) -> &'static str {
+    h.page.dom.element_data(n).map_or("text", input_type_name)
 }
 
 /// `input.value`: the value mode's string, sanitized.
 fn input_value(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
     let Some(e) = h.page.dom.element_data(n) else { return Ok(vm.new_string("")) };
-    let kind = input_type(e);
+    let kind = input_type_name(e);
     if kind == "file" {
         let name = h.attrs.chosen_files.get(&n).and_then(|c| c.first_name());
         return Ok(vm.new_string(&name.map_or(String::new(), |name| format!("C:\\fakepath\\{name}"))));
     }
-    Ok(vm.new_string(&sanitize(e, &kind, control_value(&h.page.dom, n))))
+    Ok(vm.new_string(&sanitize(e, kind, control_value(&h.page.dom, n))))
 }
 
 fn set_input_value(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -949,12 +1091,12 @@ fn assign_input_value(cx: &mut JsContext, t: JsValue, value: String) -> JsResult
 }
 
 /// The state and `valueAsNumber` of an input.
-fn numeric_value(cx: &mut JsContext, t: JsValue) -> JsResult<(String, f64)> {
+fn numeric_value(cx: &mut JsContext, t: JsValue) -> JsResult<(&'static str, f64)> {
     let (_, h, n) = node_parts(cx, t)?;
     let kind = input_kind(h, n);
     let value = h.page.dom.element_data(n)
-        .map(|e| sanitize(e, &kind, control_value(&h.page.dom, n))).unwrap_or_default();
-    let number = value_to_number(&kind, &value).unwrap_or(f64::NAN);
+        .map(|e| sanitize(e, kind, control_value(&h.page.dom, n))).unwrap_or_default();
+    let number = value_to_number(kind, &value).unwrap_or(f64::NAN);
     Ok((kind, number))
 }
 
@@ -970,13 +1112,13 @@ fn set_value_as_number(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResul
     let n = cx.to_number(arg(a, 0))?;
     if n.is_infinite() { return Err(cx.vm.type_error("valueAsNumber must be finite")); }
     let (kind, _) = numeric_value(cx, t)?;
-    if !is_numeric_kind(&kind) { return invalid_state(cx, "valueAsNumber does not apply"); }
-    assign_input_value(cx, t, number_to_value(&kind, n).unwrap_or_default())
+    if !is_numeric_kind(kind) { return invalid_state(cx, "valueAsNumber does not apply"); }
+    assign_input_value(cx, t, number_to_value(kind, n).unwrap_or_default())
 }
 
 fn value_as_date(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let (kind, number) = numeric_value(cx, t)?;
-    if !matches!(kind.as_str(), "date" | "month" | "week" | "time") || number.is_nan() { return Ok(JsValue::NULL); }
+    if !matches!(kind, "date" | "month" | "week" | "time") || number.is_nan() { return Ok(JsValue::NULL); }
     let time = if kind == "month" {
         number_to_value("month", number).and_then(|m| value_to_number("date", &format!("{m}-01"))).unwrap_or(f64::NAN)
     } else {
@@ -993,11 +1135,12 @@ fn set_value_as_date(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         None => return Err(cx.vm.type_error("Expected a Date")),
     };
     let (kind, _) = numeric_value(cx, t)?;
-    if !matches!(kind.as_str(), "date" | "month" | "week" | "time") { return invalid_state(cx, "valueAsDate does not apply"); }
+    if !matches!(kind, "date" | "month" | "week" | "time") { return invalid_state(cx, "valueAsDate does not apply"); }
     let value = time.filter(|t| !t.is_nan()).and_then(|time| {
-        if kind != "month" { return number_to_value(&kind, time); }
-        let date = number_to_value("date", time)?;
-        date.rsplit_once('-').map(|(month, _)| month.to_string())
+        if kind != "month" { return number_to_value(kind, time); }
+        let mut date = number_to_value("date", time)?;
+        date.truncate(date.rfind('-')?);
+        Some(date)
     });
     assign_input_value(cx, t, value.unwrap_or_default())
 }
@@ -1006,13 +1149,13 @@ fn step_value(cx: &mut JsContext, t: JsValue, a: &[JsValue], direction: f64) -> 
     let count = if arg(a, 0).is_undefined() { 1 } else { cx.to_int32(a[0])? };
     let (kind, number) = numeric_value(cx, t)?;
     let range = with_dom_node(cx, t, |_, h, n| {
-        Ok(h.page.dom.element_data(n).and_then(|e| StepRange::of(e, &kind)))
+        Ok(h.page.dom.element_data(n).and_then(|e| StepRange::of(e, kind)))
     })?;
     let Some((range, step)) = range.and_then(|r| r.step.map(|step| (r, step))) else {
         return invalid_state(cx, "The input has no allowed value step");
     };
     let value = if number.is_nan() { 0. } else { number };
-    match range.step_by(value, f64::from(count) * direction, step).and_then(|next| number_to_value(&kind, next)) {
+    match range.step_by(value, f64::from(count) * direction, step).and_then(|next| number_to_value(kind, next)) {
         Some(next) => assign_input_value(cx, t, next),
         None => Ok(JsValue::UNDEFINED),
     }
@@ -1029,10 +1172,11 @@ fn select_all(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue
 
 fn set_range_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if a.is_empty() || a.len() == 2 { return Err(cx.vm.type_error("setRangeText takes 1, 3 or 4 arguments")); }
-    let replacement = cx.to_string(a[0])?.to_string();
+    let replacement = cx.to_string(a[0])?;
     let range = if a.len() > 2 { Some((cx.to_uint32(a[1])? as usize, cx.to_uint32(a[2])? as usize)) } else { None };
-    let mode = if arg(a, 3).is_undefined() { "preserve".to_string() } else { cx.to_string(a[3])?.to_string() };
-    if !matches!(mode.as_str(), "select" | "start" | "end" | "preserve") {
+    let mode = if arg(a, 3).is_undefined() { None } else { Some(cx.to_string(a[3])?) };
+    let mode = mode.as_deref().unwrap_or("preserve");
+    if !matches!(mode, "select" | "start" | "end" | "preserve") {
         return Err(cx.vm.type_error("Unknown selection mode"));
     }
     let done = with_dom_node(cx, t, |vm, h, n| {
@@ -1044,7 +1188,7 @@ fn set_range_text(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsV
         let (start, end) = (start.min(len), end.min(len));
         let added = replacement.encode_utf16().count();
         let new_end = start + added;
-        match mode.as_str() {
+        match mode {
             "select" => (sel_start, sel_end) = (start, new_end),
             "start" => (sel_start, sel_end) = (start, start),
             "end" => (sel_start, sel_end) = (new_end, new_end),
@@ -1101,10 +1245,10 @@ fn show_selection(h: &mut WebHost, n: NodeId) {
 }
 
 fn set_select_value(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let value = cx.to_string(arg(a, 0))?.to_string();
+    let value = cx.to_string(arg(a, 0))?;
     let (_, h, n) = node_parts(cx, t)?;
     let options = options_of(h, n);
-    let chosen = options.iter().copied().find(|&o| option_value(&h.page.dom, o) == value);
+    let chosen = options.iter().copied().find(|&o| option_value(&h.page.dom, o) == *value);
     for &o in options.iter() {
         h.attrs.option_selected.insert(o, Some(o) == chosen);
     }
@@ -1165,7 +1309,7 @@ fn output_default(cx: &mut JsContext, t: JsValue) -> JsResult<Option<String>> {
 }
 
 fn set_output_value(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let value = cx.to_string(arg(a, 0))?.to_string();
+    let value = cx.to_string(arg(a, 0))?;
     if output_default(cx, t)?.is_none() {
         let text = text_of(cx, t)?;
         let n = node_receiver(cx, t)?;
@@ -1176,12 +1320,12 @@ fn set_output_value(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<J
 }
 
 fn set_output_default(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let value = cx.to_string(arg(a, 0))?.to_string();
+    let value = cx.to_string(arg(a, 0))?;
     if output_default(cx, t)?.is_none() {
         set_text_content(cx, t, &value)?;
     } else {
         let n = node_receiver(cx, t)?;
-        with_host(cx, |_, h| { h.attrs.output_default.insert(n, value); Ok(()) })?;
+        with_host(cx, |_, h| { h.attrs.output_default.insert(n, value.to_string()); Ok(()) })?;
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1201,7 +1345,10 @@ pub(crate) fn reset_outputs(cx: &mut JsContext, form: NodeId) -> JsResult<()> {
 // ----- meter and progress -----
 
 fn number_attr(dom: &Dom, n: NodeId, attr: &str) -> Option<f64> {
-    dom.get_attr(n, attr).and_then(crate::form_build::parse_float)
+    // HTML parsing accepts a decimal prefix, including an optional plus.
+    // Input value sanitization separately requires a valid number throughout.
+    let text = dom.get_attr(n, attr)?.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    makepad_js::value::decimal_prefix(text).filter(|v| v.is_finite())
 }
 
 /// `value`, `min`, `max`, `low`, `high`, `optimum` of a `meter`, in that order.
@@ -1241,7 +1388,7 @@ fn is_labelable(dom: &Dom, n: NodeId) -> bool {
     dom.element_data(n).is_some_and(|e| {
         e.form_associated || e.ns == Namespace::Html
             && matches!(e.tag.as_str(), "button" | "input" | "meter" | "output" | "progress" | "select" | "textarea")
-            && !(e.tag == "input" && input_type(e) == "hidden")
+            && !(e.tag == "input" && input_type_name(e) == "hidden")
     })
 }
 
@@ -1289,7 +1436,7 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
     })), Some(|cx, t, a| set_string(cx, t, "type", arg(a, 0))));
     accessor(vm, input, "valueAsNumber", Some(|cx, t, _| {
         let (kind, number) = numeric_value(cx, t)?;
-        Ok(JsValue::number(if is_numeric_kind(&kind) { number } else { f64::NAN }))
+        Ok(JsValue::number(if is_numeric_kind(kind) { number } else { f64::NAN }))
     }), Some(set_value_as_number));
     accessor(vm, input, "valueAsDate", Some(value_as_date), Some(set_value_as_date));
     method(vm, input, "stepUp", 0, |cx, t, a| step_value(cx, t, a, 1.));
@@ -1310,10 +1457,11 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
         "required" => "required", "formNoValidate" => "formnovalidate");
     accessor(vm, input, "size", Some(|cx, t, _| get_integer(cx, t, "size", 20, 1, i64::from(i32::MAX), false)),
         Some(|cx, t, a| {
-            if cx.to_uint32(arg(a, 0))? == 0 {
+            let size = cx.to_uint32(arg(a, 0))?;
+            if size == 0 {
                 return with_host(cx, |vm, h| Err(h.dom_exception(vm, "IndexSizeError", "size must be positive")));
             }
-            set_unsigned(cx, t, "size", arg(a, 0), 20)
+            set_content_attr(cx, t, "size", Some(&CompactStr::from(format_args!("{}", unsigned_or(size, 20)))))
         }));
     macro_rules! image_sides {
         ($($side:literal),+) => { $(accessor(vm, input, $side, Some(|cx, t, _| {
@@ -1348,7 +1496,7 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
                     if n < 0 {
                         return with_host(cx, |vm, h| Err(h.dom_exception(vm, "IndexSizeError", "A length cannot be negative")));
                     }
-                    set_content_attr(cx, t, $attr, Some(&n.to_string()))
+                    set_content_attr(cx, t, $attr, Some(&CompactStr::from(format_args!("{n}"))))
                 }));)+ };
         }
         lengths!("maxLength" => "maxlength", "minLength" => "minlength");
@@ -1361,17 +1509,13 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
         let text = text_of(cx, t)?;
         Ok(cx.vm.new_string(&text))
     }), Some(|cx, t, a| {
-        let value = cx.to_string(arg(a, 0))?.to_string();
+        let value = cx.to_string(arg(a, 0))?;
         set_text_content(cx, t, &value)?;
         Ok(JsValue::UNDEFINED)
     }));
     accessor(vm, textarea, "textLength", Some(|cx, t, _| with_dom_node(cx, t, |_, h, n| {
         Ok(JsValue::number(control_value(&h.page.dom, n).encode_utf16().count() as f64))
     })), None);
-    accessor(vm, textarea, "rows", Some(|cx, t, _| get_integer(cx, t, "rows", 2, 1, i64::from(i32::MAX), false)),
-        Some(|cx, t, a| set_unsigned(cx, t, "rows", arg(a, 0), 2)));
-    accessor(vm, textarea, "cols", Some(|cx, t, _| get_integer(cx, t, "cols", 20, 1, i64::from(i32::MAX), false)),
-        Some(|cx, t, a| set_unsigned(cx, t, "cols", arg(a, 0), 20)));
     reflected_attrs!(vm, textarea, get_string, set_string; "autocomplete" => "autocomplete", "dirName" => "dirname",
         "placeholder" => "placeholder", "wrap" => "wrap");
     reflected_attrs!(vm, textarea, get_bool, set_bool; "required" => "required", "readOnly" => "readonly");
@@ -1397,10 +1541,10 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
         Ok(options_of(h, n).get(i).map_or(JsValue::NULL, |&o| h.wrap_node(vm, o)))
     });
     method(vm, select, "namedItem", 1, |cx, t, a| {
-        let name = cx.to_string(arg(a, 0))?.to_string();
+        let name = cx.to_string(arg(a, 0))?;
         let (vm, h, n) = node_parts(cx, t)?;
         let found = options_of(h, n).iter().copied().find(|&o| {
-            !name.is_empty() && (h.page.dom.get_attr(o, "id") == Some(&name) || h.page.dom.get_attr(o, "name") == Some(&name))
+            !name.is_empty() && (h.page.dom.get_attr(o, "id") == Some(&*name) || h.page.dom.get_attr(o, "name") == Some(&*name))
         });
         Ok(found.map_or(JsValue::NULL, |o| h.wrap_node(vm, o)))
     });
@@ -1456,8 +1600,8 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
             let document = h.owner_document(n);
             let url = match h.page.dom.get_attr(n, "formaction").map(str::trim).filter(|a| !a.is_empty()) {
                 Some(a) => makepad_web_net::Url::parse_with_base(a, &h.document_base(document))
-                    .map_or_else(|_| a.to_string(), |u| u.to_string()),
-                None => h.document_url(document).to_string(),
+                    .map_or(std::borrow::Cow::Borrowed(a), |u| u.as_str().into()),
+                None => h.document_url(document).as_str().into(),
             };
             Ok(vm.new_string(&url))
         })), Some(|cx, t, a| set_string(cx, t, "formaction", arg(a, 0))));
@@ -1479,9 +1623,7 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
 
     // HTMLAnchorElement, HTMLAreaElement
     let area = h.bootstrap_root_proto("HTMLAreaElement");
-    reflected_attrs!(vm, h.bootstrap_root_proto("HTMLAnchorElement"), get_string, set_string; "target" => "target", "download" => "download", "rel" => "rel");
-    reflected_attrs!(vm, area, get_string, set_string; "target" => "target", "download" => "download", "rel" => "rel",
-        "alt" => "alt", "coords" => "coords", "shape" => "shape");
+    reflected_attrs!(vm, area, get_string, set_string; "alt" => "alt", "coords" => "coords", "shape" => "shape");
     reflected_attrs!(vm, area, get_bool, set_bool; "noHref" => "nohref");
 
     // HTMLFormElement
@@ -1524,9 +1666,9 @@ fn install_controls(vm: &mut Vm, h: &WebHost) {
         Some(|cx, t, a| set_double(cx, t, "value", arg(a, 0))));
     accessor(vm, progress, "max", Some(|cx, t, _| progress_get(cx, t, 1)), Some(|cx, t, a| {
         // A non-positive `max` leaves the attribute as it is.
-        let n = cx.to_number(arg(a, 0))?;
-        if n.is_finite() && n <= 0. { return Ok(JsValue::UNDEFINED); }
-        set_double(cx, t, "max", arg(a, 0))
+        let n = crate::js_host::idl_num(cx, arg(a, 0), false, "max")?;
+        if n <= 0. { return Ok(JsValue::UNDEFINED); }
+        set_content_attr(cx, t, "max", Some(&makepad_js::value::number_to_string(n)))
     }));
     accessor(vm, progress, "position", Some(|cx, t, _| progress_get(cx, t, 2)), None);
 }

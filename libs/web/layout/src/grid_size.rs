@@ -3,6 +3,7 @@
 //! expansion, intrinsic sizing (§11.5), track maximization (§11.6), and
 //! flexible track resolution (§11.7).
 
+use makepad_compact_str::CompactStr;
 use crate::bfc::{box_edges, clamp, content_size, min_max, natural_size, natural_ratio, ratio_box, ratio_w, resolve_width_value, Ctx, EPS};
 use crate::box_tree::BoxKind;
 use crate::grid::{ non_stretch_replaced, scrolls_axis, Grid};
@@ -125,7 +126,7 @@ pub(crate) fn expand_bounded(
     gap: f32,
     repeat_names: Option<&[(usize, Vec<Vec<String>>)]>,
     intrinsic: Option<RepeatSpace>,
-) -> (Vec<Track>, Vec<(String, usize)>) {
+) -> (Vec<Track>, Vec<(CompactStr, usize)>) {
     // Grid 1 §7.2.3.2 & Sizing 3: min-size wins over max-size when both are definite.
     let eff_max = if max_avail.is_finite() { max_avail.max(min_avail) } else { max_avail };
     let eff_avail = available.or_else(|| {
@@ -150,7 +151,7 @@ pub(crate) fn expand_bounded(
     for (entry_idx, entry) in entries.iter().enumerate() {
         let (pattern, n, fit, is_repeat): (&[_], usize, bool, bool) = match entry {
             TrackEntry::LineNames(list) => {
-                names.extend(list.iter().map(|n| (n.clone(), tracks.len())));
+                names.extend(list.iter().map(|n| (n.as_str().into(), tracks.len())));
                 continue;
             }
             TrackEntry::Size(size) => (std::slice::from_ref(size), 1, false, false),
@@ -180,7 +181,7 @@ pub(crate) fn expand_bounded(
                     for (slot, list) in lns.iter().enumerate() {
                         let line = start_line + slot;
                         if line <= max_line {
-                            names.extend(list.iter().map(|nm| (nm.clone(), line)));
+                            names.extend(list.iter().map(|nm| (nm.as_str().into(), line)));
                         }
                     }
                 }

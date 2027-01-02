@@ -52,7 +52,7 @@ fn build(engine: &StyleEngine, vp: ViewportCtx, n: &N, parent: Option<&ComputedS
         N::Text(text) => LayoutInputNode::text(id, text),
         N::Img(decl, natural) => LayoutInputNode::Element {
             id: LayoutNodeId(id),
-            tag: "img".to_string(),
+            tag: "img".into(),
             style: engine.compute_style(El("img"), parent, &parse_inline_style(decl), vp).into(),
             children: Vec::new(),
             table_span: TableSpan::ONE,

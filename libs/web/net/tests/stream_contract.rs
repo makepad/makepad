@@ -181,6 +181,20 @@ fn upload_is_chunked_and_independently_cancellable() {
 }
 
 #[test]
+fn buffered_transport_obeys_the_declared_message_boundary() {
+    let url = Url::parse("https://example.test/a").unwrap();
+    let mut transport = MockTransport::default();
+    let mut reply = RawHttpResponse::new(200, b"bodytrailing".to_vec());
+    reply.headers.push(("Content-Length".into(), "4".into()));
+    transport.insert("GET", &url, reply);
+    let mut request = StreamRequest::new("GET", url);
+    request.window = 4;
+    let mut body = transport.round_trip_stream(request, CancelToken::new()).unwrap().body;
+    assert_eq!(body.buffered_len(), Some(4));
+    assert_eq!(body.collect_bounded(4).unwrap(), b"body");
+}
+
+#[test]
 fn incomplete_or_failed_body_never_ends_cleanly() {
     for reply in [
         "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc",
@@ -363,7 +377,7 @@ fn shared_default_and_configured_header_budgets() {
         let h1 = SocketTransport.round_trip_stream(req, CancelToken::new()).map(|r| r.head.headers);
         peer.join().unwrap();
         let h2 = h2_response(size, &limits).map(|r| r.headers);
-        let fields = vec![(":status".into(), "200".into()), ("x".into(), "a".repeat(size))];
+        let fields = vec![(":status".into(), "200".into()), ("x".into(), "a".repeat(size).into())];
         let block = h3::qpack::encode(&fields).unwrap();
         let h3 = h3::qpack::decode(&block, &limits);
         for (protocol, result) in [("h1", h1), ("h2", h2), ("h3", h3)] {

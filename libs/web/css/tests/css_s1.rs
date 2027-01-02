@@ -1015,3 +1015,41 @@ fn ahem_precompute_matches_declared_font_face_ranges() {
     e.clear_author_stylesheets();
     assert!(!ahem(&e, "Fixture", 400), "stylesheet reset removes the alias");
 }
+
+/// Resolved values of the lists that repeat over the background layers. An unset list, one set to
+/// its initial value and `initial` are one computed value.
+#[test]
+fn background_layer_lists_serialize_and_compare_by_computed_value() {
+    let (engine, mut doc) = (StyleEngine::new(), Doc::default());
+    let root = doc.add(None, "div", &[]);
+    let vp = ViewportCtx::default();
+    let style = |inline: &str| style_of(&engine, &doc, root, inline, vp);
+    let read = |inline: &str| ["size", "position", "position-x", "position-y", "repeat", "origin", "clip"].map(|name| {
+        makepad_web_css::serialize_computed_property(&style(inline), None, None, Default::default(), &format!("background-{name}"))
+    });
+    let unset = ["auto", "0% 0%", "0%", "0%", "repeat", "padding-box", "border-box"];
+    for inline in ["", "color: red; border: 1px solid red", "background: green",
+        "background-size: auto; background-position: 0% 0%; background-repeat: repeat; background-origin: padding-box; background-clip: border-box",
+        "background-image: url(a.png), url(b.png)"] {
+        assert_eq!(read(inline), unset, "{inline}");
+    }
+    let layers = "background-image: url(a.png), url(b.png), url(c.png); background-size: cover, 10px auto; \
+        background-position: left 5px top 25%, 0 0; background-repeat: no-repeat, repeat, space round; \
+        background-origin: border-box, content-box; background-clip: padding-box, border-box";
+    assert_eq!(read(layers), ["cover, 10px auto", "5px 25%, 0px 0px", "5px, 0px", "25%, 0px", "no-repeat, repeat, space round",
+        "border-box, content-box", "padding-box, border-box"]);
+    let repeated = read("background-size: auto, auto; background-clip: border-box, border-box");
+    assert_eq!(repeated[0], "auto, auto", "two equal size layers stay two");
+    assert_eq!(repeated[6], "border-box, border-box", "two equal clip layers stay two");
+    let shorthand = |inline: &str| makepad_web_css::serialize_computed_property(&style(inline), None, None, Default::default(), "background");
+    assert_eq!(shorthand("background: green"), "rgb(0, 128, 0) none repeat scroll 0% 0% / auto padding-box border-box");
+    assert_eq!(shorthand("background-image: url(a.png), url(b.png)"), "", "lists of unequal length have no shorthand");
+    let lists = |inline: &str| {
+        let p = style(inline).box_style.paint;
+        (p.background_sizes.clone(), p.background_positions.clone(), p.background_repeats.clone(), p.background_origins.clone(), p.background_clips.clone())
+    };
+    for initial in ["background: green", "background-size: auto auto", "background-position: left top; background-clip: initial"] {
+        assert_eq!(lists(""), lists(initial), "{initial}");
+    }
+    assert_ne!(lists(""), lists("background-size: auto, auto"));
+}

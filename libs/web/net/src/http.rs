@@ -8,9 +8,10 @@ use crate::ws::OpeningQueues;
 use crate::stream::{CancelToken, EarlyHints, Frame, IncomingBody, OutgoingBody, StreamHead, StreamRequest, StreamResponse};
 use crate::tls_stream::{initiator, timed_out, tls_hello_profile, with_initiator, AddressSpace, BrowserStream, Dial};
 use makepad_os_net::tls13::{TlsClientConfig, TlsHelloProfile, TlsSessionCache};
+use makepad_compact_str::CompactStr;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
@@ -41,10 +42,10 @@ pub(crate) use http_tokens;
 
 /// Order and repeated fields (especially Set-Cookie) are significant.
 /// Values represent HTTP octets as Latin-1.
-pub type Headers = Vec<(String, String)>;
+pub type Headers = Vec<(CompactStr, CompactStr)>;
 
 pub(crate) fn values<'a>(
-    headers: &'a [(String, String)], name: &'a str,
+    headers: &'a [(CompactStr, CompactStr)], name: &'a str,
 ) -> impl DoubleEndedIterator<Item = &'a str> {
     headers
         .iter()
@@ -54,7 +55,7 @@ pub(crate) fn values<'a>(
 /// Joining zero, one or several fields preserves missing vs present-but-empty.
 /// A singleton borrows the header directly, including cache selector comparisons.
 pub(crate) fn joined_values<'a>(
-    headers: &'a [(String, String)], name: &'a str, separator: &str,
+    headers: &'a [(CompactStr, CompactStr)], name: &'a str, separator: &str,
 ) -> Option<Cow<'a, str>> {
     let mut parts = values(headers, name);
     let mut joined = Cow::Borrowed(parts.next()?);
@@ -159,9 +160,9 @@ pub fn is_valid_header_value(value: &str) -> bool {
 
 /// Normalizes a header value per WHATWG Fetch §2.2.2: strips leading and trailing
 /// HTTP whitespace (`\t`, `\n`, `\r`, `' '`) and validates no internal NUL/LF/CR or `> 0xFF`.
-pub fn normalize_header_value(value: &str) -> Option<String> {
+pub fn normalize_header_value(value: &str) -> Option<CompactStr> {
     let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
-    valid_value(trimmed).then(|| trimmed.to_owned())
+    valid_value(trimmed).then(|| trimmed.into())
 }
 
 /// Splits a list field on commas outside quoted strings.
@@ -209,11 +210,19 @@ pub(crate) fn connection_field(name: &str) -> bool {
 }
 
 /// Each octet is one Latin-1 character, even for a sequence that also forms valid UTF-8.
-pub(crate) fn latin1(bytes: Vec<u8>) -> String {
+pub(crate) fn latin1(bytes: &[u8]) -> CompactStr {
     if bytes.is_ascii() {
-        return String::from_utf8(bytes).expect("ASCII is UTF-8");
+        return std::str::from_utf8(bytes).expect("ASCII is UTF-8").into();
     }
-    bytes.into_iter().map(char::from).collect()
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// A field name as HTTP/2 and CORS compare it.
+pub fn lowercase(name: &str) -> CompactStr {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return name.into();
+    }
+    name.chars().map(|c| c.to_ascii_lowercase()).collect()
 }
 
 /// Limits for a request head the browser composes. Its own default fields
@@ -254,7 +263,7 @@ pub(crate) fn check_headers(fields: &Headers, limits: &NetLimits) -> Result<usiz
 
 #[derive(Clone, Debug)]
 pub struct RawHttpRequest {
-    pub method: String,
+    pub method: CompactStr,
     pub url: Url,
     pub headers: Headers,
     pub body: Vec<u8>,
@@ -295,7 +304,7 @@ pub struct RawHttpResponse {
     pub status: u16,
     /// The reason phrase of the status line: empty over HTTP/2 and HTTP/3, `None` for a
     /// response that did not come off a wire.
-    pub status_text: Option<String>,
+    pub status_text: Option<CompactStr>,
     pub headers: Headers,
     pub body: Vec<u8>,
 }
@@ -478,7 +487,7 @@ impl NetTransport for MockTransport {
         self.requests.lock().unwrap().push(req.clone());
         let res = self
             .routes
-            .get(&(req.method.clone(), req.url.without_fragment()))
+            .get(&(req.method.to_string(), req.url.without_fragment()))
             .ok_or(NetError::NoMockRoute)?;
         check_headers(&res.headers, limits)?;
         if res.body.len() > limits.max_body_bytes {
@@ -491,6 +500,8 @@ impl NetTransport for MockTransport {
 enum Fresh {
     Http1(H1Conn),
     Http2(h2::Client),
+    /// A live session of another origin that answers for this one too.
+    Coalesced(h2::Client),
 }
 struct H1Conn {
     id: u64,
@@ -545,6 +556,8 @@ fn asking_space() -> AddressSpace {
 #[derive(Default)]
 struct Hosts {
     pools: HashMap<Origin, HostPool>,
+    /// Origins a shared session refused with `421`: they get connections of their own.
+    direct: HashSet<Origin>,
     swept: Option<Instant>,
 }
 
@@ -644,9 +657,10 @@ impl Pool {
                 }
             })?,
         };
+        let reused = reused || matches!(fresh, Fresh::Coalesced(_));
         if let Some(timing) = timing { timing.set_connect(dial, reused); }
         match fresh {
-            Fresh::Http2(client) => {
+            Fresh::Http2(client) | Fresh::Coalesced(client) => {
                 lease.publish(Some(client.clone()));
                 Ok(Route::Shared(client))
             }
@@ -655,6 +669,35 @@ impl Pool {
                 Ok(Route::Exclusive(lease, conn, reused))
             }
         }
+    }
+
+    /// A live session of another origin that may answer for `url` as well (RFC 9113 §9.1.1): its
+    /// peer's verified certificate names the host, and is at an address the host resolves to
+    /// and the running initiator may reach. A redirect to `www.` then costs no handshake.
+    fn coalesced(&self, url: &Url, host: &str, timeout: Duration, cancel: Option<&CancelToken>) -> Option<h2::Client> {
+        let (origin, port) = (url.origin(), url.effective_port()?);
+        let sessions: Vec<h2::Client> = {
+            let hosts = self.hosts.lock().unwrap();
+            if hosts.direct.contains(&origin) { return None; }
+            hosts.pools.iter().filter(|(other, _)| matches!(other, Origin::Tuple { scheme, port: p, .. } if scheme == "https" && *p == port))
+                .flat_map(|(_, pool)| pool.h2.iter().flatten()).filter(|client| client.accepting()).cloned().collect()
+        };
+        let now = u64::try_from(makepad_civil_time::now_secs()).ok()?;
+        let mut sessions = sessions.into_iter().filter(|client| client.vouches_for(host, now)).peekable();
+        sessions.peek()?;
+        let until = Instant::now().checked_add(timeout);
+        let addrs = crate::tls_stream::lookup_until(host, port, until, cancel).and_then(crate::tls_stream::admit).ok()?;
+        sessions.find(|client| addrs.iter().any(|addr| addr.ip().to_canonical() == client.peer_ip().to_canonical()))
+    }
+
+    /// Keeps `url`'s origin off sessions of others from now on: `client`, one of them, refused it
+    /// with `421`, so the request may be sent again on a connection of its own (RFC 9110 §15.5.20).
+    fn misdirected(&self, url: &Url, client: &h2::Client) {
+        let (origin, mut hosts) = (url.origin(), self.hosts.lock().unwrap());
+        if let Some(host) = hosts.pools.get_mut(&origin) {
+            host.h2.iter_mut().for_each(|slot| if slot.as_ref().is_some_and(|c| c.conn_id() == client.conn_id()) { *slot = None });
+        }
+        hosts.direct.insert(origin);
     }
 
     fn round_trip(
@@ -726,10 +769,12 @@ impl Pool {
             };
             match client.round_trip_timed(req, limits, metadata.as_deref_mut(), &mut on_chunk, cancel) {
                 Ok(response) => {
+                    if client.refuses(&req.url, response.status) { self.misdirected(&req.url, &client); }
                     finish(metadata);
                     return Ok(response);
                 }
                 Err(h2::Failure::Error(err)) => return Err(err),
+                Err(h2::Failure::Misdirected) => self.misdirected(&req.url, &client),
                 Err(h2::Failure::Unprocessed) if retried =>
                     return Err(NetError::InvalidHttp("HTTP/2 peer declined stream after retry")),
                 Err(h2::Failure::Unprocessed) => {
@@ -985,11 +1030,24 @@ impl TcpTransport {
     }
 
     fn connect(&self, url: &Url, limits: &NetLimits, timing: Option<&mut ConnectTiming>, cancel: Option<&CancelToken>) -> Result<Fresh, NetError> {
-        let (socket, profile) = self.dial(url, &ALPN, limits, timing, cancel)?;
-        match (profile, socket.negotiated_alpn()) {
-            (H2Profile::Chromium, Some(b"h2")) => Ok(Fresh::Http2(h2::Client::start_with_profile(socket, profile, limits.max_head_bytes)?)),
-            _ => negotiated(socket, profile),
+        // Names the Web PKI alone vouches for; a custom config or a pin says nothing of other hosts.
+        let web_pki = match url.host() {
+            Some(Host::Domain(host)) if url.scheme() == "https" && self.tls.is_none() && !crate::tls_stream::is_loopback_host(host) => Some(host),
+            _ => None,
+        };
+        if let Some(client) = web_pki.and_then(|host| self.pool.coalesced(url, host, limits.connect_timeout, cancel)) {
+            return Ok(Fresh::Coalesced(client));
         }
+        let (socket, profile) = self.dial(url, &ALPN, limits, timing, cancel)?;
+        let leaf = web_pki.and_then(|host| Some((host, socket.peer_leaf()?.to_vec())));
+        let fresh = match (profile, socket.negotiated_alpn()) {
+            (H2Profile::Chromium, Some(b"h2")) => Fresh::Http2(h2::Client::start_with_profile(socket, profile, limits.max_head_bytes)?),
+            _ => negotiated(socket, profile)?,
+        };
+        Ok(match (fresh, leaf) {
+            (Fresh::Http2(client), Some((host, leaf))) => Fresh::Http2(client.verified(host, leaf)),
+            (fresh, _) => fresh,
+        })
     }
 
     /// A connection on which every single read and write waits for progress as long as `limits` allows.
@@ -1162,6 +1220,10 @@ impl NetTransport for TcpTransport {
                     match client.round_trip_stream(&req, &limits, window, cancel.clone(), &mut timing, hints) {
                         Ok(response) => return finish(response, timing),
                         Err(h2::Failure::Error(err)) => return Err(err),
+                        Err(h2::Failure::Misdirected) => {
+                            self.pool.misdirected(&req.url, &client);
+                            continue;
+                        }
                         Err(h2::Failure::Unprocessed) if retried =>
                             return Err(NetError::InvalidHttp("HTTP/2 peer declined stream after retry")),
                         Err(h2::Failure::Unprocessed) => client.retire(),
@@ -1265,22 +1327,23 @@ pub(crate) fn authority(url: &Url) -> Option<impl fmt::Display + '_> {
 fn request_head(req: &RawHttpRequest, limits: &NetLimits, profile: H2Profile, length: Option<usize>) -> Result<Vec<u8>, NetError> {
     let limits = &request_limits(limits);
     let chromium = profile == H2Profile::Chromium;
-    let target = req.url.target();
     let host = authority(&req.url).ok_or(NetError::InvalidHttp("missing HTTP host"))?;
-    let mut head = format!("{} {target} HTTP/1.1\r\nHost: {host}\r\n", req.method);
+    let fields: usize = req.headers.iter().map(|(name, value)| name.len() + value.len() + 4).sum();
+    let mut head = Vec::with_capacity(256 + fields);
+    write!(head, "{} {} HTTP/1.1\r\nHost: {host}\r\n", req.method, req.url.target())?;
     let mut count = 1;
     if chromium {
-        head.push_str("Connection: keep-alive\r\n");
+        head.extend_from_slice(b"Connection: keep-alive\r\n");
         count += 1;
     }
     match length {
         Some(0) if !matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") => {}
         Some(n) => {
-            head.push_str(&format!("Content-Length: {n}\r\n"));
+            write!(head, "Content-Length: {n}\r\n")?;
             count += 1;
         }
         None => {
-            head.push_str("Transfer-Encoding: chunked\r\n");
+            head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
             count += 1;
         }
     }
@@ -1292,26 +1355,25 @@ fn request_head(req: &RawHttpRequest, limits: &NetLimits, profile: H2Profile, le
     if count + headers.len() > limits.max_headers {
         return Err(NetError::HeadersTooLarge);
     }
-    let mut bytes = head.into_bytes();
     for (name, value) in headers {
         if reserved_header(name) {
             return Err(NetError::InvalidHttp("reserved request header"));
         }
-        bytes.extend_from_slice(name.as_bytes());
-        bytes.extend_from_slice(b": ");
-        bytes.extend(value.chars().map(|c| c as u8));
-        bytes.extend_from_slice(b"\r\n");
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend(value.chars().map(|c| c as u8));
+        head.extend_from_slice(b"\r\n");
     }
-    bytes.extend_from_slice(b"\r\n");
-    if bytes.len() > limits.max_head_bytes {
+    head.extend_from_slice(b"\r\n");
+    if head.len() > limits.max_head_bytes {
         return Err(NetError::HeadersTooLarge);
     }
-    Ok(bytes)
+    Ok(head)
 }
-/// The next line without its terminator, and whether it ended in CRLF. A response
+/// Reads the next line, without its terminator, into `bytes` and says whether it ended in CRLF. A response
 /// head may end its lines with a bare LF (RFC 9112 §2.2). Chunk framing requires CRLF.
-fn line(reader: &mut impl BufRead, room: &mut usize, require_crlf: bool) -> Result<(Vec<u8>, bool), NetError> {
-    let mut bytes = Vec::new();
+fn line(reader: &mut impl BufRead, bytes: &mut Vec<u8>, room: &mut usize, require_crlf: bool) -> Result<bool, NetError> {
+    bytes.clear();
     loop {
         let data = reader.fill_buf()?;
         if data.is_empty() {
@@ -1328,7 +1390,7 @@ fn line(reader: &mut impl BufRead, room: &mut usize, require_crlf: bool) -> Resu
                 return Err(NetError::InvalidHttp("missing CRLF"));
             }
             bytes.truncate(bytes.len() - if crlf { 2 } else { 1 });
-            return Ok((bytes, crlf));
+            return Ok(crlf);
         }
     }
 }
@@ -1341,12 +1403,13 @@ fn line(reader: &mut impl BufRead, room: &mut usize, require_crlf: bool) -> Resu
 fn fields(reader: &mut impl BufRead, room: &mut usize, count: &mut usize, eof_ends: bool,
     status_crlf: Option<bool>) -> Result<(Headers, bool), NetError> {
     let mut headers = Vec::new();
+    let mut bytes = Vec::new();
     let mut last = status_crlf;
     loop {
         if eof_ends && reader.fill_buf()?.is_empty() {
             return Ok((headers, true));
         }
-        let (bytes, crlf) = line(reader, room, false)?;
+        let crlf = line(reader, &mut bytes, room, false)?;
         if crlf && status_crlf == Some(false) || bytes.is_empty() && last.is_some_and(|last| last != crlf) {
             return Err(NetError::InvalidHttp("mixed line endings"));
         }
@@ -1361,11 +1424,15 @@ fn fields(reader: &mut impl BufRead, room: &mut usize, count: &mut usize, eof_en
             .ok_or(NetError::InvalidHttp("missing field colon"))?;
         let key = std::str::from_utf8(&bytes[..sep])
             .map_err(|_| NetError::InvalidHttp("invalid field name"))?;
-        let val: String = bytes[sep + 1..].iter().map(|&b| char::from(b)).collect();
+        let mut val = &bytes[sep + 1..];
+        while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = val {
+            val = rest;
+        }
+        let val = latin1(val);
         if !token(key) || !valid_value(&val) {
             return Err(NetError::InvalidHttp("malformed field"));
         }
-        headers.push((key.to_owned(), val.trim_matches([' ', '\t']).into()));
+        headers.push((key.into(), val));
     }
 }
 fn exchange(
@@ -1425,6 +1492,8 @@ struct H1Body {
     line_limit: usize,
     room: usize,
     count: usize,
+    /// The chunk size line being read.
+    line: Vec<u8>,
     trailers: Headers,
 }
 
@@ -1459,8 +1528,9 @@ fn response_head(
     let mut count = limits.max_headers;
     // A truncated head over TLS stays an error: a close there is not authenticated.
     let eof_ends = req.url.scheme() == "http";
+    let mut bytes = Vec::new();
     let (version, status, status_text, headers, truncated) = loop {
-        let (bytes, crlf) = line(reader, &mut room, false)?;
+        let crlf = line(reader, &mut bytes, &mut room, false)?;
         let mut parts = bytes.splitn(3, |&b| b == b' ');
         let version = match parts.next() {
             Some(b"HTTP/1.1") => 11,
@@ -1481,7 +1551,7 @@ fn response_head(
         if reason.iter().any(|&b| matches!(b, 0 | b'\r')) {
             return Err(NetError::InvalidHttp("invalid reason phrase"));
         }
-        let status_text: String = reason.iter().map(|&b| char::from(b)).collect();
+        let status_text = latin1(reason);
         let (headers, truncated) = fields(reader, &mut room, &mut count, eof_ends, Some(crlf))?;
         if !(100..200).contains(&status) {
             break (version, status, status_text, headers, truncated);
@@ -1525,7 +1595,7 @@ fn response_head(
     }
     Ok(ParsedHead {
         head: StreamHead { status, status_text: Some(status_text), headers, peer_ip: None },
-        body: H1Body { framing, line_limit: limits.max_head_bytes, room, count, trailers: Vec::new() },
+        body: H1Body { framing, line_limit: limits.max_head_bytes, room, count, line: Vec::new(), trailers: Vec::new() },
         keep, version,
     })
 }
@@ -1549,9 +1619,9 @@ impl H1Body {
                         if crlf != *b"\r\n" { return Err(NetError::InvalidHttp("invalid chunk terminator")); }
                     }
                     let mut line_room = self.line_limit;
-                    let (chunk, _) = line(reader, &mut line_room, true)?;
+                    line(reader, &mut self.line, &mut line_room, true)?;
                     // RFC 9112 §7.1.1: BWS may precede a chunk extension.
-                    let mut hex = chunk.split(|&b| b == b';').next().unwrap();
+                    let mut hex = self.line.split(|&b| b == b';').next().unwrap();
                     while let [rest @ .., b' ' | b'\t'] = hex { hex = rest; }
                     if hex.is_empty() || !hex.iter().all(u8::is_ascii_hexdigit) {
                         return Err(NetError::InvalidHttp("invalid chunk size"));

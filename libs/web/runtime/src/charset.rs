@@ -348,6 +348,25 @@ fn complete_prefix(charset: Charset, bytes: &[u8]) -> usize {
     }
 }
 
+/// Select the same encoding for document metadata and for the parser. Only
+/// HTML can inherit an ASCII-compatible encoding from a same-origin parent.
+pub(crate) fn document_encoding(bytes: &[u8], mime: &str, content_type: Option<&str>, parent: Option<Charset>) -> Charset {
+    if makepad_web_net::MimeType::parse(mime).is_some_and(|m| m.is_json()) {
+        return Charset::Utf8;
+    }
+    encoding(bytes, content_type, |bytes| {
+        if !matches!(mime, "" | "text/html") { return None; }
+        meta_prescan(bytes).or_else(|| parent.filter(|c| !matches!(c, Charset::Utf16Le | Charset::Utf16Be | Charset::Replacement)))
+    }).1
+}
+
+/// The HTML tokenizer consumes the first BOM, including for streamed input.
+/// For documents rendered as text, remove it before wrapping the text in HTML.
+pub(crate) fn decode_document(bytes: &[u8], mime: &str, enc: Charset) -> String {
+    let input = if matches!(mime, "" | "text/html") { bytes } else { bytes.strip_prefix(enc.bom()).unwrap_or(bytes) };
+    decode_with(input, enc)
+}
+
 /// The text of an HTML document.
 pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
     decode(bytes, content_type, meta_prescan)

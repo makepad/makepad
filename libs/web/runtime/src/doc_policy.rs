@@ -8,6 +8,7 @@
 
 use crate::csp::{Destination, Request};
 use crate::js_host::WebHost;
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_web_dom::NodeId;
@@ -47,7 +48,7 @@ pub(crate) struct ResponsePolicies {
 pub(crate) use ResponsePolicies as Csp;
 
 impl ResponsePolicies {
-    pub(crate) fn from_headers(headers: &[(String, String)], url: &Url) -> Self {
+    pub(crate) fn from_headers(headers: &[(CompactStr, CompactStr)], url: &Url) -> Self {
         Self { csp: crate::csp::Csp::from_headers(headers, url), permissions: PermissionsPolicy::from_headers(headers) }
     }
 }
@@ -121,7 +122,7 @@ pub struct EffectivePolicy {
 pub use EffectivePolicy as DocPolicy;
 
 impl EffectivePolicy {
-    pub fn from_headers(url: &Url, secure: bool, headers: &[(String, String)]) -> Self {
+    pub fn from_headers(url: &Url, secure: bool, headers: &[(CompactStr, CompactStr)]) -> Self {
         Self::new(secure, origin_agent_cluster(headers), ResponsePolicies::from_headers(headers, url))
     }
 
@@ -177,7 +178,7 @@ pub(crate) fn has_token(list: &str, token: &str) -> bool {
 }
 
 /// `Origin-Agent-Cluster`, a structured boolean.
-pub(crate) fn origin_agent_cluster(headers: &[(String, String)]) -> Option<bool> {
+pub(crate) fn origin_agent_cluster(headers: &[(CompactStr, CompactStr)]) -> Option<bool> {
     let (_, value) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin-agent-cluster"))?;
     match value.split(';').next()?.trim() { "?1" => Some(true), "?0" => Some(false), _ => None }
 }

@@ -391,7 +391,7 @@ impl Wires {
 }
 
 fn face_bytes(face: &BrokerFace) -> FontFaceBytes {
-    FontFaceBytes { data: face.data.clone(), face_index: face.face_index, weight: face.weight, italic: face.italic,
+    FontFaceBytes { data: face.data.clone().into(), face_index: face.face_index, weight: face.weight, italic: face.italic,
         family_lower: face.family_lower.clone() }
 }
 

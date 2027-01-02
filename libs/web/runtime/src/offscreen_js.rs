@@ -188,12 +188,13 @@ impl PageSession {
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
-    let p = define_interface(vm, h, "OffscreenCanvas", "EventTarget", |cx, _, a| {
+    let p = crate::messaging_js::define_constructor(vm, h, "OffscreenCanvas", "EventTarget", 2, |cx, _, a| {
         let proto = new_proto(cx, "OffscreenCanvas")?;
         let w = canvas_dimension(cx, arg(a, 0))?;
         let height = canvas_dimension(cx, arg(a, 1))?;
         with_host(cx, |vm, h| create(vm, h, proto, w, height))
     });
+    crate::events_js::event_handlers!(vm, p; "contextlost", "contextrestored");
     accessor(vm, p, "width", Some(|cx, t, _| side(cx, t, "width", None)), Some(|cx, t, a| side(cx, t, "width", Some(arg(a, 0)))));
     accessor(vm, p, "height", Some(|cx, t, _| side(cx, t, "height", None)), Some(|cx, t, a| side(cx, t, "height", Some(arg(a, 0)))));
     method(vm, p, "getContext", 1, |cx, t, a| {

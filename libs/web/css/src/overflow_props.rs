@@ -79,7 +79,7 @@ pub(crate) fn parse_line_clamp_spec(v: &[Token]) -> Option<Option<ClampSpec>> {
             }
             (Some("ellipsis"), _) => ClampEllipsis::Ellipsis,
             (Some("no-ellipsis"), _) => ClampEllipsis::NoEllipsis,
-            (None, [Token::String(s)]) => ClampEllipsis::Text(s.clone()),
+            (None, [Token::String(s)]) => ClampEllipsis::Text(s.to_string()),
             _ => return None,
         };
         if ellipsis.replace(part).is_some() { return None; }

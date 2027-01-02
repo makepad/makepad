@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn w2a_domain_and_android_transport_contract() {
-    assert_eq!(SITE_WIRE_VERSION, 8);
+    assert_eq!(SITE_WIRE_VERSION, 9);
     let mut retirement = None;
     for android in [false, true] {
         let peer = AuthenticatedPeer { context_id: BrowserContextId(1), process_incarnation: ProcessIncarnation(7) };

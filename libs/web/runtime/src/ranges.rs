@@ -346,10 +346,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             let context = context.filter(|&n| !dom.is_element(n, makepad_web_dom::Namespace::Html, "html"));
             let doc = h.owner_document(start);
             let frag = crate::dom_bindings::parse_fragment(vm, h, context, doc, &markup)?;
-            let scripts: Vec<_> = h.page.dom.descendants(frag)
-                .filter(|&n| h.page.dom.element_data(n).is_some_and(crate::scripts::is_script_el))
-                .collect();
-            for s in scripts { h.page.dom.set_script_flags(s, false, false); }
+            crate::scripts::enable_fragment_scripts(h, frag);
             h.own_detached(frag, doc);
             crate::custom_elements_js::upgrade_new(h, frag);
             Ok(h.wrap_node(vm, frag))

@@ -347,6 +347,34 @@ impl ImageUpload {
             }
         };
 
+        if sub { return self.store(ctx, id, level, face, format, prepared); }
+        // A surface the device cannot copy defines nothing either: its pixels start over.
+        let stored = ctx.redefine_images(id, |ctx| match self.store(ctx, id, level, face, format, prepared) {
+            Ok(Outcome::Done) => Ok(()),
+            Ok(Outcome::NeedsPixels) => Err(None),
+            Err(error) => Err(Some(error)),
+        });
+        match stored {
+            Ok(()) => {}
+            Err(None) => return Ok(Outcome::NeedsPixels),
+            Err(Some(error)) => return Err(error),
+        }
+        if !self.volume && !ctx.is_webgl2 {
+            let types = &mut ctx.textures.get_mut(&id).unwrap().upload_types;
+            if self.ty == gl::UNSIGNED_BYTE && !size.contains(&0) { types.remove(&(level, face)); }
+            else { types.insert((level, face), self.ty); }
+        }
+        Ok(Outcome::Done)
+    }
+
+    /// Gives the level its storage and texels.
+    fn store(&self, ctx: &mut WebGlContext, id: u64, level: u32, face: u32, format: GpuTextureFormat,
+        prepared: Option<Prepared>) -> Result<Outcome, UploadError>
+    {
+        let is_3d = self.target == gl::TEXTURE_3D;
+        let sub = self.internal.is_none();
+        let size = self.size.map(|v| v as u32);
+        let [w, h, d] = size;
         let mut origin = self.origin.map(|v| v as u32);
         let (texture, mip_level, fresh) = if self.volume {
             let Some((gpu, fresh)) = self.volume_storage(ctx, id, level, size, format)? else {
@@ -408,21 +436,14 @@ impl ImageUpload {
             ctx.flush_if_pass_uses_texture(image.map(|i| i.id));
             return Ok(image.map(|i| (i, false)));
         };
-        ctx.flush_if_pass_uses_images(id);
         if size.contains(&0) {
             let t = ctx.textures.get_mut(&id).unwrap();
-            t.define_empty(ctx.device.as_mut(), level, face, EmptyImage { size, format, internal });
-            if !ctx.is_webgl2 { t.upload_types.insert((level, face), self.ty); }
+            t.define_empty(level, face, EmptyImage { size, format, internal });
             return Ok(None);
         }
         let usage = texture_usage_for(ctx, format);
         let t = ctx.textures.get_mut(&id).unwrap();
-        let pair = t.define_image(ctx.device.as_mut(), level, face, size[0], size[1], format, internal, usage)?;
-        if !ctx.is_webgl2 {
-            if self.ty == gl::UNSIGNED_BYTE { t.upload_types.remove(&(level, face)); }
-            else { t.upload_types.insert((level, face), self.ty); }
-        }
-        Ok(Some(pair))
+        Ok(Some(t.define_image(ctx.device.as_mut(), level, face, size[0], size[1], format, internal, usage)?))
     }
 
     fn volume_storage(
@@ -447,7 +468,6 @@ impl ImageUpload {
             };
             let gpu = ctx.device.create_texture(desc)?;
             let t = ctx.textures.get_mut(&id).unwrap();
-            if let Some(old) = t.gpu_id { ctx.device.destroy_texture(old); }
             t.set_storage(gpu, format, internal, [width, height, depth], mip_level_count);
         }
         let t = ctx.textures.get_mut(&id).unwrap();

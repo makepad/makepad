@@ -147,49 +147,35 @@ pub enum MediaUiCommand {
     ResetSite,
 }
 
-fn set_text(cx: &mut Cx, button: &ButtonRef, text: &str) {
-    if button.text() != text { button.set_text(cx, text); }
-}
+
 
 /// Shows the active tab's media state; `None` under Chromium, which has its own.
 pub fn sync(cx: &mut Cx, ui: &WidgetRef, media: Option<&TabMedia>) {
     let default = TabMedia::default();
     let m = media.unwrap_or(&default);
+    if m.prompt.is_some() { crate::lazy_panel::ensure(cx, ui, id!(media_prompt_layer)); }
+    let prompting = prompt_open(cx, ui);
     let (cam, mic) = (m.capture.camera_active, m.capture.mic_active);
     let pill_text = match (cam, mic) { (true, true) => "● CAM · MIC", (true, false) => "● CAM", (false, true) => "● MIC", _ => "" };
-    let pill = ui.view(cx, ids!(media_capture_pill));
-    let label = ui.label(cx, ids!(media_capture_label));
-    if !pill_text.is_empty() && label.text() != pill_text { label.set_text(cx, pill_text); }
-    let chip = ui.button(cx, ids!(audio_chip));
-    if let Some(text) = m.audio.chip() { set_text(cx, &chip, text); }
-    if pill.visible() != !pill_text.is_empty() || chip.visible() != m.audio.chip().is_some() {
-        pill.set_visible(cx, !pill_text.is_empty());
-        chip.set_visible(cx, m.audio.chip().is_some());
-        ui.view(cx, ids!(omnibox_frame)).redraw(cx);
+    let ui = &mut ui.ui(cx);
+    let (pill, chip) = (!pill_text.is_empty(), m.audio.chip());
+    if ui.at(id!(media_capture_pill)).visible() != pill || ui.at(id!(audio_chip)).visible() != chip.is_some() {
+        ui.at(id!(omnibox_frame)).redraw(ui.cx);
     }
+    ui.show(id!(media_capture_pill), pill).text_or_hide(id!(audio_chip), chip);
+    if pill { ui.text(id!(media_capture_label), pill_text); }
 
-    let entries = [
-        (ids!(menu_toggle_audio), m.audio.web_audio_menu()),
-        (ids!(menu_mute_tab), media.map(|_| m.audio.mute_menu().to_string())),
-        (ids!(menu_media_reset), m.reset_site.as_ref().map(|_| "Reset camera & microphone".to_string())),
-    ];
-    for (path, text) in entries {
-        let item = ui.button(cx, path);
-        if let Some(text) = &text { set_text(cx, &item, text); }
-        if item.visible() != text.is_some() { item.set_visible(cx, text.is_some()); }
-    }
+    ui.text_or_hide(id!(menu_toggle_audio), m.audio.web_audio_menu());
+    ui.text_or_hide(id!(menu_mute_tab), media.map(|_| m.audio.mute_menu()));
+    ui.text_or_hide(id!(menu_media_reset), m.reset_site.as_ref().map(|_| "Reset camera & microphone"));
 
-    let card = ui.view(cx, ids!(media_prompt));
     if let Some(p) = &m.prompt {
-        let title = ui.label(cx, ids!(media_prompt_title));
-        if title.text() != p.title() { title.set_text(cx, &p.title()); }
         let devices = match (p.video, p.audio) { (true, true) => "Camera · Microphone", (true, false) => "Camera", _ => "Microphone" };
-        let line = ui.label(cx, ids!(media_prompt_devices));
-        if line.text() != devices { line.set_text(cx, devices); }
+        ui.text(id!(media_prompt_title), p.title()).text(id!(media_prompt_devices), devices);
     }
-    if card.visible() != m.prompt.is_some() {
-        card.set_visible(cx, m.prompt.is_some());
-        ui.redraw(cx);
+    if prompting != m.prompt.is_some() {
+        ui.show(id!(media_prompt), m.prompt.is_some());
+        ui.root().redraw(ui.cx);
     }
 }
 
@@ -200,18 +186,16 @@ pub fn prompt_open(cx: &Cx, ui: &WidgetRef) -> bool {
 
 /// The press in the media chrome, if any.
 pub fn command(cx: &mut Cx, ui: &WidgetRef, actions: &Actions) -> Option<MediaUiCommand> {
-    let pressed = |cx: &mut Cx, path| ui.button(cx, path).clicked(actions);
-    if pressed(cx, ids!(media_prompt_block)) { return Some(MediaUiCommand::Prompt(PromptChoice::Block)); }
-    if pressed(cx, ids!(media_prompt_once)) { return Some(MediaUiCommand::Prompt(PromptChoice::AllowOnce)); }
-    if pressed(cx, ids!(media_prompt_always)) { return Some(MediaUiCommand::Prompt(PromptChoice::AlwaysAllow)); }
-    if pressed(cx, ids!(media_capture_stop)) { return Some(MediaUiCommand::StopCapture); }
-    if pressed(cx, ids!(menu_toggle_audio)) { return Some(MediaUiCommand::ToggleWebAudio); }
-    if pressed(cx, ids!(menu_mute_tab)) { return Some(MediaUiCommand::ToggleMute); }
-    if pressed(cx, ids!(menu_media_reset)) { return Some(MediaUiCommand::ResetSite); }
-    if pressed(cx, ids!(audio_chip)) {
+    ui.clicks(cx, actions).into_iter().find_map(|id| Some(match id {
+        id!(media_prompt_block) => MediaUiCommand::Prompt(PromptChoice::Block),
+        id!(media_prompt_once) => MediaUiCommand::Prompt(PromptChoice::AllowOnce),
+        id!(media_prompt_always) => MediaUiCommand::Prompt(PromptChoice::AlwaysAllow),
+        id!(media_capture_stop) => MediaUiCommand::StopCapture,
+        id!(menu_mute_tab) => MediaUiCommand::ToggleMute,
+        id!(menu_media_reset) => MediaUiCommand::ResetSite,
         // "Muted" unmutes; "Audio on" turns the site's WebAudio off, as the 3D pill does.
-        let muted = ui.button(cx, ids!(audio_chip)).text() == "Muted";
-        return Some(if muted { MediaUiCommand::ToggleMute } else { MediaUiCommand::ToggleWebAudio });
-    }
-    None
+        id!(audio_chip) if ui.button(cx, ids!(audio_chip)).text() == "Muted" => MediaUiCommand::ToggleMute,
+        id!(menu_toggle_audio) | id!(audio_chip) => MediaUiCommand::ToggleWebAudio,
+        _ => return None,
+    }))
 }

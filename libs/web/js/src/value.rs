@@ -3,7 +3,7 @@
 #[path = "value_conv.rs"]
 mod value_conv;
 pub(crate) use value_conv::write_number_to_buf;
-pub use value_conv::{f64_to_int32, is_js_whitespace, number_to_radix_string, number_to_string, string_to_number};
+pub use value_conv::{decimal_prefix, f64_to_int32, is_js_whitespace, number_to_radix_string, number_to_string, string_to_number};
 
 /// Compact 8-byte JavaScript value using negative quiet-NaN boxing.
 ///
@@ -366,6 +366,7 @@ use crate::atom::{Atom, AtomTable};
 use crate::error::JsResult;
 use crate::gc::GcHeap;
 use crate::object::ObjectKind;
+use crate::js_string::{format_i32_buf, StrBuf};
 use crate::vm::{JsContext, Vm};
 use std::rc::Rc;
 
@@ -649,25 +650,42 @@ impl JsContext<'_> {
 
     /// `ToString`
     pub fn to_string(&mut self, v: JsValue) -> JsResult<Rc<str>> {
-        if let Some(s) = v.as_str_id() {
-            Ok(self.vm.heap.str_rc(s))
-        } else if let Some(n) = v.as_number() {
-            Ok(Rc::from(number_to_string(n)))
-        } else if v.is_undefined() {
-            Ok(self.vm.atoms.to_rc(Atom::UNDEFINED))
+        let atom = if v.is_undefined() {
+            Atom::UNDEFINED
         } else if v.is_null() {
-            Ok(self.vm.atoms.to_rc(Atom::NULL))
+            Atom::NULL
         } else if let Some(b) = v.as_bool() {
-            Ok(self.vm.atoms.to_rc(if b { Atom::TRUE } else { Atom::FALSE }))
+            if b { Atom::TRUE } else { Atom::FALSE }
+        } else {
+            return self.to_str_buf(v).map(Rc::from);
+        };
+        Ok(self.vm.atoms.to_rc(atom))
+    }
+
+    /// `ToString` without an allocation of its own for a string of any
+    /// length, or for any other value whose text fits inline.
+    pub fn to_str_buf(&mut self, v: JsValue) -> JsResult<StrBuf> {
+        if let Some(s) = v.as_str_id() {
+            Ok(self.vm.heap.str_buf(s))
+        } else if let Some(i) = v.as_int() {
+            Ok(StrBuf::from(format_i32_buf(i, &mut [0; 16])))
+        } else if let Some(n) = v.as_number() {
+            Ok(StrBuf::from_number(n))
+        } else if v.is_undefined() {
+            Ok(StrBuf::from("undefined"))
+        } else if v.is_null() {
+            Ok(StrBuf::from("null"))
+        } else if let Some(b) = v.as_bool() {
+            Ok(StrBuf::from(if b { "true" } else { "false" }))
         } else if v.is_object() {
             let p = self.to_primitive(v, Hint::String)?;
-            self.to_string(p)
+            self.to_str_buf(p)
         } else if v.is_symbol() {
             Err(self.vm.type_error("Cannot convert a Symbol value to a string"))
         } else if v.is_bigint() {
-            Ok(Rc::from(self.vm.bigint_to_string(v, 10)?))
+            Ok(StrBuf::from(self.vm.bigint_to_string(v, 10)?.as_str()))
         } else {
-            Ok(Rc::from(""))
+            Ok(StrBuf::from(""))
         }
     }
 
@@ -683,8 +701,10 @@ impl JsContext<'_> {
             let p = self.to_primitive(v, Hint::String)?;
             return self.to_string_value(p);
         }
-        let s = self.to_string(v)?;
-        Ok(self.vm.new_string_rc(s))
+        Ok(match self.to_str_buf(v)? {
+            StrBuf::Shared(text) => self.vm.new_string_rc(text),
+            short => self.vm.new_string(&short),
+        })
     }
 
     /// `ToPropertyKey(v)` without interning absent string keys (still runs
@@ -695,7 +715,7 @@ impl JsContext<'_> {
             let p = self.to_primitive(v, Hint::String)?;
             return self.lookup_property_key(p);
         }
-        let s = self.to_string(v)?;
+        let s = self.to_str_buf(v)?;
         Ok(self.vm.atoms.lookup(&s))
     }
 
@@ -721,8 +741,8 @@ impl JsContext<'_> {
             let p = self.to_primitive(v, Hint::String)?;
             return self.to_property_key(p);
         }
-        let s = self.to_string(v)?;
-        Ok(self.vm.atoms.intern_rc(&s))
+        let s = self.to_str_buf(v)?;
+        Ok(self.vm.atoms.intern(&s))
     }
 
     /// `ToObject`

@@ -199,8 +199,11 @@ fn resize_observer_changes_reach_the_first_frame_with_continuous_raf() {
             function tick() { box.style.width = '100px'; requestAnimationFrame(tick); }
             requestAnimationFrame(tick);
             new ResizeObserver(([e]) => { kid.style.width = e.contentRect.width + 'px'; }).observe(box);
+            new IntersectionObserver(() => {}).observe(box);
             </script>".into(),
     }, &mut FixedTextMeasurer);
+    assert!(page.has_pending_raf() && page.host.intersection_pending);
+    assert_ne!(page.next_wakeup(), Some(Duration::ZERO), "the page waits for its display turn, never in a loop");
     assert!(!initial.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::Frame(_)) | RuntimeEvent::Resource(_))));
     let events = page.advance_time(Duration::from_millis(16), true, &mut FixedTextMeasurer);
     assert!(matches!(events.first(), Some(RuntimeEvent::Resource(crate::ResourceOp::Clear))));

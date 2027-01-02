@@ -19,7 +19,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 /// One blob can have several object URLs created by different documents.
+#[derive(Clone)]
 pub(crate) struct BlobUrl {
+    /// Reparsing a serialized `blob:null/…` cannot recover its opaque origin.
+    pub url: makepad_web_net::Url,
     pub blob: BlobData,
     pub creator_csp: Arc<crate::csp::Csp>,
 }
@@ -523,14 +526,17 @@ pub(crate) fn choose_files(cx: &mut JsContext, n: NodeId, list: JsValue) -> JsRe
 /// The files of a `FileList` receiver.
 fn files_of(cx: &mut JsContext, t: JsValue) -> JsResult<Vec<JsValue>> {
     let (vm, h) = host_parts(cx)?;
-    let slot = h.file_list_slot.unwrap();
+    file_list_contents(vm, h, t).ok_or_else(|| vm.type_error("Expected a FileList"))
+}
+pub(crate) fn file_list_contents(vm: &mut Vm, h: &WebHost, t: JsValue) -> Option<Vec<JsValue>> {
+    let slot = h.file_list_slot?;
     let files = match t.as_obj().and_then(|o| vm.get_own(o, slot)) {
         Some((SlotValue::Data(v), _)) => v.as_obj().filter(|&a| vm.is_array(JsValue::from_obj(a))),
         _ => None,
     };
-    let Some(files) = files else { return Err(vm.type_error("Expected a FileList")); };
-    let len = vm.array_len(files).unwrap_or(0);
-    Ok((0..len).filter_map(|i| {
+    let files = files?;
+    let len = vm.array_len(files)?;
+    Some((0..len).filter_map(|i| {
         let key = vm.atoms.intern(&i.to_string());
         match vm.get_own(files, key) { Some((SlotValue::Data(v), _)) => Some(v), _ => None }
     }).collect())
@@ -769,7 +775,7 @@ pub(crate) fn multipart<E>(
 pub(crate) fn body_from_js(
     cx: &mut JsContext,
     v: JsValue,
-    headers: &mut Vec<(String, String)>,
+    headers: &mut makepad_web_net::Headers,
 ) -> JsResult<(Vec<u8>, bool)> {
     if v.is_nullish() {
         return Ok((Vec::new(), false));
@@ -809,7 +815,7 @@ pub(crate) fn body_from_js(
         (s.as_bytes().to_vec(), "text/plain;charset=UTF-8".into())
     };
     if !mime.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-        headers.push(("content-type".into(), mime));
+        headers.push(("content-type".into(), mime.into()));
     }
     Ok((bytes, true))
 }

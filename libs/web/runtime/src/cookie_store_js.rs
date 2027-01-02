@@ -27,6 +27,8 @@ pub(crate) struct CookieWatch {
     seen: u64,
     /// The document of each store and the function that compares.
     checks: Vec<(NodeId, ObjId)>,
+    /// The room for the stores of one poll, kept between polls.
+    polled: Vec<(NodeId, ObjId)>,
 }
 
 impl CookieWatch {
@@ -42,13 +44,20 @@ impl PageSession {
     pub(crate) fn poll_cookie_changes(&mut self, events: &mut Events) {
         let now = self.host.worker.signals().cookies.load(Ordering::Acquire);
         if std::mem::replace(&mut self.host.cookie_watch.seen, now) == now { return; }
-        let checks = std::mem::take(&mut self.host.cookie_watch.checks);
-        self.host.cookie_watch.checks = checks.into_iter().filter(|&(doc, _)| self.host.is_active_doc(doc)).collect();
-        for entry @ (doc, check) in self.host.cookie_watch.checks.clone() {
+        let mut checks = std::mem::take(&mut self.host.cookie_watch.checks);
+        checks.retain(|&(doc, _)| self.host.is_active_doc(doc));
+        // A listener may add and remove stores, so the poll goes by the list as it is now.
+        let mut polled = std::mem::take(&mut self.host.cookie_watch.polled);
+        polled.extend_from_slice(&checks);
+        self.host.cookie_watch.checks = checks;
+        for &entry in &polled {
+            let (doc, check) = entry;
             // An earlier listener may have removed the frame.
             if !self.host.is_active_doc(doc) || !self.host.cookie_watch.checks.contains(&entry) { continue; }
-            if !self.run_task_in(doc, events, |cx| cx.call(JsValue::from_obj(check), JsValue::UNDEFINED, &[]).map(|_| ())) { return; }
+            if !self.run_task_in(doc, events, |cx| cx.call(JsValue::from_obj(check), JsValue::UNDEFINED, &[]).map(|_| ())) { break; }
         }
+        polled.clear();
+        self.host.cookie_watch.polled = polled;
     }
 }
 
@@ -90,7 +99,7 @@ pub(crate) fn note_document(h: &mut WebHost, realm: RealmId, iframe: NodeId) {
 /// For the page's own window or a service worker; dedicated and shared workers have no store.
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     h.frames.creation_urls.insert(RealmId(0), h.page.url.clone());
-    h.cookie_watch = CookieWatch { seen: h.worker.signals().cookies.load(Ordering::Acquire), checks: Vec::new() };
+    h.cookie_watch = CookieWatch { seen: h.worker.signals().cookies.load(Ordering::Acquire), ..Default::default() };
     if h.config.worker_scope.is_some() || !crate::locks_js::secure_context(h) { return; }
     define(&mut JsContext::new(vm, Some(h))).expect("install CookieStore bindings");
 }
@@ -122,7 +131,7 @@ pub(crate) fn define(cx: &mut JsContext<'_>) -> JsResult<()> {
         Ok(JsValue::UNDEFINED)
     }));
     method(vm, native, "write", 1, |cx, _, a| {
-        let field = cx.to_string(arg(a, 0))?.to_string();
+        let field = cx.to_string(arg(a, 0))?;
         with_host(cx, |vm, h| Ok(JsValue::from_bool(cookie_url(vm, h).is_some_and(|url| {
             h.worker.set_document_cookie(&url, &top_origin(h, own_doc(vm, h)), &field)
         }))))
@@ -476,3 +485,58 @@ if (typeof ServiceWorkerRegistration === 'function') {
 }
 })();
 "#;
+
+#[test]
+fn polls_of_the_cookie_stores_reuse_their_room() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, Size};
+    let mut page = PageSession::with_transport(Size::new(400., 300.), Default::default(), makepad_web_net::MockTransport::default());
+    let html = "<script>var ran = [];</script>".into();
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+    let doc = page.host.page.doc;
+    let check = |page: &mut PageSession, source: &str| page.js.as_mut().unwrap()
+        .eval_with_host(source, "test", &mut page.host).unwrap().as_obj().unwrap();
+    let checks = ["a", "b"].map(|name| (doc, check(&mut page, &format!("globalThis.{name} = () => {{ ran.push('{name}'); }}"))));
+    let poll = |page: &mut PageSession, stores: &[(NodeId, ObjId)]| {
+        page.host.cookie_watch.checks = stores.to_vec();
+        page.host.cookie_watch.seen = u64::MAX;
+        page.poll_cookie_changes(&mut Vec::new());
+        assert_eq!(page.host.cookie_watch.checks, stores, "a poll keeps the stores of active documents");
+        (page.host.cookie_watch.polled.as_ptr(), page.host.cookie_watch.polled.capacity())
+    };
+    let room = poll(&mut page, &checks);
+    assert_eq!(poll(&mut page, &checks), room, "the next poll allocates no list");
+    assert_eq!(poll(&mut page, &checks[1..]), room);
+    let ran = page.js.as_mut().unwrap().eval_with_host("ran.join() === 'a,b,a,b,b'", "test", &mut page.host).unwrap();
+    assert_eq!(ran, JsValue::TRUE);
+}
+
+#[test]
+fn a_poll_of_the_cookie_stores_skips_those_a_listener_removes_or_adds() {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, Size};
+    let mut page = PageSession::with_transport(Size::new(400., 300.), Default::default(), makepad_web_net::MockTransport::default());
+    let html = "<body><iframe id=later></iframe>".into();
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+    let eval = |page: &mut PageSession, source: &str| page.js.as_mut().unwrap().eval_with_host(source, "test", &mut page.host).unwrap();
+    let first = eval(&mut page, "globalThis.ran = []; later.contentWindow;
+        globalThis.first = () => {
+            ran.push('first');
+            if (!later.isConnected) return;
+            later.remove();
+            const added = document.body.appendChild(document.createElement('iframe'));
+            added.contentWindow.cookieStore.onchange = e => ran.push('added ' + e.changed[0].name);
+            document.cookie = 'n=1';
+        }").as_obj().unwrap();
+    let removed = eval(&mut page, "globalThis.removed = () => { ran.push('removed'); }").as_obj().unwrap();
+    let frame_doc = page.host.frames.by_iframe.values().next().expect("the frame").doc;
+    let stores = [(page.host.page.doc, first), (frame_doc, removed)];
+    page.host.cookie_watch.checks = stores.to_vec();
+    page.host.cookie_watch.seen = u64::MAX;
+    page.poll_cookie_changes(&mut Vec::new());
+    assert_eq!(eval(&mut page, "ran.join() === 'first'"), JsValue::TRUE, "neither the removed store nor the new one runs");
+    let watch = &page.host.cookie_watch;
+    assert!(watch.polled.is_empty() && watch.polled.capacity() >= stores.len(), "only the room is kept");
+    assert!(watch.checks.iter().any(|entry| !stores.contains(entry)), "the new store waits for the next poll");
+    page.poll_cookie_changes(&mut Vec::new());
+    assert_eq!(eval(&mut page, "ran.join() === 'first,first,added n'"), JsValue::TRUE);
+    assert!(!page.host.cookie_watch.checks.contains(&stores[1]));
+}

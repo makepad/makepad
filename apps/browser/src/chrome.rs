@@ -47,7 +47,7 @@ impl Widget for AddressField {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let input = self.view.text_input(cx, ids!(omnibox));
-        let warning = self.view.label(cx, ids!(address_warning));
+        let warning = self.view.widget(cx, ids!(address_warning));
         let focused = !input.area().is_empty() && cx.has_key_focus(input.area());
         if !focused {
             let text = input.text();
@@ -124,7 +124,7 @@ script_mod! {
     }
 
     mod.widgets.MpHoverLayer = View{
-        width: Fill height: Fill align: Align{x: 0.0 y: 1.0}
+        width: Fill height: Fill flow: Overlay align: Align{x: 0.0 y: 1.0} new_batch: true
         hover_pill := RoundedView{
             visible: false width: Fit height: 22 align: Align{y: 0.5}
             padding: Inset{left: 8 right: 8} margin: Inset{left: 4 bottom: 3}
@@ -132,6 +132,23 @@ script_mod! {
             hover_url := Label{
                 max_lines: 1 text_overflow: TextOverflow.Ellipsis
                 draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9}}
+            }
+        }
+        // Live captions.
+        caption_bar := View{
+            visible: false
+            width: Fill height: Fill
+            align: Align{x: 0.5 y: 1.0}
+            padding: Inset{left: 24 right: 24 bottom: 32}
+            RoundedView{
+                width: Fit height: Fit
+                align: Align{x: 0.5 y: 0.5}
+                padding: Inset{left: 14 right: 14 top: 8 bottom: 8}
+                draw_bg +: {color: #x101115ed border_radius: 7.0}
+                caption_text := Label{
+                    max_lines: 2 text_overflow: TextOverflow.Ellipsis
+                    draw_text +: {color: #fff text_style: theme.font_regular{font_size: 14}}
+                }
             }
         }
     }
@@ -145,6 +162,7 @@ script_mod! {
         padding: Inset{left: 10 right: 10 top: 1 bottom: 0}
         spacing: 10
         draw_bg +: {
+            alpha_blend: false
             color: uniform(mod.browser_theme.status_bg)
             border_color: uniform(mod.browser_theme.status_border)
             pixel: fn() {
@@ -276,6 +294,7 @@ script_mod! {
         padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
         spacing: 2
         draw_bg +: {
+            alpha_blend: false
             color: uniform(mod.browser_theme.toolbar)
             border_color: uniform(mod.browser_theme.toolbar_border)
             pixel: fn() {
@@ -324,6 +343,12 @@ script_mod! {
                     let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, 0.0)
                     let w = self.rect_size.x
                     let h = self.rect_size.y
+                    // Most of the pill is clear of its edge and ring.
+                    let inside = min(min(sdf.pos.x, w - sdf.pos.x) - h * 0.5, min(sdf.pos.y, h - sdf.pos.y) - 4.0)
+                    if inside > 0.0 {
+                        if self.focused > 0.5 { return Pal.premul(self.color_focus) }
+                        return Pal.premul(mix(self.color, self.color_hover, self.hovered))
+                    }
                     if self.focused > 0.5 {
                         // Inset 1px with stroke half-width 1.0 -> exact 2px ring inside pill bounds.
                         sdf.box(1.0, 1.0, w - 2.0, h - 2.0, (h - 2.0) * 0.25)
@@ -374,10 +399,23 @@ script_mod! {
             }
             address_field := mod.widgets.AddressField{
                 width: Fill height: 32 flow: Right
-                address_warning := Label{
-                    visible: false width: Fit height: 32 align: Align{y: 0.5}
-                    padding: Inset{left: 3 right: 5}
-                    draw_text +: {color: mod.browser_theme.omnibox_text text_style: theme.font_regular{font_size: 10.0}}
+                // The tip says what the icon warns of; a press opens the site card, as on the chip.
+                address_warning := Tip{
+                    visible: false
+                    View{
+                        width: 22 height: 32 align: Align{x: 0.5 y: 0.5}
+                        cursor: MouseCursor.Hand
+                        a11y_name: "Address warning"
+                        // A triangle's weight is low in its box: 1pt up puts it level with the chip's icon.
+                        Icon{
+                            margin: Inset{bottom: 2}
+                            icon_walk: Walk{width: 15 height: 15}
+                            draw_icon +: {
+                                svg: crate_resource("self:resources/icons/not_secure.svg")
+                                color: mod.browser_theme.omnibox_warning
+                            }
+                        }
+                    }
                 }
                 omnibox := TextInputFlat{
                     width: Fill

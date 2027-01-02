@@ -6,7 +6,7 @@
 //! web font files by content, and the font specs it has given ids. Each site owns a
 //! [`SiteTextMeasurer`] with its shaping plans, its document's fonts and its layout caches.
 //!
-//! A face's id is a hash of its bytes, a style's chain of faces is built in one order, and
+//! A face's id comes from its bytes ([`face_id`]), a style's chain of faces is built in one order, and
 //! every change to the catalog's faces moves one generation. A host and a site that read the
 //! same catalog therefore name the same faces, fall back in the same order and drop their
 //! caches at the same generation.
@@ -21,12 +21,15 @@ use harfrust::{
     Direction, Feature, FontRef, GlyphBuffer, ShapeOptions, ShapePlan, ShapePlanKey, ShaperData, ShaperInstance,
     UnicodeBuffer, Variation,
 };
+use makepad_shared_bytes::HostBuf;
 use makepad_web_layout::shaping::{self, Generations, GlyphPaint, ResolvedFace, ShapeBackend, ShapedGlyph, ShapedText};
 use makepad_web_types::text::FontFamilies;
 use makepad_web_types::{spacing_clusters, FontMetrics, FontSpec, InternedFontId, TextMeasurer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
-use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, RwLock, Weak};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 use ttf_parser::{Face, GlyphId, Tag};
 use unicode_properties::{EmojiStatus, UnicodeEmoji};
 
@@ -301,10 +304,23 @@ pub fn needs_emoji_presentation(cluster: &str) -> bool {
     has_emoji_presentation(first)
 }
 
-/// The id of a face: a hash of its file's bytes, the same in every process of one build.
+/// The id of a face from its file's bytes, the same in every process of one build. It reads 17
+/// KiB at most, however large the file: the length, the start, where the table directory holds
+/// a checksum of every table, and samples spread to the end.
 pub fn face_id(data: &[u8]) -> u64 {
+    const SAMPLE: usize = 1 << 10;
+    const SAMPLES: usize = 16;
     let mut hash = DefaultHasher::new();
-    hash.write(data);
+    hash.write_usize(data.len());
+    if data.len() <= SAMPLE * (SAMPLES + 1) {
+        hash.write(data);
+    } else {
+        let last = data.len() - SAMPLE;
+        for i in 0..=SAMPLES {
+            let at = last / SAMPLES * i + last % SAMPLES * i / SAMPLES;
+            hash.write(&data[at..at + SAMPLE]);
+        }
+    }
     hash.finish()
 }
 
@@ -336,7 +352,7 @@ impl harfrust::font::FontFuncs for Coverage<'_> {
 
 #[derive(Clone, Debug)]
 pub struct FontFaceBytes {
-    pub data: Arc<[u8]>,
+    pub data: HostBuf,
     pub face_index: u32,
     pub weight: u16,
     pub italic: bool,
@@ -347,7 +363,7 @@ impl FontFaceBytes {
     /// A regular face of `family` without bytes. It parses as no face, so a style's chain
     /// leaves it out: the place of a bundled face that could not be loaded.
     pub fn empty(family: &str) -> Self {
-        Self { data: Arc::default(), face_index: 0, weight: 400, italic: false, family_lower: family.into() }
+        Self { data: Arc::<[u8]>::default().into(), face_index: 0, weight: 400, italic: false, family_lower: family.into() }
     }
 }
 
@@ -369,10 +385,111 @@ impl ScriptFace {
     /// Whether `other` shapes the same: equal bytes, face index and settings.
     fn matches(&self, other: &Self) -> bool {
         self.face.face_index == other.face.face_index
-            && (Arc::ptr_eq(&self.face.data, &other.face.data) || self.face.data == other.face.data)
+            && (self.face.data.ptr_eq(&other.face.data) || self.face.data.as_slice() == other.face.data.as_slice())
             && self.settings.len() == other.settings.len()
             && self.settings.iter().zip(other.settings.iter()).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
     }
+}
+
+/// Reads a fallback face's file. It runs at most once, on a thread of its own where there are any.
+pub type FaceLoader = Box<dyn Fn() -> Option<FontFaceBytes> + Send + Sync>;
+
+/// How long text waits for a fallback's file, from when its open began: the block period of a web
+/// font (CSS Fonts 4 §11.2). After it the text is laid out without the face and once more with it.
+const FACE_PATIENCE: Duration = Duration::from_millis(100);
+
+/// A fallback face whose file stays unread until text needs it that misses in every face before
+/// it. Every site shares the one copy read.
+pub struct OnDemandFace {
+    /// False for a face without color glyphs: emoji never open it.
+    color: bool,
+    /// Whether the face may draw a character. Text of others passes the face by.
+    draws: fn(char) -> bool,
+    load: FaceLoader,
+    patience: Duration,
+    opened: OnceLock<Option<(FontFaceBytes, ChainFace)>>,
+    opening: Mutex<Opening>,
+    done: Condvar,
+    /// The microseconds text waited for the file.
+    waited_us: AtomicU64,
+}
+
+/// Where the open of an [`OnDemandFace`] stands.
+enum Opening {
+    NotStarted,
+    /// `missed`: text was laid out without the face meanwhile.
+    Running { since: Instant, missed: bool },
+    Done,
+}
+
+impl OnDemandFace {
+    pub fn new(color: bool, draws: fn(char) -> bool, load: FaceLoader) -> Self {
+        Self { color, draws, load, patience: FACE_PATIENCE, opened: OnceLock::new(), opening: Mutex::new(Opening::NotStarted),
+            done: Condvar::new(), waited_us: AtomicU64::new(0) }
+    }
+
+    /// Whether the file was read, or found unreadable.
+    pub fn is_opened(&self) -> bool { self.opened.get().is_some() }
+
+    /// Claims the open: false when it is under way or done.
+    fn claim(&self) -> bool {
+        let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = matches!(*opening, Opening::NotStarted);
+        if free { *opening = Opening::Running { since: Instant::now(), missed: false }; }
+        free
+    }
+
+    /// Reads the file, for who claimed the open. True when text was laid out without the face.
+    fn read(&self) -> bool {
+        let face = catch_unwind(AssertUnwindSafe(|| {
+            let bytes = (self.load)()?;
+            let (face, _) = ChainFace::open(&bytes, None, &[], Arc::default())?;
+            Some((bytes, face))
+        }));
+        let _ = self.opened.set(face.unwrap_or_default());
+        let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        let missed = matches!(std::mem::replace(&mut *opening, Opening::Done), Opening::Running { missed: true, .. });
+        drop(opening);
+        self.done.notify_all();
+        missed
+    }
+
+    /// The face, however long its file takes.
+    fn wait(&self) -> Option<&(FontFaceBytes, ChainFace)> {
+        if self.claim() { self.read(); }
+        let opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.done.wait_while(opening, |opening| !matches!(opening, Opening::Done)).unwrap_or_else(PoisonError::into_inner));
+        self.opened.get()?.as_ref()
+    }
+
+    /// The face for text that needs it now, the wait for its file counted: `None` where it cannot
+    /// be read or is not there within the patience.
+    fn needed(&self) -> Option<&(FontFaceBytes, ChainFace)> {
+        if let Some(opened) = self.opened.get() { return opened.as_ref(); }
+        let started = Instant::now();
+        let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Opening::Running { since, missed } = &mut *opening {
+            let left = self.patience.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                *missed = true;
+                break;
+            }
+            opening = self.done.wait_timeout(opening, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        drop(opening);
+        self.waited_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.opened.get()?.as_ref()
+    }
+}
+
+#[derive(Clone)]
+enum Fallbacks {
+    Held(Arc<[FontFaceBytes]>),
+    OnDemand(Arc<[OnDemandFace]>),
+}
+
+impl Default for Fallbacks {
+    fn default() -> Self { Self::Held(Arc::default()) }
 }
 
 /// Which faces follow a style's bundled face first.
@@ -386,6 +503,9 @@ pub enum FallbackOrder {
 
 type FamilyKey = (String, bool, bool);
 
+/// Called after a new generation the catalog made by itself, on the thread that read a face.
+pub type ArrivalHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Called with a family (lower case), weight and slant when a lookup of it is first asked for.
 pub type LookupHook = Arc<dyn Fn(&str, u16, bool) + Send + Sync>;
 
@@ -395,6 +515,8 @@ struct SystemFamilies {
     settled: HashMap<FamilyKey, Arc<[FontFaceBytes]>>,
     pending: HashMap<FamilyKey, u16>,
     hook: Option<LookupHook>,
+    /// The operating system has no fonts: only a registered family is installed.
+    none_installed: bool,
 }
 
 /// A font file's length and a 128-bit hash of its bytes: only files with equal keys are
@@ -483,9 +605,11 @@ pub struct ShaperCatalog {
     face_generation: AtomicU64,
     bundled: [FontFaceBytes; 5],
     system: RwLock<SystemFamilies>,
-    fallbacks: RwLock<Arc<[FontFaceBytes]>>,
+    fallbacks: RwLock<Fallbacks>,
     web_fonts: WebFontBytes,
     fonts: RwLock<FontInterner>,
+    /// Called when a fallback's file arrived that text was laid out without.
+    arrival: RwLock<Option<ArrivalHook>>,
     fallback_order: FallbackOrder,
 }
 
@@ -494,7 +618,7 @@ impl ShaperCatalog {
     pub fn new(bundled: [FontFaceBytes; 5], fallback_order: FallbackOrder) -> Arc<Self> {
         Arc::new(Self { bundled, generation: AtomicU64::new(0), face_generation: AtomicU64::new(0), fallback_order,
             system: RwLock::default(), fallbacks: RwLock::default(), web_fonts: WebFontBytes::default(),
-            fonts: RwLock::default() })
+            fonts: RwLock::default(), arrival: RwLock::default() })
     }
 
     /// `bytes` of a web font file as the one copy every site that loaded an equal file holds;
@@ -506,9 +630,8 @@ impl ShaperCatalog {
 
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
-    /// The last generation that could have changed the faces used by
-    /// layout and paint. A failed lookup only makes the same fallback
-    /// cacheable, so it advances the shaper's generation alone.
+    /// The last generation that could have changed the faces used by layout and paint. A failed
+    /// lookup leaves every result standing: it advances [`generation`](Self::generation) alone.
     pub fn face_generation(&self) -> u64 { self.face_generation.load(Ordering::Acquire) }
 
     fn changed(&self, faces: bool) {
@@ -521,12 +644,63 @@ impl ShaperCatalog {
     pub fn bundled_faces(&self) -> &[FontFaceBytes; 5] { &self.bundled }
 
     pub fn set_fallback_faces(&self, faces: Vec<FontFaceBytes>) {
+        self.replace_fallbacks(Fallbacks::Held(faces.into()));
+    }
+
+    /// Fallback faces read when a style first needs them: text the faces before them cover
+    /// reads, parses and hashes none.
+    pub fn set_on_demand_fallbacks(&self, faces: Vec<OnDemandFace>) {
+        self.replace_fallbacks(Fallbacks::OnDemand(faces.into()));
+    }
+
+    /// `hook` runs when a fallback's file arrives that text was laid out without: a new
+    /// generation shapes with it.
+    pub fn set_arrival_hook(&self, hook: ArrivalHook) { *self.arrival.write().unwrap() = Some(hook); }
+
+    /// Starts to open the first text fallback, for a page seen to hold ideographs: text that comes
+    /// to need it finds it, or waits less. Nothing where the system's faces are tried before it.
+    pub fn prepare_ideographs(self: &Arc<Self>) {
+        if self.fallback_order != FallbackOrder::BundledFirst { return; }
+        let Fallbacks::OnDemand(faces) = self.fallbacks.read().unwrap().clone() else { return };
+        if let Some(i) = faces.iter().position(|face| !face.color) { self.open_beside(&faces, i); }
+    }
+
+    /// Opens fallback `i` on a thread of its own, once.
+    fn open_beside(self: &Arc<Self>, faces: &Arc<[OnDemandFace]>, i: usize) {
+        if faces[i].is_opened() || !faces[i].claim() { return; }
+        let (catalog, held) = (Arc::downgrade(self), faces.clone());
+        let read = move || {
+            if !held[i].read() { return; }
+            let Some(catalog) = catalog.upgrade() else { return };
+            catalog.changed(true);
+            let hook = catalog.arrival.read().unwrap().clone();
+            if let Some(hook) = hook { hook(); }
+        };
+        // Without a thread it opens here, before any text could miss it.
+        if std::thread::Builder::new().name("web-font-open".into()).spawn(read).is_err() { faces[i].read(); }
+    }
+
+    /// How long text has waited for the files of on-demand fallbacks so far.
+    pub fn fallback_wait(&self) -> Duration {
+        let Fallbacks::OnDemand(faces) = &*self.fallbacks.read().unwrap() else { return Duration::ZERO };
+        Duration::from_micros(faces.iter().map(|face| face.waited_us.load(Ordering::Relaxed)).sum())
+    }
+
+    fn replace_fallbacks(&self, fallbacks: Fallbacks) {
         let mut current = self.fallbacks.write().unwrap();
-        *current = faces.into();
+        *current = fallbacks;
         self.changed(true);
     }
 
-    pub fn fallback_faces(&self) -> Arc<[FontFaceBytes]> { self.fallbacks.read().unwrap().clone() }
+    /// The fallback faces with their bytes, for a host that hands them to another process:
+    /// this reads the ones still unread and leaves out an unreadable one.
+    pub fn fallback_faces(&self) -> Arc<[FontFaceBytes]> {
+        let fallbacks = self.fallbacks.read().unwrap().clone();
+        match fallbacks {
+            Fallbacks::Held(faces) => faces,
+            Fallbacks::OnDemand(faces) => faces.iter().filter_map(|face| Some(face.wait()?.0.clone())).collect(),
+        }
+    }
 
     /// The operating system's script faces behind regular and bold text, each in fallback
     /// order. The generation moves only when a list differs from the one held.
@@ -557,11 +731,16 @@ impl ShaperCatalog {
         for req in requests { hook(&req.family, req.weight, req.italic); }
     }
 
+    /// Says that the operating system has no fonts: a family nobody registered is not installed,
+    /// and no lookup of it is asked for.
+    pub fn set_no_system_fonts(&self) { self.system.write().unwrap().none_installed = true; }
+
     /// An empty slice means the family is known to be unavailable. None means it is pending.
     pub fn lookup_system_family(&self, family: &str, weight: u16, italic: bool) -> Option<Arc<[FontFaceBytes]>> {
         let key = (family_name(family).to_lowercase(), weight >= 600, italic);
         let system = self.system.read().unwrap();
         if let Some(faces) = system.settled.get(&key) { return Some(faces.clone()); }
+        if system.none_installed { return Some(Arc::default()); }
         if system.pending.contains_key(&key) { return None; }
         drop(system);
         let mut system = self.system.write().unwrap();
@@ -641,7 +820,7 @@ fn parse(data: &[u8], index: u32) -> Option<Face<'_>> {
 
 #[derive(Clone)]
 struct Instance {
-    data: Arc<[u8]>,
+    data: HostBuf,
     face_index: u32,
     variations: Vec<(u32, f32)>,
     key: (usize, usize, u32, u64),
@@ -671,18 +850,13 @@ impl Instance {
     }
 
     fn matches(&self, other: &Self) -> bool {
-        self.key == other.key && Arc::ptr_eq(&self.data, &other.data) && self.variations == other.variations
+        self.key == other.key && self.data.ptr_eq(&other.data) && self.variations == other.variations
     }
 }
 
+/// The shaping tables of one face, made when text is first shaped with it.
 struct CachedFaceEntry {
     instance: Instance,
-    units_per_em: f32,
-    ascender_in_ems: f32,
-    descender_in_ems: f32,
-    line_gap_in_ems: f32,
-    color: bool,
-    face_id: u64,
     /// The shaper's per-font tables and caches, and the variable-font instance it reads the
     /// face at (`None` at the default variations).
     shaper_data: ShaperData,
@@ -691,18 +865,11 @@ struct CachedFaceEntry {
 }
 
 impl CachedFaceEntry {
-    fn new(instance: &Instance) -> Option<Self> {
-        let mut face = parse(&instance.data, instance.face_index)?;
-        let font = FontRef::from_index(&instance.data, instance.face_index).ok()?;
-        for &(tag, value) in &instance.variations { face.set_variation(Tag(tag), value); }
+    fn new(instance: &Instance) -> Self {
+        let font = FontRef::from_index(&instance.data, instance.face_index).expect("validated face");
         let shaper_instance = (!instance.variations.is_empty()).then(|| ShaperInstance::from_variations(&font,
             instance.variations.iter().map(|&(tag, value)| Variation { tag: harfrust::Tag::from_u32(tag), value })));
-        let em = f32::from(face.units_per_em());
-        Some(Self { instance: instance.clone(), units_per_em: em, ascender_in_ems: f32::from(face.ascender()) / em,
-            descender_in_ems: f32::from(face.descender()) / em, line_gap_in_ems: f32::from(face.line_gap()) / em,
-            color: face.tables().cbdt.is_some() || face.tables().sbix.is_some() || face.tables().colr.is_some(),
-            face_id: face_id(&instance.data),
-            shaper_data: ShaperData::new(&font), shaper_instance, shape_plans: Vec::new() })
+        Self { instance: instance.clone(), shaper_data: ShaperData::new(&font), shaper_instance, shape_plans: Vec::new() }
     }
 
     fn shape(&mut self, mut buffer: UnicodeBuffer, features: &[Feature], check_color: bool, resolved: &ResolvedFace) -> (GlyphBuffer, Direction, bool) {
@@ -741,7 +908,8 @@ struct FaceCache {
 }
 
 impl FaceCache {
-    fn entry(&mut self, instance: &Instance) -> Option<&mut CachedFaceEntry> {
+    /// `instance` is a face of a style's chain, so its file parses.
+    fn entry(&mut self, instance: &Instance) -> &mut CachedFaceEntry {
         match self.entries.iter().position(|entry| entry.instance.matches(instance)) {
             Some(0) => {}
             Some(i) => {
@@ -749,12 +917,12 @@ impl FaceCache {
                 self.entries.push_front(entry);
             }
             None => {
-                let entry = CachedFaceEntry::new(instance)?;
+                let entry = CachedFaceEntry::new(instance);
                 if self.entries.len() == 128 { self.entries.pop_back(); }
                 self.entries.push_front(Box::new(entry));
             }
         }
-        self.entries.front_mut().map(Box::as_mut)
+        self.entries.front_mut().expect("the entry just moved to the front")
     }
 }
 
@@ -781,22 +949,63 @@ impl WebFontFace {
 
 struct ChainFace { instance: Instance, resolved: Arc<ResolvedFace>, color: bool, em: f32 }
 
+impl ChainFace {
+    /// `face` as text is shaped with it, and its ascender, descender and line gap in ems.
+    /// `None` when its bytes are no usable font.
+    fn open(face: &FontFaceBytes, axes: Option<(u16, bool)>, settings: &[(u32, f32)], ranges: Arc<[(u32, u32)]>)
+        -> Option<(Self, (f32, f32, f32))> {
+        let instance = Instance::new(face, axes, settings);
+        let mut parsed = parse(&instance.data, instance.face_index)?;
+        FontRef::from_index(&instance.data, instance.face_index).ok()?;
+        for &(tag, value) in &instance.variations { parsed.set_variation(Tag(tag), value); }
+        let em = f32::from(parsed.units_per_em());
+        let metrics = (f32::from(parsed.ascender()) / em, f32::from(parsed.descender()) / em, f32::from(parsed.line_gap()) / em);
+        let color = parsed.tables().cbdt.is_some() || parsed.tables().sbix.is_some() || parsed.tables().colr.is_some();
+        let resolved = Arc::new(ResolvedFace { id: face_id(&instance.data), index: instance.face_index,
+            variations: instance.variations.as_slice().into(), unicode_ranges: ranges });
+        Some((Self { instance, resolved, color, em }, metrics))
+    }
+}
+
+/// A style's chain of faces in fallback order: `faces`, with `on_demand` between the first
+/// `on_demand_at` of them and the rest. `on_demand` never leads the chain.
 #[derive(Default)]
 struct Style {
     faces: Vec<ChainFace>,
+    on_demand: Arc<[OnDemandFace]>,
+    on_demand_at: usize,
     metrics_in_ems: Option<(f32, f32, f32)>,
-    settled: bool,
 }
 
 impl Style {
-    fn append(&mut self, cache: &mut FaceCache, face: &FontFaceBytes, axes: Option<(u16, bool)>, fudge: f32,
+    fn append(&mut self, face: &FontFaceBytes, axes: Option<(u16, bool)>, fudge: f32,
         settings: &[(u32, f32)], ranges: Arc<[(u32, u32)]>) {
-        let instance = Instance::new(face, axes, settings);
-        let Some(entry) = cache.entry(&instance) else { return };
-        self.metrics_in_ems.get_or_insert((entry.ascender_in_ems + fudge, entry.descender_in_ems, entry.line_gap_in_ems));
-        let resolved = Arc::new(ResolvedFace { id: entry.face_id, index: instance.face_index,
-            variations: instance.variations.as_slice().into(), unicode_ranges: ranges });
-        self.faces.push(ChainFace { instance, resolved, color: entry.color, em: entry.units_per_em });
+        let Some((face, (ascender, descender, gap))) = ChainFace::open(face, axes, settings, ranges) else { return };
+        self.metrics_in_ems.get_or_insert((ascender + fudge, descender, gap));
+        self.faces.push(face);
+    }
+
+    fn len(&self) -> usize { self.faces.len() + self.on_demand.len() }
+
+    /// The chain's `i`th face for `text`, or the nearest usable one before it when the face draws
+    /// none of the text or its file is not there. An on-demand face's file is asked for here:
+    /// emoji, shaped for a color face alone (`emoji`), need no character of its own.
+    fn face(&self, catalog: &Arc<ShaperCatalog>, i: usize, text: &str, emoji: bool) -> &ChainFace {
+        let Some(after) = i.checked_sub(self.on_demand_at) else { return &self.faces[i] };
+        if after >= self.on_demand.len() { return &self.faces[i - self.on_demand.len()]; }
+        let face = |at: usize| {
+            let face = &self.on_demand[at];
+            if !emoji && !text.chars().any(face.draws) { return None; }
+            catalog.open_beside(&self.on_demand, at);
+            face.needed()
+        };
+        (0..=after).rev().find_map(face).map_or_else(|| &self.faces[self.on_demand_at - 1], |(_, face)| face)
+    }
+
+    /// Whether the chain's `i`th face may hold color glyphs, without reading its file.
+    fn may_color(&self, i: usize) -> bool {
+        let Some(after) = i.checked_sub(self.on_demand_at) else { return self.faces[i].color };
+        self.on_demand.get(after).map_or_else(|| self.faces[i - self.on_demand.len()].color, |face| face.color)
     }
 }
 
@@ -809,11 +1018,14 @@ struct HotFont {
     style: Arc<Style>,
 }
 
+/// A result stands until the catalog's faces change ([`ShaperCatalog::face_generation`]). That
+/// covers what a pending family, a missing glyph or an unread fallback leaves open: the face that
+/// would draw it comes with a new generation, and a family that is not installed changes nothing.
 /// Style IDs outlive eviction so a cached width can never name a replacement style.
 /// No catalog locks or face parsing on warm width or metrics lookups.
 pub struct SiteTextMeasurer {
     catalog: Arc<ShaperCatalog>,
-    seen_catalog_gen: u64,
+    seen_face_gen: u64,
     web_faces: Vec<WebFontFace>,
     web_fonts_gen: u64,
     last_font: Option<HotFont>,
@@ -827,7 +1039,7 @@ pub struct SiteTextMeasurer {
 
 impl SiteTextMeasurer {
     pub fn new(catalog: Arc<ShaperCatalog>) -> Self {
-        Self { seen_catalog_gen: catalog.generation(), catalog, web_faces: Vec::new(), web_fonts_gen: 0,
+        Self { seen_face_gen: catalog.face_generation(), catalog, web_faces: Vec::new(), web_fonts_gen: 0,
             last_font: None, next_style: 0, style_cache: Generations::new(MAX_STYLE_CACHE),
             metrics_cache: Generations::new(MAX_METRICS_CACHE),
             width_cache: ShapeCache::default(), generation: 0, faces: FaceCache::default() }
@@ -845,7 +1057,7 @@ impl SiteTextMeasurer {
     pub fn put_web_font_face(&mut self, family: String, weight_min: u16, weight_max: u16, italic: bool,
         data: Arc<[u8]>, ranges: Arc<[(u32, u32)]>, settings: Arc<[(u32, f32)]>) {
         if weight_min > weight_max || parse(&data, 0).is_none() { return; }
-        let face = FontFaceBytes { data, face_index: 0, weight: weight_min, italic,
+        let face = FontFaceBytes { data: data.into(), face_index: 0, weight: weight_min, italic,
             family_lower: family_name(&family).to_lowercase().into() };
         self.web_faces.push(WebFontFace { face, weight_max, ranges, settings });
         self.web_fonts_gen += 1;
@@ -868,7 +1080,7 @@ impl SiteTextMeasurer {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn catalog_generation_changed(&self) -> bool { self.seen_catalog_gen != self.catalog.generation() }
+    pub fn catalog_generation_changed(&self) -> bool { self.seen_face_gen != self.catalog.face_generation() }
 
     /// See [`ShaperCatalog::intern_web_font_bytes`].
     pub fn intern_web_font_bytes(&self, bytes: &[u8]) -> Arc<[u8]> { self.catalog.intern_web_font_bytes(bytes) }
@@ -877,9 +1089,9 @@ impl SiteTextMeasurer {
     pub fn prune_web_fonts(&self) { self.catalog.prune_web_fonts() }
 
     pub fn sync_generation(&mut self) -> bool {
-        let generation = self.catalog.generation();
-        if self.seen_catalog_gen == generation { return false; }
-        self.seen_catalog_gen = generation;
+        let generation = self.catalog.face_generation();
+        if self.seen_face_gen == generation { return false; }
+        self.seen_face_gen = generation;
         self.clear_results();
         true
     }
@@ -887,7 +1099,7 @@ impl SiteTextMeasurer {
     fn resolve(&mut self, spec: &FontSpec) -> Style {
         let choice = choose_families(&spec.families[..]);
         let display = spec.size_px >= 20.0;
-        let mut style = Style { settled: true, ..Default::default() };
+        let mut style = Style::default();
         for name in choice.names {
             let lower = name.to_lowercase();
             let matches = self.web_faces.iter().rev().filter(|w| w.face.family_lower.as_ref() == lower);
@@ -895,26 +1107,34 @@ impl SiteTextMeasurer {
                 for web in matches.filter(|w| w.rank(spec) == best) {
                     let axes = (web.face.weight < web.weight_max)
                         .then(|| (spec.weight.clamp(web.face.weight, web.weight_max), display));
-                    style.append(&mut self.faces, &web.face, axes, 0.0, &web.settings, web.ranges.clone());
+                    style.append(&web.face, axes, 0.0, &web.settings, web.ranges.clone());
                 }
             } else if let Some(faces) = self.catalog.lookup_system_family(&name, spec.weight, spec.italic) {
                 for face in faces.iter() {
-                    style.append(&mut self.faces, face, Some((spec.weight, display)), system_font_ascent_fudge_in_ems(&name), &[], Arc::default());
+                    style.append(face, Some((spec.weight, display)), system_font_ascent_fudge_in_ems(&name), &[], Arc::default());
                 }
-            } else { style.settled = false; }
+            }
         }
         let i = if choice.mono { 4 } else { usize::from(spec.weight >= 600) + 2 * usize::from(spec.italic) };
-        style.append(&mut self.faces, &self.catalog.bundled[i], None, 0.0, &[], Arc::default());
+        style.append(&self.catalog.bundled[i], None, 0.0, &[], Arc::default());
         let script = self.catalog.system.read().unwrap().script[usize::from(spec.weight >= 600)].clone();
         let system_first = self.catalog.fallback_order == FallbackOrder::SystemFirst;
         for system in [system_first, !system_first] {
             if system {
                 for f in script.iter() {
-                    style.append(&mut self.faces, &f.face, None, 0.0, &f.settings, Arc::default());
+                    style.append(&f.face, None, 0.0, &f.settings, Arc::default());
                 }
             } else {
-                for face in self.catalog.fallback_faces().iter() {
-                    style.append(&mut self.faces, face, None, 0.0, &[], Arc::default());
+                let fallbacks = self.catalog.fallbacks.read().unwrap().clone();
+                match fallbacks {
+                    Fallbacks::OnDemand(faces) if !style.faces.is_empty() => {
+                        style.on_demand_at = style.faces.len();
+                        style.on_demand = faces;
+                    }
+                    // With no usable face before them the fallbacks give the metrics too.
+                    _ => for face in self.catalog.fallback_faces().iter() {
+                        style.append(face, None, 0.0, &[], Arc::default());
+                    },
                 }
             }
         }
@@ -963,7 +1183,7 @@ impl SiteTextMeasurer {
         let size = font.size_px * PT_PER_CSS_PX * 96.0 / 72.0;
         let features = [*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"]
             .map(|tag| Feature::new(harfrust::Tag::new(&tag), 0, ..));
-        let mut shaper = RunShaper { cache: &mut self.faces, faces: &style.faces, size,
+        let mut shaper = RunShaper { catalog: &self.catalog, cache: &mut self.faces, style, size,
             features: if spaced { &features } else { &[] }, row: 0, input: text,
             result: ShapedText::new(self.generation), width: 0.0 };
         for (i, row) in rows(text).enumerate() {
@@ -974,9 +1194,7 @@ impl SiteTextMeasurer {
         }
         let shaped = Arc::new(shaper.result);
         let result = read(&shaped);
-        if style.settled && (!shaped.missing || text.is_ascii()) {
-            self.width_cache.insert(key, text, shaped);
-        }
+        self.width_cache.insert(key, text, shaped);
         result
     }
 
@@ -1000,9 +1218,7 @@ impl TextMeasurer for SiteTextMeasurer {
         let ascent = (asc * size).max(0.0);
         let descent = (-desc * size).max(0.0);
         let metrics = FontMetrics { ascent, descent, line_height: ascent + descent + (gap * size).max(0.0) };
-        if style.settled {
-            self.metrics_cache.insert(key, metrics, 1);
-        }
+        self.metrics_cache.insert(key, metrics, 1);
         metrics
     }
 
@@ -1018,8 +1234,9 @@ fn rows(text: &str) -> impl Iterator<Item = &str> {
 }
 
 struct RunShaper<'a> {
+    catalog: &'a Arc<ShaperCatalog>,
     cache: &'a mut FaceCache,
-    faces: &'a [ChainFace],
+    style: &'a Style,
     features: &'a [Feature],
     size: f32,
     row: usize,
@@ -1079,11 +1296,12 @@ fn next_bidi_run(rest: &str) -> (&str, Direction) {
     }
 }
 
-/// The shaper's glyph buffer as layout's [`shaping::GlyphStream`]: both are other crates'.
-struct Glyphs(GlyphBuffer);
+/// The shaper's glyph buffer as layout's [`shaping::GlyphStream`], and the face its glyphs are
+/// of: a fallback's file can arrive between two runs.
+struct Glyphs<'a>(GlyphBuffer, &'a ChainFace);
 
-impl RunShaper<'_> {
-    fn shape(&mut self, text: &str, i: usize, direction: Direction, color: bool) -> (Glyphs, Direction, bool) {
+impl<'a> RunShaper<'a> {
+    fn shape(&mut self, text: &str, i: usize, direction: Direction, color: bool) -> (Glyphs<'a>, Direction, bool) {
         let mut buffer = std::mem::take(&mut self.cache.buffer);
         buffer.set_direction(direction);
         if text.is_ascii() {
@@ -1095,9 +1313,10 @@ impl RunShaper<'_> {
                 start += cluster.len() as u32;
             }
         }
-        let (glyphs, direction, color) = self.cache.entry(&self.faces[i].instance).expect("validated style face")
-            .shape(buffer, self.features, color, &self.faces[i].resolved);
-        (Glyphs(glyphs), direction, color)
+        let style = self.style;
+        let face = style.face(self.catalog, i, text, color);
+        let (glyphs, direction, color) = self.cache.entry(&face.instance).shape(buffer, self.features, color, &face.resolved);
+        (Glyphs(glyphs, face), direction, color)
     }
 
     fn row(&mut self, text: &str) {
@@ -1115,12 +1334,13 @@ impl RunShaper<'_> {
 
     fn shape_run(&mut self, text: &str, direction: Direction) {
         let mut start = 0;
-        if !text.is_ascii() && self.faces.len() > 1 && self.faces.iter().any(|f| f.color) {
+        let count = self.style.len();
+        if !text.is_ascii() && count > 1 && (0..count).any(|i| self.style.may_color(i)) {
             let mut pos = 0;
             for cluster in shaping_clusters(text) {
                 if needs_emoji_presentation(cluster) {
-                    for i in 0..self.faces.len() {
-                        if !self.faces[i].color { continue; }
+                    for i in 0..count {
+                        if !self.style.may_color(i) { continue; }
                         let (glyphs, _, color) = self.shape(cluster, i, direction, true);
                         if color {
                             self.span(&text[start..pos], direction);
@@ -1139,31 +1359,31 @@ impl RunShaper<'_> {
 
     fn span(&mut self, text: &str, direction: Direction) {
         if text.is_empty() { return; }
-        if self.faces.is_empty() { self.result.missing = true; return; }
-        let count = self.faces.len();
+        let count = self.style.len();
+        if count == 0 { self.result.missing = true; return; }
         shaping::shape_span(self, text, count, direction);
     }
 }
 
-impl shaping::GlyphStream for Glyphs {
+impl shaping::GlyphStream for Glyphs<'_> {
     fn glyph_count(&self) -> usize { self.0.glyph_infos().len() }
     fn cluster(&self, index: usize) -> usize { self.0.glyph_infos()[index].cluster as usize }
     fn missing(&self, index: usize) -> bool { self.0.glyph_infos()[index].glyph_id == 0 }
 }
 
-impl ShapeBackend for RunShaper<'_> {
-    type Buffer = Glyphs;
+impl<'a> ShapeBackend for RunShaper<'a> {
+    type Buffer = Glyphs<'a>;
     type Direction = Direction;
 
-    fn shape_face(&mut self, text: &str, face: usize, direction: Direction) -> (Glyphs, Direction) {
+    fn shape_face(&mut self, text: &str, face: usize, direction: Direction) -> (Glyphs<'a>, Direction) {
         let (glyphs, direction, _) = self.shape(text, face, direction, false);
         (glyphs, direction)
     }
 
-    fn recycle(&mut self, buffer: Glyphs) { self.cache.buffer = buffer.0.clear(); }
+    fn recycle(&mut self, buffer: Glyphs<'a>) { self.cache.buffer = buffer.0.clear(); }
 
-    fn emit(&mut self, text: &str, i: usize, direction: Direction, buffer: &Glyphs, range: std::ops::Range<usize>) {
-        let face = &self.faces[i];
+    fn emit(&mut self, text: &str, _: usize, direction: Direction, buffer: &Glyphs<'a>, range: std::ops::Range<usize>) {
+        let face = buffer.1;
         let color = face.color.then(|| parse(&face.instance.data, face.instance.face_index)).flatten();
         let base = text.as_ptr() as usize - self.input.as_ptr() as usize;
         let infos = &buffer.0.glyph_infos()[range.clone()];
@@ -1176,7 +1396,7 @@ impl ShapeBackend for RunShaper<'_> {
             let id = glyph.glyph_id as u16;
             // DrawText inks an unresolved glyph on the primary face but keeps
             // the final fallback's advance.
-            let ink = if id == 0 { &self.faces[0] } else { face };
+            let ink = if id == 0 { &self.style.faces[0] } else { face };
             let paint = color.as_ref().map_or(GlyphPaint::Outline, |face| glyph_paint(face, id));
             self.result.push(&ink.resolved, rtl, self.row, ShapedGlyph {
                 id, cluster: base + glyph.cluster as usize, advance, paint,
@@ -1191,3 +1411,161 @@ impl ShapeBackend for RunShaper<'_> {
 #[cfg(test)]
 #[path = "shaper_catalog_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod on_demand_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn face(path: &str) -> FontFaceBytes {
+        let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../widgets/resources").join(path))
+            .expect("workspace font fixture");
+        FontFaceBytes { data: data.into(), face_index: 0, weight: 400, italic: false, family_lower: "fixture".into() }
+    }
+
+    const CJK: &str = "LXGWWenKaiRegular.ttf";
+    const EMOJI: &str = "NotoColorEmoji.ttf";
+
+    fn cjk_draws(ch: char) -> bool { matches!(ch as u32, 0x2100..=0x9fff) }
+    fn emoji_draws(ch: char) -> bool { matches!(ch as u32, 0x2600..=0x27bf | 0x1f000..=0x1faff) }
+
+    /// A face text waits for however long its file takes: no result depends on the machine.
+    fn patient(color: bool, load: FaceLoader) -> OnDemandFace {
+        let draws = if color { emoji_draws } else { cjk_draws };
+        OnDemandFace { patience: Duration::from_secs(60), ..OnDemandFace::new(color, draws, load) }
+    }
+
+    /// A catalog over the CJK and emoji faces on demand, and how often each was read.
+    fn on_demand(order: FallbackOrder) -> (Arc<ShaperCatalog>, [Arc<AtomicUsize>; 2]) {
+        let bundled = face("IBMPlexSans-Text.ttf");
+        let catalog = ShaperCatalog::new(std::array::from_fn(|_| bundled.clone()), order);
+        let reads = [Arc::<AtomicUsize>::default(), Arc::default()];
+        let faces = [(CJK, false), (EMOJI, true)].into_iter().zip(&reads).map(|((path, color), reads)| {
+            let reads = reads.clone();
+            patient(color, Box::new(move || { reads.fetch_add(1, Ordering::Relaxed); Some(face(path)) }))
+        }).collect();
+        catalog.set_on_demand_fallbacks(faces);
+        (catalog, reads)
+    }
+
+    fn counts(reads: &[Arc<AtomicUsize>; 2]) -> [usize; 2] { reads.each_ref().map(|n| n.load(Ordering::Relaxed)) }
+
+    #[test]
+    fn latin_text_reads_no_fallback_and_each_script_reads_only_its_own_once() {
+        let (catalog, reads) = on_demand(FallbackOrder::BundledFirst);
+        let mut site = SiteTextMeasurer::new(catalog.clone());
+        let spec = FontSpec::default();
+        for text in ["Hello, world 0123", "office caf\u{e9} na\u{ef}ve", "a\u{a0}b"] {
+            assert!(site.measure_width(&spec, text) > 0.0);
+            site.font_metrics(&FontSpec { weight: 700, ..spec.clone() });
+        }
+        assert_eq!(counts(&reads), [0, 0], "covered text opens no fallback");
+        assert!(catalog.fallback_wait().is_zero());
+        assert_eq!(site.faces.entries.len(), 1, "nor makes shaping tables for one");
+        assert!(!site.shape_text(&spec, "\u{1f680}").missing);
+        assert_eq!(counts(&reads), [0, 1], "emoji do not read the CJK face");
+        assert!(!site.shape_text(&spec, "\u{4e2d}\u{6587}").missing);
+        assert_eq!(counts(&reads), [1, 1]);
+        let waited = catalog.fallback_wait();
+        let mut other = SiteTextMeasurer::new(catalog.clone());
+        assert!(!other.shape_text(&spec, "A\u{4e2d}\u{1f680}").missing);
+        assert_eq!(catalog.fallback_faces().len(), 2);
+        assert_eq!(counts(&reads), [1, 1], "sites share the faces read");
+        assert_eq!(catalog.fallback_wait(), waited, "and wait for them once");
+    }
+
+    #[test]
+    fn a_page_with_ideographs_has_their_face_opened_once_ahead_of_its_text() {
+        let (catalog, reads) = on_demand(FallbackOrder::BundledFirst);
+        for _ in 0..3 { catalog.prepare_ideographs(); }
+        // Text joins the open under way, or finds it done.
+        assert!(!SiteTextMeasurer::new(catalog.clone()).shape_text(&FontSpec::default(), "\u{4e2d}").missing);
+        assert_eq!(counts(&reads), [1, 0]);
+        let (catalog, _) = on_demand(FallbackOrder::SystemFirst);
+        catalog.prepare_ideographs();
+        assert!(matches!(&*catalog.fallbacks.read().unwrap(), Fallbacks::OnDemand(faces) if matches!(*faces[0].opening.lock().unwrap(), Opening::NotStarted)));
+    }
+
+    #[test]
+    fn on_demand_faces_shape_as_the_same_faces_held() {
+        for order in [FallbackOrder::BundledFirst, FallbackOrder::SystemFirst] {
+            let (lazy, reads) = on_demand(order);
+            let held = ShaperCatalog::new(lazy.bundled_faces().clone(), order);
+            held.set_fallback_faces(vec![face(CJK), face(EMOJI)]);
+            for catalog in [&lazy, &held] {
+                let script: Arc<[ScriptFace]> = [ScriptFace { face: face("LiberationMono-Regular.ttf"), settings: Arc::default() }].into();
+                catalog.set_script_faces([script.clone(), script]);
+            }
+            let (mut lazy, mut held) = (SiteTextMeasurer::new(lazy), SiteTextMeasurer::new(held));
+            // Text neither face draws reads neither. It misses as it does over the held faces, which
+            // give their own advance to a missing glyph where they end the chain.
+            for text in ["\u{10ffff}", "\u{627}\u{644}", "a\tb"] {
+                let (a, b) = (lazy.shape_text(&FontSpec::default(), text), held.shape_text(&FontSpec::default(), text));
+                assert!(a.missing && b.missing && a.glyphs.iter().map(|g| g.id).eq(b.glyphs.iter().map(|g| g.id)), "{order:?} {text:?}");
+                assert!(order == FallbackOrder::SystemFirst || a.width == b.width, "{order:?} {text:?}");
+            }
+            assert_eq!(counts(&reads), [0, 0]);
+            for text in ["plain", "\u{4e2d}\u{6587}", "A\u{4e2d}\u{1f680}V", "\u{1f1f3}\u{1f1f1}", "\u{2744}\u{fe0f}", "\u{5d0} \u{2192} x"] {
+                for spec in [FontSpec::default(), FontSpec { letter_spacing: 2.0, weight: 700, ..Default::default() }] {
+                    let (a, b) = (lazy.shape_text(&spec, text), held.shape_text(&spec, text));
+                    assert_eq!((a.width, a.missing, &a.glyphs), (b.width, b.missing, &b.glyphs), "{order:?} {text:?}");
+                    assert_eq!(a.runs.iter().map(|r| (&r.face, r.rtl)).collect::<Vec<_>>(), b.runs.iter().map(|r| (&r.face, r.rtl)).collect::<Vec<_>>());
+                    assert_eq!(lazy.font_metrics(&spec), held.font_metrics(&spec));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_file_holds_text_up_no_longer_than_the_patience_and_brings_a_generation() {
+        let bundled = face("IBMPlexSans-Text.ttf");
+        let catalog = ShaperCatalog::new(std::array::from_fn(|_| bundled.clone()), FallbackOrder::BundledFirst);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let slow = OnDemandFace::new(false, cjk_draws, Box::new(move || { held.lock().unwrap().recv().ok()?; Some(face(CJK)) }));
+        catalog.set_on_demand_fallbacks(vec![OnDemandFace { patience: Duration::from_millis(5), ..slow }]);
+        let (arrived, arrivals) = std::sync::mpsc::channel();
+        catalog.set_arrival_hook(Arc::new(move || arrived.send(()).unwrap()));
+        let (mut site, spec) = (SiteTextMeasurer::new(catalog.clone()), FontSpec::default());
+        let without = site.shape_text(&spec, "\u{4e2d}\u{6587}");
+        assert!(without.missing && !site.catalog_generation_changed());
+        assert!(Arc::ptr_eq(&without, &site.shape_text(&spec, "\u{4e2d}\u{6587}")), "the page lays out without the face");
+        let waited = catalog.fallback_wait();
+        assert!(waited >= Duration::from_millis(4), "text waited {waited:?}");
+        release.send(()).unwrap();
+        arrivals.recv_timeout(Duration::from_secs(60)).expect("the file's arrival is announced");
+        assert!(site.catalog_generation_changed() && site.sync_generation());
+        assert!(!site.shape_text(&spec, "\u{4e2d}\u{6587}").missing);
+        assert!(arrivals.try_recv().is_err() && !site.catalog_generation_changed(), "once");
+    }
+
+    #[test]
+    fn a_file_that_arrives_before_its_text_changes_no_generation() {
+        let (catalog, _) = on_demand(FallbackOrder::BundledFirst);
+        catalog.set_arrival_hook(Arc::new(|| panic!("no text missed the face")));
+        let generation = catalog.generation();
+        catalog.prepare_ideographs();
+        assert!(!SiteTextMeasurer::new(catalog.clone()).shape_text(&FontSpec::default(), "\u{4e2d}").missing);
+        assert_eq!(catalog.generation(), generation);
+    }
+
+    #[test]
+    fn an_unreadable_fallback_shapes_as_if_it_were_absent() {
+        let bundled = face("IBMPlexSans-Text.ttf");
+        let plain = ShaperCatalog::new(std::array::from_fn(|_| bundled.clone()), FallbackOrder::BundledFirst);
+        let broken = ShaperCatalog::new(std::array::from_fn(|_| bundled.clone()), FallbackOrder::BundledFirst);
+        broken.set_on_demand_fallbacks(vec![patient(false, Box::new(|| None)),
+            patient(true, Box::new(|| Some(FontFaceBytes::empty("broken"))))]);
+        let (mut plain, mut broken) = (SiteTextMeasurer::new(plain), SiteTextMeasurer::new(broken));
+        for text in ["A\u{4e2d}b", "\u{1f680}", "plain"] {
+            let (a, b) = (plain.shape_text(&FontSpec::default(), text), broken.shape_text(&FontSpec::default(), text));
+            assert_eq!((a.width, a.missing, &a.glyphs), (b.width, b.missing, &b.glyphs), "{text:?}");
+        }
+        // Without a usable bundled face the readable fallbacks give the metrics.
+        let bare = ShaperCatalog::new(std::array::from_fn(|_| FontFaceBytes::empty("")), FallbackOrder::BundledFirst);
+        bare.set_on_demand_fallbacks(vec![patient(false, Box::new(|| Some(face("LiberationMono-Regular.ttf"))))]);
+        let mut bare = SiteTextMeasurer::new(bare);
+        assert!(bare.measure_width(&FontSpec::default(), "abc") > 0.0);
+        assert!(bare.font_metrics(&FontSpec::default()).ascent > 0.0);
+    }
+}

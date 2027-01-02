@@ -28,7 +28,7 @@
 //! shifts nothing: scrolling and animation are values the scene's geometry is evaluated at.
 
 use crate::scene_cull::{CommitRefusal, CulledScene, Installed, SceneCuller};
-use crate::scroll_state::{ScrollState, WheelPlan};
+use crate::scroll_state::{ScrollState, SiteWheel, WheelPlan};
 use crate::wt;
 use makepad_web_paint::{SceneOverrides, SceneSpatial, WheelDelta};
 use wt::display_list::{CompositorAnimTrack, CompositorLayerSlot, CompositorValue, TimelineBinding};
@@ -70,8 +70,9 @@ impl CompositorFrame {
     /// `vertical-rl`, reversed flex).
     pub fn scroll_bounds(&self) -> (wt::Point, wt::Point) {
         let min = self.min_scroll;
-        (min, wt::Point::new(min.x + (self.content_size.width - self.viewport.width).max(0.0),
-            min.y + (self.content_size.height - self.viewport.height).max(0.0)))
+        let port = self.display_list.scrollbars.port(self.viewport);
+        (min, wt::Point::new(min.x + (self.content_size.width - port.width).max(0.0),
+            min.y + (self.content_size.height - port.height).max(0.0)))
     }
 
     /// `scroll` held inside [`Self::scroll_bounds`].
@@ -682,6 +683,9 @@ impl CompositorState {
         self.last_wheel.is_some_and(|t| now.saturating_duration_since(t).as_secs_f64() * 1000. <= wt::input::WHEEL_TRANSACTION_MS)
     }
 
+    /// Whether a wheel now, at an unmoved pointer, goes on with the last one's transaction.
+    pub fn continues_wheel(&self) -> bool { self.recent_wheel(Instant::now()) }
+
     /// Only physical input advances the transaction. A late acknowledgment
     /// or the unused part of a child's wheel cannot extend its lifetime.
     pub fn begin_wheel(&mut self, now: Instant) -> bool {
@@ -1061,7 +1065,23 @@ impl SceneCompositor {
     /// Places a wheel of `delta` at `point`, both in the placement's space. The plan says
     /// what the site is told and what is left for the embedding placement.
     pub fn wheel(&mut self, point: wt::Point, delta: wt::Point) -> WheelPlan {
-        let plan = self.plan_wheel(point, delta);
+        self.place_wheel(self.plan_wheel(point, delta))
+    }
+
+    /// Moves `from` and the containers around it by a glide's step, wherever `point` is now.
+    /// A step only the site can place moves nothing and is not numbered.
+    pub fn wheel_from(&mut self, from: wt::ScrollKey, point: wt::Point, delta: wt::Point) -> WheelPlan {
+        let plan = self.scrolls.plan_wheel_from(&self.spatial(), from, point, delta);
+        if matches!(plan.site, SiteWheel::Decides { .. }) { return plan; }
+        self.place_wheel(plan)
+    }
+
+    /// The container a glide at `point` starts from (see [`ScrollState::glide_start`]).
+    pub fn glide_start(&self, point: wt::Point, delta: wt::Point) -> Option<wt::ScrollKey> {
+        self.scrolls.glide_start(&self.spatial(), point, delta)
+    }
+
+    fn place_wheel(&mut self, plan: WheelPlan) -> WheelPlan {
         self.scrolls.apply_wheel(&plan);
         for &(key, to) in &plan.moves { self.live.scrolls.insert(key, to); }
         if !plan.moves.is_empty() { self.moved(); }

@@ -107,11 +107,11 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
             section.status = Some(status);
             continue;
         }
-        let name = String::from_utf8(name)
+        let name = std::str::from_utf8(&name)
             .map_err(|_| NetError::InvalidHttp("invalid HTTP/2 field name"))?;
-        if !token(&name)
+        if !token(name)
             || name.bytes().any(|c| c.is_ascii_uppercase())
-            || connection_field(&name)
+            || connection_field(name)
             || name == "te"
             || value.first().is_some_and(|c| matches!(c, b' ' | b'\t'))
             || value.last().is_some_and(|c| matches!(c, b' ' | b'\t'))
@@ -119,7 +119,7 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         {
             return Err(NetError::InvalidHttp("malformed HTTP/2 field"));
         }
-        let value = latin1(value);
+        let value = latin1(&value);
         if name == "content-length" {
             if trailers {
                 return Err(NetError::InvalidHttp("unexpected content-length"));
@@ -138,7 +138,7 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
                 }
             }
         }
-        section.headers.push((name, value));
+        section.headers.push((name.into(), value));
     }
     if !trailers {
         let status = section.status.ok_or(NetError::InvalidHttp("missing :status"))?;

@@ -94,6 +94,8 @@ pub struct TextFragment {
     pub shaping_advance: f32,
 }
 
+const _: () = assert!(std::mem::size_of::<TextFragment>() <= 128);
+
 impl TextFragment {
     /// Calls `visit(byte, scalar, joined_before, joined_after)` for each scalar of a
     /// logical cursive string (Unicode §9.2 joining types), in source order.

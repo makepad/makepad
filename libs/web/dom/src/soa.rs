@@ -96,7 +96,8 @@ impl Hasher for NodeIdHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let n = (self.0 ^ (self.0 >> 32)).wrapping_mul(0x51_7cc1_b727_220a_95);
+        n ^ (n >> 32)
     }
 }
 

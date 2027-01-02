@@ -13,8 +13,9 @@ use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, GcTracer, PropFlags};
 use makepad_web_dom::NodeId;
-use makepad_web_net::{Origin, Url, UrlSearchParams};
+use makepad_web_net::{Host, Origin, Url, UrlSearchParams};
 use makepad_web_types::PageEvent;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(crate) struct HistorySnapshot {
@@ -120,12 +121,15 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let origin = h.document_origin(doc);
         // The fetch pool's registry owns plain bytes, so a paged blob is read for it here.
         let bytes = crate::blob_js::blob_bytes(vm, h, &blob)?.into_owned();
-        let url = h.worker.register_blob(&origin, &blob.mime, bytes)
-            .map_err(|_| vm.type_error("Could not register object URL"))?.to_string();
+        let registered = h.worker.register_blob(&origin, &blob.mime, bytes)
+            .map_err(|_| vm.type_error("Could not register object URL"))?;
+        let url = registered.to_string();
+        h.settle_written_metas();
         let creator_csp = h.doc_policy(doc).csp;
-        let replaced = h.blob_urls.insert(url.clone(), crate::blob_js::BlobUrl { blob, creator_csp });
+        let text = vm.new_string(&url);
+        let replaced = h.blob_urls.insert(url, crate::blob_js::BlobUrl { url: registered, blob, creator_csp });
         h.history_snapshot.blob_url_bytes = held.saturating_sub(replaced.map_or(0, |old| old.blob.object_url_bytes()));
-        Ok(vm.new_string(&url))
+        Ok(text)
     }));
     method(vm, url, "revokeObjectURL", 1, |cx, _, a| {
         let raw = cx.to_string(arg(a, 0))?;
@@ -156,11 +160,15 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         Ok(JsValue::number(h.history_length(frame) as f64))
     })),None);
     accessor(vm,p,"state",Some(|cx,t,_| {
-        let json = with_host(cx,|vm,h| Ok(match history_frame(vm,h,t)? {
-            Some((_,doc)) => h.frames.joint.state(doc).map(str::to_owned),
-            None => h.history_snapshot.state_json.clone(),
-        }))?;
-        shared_state(cx,t,json.as_deref(),false)
+        let (vm, h) = host_parts(cx)?;
+        let json = match history_frame(vm,h,t)? {
+            Some((_,doc)) => h.frames.joint.state(doc),
+            None => h.history_snapshot.state_json.as_deref(),
+        };
+        // Reading a state again copies none of its text.
+        if let Some(kept) = kept_state(vm,t,json) { return Ok(kept); }
+        let json = json.map(str::to_owned);
+        shared_state(cx,t,json.as_deref())
     }),None);
     accessor(vm,p,"scrollRestoration",Some(|cx,t,_| with_host(cx,|vm,h| {
         history_frame(vm,h,t)?;
@@ -266,8 +274,8 @@ impl WebHost {
     pub fn revoke_document_blobs(&mut self) {
         // Each goes under the origin of the frame or page that made it, which its address names
         // unless that is opaque.
-        let opaque: Vec<Origin> = std::iter::once(self.page.origin.clone())
-            .chain(self.frames.by_iframe.values().map(|f| f.origin.clone()))
+        let opaque: Vec<&Origin> = std::iter::once(&self.page.origin)
+            .chain(self.frames.by_iframe.values().map(|f| &f.origin))
             .filter(|origin| matches!(origin, Origin::Opaque(_))).collect();
         for (raw, _) in self.blob_urls.drain() {
             let Ok(url) = Url::parse(&raw) else { continue };
@@ -298,6 +306,68 @@ fn object_url_bytes_follow_registration_revocation_and_clear() {
     page.host.revoke_document_blobs();
     assert_eq!(page.host.history_snapshot.blob_url_bytes, 0);
     assert!(page.host.blob_urls.is_empty());
+}
+
+#[test]
+fn an_address_is_compared_without_being_written_out() {
+    let url = Url::parse("https://u@t.test:8443/a?b#c").unwrap();
+    let text = url.as_str();
+    assert!(shows_as(&url, &text));
+    for other in ["", &text[..text.len() - 1], &format!("{text}d"), "https://t.test/"] { assert!(!shows_as(&url, other), "{other}"); }
+    assert!(shows_as(&url.origin(), "https://t.test:8443"));
+    assert!(shows_as(&"", ""));
+}
+
+#[cfg(test)]
+fn history_page() -> (PageSession, impl Fn(&mut PageSession, &str) -> String) {
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
+    let mut page = PageSession::with_transport(Size::new(400., 300.), Default::default(), makepad_web_net::MockTransport::default());
+    let html = "<iframe id=f srcdoc='<p>x'></iframe>".into();
+    page.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html }, &mut FixedTextMeasurer);
+    let run = |page: &mut PageSession, source: &str| {
+        let events = page.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer);
+        page.poll_until_idle(&mut FixedTextMeasurer, std::time::Duration::from_secs(3));
+        events.into_iter().find_map(|event| match event {
+            crate::RuntimeEvent::Page(PageEvent::EvalResult { value, .. }) => Some(value),
+            _ => None,
+        }).expect("a script result")
+    };
+    run(&mut page, "0");
+    (page, run)
+}
+
+#[test]
+fn history_state_is_one_object_until_the_entry_changes() {
+    let (mut page, run) = history_page();
+    for window in ["window", "f.contentWindow"] {
+        assert_eq!(run(&mut page, &format!("var w = {window}, h = w.history, seen = [], first, second;
+            h.pushState({{ a: 1 }}, ''); first = h.state; first.b = 2; [h.state === first, h.state.b].join()")), "true,2", "{window}");
+        assert_eq!(run(&mut page, "var refused; try { h.pushState({ a: 3 }, '', 'https://other.test/') } catch (e) { refused = e.name }
+            [refused, h.state === first].join()"), "SecurityError,true", "{window}: a refused push changes nothing");
+        assert_eq!(run(&mut page, "h.replaceState({ a: 1 }, ''); second = h.state; [second === first, second.b].join()"), "false,", "{window}");
+        assert_eq!(run(&mut page, "second.b = 3; h.pushState({ a: 1 }, ''); [h.state === second, h.state.b].join()"), "false,", "{window}");
+        run(&mut page, "w.onpopstate = e => { seen.push(e.state === h.state, JSON.stringify(e.state)); e.state.c = 4; first = e.state }; h.back()");
+        assert_eq!(run(&mut page, "[...seen, h.state === first, h.state.c, first === second].join()"), "true,{\"a\":1},true,4,false", "{window}");
+        run(&mut page, "w.onpopstate = null; w.dispatchEvent(new Event('pagehide'))");
+        assert_eq!(run(&mut page, "h.state === first"), "true", "{window}");
+    }
+}
+
+#[test]
+fn script_cannot_reach_what_history_state_keeps() {
+    let (mut page, run) = history_page();
+    assert_eq!(run(&mut page, "history.pushState({ a: 1 }, ''); var h = history, first = h.state;
+        Reflect.ownKeys(h).length + '' + h['\\0state']"), "0undefined");
+    for poke in ["delete h['\\0state']", "h['\\0state'] = [,,]; delete h['\\0state'][1]", "Object.freeze(h['\\0state'])",
+        "Object.defineProperty(h, '\\0state', { value: ['{\"a\":1}', 5] })", "Object.freeze(h)"] {
+        assert_eq!(run(&mut page, &format!("{poke}; [h.state === first, h.state.a].join()")), "true,1", "{poke}");
+    }
+    assert_eq!(run(&mut page, "h.pushState({ a: 2 }, ''); first = h.state; [first.a, h.state === first].join()"), "2,true", "a frozen History");
+    // Another host object in the place of `window.history` keeps its own slots.
+    run(&mut page, "var url = new URL('https://t.test/?q=1'), params = url.searchParams, seen = [];
+        Object.defineProperty(window, 'history', { value: url, configurable: true });
+        onpopstate = e => seen.push(e.state === h.state, e.state.a); h.back()");
+    assert_eq!(run(&mut page, "[...seen, url.searchParams === params, params.get('q')].join()"), "true,1,true,1");
 }
 
 pub(crate) fn for_each_iterable(cx: &mut JsContext, source: JsValue,
@@ -348,14 +418,15 @@ pub(crate) fn init_pairs_checked(cx: &mut JsContext, v: JsValue, byte_string: bo
     if !method.is_nullish() {
         visit_iterator(cx, v, method, |cx, pair| {
             if !pair.is_object() { return Err(cx.vm.type_error("Expected a pair")); }
-            let mut fields = Vec::new();
+            let (mut key, mut val) = (None, None);
             for_each_iterable(cx, pair, |cx, item| {
-                if fields.len() == 2 { return Err(cx.vm.type_error("Expected a pair")); }
-                fields.push(cx.to_string(item)?.to_string());
+                if val.is_some() { return Err(cx.vm.type_error("Expected a pair")); }
+                let text = cx.to_string(item)?.to_string();
+                *if key.is_none() { &mut key } else { &mut val } = Some(text);
                 Ok(())
             })?;
-            let [key, val]: [String; 2] = fields.try_into().map_err(|_| cx.vm.type_error("Expected a pair"))?;
-            pairs.push((key, val));
+            let Some(pair) = key.zip(val) else { return Err(cx.vm.type_error("Expected a pair")) };
+            pairs.push(pair);
             Ok(())
         })?;
     } else {
@@ -376,15 +447,15 @@ pub(crate) fn init_pairs_checked(cx: &mut JsContext, v: JsValue, byte_string: bo
             };
             if !enumerable { continue; }
             if is_sym { return Err(cx.vm.type_error("Cannot convert a Symbol value to a string")); }
-            let name = cx.vm.atoms.to_rc(key).to_string();
+            let name = cx.vm.atoms.to_rc(key);
             if byte_string && name.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
             let value = cx.get_v(v, key)?;
             let val = cx.to_string(value)?.to_string();
             if byte_string && val.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
             // Keys that differ only in unpaired surrogates become one record key.
-            match name.contains('\u{fffd}').then(|| pairs.iter_mut().find(|(k, _)| *k == name)).flatten() {
+            match name.contains('\u{fffd}').then(|| pairs.iter_mut().find(|(k, _)| **k == *name)).flatten() {
                 Some((_, old)) => *old = val,
-                None => pairs.push((name, val)),
+                None => pairs.push((name.to_string(), val)),
             }
         }
     }
@@ -396,25 +467,43 @@ pub(crate) fn new_params(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsRes
     let v = arg(a,0);
     // Another URLSearchParams is read through its iterator, like any sequence.
     let params = if v.is_object() {
-        UrlSearchParams(init_pairs(cx,v)?)
-    } else { UrlSearchParams::parse(&string(cx,a,0,"")?) };
+        UrlSearchParams(init_pairs(cx,v)?.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+    } else if v.is_undefined() { UrlSearchParams::parse("") } else { UrlSearchParams::parse(&cx.to_string(v)?) };
     with_host(cx,|vm,h| { let id = h.fresh_id();h.host_params.insert(id,params);Ok(h.alloc(vm,HostClass::UrlSearchParams,id,vec![])) })
 }
 
-pub(crate) fn component(u: &Url, key: &str) -> String {
-    let host = || u.host().map(|h| h.to_string()).unwrap_or_default();
+/// Whether `text` is what `value` displays, without writing it out.
+pub(crate) fn shows_as(value: &impl std::fmt::Display, text: &str) -> bool {
+    struct Rest<'a>(&'a str);
+    impl std::fmt::Write for Rest<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut rest = Rest(text);
+    std::fmt::write(&mut rest, format_args!("{value}")).is_ok() && rest.0.is_empty()
+}
+
+pub(crate) fn component<'a>(u: &'a Url, key: &str) -> Cow<'a, str> {
+    let host = || match u.host() {
+        Some(Host::Domain(name)) => Cow::Borrowed(&**name),
+        Some(address) => address.to_string().into(),
+        None => "".into(),
+    };
+    let marked = |mark: char, part: Option<&str>| part.filter(|s| !s.is_empty()).map_or("".into(), |s| format!("{mark}{s}").into());
     match key {
-        "protocol" => format!("{}:", u.scheme()),
+        "protocol" => format!("{}:", u.scheme()).into(),
         "hostname" => host(),
-        "host" => u.port().map_or_else(host, |p| format!("{}:{p}", host())),
-        "port" => u.port().map(|p| p.to_string()).unwrap_or_default(),
-        "origin" => u.origin().to_string(),
+        "host" => u.port().map_or_else(host, |p| format!("{}:{p}", host()).into()),
+        "port" => u.port().map_or("".into(), |p| p.to_string().into()),
+        "origin" => u.origin().to_string().into(),
         "pathname" => u.path().into(),
         "username" => u.username().into(),
         "password" => u.password().into(),
-        "search" => u.query().filter(|s| !s.is_empty()).map(|s| format!("?{s}")).unwrap_or_default(),
-        "hash" => u.fragment().filter(|s| !s.is_empty()).map(|s| format!("#{s}")).unwrap_or_default(),
-        _ => u.to_string(),
+        "search" => marked('?', u.query()),
+        "hash" => marked('#', u.fragment()),
+        _ => u.to_string().into(),
     }
 }
 
@@ -588,12 +677,10 @@ fn hyperlink_url(h: &WebHost, n: NodeId) -> Option<Url> {
 
 fn hyperlink_get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
     let (vm, h, n) = node_parts(cx, t)?;
-    let value = match hyperlink_url(h, n) {
-        Some(url) => component(&url, key),
-        None if key == "protocol" => ":".into(),
-        None => String::new(),
-    };
-    Ok(vm.new_string(&value))
+    Ok(match hyperlink_url(h, n) {
+        Some(url) => vm.new_string(&component(&url, key)),
+        None => vm.new_string(if key == "protocol" { ":" } else { "" }),
+    })
 }
 
 fn hyperlink_set(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str) -> JsResult<JsValue> {
@@ -624,24 +711,25 @@ fn params_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResul
     let id = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::UrlSearchParams))?;
     let required = match op {"sort"|"toString"|"size"=>0,"append"|"set"=>2,_=>1};
     if a.len()<required{return Err(cx.vm.type_error("Missing URLSearchParams argument"));}
-    let k = if required == 0 { String::new() } else { cx.to_string(a[0])?.to_string() };
+    let k = if required == 0 { None } else { Some(cx.to_string(a[0])?) };
     let filter = if matches!(op, "delete" | "has") && !arg(a, 1).is_undefined() { Some(cx.to_string(a[1])?) } else { None };
-    let val = if matches!(op, "append" | "set") { cx.to_string(arg(a, 1))?.to_string() } else { String::new() };
+    let val = if matches!(op, "append" | "set") { Some(cx.to_string(arg(a, 1))?) } else { None };
+    let (k, val) = (k.as_deref().unwrap_or(""), val.as_deref().unwrap_or(""));
     let (vm, h) = host_parts(cx)?;
     let p = h.host_params.get_mut(&id).unwrap();
     match op {
-        "get" => return Ok(p.get(&k).map_or(JsValue::NULL, |s| vm.new_string(s))),
+        "get" => return Ok(p.get(k).map_or(JsValue::NULL, |s| vm.new_string(s))),
         "getAll" => {
-            let values = p.get_all(&k).map(|s| vm.new_string(s)).collect();
+            let values = p.get_all(k).map(|s| vm.new_string(s)).collect();
             return Ok(JsValue::from_obj(vm.new_array(values)));
         }
-        "has" => return Ok(JsValue::from_bool(p.get_all(&k).any(|s|filter.as_deref().is_none_or(|v|v==s)))),
+        "has" => return Ok(JsValue::from_bool(p.get_all(k).any(|s|filter.as_deref().is_none_or(|v|v==s)))),
         "size" => return Ok(JsValue::number(p.0.len() as f64)),
         "toString" => return Ok(vm.new_string(&p.to_string())),
-        "append" => p.append(&k, &val),
-        "set" => p.set(&k, &val),
-        "delete" if filter.is_some()=>p.0.retain(|(key,value)|key!=&k || Some(value.as_str())!=filter.as_deref()),
-        "delete" => p.delete(&k),
+        "append" => p.append(k, val),
+        "set" => p.set(k, val),
+        "delete" if filter.is_some()=>p.0.retain(|(key,value)|key!=k || Some(value.as_str())!=filter.as_deref()),
+        "delete" => p.delete(k),
         _ => p.sort(),
     }
     if let Some(url) = h.host_urls.get_mut(&id) {
@@ -685,33 +773,39 @@ pub(crate) fn parse_state(cx: &mut JsContext, json: Option<&str>) -> JsResult<Js
     cx.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[text])
 }
 
-/// On a `History`: the state it last gave out, as its JSON and the object made of it.
-const STATE_SLOT: &str = "\0state";
+/// The object `history` last gave out, if it was made of `json`. A `History` keeps the two in
+/// its internal slots, as the JSON and the object, where script can neither read nor change them.
+fn kept_state(vm: &Vm, history: JsValue, json: Option<&str>) -> Option<JsValue> {
+    let &[of, state] = vm.host_internal(history.as_obj()?)? else { return None };
+    (vm.str_slice(of.as_str_id()?) == json?).then_some(state)
+}
 
-/// `history.state` for the entry whose state is `json`: the same object on every read, made
-/// anew for an entry just gone to.
-fn shared_state(cx: &mut JsContext, history: JsValue, json: Option<&str>, anew: bool) -> JsResult<JsValue> {
+/// The state whose JSON is `json`, made anew; reads of `history.state` give the same object
+/// ([`kept_state`]) until the next. `history` is a `History`.
+fn shared_state(cx: &mut JsContext, history: JsValue, json: Option<&str>) -> JsResult<JsValue> {
     let (Some(text), Some(history)) = (json, history.as_obj()) else { return parse_state(cx, json) };
-    let slot = cx.vm.atoms.intern(STATE_SLOT);
-    if let Some((SlotValue::Data(kept), _)) = cx.vm.get_own(history, slot).filter(|_| !anew) {
-        let of = cx.get_index(kept, 0)?;
-        if &*cx.to_string(of)? == text { return cx.get_index(kept, 1); }
-    }
     let mark = cx.root_mark();
     let state = parse_state(cx, json)?;
     cx.root(state);
     let of = cx.vm.new_string(text);
-    cx.root(of);
-    let kept = JsValue::from_obj(cx.vm.new_array(vec![of, state]));
-    cx.vm.define_value(history, slot, kept, PropFlags::HIDDEN);
+    if let Some(slots) = cx.vm.host_internal_mut(history) {
+        slots.clear();
+        slots.extend([of, state]);
+    }
     cx.root_reset(mark);
     Ok(state)
 }
 
-/// The `state` of a `popstate` event at `window`, which is what its `history.state` is from now.
+/// The `state` of an event at `window`. With `json`, that of a `popstate`, it is what the
+/// window's `history.state` is from now; other events have none and leave that as it is.
 pub(crate) fn arrived_state(cx: &mut JsContext, window: ObjId, json: Option<&str>) -> JsResult<JsValue> {
-    let history = with_host(cx, |vm, h| Ok(crate::window_attributes::value(vm, h, window, "history").unwrap_or(JsValue::UNDEFINED)))?;
-    shared_state(cx, history, json, true)
+    if json.is_none() { return Ok(JsValue::NULL); }
+    // The window's own `History`, whatever script defined as `window.history`.
+    let history = with_host(cx, |vm, h| Ok(h.window_slots.atoms().iter().find_map(|&slot| match vm.get_own(window, slot) {
+        Some((SlotValue::Data(v), _)) => h.try_id(vm, v, HostClass::History).map(|_| v),
+        _ => None,
+    })))?;
+    shared_state(cx, history.unwrap_or(JsValue::UNDEFINED), json)
 }
 
 fn state_change(cx: &mut JsContext, t: JsValue, a: &[JsValue], replace: bool) -> JsResult<JsValue> {
@@ -728,8 +822,6 @@ fn state_change(cx: &mut JsContext, t: JsValue, a: &[JsValue], replace: bool) ->
     let (vm, h) = host_parts(cx)?;
     // The document may have gone while the state was serialized.
     history_frame(vm, h, t)?;
-    let slot = vm.atoms.intern(STATE_SLOT);
-    if let Some(history) = t.as_obj() { vm.delete_own(history, slot); }
     let (old, base) = match frame {
         Some((f, _)) => {
             let state = &h.frames.by_iframe[&f];
@@ -745,10 +837,10 @@ fn state_change(cx: &mut JsContext, t: JsValue, a: &[JsValue], replace: bool) ->
     // HTML "can have its URL rewritten": the address is compared with the document's, so an
     // `about:blank` of any origin may change its query or fragment.
     let shown = match frame {
-        Some((f, _)) => h.document_url(h.frames.by_iframe[&f].doc),
-        None => h.page.url.clone(),
+        Some((f, _)) => &h.document_url(h.frames.by_iframe[&f].doc),
+        None => &h.page.url,
     };
-    let rewritable = url.same_scheme_and_authority(&shown) && match url.scheme() {
+    let rewritable = url.same_scheme_and_authority(shown) && match url.scheme() {
         "http" | "https" => true,
         "file" => url.path() == shown.path(),
         _ => url.path() == shown.path() && url.query() == shown.query(),
@@ -756,6 +848,8 @@ fn state_change(cx: &mut JsContext, t: JsValue, a: &[JsValue], replace: bool) ->
     if !rewritable && url != old {
         return Err(h.dom_exception(vm, "SecurityError", "History URL belongs to another origin"));
     }
+    // The next read makes the new state; one that was refused above leaves the old as it is.
+    if let Some(slots) = t.as_obj().and_then(|history| vm.host_internal_mut(history)) { slots.clear(); }
     if let Some((f, doc)) = frame {
         let replace = replace || h.frames.by_iframe[&f].initial_document;
         h.documents.urls.insert(doc, url.clone());
@@ -802,21 +896,21 @@ fn set_location_inner(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str, rep
         if !crate::frame_proxy::may_navigate(h, caller, None, destination.as_ref()) {
             return Err(crate::frame_proxy::security_error_in_caller(vm, h, "Blocked top navigation without user activation"));
         }
-        let old = h.page.url.clone();
         let base = crate::frame_proxy::entry_base(vm, h);
-        let Some(u) = location_target(vm, h, &old, &base, key, &text)? else { return Ok(false) };
+        let Some(u) = location_target(vm, h, &h.page.url, &base, key, &text)? else { return Ok(false) };
         // Script of another origin runs no code here, and is not told.
         if !same_origin && u.scheme() == "javascript" { return Ok(false); }
         if u.scheme() == "file" && (!h.page.is_file || !h.config.allow_file_urls) {
             return Err(h.dom_exception(vm, "SecurityError", "Local file navigation is disallowed"));
         }
-        if key == "href" && u.fragment().is_none() && u == old {
+        if key == "href" && u.fragment().is_none() && u == h.page.url {
             h.actions.push(HostAction::LocationReload);
             return Ok(false);
         }
-        let fragment_only = u.fragment().is_some() && old.eq_excluding_fragment(&u);
+        let fragment_only = u.fragment().is_some() && h.page.url.eq_excluding_fragment(&u);
         if key == "hash" || fragment_only {
-            if u.fragment() != old.fragment() {
+            if u.fragment() != h.page.url.fragment() {
+                let old = h.page.url.clone();
                 h.set_document_url(u.clone());
                 if !replace { h.history_pushed(); }
                 h.history_snapshot.state_json = None;
@@ -838,9 +932,9 @@ fn set_location_inner(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str, rep
 /// `false` when `url` leads elsewhere.
 pub(crate) fn follow_fragment_link(cx: &mut JsContext, url: &Url) -> JsResult<bool> {
     let within = with_host(cx, |_, h| {
-        let old = h.page.url.clone();
         let Some(fragment) = url.fragment() else { return Ok(false) };
-        if !old.eq_excluding_fragment(url) { return Ok(false); }
+        if !h.page.url.eq_excluding_fragment(url) { return Ok(false); }
+        let old = h.page.url.clone();
         // The address it already has adds no entry and no `hashchange`.
         let same = old.fragment() == url.fragment();
         if !same {
@@ -879,12 +973,12 @@ impl WebHost {
 
 impl PageSession {
     pub(crate) fn sync_history_snapshot(&mut self) {
-        self.host.history_snapshot = HistorySnapshot {
-            length: self.history.len(),
-            cursor: self.history.cursor(),
-            state_json: self.history.current().and_then(|e| e.state_json.clone()),
-            ..self.host.history_snapshot
-        };
+        let snapshot = &mut self.host.history_snapshot;
+        (snapshot.length, snapshot.cursor) = (self.history.len(), self.history.cursor());
+        match self.history.current() {
+            Some(entry) => snapshot.state_json.clone_from(&entry.state_json),
+            None => snapshot.state_json = None,
+        }
     }
     pub(crate) fn fire_popstate(&mut self, state: Option<&str>, events: &mut Events) {
         self.fire(None, "popstate", "PopStateEvent", false, false, EventInit { state: Some(state), flags: &[("hasUAVisualTransition", false)], ..Default::default() }, events);
@@ -930,12 +1024,12 @@ impl PageSession {
         };
         self.save_scroll();
         let address = url.to_string();
-        let prior = self.history.current().cloned();
+        let html = self.history.current().and_then(|e| e.html.clone());
         let entry = HistoryEntry {
             url: address.clone(),
             state_json: state,
             document: self.document,
-            html: prior.and_then(|e| e.html),
+            html,
             scroll: self.host.paint_tree.viewport_scroll,
         };
         if replace && !self.history.is_empty() {
@@ -944,13 +1038,14 @@ impl PageSession {
             self.history.push(entry);
             self.host.frames.joint.truncate(self.history.cursor());
         }
-        self.url = address.clone();
-        self.host.set_document_url(url.clone());
+        self.url.clone_from(&address);
+        let hash = hash.map(|old| (old, address.clone(), url.fragment().unwrap_or("").to_owned()));
+        self.host.set_document_url(url);
         self.history_changed(events);
-        page_event(events, PageEvent::UrlChanged(address.clone()));
-        if let Some(old) = hash {
+        page_event(events, PageEvent::UrlChanged(address));
+        if let Some((old, address, fragment)) = hash {
             // While the document loads, the target may not be there yet.
-            if self.loading { self.restore = Some(Restore::Fragment(url.fragment().unwrap_or("").into())); }
+            if self.loading { self.restore = Some(Restore::Fragment(fragment)); }
             self.host.dirty.paint = true;
             if old != address { self.hash_event(&old, &address, events); }
         }
@@ -1006,8 +1101,9 @@ fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<
 /// Runs a storage operation, queueing a `storage` event for each other window that shares
 /// the area when it changed something (HTML §12.2.4).
 fn storage_mutation(cx: &mut JsContext, area: StorageArea, op: StorageOp) -> JsResult<StorageValue> {
-    // With no other window there is nobody to tell.
-    if with_host(cx, |_, h| Ok(h.frames.by_iframe.is_empty()))? { return storage_request(cx, area, op); }
+    // With no other window of the area there is nobody to tell.
+    if !matches!(op, StorageOp::Set(..) | StorageOp::Remove(_) | StorageOp::Clear)
+        || with_host(cx, |_, h| Ok(h.storage_targets(area).is_empty()))? { return storage_request(cx, area, op); }
     let (key,new) = match &op {
         StorageOp::Set(key,value) => (Some(key.clone()),Some(value.clone())),
         StorageOp::Remove(key) => (Some(key.clone()),None),
@@ -1042,10 +1138,24 @@ pub(crate) struct StorageChange {
 
 impl WebHost {
     fn queue_storage_events(&mut self,area: StorageArea,mut change: StorageChange) {
+        change.url = self.document_url(area.doc.unwrap_or(self.page.doc)).as_str();
+        let session = area.kind == crate::DevToolsStorageKind::Session;
+        let mut targets = self.storage_targets(area);
+        let last = targets.pop();
+        for target in targets {
+            self.timers.schedule_storage_event(crate::frames::FrameTask::of(self,target),session,change.clone());
+        }
+        if let Some(target) = last {
+            self.timers.schedule_storage_event(crate::frames::FrameTask::of(self,target),session,change);
+        }
+    }
+
+    /// The other windows that share the area, in document order.
+    fn storage_targets(&self,area: StorageArea) -> Vec<Option<NodeId>> {
+        if self.frames.by_iframe.is_empty() { return Vec::new(); }
         let session = area.kind == crate::DevToolsStorageKind::Session;
         let source_doc = area.doc.unwrap_or(self.page.doc);
         let source = self.frames.frame_of_doc(source_doc);
-        change.url = self.document_url(source_doc).to_string();
         let origin = self.document_origin(source_doc);
         let top = crate::frame_proxy::top_context_of(self,source);
         let mut targets: Vec<_> = std::iter::once(None)
@@ -1056,9 +1166,7 @@ impl WebHost {
                 && crate::frame_proxy::context_doc(self,ctx).is_some_and(|doc| self.is_active_doc(doc) && self.document_origin(doc).same_origin(&origin)))
             .collect();
         targets.sort_by_key(|ctx| ctx.map(|n| n.0));
-        for target in targets {
-            self.timers.schedule_storage_event(crate::frames::FrameTask::of(self,target),session,change.clone());
-        }
+        targets
     }
 }
 
@@ -1217,11 +1325,20 @@ fn decoder_get(cx: &mut JsContext,t: JsValue,key: &str) -> JsResult<JsValue> {
 pub(crate) fn utf8_lossy_len(bytes: &[u8]) -> usize {
     bytes.utf8_chunks().map(|c|c.valid().len() + if c.invalid().is_empty() {0} else {3}).sum()
 }
+/// Web IDL BufferSource without AllowShared or AllowResizable. Detachment
+/// affects the bytes copied later, not the result of the brand check.
+pub(crate) fn is_buffer_source(vm: &Vm, v: JsValue) -> bool {
+    let Some(obj) = v.as_obj() else { return false };
+    let backing = vm.typed_array_info(obj).map(|view| view.buffer)
+        .or_else(|| vm.data_view_info(obj).map(|view| view.buffer)).unwrap_or(obj);
+    vm.is_array_buffer(backing) && !vm.is_resizable_buffer_source(obj)
+}
+
 fn decode(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     let input=arg(a,0);
     let id=with_host(cx,|vm,h| {
         let id=h.receiver_id(vm,t,HostClass::TextDecoder)?;
-        if !input.is_undefined() && vm.as_bytes_view(input).is_none() {return Err(vm.type_error("Expected a buffer"));}
+        if !input.is_undefined() && !vm.is_fixed_buffer_source(input) {return Err(vm.type_error("Expected a fixed-length BufferSource"));}
         Ok(id)
     })?;
     let opts=arg(a,1);
@@ -1229,7 +1346,7 @@ fn decode(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     let (vm, h) = host_parts(cx)?;
     let decoder=h.host_decoders.get_mut(&id).unwrap();
     // Reading the options can detach the buffer, which then holds nothing.
-    let text=decoder.decode(vm,Some(input).filter(|&v|vm.as_bytes_view(v).is_some()),!stream)?;
+    let text=decoder.decode(vm,(!input.is_undefined()).then_some(input),!stream)?;
     Ok(vm.new_string(&text))
 }
 /// `TextEncoder.encodeInto(source, destination)`: as many whole code points as fit, with the
@@ -1244,7 +1361,7 @@ fn encode_into(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue>
     };
     if cx.vm.is_resizable_buffer_source(obj) {return Err(cx.vm.type_error("The buffer must not be resizable"))}
     // A detached view holds nothing.
-    let room=cx.vm.as_bytes_view(a[1]).map_or(0,<[u8]>::len);
+    let room=if cx.vm.view_range_valid(obj) {view.len} else {0};
     let (mut read,mut written)=(0,0);
     for c in text.chars() {
         if written+c.len_utf8()>room {break}
@@ -1252,11 +1369,16 @@ fn encode_into(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue>
         written+=c.len_utf8();
     }
     if written>0 {
-        let range=view.byte_offset..view.byte_offset+written;
-        let Some(data)=cx.vm.array_buffer_bytes_mut(view.buffer).and_then(|d|d.get_mut(range)) else {
-            return Err(cx.vm.type_error("Detached, immutable or shared buffer"));
-        };
-        data.copy_from_slice(&text.as_bytes()[..written]);
+        let bytes=&text.as_bytes()[..written];
+        if let Some(block)=cx.vm.shared_block(view.buffer) {
+            block.write_range(view.byte_offset,bytes);
+        } else {
+            let range=view.byte_offset..view.byte_offset+written;
+            let Some(data)=cx.vm.array_buffer_bytes_mut(view.buffer).and_then(|d|d.get_mut(range)) else {
+                return Err(cx.vm.type_error("Detached or immutable buffer"));
+            };
+            data.copy_from_slice(bytes);
+        }
     }
     let result=cx.vm.new_object();
     field(cx.vm,result,"read",JsValue::number(read as f64));

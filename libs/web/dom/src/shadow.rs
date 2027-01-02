@@ -5,6 +5,7 @@
 //! back in `ElementData::shadow_root`. `subtree_root` stops at a shadow root,
 //! `composed_root` climbs on through hosts. Every walk here is a loop.
 
+use makepad_compact_str::CompactStr;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
@@ -431,7 +432,7 @@ impl Dom {
         match data {
             Some(NodeData::Element(e)) => {
                 let el = self.create_element(e.ns, &e.tag);
-                let id = e.id().filter(|id| !id.is_empty()).map(str::to_string);
+                let id = e.id().filter(|id| !id.is_empty()).map(CompactStr::from);
                 if let Some(c) = self.element_mut(el) {
                     c.attrs = e.attrs;
                     c.classes = e.classes;

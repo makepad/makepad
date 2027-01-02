@@ -124,7 +124,7 @@ impl CustomElementsState {
         let mut data = data.clone();
         for (idl, value) in &internals.aria {
             let name = content_name(idl);
-            if data.attr(&name).is_none() { data.attrs.push(Attr { ns: AttrNamespace::None, name, value: value.clone() }); }
+            if data.attr(&name).is_none() { data.attrs.push(Attr { ns: AttrNamespace::None, name: name.into(), value: value.into() }); }
         }
         Cow::Owned(data)
     }
@@ -344,23 +344,75 @@ fn aria_elements(cx: &mut JsContext, t: JsValue, idl: &'static str, set: Option<
     Ok(JsValue::from_obj(array))
 }
 
-/// Takes an element, or a list of them, for a property of internals that refers to others.
-fn set_aria_elements(cx: &mut JsContext, t: JsValue, idl: &'static str, v: JsValue, list: bool) -> JsResult<JsValue> {
-    let element = |cx: &mut JsContext, v: JsValue| with_host(cx, |vm, h| {
-        let n = h.node(vm, v, HostClass::Node)?;
+/// Web IDL conversion is shared by Element and ElementInternals. Finish
+/// converting the whole sequence before changing the association.
+fn element_values(cx: &mut JsContext, v: JsValue, list: bool) -> JsResult<Vec<JsValue>> {
+    if v.is_nullish() { return Ok(Vec::new()); }
+    let values = if list {
+        cx.iterable_to_list(v)?.ok_or_else(|| cx.vm.type_error("Expected a sequence of elements"))?
+    } else { vec![v] };
+    let (vm, h) = host_parts(cx)?;
+    for &value in &values {
+        let n = h.node(vm, value, HostClass::Node)?;
         if h.page.dom.element_data(n).is_none() { return Err(vm.type_error("Expected an Element")); }
-        Ok(())
-    });
-    let mut elements = Vec::new();
+    }
+    Ok(values)
+}
+
+fn set_aria_elements(cx: &mut JsContext, t: JsValue, idl: &'static str, v: JsValue, list: bool) -> JsResult<JsValue> {
+    let elements = element_values(cx, v, list)?;
     let value = if v.is_nullish() { JsValue::NULL } else if list {
-        let Some(items) = cx.iterable_to_list(v)? else { return Err(cx.vm.type_error("Expected a sequence of elements")) };
-        for &item in &items { element(cx, item)?; }
-        elements.clone_from(&items);
-        let array = cx.vm.new_array(items);
+        let array = cx.vm.new_array(elements.clone());
         cx.vm.freeze_object(array);
         JsValue::from_obj(array)
-    } else { element(cx, v)?; elements.push(v); v };
+    } else { v };
     aria_elements(cx, t, idl, Some(AriaElements { elements, value }))
+}
+
+/// Array-valued attributes cache their last frozen result on the element
+/// wrapper. Re-resolve the weak references on each read, including after moves.
+fn reflected_elements(cx: &mut JsContext, t: JsValue, name: &'static str, slot: Option<usize>, set: Option<JsValue>) -> JsResult<JsValue> {
+    let n = with_host(cx, |vm, h| {
+        let n = h.node(vm, t, HostClass::Node)?;
+        if h.page.dom.element_data(n).is_none() { return Err(vm.type_error("Expected an Element")); }
+        Ok(n)
+    })?;
+    if let Some(v) = set {
+        let elements = element_values(cx, v, slot.is_some())?;
+        let (vm, h) = host_parts(cx)?;
+        if v.is_nullish() {
+            set_attr(h, n, name, None);
+        } else {
+            let targets = elements.into_iter().map(|value| h.node(vm, value, HostClass::Node)).collect::<JsResult<Vec<_>>>()?;
+            set_attr(h, n, name, Some(""));
+            h.page.dom.set_attr_targets(n, name, &targets);
+        }
+        return crate::custom_elements_js::mutated(cx, JsValue::UNDEFINED);
+    }
+    let (vm, h) = host_parts(cx)?;
+    let dom = &h.page.dom;
+    let Some(raw) = dom.get_attr(n, name) else { return Ok(JsValue::NULL) };
+    let targets = dom.attr_targets(n, name, raw, slot.is_some());
+    let Some(slot) = slot else {
+        return Ok(targets.first().map_or(JsValue::NULL, |&node| h.wrap_node(vm, node)));
+    };
+    let obj = h.unwrap_proxy_target(vm, t, HostClass::Node).as_obj().unwrap();
+    let values: Vec<_> = targets.into_iter().map(|node| h.wrap_node(vm, node)).collect();
+    if let Some(cached) = vm.host_internal(obj).and_then(|v| v.get(slot)).copied() {
+        if cached.as_obj().and_then(|o| vm.array_len(o)) == Some(values.len() as u32) {
+            let mut same = true;
+            for (i, &v) in values.iter().enumerate() {
+                if cx.get_index(cached, i)? != v { same = false; break; }
+            }
+            if same { return Ok(cached); }
+        }
+    }
+    let array = cx.vm.new_array(values);
+    cx.vm.freeze_object(array);
+    let slots = cx.vm.host_internal_mut(obj).unwrap();
+    if slots.len() <= slot { slots.resize(slot + 1, JsValue::UNDEFINED); }
+    slots[slot] = JsValue::from_obj(array);
+    Ok(slots[slot])
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
@@ -398,11 +450,23 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         "ariaMultiSelectable" "ariaOrientation" "ariaPlaceholder" "ariaPosInSet" "ariaPressed" "ariaReadOnly" "ariaRelevant"
         "ariaRequired" "ariaRoleDescription" "ariaRowCount" "ariaRowIndex" "ariaRowIndexText" "ariaRowSpan" "ariaSelected"
         "ariaSetSize" "ariaSort" "ariaValueMax" "ariaValueMin" "ariaValueNow" "ariaValueText");
+    let element = h.bootstrap_root_proto("Element");
     macro_rules! aria_elements {
-        ($($idl:literal $list:literal)*) => { $(accessor(vm, p, $idl, Some(|cx, t, _| aria_elements(cx, t, $idl, None)),
-            Some(|cx, t, a| set_aria_elements(cx, t, $idl, arg(a, 0), $list)));)* };
+        ($($idl:literal $attr:literal $slot:expr),*) => { $(
+            accessor(vm, p, $idl, Some(|cx, t, _| aria_elements(cx, t, $idl, None)),
+                Some(|cx, t, a| set_aria_elements(cx, t, $idl, arg(a, 0), Option::<usize>::is_some(&$slot))));
+            accessor(vm, element, $idl, Some(|cx, t, _| reflected_elements(cx, t, $attr, $slot, None)),
+                Some(|cx, t, a| reflected_elements(cx, t, $attr, $slot, Some(arg(a, 0)))));
+        )* };
     }
-    aria_elements!("ariaActiveDescendantElement" false "ariaControlsElements" true "ariaDescribedByElements" true
-        "ariaDetailsElements" true "ariaErrorMessageElements" true "ariaFlowToElements" true "ariaLabelledByElements" true
-        "ariaOwnsElements" true);
+    aria_elements!(
+        "ariaActiveDescendantElement" "aria-activedescendant" None,
+        "ariaControlsElements" "aria-controls" Some(0),
+        "ariaDescribedByElements" "aria-describedby" Some(1),
+        "ariaDetailsElements" "aria-details" Some(2),
+        "ariaErrorMessageElements" "aria-errormessage" Some(3),
+        "ariaFlowToElements" "aria-flowto" Some(4),
+        "ariaLabelledByElements" "aria-labelledby" Some(5),
+        "ariaOwnsElements" "aria-owns" Some(6)
+    );
 }

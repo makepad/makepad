@@ -9,6 +9,7 @@ use crate::js_host::{HostAction, WebHost};
 use crate::link_header::{self, Link};
 use crate::session::{Events, PageSession};
 use crate::session_ext::CorsSetting;
+use makepad_compact_str::CompactStr;
 use makepad_web_css::{parse_media_query_list, tokenize};
 use makepad_web_dom::tree_builder::{PreloadHint, PreloadKind};
 use makepad_web_dom::{ElementData, NodeId};
@@ -199,7 +200,7 @@ impl PageSession {
 
     /// What the `Link` field of the response of the shown document names to warm or preload: what
     /// its scanner does for `<link>` elements of the same, under the document's policies.
-    pub(crate) fn document_links(&mut self, headers: &[(String, String)]) {
+    pub(crate) fn document_links(&mut self, headers: &[(CompactStr, CompactStr)]) {
         let h = &mut self.host;
         let links = link_header::links(headers);
         let doc = h.page.doc;
@@ -327,6 +328,7 @@ impl PageSession {
             let meta = FetchMetadata {
                 destination, referrer: h.document_referrer_url(doc),
                 referrer_policy: tag.attr("referrerpolicy").and_then(ReferrerPolicy::parse_token).unwrap_or(policy.referrer),
+                top_level: h.fetch_top_level(doc),
                 user_activated: false, embedder_policy: h.document_coep(doc),
                 ..Default::default()
             };
@@ -356,7 +358,7 @@ pub(crate) fn register(h: &mut WebHost, link: NodeId) {
     let (id, doc) = (FetchId(h.fresh_id()), h.page.doc);
     h.preloads.loading.insert(id, link);
     h.actions.push(HostAction::JsFetch(PendingFetchJob {
-        exchange: super::Exchange { cancel: Default::default(), upload: None, last_id: None },
+        exchange: super::Exchange { cancel: Default::default(), keepalive: false, upload: None, last_id: None },
         id, url, method: "GET".into(), headers: Vec::new(), body: Vec::new(), stream_body: false, credentials, mode,
         origin: h.document_origin(doc), redirect: RedirectMode::Follow, referrer: h.document_referrer_url(doc),
         referrer_policy: referrer_policy.unwrap_or_else(|| h.document_referrer_policy(doc)),

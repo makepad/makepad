@@ -15,6 +15,7 @@ use crate::page::Page;
 use crate::paint_worklet::{Definition, Inputs, Value};
 use crate::tree_build::build_images::image_list_sources;
 use crate::{PageEvent, RuntimeEvent};
+use makepad_compact_str::CompactStr;
 use makepad_js::error::JsResult;
 use makepad_js::module::ModuleHooks;
 use makepad_js::vm::Vm;
@@ -23,6 +24,7 @@ use makepad_web_dom::NodeId;
 use makepad_web_net::Url;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 /// The roots of a document's `Worklet` object and, in a scope, of its paint function.
@@ -39,8 +41,11 @@ pub(crate) struct PaintWorklets {
     /// In the host of a scope: what its modules registered since this was last taken, and the
     /// loaded pictures the painter being called reads, by URL.
     registered: Vec<Definition>,
-    pictures: HashMap<String, (u32, u32, Arc<Vec<u8>>)>,
+    pictures: HashMap<CompactStr, Raster>,
 }
+
+/// A loaded picture's size and shared RGBA pixels.
+type Raster = (u32, u32, Arc<Vec<u8>>);
 
 /// A failure in a scope, to be thrown in the page's realm.
 type Failure = (ErrorKind, String);
@@ -50,7 +55,7 @@ struct Scope {
     host: Box<WebHost>,
     paint: ObjId,
     /// Each module by the URLs that name it, with the URLs it imports.
-    modules: HashMap<String, (ModuleId, Vec<String>)>,
+    modules: HashMap<CompactStr, (ModuleId, Rc<[CompactStr]>)>,
 }
 
 impl Scope {
@@ -106,11 +111,11 @@ impl Scope {
     }
 
     /// Compiles the module `requested` names, found at `url`, and returns the URLs it imports.
-    fn compile(&mut self, requested: &str, url: &Url, source: &str) -> Result<Vec<String>, Failure> {
-        if let Some((_, imports)) = self.modules.get(requested) { return Ok(imports.clone()); }
-        let found = url.to_string();
+    fn compile(&mut self, requested: &str, url: &Url, source: &str) -> Result<Rc<[CompactStr]>, Failure> {
+        if let Some((_, imports)) = self.modules.get(requested) { return Ok(Rc::clone(imports)); }
+        let found = CompactStr::from(format_args!("{url}"));
         let module = match self.modules.get(&found) {
-            Some(module) => module.clone(),
+            Some((id, imports)) => (*id, Rc::clone(imports)),
             None => {
                 let (id, requests) = match self.js.compile_module(source, &found) {
                     Ok(compiled) => compiled,
@@ -120,13 +125,14 @@ impl Scope {
                     return Err((ErrorKind::TypeError, "A worklet takes no import attributes".into()));
                 }
                 let map = crate::import_map::ImportMap::default();
-                let imports = requests.iter().map(|r| map.resolve(r, url, None).map(|u| u.to_string())).collect::<Result<_, _>>();
+                let imports = requests.iter().map(|r| map.resolve(r, url, None).map(|u| CompactStr::from(format_args!("{u}")))).collect::<Result<_, _>>();
                 (id, imports.map_err(|message| (ErrorKind::TypeError, message))?)
             }
         };
-        self.modules.insert(found, module.clone());
-        self.modules.insert(requested.to_owned(), module.clone());
-        Ok(module.1)
+        let (id, imports) = module;
+        self.modules.insert(found, (id, Rc::clone(&imports)));
+        self.modules.insert(requested.into(), (id, Rc::clone(&imports)));
+        Ok(imports)
     }
 
     /// Links and runs the module `root`, whose imports are all compiled. What it throws is only
@@ -134,7 +140,7 @@ impl Scope {
     fn evaluate(&mut self, root: &str) -> Result<(), Failure> {
         for (id, imports) in self.modules.values() {
             for (i, import) in imports.iter().enumerate() {
-                if let Some((import, _)) = self.modules.get(import) { self.js.set_module_dependency(*id, i, *import); }
+                if let Some((import, _)) = self.modules.get(import.as_str()) { self.js.set_module_dependency(*id, i, *import); }
             }
         }
         let Some(&(root, _)) = self.modules.get(root) else { return Ok(()) };
@@ -153,13 +159,12 @@ impl Scope {
             let numbers = [size[0], size[1], bitmap[0].into(), bitmap[1].into(), scale, inputs.properties.len() as f64];
             let mut args = vec![cx.root(name)];
             args.extend(numbers.map(JsValue::number));
-            let arguments = inputs.arguments.iter().enumerate().map(|(i, value)| (format!("--{i}"), value));
-            for (name, Value { text, listing, .. }) in inputs.properties.iter().map(|(name, value)| (name.clone(), value)).chain(arguments) {
-                for text in [Some(&*name), Some(&**text), *listing] {
-                    let value = text.map_or(JsValue::NULL, |text| cx.vm.new_string(text));
-                    args.push(cx.root(value));
-                }
-            }
+            let mut pass = |name: &str, Value { text, listing, .. }: &Value| for text in [Some(name), Some(&**text), *listing] {
+                let value = text.map_or(JsValue::NULL, |text| cx.vm.new_string(text));
+                args.push(cx.root(value));
+            };
+            for (name, value) in &inputs.properties { pass(name, value); }
+            for (i, value) in inputs.arguments.iter().enumerate() { pass(&CompactStr::from(format_args!("--{i}")), value); }
             let context = cx.call(JsValue::from_obj(paint), JsValue::UNDEFINED, &args);
             cx.root_reset(mark);
             let context = context?;
@@ -182,6 +187,19 @@ impl Scope {
 /// Whether `doc` has a paint worklet object.
 pub(crate) fn has_worklet(h: &WebHost, doc: NodeId) -> bool { h.frames.frame_protos.contains_key(&(doc, WORKLET)) }
 
+/// Makes `held` the pictures `named` and no others. The ones it has keep their keys, so a painter
+/// that is called again with the same pictures allocates nothing here.
+fn share_pictures<'a>(held: &mut HashMap<CompactStr, Raster>, named: impl Iterator<Item = (&'a str, &'a Raster)> + Clone) {
+    held.retain(|url, _| named.clone().any(|(name, _)| name == url.as_str()));
+    for (url, (w, h, rgba)) in named {
+        let raster = (*w, *h, Arc::clone(rgba));
+        match held.get_mut(url) {
+            Some(slot) => *slot = raster,
+            None => { held.insert(url.into(), raster); }
+        }
+    }
+}
+
 /// What the painter of `inputs` draws at `width` x `height` device pixels of `dpi` to a CSS px;
 /// `None` when it throws. An image larger than a canvas may be is drawn at a lower density.
 pub(crate) fn paint(h: &mut WebHost, inputs: &Inputs, [width, height]: [u32; 2], dpi: f32) -> Option<Bitmap> {
@@ -191,11 +209,8 @@ pub(crate) fn paint(h: &mut WebHost, inputs: &Inputs, [width, height]: [u32; 2],
     let fit = (crate::canvas2d::MAX_CANVAS_PIXELS as f64 / (w * ht)).sqrt().min(f64::from(i16::MAX) / w.max(ht));
     let (fit, dpi) = (fit.min(1.0), f64::from(dpi));
     let bitmap = if fit < 1.0 { [w, ht].map(|side| (side * fit).floor().max(1.0) as u32) } else { [width, height] };
-    let values = inputs.properties.iter().map(|(_, value)| value);
-    scope.host.sub.paint.pictures = values.flat_map(|value| &value.pictures).filter_map(|(url, idx)| {
-        let (w, h, rgba) = h.page.pictures.raster_rgba.get(idx)?;
-        Some((url.clone(), (*w, *h, Arc::clone(rgba))))
-    }).collect();
+    let named = inputs.properties.iter().flat_map(|(_, value)| &value.pictures);
+    share_pictures(&mut scope.host.sub.paint.pictures, named.filter_map(|(url, idx)| Some((url.as_str(), h.page.pictures.raster_rgba.get(idx)?))));
     scope.host.dpi = dpi as f32;
     let picture = scope.paint(inputs, [w / dpi, ht / dpi], bitmap, dpi * fit);
     scope.take_console(&mut h.events_out);
@@ -281,7 +296,7 @@ fn document(vm: &mut Vm, h: &WebHost, a: &[JsValue]) -> JsResult<NodeId> {
 
 /// `(doc, url)`: `url` against the document's base URL.
 fn resolve(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let url = cx.to_string(arg(a, 1))?.to_string();
+    let url = cx.to_string(arg(a, 1))?;
     let (vm, h) = host_parts(cx)?;
     let doc = document(vm, h, a)?;
     let resolved = Url::parse_with_base(&url, &h.document_base(doc))
@@ -292,7 +307,7 @@ fn resolve(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 /// `(doc, requested, url, source, type)`: compiles a module in both scopes; the URLs it imports.
 fn compile(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let mut text = |i: usize| -> JsResult<String> { Ok(cx.to_string(arg(a, i))?.to_string()) };
+    let mut text = |i: usize| cx.to_string(arg(a, i));
     let (requested, url, source, mime) = (text(1)?, text(2)?, text(3)?, text(4)?);
     let url = Url::parse(&url).map_err(|e| cx.vm.type_error(&e.to_string()))?;
     let imports = with_host(cx, |vm, h| {
@@ -309,7 +324,7 @@ fn compile(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let [first, second] = h.sub.paint.scopes.get_mut(&doc).expect("inserted above");
         let imports = first.compile(&requested, &url, &source).and_then(|_| second.compile(&requested, &url, &source));
         let imports = imports.map_err(|(kind, message)| vm.throw_error(kind, &message))?;
-        for url in &imports {
+        for url in imports.iter() {
             if let Ok(url) = Url::parse(url) { h.check_worklet_module(vm, doc, &url)?; }
         }
         Ok(imports)
@@ -323,7 +338,7 @@ fn compile(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 /// `(doc, root)`: runs a module in both scopes and takes the paint classes both registered.
 fn evaluate(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let root = cx.to_string(arg(a, 1))?.to_string();
+    let root = cx.to_string(arg(a, 1))?;
     let (vm, h) = host_parts(cx)?;
     let doc = document(vm, h, a)?;
     let Some(mut scopes) = h.sub.paint.scopes.remove(&doc) else { return Ok(JsValue::UNDEFINED) };
@@ -375,7 +390,7 @@ fn install_scope(cx: &mut JsContext) -> JsResult<ObjId> {
 
 /// `(name)`: `name` as computed styles key it, or `null` when no property has it.
 fn property(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let name = cx.to_string(arg(a, 0))?.to_string();
+    let name = cx.to_string(arg(a, 0))?;
     if name.starts_with("--") { return Ok(if name.len() > 2 { arg(a, 0) } else { JsValue::NULL }); }
     let name = name.to_ascii_lowercase();
     let known = makepad_web_css::validate_declaration(&name, "inherit").is_some();
@@ -394,10 +409,10 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 /// `(css)`: the loaded picture a `url()` names as an `ImageBitmap`, or `null`.
 fn picture(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let css = cx.to_string(arg(a, 0))?.to_string();
+    let css = cx.to_string(arg(a, 0))?;
     let (vm, h) = host_parts(cx)?;
     let source = image_list_sources(&css).into_iter().flatten().next();
-    let Some((w, ht, rgba)) = source.and_then(|s| h.sub.paint.pictures.get(&s.url).cloned()) else { return Ok(JsValue::NULL) };
+    let Some((w, ht, rgba)) = source.and_then(|s| h.sub.paint.pictures.get(s.url.as_str()).cloned()) else { return Ok(JsValue::NULL) };
     let frame = crate::webcodecs_media::Frame::rgba(w as usize, ht as usize, rgba, 0.0, None);
     Ok(crate::webcodecs_js::new_bitmap(vm, h, frame, true, false))
 }
@@ -413,7 +428,7 @@ fn seal(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         });
         names.unwrap_or_default()
     });
-    let names = a.iter().skip(1).map(|&name| Ok(cx.to_string(name)?.to_string())).collect::<JsResult<HashSet<_>>>()?;
+    let names = a.iter().skip(1).map(|&name| cx.to_string(name)).collect::<JsResult<HashSet<_>>>()?;
     let vm = &mut *cx.vm;
     let global = vm.global;
     vm.set_object_proto(global, arg(a, 0).as_obj());
@@ -572,3 +587,18 @@ return (name, width, height, bitmapWidth, bitmapHeight, ratio, count, ...list) =
   return context;
 };
 })"##;
+
+#[test]
+fn painting_again_keeps_the_names_of_its_pictures() {
+    let raster = |side: u32| -> Raster { (side, side, Arc::new(vec![0; 4])) };
+    let long = "https://t.test/a/picture/with/a/rather/long/address.png";
+    let (a, b, c) = (raster(1), raster(2), raster(3));
+    let mut held = HashMap::new();
+    share_pictures(&mut held, [(long, &a), ("b.png", &b)].into_iter());
+    let name = held.get_key_value(long).unwrap().0.as_str().as_ptr();
+    share_pictures(&mut held, [(long, &c)].into_iter());
+    let (key, (side, _, pixels)) = held.get_key_value(long).unwrap();
+    assert_eq!((held.len(), *side), (1, 3), "only the pictures of this paint are held");
+    assert_eq!(key.as_str().as_ptr(), name, "the name is not copied again");
+    assert!(Arc::ptr_eq(pixels, &c.2));
+}

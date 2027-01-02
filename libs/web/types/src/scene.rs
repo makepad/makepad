@@ -847,6 +847,8 @@ pub struct Scene {
     pub viewport: Size,
     pub dpi: f32,
     pub background: Color,
+    /// The viewport's scrollbars. No block paints them.
+    pub scrollbars: crate::Scrollbars,
     /// In paint order.
     pub blocks: Arc<[Arc<PaintBlock>]>,
     pub property_tree: Arc<PropertyTree>,
@@ -859,7 +861,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
-            viewport: Size::ZERO, dpi: 1.0, background: Color::TRANSPARENT, blocks: Arc::from([]),
+            viewport: Size::ZERO, dpi: 1.0, background: Color::TRANSPARENT, scrollbars: Default::default(), blocks: Arc::from([]),
             property_tree: Arc::default(), wheel_regions: Arc::from([]), embedded_surfaces: Arc::from([]),
             anim_tracks: Arc::from([]), paint_coverage: Arc::from([]),
         }
@@ -929,6 +931,7 @@ impl Scene {
         if self.viewport.width < 0.0 || self.viewport.height < 0.0 || self.dpi <= 0.0 {
             return Err(SceneError::Value("viewport"));
         }
+        if !self.scrollbars.is_valid() { return Err(SceneError::Value("scrollbars")); }
         self.property_tree.validate(placement_id, limits)?;
         check_blocks(self.blocks.iter(), limits)?;
         self.check_links(placement_id, limits)
@@ -1411,7 +1414,7 @@ mod tests {
 
     fn scene(ids: &[u64]) -> Scene {
         Scene {
-            viewport: Size::new(300.0, 200.0), dpi: 2.0, background: Color::WHITE,
+            viewport: Size::new(300.0, 200.0), dpi: 2.0, background: Color::WHITE, scrollbars: Default::default(),
             blocks: ids.iter().map(|&id| block(id, "block")).collect(), property_tree: Arc::new(tree()),
             wheel_regions: Arc::from([WheelRegion { rect: Rect::new(0.0, 0.0, 300.0, 50.0), property: property(3), handling: WheelHandling::Cancelable }]),
             embedded_surfaces: Arc::from([]),

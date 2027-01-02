@@ -147,13 +147,28 @@ fn oauth_popup_is_navigated_posted_to_and_closes_itself() {
             Ok(response)
         }
     }
-    /// Runs `source` in the tab until its page is idle, then acts on what pages asked of the browser.
+    /// Waits for the page the tab's navigation ends on. A page may idle only because its response
+    /// goes on in another site's thread, which then loads it anew.
+    fn settle_navigation(cx: &mut Cx, view: &mut WebView, tab: TabId) {
+        let native = view.native.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let wire = native.tabs[&tab].wire_id;
+            native.settle_idle(cx, &mut view.native_surface, tab, Duration::from_secs(5));
+            let page = &native.tabs[&tab];
+            if page.wire_id == wire && !page.loading() { return; }
+            assert!(Instant::now() < deadline, "{} is still loading", page.url());
+        }
+    }
+    /// Runs `source` in the page the tab is on or on its way to, until that is idle, then acts on
+    /// what pages asked of the browser. A script sent any earlier would run in the page being left.
     fn run(cx: &mut Cx, app: &mut crate::App, tab: TabId, source: &str) {
         let actions = cx.capture_actions(|cx| {
             app.with_webview(cx, |cx, view| {
-                let native = view.native.as_mut().unwrap();
-                if !source.is_empty() { native.eval_js(cx, &mut view.native_surface, tab, source.into()); }
-                native.settle_idle(cx, &mut view.native_surface, tab, Duration::from_secs(5));
+                settle_navigation(cx, view, tab);
+                if source.is_empty() { return; }
+                view.native.as_mut().unwrap().eval_js(cx, &mut view.native_surface, tab, source.into());
+                settle_navigation(cx, view, tab);
             });
         });
         app.handle_actions(cx, &actions);
@@ -192,7 +207,7 @@ fn oauth_popup_is_navigated_posted_to_and_closes_itself() {
     assert!(logged(&mut cx, &mut app, opener, "message:signed-in:https://idp.test"));
     assert!(logged(&mut cx, &mut app, opener, "closed:true"));
     let requests = std::mem::take(&mut *SEEN.lock().unwrap());
-    let header = |r: &RawHttpRequest, name: &str| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    let header = |r: &RawHttpRequest, name: &str| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string());
     let documents: Vec<_> = requests.iter().filter(|r| r.url.path() != "/favicon.ico")
         .map(|r| (r.method.as_str(), r.url.to_string(), header(r, "Referer"))).collect();
     let referer = || Some("https://rp.test/".to_string());
@@ -382,7 +397,7 @@ fn new_tab_without_url_focuses_omnibox() {
     let _drawn = crate::settings_page::tests::draw_once(&mut cx, &[toolbar], dvec2(1000.0, 44.0));
     let omnibox = app.ui.text_input(&cx, ids!(omnibox)).area();
     assert!(omnibox.is_valid(&cx), "the toolbar is drawn");
-    let mouse = live_id!(mouse).into();
+    let mouse = id!(mouse).into();
     let cmd_t = KeyEvent { key_code: KeyCode::KeyT, modifiers: KeyModifiers { logo: true, ..Default::default() }, ..Default::default() };
     let (strip, menu_new_tab) = (app.ui.widget(&cx, ids!(tab_strip)).widget_uid(), app.ui.widget(&cx, ids!(menu_new_tab)).widget_uid());
     // Cmd+T has no press; the + button opens the tab on its press, the ⋮ menu's New tab on its
@@ -722,7 +737,9 @@ fn vertical_wheels_through_a_skewed_pane_keep_both_handoffs() {
             let wheel = || WebSurfaceAction::Wheel {
                 x: 40., y: 60., dx: 0., dy: 10., phase: SurfaceScrollPhase::None, is_mouse: true,
             };
-            assert_eq!(view.native.as_ref().unwrap().wheel_coalescing(), wt::input::WheelCoalescing::Separate);
+            assert_eq!(view.native.as_ref().unwrap().wheel_coalescing(&view.native_surface, wt::Point::new(40., 60.)),
+                wt::input::WheelCoalescing::Separate);
+            view.set_smooth_scroll(cx, false);
             view.handle_native_action(cx, wheel());
             assert!(view.handle_native_action(cx, wheel()));
             native_frame(view, cx);
@@ -848,6 +865,69 @@ fn mouse_wheel_glides_through_pointer_jitter_and_passive_listeners() {
             view.handle_native_action(cx, key("ArrowUp"));
             assert!(!view.wheel_coalescer.has_pending());
         }).unwrap();
+    }
+}
+
+/// Notches glide the same on every kind of page: with frames in it, over an inner scroller, past
+/// a listener that could cancel them but does not, and over a frame the wheel passes through.
+#[test]
+fn notches_glide_on_pages_with_frames_scrollers_and_listeners() {
+    use makepad_web_renderer::SurfaceScrollPhase;
+    let frame = "<iframe style='position:absolute;left:500px;top:40px;width:200px;height:120px;border:0' srcdoc='<p>ad</p>'></iframe>";
+    let pane = "<div style='position:absolute;left:20px;top:300px;width:300px;height:200px;overflow:auto'><p style='height:3000px'>chat</p></div>";
+    let polite = "<script>document.querySelector('main').addEventListener('wheel', e => console.log('heard ' + e.deltaY), {passive:false})</script>";
+    let blocking = "<script>document.querySelector('main').addEventListener('wheel', e => e.preventDefault(), {passive:false})</script>";
+    for (name, extra, at, moves) in [
+        ("a frame elsewhere", frame.to_string(), (400., 250.), true),
+        ("an inner scroller beside a frame", format!("{frame}{pane}"), (100., 400.), true),
+        ("a scroller the page brings under the pointer", pane.to_string(), (100., 240.), true),
+        ("over a frame", frame.to_string(), (600., 100.), true),
+        ("a listener that cancels nothing", polite.to_string(), (400., 250.), true),
+        ("a listener that cancels", blocking.to_string(), (400., 250.), false),
+    ] {
+        for hz in [60., 120.] {
+            let (mut cx, app) = app_with_page("https://wheel.test/",
+                &format!("<!doctype html><style>body{{margin:0}}main{{height:5000px}}</style><main>tall</main>{extra}"));
+            app.with_webview(&mut cx, |cx, view| {
+                // Every container's offset, the document's first.
+                let offsets = |view: &WebView| -> Vec<f32> {
+                    view.native_surface.display_list().unwrap().items.iter().filter_map(|item| match item {
+                        wt::DisplayItem::PushScroll { offset, .. } => Some(offset.y),
+                        _ => None,
+                    }).collect()
+                };
+                let wheel = |dy| WebSurfaceAction::Wheel { x: at.0, y: at.1, dx: 0., dy, phase: SurfaceScrollPhase::None, is_mouse: true };
+                let px = 32. * wheel_scale(cx.os_type());
+                let (mut now, mut before, mut steps) = (1., 0., Vec::new());
+                for frame in 0..200 {
+                    // Four quick turns of two events each.
+                    if frame < 12 && frame % 3 == 0 { for _ in 0..2 { view.handle_native_action(cx, wheel(32.)); } }
+                    now += 1. / hz;
+                    native_frame_at(view, cx, now);
+                    let to: f32 = offsets(view).iter().sum();
+                    steps.push(to - before);
+                    before = to;
+                }
+                if !moves { return assert!(steps.iter().all(|&s| s == 0.), "{name}: {steps:?}"); }
+                assert_eq!(before, px * 8., "{name} at {hz} Hz: every pixel arrives");
+                assert_eq!(offsets(view).iter().filter(|&&y| y != 0.).count(), 1, "{name}: one container keeps the wheel");
+                let first = steps.iter().position(|&s| s != 0.).unwrap();
+                let last = steps.iter().rposition(|&s| s != 0.).unwrap();
+                assert!(first <= 1, "{name}: moves within a frame of the page's answer: {steps:?}");
+                assert!(steps[first..=last].iter().all(|&s| s > 0.), "{name} at {hz} Hz never stops or turns: {steps:?}");
+                assert!(last - first > 20 && steps[first..=last].iter().all(|&s| s < px * 2.), "{name} at {hz} Hz glides: {steps:?}");
+                let heard = view.console().unwrap().2.iter().filter(|e| e.from_page && e.text.starts_with("heard ")).count();
+                assert_eq!(heard, if extra == polite { 4 } else { 0 }, "{name}: each frame's notch is heard once");
+                // A press while a notch glides, or is still at the page, stops the page there.
+                view.handle_native_action(cx, wheel(32.));
+                native_frame_at(view, cx, now + 1. / hz);
+                native_frame_at(view, cx, now + 2. / hz);
+                view.handle_native_action(cx, WebSurfaceAction::Input(wt::WebInputEvent::MouseDown { x: at.0, y: at.1, button: 0, clicks: 1 }));
+                let stopped = offsets(view);
+                for frame in 3..9 { native_frame_at(view, cx, now + f64::from(frame) / hz); }
+                assert_eq!(offsets(view), stopped, "{name}: a press stops the glide");
+            }).unwrap();
+        }
     }
 }
 
@@ -1149,6 +1229,38 @@ fn classify_url_security_cases() {
 }
 
 #[test]
+fn address_warning_is_a_centred_icon_with_a_tip() {
+    use makepad_widgets::tip::TipAction;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    // The toolbar around it keeps its draw list between draws.
+    let frame = app.ui.widget(&cx, ids!(omnibox_frame));
+    let warning = app.ui.widget(&cx, ids!(address_warning));
+    for (url, tip) in [("http://site.test/", "Not Secure"), ("http://me:pw@site.test/", "Not Secure · Login hidden"),
+        ("https://me:pw@site.test/", "Login hidden"), ("https://plain.test/", "")] {
+        app.ui.text_input(&cx, ids!(omnibox)).set_text(&mut cx, url);
+        let _drawn = crate::settings_page::tests::draw_once(&mut cx, &[frame.clone()], dvec2(1000.0, 44.0));
+        assert_eq!(warning.visible(), !tip.is_empty(), "{url}");
+        if tip.is_empty() { continue }
+        let middle = |area: Area| { let r = area.rect(&cx); r.pos.y + r.size.y * 0.5 };
+        let row = middle(frame.area());
+        for area in [warning.area(), app.ui.view(&cx, ids!(omnibox_badge)).area(), app.ui.text_input(&cx, ids!(omnibox)).area()] {
+            assert!((middle(area) - row).abs() < 0.01, "{url}: {} is off the row's middle {row}", middle(area));
+        }
+        let rect = warning.area().rect(&cx);
+        let abs = rect.pos + rect.size * 0.5;
+        assert!(crate::site_perms_ui::on_page_info(&cx, &app.ui, abs));
+        let hover = |abs| Event::MouseMove(MouseMoveEvent { abs, lock_delta: Default::default(), window_id: WindowId(0, 0), modifiers: Default::default(), time: 0.0, handled: Default::default() });
+        let actions = cx.capture_actions(|cx| frame.handle_event(cx, &hover(abs), &mut Scope::empty()));
+        let shown = actions.iter().filter_map(|a| a.as_widget_action()).find_map(|a| match a.cast() {
+            TipAction::HoverInWith(request) => Some(request.text), _ => None });
+        assert_eq!(shown.as_deref(), Some(tip), "{url}");
+        frame.handle_event(&mut cx, &hover(dvec2(-9.0, -9.0)), &mut Scope::empty());
+    }
+}
+
+#[test]
 fn clear_cookies_for_host_only_removes_target_site() {
     use crate::site_perms_ui::{self, SitePermsCommand};
     let (mut cx, mut app) = app_with_page("https://www.example.test:8443/account", "<p>Profile</p>");
@@ -1166,6 +1278,7 @@ fn clear_cookies_for_host_only_removes_target_site() {
         assert_eq!(perms.cookie_count, 2, "domain and host-only cookies across all paths and ports");
         assert_eq!(view.native.as_ref().unwrap().cookie_count_for_host("example.org"), 1);
     });
+    crate::lazy_panel::ensure(&mut cx, &app.ui, id!(site_perms_layer));
     app.ui.view(&cx, ids!(site_perms)).set_visible(&mut cx, true);
     app.refresh_chrome(&mut cx);
     let button = app.ui.button(&cx, ids!(site_clear_cookies)).widget_uid();
@@ -1179,4 +1292,133 @@ fn clear_cookies_for_host_only_removes_target_site() {
         assert_eq!(native.cookie_count_for_host("example.test"), 0);
         assert_eq!(native.cookie_count_for_host("example.org"), 1);
     });
+}
+
+/// A page whose document or picture (`/slow.png`) answers only when the test says so.
+struct Gated(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl makepad_web_net::NetTransport for Gated {
+    fn round_trip(&self, req: &makepad_web_net::RawHttpRequest, _: &makepad_web_net::NetLimits)
+        -> Result<makepad_web_net::RawHttpResponse, makepad_web_net::NetError> {
+        let (kind, body) = match req.url.path() {
+            "/slow.png" => {
+                let _ = self.0.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+                return Err(makepad_web_net::NetError::NoMockRoute);
+            }
+            "/favicon.ico" => return Err(makepad_web_net::NetError::NoMockRoute),
+            _ => ("text/html", "<title>Slow</title><p>text</p><img src=/slow.png>"),
+        };
+        let mut res = makepad_web_net::RawHttpResponse::new(200, body);
+        res.headers = vec![("Content-Type".into(), kind.into())];
+        Ok(res)
+    }
+}
+
+static GATE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> = std::sync::Mutex::new(None);
+
+#[test]
+fn switching_tabs_shows_each_tabs_own_load_and_nothing_for_a_loaded_one() {
+    use crate::loading::{LoadingBar, LoadingBarPhase::{self, *}};
+    use std::time::{Duration, Instant};
+
+    fn bar(cx: &Cx, app: &crate::App) -> (LoadingBarPhase, f64) {
+        let widget = app.ui.widget(cx, ids!(loading_bar));
+        let bar = widget.borrow::<LoadingBar>().unwrap();
+        (bar.phase(), bar.progress())
+    }
+    fn news(cx: &mut Cx, app: &mut crate::App) {
+        app.with_webview(cx, |cx, view| {
+            view.native.as_mut().unwrap().drain_events(cx, &mut view.native_surface);
+            view.after_native(cx);
+        });
+        app.refresh_chrome(cx);
+    }
+    fn until(cx: &mut Cx, app: &mut crate::App, what: &str, done: impl Fn(&WebView) -> bool) {
+        let start = Instant::now();
+        while !app.with_webview(cx, |_, view| done(view)).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+            news(cx, app);
+        }
+    }
+    fn show(cx: &mut Cx, app: &mut crate::App, id: TabId) {
+        app.with_webview(cx, |cx, view| view.activate(cx, id));
+        app.refresh_chrome(cx);
+    }
+
+    let (release, gate) = std::sync::mpsc::channel();
+    *GATE.lock().unwrap() = Some(gate);
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
+    let (one, two, slow) = app.with_webview(&mut cx, |cx, view| {
+        view.native = Some(NativeBackend::new(view.uid, false, Default::default()));
+        let mut page = |view: &mut WebView, url: &str| {
+            let id = view.new_tab(cx, "about:blank", true);
+            view.native.as_mut().unwrap().command(cx, &mut view.native_surface, id, wt::PageCommand::LoadHtml {
+                base_url: url.into(),
+                html: "<p>Ready</p><script>document.addEventListener('visibilitychange', () => { document.title = document.hidden })</script>".into(),
+            });
+            id
+        };
+        let (one, two) = (page(view, "https://one.test/"), page(view, "https://two.test/"));
+        let native = view.native.as_mut().unwrap();
+        native.settle_each_turn = false;
+        native.create_session = |size, config| makepad_web_runtime::PageSession::with_transport(
+            size, config, Gated(std::sync::Mutex::new(GATE.lock().unwrap().take().unwrap())));
+        (one, two, view.new_tab(cx, "https://slow.test/", true))
+    }).unwrap();
+    until(&mut cx, &mut app, "the slow page's text", |view| view.native.as_ref().unwrap().tabs[&slow].chrome.title == "Slow");
+    assert_eq!(bar(&cx, &app).0, Loading);
+
+    // Loaded tabs show nothing, whichever way they are reached and whatever their pages do about it.
+    for id in [one, two, one, two] {
+        show(&mut cx, &mut app, id);
+        assert_eq!(bar(&cx, &app), (Idle, 0.0));
+        until(&mut cx, &mut app, "visibilitychange", |view| view.native.as_ref().unwrap().tabs[&id].chrome.title == "false");
+        assert_eq!(bar(&cx, &app), (Idle, 0.0), "a page's own work in the background is no load");
+    }
+
+    // The slow tab's load went on meanwhile.
+    let began = app.with_webview(&mut cx, |_, view| {
+        let navigation = &mut view.native.as_mut().unwrap().tabs.get_mut(&slow).unwrap().navigation;
+        navigation.began -= Duration::from_secs(2);
+        navigation.began
+    }).unwrap();
+    let mut last = 0.7;
+    for _ in 0..2 {
+        show(&mut cx, &mut app, slow);
+        let (phase, progress) = bar(&cx, &app);
+        assert!(phase == Loading && progress >= last, "{phase:?} at {progress}, was {last}");
+        last = progress;
+        show(&mut cx, &mut app, one);
+        assert_eq!(bar(&cx, &app), (Idle, 0.0));
+    }
+
+    // A page that stops answering offers Stop, but is not loading; its first answer ends that.
+    let native_event = |cx: &mut Cx, app: &mut crate::App, event: &dyn Fn(u64) -> makepad_web_runtime::SiteEvent| {
+        app.with_webview(cx, |cx, view| {
+            let native = view.native.as_mut().unwrap();
+            let (key, wire) = (native.tabs[&two].site_key.clone(), native.tabs[&two].wire_id);
+            native.site_event(cx, &mut view.native_surface, &key, event(wire));
+        });
+    };
+    native_event(&mut cx, &mut app, &|tab_id| makepad_web_runtime::SiteEvent::Unresponsive { tab_id, elapsed_ms: 3000 });
+    show(&mut cx, &mut app, two);
+    let info = app.with_webview(&mut cx, |_, view| view.active_info()).unwrap();
+    assert!(info.can_stop && !info.loading);
+    assert_eq!(bar(&cx, &app), (Idle, 0.0));
+    native_event(&mut cx, &mut app, &|tab_id| makepad_web_runtime::SiteEvent::HoverUrl { tab_id, url: None });
+    news(&mut cx, &mut app);
+    assert!(!app.with_webview(&mut cx, |_, view| view.active_info().can_stop).unwrap());
+    assert_eq!(bar(&cx, &app), (Idle, 0.0));
+
+    // The load ends while another tab is shown: coming back shows no bar at all.
+    release.send(()).unwrap();
+    until(&mut cx, &mut app, "the end of the load", |view| !view.native.as_ref().unwrap().tabs[&slow].loading());
+    assert_eq!(app.with_webview(&mut cx, |_, view| view.native.as_ref().unwrap().tabs[&slow].navigation.began).unwrap(), began,
+        "one navigation from its start to its end");
+    show(&mut cx, &mut app, slow);
+    assert_eq!(bar(&cx, &app), (Idle, 0.0));
+    app.with_webview(&mut cx, |cx, view| view.shutdown_all(cx));
 }

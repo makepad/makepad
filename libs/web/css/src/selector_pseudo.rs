@@ -267,7 +267,7 @@ impl<'a> SelParser<'a> {
                         let mut langs = Vec::new();
                         for part in crate::values::comma_items(args) {
                             match crate::shorthand::trim(part) {
-                                [Token::Ident(s) | Token::String(s)] if !s.is_empty() => langs.push(s.to_ascii_lowercase()),
+                                [Token::Ident(s) | Token::String(s)] if !s.is_empty() => langs.push(crate::values::lowercase(s).into()),
                                 _ => return Err(self.error()),
                             }
                         }
@@ -322,7 +322,7 @@ impl<'a> SelParser<'a> {
                         P::Never
                     }
                     "state" => match crate::shorthand::trim(args) {
-                        [Token::Ident(name)] => P::CustomState(name.to_string()),
+                        [Token::Ident(name)] => P::CustomState(name.clone()),
                         _ => return Err(self.error()),
                     },
                     _ => return Err(self.error()),
@@ -398,7 +398,7 @@ fn push_open(simples: &mut Vec<SimpleSelector>) {
         name: "open".into(),
         authored: None,
         op: AttrOp::Exists,
-        value: String::new(),
+        value: Default::default(),
         case: AttrCase::Default,
     });
 }

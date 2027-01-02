@@ -2,10 +2,10 @@
 use crate::blob_js::{BlobData, FormDataEntry, FormDataState};
 use crate::js_host::{HostClass, WebHost};
 use makepad_js::{error::JsResult, vm::Vm, JsValue};
-use makepad_web_net::{parse_form_data, FormDataValue, MimeType};
+use makepad_web_net::{parse_form_data, FormDataValue, Headers, MimeType};
 
 /// WHATWG Fetch §2.2.4 "get, decode, and split" + §2.2.5 "extract a MIME type".
-pub(crate) fn extract_mime_type(headers: &Vec<(String, String)>) -> String {
+pub(crate) fn extract_mime_type(headers: &Headers) -> String {
     MimeType::extract_from_headers(headers)
         .map(|m| m.serialize())
         .unwrap_or_default()

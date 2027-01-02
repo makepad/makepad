@@ -4,7 +4,7 @@ use super::*;
 use crate::fetch_worker::ResourceFetchOverride;
 use makepad_web_css::{parse_media_query_list, tokenize};
 
-fn sheet_media_matches(h: &WebHost, n: NodeId) -> bool {
+pub(crate) fn sheet_media_matches(h: &WebHost, n: NodeId) -> bool {
     h.page.dom.get_attr(n, "media").filter(|m| !m.trim().is_empty())
         .is_none_or(|m| parse_media_query_list(&tokenize(m)).matches(&h.media_ctx()))
 }
@@ -42,10 +42,17 @@ pub(crate) fn register_link_stylesheet(h: &mut WebHost, n: NodeId, url: &Url) {
     if h.media.notified.get(&n).is_some_and(|prev| prev == &key) {
         return;
     }
-    h.media.notified.insert(n, key.clone());
-    if h.page.sheet_cache.contains_key(&key) {
+    if h.media.notified.insert(n, key.clone()).is_some() { h.page.sheets_changed = true; }
+    h.media.linked_sheets.remove(&n);
+    if let Some(cached) = h.page.sheet_cache.get(&key).filter(|_| !matches!(url.scheme(), "http" | "https")) {
+        h.media.linked_sheets.insert(n, cached.clone());
         h.media.pending_events.push_back((n, "load"));
     } else {
+        // A newly inserted link shares an in-flight load, but an earlier link's
+        // completed response must go through HTTP freshness and revalidation.
+        if h.page.sheet_cache.contains_key(&key) && !h.media.sheet_waiters.contains_key(&key) {
+            h.page.requested_css.remove(&key);
+        }
         let list = h.media.sheet_waiters.entry(key).or_default();
         if !list.contains(&n) { list.push(n); }
     }
@@ -81,6 +88,15 @@ pub(crate) fn register_style_element(h: &mut WebHost, n: NodeId, css: std::sync:
 // ----- PageSession resource arrival & queued media events -----
 
 impl PageSession {
+    pub(crate) fn explicitly_blocking_sheet_pending(&self) -> bool {
+        let h = &self.host;
+        let blocks = |&n: &NodeId| h.requests_render_block(n) && h.page.dom.is_connected(h.page.doc, n)
+            && !h.sheet_off(n) && sheet_media_matches(h, n);
+        h.media.style_waiters.keys().any(blocks) || h.media.sheet_waiters.iter().any(|(key, nodes)| {
+            nodes.iter().any(|n| h.media.notified.get(n) == Some(key) && blocks(n))
+        })
+    }
+
     /// Whether this document has a parser-created style sheet blocking scripts.
     pub(crate) fn script_blocking_sheet_pending(&mut self) -> bool {
         if self.pending_stylesheets == 0 {
@@ -136,9 +152,14 @@ impl PageSession {
             }
             Ok(_) => false,
         };
+        self.host.release_loaded_slots();
         // A `<link>` waits for its own request: a modified `@import` of its URL is another one.
-        let mut waiters: Vec<(NodeId, bool)> = self.host.media.sheet_waiters.remove(&cache_key)
-            .unwrap_or_default().into_iter().map(|n| (n, ok)).collect();
+        let mut waiters = Vec::new();
+        for n in self.host.media.sheet_waiters.remove(&cache_key).unwrap_or_default() {
+            if self.host.media.notified.get(&n) != Some(&cache_key) { continue; }
+            if ok { self.host.media.linked_sheets.insert(n, self.host.page.sheet_cache[&cache_key].clone()); }
+            waiters.push((n, ok));
+        }
         // A `<style>` fires `error` when any of its imports failed, whichever finished last.
         for (&snode, (pending, failed)) in &mut self.host.media.style_waiters {
             if pending.remove(&cache_key) {

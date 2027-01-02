@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use makepad_compact_str::CompactStr;
 use super::*;
 use crate::grid_size::flex;
 use makepad_web_css::{GridAutoFlow, GridLine, LengthPercentage, TrackBreadth, TrackEntry, TrackRepeat, TrackSize};
@@ -17,7 +18,7 @@ impl<'a> Grid<'a> {
     }
 }
 
-fn expand(entries: &[TrackEntry], available: Option<f32>, gap: f32) -> (Vec<Track>, Vec<(String, usize)>) {
+fn expand(entries: &[TrackEntry], available: Option<f32>, gap: f32) -> (Vec<Track>, Vec<(CompactStr, usize)>) {
     expand_bounded(entries, available, 0.0, f32::INFINITY, gap, None, None)
 }
 
@@ -142,7 +143,7 @@ fn negative_grid_end_and_flexible_track_freeze() {
     assert_eq!((req.start, req.count), (Some(0), 4));
     let req = request(&GridLine::Span(2), &GridLine::Span(4), 4, &[]);
     assert_eq!((req.start, req.count), (None, 2), "two spans drop the end one");
-    let names = [("a".to_string(), 1), ("a-end".to_string(), 3)];
+    let names = [("a".into(), 1), ("a-end".into(), 3)];
     let req = request(&GridLine::Named("a".into(), 0), &GridLine::Named("a".into(), 0), 4, &names);
     assert_eq!((req.start, req.count), (Some(1), 2), "a bare name prefers the -end line on the end side");
     let fr = Track::new(&TrackSize::Single(TrackBreadth::Fr(1.0)), Some(110.0), false);

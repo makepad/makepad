@@ -56,7 +56,7 @@ fn loopback_server_sub_template_and_cross_origin_ports_with_cors_preflight() {
     let other = format!("https://not-wpt.test:{}", s.ports().alt_1);
     let url = format!("{other}/a.sub.txt?q=a%20b&pipe=header(Access-Control-Allow-Headers,X-Probe)|header(Access-Control-Allow-Methods,GET)");
     let origin = s.origin();
-    let req = |method| request(&s, method, &url, vec![("Origin".into(), origin.clone())]).unwrap();
+    let req = |method| request(&s, method, &url, vec![("Origin".into(), origin.as_str().into())]).unwrap();
     let preflight = req("OPTIONS");
     assert_eq!(preflight.status, 204);
     assert!(preflight.body.is_empty());
@@ -67,7 +67,7 @@ fn loopback_server_sub_template_and_cross_origin_ports_with_cors_preflight() {
     let fixture = |name, query, fields| request(&s, "GET", &format!("{other}/handlers/{name}.py?{query}"), fields).unwrap();
     let redir = fixture("probe", "status=307&location=%2Fdest", vec![]);
     assert_eq!((redir.status, header(&redir, "location")), (307, Some("/dest")));
-    let mut credentials = vec![("Origin".into(), origin.clone()), ("Cookie".into(), "flag=1".into())];
+    let mut credentials = vec![("Origin".into(), origin.as_str().into()), ("Cookie".into(), "flag=1".into())];
     let green = fixture("probe", "acao=origin&cookie=flag&expect=cookie", credentials.clone());
     assert_eq!(header(&green, "Access-Control-Allow-Origin"), Some(origin.as_str()));
     assert_eq!(green.body, b"green");
@@ -146,7 +146,7 @@ fn loopback_server_pipe_status_header_slice_and_bounded_trickle() {
     let file = req("folder/etag.py", vec![]);
     let tag = header(&file, "etag").unwrap().to_owned();
     assert_eq!(file.body, b"\x89PNG");
-    let cached = req("folder/etag.py", vec![("If-None-Match".into(), tag)]);
+    let cached = req("folder/etag.py", vec![("If-None-Match".into(), tag.into())]);
     assert_eq!(cached.status, 304);
     assert!(cached.body.is_empty());
     let mut client = makepad_web_net::FetchClient::new(s.transport());

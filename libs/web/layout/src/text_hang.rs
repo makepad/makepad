@@ -63,7 +63,7 @@ pub(crate) fn hyphenate_character(style: &ComputedStyle) -> Option<String> {
     if !quoted.starts_with('"') { return None; }
     // Use the CSS tokenizer to decode the computed string's escapes.
     match makepad_web_css::tokenize(quoted).pop()? {
-        makepad_web_css::Token::String(s) => Some(s),
+        makepad_web_css::Token::String(s) => Some(s.into()),
         _ => None,
     }
 }
