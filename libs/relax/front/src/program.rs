@@ -1420,7 +1420,6 @@ pub struct Program {
 #[derive(Default)]
 struct ReloadFiles {
     defs: HashMap<u32, Vec<u32>>,
-    impls: HashMap<u32, Vec<u32>>,
     mods: HashMap<u32, Vec<u32>>,
 }
 
@@ -1668,7 +1667,6 @@ impl Program {
         self.reload.get_or_init(|| {
             let mut r = ReloadFiles::default();
             for (i, d) in self.defs.iter().enumerate() { r.defs.entry(d.file).or_default().push(i as u32); }
-            for (i, d) in self.impls.iter().enumerate() { r.impls.entry(d.file).or_default().push(i as u32); }
             for (i, d) in self.mods.iter().enumerate() { r.mods.entry(d.file).or_default().push(i as u32); }
             r
         })
@@ -2162,7 +2160,9 @@ impl Program {
                     || self.mods[parent as usize].types.get(&self.def(module.def).name) == Some(&module.def))
             });
             bound.push(live);
-            if !live { continue; }
+            // A deferred expansion can declare a block module. Its file has the
+            // invocation's path but only a fragment of the authored source.
+            if !live || self.front_macro_fragments.contains(&(module.file as usize)) { continue; }
             if let Some(path) = self.file_paths.get(module.file as usize).filter(|p| keep(p)) {
                 each(path, module.file);
             }
@@ -3158,6 +3158,19 @@ impl Program {
                 if let Err(e) = self.collect_items(nf, &items, module, &dir, mod_rs) {
                     self.errors.push(e);
                 }
+                // Late-expanded macros inside a body block run after `def_collector` has
+                // already walked the enclosing fn/const/static. Reparent their items to the
+                // block's owning definition so duplicate-item and visibility checks scope
+                // them to this block rather than the enclosing module.
+                if self.mods[module as usize].lexical_parent.is_some() {
+                    if let Some(&owner) = self.block_owner.get(&module) {
+                        for &it in &items {
+                            if let Some(&d) = self.item_defs.get(&(nf, it.0)) {
+                                self.defs[d.0 as usize].parent = owner;
+                            }
+                        }
+                    }
+                }
             }
             if !progress {
                 for (file, iid, _, _, _) in still {
@@ -4062,6 +4075,14 @@ impl Program {
             d.file = to;
             d.item = ItemId(ni);
             if let Some(p) = vis_pub { d.is_pub = p; }
+            // Recollecting a crate compacts the impl table. A removed
+            // definition can still name a slot now owned by another impl.
+            if d.kind == DefKind::Impl {
+                if let Some(im) = self.impls.get_mut(d.sub as usize).filter(|im| im.def == DefId(di as u32)) {
+                    im.file = to;
+                    im.item = d.item;
+                }
+            }
         }
         if !renames.is_empty() { self.scope_cache.clear(); }
         for (d, name) in renames {
@@ -4077,11 +4098,6 @@ impl Program {
                 md.types.insert(name, d);
             }
             self.defs[d.0 as usize].name = name;
-        }
-        for id in reload(&mut self.reload).impls.remove(&from).unwrap_or_default() {
-            let im = &mut self.impls[id as usize];
-            if let Some(&ni) = m.get(&im.item.0) { im.file = to; im.item = ItemId(ni); }
-            reload(&mut self.reload).impls.entry(im.file).or_default().push(id);
         }
         for id in reload(&mut self.reload).mods.remove(&from).unwrap_or_default() {
             self.set_mod_file(id, to);
@@ -4236,7 +4252,7 @@ impl Program {
                     if self.syms.str(name) != "_" {
                         self.define(module, false, name, d);
                     }
-                    self.collect_body_items(file, iid, module, None)?;
+                    self.collect_body_items(file, iid, module, Some(d))?;
                 }
                 Tag::TypeAlias => {
                     let d = self.add_def(mk(DefKind::TypeAlias));
@@ -4281,7 +4297,6 @@ impl Program {
                         if let Some(d) = ad { crate::def_collector::collect_definitions(self, d)?; }
                     }
                     let ii = self.impls.len() as u32;
-                    if let Some(r) = self.reload.get_mut() { r.impls.entry(file).or_default().push(ii); }
                     self.impls.push(ImplData { def: d, file, item: iid, module, items: list });
                     self.defs[d.0 as usize].sub = ii;
                 }
@@ -8608,6 +8623,32 @@ mod missing_tests {
 mod deferred_load_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_late_macro_block_is_not_a_new_version_of_its_source() {
+        let sess = Arc::new(crate::Session::default());
+        let mut prog = Program::new(&sess);
+        let path = "authored.rs";
+        // The invocation becomes resolvable only after a macro defines its macro.
+        let src = r#"#![no_std]
+            pub struct Keep;
+            crate::later!();
+            macro_rules! emit {
+                ($name:ident) => {
+                    #[macro_export] macro_rules! $name {
+                        () => { static ITEM: () = { fn nested() {} }; };
+                    }
+                };
+            }
+            emit!(later);
+        "#;
+        prog.sources = Arc::new(prog.sources.overlay(path, Arc::from(src.as_bytes())));
+        let k = prog.load_crate("app", path, 2021, CfgSet::host(&sess, &[]), vec![]).unwrap();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        assert!(prog.mods.iter().any(|m| prog.front_macro_fragments.contains(&(m.file as usize))));
+        let file = prog.mods[prog.crates[k as usize].root_mod as usize].file;
+        assert_eq!(prog.current_source_module_files(|_| true)[path], [file]);
+    }
 
     #[test]
     fn eager_fn_body_and_const_body_ranges_do_not_open_lazy_part() {

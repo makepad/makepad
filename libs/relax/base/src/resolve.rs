@@ -330,11 +330,13 @@ fn target_tables<'a>(t: &'a TomlTable, kind: &str, manifest: &str) -> Result<Vec
     }
 }
 
-/// A `[patch]` replacement: a path package or a git source.
+/// A `[patch]` replacement: a path package, a git source, or (for a non-crates-io source) a
+/// crates.io registry requirement.
 #[derive(Clone, Debug)]
 enum Patch {
     Path(String),
     Git(GitSrc),
+    Registry(String),
 }
 
 /// A package in Cargo.lock, with its source and dependency entries.
@@ -477,20 +479,21 @@ struct DiskStamp {
 }
 
 impl DiskStamp {
+    // Without a change time and file identity no stat can witness a read.
+    #[cfg(not(unix))]
+    fn of(_path: &str) -> Option<DiskStamp> {
+        None
+    }
+
+    #[cfg(unix)]
     fn of(path: &str) -> Option<DiskStamp> {
+        use std::os::unix::fs::MetadataExt;
         let m = std::fs::metadata(path).ok()?;
         if !m.is_file() {
             return None;
         }
-        #[cfg(unix)]
-        let (changed, file) = {
-            use std::os::unix::fs::MetadataExt;
-            ((m.ctime(), m.ctime_nsec()), (m.dev(), m.ino()))
-        };
-        // no change time or inode to tell a rewritten or replaced file apart: a zero change time
-        // is never settled, so no stamp witnesses a file here
-        #[cfg(not(unix))]
-        let (changed, file) = ((0, 0), (0, 0));
+        let changed = (m.ctime(), m.ctime_nsec());
+        let file = (m.dev(), m.ino());
         Some(DiskStamp { len: m.len(), modified: since_epoch(m.modified().ok()?), changed, file })
     }
 
@@ -638,13 +641,23 @@ impl Workspace {
                 };
                 let Some(entries) = entries.as_table() else { continue };
                 for (k, v) in entries {
-                    let Some(v) = v.as_table() else { continue };
-                    let target = match (s(v, "path"), git_src(v, &format!("{}/Cargo.toml", root), k)?) {
-                        (_, Some(g)) => Patch::Git(g),
-                        (Some(path), None) => Patch::Path(join(&root, &path)),
-                        (None, None) => continue,
+                    let (pkg_name, target) = match v {
+                        Toml::Str(ver, _) if skey != "crates-io" => (k.clone(), Patch::Registry(ver.clone())),
+                        Toml::Table(v) => {
+                            let target = match (s(v, "path"), git_src(v, &format!("{}/Cargo.toml", root), k)?) {
+                                (_, Some(g)) => Patch::Git(g),
+                                (Some(path), None) => Patch::Path(join(&root, &path)),
+                                (None, None) if skey != "crates-io" && !v.contains_key("registry") => {
+                                    let Some(ver) = s(v, "version") else { continue };
+                                    Patch::Registry(ver)
+                                }
+                                (None, None) => continue,
+                            };
+                            (s(v, "package").unwrap_or_else(|| k.clone()), target)
+                        }
+                        _ => continue,
                     };
-                    patches.insert((skey.clone(), s(v, "package").unwrap_or_else(|| k.clone())), target);
+                    patches.insert((skey.clone(), pkg_name), target);
                 }
             }
         }
@@ -1215,16 +1228,42 @@ impl Resolver {
                 let package = s(&st, "package").unwrap_or_else(|| key.clone());
                 let mut git = git_src(&st, &format!("{}/Cargo.toml", dir), key)?;
                 let mut path = s(&st, "path").map(|p| join(&base_dir, &p));
-                let own_path = path.is_some() && !from_ws;
-                // the root workspace's [patch] of the dependency's source (crates-io or its repository)
-                if path.is_none() && (git.is_some() || !st.contains_key("registry")) {
-                    let src = git.as_ref().map_or_else(|| "crates-io".to_string(), |g| canonical_url(&g.url));
+                let mut req = s(&st, "version").unwrap_or_else(|| "*".to_string());
+                let mut own_path = path.is_some() && !(from_ws && std::sync::Arc::ptr_eq(&ws, &self.ws));
+                // the root workspace's [patch] of the dependency's source: crates-io, an explicit
+                // git repository, or the enclosing git repository (cargo treats path dependencies
+                // inside a git source, including sibling paths inherited from its workspace, as
+                // part of that referring git source).
+                let patch_src = if let Some(g) = &git {
+                    Some(canonical_url(&g.url))
+                } else if path.is_some() {
+                    match &source {
+                        Source::Git(parent) => Some(canonical_url(&parent.url)),
+                        _ => None,
+                    }
+                } else if !st.contains_key("registry") {
+                    Some("crates-io".to_string())
+                } else {
+                    None
+                };
+                if let Some(src) = patch_src {
                     match self.ws.patches.get(&(src, package.clone())) {
                         Some(Patch::Path(p)) => {
                             path = Some(p.clone());
                             git = None;
+                            own_path = false;
                         }
-                        Some(Patch::Git(g)) => git = Some(g.clone()),
+                        Some(Patch::Git(g)) => {
+                            path = None;
+                            git = Some(g.clone());
+                            own_path = false;
+                        }
+                        Some(Patch::Registry(ver)) => {
+                            path = None;
+                            git = None;
+                            req = ver.clone();
+                            own_path = false;
+                        }
                         None => {}
                     }
                 }
@@ -1240,7 +1279,7 @@ impl Resolver {
                     own_path,
                     path,
                     git,
-                    req: s(&st, "version").unwrap_or_else(|| "*".to_string()),
+                    req,
                 });
             }
             Ok(())
@@ -1334,7 +1373,7 @@ impl Resolver {
     /// The git source `src` mounted: its root, commit and manifest folders. The commit is
     /// Cargo.lock's, else relax's pin, else the remote's (then pinned).
     fn git_mount(&self, src: &GitSrc) -> Result<(String, crate::gitstore::Oid, Vec<String>), String> {
-        if let Some(m) = self.git.borrow().mounts.iter().find(|m| m.0 == *src) {
+        if let Some(m) = self.git.borrow().mounts.iter().find(|m| m.0.same(src)) {
             return Ok((m.1.clone(), m.2, m.3.clone()));
         }
         let locked = self.ws.lock_git.iter().find(|(g, _)| g.same(src)).map(|(_, c)| *c);
@@ -4165,6 +4204,84 @@ extra = []
     }
 
     #[test]
+    fn git_url_patches_apply_to_git_source_path_dependencies() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("git-url-patch-paths", &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\"]\n\
+                 [patch.\"https://github.com/exampleorg/downstream\"]\n\
+                 core-pkg = { git = \"https://github.com/ExampleOrg/upstream.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n\
+                 local-helper = { path = \"local-helper\" }\n\
+                 reg-table = { version = \"=0.2.0\" }\n\
+                 reg-str = \"=0.3.0\"\n",
+            ),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("app/src/lib.rs", ""),
+            ("local-helper/Cargo.toml", "[package]\nname = \"local-helper\"\nversion = \"0.1.0\"\n"),
+            ("local-helper/src/lib.rs", ""),
+            (
+                "checkout/Cargo.toml",
+                "[workspace]\nmembers = [\"member\"]\n\
+                 [workspace.dependencies]\n\
+                 core = { package = \"core-pkg\", path = \"../upstream/core\", version = \"=0.1.0\" }\n\
+                 escaped = { path = \"../escaped\" }\n",
+            ),
+            (
+                "checkout/member/Cargo.toml",
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\n\
+                 core = { workspace = true }\n\
+                 local-helper = { path = \"../../sibling/local-helper\", version = \"=0.1.0\" }\n\
+                 reg-table = { path = \"../../sibling/reg-table\", version = \"=0.1.0\" }\n\
+                 reg-str = { path = \"../../sibling/reg-str\", version = \"=0.1.0\" }\n\
+                 escaped = { workspace = true }\n",
+            ),
+            ("checkout/member/src/lib.rs", ""),
+            ("escaped/Cargo.toml", "[package]\nname = \"escaped\"\nversion = \"0.1.0\"\n"),
+            ("escaped/src/lib.rs", ""),
+        ]);
+        let mut r = Resolver::new(sess, &root).unwrap();
+        let parent = GitSrc {
+            url: "https://github.com/ExampleOrg/downstream.git".to_string(),
+            reference: crate::git::fetch::GitRef::DefaultBranch,
+        };
+        let checkout = normalize(&format!("{root}/checkout"));
+        r.git.borrow_mut().mounts.push((parent.clone(), checkout.clone(), [0u8; 20], vec!["".into(), "member".into()]));
+        let idx = r.load(&format!("{checkout}/member"), Source::Git(parent)).unwrap();
+        let dep = |key: &str| r.manifests[idx].deps.iter().find(|d| d.key == key).unwrap().clone();
+
+        // Sibling path inherited from the git repo's [workspace.dependencies] redirected to another git URL
+        let core = dep("core");
+        assert!(core.path.is_none(), "git patch must clear the unpatched sibling path: {core:?}");
+        assert!(!core.own_path);
+        assert_eq!(core.git.as_ref().map(|g| g.url.as_str()), Some("https://github.com/ExampleOrg/upstream.git"));
+
+        // Direct sibling path redirected to a root-workspace local path
+        let helper = dep("local-helper");
+        assert_eq!(helper.path.as_deref(), Some(normalize(&format!("{root}/local-helper")).as_str()));
+        assert!(helper.git.is_none());
+        assert!(!helper.own_path, "root workspace [patch] path must not be rejected as a third-party own_path");
+
+        // Direct sibling paths redirected to crates.io registry requirements (table and string forms)
+        let reg_table = dep("reg-table");
+        assert!(reg_table.path.is_none() && reg_table.git.is_none() && !reg_table.own_path);
+        assert_eq!(reg_table.req, "=0.2.0");
+        let reg_str = dep("reg-str");
+        assert!(reg_str.path.is_none() && reg_str.git.is_none() && !reg_str.own_path);
+        assert_eq!(reg_str.req, "=0.3.0");
+
+        // Unpatched sibling path inherited from the git repo's own workspace remains a third-party own_path
+        let escaped = dep("escaped");
+        assert!(escaped.own_path, "git workspace's own path outside the repo must stay own_path");
+        let mut feat = Feat { r: &mut r, dev_of: BTreeSet::new(), all_platforms: false, nodes: HashMap::new(), work: Vec::new(), order: Vec::new() };
+        let err = feat.follow((idx, false), 4, &escaped).unwrap_err();
+        assert!(err.contains("outside its repository"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn standalone_and_member_packages() {
         let sess = &std::sync::Arc::new(crate::Session::default());
         let root = tree(
@@ -4234,7 +4351,11 @@ extra = []
         let ws = "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"lib\"]\n[workspace.dependencies]\nlib = { path = \"lib\", features = [\"one\"] }\n";
         let make = |name: &str, files: &[(String, String)]| tree(name, &files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
         let root = make("kept", &files(ws, &lock("1.0.0"), lib));
-        let graph = |root: &str| unit_graph(sess, root, "app", &[]).unwrap_or_else(|e| panic!("{root}: {e}")).to_json().replace(&normalize(root), "<root>");
+        let graph = |root: &str| {
+            let mut graph = unit_graph(sess, root, "app", &[]).unwrap_or_else(|e| panic!("{root}: {e}"));
+            for u in &mut graph.units { u.src_path = normalize(&u.src_path); }
+            graph.to_json().replace(&normalize(root), "<root>")
+        };
         let under = format!("{}/", normalize(&root));
         let kept = || KNOWN.read().unwrap().iter().filter(|(p, _)| p.starts_with(&under)).map(|(p, k)| (p.clone(), k.clone())).collect::<Vec<_>>();
         let same = |a: &[(String, std::sync::Arc<Known>)], b: &[(String, std::sync::Arc<Known>)]| {
@@ -4272,6 +4393,20 @@ extra = []
         let last = graph(&root);
         assert!(last.contains(r#""features":["two"]"#) && last.contains("dep-2.0.0/src/lib.rs") && last.contains("/lib#0.2.0\""), "{last}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_file_without_a_change_stamp_is_read_again() {
+        let root = tree("no-stamp", &[("Cargo.toml", "[package]\nname = \"a\"\n")]);
+        let path = format!("{}/Cargo.toml", normalize(&root));
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(DiskStamp::of(&path).is_none());
+        assert!(known(&path).unwrap().witness.is_none());
+        std::fs::write(&path, "[package]\nname = \"b\"\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert_eq!(&*known(&path).unwrap().text, "[package]\nname = \"b\"\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A kept file whose stamp is settled and fine-grained is used unread while the stamp holds; a

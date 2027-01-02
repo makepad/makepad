@@ -601,7 +601,7 @@ fn check_group_nll<const PHASES: bool>(g: &Group<'_, '_>, mut built: Vec<(Checke
             (None, None) => { v.unchecked.push(format!("{name}: closure without a signature")); return; }
         };
         let env_ty = mir.local_decls.get_ty(1).unwrap_or(tcx.tys.unit);
-        let plan = super::universal_regions::coroutine_closure_upvars(typeck, c);
+        let plan = super::universal_regions::coroutine_closure_upvars(prog, typeck, c);
         let Some(sig) = SignatureRegions::closure_in(tcx, prog, typeck.def, c, sigs, plan.as_ref().map(|p| (p, env_ty)), parent) else {
             v.unchecked.push(format!("{name}: closure signature is not a function pointer")); return;
         };

@@ -220,7 +220,7 @@ fn summarise(u: &Unit, def: DefId, n: usize, stack: &mut SummaryStack) -> MonoPa
         return MonoParamSummary::nominal(n);
     }
     stack.push(def);
-    let mut sc = Scan { u, def, usage: vec![ParamUsage::Phantom; n], whole: false, dep_defs: Vec::new(), stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+    let mut sc = Scan::new(u, def, n, stack);
     sc.body(&body);
     let whole = sc.whole;
     let usage = std::mem::take(&mut sc.usage);
@@ -327,6 +327,9 @@ struct Scan<'a, 's> {
     /// Transitively read callees outside Relax std.
     dep_defs: Vec<DefId>,
     stack: &'s mut SummaryStack,
+    /// Summaries cut short by recursion or depth depend on this caller's active stack.
+    /// Reuse them across its call sites, never across different stacks.
+    cut_callees: crate::fxhash::HashMap<DefId, Arc<MonoParamSummary>>,
     /// types already scanned for their layout / for a drop
     scanned: crate::fxhash::HashSet<TyId>,
     dropped: crate::fxhash::HashSet<TyId>,
@@ -338,7 +341,14 @@ fn has_param(u: &Unit, t: TyId) -> bool {
     u.tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM)
 }
 
-impl Scan<'_, '_> {
+impl<'a, 's> Scan<'a, 's> {
+    fn new(u: &'a Unit, def: DefId, n: usize, stack: &'s mut SummaryStack) -> Self {
+        Self {
+            u, def, usage: vec![ParamUsage::Phantom; n], whole: false, dep_defs: Vec::new(), stack,
+            cut_callees: Default::default(), scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default(),
+        }
+    }
+
     fn bump(&mut self, i: u32, to: ParamUsage) {
         match self.usage.get_mut(i as usize) {
             Some(x) => *x = x.join(to),
@@ -592,7 +602,8 @@ impl Scan<'_, '_> {
 
     /// The body names instance `d<args>`: calls it, takes it as a value, reads it.
     fn callee(&mut self, d: DefId, args: &[TyId]) {
-        if !args.iter().any(|&a| has_param(self.u, a)) {
+        // Uses only grow. No later callee can change an all-nominal key.
+        if self.whole || self.usage.iter().all(|&p| p == ParamUsage::Nominal) || !args.iter().any(|&a| has_param(self.u, a)) {
             return;
         }
         let u = self.u;
@@ -627,13 +638,21 @@ impl Scan<'_, '_> {
                     self.stack.cuts += 1;
                     return nominal(self);
                 }
-                // (a callee outside Relax std may change between runs, and no code key of this
-                // def's instances holds its body: an alias read from it is not stored)
-                if def.krate != u.core_crate {
-                    self.dep_defs.push(d);
-                }
-                let cs = summary_at(u, d, self.stack);
-                self.dep_defs.extend_from_slice(&cs.dep_defs);
+                let cs = if let Some(cs) = self.cut_callees.get(&d) {
+                    cs.clone()
+                } else {
+                    let cuts = self.stack.cuts;
+                    let cs = summary_at(u, d, self.stack);
+                    if self.stack.cuts != cuts {
+                        self.cut_callees.insert(d, cs.clone());
+                    }
+                    // A stored alias depends on every non-std callee read by this summary.
+                    if def.krate != u.core_crate {
+                        self.dep_defs.push(d);
+                    }
+                    self.dep_defs.extend_from_slice(&cs.dep_defs);
+                    cs
+                };
                 if cs.whole_fn_nominal || cs.params.len() != args.len() {
                     return nominal(self);
                 }
@@ -1889,6 +1908,7 @@ pub fn outer<T>() -> &'static str { inner::<T>() }
 pub fn via<T>(x: &T) -> usize { layout_only::<T>(x) }
 pub fn rec<T>(x: &T, n: u32) -> usize { if n == 0 { std::mem::size_of::<T>() } else { rec::<T>(x, n - 1) } }
 pub fn poly<T>(x: T, n: u32) -> u32 { if n == 0 { let _ = x; 0 } else { poly::<Option<T>>(Some(x), n - 1) } }
+pub fn repeated<A, B, C>(a: A, b: B) -> u32 { poly(a, 0) + poly(b, 0) }
 pub fn range_plain<T>(s: &[T], a: usize, b: usize) -> (&[T], &[T], &[T], &[T]) { (&s[a..b], &s[a..], &s[..b], &s[..]) }
 pub fn range_array<T>(s: &[T; 4]) -> &[T] { &s[1..3] }
 pub fn range_incl<T>(s: &[T], a: usize, b: usize) -> &[T] { &s[a..=b] }
@@ -2022,7 +2042,7 @@ pub fn go(out: &mut [usize; 8]) {
                 let n = u.tcx.generic_indices_of(&u.prog, d).types_consts.len();
                 let body = u.tcx.typeck(&u.prog, d);
                 let mut stack = SummaryStack { defs: vec![d], cuts: 0 };
-                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom; n], whole: false, dep_defs: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+                let mut sc = Scan::new(u, d, n, &mut stack);
                 sc.body(&body);
                 if sc.whole { vec![ParamUsage::Nominal; n] } else { sc.usage.clone() }
             })
@@ -2057,7 +2077,7 @@ pub fn go(out: &mut [usize; 8]) {
             let t = self.adt(u.core_path(path).unwrap_or_else(|| panic!("no {path:?}")), &[tys.intern(TyKind::Param(0))]);
             crate::owner::call(crate::owner::Class::Program, || {
                 let mut stack = SummaryStack { defs: vec![d], cuts: 0 };
-                let mut sc = Scan { u, def: d, usage: vec![ParamUsage::Phantom], whole: false, dep_defs: Vec::new(), stack: &mut stack, scanned: Default::default(), dropped: Default::default(), adt_proj: Default::default() };
+                let mut sc = Scan::new(u, d, 1, &mut stack);
                 sc.drop_of(t, 0);
                 if sc.whole { ParamUsage::Nominal } else { sc.usage[0] }
             })
@@ -2131,6 +2151,31 @@ pub fn go(out: &mut [usize; 8]) {
         assert_eq!(x.usage("rec"), vec![ParamUsage::LayoutNoDrop], "rec<T> -> rec<T> stays at its layout");
         assert_eq!(x.usage("poly"), vec![ParamUsage::Nominal], "poly<T> -> poly<Option<T>> is nominal");
         assert_eq!(x.usage("outer"), vec![ParamUsage::Nominal], "a callee naming T (inner: type_name) makes its arguments nominal");
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn recursive_callee_scanned_once_per_caller() {
+        isolated_test!(recursive_callee_scanned_once_per_caller);
+        let x = Fixture::new("repeated");
+        let (caller, poly) = (x.def("repeated"), x.def("poly"));
+        crate::owner::call(crate::owner::Class::Program, || {
+            let mut many = SummaryStack::default();
+            let s = summary_at(&x.u, caller, &mut many);
+            use ParamUsage::*;
+            assert_eq!(s.params[..], [Nominal, Nominal, Phantom], "apply the summary to both argument lists");
+            assert!(s.dep_defs.contains(&poly));
+            assert!(x.u.param_summaries.get(&poly).is_none(), "a recursive callee's partial summary is local");
+            let mut one = SummaryStack::default();
+            summary_at(&x.u, poly, &mut one);
+            assert!(one.cuts > 0);
+            assert_eq!(many.cuts, one.cuts, "repeated uses must not multiply recursive scans");
+            let mut stack = SummaryStack::default();
+            let mut sc = Scan::new(&x.u, caller, 3, &mut stack);
+            sc.usage.fill(Nominal);
+            sc.callee(poly, &[x.u.tcx.tys.intern(TyKind::Param(0))]);
+            assert_eq!(stack.cuts, 0, "a saturated summary needs no further scans");
+        });
         std::mem::forget(x.u);
     }
 

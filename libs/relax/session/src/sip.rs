@@ -306,13 +306,29 @@ pub fn note_late_input(krate: &str, kind: u8, name: &str, content: Option<&[u8]>
 /// Late inputs by crate-graph node (relax-front `CrateEnv::node`): (node, kind, name) -> content
 /// hash. Two crates of one name are two nodes, so neither sees the other's reads here.
 static LATE_NODE: crate::sync::Mutex<Option<std::collections::HashMap<(u128, u8, String), u128>>> = crate::sync::Mutex::new(None);
+/// Graph nodes of auxiliary worlds (the proc-macro host): their late reads stay out of the
+/// name-keyed ledger and main-program check attribution.
+static LATE_AUX_NODES: crate::sync::Mutex<Option<std::collections::HashSet<u128>>> = crate::sync::Mutex::new(None);
 
-/// A late input read in graph node `node` (crate `krate`). The read is also noted under the crate's
-/// name (note_late_input), so the name-keyed ledgers keep seeing every read.
+/// Marks graph node `node` as belonging to an auxiliary world.
+pub fn note_auxiliary_node(node: u128) {
+    LATE_AUX_NODES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(node);
+}
+
+/// Whether graph node `node` belongs to an auxiliary world.
+pub fn is_auxiliary_node(node: u128) -> bool {
+    LATE_AUX_NODES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|nodes| nodes.contains(&node))
+}
+
+/// A late input read in graph node `node` (crate `krate`). A main-program read is also noted under
+/// the crate's name (note_late_input), so the name-keyed ledgers keep seeing every read; an
+/// auxiliary world's read stays out of that ledger.
 pub fn note_node_late_input(node: u128, krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
     let hash = late_hash(content);
     LATE_NODE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((node, kind, name.to_string()), hash);
-    note_late_hash(krate, kind, name, hash);
+    if !is_auxiliary_node(node) {
+        note_late_hash(krate, kind, name, hash);
+    }
 }
 
 /// The node-keyed late inputs seen so far, sorted: (node, kind, name, content hash).
@@ -375,6 +391,7 @@ pub fn reset_late() {
     *LATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LATE_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LATE_NODE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LATE_AUX_NODES.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub(crate) unsafe fn reset_statics() {
@@ -382,6 +399,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&LATE, crate::sync::Mutex::new(None));
     reset(&LATE_FIRST, crate::sync::Mutex::new(None));
     reset(&LATE_NODE, crate::sync::Mutex::new(None));
+    reset(&LATE_AUX_NODES, crate::sync::Mutex::new(None));
 }
 
 #[cfg(test)]

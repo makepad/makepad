@@ -520,8 +520,9 @@ pub(crate) fn foreign_link_name(prog: &crate::program::Program, d: DefId) -> Str
     let def = prog.def(d);
     let f = &prog.files[def.file as usize];
     for a in f.ast.list(f.ast.item(def.item).attrs) {
-        if a.toks.hi >= a.toks.lo + 3 && f.tok_text(a.toks.lo) == "link_name" && f.tok_text(a.toks.lo + 1) == "=" {
-            let name = crate::lit::unescape_str(f.tok_text(a.toks.lo + 2));
+        let meta = a.meta_tokens(|i| f.tok(i).kind);
+        if meta.hi == meta.lo + 3 && f.tok_text(meta.lo) == "link_name" && f.tok_text(meta.lo + 1) == "=" {
+            let name = crate::lit::unescape_str(f.tok_text(meta.lo + 2));
             // LLVM's leading SOH requests an exact object-file symbol. Our lookups use
             // C names, so undo Mach-O's ABI prefix only for these exact names.
             if let Some(exact) = name.strip_prefix('\u{1}') {

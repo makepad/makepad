@@ -13,6 +13,32 @@ fn echo_with_call_site(input: macro_side::TokenStream) -> macro_side::TokenStrea
 }
 
 #[test]
+fn token_iterator_lookahead_shares_the_tail_and_advances_independently() {
+    use macro_side::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
+    let ident = |s| TokenTree::Ident(Ident::new(s, Span::call_site()));
+    let group = Group::new(Delimiter::Parenthesis, TokenStream::from(ident("inner")));
+    let input: TokenStream = [ident("first"), TokenTree::Group(group), ident("last")].into_iter().collect();
+    let mut iter = input.into_iter();
+    assert_eq!(iter.next().unwrap().to_string(), "first");
+    let mut look = iter.clone();
+    assert!(std::sync::Arc::ptr_eq(&look.trees, &iter.trees));
+    let TokenTree::Group(group) = look.next().unwrap() else { panic!("expected a group") };
+    assert_eq!(group.stream().to_string(), "inner");
+    let mut nested = look.clone();
+    assert_eq!(nested.next().unwrap().to_string(), "last");
+    assert!(nested.next().is_none());
+    assert_eq!(iter.next().unwrap().to_string(), "(inner)");
+    assert_eq!(iter.next().unwrap().to_string(), "last");
+    drop(iter);
+    drop(nested);
+    // Back to a single reader after consuming one tree on the shared cursor.
+    assert_eq!(look.size_hint(), (1, Some(1)));
+    assert_eq!(look.next().unwrap().to_string(), "last");
+    assert!(look.next().is_none());
+    assert!(look.clone().next().is_none());
+}
+
+#[test]
 fn file_spans_survive_the_proc_macro_bridge() {
     let call = Span { file: 17, lo: 11, hi: 19, start: LineColumn { line: 3, column: 5 }, end: LineColumn { line: 3, column: 13 } };
     let ident_span = Span { file: 23, ..call };

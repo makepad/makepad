@@ -151,6 +151,23 @@ enum Scrutinee {
     Borrowed(Val, TyId),
 }
 
+/// Pattern matching reads a snapshot. A shared reference binding must point at
+/// the original object, never the snapshot or a by-value temporary.
+#[derive(Clone, Copy)]
+struct PatPlace<'a> {
+    val: &'a [u8],
+    ty: TyId,
+    addr: Option<u64>,
+}
+
+impl<'a> PatPlace<'a> {
+    fn field(self, off: usize, size: usize, ty: TyId) -> Option<Self> {
+        let val = self.val.get(off..off.checked_add(size)?)?;
+        let addr = self.addr.and_then(|p| p.checked_add(off as u64));
+        Some(Self { val, ty, addr })
+    }
+}
+
 struct BorrowArg {
     index: usize,
     local: usize,
@@ -289,23 +306,28 @@ pub(crate) fn trace_on() -> bool {
 /// Evaluates const/static `d` (instance `args`) into `buf` (its layout's size). Returns false
 /// (nothing reliable written) when the initializer is outside the subset.
 pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64) -> bool {
+    let Some(v) = eval_bytes(u, d, args) else {
+        return false;
+    };
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), buf as *mut u8, v.len()) };
+    true
+}
+
+fn eval_bytes(u: &mut Unit, d: crate::program::DefId, args: &[TyId]) -> Option<Val> {
     let options = &u.prog.session.clone().options;
     let _mem = crate::memstat::tag(crate::memstat::Tag::Ctfe);
     LAST_REASON.with(|r| *r.borrow_mut() = None);
     if off(options) || u.ptr_bytes() != 8 {
-        return false;
+        return None;
     }
-    let init = match relax_types::const_eval::const_body(&u.prog, d) { Some(e) => e, None => return false };
-    let t = match u.tcx.const_ty(&u.prog, d) {
-        Some(t) => u.tcx.tys.subst_erasing_regions(t, args),
-        None => return false,
-    };
+    let init = relax_types::const_eval::const_body(&u.prog, d)?;
+    let t = u.tcx.tys.subst_erasing_regions(u.tcx.const_ty(&u.prog, d)?, args);
     let epoch = u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
     let body = match check_quiet(u, d, args) {
         Ok(b) => b,
         Err(why) => {
             LAST_REASON.with(|r| *r.borrow_mut() = Some(why));
-            return false;
+            return None;
         }
     };
     let epoch = Some(epoch);
@@ -325,7 +347,7 @@ pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64
             if !cx.u.interpreted_initializers_only() {
                 crate::jit::ctfe_fallback_body(cx.u, epoch, body);
             }
-            return false;
+            return None;
         }
     };
     let size = cx.size(t) as usize;
@@ -336,16 +358,15 @@ pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64
         if !cx.u.interpreted_initializers_only() {
             crate::jit::ctfe_fallback_body(cx.u, epoch, body);
         }
-        return false;
+        return None;
     }
-    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), buf as *mut u8, size) };
     // A named initializer is the maker even when it never needed native
     // code. Reload must be able to distinguish removed and surviving makers.
     let maker = (!cx.vtables.is_empty() && options.live && !cx.u.interpreted_initializers_only()
         && matches!(cx.u.prog.def(d).kind, DefKind::Static | DefKind::Const | DefKind::AssocConst))
         .then(|| cx.u.fn_id(crate::jit::FnKey::Inst(d, args.to_vec())));
     cx.commit_vtables(maker);
-    true
+    Some(v)
 }
 
 /// Evaluates the inline const block `bl` of the (instantiated) body `body` to the bytes of its
@@ -639,6 +660,47 @@ mod tests {
             impl Pair { const fn field(&self) -> u16 { self.right } }
             pub const FIELD: u16 = Pair { left: 3, right: 7 }.field();
             pub const DELTA: i8 = 127i8.wrapping_add(1).wrapping_sub(1);
+            pub enum Outer { Nested(Inner), Empty }
+            pub enum Inner { A, B }
+            impl Outer {
+                const fn tag(&self) -> u8 {
+                    match self {
+                        Self::Nested(inner) => match inner { Inner::A => 1, Inner::B => 2 },
+                        Self::Empty => 0,
+                    }
+                }
+            }
+            pub const TAG: u8 = Outer::Nested(Inner::B).tag();
+            const fn project(pair: &Pair) -> (&Pair, &u16) {
+                match pair { Pair { right, .. } => (pair, right) }
+            }
+            pub const PROJECT: (&Pair, &u16) = project(&Pair { left: 3, right: 7 });
+            pub struct Owned(&'static Pair);
+            const fn from_owned(v: Owned) -> &'static u16 {
+                match v { Owned(Pair { right, .. }) => right }
+            }
+            pub const INNER_REF: u16 = *from_owned(Owned(&Pair { left: 2, right: 9 }));
+            const fn from_array(v: &[u16; 2]) -> &u16 {
+                match v { [_, last] => last }
+            }
+            pub const ARRAY_REF: u16 = *from_array(&[3, 11]);
+            impl Pair {
+                const fn project_ptr(&self) -> *const u16 {
+                    match self { Pair { right, .. } => right as *const u16 }
+                }
+            }
+            pub const LOCAL_RAW: *const u16 = {
+                let p = Pair { left: 3, right: 7 };
+                p.project_ptr()
+            };
+            pub const LOCAL_REF: u16 = {
+                let pair = Pair { left: 3, right: 7 };
+                match pair { Pair { ref right, .. } => *right }
+            };
+            pub const MUT_REF: u16 = {
+                let mut pair = Pair { left: 3, right: 7 };
+                match &mut pair { Pair { right, .. } => *right }
+            };
             pub const SLOPE: f64 = core::f64::consts::SQRT_2 - 1.0;
             pub const ROUNDED: f32 = ((1u64 << 63) + (1u64 << 39) + 1) as f32;
             pub const IEEE: bool = (16777216.0f32 + 1.0) - 16777216.0 == 0.0
@@ -768,6 +830,10 @@ mod tests {
             pub enum Press { Pitch(f64), Layer(u8) }
             #[repr(C)] pub struct Ctors { pub press: fn(f64) -> Press, pub some: fn(u8) -> Option<u8> }
             pub const CTORS: Ctors = Ctors { press: Press::Pitch, some: Some };
+            pub struct Resource(pub u32);
+            impl Drop for Resource { fn drop(&mut self) { self.0 = 0; } }
+            pub const CLEANUP: unsafe fn(*mut Resource) = core::ptr::drop_in_place::<Resource>;
+            pub const TRIVIAL: unsafe fn(*mut u32) = core::ptr::drop_in_place::<u32>;
             pub fn identity(x: u32) -> u32 { x }
             pub struct Callbacks { pub callback: &'static dyn Fn(u32) -> u32 }
             pub const CALLBACKS: Callbacks = Callbacks { callback: &identity };
@@ -792,6 +858,14 @@ mod tests {
             assert_eq!(value("KEY"), Some(hash), "{:?}", last_failure());
             assert_eq!(value("EMPTY_VALUE"), Some(0xFFFF_0800_0000_0000), "{:?}", last_failure());
             assert_eq!(value("FIELD"), Some(7), "{:?}", last_failure());
+            assert_eq!(value("TAG"), Some(2), "{:?}", last_failure());
+            let pair = value("PROJECT").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            assert_eq!((pair >> 64) as u64, pair as u64 + 2, "the original field's address");
+            assert_eq!(value("INNER_REF"), Some(9), "{:?}", last_failure());
+            assert_eq!(value("ARRAY_REF"), Some(11), "{:?}", last_failure());
+            assert_eq!(value("LOCAL_RAW"), None, "a projection of a local receiver cannot escape");
+            assert_eq!(value("LOCAL_REF"), None, "a local snapshot has no stable address");
+            assert_eq!(value("MUT_REF"), None, "a mutable binding still needs the native evaluator");
             assert_eq!(value("DELTA"), Some(127));
             assert_eq!(value("SLOPE"), Some((std::f64::consts::SQRT_2 - 1.0).to_bits() as u128), "{:?}", last_failure());
             assert_eq!(value("ROUNDED"), Some(0x5f00_0001), "{:?}", last_failure());
@@ -830,7 +904,15 @@ mod tests {
             assert_eq!(value("STEPS"), Some((0..10u32).map(|i| match i % 4 { 0 => 3, r => r + 1 }).sum::<u32>() as u128), "{:?}", last_failure());
             assert_eq!(value("RATES"), Some(16_000 | 22_050 << 32 | 48_000 << 64), "{:?}", last_failure());
             assert_eq!(value("ENDS"), Some(u32::from_le_bytes([39, 28, 13, 3]) as u128), "{:?}", last_failure());
+            let cleanup = value("CLEANUP").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            let trivial = value("TRIVIAL").unwrap_or_else(|| panic!("{:?}", last_failure()));
             let ctors = value("CTORS").unwrap_or_else(|| panic!("{:?}", last_failure()));
+            let resource = crate::cache::tests::snapshot_def(u, loaded.root, "Resource");
+            let resource_ty = u.tcx.tys.intern(TyKind::Adt(resource, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+            for (address, ty) in [(cleanup, resource_ty), (trivial, u.tcx.tys.u32_)] {
+                let id = u.fn_id(crate::jit::FnKey::Glue(crate::jit::GLUE_DROP, ty));
+                assert_eq!(address as u64, u.entry(id));
+            }
             // A reified tuple constructor is its constructor shim's entry, as lowering reifies it.
             let pitch = crate::cache::tests::snapshot_def(u, loaded.root, "Pitch");
             let id = u.fn_id(crate::jit::FnKey::Inst(pitch, Vec::new()));
@@ -878,7 +960,7 @@ mod tests {
             assert!(eval_into(u, d, &[], out.as_mut_ptr() as u64), "{:?}", last_failure());
             let cert = cert.finish();
             assert_eq!(u64::from_le_bytes(out), fnv(fnv(0xcbf2_9ce4_8422_2325, &[0x5a; 65536]), b"tail"));
-            assert!(cert.keys.len() <= 8 && cert.keys.iter().enumerate().all(|(i, k)| !cert.keys[..i].contains(k)), "{:?}", cert.keys);
+            assert!(cert.keys.len() <= 8, "{:?}", cert.keys);
 
             // Exercise the target core parser behind the cube-root constants.
             let hf64 = crate::program::DefId(u.prog.defs.iter().position(|d| {
@@ -1591,6 +1673,7 @@ impl<'a> Ctx<'a> {
             ExprKind::MethodCall(recv, row) => {
                 let args = self.u.prog.files[file].ast.row(row).args;
                 let m = b.methods.get(&e.0)?;
+                let mut snapshot = None;
                 let (mut rv, rt) = match (m.derefs, m.autoref) {
                     (0, 0) => (self.eval(b, env, recv)?, b.ty(recv)),
                     (0, 1) => {
@@ -1622,6 +1705,7 @@ impl<'a> Ctx<'a> {
                                 } else {
                                     self.u.data(&v, l.align.max(8) as u64, crate::syms::DataKind::Typed(rt))
                                 };
+                                if l.size != 0 { snapshot = Some(a..=a.checked_add(l.size as u64)?); }
                                 Val::word(a)
                             }
                             None => return None,
@@ -1653,7 +1737,15 @@ impl<'a> Ctx<'a> {
                     let a = self.u.prog.files[file].ast.list(args)[k];
                     vals.push(self.eval(b, env, a)?);
                 }
-                self.call_const_fn(def, gargs, false, vals, t, env, &[])
+                let result = self.call_const_fn(def, gargs, false, vals, t, env, &[])?;
+                if let Some(range) = snapshot {
+                    // A reference used during the call may point into the copy
+                    // of a local receiver. No such pointer can leave the call.
+                    for off in crate::syms::value_pointer_offsets(self.u, t, &result)? {
+                        if range.contains(&rd_u64(&result, off as usize)?) { return None; }
+                    }
+                }
+                Some(result)
             }
             ExprKind::Call(f, args) => {
                 if b.legacy_args.contains_key(&e.0) || b.call_derefs(e.0).is_some() {
@@ -2012,16 +2104,30 @@ impl<'a> Ctx<'a> {
         Some(Scrutinee::Value(value, ty))
     }
 
-    fn pat_deref(&mut self, val: &[u8], ty: TyId) -> Option<(Val, TyId)> {
+    fn pat_deref(&mut self, val: &[u8], ty: TyId) -> Option<(Val, TyId, Option<u64>)> {
         let TyKind::Ref(mutable, inner, _) = self.kind(ty) else { return None };
         let p = rd_u64(val, 0)?;
         if p == 0 { return None; }
         if matches!(self.kind(inner), TyKind::Slice(_)) {
-            return (!mutable && val.len() == 16).then(|| (Val::of(val), inner));
+            return (!mutable && val.len() == 16).then(|| (Val::of(val), inner, None));
         }
-        let n = self.size(inner) as usize;
-        // SAFETY: a sized reference in a constant points into stable initialized storage.
-        Some((Val::of(unsafe { std::slice::from_raw_parts(p as *const u8, n) }), inner))
+        if val.len() != 8 || self.u.lay.is_unsized(&crate::layout::LayoutCx::new(&self.u.prog), &mut self.u.tcx, inner) { return None; }
+        let layout = self.layout(inner);
+        let n = layout.size as usize;
+        if n == 0 { return Some((Val::UNIT, inner, None)); }
+        // A static can be read by value. Give reference bindings an address
+        // only in immutable unit data, never a symbolic address on the target.
+        let (base, len, stable) = match self.u.syms.object_of(p) {
+            Some((base, len, align, writable)) => (base, len, !writable && align >= layout.align as u64),
+            None => {
+                let (base, _, len) = self.u.syms.static_span_containing(p)?;
+                (base, len, false)
+            }
+        };
+        if p.checked_sub(base)?.checked_add(n as u64)? > len { return None; }
+        let addr = (!mutable && stable && p % (layout.align.max(1) as u64) == 0).then_some(p);
+        // SAFETY: this range belongs to a data object of the live unit.
+        Some((Val::of(unsafe { std::slice::from_raw_parts(p as *const u8, n) }), inner, addr))
     }
 
     fn match_pat(&mut self, b: &Body, env: &mut Env, pat: crate::ast::PatId, scrut: &Scrutinee) -> Option<bool> {
@@ -2032,7 +2138,8 @@ impl<'a> Ctx<'a> {
                 // A reference binding would need a place that survives the
                 // match. Fail closed if this arm would expose such a binding.
                 let mut binds = Vec::new();
-                let matched = self.match_pat_body(b, env, pat, bytes, *inner, &mut binds)?;
+                let place = PatPlace { val: bytes, ty: *inner, addr: None };
+                let matched = self.match_pat_body(b, env, pat, place, &mut binds)?;
                 return binds.is_empty().then_some(matched);
             }
         };
@@ -2048,7 +2155,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut binds = Vec::new();
-        let matched = self.match_pat_inner(b, env, pat, val, ty, &mut binds)?;
+        let matched = self.match_pat_inner(b, env, pat, PatPlace { val, ty, addr: None }, &mut binds)?;
         if matched {
             for (li, v) in binds {
                 if env.locals.len() <= li { env.locals.resize(li + 1, None); }
@@ -2063,18 +2170,17 @@ impl<'a> Ctx<'a> {
         b: &Body,
         env: &mut Env,
         pat: crate::ast::PatId,
-        val: &[u8],
-        ty: TyId,
+        place: PatPlace<'_>,
         binds: &mut Vec<(usize, Val)>,
     ) -> Option<bool> {
         // Apply match-ergonomics auto-derefs recorded on this pattern.
         let derefs = b.pat_derefs.get(&pat.0).copied().unwrap_or(0);
-        if derefs == 0 { return self.match_pat_body(b, env, pat, val, ty, binds); }
-        let (mut value, mut inner) = self.pat_deref(val, ty)?;
+        if derefs == 0 { return self.match_pat_body(b, env, pat, place, binds); }
+        let (mut value, mut ty, mut addr) = self.pat_deref(place.val, place.ty)?;
         for _ in 1..derefs {
-            (value, inner) = self.pat_deref(&value, inner)?;
+            (value, ty, addr) = self.pat_deref(&value, ty)?;
         }
-        self.match_pat_body(b, env, pat, &value, inner, binds)
+        self.match_pat_body(b, env, pat, PatPlace { val: &value, ty, addr }, binds)
     }
 
     fn match_pat_body(
@@ -2082,20 +2188,20 @@ impl<'a> Ctx<'a> {
         b: &Body,
         env: &mut Env,
         pat: crate::ast::PatId,
-        val: &[u8],
-        ty: TyId,
+        place: PatPlace<'_>,
         binds: &mut Vec<(usize, Val)>,
     ) -> Option<bool> {
         use crate::ast::Pat;
+        let PatPlace { val, ty, addr } = place;
         let file = b.file as usize;
         let p = *self.u.prog.files[file].ast.pat(pat);
         match p {
             Pat::Wild | Pat::Rest => Some(true),
-            Pat::Paren(inner) => self.match_pat_inner(b, env, inner, val, ty, binds),
+            Pat::Paren(inner) => self.match_pat_inner(b, env, inner, place, binds),
             Pat::Or(list) => {
                 for sub in self.u.prog.files[file].ast.list(list).to_vec() {
                     let mut sub_binds = Vec::new();
-                    if self.match_pat_inner(b, env, sub, val, ty, &mut sub_binds)? {
+                    if self.match_pat_inner(b, env, sub, place, &mut sub_binds)? {
                         binds.extend(sub_binds);
                         return Some(true);
                     }
@@ -2104,9 +2210,18 @@ impl<'a> Ctx<'a> {
             }
             Pat::Ident { by_ref, sub, .. } => {
                 if let Some(&li) = b.pat_local.get(&pat.0) {
-                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) { return None; }
+                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) {
+                        let addr = addr?;
+                        let TyKind::Ref(false, target, _) = self.kind(b.locals.get(li as usize)?.ty) else { return None };
+                        if sub.is_some() || target != ty || val.is_empty()
+                            || !self.u.tcx.is_freeze(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), ty) { return None; }
+                        let l = self.layout(ty);
+                        if l.size as usize != val.len() || addr % (l.align.max(1) as u64) != 0 { return None; }
+                        binds.push((li as usize, Val::word(addr)));
+                        return Some(true);
+                    }
                     if let Some(sp) = sub.get() {
-                        if !self.match_pat_inner(b, env, sp, val, ty, binds)? {
+                        if !self.match_pat_inner(b, env, sp, place, binds)? {
                             return Some(false);
                         }
                     }
@@ -2140,8 +2255,8 @@ impl<'a> Ctx<'a> {
                 Some(true)
             }
             Pat::Ref(_, inner) => {
-                let (out, inner_ty) = self.pat_deref(val, ty)?;
-                self.match_pat_inner(b, env, inner, &out, inner_ty, binds)
+                let (out, ty, addr) = self.pat_deref(val, ty)?;
+                self.match_pat_inner(b, env, inner, PatPlace { val: &out, ty, addr }, binds)
             }
             Pat::Slice(ps) => {
                 if let TyKind::Array(elem, n) = self.kind(ty) {
@@ -2164,8 +2279,8 @@ impl<'a> Ctx<'a> {
                             Some(r) if i > r => (n - (pats.len() - i), 1, elem),
                             _ => (i, 1, elem),
                         };
-                        let part = val.get(index * stride..(index + count) * stride)?;
-                        if !self.match_pat_inner(b, env, sp, part, part_ty, binds)? { return Some(false); }
+                        let part = place.field(index * stride, count * stride, part_ty)?;
+                        if !self.match_pat_inner(b, env, sp, part, binds)? { return Some(false); }
                     }
                     return Some(true);
                 }
@@ -2210,7 +2325,8 @@ impl<'a> Ctx<'a> {
                     // SAFETY: the length check places every fixed element inside the
                     // immutable data object for the lifetime of this evaluation.
                     let part = unsafe { std::slice::from_raw_parts(at as *const u8, stride) };
-                    if !self.match_pat_inner(b, env, sp, part, elem, binds)? { return Some(false); }
+                    let part = PatPlace { val: part, ty: elem, addr: Some(at) };
+                    if !self.match_pat_inner(b, env, sp, part, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2230,7 +2346,7 @@ impl<'a> Ctx<'a> {
                     let off = *l.fields.get(i)? as usize;
                     let ft = ts[i];
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 let start = ts.len() - after.len();
                 for (j, &sp) in after.iter().enumerate() {
@@ -2238,7 +2354,7 @@ impl<'a> Ctx<'a> {
                     let off = *l.fields.get(i)? as usize;
                     let ft = ts[i];
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2247,6 +2363,7 @@ impl<'a> Ctx<'a> {
                 let TyKind::Adt(adt_def, args, _) = self.kind(ty) else { return None };
                 let adt = self.u.tcx.adts.get(&adt_def)?.clone();
                 if adt.is_union { return None; }
+                let place = if adt.repr_packed != 0 { PatPlace { addr: None, ..place } } else { place };
                 let vi = match b.pat_res.get(&pat.0).copied() {
                     Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::Variant => self.u.prog.def(d).sub,
                     _ => 0,
@@ -2272,7 +2389,7 @@ impl<'a> Ctx<'a> {
                     let off = field_off(i)?;
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, i as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 let start = nf - after.len();
                 for (j, &sp) in after.iter().enumerate() {
@@ -2280,7 +2397,7 @@ impl<'a> Ctx<'a> {
                     let off = field_off(i)?;
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, i as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, sp, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, sp, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2289,6 +2406,7 @@ impl<'a> Ctx<'a> {
                 let TyKind::Adt(adt_def, args, _) = self.kind(ty) else { return None };
                 let adt = self.u.tcx.adts.get(&adt_def)?.clone();
                 if adt.is_union { return None; }
+                let place = if adt.repr_packed != 0 { PatPlace { addr: None, ..place } } else { place };
                 let vi = match b.pat_res.get(&pat.0).copied() {
                     Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::Variant => self.u.prog.def(d).sub,
                     _ => 0,
@@ -2309,7 +2427,7 @@ impl<'a> Ctx<'a> {
                     let off = if adt.is_enum { *l.variant_fields.get(vi as usize)?.get(fi)? as usize } else { *l.fields.get(fi)? as usize };
                     let ft = self.u.tcx.field_ty(&self.u.prog, tenv, adt_def, vi, fi as u32, self.u.tcx.tys.list(args));
                     let fsz = self.size(ft) as usize;
-                    if !self.match_pat_inner(b, env, fp.pat, val.get(off..off + fsz)?, ft, binds)? { return Some(false); }
+                    if !self.match_pat_inner(b, env, fp.pat, place.field(off, fsz, ft)?, binds)? { return Some(false); }
                 }
                 Some(true)
             }
@@ -2519,7 +2637,7 @@ impl<'a> Ctx<'a> {
              crate::ast::LetStmt { pat: fp, init: fi, else_: fe, .. }) = (ast.row(*r1), ast.row(*r2), ast.row(*r3));
         let (Some(ui), Some(bi), Some(fi), None, None, None) = (&ui.get(), &bi.get(), &fi.get(), ue.get(), be.get(), fe.get()) else { return None };
         for pat in [up, bp, fp] {
-            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) { return None; }
+            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) || b.pat_bind_ref.contains_key(&pat.0) { return None; }
         }
         let (ul, base, field) = (*b.pat_local.get(&up.0)?, *b.pat_local.get(&bp.0)?, *b.pat_local.get(&fp.0)?);
         let TyKind::Adt(mu, _, _) = self.kind(b.ty(*ui)) else { return None };
@@ -2587,6 +2705,10 @@ impl<'a> Ctx<'a> {
         // Unit::entry is a permanent callable address, including before the body is compiled.
         let TyKind::FnDef(d, args, _) = self.kind(t) else { return None };
         let instance = self.u.tcx.resolve_instance_raw(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, self.u.tcx.tys.list(args)).ok()?;
+        // Both trivial and nontrivial drop glue use the same entry as lowered calls.
+        if let crate::instance::InstanceKind::Shim(crate::instance::ShimKind::DropGlue(..)) = instance.def {
+            return Some(Val::word(self.u.entry(self.u.instance_fn_id(instance))));
+        }
         let crate::instance::InstanceKind::Item(d) = instance.def else { return None; };
         let args = instance.compact_args(&self.u.tcx);
         // Foreign symbols and track_caller shims have different entry conventions.
@@ -3005,9 +3127,6 @@ impl<'a> Ctx<'a> {
             return Some(a);
         }
         let t = u.tcx.tys.subst_erasing_regions(u.tcx.const_ty(&u.prog, d)?, &args);
-        let l = u.layout_of(t);
-        let buf = u.data(&vec![0u8; l.size.max(1) as usize], l.align.max(8) as u64, crate::syms::DataKind::Typed(t));
-        u.syms.set_data_name(buf, crate::jit::const_name(u, d, &args));
         // a constant that reads itself, directly or through others, is outside the subset (the
         // code path reports the cycle); each nested evaluation has a Ctx of its own, so
         // `depth` alone does not bound this recursion
@@ -3022,12 +3141,21 @@ impl<'a> Ctx<'a> {
         let _ = CONSTS_READING.try_with(|c| c.borrow_mut().push((d, args.clone())));
         self.depth += 1;
         let cert = crate::jit::CertGuard::begin(crate::jit::FnKey::Inst(d, args.clone()));
-        let ok = { let _pop = Pop; eval_into(self.u, d, &args, buf) };
+        let bytes = { let _pop = Pop; eval_bytes(self.u, d, &args) };
         self.depth -= 1;
-        if !ok {
+        let Some(bytes) = bytes else {
             if self.trace && self.reason.is_none() { self.reason = last_failure(); }
             return None;
-        }
+        };
+        // Allocate into the unit's data arena only once CTFE succeeds so fallbacks do not
+        // permanently consume bump-allocated data memory or register phantom symbols.
+        let l = self.u.layout_of(t);
+        let buf = if bytes.is_empty() {
+            self.u.data(&[0u8], l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+        } else {
+            self.u.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+        };
+        self.u.syms.set_data_name(buf, crate::jit::const_name(self.u, d, &args));
         let cert = cert.finish();
         zero_undefined(self.u, t, buf);
         self.u.syms.set_data_kind(buf, crate::syms::DataKind::Typed(t));

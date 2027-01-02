@@ -3,9 +3,13 @@
 //! under the JIT. The lib's unit tests (the lib built cfg(test)) are a program of their own; the
 //! selected bins' and examples' unit tests and integration tests (beside the plain lib) are one program, as
 //! `cargo test` builds them in one go, so every target after the first restores its collected
-//! image. Each target runs in a process of its own, one after the other (`makepad run --harness
-//! --subject <its source>`, run.rs): its own main, statics, environment, threads, exit status
-//! and errors, as under cargo. The daily case, one harness target and no bin to check beside it
+//! image. Each target runs in a process of its own (`makepad run --harness --subject <its
+//! source>`, run.rs): its own main, statics, environment, threads, exit status and errors, as
+//! under cargo. Several run side by side, as many as the cores allow (RELAX_TEST_JOBS caps it,
+//! the memory they measured lowers it), each child's output kept and written in target order:
+//! the lib's unit tests and the first target beside the lib start together (two unit graphs),
+//! the rest once that one finished. `--test-threads=1` or RELAX_TEST_JOBS=1 runs them one at a
+//! time. The daily case, one harness target and no bin to check beside it
 //! (not --live), runs in this process instead, with the child's command line as its own
 //! (runs_in_process, run.rs cmd_run_harness_in_process). A file of the program that does not parse stops the run there, as
 //! cargo builds no target then. Without a selection all of them run (cargo test's default minus
@@ -291,9 +295,8 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             return 101;
         }
     };
-    let mut code = 0;
     // a filter no target matched is no pass (a target exits NO_TESTS_EXIT when it matched none)
-    let (mut matched, mut unmatched) = (false, false);
+    let mut tally = Tally::default();
     // the links the runs start from go when this command ends (selfexe.rs launch_link)
     struct Launches;
     impl Drop for Launches {
@@ -351,11 +354,17 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     if !in_process {
         stop::install();
     }
+    // the children share this command's pass (store::hold_pass): no store one of them touched
+    // is evicted while another runs
+    let pass = (!in_process).then(|| {
+        crate::store::hold_pass(&crate::dirs::cache_dir());
+        crate::store::pass_token()
+    });
     let mut bin_checks = BinChecks(Vec::new());
     if runs_tests && !live {
         for (name, _, _) in every_bin {
-            match start_bin_check(&exe, &profile, &pre, &package, name, &flags) {
-                Ok(child) => bin_checks.0.push(BinCheck { name: name.clone(), child: Some(child), t0: std::time::Instant::now() }),
+            match start_bin_check(&exe, &profile, &pre, &package, name, &flags, pass.as_deref()) {
+                Ok(check) => bin_checks.0.push(check),
                 Err(e) => {
                     eprintln!("relax test: starting the check of bin `{name}`: {e}");
                     return 101;
@@ -363,84 +372,103 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             }
         }
     }
-    for (run, prog) in runs {
-        if let Some((path, true)) = &run {
-            let rel = path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\']));
-            eprintln!("     Running {rel} (harness = false)");
-        }
-        let words = |pre: &[String]| run_words(&run, &profile, pre, &package, &flags, &graph, &prog);
-        let what = match &run {
-            Some((path, _)) => path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\'])).to_string(),
+    // one job per selected run: its words, its names, and the line a plain target's output follows
+    let jobs: Vec<Job> = runs.iter().map(|(run, prog)| Job {
+        run: run.clone(),
+        prog: prog.clone(),
+        words: run_words(run, &profile, &pre, &package, &flags, &graph, prog),
+        what: match run {
+            Some((path, _)) => target_rel(path, &pkg_dir).to_string(),
             None => "the lib's unit tests".to_string(),
-        };
-        let c = if in_process {
-            // what the child's start would have: TEST_PACKAGE (its no-match exit), its command
-            // line as its own (the program's self-spawns run it again: run.rs `pre`), and the
-            // grants the session took out of the words (cli_main), which its session has
-            crate::harness::set_test_package(true);
-            let argv: Vec<Vec<u8>> = std::iter::once(exe.display().to_string()).chain(words(&pre)).map(String::into_bytes).collect();
-            let run_words = words(pre.get(grants.len()..).unwrap_or_default());
-            crate::run::cmd_run_harness_in_process(run_sess, &run_words[1..], argv)
-        } else {
-            let a = words(&pre);
-            // started from a link named as its program: its process has the program's name, as cargo's
-            // test executable's has (selfexe.rs launch_link)
-            let dd = a.iter().position(|w| w == "--").unwrap_or(a.len());
-            let launch = crate::selfexe::launch_link(&exe, &crate::selfexe::program_name(&a[..dd], &package));
-            let mut cmd = std::process::Command::new(launch.as_deref().unwrap_or(&exe));
-            cmd.args(&a).env(makepad_remote::hot::TEST_PACKAGE_ENV, "1");
-            // the run leads a process group of its own, which a signal to this command ends (`stop`)
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-            let status = cmd.spawn().and_then(|mut child| {
-                stop::started(child.id());
-                let status = child.wait();
-                stop::ended();
-                status
-            });
-            // ended by a signal: the run it started has ended with it, and so does the command
-            if let Some(sig) = stop::signalled() { return 128 + sig; }
-            match status {
-                Ok(s) => match s.code() {
-                    Some(c) => c,
-                    // ended by a signal of its own (a crash, a kill from outside): it printed no test
-                    // result or panic for it, so this line is the only word of it (a bucket's listing
-                    // printed its list, then failed and said nothing else: 11-18)
-                    None => {
-                        eprintln!("relax test: the run of {what} ended by {}: no test result is from it", ended_by(&s));
+        },
+        plain: run.as_ref().is_some_and(|r| r.1),
+        heading: match run {
+            Some((path, true)) => Some(format!("     Running {} (harness = false)", target_rel(path, &pkg_dir))),
+            _ => None,
+        },
+    }).collect();
+    let jobs_var = std::env::var("RELAX_TEST_JOBS").ok();
+    let at_once = width(jobs_var.as_deref());
+    // The daily case stays in this process. --live follows one target, and one target at a time
+    // runs when the program asks for it (RELAX_TEST_JOBS=1, --test-threads=1) or the machine
+    // allows no more; the side-by-side run falls back to it when its output files cannot be made.
+    let side_by_side = !in_process && jobs.len() > 1 && !live && at_once > 1 && !serial_requested(&prog, jobs_var.as_deref());
+    let dir = side_by_side.then(|| crate::dirs::relax_dir().join("test-targets"));
+    let dir = match dir {
+        Some(dir) => match crate::pack::ensure_private_dir(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                eprintln!("relax test: {}: {e}; running one test target at a time", dir.display());
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(dir) = dir {
+        let done = targets_side_by_side(&exe, &package, &jobs, pass.as_deref(), at_once, &dir);
+        if let Some(end) = done.end { return end; }
+        tally = done.tally;
+    } else {
+        for job in &jobs {
+            if let Some(heading) = &job.heading {
+                eprintln!("{heading}");
+            }
+            let c = if in_process {
+                // what the child's start would have: TEST_PACKAGE (its no-match exit), its command
+                // line as its own (the program's self-spawns run it again: run.rs `pre`), and the
+                // grants the session took out of the words (cli_main), which its session has
+                crate::harness::set_test_package(true);
+                let argv: Vec<Vec<u8>> = std::iter::once(exe.display().to_string()).chain(job.words.iter().cloned()).map(String::into_bytes).collect();
+                let run_words = run_words(&job.run, &profile, pre.get(grants.len()..).unwrap_or_default(), &package, &flags, &graph, &job.prog);
+                crate::run::cmd_run_harness_in_process(run_sess, &run_words[1..], argv)
+            } else {
+                // started from a link named as its program: its process has the program's name, as cargo's
+                // test executable's has (selfexe.rs launch_link)
+                let dd = job.words.iter().position(|w| w == "--").unwrap_or(job.words.len());
+                let launch = crate::selfexe::launch_link(&exe, &crate::selfexe::program_name(&job.words[..dd], &package));
+                let mut cmd = std::process::Command::new(launch.as_deref().unwrap_or(&exe));
+                cmd.args(&job.words).env(makepad_remote::hot::TEST_PACKAGE_ENV, "1");
+                if let Some(pass) = &pass {
+                    cmd.env("RELAX_CHECK_GROUP", pass);
+                }
+                // the run leads a process group of its own, which a signal to this command ends (`stop`)
+                #[cfg(unix)]
+                std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+                let status = cmd.spawn().and_then(|mut child| {
+                    let slot = stop::started(child.id());
+                    let status = child.wait();
+                    stop::ended(slot);
+                    status
+                });
+                // ended by a signal: the run it started has ended with it, and so does the command
+                if let Some(sig) = stop::signalled() { return 128 + sig; }
+                match status {
+                    Ok(s) => match s.code() {
+                        Some(c) => c,
+                        // ended by a signal of its own (a crash, a kill from outside): it printed no test
+                        // result or panic for it, so this line is the only word of it (a bucket's listing
+                        // printed its list, then failed and said nothing else: 11-18)
+                        None => {
+                            eprintln!("relax test: the run of {} ended by {}: no test result is from it", job.what, ended_by(&s));
+                            101
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("relax test: starting {}: {e}", exe.display());
                         101
                     }
-                },
-                Err(e) => {
-                    eprintln!("relax test: starting {}: {e}", exe.display());
-                    101
                 }
+            };
+            if let Err(end) = tally.add(c, job.plain, &job.what) {
+                return end;
             }
-        };
-        if c == makepad_remote::hot::NO_TESTS_EXIT {
-            unmatched = true;
-            continue;
-        }
-        matched = true;
-        if c != 0 {
-            if c == makepad_remote::hot::JIT_ERROR_EXIT { return c; }
-            // the program did not load (a file that does not parse, named above): every target
-            // of it would say the same, and cargo test runs none then
-            if c == makepad_remote::hot::LOAD_ERROR_EXIT { return 101; }
-            if run.as_ref().is_some_and(|r| r.1) {
-                eprintln!("error: test failed (harness = false target exited with status {c})");
-            } else if c != 101 {
-                // (the harness's failing tests end the run so, named above it)
-                eprintln!("relax test: the run of {what} exited with status {c}");
-            }
-            code = 101;
         }
     }
     if finish_bin_checks(&mut bin_checks, &package, pre.iter().any(|w| w == "--verbose")) {
-        code = 101;
+        tally.code = 101;
     }
     if let Some(sig) = stop::signalled() { return 128 + sig; }
-    if unmatched && !matched {
+    if tally.code == 0 && tally.unmatched && !tally.matched {
         eprintln!("error: no test matched {}", prog.join(" "));
         return makepad_remote::hot::NO_TESTS_EXIT;
     }
@@ -454,7 +482,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             }
         }
     }
-    code
+    tally.code
 }
 
 /// The `.rs` files git reports as changed in the workspace's checkout, as absolute paths.
@@ -658,16 +686,30 @@ fn select_tests(package: &str, asked: TestSelection<'_>, targets: &crate::resolv
 /// join (finish_bin_checks) ends them with the command.
 struct BinChecks(Vec<BinCheck>);
 
+type CheckReader = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
 struct BinCheck {
     name: String,
-    child: Option<std::process::Child>,
+    child: Option<(std::process::Child, [CheckReader; 2])>,
     t0: std::time::Instant,
+}
+
+/// Drain both pipes during the test run. A check blocked writing diagnostics
+/// can be holding a build script claim the test needs.
+fn check_pipe() -> std::io::Result<(std::io::PipeWriter, CheckReader)> {
+    let (mut read, write) = std::io::pipe()?;
+    let reader = std::thread::Builder::new().name("run-check-output".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut read, &mut bytes)?;
+        Ok(bytes)
+    })?;
+    Ok((write, reader))
 }
 
 impl Drop for BinChecks {
     fn drop(&mut self) {
         for c in &mut self.0 {
-            let Some(mut child) = c.child.take() else { continue };
+            let Some((mut child, _readers)) = c.child.take() else { continue };
             // the check leads a process group of its own (start_bin_check)
             #[cfg(unix)]
             crate::reload::host::end_group(child.id());
@@ -681,7 +723,7 @@ impl Drop for BinChecks {
 /// `makepad check --root-only <package> --bin <bin>` with the runs' profile, loader options and
 /// feature flags: the bin crate's bodies type- and borrow-checked as rustc builds the bin, the
 /// crates under it read for their items only. Its output is kept for finish_bin_checks.
-fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package: &str, bin: &str, flags: &[String]) -> std::io::Result<std::process::Child> {
+fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package: &str, bin: &str, flags: &[String], pass: Option<&str>) -> std::io::Result<BinCheck> {
     let mut a: Vec<String> = ["check", "--no-serve", "--root-only", "--profile", profile].iter().map(|w| w.to_string()).collect();
     // the runs' loader options, but a report and the run's own words (finish_bin_checks says
     // what the check found)
@@ -704,11 +746,17 @@ fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package
             a.push(w.clone());
         }
     }
+    let (stderr, err) = check_pipe()?;
+    let (stdout, out) = check_pipe()?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.args(&a).stdin(std::process::Stdio::null()).stdout(stdout).stderr(stderr);
+    if let Some(pass) = pass {
+        cmd.env("RELAX_CHECK_GROUP", pass);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    Ok(BinCheck { name: bin.to_string(), child: Some((child, [err, out])), t0: std::time::Instant::now() })
 }
 
 /// Waits for the bins' checks and prints what they found, rustc's way: their diagnostics, and a
@@ -716,15 +764,29 @@ fn start_bin_check(exe: &std::path::Path, profile: &str, pre: &[String], package
 fn finish_bin_checks(checks: &mut BinChecks, package: &str, verbose: bool) -> bool {
     let mut failed = false;
     for c in &mut checks.0 {
-        let Some(child) = c.child.take() else { continue };
+        let Some((mut child, readers)) = c.child.take() else { continue };
         let t_join = std::time::Instant::now();
         // a signal now ends the check (its group), as it ends a run
-        stop::started(child.id());
-        let out = child.wait_with_output();
-        stop::ended();
-        let (status, text) = match out {
-            Ok(o) => (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout))),
-            Err(e) => (None, format!("relax test: waiting for the check of bin `{}`: {e}\n", c.name)),
+        let slot = stop::started(child.id());
+        let mut text = String::new();
+        for reader in readers {
+            match reader.join().unwrap_or_else(|_| Err(std::io::Error::other("check output reader panicked"))) {
+                Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(e) => {
+                    eprintln!("relax test: reading the check of bin `{}`: {e}", c.name);
+                    failed = true;
+                }
+            }
+        }
+        let status = child.wait();
+        stop::ended(slot);
+        let status = match status {
+            Ok(s) => s.code(),
+            Err(e) => {
+                eprintln!("relax test: waiting for the check of bin `{}`: {e}", c.name);
+                failed = true;
+                continue;
+            }
         };
         if stop::signalled().is_some() { return true; }
         // the check's own lines (counts, timings) are Relax's, not the bin's
@@ -774,8 +836,9 @@ fn ended_by(s: &std::process::ExitStatus) -> String {
 mod stop {
     use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 
-    /// the running child's pid (0: none)
-    static CHILD: AtomicU32 = AtomicU32::new(0);
+    /// The runs started and not waited for: their pids, one per slot (0: free). Fixed, so the
+    /// handler walks it with no lock and no allocation.
+    static CHILDREN: [AtomicU32; super::MAX_CHILDREN] = [const { AtomicU32::new(0) }; super::MAX_CHILDREN];
     /// the signal that ended the command (0: none)
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -783,8 +846,10 @@ mod stop {
     extern "C" fn on_signal(sig: i32) {
         // async-signal-safe: atomics and kill(2)
         SIGNAL.store(sig, SeqCst);
-        let pid = CHILD.load(SeqCst);
-        if pid != 0 { crate::reload::host::end_group(pid); }
+        for child in &CHILDREN {
+            let pid = child.load(SeqCst);
+            if pid != 0 { crate::reload::host::end_group(pid); }
+        }
     }
 
     pub(super) fn install() {
@@ -799,21 +864,340 @@ mod stop {
         }
     }
 
-    /// The run `pid` started: a signal from now on ends its group, and one that came before
-    /// it was recorded ends it now.
-    pub(super) fn started(pid: u32) {
-        CHILD.store(pid, SeqCst);
-        if SIGNAL.load(SeqCst) != 0 { crate::reload::host::end_group(pid); }
+    /// The run `pid` started claims a slot (None: the table is full, so a signal ends no group
+    /// of it: it is waited for as ever). A signal from now on ends its group, and one that came
+    /// before it was recorded ends it now.
+    pub(super) fn started(pid: u32) -> Option<usize> {
+        for (slot, child) in CHILDREN.iter().enumerate() {
+            if child.compare_exchange(0, pid, SeqCst, SeqCst).is_err() { continue; }
+            if SIGNAL.load(SeqCst) != 0 {
+                crate::reload::host::end_group(pid);
+            }
+            return Some(slot);
+        }
+        None
     }
 
-    /// The run was waited for: its pid is no longer this command's to signal.
-    pub(super) fn ended() {
-        CHILD.store(0, SeqCst);
+    /// The run in `slot` was waited for: its pid is no longer this command's to signal.
+    pub(super) fn ended(slot: Option<usize>) {
+        if let Some(slot) = slot {
+            CHILDREN[slot].store(0, SeqCst);
+        }
     }
 
     pub(super) fn signalled() -> Option<i32> {
         Some(SIGNAL.load(SeqCst)).filter(|&s| s != 0)
     }
+}
+
+/// The threads a child target gets (RELAX_JOBS and its CPU budget, MAKEPAD_CPU_CORES): a test
+/// run is mostly one thread (load, collection) with short bursts on its jobs, as a check is
+/// (check_packages CHILD_JOBS).
+const CHILD_JOBS: usize = 2;
+
+/// The children a command may have at once: `stop`'s signal table has a slot for each.
+const MAX_CHILDREN: usize = 64;
+
+/// How many targets run at once: the cores the command was given (a lease's share, else the
+/// machine's) over `CHILD_JOBS`, or RELAX_TEST_JOBS, at most `MAX_CHILDREN`. 1: one at a time.
+fn width(jobs: Option<&str>) -> usize {
+    match jobs.and_then(|j| j.parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, MAX_CHILDREN),
+        None => ((makepad_cpu_budget::cores() as usize) / CHILD_JOBS).clamp(1, MAX_CHILDREN),
+    }
+}
+
+/// Whether the command asks for one target at a time: RELAX_TEST_JOBS=1, or the program's
+/// `--test-threads` 1 (a target using one thread has nothing to gain from a sibling).
+fn serial_requested(prog: &[String], jobs: Option<&str>) -> bool {
+    if jobs == Some("1") {
+        return true;
+    }
+    let mut words = prog.iter();
+    while let Some(word) = words.next() {
+        if word == "--test-threads=1" || (word == "--test-threads" && words.next().is_some_and(|n| n == "1")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A target's path as the run names it: relative to the package.
+fn target_rel<'a>(path: &'a str, pkg_dir: &str) -> &'a str {
+    path.strip_prefix(pkg_dir).map_or(path, |r| r.trim_start_matches(['/', '\\']))
+}
+
+/// One selected run: the words it runs with, its names, and the line a plain target's output
+/// follows.
+struct Job {
+    run: Option<(String, bool)>,
+    prog: Vec<String>,
+    words: Vec<String>,
+    what: String,
+    plain: bool,
+    heading: Option<String>,
+}
+
+/// The runs' tally, as the serial loop keeps it: whether a target matched a test, whether one
+/// matched none, and the command's exit so far.
+#[derive(Default)]
+struct Tally {
+    matched: bool,
+    unmatched: bool,
+    code: i32,
+}
+
+impl Tally {
+    /// One finished target's exit, read as the serial run reads it: Err is the exit the command
+    /// ends with.
+    fn add(&mut self, code: i32, plain: bool, what: &str) -> Result<(), i32> {
+        if code == makepad_remote::hot::NO_TESTS_EXIT {
+            self.unmatched = true;
+            return Ok(());
+        }
+        self.matched = true;
+        if code == 0 { return Ok(()); }
+        if code == makepad_remote::hot::JIT_ERROR_EXIT { return Err(code); }
+        // the program did not load (a file that does not parse, named above): every target of
+        // it would say the same, and cargo test runs none then
+        if code == makepad_remote::hot::LOAD_ERROR_EXIT { return Err(101); }
+        if plain {
+            eprintln!("error: test failed (harness = false target exited with status {code})");
+        } else if code != 101 {
+            // (the harness's failing tests end the run so, named above it)
+            eprintln!("relax test: the run of {what} exited with status {code}");
+        }
+        self.code = 101;
+        Ok(())
+    }
+}
+
+/// A finished target: its output and what its exit says.
+struct Done {
+    index: usize,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    /// its exit as the serial run counts it (a target that did not start: 101)
+    code: i32,
+    /// it ended by a signal of its own: the serial run's line for it
+    ended: Option<String>,
+    /// a signal ended this command while it was waited for: the command exits 128 + it
+    signalled: Option<i32>,
+    /// its peak resident memory in bytes (0: not known)
+    peak: u64,
+}
+
+/// One target to its end: what it wrote, its exit and its peak memory (check_packages'
+/// `run_child` for a test target).
+fn run_job(exe: &std::path::Path, package: &str, job: &Job, index: usize, dir: &std::path::Path, pass: Option<&str>) -> Done {
+    let name = |ext: &str| dir.join(format!("{}-{index}.{ext}", std::process::id()));
+    let (out_path, err_path) = (name("out"), name("err"));
+    let mut done = Done { index, out: Vec::new(), err: Vec::new(), code: 101, ended: None, signalled: None, peak: 0 };
+    let files = (|| Ok::<_, std::io::Error>((crate::os::proc::create_private(&out_path)?, crate::os::proc::create_private(&err_path)?)))();
+    match files {
+        Ok((out, err)) => {
+            // started from a link named as its program: its process has the program's name, as
+            // cargo's test executable's has (selfexe.rs launch_link)
+            let dd = job.words.iter().position(|w| w == "--").unwrap_or(job.words.len());
+            let launch = crate::selfexe::launch_link(exe, &crate::selfexe::program_name(&job.words[..dd], package));
+            let mut cmd = std::process::Command::new(launch.as_deref().unwrap_or(exe));
+            cmd.args(&job.words).env(makepad_remote::hot::TEST_PACKAGE_ENV, "1")
+                .env("RELAX_JOBS", CHILD_JOBS.to_string()).env("MAKEPAD_CPU_CORES", CHILD_JOBS.to_string());
+            if let Some(pass) = pass {
+                cmd.env("RELAX_CHECK_GROUP", pass);
+            }
+            // the child leads a process group of its own, which a signal to this command ends (`stop`)
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            cmd.stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let slot = stop::started(child.id());
+                    let (status, peak) = wait_peak(&mut child);
+                    stop::ended(slot);
+                    done.peak = peak;
+                    done.signalled = stop::signalled();
+                    match status {
+                        Ok(s) => match s.code() {
+                            Some(code) => done.code = code,
+                            None => {
+                                // ended by a signal of its own (a crash, a kill from outside): it
+                                // printed no test result or panic for it, so this line is the only
+                                // word of it (a bucket's listing printed its list, then failed and
+                                // said nothing else: 11-18)
+                                if done.signalled.is_none() {
+                                    done.ended = Some(format!("relax test: the run of {} ended by {}: no test result is from it", job.what, ended_by(&s)));
+                                }
+                            }
+                        },
+                        Err(e) => done.err = format!("relax test: starting {}: {e}\n", exe.display()).into_bytes(),
+                    }
+                }
+                Err(e) => done.err = format!("relax test: starting {}: {e}\n", exe.display()).into_bytes(),
+            }
+            done.out = std::fs::read(&out_path).unwrap_or_default();
+            done.err.extend(std::fs::read(&err_path).unwrap_or_default());
+        }
+        Err(e) => done.err = format!("relax test: {}: {e}\n", dir.display()).into_bytes(),
+    }
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    done
+}
+
+/// Writes a finished target's output as the serial run would have: its heading, its stdout, its
+/// stderr, and the line of a run that ended by a signal.
+fn replay(job: &Job, d: &Done) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    if let Some(heading) = &job.heading {
+        let _ = writeln!(stderr, "{heading}");
+    }
+    let _ = stderr.flush();
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&d.out);
+    let _ = stdout.flush();
+    let _ = stderr.write_all(&d.err);
+    if let Some(ended) = &d.ended {
+        let _ = writeln!(stderr, "{ended}");
+    }
+    let _ = stderr.flush();
+}
+
+/// How many children at once: `width`, or fewer while that many of the children's p95 peak
+/// would be over half of `ram` (check_packages' rule for `check -p`).
+fn fitting(width: usize, peaks: &mut [u64], ram: u64) -> usize {
+    let p = p95(peaks).max(1);
+    if (width as u64).saturating_mul(p) <= ram / 2 { width } else { ((ram / 2 / p) as usize).clamp(1, width) }
+}
+
+fn p95(peaks: &mut [u64]) -> u64 {
+    if peaks.is_empty() {
+        return 0;
+    }
+    peaks.sort_unstable();
+    peaks[(peaks.len() * 95).div_ceil(100) - 1]
+}
+
+/// The targets run side by side, up to `width` at once, each child's output written in `jobs`
+/// order (module doc): what the command's tail reads.
+struct RunsDone {
+    tally: Tally,
+    /// the exit the command ends with (a signal, a JIT error, a program that did not load)
+    end: Option<i32>,
+}
+
+fn targets_side_by_side(exe: &std::path::Path, package: &str, jobs: &[Job], pass: Option<&str>, width: usize, dir: &std::path::Path) -> RunsDone {
+    let ram = crate::stack::physical_memory() as u64;
+    let (work_tx, work_rx) = std::sync::mpsc::channel::<usize>();
+    let work_rx = std::sync::Mutex::new(work_rx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
+    let mut tally = Tally::default();
+    let mut end = None;
+    std::thread::scope(|scope| {
+        // one worker per child at once, each starting a child and waiting for it
+        for w in 0..width {
+            let (work_rx, done_tx) = (&work_rx, done_tx.clone());
+            std::thread::Builder::new().name(format!("test-target-{w}")).spawn_scoped(scope, move || loop {
+                let Ok(i) = work_rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
+                let _ = done_tx.send(run_job(exe, package, &jobs[i], i, dir, pass));
+            }).expect("test worker");
+        }
+        drop(done_tx);
+        let mut results: Vec<Option<Done>> = (0..jobs.len()).map(|_| None).collect();
+        let mut next_out = 0;
+        let mut peaks: Vec<u64> = Vec::new();
+        let mut at_once = width;
+        // The lib's unit tests and the first target beside the lib have two unit graphs: both
+        // start at once. Every other target beside the lib shares the second graph, so they wait
+        // for it to finish once (a cold run would otherwise build the same image a dozen times).
+        let first_beside = jobs.iter().position(|j| j.run.is_some());
+        let mut waiting: std::collections::VecDeque<usize> = jobs.iter().enumerate()
+            .filter(|(i, j)| j.run.is_some() && Some(*i) != first_beside).map(|(i, _)| i).collect();
+        let mut queue: std::collections::VecDeque<usize> = jobs.iter().position(|j| j.run.is_none()).into_iter().collect();
+        queue.extend(first_beside);
+        let mut running = 0;
+        loop {
+            while running < at_once {
+                let Some(i) = queue.pop_front() else { break };
+                if work_tx.send(i).is_err() { break; }
+                running += 1;
+            }
+            if running == 0 { break; }
+            let Ok(d) = done_rx.recv() else { break };
+            running -= 1;
+            // a target that ended the command's program stops the next ones: the serial run
+            // would never start them
+            let stops = d.signalled.is_some() || matches!(d.code, makepad_remote::hot::JIT_ERROR_EXIT | makepad_remote::hot::LOAD_ERROR_EXIT);
+            if stops { queue.clear(); }
+            if d.peak > 0 {
+                peaks.push(d.peak);
+                at_once = fitting(width, &mut peaks, ram);
+            }
+            let index = d.index;
+            if Some(index) == first_beside && !stops && end.is_none() {
+                queue.extend(waiting.drain(..));
+            }
+            results[index] = Some(d);
+            // written in target order, up to the target the command ends with
+            while end.is_none() && next_out < results.len() {
+                let Some(d) = results[next_out].take() else { break };
+                replay(&jobs[next_out], &d);
+                if let Some(sig) = d.signalled {
+                    end = Some(128 + sig);
+                } else if let Err(exit) = tally.add(d.code, jobs[next_out].plain, &jobs[next_out].what) {
+                    end = Some(exit);
+                }
+                next_out += 1;
+                if end.is_some() {
+                    queue.clear();
+                    break;
+                }
+            }
+        }
+        drop(work_tx);
+    });
+    RunsDone { tally, end }
+}
+
+/// A child's exit status and its peak resident memory in bytes (0: not known), once it ended.
+#[cfg(unix)]
+fn wait_peak(child: &mut std::process::Child) -> (std::io::Result<std::process::ExitStatus>, u64) {
+    use std::os::unix::process::ExitStatusExt;
+    extern "C" {
+        // struct rusage: two timevals (16 bytes each), then ru_maxrss and 13 more longs
+        fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut [i64; 18]) -> i32;
+    }
+    let mut status = 0i32;
+    let mut usage = [0i64; 18];
+    loop {
+        if unsafe { wait4(child.id() as i32, &mut status, 0, &mut usage) } >= 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return (child.wait(), 0);
+        }
+    }
+    // ru_maxrss: kilobytes on Linux, bytes on macOS
+    let peak = usage[4].max(0) as u64;
+    let peak = if cfg!(target_vendor = "apple") { peak } else { peak << 10 };
+    (Ok(std::process::ExitStatus::from_raw(status)), peak)
+}
+
+#[cfg(windows)]
+fn wait_peak(child: &mut std::process::Child) -> (std::io::Result<std::process::ExitStatus>, u64) {
+    use std::os::windows::io::AsRawHandle;
+    let status = child.wait();
+    // PROCESS_MEMORY_COUNTERS_EX: cb and PageFaultCount, then PeakWorkingSetSize
+    let mut c = [0usize; 10];
+    c[0] = std::mem::size_of_val(&c);
+    let ok = unsafe { relax_session::win32::K32GetProcessMemoryInfo(child.as_raw_handle() as relax_session::win32::HANDLE, c.as_mut_ptr().cast(), std::mem::size_of_val(&c) as u32) };
+    (status, if ok != 0 { c[1] as u64 } else { 0 })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_peak(child: &mut std::process::Child) -> (std::io::Result<std::process::ExitStatus>, u64) {
+    (child.wait(), 0)
 }
 
 /// The runs go in this process (test_pkg's in-process path): one harness target (not a
@@ -940,6 +1324,17 @@ fn is_rust_block(info: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bin_diagnostics_drain_before_the_tests_join() {
+        use std::io::Write;
+        let (mut writer, reader) = super::check_pipe().unwrap();
+        let diagnostic = b"error: trait bound not satisfied\n".repeat(32768);
+        writer.write_all(&diagnostic).unwrap();
+        drop(writer);
+        assert_eq!(reader.join().unwrap().unwrap(), diagnostic);
+    }
+
     #[test]
     fn affected_runs_only_selected_tests() {
         use super::{porcelain_paths, Affected, Selected};
@@ -1110,5 +1505,65 @@ mod tests {
     fn doctests_counted_as_rustdoc_reads_them() {
         let src = "/// ```\n/// assert!(true);\n/// ```\n/// ```text\n/// no\n/// ```\n//! ```rust,no_run\n//! x\n//! ```\n/// ```ignore\n/// ```\n/// ~~~sh\n/// ~~~\n//// ```\n// ```\n/** ```\n * a\n * ``` */\n";
         assert_eq!(super::doctests_in(src), 4);
+    }
+
+    #[test]
+    fn one_target_at_a_time_only_when_asked() {
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(super::serial_requested(&words("--test-threads=1"), None), "the program's one thread asks for one target");
+        assert!(super::serial_requested(&words("--test-threads 1 --nocapture"), None), "a value after the flag counts too");
+        assert!(super::serial_requested(&[], Some("1")), "RELAX_TEST_JOBS=1 as well");
+        assert!(!super::serial_requested(&words("--test-threads=4"), None), "four threads share the machine");
+        assert!(!super::serial_requested(&words("--test-threads"), None), "a flag without its value is no request");
+        assert!(!super::serial_requested(&[], None), "nothing asked: the cores decide");
+        assert!(!super::serial_requested(&[], Some("4")));
+    }
+
+    #[test]
+    fn the_width_is_the_cores_over_the_child_jobs_or_relax_test_jobs() {
+        assert_eq!(super::width(Some("1")), 1, "RELAX_TEST_JOBS=1: one at a time");
+        assert_eq!(super::width(Some("4")), 4);
+        assert_eq!(super::width(Some("0")), 1, "never below one");
+        assert_eq!(super::width(Some("1000")), super::MAX_CHILDREN, "never above the signal table's slots");
+        assert_eq!(super::width(Some("many")), (makepad_cpu_budget::cores() as usize / super::CHILD_JOBS).clamp(1, super::MAX_CHILDREN),
+            "no number: the cores decide");
+    }
+
+    #[test]
+    fn the_signal_table_claims_and_reclaims_slots() {
+        use super::stop;
+        let a = stop::started(101);
+        let b = stop::started(202);
+        assert!(a.is_some() && b.is_some() && a != b, "each child claims a slot of its own");
+        stop::ended(a);
+        let again = stop::started(303);
+        assert_eq!(again, a, "a waited-for child's slot is claimed again");
+        stop::ended(again);
+        stop::ended(b);
+        stop::ended(None);
+        let all: Vec<_> = (0..super::MAX_CHILDREN).map(|i| stop::started(1000 + i as u32)).collect();
+        assert!(all.iter().all(Option::is_some), "the table takes the most children a command starts at once");
+        assert_eq!(stop::started(9999), None, "a full table ends no group: the child is waited for as ever");
+        for slot in all {
+            stop::ended(slot);
+        }
+        let last = stop::started(9999);
+        assert!(last.is_some(), "every slot went back");
+        stop::ended(last);
+    }
+
+    #[test]
+    fn a_run_that_matched_no_test_is_no_pass() {
+        use super::Tally;
+        let mut tally = Tally::default();
+        assert!(tally.add(makepad_remote::hot::NO_TESTS_EXIT, false, "x").is_ok());
+        assert!(tally.unmatched && !tally.matched && tally.code == 0, "a filter no target matched is no pass, and no failure");
+        assert_eq!(tally.add(makepad_remote::hot::JIT_ERROR_EXIT, false, "x"), Err(makepad_remote::hot::JIT_ERROR_EXIT),
+            "a JIT error ends the command with its own exit");
+        let mut tally = Tally::default();
+        assert_eq!(tally.add(makepad_remote::hot::LOAD_ERROR_EXIT, false, "x"), Err(101), "a program that did not load ends it 101");
+        let mut tally = Tally::default();
+        assert!(tally.add(1, false, "x").is_ok());
+        assert!(tally.matched && tally.code == 101, "a failing target is 101, and the next one still runs");
     }
 }

@@ -97,7 +97,7 @@ fn reuse_child() {
     let pre = std::mem::take(&mut prog.errors);
     // the store's mode as a check reads it: RELAX_CACHE=verify, a Verify check
     let mode = if std::env::var("RELAX_CACHE").as_deref() == Ok("verify") { crate::cache::Mode::Verify } else { crate::cache::Mode::On };
-    let mut reuse = std::env::var_os("RELAX_CHECK_REUSE_STORE").map(|s| crate::check_reuse::Reuse::open_in(&prog, root, &crates, std::path::Path::new(&s), mode));
+    let mut reuse = std::env::var_os("RELAX_CHECK_REUSE_STORE").and_then(|s| crate::check_reuse::Reuse::open_in(&prog, root, &crates, std::path::Path::new(&s), mode));
     if let Some(r) = reuse.as_ref().filter(|r| r.full()) {
         eprintln!("reuse child exit {}", crate::check_reuse::print_reused_texts(&r.reused_texts(&prog), r.crates()));
         return;
@@ -923,6 +923,8 @@ fn generic_parameters_in_constants_are_rustcs_errors_once() {
 const APP_CHILD: &str = "RELAX_CHECK_APP_CHILD";
 /// `app_check_child` checks every workspace crate.
 const APP_WORKSPACE: &str = "RELAX_CHECK_APP_WORKSPACE";
+/// `app_check_child` checks only the root crate (`--root-only`).
+const APP_ROOT_ONLY: &str = "RELAX_CHECK_APP_ROOT_ONLY";
 const TARGET_CHILD: &str = "RELAX_CHECK_TARGET_CHILD";
 
 /// In a child (APP_CHILD names the workspace folder): `makepad check app_pkg` there, as the command
@@ -938,6 +940,7 @@ fn app_check_child() {
     let sess = std::sync::Arc::new(crate::Session::default());
     let mut args = vec!["--verbose".to_string(), "--check".to_string()];
     if std::env::var_os(APP_WORKSPACE).is_some() { args.push("--workspace".to_string()); }
+    if std::env::var_os(APP_ROOT_ONLY).is_some() { args.push("--root-only".to_string()); }
     args.push("app_pkg".to_string());
     let code = crate::run::cmd_run(&sess, &args);
     eprintln!("app child exit {code}");
@@ -1286,7 +1289,7 @@ impl AppAndDep {
         let out = crate::test_child::output(command
             .args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
             .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache"))
-            .env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CHECK_EAGER"));
+            .env_remove(APP_ROOT_ONLY).env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CHECK_EAGER"));
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
         let code = stderr.lines().find_map(|l| l.strip_prefix("app child exit ")).map(|c| c.parse().unwrap());
@@ -1298,6 +1301,31 @@ impl Drop for AppAndDep {
     fn drop(&mut self) {
         if !std::thread::panicking() { let _ = std::fs::remove_dir_all(&self.0); }
     }
+}
+
+#[test]
+fn a_refused_cache_is_reported_without_verbose() {
+    if let Some(dir) = std::env::var_os(APP_CHILD) {
+        std::env::set_current_dir(dir).unwrap();
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let sess = std::sync::Arc::new(crate::Session::default());
+        assert_eq!(crate::run::cmd_run(&sess, &["--check".into(), "app_pkg".into()]), 0);
+        return;
+    }
+    let ws = AppAndDep::new("refused-cache", "pub fn app() {}", "pub fn dep() {}");
+    // A file in place of the private directory exercises the same refusal on every host.
+    ws.write("occupied", "keep");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    let out = crate::test_child::output(cmd
+        .args(["--exact", "check_reuse_tests::a_refused_cache_is_reported_without_verbose", "--nocapture"])
+        .env(APP_CHILD, ws.0.join("ws")).env("RELAX_CACHE_DIR", ws.0.join("occupied"))
+        .env_remove("RELAX_CACHE").env_remove("RELAX_VERBOSE").env_remove("RELAX_WORKSPACE")
+        .env_remove("RELAX_THREAD_MAX").env_remove("RELAX_BUILD_SCRIPT"));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{log}");
+    assert_eq!(log.matches("relax cache: off").count(), 1, "{log}");
+    assert!(log.contains("occupied") && log.contains("RELAX_CACHE_DIR"), "{log}");
+    assert_eq!(std::fs::read_to_string(ws.0.join("occupied")).unwrap(), "keep");
 }
 
 #[test]
@@ -1941,7 +1969,7 @@ impl Incr2b {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
             .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache")).env("RELAX_BOOT_TRACE", "1").env("RELAX_CHECK_TIMES", "1")
-            .env_remove(APP_WORKSPACE).env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER");
+            .env_remove(APP_WORKSPACE).env_remove(APP_ROOT_ONLY).env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER");
         for (k, v) in env { command.env(k, v); }
         let out = crate::test_child::output(&mut command);
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -2394,6 +2422,7 @@ impl Incr2b {
 
     fn reuse(&self, prog: &crate::program::Program, crates: &[u32; 3], mode: crate::cache::Mode) -> crate::check_reuse::Reuse {
         crate::check_reuse::Reuse::open_in(prog, crates[2], crates, &self.0.join("store"), mode)
+            .expect("eligible imaged chain")
     }
 }
 
@@ -2404,6 +2433,20 @@ impl Incr2bRun {
         let counts = |s: &str| { let (a, b) = s.split_once('/').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) };
         (counts(facts), counts(ifaces.strip_suffix(" interfaces").unwrap()))
     }
+}
+
+#[test]
+fn untracked_macro_in_the_checked_crate_skips_verdict_keys() {
+    isolated_test!(untracked_macro_in_the_checked_crate_skips_verdict_keys);
+    use crate::cache::Mode;
+    let ws = Incr2b::new("incr2c-untracked", "pub fn f() {}", "pub fn g() {}", "pub fn h() {}");
+    let (prog, crates) = ws.imaged_chain();
+    let open = |mode| crate::check_reuse::Reuse::open_in(&prog, crates[2], &crates, &ws.0.join("store"), mode);
+    assert!(open(Mode::On).is_some());
+    crate::crates::note_late_input_in(None, "app_pkg", 0, crate::pmhost::UNTRACKED_CALL, Some(crate::pmhost::UNTRACKED_MARK));
+    assert!(open(Mode::On).is_none());
+    assert!(open(Mode::ReadOnly).is_none());
+    assert!(open(Mode::Verify).is_some());
 }
 
 #[test]
@@ -2706,4 +2749,50 @@ fn incr2c_retire_type_side_runs_under_memstat_and_std_miss_skipped_on_warm_fast_
     let released = measured.stderr.find(retired).expect(&measured.stderr);
     let complete = measured.stderr.find("relax mem: check complete").expect(&measured.stderr);
     assert!(released < complete, "type-side retirement precedes the retained-heap report");
+}
+
+#[test]
+fn root_only_check_restores_collected_prefix_and_catches_dependency_edits() {
+    if !incr2b_parent() { return; }
+    let app = |n| format!("pub fn top() -> u32 {{ mid::value() + {n} }}\n");
+    let ws = Incr2b::new("root-only-restore", "pub fn value() -> u32 { 3 }\n", &app(1), "pub fn dep() {}\n");
+    let cold = ws.check(&[(APP_ROOT_ONLY, "1")]);
+    assert_eq!(cold.code, 0, "{}", cold.stderr);
+    ws.write("ws/app/lib.rs", &app(2));
+    let warm = ws.check(&[(APP_ROOT_ONLY, "1")]);
+    assert_eq!(warm.code, 0, "{}", warm.stderr);
+    let (kept, all, last) = warm.prefix().expect(&warm.stderr);
+    assert_eq!((all - kept, last), (1, "app_pkg"), "root-only check restores dependencies including mid: {}", warm.stderr);
+    // An edit in `mid` still invalidates the prefix and surfaces in the root crate.
+    ws.write("ws/mid/lib.rs", "pub fn value() -> &'static str { \"wrong\" }\n");
+    let broken = ws.check(&[(APP_ROOT_ONLY, "1")]);
+    assert_ne!(broken.code, 0, "dependency signature break must fail root-only check: {}", broken.stderr);
+}
+
+#[test]
+fn warm_check_reuses_cached_constant_initializers_and_respects_verify() {
+    if !incr2b_parent() { return; }
+    let mid = |n| format!("pub const fn compute() -> u64 {{ {n} }}\n");
+    let app = "#[pm::same]\npub static TOTAL: u64 = mid::compute();\npub const DOUBLE: u64 = mid::compute() * 2;\n";
+    let ws = Incr2b::new("check-const-cache", &mid(41), app, "pub fn dep() {}\n").with_pm();
+    let evaluated = |r: &Incr2bRun| -> usize {
+        r.stderr.lines().find_map(|l| {
+            let rest = l.strip_prefix("relax check: constant initializers: ")?;
+            rest.split_whitespace().next()?.parse().ok()
+        }).unwrap_or_else(|| panic!("missing constant initializers line:\n{}", r.stderr))
+    };
+    let cold = ws.check(&[]);
+    assert_eq!(cold.code, 0, "{}", cold.stderr);
+    let cold_n = evaluated(&cold);
+    assert!(cold_n >= 2, "cold check must evaluate statics and consts ({cold_n}): {}", cold.stderr);
+    let warm = ws.check(&[]);
+    assert_eq!(warm.code, 0, "{}", warm.stderr);
+    assert_eq!(evaluated(&warm), 0, "warm check must reuse cached constant values: {}", warm.stderr);
+    let verify = ws.check(&[("RELAX_CACHE", "verify")]);
+    assert_eq!(verify.code, 0, "{}", verify.stderr);
+    assert_eq!(evaluated(&verify), cold_n, "verify mode must evaluate constants freshly: {}", verify.stderr);
+    // Changing the dependency const fn must invalidate the cached constant and surface a const error.
+    ws.write("ws/mid/lib.rs", "pub const fn compute() -> u64 { 1 / 0 }\n");
+    let broken = ws.check(&[]);
+    assert_ne!(broken.code, 0, "const evaluation failure must not reuse stale cache: {}", broken.stderr);
 }

@@ -242,6 +242,27 @@ fn env_erased_regions(tcx: &Tcx, owner: DefId, expr: u32, closure_ty: TyId) -> T
     }, 0)
 }
 
+/// One projection step from an async closure's signature parameter type to a captured
+/// parameter local (or subplace) stored as a leading upvar of its output coroutine.
+#[derive(Clone, Copy, Debug)]
+enum ParamStep {
+    Deref,
+    BoxDeref,
+    Field(u32, u32),
+    FieldFromEnd(u32, usize),
+    NamedField(u32, u32),
+    SliceElem,
+    Subslice,
+    RefPeeled(bool),
+}
+
+#[derive(Clone, Debug)]
+struct ParamUpvar {
+    child_idx: usize,
+    param_idx: usize,
+    steps: Vec<ParamStep>,
+}
+
 /// How an async closure's output coroutine takes its upvars (rustc `CoroutineClosureSignature::
 /// tupled_upvars_by_closure_kind`): the closure's arguments first, then, for `Fn`/`FnMut`, the child
 /// captures that are borrowed from the closure's environment, for `FnOnce` the closure's own upvars.
@@ -249,14 +270,220 @@ fn env_erased_regions(tcx: &Tcx, owner: DefId, expr: u32, closure_ty: TyId) -> T
 pub struct CoroutineUpvars {
     /// the leading upvars of the coroutine that move the closure's arguments in
     pub num_args: usize,
+    /// mapping from each parameter-derived leading upvar back to its closure parameter and
+    /// pattern/place projections so pattern parameters keep their signature lifetimes
+    param_upvars: Vec<ParamUpvar>,
     /// `Fn`/`FnMut`: the upvars (indices into the coroutine's tuple) that are by-reference captures
     /// reborrowed from the environment (upvar.rs:394-470 `needs_ref`); empty for `FnOnce`
     pub env_borrowed: Vec<usize>,
     pub once: bool,
 }
 
+fn collect_param_pat_steps(
+    prog: &Program,
+    body: &crate::typeck::Body,
+    pat: crate::ast::PatId,
+    param_idx: usize,
+    steps: &mut Vec<ParamStep>,
+    out: &mut crate::fxhash::HashMap<u32, (usize, Vec<ParamStep>)>,
+) {
+    use crate::ast::Pat;
+    let ast = &prog.files[body.file as usize].ast;
+    let base_len = steps.len();
+    let derefs = body.pat_derefs.get(&pat.0).copied().unwrap_or(0);
+    for _ in 0..derefs {
+        steps.push(ParamStep::Deref);
+    }
+    match *ast.pat(pat) {
+        Pat::Wild | Pat::Rest | Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Mac(_) => {}
+        Pat::Paren(inner) => collect_param_pat_steps(prog, body, inner, param_idx, steps, out),
+        Pat::Ref(_, inner) => {
+            steps.push(ParamStep::Deref);
+            collect_param_pat_steps(prog, body, inner, param_idx, steps, out);
+        }
+        Pat::Box(inner) => {
+            steps.push(ParamStep::BoxDeref);
+            collect_param_pat_steps(prog, body, inner, param_idx, steps, out);
+        }
+        Pat::Ident { by_ref, mutbl, sub, .. } => {
+            if let Some(sp) = sub.get() {
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+            }
+            if let Some(&li) = body.pat_local.get(&pat.0) {
+                let mut local_steps = steps.clone();
+                let ref_mode = if by_ref {
+                    Some(if mutbl { 2 } else { 1 })
+                } else {
+                    body.pat_bind_ref.get(&pat.0).copied()
+                };
+                if let Some(m) = ref_mode {
+                    local_steps.push(ParamStep::RefPeeled(m == 2));
+                }
+                out.insert(li, (param_idx, local_steps));
+            }
+        }
+        Pat::Tuple(ps) => {
+            let pats = ast.list(ps);
+            let rest = pats.iter().position(|p| matches!(ast.pat(*p), Pat::Rest));
+            let (before, after) = match rest {
+                Some(rp) => (&pats[..rp], &pats[rp + 1..]),
+                None => (pats, &[][..]),
+            };
+            for (i, &sp) in before.iter().enumerate() {
+                steps.push(ParamStep::Field(0, i as u32));
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+                steps.pop();
+            }
+            for (j, &sp) in after.iter().enumerate() {
+                steps.push(ParamStep::FieldFromEnd(0, after.len() - j));
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+                steps.pop();
+            }
+        }
+        Pat::TupleStruct(row) => {
+            let vi = match body.pat_res.get(&pat.0).copied() {
+                Some(crate::typeck::Res::Def(d)) if prog.def(d).kind == crate::program::DefKind::Variant => prog.def(d).sub,
+                _ => 0,
+            };
+            let pats = ast.list(ast.row(row).fields);
+            let rest = pats.iter().position(|p| matches!(ast.pat(*p), Pat::Rest));
+            let (before, after) = match rest {
+                Some(rp) => (&pats[..rp], &pats[rp + 1..]),
+                None => (pats, &[][..]),
+            };
+            for (i, &sp) in before.iter().enumerate() {
+                steps.push(ParamStep::Field(vi, i as u32));
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+                steps.pop();
+            }
+            for (j, &sp) in after.iter().enumerate() {
+                steps.push(ParamStep::FieldFromEnd(vi, after.len() - j));
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+                steps.pop();
+            }
+        }
+        Pat::Struct(row) => {
+            let vi = match body.pat_res.get(&pat.0).copied() {
+                Some(crate::typeck::Res::Def(d)) if prog.def(d).kind == crate::program::DefKind::Variant => prog.def(d).sub,
+                _ => 0,
+            };
+            let pf = &prog.files[body.file as usize];
+            for fp in ast.list(ast.row(row).fields()) {
+                let txt = pf.text(fp.name);
+                let step = if txt.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    let Some(fi) = crate::ast::tuple_index(txt) else { continue; };
+                    ParamStep::Field(vi, fi)
+                } else {
+                    let Some(sym) = prog.syms.get(txt) else { continue; };
+                    ParamStep::NamedField(vi, sym)
+                };
+                steps.push(step);
+                collect_param_pat_steps(prog, body, fp.pat, param_idx, steps, out);
+                steps.pop();
+            }
+        }
+        Pat::Slice(ps) => {
+            for &sp in ast.list(ps) {
+                if matches!(ast.pat(sp), Pat::Rest) { continue; }
+                let is_subslice = matches!(ast.pat(sp), Pat::Ident { sub, .. } if sub.get().is_some_and(|s| matches!(ast.pat(s), Pat::Rest)));
+                steps.push(if is_subslice { ParamStep::Subslice } else { ParamStep::SliceElem });
+                collect_param_pat_steps(prog, body, sp, param_idx, steps, out);
+                steps.pop();
+            }
+        }
+        Pat::Or(ps) => {
+            if let Some(&first) = ast.list(ps).first() {
+                collect_param_pat_steps(prog, body, first, param_idx, steps, out);
+            }
+        }
+    }
+    steps.truncate(base_len);
+}
+
+fn adt_or_tuple_field_ty(tcx: &Tcx, ty: TyId, vi: u32, fi: u32) -> Option<TyId> {
+    match *tcx.tys.kind(ty) {
+        TyKind::Tuple(ts) => tcx.tys.list(ts).get(fi as usize).copied(),
+        TyKind::Adt(d, args, regions) => {
+            let adt = tcx.adts.get(&d)?;
+            let decl = adt.variants.get(vi as usize)?.fields.get(fi as usize)?.ty;
+            let params = &adt.generic_indices().lifetimes;
+            let region_args = tcx.tys.region_args(regions);
+            let with_regions = tcx.tys.map_regions(decl, &|r, depth| {
+                if let RegionKind::ReEarlyParam(i) = tcx.tys.region_kind(r) {
+                    let mapped = params.iter().position(|&p| p == i)
+                        .and_then(|j| region_args.get(j).copied())
+                        .unwrap_or(RegionId::ERASED);
+                    match tcx.tys.region_kind(mapped) {
+                        RegionKind::ReBound(d, v) => tcx.tys.intern_region(RegionKind::ReBound(d + depth, v)),
+                        _ => mapped,
+                    }
+                } else {
+                    r
+                }
+            }, 0);
+            Some(tcx.tys.subst(with_regions, tcx.tys.list(args)))
+        }
+        _ => None,
+    }
+}
+
+fn apply_param_steps(tcx: &Tcx, ty: TyId, steps: &[ParamStep]) -> Option<TyId> {
+    let mut cur = ty;
+    let mut last_ref_region: Option<RegionId> = None;
+    for &step in steps {
+        match step {
+            ParamStep::Deref => match *tcx.tys.kind(cur) {
+                TyKind::Ref(_, inner, r) => {
+                    last_ref_region = Some(r);
+                    cur = inner;
+                }
+                TyKind::Ptr(_, inner) => cur = inner,
+                TyKind::Adt(d, args, _) if !args.is_empty() && tcx.adts.get(&d).is_some_and(|a| a.is_box()) => {
+                    cur = tcx.tys.list(args)[0];
+                }
+                _ => return None,
+            },
+            ParamStep::BoxDeref => match *tcx.tys.kind(cur) {
+                TyKind::Adt(d, args, _) if !args.is_empty() && tcx.adts.get(&d).is_some_and(|a| a.is_box()) => {
+                    cur = tcx.tys.list(args)[0];
+                }
+                _ => return None,
+            },
+            ParamStep::Field(vi, fi) => cur = adt_or_tuple_field_ty(tcx, cur, vi, fi)?,
+            ParamStep::FieldFromEnd(vi, from_end) => {
+                let len = match *tcx.tys.kind(cur) {
+                    TyKind::Tuple(ts) => tcx.tys.list(ts).len(),
+                    TyKind::Adt(d, _, _) => tcx.adts.get(&d)?.variants.get(vi as usize)?.fields.len(),
+                    _ => return None,
+                };
+                let fi = len.checked_sub(from_end)? as u32;
+                cur = adt_or_tuple_field_ty(tcx, cur, vi, fi)?;
+            }
+            ParamStep::NamedField(vi, name) => {
+                let TyKind::Adt(d, _, _) = *tcx.tys.kind(cur) else { return None };
+                let fields = &tcx.adts.get(&d)?.variants.get(vi as usize)?.fields;
+                let fi = fields.iter().position(|f| f.name == name)? as u32;
+                cur = adt_or_tuple_field_ty(tcx, cur, vi, fi)?;
+            }
+            ParamStep::SliceElem => match *tcx.tys.kind(cur) {
+                TyKind::Slice(e) | TyKind::Array(e, _) => cur = e,
+                _ => return None,
+            },
+            ParamStep::Subslice => match *tcx.tys.kind(cur) {
+                TyKind::Slice(e) | TyKind::Array(e, _) => cur = tcx.tys.intern(TyKind::Slice(e)),
+                _ => return None,
+            },
+            ParamStep::RefPeeled(mutbl) => {
+                let r = last_ref_region?;
+                cur = tcx.tys.intern(TyKind::Ref(mutbl, cur, r));
+            }
+        }
+    }
+    Some(cur)
+}
+
 /// `Some` for an async closure's body (the closure that returns the coroutine).
-pub fn coroutine_closure_upvars(body: &crate::typeck::Body, expr: u32) -> Option<CoroutineUpvars> {
+pub fn coroutine_closure_upvars(prog: &Program, body: &crate::typeck::Body, expr: u32) -> Option<CoroutineUpvars> {
     use crate::upvar::{CaptureKind, ClosureKind};
     let parent = body.min_captures.get(&expr)?;
     let view = parent.coroutine.as_ref()?;
@@ -267,7 +494,31 @@ pub fn coroutine_closure_upvars(body: &crate::typeck::Body, expr: u32) -> Option
             .filter(|cc| cc.borrow_from_env && matches!(child.captures[cc.child].info.kind, CaptureKind::ByRef(_)))
             .map(|cc| cc.child).collect()
     };
-    Some(CoroutineUpvars { num_args: child.captures.len() - view.child_captures.len(), env_borrowed, once })
+    let mut param_locals = crate::fxhash::HashMap::default();
+    let ast = &prog.files[body.file as usize].ast;
+    if let crate::ast::ExprKind::Closure(row) = ast.expr(crate::ast::ExprId(expr)).kind() {
+        let mut steps = Vec::new();
+        for (pi, p) in ast.list(ast.row(row).params).iter().enumerate() {
+            collect_param_pat_steps(prog, body, p.pat, pi, &mut steps, &mut param_locals);
+        }
+    }
+    let mut param_upvars = Vec::new();
+    for (k, cap) in child.captures.iter().enumerate() {
+        if view.child_captures.iter().any(|cc| cc.child == k) { continue; }
+        if cap.info.kind != CaptureKind::ByValue { continue; }
+        let Some(&(param_idx, ref base)) = param_locals.get(&cap.place.root) else { continue; };
+        let mut steps = base.clone();
+        for &(proj, _) in &cap.place.projections {
+            match proj {
+                crate::expr_use::Projection::Deref => steps.push(ParamStep::Deref),
+                crate::expr_use::Projection::Field(vi, fi) => steps.push(ParamStep::Field(vi, fi)),
+                crate::expr_use::Projection::Index => steps.push(ParamStep::SliceElem),
+                crate::expr_use::Projection::Subslice => steps.push(ParamStep::Subslice),
+            }
+        }
+        param_upvars.push(ParamUpvar { child_idx: k, param_idx, steps });
+    }
+    Some(CoroutineUpvars { num_args: child.captures.len() - view.child_captures.len(), param_upvars, env_borrowed, once })
 }
 
 /// The signature of an async closure with its output coroutine's upvars as `tupled_upvars_by_closure_kind`
@@ -281,13 +532,24 @@ fn coroutine_closure_signature(tcx: &Tcx, owner: DefId, expr: u32, signature: Ty
     let TyKind::Closure(file, ce, args) = *tcx.tys.kind(output) else { return signature };
     let TyKind::Tuple(upvars) = *tcx.tys.kind(args.tupled_upvars_ty) else { return signature };
     let mut tys = tcx.tys.list(upvars).to_vec();
-    // (pattern parameters bind several locals: the leading upvars are then not the arguments)
-    if plan.num_args == inputs.len() && plan.num_args <= tys.len() { tys[..plan.num_args].copy_from_slice(inputs); }
+    let erased = |t| tcx.tys.map_regions(t, &|_, _| tcx.tys.intern_region(RegionKind::ReErased), 0);
+    if !plan.param_upvars.is_empty() {
+        for pu in &plan.param_upvars {
+            let Some(&param_ty) = inputs.get(pu.param_idx) else { continue; };
+            let Some(projected) = apply_param_steps(tcx, param_ty, &pu.steps) else { continue; };
+            if let Some(slot) = tys.get_mut(pu.child_idx) {
+                if erased(projected) == erased(*slot) {
+                    *slot = projected;
+                }
+            }
+        }
+    } else if plan.num_args == inputs.len() && plan.num_args <= tys.len() {
+        tys[..plan.num_args].copy_from_slice(inputs);
+    }
     if plan.once {
         let TyKind::Closure(_, _, cargs) = *tcx.tys.kind(closure_ty) else { return signature };
         let TyKind::Tuple(own) = *tcx.tys.kind(cargs.tupled_upvars_ty) else { return signature };
         // (a child that captures a deeper place than the closure does keeps its own types)
-        let erased = |t| tcx.tys.map_regions(t, &|_, _| tcx.tys.intern_region(RegionKind::ReErased), 0);
         let own = tcx.tys.list(own);
         if tys.len() == plan.num_args + own.len() && tys[plan.num_args..].iter().zip(own).all(|(&a, &b)| erased(a) == erased(b)) {
             tys[plan.num_args..].copy_from_slice(own);

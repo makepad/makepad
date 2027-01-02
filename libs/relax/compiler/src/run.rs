@@ -1125,13 +1125,15 @@ pub(crate) fn resolve_package(
     // The graph is enough to choose the host. Its window opens now, beside the rest of the
     // resolve (the watch inputs, the substitutions, the hash and the build scripts); the process
     // main thread is already serving the HAL. The resolve ends when the window is open.
-    let hal = g.pkg.iter().any(|(dir, _, _)| unitgraph::window_host(dir));
-    // an app start's window opened before its graph was known (`cmd_run_app`): a program that
-    // links no HAL draws nothing in it, so it closes and the run goes on
-    if boot && !hal && APP_START.load(Ordering::Acquire) {
-        batch_program();
+    if boot && hosted_run() {
+        if g.pkg.iter().any(|(dir, _, _)| unitgraph::window_host(dir)) {
+            open_window(package, &g.pkg[g.root].0);
+        } else if APP_START.load(Ordering::Acquire) {
+            // cmd_run_app opened the window before the graph was known. A
+            // program that links no HAL draws nothing in it.
+            batch_program();
+        }
     }
-    if boot && hal { open_window(package, &g.pkg[g.root].0); }
     // provided crates bind only to their own source (before substitution rewrites deps); the
     // sysroot proc_macro (with_sysroot_proc_macro) is part of Relax's std, not of their identity
     let pm_root = crate::vfs::normalize_path(&format!("{}/proc_macro/lib.rs", std_dir));
@@ -3384,29 +3386,45 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         // A name-only late-input ledger cannot establish which of two environments
         // supplied a value. Load sources without reading or writing those images.
-        let front_images = if ambiguous { None } else { crate::cache::FrontImages::open(options) };
-        // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
-        // the crates it checks load again, every crate before them comes from the collected image
-        // as a run's does -- their resolution and expansion record what the check's lints read
-        // (import and macro uses). The others parse every crate.
-        let check_restore = check && !watch && !root_only && !selftest && !workspace_check;
-        // `makepad test`: the crate under test loads again too, for the same uses. In a graph of
-        // several test targets that is each of them, not only the graph's root: every process's
-        // subject is one of them, and the one image they share keeps them last. A target restored
-        // from the image has its imports resolved already, so the uses that resolution made (a fn's
-        // `use Matrix as M`, through the file's `use ..::Matrix`) were recorded nowhere, and its
-        // lint read those imports as unused
+        let front_images = if ambiguous { None } else {
+            match crate::cache::FrontImages::try_open(options) {
+                Ok(images) => images,
+                Err(e) => {
+                    // Runs report the refusal when opening the code cache. A check
+                    // may never get that far, or have any front records to write.
+                    if check && pass == 0 { cache_unavailable(&e); }
+                    None
+                }
+            }
+        };
+        if check && pass == 0 && front_images.is_some() {
+            if let Some(mode) = crate::cache::mode_from_env(options) {
+                verbose!("relax cache: {:?}, front images", mode);
+            }
+        }
+        // `makepad check` of an app or `--root-only` target (not a watch, selftest, or workspace
+        // check): the checked crates load again, every crate before them comes from the collected
+        // image as a run's does -- their resolution and expansion record what the check's lints
+        // read (import and macro uses). The others parse every crate.
+        let check_restore = check && !watch && !selftest && !workspace_check;
+        // Each test process needs fresh import and macro uses for its subject. Keep all targets
+        // last so the processes share one load order and collected prefix. A warm one-shot run
+        // can take the other targets from their crate images after that (prepare_test_suffix).
         // A check over a warm verdict store keeps the unchanged checked crates too (the retry loop):
         // it loads again only the ones an earlier pass kept without a verdict to reuse.
         let mut conditional = false;
         if check_restore || test_lints {
-            let mut roots: Vec<String> = vec![crate::vfs::normalize_path(&g.crates[subject_ci].src_path)];
+            let mut roots = std::collections::HashSet::from([crate::vfs::normalize_path(&g.crates[subject_ci].src_path)]);
             // (a check of a package with several bins checks each of them: app_roots below)
-            roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
+            if !root_only {
+                roots.extend(g.bins.iter().map(|&ci| crate::vfs::normalize_path(&g.crates[ci].src_path)));
+            }
             if check_restore {
-                roots.extend(resolved_app_roots.iter().cloned());
-                let own_dir = &g.pkg[g.root].0;
-                roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+                if !root_only {
+                    roots.extend(resolved_app_roots.iter().cloned());
+                    let own_dir = &g.pkg[g.root].0;
+                    roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
+                }
                 // These crates' lints need fresh import and macro uses too.
                 roots.extend(also_graph.iter().map(|&c| crate::vfs::normalize_path(&g.crates[c].src_path)));
             }
@@ -3471,6 +3489,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             let own_dir = &g.pkg[g.root].0;
             app_roots.extend((0..g.crates.len()).filter(|&c| g.pkg[c].0 == *own_dir).map(|c| crate::vfs::normalize_path(&g.crates[c].src_path)));
         }
+        // A resolved app root may also be one of the explicitly selected targets.
+        app_roots.sort_unstable();
+        app_roots.dedup();
         if crate::borrowck::lazy::gandalf_enabled(options) {
             verbose!("relax: gandalf app scope ({} crates): {}", app_roots.len(), app_roots.join(" "));
         }
@@ -3577,7 +3598,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // loaded again is what the image holds. The exit encoded and summed the image again (0.5 s of
         // a 7.2 s warm scenario test of a large app) and rewrote it whole (1.3 GB) when the run's interner had grown.
         let image_current = collected_restored || test_lints && restored_crates != 0
-            && front_images.as_ref().is_some_and(|images| images.reload_current() && restored_crates == images.reload_prefix(&pre));
+            && front_images.as_ref().is_some_and(|images| {
+                let only = (!live_tests && subject.is_some() && g.bins.len() > 1).then_some(pre_index[subject_ci]);
+                images.prepare_test_suffix(&pre, restored_crates, only)
+            });
         COLLECTED_CURRENT.store(image_current, Ordering::Relaxed);
         COLLECTED_RESTORED.store(collected_restored, Ordering::Relaxed);
         if test_lints && crate::preload::trace() {
@@ -3585,7 +3609,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         let collected_suffix = restored.as_ref().filter(|_| !collected_restored)
             .map(|(p, _, _)| (p.defs.len(), p.imports.len()));
-        let mut cold_front = crate::cache::ColdFront::default();
         let mut parsed_crates: Vec<u32> = Vec::new();
         let mut crate_of = vec![u32::MAX; g.crates.len()];
         let mut load_errors = 0;
@@ -3598,6 +3621,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             collected_tcx = Some(restored_tcx);
             collected_definitions = definitions;
         }
+        let mut cold_front = crate::cache::ColdFront::after_restore(collected_definitions.as_ref());
         if collected_restored {
             core = prog.prelude_crate.expect("collected graph prelude");
         } else {
@@ -4315,6 +4339,21 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let t = Instant::now();
         let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options, collected_definitions.as_ref()) };
         if check_times { phase("boot cache snapshot", t); }
+        // A one-shot check that already opened a boot cache, or cannot reuse crate verdicts
+        // (and will therefore evaluate constants and run the std check), lends the cache to the
+        // unit up front so constant initializers reuse and record KIND_CONST entries instead of
+        // re-evaluating every constant on each warm check, and std check reuses the open cache.
+        let lent_for_check = !selftest && u.cache.is_none()
+            && (boot_cache.is_some() || reuse.is_none())
+            && match boot_cache.take().map(Ok).or_else(|| {
+                crate::cache::mode_from_env(options)
+                    .filter(|&m| m != crate::cache::Mode::Verify)
+                    .map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))
+            }) {
+                Some(Ok(c)) => { u.set_cache(c); true }
+                Some(Err(e)) => { verbose!("relax check: cache not attached for check: {e}"); false }
+                None => false,
+            };
         let t = Instant::now();
         let (code, check_foreign) = match reuse.as_mut() {
             Some(r) => {
@@ -4324,6 +4363,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
             None => crate::check::check_crate(&mut u, root, &checked, pre, selftest),
         };
+        if lent_for_check {
+            if let Some(c) = u.cache.as_ref() {
+                // SAFETY: check_crate threads have joined; this thread owns the unit.
+                unsafe { (*c.get()).flush_deferred_consts(&u); }
+            }
+        }
         for (name, n) in check_foreign {
             match foreign.iter_mut().find(|(old, _)| *old == name) {
                 Some(x) => x.1 += n,
@@ -4347,10 +4392,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 verbose!("relax check: std for the target: {} crates, 0 body owners checked, 0 errors (cached std check)", std_crates.len());
             } else {
                 // std's clean verdicts are looked up and stored in the unit's cache, as a run's app
-                // check keeps its own (check.rs prepare_check). A check's unit has none: it is lent the
-                // cache this check writes its front images with (opened here when it records no
-                // collected image), whose verdicts are written right after (record_check_front may
-                // write nothing); else every check that repeats no passing one checks all of std again.
+                // check keeps its own (check.rs prepare_check). A check's unit has none unless it
+                // was lent above: open it here when needed, and flush right after.
                 let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))) {
                     Some(Ok(c)) => { u.set_cache(c); true }
                     Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
@@ -4370,6 +4413,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     if let (Some(r), Some(key)) = (reuse.as_mut(), key) { r.record_std_clean(key, &u.prog, &std_crates); }
                 }
                 verbose!("relax check: std for the target: {} crates, {} body owners checked, {} errors", std_crates.len(), crate::check::RUN_CHECK[1].load(Ordering::Relaxed), errors.len());
+            }
+            if lent_for_check {
+                if let Some(c) = u.cache.take() {
+                    let mut c = (*c).into_inner();
+                    if let Err(e) = c.flush() { verbose!("relax check: check cache not written: {e}"); }
+                    boot_cache = Some(c);
+                }
             }
             phase("std check", t);
             if let Some(r) = &mut reuse { r.flush_after_std(options.verbose); }
@@ -4648,7 +4698,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 u.set_cache(c);
             }
             Err(e) if precompile => return precompile_failed(&e),
-            Err(e) => verbose!("relax cache: off ({})", e),
+            Err(e) => cache_unavailable(&e),
         }
     }
     phase("image", t);
@@ -4928,7 +4978,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let test_subjects = if harness || plain_test { test_subjects.clone() } else { Vec::new() };
         crate::typeck_bg::start(up, crate::typeck_bg::Scope { root, main: main_def, test_subjects, registry });
     }
-    let platform = u.prog.crates.iter().any(|c| unitgraph::presents(&unitgraph::manifest_dir_of(c.root_path())));
+    let platform = !test_startup && u.prog.crates.iter().any(|c| unitgraph::presents(&unitgraph::manifest_dir_of(c.root_path())));
     jit::live_needs_present(!live_tests && !test_startup && platform);
     jit::live_tests_session(live_tests);
     // a test harness never presents, nor does a program without the platform: no startup to wait out
@@ -8149,6 +8199,12 @@ fn check_boot_cache(u: &mut Unit, options: &crate::options::Options, collected: 
     c.preserve_collected_boot(&u.prog, &u.tcx);
     verbose!("relax check: boot snapshot of {} types for the collected image", u.tcx.tys.len());
     Some(c)
+}
+
+fn cache_unavailable(reason: &str) {
+    if !silent() {
+        eprintln!("relax cache: off ({reason}). Set RELAX_CACHE_DIR to a new path so Relax can create a private directory.");
+    }
 }
 
 fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Option<crate::cache::Cache>, collected_cache: Option<&crate::cache::CollectedCache>) {

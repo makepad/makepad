@@ -859,7 +859,7 @@ pub fn start_build_scripts_streaming(sess: &Arc<crate::Session>, g: &mut Graph, 
         Some(Inherit::Binary(r)) if !seeds.is_empty() && builds => Some((r, true)),
         _ => None,
     }.and_then(|(r, binary)| {
-        let mut taken = crate::native::read_receipt(r).and_then(|rc| Some((inherited_scripts(g, &seeds, &rc.scripts, binary)?, rc.lib)));
+        let mut taken = crate::native::read_receipt(r).and_then(|rc| Some((rc.inherited_scripts(g, &seeds, binary)?, rc.lib)));
         if binary && taken.is_none() {
             eprintln!("relax run: the native build {r} does not cover this build's native packages; this run builds its own");
         }
@@ -1321,26 +1321,10 @@ fn reaches_native<'g>(g: &'g Graph, bs: &BuildScript, native_krates: &[usize]) -
     None
 }
 
-/// The native outputs a child run's receipt names, onto this graph's native scripts by their
-/// paths (`native::write_receipt`). None unless every one is covered: a partial receipt is none.
-/// A package the parent built with a separate host feature set has two entries: a build script's
-/// child run takes the host one (its copy is a build-dependency's), a binary its test started
-/// (`binary`) the target one, and the host one for its own host units.
-fn inherited_scripts(g: &Graph, seeds: &[usize], records: &[crate::native::ReceiptScript], binary: bool) -> Option<Vec<crate::native::ScriptOut>> {
-    let mut out = Vec::new();
-    for &s in seeds {
-        let bs = &g.build_scripts[s];
-        let of = |r: &crate::native::ReceiptScript, host: bool| crate::native::ScriptOut { krate: bs.krate, host, cfgs: r.cfgs.clone(), env: r.env.clone(), out_dir: r.out_dir.clone(), system: r.system.clone() };
-        let mine = records.iter().filter(|r| r.path == bs.src_path);
-        if binary {
-            // the test's target build, and its host build where its build had one
-            out.push(of(mine.clone().find(|r| !r.host)?, false));
-            out.extend(mine.filter(|r| r.host).map(|r| of(r, true)));
-        } else {
-            out.push(of(mine.max_by_key(|r| r.host)?, false));
-        }
-    }
-    Some(out)
+/// Whether the build script's own Rust code can run under Relax.
+pub(crate) fn runs_script(g: &Graph, bs: &BuildScript) -> bool {
+    matches!(script_role(&g.pkg[bs.krate].1, bs), ScriptRole::ToRemove | ScriptRole::Artefact | ScriptRole::SolidcoreFixes)
+        && !noop::script(bs, &g.raw)
 }
 
 /// A native build's script outputs into the graph (cfgs, link libraries, env, OUT_DIR): what
@@ -2493,19 +2477,16 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     let place = || {
         let (at, standing) = script_build_dir(&base_dir, &std::fs::read_to_string(&declared_path).unwrap_or_default(),
             &|declared| rerun_key(declared, dir, &env_key, shared.as_ref(), given.as_deref()).unwrap_or_default(), &previous);
-        let at = root.take(at.rsplit('/').next().unwrap_or_default());
+        let at = root.take(script_dir_leaf(&at));
         // (a prune may have taken it before the root named it)
         let standing = standing.and_then(|old| if std::path::Path::new(&format!("{}/output", at)).is_file() { Ok(old) } else { Err("no previous output".to_string()) });
         (at, standing)
     };
-    let (mut build_dir, standing) = place();
-    let mut why = match standing {
-        Ok(old) => {
-            if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
-            return Some((Ok(old), format!("{}/out", build_dir), origin));
-        }
-        Err(why) => why,
-    };
+    let (mut build_dir, mut standing) = place();
+    if let Ok(old) = standing {
+        if sess.runtime.profile { eprintln!("relax build-script: {} cached", pname); }
+        return Some((Ok(old), format!("{}/out", build_dir), origin));
+    }
     if probe { return None; }
     // One run at a time makes a reusable output. The claim covers all placements of this
     // script: a holder's new declarations may move a waiter to a different build dir.
@@ -2513,9 +2494,7 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
     // could wait on a slot whose script's nested run waits for this claim (a package that is
     // both a dependency here and a build-dependency of another script).
     let claim_path = format!("{}/relax-claim", base_dir);
-    let mut waited = false;
     let acquired = acquire_claim(&claim_path, CLAIM_WAIT_BUDGET, || {
-        waited = true;
         // (a silent run's stderr is its program's: the line goes to the session log alone.) Every
         // wait is kept beside the claim (relax-claim-waits, the last 20), a check's too, which
         // keeps no session log. A wait on a sibling of the same `check -p`, whose serial run never
@@ -2529,24 +2508,22 @@ fn run_one(sess: &std::sync::Arc<crate::Session>, bs: &BuildScript, raw: &[RawUn
         } else {
             crate::progress::log(&line);
         }
+    }, || {
+        // A sibling can publish before our first try_lock, for example while
+        // we wait for a script slot. Its declarations can change the placement.
+        if let Some(content) = &shared { content.borrow_mut().clear(); }
+        (build_dir, standing) = place();
     });
+    let why = match standing {
+        Ok(old) => {
+            if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
+            return Some((Ok(old), format!("{}/out", build_dir), origin));
+        }
+        Err(why) => why,
+    };
     let publish = matches!(acquired, ClaimAcquire::Claimed(..));
     match &acquired {
         ClaimAcquire::Claimed(_slot, claim) => {
-            if waited {
-                if let Some(content) = &shared {
-                    content.borrow_mut().clear();
-                }
-                let (at, standing) = place();
-                build_dir = at;
-                match standing {
-                    Ok(old) => {
-                        if sess.runtime.profile { eprintln!("relax build-script: {} made by another run", pname); }
-                        return Some((Ok(old), format!("{}/out", build_dir), origin));
-                    }
-                    Err(now) => why = now,
-                }
-            }
             if let Some(f) = claim { name_claim(f); }
         }
         ClaimAcquire::Fallback(_slot, elapsed) => {
@@ -3063,20 +3040,27 @@ fn declared_inputs(output: &str) -> String {
 /// An output made before its script's inputs were known, or one whose script names other inputs
 /// from run to run, has another name: when the named one does not stand, any output of this
 /// script that does is taken. The build prune (`prune_build`) keeps what the roots name.
+/// The directory name at the end of a build-dir path, handling both Unix `/` and Windows `\` separators.
+fn script_dir_leaf(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
 fn script_build_dir(base_dir: &str, declared: &str, key_of: &dyn Fn(&str) -> String, previous: &dyn Fn(&str) -> Result<String, String>) -> (String, Result<String, String>) {
     let named = format!("{}-{:016x}", base_dir, crate::sip::hash_bytes(key_of(declared).as_bytes()) as u64);
     let why = match previous(&named) {
         Ok(old) => return (named, Ok(old)),
         Err(why) => why,
     };
-    let Some((parent, name)) = base_dir.rsplit_once('/') else { return (named, Err(why)) };
+    let Some(sep_at) = base_dir.rfind(['/', '\\']) else { return (named, Err(why)) };
+    let (parent, sep, name) = (&base_dir[..sep_at], &base_dir[sep_at..sep_at + 1], &base_dir[sep_at + 1..]);
+    let read_parent = if parent.is_empty() || parent.ends_with(':') { format!("{parent}{sep}") } else { parent.to_string() };
     let prefix = format!("{name}-");
-    let mut others: Vec<String> = std::fs::read_dir(parent)
+    let mut others: Vec<String> = std::fs::read_dir(&read_parent)
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect())
         .unwrap_or_default();
     others.sort_unstable();
     for other in others {
-        let at = format!("{parent}/{other}");
+        let at = format!("{parent}{sep}{other}");
         if at == named {
             continue;
         }
@@ -3350,7 +3334,8 @@ enum ClaimAcquire {
 }
 
 /// Takes a slot before trying the claim, and releases the slot between attempts.
-fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: impl FnOnce()) -> ClaimAcquire {
+/// Recheck the output under the claim, even on an uncontended acquisition.
+fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: impl FnOnce(), recheck: impl FnOnce()) -> ClaimAcquire {
     let start = std::time::Instant::now();
     let mut delay = CLAIM_POLL_MIN;
     let mut on_first_wait = Some(on_first_wait);
@@ -3360,6 +3345,7 @@ fn acquire_claim(claim_path: &str, budget: std::time::Duration, on_first_wait: i
     loop {
         let slot = script_slot();
         if claim.try_lock().is_ok() {
+            recheck();
             return ClaimAcquire::Claimed(slot, Some(claim));
         }
         drop(slot);
@@ -3863,6 +3849,26 @@ mod shared_script_tests {
     }
 
     #[test]
+    fn acquire_claim_sees_a_publication_before_the_first_attempt() {
+        let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("claim-before-lock");
+        let (path, holder) = held_claim(&dir);
+        let output = dir.join("output");
+        assert!(!output.is_file());
+        std::fs::write(&output, "built").unwrap();
+        drop(holder);
+        let mut found = None;
+        let acquired = acquire_claim(&path, std::time::Duration::ZERO, || panic!("claim is free"), || {
+            let other = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+            assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            found = std::fs::read_to_string(&output).ok();
+        });
+        assert_eq!(found.as_deref(), Some("built"));
+        drop(acquired);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn acquire_claim_reuses_fast_holder_and_releases_script_slot_while_waiting() {
         let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("claim-reuse");
@@ -3871,11 +3877,13 @@ mod shared_script_tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let mut calls = 0;
+            let mut checked = false;
             let acquired = acquire_claim(&path, std::time::Duration::MAX, || {
                 calls += 1;
                 let _ = entered.send(());
                 let _ = released.recv();
-            });
+            }, || checked = true);
+            assert!(checked);
             (acquired, calls)
         });
         let _ = waiting.recv();
@@ -3896,7 +3904,7 @@ mod shared_script_tests {
         let _serial = SLOT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("claim-fallback");
         let (path, holder) = held_claim(&dir);
-        let acquired = acquire_claim(&path, std::time::Duration::ZERO, move || drop(holder));
+        let acquired = acquire_claim(&path, std::time::Duration::ZERO, move || drop(holder), || panic!("no claim"));
         let fallback = matches!(acquired, ClaimAcquire::Fallback(_, _));
         let running = *SCRIPT_RUNNING.lock().unwrap();
         drop(acquired);
@@ -4531,6 +4539,50 @@ mod shared_script_tests {
         BuildRoot::at(build.clone(), ck.clone(), &["run"]).take("held-0123456789abcdef");
         let use_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(held.join("relax-use")).unwrap();
         assert!(use_file.try_lock().is_err(), "a build dir made again is use-locked again");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn script_build_dir_reuses_cold_output_and_records_leaf_with_native_separators() {
+        let base = scratch("native-sep");
+        let build = base.join("build");
+        let ck = base.join("checkout");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&ck).unwrap();
+        let ck_str = ck.to_string_lossy().into_owned();
+        let root = BuildRoot::at(build.clone(), ck_str.clone(), &["check"]);
+        // BuildRoot::take returns native OS path separators (`\` on Windows).
+        let base_dir = root.take("s-0123456789abcdef");
+        let key_of = |declared: &str| format!("key of {declared}");
+        let stands = |at: &str| std::fs::read_to_string(format!("{at}/output")).map_err(|_| "no previous output".to_string());
+
+        // Cold run: declared inputs are empty before the first script execution.
+        let (cold_at, cold_res) = script_build_dir(&base_dir, "", &key_of, &stands);
+        assert!(cold_res.is_err());
+        let cold_leaf = script_dir_leaf(&cold_at).to_string();
+        assert!(cold_leaf.starts_with("s-0123456789abcdef-") && !cold_leaf.contains(['/', '\\']), "{cold_leaf}");
+        let cold_dir = root.take(&cold_leaf);
+        std::fs::write(format!("{cold_dir}/output"), "cargo:rerun-if-changed=build.rs\n").unwrap();
+
+        // Warm run: declared inputs are now populated, hashing to a different `<base_dir>-<hash>`.
+        // `script_build_dir` must still scan sibling dirs in `parent` and reuse the standing cold output.
+        let (warm_at, warm_res) = script_build_dir(&base_dir, "cargo:rerun-if-changed=build.rs", &key_of, &stands);
+        assert_eq!(warm_res, Ok("cargo:rerun-if-changed=build.rs\n".to_string()));
+        assert_eq!(script_dir_leaf(&warm_at), cold_leaf);
+        let warm_dir = root.take(script_dir_leaf(&warm_at));
+        assert_eq!(warm_dir, cold_dir);
+        root.finish();
+
+        // The root file must list only bare directory leaves so `prune_build` preserves them.
+        let roots: Vec<_> = std::fs::read_dir(build.join("roots")).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(roots.len(), 1);
+        let text = std::fs::read_to_string(&roots[0]).unwrap();
+        let leaves: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(leaves, vec!["s-0123456789abcdef", cold_leaf.as_str()]);
+
+        // Backslash-separated paths must also parse cleanly on every platform.
+        assert_eq!(script_dir_leaf(r"D:\cache\build\s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
+        assert_eq!(script_dir_leaf("/tmp/cache/build/s-0123456789abcdef-1111222233334444"), "s-0123456789abcdef-1111222233334444");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

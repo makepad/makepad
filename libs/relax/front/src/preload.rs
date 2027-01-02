@@ -267,6 +267,17 @@ struct PoolState {
     /// have published never comes, so the loader's waits fail with this (take_ahead, wait_inner)
     /// and the workers end, rather than wait for work nobody owns.
     failed: Option<PoolFailure>,
+    /// Streaming build scripts have not yet installed proc-macro build outputs and
+    /// started the proc-macro world. Delay early-starting target crates from
+    /// `crate_loaded` and item-position hosted macro prescans until
+    /// `macro_closure_done` runs.
+    macro_pending: bool,
+    /// Scans deferred because they encountered an active item-position hosted proc
+    /// macro while `macro_pending` was true. Re-enqueued by `macro_closure_done`.
+    macro_scans: Vec<ScanKey>,
+    /// Latest macro table from `crate_loaded` while `macro_pending` is true, used to
+    /// early-start ready target crates once `macro_closure_done` arrives.
+    deferred_table: Option<Arc<MacroTable>>,
     /// Crates successfully collected and sealed by the loader.
     loaded: Vec<bool>,
     images: Vec<Option<crate::crate_image::CrateImage>>,
@@ -334,7 +345,7 @@ impl Drop for Pool {
 }
 
 enum Work {
-    Scan(ScanKey),
+    Scan(ScanKey, bool),
     Parse(Job),
 }
 
@@ -371,8 +382,41 @@ impl Pool {
 
     /// The demand outline may resolve hosted macros. Its final selection waits
     /// for the registered host outputs as well as every target crate's cfg.
+    /// Early-parsing target crates also waits for the macro closure so workers do
+    /// not expand proc macros before their build-script outputs are registered.
     pub fn macro_closure_done(&self, result: Result<(), String>) {
-        match result { Ok(()) => self.cfgs.arrived(), Err(e) => self.fail_external(&e) }
+        match result {
+            Ok(()) => {
+                let (table, ready) = {
+                    let mut st = self.st.lock().unwrap();
+                    st.macro_pending = false;
+                    for key in std::mem::take(&mut st.macro_scans) {
+                        st.scan_seq += 1;
+                        let seq = st.scan_seq;
+                        st.scans.insert((key.0, seq), key);
+                    }
+                    let table = st.deferred_table.take();
+                    let ready = if st.through.is_none() && table.is_some() {
+                        self.early_parse_ready(&st)
+                    } else {
+                        Vec::new()
+                    };
+                    (table, ready)
+                };
+                self.cfgs.arrived();
+                self.cv.notify_all();
+                if let Some(table) = table {
+                    for (ci, defs, aliases, mods, macro_use) in ready {
+                        let c = &self.crates[ci as usize];
+                        let mut table = table.clone();
+                        publish_macros(Arc::make_mut(&mut table), &c.name, &defs, &aliases, &mods, &macro_use, &c.deps);
+                        self.start_parsing(ci, table);
+                        if trace() { eprintln!("boot-trace: early parse {} after macro closure", c.name); }
+                    }
+                }
+            }
+            Err(e) => self.fail_external(&e),
+        }
     }
 
     fn enqueue_root(st: &mut PoolState, ci: usize, c: &PreCrate) {
@@ -422,17 +466,25 @@ impl Pool {
         drop(old);
     }
 
+    fn early_parse_ready(&self, st: &PoolState) -> Vec<(u32, Vec<MacroRef>, Vec<((String, String), (String, String))>, Arc<crate::macros::CrateMods>, Vec<String>)> {
+        self.crates.iter().enumerate().filter_map(|(ci, c)| {
+            if st.jobs[ci].ready || st.jobs[ci].files.is_empty() || !c.image_deps.iter().all(|&d| st.loaded[d]) { return None; }
+            let a = st.ahead.get(&(ci as u32))?;
+            Some((ci as u32, a.defs.clone(), a.aliases.clone(), a.mods.clone(), a.macro_use.clone()))
+        }).collect()
+    }
+
     /// Start published crates as soon as all their dependencies have been collected.
     pub fn crate_loaded(&self, loaded: u32, table: Arc<MacroTable>) {
         let ready: Vec<_> = {
             let mut st = self.st.lock().unwrap();
             st.loaded[loaded as usize] = true;
             if st.through.is_some() { return; }
-            self.crates.iter().enumerate().filter_map(|(ci, c)| {
-                if st.jobs[ci].ready || st.jobs[ci].files.is_empty() || !c.image_deps.iter().all(|&d| st.loaded[d]) { return None; }
-                let a = st.ahead.get(&(ci as u32))?;
-                Some((ci as u32, a.defs.clone(), a.aliases.clone(), a.mods.clone(), a.macro_use.clone()))
-            }).collect()
+            if st.macro_pending {
+                st.deferred_table = Some(table);
+                return;
+            }
+            self.early_parse_ready(&st)
         };
         for (ci, defs, aliases, mods, macro_use) in ready {
             let c = &self.crates[ci as usize];
@@ -479,8 +531,9 @@ impl Pool {
             // the loader thread helps with scans (never with a parse: those must not wait on it)
             if let Some(key) = Self::next_scan(&st, Some(ci as usize)) {
                 let key = st.scans.remove(&key).unwrap();
+                let defer = st.macro_pending;
                 drop(st);
-                self.scan(key);
+                self.scan(key, defer);
                 st = self.st.lock().unwrap();
                 continue;
             }
@@ -566,13 +619,30 @@ impl Pool {
         self.cv.notify_all();
     }
 
-    fn scan(&self, key: ScanKey) {
+    fn scan(&self, key: ScanKey, defer_hosted_macros: bool) {
         let c = &self.crates[key.0];
         // Rust scans preserve the full macro surface regardless of selection.
-        // They can run before the closure; only their parse jobs need its answer.
+        // They can run before the closure; only their parse jobs and hosted item
+        // macro prescans need the macro closure's build outputs.
         let scan_env = ScanEnv::enter(self.crate_env(key.0));
-        let r = scan_file(&key.1, &key.2, &key.3, &c.name, c.edition, self.cfg(key.0), &self.contexts[key.0]);
+        let outcome = scan_file(&key.1, &key.2, &key.3, &c.name, c.edition, self.cfg(key.0), &self.contexts[key.0], defer_hosted_macros);
         drop(scan_env);
+        let r = match outcome {
+            ScanOutcome::Done(r) => Some(r),
+            ScanOutcome::Failed => None,
+            ScanOutcome::DeferMacros => {
+                let mut st = self.st.lock().unwrap();
+                if st.macro_pending {
+                    st.macro_scans.push(key);
+                } else {
+                    st.scan_seq += 1;
+                    let seq = st.scan_seq;
+                    st.scans.insert((key.0, seq), key);
+                }
+                self.cv.notify_all();
+                return;
+            }
+        };
         let lock = crate::load_profile::span(self.cfg(key.0).session.runtime.profile, "scan-publish-lock", &key.1);
         let mut st = self.st.lock().unwrap();
         drop(lock);
@@ -864,7 +934,7 @@ impl Pool {
                         break Work::Parse(j);
                     }
                     if let Some(key) = Self::next_scan(&st, None) {
-                        break Work::Scan(st.scans.remove(&key).unwrap());
+                        break Work::Scan(st.scans.remove(&key).unwrap(), st.macro_pending);
                     }
                     if st.published == self.crates.len() && st.jobs.iter().all(|q| q.files.is_empty()) {
                         return;
@@ -873,9 +943,9 @@ impl Pool {
                     st = self.cv.wait(st).unwrap();
                 }
             };
-            let _owned = OwnedWork(self, match &w { Work::Scan(k) => format!("the scan of {}", k.1), Work::Parse(j) => format!("the parse of {}", j.path) });
+            let _owned = OwnedWork(self, match &w { Work::Scan(k, _) => format!("the scan of {}", k.1), Work::Parse(j) => format!("the parse of {}", j.path) });
             match w {
-                Work::Scan(k) => self.scan(k),
+                Work::Scan(k, defer) => self.scan(k, defer),
                 Work::Parse(job) => {
                     let ((krate, path), x) = parse_job(crate::parser::lazy_auto(), job, false, self.sink.get());
                     let mut st = self.st.lock().unwrap();
@@ -1165,7 +1235,7 @@ fn scan_included(path: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSe
     let mut toks = Vec::with_capacity(src.len() / 4);
     crate::lexer::lex(&src, edition, &mut toks).ok()?;
     INCLUDING.with(|c| c.borrow_mut().push(path.to_string()));
-    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src, toks, context, surface);
+    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src, toks, context, surface, false).into_option();
     INCLUDING.with(|c| { c.borrow_mut().pop(); });
     Some((hash, s?))
 }
@@ -1395,14 +1465,34 @@ fn inner_macro_use(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
     inner_attrs(src, toks, cfg).iter().any(|a| a.toks.hi > a.toks.lo && crate::cfg::tok_str(p, a.toks.lo as usize) == b"macro_use")
 }
 
+enum ScanOutcome<T> {
+    Done(T),
+    /// An active item-position hosted proc macro was encountered while streaming
+    /// proc-macro build outputs were still pending.
+    DeferMacros,
+    Failed,
+}
+
+impl<T> ScanOutcome<T> {
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Done(v) => Some(v),
+            Self::DeferMacros | Self::Failed => None,
+        }
+    }
+}
+
 /// A file's scan, with its skeleton lex's lazy bodies and their flags (the parse job reads them
 /// and scans no body again).
-fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<FileScan> {
+fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context, defer_hosted_macros: bool) -> ScanOutcome<FileScan> {
     let _profile = crate::load_profile::span(cfg.session.runtime.profile, "prescan", path);
-    let source = context.read_source(path).ok()?;
+    let Ok(source) = context.read_source(path) else { return ScanOutcome::Failed };
     let hash = source.hash_for(path);
-    let (scan, lazy) = scan_text_lexed(path, dir, mpath, krate, edition, cfg, source.src.to_vec().into(), context, false)?;
-    Some((scan, lazy, hash))
+    match scan_text_lexed(path, dir, mpath, krate, edition, cfg, source.src.to_vec().into(), context, false, defer_hosted_macros) {
+        ScanOutcome::Done((scan, lazy)) => ScanOutcome::Done((scan, lazy, hash)),
+        ScanOutcome::DeferMacros => ScanOutcome::DeferMacros,
+        ScanOutcome::Failed => ScanOutcome::Failed,
+    }
 }
 
 fn scan_text(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context) -> Option<Scanned> {
@@ -1410,11 +1500,11 @@ fn scan_text(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg:
 }
 
 fn scan_text_mode(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool) -> Option<Scanned> {
-    scan_text_lexed(path, dir, mpath, krate, edition, cfg, src, context, declarations_only).map(|s| s.0)
+    scan_text_lexed(path, dir, mpath, krate, edition, cfg, src, context, declarations_only, false).into_option().map(|s| s.0)
 }
 
 /// scan_text_mode, with the `lexer::LazyBodyTok`s of its skeleton lex (none for a full lex).
-fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool) -> Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)> {
+fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool, defer_hosted_macros: bool) -> ScanOutcome<(Scanned, Vec<crate::lexer::LazyBodyTok>)> {
     let macro_surface = !declarations_only || cfg.session.options.rs_lazy;
     let src_len = src.len();
     let mut toks;
@@ -1423,8 +1513,8 @@ fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16
         // the scan's lex: the parse's tokens, or (declarations only) the outline's input,
         // whose cfg-active tokens the scan keeps; the outline keeps only its name index
         toks = Vec::with_capacity(src.len() / 4);
-        crate::lexer::lex(&src, edition, &mut toks).ok()?;
-        let (_, active) = context.rust_outline_lexed(path, &src, edition, cfg, &toks)?;
+        if crate::lexer::lex(&src, edition, &mut toks).is_err() { return ScanOutcome::Failed; }
+        let Some((_, active)) = context.rust_outline_lexed(path, &src, edition, cfg, &toks) else { return ScanOutcome::Failed };
         if declarations_only { toks = active; }
         toks.shrink_to_fit();
     } else {
@@ -1433,17 +1523,20 @@ fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16
         if crate::parser::lazy_auto() && !declarations_only {
             // a lazy load's parse keeps the fn bodies it can do later as one token each (W2.3a):
             // they hold no import, module, macro definition or item macro the scan reads
-            crate::lexer::lex_skeleton_into(&src, edition, &mut toks, Some(&mut lazy_meta)).ok()?;
+            if crate::lexer::lex_skeleton_into(&src, edition, &mut toks, Some(&mut lazy_meta)).is_err() { return ScanOutcome::Failed; }
         } else {
-            crate::lexer::lex(&src, edition, &mut toks).ok()?;
+            if crate::lexer::lex(&src, edition, &mut toks).is_err() { return ScanOutcome::Failed; }
         }
         toks.shrink_to_fit();
     }
     if declarations_only && !cfg.session.options.rs_lazy {
         toks = lazy::demand::active_tokens(&src, &toks, cfg);
     }
-    let scanned = scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules })?;
-    Some((scanned, lazy_meta))
+    match scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules }, defer_hosted_macros) {
+        ScanOutcome::Done(scanned) => ScanOutcome::Done((scanned, lazy_meta)),
+        ScanOutcome::DeferMacros => ScanOutcome::DeferMacros,
+        ScanOutcome::Failed => ScanOutcome::Failed,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1498,7 +1591,7 @@ pub(crate) fn new_file_imports(path: &str, mpath: &str, krate: &str, root: &str,
 fn file_imports(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: &[u8], context: &crate::source_context::Context) -> Option<crate::macros::FileImports> {
     let mut toks = Vec::with_capacity(src.len() / 4);
     crate::lexer::lex(src, edition, &mut toks).ok()?;
-    let scan = scan_tokens(path, dir, mpath, krate, edition, cfg, src.len(), src.to_vec().into(), toks, context, ScanSurface::Imports)?;
+    let scan = scan_tokens(path, dir, mpath, krate, edition, cfg, src.len(), src.to_vec().into(), toks, context, ScanSurface::Imports, false).into_option()?;
     Some(crate::macros::FileImports { uses: scan.uses, aliases: scan.aliases, macro_use: scan.macro_use, mods: scan.mods, mod_items: scan.mod_items, inner_macro_use: scan.inner_macro_use })
 }
 
@@ -1512,8 +1605,8 @@ pub(crate) enum ScanSurface {
 }
 
 fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src_len: usize,
-    src: ScanBytes, toks: Vec<Tok>, context: &crate::source_context::Context, surface: ScanSurface,
-) -> Option<Scanned> {
+    src: ScanBytes, toks: Vec<Tok>, context: &crate::source_context::Context, surface: ScanSurface, defer_hosted_macros: bool,
+) -> ScanOutcome<Scanned> {
     // A scan of one of the macro world's crates runs for the world's builder, on whichever thread
     // takes it (a parse worker, a demand plan's discovery). A hosted item macro in it that the boot
     // world lacks (builtins.rs prescan_defs) must not wait for the world, as on the builder's own
@@ -1540,7 +1633,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
     let mut mod_items: Vec<(String, crate::macros::ModItem)> = Vec::new();
     if !file_cfg_active(&src, &toks, cfg) {
         // `#![cfg(false)]` file: removed with its module; nothing in it counts
-        return Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), inner_macro_use: Vec::new(), recursion_limit: None, included: Vec::new() });
+        return ScanOutcome::Done(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), inner_macro_use: Vec::new(), recursion_limit: None, included: Vec::new() });
     }
     let mut inner_macro_uses = Vec::new();
     if inner_macro_use(&src, &toks, cfg) { inner_macro_uses.push(mpath.to_string()); }
@@ -1773,6 +1866,9 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     // builtins.rs prescan_defs)
                     let close = lazy::demand::close(&toks, i + 2);
                     if close < toks.len() && surface == ScanSurface::Macros && decl_attrs(&src, &toks, i, cfg).active {
+                        if defer_hosted_macros {
+                            return ScanOutcome::DeferMacros;
+                        }
                         let arg = &src[toks[i + 2].hi as usize..toks[close].lo as usize];
                         let env = SCAN_ENV.with(|e| e.borrow().clone());
                         defs.extend(crate::builtins::prescan_defs(cfg, &String::from_utf8_lossy(text(i)), arg, krate, env.as_ref()));
@@ -1828,7 +1924,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
             i += 1;
         }
     }
-    Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, inner_macro_use: inner_macro_uses, recursion_limit, included })
+    ScanOutcome::Done(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, inner_macro_use: inner_macro_uses, recursion_limit, included })
 }
 
 /// Starts the pipeline for `crates` (load order): scans (all crates at once, earliest crate
@@ -1965,6 +2061,9 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         stopped: false,
         planning,
         failed: None,
+        macro_pending: streaming,
+        macro_scans: Vec::new(),
+        deferred_table: None,
         loaded: vec![false; n],
         images: restored,
         pending_images,
@@ -2128,7 +2227,7 @@ mod cold_tests {
         let registry = crate::source::SourceRegistry::default().overlay("shared.rs", Arc::from(&source[..]));
         let context = crate::source_context::Context::new("shared.rs", Arc::new(registry), &session);
         for path in ["shared.rs", "./shared.rs"] {
-            let (scan, lazy_meta, hash) = scan_file(path, ".", "test", "test", 2021, &cfg, &context).unwrap();
+            let (scan, lazy_meta, hash) = scan_file(path, ".", "test", "test", 2021, &cfg, &context, false).into_option().unwrap();
             assert_eq!(hash, crate::crate_image::file_hash(path, source));
             let ScanBytes::Owned(src) = scan.src else { panic!("missing owned parse input") };
             let ctx = Arc::new(CrateCtx { context: context.clone(), name: "test".into(), edition: 2021,
@@ -2633,6 +2732,95 @@ mod cold_tests {
         }
         for w in workers { w.join().unwrap(); }
         assert!(pool.st.lock().unwrap().done.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streaming_preload_defers_hosted_macro_scans_and_early_parse_until_macro_closure_done() {
+        struct HostedBangGuard(&'static str);
+        impl Drop for HostedBangGuard {
+            fn drop(&mut self) {
+                crate::macro_reg::REG.with(|r| {
+                    if let Some(reg) = r.borrow_mut().as_mut() {
+                        reg.macros.retain(|(n, _)| n != self.0);
+                    }
+                });
+            }
+        }
+        const HOSTED_BANG: &str = "__relax_test_hosted_bang";
+        crate::macro_reg::REG.with(|r| {
+            let mut slot = r.borrow_mut();
+            let reg = slot.get_or_insert_with(Default::default);
+            let unit = reg.units.len();
+            reg.units.push(crate::macro_reg::UnitInfo {
+                name: "hosted_macro_crate".into(),
+                src_path: String::new(),
+                edition: 2021,
+                features: vec![],
+                deps: vec![],
+                proc_macro: true,
+                harness: false,
+                registry: false,
+                cfgs: vec![],
+                env: vec![],
+            });
+            reg.macros.push((
+                HOSTED_BANG.into(),
+                crate::macro_reg::Entry {
+                    unit,
+                    fname: HOSTED_BANG.into(),
+                    kind: crate::macro_reg::Kind::Bang,
+                },
+            ));
+        });
+        let _guard = HostedBangGuard(HOSTED_BANG);
+
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let dir = std::env::temp_dir().join(format!("relax-stream-macro-defer-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dep_root = dir.join("dep.rs").to_string_lossy().into_owned();
+        let app_root = dir.join("app.rs").to_string_lossy().into_owned();
+        std::fs::write(&dep_root, "pub fn base() -> u32 { 1 }\n").unwrap();
+        // A hosted bang macro at item position must defer prescanning before the macro world's
+        // closure is ready instead of entering the proc-macro host.
+        std::fs::write(&app_root, format!("{HOSTED_BANG}! {{ pub fn generated() -> u32 {{ dep::base() }} }}\n")).unwrap();
+        let cfg = CfgSet::host(sess, &[]);
+        // Direct scan_tokens check: DeferMacros when defer_hosted_macros is true.
+        let ctx = crate::source_context::Context::new(&app_root, Default::default(), sess);
+        let src = std::fs::read(&app_root).unwrap();
+        let mut toks = Vec::new();
+        assert!(crate::lexer::lex(&src, 2021, &mut toks).is_ok());
+        assert!(matches!(
+            scan_tokens(&app_root, dir.to_str().unwrap(), "app", "app", 2021, &cfg, src.len(), src.into(), toks, &ctx, ScanSurface::Macros, true),
+            ScanOutcome::DeferMacros
+        ));
+
+        let crates = vec![
+            PreCrate { is_bin: false, harness: false, name: "dep".into(), root: dep_root.clone(), edition: 2021, cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] },
+            PreCrate { is_bin: false, harness: false, name: "app".into(), root: app_root.clone(), edition: 2021, cfg: cfg.clone(), deps: vec![("dep".into(), "dep".into())], proc_macro: false, image_deps: vec![0], image_dep_names: vec![("dep".into(), "dep".into())] },
+        ];
+        let (pool, workers) = start_preload_streaming(sess, crates, Default::default(), &MacroTable::default(), None, false, Default::default(), vec![false, false]);
+        // Crate 0 has no hosted macros and scans immediately, while crate 1 defers its hosted scan.
+        let dep_ahead = pool.take_ahead(0);
+        assert_eq!(dep_ahead.files, vec![dep_root.clone()]);
+        // Loading crate 0 while macro_pending is still true must not early-start parsing crate 1.
+        pool.crate_loaded(0, Arc::new(MacroTable::default()));
+        {
+            let st = pool.st.lock().unwrap();
+            assert!(st.macro_pending);
+            assert!(st.deferred_table.is_some());
+            assert!(!st.jobs[1].ready);
+        }
+        // Releasing the macro closure re-enqueues the deferred scan and allows crate 1 to publish.
+        pool.macro_closure_done(Ok(()));
+        let app_ahead = pool.take_ahead(1);
+        assert_eq!(app_ahead.files, vec![app_root.clone()]);
+        pool.crate_loaded(1, Arc::new(MacroTable::default()));
+        for path in app_ahead.files {
+            if pool.parse { let _ = pool.wait(sess, 1, &path); }
+        }
+        pool.stop();
+        for w in workers { w.join().unwrap(); }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

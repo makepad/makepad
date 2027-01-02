@@ -906,7 +906,10 @@ impl LateSources {
         };
         for (node, kind, name, hash) in records {
             let key = node_key(node);
-            let env = self.nodes.get(&key)?;
+            let Some(env) = self.nodes.get(&key) else {
+                if crate::sip::is_auxiliary_node(node) { continue; }
+                return None;
+            };
             mirrors.insert((env.name(), kind, name.clone(), hash));
             reads.push((key, kind, name, hash));
         }
@@ -1065,10 +1068,10 @@ impl<'a> Unstow<'a> {
 
 impl Reuse {
     /// The reuse of a one-shot check of `checked` rooted at `root`, in the cache's folder, in the
-    /// store's mode (RELAX_CACHE). None: the cache is off.
+    /// store's mode (RELAX_CACHE). None if off, or no verdict can be read or stored.
     pub(crate) fn open(prog: &Program, root: u32, checked: &[u32]) -> Option<Reuse> {
         let mode = crate::cache::mode_from_env(&prog.session.options)?;
-        let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode);
+        let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode)?;
         if r.write { r.after_std = Some(CheckWrite::default()); }
         Some(r)
     }
@@ -1076,7 +1079,7 @@ impl Reuse {
     /// `open` with the store in `dir`. On: the check stores what it finds. ReadOnly: it stores
     /// nothing. Verify: every crate is checked, nothing stored, and the stored body verdicts are
     /// compared with the bodies' checks.
-    pub(crate) fn open_in(prog: &Program, root: u32, checked: &[u32], dir: &Path, mode: crate::cache::Mode) -> Reuse {
+    pub(crate) fn open_in(prog: &Program, root: u32, checked: &[u32], dir: &Path, mode: crate::cache::Mode) -> Option<Reuse> {
         let (write, verify) = (mode == crate::cache::Mode::On, mode == crate::cache::Mode::Verify);
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
@@ -1085,7 +1088,6 @@ impl Reuse {
         checked.dedup();
         let crates = CrateFiles::index(prog);
         let idents: Vec<u128> = crates.iter().map(|c| c.ident).collect();
-        let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
         let mut is_checked = vec![false; n];
         for &c in &checked { is_checked[c as usize] = true; }
         let closures: Vec<Vec<u32>> = checked.iter().map(|&c| crate::check::dependency_closure(prog, c)).collect();
@@ -1095,12 +1097,6 @@ impl Reuse {
         for &d in closures.iter().flatten() {
             if !prog.crates[d as usize].proc_macro && (is_checked[d as usize] || interface_stands_for(prog, d)) { iface_of[d as usize] = true; }
         }
-        let skipped = skipped_files(prog, None);
-        let text_files = crate_files(prog, &skipped);
-        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
-        let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
-        let env = env_key(prog);
-        let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
         let sources = LateSources::new(prog.crates.iter().enumerate().map(|(i, c)| {
             // ColdFront marks fresh parses restored when their writes are queued.
             // Only a load from an image has no newly encoded front.
@@ -1123,9 +1119,19 @@ impl Reuse {
         if !tracked && std::env::var_os("RELAX_CHECK_TIMES").is_some() {
             eprintln!("check-reuse: untracked reads, attributed {}, caller verdicts eligible {readable}", observed.is_some());
         }
+        // Untracked reads can rule out both replay and publication. The check
+        // still runs in full, without hashing bodies and interfaces for the store.
+        if !readable && !verify { return None; }
+        let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
+        let skipped = skipped_files(prog, None);
+        let text_files = crate_files(prog, &skipped);
+        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
+        let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
+        let env = env_key(prog);
+        let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
         let write = write && tracked;
         let path = store_path(dir, set);
-        let store = if verify || !readable { None } else { open_check_store(&path, write) };
+        let store = if verify { None } else { open_check_store(&path, write) };
         // The active set includes a local fact record per crate, a cached interface per
         // table and a std-clean record. Copy hit payloads only for an upcoming compaction.
         let tables = iface_of.iter().filter(|&&of| of).count();
@@ -1344,7 +1350,7 @@ impl Reuse {
                 r.write = false;
                 r.files = text_files.into_iter().flatten().collect();
                 r.t_keys = t0.elapsed();
-                return r;
+                return Some(r);
             }
             r.run_hit = matches!(store.get_checked(r.run_key), Some((KIND_RUN, _)));
         }
@@ -1352,7 +1358,7 @@ impl Reuse {
         r.store = if !tracked { None } else if verify { open_check_store(&r.path, false) } else { store };
         r.files = text_files.into_iter().flatten().collect();
         r.t_keys = t0.elapsed();
-        r
+        Some(r)
     }
 
     /// The hits whose verdicts were checked against interfaces that changed since.
@@ -2418,5 +2424,37 @@ mod node_tests {
         assert!(sources.now(&node_key(make(Some("x")).node()), LATE_ENV, VAR).is_none());
         crate::sip::note_node_late_input(a.node(), NAME, 0, "untracked", None);
         assert!(sources.snapshot(&late_inputs()).is_none());
+    }
+
+    #[test]
+    fn auxiliary_node_late_reads_stay_out_of_attribution() {
+        isolated_test!(auxiliary_node_late_reads_stay_out_of_attribution);
+        use crate::sip::{is_auxiliary_node, note_auxiliary_node, note_node_late_input, LATE_FILE};
+        const NAME: &str = "check_reuse_aux_node";
+        let make = |name: &str| Arc::new(CrateEnv::new(&crate::crates::CrateNode {
+            name, root: "src/lib.rs", version: "1", edition: 2021, registry: false, host: false,
+            proc_macro: false, bin: false, harness: false, cfg: &[], features: &[], env: &[], deps: &[],
+        }, &[], &[]).unwrap());
+        let main = make(NAME);
+        let other = make("check_reuse_aux_other");
+        let aux = 0x0a05_0001_u128 << 64;
+        let unknown = 0x0a05_0002_u128 << 64;
+        assert_ne!(main.node(), aux);
+        assert_ne!(main.node(), unknown);
+        note_auxiliary_node(aux);
+        assert!(is_auxiliary_node(aux));
+        assert!(!is_auxiliary_node(unknown));
+        let file = "/shared/include.txt";
+        note_node_late_input(main.node(), NAME, LATE_FILE, file, Some(b"main"));
+        note_node_late_input(aux, NAME, LATE_FILE, file, Some(b"aux"));
+        assert_eq!(late_inputs_of_node(aux), [(LATE_FILE, file.to_string(), late_hash(Some(b"aux")))]);
+        let reads = late_inputs();
+        assert_eq!(reads.iter().filter(|(c, k, n, _)| c == NAME && *k == LATE_FILE && n == file).count(), 1);
+        assert!(reads.iter().all(|(c, k, n, h)| !(c == NAME && *k == LATE_FILE && n == file && *h == late_hash(Some(b"aux")))));
+        let sources = LateSources::new([(NAME, Some(&main), false), ("check_reuse_aux_other", Some(&other), false)].into_iter());
+        let attributed = sources.attributed(&reads).expect("an auxiliary node never aborts attribution");
+        assert_eq!(attributed, [(node_key(main.node()), LATE_FILE, file.to_string(), late_hash(Some(b"main")))]);
+        note_node_late_input(unknown, NAME, LATE_FILE, "/unknown/include.txt", Some(b"unknown"));
+        assert!(sources.attributed(&late_inputs()).is_none());
     }
 }
