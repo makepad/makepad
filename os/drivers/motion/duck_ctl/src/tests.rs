@@ -726,7 +726,36 @@ struct Bench<'a> {
     now_us: u64,
     rotation: Quaternion,
     gyro: [f32; 3],
+    feels_g: f32,
     imu_works: bool,
+    legs: Option<Legs>,
+}
+
+/// What the legs of a duck under a policy do.
+#[derive(Clone, Copy)]
+struct Legs {
+    /// What each foot presses on the floor, N.
+    foot_n: f32,
+    rad_s: f32,
+}
+
+const STANDS: Legs = Legs { foot_n: 4.4, rad_s: 0.0 };
+const WALKS: Legs = Legs { foot_n: 4.4, rad_s: 3.0 };
+/// The feet hang, and the policy waves them.
+const FLAILS: Legs = Legs { foot_n: -0.5, rad_s: 4.0 };
+
+/// How far the hip, knee and ankle of a leg fall behind their goals, in rad, to press so on the floor in the standing
+/// pose, by statics: the floor pushes straight up under the ankle.
+fn sags(legs: Legs, gain: f32, volts: f32) -> [f32; 3] {
+    let (hip, knee) = (STANDING[Servo::LeftHipPitch as usize], -STANDING[Servo::LeftKnee as usize]);
+    // How far forward of the joint above it the next one is.
+    let thigh = hip.cos() * -0.0358 + hip.sin() * -0.022;
+    let shank = (hip + knee).sin() * -0.042;
+    let torques = [(thigh + shank) * legs.foot_n, shank * legs.foot_n, 0.0];
+    // The knee turns the other way.
+    let duties = [torques[0], -torques[1], torques[2]].map(|torque| (torque / 0.52 + legs.rad_s / 10.8) * 5.0 / volts);
+    // P gain 128 is one unit of 885 for each of 4096 steps a turn.
+    duties.map(|duty| duty * 885.0 * 128.0 / gain * std::f32::consts::TAU / 4096.0)
 }
 
 impl<'a> Bench<'a> {
@@ -752,7 +781,7 @@ impl<'a> Bench<'a> {
         });
         let line = Rc::new(RefCell::new(Line { servos: servos.into(), rx: VecDeque::new(), sent: vec![], leap: 0, lose_next_reply: false, bytes: 0, clock_us: None, delay_us: 0, turned_on_us: vec![] }));
         let bus = DxlBus::new(Wire(line.clone()), BusConfig { policy, ..BusConfig::default() });
-        Self { duck: DuckController::new(bus, map, config).unwrap(), line, now_us: 1_000_000, rotation: LEVEL, gyro: [0.0; 3], imu_works: true }
+        Self { duck: DuckController::new(bus, map, config).unwrap(), line, now_us: 1_000_000, rotation: LEVEL, gyro: [0.0; 3], feels_g: 1.0, imu_works: true, legs: None }
     }
 
     fn new(config: Config) -> Self {
@@ -782,9 +811,45 @@ impl<'a> Bench<'a> {
     fn steps(&mut self, count: usize) {
         for _ in 0..count {
             self.now_us += TICK_US;
-            let sample = self.imu_works.then_some(ImuSample { rotation: self.rotation, gyro_rad_s: self.gyro, at_us: self.now_us });
+            let sample = self.imu_works.then_some(ImuSample { rotation: self.rotation, gyro_rad_s: self.gyro, feels_g: self.feels_g, at_us: self.now_us });
             self.duck.tick(self.now_us, sample);
+            self.move_legs();
         }
+    }
+
+    fn move_legs(&self) {
+        let Some(legs) = self.legs.filter(|_| self.slot() != "held") else { return };
+        let (goals, volts) = (self.duck.robot_state().goals_rad, self.duck.supply_v());
+        for servo in Servo::ALL.into_iter().take(10).filter(|servo| self.line.borrow().servos[*servo as usize].torque()) {
+            let (i, place) = (servo as usize, *map().get(servo));
+            let side = if i < 5 { 1.0 } else { -1.0 };
+            self.servo(servo, |s| {
+                let gain = (s.get(POSITION_P_GAIN) & 0xffff) as f32;
+                // Hip yaw and roll carry nothing here.
+                let sag = if i % 5 < 2 { 0.0 } else { sags(Legs { rad_s: side * legs.rad_s, ..legs }, gain, volts)[i % 5 - 2] };
+                s.set(PRESENT_POSITION, &place.to_steps(goals[i] - side * sag).unwrap().to_le_bytes());
+                s.set(PRESENT_VELOCITY, &((legs.rad_s / place.to_rad_s(1)).round() as i32).to_le_bytes());
+            });
+        }
+    }
+
+    /// The steps until it is known to be in a hand.
+    fn until_picked_up(&mut self, most: usize) -> Option<usize> {
+        (1..=most).find(|_| {
+            self.steps(1);
+            self.duck.robot_state().picked_up
+        })
+    }
+
+    /// A hand holds it, not quite still.
+    fn hang(&mut self, legs: Legs) {
+        (self.legs, self.gyro, self.feels_g) = (Some(legs), [0.3, 0.2, 0.0], 1.05);
+    }
+
+    /// At rest on its feet.
+    fn put_down(&mut self) {
+        (self.legs, self.gyro, self.feels_g, self.rotation) = (None, [0.0; 3], 1.0, LEVEL);
+        Servo::ALL.into_iter().for_each(|servo| self.servo(servo, |s| s.set(PRESENT_VELOCITY, &[0; 4])));
     }
 
     fn say(&mut self, message: Message) -> Result<(), Refusal> {
@@ -880,6 +945,17 @@ fn servo_maps_are_checked() {
     // Thresholds for a two-cell battery are none for an XL330.
     for wrong in [Config { servo_too_high_v: 7.4, ..Config::default() }, Config { servo_too_low_v: 3.6, ..Config::default() }] {
         assert_eq!(Governor::new(wrong).unwrap_err(), ConfigError::Safety("servo voltage"));
+    }
+    let pickup = PickupConfig::default();
+    for pickup in [
+        PickupConfig { unloaded_n: f32::NAN, ..pickup },
+        PickupConfig { swinging_rad_s: 0.0, ..pickup },
+        PickupConfig { rest_rad_s: -0.1, ..pickup },
+        PickupConfig { ticks: 0, ..pickup },
+        PickupConfig { ticks: 101, ..pickup },
+        PickupConfig { rest_ticks: 0, ..pickup },
+    ] {
+        assert_eq!(Governor::new(Config { pickup, ..Config::default() }).unwrap_err(), ConfigError::Safety("pickup"));
     }
     // Unless somebody has measured it and says so. All of the PWM is then allowed, and every other limit stays.
     let pack = pack();
@@ -1955,7 +2031,9 @@ fn the_policy_sees_the_observation_it_was_trained_on() {
     let rad = |joint: Servo| STANDING[joint as usize];
     let seen = |first: usize, prepare: fn(&mut Bench)| -> [f32; JOINTS] {
         let policy = echo(first, 0.1, &[0.0; JOINTS]);
-        let mut bench = Bench::new(Config::default()).load(PolicySlot::Walk, &policy).standing();
+        // Joints that turn without a load are in a hand, but not here.
+        let pickup = PickupConfig { unloaded_n: -100.0, ..PickupConfig::default() };
+        let mut bench = Bench::new(Config { pickup, ..Config::default() }).load(PolicySlot::Walk, &policy).standing();
         prepare(&mut bench);
         // Long enough for the smoothed targets to arrive, and before a drive command runs out.
         bench.steps(20);
@@ -2053,7 +2131,7 @@ fn without_a_driver_it_slows_down_and_stands() {
 fn an_imu_sample_must_be_newer_than_the_last() {
     let policy = still_policy();
     let mut bench = Bench::new(Config::default()).load(PolicySlot::Walk, &policy).standing();
-    let sample = |at_us| Some(ImuSample { rotation: LEVEL, gyro_rad_s: [0.0; 3], at_us });
+    let sample = |at_us| Some(ImuSample { rotation: LEVEL, gyro_rad_s: [0.0; 3], feels_g: 1.0, at_us });
     let stale = bench.duck.robot_state().telemetry.imu_stale;
     let last = bench.now_us;
     // The last again, one from before it, one a moment too early and one that is not due for long.
@@ -2532,7 +2610,7 @@ fn no_servo_gets_its_torque_to_get_up_after_the_sample_is_old() {
             let line = &mut *bench.line.borrow_mut();
             (line.clock_us, line.delay_us) = (Some(bench.now_us), delay_us);
         }
-        bench.duck.tick(bench.now_us, Some(ImuSample { rotation: LEVEL, gyro_rad_s: [0.0; 3], at_us }));
+        bench.duck.tick(bench.now_us, Some(ImuSample { rotation: LEVEL, gyro_rad_s: [0.0; 3], feels_g: 1.0, at_us }));
         let on = std::mem::take(&mut bench.line.borrow_mut().turned_on_us);
         assert!(message == Message::Init || on.iter().all(|on_us| on_us - at_us <= timeout_us), "{on:?} {at_us}");
         (bench, on.len())
@@ -2671,6 +2749,262 @@ fn a_lean_that_comes_back_is_no_fall() {
     assert_eq!((0..20).position(|_| guard.update(lean(1.5), [0.0; 3])), Some(9));
 }
 
+// ---- In a hand ----
+
+#[test]
+fn the_legs_tell_what_the_feet_carry() {
+    let load = |legs: Legs, gain: u16, volts: f32| {
+        let sags = sags(legs, gain.into(), volts);
+        let mut readings = [ServoReading { rad_s: legs.rad_s, ..ServoReading::default() }; SERVOS];
+        let goals: [f32; SERVOS] = std::array::from_fn(|i| STANDING.get(i).copied().unwrap_or(0.0));
+        readings.iter_mut().zip(goals).for_each(|(reading, goal)| reading.rad = goal);
+        for (i, sag) in sags.into_iter().enumerate() {
+            readings[2 + i].rad -= sag;
+            // The right leg mirrors the left, and so does its swing.
+            (readings[7 + i].rad, readings[7 + i].rad_s) = (-readings[2 + i].rad, -readings[2 + i].rad_s);
+        }
+        let speed = (legs.rad_s * 10.0) as i8;
+        let before = [[speed; 3], [-speed; 3]];
+        feet_load(&LegDrive { readings: &readings, goals: &goals, gains: &[gain; SERVOS], supply_v: volts }, &before, [0.0, 0.0, -1.0])
+    };
+    for (gain, volts) in [(200, 5.0), (200, 7.4), (400, 7.4)] {
+        for (legs, least, most) in [(STANDS, 1.5, 9.0), (WALKS, 1.5, 9.0), (Legs { foot_n: 0.0, rad_s: 3.0 }, -0.05, 0.05), (FLAILS, -1.0, -0.1)] {
+            let load = load(legs, gain, volts);
+            assert!((least..most).contains(&load), "{load} N with {} N on each foot at {gain} and {volts} V", legs.foot_n);
+        }
+    }
+}
+
+#[test]
+fn a_duck_on_the_floor_is_not_picked_up() {
+    let policy = still_policy();
+    let slots = [PolicySlot::Walk, PolicySlot::StandUp, PolicySlot::SitToggle, PolicySlot::GroundPick, PolicySlot::KickLeft, PolicySlot::KickRight];
+    let bench = || {
+        let config = Config { on_fall: OnFall::StandUp { attempts: 3 }, ..Config::default() };
+        let mut bench = slots.into_iter().fold(Bench::new(config), |bench, slot| bench.load(slot, &policy)).standing();
+        (bench.legs, bench.gyro) = (Some(STANDS), [0.0, 0.5, 0.0]);
+        bench
+    };
+    let stays = |bench: &mut Bench, steps: usize| {
+        assert_eq!(bench.until_picked_up(steps), None, "{}", bench.slot());
+        assert_eq!((bench.torques(), bench.duck.fault()), (SERVOS, None));
+    };
+    stays(&mut bench(), 200);
+    let mut walking = bench();
+    walking.legs = Some(WALKS);
+    for i in 0..200 {
+        walking.say(Message::Drive([if i / 20 % 2 == 0 { 0.5 } else { -0.5 }, 0.0, 1.0])).unwrap();
+        stays(&mut walking, 1);
+    }
+    for skill in [SkillRequest::KickLeft, SkillRequest::KickRight, SkillRequest::SitToggle, SkillRequest::GroundPick] {
+        let mut bench = bench();
+        bench.legs = Some(WALKS);
+        bench.say(Message::Skill(skill)).unwrap();
+        stays(&mut bench, 200);
+    }
+    // The dip of the pick throws the legs for a moment.
+    let mut pick = bench();
+    pick.say(Message::Skill(SkillRequest::GroundPick)).unwrap();
+    pick.legs = Some(FLAILS);
+    stays(&mut pick, 10);
+    pick.legs = Some(STANDS);
+    stays(&mut pick, 200);
+    // Friction hides what a splayed stand carries. It is at rest.
+    let mut splayed = bench();
+    splayed.put_down();
+    splayed.legs = Some(Legs { foot_n: 0.0, rad_s: 0.0 });
+    stays(&mut splayed, 300);
+    // Knocked into the air it feels no weight.
+    let mut knocked = bench();
+    knocked.feels_g = 0.3;
+    stays(&mut knocked, 3);
+    knocked.legs = Some(FLAILS);
+    stays(&mut knocked, 12);
+
+    // On its back it waves its legs to get up, yields when that takes long, and the floor holds it.
+    let mut down = bench();
+    down.legs = None;
+    fall(&mut down, WireMode::Idle);
+    down.steps(45);
+    for _ in 0..2 {
+        assert_eq!(down.slot(), "stand_up");
+        (down.legs, down.gyro) = (Some(FLAILS), [0.0, 2.0, 0.0]);
+        let yields = (1..=80).find(|_| {
+            down.steps(1);
+            down.slot() == "held"
+        });
+        assert!(yields.is_some_and(|steps| steps >= 50), "{yields:?}");
+        (down.legs, down.gyro) = (None, [0.0; 3]);
+        assert_eq!(down.until_picked_up(45), None);
+    }
+    assert_eq!((down.slot().as_str(), down.torques()), ("stand_up", SERVOS));
+    down.put_down();
+    down.steps(15);
+    assert_eq!((down.duck.mode(), down.duck.fault()), (WireMode::Stand, None));
+}
+
+/// On its feet and then off them.
+fn lifted<'a>(policy: &'a [u8], drive: [f32; 3]) -> Bench<'a> {
+    let config = Config { on_fall: OnFall::StandUp { attempts: 12 }, ..Config::default() };
+    let mut bench = Bench::new(config).load(PolicySlot::Walk, policy).load(PolicySlot::StandUp, policy).standing();
+    bench.legs = Some(if drive == [0.0; 3] { STANDS } else { WALKS });
+    bench.driven(50, drive);
+    bench.hang(FLAILS);
+    bench
+}
+
+fn limp_in_hand(bench: &Bench) {
+    let state = bench.duck.robot_state();
+    assert_eq!((state.picked_up, state.limp, state.mode, bench.torques()), (true, true, WireMode::Limp, 0));
+    assert_eq!((state.telemetry.limited_by.as_str(), bench.duck.hold(), bench.duck.fault()), ("picked_up", Hold::PickedUp, None));
+}
+
+#[test]
+fn a_lifted_duck_goes_limp_and_stays_so() {
+    let policy = still_policy();
+    for drive in [[0.0; 3], [0.5, 0.0, 0.0]] {
+        let mut bench = lifted(&policy, drive);
+        let steps = bench.until_picked_up(50).unwrap();
+        assert!((3..=15).contains(&steps), "{} ms", 20 * steps);
+        // In the very step that sees it.
+        limp_in_hand(&bench);
+        // Zero-drive heartbeats in the hand must not clear the pickup hold.
+        assert_eq!(bench.say(Message::Drive([0.0; 3])), Ok(()));
+        limp_in_hand(&bench);
+        bench.line.borrow_mut().sent.clear();
+        // However it is turned about.
+        for pitch in [0.0, 0.8, 1.6, 3.1, 0.0] {
+            bench.rotation = pitched(pitch);
+            bench.steps(100);
+            limp_in_hand(&bench);
+        }
+        // Without an IMU nobody knows that it was put down.
+        bench.put_down();
+        bench.imu_works = false;
+        bench.steps(100);
+        limp_in_hand(&bench);
+        assert!(!bench.was_turned_on());
+    }
+    // Calm legs take longer.
+    let mut calm = lifted(&policy, [0.0; 3]);
+    calm.legs = Some(Legs { rad_s: 0.0, ..FLAILS });
+    let steps = calm.until_picked_up(100).unwrap();
+    assert!((75..=90).contains(&steps), "{steps}");
+    limp_in_hand(&calm);
+}
+
+#[test]
+fn it_does_not_get_up_in_a_hand() {
+    let policy = still_policy();
+    // Tilted before its legs tell, it yields. It never lies still, so no floor has it.
+    let mut tilted = lifted(&policy, [0.0; 3]);
+    tilted.legs = Some(STANDS);
+    (tilted.rotation, tilted.gyro) = (pitched(0.6), [0.0, 3.0, 0.0]);
+    tilted.steps(3);
+    assert_eq!(tilted.duck.fault(), Some(Fault::Fell));
+    tilted.gyro = [0.3, 0.2, 0.0];
+    for _ in 0..130 {
+        tilted.steps(1);
+        assert_ne!(tilted.slot(), "stand_up");
+    }
+    limp_in_hand(&tilted);
+
+    // Lifted while it gets up.
+    let mut rising = Bench::new(Config { on_fall: OnFall::StandUp { attempts: 12 }, ..Config::default() }).load(PolicySlot::Walk, &policy).load(PolicySlot::StandUp, &policy);
+    rising.rotation = pitched(1.5);
+    rising.steps(2);
+    rising.say(Message::Skill(SkillRequest::StandUp)).unwrap();
+    rising.steps(40);
+    assert_eq!(rising.slot(), "stand_up");
+    rising.hang(FLAILS);
+    assert!(rising.until_picked_up(200).is_some());
+    limp_in_hand(&rising);
+}
+
+#[test]
+fn a_duck_that_is_put_down_is_ready_at_once() {
+    let policy = still_policy();
+    let held = || {
+        let mut bench = lifted(&policy, [0.5, 0.0, 0.0]);
+        bench.until_picked_up(50).unwrap();
+        bench.steps(50);
+        limp_in_hand(&bench);
+        bench
+    };
+    // At rest it is down. Nothing moves until somebody asks for it.
+    let mut rests = held();
+    rests.put_down();
+    rests.steps(34);
+    limp_in_hand(&rests);
+    // A nudge starts that anew.
+    rests.gyro = [0.0, 0.2, 0.0];
+    rests.steps(1);
+    rests.gyro = [0.0; 3];
+    rests.steps(34);
+    limp_in_hand(&rests);
+    rests.steps(1);
+    let state = rests.duck.robot_state();
+    assert_eq!((state.picked_up, state.limp, state.telemetry.limited_by.as_str(), rests.torques()), (false, true, "none", 0));
+    rests.steps(200);
+    assert_eq!(rests.torques(), 0);
+    rests = rests.standing();
+    assert!(!rests.duck.robot_state().picked_up);
+
+    // Asked for, it need not wait so long, only be still.
+    for (message, mode) in [(Message::Enable, WireMode::Stand), (Message::Skill(SkillRequest::StandUp), WireMode::Stand)] {
+        let mut asked = held();
+        asked.gyro = [0.0, 2.0, 0.0];
+        asked.steps(1);
+        assert_eq!(asked.say(message), Err(Refusal::Held(Hold::PickedUp)), "{message:?}");
+        asked.steps(20);
+        limp_in_hand(&asked);
+        asked.put_down();
+        asked.steps(5);
+        limp_in_hand(&asked);
+        assert_eq!(asked.say(message), Ok(()), "{message:?}");
+        assert!(!asked.duck.robot_state().picked_up);
+        asked.steps(80);
+        assert_eq!((asked.duck.mode(), asked.duck.fault(), asked.torques(), asked.duck.robot_state().picked_up), (mode, None, SERVOS, false), "{message:?}");
+    }
+    // `Init` takes the pose wherever it is, so nothing can keep the duck from being used.
+    let mut init = held();
+    init.say(Message::Init).unwrap();
+    init.steps(60);
+    assert_eq!((init.duck.mode(), init.duck.hold(), init.torques(), init.duck.robot_state().picked_up), (WireMode::Idle, Hold::None, SERVOS, false));
+    // And lifted again it is seen again.
+    init.put_down();
+    init.steps(10);
+    init = init.standing();
+    init.hang(FLAILS);
+    assert!(init.until_picked_up(15).is_some());
+}
+
+#[test]
+fn a_release_and_a_stop_come_before_the_hand() {
+    let policy = still_policy();
+    for (message, mode, fault) in [(Message::Relax, WireMode::Limp, None), (Message::EStop, WireMode::EmergencyStop, Some(Fault::EStop))] {
+        // While the legs wave but do not tell yet, and in the hand.
+        for steps in [2, 60] {
+            let mut bench = lifted(&policy, [0.5, 0.0, 0.0]);
+            bench.steps(steps);
+            bench.say(message).unwrap();
+            assert_eq!((bench.torques(), bench.duck.mode(), bench.duck.fault()), (0, mode, fault), "{message:?} without a step");
+            bench.steps(50);
+            assert_eq!((bench.torques(), bench.duck.mode(), bench.duck.fault()), (0, mode, fault), "{message:?} after {steps}");
+            // Put down, a stop is still one.
+            bench.put_down();
+            bench.steps(50);
+            assert!(!bench.duck.robot_state().picked_up);
+            assert_eq!(bench.say(Message::Enable), if fault.is_some() { Err(Refusal::Stopped) } else { Ok(()) });
+            bench.steps(60);
+            assert_eq!(bench.torques(), if fault.is_some() { 0 } else { SERVOS });
+            bench.say(Message::Init).unwrap();
+            bench.steps(60);
+            assert_eq!((bench.torques(), bench.duck.fault()), (SERVOS, None));
+        }
+    }
+}
+
 // ---- The IMU chip ----
 
 /// An LSM6DSV16X: its registers and the words in its FIFO.
@@ -2795,7 +3129,7 @@ fn the_board_on_the_servo_bus_gives_the_bodys_attitude() {
 
     for bytes in SAMPLES {
         let raw = RawSample::parse(&bytes);
-        let g = raw.accel.map(|v| f32::from(v) / 8192.0);
+        let g = raw.accel_g();
         let norm = g.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 0.991).abs() < 1e-3, "{norm}");
         let mut imu = mounted(LEVEL);
@@ -2806,6 +3140,7 @@ fn the_board_on_the_servo_bus_gives_the_bodys_attitude() {
         let sample = imu.poll(&mut line.reader(), 20_000).unwrap().unwrap();
         // At rest the accelerometer measures straight up. Another reading of the words is 6 degrees off.
         near(projected_gravity(sample.rotation), g.map(|v| -v / norm), 0.006);
+        assert!((sample.feels_g - norm).abs() < 1e-6);
         assert!(sample.at_us == 20_000 && sample.gyro_rad_s.iter().all(|v| v.abs() < 0.01), "{sample:?}");
     }
     assert_eq!(RawSample::parse(&SAMPLES[2]), RawSample { gyro: [-17, 20, 13], rotation: [0xb694, 0x3901, 0xb92e], accel: [2898, -7516, -993], seq: 1020 });
@@ -2816,6 +3151,8 @@ fn the_board_on_the_servo_bus_gives_the_bodys_attitude() {
     sample[..2].copy_from_slice(&1000i16.to_le_bytes());
     // By 60 degrees about the sensor's x, across the end of the count.
     sample[6..8].copy_from_slice(&0x3800u16.to_le_bytes());
+    // The accelerometer's x, half a g.
+    sample[12..14].copy_from_slice(&4096i16.to_le_bytes());
     sample[16] = 1;
     count(&mut sample, u16::MAX);
     line.serial_mut().sample = sample;
@@ -2824,6 +3161,7 @@ fn the_board_on_the_servo_bus_gives_the_bodys_attitude() {
     let first = turned.poll(&mut line.reader(), 20_000).unwrap().unwrap();
     near(projected_gravity(first.rotation), [0.866, 0.0, -0.5], 1e-3);
     near(first.gyro_rad_s, [0.0, 0.305_43, 0.0], 1e-4);
+    assert!((first.feels_g - 0.5).abs() < 1e-3);
 
     // What is not newer, or makes no sense, leaves the last one with its old time.
     let mut expect = |seq: u16, change: &dyn Fn(&mut [u8; 20]), now_us: u64, newer: bool| {

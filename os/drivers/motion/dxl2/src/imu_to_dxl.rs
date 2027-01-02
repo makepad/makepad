@@ -27,6 +27,8 @@ impl RawSample {
     pub const BYTES: usize = 20;
     /// 17.5 mdps.
     pub const GYRO_RAD_S: f32 = 0.0175 * core::f32::consts::PI / 180.0;
+    /// 1/8192 g.
+    pub const ACCEL_G: f32 = 1.0 / 8192.0;
 
     pub fn parse(bytes: &[u8; Self::BYTES]) -> Self {
         let word = |n: usize| u16::from_le_bytes([bytes[2 * n], bytes[2 * n + 1]]);
@@ -36,5 +38,9 @@ impl RawSample {
 
     pub fn gyro_rad_s(&self) -> [f32; 3] {
         self.gyro.map(|v| f32::from(v) * Self::GYRO_RAD_S)
+    }
+
+    pub fn accel_g(&self) -> [f32; 3] {
+        self.accel.map(|v| f32::from(v) * Self::ACCEL_G)
     }
 }

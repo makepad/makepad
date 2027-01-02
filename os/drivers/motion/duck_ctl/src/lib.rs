@@ -32,7 +32,7 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use config::{AboveRating, Config, OnFall, Servo, ServoConfig, ServoMap, Supply, JOINTS, SERVOS};
+pub use config::{AboveRating, Config, OnFall, PickupConfig, Servo, ServoConfig, ServoMap, Supply, JOINTS, SERVOS};
 pub use controller::{check_policy, BodyMount, DuckController, DxlBodyImu, ImuSample, LsmBodyImu, PolicySlot, Refusal};
 pub use policy::{MlpPolicy, PolicyError};
 pub use safety::Fault;

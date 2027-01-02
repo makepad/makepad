@@ -2,7 +2,7 @@
 
 use crate::config::{Config, ConfigError, OnFall, Servo, ServoMap, JOINTS, POLICY_JOINTS, SERVOS, STANDING, TICK_S, TICK_US};
 use crate::policy::{sin_cos_turns, MlpPolicy, PolicyError, Scratch};
-use crate::safety::{is_still, start_goal, ticks, FallGuard, Fault, Governor, Hold, ServoReading, UPRIGHT_Z};
+use crate::safety::{length, start_goal, ticks, FallGuard, Fault, Governor, Hold, LegDrive, PickupGuard, ServoReading, UPRIGHT_Z};
 use crate::wire::{Message, PolicySlotInfo, RobotState, ShortStr, SkillRequest, Telemetry, WireMode, POLICY_SLOTS};
 use dxl2::imu_to_dxl::{self, RawSample};
 use dxl2::{xl330, BusReader, DxlBus, DxlError, HalfDuplexSerial, SyncReadKind};
@@ -17,6 +17,8 @@ pub struct ImuSample {
     pub rotation: Quaternion,
     /// About the body's axes.
     pub gyro_rad_s: [f32; 3],
+    /// How strong an acceleration it feels: 1 g at rest, and from a source that does not tell it.
+    pub feels_g: f32,
     /// When it was measured, by the clock that [`DuckController::tick`] is given.
     pub at_us: u64,
 }
@@ -25,7 +27,7 @@ impl ImuSample {
     fn is_sound(&self) -> bool {
         let Quaternion { w, x, y, z } = self.rotation;
         // Also false for NaN.
-        (0.98..=1.02).contains(&(w * w + x * x + y * y + z * z)) && self.gyro_rad_s.iter().all(|v| v.is_finite())
+        (0.98..=1.02).contains(&(w * w + x * x + y * y + z * z)) && self.gyro_rad_s.iter().chain([&self.feels_g]).all(|v| v.is_finite())
     }
 }
 
@@ -45,8 +47,8 @@ impl BodyMount {
     }
 
     /// From the sensor's attitude and turning rate to the body's.
-    fn sample(self, rotation: Quaternion, gyro_rad_s: [f32; 3], at_us: u64) -> ImuSample {
-        ImuSample { rotation: compose(rotation, conjugate(self.0)), gyro_rad_s: rotate(self.0, gyro_rad_s), at_us }
+    fn sample(self, rotation: Quaternion, gyro_rad_s: [f32; 3], feels_g: f32, at_us: u64) -> ImuSample {
+        ImuSample { rotation: compose(rotation, conjugate(self.0)), gyro_rad_s: rotate(self.0, gyro_rad_s), feels_g, at_us }
     }
 }
 
@@ -93,7 +95,7 @@ impl LsmBodyImu {
         })?;
         if let Some(rotation) = newest {
             let gyro = self.chip.read_gyro(bus)?;
-            self.latest = Some(self.mount.sample(rotation, gyro, now_us));
+            self.latest = Some(self.mount.sample(rotation, gyro, 1.0, now_us));
         }
         Ok(self.latest)
     }
@@ -140,7 +142,7 @@ impl DxlBodyImu {
         }
         let [x, y, z] = raw.rotation.map(half_to_f32);
         if let Some(rotation) = Quaternion::from_imaginary(x, y, z) {
-            self.latest = Some(self.mount.sample(rotation, raw.gyro_rad_s(), now_us));
+            self.latest = Some(self.mount.sample(rotation, raw.gyro_rad_s(), length(raw.accel_g()), now_us));
         }
     }
 }
@@ -218,8 +220,9 @@ const YIELD_GAIN: u16 = 50;
 /// A seated duck that was told to: rising, then settling.
 const RISE_TICKS: u16 = ticks(3.0);
 const STAND_UP_TICKS: u16 = ticks(3.0);
-const YIELD_STILL_TICKS: u16 = ticks(0.2);
-const YIELD_MOST_TICKS: u16 = ticks(1.5);
+const YIELD_STILL_TICKS: u8 = ticks(0.2) as u8;
+/// What still moves then is in a hand.
+const YIELD_MOST_TICKS: u16 = ticks(2.5);
 /// By this step every joint must have taken the soft gain: one is for a lost reply.
 const YIELD_SOFT_TICKS: u16 = GAIN_TICKS + 1;
 /// The way to the standing pose before the `StandUp` policy. Every joint takes all of it, so that none drags
@@ -319,8 +322,21 @@ enum State {
     Homing(Next),
     Holding,
     Balancing(PolicySlot),
-    /// Yields to the floor until it lies still.
-    Falling { steps: u16, still: u16 },
+    /// Yields until it lies still: then the floor has it.
+    Falling { steps: u16 },
+}
+
+/// Why a step ends without goals.
+enum Halt {
+    Fault(Fault),
+    /// Somebody holds the duck. That is no fault, and no reason to get up.
+    PickedUp,
+}
+
+impl From<Fault> for Halt {
+    fn from(fault: Fault) -> Self {
+        Self::Fault(fault)
+    }
 }
 
 /// Why a command does nothing.
@@ -471,16 +487,17 @@ pub struct DuckController<'a, S> {
     supply_v: f32,
     bus_errors: u16,
     /// Whose turn it is to have its torque read back.
-    torque_turn: usize,
+    torque_turn: u8,
     /// Those to read back out of turn, a bit each, and the last one that was.
     torque_due: u16,
-    torque_again: usize,
+    torque_again: u8,
     /// How many times in a row each one's torque could not be read.
     torque_unread: [u8; SERVOS],
 
     imu: Option<ImuSample>,
     imu_stale: u32,
     fall: FallGuard,
+    pickup: PickupGuard,
     stand_ups_left: u8,
     ramp: Ramp,
 
@@ -558,6 +575,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             imu: None,
             imu_stale: 0,
             fall: FallGuard::default(),
+            pickup: PickupGuard::default(),
             stand_ups_left: 0,
             ramp: Ramp { from: [0.0; JOINTS], steps: 0 },
             drive: [0.0; 3],
@@ -593,6 +611,11 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
 
     pub fn hold(&self) -> Hold {
         self.hold
+    }
+
+    /// Whether somebody holds the duck, and what it goes by.
+    pub fn pickup(&self) -> &PickupGuard {
+        &self.pickup
     }
 
     pub fn readings(&self) -> &[ServoReading; SERVOS] {
@@ -703,6 +726,8 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             // It would stiffen joints that are to yield to the floor.
             Message::Init if matches!(self.state, State::Falling { .. }) => return Err(Refusal::Busy),
             Message::Init => {
+                // It only takes the pose. So no shaking floor can keep the duck from being used.
+                self.set_down();
                 self.forget_commands();
                 if self.powered() {
                     (self.state, self.fault, self.hold) = (State::Homing(Next::Hold), None, Hold::None);
@@ -745,6 +770,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         if !self.has(PolicySlot::Walk) && !self.has(PolicySlot::Stand) {
             return Err(Refusal::NoPolicy);
         }
+        self.leave_hand()?;
         match self.state {
             State::Limp => self.pending = Some(Next::Balance),
             State::Homing(Next::Hold) | State::Holding => self.state = State::Homing(Next::Balance),
@@ -765,7 +791,10 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
                 return Err(Refusal::NoPolicy);
             }
         }
-        (self.drive, self.drive_at_us, self.hold) = (drive, now_us, Hold::None);
+        (self.drive, self.drive_at_us) = (drive, now_us);
+        if self.hold != Hold::PickedUp {
+            self.hold = Hold::None;
+        }
         Ok(())
     }
 
@@ -786,6 +815,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
                 if self.attitude_at(now_us.max(self.now_us)).is_none() {
                     return Err(Refusal::NoImu);
                 }
+                self.leave_hand()?;
                 (self.fault, self.hold) = (None, Hold::None);
                 self.stand_ups_left = self.governor.config.on_fall.attempts().saturating_sub(1);
                 if self.powered() {
@@ -801,6 +831,22 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             _ => return Err(Refusal::MustStand),
         }
         Ok(())
+    }
+
+    /// A duck in a hand takes its torque only once it is held still.
+    fn leave_hand(&mut self) -> Result<(), Refusal> {
+        if self.pickup.is_picked_up() && !self.pickup.is_steady() {
+            return Err(Refusal::Held(Hold::PickedUp));
+        }
+        self.set_down();
+        Ok(())
+    }
+
+    fn set_down(&mut self) {
+        self.pickup.set_down();
+        if self.hold == Hold::PickedUp {
+            self.hold = Hold::None;
+        }
     }
 
     // ---- Torque ----
@@ -917,13 +963,20 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         }
     }
 
+    /// Lets go of every joint in this step, and stays so until the duck is set down.
+    fn go_limp_in_hand(&mut self) {
+        (self.state, self.fault, self.hold) = (State::Limp, None, Hold::PickedUp);
+        self.pickup.pick_up();
+        self.release();
+    }
+
     fn fail(&mut self, fault: Fault) {
         let gets_up = self.has(PolicySlot::StandUp) && self.governor.spares(&self.readings) == Hold::None;
         if let (Fault::Fell, OnFall::StandUp { attempts: attempts @ 1.. }, true) = (fault, self.governor.config.on_fall, gets_up) {
             self.fault = Some(fault);
             self.forget_commands();
             self.stand_ups_left = attempts - 1;
-            self.state = State::Falling { steps: 0, still: 0 };
+            self.state = State::Falling { steps: 0 };
             return;
         }
         self.stop(fault);
@@ -1130,6 +1183,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
     fn step(&mut self, now_us: u64, imu: Option<ImuSample>) {
         self.keep_time(now_us);
         self.take_imu(imu);
+        self.watch_hand();
         if self.needs_silence() {
             return self.stop_again();
         }
@@ -1138,8 +1192,10 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             self.supply_v += (volts - self.supply_v) * if self.supply_v == 0.0 { 1.0 } else { 0.05 };
         }
         if self.powered() {
-            if let Err(fault) = self.drive_servos() {
-                self.fail(fault);
+            match self.drive_servos() {
+                Ok(()) => {}
+                Err(Halt::Fault(fault)) => self.fail(fault),
+                Err(Halt::PickedUp) => self.go_limp_in_hand(),
             }
         } else if self.is_stopping() {
             self.ask_the_rest();
@@ -1177,12 +1233,12 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
     fn torque_checks(&mut self) -> [Option<Servo>; 2] {
         let restarting = if let Reboot::Waiting { servos, .. } = self.reboot { servos } else { 0 };
         let is_left_out = |i: &usize| self.unconfirmed >> i & 1 != 0 || (restarting >> i & 1 != 0 && self.readings[*i].silent > 0);
-        let turn = self.torque_turn;
-        let mut after_last = (1..=SERVOS).map(|i| (self.torque_again + i) % SERVOS);
+        let (turn, last) = (usize::from(self.torque_turn), usize::from(self.torque_again));
+        let mut after_last = (1..=SERVOS).map(|i| (last + i) % SERVOS);
         let again = after_last.find(|i| *i != turn && self.torque_due >> i & 1 != 0 && !is_left_out(i));
         let in_turn = Some(turn).filter(|i| !is_left_out(i));
-        self.torque_turn = (turn + 1) % SERVOS;
-        self.torque_again = again.unwrap_or(self.torque_again);
+        self.torque_turn = ((turn + 1) % SERVOS) as u8;
+        self.torque_again = again.unwrap_or(last) as u8;
         [again, in_turn].map(|i| i.map(|i| Servo::ALL[i]))
     }
 
@@ -1235,6 +1291,15 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         match sample.filter(|sample| sample.is_sound() && sample.at_us <= self.now_us) {
             Some(sample) if self.imu.is_none_or(|last| sample.at_us > last.at_us) => self.imu = Some(sample),
             _ => self.imu_stale = self.imu_stale.saturating_add(1),
+        }
+    }
+
+    /// Whether it lies at rest. In a hand that ends it.
+    fn watch_hand(&mut self) {
+        let (config, imu) = (&self.governor.config.pickup, self.attitude().and(self.imu));
+        self.pickup.watch_body(config, imu.map(|imu| [length(imu.gyro_rad_s), imu.feels_g]));
+        if self.pickup.is_picked_up() && self.pickup.has_rested(config.rest_ticks) {
+            self.set_down();
         }
     }
 
@@ -1316,7 +1381,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         (count > 0).then(|| heard().map(|reading| reading.volts).sum::<f32>() / count as f32)
     }
 
-    fn drive_servos(&mut self) -> Result<(), Fault> {
+    fn drive_servos(&mut self) -> Result<(), Halt> {
         self.governor.servos(&self.readings, false)?;
         self.governor.supply(&self.readings, false)?;
         self.check_torque()?;
@@ -1330,7 +1395,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             _ => self.beak,
         };
         goals.rad[Servo::Beak as usize] = beak.min_rad + open * (beak.max_rad - beak.min_rad);
-        self.send(&goals, unknown)
+        Ok(self.send(&goals, unknown)?)
     }
 
     /// How far the ground pick opens the beak at this step: it closes on what it came for.
@@ -1358,7 +1423,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         Ok(())
     }
 
-    fn decide(&mut self) -> Result<Goals, Fault> {
+    fn decide(&mut self) -> Result<Goals, Halt> {
         let config = self.governor.config;
         let pose = Goals { rad: standing(), gain: POSE_GAIN, pace: Pace::AtMost(config.homing_rad_s) };
         match self.state {
@@ -1383,17 +1448,17 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
                 }
                 Ok(Goals { pace: Pace::AtMost(config.head_rad_s), ..pose })
             }
-            State::Falling { steps, still } => {
+            State::Falling { steps } => {
                 self.check_rise()?;
-                let (_, gyro) = self.attitude().ok_or(Fault::ImuLost)?;
                 if let (Some(joint), YIELD_SOFT_TICKS..) = (self.lacks_gain(YIELD_GAIN), steps) {
-                    return Err(Fault::StaysStiff(joint));
+                    return Err(Fault::StaysStiff(joint).into());
                 }
-                let still = if is_still(gyro) { still + 1 } else { 0 };
-                if still >= YIELD_STILL_TICKS || steps >= YIELD_MOST_TICKS {
+                if steps >= YIELD_STILL_TICKS.into() && self.pickup.has_rested(YIELD_STILL_TICKS) {
                     self.start_ramp();
+                } else if steps >= YIELD_MOST_TICKS {
+                    return Err(Halt::PickedUp);
                 } else {
-                    self.state = State::Falling { steps: steps + 1, still };
+                    self.state = State::Falling { steps: steps + 1 };
                 }
                 // Every joint softly where it is.
                 Ok(Goals { rad: self.measured(), gain: YIELD_GAIN, pace: Pace::AtMost(f32::MAX) })
@@ -1476,6 +1541,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         (self.last_action, self.drive_applied) = ([0.0; JOINTS], [0.0; 3]);
         self.targets = POLICY_JOINTS.map(|joint| STANDING[joint as usize]);
         self.fall = FallGuard::default();
+        self.pickup.forget_legs();
     }
 
     /// Goes on from the last policy's action and targets, as in training.
@@ -1487,20 +1553,34 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         if self.has(PolicySlot::Stand) { PolicySlot::Stand } else { PolicySlot::Walk }
     }
 
-    fn balance(&mut self, slot: PolicySlot) -> Result<Goals, Fault> {
+    fn balance(&mut self, slot: PolicySlot) -> Result<Goals, Halt> {
         let (gravity, gyro) = self.attitude().ok_or(Fault::ImuLost)?;
         let fell = self.fall.update(gravity, gyro);
+        // A lost reply tells nothing of the legs.
+        if self.unsent == [0; SERVOS] && self.readings.iter().all(|reading| reading.silent == 0) {
+            let legs = LegDrive { readings: &self.readings, goals: &self.goals, gains: &self.gains, supply_v: self.supply_v };
+            // Before the fall guard has its say: a duck that is tilted in a hand does not fall.
+            if self.pickup.watch_legs(&self.governor.config.pickup, slot, &legs, gravity, self.imu.map_or(1.0, |imu| imu.feels_g)) {
+                return Err(Halt::PickedUp);
+            }
+        }
         if slot == PolicySlot::StandUp {
             if self.fall.armed() {
                 self.fault = None;
                 self.run(self.resting_slot());
-            } else if self.steps >= STAND_UP_TICKS {
+            } else if self.steps >= STAND_UP_TICKS || self.pickup.waves() {
                 if self.stand_ups_left == 0 {
-                    return Err(Fault::StandUpFailed);
+                    return Err(Fault::StandUpFailed.into());
                 }
                 self.check_rise()?;
                 if self.stand_ups_left != OnFall::UNTIL_UP - 1 {
                     self.stand_ups_left -= 1;
+                }
+                if self.pickup.waves() {
+                    // On its back on the floor, or in a hand: yielding tells.
+                    self.pickup.forget_legs();
+                    self.state = State::Falling { steps: 0 };
+                    return Ok(Goals { rad: self.measured(), gain: YIELD_GAIN, pace: Pace::AtMost(f32::MAX) });
                 }
                 // Again from the pose, at once: it lies already, and has nothing to yield to. What the joints
                 // pushed against is let go of in this step.
@@ -1508,7 +1588,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
                 return Ok(Goals { rad: self.measured(), gain: POSE_GAIN, pace: Pace::Follow });
             }
         } else if fell {
-            return Err(Fault::Fell);
+            return Err(Fault::Fell.into());
         }
         let spares = self.governor.spares(&self.readings);
         if spares != Hold::None {
@@ -1516,7 +1596,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
         }
         let slot = self.steer(spares);
         let observation = self.observe(slot, gravity, gyro);
-        self.think(slot, &observation)
+        Ok(self.think(slot, &observation)?)
     }
 
     /// Ends a skill that takes more than the servos can spare. A seated duck rises first: no policy
@@ -1785,7 +1865,7 @@ impl<'a, S: HalfDuplexSerial> DuckController<'a, S> {
             mode,
             fallen: self.attitude().is_some_and(|(gravity, _)| gravity[2] > -0.5),
             limp: mode == WireMode::Limp,
-            picked_up: false,
+            picked_up: self.pickup.is_picked_up(),
             has_speaker: false,
             quat_wxyz: [rotation.w, rotation.x, rotation.y, rotation.z],
             gyro_rad_s,

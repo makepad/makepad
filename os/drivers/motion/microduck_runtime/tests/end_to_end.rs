@@ -211,7 +211,7 @@ impl BodyImu for Imu {
     fn poll<S: HalfDuplexSerial>(&mut self, servo_bus: Option<BusReader<S>>, now_us: u64) -> Option<ImuSample> {
         match self {
             Self::Absent => None,
-            Self::Upright => Some(ImuSample { rotation: IDENTITY, gyro_rad_s: [0.0; 3], at_us: now_us }),
+            Self::Upright => Some(ImuSample { rotation: IDENTITY, gyro_rad_s: [0.0; 3], feels_g: 1.0, at_us: now_us }),
             Self::OnServoBus(imu) => BodyImu::poll(imu, servo_bus, now_us),
         }
     }

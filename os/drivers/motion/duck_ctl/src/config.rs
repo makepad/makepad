@@ -323,6 +323,31 @@ pub struct Config {
     pub head_rad_s: f32,
     /// ESTIMATE. Height (m), roll, pitch.
     pub body_max: [f32; 3],
+    pub pickup: PickupConfig,
+}
+
+/// When the duck counts as picked up, and when as set down again. ESTIMATE, all of it: from a simulated duck
+/// that walks, kicks, falls and is lifted under the stock policies. There its feet carry 2.8 N by
+/// [`feet_load`](crate::safety::feet_load)'s measure, and -1 N in the air.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickupConfig {
+    /// Legs that carry less than this, N, and swing faster than that, rad/s in the mean of their joints, hang from
+    /// something else. Each alone is normal: a splayed stand hides its load, and a fast walk swings.
+    pub unloaded_n: f32,
+    pub swinging_rad_s: f32,
+    /// Over about how many steps they are averaged.
+    pub ticks: u8,
+    /// Something at rest turns slower than this, rad/s. A hand does not hold that still.
+    pub rest_rad_s: f32,
+    /// After so many steps at rest the duck counts as set down.
+    pub rest_ticks: u8,
+}
+const _: () = assert!(size_of::<PickupConfig>() <= 16 && !core::mem::needs_drop::<PickupConfig>());
+
+impl Default for PickupConfig {
+    fn default() -> Self {
+        Self { unloaded_n: 0.3, swinging_rad_s: 0.8, ticks: 14, rest_rad_s: 0.08, rest_ticks: 35 }
+    }
 }
 
 impl Default for Config {
@@ -349,6 +374,7 @@ impl Default for Config {
             head_max: [0.5, 0.5, 0.9, 0.5],
             head_rad_s: 2.5,
             body_max: [0.03, 0.17, 0.17],
+            pickup: PickupConfig::default(),
         }
     }
 }
@@ -377,6 +403,13 @@ impl Config {
             ("drive", positive(&self.drive_max) && positive(&self.drive_rate)),
             ("head", positive(&self.head_max) && positive(&[self.head_rad_s])),
             ("body", positive(&self.body_max)),
+            (
+                "pickup",
+                self.pickup.unloaded_n.is_finite()
+                    && positive(&[self.pickup.swinging_rad_s, self.pickup.rest_rad_s])
+                    && (1..=100).contains(&self.pickup.ticks)
+                    && self.pickup.rest_ticks > 0,
+            ),
         ];
         rules.iter().find(|(_, holds)| !holds).map_or(Ok(()), |(what, _)| Err(ConfigError::Safety(what)))
     }
