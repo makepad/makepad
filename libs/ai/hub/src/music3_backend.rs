@@ -207,11 +207,11 @@ pub struct Music3Backend {
     reference_dir: Option<PathBuf>,
 }
 
-/// Provisioned when the native engine can run: `audio` feature + GPU device.
+/// Provisioned when the native engine can run: `audio` feature + CUDA device.
 pub fn music3_provisioned() -> bool {
     #[cfg(feature = "audio")]
     {
-        makepad_ai_common::backend::gpu_device_available()
+        crate::backend::cuda_device_available()
     }
     #[cfg(not(feature = "audio"))]
     {

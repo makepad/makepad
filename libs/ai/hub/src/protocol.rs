@@ -463,7 +463,21 @@ pub struct LorasJson {
 /// Mistral accepts a leading `tools` row (JSON array), `reasoning` followed by
 /// `assistant` or `tool_call` (JSON object with `name` and `arguments`), and
 /// `tool` for the result. A verbatim assistant reply can also carry its own
-/// reasoning and tool calls, preserving the cached prefix.
+/// reasoning and tool calls, preserving the cached prefix. Gemma 4 accepts the
+/// same rows, and the tools block, `<tool_call>` replies and `<tool_response>`
+/// turns the hub's own chat writes. Each of its calls needs one result, in
+/// order; a `tool` row can hold any text, a `<tool_response>` block all but its
+/// own closing tag. The outcome of a call the history does not have (trimmed to
+/// save room, or never readable) is a `tool_note` row: Gemma 4 reads it as the
+/// user's text after the results.
+///
+/// ChatML models read a `tool` row as a user turn in `<tool_response>` tags.
+///
+/// A Gemma 4 reply is markup when the request declares tools, has calls in its
+/// history or asks for reasoning. There a tag the model only quotes has a
+/// `\u{1}` after its `<`, which a client takes off after it has split the
+/// markup, and leaves in the history it sends back. Any other reply is plain
+/// text, and no other model's request or reply has the escape.
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct ChatMessageJson {
     pub role: String,
@@ -627,14 +641,18 @@ impl DeJson for ReasoningEffort {
 pub enum ChatFormat {
     ChatMl,
     MistralV15,
+    Gemma4,
 }
 
 impl ChatFormat {
     /// Admission and room measurement also work before the GGUF is resident.
     pub fn for_model(model: &str) -> Self {
-        let family = model.rsplit('/').next().unwrap_or(model).split('-').next().unwrap_or("");
+        let mut parts = model.rsplit('/').next().unwrap_or(model).split('-');
+        let family = parts.next().unwrap_or("");
         if family.eq_ignore_ascii_case("nemochonk") {
             Self::MistralV15
+        } else if family.eq_ignore_ascii_case("gemma") && parts.next() == Some("4") {
+            Self::Gemma4
         } else {
             Self::ChatMl
         }
@@ -644,14 +662,30 @@ impl ChatFormat {
     pub fn for_architecture(arch: &makepad_ai_llm::LlamaArchitecture) -> Self {
         match arch {
             makepad_ai_llm::LlamaArchitecture::NemoChonk => Self::MistralV15,
+            makepad_ai_llm::LlamaArchitecture::Gemma4 => Self::Gemma4,
             _ => Self::ChatMl,
         }
     }
 
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::ChatMl, Self::MistralV15, Self::Gemma4].into_iter().find(|format| format.as_str() == name)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatMl => "chatml",
+            Self::MistralV15 => "mistral-v15",
+            Self::Gemma4 => "gemma4",
+        }
+    }
+
+    /// The tags around reasoning as the model writes it. A Gemma 4 reply
+    /// reaches the client with ChatML's.
     pub fn think_tags(self) -> (&'static str, &'static str) {
         match self {
             Self::ChatMl => ("<think>", "</think>"),
             Self::MistralV15 => ("[THINK]", "[/THINK]"),
+            Self::Gemma4 => ("<|channel>", "<channel|>"),
         }
     }
 
@@ -659,12 +693,18 @@ impl ChatFormat {
         match self {
             Self::ChatMl => "<|im_end|>",
             Self::MistralV15 => "</s>",
+            Self::Gemma4 => "<turn|>",
         }
     }
 
     pub(crate) fn generation_control(self, model: &str, effort: Option<ReasoningEffort>) -> &'static str {
         if self == Self::MistralV15 {
             return effort.unwrap_or(ReasoningEffort::High).mistral_settings();
+        }
+        if self == Self::Gemma4 {
+            // Off unless asked for, as in the model's own template.
+            let thinking = effort.is_some_and(ReasoningEffort::is_thinking_enabled);
+            return if thinking { GEMMA4_THINKING } else { GEMMA4_REPLY };
         }
         if !model_uses_open_think(model) {
             return CHAT_THINK_PREFILL;
@@ -675,6 +715,32 @@ impl ChatFormat {
             _ => CHAT_THINK_PREFILL_OPEN,
         }
     }
+}
+
+/// The generation controls of [`ChatFormat::Gemma4`].
+const GEMMA4_REPLY: &str = "<|turn>model\n";
+const GEMMA4_THINKING: &str = "<|think|>";
+
+/// Opens a Gemma 4 conversation on its way to the worker. Only the model's
+/// vocabulary can tell a marker from text that spells one, so the rows travel
+/// as they are, as JSON, and the worker writes the turns.
+/// The row of a tool outcome whose call the history does not have.
+pub(crate) const TOOL_NOTE: &str = "tool_note";
+pub(crate) const GEMMA4_CONVERSATION: &str = "gemma4-conversation:";
+
+#[derive(Clone, Debug, Default, SerJson, DeJson)]
+pub struct Gemma4Conversation {
+    pub system: String,
+    pub thinking: bool,
+    pub rows: Vec<Gemma4Row>,
+}
+
+#[derive(Clone, Debug, SerJson, DeJson)]
+pub struct Gemma4Row {
+    pub role: String,
+    pub text: String,
+    /// Picture keys ([`chat_image_key`]).
+    pub images: Vec<String>,
 }
 
 pub fn model_uses_open_think(model_id: &str) -> bool {
@@ -817,6 +883,9 @@ pub fn think_prefill_for_expand(model_id: &str) -> &'static str {
     if ChatFormat::for_model(model_id) == ChatFormat::MistralV15 {
         return ReasoningEffort::Low.mistral_settings();
     }
+    if ChatFormat::for_model(model_id) == ChatFormat::Gemma4 {
+        return GEMMA4_REPLY;
+    }
     if model_uses_open_think(model_id) {
         CHAT_THINK_PREFILL_EXPAND_38
     } else {
@@ -897,39 +966,46 @@ pub fn chat_image_key(b64: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// A picture's place in a Gemma 4 prompt; its key stands where its soft tokens go.
+pub(crate) const GEMMA4_IMAGE_OPEN: &str = "<|image><|image|>";
+const GEMMA4_IMAGE_CLOSE: &str = "<image|>";
+
 pub fn chat_image_marker(key: &str) -> String {
     format!("{CHAT_IMAGE_OPEN}{key}{CHAT_IMAGE_CLOSE}")
 }
 
-/// Splits a rendered chat prompt into text pieces and picture keys, in
-/// order. The `<|vision_start|>` / `<|vision_end|>` tokens stay in the text
-/// on either side of the picture (that is what the model was trained on); the
+/// Splits a chat prompt rendered for `format` into text pieces and picture
+/// keys, in order. Shown for ChatML; Gemma 4's `<|image>` / `<image|>` work the
+/// same. The `<|vision_start|>` / `<|vision_end|>` tokens stay in the text on
+/// either side of the picture (that is what the model was trained on); the
 /// `<|image_pad|>` + key between them is where the picture's embeddings go.
-/// A marker with a malformed key is left as text.
+/// A marker with a malformed key, or of another format, is left as text.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PromptPiece<'a> {
     Text(&'a str),
     Image(&'a str),
 }
 
-pub fn split_chat_images(prompt: &str) -> Vec<PromptPiece<'_>> {
-    const VISION_START: &str = "<|vision_start|>";
+pub fn split_chat_images(format: ChatFormat, prompt: &str) -> Vec<PromptPiece<'_>> {
+    let (marker, start_len, close) = match format {
+        ChatFormat::ChatMl | ChatFormat::MistralV15 => (CHAT_IMAGE_OPEN, "<|vision_start|>".len(), CHAT_IMAGE_CLOSE),
+        ChatFormat::Gemma4 => (GEMMA4_IMAGE_OPEN, "<|image>".len(), GEMMA4_IMAGE_CLOSE),
+    };
     let mut out = Vec::new();
     let mut text_start = 0usize;
     let mut scan = 0usize;
-    while let Some(at) = prompt[scan..].find(CHAT_IMAGE_OPEN) {
-        let open = scan + at;
-        let key_start = open + CHAT_IMAGE_OPEN.len();
+    while let Some(open) = prompt[scan..].find(marker).map(|at| scan + at) {
+        let key_start = open + marker.len();
         let key_end = key_start + 16;
-        let well_formed = prompt.len() >= key_end + CHAT_IMAGE_CLOSE.len()
+        let well_formed = prompt.len() >= key_end + close.len()
             && prompt.is_char_boundary(key_end)
             && prompt[key_start..key_end].bytes().all(|b| b.is_ascii_hexdigit())
-            && prompt[key_end..].starts_with(CHAT_IMAGE_CLOSE);
+            && prompt[key_end..].starts_with(close);
         if !well_formed {
             scan = key_start;
             continue;
         }
-        out.push(PromptPiece::Text(&prompt[text_start..open + VISION_START.len()]));
+        out.push(PromptPiece::Text(&prompt[text_start..open + start_len]));
         out.push(PromptPiece::Image(&prompt[key_start..key_end]));
         text_start = key_end;
         scan = key_end;
@@ -1032,8 +1108,11 @@ fn render_mistral<'a, I: IntoIterator<Item = String>>(
                 out.push_str(text);
                 out.push_str(close);
             }
-            "tool" | "tool_results" => {
+            "tool" | "tool_results" | TOOL_NOTE => {
                 out.push_str("[TOOL_RESULTS]");
+                for key in keys {
+                    out.push_str(&chat_image_marker(&key));
+                }
                 out.push_str(text);
                 out.push_str("[/TOOL_RESULTS]");
             }
@@ -1073,6 +1152,18 @@ pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
     if think_prefill.starts_with("[MODEL_SETTINGS]") {
         return render_mistral(system, rows, think_prefill, row_end);
     }
+    if matches!(think_prefill, GEMMA4_REPLY | GEMMA4_THINKING) {
+        let conversation = Gemma4Conversation {
+            system: system.to_string(),
+            thinking: think_prefill == GEMMA4_THINKING,
+            rows: rows
+                .map(|(role, text, keys)| Gemma4Row { role: role.into(), text: text.into(), images: keys.into_iter().collect() })
+                .collect(),
+        };
+        let out = format!("{GEMMA4_CONVERSATION}{}", conversation.serialize_json());
+        row_end(out.len());
+        return out;
+    }
     let history_prefill = history_think_prefill(think_prefill);
     let mut out = String::new();
     out.push_str("<|im_start|>system\n");
@@ -1085,6 +1176,7 @@ pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
     out.push_str("<|im_end|>\n");
     row_end(out.len());
     for (role, text, keys) in rows {
+        let is_result = matches!(role, "tool" | "tool_results" | TOOL_NOTE);
         let role = match role {
             "assistant" => "assistant",
             "system" => "system",
@@ -1112,7 +1204,9 @@ pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
             for key in keys {
                 out.push_str(&chat_image_marker(&key));
             }
+            out.push_str(if is_result { "<tool_response>\n" } else { "" });
             out.push_str(text);
+            out.push_str(if is_result { "\n</tool_response>" } else { "" });
         }
         out.push_str("<|im_end|>\n");
         row_end(out.len());
@@ -1136,6 +1230,15 @@ pub struct PixalOptionsJson {
     pub texture_seed: Option<u64>,
     /// High-resolution shape sampling steps (default 20).
     pub shape_steps: Option<u32>,
+}
+
+impl GenerateRequestJson {
+    /// Whether it carries input bytes: a picture, a recording or a file, in any of its fields.
+    pub fn carries_media(&self) -> bool {
+        self.input_b64.as_deref().is_some_and(|input| !input.is_empty())
+            || self.inputs.as_deref().is_some_and(|inputs| !inputs.is_empty())
+            || self.chat_messages.iter().flatten().any(|message| message.images.as_deref().is_some_and(|images| !images.is_empty()))
+    }
 }
 
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
@@ -2022,7 +2125,7 @@ mod warm_history_tests {
         let prompt = assemble_chat_prompt("sys", &messages);
         let key = chat_image_key(&png);
         assert!(prompt.contains(&chat_image_marker(&key)));
-        let pieces = split_chat_images(&prompt);
+        let pieces = split_chat_images(ChatFormat::ChatMl, &prompt);
         assert_eq!(pieces.len(), 3);
         match (&pieces[0], &pieces[1], &pieces[2]) {
             (PromptPiece::Text(a), PromptPiece::Image(k), PromptPiece::Text(b)) => {
@@ -2033,10 +2136,10 @@ mod warm_history_tests {
             _ => panic!("unexpected pieces"),
         }
         // No pictures: one text piece, the whole prompt.
-        assert_eq!(split_chat_images("plain"), vec![PromptPiece::Text("plain")]);
+        assert_eq!(split_chat_images(ChatFormat::ChatMl, "plain"), vec![PromptPiece::Text("plain")]);
         // A malformed key stays text.
         let odd = format!("{CHAT_IMAGE_OPEN}zz{CHAT_IMAGE_CLOSE}");
-        assert_eq!(split_chat_images(&odd), vec![PromptPiece::Text(&odd)]);
+        assert_eq!(split_chat_images(ChatFormat::ChatMl, &odd), vec![PromptPiece::Text(&odd)]);
     }
 
     fn msg(role: &str, text: &str) -> ChatMessageJson {
@@ -2044,6 +2147,32 @@ mod warm_history_tests {
             role: role.to_string(),
             text: text.to_string(),
         }
+    }
+
+    #[test]
+    fn chat_formats_round_trip_and_follow_the_model_id() {
+        for format in [ChatFormat::ChatMl, ChatFormat::MistralV15, ChatFormat::Gemma4] {
+            assert_eq!(ChatFormat::parse(format.as_str()), Some(format));
+        }
+        assert_eq!(ChatFormat::parse("gemma"), None);
+        for id in ["gemma-4-e4b", "gemma-4-26b-a4b-vision", "unsloth/gemma-4-E4B-it-GGUF"] {
+            assert_eq!(ChatFormat::for_model(id), ChatFormat::Gemma4);
+        }
+        for id in ["gemma-3-4b", "gemma", "qwen3.5-9b", "my-gemma-4"] {
+            assert_eq!(ChatFormat::for_model(id), ChatFormat::ChatMl);
+        }
+        let key = "0123456789abcdef";
+        let prompt = format!("<|turn>user\n{GEMMA4_IMAGE_OPEN}{key}<image|>hi");
+        assert_eq!(split_chat_images(ChatFormat::Gemma4, &prompt), vec![
+            PromptPiece::Text("<|turn>user\n<|image>"), PromptPiece::Image(key), PromptPiece::Text("<image|>hi"),
+        ]);
+        // Another format's marker is text the user wrote.
+        for format in [ChatFormat::ChatMl, ChatFormat::MistralV15] {
+            assert_eq!(split_chat_images(format, &prompt), vec![PromptPiece::Text(&prompt)]);
+            assert_eq!(split_chat_images(format, &chat_image_marker(key)).len(), 3);
+        }
+        let prompt = chat_image_marker(key);
+        assert_eq!(split_chat_images(ChatFormat::Gemma4, &prompt), vec![PromptPiece::Text(&prompt)]);
     }
 
     #[test]

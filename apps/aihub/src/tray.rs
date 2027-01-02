@@ -13,14 +13,14 @@ use makepad_widgets::*;
 
 pub use makepad_ai_hub_panel::tray_glyph::{image, Glyph};
 
-pub const TRAY: LiveId = live_id!(aihub_tray);
-pub const OPEN: LiveId = live_id!(open);
-pub const ENABLED: LiveId = live_id!(enabled);
-pub const CLAUDE_LAN: LiveId = live_id!(claude_lan);
-pub const CODEX_LAN: LiveId = live_id!(codex_lan);
-pub const CLAUDE_INTAKE: LiveId = live_id!(claude_intake);
-pub const LOCAL: LiveId = live_id!(local);
-pub const QUIT: LiveId = live_id!(quit_hub);
+pub const TRAY: LiveId = id!(aihub_tray);
+pub const OPEN: LiveId = id!(open);
+pub const ENABLED: LiveId = id!(enabled);
+pub const CLAUDE_LAN: LiveId = id!(claude_lan);
+pub const CODEX_LAN: LiveId = id!(codex_lan);
+pub const CLAUDE_INTAKE: LiveId = id!(claude_intake);
+pub const LOCAL: LiveId = id!(local);
+pub const QUIT: LiveId = id!(quit_hub);
 
 /// The tray icon for the hub as it stands. `window`: the menu offers "Open in window" (not on a
 /// makepad WM node, whose only UI is the tray's dropdown). Quit is on every desktop; on a WM node
@@ -35,7 +35,7 @@ pub fn icon(settings: &Settings, glyph: Glyph, status: &str, window: bool) -> Tr
         TrayMenuItem::Item { id, label, enabled: settings.enabled, checked: Some(s.on) }
     };
     let mut menu = vec![
-        TrayMenuItem::Item { id: live_id!(status), label: status.to_string(), enabled: false, checked: None },
+        TrayMenuItem::Item { id: id!(status), label: status.to_string(), enabled: false, checked: None },
         TrayMenuItem::Line,
         TrayMenuItem::check(ENABLED, "Enabled", settings.enabled),
         svc(Backend::ClaudeLan, CLAUDE_LAN),

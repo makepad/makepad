@@ -43,3 +43,15 @@ FLUX.1-schnell autoencoder by Black Forest Labs under the
 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 The hub fetches both weight files unmodified at revision
 `44f95143faaac940723baba66e82ad01e8f0cba7`.
+
+## FaceNet (`facenet-vggface2`)
+
+- Paper: F. Schroff, D. Kalenichenko, J. Philbin, "FaceNet: A Unified Embedding for Face Recognition and
+  Clustering", CVPR 2015, arXiv:1503.03832. Network: Inception-ResNet-v1, C. Szegedy et al., arXiv:1602.07261.
+- Checkpoint 20180402-114759 by David Sandberg (https://github.com/davidsandberg/facenet, MIT License),
+  in the PyTorch layout of Tim Esler's facenet-pytorch (https://github.com/timesler/facenet-pytorch, MIT License).
+- Weights: https://huggingface.co/py-feat/facenet, unmodified. The model card says MIT; the publisher's
+  `LICENSE-NOTICE.md` says that this does not settle the rights to VGGFace2, the training pictures, or to weights
+  trained on them. We treat the weights as research and non-commercial use only, and the hub marks them so. An
+  install from the hub's catalogue shows that notice and asks for a confirmation. A direct API request that pulls
+  the weights does not ask: there the caller and the operator see to it that the use is allowed.

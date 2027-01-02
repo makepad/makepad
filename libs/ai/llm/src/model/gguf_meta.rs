@@ -41,6 +41,17 @@ pub(super) fn required_u32_array(gguf: &GgufFile, key: &str) -> Result<Vec<u32>>
     }
 }
 
+/// An array with one entry per layer; its length is checked before it is copied.
+pub(super) fn required_u32_per_layer(gguf: &GgufFile, key: &str, layers: usize) -> Result<Vec<u32>> {
+    match gguf.require_value(key)? {
+        GgufValue::Array(values) if values.len() != layers => Err(LlamaError::format(format!(
+            "gguf key '{key}' has {} entries for {layers} layers",
+            values.len()
+        ))),
+        _ => required_u32_array(gguf, key),
+    }
+}
+
 pub(super) fn required_utf8_string(gguf: &GgufFile, key: &str) -> Result<String> {
     match gguf.require_value(key)? {
         GgufValue::String(value) => Ok(value.try_utf8().map(|s| s.to_owned())?),

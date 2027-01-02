@@ -212,6 +212,48 @@ impl<'a> Sam3Image<'a> {
     }
 }
 
+/// The mask value from which a pixel belongs to an instance.
+pub const SAM3_MASK_LEVEL: f32 = 0.5;
+
+/// One instance's own mask, measured over its pixels of [`SAM3_MASK_LEVEL`] or more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sam3InstanceStats {
+    pub area_px: usize,
+    /// The mean pixel centre, as a fraction of width and height.
+    pub centroid: [f32; 2],
+    /// Pixel edges x0, y0, x1, y1; x1 and y1 are exclusive.
+    pub bbox: [usize; 4],
+}
+
+impl Sam3InstanceStats {
+    /// Measures `mask` (row-major, `width` a row) while merging it into `union`, which holds the
+    /// larger value of every instance. `None` when no pixel reaches the level.
+    pub(crate) fn measure_into(union: &mut [f32], mask: &[f32], width: usize) -> Option<Self> {
+        let height = mask.len().checked_div(width)?;
+        let mut bbox = [usize::MAX, usize::MAX, 0, 0];
+        let (mut area_px, mut sum_x, mut sum_y) = (0usize, 0usize, 0usize);
+        for (y, (union, mask)) in union.chunks_exact_mut(width).zip(mask.chunks_exact(width)).enumerate() {
+            for (x, (union, &value)) in union.iter_mut().zip(mask).enumerate() {
+                *union = union.max(value);
+                if value >= SAM3_MASK_LEVEL {
+                    bbox = [bbox[0].min(x), bbox[1].min(y), bbox[2].max(x + 1), bbox[3].max(y + 1)];
+                    area_px += 1;
+                    sum_x += x;
+                    sum_y += y;
+                }
+            }
+        }
+        let centre = |total: usize, side: usize| {
+            ((total as f64 / area_px as f64 + 0.5) / side as f64) as f32
+        };
+        (area_px > 0).then(|| Self {
+            area_px,
+            centroid: [centre(sum_x, width), centre(sum_y, height)],
+            bbox,
+        })
+    }
+}
+
 /// Soft instance-union mask at the original input size. Values are finite
 /// and clamped to 0..=1; no thresholding is applied to the mask itself.
 #[derive(Clone, Debug)]
@@ -222,32 +264,14 @@ pub struct Sam3Mask {
     pub boxes_xyxy: Vec<[f32; 4]>,
     pub scores: Vec<f32>,
     pub phrases: Vec<String>,
+    /// Each detection's own mask, measured before the union; `None` for an empty one.
+    pub instances: Vec<Option<Sam3InstanceStats>>,
     /// All 200 detector logits (pre-threshold), for 04-dump parity.
     pub raw_scores: Vec<f32>,
     pub raw_boxes_xyxy: Vec<[f32; 4]>,
 }
 
 impl Sam3Mask {
-    pub fn new(
-        width: usize,
-        height: usize,
-        alpha: Vec<f32>,
-        boxes_xyxy: Vec<[f32; 4]>,
-        scores: Vec<f32>,
-        phrases: Vec<String>,
-    ) -> Result<Self> {
-        Self::with_raw(
-            width,
-            height,
-            alpha,
-            boxes_xyxy,
-            scores,
-            phrases,
-            Vec::new(),
-            Vec::new(),
-        )
-    }
-
     pub fn with_raw(
         width: usize,
         height: usize,
@@ -255,6 +279,7 @@ impl Sam3Mask {
         boxes_xyxy: Vec<[f32; 4]>,
         scores: Vec<f32>,
         phrases: Vec<String>,
+        instances: Vec<Option<Sam3InstanceStats>>,
         raw_scores: Vec<f32>,
         raw_boxes_xyxy: Vec<[f32; 4]>,
     ) -> Result<Self> {
@@ -262,6 +287,7 @@ impl Sam3Mask {
             || alpha.iter().any(|value| !value.is_finite())
             || boxes_xyxy.len() != scores.len()
             || scores.len() != phrases.len()
+            || scores.len() != instances.len()
             || scores.iter().any(|value| !value.is_finite())
             || raw_boxes_xyxy.len() != raw_scores.len()
             || raw_scores.iter().any(|value| !value.is_finite())
@@ -277,6 +303,7 @@ impl Sam3Mask {
             boxes_xyxy,
             scores,
             phrases,
+            instances,
             raw_scores,
             raw_boxes_xyxy,
         })
@@ -675,6 +702,39 @@ mod tests {
         assert!(Sam3Image::new(&[0; 8], 2, 2, 2).is_err());
         assert!(Sam3Image::rgb8(&[0; 12], 2, 2).is_ok());
         assert!(Sam3Image::rgba8(&[0; 16], 2, 2).is_ok());
+    }
+
+    #[test]
+    fn overlapping_instances_are_measured_on_their_own_masks() {
+        // 8 x 6: a 2 x 2 ball in front of a 4 x 4 chair. The ball's box lies inside the chair's.
+        let (width, height) = (8usize, 6usize);
+        let mut chair = vec![0.0f32; width * height];
+        let mut ball = chair.clone();
+        for y in 1..5 {
+            chair[y * width + 1..y * width + 5].fill(1.0);
+        }
+        for y in 3..5 {
+            chair[y * width + 3..y * width + 5].fill(0.0);
+            ball[y * width + 3..y * width + 5].fill(SAM3_MASK_LEVEL);
+        }
+        chair[7] = 0.49;
+        let mut union = vec![0.0f32; width * height];
+        let mut measure = |mask: &[f32]| Sam3InstanceStats::measure_into(&mut union, mask, width);
+        let got_chair = measure(&chair).unwrap();
+        let got_ball = measure(&ball).unwrap();
+        // An empty instance between two full ones owns nothing.
+        assert_eq!(measure(&vec![0.0; width * height]), None);
+        assert_eq!((got_ball.area_px, got_ball.bbox), (4, [3, 3, 5, 5]));
+        assert_eq!(got_ball.centroid, [4.0 / 8.0, 4.0 / 6.0]);
+        assert_eq!((got_chair.area_px, got_chair.bbox), (12, [1, 1, 5, 5]));
+        // The 4 x 4 square around (3, 3) without its corner around (4, 4).
+        let mean = (16.0 * 3.0 - 4.0 * 4.0) / 12.0;
+        assert!((got_chair.centroid[0] - mean / 8.0).abs() < 1e-6 && (got_chair.centroid[1] - mean / 6.0).abs() < 1e-6);
+        // Pixels both claim count for both, and the union keeps the larger value.
+        assert_eq!(measure(&chair), Some(got_chair));
+        let larger: Vec<f32> = chair.iter().zip(&ball).map(|(a, b)| a.max(*b)).collect();
+        assert_eq!(union, larger);
+        assert_eq!(Sam3InstanceStats::measure_into(&mut [], &[], 0), None);
     }
 
     #[test]

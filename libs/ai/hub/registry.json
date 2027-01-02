@@ -1349,6 +1349,82 @@
    ]
   },
   {
+   "id": "gemma-4-e4b",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://ai.google.dev/gemma/docs/gemma_4_license",
+    "summary": "Gemma 4 E4B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 6.5,
+   "note": "Dense Gemma 4 with per-layer embeddings, whose table can stay in host memory. Text and tool calls; the vision tower comes with the first job that has a picture. makepad-ai-llm runs this file, tower included, on Metal. Tested on Metal only: CUDA and Vulkan do not implement the model's RoPE factors yet, so a hub without Metal refuses it. vram_gb is an estimate from the file sizes, not a measurement.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/gemma-4-E4B-it-GGUF",
+     "path": "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+     "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+     "cache_as": "llm/gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+     "size": 5126306944,
+     "sha256": "3cf61de12daa015ee0f7b68e7b7c541405bf220e1e942bad8b47cab827d7df80"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/gemma-4-E4B-it-GGUF",
+     "path": "mmproj-BF16.gguf",
+     "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+     "cache_as": "llm/gemma-4-E4B-mmproj-BF16.gguf",
+     "size": 991552320,
+     "sha256": "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-26b-a4b",
+   "domain": "text",
+   "backend": "llm",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://ai.google.dev/gemma/docs/gemma_4_license",
+    "summary": "Gemma 4 26B-A4B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 19.0,
+   "note": "Mixture-of-experts Gemma 4: 128 experts, 8 per token, beside a dense MLP. Text and tool calls; the vision tower comes with the first job that has a picture. makepad-ai-llm runs this file, tower included, on Metal. Tested on Metal only: CUDA and Vulkan do not implement the model's RoPE factors yet, so a hub without Metal refuses it. vram_gb is an estimate from the file sizes, not a measurement.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+     "path": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+     "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+     "cache_as": "llm/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+     "size": 17010980576,
+     "sha256": "ef728c8e0c337fd1067b947af006e38a9ef2419e56feced4fd29b4bf0636e30c"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+     "path": "mmproj-BF16.gguf",
+     "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+     "cache_as": "llm/gemma-4-26B-A4B-mmproj-BF16.gguf",
+     "size": 1194828256,
+     "sha256": "41926ed5f1403cf5add23b0684992805ea6f97253096132e769e65646b8cef9d",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
    "id": "deepseek-v4.1-flash-ud-iq2m",
    "domain": "text",
    "backend": "llm",
@@ -1786,6 +1862,78 @@
    ]
   },
   {
+   "id": "gemma-4-e4b-vision",
+   "domain": "vision",
+   "backend": "vision",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://ai.google.dev/gemma/docs/gemma_4_license",
+    "summary": "Gemma 4 E4B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 7.5,
+   "note": "Dense Gemma 4 with per-layer embeddings, whose table can stay in host memory. Paired with its vision tower: picture and prompt in, text out. makepad-ai-llm runs this file, tower included, on Metal. Tested on Metal only: CUDA and Vulkan do not implement the model's RoPE factors yet, so a hub without Metal refuses it. vram_gb is an estimate from the file sizes, not a measurement. The projector file also holds an audio tower that is not implemented.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/gemma-4-E4B-it-GGUF",
+     "path": "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+     "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+     "cache_as": "llm/gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+     "size": 5126306944,
+     "sha256": "3cf61de12daa015ee0f7b68e7b7c541405bf220e1e942bad8b47cab827d7df80"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/gemma-4-E4B-it-GGUF",
+     "path": "mmproj-BF16.gguf",
+     "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+     "cache_as": "llm/gemma-4-E4B-mmproj-BF16.gguf",
+     "size": 991552320,
+     "sha256": "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-26b-a4b-vision",
+   "domain": "vision",
+   "backend": "vision",
+   "host_load": "maps",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://ai.google.dev/gemma/docs/gemma_4_license",
+    "summary": "Gemma 4 26B-A4B (and the Unsloth GGUF used here) is Apache-2.0. Permissive use, including commercial, subject to Apache-2.0 conditions.",
+    "restriction": "none"
+   },
+   "vram_gb": 20.5,
+   "note": "Mixture-of-experts Gemma 4: 128 experts, 8 per token, beside a dense MLP. Paired with its vision tower: picture and prompt in, text out. makepad-ai-llm runs this file, tower included, on Metal. Tested on Metal only: CUDA and Vulkan do not implement the model's RoPE factors yet, so a hub without Metal refuses it. vram_gb is an estimate from the file sizes, not a measurement.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+     "path": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+     "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+     "cache_as": "llm/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+     "size": 17010980576,
+     "sha256": "ef728c8e0c337fd1067b947af006e38a9ef2419e56feced4fd29b4bf0636e30c"
+    },
+    {
+     "role": "mmproj",
+     "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+     "path": "mmproj-BF16.gguf",
+     "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+     "cache_as": "llm/gemma-4-26B-A4B-mmproj-BF16.gguf",
+     "size": 1194828256,
+     "sha256": "41926ed5f1403cf5add23b0684992805ea6f97253096132e769e65646b8cef9d"
+    }
+   ]
+  },
+  {
    "id": "chandra-ocr-2",
    "domain": "ocr",
    "backend": "ocr",
@@ -1845,6 +1993,52 @@
      "cache_as": "stt/ggml-large-v3-turbo.bin",
      "size": 1624555275,
      "sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+     "local": false
+    }
+   ]
+  },
+  {
+   "id": "moonshine-tiny",
+   "domain": "stt",
+   "backend": "moonshine",
+   "host_load": "reads",
+   "available": true,
+   "explicit_only": true,
+   "gated": false,
+   "license": {
+    "name": "MIT License",
+    "url": "https://huggingface.co/UsefulSensors/moonshine-tiny",
+    "summary": "Moonshine Tiny (27M parameters) by Useful Sensors is MIT licensed. Permissive use, including commercial.",
+    "restriction": "none"
+   },
+   "vram_gb": 0.0,
+   "note": "Moonshine Tiny English speech-to-text for wake phrases and short commands, via the in-repo pure-Rust port (makepad-ai-speech moonshine module) on one CPU thread. The encoder is as long as the clip, so a one-second command takes milliseconds. Less accurate than Whisper and always answers in English, so only a request naming it gets it. Same request and answer as whisper-large-v3-turbo, without word alignment. Apps reach it in-process through AiHub::start_stt with SttEngine::Moonshine.",
+   "files": [
+    {
+     "repo": "UsefulSensors/moonshine-tiny",
+     "path": "model.safetensors",
+     "revision": "390624ed33d594443aa4aa221f5b9f283b545b5a",
+     "cache_as": "stt/moonshine-tiny/model.safetensors",
+     "size": 108389192,
+     "sha256": "867cd2215804859c55aa972d740bd5002be149b4e7526328c895d2408848c736",
+     "local": false
+    },
+    {
+     "repo": "UsefulSensors/moonshine-tiny",
+     "path": "config.json",
+     "revision": "390624ed33d594443aa4aa221f5b9f283b545b5a",
+     "cache_as": "stt/moonshine-tiny/config.json",
+     "size": 897,
+     "sha256": "47a43777a14e17b1ffd5f533e021d4d18c3c475cbb96de0947ce409e16444ded",
+     "local": false
+    },
+    {
+     "repo": "UsefulSensors/moonshine-tiny",
+     "path": "tokenizer.json",
+     "revision": "390624ed33d594443aa4aa221f5b9f283b545b5a",
+     "cache_as": "stt/moonshine-tiny/tokenizer.json",
+     "size": 1985530,
+     "sha256": "6579793438bc4fbafffacf699169ff53e3769c5a0a0f5e71cdee8853e8130deb",
      "local": false
     }
    ]
@@ -2181,6 +2375,359 @@
      "size": 1838159,
      "sha256": "ab066b416e8952f97791e09c3770e417ba111df80c13336eb76d4fac0c008169",
      "local": false
+    }
+   ]
+  },
+  {
+   "id": "minicpm-o-5.5-q4",
+   "domain": "speech",
+   "backend": "omni",
+   "host_load": "maps",
+   "available": false,
+   "gated": false,
+   "vram_gb": 24.5,
+   "min_vram_gb": 28.0,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/blob/10d718abc4539883118d92889be08c662f84c3de/README.md#license",
+    "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
+    "restriction": "none"
+   },
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q4_K_M). Serving requires the omni voice runtime.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "MiniCPM-o-5_5-Q4_K_M.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/MiniCPM-o-5_5-Q4_K_M.gguf",
+     "size": 21166323776,
+     "sha256": "20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b"
+    },
+    {
+     "role": "audio-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "size": 630791392,
+     "sha256": "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef"
+    },
+    {
+     "role": "tts-talker",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "size": 837197888,
+     "sha256": "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+     "optional": true
+    },
+    {
+     "role": "tts-projector",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "size": 4331808,
+     "sha256": "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd",
+     "optional": true
+    },
+    {
+     "role": "t2w-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/encoder.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/encoder.gguf",
+     "size": 151338848,
+     "sha256": "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_matching.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_matching.gguf",
+     "size": 458250144,
+     "sha256": "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow-extra",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_extra.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_extra.gguf",
+     "size": 13663232,
+     "sha256": "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+     "optional": true
+    },
+    {
+     "role": "t2w-hift",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/causal_hift.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/causal_hift.gguf",
+     "size": 83079104,
+     "sha256": "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+     "optional": true
+    },
+    {
+     "role": "t2w-prompt-cache",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/prompt_cache.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/prompt_cache.gguf",
+     "size": 211612928,
+     "sha256": "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+     "optional": true
+    },
+    {
+     "role": "vision-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "size": 1106898496,
+     "sha256": "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "minicpm-o-5.5-q8",
+   "domain": "speech",
+   "backend": "omni",
+   "host_load": "maps",
+   "available": false,
+   "gated": false,
+   "vram_gb": 41.0,
+   "min_vram_gb": 48.0,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/blob/10d718abc4539883118d92889be08c662f84c3de/README.md#license",
+    "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
+    "restriction": "none"
+   },
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (Q8_0). Serving requires the omni voice runtime.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "MiniCPM-o-5_5-Q8_0.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/MiniCPM-o-5_5-Q8_0.gguf",
+     "size": 36902474176,
+     "sha256": "daac3b0b06c8f5b0c87d84dab83f60ea3c2008b02d5b2fc1c274c75e34a9ae57"
+    },
+    {
+     "role": "audio-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "size": 630791392,
+     "sha256": "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef"
+    },
+    {
+     "role": "tts-talker",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "size": 837197888,
+     "sha256": "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+     "optional": true
+    },
+    {
+     "role": "tts-projector",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "size": 4331808,
+     "sha256": "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd",
+     "optional": true
+    },
+    {
+     "role": "t2w-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/encoder.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/encoder.gguf",
+     "size": 151338848,
+     "sha256": "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_matching.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_matching.gguf",
+     "size": 458250144,
+     "sha256": "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow-extra",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_extra.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_extra.gguf",
+     "size": 13663232,
+     "sha256": "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+     "optional": true
+    },
+    {
+     "role": "t2w-hift",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/causal_hift.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/causal_hift.gguf",
+     "size": 83079104,
+     "sha256": "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+     "optional": true
+    },
+    {
+     "role": "t2w-prompt-cache",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/prompt_cache.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/prompt_cache.gguf",
+     "size": 211612928,
+     "sha256": "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+     "optional": true
+    },
+    {
+     "role": "vision-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "size": 1106898496,
+     "sha256": "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+     "optional": true,
+     "on_demand": true
+    }
+   ]
+  },
+  {
+   "id": "minicpm-o-5.5-q3",
+   "domain": "speech",
+   "backend": "omni",
+   "host_load": "maps",
+   "available": false,
+   "gated": false,
+   "vram_gb": 18.3,
+   "license": {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf/blob/10d718abc4539883118d92889be08c662f84c3de/README.md#license",
+    "summary": "OpenBMB releases the MiniCPM-o 5.5 model weights under the Apache License 2.0.",
+    "restriction": "none"
+   },
+   "note": "MiniCPM-o 5.5 full-duplex voice weights (mix_q3gud_im). Serving requires the omni voice runtime.",
+   "files": [
+    {
+     "role": "llm-gguf",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "MiniCPM-o-5_5-mix_q3gud_im.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/MiniCPM-o-5_5-mix_q3gud_im.gguf",
+     "size": 15504013792,
+     "sha256": "7354163f4b4a0bead0727d789b60d503c025357b6de007182a42f5a128bd6f66"
+    },
+    {
+     "role": "audio-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/audio/MiniCPM-o-5_5-audio-F16.gguf",
+     "size": 630791392,
+     "sha256": "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef"
+    },
+    {
+     "role": "tts-talker",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-tts-F16.gguf",
+     "size": 837197888,
+     "sha256": "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+     "optional": true
+    },
+    {
+     "role": "tts-projector",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/tts/MiniCPM-o-5_5-projector-F16.gguf",
+     "size": 4331808,
+     "sha256": "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd",
+     "optional": true
+    },
+    {
+     "role": "t2w-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/encoder.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/encoder.gguf",
+     "size": 151338848,
+     "sha256": "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_matching.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_matching.gguf",
+     "size": 458250144,
+     "sha256": "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+     "optional": true
+    },
+    {
+     "role": "t2w-flow-extra",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/flow_extra.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/flow_extra.gguf",
+     "size": 13663232,
+     "sha256": "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+     "optional": true
+    },
+    {
+     "role": "t2w-hift",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/causal_hift.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/causal_hift.gguf",
+     "size": 83079104,
+     "sha256": "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+     "optional": true
+    },
+    {
+     "role": "t2w-prompt-cache",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "token2wav-gguf/prompt_cache.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/token2wav-gguf/prompt_cache.gguf",
+     "size": 211612928,
+     "sha256": "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+     "optional": true
+    },
+    {
+     "role": "vision-encoder",
+     "repo": "openbmb/MiniCPM-o-5_5-gguf",
+     "path": "vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "revision": "10d718abc4539883118d92889be08c662f84c3de",
+     "cache_as": "omni/minicpm-o-5.5/vision/MiniCPM-o-5_5-vision-F16.gguf",
+     "size": 1106898496,
+     "sha256": "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+     "optional": true,
+     "on_demand": true
     }
    ]
   },
@@ -3243,6 +3790,33 @@
    ]
   },
   {
+   "id": "facenet-vggface2",
+   "domain": "face",
+   "backend": "face-native",
+   "host_load": "reads",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "Code MIT; checkpoint trained on VGGFace2, research use",
+    "url": "https://huggingface.co/py-feat/facenet/blob/5fc94c5fa1b33b9ed655593846dc2d5ba5e835ca/LICENSE-NOTICE.md",
+    "summary": "The FaceNet InceptionResnetV1 code and the py-feat/facenet model card are MIT. The publisher's notice says the MIT licence does not settle the rights to the VGGFace2 training pictures and to the weights trained on them. Research and personal use; clear those rights before any commercial use. Face embeddings are biometric data.",
+    "restriction": "non-commercial"
+   },
+   "vram_gb": 0.0,
+   "note": "FaceNet InceptionResnetV1, checkpoint 20180402-114759 trained on VGGFace2. Request: domain face with input_b64 containing a PNG; the prompt gives the place of the face, box=x0,y0,x1,y1 or person=x0,y0,x1,y1 in pixels, else the picture is the face crop. No face detector. Response artifact: application/json {model,embedding:[512 floats, unit length],source,match,ms}; two faces compare by the dot product, 0.62 and up is one person. Only for apps on this machine: never routed to another hub, results stay in memory. Native Rust on the CPU.",
+   "files": [
+    {
+     "role": "native-face",
+     "repo": "py-feat/facenet",
+     "path": "facenet_20180402_114759_vggface2.safetensors",
+     "revision": "5fc94c5fa1b33b9ed655593846dc2d5ba5e835ca",
+     "cache_as": "face/facenet-vggface2/facenet_20180402_114759_vggface2.safetensors",
+     "size": 111831580,
+     "sha256": "d99ce14be4f589b8acae9594d4bd564fee96bb9997c9eb21495246d4e8985cff"
+    }
+   ]
+  },
+  {
    "id": "sam3dbody",
    "domain": "body",
    "backend": "body-native",
@@ -4145,6 +4719,161 @@
      "cache_as": "music/ACE-Step-1.5-XL/scheduler/scheduler_config.json",
      "size": 484,
      "sha256": "173036e3885cdd41b7af2d2918d4bfb316d789b2ebc17f4534b2d3d2aa824fa2"
+    }
+   ]
+  },
+  {
+   "id": "ace-music-v1-flash",
+   "domain": "music",
+   "backend": "ace-flash",
+   "host_load": "reads",
+   "available": true,
+   "gated": false,
+   "license": {
+    "name": "ACE Music v1 Flash Community License",
+    "url": "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/24af681c6be59f85cca8213a898de2e0b854ea04/LICENSE",
+    "summary": "ACE Music v1 Flash weights (Copyright 2026 TimeDomain, Inc.): ACE Music v1 Flash Community License Agreement (the pinned LICENSE). Commercial use is allowed up to $500k annual revenue; above that a separate licence from the authors is needed. Distributed or hosted products must show the attribution \"ACE Music\" linking to https://acemusic.ai. The reference code is Apache-2.0.",
+    "restriction": "community",
+    "sha256": "a1a67b8bb86ac2b13a203a5029acf119c79b72f6e7c8715d848d5fe1316a4f16"
+   },
+   "vram_gb": 10.0,
+   "min_vram_gb": 10.0,
+   "note": "ACE Music V1 Flash full-song generation (caption + lyrics -> 48 kHz stereo): a looped Qwen3.5-hybrid language model (2B, 24 layers run as 32) writes a song plan, an ABC score and 25 Hz music tokens; a 24-layer bidirectional DiT with two text encoders renders 128-d latents in overlapping 30.72 s windows (AB3 flow ODE); a spectral decoder with a 4096-point iSTFT makes the audio. Native engine on the graph runtime for CUDA and Metal (needs the `audio` feature), no Python. Request: prompt = caption, lyrics with [Section - Arrangement] tags and (ad-libs) sung as backing vocals (none = instrumental), seconds = the song's length (10 to 600), seed; score_mode full|off (default full); score = an ABC score to render instead of planning one; score_only = return the planned score without audio. Artifacts: audio/wav + the ABC score (text, .abc) + the song's timeline from the score (application/json song-timing). File set pinned at ACE-Music/ACE-Music-V1-Flash 24af681c (~10.5 GB): the BF16 language model and DiT and the F32 decoder; the drafter and the requantized language models are left out. Shown or hosted songs credit \"ACE Music\" (https://acemusic.ai).",
+   "files": [
+    {
+     "role": "license",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "LICENSE",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/LICENSE",
+     "size": 14145,
+     "sha256": "a1a67b8bb86ac2b13a203a5029acf119c79b72f6e7c8715d848d5fe1316a4f16"
+    },
+    {
+     "role": "license-apache",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "LICENSE-APACHE-2.0.txt",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/LICENSE-APACHE-2.0.txt",
+     "size": 11358,
+     "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+     "role": "config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/config.json",
+     "size": 1304,
+     "sha256": "5b421ab6ad6abcdfa6ca82b9025d7fb8e2492f9b3cc0650544e4cea8ea639c6c"
+    },
+    {
+     "role": "lm-weights",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/model.safetensors",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/model.safetensors",
+     "size": 3896914424,
+     "sha256": "f0349b60748138c2fb4cfade8c14ef9bfb6cb42336664b50470fef64fd213f88"
+    },
+    {
+     "role": "lm-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/config.json",
+     "size": 2671,
+     "sha256": "fc4de93e15cbfeda620e3bc1d9d149005fab6d785988f68235aa57f03a7c9a45"
+    },
+    {
+     "role": "lm-tokenizer",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/tokenizer.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/tokenizer.json",
+     "size": 26084173,
+     "sha256": "180dc437638af067d84fa6fc44cc14a0073785b6451684dd2a0c25115b4814e9"
+    },
+    {
+     "role": "lm-tokenizer-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/tokenizer_config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/tokenizer_config.json",
+     "size": 1167,
+     "sha256": "1c1b379d36cfe15f429377390bbd59f8668051231a5e1ffe0ea0ee32ca3f8937"
+    },
+    {
+     "role": "lm-loop-weights",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/loop/weights.safetensors",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/loop/weights.safetensors",
+     "size": 8397032,
+     "sha256": "c89242cc2f040dc5c845f7c200cc2eb699a5158362968727b1d09ee0beb42c75"
+    },
+    {
+     "role": "lm-loop-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "lm/loop/config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/lm/loop/config.json",
+     "size": 105,
+     "sha256": "f29204824559f53becbb0ac54f29e12ffcc2ea61339c6b63314dbffe9e66a4cf"
+    },
+    {
+     "role": "dit-weights",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "dit/weights.safetensors",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/dit/weights.safetensors",
+     "size": 5875962576,
+     "sha256": "338b34787ac0dd4b35310de62f6025bd0a1fd4a33e89daf0aa602cc2f1252db9"
+    },
+    {
+     "role": "dit-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "dit/config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/dit/config.json",
+     "size": 2580,
+     "sha256": "4a99c114858753c95bc1a11f5a5abcb3b5d3373dd9adbc8c4575ba08682979b4"
+    },
+    {
+     "role": "dit-tokenizer",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "dit/tokenizer/tokenizer.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/dit/tokenizer/tokenizer.json",
+     "size": 12807982,
+     "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    },
+    {
+     "role": "dit-tokenizer-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "dit/tokenizer/tokenizer_config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/dit/tokenizer/tokenizer_config.json",
+     "size": 16709,
+     "sha256": "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
+    },
+    {
+     "role": "decoder-weights",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "decoder/weights.safetensors",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/decoder/weights.safetensors",
+     "size": 724341928,
+     "sha256": "e36eb8810b8eb80ab82de01996c911a3633eeb4b7ddb0c54c7ca469219790d77"
+    },
+    {
+     "role": "decoder-config",
+     "repo": "ACE-Music/ACE-Music-V1-Flash",
+     "path": "decoder/config.json",
+     "revision": "24af681c6be59f85cca8213a898de2e0b854ea04",
+     "cache_as": "music/ACE-Music-V1-Flash/decoder/config.json",
+     "size": 144,
+     "sha256": "f1a440488800691f618fa7a8141dab9802a286f539e0a1ab6be0c885f36fd080"
     }
    ]
   },

@@ -40,6 +40,8 @@ pub mod names {
     pub const ROPE_MULTI: &str = "rope_multi";
     pub const ROPE_VISION: &str = "rope_vision";
     pub const UPSCALE_BILINEAR: &str = "upscale_bilinear";
+    pub const UPSCALE_NEAREST: &str = "upscale_nearest";
+    pub const IM2COL_2D_F32: &str = "im2col_2d_f32";
     pub const UNARY: &str = "unary";
     pub const UNARY_MUL: &str = "unary_mul";
     pub const GLU: &str = "glu";
@@ -654,6 +656,19 @@ splash_forward!(upscale_bilinear(
     stream: Stream,
 ) -> CudaError { decode::try_upscale_bilinear });
 
+splash_forward!(upscale_nearest(
+    src: *const c_void,
+    dst: *mut c_void,
+    s_ne: [i32; 4],
+    d_ne: [i32; 4],
+    sf: [f32; 4],
+    s_nb: [usize; 4],
+    d_nb1: usize,
+    d_nb2: usize,
+    d_nb3: usize,
+    stream: Stream,
+) -> CudaError { decode::try_upscale_nearest });
+
 splash_forward!(rms_norm_mul(
     x: *const c_void,
     mul: *const c_void,
@@ -745,6 +760,29 @@ splash_forward!(im2col_1d_f32(
     d0: i32,
     stream: Stream,
 ) -> CudaError { decode::try_im2col_1d_f32 });
+
+splash_forward!(im2col_2d_f32(
+    src: *const c_void,
+    dst: *mut c_void,
+    iw: i32,
+    ih: i32,
+    ic: i32,
+    n: i32,
+    kw: i32,
+    kh: i32,
+    ow: i32,
+    oh: i32,
+    s0: i32,
+    s1: i32,
+    p0: i32,
+    p1: i32,
+    d0: i32,
+    d1: i32,
+    s_nb2: usize,
+    s_nb3: usize,
+    to_f16: bool,
+    stream: Stream,
+) -> CudaError { decode::try_im2col_2d_f32 });
 
 splash_forward!(unary_mul(
     x: *const c_void,

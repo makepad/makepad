@@ -128,10 +128,16 @@ pub enum RowOut {
 /// The penalised maximum must be finite: a row of NaN, of `-inf`, or with a
 /// `+inf` has no distribution to give.
 pub(crate) fn weights(logits: &[f32], spec: &WeighSpec) -> Result<(Vec<f32>, f32)> {
-    if logits.is_empty() {
+    let mut v = logits.to_vec();
+    let sum = weigh_in_place(&mut v, spec)?;
+    Ok((v, sum))
+}
+
+/// [`weights`] over the logits themselves; returns their tree sum.
+fn weigh_in_place(v: &mut [f32], spec: &WeighSpec) -> Result<f32> {
+    if v.is_empty() {
         return Err(LlamaError::format("cannot sample from empty logits"));
     }
-    let mut v = logits.to_vec();
     for &(token, penalty) in &spec.penalties {
         if let Some(value) = v.get_mut(token as usize) {
             *value -= penalty;
@@ -145,8 +151,7 @@ pub(crate) fn weights(logits: &[f32], spec: &WeighSpec) -> Result<(Vec<f32>, f32
     for value in v.iter_mut() {
         *value = exp_poly((*value - max) / temperature);
     }
-    let sum = tree_sum(&v);
-    Ok((v, sum))
+    Ok(tree_sum(v))
 }
 
 /// Sum by chunks of [`WEIGH_CHUNK`], each a stride-halving tree over its
@@ -185,11 +190,25 @@ pub(crate) fn heaviest(weights: &[f32], count: usize) -> Vec<(u32, f32)> {
     if count == 0 {
         return Vec::new();
     }
-    let mut keys: Vec<u64> = weights
-        .iter()
-        .enumerate()
-        .map(|(token, &weight)| rank_key(token, weight))
-        .collect();
+    // At most `2 * count` keys at a time, not one per token: whenever that many have gathered, the
+    // lighter half goes, and what is no heavier than the rest is not gathered again.
+    let room = (2 * count).min(weights.len());
+    let mut keys: Vec<u64> = Vec::with_capacity(room);
+    let mut floor = 0;
+    for (token, &weight) in weights.iter().enumerate() {
+        let key = rank_key(token, weight);
+        if key < floor {
+            continue;
+        }
+        if keys.len() == room {
+            floor = *keys.select_nth_unstable_by(count - 1, |a, b| b.cmp(a)).1;
+            keys.truncate(count);
+            if key < floor {
+                continue;
+            }
+        }
+        keys.push(key);
+    }
     if count < keys.len() {
         keys.select_nth_unstable_by(count - 1, |a, b| b.cmp(a));
         keys.truncate(count);
@@ -231,11 +250,16 @@ pub(crate) fn needs_all(top: &[(u32, f32)], sum: f32, vocab: usize, spec: &Weigh
 
 /// Weigh a row on the host. The reference every backend's weights equal.
 pub(crate) fn weigh_row(logits: &[f32], spec: &WeighSpec) -> Result<RowWeights> {
-    let (all, sum) = weights(logits, spec)?;
-    let top = heaviest(&all, WEIGH_CANDIDATES);
-    let all = needs_all(&top, sum, all.len(), spec).then_some(all);
+    weigh_row_in_place(&mut logits.to_vec(), spec)
+}
+
+/// [`weigh_row`] over a row nothing reads afterwards: it holds the weights then.
+fn weigh_row_in_place(row: &mut [f32], spec: &WeighSpec) -> Result<RowWeights> {
+    let sum = weigh_in_place(row, spec)?;
+    let top = heaviest(row, WEIGH_CANDIDATES);
+    let all = needs_all(&top, sum, row.len(), spec).then(|| row.to_vec());
     Ok(RowWeights {
-        vocab: logits.len(),
+        vocab: row.len(),
         sum,
         top,
         all,
@@ -402,7 +426,7 @@ pub(crate) fn finish(row: &RowWeights, spec: &WeighSpec) -> Result<Distribution>
 }
 
 /// Hand back host logit rows as `readout` asks, weighing on the host.
-pub(crate) fn rows_on_host(logits: &[f32], vocab: usize, readout: &[RowReadout]) -> Result<Vec<RowOut>> {
+pub(crate) fn rows_on_host(mut logits: Vec<f32>, vocab: usize, readout: &[RowReadout]) -> Result<Vec<RowOut>> {
     if vocab == 0 || logits.len() != vocab * readout.len() {
         return Err(LlamaError::format(format!(
             "{} logits for {} rows of vocab {vocab}",
@@ -411,11 +435,11 @@ pub(crate) fn rows_on_host(logits: &[f32], vocab: usize, readout: &[RowReadout])
         )));
     }
     logits
-        .chunks_exact(vocab)
+        .chunks_exact_mut(vocab)
         .zip(readout)
         .map(|(row, out)| match out {
             RowReadout::Logits => Ok(RowOut::Logits(row.to_vec())),
-            RowReadout::Weights(spec) => weigh_row(row, spec).map(RowOut::Weights),
+            RowReadout::Weights(spec) => weigh_row_in_place(row, spec).map(RowOut::Weights),
         })
         .collect()
 }
@@ -539,6 +563,13 @@ mod tests {
         let mut full: Vec<(u32, f32)> = all.iter().enumerate().map(|(t, &w)| (t as u32, w)).collect();
         full.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         assert_eq!(heaviest(&all, WEIGH_CANDIDATES), full[..WEIGH_CANDIDATES].to_vec());
+        // Rising weights replace every gathered candidate again and again; equal ones none.
+        let rising: Vec<f32> = (0..1000).map(|t| t as f32).collect();
+        let want: Vec<(u32, f32)> = (0..7).map(|i| (999 - i, (999 - i) as f32)).collect();
+        assert_eq!(heaviest(&rising, 7), want);
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        assert_eq!(heaviest(&falling, 7), (0..7).map(|t| (t, (999 - t) as f32)).collect::<Vec<_>>());
+        assert_eq!(heaviest(&[1.0; 1000], 7), (0..7).map(|t| (t, 1.0)).collect::<Vec<_>>());
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub mod activity;
 pub mod backend;
 #[cfg(feature = "beats-native")]
 pub mod beats_backend;
+#[cfg(feature = "face-native")]
+pub mod face_backend;
 #[cfg(feature = "stems-native")]
 pub mod stems_backend;
 #[cfg(feature = "server")]
@@ -171,6 +173,8 @@ pub mod rig_backend;
 pub mod rig_native_backend;
 #[cfg(feature = "server")]
 pub mod ace_backend;
+#[cfg(feature = "server")]
+pub mod ace_flash_backend;
 #[cfg(feature = "server")]
 pub mod yue2_backend;
 #[cfg(feature = "server")]

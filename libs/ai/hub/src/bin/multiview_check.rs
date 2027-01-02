@@ -125,18 +125,15 @@ fn request(
     Ok(params)
 }
 
-fn memory_info() -> Result<(usize, usize), String> {
-    // The driver call exists whether or not the kernels were built (the `cuda`
-    // feature without a toolkit builds none); a kernel-free build's link-clean
-    // stub reports at runtime that CUDA is unavailable.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        makepad_ai_cuda::mem_get_info().map_err(|e| e.to_string())
+/// Device bytes in use and the device's size. A Mac's size is only advice (the recommended
+/// working set): what is in use may pass it and is reported as it is.
+fn memory_use() -> Result<(usize, usize), String> {
+    if cfg!(target_os = "macos") {
+        let (used, advised) = makepad_ai_common::backend::device_memory()?;
+        return Ok((used as usize, advised as usize));
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        Err("multiview-check requires a CUDA platform".into())
-    }
+    let (free, total) = makepad_ai_common::backend::gpu_memory_info()?;
+    Ok((total - free, total))
 }
 
 fn score(
@@ -297,16 +294,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         progress: &mut progress,
     };
     let mut backend = MultiviewBackend::new_native(&model_id);
-    let (free, total) = memory_info()?;
-    let baseline = total - free;
+    let (baseline, total) = memory_use()?;
     let stop = AtomicBool::new(false);
     let (artifacts, load_s, generate_s, after_load, peak) =
         std::thread::scope(|scope| -> Result<_, Box<dyn Error>> {
             let sampler = scope.spawn(|| -> Result<usize, String> {
                 let mut peak = baseline;
                 loop {
-                    let (free, total) = memory_info()?;
-                    peak = peak.max(total - free);
+                    peak = peak.max(memory_use()?.0);
                     if stop.load(Ordering::Acquire) {
                         return Ok(peak);
                     }
@@ -317,8 +312,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let start = Instant::now();
                 backend.ensure_loaded(&mut ctx)?;
                 let load_s = start.elapsed().as_secs_f64();
-                let (free, total) = memory_info()?;
-                let after_load = total - free;
+                let after_load = memory_use()?.0;
                 let start = Instant::now();
                 let generated = backend.generate(&params, &mut |_, _| {}, &cancel);
                 let generate_s = start.elapsed().as_secs_f64();

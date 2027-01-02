@@ -37,10 +37,6 @@ pub(crate) struct RemotePipe {
 
 impl RemotePipe {
     /// The best node in reach serving this pipe, by tier then model readiness.
-    pub(crate) fn find(reach: SpeechReach, domain: Domain, backends: &[&str]) -> Option<RemotePipe> {
-        Self::find_with(reach, domain, backends, &RequestPolicy::default(), &Nodes::default()).ok().flatten()
-    }
-
     pub(super) fn find_with(
         reach: SpeechReach, domain: Domain, backends: &[&str], policy: &RequestPolicy, nodes: &Nodes,
     ) -> Result<Option<Self>, String> {
@@ -76,11 +72,6 @@ impl RemotePipe {
     }
 
     /// The pipe at one node, with its readiness rank, when it serves one.
-    #[cfg(feature = "tts")]
-    pub(crate) fn at(base_url: &str, domain: Domain, backends: &[&str]) -> Option<(u8, RemotePipe)> {
-        Self::at_with(base_url, domain, backends, &RequestPolicy::default())
-    }
-
     pub(super) fn at_with(base_url: &str, domain: Domain, backends: &[&str], policy: &RequestPolicy) -> Option<(u8, RemotePipe)> {
         let service = LocalService::new(base_url).with_policy(policy.clone());
         let models = service.list_models().ok()?;
@@ -112,7 +103,7 @@ impl RemotePipe {
     /// catalogue from a node that predates the route.
     pub(crate) fn voices(&self) -> Vec<makepad_system_speech::Voice> {
         use makepad_system_speech::{Voice, VoiceGender};
-        match LocalService::new(&self.base_url).list_voices() {
+        match LocalService::new(&self.base_url).with_policy(self.policy.clone()).list_voices() {
             Ok(list) if !list.is_empty() => list
                 .into_iter()
                 .map(|v| Voice {

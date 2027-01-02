@@ -17,6 +17,7 @@ pub mod json;
 pub mod metal_accel;
 pub mod progress;
 pub mod raw_st;
+pub mod resident;
 pub mod sharded;
 pub mod torch_pth;
 pub mod torch_rng;

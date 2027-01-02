@@ -24,6 +24,7 @@ pub const DECODE_SPLASH_SOURCES: &[(&str, &str)] = &[
     ("kernels/splash/llm_mmvq.splash", include_str!("../kernels/splash/llm_mmvq.splash")),
     ("kernels/splash/llm_core.splash", include_str!("../kernels/splash/llm_core.splash")),
     crate::splash_llm_nemochonk::NEMOCHONK_SPLASH_SOURCES[0],
+    ("kernels/splash/llm_spatial.splash", include_str!("../kernels/splash/llm_spatial.splash")),
 ];
 
 // ---- module cache ------------------------------------------------------------------
@@ -499,6 +500,10 @@ fn copy_key(elem: u32, wide: u32) -> KernelKey {
     KernelKey::new("copy_strided", &[("elem", elem), ("wide", wide)])
 }
 
+fn im2col_2d_key(to_f16: bool) -> KernelKey {
+    KernelKey::new("im2col_2d_f32", &[("to_f16", u32::from(to_f16))])
+}
+
 fn flash_key(kv_q8: u32, chunks: u32) -> KernelKey {
     KernelKey::new("flash_decode", &[("kv_q8", kv_q8), ("chunks", chunks)])
 }
@@ -561,6 +566,9 @@ fn core_specs() -> Vec<KernelKey> {
         KernelKey::new("upscale_bilinear", &[("aa", 0)]),
         KernelKey::new("upscale_bilinear", &[("aa", 1)]),
         KernelKey::base("im2col_1d_f32"),
+        im2col_2d_key(false),
+        im2col_2d_key(true),
+        KernelKey::base("upscale_nearest"),
         copy_key(2, 1),
         copy_key(4, 1),
         flash_key(0, 8),
@@ -1312,6 +1320,132 @@ pub unsafe fn try_im2col_1d_f32(
                 .u32("cols", cols)
                 .u32("cb", cb)
         })
+    })
+}
+
+/// ggml's 2-D im2col of the f32 planes `src` (`[iw, ih, ic, n]`, packed rows, byte
+/// strides `s_nb2` a channel and `s_nb3` a batch item) into packed
+/// `[ic * kh * kw, ow, oh, n]`, f32 or (`to_f16`) f16. Negative padding crops.
+pub unsafe fn try_im2col_2d_f32(
+    src: *const c_void,
+    dst: *mut c_void,
+    iw: i32,
+    ih: i32,
+    ic: i32,
+    n: i32,
+    kw: i32,
+    kh: i32,
+    ow: i32,
+    oh: i32,
+    s0: i32,
+    s1: i32,
+    p0: i32,
+    p1: i32,
+    d0: i32,
+    d1: i32,
+    s_nb2: usize,
+    s_nb3: usize,
+    to_f16: bool,
+    stream: Stream,
+) -> Option<CudaError> {
+    routed(|| {
+        let Some([ic, n, kw, kh, ow, oh]) = dims([ic, n, kw, kh, ow, oh]) else { return 1 };
+        if iw < 0 || ih < 0 || s0 <= 0 || s1 <= 0 || d0 <= 0 || d1 <= 0 {
+            return 1;
+        }
+        if ic == 0 || n == 0 || kw == 0 || kh == 0 || ow == 0 || oh == 0 {
+            return 0;
+        }
+        // The kernel's source coordinates are i32.
+        let spans = [(ow, s0, kw, d0, p0), (oh, s1, kh, d1, p1)].iter().all(|&(o, s, k, d, p)| {
+            let last = (i64::from(o) - 1) * i64::from(s) + (i64::from(k) - 1) * i64::from(d);
+            last + i64::from(p).abs() <= i64::from(i32::MAX)
+        });
+        let Some(cols) = ic.checked_mul(kh).and_then(|v| v.checked_mul(kw)) else { return 1 };
+        let cb = cols.div_ceil(256);
+        let Some(gx) = ow.checked_mul(cb) else { return 1 };
+        let Some([sc, sn]) = f32_strides([s_nb2, s_nb3]) else { return 1 };
+        if !spans || !aligned(src, 4) || !aligned(dst, if to_f16 { 2 } else { 4 }) {
+            return 1;
+        }
+        launch(
+            im2col_2d_key(to_f16),
+            stream,
+            [gx, oh, n],
+            &[("src", src), ("dst", dst.cast_const()), ("dst16", dst.cast_const())],
+            |a| {
+                a.i32("iw", iw)
+                    .i32("ih", ih)
+                    .u32("kw", kw)
+                    .u32("kh", kh)
+                    .u32("ow", ow)
+                    .u32("oh", oh)
+                    .i32("s0", s0)
+                    .i32("s1", s1)
+                    .i32("p0", p0)
+                    .i32("p1", p1)
+                    .i32("d0", d0)
+                    .i32("d1", d1)
+                    .u64("sc", sc)
+                    .u64("sn", sn)
+                    .u32("cols", cols)
+                    .u32("cb", cb)
+            },
+        )
+    })
+}
+
+/// ggml's nearest upscale of an f32 tensor: destination index `i` of each axis reads source
+/// index `trunc(i / sf)`. Extents and byte strides per axis; destination rows are packed.
+pub unsafe fn try_upscale_nearest(
+    src: *const c_void,
+    dst: *mut c_void,
+    s_ne: [i32; 4],
+    d_ne: [i32; 4],
+    sf: [f32; 4],
+    s_nb: [usize; 4],
+    d_nb1: usize,
+    d_nb2: usize,
+    d_nb3: usize,
+    stream: Stream,
+) -> Option<CudaError> {
+    routed(|| {
+        let (Some(se), Some([ne0, ne1, ne2, ne3])) = (dims(s_ne), dims(d_ne)) else { return 1 };
+        if ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0 {
+            return 0;
+        }
+        if se.contains(&0) || !sf.iter().all(|&f| f.is_finite() && f > 0.0) {
+            return 1;
+        }
+        let Some([s00, s01, s02, s03]) = f32_strides(s_nb) else { return 1 };
+        let Some([d1, d2, d3]) = f32_strides([d_nb1, d_nb2, d_nb3]) else { return 1 };
+        if !aligned(src, 4) || !aligned(dst, 4) {
+            return 1;
+        }
+        launch(
+            KernelKey::base("upscale_nearest"),
+            stream,
+            [ne1, ne2, ne3],
+            &[("src", src), ("dst", dst.cast_const())],
+            |a| {
+                a.u32("last0", se[0] - 1)
+                    .u32("last1", se[1] - 1)
+                    .u32("last2", se[2] - 1)
+                    .u32("last3", se[3] - 1)
+                    .u32("ne0", ne0)
+                    .f32("sf0", sf[0])
+                    .f32("sf1", sf[1])
+                    .f32("sf2", sf[2])
+                    .f32("sf3", sf[3])
+                    .u64("s00", s00)
+                    .u64("s01", s01)
+                    .u64("s02", s02)
+                    .u64("s03", s03)
+                    .u64("d1", d1)
+                    .u64("d2", d2)
+                    .u64("d3", d3)
+            },
+        )
     })
 }
 

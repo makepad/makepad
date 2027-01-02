@@ -1556,6 +1556,17 @@ mod tests {
         ));
     }
 
+    /// Unified memory waives the VRAM checks, so on a Mac only the device gate can refuse it.
+    #[cfg(feature = "multiview-native")]
+    #[test]
+    fn multiview_is_offered_wherever_a_graph_device_runs() {
+        let gpu = crate::gpu::GpuInfo { unified: true, ..Default::default() };
+        let spec = crate::registry::embedded_registry().find("mapanything-apache").expect("registry entry");
+        assert!(crate::backend::create_backend(spec).is_ok());
+        let device = makepad_ai_common::backend::gpu_device_available();
+        assert_eq!(crate::backend::model_availability(spec, &gpu, 0).is_ok(), device);
+    }
+
     #[test]
     fn multiview_rejects_stub_view_count_and_map_length_mismatches() {
         let params = params(2);

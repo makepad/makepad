@@ -87,6 +87,7 @@ fn run() {
     let stt_engine = match arg(&args, "--stt").as_deref() {
         Some("system") => SttEngine::System,
         Some("whisper") => SttEngine::Whisper,
+        Some("moonshine") => SttEngine::Moonshine,
         _ => SttEngine::Auto,
     };
 
@@ -244,7 +245,10 @@ fn score(hub: &AiHub, args: &[String], engine: SttEngine, reach: SpeechReach, hu
         match stt.recv_timeout(Duration::from_millis(50)) {
             Some(SttEvent::Ready(info)) => println!("stt      : {} via {}{}", info.engine, info.pipe, remote(&info.remote)),
             Some(SttEvent::Loading { phase, fraction }) => eprintln!("stt loading: {phase} {:.0}%", fraction * 100.0),
-            Some(SttEvent::Final { utterance, transcript, .. }) if utterance == id => break transcript.text(),
+            Some(SttEvent::Final { utterance, transcript, secs }) if utterance == id => {
+                println!("took     : {:.1} ms", secs * 1e3);
+                break transcript.text();
+            }
             Some(SttEvent::Failed(why)) | Some(SttEvent::Error { message: why, .. }) => {
                 eprintln!("stt failed: {why}");
                 std::process::exit(1);

@@ -1,5 +1,5 @@
 use crate::{scalar, AccelError, AccelResult, CpuMatrixBackend, StorageEncoding, Q4_0, Q4_K, Q8_0};
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use makepad_ai_accel::{BackendCapabilities, BackendId, ConvAxis, DeviceId, Precision, UnsupportedReason};
 
 /// Worker-local adapter. Direct entry points do not require constructing it.
@@ -61,6 +61,56 @@ impl CpuMatrixBackend for CpuMatrix {
 /// A [m, k] times the transpose of B [n, k].
 pub fn gemm_f32(a: &[f32], b: &[f32], mnk: [usize; 3], out: &mut [f32]) -> AccelResult<()> {
     Product::new(a, Weights::F32(b), mnk, out)?.dispatch();
+    Ok(())
+}
+
+/// Constant weights [n, k] arranged once for the matrix unit, for products that repeat.
+pub struct PackedF32 {
+    n: usize,
+    k: usize,
+    /// F32 lanes of the panels: `data` is [panel, k, 2 * lanes], zeros past the last weight row.
+    /// Zero without a matrix unit: `data` is then [n, k].
+    lanes: usize,
+    data: Vec<f32>,
+}
+
+impl PackedF32 {
+    pub fn new(weights: Vec<f32>, n: usize, k: usize) -> AccelResult<Self> {
+        if n == 0 || k == 0 || size(n, k)? != weights.len() { return Err(AccelError::InvalidShape) }
+        let lanes = crate::detect().svl_bytes / 4;
+        if lanes == 0 { return Ok(Self { n, k, lanes, data: weights }) }
+        let wide = 2 * lanes;
+        let mut data = vec![0.0; size(size(n.div_ceil(wide), wide)?, k)?];
+        for (panel, rows) in data.chunks_exact_mut(wide * k).zip(weights.chunks(wide * k)) {
+            for (i, row) in rows.chunks_exact(k).enumerate() {
+                for (column, value) in panel.chunks_exact_mut(wide).zip(row) { column[i] = *value }
+            }
+        }
+        Ok(Self { n, k, lanes, data })
+    }
+}
+
+/// `gemm_f32` with packed weights. `scratch` is reused between calls.
+pub fn gemm_packed_f32(a: &[f32], b: &PackedF32, scratch: &mut Vec<f32>, out: &mut [f32]) -> AccelResult<()> {
+    let (n, k) = (b.n, b.k);
+    if b.lanes == 0 { return gemm_f32(a, &b.data, [a.len() / k, n, k], out) }
+    if a.is_empty() || a.len() % k != 0 || size(a.len() / k, n)? != out.len() {
+        return Err(AccelError::InvalidShape);
+    }
+    #[cfg(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos"))]
+    if crate::sme2::multiply_packed(a, &b.data, [n, k, b.lanes], scratch, out) { return Ok(()) }
+    #[cfg(not(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos")))]
+    let _ = scratch;
+    // This thread cannot use the matrix unit now.
+    let wide = 2 * b.lanes;
+    for (row, out) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+        for (panel, out) in b.data.chunks_exact(wide * k).zip(out.chunks_mut(wide)) {
+            out.fill(0.0);
+            for (x, column) in row.iter().zip(panel.chunks_exact(wide)) {
+                for (out, w) in out.iter_mut().zip(column) { *out += x * w }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -192,7 +242,7 @@ impl<'a> Product<'a> {
     }
 
     fn dispatch(mut self) {
-        #[cfg(all(feature = "std", not(makepad_os), target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(all(feature = "std", not(makepad_os), not(relax), target_arch = "aarch64", target_os = "macos"))]
         if crate::sme2::multiply(&mut self) { return }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if crate::neon::multiply(&mut self) { return }
@@ -201,8 +251,7 @@ impl<'a> Product<'a> {
         self.run::<scalar::Scalar>();
     }
 
-    #[cfg(all(feature = "std", not(makepad_os), any(target_arch = "x86_64",
-        all(target_arch = "aarch64", target_os = "macos"))))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     pub(crate) fn operands(&mut self) -> (&[f32], Weights<'_>, [usize; 3], &mut [f32]) {
         (self.a, self.b, self.mnk, self.out)
     }

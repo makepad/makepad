@@ -1082,6 +1082,8 @@ mod server_only;
 pub use server_only::*;
 #[cfg(feature = "server")]
 pub(crate) use server_only::fetch_on_demand;
+#[cfg(all(feature = "server", feature = "audio"))]
+pub(crate) use server_only::cuda_device_available;
 
 #[cfg(feature = "server")]
 pub fn backend_compiled(name: &str) -> bool {

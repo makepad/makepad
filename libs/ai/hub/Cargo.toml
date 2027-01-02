@@ -56,8 +56,8 @@ cuda = ["dep:makepad-ai-cuda", "makepad-ai-cuda/cuda"]
 # Speech sessions (AiHub::start_stt / start_tts): the OS engines as the
 # stt.system / tts.system pipes plus the in-process / machine / LAN ladder.
 speech = ["dep:makepad-system-speech"]
-# Whisper speech-to-text (stt.whisper), in-process and on the wire.
-stt = ["speech", "dep:makepad-audio-decode", "dep:makepad-ai-speech", "makepad-ai-speech/whisper"]
+# Whisper (stt.whisper) and Moonshine (stt.moonshine-tiny) speech-to-text, in-process and on the wire.
+stt = ["speech", "dep:makepad-audio-decode", "dep:makepad-ai-speech", "makepad-ai-speech/whisper", "makepad-ai-speech/moonshine"]
 # Real Kokoro speech synthesis via makepad-ai-speech.
 tts = ["dep:makepad-ai-speech", "makepad-ai-speech/kokoro"]
 # Real IndexTTS-2.5 character-voice TTS via makepad-ai-speech.
@@ -72,7 +72,10 @@ video = ["server", "dep:makepad-ai-h3", "ai-common", "dep:makepad-video"]
 # role, so the domain never grows a second selectable model.
 interpolate = ["server", "dep:makepad-ai-rife", "ai-common"]
 # Real SA3 / MOSS / Woosh / ACE / Music3 audio via the sfx + music crates.
-audio = ["server", "dep:makepad-ai-sfx", "dep:makepad-ai-music", "ai-common"]
+audio = ["server", "dep:makepad-ai-sfx", "dep:makepad-ai-music", "ai-common", "ace-flash"]
+# ACE Music V1 Flash alone, the one music model that runs on Metal as well as CUDA: a Mac hub
+# serves it without the CUDA-only and CPU models of `audio`.
+ace-flash = ["server", "dep:makepad-ai-music", "ai-common"]
 # Real TRELLIS.2 image->GLB via makepad-ai-trellis plus the in-repo remesher.
 # Also needs H3's noise helper and BiRefNet (via matte-native).
 mesh = ["server", "matte-native", "depth-native", "dep:makepad-ai-trellis", "dep:makepad-ai-h3", "ai-common", "dep:makepad-remesh", "dep:makepad-gltf", "dep:makepad-xatlas"]
@@ -81,8 +84,8 @@ mesh = ["server", "matte-native", "depth-native", "dep:makepad-ai-trellis", "dep
 matte-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native DA3METRIC-LARGE metric depth. Independent of `mesh`.
 depth-native = ["server", "dep:makepad-ai-vision", "ai-common"]
-# MapAnything multi-view geometry; CUDA only.
-multiview-native = ["server", "dep:makepad-ai-vision", "ai-common", "dep:makepad-ai-cuda"]
+# MapAnything multi-view geometry, on Metal or CUDA.
+multiview-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native SAM 3.1 multiplex segmentation. Independent of `mesh`.
 segment-native = ["server", "dep:makepad-ai-vision", "ai-common"]
 # Native SAM 3D Body pose estimation.
@@ -91,6 +94,9 @@ body-native = ["server", "dep:makepad-ai-body", "ai-common"]
 upscale-native = ["sr-native"]
 # Kandinsky ImageSR can also be built on its own.
 sr-native = ["server", "dep:makepad-ai-vision", "ai-common"]
+# FaceNet face identity embeddings, on the CPU. The hub apps leave it off: it is biometric, and
+# an app that knows faces runs it in-process.
+face-native = ["server", "dep:makepad-ai-vision"]
 # Native HY-Motion decode -> rig retarget -> animated GLB.
 motion-native = ["server", "dep:makepad-ai-motion", "ai-common", "dep:makepad-gltf", "dep:makepad-render"]
 # Native TripoSplat image -> 3D gaussian splat. Needs BiRefNet (via

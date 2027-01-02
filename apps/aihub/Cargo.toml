@@ -13,12 +13,14 @@ path = "src/main.rs"
 [features]
 # The local model backends that run on Metal (macOS) and CUDA/CPU (Windows, Linux): chat,
 # vision and OCR (`localai`), Whisper speech-to-text, Kokoro text-to-speech, notes, beats,
-# stems, matting, depth, segmentation, upscaling, body pose. CUDA-only families (image
-# generation, video, music generation, sound effects, 3D) are left out.
+# stems, matting, depth, multi-view geometry, segmentation, upscaling, body pose, and songs
+# with ACE Music V1 Flash (`ace-flash`). CUDA-only families (image generation, video, 3D) are
+# left out. The other music and sound effect models (`audio`) are not in the default: most need CUDA, and
+# a hub that prefetches would download all their weights by itself.
 # Whisper and Kokoro bring the hub's speech-session code along (`speech`); the service
 # never starts a session, so the OS speech engines (and their permission prompts) are
 # never asked for.
-default = ["localai", "stt", "tts", "notes-native", "beats-native", "stems-native", "matte-native", "depth-native", "segment-native", "upscale-native", "body-native"]
+default = ["localai", "stt", "tts", "notes-native", "beats-native", "stems-native", "matte-native", "depth-native", "multiview-native", "segment-native", "upscale-native", "body-native", "ace-flash"]
 localai = ["makepad-ai-hub/localai"]
 stt = ["makepad-ai-hub/stt"]
 tts = ["makepad-ai-hub/tts"]
@@ -27,9 +29,13 @@ beats-native = ["makepad-ai-hub/beats-native"]
 stems-native = ["makepad-ai-hub/stems-native"]
 matte-native = ["makepad-ai-hub/matte-native"]
 depth-native = ["makepad-ai-hub/depth-native"]
+multiview-native = ["makepad-ai-hub/multiview-native"]
 segment-native = ["makepad-ai-hub/segment-native"]
 upscale-native = ["makepad-ai-hub/upscale-native"]
 body-native = ["makepad-ai-hub/body-native"]
+face-native = ["makepad-ai-hub/face-native"]
+audio = ["makepad-ai-hub/audio"]
+ace-flash = ["makepad-ai-hub/ace-flash"]
 # The CUDA kernels (Linux/Windows; the build needs no CUDA file, cuBLAS loads at run time). The hub is the one
 # app with them: apps stay CPU-only, so their builds never share a unit with this one.
 cuda = ["makepad-ai-hub/cuda"]

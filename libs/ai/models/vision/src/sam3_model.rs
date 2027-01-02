@@ -35,7 +35,7 @@ use crate::backend::{
 };
 use makepad_ai_flux::clip::ClipTokenizer;
 use crate::sam3::{
-    Sam3Cancel, Sam3Mask, Sam3Preprocessed, Sam3Prompt, Sam3Weights,
+    Sam3Cancel, Sam3InstanceStats, Sam3Mask, Sam3Preprocessed, Sam3Prompt, Sam3Weights,
     SAM3_DETECTOR_DIM, SAM3_DETECTOR_HEADS, SAM3_DECODER_DEPTH,
     SAM3_FUSION_DEPTH, SAM3_GLOBAL_LAYERS, SAM3_INPUT_SIZE, SAM3_LN_EPS, SAM3_NUM_QUERIES,
     SAM3_PAD_ID, SAM3_PATCH, SAM3_POS_BASE, SAM3_REFINE_ITERS, SAM3_SCORE_THRESH, SAM3_TEXT_CTX,
@@ -1358,6 +1358,7 @@ impl Sam3Model {
         let mut boxes = Vec::new();
         let mut scores = Vec::new();
         let mut phrases = Vec::new();
+        let mut instances = Vec::new();
         let mut raw_scores = Vec::new();
         let mut raw_boxes = Vec::new();
         let phrase_count = prompt.phrases.len().max(1);
@@ -1411,9 +1412,7 @@ impl Sam3Model {
                 };
                 let box_xyxy = unletterbox_box(pred_boxes[q], image);
                 let refined = self.refine_mask(image, mask288, box_xyxy, SAM3_REFINE_ITERS)?;
-                for (dst, src) in union.iter_mut().zip(refined) {
-                    *dst = dst.max(src);
-                }
+                instances.push(Sam3InstanceStats::measure_into(&mut union, &refined, image.src_width));
                 boxes.push(box_xyxy);
                 scores.push(phrase_scores[q]);
                 phrases.push(phrase.text.clone());
@@ -1428,6 +1427,7 @@ impl Sam3Model {
             boxes,
             scores,
             phrases,
+            instances,
             raw_scores,
             raw_boxes,
         )

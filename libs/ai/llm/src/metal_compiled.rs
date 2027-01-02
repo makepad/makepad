@@ -1023,9 +1023,18 @@ pub struct MetalContextBuffers {
     pub main_buffer: makepad_ai_metal::MetalBuffer,
 }
 
-/// One grow-only tail buffer shared by the compiled shapes of a session.
+/// Staging for the rows of a host-side per-layer table. It is kept across
+/// steps, and the graphs of one session, which run one at a time, share it.
 #[derive(Clone, Debug, Default)]
-pub struct MetalSharedTail(std::rc::Rc<std::cell::RefCell<Option<MetalBuffer>>>);
+pub(crate) struct PerLayerRows(pub(crate) std::rc::Rc<std::cell::RefCell<Vec<f32>>>);
+
+/// What the compiled shapes of a session share: one grow-only tail buffer and
+/// the host staging of per-layer rows.
+#[derive(Clone, Debug, Default)]
+pub struct MetalSharedTail {
+    tail: std::rc::Rc<std::cell::RefCell<Option<MetalBuffer>>>,
+    per_layer_rows: PerLayerRows,
+}
 
 impl MetalSharedTail {
     pub fn new() -> Self {
@@ -1033,7 +1042,7 @@ impl MetalSharedTail {
     }
 
     pub fn size_bytes(&self) -> usize {
-        self.0.borrow().as_ref().map_or(0, MetalBuffer::size_bytes)
+        self.tail.borrow().as_ref().map_or(0, MetalBuffer::size_bytes)
     }
 
     pub(crate) fn needs_alloc(
@@ -1047,7 +1056,7 @@ impl MetalSharedTail {
     pub(crate) fn ensure(
         &self, runtime: &MetalRuntime, required_bytes: usize, storage: BufferStorageMode,
     ) -> Result<(), String> {
-        let mut slot = self.0.borrow_mut();
+        let mut slot = self.tail.borrow_mut();
         let current = slot.as_ref().map(|buffer| (buffer.size_bytes(), buffer.storage()));
         if Self::needs_alloc(current, required_bytes, storage) {
             if slot.is_some() {
@@ -1060,7 +1069,11 @@ impl MetalSharedTail {
     }
 
     pub(crate) fn buffer(&self) -> Option<MetalBuffer> {
-        self.0.borrow().clone()
+        self.tail.borrow().clone()
+    }
+
+    pub(crate) fn per_layer_rows(&self) -> PerLayerRows {
+        self.per_layer_rows.clone()
     }
 }
 
@@ -3512,6 +3525,8 @@ fn dispatch_bin(
         .ok_or_else(|| format!("binary src1 {} is invalid", src1_id))?;
     let src0_shape = shape4(src0)?;
     let src1_shape = shape4(src1)?;
+    // The result is packed even when src0 is a strided view.
+    let dst_shape = shape4(tensor)?;
 
     for d in 0..4 {
         let b = src1_shape.ne[d];
@@ -3551,10 +3566,10 @@ fn dispatch_bin(
         ne1: src0_shape.ne[1],
         ne2: src0_shape.ne[2],
         ne3: src0_shape.ne[3],
-        nb0: src0_shape.nb[0],
-        nb1: src0_shape.nb[1],
-        nb2: src0_shape.nb[2],
-        nb3: src0_shape.nb[3],
+        nb0: dst_shape.nb[0],
+        nb1: dst_shape.nb[1],
+        nb2: dst_shape.nb[2],
+        nb3: dst_shape.nb[3],
         offs: 0,
         o1: [0u64; 8],
     };
@@ -5432,6 +5447,8 @@ fn dispatch_mul_mat_id(
                 depth: 1,
             },
         )?;
+        // The multiply reads the map from the tail, which node ranges do not cover.
+        runtime.memory_barrier_buffers()?;
 
         let args = KArgsMulMmId {
             ne00: i32_dim(src0, 0)?,
@@ -7536,7 +7553,7 @@ mod tests {
             )
             .unwrap();
         let pos_full = full_ctx
-            .new_tensor_1d(TensorType::I32, n_tokens, BufferUsage::Activations)
+            .new_tensor_1d(TensorType::I32, 4 * n_tokens, BufferUsage::Activations)
             .unwrap();
         let rope_full = full_ctx
             .rope_multi(
@@ -7562,7 +7579,7 @@ mod tests {
             .write_tensor_data(src_full, &f32s_to_bytes(&src_full_values))
             .unwrap();
         full_ctx
-            .write_tensor_data(pos_full, &i32s_to_bytes(&[0, 1]))
+            .write_tensor_data(pos_full, &i32s_to_bytes(&[0, 1, 0, 2, 0, 3, 0, 4]))
             .unwrap();
 
         let mut full_graph = Graph::new();
@@ -7594,7 +7611,7 @@ mod tests {
             .new_tensor_3d(TensorType::F32, d, n_head, 1, BufferUsage::Activations)
             .unwrap();
         let pos_step = step_ctx
-            .new_tensor_1d(TensorType::I32, 1, BufferUsage::Activations)
+            .new_tensor_1d(TensorType::I32, 4, BufferUsage::Activations)
             .unwrap();
         let rope_step = step_ctx
             .rope_multi(
@@ -7627,7 +7644,7 @@ mod tests {
             .write_tensor_data(src_step, &f32s_to_bytes(&src_step_values))
             .unwrap();
         step_ctx
-            .write_tensor_data(pos_step, &i32s_to_bytes(&[1]))
+            .write_tensor_data(pos_step, &i32s_to_bytes(&[1, 2, 3, 4]))
             .unwrap();
 
         let mut step_graph = Graph::new();
@@ -7683,7 +7700,7 @@ mod tests {
             )
             .unwrap();
         let pos_full = full_ctx
-            .new_tensor_1d(TensorType::I32, n_tokens, BufferUsage::Activations)
+            .new_tensor_1d(TensorType::I32, 4 * n_tokens, BufferUsage::Activations)
             .unwrap();
         let rope_full = full_ctx
             .rope_multi(
@@ -7709,7 +7726,7 @@ mod tests {
             .write_tensor_data(src_full, &f32s_to_bytes(&src_full_values))
             .unwrap();
         full_ctx
-            .write_tensor_data(pos_full, &i32s_to_bytes(&[0, 1]))
+            .write_tensor_data(pos_full, &i32s_to_bytes(&[0, 1, 0, 2, 0, 3, 0, 4]))
             .unwrap();
 
         let mut full_graph = Graph::new();
@@ -7741,7 +7758,7 @@ mod tests {
             .new_tensor_3d(TensorType::F32, d, n_head, 1, BufferUsage::Activations)
             .unwrap();
         let pos_step = step_ctx
-            .new_tensor_1d(TensorType::I32, 1, BufferUsage::Activations)
+            .new_tensor_1d(TensorType::I32, 4, BufferUsage::Activations)
             .unwrap();
         let rope_step = step_ctx
             .rope_multi(
@@ -7774,7 +7791,7 @@ mod tests {
             .write_tensor_data(src_step, &f32s_to_bytes(&src_step_values))
             .unwrap();
         step_ctx
-            .write_tensor_data(pos_step, &i32s_to_bytes(&[1]))
+            .write_tensor_data(pos_step, &i32s_to_bytes(&[1, 2, 3, 4]))
             .unwrap();
 
         let mut step_graph = Graph::new();

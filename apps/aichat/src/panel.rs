@@ -39,11 +39,11 @@ use makepad_widgets::*;
 pub const MAX_CHIPS: usize = 4;
 
 /// The picture picker's dialog id.
-const ATTACH_DIALOG: LiveId = live_id!(ai_chat_attach);
+const ATTACH_DIALOG: LiveId = id!(ai_chat_attach);
 /// The host's pointing chips, in order.
-const PICK_CHIPS: [LiveId; 6] = [live_id!(pick0), live_id!(pick1), live_id!(pick2), live_id!(pick3), live_id!(pick4), live_id!(pick5)];
+const PICK_CHIPS: [LiveId; 6] = [id!(pick0), id!(pick1), id!(pick2), id!(pick3), id!(pick4), id!(pick5)];
 /// The buttons under a finished turn, in display order.
-const TURN_BUTTONS: [LiveId; 3] = [live_id!(turn_act0), live_id!(turn_act1), live_id!(turn_act2)];
+const TURN_BUTTONS: [LiveId; 3] = [id!(turn_act0), id!(turn_act1), id!(turn_act2)];
 
 fn slot_id(slot: usize) -> LiveId {
     LiveId::from_str(&format!("f{slot}"))
@@ -2584,7 +2584,7 @@ impl AiChatPanel {
             tip.push_str("on ");
             tip.push_str(&task.host);
         }
-        row.tip(cx, ids!(task_tip)).set_text(&tip);
+        row.tip(cx, ids!(task_tip)).set_text(cx, &tip);
 
         // The input: a picture sent in this chat by name, else a picture file (read once).
         if !task.picture.is_empty() && self.named_thumb(&task.picture).is_none() && !self.result_pics.contains_key(&task.picture) {

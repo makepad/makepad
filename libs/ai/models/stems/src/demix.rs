@@ -91,8 +91,9 @@ pub trait ChunkSeparator {
 
     /// Separates exactly one chunk of [`geometry`](Self::geometry) samples
     /// into [`targets`](Self::targets) buffers of the same length, always in
-    /// the same order.
-    fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>>;
+    /// the same order. The buffers are the separator's own, overwritten by the
+    /// next chunk.
+    fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]>;
 }
 
 impl ChunkSeparator for StemsModel {
@@ -104,10 +105,9 @@ impl ChunkSeparator for StemsModel {
         NUM_STEMS
     }
 
-    /// The four stems in `Stem::ALL` order. Only the four buffer handles
-    /// move into the list; no sample is copied.
-    fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>> {
-        Ok(Vec::from(self.separate_chunk(chunk)?))
+    /// The four stems in `Stem::ALL` order.
+    fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]> {
+        self.separate_chunk_ref(chunk).map(|stems| &stems[..])
     }
 }
 
@@ -458,20 +458,18 @@ impl LaneCursor {
         let track_end = (padded_end.saturating_sub(self.pad)).min(self.len);
         let out_len = track_end.saturating_sub(track_start);
 
-        let mut lanes: Vec<StereoBuf> = (0..self.targets)
-            .map(|_| StereoBuf::silence(out_len))
+        // A span inside the padding is empty, and its `lead` can lie past the accumulator.
+        let kept = if out_len == 0 { 0..0 } else { lead..lead + out_len };
+        let channel = |acc: &[f32]| -> Vec<f32> {
+            let counter = &self.counter[kept.clone()];
+            let divide = |(&a, &c): (&f32, &f32)| if c > 0.0 { a / c } else { 0.0 };
+            acc[kept.clone()].iter().zip(counter).map(divide).collect()
+        };
+        let lanes: Vec<StereoBuf> = self
+            .acc
+            .chunks_exact(AUDIO_CHANNELS)
+            .map(|acc| StereoBuf { left: channel(&acc[0]), right: channel(&acc[1]) })
             .collect();
-        for (index, lane) in lanes.iter_mut().enumerate() {
-            for ch in 0..AUDIO_CHANNELS {
-                let acc = &self.acc[index * AUDIO_CHANNELS + ch];
-                let out = lane.channel_mut(ch);
-                for i in 0..out_len {
-                    let at = lead + i;
-                    let c = self.counter[at];
-                    out[i] = if c > 0.0 { acc[at] / c } else { 0.0 };
-                }
-            }
-        }
 
         // Slide the accumulator forward by one step.
         for buf in self.acc.iter_mut() {
@@ -909,11 +907,12 @@ mod tests {
         targets: usize,
         first_lane: usize,
         forwards: usize,
+        lanes: Vec<StereoBuf>,
     }
 
     impl FakeSeparator {
         fn new(geometry: ChunkGeometry, targets: usize, first_lane: usize) -> Self {
-            Self { geometry, targets, first_lane, forwards: 0 }
+            Self { geometry, targets, first_lane, forwards: 0, lanes: Vec::new() }
         }
     }
 
@@ -926,11 +925,12 @@ mod tests {
             self.targets
         }
 
-        fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>> {
+        fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]> {
             self.forwards += 1;
-            Ok((0..self.targets)
+            self.lanes = (0..self.targets)
                 .map(|target| fake_lane(chunk, self.first_lane + target))
-                .collect())
+                .collect();
+            Ok(&self.lanes)
         }
     }
 
@@ -1202,10 +1202,9 @@ mod tests {
             fn targets(&self) -> usize {
                 self.0.targets
             }
-            fn separate(&mut self, chunk: &StereoBuf) -> Result<Vec<StereoBuf>> {
-                let mut lanes = self.0.separate(chunk)?;
-                lanes.pop();
-                Ok(lanes)
+            fn separate(&mut self, chunk: &StereoBuf) -> Result<&[StereoBuf]> {
+                let lanes = self.0.separate(chunk)?;
+                Ok(&lanes[..lanes.len() - 1])
             }
         }
 

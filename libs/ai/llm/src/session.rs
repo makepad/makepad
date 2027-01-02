@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use crate::{ggml_row_size_for_type, NemoChonkBackendKind, NemoChonkRuntime, Nemo
 use crate::error::{LlamaError, Result};
 use crate::exec::{CompiledHybridDecode, ExecBackendKind, ExecContextBuffers, ExecRuntime, RuntimeScratchInput};
 use crate::draft_vocab::DraftVocab;
+use crate::kv_rows::{writes_fit, KvRows};
 use crate::model::LlamaModel;
 use crate::plan::ModelExecutionPlan;
 use crate::sampler::{self, Distribution, RowOut, RowReadout, RowWeights, WeighSpec};
@@ -15,7 +17,7 @@ use crate::slots::{
     prefill_kv_window, SharedPrefixSnapshot, COLUMN_BUDGET, MOE_COLUMN_BUDGET, MROPE_COMPONENTS,
 };
 use crate::runtime::{
-    allocate_hybrid_shared_cache_tensors, attention_mask_tensor_type, HybridCacheLayout,
+    allocate_hybrid_shared_cache_tensors, attention_mask_tensor_type, kq_mask_key, HybridCacheLayout,
     HybridCacheShape, HybridCacheTemplate, HybridCacheTypes, HybridDecodeBatchLayout,
     HybridDecodeRun, HybridDecodeSpec, HybridLayerFfnSpec, HybridLayerSpec,
     HybridSharedCacheTensorIds, LogitsProbeInput, ProbeInputKind,
@@ -31,6 +33,9 @@ const DEFAULT_EXTRA_ACTIVATION_BYTES: usize = 512 << 20;
 const DEFAULT_PREFILL_BATCH_SIZE: usize = 32;
 const GRAPH_RESERVE_RETRY_BYTES: usize = 64 << 20;
 const MAX_GRAPH_RESERVE_RETRIES: usize = 4;
+/// Keys, values and recurrent state of one session. No supported device has
+/// this much memory, so a larger request comes from a broken file or config.
+const MAX_CACHE_BYTES: u64 = 512 << 30;
 /// Attention-graph key widths round up to this bucket, bounding the number
 /// of compiled graphs per batch shape at max_context / bucket.
 /// llama.cpp `llama-kv-cache.cpp:1116-1126` pads live `n_kv` to
@@ -77,7 +82,11 @@ impl LlamaSessionConfig {
 
     // Sizing and allocation must see the same override. The hub already
     // resolves its other precisions (including its runtime setting).
-    fn resolve_kv(mut self) -> Result<Self> {
+    // Gemma 4 and NemoChonk run with F16 whatever is asked for.
+    fn resolve_kv(mut self, model: &LlamaModel) -> Result<Self> {
+        if model.gemma4.is_some() || model.nemochonk.is_some() {
+            return Ok(self.with_kv_cache(KvCacheType::F16));
+        }
         if let Ok(value) = std::env::var("MAKEPAD_LLM_KV") {
             self = self.with_kv_cache(value.parse()?);
         } else if std::env::var("MAKEPAD_ASSET_AI_LLM_KV").is_ok_and(|v| {
@@ -532,6 +541,9 @@ struct SessionGraphSet {
     /// `[hidden_size, rows]` F32 State tensor holding post-final-norm hidden
     /// rows between the main graph and the MTP draft graph.
     hidden_carry: Option<crate::TensorId>,
+    /// Attention rows left over from before a reset: the main network's
+    /// caches, then the draft head's, which fills behind it.
+    kv_rows: [KvRows; 2],
 }
 
 impl SessionGraphSet {
@@ -594,16 +606,14 @@ fn state_row_range(
     Ok((offset, len))
 }
 
-fn shared_cache_ranges(
+/// The state a reset zeroes in place: every recurrent row and the hidden carry.
+/// Attention rows are not here; [`KvRows`] keeps what a reset owes for them.
+fn recurrent_state_ranges(
     ctx: &crate::Context,
     cache: &HybridSharedCacheTensorIds,
     hidden_carry: Option<crate::TensorId>,
 ) -> Result<Vec<(usize, usize)>> {
     let mut tensor_ids = BTreeSet::new();
-    for ids in cache.attention.values() {
-        tensor_ids.insert(ids.k_cache);
-        tensor_ids.insert(ids.v_cache);
-    }
     for ids in cache.recurrent.values() {
         tensor_ids.insert(ids.r_cache);
         tensor_ids.insert(ids.s_cache);
@@ -715,6 +725,102 @@ struct HybridSession {
     graphs: SessionGraphSet,
 }
 
+impl HybridSession {
+    /// Rows of the attention caches, which all have the same number.
+    fn attention_rows(&self) -> Option<usize> {
+        let ids = self.graphs.shared_cache.attention.values().next()?;
+        usize::try_from(self.weights.ctx.tensor(ids.k_cache)?.ne[1]).ok()
+    }
+
+    /// Byte ranges of `rows` in every attention cache of one network.
+    fn kv_byte_ranges(&self, draft: bool, rows: &[Range<usize>]) -> Result<Vec<(usize, usize)>> {
+        let mut ranges = Vec::new();
+        if rows.is_empty() {
+            return Ok(ranges);
+        }
+        let is_main = |layer: u32| self.spec.layers.iter().any(|l| {
+            matches!(l, HybridLayerSpec::Attention { layer_index, .. } if *layer_index == layer)
+        });
+        for (&layer, ids) in &self.graphs.shared_cache.attention {
+            if is_main(layer) == draft {
+                continue;
+            }
+            for tensor in [ids.k_cache, ids.v_cache] {
+                for rows in rows {
+                    ranges.push(state_row_range(&self.weights.ctx, tensor, rows.start, rows.len())?);
+                }
+            }
+        }
+        // Layers may share one cache.
+        ranges.sort_unstable();
+        ranges.dedup();
+        Ok(ranges)
+    }
+
+    /// Run a compiled graph after zeroing the stale rows of its key window.
+    /// Every graph runs through here, so none can read what a reset left.
+    fn run_graph<R>(
+        &mut self,
+        params: SessionGraphParams,
+        layout: &HybridDecodeBatchLayout,
+        run: impl FnOnce(&mut CompiledHybridDecode) -> Result<R>,
+    ) -> Result<R> {
+        let draft = params.kind == SessionGraphKind::MtpDraft;
+        let writes = layout.attention_write_indices.as_slice();
+        if let Some(rows) = self.attention_rows().filter(|&rows| !writes_fit(writes, rows)) {
+            return Err(LlamaError::format(format!(
+                "attention write rows {writes:?} are outside the {rows}-row cache"
+            )));
+        }
+        let window = params.attention_key_base..params.attention_key_base + params.attention_key_count;
+        let stale = self.graphs.kv_rows[draft as usize].stale_before_run(window, writes);
+        if !stale.is_empty() {
+            let ranges = self.kv_byte_ranges(draft, &stale)?;
+            self.graphs.shared_runtime.clear_state_ranges(
+                &mut self.weights.ctx,
+                &self.graphs.shared_buffers,
+                &ranges,
+            )?;
+            for rows in stale {
+                self.graphs.kv_rows[draft as usize].zeroed(rows);
+            }
+        }
+        self.graphs.kv_rows[draft as usize].begin_writes(writes);
+        let compiled = self
+            .graphs
+            .graph_for_mut(params)
+            .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
+        let out = run(compiled)?;
+        self.graphs.kv_rows[draft as usize].end_writes(writes);
+        Ok(out)
+    }
+
+    /// The stale byte ranges inside attention rows `rows`.
+    fn stale_kv_bytes(&self, rows: Range<usize>) -> Result<Vec<(usize, usize)>> {
+        let mut ranges = Vec::new();
+        for draft in [false, true] {
+            let stale: Vec<_> = self.graphs.kv_rows[draft as usize].stale_in(rows.clone()).collect();
+            ranges.extend(self.kv_byte_ranges(draft, &stale)?);
+        }
+        Ok(ranges)
+    }
+
+    /// Read device state, with the `stale` ranges as the zeros they stand for.
+    fn read_state(&self, offset: usize, len: usize, stale: &[(usize, usize)]) -> Result<Vec<u8>> {
+        let mut bytes = self
+            .graphs
+            .shared_runtime
+            .read_state_range(&self.graphs.shared_buffers, offset, len)?;
+        for &(start, stale_len) in stale {
+            let (from, to) = (start.max(offset), (start + stale_len).min(offset + len));
+            if from < to {
+                bytes[from - offset..to - offset].fill(0);
+            }
+        }
+        Ok(bytes)
+    }
+}
+
 impl SessionEngine {
     fn hybrid_mut(&mut self) -> Result<&mut HybridSession> {
         match self {
@@ -759,7 +865,7 @@ impl LlamaModel {
     /// Size a session without mapping weights or allocating device memory.
     /// The plan uses the model's native context regardless of `config.max_context`.
     pub fn plan_session_memory(&self, config: LlamaSessionConfig) -> Result<SessionMemoryPlan> {
-        let config = config.resolve_kv()?;
+        let config = config.resolve_kv(self)?;
         if config.max_sequences == 0 {
             return Err(LlamaError::format("session max_sequences must be at least 1"));
         }
@@ -937,7 +1043,14 @@ impl LlamaSession {
                 tokens.push(pad);
             }
         }
+        tokens.extend(self.gemma4_stop_tokens());
         tokens
+    }
+
+    /// Besides its end of turn, Gemma 4 stops where a tool has to answer.
+    fn gemma4_stop_tokens(&self) -> impl Iterator<Item = i32> + '_ {
+        let pieces: &[&str] = if self.model.gemma4.is_some() { &["<eos>", "<|tool_response>"] } else { &[] };
+        pieces.iter().filter_map(|piece| self.vocab.token_id(piece))
     }
 
     /// Slots this session was built for. 1 for every single-stream session.
@@ -952,7 +1065,7 @@ impl LlamaSession {
             matches!(
                 layer,
                 HybridLayerSpec::Attention {
-                    ffn: HybridLayerFfnSpec::Moe(_),
+                    ffn: HybridLayerFfnSpec::Moe(_) | HybridLayerFfnSpec::DenseMoe(_),
                     ..
                 } | HybridLayerSpec::Recurrent {
                     ffn: HybridLayerFfnSpec::Moe(_),
@@ -1231,7 +1344,8 @@ impl LlamaSession {
             .map(|mtp| self.carry_dump_row(&mtp, lane))
             .unwrap_or(0);
         let run = {
-            let compiled = self.engine.hybrid_mut()?
+            let h = self.engine.hybrid_mut()?;
+            let compiled = h
                 .graphs
                 .graph_for_mut(graph_params)
                 .ok_or_else(|| LlamaError::format("compiled prefill graph was not cached"))?;
@@ -1262,7 +1376,9 @@ impl LlamaSession {
                 layout.hidden_write_rows = vec![dump_row; batch];
             }
             layout.rope_positions = rope_positions;
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(tokens), &layout)?
+            h.run_graph(graph_params, &layout, |compiled| {
+                compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(tokens), &layout)
+            })?
         };
         let mut rows = split_run_logits(run, 1)?;
         rows.pop()
@@ -1310,6 +1426,10 @@ impl LlamaSession {
         let n_tokens = tokens_w * tokens_h;
         if n_tokens == 0 {
             return Err(LlamaError::format("an image span needs at least one token"));
+        }
+        if self.model.gemma4.is_some() {
+            // The slot table advances a picture along two axes; Gemma 4 has one.
+            return Err(LlamaError::unsupported("gemma4 image spans in a multi-slot session"));
         }
         let hidden = usize::try_from(self.model.embedding_length()?)
             .map_err(|_| LlamaError::format("embedding length does not fit in usize"))?;
@@ -1370,7 +1490,8 @@ impl LlamaSession {
             self.ensure_compiled_graph(graph_params)?;
 
             let run = {
-                let compiled = self.engine.hybrid_mut()?
+                let h = self.engine.hybrid_mut()?;
+                let compiled = h
                     .graphs
                     .graph_for_mut(graph_params)
                     .ok_or_else(|| LlamaError::format("compiled embedding graph was not cached"))?;
@@ -1391,13 +1512,13 @@ impl LlamaSession {
                 if compiled.decode().input_hidden_write_rows.is_some() {
                     layout.hidden_write_rows = vec![dump_row; batch];
                 }
-                compiled.execute_logits_only_with_layout(
+                h.run_graph(graph_params, &layout, |compiled| compiled.execute_logits_only_with_layout(
                     LogitsProbeInput::EmbeddingsF32 {
                         data: &embeddings[offset * hidden..(offset + batch) * hidden],
                         n_tokens: batch,
                     },
                     &layout,
-                )?
+                ))?
             };
             let mut rows = split_run_logits(run, 1)?;
             last = rows.pop();
@@ -1516,7 +1637,8 @@ impl LlamaSession {
             None => Vec::new(),
         };
         let on_host = self.config.weigh_on_host;
-        let compiled = self.engine.hybrid_mut()?
+        let h = self.engine.hybrid_mut()?;
+        let compiled = h
             .graphs
             .graph_for_mut(graph_params)
             .ok_or_else(|| LlamaError::format("compiled batched graph was not cached"))?;
@@ -1525,9 +1647,13 @@ impl LlamaSession {
         }
         let input = LogitsProbeInput::TokenIds(tokens);
         Ok(match readout {
-            None => Forward::Run(compiled.execute_logits_only_with_layout(input, &layout)?),
+            None => Forward::Run(h.run_graph(graph_params, &layout, |compiled| {
+                compiled.execute_logits_only_with_layout(input, &layout)
+            })?),
             Some(readout) => {
-                Forward::Rows(compiled.execute_rows_with_layout(input, &layout, readout, on_host)?)
+                Forward::Rows(h.run_graph(graph_params, &layout, |compiled| {
+                    compiled.execute_rows_with_layout(input, &layout, readout, on_host)
+                })?)
             }
         })
     }
@@ -1544,13 +1670,17 @@ impl LlamaSession {
         self.last_run.as_ref().map(|run| run.logits.as_slice())
     }
 
+    /// Forget everything, as if the session were new.
+    ///
+    /// Zeroes the recurrent state only; the attention caches, which can be
+    /// tens of gigabytes, are marked stale and zeroed where a graph reads them.
     pub fn reset(&mut self) -> Result<()> {
         match &mut self.engine {
             SessionEngine::NemoChonk(rt) => {
                 for lane in 0..self.config.max_sequences as usize { rt.reset(lane)?; }
             }
             SessionEngine::Hybrid(h) => {
-                let ranges = shared_cache_ranges(
+                let ranges = recurrent_state_ranges(
                     &h.weights.ctx,
                     &h.graphs.shared_cache,
                     h.graphs.hidden_carry,
@@ -1560,6 +1690,7 @@ impl LlamaSession {
                     &h.graphs.shared_buffers,
                     &ranges,
                 )?;
+                h.graphs.kv_rows.iter_mut().for_each(KvRows::reset);
             }
         }
         self.token_ids.clear();
@@ -1628,17 +1759,13 @@ impl LlamaSession {
         }
         ranges.sort_unstable();
         ranges.dedup();
+        let stale = h.stale_kv_bytes(0..n)?;
         let mut saved = Vec::with_capacity(ranges.len());
         for (offset, len) in ranges {
             if len == 0 {
                 continue;
             }
-            let bytes = h.graphs.shared_runtime.read_state_range(
-                &h.graphs.shared_buffers,
-                offset,
-                len,
-            )?;
-            saved.push((offset, bytes));
+            saved.push((offset, h.read_state(offset, len, &stale)?));
         }
         Ok(LlamaSessionState {
             nemo: None,
@@ -1685,6 +1812,8 @@ impl LlamaSession {
                 "snapshot was taken by a session with a different speculative setup",
             ));
         }
+        let rows = 0..state.token_ids.len();
+        h.graphs.kv_rows.iter_mut().for_each(|kv| kv.begin_write(rows.clone()));
         for (offset, bytes) in &state.ranges {
             h.graphs.shared_runtime.write_state_range(
                 &mut h.weights.ctx,
@@ -1693,6 +1822,7 @@ impl LlamaSession {
                 bytes,
             )?;
         }
+        h.graphs.kv_rows.iter_mut().for_each(|kv| kv.end_write(rows.clone()));
         self.token_ids.clear();
         self.token_ids.extend_from_slice(&state.token_ids);
         self.rope_pos_next = state.rope_pos_next;
@@ -1775,18 +1905,13 @@ impl LlamaSession {
             recurrent_layer_rows.insert(layer, (r_bytes, s_bytes));
         }
         let attention_layer_kv = if include_attention_kv {
+            let stale = h.stale_kv_bytes(kv_offset..kv_end)?;
             let mut attn = BTreeMap::new();
             for (&layer, ids) in &h.graphs.shared_cache.attention {
                 let (k_off, k_len) = state_row_range(ctx, ids.k_cache, kv_offset, kv_len)?;
                 let (v_off, v_len) = state_row_range(ctx, ids.v_cache, kv_offset, kv_len)?;
-                let k_bytes = h
-                    .graphs
-                    .shared_runtime
-                    .read_state_range(&h.graphs.shared_buffers, k_off, k_len)?;
-                let v_bytes = h
-                    .graphs
-                    .shared_runtime
-                    .read_state_range(&h.graphs.shared_buffers, v_off, v_len)?;
+                let k_bytes = h.read_state(k_off, k_len, &stale)?;
+                let v_bytes = h.read_state(v_off, v_len, &stale)?;
                 let kv = h.graphs.kv;
                 attn.insert(layer, (kv.wrap_prefix(k_bytes), kv.wrap_prefix(v_bytes)));
             }
@@ -1828,10 +1953,11 @@ impl LlamaSession {
     /// Restore a [`SharedPrefixSnapshot`] into any worker slot `(lane, dest_kv_base, dest_state_row)`.
     ///
     /// Restores the constant-size Gated DeltaNet recurrent state directly into
-    /// `dest_state_row`. When the snapshot is in zero-copy KV mode (or when
-    /// an unscaled cache is already at the destination), zero attention KV bytes are
-    /// copied; otherwise materialises the prefix KV slice into
-    /// `[dest_kv_base .. dest_kv_base + snapshot.kv_len())`.
+    /// `dest_state_row`. A buffered snapshot always writes its prefix KV slice
+    /// into `[dest_kv_base .. dest_kv_base + snapshot.kv_len())`, also in place:
+    /// a reset or another conversation may have taken those rows since. In
+    /// zero-copy KV mode no attention KV bytes are copied, so it is an error if
+    /// the shared slice was reset or never written.
     pub fn restore_shared_prefix_to_slot(
         &mut self,
         snapshot: &SharedPrefixSnapshot,
@@ -1900,7 +2026,9 @@ impl LlamaSession {
             writes.push((r_off, r_bytes.as_slice()));
             writes.push((s_off, s_bytes.as_slice()));
         }
+        let mut kv_written = 0..0;
         if let Some(attn_layers) = snapshot.attention_layer_kv() {
+            kv_written = dest_kv_base..dest_end;
             for (&layer, ids) in &h.graphs.shared_cache.attention {
                 let (k_bytes, v_bytes) = attn_layers.get(&layer).ok_or_else(|| {
                     LlamaError::format(format!(
@@ -1917,13 +2045,20 @@ impl LlamaSession {
                             snapshot.prefix_id()
                         )));
                     }
-                    // Restore buffered FP8 after reset even at the original address.
-                    if dest_kv_base != snapshot.kv_offset() || self.config.attention_k_type == TensorType::F8E4M3 {
-                        writes.push((off, data));
-                    }
+                    writes.push((off, data));
                 }
             }
+        } else if h.attention_rows().is_some() {
+            // The draft head refills its own rows, so only the main ones count.
+            let shared = snapshot.kv_offset()..snapshot.kv_offset() + snapshot.kv_len();
+            if !h.graphs.kv_rows[0].is_live(shared.clone()) {
+                return Err(LlamaError::format(format!(
+                    "zero-copy shared prefix '{}' needs attention rows {shared:?}, which a reset dropped",
+                    snapshot.prefix_id()
+                )));
+            }
         }
+        h.graphs.kv_rows.iter_mut().for_each(|kv| kv.begin_write(kv_written.clone()));
         for (offset, bytes) in writes {
             h.graphs.shared_runtime.write_state_range(
                 &mut h.weights.ctx,
@@ -1932,6 +2067,7 @@ impl LlamaSession {
                 bytes,
             )?;
         }
+        h.graphs.kv_rows.iter_mut().for_each(|kv| kv.end_write(kv_written.clone()));
         if let (Some(carry), Some(mtp)) = (h.graphs.hidden_carry, self.mtp) {
             let block = mtp.carry_ring + 2;
             let range = state_row_range(&h.weights.ctx, carry, lane * block, block)?;
@@ -2019,19 +2155,23 @@ impl LlamaSession {
             &h.graphs.shared_buffers,
             &ranges,
         )?;
+        // The attention caches were among them.
+        h.graphs.kv_rows = Default::default();
         Ok(count)
     }
 
     /// Debug: hash every allocated context tensor's live device bytes
     /// (capped at 1 MiB each). Diffing two snapshots taken at points that
     /// should be identical (e.g. right after two different `reset()` calls)
-    /// names exactly which buffers carry state across the reset.
+    /// names exactly which buffers carry state across the reset. Attention rows
+    /// a reset left stale hash as the zeros the next graph reads.
     pub fn debug_state_snapshot(&self) -> Result<Vec<(String, usize, usize, u64)>> {
         let SessionEngine::Hybrid(h) = &self.engine else {
             return Err(LlamaError::unsupported("debug arena inspection requires a hybrid graph"));
         };
         const WINDOW: usize = 1 << 20;
         let ctx = &h.weights.ctx;
+        let stale = h.stale_kv_bytes(0..self.attention_arena_rows)?;
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (index, tensor) in ctx.tensors().iter().enumerate() {
@@ -2040,11 +2180,7 @@ impl LlamaSession {
             if len == 0 || !seen.insert((offset, len)) {
                 continue;
             }
-            let bytes = h.graphs.shared_runtime.read_state_range(
-                &h.graphs.shared_buffers,
-                offset,
-                len,
-            )?;
+            let bytes = h.read_state(offset, len, &stale)?;
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
             for chunk in bytes.chunks_exact(8) {
                 hash ^= u64::from_le_bytes(chunk.try_into().unwrap());
@@ -2150,7 +2286,8 @@ impl LlamaSession {
                     Some((*layer_index, decode.block.kv_head_count as usize)),
                 _ => None,
             }).collect();
-        let read = |off, len| h.graphs.shared_runtime.read_state_range(&h.graphs.shared_buffers, off, len);
+        let Ok(stale) = h.stale_kv_bytes(0..cache_tokens) else { return out };
+        let read = |off, len| h.read_state(off, len, &stale);
         for (layer, ids) in &h.graphs.shared_cache.attention {
             let Some(&count) = heads.get(layer) else { continue };
             for (tag, id) in [("k", ids.k_cache), ("v", ids.v_cache)] {
@@ -2172,6 +2309,22 @@ impl LlamaSession {
             }
         }
         out
+    }
+
+    /// The text of generated tokens. A Gemma 4 vocabulary writes spaces as `▁`
+    /// and spells single bytes out, which the plain decoder leaves as they are.
+    pub(crate) fn decode_generated(&self, token_ids: &[i32]) -> Result<String> {
+        if self.model.gemma4.is_none() {
+            return self.vocab.decode_tokens(token_ids);
+        }
+        let mut bytes = Vec::with_capacity(token_ids.len() * 4);
+        for &id in token_ids {
+            let piece = self.vocab.piece(id).ok_or_else(|| {
+                LlamaError::format(format!("token id {id} is outside the vocabulary"))
+            })?;
+            crate::gemma4::decode_piece_into(piece, &mut bytes);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn next_greedy_token(&mut self) -> Result<Option<i32>> {
@@ -2201,7 +2354,7 @@ impl LlamaSession {
         }
 
         Ok(LlamaGeneration {
-            text: self.vocab.decode_tokens(&token_ids)?,
+            text: self.decode_generated(&token_ids)?,
             token_ids,
             stop_reason,
         })
@@ -2216,9 +2369,8 @@ impl LlamaSession {
         config: LlamaSessionConfig,
         progress: &mut dyn FnMut(&str, f64),
     ) -> Result<Self> {
-        let config = config.resolve_kv()?;
+        let config = config.resolve_kv(&model)?;
         if let Some(c) = &model.nemochonk {
-            let config = config.with_kv_cache(KvCacheType::F16);
             let max_context = config.max_context.unwrap_or(c.context_length as u32) as usize;
             let slots = config.max_sequences as usize;
             let attention_arena_rows = max_context.checked_mul(slots)
@@ -2403,6 +2555,12 @@ impl LlamaSession {
                     .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
             }
         }
+        if cache_bytes as u64 > MAX_CACHE_BYTES {
+            return Err(LlamaError::format(format!(
+                "a session of {} x {max_context} tokens needs {cache_bytes} cache bytes, more than {MAX_CACHE_BYTES}",
+                config.max_sequences
+            )));
+        }
         let context_extra_bytes = cache_bytes
             .checked_add(config.extra_activation_bytes)
             .ok_or_else(|| LlamaError::format("overflow computing session activation bytes"))?;
@@ -2487,6 +2645,7 @@ impl LlamaSession {
     fn stop_reason_for(&self, token_id: i32) -> Option<LlamaStopReason> {
         if Some(token_id) == self.vocab.eos_token_id()
             || (self.model.nemochonk.is_some() && self.vocab.token_id("</s>") == Some(token_id))
+            || self.gemma4_stop_tokens().any(|stop| stop == token_id)
         {
             Some(LlamaStopReason::EndOfSequence)
         } else if Some(token_id) == self.vocab.padding_token_id() {
@@ -2552,7 +2711,8 @@ impl LlamaSession {
         let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
         let skip_logits_readback = self.config.skip_logits_readback;
         let run = {
-            let compiled = self.engine.hybrid_mut()?
+            let h = self.engine.hybrid_mut()?;
+            let compiled = h
                 .graphs
                 .graph_for_mut(graph_params)
                 .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
@@ -2571,11 +2731,11 @@ impl LlamaSession {
             }
             let ple_history = &self.token_ids;
             crate::qwen4::with_ple_token_history(ple_history, || {
-                compiled.execute_logits_only_with_layout_options(
+                h.run_graph(graph_params, &layout, |compiled| compiled.execute_logits_only_with_layout_options(
                     LogitsProbeInput::TokenIds(token_ids),
                     &layout,
                     skip_logits_readback,
-                )
+                ))
             })?
         };
         self.token_ids.extend_from_slice(token_ids);
@@ -2714,10 +2874,18 @@ impl LlamaSession {
             )));
         }
         self.ensure_capacity(n_tokens)?;
-        let pad_token = self.vocab.token_id("<|image_pad|>").unwrap_or(-1);
+        // Gemma 4 counts image tokens like text ones, on one position axis.
+        let gemma4 = self.model.gemma4.is_some();
+        let pad_token = self
+            .vocab
+            .token_id(if gemma4 { "<|image|>" } else { "<|image_pad|>" })
+            .unwrap_or(-1);
         let pos0 = self.rope_pos_next;
+        // The mixture model reads a picture in both directions, so its tokens
+        // have to be in one batch.
+        let whole_image = self.model.gemma4.as_ref().is_some_and(|c| c.is_moe());
 
-        let prefill_batch_size = self.config.prefill_batch_size.max(1);
+        let prefill_batch_size = if whole_image { n_tokens } else { self.config.prefill_batch_size.max(1) };
         let mut offset = 0usize;
         while offset < n_tokens {
             let batch_size = (n_tokens - offset).min(prefill_batch_size);
@@ -2730,7 +2898,11 @@ impl LlamaSession {
                 .collect::<Result<Vec<_>>>()?;
             let cache_tokens = start + batch_size;
 
-            let planes = Self::image_rope_planes(pos0, offset, batch_size, tokens_w)?;
+            let planes = if gemma4 {
+                None
+            } else {
+                Some(Self::image_rope_planes(pos0, offset, batch_size, tokens_w)?)
+            };
 
             // Bucketed like text prefill, so a picture reuses the compiled
             // graphs instead of compiling one per cache length.
@@ -2743,7 +2915,8 @@ impl LlamaSession {
             let state_row = self.live_state_row();
             let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
             let run = {
-                let compiled = self.engine.hybrid_mut()?
+                let h = self.engine.hybrid_mut()?;
+                let compiled = h
                     .graphs
                     .graph_for_mut(graph_params)
                     .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
@@ -2754,19 +2927,19 @@ impl LlamaSession {
                     cache_tokens,
                     &output_ids,
                 )?;
-                layout.rope_positions = Some(planes);
+                layout.rope_positions = planes;
                 layout.recurrent_state_rows = vec![state_row];
                 layout.hidden_write_rows = hidden_write_rows;
                 if compiled.decode().input_recurrent_state_rows.is_none() {
                     layout.recurrent_state_rows.clear();
                 }
-                compiled.execute_logits_only_with_layout(
+                h.run_graph(graph_params, &layout, |compiled| compiled.execute_logits_only_with_layout(
                     LogitsProbeInput::EmbeddingsF32 {
                         data: &embeddings[offset * hidden..(offset + batch_size) * hidden],
                         n_tokens: batch_size,
                     },
                     &layout,
-                )?
+                ))?
             };
             self.token_ids
                 .extend(std::iter::repeat(pad_token).take(batch_size));
@@ -2774,7 +2947,7 @@ impl LlamaSession {
             self.flush_mtp_prefill(false)?;
             offset += batch_size;
         }
-        self.rope_pos_next = pos0 + tokens_w.max(tokens_h) as i64;
+        self.rope_pos_next = pos0 + if gemma4 { n_tokens } else { tokens_w.max(tokens_h) } as i64;
         Ok(())
     }
 
@@ -2797,6 +2970,9 @@ impl LlamaSession {
             .checked_mul(tokens_h)
             .and_then(|v| v.checked_mul(tokens_w))
             .ok_or_else(|| LlamaError::format("video token count overflows"))?;
+        if self.model.gemma4.is_some() {
+            return Err(LlamaError::unsupported("gemma4 video spans"));
+        }
         if n_tokens == 0 {
             return Ok(());
         }
@@ -2846,7 +3022,8 @@ impl LlamaSession {
             let state_row = self.live_state_row();
             let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
             let run = {
-                let compiled = self.engine.hybrid_mut()?
+                let h = self.engine.hybrid_mut()?;
+                let compiled = h
                     .graphs
                     .graph_for_mut(graph_params)
                     .ok_or_else(|| LlamaError::format("compiled graph params were not cached"))?;
@@ -2863,13 +3040,13 @@ impl LlamaSession {
                 if compiled.decode().input_recurrent_state_rows.is_none() {
                     layout.recurrent_state_rows.clear();
                 }
-                compiled.execute_logits_only_with_layout(
+                h.run_graph(graph_params, &layout, |compiled| compiled.execute_logits_only_with_layout(
                     LogitsProbeInput::EmbeddingsF32 {
                         data: &embeddings[offset * hidden..(offset + batch_size) * hidden],
                         n_tokens: batch_size,
                     },
                     &layout,
-                )?
+                ))?
             };
             self.token_ids
                 .extend(std::iter::repeat(pad_token).take(batch_size));
@@ -3556,7 +3733,7 @@ impl LlamaSession {
             token_ids.push(next_token);
         }
         Ok(LlamaGeneration {
-            text: self.vocab.decode_tokens(&token_ids)?,
+            text: self.decode_generated(&token_ids)?,
             token_ids,
             stop_reason,
         })
@@ -3580,7 +3757,7 @@ impl LlamaSession {
             }
         }
         Ok(LlamaGeneration {
-            text: self.vocab.decode_tokens(&token_ids)?,
+            text: self.decode_generated(&token_ids)?,
             token_ids,
             stop_reason,
         })
@@ -3767,7 +3944,7 @@ impl LlamaSession {
         }
 
         Ok(LlamaGeneration {
-            text: self.vocab.decode_tokens(&token_ids)?,
+            text: self.decode_generated(&token_ids)?,
             token_ids,
             stop_reason,
         })
@@ -3960,12 +4137,11 @@ impl LlamaSession {
     ) -> Result<Vec<f32>> {
         let params = self.mtp_draft_graph(position)?;
         let layout = self.mtp_draft_layout(position, read_row)?;
-        let compiled = self.engine.hybrid_mut()?
-            .graphs
-            .graph_for_mut(params)
-            .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
+        let h = self.engine.hybrid_mut()?;
         let run =
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&[token]), &layout)?;
+            h.run_graph(params, &layout, |compiled| {
+                compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&[token]), &layout)
+            })?;
         Ok(run.logits)
     }
 
@@ -3980,16 +4156,13 @@ impl LlamaSession {
         let params = self.mtp_draft_graph(position)?;
         let layout = self.mtp_draft_layout(position, read_row)?;
         let on_host = self.config.weigh_on_host;
-        let compiled = self.engine.hybrid_mut()?
-            .graphs
-            .graph_for_mut(params)
-            .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
-        let rows = compiled.execute_rows_with_layout(
+        let h = self.engine.hybrid_mut()?;
+        let rows = h.run_graph(params, &layout, |compiled| compiled.execute_rows_with_layout(
             LogitsProbeInput::TokenIds(&[token]),
             &layout,
             readout,
             on_host,
-        )?;
+        ))?;
         self.count_weighed(&rows);
         Ok(rows)
     }
@@ -4131,10 +4304,7 @@ impl LlamaSession {
         let params = SessionGraphParams::mtp_draft(batch_size, self.graph_key_count(end));
         self.ensure_compiled_graph(params)?;
         {
-            let compiled = self.engine.hybrid_mut()?
-                .graphs
-                .graph_for_mut(params)
-                .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
+            let h = self.engine.hybrid_mut()?;
             let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
                 &positions,
                 end,
@@ -4143,8 +4313,8 @@ impl LlamaSession {
             layout.recurrent_state_rows.clear();
             layout.hidden_read_rows = read_rows;
             layout.hidden_write_rows = vec![scratch_row; batch_size];
-            compiled
-                .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&tokens), &layout)?;
+            h.run_graph(params, &layout, |compiled| compiled
+                .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&tokens), &layout))?;
         }
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.mtp_filled = end;
@@ -4650,10 +4820,7 @@ impl LlamaSession {
         let mut graph_params = SessionGraphParams::mtp_draft(batch, key_count);
         graph_params.attention_key_base = kv_window.kv_offset;
         self.ensure_compiled_graph(graph_params)?;
-        let compiled = self.engine.hybrid_mut()?
-            .graphs
-            .graph_for_mut(graph_params)
-            .ok_or_else(|| LlamaError::format("compiled draft catch-up graph was not cached"))?;
+        let h = self.engine.hybrid_mut()?;
         let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
             &positions,
             key_count,
@@ -4664,10 +4831,10 @@ impl LlamaSession {
         layout.recurrent_state_rows.clear();
         layout.hidden_read_rows = read_rows;
         layout.hidden_write_rows = vec![scratch_row; batch];
-        compiled.execute_logits_only_with_layout(
+        h.run_graph(graph_params, &layout, |compiled| compiled.execute_logits_only_with_layout(
             LogitsProbeInput::TokenIds(&lane.tokens[start..end]),
             &layout,
-        )?;
+        ))?;
         Ok(())
     }
 
@@ -4722,10 +4889,7 @@ impl LlamaSession {
                     .map_err(|_| LlamaError::format("draft output id does not fit in i32"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let compiled = self.engine.hybrid_mut()?
-            .graphs
-            .graph_for_mut(graph_params)
-            .ok_or_else(|| LlamaError::format("compiled draft graph was not cached"))?;
+        let h = self.engine.hybrid_mut()?;
         let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
             &positions,
             key_count,
@@ -4736,12 +4900,12 @@ impl LlamaSession {
         layout.recurrent_state_rows.clear();
         layout.hidden_read_rows = read_rows.to_vec();
         layout.hidden_write_rows = scratch_rows;
-        let rows = compiled.execute_rows_with_layout(
+        let rows = h.run_graph(graph_params, &layout, |compiled| compiled.execute_rows_with_layout(
             LogitsProbeInput::TokenIds(fed),
             &layout,
             readout,
             on_host,
-        )?;
+        ))?;
         self.count_weighed(&rows);
         Ok(rows)
     }
@@ -4856,10 +5020,7 @@ impl LlamaSession {
             .collect::<Result<Vec<_>>>()?;
         let lower_bounds = slot_lower_bounds_per_token(lanes, per_lane)?;
         let on_host = self.config.weigh_on_host;
-        let compiled = self.engine.hybrid_mut()?
-            .graphs
-            .graph_for_mut(graph_params)
-            .ok_or_else(|| LlamaError::format("compiled verify graph was not cached"))?;
+        let h = self.engine.hybrid_mut()?;
         let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
             &positions,
             span,
@@ -4871,11 +5032,11 @@ impl LlamaSession {
         layout.hidden_write_rows = hidden_write_rows;
         let ple_history: &[i32] = if lanes.len() == 1 { lanes[0].tokens } else { &[] };
         crate::qwen4::with_ple_token_history(ple_history, || match readout {
-            None => compiled
-                .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(batch), &layout)
+            None => h.run_graph(graph_params, &layout, |compiled| compiled
+                .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(batch), &layout))
                 .map(Forward::Run),
-            Some(readout) => compiled
-                .execute_rows_with_layout(LogitsProbeInput::TokenIds(batch), &layout, readout, on_host)
+            Some(readout) => h.run_graph(graph_params, &layout, |compiled| compiled
+                .execute_rows_with_layout(LogitsProbeInput::TokenIds(batch), &layout, readout, on_host))
                 .map(Forward::Rows),
         })
     }
@@ -5153,6 +5314,7 @@ fn build_runtime_state(
                         shared_buffers,
                         compiled_by_params,
                         hidden_carry,
+                        kv_rows: Default::default(),
                     },
                 ));
             }
@@ -5364,8 +5526,8 @@ fn mask_bytes_per_token_for_spec(spec: &HybridDecodeSpec, n_tokens: usize) -> Re
         if !decode.block.causal {
             continue;
         }
-        let ty = attention_mask_tensor_type(decode.block.q_head_dim, n_tokens);
-        if masks.insert((ty as u32, decode.block.causal_window)) {
+        if masks.insert(kq_mask_key(&decode.block, n_tokens)) {
+            let ty = attention_mask_tensor_type(decode.block.q_head_dim, n_tokens);
             let width = i64::try_from(n_tokens)
                 .map_err(|_| LlamaError::format("mask batch size does not fit in i64"))?;
             let bytes = ggml_row_size_for_type(ty, width).map_err(LlamaError::format)?;
@@ -6164,7 +6326,7 @@ pub(crate) mod tests {
     #[test]
     fn fp8_cache_layout_and_precision_selection() -> Result<()> {
         use super::{allocate_session_cache, attention_cache_bytes_for_specs, cache_head_width,
-            shared_cache_ranges, state_row_range, KvCacheType, LlamaSessionConfig};
+            state_row_range, KvCacheType, LlamaSessionConfig};
         use crate::{Context, InitParams, TensorType};
         let default = LlamaSessionConfig::default();
         assert_eq!(default.attention_k_type, TensorType::F16);
@@ -6196,9 +6358,9 @@ pub(crate) mod tests {
             let cache = allocate_session_cache(&mut ctx, &Default::default(), &spec)?;
             let ids = &cache.attention[&1];
             let row = 4 * head_bytes;
-            let ranges = shared_cache_ranges(&ctx, &cache, None)?;
+            let ranges = [state_row_range(&ctx, ids.k_cache, 0, 512)?, state_row_range(&ctx, ids.v_cache, 0, 512)?];
             assert_eq!(attention_cache_bytes_for_specs(&spec, None)?, 2 * row * 512);
-            assert_eq!(ranges, vec![(0, row * 512), (row * 512, row * 512)]);
+            assert_eq!(ranges, [(0, row * 512), (row * 512, row * 512)]);
             for id in [ids.k_cache, ids.v_cache] {
                 let (off, len) = state_row_range(&ctx, id, 0, 7)?;
                 assert_eq!(len, 7 * row);
@@ -6412,6 +6574,242 @@ pub(crate) mod tests {
         assert_eq!(planned_weight_bytes(file_size, None, 12_000), 12_000);
         assert_eq!(planned_weight_bytes(0, Some(4096), 12_000), 12_000);
         assert_eq!(planned_weight_bytes(u64::MAX, Some(4096), 12_000), 12_000);
+    }
+
+    // Narrower targets already fail on the size arithmetic.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_cache_no_device_can_hold_is_refused_before_it_is_allocated() {
+        let file = crate::gemma4::tests::temp_path("cache");
+        let mut c = crate::gemma4::tests::mini_config(true);
+        c.context_length = 1 << 22;
+        crate::gemma4::tests::write_mini(&c, &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let config = super::LlamaSessionConfig { max_sequences: 64, ..Default::default() };
+        let error = super::LlamaSession::from_model(&model, config).err().unwrap().to_string();
+        assert!(error.contains("cache bytes, more than"), "{error}");
+    }
+
+    /// Leave every cache as a broken conversation could: all attention rows and
+    /// all recurrent state holding the f16 bit pattern `value`.
+    fn poison_caches(session: &mut LlamaSession, value: u16) {
+        let rows = session.attention_arena_rows;
+        let h = session.engine.hybrid_mut().unwrap();
+        let mut ranges = super::recurrent_state_ranges(
+            &h.weights.ctx, &h.graphs.shared_cache, h.graphs.hidden_carry,
+        ).unwrap();
+        for draft in [false, true] {
+            ranges.extend(h.kv_byte_ranges(draft, &[0..rows]).unwrap());
+        }
+        for (offset, len) in ranges {
+            let bytes = value.to_le_bytes().repeat(len / 2);
+            h.graphs.shared_runtime
+                .write_state_range(&mut h.weights.ctx, &h.graphs.shared_buffers, offset, &bytes)
+                .unwrap();
+        }
+        h.graphs.kv_rows.iter_mut().for_each(|kv| kv.begin_write(0..rows));
+    }
+
+    /// `script` must see the same bits in `used` after a reset as in the new
+    /// session `fresh`, whatever the caches held before it.
+    pub(crate) fn check_reset(
+        what: &str,
+        fresh: &mut LlamaSession,
+        used: &mut LlamaSession,
+        script: impl Fn(&mut LlamaSession) -> Vec<Vec<f32>>,
+    ) {
+        let bits = |rows: Vec<Vec<f32>>| -> Vec<Vec<u32>> {
+            rows.into_iter().map(|row| row.into_iter().map(f32::to_bits).collect()).collect()
+        };
+        let want = script(fresh);
+        assert!(want.iter().flatten().all(|x| x.is_finite()), "{what}: a finite reference");
+        let want = bits(want);
+        for value in [0x7E00u16, 0x7C00, 0xFC00, 0x7BFF] {
+            poison_caches(used, value);
+            used.reset().unwrap();
+            let h = used.engine.hybrid_mut().unwrap();
+            let state = super::recurrent_state_ranges(
+                &h.weights.ctx, &h.graphs.shared_cache, h.graphs.hidden_carry,
+            ).unwrap();
+            for (offset, len) in state {
+                let bytes = h.graphs.shared_runtime
+                    .read_state_range(&h.graphs.shared_buffers, offset, len).unwrap();
+                assert!(bytes.iter().all(|&b| b == 0), "{what}: recurrent state survived a reset");
+            }
+            let (offset, len) = h.kv_byte_ranges(false, &[0..1]).unwrap()[0];
+            let row = h.graphs.shared_runtime
+                .read_state_range(&h.graphs.shared_buffers, offset, len).unwrap();
+            assert!(row.chunks_exact(2).all(|b| b == value.to_le_bytes()), "{what}: a reset wrote attention rows");
+            assert!(bits(script(used)) == want, "{what}: {value:#06x} left in the caches changed the output");
+        }
+        // Without the marks the same rows do reach the output. Metal only: a
+        // CUDA expert router turns the NaN into an index and faults the device.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        poison_caches(used, 0x7E00);
+        used.reset().unwrap();
+        used.engine.hybrid_mut().unwrap().graphs.kv_rows = Default::default();
+        assert!(bits(script(used)) != want, "{what}: the poison was never in reach");
+        used.engine.hybrid_mut().unwrap().graphs.kv_rows.iter_mut().for_each(|kv| kv.begin_write(0..256));
+    }
+
+    /// A shared prefix restored in place, over rows a reset dropped or another
+    /// conversation took, continues with the same bits as in the new session
+    /// `fresh`. Without buffered rows it is refused once they are gone.
+    pub(crate) fn check_restored_prefix(what: &str, fresh: &mut LlamaSession, used: &mut LlamaSession) {
+        const PREFIX: usize = 40;
+        let tokens = |salt: usize| -> Vec<i32> { (0..PREFIX).map(|i| ((i * 7 + salt) % 41) as i32).collect() };
+        let continued = |session: &mut LlamaSession| -> Vec<Vec<u32>> {
+            let mut out = Vec::new();
+            let mut start = PREFIX;
+            for batch in [&[7i32, 18, 33][..], &[19], &[23]] {
+                let logits = session.prefill_slot_chunk(0, 0, 0, start, batch).unwrap();
+                assert!(logits.iter().all(|x| x.is_finite()), "{what}: finite logits");
+                out.push(logits.into_iter().map(f32::to_bits).collect());
+                start += batch.len();
+            }
+            out
+        };
+        fresh.reset().unwrap();
+        fresh.append_tokens(&tokens(3)).unwrap();
+        let want = continued(fresh);
+
+        poison_caches(used, 0x7E00);
+        used.reset().unwrap();
+        used.append_tokens(&tokens(3)).unwrap();
+        let buffered = used.capture_solo_shared_prefix("buffered", true).unwrap();
+        let zero_copy = used.capture_solo_shared_prefix("zero-copy", false).unwrap();
+        used.restore_shared_prefix_to_slot(&zero_copy, 0, 0, 0).unwrap();
+        assert!(continued(used) == want, "{what}: zero-copy over live rows");
+
+        poison_caches(used, 0x7E00);
+        used.reset().unwrap();
+        assert!(used.restore_shared_prefix_to_slot(&zero_copy, 0, 0, 0).is_err(), "{what}: stale rows");
+        used.restore_shared_prefix_to_slot(&buffered, 0, 0, 0).unwrap();
+        assert!(continued(used) == want, "{what}: in place after a reset");
+
+        used.reset().unwrap();
+        used.append_tokens(&[5]).unwrap();
+        assert!(used.restore_shared_prefix_to_slot(&zero_copy, 0, 0, 0).is_err(), "{what}: zeroed rows");
+        used.reset().unwrap();
+        used.append_tokens(&tokens(11)).unwrap();
+        used.restore_shared_prefix_to_slot(&buffered, 0, 0, 0).unwrap();
+        assert!(continued(used) == want, "{what}: in place over another conversation");
+    }
+
+    /// Prefill, decode across a key bucket, rewind to a snapshot, then two
+    /// slots, each on its own window.
+    #[cfg(target_os = "macos")]
+    fn reset_script(session: &mut LlamaSession) -> Vec<Vec<f32>> {
+        let token = |i: usize| ((i * 37 + 5) % 300) as i32;
+        let mut out = Vec::new();
+        let mut append = |session: &mut LlamaSession, tokens: &[i32]| {
+            session.append_tokens(tokens).unwrap();
+            out.push(session.last_logits().unwrap().to_vec());
+        };
+        append(session, &(0..34).map(token).collect::<Vec<_>>());
+        append(session, &[7]);
+        let saved = session.save_state().unwrap();
+        append(session, &(35..254).map(token).collect::<Vec<_>>());
+        for id in 0..5 {
+            append(session, &[id]);
+        }
+        session.reset().unwrap();
+        session.restore_state(&saved).unwrap();
+        append(session, &[9]);
+        session.reset().unwrap();
+        for slot in 0..2 {
+            session.clear_slot_state(slot).unwrap();
+            let tokens: Vec<i32> = (slot..slot + 23).map(token).collect();
+            out.push(session.prefill_slot_chunk(slot, slot * 512, slot, 0, &tokens).unwrap());
+        }
+        out
+    }
+
+    /// Windowed and full attention, own and shared caches, with and without a
+    /// mixture.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reset_gemma4_session_decodes_like_a_new_one() {
+        use crate::gemma4::tests::{mini_config, temp_path, write_mini};
+        for moe in [false, true] {
+            let file = temp_path("reset");
+            let config = crate::Gemma4Config { context_length: 512, ..mini_config(moe) };
+            write_mini(&config, &file.0, |_| {});
+            let model = crate::LlamaModel::load(&file.0).unwrap();
+            let config = super::LlamaSessionConfig {
+                max_context: Some(512), max_sequences: 2, prefill_batch_size: 40,
+                extra_activation_bytes: 64 << 20, ..Default::default()
+            };
+            let mut fresh = LlamaSession::from_model(&model, config).unwrap();
+            let mut used = LlamaSession::from_model(&model, config).unwrap();
+            check_reset(&format!("moe {moe}"), &mut fresh, &mut used, reset_script);
+            check_restored_prefix(&format!("moe {moe}"), &mut fresh, &mut used);
+
+            // A refused step leaves no marks for rows that do not exist.
+            let marks = used.engine.hybrid_mut().unwrap().graphs.kv_rows.clone();
+            let outside = used.attention_arena_rows;
+            let plan = crate::slots::StepPlan {
+                slots: vec![crate::slots::SlotStep {
+                    slot: 0, write_row: outside, key_lower_bound: 0, position: 45,
+                    rope_pos: 45, state_row: 0,
+                }],
+                width: 1, draft_depth: 0, attention_key_count: outside + 1,
+            };
+            let error = used.step_slots(&plan, &[1]).err().unwrap().to_string();
+            assert!(error.contains("outside the 1024-row cache"), "{error}");
+            assert_eq!(used.engine.hybrid_mut().unwrap().graphs.kv_rows, marks);
+
+            poison_caches(&mut used, 0x7E00);
+            used.debug_scorched_reset().unwrap();
+            let h = used.engine.hybrid_mut().unwrap();
+            assert_eq!(h.graphs.kv_rows, <[super::KvRows; 2]>::default());
+            for (offset, len) in h.kv_byte_ranges(false, &[0..outside]).unwrap() {
+                let bytes = h.graphs.shared_runtime
+                    .read_state_range(&h.graphs.shared_buffers, offset, len).unwrap();
+                assert!(bytes.iter().all(|&b| b == 0), "a scorched reset left attention rows");
+            }
+        }
+    }
+
+    #[test]
+    fn gemma4_keeps_an_f16_cache_whatever_is_asked_for() {
+        let file = crate::gemma4::tests::temp_path("kv");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(false), &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let plan = |kv| {
+            let config = super::LlamaSessionConfig::default().with_kv_cache(kv);
+            assert_eq!(config.resolve_kv(&model).unwrap().attention_k_type, crate::TensorType::F16);
+            model.plan_session_memory(config).unwrap().attention_kv_per_token
+        };
+        assert_eq!(plan(super::KvCacheType::Q8_0), plan(super::KvCacheType::F16));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn graphs_of_a_session_share_one_per_layer_staging_buffer() {
+        let file = crate::gemma4::tests::temp_path("shared");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(false), &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let config = super::LlamaSessionConfig {
+            max_context: Some(64), prefill_batch_size: 8, extra_activation_bytes: 64 << 20, ..Default::default()
+        };
+        let mut session = super::LlamaSession::from_model(&model, config).unwrap();
+        for batch in [&[2, 3, 4, 5, 6, 7, 8, 9][..], &[10, 11, 12], &[13]] {
+            session.append_tokens(batch).unwrap();
+        }
+        let graphs = &session.engine.hybrid_mut().unwrap().graphs.compiled_by_params;
+        let rows: Vec<_> = graphs
+            .values()
+            .map(|graph| {
+                let crate::exec::CompiledHybridDecode::Metal(graph) = graph else { panic!("a Metal graph") };
+                &graph.per_layer_rows.0
+            })
+            .collect();
+        assert!(rows.len() >= 3, "{} graphs", rows.len());
+        assert!(rows.iter().all(|r| std::rc::Rc::ptr_eq(r, rows[0])));
+        assert!(!rows[0].borrow().is_empty());
     }
 
     /// The production sampler's distribution, densely over the row.

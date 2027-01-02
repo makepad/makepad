@@ -6,21 +6,29 @@
 use super::{Hit, HubAppView, ViewState};
 use crate::usage::{clock_label, countdown, plan_label, Busy, Limit, Provider, ProviderState, UsageWindow, POLL_SECONDS};
 use crate::usage_history::{AccountHistory, Sample, SampleWindow, LOCAL_ACCOUNT};
-use makepad_ai_hub_panel::style::{self, Button, CARD_GAP, INSET};
+use makepad_ai_hub_panel::style::{self, Button};
 use makepad_shell_kit::graph::{trace, Span};
 use makepad_shell_kit::ui::{cut_top, inset, rect, HAlign, Ico};
 use makepad_shell_kit::{alpha, ShellTokens};
 use makepad_widgets::*;
 
-const TOOLBAR_H: f64 = 46.0;
-const HEAD_H: f64 = 42.0;
-const NOTE_H: f64 = 22.0;
-const ACCOUNT_H: f64 = 30.0;
-const SAVED_H: f64 = 46.0;
-const CONFIRM_H: f64 = 38.0;
-const METER_H: f64 = 24.0;
-const SPARK_H: f64 = 44.0;
-const LARGE_SPARK_H: f64 = 78.0;
+/// Tighter than the panel's shared card rhythm: every provider shows without scrolling.
+const USAGE_CARD_GAP: f64 = 6.0;
+const USAGE_INSET: f64 = 11.0;
+const CARD_BOTTOM: f64 = 5.0;
+const TOOLBAR_H: f64 = 30.0;
+const HEAD_H: f64 = 26.0;
+const NOTE_H: f64 = 18.0;
+const ACCOUNT_H: f64 = 22.0;
+const SAVED_H: f64 = 26.0;
+const CONFIRM_H: f64 = 30.0;
+const METER_H: f64 = 17.0;
+const SPARK_H: f64 = 22.0;
+const LARGE_SPARK_H: f64 = 60.0;
+/// A saved line's limit: a text line right over its bar.
+const CELL_TEXT_H: f64 = 13.0;
+const CELL_BAR_H: f64 = 3.5;
+const CELL_H: f64 = 18.0;
 const METER_LABEL_W: f64 = 56.0;
 const PCT_W: f64 = 40.0;
 /// The account's dot, before its name.
@@ -232,7 +240,7 @@ impl Fit {
     fn parts(self) -> [f64; 3] {
         match self {
             Fit::Full => [48.0, 30.0, 55.0],
-            Fit::Compact => [40.0, 30.0, 27.0],
+            Fit::Compact => [20.0, 30.0, 27.0],
             Fit::Tight => [13.0, 29.0, 0.0],
             Fit::Bare => [0.0, 28.0, 0.0],
         }
@@ -390,6 +398,21 @@ impl<'a> Account<'a> {
     }
 }
 
+/// A provider's card: its header, notes and accounts over the bottom padding.
+fn card_height(notes: usize, accounts: &[Account]) -> f64 {
+    let body = notes as f64 * NOTE_H + accounts.iter().map(Account::height).sum::<f64>();
+    HEAD_H + if body > 0.0 { body + CARD_BOTTOM } else { 0.0 }
+}
+
+/// When a saved account was read, longest wording first; the line takes what fits.
+fn saved_status(line: &Row, now: u64) -> [String; 2] {
+    if line.available {
+        return ["Available".into(), "Free".into()];
+    }
+    let age = short_countdown(now.saturating_sub(line.read_at).max(1), 1);
+    [format!("{age} ago"), age]
+}
+
 fn centered(row: Rect, x: f64, w: f64, h: f64) -> Rect {
     rect(x, row.pos.y + (row.size.y - h) * 0.5, w, h)
 }
@@ -404,11 +427,11 @@ impl HubAppView {
         let (head, mut rest) = cut_top(rest, TOOLBAR_H);
         let on = st.settings.usage;
         let sw = style::switch(cx, &mut self.d, tok, head, on, self.hot == Some(Hit::Usage));
-        self.hits.push((Hit::Usage, inset(sw, -5.0)));
+        self.hits.push((Hit::Usage, inset(sw, -4.0)));
         let now = st.now_ms / 1000;
         let mut end = sw.pos.x - 12.0;
         if on && !st.usage.is_empty() {
-            let b = centered(head, end - 94.0, 94.0, 26.0);
+            let b = centered(head, end - 86.0, 86.0, 22.0);
             if st.usage.iter().any(|s| busy(s)) {
                 self.d.label(cx, b, true, 11.0, style::muted_text(tok), HAlign::Center, "Updating…");
             } else {
@@ -434,9 +457,10 @@ impl HubAppView {
         }
         if !on {
             self.confirm = None;
-            let (card, rest) = cut_top(rest, 52.0);
+            let (card, rest) = cut_top(rest, 40.0);
             style::card(cx, &mut self.d, tok, card);
-            self.d.label_elided(cx, inset(card, INSET), false, 12.0, style::muted_text(tok), HAlign::Left, "Turn on usage to read limits and history from your CLIs.");
+            let text = rect(card.pos.x + USAGE_INSET, card.pos.y, card.size.x - 2.0 * USAGE_INSET, card.size.y);
+            self.d.label_elided(cx, text, false, 12.0, style::muted_text(tok), HAlign::Left, "Turn on usage to read limits and history from your CLIs.");
             return rest;
         }
 
@@ -446,7 +470,7 @@ impl HubAppView {
         for provider in Provider::ALL {
             let Some(state) = st.usage.iter().find(|s| s.provider == provider) else { continue };
             if !first {
-                rest = cut_top(rest, CARD_GAP).1;
+                rest = cut_top(rest, USAGE_CARD_GAP).1;
             }
             first = false;
             let lines = rows(state, now);
@@ -458,11 +482,10 @@ impl HubAppView {
                 .map(|e| (e, true));
             let reset = reset_note(state, now);
             let notes = [read_error, reset.as_ref().map(|(s, warn)| (s.as_str(), *warn)), state.history_error.as_deref().map(|e| (e, true))];
-            let h = HEAD_H + notes.iter().flatten().count() as f64 * NOTE_H + accounts.iter().map(Account::height).sum::<f64>();
-            let (card, next) = cut_top(rest, h + if h > HEAD_H { 10.0 } else { 0.0 });
+            let (card, next) = cut_top(rest, card_height(notes.iter().flatten().count(), &accounts));
             rest = next;
             style::card(cx, &mut self.d, tok, card);
-            let inner = rect(card.pos.x + INSET, card.pos.y, card.size.x - 2.0 * INSET, card.size.y);
+            let inner = rect(card.pos.x + USAGE_INSET, card.pos.y, card.size.x - 2.0 * USAGE_INSET, card.size.y);
             let (row, mut body) = cut_top(inner, HEAD_H);
             self.provider_header(cx, tok, row, state, now);
             for (note, warn) in notes.into_iter().flatten() {
@@ -510,8 +533,8 @@ impl HubAppView {
         let action = if trouble { "Reconnect" } else { "Refresh" };
         let mut end = row.pos.x + row.size.x;
         if !busy(state) {
-            let w = self.d.measure(cx, true, 11.0, action).ceil() + 24.0;
-            let b = centered(row, end - w, w, 24.0);
+            let w = self.d.measure(cx, true, 11.0, action).ceil() + 18.0;
+            let b = centered(row, end - w, w, 20.0);
             let hit = Hit::Reconnect(state.provider);
             let kind = if trouble { Button::Primary } else { Button::Secondary };
             style::button(cx, &mut self.d, tok, b, action, kind, self.hot == Some(hit));
@@ -519,13 +542,13 @@ impl HubAppView {
             end = b.pos.x - 8.0;
         }
         let name = state.provider.label();
-        let name_w = self.d.measure(cx, true, 14.0, name).ceil().min(end - row.pos.x);
-        self.d.label_elided(cx, rect(row.pos.x, row.pos.y, name_w, row.size.y), true, 14.0, tok.popups.text, HAlign::Left, name);
-        let x = row.pos.x + name_w + 10.0;
+        let name_w = self.d.measure(cx, true, 13.0, name).ceil().min(end - row.pos.x);
+        self.d.label_elided(cx, rect(row.pos.x, row.pos.y, name_w, row.size.y), true, 13.0, tok.popups.text, HAlign::Left, name);
+        let x = row.pos.x + name_w + 8.0;
         let badge_w = (self.d.measure(cx, true, 10.5, &status).ceil() + 17.0).min(end - x);
         if badge_w > 24.0 {
             let color = if trouble { tok.status_text().warn } else if state.busy != Busy::Idle { tok.status_text().req } else { style::muted_text(tok) };
-            style::badge(cx, &mut self.d, tok, centered(row, x, badge_w, 20.0), &status, color, false);
+            style::badge(cx, &mut self.d, tok, centered(row, x, badge_w, 17.0), &status, color, false);
         }
     }
 
@@ -542,9 +565,9 @@ impl HubAppView {
         if line.can_reset && !account.confirming {
             let text = format!("Reset limits ({})", line.reset_credits.unwrap_or_default());
             let w = (self.d.measure(cx, true, 11.0, &text).ceil() + 20.0).min(end - r.pos.x - DOT_W - 24.0);
-            let b = centered(r, end - w, w, 23.0);
+            let b = centered(r, end - w, w, 19.0);
             let hit = Hit::Reset(i);
-            self.d.rounded(cx, b, alpha(style::accent(tok), 0.10), 11.5);
+            self.d.rounded(cx, b, alpha(style::accent(tok), 0.10), 9.5);
             style::button(cx, &mut self.d, tok, b, &text, Button::Ghost, self.hot == Some(hit));
             self.hits.push((hit, b));
             end = b.pos.x - 8.0;
@@ -562,20 +585,24 @@ impl HubAppView {
         let x = r.pos.x + DOT_W;
         let cap = (end - x).max(0.0);
         let name = account_label(&line.email);
-        let w = self.d.measure(cx, line.current, 12.0, &name).ceil().min(cap);
-        let mut name_rect = rect(x, r.pos.y, w, r.size.y);
+        let mut w = self.d.measure(cx, line.current, 11.5, &name).ceil().min(cap);
+        self.d.rounded(cx, centered(r, r.pos.x + 1.0, 7.0, 7.0), dot, 3.5);
+        self.d.label_elided(cx, rect(x, r.pos.y, w, r.size.y), line.current, 11.5, ink, HAlign::Left, &name);
         if !line.current {
-            name_rect = rect(x, r.pos.y + 5.0, w, 19.0);
-            let date = if line.available { "Available".to_string() } else { ago(now.saturating_sub(line.read_at)) };
-            self.d.label_elided(cx, rect(x, name_rect.pos.y + name_rect.size.y, cap, 16.0), false, 10.5, dim, HAlign::Left, &date);
+            for text in saved_status(line, now) {
+                let text_w = self.d.measure(cx, false, 10.5, &text).ceil();
+                if w + 7.0 + text_w <= cap {
+                    self.d.label(cx, rect(x + w + 7.0, r.pos.y, text_w, r.size.y), false, 10.5, dim, HAlign::Left, &text);
+                    w += 7.0 + text_w;
+                    break;
+                }
+            }
         }
-        self.d.rounded(cx, centered(name_rect, r.pos.x + 1.0, 7.0, 7.0), dot, 3.5);
-        self.d.label_elided(cx, name_rect, line.current, 12.0, ink, HAlign::Left, &name);
         if let Some(plan) = &line.plan {
             let plan = plan_label(plan);
             let plan_w = self.d.measure(cx, true, 10.5, &plan).ceil() + 14.0;
             if w + 8.0 + plan_w <= cap {
-                style::badge(cx, &mut self.d, tok, centered(name_rect, x + w + 8.0, plan_w, 18.0), &plan, tok.status_text().req, false);
+                style::badge(cx, &mut self.d, tok, centered(r, x + w + 8.0, plan_w, 16.0), &plan, tok.status_text().req, false);
             }
         }
     }
@@ -607,7 +634,7 @@ impl HubAppView {
         let mut end = r.pos.x + r.size.x - 5.0;
         for (text, hit, kind) in [("Use", Hit::ResetConfirm(i), Button::Primary), ("Cancel", Hit::ResetCancel(i), Button::Secondary)] {
             let w = (self.d.measure(cx, true, 11.0, text).ceil() + 20.0).min(r.size.x * 0.29);
-            let b = centered(r, end - w, w, 24.0);
+            let b = centered(r, end - w, w, 20.0);
             style::button(cx, &mut self.d, tok, b, text, kind, self.hot == Some(hit));
             self.hits.push((hit, b));
             end = b.pos.x - 6.0;
@@ -627,12 +654,12 @@ impl HubAppView {
         let [name_w, pct_w, reset_w] = fit.parts();
         let used = c.used.unwrap_or_default();
         let color = level(used, c.free, tok);
-        let y = r.pos.y + (r.size.y - 27.0) * 0.5;
+        let y = r.pos.y + (r.size.y - CELL_H) * 0.5;
         let label = if fit == Fit::Full { c.limit.label() } else { short_name(c.limit) };
         let (y, h) = if fit != Fit::Bare {
-            style::bar(cx, &mut self.d, tok, rect(r.pos.x, y + 22.0, r.size.x, 5.0), used / 100.0, alpha(color, 0.74));
-            self.d.label_elided(cx, rect(r.pos.x, y, name_w, 18.0), false, 10.5, dim, HAlign::Left, label);
-            (y, 18.0)
+            style::bar(cx, &mut self.d, tok, rect(r.pos.x, y + CELL_H - CELL_BAR_H, r.size.x, CELL_BAR_H), used / 100.0, alpha(color, 0.74));
+            self.d.label_elided(cx, rect(r.pos.x, y, name_w, CELL_TEXT_H), false, 10.5, dim, HAlign::Left, label);
+            (y, CELL_TEXT_H)
         } else {
             (r.pos.y, r.size.y)
         };
@@ -666,17 +693,17 @@ impl HubAppView {
         let reset_w = reset_w.min((r.size.x - METER_LABEL_W - PCT_W - 40.0).max(0.0));
         let bar_x = r.pos.x + METER_LABEL_W;
         let bar_w = (r.size.x - METER_LABEL_W - PCT_W - reset_w).max(0.0);
-        let bar = centered(r, bar_x, bar_w, 7.0);
-        self.d.label_elided(cx, rect(r.pos.x, r.pos.y, METER_LABEL_W - 5.0, r.size.y), false, 11.5, dim, HAlign::Left, c.limit.label());
+        let bar = centered(r, bar_x, bar_w, 5.5);
+        self.d.label_elided(cx, rect(r.pos.x, r.pos.y, METER_LABEL_W - 5.0, r.size.y), false, 11.0, dim, HAlign::Left, c.limit.label());
         style::bar(cx, &mut self.d, tok, bar, used / 100.0, if account.line.fresh { color } else { alpha(color, 0.62) });
         let pct = c.used.map_or_else(|| "—".into(), |p| format!("{p:.0}%"));
-        self.d.mono_label_elided(cx, rect(bar_x + bar_w, r.pos.y, PCT_W, r.size.y), true, 11.5, ink, HAlign::Right, &pct);
+        self.d.mono_label_elided(cx, rect(bar_x + bar_w, r.pos.y, PCT_W, r.size.y), true, 11.0, ink, HAlign::Right, &pct);
         let countdown = rect(r.pos.x + r.size.x - reset_w + 6.0, r.pos.y, reset_w - 6.0, r.size.y);
         self.d.mono_label_elided(cx, countdown, false, 10.5, if c.free { color } else { dim }, HAlign::Right, &reset);
     }
 
     fn spark(&mut self, cx: &mut Cx2d, tok: &ShellTokens, r: Rect, samples: &[Sample], now: u64) {
-        let plot = rect(r.pos.x + METER_LABEL_W, r.pos.y + 4.0, r.size.x - METER_LABEL_W, r.size.y - 8.0);
+        let plot = rect(r.pos.x + METER_LABEL_W, r.pos.y + 2.0, r.size.x - METER_LABEL_W, r.size.y - 5.0);
         self.d.label(cx, rect(r.pos.x, r.pos.y, METER_LABEL_W, r.size.y), false, 11.0, style::muted_text(tok), HAlign::Left, "7 days");
         style::divider(cx, &mut self.d, tok, rect(plot.pos.x, plot.pos.y + plot.size.y - 1.0, plot.size.x, 1.0));
         let span = Span { t0: now.saturating_sub(TRACE_SECS) as f64, t1: now as f64, lo: 0.0, hi: 100.0 };
@@ -696,6 +723,7 @@ impl HubAppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{HEADER_GAP, HEADER_H, PAD, TABS_GAP, TABS_H, TOP_GAP};
     use crate::usage::{Reading, ResetNote, ResetOutcome, Stuck, UsageWindow};
     use std::sync::Arc;
 
@@ -948,6 +976,43 @@ mod tests {
         assert_eq!(short_countdown(2 * 3600 + 13 * 60, 2), "2h 13m");
         assert_eq!(short_countdown(6 * 86400 + 2 * 3600 + 5, 2), "6d 2h");
         assert_eq!(short_countdown(5 * 86400, 2), "5d");
+    }
+
+    /// The tray dropdown shows every provider with its saved accounts without scrolling.
+    #[test]
+    fn every_provider_and_its_saved_accounts_fit_the_dropdown() {
+        const DROPDOWN_H: f64 = 720.0;
+        let st = crate::demo::state();
+        let now = st.now_ms / 1000;
+        let height = |extra: Option<usize>| {
+            let cards: Vec<f64> = st.usage.iter().map(|state| {
+                let mut lines = rows(state, now);
+                match extra {
+                    None => lines.retain(|l| l.current),
+                    Some(n) if state.provider == Provider::Codex => lines.extend(vec![lines[1].clone(); n]),
+                    Some(_) => {}
+                }
+                let accounts: Vec<_> = lines.iter().map(|l| Account::new(l, state, None, None)).collect();
+                card_height(0, &accounts)
+            }).collect();
+            let chrome = TOP_GAP + HEADER_H + HEADER_GAP + TABS_H + TABS_GAP + PAD;
+            // the card's one-pixel edge, above and below
+            2.0 + chrome + TOOLBAR_H + cards.iter().sum::<f64>() + USAGE_CARD_GAP * (cards.len() - 1) as f64
+        };
+        let saved: usize = st.usage.iter().map(|s| rows(s, now).iter().filter(|l| !l.current).count()).sum();
+        assert_eq!((st.usage.len(), saved), (3, 6));
+        assert!(height(None) <= 470.0, "{} px without saved accounts", height(None));
+        assert!(height(Some(0)) < 680.0, "{} px with 6 saved accounts", height(Some(0)));
+        assert!(height(Some(2)) <= 680.0 && 680.0 < DROPDOWN_H, "{} px with 8 saved accounts", height(Some(2)));
+    }
+
+    #[test]
+    fn a_saved_line_says_available_or_its_age() {
+        let now = 1_800_000_000;
+        let mut line = history_row(&account("a@example.com", 30.0, now + 3600, now - 7200), &account("a@example.com", 30.0, now + 3600, now - 7200).samples[0], false, now);
+        assert_eq!(saved_status(&line, now), ["2h ago", "2h"]);
+        line.available = true;
+        assert_eq!(saved_status(&line, now)[0], "Available");
     }
 
     /// A reset that went through says nothing (the bars show it); one that changed nothing or

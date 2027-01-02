@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Sources<'a> {
     #[cfg(feature = "stt")]
     pub weights: fn() -> Option<std::path::PathBuf>,
+    #[cfg(feature = "stt")]
+    pub moonshine: fn() -> Option<std::path::PathBuf>,
     pub nodes: super::remote::Nodes<'a>,
     pub os_on_device: fn(&str) -> bool,
 }
@@ -26,6 +28,8 @@ impl Default for Sources<'_> {
         Self {
             #[cfg(feature = "stt")]
             weights: super::weights::whisper_model_path,
+            #[cfg(feature = "stt")]
+            moonshine: super::weights::moonshine_model_dir,
             nodes: Default::default(),
             os_on_device: sys::stt::on_device,
         }
@@ -297,6 +301,18 @@ mod tests {
         assert_eq!(params.prompt, "Notes, Finder");
     }
 
+    #[cfg(feature = "stt")]
+    #[test]
+    fn moonshine_stops_after_any_window_once_cancelled() {
+        let mut segments = Vec::new();
+        for (text, cancel) in [("", false), ("", true), ("come here", false), ("stop", true)] {
+            let flow = moonshine_window(&mut segments, 16_000..24_000, text, &|| cancel);
+            assert_eq!(flow.is_break(), cancel, "{text:?}");
+        }
+        let kept: Vec<_> = segments.iter().map(|s| (s.start_ms, s.end_ms, s.text.as_str())).collect();
+        assert_eq!(kept, [(1000, 1500, "come here"), (1000, 1500, "stop")]);
+    }
+
     #[test]
     fn a_partial_is_due_each_interval_of_new_audio() {
         let mut b = StreamBuffer::new(500);
@@ -341,6 +357,15 @@ trait Engine {
 
 fn choose(config: &SttConfig, send: &dyn Fn(SttEvent), sources: &Sources) -> Result<Box<dyn Engine>, String> {
     let policy = if config.on_device_only { RequestPolicy::on_device() } else { RequestPolicy::default() };
+    if config.engine == SttEngine::Moonshine {
+        if !config.hubs.is_empty() {
+            return Err("Moonshine runs in this process and cannot use named hubs.".into());
+        }
+        #[cfg(feature = "stt")]
+        return moonshine::load(sources.moonshine, send);
+        #[cfg(not(feature = "stt"))]
+        return Err("moonshine is not compiled into this build".into());
+    }
     if !config.hubs.is_empty() {
         if config.on_device_only {
             return Err("On-device recognition cannot use named hubs.".into());
@@ -467,6 +492,81 @@ impl Engine for RemoteStt {
 
     fn listen(&mut self, _config: &SttConfig) -> Result<Listening, String> {
         Err("a remote whisper takes PCM; record and call transcribe".to_string())
+    }
+}
+
+// ----------------------------------------------------- in-process moonshine
+
+/// One recognition by Moonshine as timed segments. `cancelled` is asked
+/// after every window of up to 28 s, with or without words.
+#[cfg(feature = "stt")]
+pub(crate) fn moonshine_segments(
+    model: &makepad_ai_speech::moonshine::Moonshine,
+    state: &mut makepad_ai_speech::moonshine::MoonshineState,
+    samples_16k: &[f32],
+    max_tokens: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<super::Segment>, String> {
+    let mut segments = Vec::new();
+    state.transcribe(model, samples_16k, (max_tokens > 0).then_some(max_tokens), &mut |range, text| {
+        moonshine_window(&mut segments, range, text, cancelled)
+    }).map_err(|e| e.to_string())?;
+    Ok(segments)
+}
+
+/// Keep a window's words, if any, and end the work if it was cancelled.
+#[cfg(feature = "stt")]
+fn moonshine_window(
+    segments: &mut Vec<super::Segment>,
+    range: std::ops::Range<usize>,
+    text: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> std::ops::ControlFlow<()> {
+    let ms = |sample: usize| (sample / (super::STT_SAMPLE_RATE as usize / 1000)) as i64;
+    if !text.is_empty() {
+        segments.push(super::Segment { start_ms: ms(range.start), end_ms: ms(range.end), text: text.to_string() });
+    }
+    if cancelled() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+}
+
+#[cfg(feature = "stt")]
+mod moonshine {
+    use super::super::weights::MOONSHINE_MODEL_ID;
+    use super::*;
+    use makepad_ai_speech::moonshine::{Moonshine, MoonshineState};
+
+    /// Every session has its own copy: 108 MB, loaded in a fraction of a second.
+    struct MoonshineLocal {
+        model: Moonshine,
+        state: MoonshineState,
+    }
+
+    pub(super) fn load(find: fn() -> Option<std::path::PathBuf>, send: &dyn Fn(SttEvent)) -> Result<Box<dyn Engine>, String> {
+        let dir = find().ok_or_else(|| format!("No {MOONSHINE_MODEL_ID} model on this machine. Install it in AI Hub."))?;
+        send(SttEvent::Loading { phase: format!("loading {MOONSHINE_MODEL_ID}"), fraction: 0.0 });
+        let model = Moonshine::load(&dir).map_err(|e| format!("could not load {}: {e}", dir.display()))?;
+        send(SttEvent::Loading { phase: format!("loaded {MOONSHINE_MODEL_ID}"), fraction: 1.0 });
+        Ok(Box::new(MoonshineLocal { model, state: MoonshineState::new() }))
+    }
+
+    impl Engine for MoonshineLocal {
+        fn info(&self) -> SttEngineInfo {
+            SttEngineInfo {
+                pipe: PipeId::new("stt.moonshine-tiny"),
+                engine: format!("moonshine ({MOONSHINE_MODEL_ID}, cpu)"),
+                remote: None,
+                capabilities: SttCapabilities { pcm_input: true, engine_mic: false, partial_results: true, offline: true },
+            }
+        }
+
+        fn transcribe(&mut self, samples_16k: &[f32], config: &SttConfig, cancelled: &dyn Fn() -> bool) -> Result<Transcript, String> {
+            let segments = moonshine_segments(&self.model, &mut self.state, samples_16k, config.max_tokens, cancelled)?;
+            Ok(Transcript { segments, language: Some("en".into()) })
+        }
+
+        fn listen(&mut self, _config: &SttConfig) -> Result<Listening, String> {
+            Err("moonshine takes PCM; record and call transcribe".to_string())
+        }
     }
 }
 

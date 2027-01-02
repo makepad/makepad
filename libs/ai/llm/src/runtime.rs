@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::metal_compiled::{
@@ -5,7 +6,7 @@ use crate::metal_compiled::{
     execute_compiled_graph, execute_compiled_graph_in_active_batch,
     execute_compiled_graph_with_buffer_inputs, prepare_graph,
     MetalCompiledGraph, MetalContextBuffers, MetalGraphSession, MetalGraphTensorBufferCopy,
-    MetalGraphTensorWrite, MetalPreparedGraph, MetalSharedTail,
+    MetalGraphTensorWrite, MetalPreparedGraph, MetalSharedTail, PerLayerRows,
 };
 use crate::{
     ggml_row_size_for_type, BufferUsage, Context, GluOp, Graph, InitParams, Op, Prec, SortOrder,
@@ -119,6 +120,9 @@ pub struct BlockSparseAttentionSpec {
 #[derive(Clone, Debug)]
 pub enum AttentionQueryLayout {
     Plain,
+    /// `Plain`, where the tokens of one embedding batch (a picture) also
+    /// attend to the later ones of that batch.
+    PlainBidirectionalSpans,
     InterleavedQueryGate {
         gate_activation: UnaryOp,
     },
@@ -425,6 +429,19 @@ pub(crate) fn attention_mask_tensor_type(head_dim: u32, n_tokens: usize) -> Tens
     }
 }
 
+/// What decides the contents of a causal layer's mask within one graph: tensor
+/// type, window, and whether embedding spans attend both ways. Layers that
+/// agree on it share one mask.
+pub(crate) type KqMaskKey = (u32, Option<u32>, bool);
+
+pub(crate) fn kq_mask_key(block: &AttentionBlockSpec, n_tokens: usize) -> KqMaskKey {
+    (
+        attention_mask_tensor_type(block.q_head_dim, n_tokens) as u32,
+        block.causal_window,
+        matches!(block.q_layout, AttentionQueryLayout::PlainBidirectionalSpans),
+    )
+}
+
 fn attention_mask_bytes_for_tensor(
     ctx: &Context,
     tensor_id: TensorId,
@@ -469,6 +486,34 @@ fn position_attention_mask_bytes_for_tensor(
             other.name()
         ))),
     }
+}
+
+/// Zero the mask between every pair of the batch's own rows that belong to one
+/// slot. `lower_rows` holds the first row of each token's slot, and is empty
+/// when the batch is a single sequence.
+fn open_batch_keys_in_mask(
+    ctx: &Context,
+    mask: TensorId,
+    key_count: usize,
+    rows: &[i32],
+    lower_rows: &[i32],
+    bytes: &mut [u8],
+) -> Result<()> {
+    let size = require_tensor(ctx, mask)?.desc.ty.scalar_size_bytes().ok_or_else(|| {
+        LlamaError::format("attention mask is not a scalar tensor")
+    })?;
+    for (i, query) in bytes.chunks_exact_mut(key_count * size).enumerate() {
+        for (j, &row) in rows.iter().enumerate() {
+            if lower_rows.get(i) != lower_rows.get(j) {
+                continue;
+            }
+            let start = usize::try_from(row).ok().filter(|&row| row < key_count).ok_or_else(|| {
+                LlamaError::format(format!("mask row {row} is outside 0..{key_count}"))
+            })? * size;
+            query[start..start + size].fill(0);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -733,6 +778,11 @@ pub struct DenseLayerFfnSpec {
 #[derive(Clone, Debug)]
 pub struct HybridDensePerLayerInputSpec {
     pub token_embedding_name: String,
+    /// The table is a device tensor the graph looks rows up in. Otherwise it
+    /// stays mapped in host memory and each step uploads only its tokens' rows.
+    pub token_embedding_in_vram: bool,
+    /// The table row that embedding inputs (image and audio spans) use.
+    pub embedding_input_token: i32,
     pub token_embedding_scale: Option<f32>,
     pub model_proj_name: String,
     pub model_proj_scale: Option<f32>,
@@ -875,10 +925,24 @@ pub struct MoeFfnRun {
     pub expert_used_count: usize,
 }
 
+/// A dense FFN and a mixture of experts side by side: each has its own input
+/// and output norm, and the router reads the unnormalized hidden state through
+/// a norm of its own.
+#[derive(Clone, Debug)]
+pub struct DenseMoeFfnSpec {
+    pub dense: DenseLayerFfnSpec,
+    pub dense_output_norm: RmsNormSpec,
+    pub router_norm: RmsNormSpec,
+    pub router_scale: f32,
+    pub moe: MoeFfnSpec,
+    pub moe_output_norm: RmsNormSpec,
+}
+
 #[derive(Clone, Debug)]
 pub enum HybridLayerFfnSpec {
     Dense(DenseLayerFfnSpec),
     Moe(MoeFfnSpec),
+    DenseMoe(Box<DenseMoeFfnSpec>),
 }
 
 #[derive(Clone, Debug)]
@@ -966,6 +1030,7 @@ pub struct HybridAttentionCacheView {
     pub graph_key_count: usize,
     pub max_sequences: i64,
     pub causal_window: Option<usize>,
+    pub bidirectional_spans: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1244,6 +1309,7 @@ pub struct CompiledHybridDecodeMetal {
     decode: HybridDecodeGraph,
     graph_ctx: Context,
     session: MetalGraphSession,
+    pub(crate) per_layer_rows: PerLayerRows,
 }
 
 impl CompiledHybridDecodeMetal {
@@ -1282,7 +1348,7 @@ impl CompiledHybridDecodeMetal {
         input: LogitsProbeInput<'_>,
         layout: &HybridDecodeBatchLayout,
     ) -> Result<HybridDecodeRun> {
-        execute_prepared_hybrid_decode_metal(
+        execute_prepared_hybrid_decode_metal_with_rows(
             self.session.runtime(),
             &mut self.graph_ctx,
             &self.spec,
@@ -1291,6 +1357,7 @@ impl CompiledHybridDecodeMetal {
             input,
             layout,
             HybridDecodeOutputConfig::FULL,
+            &mut self.per_layer_rows.0.borrow_mut(),
         )
     }
 
@@ -1313,7 +1380,7 @@ impl CompiledHybridDecodeMetal {
         input: LogitsProbeInput<'_>,
         layout: &HybridDecodeBatchLayout,
     ) -> Result<HybridDecodeRun> {
-        execute_prepared_hybrid_decode_metal(
+        execute_prepared_hybrid_decode_metal_with_rows(
             self.session.runtime(),
             &mut self.graph_ctx,
             &self.spec,
@@ -1322,6 +1389,7 @@ impl CompiledHybridDecodeMetal {
             input,
             layout,
             HybridDecodeOutputConfig::LOGITS_ONLY,
+            &mut self.per_layer_rows.0.borrow_mut(),
         )
     }
 }
@@ -1669,8 +1737,8 @@ pub fn execute_prepared_logits_probe_metal(
     }
 
     let input_primary = match (&spec.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
-            i32_slice_as_bytes(token_ids).to_vec()
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -2061,6 +2129,7 @@ pub fn build_attention_block_graph(
 
     let (mut q_states, gate) = match &spec.q_layout {
         AttentionQueryLayout::Plain
+        | AttentionQueryLayout::PlainBidirectionalSpans
         | AttentionQueryLayout::BlockSparse {
             gate_activation: None,
             ..
@@ -2449,7 +2518,7 @@ pub fn execute_prepared_attention_block_metal(
     positions: &[i32],
 ) -> Result<AttentionBlockRun> {
     let input_primary = match (&spec.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
             if token_ids.len() != positions.len() {
                 return Err(LlamaError::format(format!(
                     "attention block token/position length mismatch: {} vs {}",
@@ -2457,7 +2526,7 @@ pub fn execute_prepared_attention_block_metal(
                     positions.len()
                 )));
             }
-            i32_slice_as_bytes(token_ids).to_vec()
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -2597,6 +2666,97 @@ struct BuiltAttentionDecode {
     result_output: TensorId,
 }
 
+/// The normalized keys and values of one attention layer, before rope.
+fn build_attention_kv_states(
+    ctx: &mut Context,
+    tensor_ids: &BTreeMap<String, TensorId>,
+    block: &AttentionBlockSpec,
+    input_norm: TensorId,
+    n_tokens_i64: i64,
+    prefix: &str,
+) -> Result<(TensorId, TensorId)> {
+    let k_weight = require_tensor_id(tensor_ids, &block.k_proj_name)?;
+    let mut k_states = ctx
+        .mul_mat(k_weight, input_norm, BufferUsage::Activations)
+        .map_err(LlamaError::format)?;
+    k_states = apply_optional_proj_scale(
+        ctx,
+        tensor_ids,
+        k_states,
+        &block.k_proj_scale_name,
+        &format!("{prefix}.k_states_scaled"),
+    )?;
+    k_states = ctx
+        .reshape(
+            k_states,
+            &[
+                i64::from(block.k_head_dim),
+                i64::from(block.kv_head_count),
+                n_tokens_i64,
+            ],
+        )
+        .map_err(LlamaError::format)?;
+    ctx.set_tensor_name(k_states, format!("{prefix}.k_states"))
+        .map_err(LlamaError::format)?;
+
+    let mut v_states = if let Some(v_proj_name) = &block.v_proj_name {
+        let v_weight = require_tensor_id(tensor_ids, v_proj_name)?;
+        let mut v_states = ctx
+            .mul_mat(v_weight, input_norm, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        v_states = apply_optional_proj_scale(
+            ctx,
+            tensor_ids,
+            v_states,
+            &block.v_proj_scale_name,
+            &format!("{prefix}.v_states_scaled"),
+        )?;
+        v_states = ctx
+            .reshape(
+                v_states,
+                &[
+                    i64::from(block.v_head_dim),
+                    i64::from(block.kv_head_count),
+                    n_tokens_i64,
+                ],
+            )
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(v_states, format!("{prefix}.v_states"))
+            .map_err(LlamaError::format)?;
+        v_states
+    } else {
+        k_states
+    };
+
+    if let Some(k_norm_name) = &block.k_norm_name {
+        k_states = build_rms_norm_mul(
+            ctx,
+            tensor_ids,
+            k_states,
+            block.rms_epsilon,
+            k_norm_name,
+            &format!("{prefix}.k_norm"),
+        )?;
+    }
+    if let Some(v_norm_epsilon) = block.v_norm_epsilon {
+        v_states = build_rms_norm(ctx, v_states, v_norm_epsilon, &format!("{prefix}.v_norm"))?;
+    }
+    let k_norm_store = ctx
+        .view_2d(
+            k_states,
+            i64::from(block.k_head_dim) * i64::from(block.kv_head_count),
+            n_tokens_i64,
+            ctx.tensor(k_states)
+                .ok_or_else(|| LlamaError::format("invalid k_states tensor"))?
+                .nb[2],
+            0,
+        )
+        .map_err(LlamaError::format)?;
+    ctx.set_tensor_name(k_norm_store, format!("{prefix}.k_norm_store"))
+        .map_err(LlamaError::format)?;
+    Ok((k_states, v_states))
+}
+
 fn build_attention_decode_from_hidden(
     ctx: &mut Context,
     tensor_ids: &BTreeMap<String, TensorId>,
@@ -2682,6 +2842,7 @@ fn build_attention_decode_from_hidden(
 
     let (mut q_states, gate) = match &block.q_layout {
         AttentionQueryLayout::Plain
+        | AttentionQueryLayout::PlainBidirectionalSpans
         | AttentionQueryLayout::BlockSparse {
             gate_activation: None,
             ..
@@ -2781,85 +2942,11 @@ fn build_attention_decode_from_hidden(
     ctx.set_tensor_name(q_norm_store, format!("{prefix}.q_norm_store"))
         .map_err(LlamaError::format)?;
 
-    let k_weight = require_tensor_id(tensor_ids, &block.k_proj_name)?;
-    let mut k_states = ctx
-        .mul_mat(k_weight, input_norm, BufferUsage::Activations)
-        .map_err(LlamaError::format)?;
-    k_states = apply_optional_proj_scale(
-        ctx,
-        tensor_ids,
-        k_states,
-        &block.k_proj_scale_name,
-        &format!("{prefix}.k_states_scaled"),
-    )?;
-    k_states = ctx
-        .reshape(
-            k_states,
-            &[
-                i64::from(block.k_head_dim),
-                i64::from(block.kv_head_count),
-                n_tokens_i64,
-            ],
-        )
-        .map_err(LlamaError::format)?;
-    ctx.set_tensor_name(k_states, format!("{prefix}.k_states"))
-        .map_err(LlamaError::format)?;
-
-    let mut v_states = if let Some(v_proj_name) = &block.v_proj_name {
-        let v_weight = require_tensor_id(tensor_ids, v_proj_name)?;
-        let mut v_states = ctx
-            .mul_mat(v_weight, input_norm, BufferUsage::Activations)
-            .map_err(LlamaError::format)?;
-        v_states = apply_optional_proj_scale(
-            ctx,
-            tensor_ids,
-            v_states,
-            &block.v_proj_scale_name,
-            &format!("{prefix}.v_states_scaled"),
-        )?;
-        v_states = ctx
-            .reshape(
-                v_states,
-                &[
-                    i64::from(block.v_head_dim),
-                    i64::from(block.kv_head_count),
-                    n_tokens_i64,
-                ],
-            )
-            .map_err(LlamaError::format)?;
-        ctx.set_tensor_name(v_states, format!("{prefix}.v_states"))
-            .map_err(LlamaError::format)?;
-        v_states
+    let mut kv_states = if spec.write_kv {
+        Some(build_attention_kv_states(ctx, tensor_ids, block, input_norm, n_tokens_i64, prefix)?)
     } else {
-        k_states
+        None
     };
-
-    if let Some(k_norm_name) = &block.k_norm_name {
-        k_states = build_rms_norm_mul(
-            ctx,
-            tensor_ids,
-            k_states,
-            block.rms_epsilon,
-            k_norm_name,
-            &format!("{prefix}.k_norm"),
-        )?;
-    }
-    if let Some(v_norm_epsilon) = block.v_norm_epsilon {
-        v_states = build_rms_norm(ctx, v_states, v_norm_epsilon, &format!("{prefix}.v_norm"))?;
-    }
-    let k_norm_store = ctx
-        .view_2d(
-            k_states,
-            i64::from(block.k_head_dim) * i64::from(block.kv_head_count),
-            n_tokens_i64,
-            ctx.tensor(k_states)
-                .ok_or_else(|| LlamaError::format("invalid k_states tensor"))?
-                .nb[2],
-            0,
-        )
-        .map_err(LlamaError::format)?;
-    ctx.set_tensor_name(k_norm_store, format!("{prefix}.k_norm_store"))
-        .map_err(LlamaError::format)?;
 
     // llama-graph.cpp:22-35 / 2056-2057: one attn_inp_kq_mask is shared
     // across layers. A hybrid decode passes that tensor in; standalone
@@ -2921,24 +3008,26 @@ fn build_attention_decode_from_hidden(
                 BufferUsage::Activations,
             )
             .map_err(LlamaError::format)?;
-        k_states = ctx
-            .rope_multi(
-                k_states,
-                rope_positions,
-                rope_factors,
-                rope.n_dims,
-                rope.sections,
-                rope.mode,
-                rope.n_ctx_orig,
-                rope.freq_base,
-                rope.freq_scale,
-                rope.ext_factor,
-                rope.attn_factor,
-                rope.beta_fast,
-                rope.beta_slow,
-                BufferUsage::Activations,
-            )
-            .map_err(LlamaError::format)?;
+        if let Some((k_states, _)) = kv_states.as_mut() {
+            *k_states = ctx
+                .rope_multi(
+                    *k_states,
+                    rope_positions,
+                    rope_factors,
+                    rope.n_dims,
+                    rope.sections,
+                    rope.mode,
+                    rope.n_ctx_orig,
+                    rope.freq_base,
+                    rope.freq_scale,
+                    rope.ext_factor,
+                    rope.attn_factor,
+                    rope.beta_fast,
+                    rope.beta_slow,
+                    BufferUsage::Activations,
+                )
+                .map_err(LlamaError::format)?;
+        }
     }
 
     let q_store = ctx
@@ -2957,26 +3046,12 @@ fn build_attention_decode_from_hidden(
 
     let k_merged_width = i64::from(block.k_head_dim) * i64::from(block.kv_head_count);
     let v_merged_width = i64::from(block.v_head_dim) * i64::from(block.kv_head_count);
-    let k_token_stride = ctx
-        .tensor(k_states)
-        .ok_or_else(|| LlamaError::format("invalid k_states tensor"))?
-        .nb[2];
-    let v_token_stride = ctx
-        .tensor(v_states)
-        .ok_or_else(|| LlamaError::format("invalid v_states tensor"))?
-        .nb[2];
 
-    let k_store = ctx
-        .view_2d(k_states, k_merged_width, n_tokens_i64, k_token_stride, 0)
-        .map_err(LlamaError::format)?;
-    ctx.set_tensor_name(k_store, format!("{prefix}.k_store"))
-        .map_err(LlamaError::format)?;
-    let v_store = ctx
-        .view_2d(v_states, v_merged_width, n_tokens_i64, v_token_stride, 0)
-        .map_err(LlamaError::format)?;
-    ctx.set_tensor_name(v_store, format!("{prefix}.v_store"))
-        .map_err(LlamaError::format)?;
-
+    if shared_cache.is_none() && !spec.write_kv {
+        return Err(LlamaError::format(format!(
+            "{prefix} reads a key/value cache that no earlier layer wrote"
+        )));
+    }
     let (k_cache, v_cache) = if let Some(shared_cache) = shared_cache {
         (shared_cache.k_cache, shared_cache.v_cache)
     } else {
@@ -3009,7 +3084,26 @@ fn build_attention_decode_from_hidden(
         (k_cache, v_cache)
     };
 
-    let (k_cache_written, v_cache_written) = if spec.write_kv {
+    let (k_cache_written, v_cache_written) = if let Some((k_states, v_states)) = kv_states {
+        let k_token_stride = ctx
+            .tensor(k_states)
+            .ok_or_else(|| LlamaError::format("invalid k_states tensor"))?
+            .nb[2];
+        let v_token_stride = ctx
+            .tensor(v_states)
+            .ok_or_else(|| LlamaError::format("invalid v_states tensor"))?
+            .nb[2];
+
+        let k_store = ctx
+            .view_2d(k_states, k_merged_width, n_tokens_i64, k_token_stride, 0)
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(k_store, format!("{prefix}.k_store"))
+            .map_err(LlamaError::format)?;
+        let v_store = ctx
+            .view_2d(v_states, v_merged_width, n_tokens_i64, v_token_stride, 0)
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(v_store, format!("{prefix}.v_store"))
+            .map_err(LlamaError::format)?;
         (
             ctx.set_rows(k_cache, k_store, input_write_indices, BufferUsage::State)
                 .map_err(LlamaError::format)?,
@@ -3389,6 +3483,15 @@ fn execute_prepared_attention_decode_metal_no_readback_inner(
     cache_tokens: usize,
     active_batch: bool,
 ) -> Result<()> {
+    // Ids that are already on the device cannot be checked against the table,
+    // and the row lookup does not check them either.
+    if matches!(spec.block.input, ProbeInputKind::TokenIds { .. })
+        && !matches!(input_primary, AttentionPreparedInput::Bytes(_))
+    {
+        return Err(LlamaError::unsupported(
+            "attention decode takes token ids only from host memory, where they are checked",
+        ));
+    }
     if positions.is_empty() {
         return Err(LlamaError::format(
             "attention decode requires at least one position",
@@ -3593,7 +3696,7 @@ pub fn execute_prepared_attention_decode_metal_no_readback(
     cache_tokens: usize,
 ) -> Result<()> {
     let input_primary = match (&spec.block.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
             if token_ids.len() != positions.len() {
                 return Err(LlamaError::format(format!(
                     "attention decode token/position length mismatch: {} vs {}",
@@ -3601,7 +3704,7 @@ pub fn execute_prepared_attention_decode_metal_no_readback(
                     positions.len()
                 )));
             }
-            i32_slice_as_bytes(token_ids).to_vec()
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -3702,7 +3805,7 @@ pub fn execute_prepared_attention_decode_metal(
     }
 
     let input_primary = match (&spec.block.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
             if token_ids.len() != positions.len() {
                 return Err(LlamaError::format(format!(
                     "attention decode token/position length mismatch: {} vs {}",
@@ -3710,7 +3813,7 @@ pub fn execute_prepared_attention_decode_metal(
                     positions.len()
                 )));
             }
-            i32_slice_as_bytes(token_ids).to_vec()
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -4829,8 +4932,8 @@ pub fn execute_prepared_delta_net_recurrent_decode_metal(
     input: LogitsProbeInput<'_>,
 ) -> Result<AttentionBlockRun> {
     let input_primary = match (&spec.block.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
-            i32_slice_as_bytes(token_ids).to_vec()
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -4920,8 +5023,8 @@ pub fn execute_prepared_delta_net_recurrent_decode_metal_with_taps(
     taps: &[TensorId],
 ) -> Result<(AttentionBlockRun, Vec<Vec<f32>>)> {
     let input_primary = match (&spec.block.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
-            i32_slice_as_bytes(token_ids).to_vec()
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         _ => {
             return Err(LlamaError::format(
@@ -5064,6 +5167,7 @@ fn build_moe_ffn_from_hidden(
     tensor_ids: &BTreeMap<String, TensorId>,
     spec: &MoeFfnSpec,
     input_embed: TensorId,
+    router_input: Option<TensorId>,
     n_tokens: usize,
     prefix: &str,
 ) -> Result<BuiltMoeFfn> {
@@ -5082,7 +5186,7 @@ fn build_moe_ffn_from_hidden(
 
     let router_weight = require_tensor_id(tensor_ids, &spec.router_proj_name)?;
     let logits = ctx
-        .mul_mat(router_weight, input_hidden, BufferUsage::Activations)
+        .mul_mat(router_weight, router_input.unwrap_or(input_hidden), BufferUsage::Activations)
         .map_err(LlamaError::format)?;
     ctx.set_tensor_name(logits, format!("{prefix}.router_logits"))
         .map_err(LlamaError::format)?;
@@ -5485,7 +5589,7 @@ fn build_hybrid_layer_ffn_from_hidden(
         }),
         HybridLayerFfnSpec::Moe(spec) => {
             let moe =
-                build_moe_ffn_from_hidden(ctx, tensor_ids, spec, input_embed, n_tokens, prefix)?;
+                build_moe_ffn_from_hidden(ctx, tensor_ids, spec, input_embed, None, n_tokens, prefix)?;
             Ok(BuiltHybridLayerFfn {
                 selected_experts: Some((
                     moe.selected_experts,
@@ -5494,6 +5598,59 @@ fn build_hybrid_layer_ffn_from_hidden(
                     })?,
                 )),
                 result_output: moe.result_output,
+            })
+        }
+        HybridLayerFfnSpec::DenseMoe(spec) => {
+            let dense_prefix = format!("{prefix}.dense");
+            let dense =
+                build_dense_layer_ffn_from_hidden(ctx, tensor_ids, &spec.dense, input_embed, &dense_prefix)?;
+            let dense = build_rms_norm_mul(
+                ctx,
+                tensor_ids,
+                dense,
+                spec.dense_output_norm.epsilon,
+                &spec.dense_output_norm.weight_name,
+                &format!("{dense_prefix}.output_norm"),
+            )?;
+            let router_input = build_rms_norm_mul(
+                ctx,
+                tensor_ids,
+                input_embed,
+                spec.router_norm.epsilon,
+                &spec.router_norm.weight_name,
+                &format!("{prefix}.router_norm"),
+            )?;
+            let router_input = apply_optional_input_scale(
+                ctx,
+                router_input,
+                Some(spec.router_scale),
+                &format!("{prefix}.router_input"),
+            )?;
+            let moe = build_moe_ffn_from_hidden(
+                ctx,
+                tensor_ids,
+                &spec.moe,
+                input_embed,
+                Some(router_input),
+                n_tokens,
+                prefix,
+            )?;
+            let routed = build_rms_norm_mul(
+                ctx,
+                tensor_ids,
+                moe.result_output,
+                spec.moe_output_norm.epsilon,
+                &spec.moe_output_norm.weight_name,
+                &format!("{prefix}.moe_output_norm"),
+            )?;
+            let result_output = ctx
+                .binary_like_a(Op::Add, dense, routed, BufferUsage::Activations)
+                .map_err(LlamaError::format)?;
+            ctx.set_tensor_name(result_output, format!("{prefix}.dense_moe_output"))
+                .map_err(LlamaError::format)?;
+            Ok(BuiltHybridLayerFfn {
+                selected_experts: Some((moe.selected_experts, spec.moe.expert_used_count as usize)),
+                result_output,
             })
         }
     }
@@ -5568,7 +5725,7 @@ pub fn build_moe_ffn_graph(
     ctx.set_tensor_name(input_embed, "moe_ffn.input_embed")
         .map_err(LlamaError::format)?;
 
-    let built = build_moe_ffn_from_hidden(ctx, tensor_ids, spec, input_embed, n_tokens, "moe_ffn")?;
+    let built = build_moe_ffn_from_hidden(ctx, tensor_ids, spec, input_embed, None, n_tokens, "moe_ffn")?;
     let result_output = built.result_output;
     mark_output(ctx, result_output)?;
 
@@ -5636,8 +5793,8 @@ pub fn execute_prepared_moe_ffn_metal(
     input: LogitsProbeInput<'_>,
 ) -> Result<MoeFfnRun> {
     let input_primary = match (&spec.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
-            i32_slice_as_bytes(token_ids).to_vec()
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -5910,7 +6067,6 @@ fn view_contiguous_3d_axis2_slice_as_2d(
 fn build_hybrid_per_layer_inputs(
     ctx: &mut Context,
     tensor_ids: &BTreeMap<String, TensorId>,
-    input: &ProbeInputKind,
     input_per_layer_primary: TensorId,
     input_embed: TensorId,
     spec: &HybridDensePerLayerInputSpec,
@@ -5919,24 +6075,17 @@ fn build_hybrid_per_layer_inputs(
 ) -> Result<TensorId> {
     let n_tokens_i64 =
         i64::try_from(n_tokens).map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?;
-    let mut selected = match input {
-        ProbeInputKind::TokenIds { .. } => {
-            let token_embd = require_tensor_id(tensor_ids, &spec.token_embedding_name)?;
-            ctx.get_rows(
-                token_embd,
-                input_per_layer_primary,
-                BufferUsage::Activations,
-            )
-            .map_err(LlamaError::format)?
-        }
-        ProbeInputKind::Embeddings { .. } => {
-            return Err(LlamaError::unsupported(
-                "hybrid per-layer inputs with embedding primaries are not implemented".to_string(),
-            ));
-        }
+    let mut selected = if spec.token_embedding_in_vram {
+        let token_embd = require_tensor_id(tensor_ids, &spec.token_embedding_name)?;
+        let rows = ctx
+            .get_rows(token_embd, input_per_layer_primary, BufferUsage::Activations)
+            .map_err(LlamaError::format)?;
+        ctx.set_tensor_name(rows, &format!("{prefix}.selected"))
+            .map_err(LlamaError::format)?;
+        rows
+    } else {
+        input_per_layer_primary
     };
-    ctx.set_tensor_name(selected, &format!("{prefix}.selected"))
-        .map_err(LlamaError::format)?;
     selected = apply_optional_input_scale(
         ctx,
         selected,
@@ -6530,16 +6679,26 @@ fn build_hybrid_decode_graph_impl(
     };
     mark_input(ctx, input_primary)?;
     let input_per_layer_primary = match (&spec.per_layer_input, &spec.input) {
-        (Some(HybridPerLayerInputProjectSpec::Dense(_)), ProbeInputKind::TokenIds { .. }) => {
-            let per_layer_primary = ctx
-                .new_named_tensor(
+        (Some(HybridPerLayerInputProjectSpec::Dense(dense)), _) => {
+            let width = i64::from(dense.hidden_size) * i64::from(dense.layer_count);
+            let per_layer_primary = if dense.token_embedding_in_vram {
+                ctx.new_named_tensor(
                     "hybrid_decode.inp_per_layer_tokens",
                     TensorType::I32,
                     1,
                     &[n_tokens as i64],
                     BufferUsage::Activations,
                 )
-                .map_err(LlamaError::format)?;
+            } else {
+                ctx.new_named_tensor(
+                    "hybrid_decode.inp_per_layer_embd",
+                    TensorType::F32,
+                    2,
+                    &[width, n_tokens as i64],
+                    BufferUsage::Activations,
+                )
+            }
+            .map_err(LlamaError::format)?;
             mark_input(ctx, per_layer_primary)?;
             Some(per_layer_primary)
         }
@@ -6740,9 +6899,9 @@ fn build_hybrid_decode_graph_impl(
 
     // llama-graph.cpp:22-35 / 2056-2057: one attn_inp_kq_mask (F32 host +
     // CAST F16 in their graph). We keep the F16 device tensor but share one
-    // allocation per unique (dtype, window, n_kv, n_tokens) instead of
-    // rebuilding 16 identical masks every token.
-    let mut shared_kq_masks: BTreeMap<(u32, Option<u32>, i64, i64), TensorId> = BTreeMap::new();
+    // allocation per unique mask content instead of rebuilding 16 identical
+    // masks every token.
+    let mut shared_kq_masks: BTreeMap<KqMaskKey, TensorId> = BTreeMap::new();
     if has_attention {
         let n_kv = i64::try_from(attention_key_count).map_err(|_| {
             LlamaError::format("attention decode key_count does not fit in i64")
@@ -6757,7 +6916,7 @@ fn build_hybrid_decode_graph_impl(
                 continue;
             }
             let ty = attention_mask_tensor_type(decode.block.q_head_dim, n_tokens);
-            let key = (ty as u32, decode.block.causal_window, n_kv, n_tok);
+            let key = kq_mask_key(&decode.block, n_tokens);
             if shared_kq_masks.contains_key(&key) {
                 continue;
             }
@@ -6857,8 +7016,9 @@ fn build_hybrid_decode_graph_impl(
             Some(build_hybrid_per_layer_inputs(
                 ctx,
                 tensor_ids,
-                &spec.input,
-                input_per_layer_primary.unwrap_or(input_primary),
+                input_per_layer_primary.ok_or_else(|| {
+                    LlamaError::format("dense per-layer inputs need their own graph input")
+                })?,
                 per_layer_input_hidden,
                 dense_spec,
                 n_tokens,
@@ -6892,7 +7052,7 @@ fn build_hybrid_decode_graph_impl(
     let mut attention_cache_views = Vec::new();
     let mut moe_selected_experts = Vec::new();
     let mut state_updates = Vec::new();
-    let mut current_shared_attention = shared_cache.map(|cache| cache.attention.clone());
+    let mut current_attention = shared_cache.map(|cache| cache.attention.clone()).unwrap_or_default();
     let last_layer = spec.layers.len().checked_sub(1).ok_or_else(|| {
         LlamaError::format("hybrid decode spec requires at least one transformer layer")
     })?;
@@ -6943,14 +7103,7 @@ fn build_hybrid_decode_graph_impl(
                     ))
                 })?;
                 let shared_input_mask = if decode.block.causal {
-                    let ty = attention_mask_tensor_type(decode.block.q_head_dim, n_tokens);
-                    let n_kv = i64::try_from(attention_key_count).map_err(|_| {
-                        LlamaError::format("attention decode key_count does not fit in i64")
-                    })?;
-                    let n_tok = i64::try_from(n_tokens)
-                        .map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?;
-                    let key = (ty as u32, decode.block.causal_window, n_kv, n_tok);
-                    Some(*shared_kq_masks.get(&key).ok_or_else(|| {
+                    Some(*shared_kq_masks.get(&kq_mask_key(&decode.block, n_tokens)).ok_or_else(|| {
                         LlamaError::format(format!(
                             "attention layer {} is missing a shared kq mask",
                             layer_index
@@ -6963,9 +7116,7 @@ fn build_hybrid_decode_graph_impl(
                     ctx,
                     tensor_ids,
                     &decode,
-                    current_shared_attention
-                        .as_ref()
-                        .and_then(|cache| cache.get(&decode.cache_layer_index)),
+                    current_attention.get(&decode.cache_layer_index),
                     attn_input,
                     positions,
                     input_attention_write_indices.ok_or_else(|| {
@@ -6981,15 +7132,13 @@ fn build_hybrid_decode_graph_impl(
                     shared_input_mask,
                     &format!("{prefix}.attn"),
                 )?;
-                if let Some(current_shared_attention) = current_shared_attention.as_mut() {
-                    current_shared_attention.insert(
-                        decode.cache_layer_index,
-                        HybridAttentionCacheIds {
-                            k_cache: attn.k_cache_written,
-                            v_cache: attn.v_cache_written,
-                        },
-                    );
-                }
+                current_attention.insert(
+                    decode.cache_layer_index,
+                    HybridAttentionCacheIds {
+                        k_cache: attn.k_cache_written,
+                        v_cache: attn.v_cache_written,
+                    },
+                );
                 attention_cache_views.push(HybridAttentionCacheView {
                     layer_index: *layer_index,
                     input_mask: attn.input_mask,
@@ -7011,6 +7160,10 @@ fn build_hybrid_decode_graph_impl(
                         .block
                         .causal_window
                         .map(|window| usize::try_from(window).unwrap_or(usize::MAX)),
+                    bidirectional_spans: matches!(
+                        decode.block.q_layout,
+                        AttentionQueryLayout::PlainBidirectionalSpans
+                    ),
                 });
                 let mut layer_output = attn.result_output;
                 let mut residual_input = hidden;
@@ -8032,6 +8185,7 @@ fn compile_hybrid_decode_metal_impl(
         decode,
         graph_ctx: ctx,
         session,
+        per_layer_rows: shared_tail.map(MetalSharedTail::per_layer_rows).unwrap_or_default(),
     })
 }
 
@@ -8440,6 +8594,47 @@ pub(crate) fn validate_hybrid_decode_layout(
     Ok(())
 }
 
+/// The per-layer input of one batch: the ids to look up on the device, or the
+/// table rows themselves, gathered into `rows`, when the table stays in host
+/// memory.
+fn dense_per_layer_input_bytes<'a>(
+    ctx: &Context,
+    spec: &HybridDensePerLayerInputSpec,
+    input: LogitsProbeInput<'_>,
+    rows: &'a mut Vec<f32>,
+) -> Result<Cow<'a, [u8]>> {
+    let (ids, n_tokens) = match input {
+        LogitsProbeInput::TokenIds(ids) => (ids, ids.len()),
+        LogitsProbeInput::EmbeddingsF32 { n_tokens, .. } => {
+            (std::slice::from_ref(&spec.embedding_input_token), n_tokens)
+        }
+    };
+    if spec.token_embedding_in_vram {
+        let bytes = token_id_bytes(ctx, &spec.token_embedding_name, ids)?;
+        let repeats = if ids.len() == n_tokens { 1 } else { n_tokens };
+        return Ok(bytes.repeat(repeats).into());
+    }
+    let width = spec.hidden_size as usize * spec.layer_count as usize;
+    let len = n_tokens
+        .checked_mul(width)
+        .ok_or_else(|| LlamaError::format("overflow computing the per-layer input size"))?;
+    rows.resize(len, 0.0);
+    if len == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(width)) {
+        let id = usize::try_from(id)
+            .map_err(|_| LlamaError::format("negative token id in a per-layer lookup"))?;
+        ctx.gather_host_rows_f32_into(&spec.token_embedding_name, &[id], row)
+            .map_err(LlamaError::format)?;
+    }
+    // A span repeats the one row it uses.
+    for i in ids.len()..n_tokens {
+        rows.copy_within(..width, i * width);
+    }
+    Ok(Cow::Borrowed(f32_slice_as_bytes(rows)))
+}
+
 /// Backend-neutral construction of every per-step input write (token ids or
 /// embeddings, output ids, KV write indices, rope positions, recurrent state
 /// rows, per-layer attention masks) as owned byte buffers keyed by tensor.
@@ -8452,10 +8647,25 @@ pub(crate) fn build_hybrid_decode_writes(
     input: LogitsProbeInput<'_>,
     layout: &HybridDecodeBatchLayout,
 ) -> Result<Vec<(TensorId, Vec<u8>)>> {
+    let mut per_layer_rows = Vec::new();
+    let writes = build_hybrid_decode_writes_into(ctx, spec, decode, input, layout, &mut per_layer_rows)?;
+    Ok(writes.into_iter().map(|(id, bytes)| (id, bytes.into_owned())).collect())
+}
+
+/// [`build_hybrid_decode_writes`], with the rows of a host-side per-layer
+/// table gathered into `per_layer_rows` instead of a new buffer each step.
+fn build_hybrid_decode_writes_into<'a>(
+    ctx: &Context,
+    spec: &HybridDecodeSpec,
+    decode: &HybridDecodeGraph,
+    input: LogitsProbeInput<'_>,
+    layout: &HybridDecodeBatchLayout,
+    per_layer_rows: &'a mut Vec<f32>,
+) -> Result<Vec<(TensorId, Cow<'a, [u8]>)>> {
     let positions = layout.positions.as_slice();
     let cache_tokens = layout.attention_key_count;
     let input_primary = match (&spec.input, input) {
-        (ProbeInputKind::TokenIds { .. }, LogitsProbeInput::TokenIds(token_ids)) => {
+        (ProbeInputKind::TokenIds { token_embedding_name, .. }, LogitsProbeInput::TokenIds(token_ids)) => {
             if decode.input_positions.is_some() && token_ids.len() != positions.len() {
                 return Err(LlamaError::format(format!(
                     "hybrid decode token/position length mismatch: {} vs {}",
@@ -8463,7 +8673,7 @@ pub(crate) fn build_hybrid_decode_writes(
                     positions.len()
                 )));
             }
-            i32_slice_as_bytes(token_ids).to_vec()
+            token_id_bytes(ctx, token_embedding_name, token_ids)?
         }
         (
             ProbeInputKind::Embeddings {
@@ -8523,7 +8733,7 @@ pub(crate) fn build_hybrid_decode_writes(
         }
     }
 
-    let mut writes: Vec<(TensorId, Vec<u8>)> = Vec::new();
+    let mut writes: Vec<(TensorId, Cow<'a, [u8]>)> = Vec::new();
     if let Some(input_per_layer_primary) = decode.input_per_layer_primary {
         match (&spec.per_layer_input, input) {
             (
@@ -8551,7 +8761,7 @@ pub(crate) fn build_hybrid_decode_writes(
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    writes.push((input_per_layer_primary, i32_slice_as_bytes(&ids).to_vec()));
+                    writes.push((input_per_layer_primary, i32_slice_as_bytes(&ids).to_vec().into()));
                 } else {
                     let mut gatherer = crate::qwen4::Qwen4PleGather::new(
                         ple.table_name.clone(),
@@ -8566,7 +8776,7 @@ pub(crate) fn build_hybrid_decode_writes(
                     })?;
                     writes.push((
                         input_per_layer_primary,
-                        f32_slice_as_bytes(&ple_vec).to_vec(),
+                        f32_slice_as_bytes(&ple_vec).to_vec().into(),
                     ));
                 }
             }
@@ -8582,22 +8792,26 @@ pub(crate) fn build_hybrid_decode_writes(
                 } else {
                     n_tokens * ple.ple_dim as usize * 4
                 };
-                writes.push((input_per_layer_primary, vec![0u8; bytes_len]));
+                writes.push((input_per_layer_primary, vec![0u8; bytes_len].into()));
+            }
+            (Some(HybridPerLayerInputProjectSpec::Dense(dense)), _) => {
+                let bytes = dense_per_layer_input_bytes(ctx, dense, input, per_layer_rows)?;
+                writes.push((input_per_layer_primary, bytes));
             }
             _ => {
-                writes.push((input_per_layer_primary, input_primary.clone()));
+                writes.push((input_per_layer_primary, input_primary.clone().into()));
             }
         }
     }
-    writes.insert(0, (decode.input_primary, input_primary));
+    writes.insert(0, (decode.input_primary, input_primary.into()));
     writes.push((
         decode.input_output_ids,
-        i32_slice_as_bytes(&layout.output_ids).to_vec(),
+        i32_slice_as_bytes(&layout.output_ids).to_vec().into(),
     ));
     if let Some(input_attention_write_indices) = decode.input_attention_write_indices {
         writes.push((
             input_attention_write_indices,
-            i32_slice_as_bytes(&layout.attention_write_indices).to_vec(),
+            i32_slice_as_bytes(&layout.attention_write_indices).to_vec().into(),
         ));
     }
     let hybrid_rope_positions = if decode.input_rope_positions.is_some() {
@@ -8626,13 +8840,14 @@ pub(crate) fn build_hybrid_decode_writes(
             i32_slice_as_bytes(hybrid_rope_positions.as_deref().ok_or_else(|| {
                 LlamaError::format("hybrid decode rope positions were not prepared")
             })?)
-            .to_vec(),
+            .to_vec()
+            .into(),
         ));
     }
     if let Some(input_recurrent_state_rows) = decode.input_recurrent_state_rows {
         writes.push((
             input_recurrent_state_rows,
-            i32_slice_as_bytes(&layout.recurrent_state_rows).to_vec(),
+            i32_slice_as_bytes(&layout.recurrent_state_rows).to_vec().into(),
         ));
     }
     if let Some(input_hidden_read_rows) = decode.input_hidden_read_rows {
@@ -8645,7 +8860,7 @@ pub(crate) fn build_hybrid_decode_writes(
         }
         writes.push((
             input_hidden_read_rows,
-            i32_slice_as_bytes(&layout.hidden_read_rows).to_vec(),
+            i32_slice_as_bytes(&layout.hidden_read_rows).to_vec().into(),
         ));
     }
     if let Some(input_hidden_write_rows) = decode.input_hidden_write_rows {
@@ -8658,7 +8873,7 @@ pub(crate) fn build_hybrid_decode_writes(
         }
         writes.push((
             input_hidden_write_rows,
-            i32_slice_as_bytes(&layout.hidden_write_rows).to_vec(),
+            i32_slice_as_bytes(&layout.hidden_write_rows).to_vec().into(),
         ));
     }
     let mut written_masks = BTreeSet::new();
@@ -8689,7 +8904,7 @@ pub(crate) fn build_hybrid_decode_writes(
                     window_relative_rows(&layout.attention_key_lower_bounds, base)?,
                 )
             };
-            let bytes = position_attention_mask_bytes_for_tensor(
+            let mut bytes = position_attention_mask_bytes_for_tensor(
                 ctx,
                 input_mask,
                 key_count,
@@ -8697,7 +8912,10 @@ pub(crate) fn build_hybrid_decode_writes(
                 (!lowers.is_empty()).then_some(&lowers),
                 cache_view.causal_window,
             )?;
-            writes.push((input_mask, bytes));
+            if cache_view.bidirectional_spans && matches!(input, LogitsProbeInput::EmbeddingsF32 { .. }) {
+                open_batch_keys_in_mask(ctx, input_mask, key_count, &uppers, &lowers, &mut bytes)?;
+            }
+            writes.push((input_mask, bytes.into()));
         }
     }
     Ok(writes)
@@ -8777,9 +8995,27 @@ pub fn execute_prepared_hybrid_decode_metal(
     layout: &HybridDecodeBatchLayout,
     output_config: HybridDecodeOutputConfig,
 ) -> Result<HybridDecodeRun> {
+    execute_prepared_hybrid_decode_metal_with_rows(
+        runtime, ctx, spec, decode, compiled, input, layout, output_config, &mut Vec::new(),
+    )
+}
+
+/// [`execute_prepared_hybrid_decode_metal`], staging the rows of a host-side
+/// per-layer table in `per_layer_rows`.
+fn execute_prepared_hybrid_decode_metal_with_rows(
+    runtime: &MetalRuntime,
+    ctx: &mut Context,
+    spec: &HybridDecodeSpec,
+    decode: &HybridDecodeGraph,
+    compiled: &MetalCompiledGraph,
+    input: LogitsProbeInput<'_>,
+    layout: &HybridDecodeBatchLayout,
+    output_config: HybridDecodeOutputConfig,
+    per_layer_rows: &mut Vec<f32>,
+) -> Result<HybridDecodeRun> {
     validate_hybrid_decode_layout(ctx, spec, decode, layout)?;
-    let owned_writes = build_hybrid_decode_writes(ctx, spec, decode, input, layout)?;
-    let writes = owned_writes
+    let staged_writes = build_hybrid_decode_writes_into(ctx, spec, decode, input, layout, per_layer_rows)?;
+    let writes = staged_writes
         .iter()
         .map(|(tensor_id, bytes)| MetalGraphTensorWrite {
             tensor_id: *tensor_id,
@@ -9310,6 +9546,19 @@ fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
 
+/// The upload for a lookup of `ids` in `table`. GPU row lookups do not check
+/// their indices, so an id without a row has to stop here.
+fn token_id_bytes(ctx: &Context, table: &str, ids: &[i32]) -> Result<Vec<u8>> {
+    let table_id = ctx
+        .get_tensor(table)
+        .ok_or_else(|| LlamaError::format(format!("the graph has no embedding table {table}")))?;
+    let rows = ne_usize(require_tensor(ctx, table_id)?, 1)?;
+    if let Some(id) = ids.iter().find(|&&id| usize::try_from(id).map_or(true, |id| id >= rows)) {
+        return Err(LlamaError::format(format!("token id {id} is outside the {rows} rows of {table}")));
+    }
+    Ok(i32_slice_as_bytes(ids).to_vec())
+}
+
 fn i32_slice_as_bytes(slice: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
@@ -9775,5 +10024,121 @@ mod tests {
         assert_eq!(spec.recurrent_layers, vec![0, 1, 2]);
         assert_eq!(spec.attention_k_type, TensorType::F16);
         assert_eq!(spec.recurrent_s_type, TensorType::F32);
+    }
+
+    #[test]
+    fn token_ids_without_a_table_row_never_reach_the_upload() {
+        let mut ctx = Context::new(InitParams { mem_size: 0, mem_buffer: None, no_alloc: true });
+        ctx.new_named_tensor("embd", TensorType::F32, 2, &[4, 3], BufferUsage::Weights).unwrap();
+        assert_eq!(token_id_bytes(&ctx, "embd", &[0, 2]).unwrap(), i32_slice_as_bytes(&[0, 2]));
+        for id in [3, -1, i32::MAX, i32::MIN] {
+            assert!(token_id_bytes(&ctx, "embd", &[0, id]).is_err(), "{id}");
+        }
+        assert!(token_id_bytes(&ctx, "missing", &[0]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn token_ids_already_on_the_device_are_refused() {
+        let file = crate::gemma4::tests::temp_path("device-ids");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(true), &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let mut weights =
+            model.gemma4_tensors().unwrap().weight_layout(false).unwrap().map_and_load(&model.gguf, 64 << 20).unwrap();
+        let spec =
+            model.hybrid_decode_spec(64, 1, TensorType::F16, TensorType::F16, TensorType::F32, TensorType::F32).unwrap();
+        let HybridLayerSpec::Attention { decode: spec, .. } = &spec.layers[0] else { panic!("an attention layer") };
+        assert!(matches!(spec.block.input, ProbeInputKind::TokenIds { .. }));
+        let compiled = compile_attention_decode_metal(&mut weights, spec, 1).unwrap();
+        let (runtime, graph) = (compiled.session.runtime(), compiled.session.compiled());
+        let (ctx, decode) = (&mut weights.ctx, &compiled.decode);
+        let ids = runtime.create_buffer_with_bytes(&i32::MAX.to_le_bytes(), BufferStorageMode::Shared).unwrap();
+        for result in [
+            execute_prepared_attention_decode_metal_no_readback_buffer_input(
+                runtime, ctx, spec, decode, graph, &ids, 0, &[0], 1,
+            ),
+            execute_prepared_attention_decode_metal_no_readback_prepared_input(
+                runtime, ctx, spec, decode, graph, &[0], 1,
+            ),
+            execute_prepared_attention_decode_metal_no_readback_prepared_input_in_active_batch(
+                runtime, ctx, spec, decode, graph, &[0], 1,
+            ),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("only from host memory"));
+        }
+        let mut run = |id| {
+            let input = LogitsProbeInput::TokenIds(std::slice::from_ref(id));
+            execute_prepared_attention_decode_metal_no_readback(runtime, ctx, spec, decode, graph, input, &[0], 1)
+        };
+        run(&7).unwrap();
+        assert!(run(&i32::MAX).is_err());
+    }
+
+    #[test]
+    fn open_spans_stay_inside_their_slot() {
+        let mut ctx = Context::new(InitParams { mem_size: 0, mem_buffer: None, no_alloc: true });
+        for ty in [TensorType::F32, TensorType::F16] {
+            let mask = ctx.new_tensor(ty, 4, &[8, 4, 1, 1], BufferUsage::Activations).unwrap();
+            // Two tokens each of the slots at rows 0..4 and 4..8.
+            let rows = [0, 1, 4, 5];
+            let open = |lowers: &[i32]| {
+                let mut bytes =
+                    position_attention_mask_bytes_for_tensor(&ctx, mask, 8, &rows, Some(&[0, 0, 4, 4]), None).unwrap();
+                open_batch_keys_in_mask(&ctx, mask, 8, &rows, lowers, &mut bytes).unwrap();
+                bytes
+                    .chunks_exact(8 * ty.scalar_size_bytes().unwrap())
+                    .map(|query| {
+                        let cells = query.chunks_exact(ty.scalar_size_bytes().unwrap());
+                        cells.map(|cell| if cell.iter().all(|&b| b == 0) { '1' } else { '0' }).collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(open(&[0, 0, 4, 4]), ["11000000", "11000000", "00001100", "00001100"]);
+            assert_eq!(open(&[]), ["11001100"; 4], "one sequence opens all of its rows");
+        }
+    }
+
+    #[test]
+    fn layers_that_open_spans_do_not_share_a_causal_mask() {
+        let file = crate::gemma4::tests::temp_path("masks");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(true), &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let spec =
+            model.hybrid_decode_spec(64, 1, TensorType::F16, TensorType::F16, TensorType::F32, TensorType::F32).unwrap();
+        let HybridLayerSpec::Attention { decode, .. } = &spec.layers[0] else { panic!("an attention layer") };
+        let mut block = decode.block.clone();
+        assert!(matches!(block.q_layout, AttentionQueryLayout::PlainBidirectionalSpans));
+        let open = kq_mask_key(&block, 8);
+        block.q_layout = AttentionQueryLayout::Plain;
+        assert_ne!(open, kq_mask_key(&block, 8));
+    }
+
+    #[test]
+    fn host_per_layer_rows_reuse_their_staging_buffer() {
+        let file = crate::gemma4::tests::temp_path("staging");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(false), &file.0, |_| {});
+        let model = crate::LlamaModel::load(&file.0).unwrap();
+        let weights =
+            model.gemma4_tensors().unwrap().weight_layout(false).unwrap().map_and_load(&model.gguf, 0).unwrap();
+        let spec =
+            model.hybrid_decode_spec(64, 1, TensorType::F16, TensorType::F16, TensorType::F32, TensorType::F32).unwrap();
+        let Some(HybridPerLayerInputProjectSpec::Dense(dense)) = &spec.per_layer_input else { panic!("a dense table") };
+        let width = dense.hidden_size as usize * dense.layer_count as usize;
+        let table = |id: usize| weights.ctx.gather_host_rows_f32(&dense.token_embedding_name, &[id]).unwrap();
+        let mut rows = Vec::new();
+        dense_per_layer_input_bytes(&weights.ctx, dense, LogitsProbeInput::TokenIds(&[7]), &mut rows).unwrap();
+        assert_eq!(rows, table(7));
+        let allocations = crate::test_alloc::measured(|| {
+            let input = LogitsProbeInput::TokenIds(&[9]);
+            let bytes = dense_per_layer_input_bytes(&weights.ctx, dense, input, &mut rows).unwrap();
+            assert_eq!(bytes.len(), width * 4);
+        });
+        assert_eq!(allocations, 0, "a decode step allocated its per-layer rows");
+        assert_eq!(rows, table(9));
+        let span = LogitsProbeInput::EmbeddingsF32 { data: &[], n_tokens: 3 };
+        dense_per_layer_input_bytes(&weights.ctx, dense, span, &mut rows).unwrap();
+        assert_eq!(rows, table(0).repeat(3));
+        let outside = LogitsProbeInput::TokenIds(&[i32::MAX]);
+        assert!(dense_per_layer_input_bytes(&weights.ctx, dense, outside, &mut rows).is_err());
     }
 }

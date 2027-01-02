@@ -97,7 +97,14 @@ pub struct ViewState {
     pub usage: Vec<Arc<ProviderState>>,
 }
 
-const PAD: f64 = 15.0;
+const PAD: f64 = 10.0;
+/// The fixed chrome above the scrolled body: margin, header, tabs and the gaps after them.
+const TOP_GAP: f64 = 5.0;
+const HEADER_H: f64 = 40.0;
+const HEADER_GAP: f64 = 4.0;
+const TABS_H: f64 = 26.0;
+const TABS_GAP: f64 = 3.0;
+const HEADER_ICON: f64 = 32.0;
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct HubAppView {
@@ -206,13 +213,13 @@ impl HubAppView {
         cx.push_clip_rect(inner);
         let x = window.pos.x + pad;
         let w = window.size.x - 2.0 * pad;
-        let top = rect(x, inner.pos.y + 7.0, w, f64::INFINITY);
-        let (header, rest) = cut_top(top, 52.0);
+        let top = rect(x, inner.pos.y + TOP_GAP, w, f64::INFINITY);
+        let (header, rest) = cut_top(top, HEADER_H);
         self.draw_header(cx, &tok, header, &st);
-        let (_, rest) = cut_top(rest, 6.0);
-        let (tabs, rest) = cut_top(rest, 32.0);
+        let (_, rest) = cut_top(rest, HEADER_GAP);
+        let (tabs, rest) = cut_top(rest, TABS_H);
         self.draw_tabs(cx, &tok, tabs, &st.snapshot);
-        let y = rest.pos.y + 4.0;
+        let y = rest.pos.y + TABS_GAP;
         self.viewport = rect(inner.pos.x, y, inner.size.x, inner.pos.y + inner.size.y - y);
         cx.push_clip_rect(self.viewport);
         let gap = if self.tab == Tab::Usage { 0.0 } else { CARD_GAP };
@@ -250,19 +257,20 @@ impl HubAppView {
             Phase::Off if !hub.notes.is_empty() => ("Error", status.err, first_line(&hub.notes[0].1).to_string()),
             Phase::Off => ("Off", muted, "Turn on a service to start sharing".into()),
         };
-        let icon = rect(r.pos.x, r.pos.y + (r.size.y - 38.0) * 0.5, 38.0, 38.0);
-        self.d.rounded(cx, icon, alpha(color, 0.13), 11.0);
-        self.d.icon_centered(cx, Ico::Chip, icon, 24.0, color);
-        let x = r.pos.x + 49.0;
-        let width = r.size.x - 49.0 - SWITCH_W - 12.0;
-        let name_w = self.d.measure(cx, true, 15.0, "AI Hub");
-        let text_y = r.pos.y + (r.size.y - 38.0) * 0.5;
-        self.d.label_elided(cx, rect(x, text_y, width, 20.0), true, 15.0, tok.popups.text, HAlign::Left, "AI Hub");
+        let icon = rect(r.pos.x, r.pos.y + (r.size.y - HEADER_ICON) * 0.5, HEADER_ICON, HEADER_ICON);
+        self.d.rounded(cx, icon, alpha(color, 0.13), 9.0);
+        self.d.icon_centered(cx, Ico::Chip, icon, 20.0, color);
+        let x = r.pos.x + HEADER_ICON + 10.0;
+        let width = r.size.x - HEADER_ICON - 10.0 - SWITCH_W - 12.0;
+        let name_w = self.d.measure(cx, true, 14.0, "AI Hub");
+        // an 18 px title line over a 15 px detail line
+        let text_y = r.pos.y + (r.size.y - 33.0) * 0.5;
+        self.d.label_elided(cx, rect(x, text_y, width, 18.0), true, 14.0, tok.popups.text, HAlign::Left, "AI Hub");
         let badge_w = (self.d.measure(cx, true, 10.5, label) + 26.0).min(width - name_w - 8.0);
         if badge_w > 24.0 {
-            style::badge(cx, &mut self.d, tok, rect(x + name_w + 8.0, text_y, badge_w, 20.0), label, color, true);
+            style::badge(cx, &mut self.d, tok, rect(x + name_w + 8.0, text_y + 0.5, badge_w, 17.0), label, color, true);
         }
-        self.d.label_elided(cx, rect(x, text_y + 21.0, width, 17.0), false, 11.5, muted, HAlign::Left, &detail);
+        self.d.label_elided(cx, rect(x, text_y + 18.0, width, 15.0), false, 11.0, muted, HAlign::Left, &detail);
         let sw = style::switch(cx, &mut self.d, tok, r, st.settings.enabled, self.hot == Some(Hit::Enabled));
         self.hits.push((Hit::Enabled, inset(sw, -6.0)));
     }
@@ -272,7 +280,7 @@ impl HubAppView {
         let active = !snap.activity.is_empty() || snap.catalogue.as_ref().is_some_and(|c| {
             c.models.iter().any(|m| matches!(m.get, Get::Downloading { .. } | Get::Queued))
         });
-        let rail = inset(r, 3.0);
+        let rail = inset(r, 2.0);
         let width = rail.size.x / Tab::ALL.len() as f64;
         for (i, (tab, label)) in Tab::ALL.into_iter().enumerate() {
             let seg = rect(rail.pos.x + i as f64 * width, rail.pos.y, width, rail.size.y);

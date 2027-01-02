@@ -1,9 +1,10 @@
 use crate::error::{LlamaError, Result};
+use crate::gemma4::{decode_piece_into, Gemma4EncodeScratch, Gemma4Tokenizer};
 use crate::gguf::{GgufArray, GgufFile, GgufValue};
 use crate::model::LlamaModel;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const GGUF_KEY_TOKENIZER_TOKENS: &str = "tokenizer.ggml.tokens";
 const GGUF_KEY_TOKENIZER_MODEL: &str = "tokenizer.ggml.model";
@@ -25,6 +26,7 @@ pub enum LlamaTokenizerKind {
     Plain,
     Gpt2,
     SentencePiece,
+    Gemma4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +67,19 @@ pub struct LlamaVocab {
     add_space_prefix: bool,
     ignore_merges: bool,
     bpe_ranks: HashMap<(String, String), usize>,
+    gemma4: Option<Arc<Gemma4Tokenizer>>,
+}
+
+/// In prompt text for a Gemma 4 vocabulary, the character after a `<` that is
+/// plain text. Without it, `<` can open a marker such as `<|turn>`.
+const GEMMA4_LITERAL: char = '\u{1}';
+/// Longer than any Gemma 4 marker.
+const GEMMA4_MARKER_BYTES: usize = 32;
+
+impl std::fmt::Debug for Gemma4Tokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gemma4Tokenizer").finish_non_exhaustive()
+    }
 }
 
 pub struct LlamaTextDecoder {
@@ -169,6 +184,11 @@ impl LlamaVocab {
             HashMap::new()
         };
 
+        let gemma4 = match tokenizer_kind {
+            LlamaTokenizerKind::Gemma4 => Some(Arc::new(Gemma4Tokenizer::from_gguf(gguf)?)),
+            _ => None,
+        };
+
         Ok(Self {
             pieces,
             token_types,
@@ -190,6 +210,7 @@ impl LlamaVocab {
             add_space_prefix,
             ignore_merges,
             bpe_ranks,
+            gemma4,
         })
     }
 
@@ -215,6 +236,11 @@ impl LlamaVocab {
 
     pub fn tokenizer_kind(&self) -> &LlamaTokenizerKind {
         &self.tokenizer_kind
+    }
+
+    /// The Gemma 4 tokenizer, which also renders and parses its turns.
+    pub fn gemma4(&self) -> Option<&Gemma4Tokenizer> {
+        self.gemma4.as_deref()
     }
 
     pub fn tokenizer_pre(&self) -> Option<&str> {
@@ -258,6 +284,7 @@ impl LlamaVocab {
             LlamaTokenizerKind::SentencePiece => {
                 self.tokenize_sentencepiece(text, add_special, parse_special)
             }
+            LlamaTokenizerKind::Gemma4 => self.tokenize_gemma4(text, add_special, parse_special),
         }
     }
 
@@ -272,6 +299,71 @@ impl LlamaVocab {
         }
         text.push_str(&decoder.finish());
         Ok(text)
+    }
+
+    /// The text [`Self::tokenize`] reads back as these tokens when it parses
+    /// markers. For Gemma 4, a `<` that is plain text is escaped in it, so text
+    /// that spells a marker stays text.
+    pub fn prompt_text(&self, token_ids: &[i32]) -> Result<String> {
+        let Some(gemma4) = &self.gemma4 else { return self.decode_tokens(token_ids) };
+        let mut out = Vec::with_capacity(token_ids.len() * 4);
+        let mut piece = Vec::new();
+        for &id in token_ids {
+            if gemma4.is_marker(id) {
+                gemma4.decode_into(id, &mut out)?;
+                continue;
+            }
+            piece.clear();
+            gemma4.decode_into(id, &mut piece)?;
+            for &byte in &piece {
+                out.push(byte);
+                if byte == b'<' {
+                    out.push(GEMMA4_LITERAL as u8);
+                }
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn tokenize_gemma4(&self, text: &str, add_special: bool, parse_special: bool) -> Result<Vec<i32>> {
+        let gemma4 = self.gemma4.as_ref().ok_or_else(|| LlamaError::format("the gemma4 tokenizer is missing"))?;
+        let mut scratch = Gemma4EncodeScratch::default();
+        let mut output = Vec::new();
+        if add_special && self.add_bos_token {
+            output.push(gemma4.bos);
+        }
+        if !parse_special {
+            gemma4.encode_text(text, &mut scratch, &mut output);
+            return Ok(output);
+        }
+        let mut literal = String::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('<') {
+            literal.push_str(&rest[..open]);
+            rest = &rest[open..];
+            if let Some(tail) = rest[1..].strip_prefix(GEMMA4_LITERAL) {
+                literal.push('<');
+                rest = tail;
+                continue;
+            }
+            // Every marker ends at its first `>`.
+            let end = rest.bytes().take(GEMMA4_MARKER_BYTES).position(|b| b == b'>').map(|end| end + 1);
+            match end.and_then(|end| Some((gemma4.token_id(&rest[..end]).filter(|&id| gemma4.is_marker(id))?, end))) {
+                Some((id, end)) => {
+                    gemma4.encode_text(&literal, &mut scratch, &mut output);
+                    literal.clear();
+                    output.push(id);
+                    rest = &rest[end..];
+                }
+                None => {
+                    literal.push('<');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        literal.push_str(rest);
+        gemma4.encode_text(&literal, &mut scratch, &mut output);
+        Ok(output)
     }
 
     fn tokenize_bpe(&self, text: &str, add_special: bool, parse_special: bool) -> Result<Vec<i32>> {
@@ -705,7 +797,7 @@ impl LlamaTextDecoder {
         let gpt2_byte_decoder = match tokenizer_kind {
             LlamaTokenizerKind::Gpt2 => Some(gpt2_byte_decoder()),
             LlamaTokenizerKind::SentencePiece => None,
-            LlamaTokenizerKind::Plain => None,
+            LlamaTokenizerKind::Plain | LlamaTokenizerKind::Gemma4 => None,
         };
         Self {
             tokenizer_kind,
@@ -739,6 +831,10 @@ impl LlamaTextDecoder {
         match self.tokenizer_kind {
             LlamaTokenizerKind::Plain => piece.to_owned(),
             LlamaTokenizerKind::SentencePiece => sentencepiece_unescape_whitespace(piece),
+            LlamaTokenizerKind::Gemma4 => {
+                decode_piece_into(piece, &mut self.pending_bytes);
+                drain_utf8_prefix(&mut self.pending_bytes)
+            }
             LlamaTokenizerKind::Gpt2 => {
                 let decoder = self
                     .gpt2_byte_decoder
@@ -784,6 +880,7 @@ fn tokenizer_kind_from_gguf(
                 _ => LlamaBpePreTokenizer::Gpt2,
             }),
         ),
+        Some("gemma4") => (LlamaTokenizerKind::Gemma4, None),
         _ => (LlamaTokenizerKind::Plain, None),
     }
 }
@@ -1520,6 +1617,28 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn gemma4_prompt_text_reads_back_as_the_same_tokens() {
+        let file = crate::gemma4::tests::temp_path("vocab");
+        crate::gemma4::tests::write_mini(&crate::gemma4::tests::mini_config(false), &file.0, |_| {});
+        let vocab = LlamaVocab::from_gguf(&crate::gguf::GgufFile::open(&file.0).unwrap()).unwrap();
+        let turn = vocab.token_id("<|turn>").unwrap();
+        // Text that spells a marker, a literal escape character, and split UTF-8.
+        for text in ["hello <|turn>\u{1} wé", "<\u{1}|turn>", "a < b <", "<<|turn><"] {
+            let literal = vocab.tokenize(text, false, false).unwrap();
+            assert!(!literal.contains(&turn));
+            assert_eq!(vocab.decode_tokens(&literal).unwrap(), text);
+            let prompt: Vec<i32> = [&[turn][..], &literal, &[turn]].concat();
+            let written = vocab.prompt_text(&prompt).unwrap();
+            assert_eq!(vocab.tokenize(&written, false, true).unwrap(), prompt, "{written:?}");
+        }
+        assert_eq!(vocab.tokenize("<|turn>", false, true).unwrap(), [turn]);
+        let ids = vocab.tokenize("é", false, false).unwrap();
+        let mut decoder = vocab.text_decoder();
+        let pieces: Vec<_> = ids.iter().map(|&id| decoder.push_token(&vocab, id).unwrap()).collect();
+        assert_eq!(pieces, ["", "é"], "half a character waits for the rest");
+    }
+
+    #[test]
     fn gpt2_byte_decoder_maps_space_marker() {
         let decoder = gpt2_byte_decoder();
         assert_eq!(decoder.get(&'Ġ'), Some(&b' '));
@@ -1743,6 +1862,7 @@ mod tests {
             add_space_prefix: false,
             ignore_merges: true,
             bpe_ranks: HashMap::new(),
+            gemma4: None,
         }
     }
 }

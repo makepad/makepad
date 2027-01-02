@@ -224,6 +224,9 @@ pub enum Domain {
     /// Its own domain: a job needs every view of the scene at once, so no
     /// single-image domain can route to it.
     Multiview,
+    /// Image with one face -> its identity embedding JSON (FaceNet). Numbers only: which name
+    /// they belong to is known to the device that enrolled the face.
+    Face,
 }
 
 impl Domain {
@@ -259,6 +262,7 @@ impl Domain {
             "sections" => Some(Domain::Sections),
             "garment" => Some(Domain::Garment),
             "multiview" => Some(Domain::Multiview),
+            "face" => Some(Domain::Face),
             _ => None,
         }
     }
@@ -295,17 +299,23 @@ impl Domain {
             Domain::Sections => "sections",
             Domain::Garment => "garment",
             Domain::Multiview => "multiview",
+            Domain::Face => "face",
         }
     }
 
-    pub const ALL: [Domain; 30] = [
+    pub const ALL: [Domain; 31] = [
         Domain::Image, Domain::Mesh, Domain::Video, Domain::Audio, Domain::Text, Domain::Speech,
         Domain::World, Domain::Matte, Domain::Depth, Domain::Body, Domain::Segment, Domain::Rig,
         Domain::Motion, Domain::Music, Domain::Paint, Domain::Edit, Domain::Upscale, Domain::Control,
         Domain::Inpaint, Domain::Enhance, Domain::Splat, Domain::Vision, Domain::Ocr, Domain::Stt,
         Domain::Beats, Domain::Stems, Domain::Notes, Domain::Sections, Domain::Garment,
-        Domain::Multiview,
+        Domain::Multiview, Domain::Face,
     ];
+
+    /// Whether this domain's requests and results are biometric: they never leave this machine
+    /// (no fleet routing, no other machine's requests, no reads by one) and results are never
+    /// written to disk, whatever the request says.
+    pub fn stays_on_this_machine(self) -> bool { matches!(self, Domain::Face) }
 
     /// What a job of this domain takes and what it answers with: the one
     /// table every client reads (the Flow Gen node's input routing, the
@@ -339,6 +349,7 @@ impl Domain {
         static GARMENT: DomainIo = io("sewing pattern", IMAGE_IN, false, Answer::Json);
         // The first view is the primary input; the wire for the other views comes with the backend.
         static MULTIVIEW: DomainIo = io("multi-view geometry", IMAGE_IN, false, Answer::Json);
+        static FACE: DomainIo = io("face identity", IMAGE_IN, false, Answer::Json);
         static VIDEO: DomainIo = io("text→video or image→video", &[port("image", Image, Primary, false),
             port("last_frame", Image, Named("last_frame"), false)], false, Answer::Video);
         static ENHANCE: DomainIo = io("video→video", &[port("video", Video, Primary, true)], false, Answer::Video);
@@ -369,6 +380,7 @@ impl Domain {
             Domain::Sections => &SECTIONS, Domain::Mesh => &MESH, Domain::Paint => &PAINT,
             Domain::Rig => &RIG, Domain::Motion => &MOTION, Domain::Splat => &SPLAT,
             Domain::World => &WORLD, Domain::Text => &TEXT, Domain::Multiview => &MULTIVIEW,
+            Domain::Face => &FACE,
         }
     }
 
@@ -1467,6 +1479,36 @@ mod tests {
         let ace_total: u64 = ace.files.iter().map(|f| f.size.unwrap()).sum();
         assert_eq!(ace_total, 11_101_497_774);
 
+        let flash = registry.find("ace-music-v1-flash").unwrap();
+        assert_eq!(flash.domain, Domain::Music);
+        assert_eq!(flash.backend, "ace-flash");
+        assert!(flash.available && !flash.gated);
+        assert_eq!((flash.vram_gb, flash.min_vram_gb), (Some(10.0), Some(10.0)));
+        // A compute capability is CUDA's: naming one would refuse every Mac.
+        assert_eq!(flash.min_compute_cap, None);
+        for file in &flash.files {
+            assert_eq!(file.repo, "ACE-Music/ACE-Music-V1-Flash");
+            assert_eq!(
+                file.revision.as_deref(),
+                Some("24af681c6be59f85cca8213a898de2e0b854ea04"),
+                "{} must pin the audited revision",
+                file.cache_as
+            );
+            assert!(file.sha256.as_deref().is_some_and(|sha| sha.len() == 64), "{}", file.cache_as);
+            assert_eq!(file.cache_as, format!("music/ACE-Music-V1-Flash/{}", file.path));
+        }
+        let roles: Vec<&str> = flash.files.iter().filter_map(|f| f.role.as_deref()).collect();
+        assert_eq!(roles, [
+            "license", "license-apache", "config", "lm-weights", "lm-config", "lm-tokenizer", "lm-tokenizer-config",
+            "lm-loop-weights", "lm-loop-config", "dit-weights", "dit-config", "dit-tokenizer", "dit-tokenizer-config",
+            "decoder-weights", "decoder-config",
+        ]);
+        assert_eq!(flash.files.iter().map(|f| f.size.unwrap()).sum::<u64>(), 10_544_558_298);
+        let license = flash.license.as_ref().unwrap();
+        assert_eq!(license.restriction, LicenseRestriction::Community);
+        assert_eq!(license.sha256, flash.file_by_role("license").unwrap().sha256);
+        assert!(license.summary.contains("\"ACE Music\"") && license.summary.contains("https://acemusic.ai"));
+
         // The canonical flux IDs are combined single-file FP8 checkpoints:
         // exactly ONE file each, with the immutable Comfy-Org revision, the
         // exact byte size and the exact sha256 of the audited LFS object
@@ -1632,6 +1674,17 @@ mod tests {
             Some("7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169")
         );
         assert!(!qwen38_gguf.local);
+
+        // Unnamed speech-to-text requests stay with Whisper: Moonshine only
+        // knows English and is there for wake phrases.
+        let moonshine = registry.find("moonshine-tiny").unwrap();
+        assert_eq!((moonshine.domain, moonshine.backend.as_str()), (Domain::Stt, "moonshine"));
+        assert!(moonshine.available && moonshine.explicit_only());
+        assert!(moonshine.files.iter().all(|file| file.cache_as.starts_with("stt/moonshine-tiny/") && file.size.is_some() && file.sha256.is_some()));
+        #[cfg(feature = "stt")]
+        for name in makepad_ai_speech::moonshine::MOONSHINE_FILES {
+            assert!(moonshine.files.iter().any(|file| file.path == name), "{name}");
+        }
 
         // Speech domain: Kokoro downloads the upstream .pth/.pt and converts
         // in-process to the .mktts/.mkvoice format the loader reads.
@@ -2028,6 +2081,21 @@ mod tests {
         );
         assert!(!body_weights.repo.starts_with("facebook/"));
 
+        // Face domain: the pinned FaceNet checkpoint; its note keeps the licence scope visible.
+        let face = registry.find("facenet-vggface2").unwrap();
+        assert_eq!((face.domain, face.backend.as_str()), (Domain::Face, "face-native"));
+        assert!(face.available && !face.gated);
+        let face_weights = face.file_by_role("native-face").unwrap();
+        assert_eq!(face_weights.repo, "py-feat/facenet");
+        assert_eq!(face_weights.revision.as_deref(), Some("5fc94c5fa1b33b9ed655593846dc2d5ba5e835ca"));
+        assert_eq!(face_weights.size, Some(111_831_580));
+        assert_eq!(face_weights.sha256.as_deref(), Some("d99ce14be4f589b8acae9594d4bd564fee96bb9997c9eb21495246d4e8985cff"));
+        assert_eq!(face_weights.cache_as, "face/facenet-vggface2/facenet_20180402_114759_vggface2.safetensors");
+        let face_license = face.license.as_ref().unwrap();
+        assert!(face_license.summary.contains("VGGFace2"));
+        assert_eq!(face_license.restriction, LicenseRestriction::NonCommercial);
+        assert_eq!(Domain::ALL.iter().filter(|d| d.stays_on_this_machine()).collect::<Vec<_>>(), [&Domain::Face]);
+
         // Segment domain: pinned Comfy-Org SAM 3.1 multiplex CUDA artifact.
         let segment = registry.find("sam3-1-multiplex").unwrap();
         assert_eq!(segment.domain, Domain::Segment);
@@ -2352,6 +2420,7 @@ mod tests {
             ("sections", Domain::Sections),
             ("garment", Domain::Garment),
             ("multiview", Domain::Multiview),
+            ("face", Domain::Face),
         ] {
             assert_eq!(Domain::parse(text), Some(domain));
             assert_eq!(domain.as_str(), text);

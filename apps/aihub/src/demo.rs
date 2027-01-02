@@ -134,6 +134,20 @@ fn usage(provider: Provider, now: u64) -> Arc<ProviderState> {
         };
         history.observe(&latest, at);
     }
+    // Accounts used before: one whose limits all reset, the others with less headroom.
+    let saved: &[(&str, &str, u64, [f64; 3])] = match provider {
+        Provider::Claude => &[("research21@example.com", "pro", 26, [71.0, 44.0, 38.0]), ("ops@example.net", "max", 3, [100.0, 92.0, 81.0]), ("archive@example.org", "pro", 240, [35.0, 66.0, 12.0])],
+        Provider::Codex => &[("build104@example.com", "plus", 5, [22.0, 31.0, 0.0]), ("review@example.net", "pro", 50, [64.0, 83.0, 0.0]), ("lab@example.org", "plus", 2, [100.0, 100.0, 0.0])],
+        Provider::Agy => &[],
+    };
+    for &(email, plan, hours, used) in saved {
+        let at = now - hours * 3600;
+        let windows = latest.windows.iter().zip(used).map(|(w, used)| {
+            let left = if w.limit == Some(Limit::Session) { 4 * 3600 } else { 5 * 86400 + 7200 };
+            UsageWindow { used_percent: Some(used), reset_at: Some(at + left), ..w.clone() }
+        }).collect();
+        history.observe(&Reading { account: Some(email.into()), plan: Some(plan.into()), windows, ..Reading::default() }, at);
+    }
     Arc::new(ProviderState { provider, checked_at, latest, accounts: Arc::new(history.accounts), next_at: checked_at + POLL_SECONDS, ..ProviderState::default() })
 }
 

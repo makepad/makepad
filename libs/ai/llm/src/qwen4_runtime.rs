@@ -2848,6 +2848,72 @@ mod tests {
         assert_logits_close("qsa_live_sparse_vs_cpu", got, &want, 0.08);
     }
 
+    /// Recurrent layers beside dense and block-sparse attention, with a draft
+    /// head whose caches fill behind the main ones.
+    #[test]
+    fn a_reset_qwen4_session_decodes_like_a_new_one() {
+        let _gpu = gpu_test_guard();
+        for (qsa_dense_threshold, include_mtp) in [(2048, false), (8, false), (2048, true)] {
+            let fx = build_synthetic_qwen4_fixture(
+                "reset",
+                Qwen4FixtureSpec {
+                    arch: "qwen4",
+                    weight_type: TensorType::Q8_0,
+                    ple_type: TensorType::Q8_0,
+                    qsa_dense_threshold,
+                    include_mtp,
+                    include_draft_vocab: false,
+                    seed: 0x5253_4554_0000_0001,
+                },
+            );
+            let mut cfg = test_session_config(false, if include_mtp { 3 } else { 0 });
+            cfg.max_sequences = 2;
+            let Some(mut fresh) = load_session_if_native_gpu(&fx.shard0, cfg) else {
+                return;
+            };
+            let mut used = LlamaSession::load(&fx.shard0, cfg).expect("second session");
+            let what = format!("dense up to {qsa_dense_threshold}, mtp {include_mtp}");
+            crate::session::tests::check_reset(&what, &mut fresh, &mut used, |session| {
+                let mut out = Vec::new();
+                for batch in [&[7i32, 18, 33, 44, 5][..], &[19], &[23, 2]] {
+                    session.append_tokens(batch).expect("append");
+                    out.push(session.last_logits().unwrap().to_vec());
+                }
+                // Metal has no recurrent checkpoints for a speculative verify,
+                // but the draft head still ingests the prompt first.
+                match session.continue_greedy(6) {
+                    Ok(gen) => out.push(gen.token_ids.iter().map(|&t| t as f32).collect()),
+                    Err(LlamaError::Format(msg))
+                        if msg.contains("state checkpoints are not implemented on Metal") => {}
+                    Err(other) => panic!("{what}: {other}"),
+                }
+                // Two slots in one batch, whose key window spans both.
+                session.reset().expect("reset");
+                for slot in 0..2 {
+                    session.clear_slot_state(slot).expect("clear slot");
+                    let tokens = [9, 14, 22 + slot as i32];
+                    out.push(session.prefill_slot_chunk(slot, slot * 256, slot, 0, &tokens).expect("slot prefill"));
+                }
+                for position in 3..5 {
+                    let slots = (0..2).map(|slot| crate::slots::SlotStep {
+                        slot, write_row: slot * 256 + position, key_lower_bound: slot * 256, position,
+                        rope_pos: position as i64, state_row: slot,
+                    }).collect();
+                    let plan = crate::slots::StepPlan {
+                        slots, width: 2, draft_depth: 0, attention_key_count: 256 + position + 1,
+                    };
+                    match session.step_slots(&plan, &[11, 12]) {
+                        Ok(rows) => out.extend(rows),
+                        Err(LlamaError::Unsupported(msg)) if msg.contains("multi-slot decode is CUDA-only") => {}
+                        Err(other) => panic!("{what}: {other}"),
+                    }
+                }
+                out
+            });
+            crate::session::tests::check_restored_prefix(&what, &mut fresh, &mut used);
+        }
+    }
+
     #[test]
     fn qwen4_moe_mtp_draftvocab_and_slot_table_16_budget() {
         let _gpu = gpu_test_guard();

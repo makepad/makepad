@@ -1310,6 +1310,71 @@ mod gpu {
             }
         }
         assert_eq!(got[0], bytes_of(&want, f32::to_le_bytes), "im2col_1d_f32");
+        // im2col_2d_f32 on strided planes of a guarded buffer, padded and cropped (negative
+        // padding), as f32 and as rounded f16.
+        for (iw, ih, ic, n, kw, kh, [s0, s1], [p0, p1], [d0, d1]) in [
+            (19usize, 7usize, 31usize, 2usize, 3usize, 3usize, [1i64, 1i64], [1i64, 1i64], [1i64, 1i64]),
+            (16, 9, 3, 3, 8, 3, [4, 1], [2, 1], [1, 1]),
+            (14, 11, 6, 1, 7, 7, [2, 2], [3, 3], [1, 1]),
+            (12, 10, 4, 2, 3, 2, [1, 2], [-1, 2], [2, 3]),
+        ] {
+            let out_len = |i: usize, k: usize, s: i64, p: i64, d: i64| ((i as i64 + 2 * p - d * (k as i64 - 1) - 1) / s + 1) as usize;
+            let (ow, oh) = (out_len(iw, kw, s0, p0, d0), out_len(ih, kh, s1, p1, d1));
+            let (plane, item) = (iw * ih + 5, (iw * ih + 5) * ic + 3);
+            let src: Vec<f32> = (0..n * item).map(|_| rng.unit() * 3.0).collect();
+            let sb = f.f32s(&src);
+            let mut want = Vec::new();
+            for (nn, oy, ox) in (0..n).flat_map(|a| (0..oh).flat_map(move |b| (0..ow).map(move |c| (a, b, c)))) {
+                for (c, ky, kx) in (0..ic).flat_map(|a| (0..kh).flat_map(move |b| (0..kw).map(move |c| (a, b, c)))) {
+                    let (x, y) = (ox as i64 * s0 + kx as i64 * d0 - p0, oy as i64 * s1 + ky as i64 * d1 - p1);
+                    let inside = (0..iw as i64).contains(&x) && (0..ih as i64).contains(&y);
+                    want.push(if inside { src[nn * item + c * plane + y as usize * iw + x as usize] } else { 0.0 });
+                }
+            }
+            for to_f16 in [false, true] {
+                let want = if to_f16 { bytes_of(&want, |v| f32_to_f16(v).to_le_bytes()) } else { bytes_of(&want, f32::to_le_bytes) };
+                let out = f.zeros(want.len());
+                let what = format!("im2col_2d_f32 {iw}x{ih} k {kw}x{kh} to_f16={to_f16}");
+                let got = f.run(&what, &[&out], || unsafe {
+                    llm_ops::im2col_2d_f32(
+                        sb.ptr(), out.ptr(), iw as i32, ih as i32, ic as i32, n as i32, kw as i32, kh as i32, ow as i32, oh as i32,
+                        s0 as i32, s1 as i32, p0 as i32, p1 as i32, d0 as i32, d1 as i32, plane * 4, item * 4, to_f16, null_mut(),
+                    )
+                });
+                assert_eq!(got[0], want, "{what}");
+            }
+        }
+        // upscale_nearest into padded destination rows: the padding stays untouched.
+        for (s, d) in [([5usize, 3, 2, 2], [10usize, 6, 2, 2]), ([70, 2, 3, 1], [280, 2, 3, 1]), ([7, 5, 2, 1], [16, 9, 4, 3])] {
+            let src: Vec<f32> = (0..s.iter().product()).map(|_| rng.unit()).collect();
+            let sb = f.f32s(&src);
+            let sf: [f32; 4] = std::array::from_fn(|a| d[a] as f32 / s[a] as f32);
+            let row = d[0] + 3;
+            let mut want = vec![0.0f32; row * d[1] * d[2] * d[3]];
+            for i in 0..d.iter().product() {
+                let at = [i % d[0], i / d[0] % d[1], i / (d[0] * d[1]) % d[2], i / (d[0] * d[1] * d[2])];
+                let from: [usize; 4] = std::array::from_fn(|a| (at[a] as f32 / sf[a]) as usize);
+                want[((at[3] * d[2] + at[2]) * d[1] + at[1]) * row + at[0]] = src[((from[3] * s[2] + from[2]) * s[1] + from[1]) * s[0] + from[0]];
+            }
+            let out = f.zeros(want.len() * 4);
+            let what = format!("upscale_nearest {s:?} -> {d:?}");
+            let got = f.run(&what, &[&out], || unsafe {
+                llm_ops::upscale_nearest(
+                    sb.ptr(), out.ptr(), s.map(|v| v as i32), d.map(|v| v as i32), sf, [4, 4 * s[0], 4 * s[0] * s[1], 4 * s[0] * s[1] * s[2]],
+                    4 * row, 4 * row * d[1], 4 * row * d[1] * d[2], null_mut(),
+                )
+            });
+            assert_eq!(got[0], bytes_of(&want, f32::to_le_bytes), "{what}");
+            for bad in [f32::INFINITY, f32::NAN, 0.0] {
+                let code = unsafe {
+                    llm_ops::upscale_nearest(
+                        sb.ptr(), out.ptr(), s.map(|v| v as i32), d.map(|v| v as i32), [sf[0], bad, sf[2], sf[3]],
+                        [4, 4 * s[0], 4 * s[0] * s[1], 4 * s[0] * s[1] * s[2]], 4 * row, 4 * row * d[1], 4 * row * d[1] * d[2], null_mut(),
+                    )
+                };
+                assert_eq!(code, 1, "{what} with scale {bad}");
+            }
+        }
         // copy_strided: a transposed [6, 5, 4] source into a reshaped [10, 3, 4] dest, 2 and 4 bytes.
         for es in [2usize, 4] {
             let (s_ne, d_ne) = ([6usize, 5, 4, 1], [10usize, 3, 4, 1]);

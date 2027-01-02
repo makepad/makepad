@@ -4,11 +4,12 @@
 //! import-path swaps (`use makepad_mlx::X` -> `use makepad_ai_loader::X`).
 //! The mlx copy stays in place until lane T3 deletes libs/mlx.
 
-use makepad_micro_serde::{DeJson, JsonValue};
+use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, DeJsonTok, JsonValue};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::str::Chars;
 use std::sync::{Arc, Mutex};
 
 pub type Result<T> = std::result::Result<T, MlxRtError>;
@@ -111,7 +112,14 @@ pub struct MlxTensorEntry {
     pub data_offsets: [u64; 2],
 }
 
+/// The sizes and offsets of an entry [`MlxSafetensorsHeader::load`] accepted fit 64 bits.
 impl MlxTensorEntry {
+    /// Payload bytes of `count` things of this shape's trailing `dims`, None past 64 bits.
+    fn checked_bytes(&self, count: u64, dims: &[u64]) -> Option<u64> {
+        dims.iter().try_fold(count, |product, dim| product.checked_mul(*dim))?
+            .checked_mul(self.dtype.byte_width())
+    }
+
     pub fn element_count(&self) -> u64 {
         self.shape.iter().copied().product::<u64>()
     }
@@ -191,23 +199,21 @@ impl MlxSafetensorsHeader {
                 path: path.clone(),
                 message: err.to_string(),
             })?;
-        let header_map =
-            HashMap::<String, JsonValue>::deserialize_json(&header_text).map_err(|err| {
-                MlxRtError::Json {
-                    path: path.clone(),
-                    message: format!("{:?}", err),
-                }
+        let UniqueMap(header_map) = UniqueMap::<UniqueMap<JsonValue>>::deserialize_json(&header_text)
+            .map_err(|err| MlxRtError::Json {
+                path: path.clone(),
+                message: format!("{:?}", err),
             })?;
+        let payload_len = file_len - payload_base_offset;
 
         let mut metadata = HashMap::new();
         let mut tensors = HashMap::new();
 
-        for (name, value) in header_map {
+        for (name, UniqueMap(object)) in header_map {
             if name == "__metadata__" {
-                metadata = json_string_map(&path, "__metadata__", &value)?;
+                metadata = json_string_map(&path, "__metadata__", &object)?;
                 continue;
             }
-            let object = json_object(&path, &name, &value)?;
             let dtype = json_dtype(&path, &name, object.get("dtype"))?;
             let shape = json_u64_array(&path, &name, object.get("shape"))?;
             let data_offsets = json_two_u64s(&path, &name, object.get("data_offsets"))?;
@@ -216,28 +222,33 @@ impl MlxSafetensorsHeader {
                 shape,
                 data_offsets,
             };
-            let file_offsets = entry.file_offsets(payload_base_offset);
-            if file_offsets[1] > file_len {
-                return Err(MlxRtError::InvalidSafetensors {
-                    path: path.clone(),
-                    message: format!(
-                        "tensor {} ends past EOF: {} > {}",
-                        name, file_offsets[1], file_len
-                    ),
-                });
+            let [start, end] = data_offsets;
+            let refused = |message: String| MlxRtError::InvalidSafetensors {
+                path: path.clone(),
+                message: format!("tensor {name} {message}"),
+            };
+            let stored = end.checked_sub(start)
+                .ok_or_else(|| refused(format!("has reversed offsets {start}..{end}")))?;
+            if end > payload_len {
+                return Err(refused(format!("ends past EOF: {end} > {payload_len} payload bytes")));
             }
-            if entry.data_len_bytes() != entry.expected_len_bytes() {
-                return Err(MlxRtError::InvalidSafetensors {
-                    path: path.clone(),
-                    message: format!(
-                        "tensor {} length mismatch: stored {} expected {}",
-                        name,
-                        entry.data_len_bytes(),
-                        entry.expected_len_bytes()
-                    ),
-                });
+            let expected = entry.checked_bytes(1, &entry.shape)
+                .ok_or_else(|| refused(format!("has a shape past 64 bits: {:?}", entry.shape)))?;
+            if stored != expected {
+                return Err(refused(format!("length mismatch: stored {stored} expected {expected}")));
             }
             tensors.insert(name, entry);
+        }
+        let mut ranges: Vec<([u64; 2], &str)> = tensors.iter()
+            .filter(|(_, entry)| entry.data_offsets[0] < entry.data_offsets[1])
+            .map(|(name, entry)| (entry.data_offsets, name.as_str()))
+            .collect();
+        ranges.sort_unstable();
+        if let Some([(_, a), (_, b)]) = ranges.array_windows().find(|[(a, _), (b, _)]| b[0] < a[1]) {
+            return Err(MlxRtError::InvalidSafetensors {
+                message: format!("tensors {a} and {b} overlap"),
+                path,
+            });
         }
 
         Ok(Self {
@@ -352,28 +363,30 @@ impl MlxSafetensorsHeader {
                 message: format!("tensor {} is rank 0, it has no rows", name),
             });
         };
-        if first_row.saturating_add(rows) > leading {
+        if first_row.checked_add(rows).is_none_or(|end| end > leading) {
             return Err(MlxRtError::InvalidSafetensors {
                 path: self.path.clone(),
                 message: format!(
-                    "tensor {} rows {}..{} out of range (leading axis {})",
+                    "tensor {}: {} rows from row {} are out of range (leading axis {})",
                     name,
+                    rows,
                     first_row,
-                    first_row + rows,
                     leading
                 ),
             });
         }
-        let row_bytes = entry.shape[1..].iter().product::<u64>() * entry.dtype.byte_width();
-        let file_offsets = entry.file_offsets(self.payload_base_offset());
-        let start = file_offsets[0] + first_row * row_bytes;
-        let len = rows * row_bytes;
-        if start + len > file_offsets[1] {
+        let [first, end] = entry.file_offsets(self.payload_base_offset());
+        // A zero leading axis leaves the row size unchecked by `load`.
+        let range = entry.checked_bytes(first_row, &entry.shape[1..])
+            .zip(entry.checked_bytes(rows, &entry.shape[1..]))
+            .and_then(|(skip, len)| Some((first.checked_add(skip)?, len)))
+            .filter(|(start, len)| start.checked_add(*len).is_some_and(|stop| stop <= end));
+        let Some((start, len)) = range else {
             return Err(MlxRtError::InvalidSafetensors {
                 path: self.path.clone(),
                 message: format!("tensor {} row run extends past tensor payload", name),
             });
-        }
+        };
         self.read_file_range(start, len as usize)
     }
 
@@ -597,17 +610,25 @@ impl MlxSafetensorsHeader {
     }
 }
 
-fn json_object<'a>(
-    path: &Path,
-    context: &str,
-    value: &'a JsonValue,
-) -> Result<&'a HashMap<String, JsonValue>> {
-    match value {
-        JsonValue::Object(object) => Ok(object),
-        other => Err(MlxRtError::InvalidSafetensors {
-            path: path.to_path_buf(),
-            message: format!("{} expected object, got {:?}", context, other),
-        }),
+/// A JSON object that names each key once.
+struct UniqueMap<V>(HashMap<String, V>);
+
+impl<V: DeJson> DeJson for UniqueMap<V> {
+    fn de_json(s: &mut DeJsonState, i: &mut Chars) -> std::result::Result<Self, DeJsonErr> {
+        let mut map = HashMap::new();
+        s.curly_open(i)?;
+        while s.tok != DeJsonTok::CurlyClose {
+            let key = String::de_json(s, i)?;
+            s.colon(i)?;
+            let value = V::de_json(s, i)?;
+            s.eat_comma_curly(i)?;
+            if map.contains_key(&key) {
+                return Err(s.err_msg(&format!("duplicate key {key:?}")));
+            }
+            map.insert(key, value);
+        }
+        s.curly_close(i)?;
+        Ok(Self(map))
     }
 }
 
@@ -690,9 +711,8 @@ fn json_two_u64s(path: &Path, context: &str, value: Option<&JsonValue>) -> Resul
 fn json_string_map(
     path: &Path,
     context: &str,
-    value: &JsonValue,
+    object: &HashMap<String, JsonValue>,
 ) -> Result<HashMap<String, String>> {
-    let object = json_object(path, context, value)?;
     let mut out = HashMap::with_capacity(object.len());
     for (key, value) in object {
         out.insert(
@@ -709,4 +729,60 @@ fn json_dtype(path: &Path, context: &str, value: Option<&JsonValue>) -> Result<M
         path: path.to_path_buf(),
         message: format!("{} unsupported dtype {}", context, dtype_str),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(name: &str, header: &str, payload: usize) -> Result<MlxSafetensorsHeader> {
+        let path = std::env::temp_dir().join(format!("safetensors-{name}-{}", std::process::id()));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header.as_bytes());
+        file.extend((0..payload).map(|i| i as u8));
+        fs::write(&path, file).unwrap();
+        let loaded = MlxSafetensorsHeader::load(&path);
+        fs::remove_file(&path).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn hostile_headers_are_refused() {
+        let max = u64::MAX;
+        let one = |shape: &str, offsets: &str| format!(r#"{{"a":{{"dtype":"F32","shape":{shape},"data_offsets":{offsets}}}}}"#);
+        let two = |a: &str, b: &str| format!(r#"{{"a":{{"dtype":"U8","shape":[4],"data_offsets":{a}}},"b":{{"dtype":"U8","shape":[4],"data_offsets":{b}}}}}"#);
+        for (header, says) in [
+            (one("[1]", "[4,0]"), "reversed offsets"),
+            (one("[1]", &format!("[{max},3]")), "reversed offsets"),
+            (one("[1]", &format!("[{},{max}]", max - 4)), "past EOF"),
+            (one("[1]", "[6,10]"), "past EOF"),
+            (one(&format!("[{max},2]"), "[0,8]"), "past 64 bits"),
+            (one(&format!("[{}]", max / 4 + 2), "[0,4]"), "past 64 bits"),
+            (one("[1]", "[0,8]"), "length mismatch"),
+            (one("[1]", "[-4,0]"), "negative"),
+            (two("[0,4]", "[2,6]"), "overlap"),
+            (two("[0,4]", "[0,4]"), "overlap"),
+            (two("[0,4]", "[4,8]").replace("\"b\"", "\"a\""), "duplicate key"),
+            (one("[1]", "[0,4],\"shape\":[1]"), "duplicate key"),
+        ] {
+            let error = load("hostile", &header, 8).err().unwrap_or_else(|| panic!("accepted {header}")).to_string();
+            assert!(error.contains(says), "{header}: {error}");
+        }
+    }
+
+    #[test]
+    fn touching_and_empty_tensors_load_and_row_runs_stay_inside() {
+        let header = format!(r#"{{"__metadata__":{{"k":"v"}},"b":{{"dtype":"U8","shape":[2,2],"data_offsets":[4,8]}},
+            "a":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}},"none":{{"dtype":"U8","shape":[0,{0},{0}],"data_offsets":[2,2]}},
+            "long":{{"dtype":"U8","shape":[{0},0],"data_offsets":[2,2]}}}}  "#, u64::MAX);
+        let loaded = load("good", &header, 8).unwrap();
+        assert_eq!(loaded.metadata["k"], "v");
+        assert_eq!(loaded.read_tensor_bytes("a").unwrap(), [0, 1, 2, 3]);
+        assert_eq!(loaded.read_row_run_bytes("b", 1, 1).unwrap(), [6, 7]);
+        assert_eq!(loaded.read_row_run_bytes("none", 0, 0).unwrap(), []);
+        assert_eq!(loaded.read_row_run_bytes("long", u64::MAX - 1, 1).unwrap(), []);
+        for (name, first, rows) in [("b", 1, 2), ("b", u64::MAX, 1), ("none", 0, 1), ("long", u64::MAX, 1)] {
+            assert!(loaded.read_row_run_bytes(name, first, rows).is_err(), "{name} {first}+{rows}");
+        }
+    }
 }

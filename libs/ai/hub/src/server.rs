@@ -187,6 +187,25 @@ pub struct ArtifactMeta {
     /// `X-Artifact-Sha256` response header fetchers verify against).
     pub sha256: String,
     pub byte_len: u64,
+    /// Served to this machine's apps alone. Kept here, not read from the job: its record can go
+    /// before the bytes do.
+    pub local_only: bool,
+}
+
+/// How a job's results are kept.
+#[derive(Clone, Copy)]
+struct Keep {
+    /// In memory, never on disk.
+    memory_only: bool,
+    local_only: bool,
+}
+
+impl Keep {
+    /// Results of a domain that stays on this machine never reach the disk either.
+    fn new(domain: crate::registry::Domain, memory_only: bool) -> Self {
+        let local_only = domain.stays_on_this_machine();
+        Self { memory_only: memory_only || local_only, local_only }
+    }
 }
 
 // Model runtimes can own their own execution threads. Register a process-wide
@@ -930,10 +949,15 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                     };
                     crate::peer_serve::route_blob(&shared, blob_pool.as_ref(), &headers, &caller, response_sender);
                 } else {
-                    if let Err(refusal) = authorize_get(&shared, &headers) {
-                        let _ = response_sender.send(refusal);
-                    } else if let Some(id) = headers.path.strip_prefix("/artifact/") {
-                        match artifact_job(&shared, id) {
+                    let caller = match authorize_get(&shared, &headers) {
+                        Ok(caller) => caller,
+                        Err(refusal) => {
+                            let _ = response_sender.send(refusal);
+                            continue;
+                        }
+                    };
+                    if let Some(id) = headers.path.strip_prefix("/artifact/") {
+                        match artifact_job(&shared, &caller, id) {
                             Ok(job) => artifact.dispatch(job, response_sender),
                             Err(refusal) => { let _ = response_sender.send(refusal); }
                         }
@@ -1214,12 +1238,12 @@ fn unauthorized_response() -> HttpServerResponse {
     error_json(401, "unauthorized".to_string())
 }
 
-fn authorize_get(shared: &ServiceShared, headers: &HttpServerHeaders) -> Result<(), HttpServerResponse> {
+fn authorize_get(shared: &ServiceShared, headers: &HttpServerHeaders) -> Result<makepad_network::fleet::front::Caller, HttpServerResponse> {
     let caller = caller_of(shared, headers).ok_or_else(unauthorized_response)?;
     if !may_read(shared, &caller, &headers.path) {
         return Err(error_json(404, "no such job".to_string()));
     }
-    Ok(())
+    Ok(caller)
 }
 
 fn post_caller(
@@ -1422,11 +1446,14 @@ fn route_get(shared: &Arc<ServiceShared>, path: &str) -> HttpServerResponse {
 }
 
 /// Take ownership of the bytes or open file before the next route can discard the artifact.
-fn artifact_job(shared: &Arc<ServiceShared>, artifact_id: &str) -> Result<RouteJob, HttpServerResponse> {
-    let (path, bytes, content_type, sha256, byte_len) = shared.artifacts.lock().unwrap()
-        .get(artifact_id)
-        .map(|meta| (meta.path.clone(), meta.bytes.clone(), meta.content_type.clone(), meta.sha256.clone(), meta.byte_len))
-        .ok_or_else(|| error_json(404, format!("no such artifact: {artifact_id}")))?;
+fn artifact_job(shared: &Arc<ServiceShared>, caller: &makepad_network::fleet::front::Caller, artifact_id: &str) -> Result<RouteJob, HttpServerResponse> {
+    let (path, bytes, content_type, sha256, byte_len) = match shared.artifacts.lock().unwrap().get(artifact_id) {
+        None => return Err(error_json(404, format!("no such artifact: {artifact_id}"))),
+        Some(meta) if meta.local_only && !caller.this_machine => {
+            return Err(error_json(403, "this result is for this machine's apps".to_string()));
+        }
+        Some(meta) => (meta.path.clone(), meta.bytes.clone(), meta.content_type.clone(), meta.sha256.clone(), meta.byte_len),
+    };
     if let Some(bytes) = bytes {
         return Ok(Box::new(move || artifact_response(&content_type, &sha256, bytes.to_vec())));
     }
@@ -1517,7 +1544,7 @@ fn route_post(shared: &Arc<ServiceShared>, path: &str, body: &[u8]) -> HttpServe
 
 /// A paired phone, and an intake credential whatever its role, reads only
 /// its own jobs and their artifacts (job and artifact ids are not secrets);
-/// fleet machines read everything.
+/// fleet machines read everything but the artifacts kept for this machine ([`artifact_job`]).
 fn may_read(shared: &ServiceShared, caller: &makepad_network::fleet::front::Caller, path: &str) -> bool {
     if caller.role != makepad_network::fleet::id::Role::Paired && !crate::intake_scope::is_intake(&caller.client_id) {
         return true;
@@ -1554,8 +1581,7 @@ fn active_chat_id(shared: &Arc<ServiceShared>) -> Option<String> {
 }
 
 fn ensure_llm_plan_for(shared: &ServiceShared, model_id: &str) -> Option<crate::gpu_yield::LlmMemory> {
-    let kv = crate::llm_context::kv_wanted();
-    let lanes = crate::llm_backend::configured_lane_count() as u32;
+    let (kv, lanes) = crate::llm_backend::load_key(model_id);
     let lookup = || crate::gpu_yield::llm_memory_for(model_id, kv.slug(), lanes);
     if let Some(memory) = lookup() { return Some(memory); }
     #[cfg(feature = "llm")]
@@ -1564,9 +1590,9 @@ fn ensure_llm_plan_for(shared: &ServiceShared, model_id: &str) -> Option<crate::
         if !path.is_file() { return None; }
         let slot = shared.llm_plans.lock().unwrap().entry((model_id.into(), kv.slug().into(), lanes)).or_default().clone();
         slot.get_or_init(|| {
-            let config = crate::llm_backend::llama_worker::session_config(kv, lanes);
-            match makepad_ai_llm::LlamaSession::plan_memory(&path, config) {
-                Ok(plan) => crate::gpu_yield::note_llm_plan(crate::gpu_yield::LlmMemory::from_plan(model_id.into(), kv.slug().into(), &plan)),
+            let load = crate::llm_backend::llama_worker::LoadPlanConfig::for_model(model_id);
+            match makepad_ai_llm::LlamaSession::plan_memory(&path, load.session) {
+                Ok(plan) => crate::gpu_yield::note_llm_plan(crate::gpu_yield::LlmMemory::from_plan(model_id.into(), load.kv.slug().into(), &plan)),
                 Err(e) => crate::gpu_yield::emit_log(&format!("[llm-context] {model_id}: could not plan session: {e}")),
             }
         });
@@ -1957,8 +1983,8 @@ fn run_relief_with(
         return "relief: no chat model loaded; its next load is sized by the budget".to_string();
     };
     let loaded = crate::llm_context::loaded().unwrap_or(0);
-    let Some(memory) = crate::gpu_yield::llm_memory_for(&chat, crate::llm_context::kv_loaded().unwrap_or_else(crate::llm_context::kv_wanted).slug(),
-        crate::llm_backend::configured_lane_count() as u32).filter(|m| m.model_max_context > 0) else {
+    let (kv, lanes) = crate::llm_backend::load_key(&chat);
+    let Some(memory) = crate::gpu_yield::llm_memory_for(&chat, crate::llm_context::kv_loaded().unwrap_or(kv).slug(), lanes).filter(|m| m.model_max_context > 0) else {
         return format!("relief: {chat} stays at {loaded} (no model accounting)");
     };
     let Some(free) = gpu.vram_free_mb else {
@@ -2607,6 +2633,11 @@ fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::
         Some(spec) => spec,
         None => return error_json(404, format!("unknown model: {}", request.model)),
     };
+    // The operator may install the model from elsewhere: a pull that brings no picture.
+    let install = request.pull_only == Some(true) && !request.carries_media();
+    if spec.domain.stays_on_this_machine() && !caller.this_machine && !install {
+        return error_json(403, format!("{} requests are for this machine's apps", spec.domain.as_str()));
+    }
     if spec.backend == "llm" {
         crate::llm_backend::apply_chat_thinking_control(&mut request);
     }
@@ -2674,6 +2705,12 @@ fn route_parsed_generate(shared: &Arc<ServiceShared>, caller: &makepad_network::
     }
     if spec.domain == crate::registry::Domain::Ocr {
         if let Err(e) = crate::ocr_backend::validate_ocr_params(&params) {
+            return error_json(400, e.to_string());
+        }
+    }
+    #[cfg(feature = "face-native")]
+    if spec.domain == crate::registry::Domain::Face {
+        if let Err(e) = crate::face_backend::validate_face_params(&params) {
             return error_json(400, e.to_string());
         }
     }
@@ -3486,12 +3523,12 @@ fn run_generate(
 ) -> Result<Vec<ArtifactRefJson>, AssetAiError> {
     // Where the job's time goes, logged once it is done (`[job]`).
     let began = Instant::now();
-    let memory_only = params.memory_only;
     let spec = shared
         .registry
         .find(&params.model)
         .ok_or_else(|| AssetAiError::UnknownModel(params.model.clone()))?
         .clone();
+    let keep = Keep::new(spec.domain, params.memory_only);
 
     let gpu = shared.gpu.get();
     // A generation the model cannot fit next to the UI runs on the same family's
@@ -3885,7 +3922,7 @@ fn run_generate(
                         let chunk_job = job_id.to_string();
                         let mut index = 0usize;
                         backend.set_chunk_sink(Some(Box::new(move |piece: crate::backend::ArtifactData| {
-                            if let Ok(reference) = persist_partial_artifact(&chunk_shared, &chunk_job, index, piece, memory_only) {
+                            if let Ok(reference) = persist_partial_artifact(&chunk_shared, &chunk_job, index, piece, keep) {
                                 chunk_shared.jobs.with(|store| store.push_partial_artifact(&chunk_job, reference));
                             }
                             index += 1;
@@ -4000,7 +4037,7 @@ fn run_generate(
         .unwrap()
         .insert(spec.id.clone(), Instant::now());
 
-    let refs = persist_generated(shared, job_id, generated, memory_only)?;
+    let refs = persist_generated(shared, job_id, generated, keep)?;
     log_job_times(shared, job_id, &spec.id, began.elapsed(), JobTimes {
         prepare: prepared, admit: admitted.saturating_sub(prepared), load: loading,
         generate: generating, store: began.elapsed().saturating_sub(generated_at),
@@ -4055,7 +4092,7 @@ fn execute_codex_turn(
     cancel.check()?;
     let generated = began.elapsed();
     shared.last_used.lock().unwrap().insert(spec.id.clone(), Instant::now());
-    let refs = persist_generated(shared, job_id, result, params.memory_only)?;
+    let refs = persist_generated(shared, job_id, result, Keep::new(spec.domain, params.memory_only))?;
     let total = began.elapsed();
     log_job_times(shared, job_id, &spec.id, total, JobTimes {
         prepare: prepared, admit: admitted - prepared, load: Duration::ZERO,
@@ -4064,12 +4101,12 @@ fn execute_codex_turn(
     Ok(refs)
 }
 
-fn persist_generated(shared: &Arc<ServiceShared>, job_id: &str, generated: Vec<crate::backend::ArtifactData>, memory_only: bool)
+fn persist_generated(shared: &Arc<ServiceShared>, job_id: &str, generated: Vec<crate::backend::ArtifactData>, keep: Keep)
     -> Result<Vec<ArtifactRefJson>, AssetAiError> {
     // Persist artifacts and hand out ids: files, or for a memory-only job
     // bytes in this map alone.
     let dir = shared.cache_dir.join("artifacts").join(job_id);
-    if !memory_only {
+    if !keep.memory_only {
         fs::create_dir_all(&dir)
             .map_err(|e| AssetAiError::Io(format!("artifact dir {}: {e}", dir.display())))?;
     }
@@ -4097,7 +4134,7 @@ fn persist_generated(shared: &Arc<ServiceShared>, job_id: &str, generated: Vec<c
         // status / artifact header is the handoff contract fetchers verify.
         let sha256 = crate::sha256::sha256_hex(&artifact.bytes);
         let byte_len = artifact.bytes.len() as u64;
-        let (path, bytes) = if memory_only {
+        let (path, bytes) = if keep.memory_only {
             (PathBuf::new(), Some(Arc::<[u8]>::from(artifact.bytes)))
         } else {
             fs::write(&path, &artifact.bytes)
@@ -4112,6 +4149,7 @@ fn persist_generated(shared: &Arc<ServiceShared>, job_id: &str, generated: Vec<c
                 content_type: artifact.content_type.to_string(),
                 sha256: sha256.clone(),
                 byte_len,
+                local_only: keep.local_only,
             },
         );
         refs.push(ArtifactRefJson {
@@ -4131,9 +4169,9 @@ fn persist_partial_artifact(
     job_id: &str,
     index: usize,
     artifact: crate::backend::ArtifactData,
-    memory_only: bool,
+    keep: Keep,
 ) -> Result<ArtifactRefJson, AssetAiError> {
-    store_artifact(shared, job_id, &format!("p{index}"), artifact.content_type, artifact.ext, artifact.bytes, memory_only)
+    store_artifact(shared, job_id, &format!("p{index}"), artifact.content_type, artifact.ext, artifact.bytes, keep)
 }
 
 /// One artifact of job `job_id`, as `<job>-<name>`: the file `<name>.<ext>` in the job's
@@ -4145,13 +4183,13 @@ fn store_artifact(
     content_type: &str,
     ext: &str,
     bytes: Vec<u8>,
-    memory_only: bool,
+    keep: Keep,
 ) -> Result<ArtifactRefJson, AssetAiError> {
     let artifact_id = format!("{job_id}-{name}");
     let sha256 = crate::sha256::sha256_hex(&bytes);
     let byte_len = bytes.len() as u64;
     let content_type = content_type.to_string();
-    let (path, bytes) = if memory_only {
+    let (path, bytes) = if keep.memory_only {
         (PathBuf::new(), Some(Arc::<[u8]>::from(bytes)))
     } else {
         let dir = shared.cache_dir.join("artifacts").join(job_id);
@@ -4162,7 +4200,7 @@ fn store_artifact(
     };
     shared.artifacts.lock().unwrap().insert(
         artifact_id.clone(),
-        ArtifactMeta { path, bytes, content_type: content_type.clone(), sha256: sha256.clone(), byte_len },
+        ArtifactMeta { path, bytes, content_type: content_type.clone(), sha256: sha256.clone(), byte_len, local_only: keep.local_only },
     );
     Ok(ArtifactRefJson {
         id: artifact_id.clone(),
@@ -5029,8 +5067,7 @@ fn admit_for_load(
     // (its window is fitted to the room at load, down to the floor), not by
     // the registry's peak for the biggest window.
     let memory = if spec.backend == "llm" {
-        let kv = crate::llm_context::kv_wanted();
-        let lanes = crate::llm_backend::configured_lane_count() as u32;
+        let (kv, lanes) = crate::llm_backend::load_key(&spec.id);
         crate::gpu_yield::llm_memory_for(&spec.id, kv.slug(), lanes)
             .or_else(|| crate::gpu_yield::llm_memory_of(&spec.id))
     } else {
@@ -5367,11 +5404,98 @@ pub(crate) mod lifecycle_tests {
             let meta = &artifacts[&refs[0].id];
             assert!(meta.path.as_os_str().is_empty() && meta.bytes.is_some(), "kept in memory, no file named");
         }
-        let served = artifact_job(&shared, &refs[0].id).map(|read| read()).unwrap_or_else(|error| error);
+        let served = artifact_job(&shared, &makepad_network::fleet::front::Caller::local(), &refs[0].id).map(|read| read()).unwrap_or_else(|error| error);
         assert!(served.header.starts_with("HTTP/1.1 200"), "{}", served.header);
         assert_eq!(served.body, br#"{"text":"a picnic"}"#.to_vec(), "served from memory");
         purge_jobs(&shared, &[crate::jobs::EvictedJob { job_id: id.clone(), artifact_ids: vec![refs[0].id.clone()] }]);
         assert!(shared.artifacts.lock().unwrap().is_empty(), "discarded, it is gone");
+    }
+
+    /// Face requests run for this machine's apps alone: never routed to the fleet, never taken
+    /// from it, and what they make is neither on disk nor readable from elsewhere, even when the
+    /// request asks for ordinary results.
+    #[test]
+    fn face_work_stays_on_this_machine_and_off_the_disk() {
+        let mut shared = activity_shared();
+        let inner = Arc::get_mut(&mut shared).unwrap();
+        // The test backend under the face domain: no weights and no `face-native` build needed.
+        inner.registry.models[0].domain = Domain::Face;
+        inner.routing_home.set("http://127.0.0.1:9".into()).unwrap();
+        inner.cache_dir = std::env::temp_dir().join(format!("face-off-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&inner.cache_dir);
+        shared.backends.lock().unwrap().insert("testpattern".into(), Box::new(OverflowFixture { resident: false, loads: 0 }));
+        let lan = makepad_network::fleet::front::Caller { client_id: "box".into(), role: makepad_network::fleet::id::Role::Node, admin: true, this_machine: false, app: None };
+        let status = |response: HttpServerResponse| response.header.split(' ').nth(1).unwrap().to_string();
+        let request = |edit: fn(&mut GenerateRequestJson)| {
+            let mut request = GenerateRequestJson { model: "testpattern".into(), prompt: Some("a face".into()), input_b64: Some("iVBORw0KGgo=".into()), memory_only: Some(false), ..Default::default() };
+            edit(&mut request);
+            request.serialize_json().into_bytes()
+        };
+        let routes: [fn(&mut GenerateRequestJson); 3] = [
+            |r| r.route = Some("fleet".into()),
+            |r| { r.route = Some("fleet".into()); r.route_domain = Some("face".into()) },
+            // A model only another hub knows.
+            |r| { r.route = Some("fleet".into()); r.route_domain = Some("face".into()); r.model = "elsewhere".into() },
+        ];
+        for edit in routes { assert_eq!(status(route_post(&shared, "/generate", &request(edit))), "403") }
+        assert_eq!(status(route_post_by(&shared, &lan, "/generate", &request(|_| {}))), "403");
+        // An install brings no picture, wherever the request puts it.
+        let pulls: [fn(&mut GenerateRequestJson); 3] = [
+            |r| r.pull_only = Some(true),
+            |r| {
+                (r.pull_only, r.input_b64) = (Some(true), None);
+                r.inputs = Some(vec![crate::protocol::NamedInputJson { name: "face".into(), content_type: "image/png".into(), data_b64: "iVBORw0KGgo=".into() }]);
+            },
+            |r| {
+                (r.pull_only, r.input_b64) = (Some(true), None);
+                r.chat_messages = Some(vec![crate::protocol::ChatMessageJson { role: "user".into(), text: String::new(), images: Some(vec!["iVBORw0KGgo=".into()]) }]);
+            },
+        ];
+        for edit in pulls { assert_eq!(status(route_post_by(&shared, &lan, "/generate", &request(edit))), "403") }
+        // A picture that cannot hold the face is refused before it is a job.
+        #[cfg(feature = "face-native")]
+        for (prompt, side) in [("box=70,10,120,60", 64), ("", 8)] {
+            let png = crate::testpattern::encode_png_rgb8(&vec![90; side * side * 3], side, side).unwrap();
+            let input = String::from_utf8(makepad_base64::base64_encode(&png, &makepad_base64::BASE64_STANDARD)).unwrap();
+            let body = GenerateRequestJson { model: "testpattern".into(), prompt: Some(prompt.into()), input_b64: Some(input), ..Default::default() };
+            assert_eq!(status(route_post(&shared, "/generate", body.serialize_json().as_bytes())), "400", "{prompt}");
+        }
+        assert_eq!(shared.jobs.with(|store| store.counts()), (0, 0), "a refusal leaves no job");
+        assert_eq!(status(route_post_by(&shared, &lan, "/generate", &request(|r| (r.pull_only, r.input_b64) = (Some(true), None)))), "200");
+        let pull = shared.jobs.with(|store| store.take_next()).unwrap();
+        shared.jobs.with(|store| store.finish(&pull, Vec::new()));
+
+        let read = |caller: &makepad_network::fleet::front::Caller, id: &str| status(artifact_job(&shared, caller, id).map_or_else(|refusal| refusal, |read| read()));
+        let here = makepad_network::fleet::front::Caller::local();
+        for cancelled in [false, true] {
+            let mut params = crate::jobs::tests::generate_params("testpattern");
+            params.prompt = "transcribe".into(); // what the fixture answers with a result
+            params.memory_only = false;
+            let id = shared.jobs.submit(JobParams::Generate(params), QueuePolicy::Queue).unwrap();
+            assert_eq!(shared.jobs.with(|store| store.take_next()), Some(id.clone()));
+            let refs = execute_job(&shared, &id).unwrap();
+            {
+                let artifacts = shared.artifacts.lock().unwrap();
+                let meta = &artifacts[&refs[0].id];
+                assert!(meta.path.as_os_str().is_empty() && meta.bytes.is_some(), "kept in memory, no file named");
+            }
+            assert!(!shared.cache_dir.join("artifacts").exists());
+            assert!(may_read(&shared, &lan, &format!("/job/{id}")));
+            assert_eq!((read(&lan, &refs[0].id), read(&here, &refs[0].id)), ("403".into(), "200".into()));
+            // The record goes before the bytes: evicted, or cancelled after the result was kept.
+            shared.jobs.with(|store| {
+                if cancelled { store.cancel(&id); }
+                store.finish(&id, refs.clone());
+                for _ in 0..crate::jobs::FINISHED_RETAIN {
+                    let later = store.insert_routed("testpattern");
+                    store.finish(&later, Vec::new());
+                }
+                store.evict_expired_finished();
+                assert_eq!(store.model_of(&id), None);
+            });
+            assert_eq!((read(&lan, &refs[0].id), read(&here, &refs[0].id)), ("403".into(), "200".into()), "cancelled: {cancelled}");
+        }
+        let _ = fs::remove_dir_all(&shared.cache_dir);
     }
 
     /// A backend that fails mid-generation and retires itself leaves its model
@@ -5700,7 +5824,7 @@ pub(crate) mod lifecycle_tests {
 
     fn route_get_request(shared: &Arc<ServiceShared>, headers: &HttpServerHeaders) -> HttpServerResponse {
         match authorize_get(shared, headers) {
-            Ok(()) => route_get(shared, &headers.path),
+            Ok(_) => route_get(shared, &headers.path),
             Err(refusal) => refusal,
         }
     }
@@ -6352,7 +6476,7 @@ pub(crate) mod lifecycle_tests {
         let digest = crate::sha256::sha256_hex(&png);
         shared.artifacts.lock().unwrap().insert("picture".into(), ArtifactMeta {
             path: path.clone(), bytes: None, content_type: "image/png".into(),
-            sha256: digest.clone(), byte_len: png.len() as u64,
+            sha256: digest.clone(), byte_len: png.len() as u64, local_only: false,
         });
         let (validating, allow_generate) = shared.payload_gates.generate.arm();
         let (reading, allow_read) = shared.payload_gates.artifact.arm();

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::metal_compiled::{prepare_graph, MetalGraphSession, MetalGraphTensorWrite};
 use crate::{
     BufferUsage, Context, CudaExecRuntime, CudaRawGraphSession, Graph, Op, Prec, ScaleMode,
-    TensorId, TensorType, UnaryOp, GGML_ROPE_TYPE_VISION,
+    TensorId, TensorType, UnaryOp, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_VISION,
 };
 use crate::cuda_exec::CudaGraphOptions;
 use makepad_ai_metal::{BufferStorageMode, MetalRuntime};
@@ -76,8 +76,64 @@ enum VisionSession {
     Vulkan(Box<VulkanRawGraphSession>),
 }
 
+impl VisionSession {
+    fn new(
+        runtime: &VisionRuntime,
+        ctx: &Context,
+        graph: &Graph,
+        output: TensorId,
+        execution: VisionExecutionConfig,
+    ) -> Result<Self> {
+        Ok(match runtime {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            VisionRuntime::Vulkan(runtime) => {
+                Self::Vulkan(Box::new(runtime.create_vision_graph_session(ctx, graph, &[output])?))
+            }
+            VisionRuntime::Metal(runtime) => {
+                let prepared = prepare_graph(ctx, graph, runtime.features()).map_err(LlamaError::format)?;
+                Self::Metal(
+                    MetalGraphSession::from_runtime(
+                        runtime.clone(),
+                        ctx,
+                        &prepared,
+                        BufferStorageMode::Shared,
+                        BufferStorageMode::Shared,
+                    )
+                    .map_err(LlamaError::format)?,
+                )
+            }
+            VisionRuntime::Cuda(runtime) => Self::Cuda(Box::new(runtime.create_raw_graph_session_with_options(
+                ctx,
+                graph,
+                &[output],
+                CudaGraphOptions {
+                    use_f16_gemm: execution.use_f16_gemm,
+                    tiled_roformer: execution.tiled_roformer,
+                },
+            )?)),
+        })
+    }
+
+    fn execute(&self, ctx: &Context, writes: &[(TensorId, &[u8])], output: TensorId) -> Result<Vec<f32>> {
+        let outputs = match self {
+            Self::Metal(session) => {
+                let writes: Vec<_> =
+                    writes.iter().map(|&(tensor_id, bytes)| MetalGraphTensorWrite { tensor_id, bytes }).collect();
+                session.execute(ctx, &writes, &[output]).map_err(LlamaError::format)?.outputs
+            }
+            Self::Cuda(session) => session.execute(ctx, writes, &[output])?,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Vulkan(session) => session.execute(ctx, writes, &[output])?,
+        };
+        let bytes = outputs.get(&output).ok_or_else(|| LlamaError::format("vision graph returned no output"))?;
+        Ok(bytes_to_f32s(bytes))
+    }
+}
+
 use crate::error::{LlamaError, Result};
+use crate::gemma4::Gemma4Image;
 use crate::gguf::{GgufArray, GgufFile, GgufValue};
+use crate::model::{check_ranges, MAX_LAYERS, MAX_WIDTH};
 use crate::weights::{GgufWeightLayout, LoadedGgufWeights};
 
 #[derive(Clone, Debug)]
@@ -799,56 +855,12 @@ impl VisionTower {
         let positions_bytes = i32s_as_bytes(&positions);
         let block_index_bytes = i32s_as_bytes(&block_index);
 
-        match &graph.session {
-            VisionSession::Metal(session) => {
-                let writes = vec![
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_patches,
-                        bytes: &patches_bytes,
-                    },
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_positions,
-                        bytes: &positions_bytes,
-                    },
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_block_index,
-                        bytes: &block_index_bytes,
-                    },
-                ];
-                let execution = session
-                    .execute(&self.weights.ctx, &writes, &[graph.output])
-                    .map_err(LlamaError::format)?;
-                let bytes = execution
-                    .outputs
-                    .get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-            VisionSession::Cuda(session) => {
-                let writes: Vec<(TensorId, &[u8])> = vec![
-                    (graph.input_patches, patches_bytes.as_slice()),
-                    (graph.input_positions, positions_bytes.as_slice()),
-                    (graph.input_block_index, block_index_bytes.as_slice()),
-                ];
-                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
-                let bytes = outputs
-                    .get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            VisionSession::Vulkan(session) => {
-                let writes = [
-                    (graph.input_patches, patches_bytes.as_slice()),
-                    (graph.input_positions, positions_bytes.as_slice()),
-                    (graph.input_block_index, block_index_bytes.as_slice()),
-                ];
-                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
-                let bytes = outputs.get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-        }
+        let writes = [
+            (graph.input_patches, patches_bytes.as_slice()),
+            (graph.input_positions, positions_bytes.as_slice()),
+            (graph.input_block_index, block_index_bytes.as_slice()),
+        ];
+        graph.session.execute(&self.weights.ctx, &writes, graph.output)
     }
 
     /// Encode a preprocessed multi-frame video; returns `[n_tokens * proj_dim]` f32
@@ -885,63 +897,13 @@ impl VisionTower {
         let positions_bytes = i32s_as_bytes(&positions);
         let block_index_bytes = i32s_as_bytes(&block_index);
 
-        match &graph.session {
-            VisionSession::Metal(session) => {
-                let writes = vec![
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_patches,
-                        bytes: &patches_t0_bytes,
-                    },
-                    MetalGraphTensorWrite {
-                        tensor_id: input_patches_t1,
-                        bytes: &patches_t1_bytes,
-                    },
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_positions,
-                        bytes: &positions_bytes,
-                    },
-                    MetalGraphTensorWrite {
-                        tensor_id: graph.input_block_index,
-                        bytes: &block_index_bytes,
-                    },
-                ];
-                let execution = session
-                    .execute(&self.weights.ctx, &writes, &[graph.output])
-                    .map_err(LlamaError::format)?;
-                let bytes = execution
-                    .outputs
-                    .get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-            VisionSession::Cuda(session) => {
-                let writes: Vec<(TensorId, &[u8])> = vec![
-                    (graph.input_patches, patches_t0_bytes.as_slice()),
-                    (input_patches_t1, patches_t1_bytes.as_slice()),
-                    (graph.input_positions, positions_bytes.as_slice()),
-                    (graph.input_block_index, block_index_bytes.as_slice()),
-                ];
-                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
-                let bytes = outputs
-                    .get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            VisionSession::Vulkan(session) => {
-                let writes = [
-                    (graph.input_patches, patches_t0_bytes.as_slice()),
-                    (input_patches_t1, patches_t1_bytes.as_slice()),
-                    (graph.input_positions, positions_bytes.as_slice()),
-                    (graph.input_block_index, block_index_bytes.as_slice()),
-                ];
-                let outputs = session.execute(&self.weights.ctx, &writes, &[graph.output])?;
-                let bytes = outputs
-                    .get(&graph.output)
-                    .ok_or_else(|| LlamaError::format("video vision graph returned no output"))?;
-                Ok(bytes_to_f32s(bytes))
-            }
-        }
+        let writes = [
+            (graph.input_patches, patches_t0_bytes.as_slice()),
+            (input_patches_t1, patches_t1_bytes.as_slice()),
+            (graph.input_positions, positions_bytes.as_slice()),
+            (graph.input_block_index, block_index_bytes.as_slice()),
+        ];
+        graph.session.execute(&self.weights.ctx, &writes, graph.output)
     }
 
     fn build_graph(
@@ -1229,37 +1191,7 @@ impl VisionTower {
                     t.op, t.desc.ty.name(), t.ne, t.nb, sources.join("; "), t.name().unwrap_or(""));
             }
         }
-        let session = match &self.runtime {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            VisionRuntime::Vulkan(runtime) => VisionSession::Vulkan(Box::new(
-                runtime.create_vision_graph_session(&self.weights.ctx, &graph, &[cur])?,
-            )),
-            VisionRuntime::Metal(runtime) => {
-                let prepared =
-                    prepare_graph(&self.weights.ctx, &graph, runtime.features()).map_err(err)?;
-                VisionSession::Metal(
-                    MetalGraphSession::from_runtime(
-                        runtime.clone(),
-                        &self.weights.ctx,
-                        &prepared,
-                        BufferStorageMode::Shared,
-                        BufferStorageMode::Shared,
-                    )
-                    .map_err(err)?,
-                )
-            }
-            VisionRuntime::Cuda(runtime) => VisionSession::Cuda(Box::new(
-                runtime.create_raw_graph_session_with_options(
-                    &self.weights.ctx,
-                    &graph,
-                    &[cur],
-                    CudaGraphOptions {
-                        use_f16_gemm: self.execution.use_f16_gemm,
-                        tiled_roformer: self.execution.tiled_roformer,
-                    },
-                )?,
-            )),
-        };
+        let session = VisionSession::new(&self.runtime, &self.weights.ctx, &graph, cur, self.execution)?;
 
         Ok(VisionGraph {
             session,
@@ -1272,6 +1204,569 @@ impl VisionTower {
             _grid_w: grid_w,
             _grid_h: grid_h,
         })
+    }
+}
+
+// ---- Gemma 4 (projector "gemma4v") ----
+//
+// A separate tower: RMS norms before and after each half block, weighted Q/K
+// norms and a weightless V norm with unscaled attention, a gated GELU MLP,
+// rope with x in the first half of each head and y in the second, positions
+// added from one table per axis, 3x3 average pooling and a single projection.
+// The E4B file also carries the input and output ranges its linears clamp to.
+
+const GEMMA4_PATCH_EMBD: &str = "v.patch_embd.weight";
+const GEMMA4_POSITION_EMBD: &str = "v.position_embd.weight";
+const GEMMA4_PROJECTION: &str = "mm.input_projection.weight";
+const GEMMA4_STD_BIAS: &str = "v.std_bias";
+const GEMMA4_STD_SCALE: &str = "v.std_scale";
+const GEMMA4_LINEARS: [&str; 7] =
+    ["attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down"];
+const GEMMA4_RANGES: [&str; 4] = ["input_min", "input_max", "output_min", "output_max"];
+/// Patches per side of the square that becomes one token.
+const GEMMA4_POOL: usize = 3;
+const GEMMA4_ROPE_THETA: f32 = 100.0;
+/// Working memory to prepare one picture. The released towers need about 70 MB
+/// for their largest token count, and more for a tall source.
+const GEMMA4_MAX_PICTURE_BYTES: usize = 1 << 30;
+
+/// The `clip.vision` part of a Gemma 4 mmproj file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gemma4VisionConfig {
+    pub patch_size: usize,
+    pub n_embd: usize,
+    pub n_ffn: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub proj_dim: usize,
+    pub eps: f32,
+    /// Rows of each axis of the position table.
+    pub positions: usize,
+    /// Whether pooled rows are standardized before the projection.
+    pub standardize: bool,
+    /// Upper bound on the tokens of one picture. Fewer tokens encode and
+    /// prefill faster and see less detail; 280 is the model's default.
+    pub max_tokens: usize,
+}
+
+impl Gemma4VisionConfig {
+    /// Reads the configuration and checks that every tensor the tower needs is
+    /// there in its expected shape, and that none is unknown.
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
+        let projector = required_string(gguf, "clip.vision.projector_type")?;
+        if projector != "gemma4v" {
+            return Err(LlamaError::unsupported(format!(
+                "clip.vision.projector_type is '{projector}', expected 'gemma4v'"
+            )));
+        }
+        if required_f32_3(gguf, "clip.vision.image_mean")? != [0.0; 3]
+            || required_f32_3(gguf, "clip.vision.image_std")? != [1.0; 3]
+        {
+            return Err(LlamaError::unsupported("gemma4v pictures use mean 0 and deviation 1"));
+        }
+        let config = Self {
+            patch_size: required_usize(gguf, "clip.vision.patch_size")?,
+            n_embd: required_usize(gguf, "clip.vision.embedding_length")?,
+            n_ffn: required_usize(gguf, "clip.vision.feed_forward_length")?,
+            n_layers: required_usize(gguf, "clip.vision.block_count")?,
+            n_heads: required_usize(gguf, "clip.vision.attention.head_count")?,
+            proj_dim: required_usize(gguf, "clip.vision.projection_dim")?,
+            eps: optional_f32(gguf, "clip.vision.attention.layer_norm_epsilon")?.unwrap_or(1e-6),
+            positions: gguf.require_tensor(GEMMA4_POSITION_EMBD)?.dimensions.get(1).copied().unwrap_or(0) as usize,
+            standardize: gguf.get_tensor(GEMMA4_STD_SCALE).is_some(),
+            max_tokens: 280,
+        };
+        config.check_sizes()?;
+        if config.n_embd % config.n_heads != 0 || config.head_dim() % 4 != 0 {
+            return Err(LlamaError::format(format!(
+                "gemma4v width {} does not split into {} heads with a 2D rope",
+                config.n_embd, config.n_heads
+            )));
+        }
+        config.check_tensors(gguf)?;
+        Ok(config)
+    }
+
+    /// Bounds what the file claims before any of it sizes an allocation.
+    fn check_sizes(&self) -> Result<()> {
+        check_ranges("gemma4v", [
+            ("patch_size", self.patch_size as u64, 1..=128),
+            ("embedding_length", self.n_embd as u64, 1..=MAX_WIDTH),
+            ("feed_forward_length", self.n_ffn as u64, 1..=MAX_WIDTH),
+            ("block_count", self.n_layers as u64, 1..=MAX_LAYERS),
+            ("attention.head_count", self.n_heads as u64, 1..=self.n_embd as u64),
+            ("projection_dim", self.proj_dim as u64, 1..=MAX_WIDTH),
+            ("position table rows", self.positions as u64, 1..=MAX_WIDTH),
+        ])?;
+        if !(self.eps.is_finite() && self.eps > 0.0) {
+            return Err(LlamaError::format(format!("gemma4v layer_norm_epsilon is {}", self.eps)));
+        }
+        Ok(())
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.n_embd / self.n_heads
+    }
+
+    /// Pixels per side of one token.
+    fn token_pixels(&self) -> usize {
+        self.patch_size * GEMMA4_POOL
+    }
+
+    fn tensor_shapes(&self) -> BTreeMap<String, Vec<usize>> {
+        let (d, head) = (self.n_embd, self.head_dim());
+        let mut shapes = BTreeMap::from([
+            (GEMMA4_PATCH_EMBD.into(), vec![self.patch_size, self.patch_size, 3, d]),
+            (GEMMA4_POSITION_EMBD.into(), vec![d, self.positions, 2]),
+            (GEMMA4_PROJECTION.into(), vec![d, self.proj_dim]),
+        ]);
+        if self.standardize {
+            shapes.insert(GEMMA4_STD_BIAS.into(), vec![d]);
+            shapes.insert(GEMMA4_STD_SCALE.into(), vec![d]);
+        }
+        for il in 0..self.n_layers {
+            for name in ["ln1", "attn_post_norm", "ln2", "ffn_post_norm"] {
+                shapes.insert(format!("v.blk.{il}.{name}.weight"), vec![d]);
+            }
+            for name in ["attn_q_norm", "attn_k_norm"] {
+                shapes.insert(format!("v.blk.{il}.{name}.weight"), vec![head]);
+            }
+            for name in GEMMA4_LINEARS {
+                let shape = match name {
+                    "ffn_gate" | "ffn_up" => vec![d, self.n_ffn],
+                    "ffn_down" => vec![self.n_ffn, d],
+                    _ => vec![d, d],
+                };
+                shapes.insert(format!("v.blk.{il}.{name}.weight"), shape);
+            }
+        }
+        shapes
+    }
+
+    fn check_tensors(&self, gguf: &GgufFile) -> Result<()> {
+        let shapes = self.tensor_shapes();
+        for (name, shape) in &shapes {
+            let tensor = gguf.require_tensor(name)?;
+            if !tensor.dimensions.iter().map(|&n| n as usize).eq(shape.iter().copied()) {
+                return Err(LlamaError::format(format!(
+                    "tensor {name} has shape {:?}, expected {shape:?}",
+                    tensor.dimensions
+                )));
+            }
+            let is_linear = shape.len() == 2;
+            let known = matches!(tensor.tensor_type, TensorType::F32)
+                || is_linear && matches!(tensor.tensor_type, TensorType::F16 | TensorType::BF16);
+            if !known {
+                return Err(LlamaError::unsupported(format!("tensor {name} is stored as {}", tensor.tensor_type.name())));
+            }
+        }
+        let is_range = |name: &str| {
+            GEMMA4_RANGES.iter().any(|range| {
+                name.strip_suffix(range)
+                    .and_then(|stem| stem.strip_suffix('.'))
+                    .is_some_and(|stem| shapes.contains_key(&format!("{stem}.weight")))
+            })
+        };
+        for tensor in gguf.tensors.iter().filter(|t| is_gemma4_vision_tensor(&t.name)) {
+            if !shapes.contains_key(&tensor.name) && !is_range(&tensor.name) {
+                return Err(LlamaError::unsupported(format!("unknown gemma4v tensor {}", tensor.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Token grid `(width, height)` of a picture: the largest multiple of a
+    /// token's pixels that keeps the aspect ratio within `max_tokens`. Small
+    /// pictures are scaled up.
+    pub fn token_grid(&self, width: usize, height: usize) -> Result<(usize, usize)> {
+        if width == 0 || height == 0 || self.max_tokens == 0 {
+            return Err(LlamaError::format("a picture and its token limit must not be empty"));
+        }
+        let side = self.token_pixels() as f64;
+        let budget = self.max_tokens as f64 * side * side;
+        let scale = (budget / (width as f64 * height as f64)).sqrt();
+        let fit = |n: usize| (scale * n as f64 / side).floor() as usize;
+        let long = |a: usize, b: usize| (a / b).clamp(1, self.max_tokens);
+        let (w, h) = match (fit(width), fit(height)) {
+            (0, _) => (1, long(height, width)),
+            (_, 0) => (long(width, height), 1),
+            grid => grid,
+        };
+        if w.max(h) * GEMMA4_POOL > self.positions {
+            return Err(LlamaError::format(format!(
+                "a {w}x{h} token picture is outside the {} row position table",
+                self.positions
+            )));
+        }
+        Ok((w, h))
+    }
+
+    /// Working memory to resize, cut and upload a picture, or `None` if it
+    /// overflows.
+    fn picture_bytes(&self, (sw, sh): (usize, usize), (tw, th): (usize, usize)) -> Option<usize> {
+        // The resized bytes, their F32 patches and the upload copy of those, and
+        // the F32 pass of the resize, as wide as the result and as tall as the
+        // source.
+        let pixels = [(th, 1), (th, 4), (th, 4), (sh, 4)].into_iter().try_fold(0usize, |sum, (lines, size)| {
+            tw.checked_mul(lines)?.checked_mul(3 * size)?.checked_add(sum)
+        })?;
+        // A column and a row index for each patch, and their upload copies.
+        let patches = (tw / self.patch_size).checked_mul(th / self.patch_size)?;
+        pixels
+            .checked_add(patches.checked_mul(4 * std::mem::size_of::<i32>())?)?
+            .checked_add(filter_table_bytes(sw, tw)?)?
+            .checked_add(filter_table_bytes(sh, th)?)
+    }
+
+    /// Resize and cut an interleaved RGB8 picture into patches.
+    fn prepare(&self, rgb: &[u8], width: usize, height: usize) -> Result<Gemma4Patches> {
+        if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
+            return Err(LlamaError::format(format!(
+                "a {width}x{height} RGB picture does not have {} bytes",
+                rgb.len()
+            )));
+        }
+        let (tokens_w, tokens_h) = self.token_grid(width, height)?;
+        let patch = self.patch_size;
+        let (tw, th) = (tokens_w * self.token_pixels(), tokens_h * self.token_pixels());
+        let bytes = self.picture_bytes((width, height), (tw, th));
+        if bytes.is_none_or(|bytes| bytes > GEMMA4_MAX_PICTURE_BYTES) {
+            return Err(LlamaError::format(format!(
+                "a {width}x{height} picture resized to {tw}x{th} needs more than {GEMMA4_MAX_PICTURE_BYTES} bytes"
+            )));
+        }
+        let pixels = resize_bicubic_u8(rgb, width, height, tw, th);
+        let count = tokens_w * tokens_h * GEMMA4_POOL * GEMMA4_POOL;
+        let mut patches = Vec::with_capacity(count * 3 * patch * patch);
+        let (mut columns, mut rows) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        // The nine patches of a token are consecutive, so pooling is a reshape.
+        for block in 0..tokens_w * tokens_h {
+            for cell in 0..GEMMA4_POOL * GEMMA4_POOL {
+                let x = block % tokens_w * GEMMA4_POOL + cell % GEMMA4_POOL;
+                let y = block / tokens_w * GEMMA4_POOL + cell / GEMMA4_POOL;
+                columns.push(x as i32);
+                rows.push(y as i32);
+                for channel in 0..3 {
+                    for py in y * patch..(y + 1) * patch {
+                        let line = 3 * (py * tw + x * patch) + channel;
+                        patches.extend((0..patch).map(|i| f32::from(pixels[line + 3 * i]) / 127.5 - 1.0));
+                    }
+                }
+            }
+        }
+        Ok(Gemma4Patches { patches, columns, rows, tokens_w, tokens_h })
+    }
+}
+
+fn is_gemma4_vision_tensor(name: &str) -> bool {
+    name.starts_with("v.") || name.starts_with("mm.") && !name.starts_with("mm.a.")
+}
+
+/// Patches in token order, one `(channel, y, x)` row each.
+struct Gemma4Patches {
+    patches: Vec<f32>,
+    columns: Vec<i32>,
+    rows: Vec<i32>,
+    tokens_w: usize,
+    tokens_h: usize,
+}
+
+/// Upper bound of the filter windows [`resize_bicubic_u8`] builds for one axis:
+/// a list entry and F32 weights per output sample, and one window in F64.
+fn filter_table_bytes(from: usize, to: usize) -> Option<usize> {
+    // A window is four inputs wide, or four output samples when shrinking.
+    let window = from.max(to).checked_mul(4)?.div_ceil(to).checked_add(1)?.min(from);
+    let entry = window.checked_mul(4)?.checked_add(std::mem::size_of::<(usize, Vec<f32>)>())?;
+    to.checked_mul(entry)?.checked_add(window.checked_mul(8)?)
+}
+
+/// Bicubic resize with a filter that widens when shrinking.
+fn resize_bicubic_u8(src: &[u8], sw: usize, sh: usize, tw: usize, th: usize) -> Vec<u8> {
+    // For each output sample its first input and that window's weights.
+    fn windows(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+        let cubic = |x: f64| {
+            const A: f64 = -0.5;
+            let x = x.abs();
+            if x < 1.0 {
+                ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
+            } else if x < 2.0 {
+                (((x - 5.0) * x + 8.0) * x - 4.0) * A
+            } else {
+                0.0
+            }
+        };
+        let step = from as f64 / to as f64;
+        let widen = step.max(1.0);
+        (0..to)
+            .map(|i| {
+                let center = (i as f64 + 0.5) * step;
+                let first = (center - 2.0 * widen + 0.5).max(0.0) as usize;
+                let last = ((center + 2.0 * widen + 0.5) as usize).min(from);
+                let weights: Vec<f64> =
+                    (first..last).map(|j| cubic((j as f64 + 0.5 - center) / widen)).collect();
+                let sum: f64 = weights.iter().sum();
+                (first, weights.iter().map(|w| (w / sum) as f32).collect())
+            })
+            .collect()
+    }
+    let across = windows(sw, tw);
+    let mut wide = vec![0f32; tw * sh * 3];
+    for (line, out) in src.chunks_exact(sw * 3).zip(wide.chunks_exact_mut(tw * 3)) {
+        for ((first, weights), pixel) in across.iter().zip(out.chunks_exact_mut(3)) {
+            for (w, rgb) in weights.iter().zip(line[first * 3..].chunks_exact(3)) {
+                for (sum, &c) in pixel.iter_mut().zip(rgb) {
+                    *sum += w * f32::from(c);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(tw * th * 3);
+    let mut sums = vec![0f32; tw * 3];
+    for (first, weights) in windows(sh, th) {
+        sums.fill(0.0);
+        for (w, line) in weights.iter().zip(wide[first * tw * 3..].chunks_exact(tw * 3)) {
+            for (sum, c) in sums.iter_mut().zip(line) {
+                *sum += w * c;
+            }
+        }
+        out.extend(sums.iter().map(|&v| v.round().clamp(0.0, 255.0) as u8));
+    }
+    out
+}
+
+/// A linear without bias and the ranges its input and output clamp to.
+#[derive(Clone, Copy)]
+struct Gemma4Linear {
+    weight: TensorId,
+    ranges: Option<[f32; 4]>,
+}
+
+impl Gemma4Linear {
+    fn load(gguf: &GgufFile, weights: &LoadedGgufWeights, stem: &str) -> Result<Self> {
+        let mut ranges = [0f32; 4];
+        let mut found = 0;
+        for (value, range) in ranges.iter_mut().zip(GEMMA4_RANGES) {
+            let name = format!("{stem}.{range}");
+            if gguf.get_tensor(&name).is_none() {
+                continue;
+            }
+            *value = match bytes_to_f32s(&gguf.read_tensor_bytes(&name)?)[..] {
+                [bound] if gguf.require_tensor(&name)?.tensor_type == TensorType::F32 && !bound.is_nan() => bound,
+                _ => return Err(LlamaError::format(format!("tensor {name} is not one F32 bound"))),
+            };
+            found += 1;
+        }
+        if !matches!(found, 0 | 4) || ranges[0] > ranges[1] || ranges[2] > ranges[3] {
+            return Err(LlamaError::format(format!("{stem} has an incomplete or inverted clamp range")));
+        }
+        Ok(Self {
+            weight: weights.require_tensor_id(&format!("{stem}.weight"))?,
+            ranges: (found == 4).then_some(ranges),
+        })
+    }
+
+    fn apply(&self, ctx: &mut Context, mut x: TensorId) -> std::result::Result<TensorId, String> {
+        let a = BufferUsage::Activations;
+        if let Some([min, max, ..]) = self.ranges {
+            x = ctx.clamp(x, min, max, a)?;
+        }
+        x = ctx.mul_mat(self.weight, x, a)?;
+        if let Some([.., min, max]) = self.ranges {
+            x = ctx.clamp(x, min, max, a)?;
+        }
+        Ok(x)
+    }
+}
+
+struct Gemma4Graph {
+    session: VisionSession,
+    patches: TensorId,
+    columns: TensorId,
+    rows: TensorId,
+    output: TensorId,
+}
+
+/// The Gemma 4 vision tower. Its graph depends on the patch count only, so
+/// every camera frame of one size runs the same compiled graph.
+pub struct Gemma4VisionTower {
+    pub config: Gemma4VisionConfig,
+    weights: LoadedGgufWeights,
+    layers: Vec<[Gemma4Linear; 7]>,
+    runtime: VisionRuntime,
+    /// The compiled graph of the last patch count.
+    graph: Option<(usize, Gemma4Graph)>,
+    /// Descriptors in the weight context; those after them are the graph's.
+    weight_tensors: usize,
+}
+
+impl Gemma4VisionTower {
+    /// Load the vision half of a Gemma 4 mmproj file. The backend is chosen as
+    /// for [`VisionTower::load`].
+    pub fn load(path: &str) -> Result<Self> {
+        let gguf = GgufFile::open(path)?;
+        let config = Gemma4VisionConfig::from_gguf(&gguf)?;
+        let layout = GgufWeightLayout::from_tensors(
+            gguf.tensors.iter().filter(|t| is_gemma4_vision_tensor(&t.name) && t.name.ends_with("weight")
+                || matches!(t.name.as_str(), GEMMA4_STD_BIAS | GEMMA4_STD_SCALE)).cloned(),
+        )?;
+        let mut weights = match layout.map_and_load(&gguf, 0) {
+            Some(weights) => weights,
+            None => layout.allocate_and_load(&gguf)?,
+        };
+        weights.ctx.set_no_alloc(true);
+        let mut layers = Vec::with_capacity(config.n_layers);
+        for il in 0..config.n_layers {
+            let mut linears = Vec::with_capacity(GEMMA4_LINEARS.len());
+            for name in GEMMA4_LINEARS {
+                linears.push(Gemma4Linear::load(&gguf, &weights, &format!("v.blk.{il}.{name}"))?);
+            }
+            layers.push(linears.try_into().map_err(|_| LlamaError::format("gemma4v layer is incomplete"))?);
+        }
+        let weight_tensors = weights.ctx.tensors().len();
+        Ok(Self { config, weights, layers, runtime: VisionTower::select_runtime()?, graph: None, weight_tensors })
+    }
+
+    /// Encode an interleaved RGB8 picture into rows for
+    /// [`crate::LlamaSession::append_gemma4_prompt`].
+    pub fn encode_rgb8(&mut self, rgb: &[u8], width: usize, height: usize) -> Result<Gemma4Image> {
+        let input = self.config.prepare(rgb, width, height)?;
+        let count = input.rows.len();
+        if self.graph.as_ref().is_none_or(|(n, _)| *n != count) {
+            // Drop the old graph first: on CUDA it owns a copy of the weights.
+            self.graph = None;
+            self.weights.ctx.truncate_tensors(self.weight_tensors);
+            self.graph = Some((count, self.build_graph(count)?));
+        }
+        let Some((_, graph)) = &self.graph else {
+            return Err(LlamaError::format("the gemma4v graph is missing"));
+        };
+        let writes = [
+            (graph.patches, &f32s_as_bytes(&input.patches)[..]),
+            (graph.columns, &i32s_as_bytes(&input.columns)[..]),
+            (graph.rows, &i32s_as_bytes(&input.rows)[..]),
+        ];
+        let embeddings = graph.session.execute(&self.weights.ctx, &writes, graph.output)?;
+        if embeddings.iter().any(|x| !x.is_finite()) {
+            return Err(LlamaError::format("the gemma4v tower produced a non-finite embedding"));
+        }
+        Ok(Gemma4Image { embeddings, tokens_w: input.tokens_w, tokens_h: input.tokens_h })
+    }
+
+    fn build_graph(&mut self, count: usize) -> Result<Gemma4Graph> {
+        let c = self.config.clone();
+        let kv_f16 = matches!(self.runtime, VisionRuntime::Metal(_));
+        let a = BufferUsage::Activations;
+        let (d, heads, head) = (c.n_embd as i64, c.n_heads as i64, c.head_dim() as i64);
+        let (n, patch_len) = (count as i64, (3 * c.patch_size * c.patch_size) as i64);
+        let pool = (GEMMA4_POOL * GEMMA4_POOL) as i64;
+        let id = |name: &str| self.weights.require_tensor_id(name);
+        let (patch_embd, positions) = (id(GEMMA4_PATCH_EMBD)?, id(GEMMA4_POSITION_EMBD)?);
+        let projection = id(GEMMA4_PROJECTION)?;
+        let standardize =
+            if c.standardize { Some((id(GEMMA4_STD_BIAS)?, id(GEMMA4_STD_SCALE)?)) } else { None };
+        let mut norms = Vec::with_capacity(c.n_layers);
+        for il in 0..c.n_layers {
+            let norm = |name: &str| id(&format!("v.blk.{il}.{name}.weight"));
+            norms.push([
+                norm("ln1")?, norm("attn_q_norm")?, norm("attn_k_norm")?,
+                norm("attn_post_norm")?, norm("ln2")?, norm("ffn_post_norm")?,
+            ]);
+        }
+        let ctx = &mut self.weights.ctx;
+        let layers = &self.layers;
+        let build = || -> std::result::Result<(TensorId, TensorId, TensorId, TensorId), String> {
+            let rms = |ctx: &mut Context, x: TensorId, weight: TensorId| {
+                let x = ctx.rms_norm_eps(x, c.eps, a)?;
+                ctx.binary_like_a(Op::Mul, x, weight, a)
+            };
+            let patches = ctx.new_named_tensor("gemma4v.patches", TensorType::F32, 2, &[patch_len, n], a)?;
+            let columns = ctx.new_named_tensor("gemma4v.columns", TensorType::I32, 1, &[n], a)?;
+            let rows = ctx.new_named_tensor("gemma4v.rows", TensorType::I32, 1, &[n], a)?;
+            let patch_embd = ctx.reshape(patch_embd, &[patch_len, d])?;
+            let mut cur = ctx.mul_mat(patch_embd, patches, a)?;
+            let row_bytes = c.n_embd * std::mem::size_of::<f32>();
+            for (axis, index) in [columns, rows].into_iter().enumerate() {
+                let table = ctx.view_2d(positions, d, c.positions as i64, row_bytes, axis * c.positions * row_bytes)?;
+                let table = ctx.get_rows(table, index, a)?;
+                cur = ctx.binary_like_a(Op::Add, cur, table, a)?;
+            }
+            // Half of each head turns with the column, half with the row.
+            let rope = |ctx: &mut Context, x: TensorId| {
+                let nb = ctx.tensor(x).ok_or("missing rope input")?.nb;
+                let mut halves = [x; 2];
+                for (axis, index) in [columns, rows].into_iter().enumerate() {
+                    let half = ctx.view_3d(x, head / 2, heads, n, nb[1], nb[2], axis * (head / 2) as usize * nb[0])?;
+                    halves[axis] = ctx.rope_ext(
+                        half, index, None, (head / 2) as i32, GGML_ROPE_TYPE_NEOX, 0,
+                        GEMMA4_ROPE_THETA, 1.0, 0.0, 1.0, 32.0, 1.0, a,
+                    )?;
+                }
+                ctx.concat(halves[0], halves[1], 0, a)
+            };
+            for (il, ([q, k, v, out, gate, up, down], [ln1, q_norm, k_norm, attn_post, ln2, ffn_post])) in
+                layers.iter().zip(norms).enumerate()
+            {
+                let x = rms(ctx, cur, ln1)?;
+                let split = |ctx: &mut Context, linear: &Gemma4Linear| {
+                    let x = linear.apply(ctx, x)?;
+                    ctx.reshape(x, &[head, heads, n])
+                };
+                let (q, k, v) = (split(ctx, q)?, split(ctx, k)?, split(ctx, v)?);
+                let q = rms(ctx, q, q_norm)?;
+                let q = rope(ctx, q)?;
+                let k = rms(ctx, k, k_norm)?;
+                let k = rope(ctx, k)?;
+                let v = ctx.rms_norm_eps(v, c.eps, a)?;
+                let q = ctx.permute(q, [0, 2, 1, 3])?;
+                let mut kv = [k, v];
+                for x in &mut kv {
+                    let packed = ctx.permute(*x, [0, 2, 1, 3])?;
+                    // Metal's maskless attention reads F16 keys and values.
+                    *x = if kv_f16 {
+                        let half = ctx.new_tensor(TensorType::F16, 3, &[head, n, heads], a)?;
+                        ctx.cpy(packed, half, a)?
+                    } else {
+                        ctx.cont_3d(packed, head, n, heads)?
+                    };
+                }
+                let attn = ctx.flash_attn_ext(q, kv[0], kv[1], None, 1.0, 0.0, 0.0, a)?;
+                ctx.flash_attn_ext_set_prec(attn, Prec::F32)?;
+                let attn = ctx.reshape(attn, &[d, n])?;
+                let attn = out.apply(ctx, attn)?;
+                let attn = rms(ctx, attn, attn_post)?;
+                cur = ctx.binary_like_a(Op::Add, cur, attn, a)?;
+
+                let x = rms(ctx, cur, ln2)?;
+                let gated = gate.apply(ctx, x)?;
+                let gated = ctx.unary(gated, UnaryOp::Gelu, a)?;
+                let wide = up.apply(ctx, x)?;
+                let x = ctx.binary_like_a(Op::Mul, gated, wide, a)?;
+                let x = down.apply(ctx, x)?;
+                let x = rms(ctx, x, ffn_post)?;
+                cur = ctx.binary_like_a(Op::Add, cur, x, a)?;
+                ctx.set_tensor_name(cur, format!("gemma4v.blk{il}.out"))?;
+            }
+            let blocks = ctx.reshape(cur, &[d, pool, n / pool])?;
+            let blocks = ctx.permute(blocks, [1, 0, 2, 3])?;
+            let blocks = ctx.cont_3d(blocks, pool, d, n / pool)?;
+            let sums = ctx.sum_rows(blocks, a)?;
+            let sums = ctx.reshape(sums, &[d, n / pool])?;
+            cur = ctx.scale(sums, (d as f32).sqrt() / pool as f32, a)?;
+            if let Some((bias, scale)) = standardize {
+                cur = ctx.binary_like_a(Op::Sub, cur, bias, a)?;
+                cur = ctx.binary_like_a(Op::Mul, cur, scale, a)?;
+            }
+            cur = ctx.rms_norm_eps(cur, c.eps, a)?;
+            cur = ctx.mul_mat(projection, cur, a)?;
+            ctx.set_tensor_name(cur, "gemma4v.output")?;
+            Ok((patches, columns, rows, cur))
+        };
+        let (patches, columns, rows, output) = build().map_err(LlamaError::format)?;
+        let mut graph = Graph::new();
+        graph.build_forward_expand(&self.weights.ctx, output).map_err(LlamaError::format)?;
+        let session =
+            VisionSession::new(&self.runtime, &self.weights.ctx, &graph, output, VisionExecutionConfig::default())?;
+        Ok(Gemma4Graph { session, patches, columns, rows, output })
     }
 }
 
@@ -1489,5 +1984,306 @@ mod tests {
             &prepared.patches_t0[0..per_t],
             &prepared.patches_t1[0..per_t]
         );
+    }
+
+    fn mini_gemma4(e4b: bool) -> Gemma4VisionConfig {
+        Gemma4VisionConfig {
+            patch_size: 16, n_embd: 128, n_ffn: 96, n_layers: 2, n_heads: 2, proj_dim: 32, eps: 1e-6,
+            positions: 64, standardize: !e4b, max_tokens: 280,
+        }
+    }
+
+    fn gemma4_metadata(c: &Gemma4VisionConfig) -> Vec<crate::gguf::GgufKeyValue> {
+        use crate::gguf::{GgufKeyValue, GgufString};
+        let string = |s: &str| GgufValue::String(GgufString::new(s.as_bytes().to_vec()));
+        let floats = |v: f32| GgufValue::Array(GgufArray::Float32(vec![v; 3]));
+        let number = |n: usize| GgufValue::Uint32(n as u32);
+        [
+            ("general.architecture", string("clip")),
+            ("clip.vision.projector_type", string("gemma4v")),
+            ("clip.vision.image_mean", floats(0.0)),
+            ("clip.vision.image_std", floats(1.0)),
+            ("clip.vision.patch_size", number(c.patch_size)),
+            ("clip.vision.embedding_length", number(c.n_embd)),
+            ("clip.vision.feed_forward_length", number(c.n_ffn)),
+            ("clip.vision.block_count", number(c.n_layers)),
+            ("clip.vision.attention.head_count", number(c.n_heads)),
+            ("clip.vision.projection_dim", number(c.proj_dim)),
+            ("clip.vision.attention.layer_norm_epsilon", GgufValue::Float32(c.eps)),
+        ]
+        .into_iter()
+        .map(|(key, value)| GgufKeyValue { key: key.into(), value })
+        .collect()
+    }
+
+    /// A small mmproj file of either released kind.
+    fn write_gemma4(
+        c: &Gemma4VisionConfig,
+        path: &std::path::Path,
+        edit: impl Fn(&mut Vec<makepad_ai_loader::formats::gguf_write::TensorSpec>),
+    ) {
+        use makepad_ai_loader::formats::gguf_write::{create, write_range, TensorSpec};
+        let kv = gemma4_metadata(c);
+        let spec = |name: String, shape: &[usize]| TensorSpec {
+            name,
+            dimensions: shape.iter().map(|&n| n as u64).collect(),
+            tensor_type: TensorType::F32,
+        };
+        let mut specs: Vec<_> = c.tensor_shapes().into_iter().map(|(name, shape)| spec(name, &shape)).collect();
+        if !c.standardize {
+            for (il, name) in (0..c.n_layers).flat_map(|il| GEMMA4_LINEARS.map(|name| (il, name))) {
+                specs.extend(GEMMA4_RANGES.map(|range| spec(format!("v.blk.{il}.{name}.{range}"), &[1])));
+            }
+            // The file also holds an audio tower, which this one leaves alone.
+            specs.push(spec("mm.a.input_projection.weight".into(), &[4, 4]));
+        }
+        edit(&mut specs);
+        let layout = create(path, &kv, &specs).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let mut seed = 0x1234_5677u32;
+        for (i, spec) in specs.iter().enumerate() {
+            let gain = 1.5 / (spec.dimensions[0] as f32).sqrt();
+            let bytes: Vec<u8> = (0..spec.dimensions.iter().product::<u64>())
+                .flat_map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let noise = seed as i32 as f32 / 2147483648.0;
+                    // Ranges narrow enough that every clamp changes values.
+                    let value = match spec.name.as_str() {
+                        name if name.ends_with("_min") => -0.9 + 0.1 * noise,
+                        name if name.ends_with("_max") => 0.8 + 0.1 * noise,
+                        name if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") => 0.4 + 0.1 * noise,
+                        GEMMA4_STD_BIAS => 0.3 * noise,
+                        _ if spec.dimensions.len() == 1 => 0.8 + 0.2 * noise,
+                        GEMMA4_PATCH_EMBD => 0.1 * noise,
+                        _ => noise * gain,
+                    };
+                    value.to_le_bytes()
+                })
+                .collect();
+            write_range(&mut file, &layout, i, 0, &bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn gemma4_file_is_checked_before_it_loads() {
+        let c = mini_gemma4(true);
+        let read = |edit: &dyn Fn(&mut Vec<makepad_ai_loader::formats::gguf_write::TensorSpec>)| {
+            let file = crate::gemma4::tests::temp_path("mmproj");
+            write_gemma4(&c, &file.0, edit);
+            let gguf = GgufFile::open(&file.0).unwrap();
+            Gemma4VisionConfig::from_gguf(&gguf).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&|_| {}).unwrap(), c);
+        let missing = read(&|s| s.retain(|t| t.name != "v.blk.1.attn_k.weight"));
+        assert!(missing.unwrap_err().contains("v.blk.1.attn_k.weight"));
+        let turned = read(&|s| s.iter_mut().find(|t| t.name == "v.blk.0.ffn_up.weight").unwrap().dimensions.reverse());
+        assert!(turned.unwrap_err().contains("v.blk.0.ffn_up.weight"));
+        let unknown = read(&|s| s.iter_mut().find(|t| t.name.ends_with("0.ffn_up.input_min")).unwrap().name = "v.new".into());
+        assert!(unknown.unwrap_err().contains("v.new"));
+    }
+
+    #[test]
+    fn gemma4_hostile_sizes_are_refused_before_they_allocate() {
+        use makepad_ai_loader::formats::gguf_write::{create, TensorSpec};
+        let read = |edit: &dyn Fn(&mut Gemma4VisionConfig)| {
+            let mut c = mini_gemma4(true);
+            edit(&mut c);
+            let table = TensorSpec {
+                name: GEMMA4_POSITION_EMBD.into(), dimensions: vec![128, 64, 2], tensor_type: TensorType::F32,
+            };
+            let file = crate::gemma4::tests::temp_path("mmproj");
+            create(&file.0, &gemma4_metadata(&c), &[table]).unwrap();
+            Gemma4VisionConfig::from_gguf(&GgufFile::open(&file.0).unwrap()).unwrap_err().to_string()
+        };
+        let huge = u32::MAX as usize;
+        for size in [0, huge] {
+            assert!(read(&|c| c.n_layers = size).contains("block_count"));
+            assert!(read(&|c| c.n_embd = size).contains("embedding_length"));
+            assert!(read(&|c| c.n_ffn = size).contains("feed_forward_length"));
+            assert!(read(&|c| c.n_heads = size).contains("head_count"));
+            assert!(read(&|c| c.proj_dim = size).contains("projection_dim"));
+            assert!(read(&|c| c.patch_size = size).contains("patch_size"));
+        }
+        for size in [129, 1024] {
+            assert!(read(&|c| c.patch_size = size).contains("patch_size"));
+        }
+        for eps in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            assert!(read(&|c| c.eps = eps).contains("epsilon"));
+        }
+    }
+
+    #[test]
+    fn gemma4_picture_memory_is_checked_before_the_resize() {
+        let rgb = [0u8; 3 * 4 * 4];
+        let prepare = |c: &Gemma4VisionConfig| c.prepare(&rgb, 4, 4).map(|p| p.patches.len()).map_err(|e| e.to_string());
+        let c = mini_gemma4(true);
+        assert_eq!(prepare(&c).unwrap(), 16 * 16 * 9 * 3 * 16 * 16);
+        let wide = Gemma4VisionConfig { patch_size: 128, max_tokens: 1024, positions: 1 << 20, ..c };
+        assert!(prepare(&wide).unwrap_err().contains("needs more than"));
+        let many = Gemma4VisionConfig { patch_size: 128, max_tokens: 1 << 30, positions: 1 << 20, ..wide };
+        assert!(prepare(&many).unwrap_err().contains("needs more than"));
+    }
+
+    #[test]
+    fn gemma4_filter_weights_of_a_long_picture_count_as_memory() {
+        let c = Gemma4VisionConfig { positions: 10240, ..mini_gemma4(true) };
+        let (width, height) = (75_000_000, 1);
+        // Zeroed pages that nothing reads: the size check comes first.
+        let error = c.prepare(&vec![0; 3 * width * height], width, height).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("needs more than"), "{error}");
+        // Its pixels alone would pass; the weights across it do not.
+        let (tw, th) = (280 * c.token_pixels(), c.token_pixels());
+        assert!(tw * (th * 9 + height * 4) * 3 < GEMMA4_MAX_PICTURE_BYTES);
+        assert!(filter_table_bytes(width, tw).unwrap() > GEMMA4_MAX_PICTURE_BYTES);
+        assert!(c.picture_bytes((4032, 3024), (912, 672)).unwrap() < 64 << 20);
+        assert_eq!(filter_table_bytes(usize::MAX, 48), None);
+    }
+
+    #[test]
+    fn gemma4_grid_keeps_the_aspect_ratio_within_the_token_limit() {
+        let mut c = mini_gemma4(true);
+        c.positions = 10240;
+        assert_eq!(c.token_grid(640, 480).unwrap(), (19, 14));
+        assert_eq!(c.token_grid(64, 48).unwrap(), (19, 14), "small pictures are scaled up");
+        assert_eq!(c.token_grid(1000, 1).unwrap(), (280, 1));
+        assert_eq!(c.token_grid(1, 100).unwrap(), (1, 167));
+        c.max_tokens = 70;
+        let (w, h) = c.token_grid(1920, 1080).unwrap();
+        assert!(w * h <= 70 && w > h);
+        assert!(c.token_grid(0, 5).is_err());
+        assert!(c.prepare(&[0; 5], 1, 2).is_err());
+    }
+
+    #[test]
+    fn bicubic_resize_keeps_flat_colour_and_size() {
+        let flat: Vec<u8> = [10u8, 200, 255].repeat(35);
+        for (w, h) in [(7, 5), (3, 2), (20, 11)] {
+            assert_eq!(resize_bicubic_u8(&flat, 7, 5, w, h), [10u8, 200, 255].repeat(w * h));
+        }
+        let ramp: Vec<u8> = (0..60).map(|i| i as u8 * 4).collect();
+        assert_eq!(resize_bicubic_u8(&ramp, 5, 4, 5, 4), ramp);
+    }
+
+    /// The tower written out plainly, one scalar at a time.
+    #[cfg(target_os = "macos")]
+    fn gemma4_reference(gguf: &GgufFile, c: &Gemma4VisionConfig, input: &Gemma4Patches) -> Vec<f32> {
+        let tensor = |name: &str| bytes_to_f32s(&gguf.read_tensor_bytes(name).unwrap());
+        let d = c.n_embd;
+        let mat_mul = |w: &[f32], x: &[f32], cols: usize| -> Vec<f32> {
+            x.chunks_exact(cols)
+                .flat_map(|x| w.chunks_exact(cols).map(move |w| w.iter().zip(x).map(|(a, b)| a * b).sum::<f32>()))
+                .collect()
+        };
+        let linear = |stem: &str, x: &[f32], cols: usize| -> Vec<f32> {
+            let bound = |range: &str| {
+                let name = format!("{stem}.{range}");
+                gguf.get_tensor(&name).map(|_| tensor(&name)[0])
+            };
+            let limit = |x: &[f32], min: Option<f32>, max: Option<f32>| -> Vec<f32> {
+                x.iter().map(|v| v.max(min.unwrap_or(f32::MIN)).min(max.unwrap_or(f32::MAX))).collect()
+            };
+            let x = limit(x, bound("input_min"), bound("input_max"));
+            limit(&mat_mul(&tensor(&format!("{stem}.weight")), &x, cols), bound("output_min"), bound("output_max"))
+        };
+        let rms = |x: &[f32], width: usize, weight: Option<&[f32]>| -> Vec<f32> {
+            x.chunks_exact(width)
+                .flat_map(|row| {
+                    let scale = (row.iter().map(|v| v * v).sum::<f32>() / width as f32 + c.eps).sqrt().recip();
+                    (0..width).map(move |i| row[i] * scale * weight.map_or(1.0, |w| w[i]))
+                })
+                .collect()
+        };
+        let add = |a: &mut [f32], b: &[f32]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        let n = input.rows.len();
+        let mut cur = mat_mul(&tensor(GEMMA4_PATCH_EMBD), &input.patches, 3 * c.patch_size * c.patch_size);
+        let table = tensor(GEMMA4_POSITION_EMBD);
+        for (i, row) in cur.chunks_exact_mut(d).enumerate() {
+            add(row, &table[input.columns[i] as usize * d..][..d]);
+            add(row, &table[(c.positions + input.rows[i] as usize) * d..][..d]);
+        }
+        let head = c.head_dim();
+        let rope = |x: &mut [f32]| {
+            for (i, x) in x.chunks_exact_mut(head).enumerate() {
+                let at = [input.columns[i / c.n_heads], input.rows[i / c.n_heads]];
+                for (half, at) in x.chunks_exact_mut(head / 2).zip(at) {
+                    let pairs = head / 4;
+                    for j in 0..pairs {
+                        let (sin, cos) = (at as f32 * GEMMA4_ROPE_THETA.powf(-(j as f32) / pairs as f32)).sin_cos();
+                        let (a, b) = (half[j], half[j + pairs]);
+                        half[j] = a * cos - b * sin;
+                        half[j + pairs] = b * cos + a * sin;
+                    }
+                }
+            }
+        };
+        for il in 0..c.n_layers {
+            let name = |suffix: &str| format!("v.blk.{il}.{suffix}");
+            let norm = |suffix: &str| tensor(&name(&format!("{suffix}.weight")));
+            let x = rms(&cur, d, Some(&norm("ln1")));
+            let mut q = rms(&linear(&name("attn_q"), &x, d), head, Some(&norm("attn_q_norm")));
+            let mut k = rms(&linear(&name("attn_k"), &x, d), head, Some(&norm("attn_k_norm")));
+            let v = rms(&linear(&name("attn_v"), &x, d), head, None);
+            rope(&mut q);
+            rope(&mut k);
+            let mut out = vec![0f32; n * d];
+            for (i, (q, out)) in q.chunks_exact(head).zip(out.chunks_exact_mut(head)).enumerate() {
+                let slot = |j: usize| (j * c.n_heads + i % c.n_heads) * head;
+                let scores: Vec<f32> =
+                    (0..n).map(|j| q.iter().zip(&k[slot(j)..]).map(|(a, b)| a * b).sum::<f32>()).collect();
+                let top = scores.iter().copied().fold(f32::MIN, f32::max);
+                let sum: f32 = scores.iter().map(|s| (s - top).exp()).sum();
+                for (j, score) in scores.iter().enumerate() {
+                    let weight = (score - top).exp() / sum;
+                    out.iter_mut().zip(&v[slot(j)..]).for_each(|(o, v)| *o += weight * v);
+                }
+            }
+            add(&mut cur, &rms(&linear(&name("attn_out"), &out, d), d, Some(&norm("attn_post_norm"))));
+            let x = rms(&cur, d, Some(&norm("ln2")));
+            let gate = linear(&name("ffn_gate"), &x, d);
+            let mut wide = linear(&name("ffn_up"), &x, d);
+            for (w, g) in wide.iter_mut().zip(gate) {
+                *w *= 0.5 * g * (1.0 + (std::f32::consts::FRAC_2_PI.sqrt() * (g + 0.044715 * g * g * g)).tanh());
+            }
+            add(&mut cur, &rms(&linear(&name("ffn_down"), &wide, c.n_ffn), d, Some(&norm("ffn_post_norm"))));
+        }
+        let mut pooled = Vec::new();
+        for block in cur.chunks_exact(9 * d) {
+            pooled.extend((0..d).map(|i| (0..9).map(|p| block[p * d + i]).sum::<f32>() / 9.0 * (d as f32).sqrt()));
+        }
+        if c.standardize {
+            let (bias, scale) = (tensor(GEMMA4_STD_BIAS), tensor(GEMMA4_STD_SCALE));
+            for row in pooled.chunks_exact_mut(d) {
+                (0..d).for_each(|i| row[i] = (row[i] - bias[i]) * scale[i]);
+            }
+        }
+        mat_mul(&tensor(GEMMA4_PROJECTION), &rms(&pooled, d, None), d)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gemma4_tower_matches_the_reference() {
+        for e4b in [true, false] {
+            let file = crate::gemma4::tests::temp_path("mmproj");
+            write_gemma4(&mini_gemma4(e4b), &file.0, |_| {});
+            let mut tower = Gemma4VisionTower::load(file.0.to_str().unwrap()).unwrap();
+            tower.config.max_tokens = 12;
+            let rgb: Vec<u8> = (0..90 * 60 * 3).map(|i| (i * 31 % 251) as u8).collect();
+            let mut descriptors = Vec::new();
+            // The second picture has another grid of the same patch count.
+            for (w, h) in [(90, 60), (60, 90), (30, 30), (90, 60)] {
+                let rgb = &rgb[..w * h * 3];
+                let got = tower.encode_rgb8(rgb, w, h).unwrap();
+                let input = tower.config.prepare(rgb, w, h).unwrap();
+                assert_eq!(got.embeddings.len(), got.tokens_w * got.tokens_h * tower.config.proj_dim);
+                let want = gemma4_reference(&GgufFile::open(&file.0).unwrap(), &tower.config, &input);
+                let worst = got.embeddings.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                let range = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(worst <= 0.005 * range, "e4b {e4b}, {w}x{h}: off by {worst} in a range of {range}");
+                descriptors.push(tower.weights.ctx.tensors().len());
+            }
+            assert_eq!(descriptors, [descriptors[0]; 4], "an old graph's descriptors stayed");
+        }
     }
 }

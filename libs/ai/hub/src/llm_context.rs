@@ -13,7 +13,8 @@
 //! KV precision: `q8` stores K/V as 8-bit blocks (q8_0, ~half the bytes of
 //! f16, so about twice the context in the same memory); `f16` is the
 //! reference. Default `q8` (`MAKEPAD_ASSET_AI_LLM_KV` overrides the default;
-//! the runtime setting overrides both).
+//! the runtime setting overrides both; `MAKEPAD_LLM_KV`, the engine's own
+//! override, stands over them all). Gemma 4 and NemoChonk always use `f16`.
 
 use makepad_strict_json::{self as json, Value};
 use std::path::Path;
@@ -127,10 +128,21 @@ pub(crate) fn set_kv_loaded(kv: Option<KvPrecision>) {
     KV_LOADED.store(kv.map_or(0, KvPrecision::code), Ordering::Relaxed);
 }
 
-/// The precision a session built now gets: the runtime setting, else
+/// The precision a session built now gets: `MAKEPAD_LLM_KV`, which the engine
+/// puts over every other choice, else the runtime setting, else
 /// `MAKEPAD_ASSET_AI_LLM_KV`, else q8.
 pub fn kv_wanted() -> KvPrecision {
-    kv_requested()
+    wanted(kv_engine_override(), kv_requested())
+}
+
+/// `MAKEPAD_LLM_KV`: the engine builds every session with it.
+pub(crate) fn kv_engine_override() -> Option<KvPrecision> {
+    std::env::var("MAKEPAD_LLM_KV").ok().and_then(|v| KvPrecision::parse(&v))
+}
+
+fn wanted(engine: Option<KvPrecision>, requested: Option<KvPrecision>) -> KvPrecision {
+    engine
+        .or(requested)
         .or_else(|| {
             std::env::var("MAKEPAD_ASSET_AI_LLM_KV")
                 .ok()
@@ -242,6 +254,9 @@ mod tests {
         assert_eq!(requested(), Some(32768));
         assert_eq!(kv_requested(), Some(KvPrecision::F16));
         assert_eq!(kv_wanted(), KvPrecision::F16);
+        // The engine's override is what a session really gets.
+        assert_eq!(wanted(Some(KvPrecision::Q8), Some(KvPrecision::F16)), KvPrecision::Q8);
+        assert_eq!(wanted(None, Some(KvPrecision::F16)), KvPrecision::F16);
         set_kv(&dir, KvPrecision::Q8);
         KV_REQUESTED.store(0, Ordering::Relaxed);
         load_persisted(&dir);

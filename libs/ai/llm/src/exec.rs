@@ -591,7 +591,7 @@ impl CompiledHybridDecode {
             }
         }
         let run = self.execute_logits_only_with_layout(input, layout)?;
-        crate::sampler::rows_on_host(&run.logits, run.vocab_size, readout)
+        crate::sampler::rows_on_host(run.logits, run.vocab_size, readout)
     }
 
     pub fn execute_with_layout(

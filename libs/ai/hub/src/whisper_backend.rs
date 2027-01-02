@@ -39,6 +39,8 @@ enum Recognizer {
     Stub(TranscribeFn),
     #[cfg(feature = "stt")]
     Whisper(whisper_engine::WhisperEngine),
+    #[cfg(feature = "stt")]
+    Moonshine(MoonshineEngine),
 }
 
 pub struct WhisperBackend {
@@ -55,6 +57,41 @@ impl WhisperBackend {
     #[cfg(feature = "stt")]
     pub fn new_whisper(model_id: &str) -> Self {
         Self { model_id: model_id.to_string(), recognizer: Recognizer::Whisper(whisper_engine::WhisperEngine::new()) }
+    }
+
+    #[cfg(feature = "stt")]
+    pub fn new_moonshine(model_id: &str) -> Self {
+        Self { model_id: model_id.to_string(), recognizer: Recognizer::Moonshine(MoonshineEngine::default()) }
+    }
+}
+
+/// The Moonshine model behind the same requests, transcripts only.
+#[cfg(feature = "stt")]
+#[derive(Default)]
+struct MoonshineEngine {
+    loaded: Option<(makepad_ai_speech::moonshine::Moonshine, makepad_ai_speech::moonshine::MoonshineState)>,
+}
+
+#[cfg(feature = "stt")]
+impl MoonshineEngine {
+    fn ensure_loaded(&mut self, ctx: &mut BackendCtx) -> Result<(), AssetAiError> {
+        if self.loaded.is_some() {
+            return Ok(());
+        }
+        let files = ctx.ensure_files()?;
+        let dir = files.first().and_then(|file| file.parent())
+            .ok_or_else(|| AssetAiError::Backend("the registry lists no moonshine files".into()))?;
+        let model = makepad_ai_speech::moonshine::Moonshine::load(dir).map_err(|e| AssetAiError::Backend(e.to_string()))?;
+        self.loaded = Some((model, Default::default()));
+        Ok(())
+    }
+
+    fn transcribe(&mut self, samples: &[f32], max_tokens: usize, cancel: &CancelToken) -> Result<Vec<TranscriptSegmentJson>, AssetAiError> {
+        let (model, state) = self.loaded.as_mut()
+            .ok_or_else(|| AssetAiError::Backend("moonshine used before ensure_loaded".into()))?;
+        let segments = crate::speech::stt_worker::moonshine_segments(model, state, samples, max_tokens, &|| cancel.is_cancelled())
+            .map_err(AssetAiError::Backend)?;
+        Ok(segments.into_iter().map(|s| TranscriptSegmentJson { start_ms: s.start_ms, end_ms: s.end_ms, text: s.text }).collect())
     }
 }
 
@@ -126,12 +163,14 @@ impl WhisperBackend {
                 samples_16k: samples, language: params.language, prompt: params.prompt,
             })?,
             Recognizer::Whisper(engine) => engine.transcribe(samples, params, cancel)?,
+            Recognizer::Moonshine(engine) => engine.transcribe(samples, config.max_tokens, cancel)?,
         };
         cancel.check()?;
         let text = segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
         let language = match &self.recognizer {
             Recognizer::Stub(_) => None,
             Recognizer::Whisper(engine) => engine.detected_language(),
+            Recognizer::Moonshine(_) => Some("en".to_string()),
         };
         Ok(TranscriptJson { text, segments, language })
     }
@@ -171,6 +210,8 @@ impl ContentBackend for WhisperBackend {
             Recognizer::Stub(_) => Ok(()),
             #[cfg(feature = "stt")]
             Recognizer::Whisper(engine) => engine.ensure_loaded(_ctx),
+            #[cfg(feature = "stt")]
+            Recognizer::Moonshine(engine) => engine.ensure_loaded(_ctx),
         }
     }
 
@@ -179,6 +220,8 @@ impl ContentBackend for WhisperBackend {
             Recognizer::Stub(_) => false,
             #[cfg(feature = "stt")]
             Recognizer::Whisper(engine) => engine.is_resident(),
+            #[cfg(feature = "stt")]
+            Recognizer::Moonshine(engine) => engine.loaded.is_some(),
         }
     }
 
@@ -187,6 +230,8 @@ impl ContentBackend for WhisperBackend {
             Recognizer::Stub(_) => {}
             #[cfg(feature = "stt")]
             Recognizer::Whisper(engine) => engine.unload(),
+            #[cfg(feature = "stt")]
+            Recognizer::Moonshine(engine) => engine.loaded = None,
         }
         Ok(())
     }

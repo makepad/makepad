@@ -48,6 +48,10 @@ pub(super) fn submit(shared: &Arc<ServiceShared>, caller: &Caller, mut request: 
         },
         (None, None) => return error_json(400, "a routed request names its route_domain when this hub does not know its model".to_string()),
     };
+    // Refused, not run here: the caller named the fleet and is to know that this never goes there.
+    if domain.stays_on_this_machine() {
+        return error_json(403, format!("{} requests stay on this machine: send it without a route", domain.as_str()));
+    }
     if let Some(problem) = crate::registry::request_problem(domain, &request) {
         return error_json(400, problem);
     }
@@ -92,7 +96,7 @@ fn forward(routed: Routed) {
     // One hop: the node gets a plain request.
     request.route = None;
     request.route_domain = None;
-    let memory_only = request.memory_only == Some(true);
+    let keep = Keep::new(domain, request.memory_only == Some(true));
     let mut job = GenJob::new(router, process_origin("routed"));
     if let Err(error) = job.start(domain, request, Want::All) {
         // A cancel's error is the cancel (`fail` turns into `cancelled` then).
@@ -123,7 +127,7 @@ fn forward(routed: Routed) {
             }
             JobPoll::Chunk(piece) => {
                 let name = format!("p{pieces}");
-                match store_artifact(&shared, &job_id, &name, &piece.content_type, extension(&piece.content_type), piece.bytes, memory_only) {
+                match store_artifact(&shared, &job_id, &name, &piece.content_type, extension(&piece.content_type), piece.bytes, keep) {
                     Ok(stored) => {
                         pieces += 1;
                         shared.jobs.with(|store| store.push_partial_artifact(&job_id, stored));
@@ -137,7 +141,7 @@ fn forward(routed: Routed) {
             }
             JobPoll::Done(output) => {
                 let stored: Result<Vec<_>, _> = output.artifacts.into_iter().enumerate()
-                    .map(|(index, artifact)| store_artifact(&shared, &job_id, &index.to_string(), &artifact.content_type, extension(&artifact.content_type), artifact.bytes, memory_only))
+                    .map(|(index, artifact)| store_artifact(&shared, &job_id, &index.to_string(), &artifact.content_type, extension(&artifact.content_type), artifact.bytes, keep))
                     .collect();
                 // The node's copy goes once this hub has its own.
                 let _ = job.discard();

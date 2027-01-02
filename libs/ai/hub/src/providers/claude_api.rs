@@ -148,7 +148,7 @@ impl ClaudeApiConfig {
 }
 
 fn uses_server_fallback(model: &str) -> bool {
-    matches!(model, "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5")
+    matches!(model, "claude-fable-5-2" | "claude-opus-5-6" | "claude-opus-5-5" | "claude-sonnet-5-5")
 }
 
 /// The `anthropic-beta` header: the fallback beta for the models that send
@@ -1589,7 +1589,7 @@ event: message_stop
 data: {"type":"message_stop"}
 
 "#;
-        for model in ["claude-fable-5-2", "claude-opus-5-5", DEFAULT_CLAUDE_MODEL] {
+        for model in ["claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5", DEFAULT_CLAUDE_MODEL] {
             for (stop_reason, reply) in [("end_turn", "hello"), ("refusal", "hello"), ("refusal", "")] {
                 let response = std::str::from_utf8(response).unwrap().replace("end_turn", stop_reason);
                 let response = if reply.is_empty() { response.replace(r#""text":"hel""#, r#""text":"""#).replace(r#""text":"lo""#, r#""text":"""#) } else { response };

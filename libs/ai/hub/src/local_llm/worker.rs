@@ -5,7 +5,8 @@
 //! machine node) shares them.
 
 use super::*;
-use crate::hub_chat::TurnStops;
+use crate::hub_chat::{TurnStops, ORPHAN_TOOL_RESULTS};
+use crate::llm_backend::gemma4_chat;
 use makepad_ai_llm::{
     LlamaModel, LlamaSamplerState, LlamaSamplingParams, LlamaSession, LlamaSessionConfig,
 };
@@ -137,6 +138,18 @@ fn completion_decision(
     }
 }
 
+/// Whether results have a turn to go on with. A stopped turn drops them; without
+/// a turn they are refused, as by the hub chat's own worker.
+fn takes_results<T>(turn: &Option<(Arc<AtomicBool>, T)>, send: &impl Fn(ChatEvent)) -> bool {
+    match turn {
+        Some((stop, _)) => !stop.load(Ordering::Relaxed),
+        None => {
+            send(ChatEvent::Failed(ORPHAN_TOOL_RESULTS.into()));
+            false
+        }
+    }
+}
+
 fn fresh_sample_seed() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -204,7 +217,12 @@ pub(crate) fn worker_main(
         Err(error) => return send(ChatEvent::Failed(format!("could not plan {}: {error}", config.model.display()))),
     };
     let name = config.model.file_name().unwrap_or(config.model.as_os_str()).to_string_lossy();
-    let memory = crate::gpu_yield::LlmMemory::from_plan(name.into_owned(), "f16".into(), &plan);
+    // `base_cfg` asks for F16.
+    let kv = crate::llm_backend::kv_for(
+        ChatFormat::for_architecture(&model.architecture),
+        crate::llm_context::kv_engine_override().unwrap_or(crate::llm_context::KvPrecision::F16),
+    );
+    let memory = crate::gpu_yield::LlmMemory::from_plan(name.into_owned(), kv.slug().into(), &plan);
     let gpu = crate::gpu::query_gpu();
     let decision = match crate::gpu_yield::fit_context_detailed(
         &memory, gpu.vram_free_mb, crate::gpu_yield::effective_reserve_mb(gpu.unified),
@@ -248,9 +266,18 @@ pub(crate) fn worker_main(
         }
     };
 
-    let prefix_tokens = match session.vocab().tokenize(&prefix, true, true) {
+    let empty = match gemma4_chat::EmptySession::of(&session) {
+        Ok(empty) => empty,
+        Err(error) => return send(ChatEvent::Failed(error)),
+    };
+    let is_gemma4 = session.vocab().gemma4().is_some();
+    let prefix = if is_gemma4 { gemma4_chat::system_turn(session.vocab(), &prefix) } else { Ok(prefix) };
+    let prefix_tokens = prefix.and_then(|prefix| {
+        session.vocab().tokenize(&prefix, true, true).map_err(|error| format!("tokenize: {error:?}"))
+    });
+    let prefix_tokens = match prefix_tokens {
         Ok(tokens) => tokens,
-        Err(error) => return send(ChatEvent::Failed(format!("tokenize: {error:?}"))),
+        Err(error) => return send(ChatEvent::Failed(error)),
     };
     let prefill_tokens = prefix_tokens.len();
     if let Err(error) = session.append_tokens(&prefix_tokens) {
@@ -267,10 +294,14 @@ pub(crate) fn worker_main(
     });
 
     let im_end = session.vocab().token_id("<|im_end|>");
-    let tool_call_open = session.vocab().token_id("<tool_call>");
-    let tool_call_close = session.vocab().token_id("</tool_call>");
-    let think_open = session.vocab().token_id("<think>");
-    let think_close = session.vocab().token_id("</think>");
+    let [tool_call_open, tool_call_close, think_open, think_close] = if is_gemma4 {
+        ["<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>"]
+    } else {
+        ["<tool_call>", "</tool_call>", "<think>", "</think>"]
+    }
+    .map(|tag| session.vocab().token_id(tag));
+    // The tools the last reply asked for: Gemma 4 names each one in its answer.
+    let mut asked: Vec<String> = Vec::new();
 
     let mut first = first;
     let mut turn: Option<(Arc<AtomicBool>, Vec<i32>)> = None;
@@ -308,7 +339,7 @@ pub(crate) fn worker_main(
                         phase: format!("re-reading the conversation after {reason}"), fraction,
                     });
                     progress(0.0);
-                    if let Err(error) = session.reset() {
+                    if let Err(error) = empty.restore(&mut session) {
                         send(ChatEvent::Failed(format!("could not re-read the conversation after {reason}: {error:?}")));
                         continue;
                     }
@@ -324,12 +355,20 @@ pub(crate) fn worker_main(
                     }
                 }
                 turn = Some((stop, rewind.take().map(|(tokens, _)| tokens).unwrap_or_else(|| session.token_ids().to_vec())));
-                user_turn(&text)
+                if is_gemma4 {
+                    let after_reply = session.token_ids() != prefix_tokens.as_slice();
+                    gemma4_chat::user_turn(session.vocab(), &text, after_reply)
+                } else {
+                    Ok(user_turn(&text))
+                }
             }
             WorkerMsg::ToolResults(results) => {
-                let Some((stop, _)) = &turn else { continue };
-                if stop.load(Ordering::Relaxed) { continue; }
-                tool_response_turn(&results)
+                if !takes_results(&turn, &send) { continue; }
+                if is_gemma4 {
+                    gemma4_chat::tool_turn(session.vocab(), &asked, &results)
+                } else {
+                    Ok(tool_response_turn(&results))
+                }
             }
         };
         let mut fail = |turn: &mut Option<(Arc<AtomicBool>, Vec<i32>)>, event| {
@@ -337,10 +376,15 @@ pub(crate) fn worker_main(
             rewind = Some((kept, "the failed turn"));
             send(event);
         };
-        let turn_tokens = match session.vocab().tokenize(&turn_text, true, true) {
+        let starts_thinking = turn_text.as_deref().is_ok_and(gemma4_chat::starts_thinking);
+        // Only the first turn of a Gemma 4 session has a BOS, and the prefix has it.
+        let turn_tokens = turn_text.and_then(|text| {
+            session.vocab().tokenize(&text, !is_gemma4, true).map_err(|error| format!("tokenize: {error:?}"))
+        });
+        let turn_tokens = match turn_tokens {
             Ok(tokens) => tokens,
             Err(error) => {
-                fail(&mut turn, ChatEvent::Failed(format!("tokenize: {error:?}")));
+                fail(&mut turn, ChatEvent::Failed(error));
                 continue;
             }
         };
@@ -365,8 +409,9 @@ pub(crate) fn worker_main(
             let mut decoder = session.vocab().text_decoder();
             let mut generated = 0usize;
             let mut in_tool_call = false;
-            let mut in_think = false;
+            let mut in_think = starts_thinking;
             let mut tool_body = String::new();
+            let mut tool_ids: Vec<i32> = Vec::new();
             let mut tool_calls: Vec<(String, Vec<(String, String)>)> = Vec::new();
             let mut visible = LeadingVisible::default();
             let mut hidden = HiddenWork::default();
@@ -419,13 +464,21 @@ pub(crate) fn worker_main(
                 generated += 1;
                 if Some(token) == tool_call_open {
                     in_tool_call = true;
+                    // A Gemma 4 call also ends a thought the model left open.
+                    in_think &= !is_gemma4;
                     tool_body.clear();
+                    tool_ids.clear();
                     continue;
                 }
                 if Some(token) == tool_call_close {
                     if in_tool_call {
                         in_tool_call = false;
-                        match parse_tool_call(&tool_body) {
+                        let call = if is_gemma4 {
+                            gemma4_chat::read_call(session.vocab(), &tool_ids)
+                        } else {
+                            parse_tool_call(&tool_body)
+                        };
+                        match call {
                             Ok(call) => tool_calls.push(call),
                             // Malformed: show what it tried rather than hanging.
                             Err(error) => visible.push(
@@ -443,6 +496,9 @@ pub(crate) fn worker_main(
                 if Some(token) == think_close {
                     in_think = false;
                     continue;
+                }
+                if in_tool_call {
+                    tool_ids.push(token);
                 }
                 if let Some(text) = decoder.push_token(session.vocab(), token) {
                     if in_tool_call || in_think {
@@ -465,7 +521,7 @@ pub(crate) fn worker_main(
             ) {
                 CompletionDecision::Complete => break 'attempt (tool_calls, generated),
                 CompletionDecision::Retry => {
-                    if let Err(error) = session.reset().and_then(|_| session.append_tokens(&prompt_boundary)) {
+                    if let Err(error) = empty.restore(&mut session).and_then(|_| session.append_tokens(&prompt_boundary)) {
                         fail(&mut turn, ChatEvent::Failed(format!("could not restore prompt for empty-completion retry: {error:?}")));
                         continue 'worker;
                     }
@@ -480,6 +536,7 @@ pub(crate) fn worker_main(
         let secs = generating.elapsed().as_secs_f64();
         let tool_call_count = tool_calls.len();
         if tool_call_count == 0 { turn = None; }
+        asked = tool_calls.iter().map(|(name, _)| name.clone()).collect();
         for (name, args) in tool_calls {
             send(ChatEvent::ToolCall { name, args });
         }
@@ -504,6 +561,18 @@ mod tests {
         assert_eq!(in_process_decode_limit(640, 640, 2000, 512), CallerMaxTokens);
         assert_eq!(in_process_decode_limit(640, 640, 511, 512), CallerMaxTokens);
         assert_eq!(in_process_decode_limit(100, 640, 512, 512), Continue);
+    }
+
+    #[test]
+    fn results_without_a_turn_fail_visibly_and_a_stopped_turn_drops_them() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let send = |event| events.borrow_mut().push(event);
+        let turn = |stopped| Some((Arc::new(AtomicBool::new(stopped)), ()));
+        assert!(takes_results(&turn(false), &send));
+        assert!(!takes_results(&turn(true), &send));
+        assert!(events.borrow().is_empty());
+        assert!(!takes_results(&None::<(Arc<AtomicBool>, ())>, &send));
+        assert!(matches!(&events.borrow()[..], [ChatEvent::Failed(why)] if why == ORPHAN_TOOL_RESULTS));
     }
 
     #[test]

@@ -54,6 +54,13 @@ fn is_this_machine_with(base: &str, own_ip: Option<IpAddr>) -> bool {
     own_ip.is_some_and(|ip| host.parse::<IpAddr>() == Ok(ip))
 }
 
+/// Whether requests to `base` cannot leave this machine: the host the client connects to is a
+/// loopback address in digits. Stricter than [`is_this_machine`], which only orders hubs: a name
+/// can resolve elsewhere, and a LAN address can move to another machine.
+pub fn is_loopback(base: &str) -> bool {
+    crate::http_client::parse_url(base).is_ok_and(|url| url.is_loopback())
+}
+
 /// The port a fleet node's hub serves on, and what a pin without a port means.
 pub const FLEET_PORT: u16 = 8123;
 /// The port the AI Hub desktop app serves on (apps/aihub).
@@ -171,6 +178,20 @@ mod tests {
         assert_eq!(host_of("http://127.0.0.1:8123/"), "127.0.0.1");
         assert_eq!(host_of("192.0.2.5:8785"), "192.0.2.5");
         assert_eq!(host_of("https://[::1]:8123"), "::1");
+    }
+
+    #[test]
+    fn only_a_loopback_address_in_digits_is_loopback() {
+        for base in ["http://127.0.0.1:8123", "https://127.0.0.1", "http://127.8.9.1:1/", "http://[::1]:8123", "https://[::1]:8123/"] {
+            assert!(is_loopback(base), "{base}");
+        }
+        for base in [
+            "http://192.0.2.9:8123", "https://[2001:db8::1]:8123", "http://0.0.0.0:8123", "http://localhost:8123",
+            "http://localhost.evil.test:8123", "http://127.0.0.1.evil.test:8123", "http://127.evil.test",
+            "http://127.0.0.1@evil.test:8123", "http://evil.test/127.0.0.1", "http://[::1].evil.test:8123", "127.0.0.1:8123", "",
+        ] {
+            assert!(!is_loopback(base), "{base}");
+        }
     }
 
     #[test]

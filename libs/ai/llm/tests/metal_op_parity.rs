@@ -12,6 +12,8 @@ use makepad_ai_llm::metal_compiled::{
 use makepad_ai_llm::{BufferUsage, Context, Graph, InitParams, Prec, TensorId, TensorType};
 use makepad_ai_metal::{BufferStorageMode, MetalRuntime};
 
+mod spatial_cases;
+
 struct Rng(u64);
 
 impl Rng {
@@ -358,4 +360,19 @@ fn metal_q8_0_kv_attention_matches_its_f16_dequant_bit_for_bit() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cases `cuda_op_parity` runs through the CUDA executor, bit for bit.
+#[test]
+fn metal_im2col_2d_and_upscale_nearest_match_reference() {
+    let runtime = MetalRuntime::new().expect("Metal runtime for op parity");
+    spatial_cases::check(|ctx, graph, wanted| {
+        let prepared = prepare_graph(ctx, graph, runtime.features()).expect("prepare");
+        let session = MetalGraphSession::from_runtime(
+            runtime.clone(), ctx, &prepared, BufferStorageMode::Private, BufferStorageMode::Private,
+        )
+        .expect("session");
+        let execution = execute_compiled_graph(&runtime, ctx, session.compiled(), &[], wanted).expect("execute");
+        wanted.iter().map(|id| execution.outputs[id].clone()).collect()
+    });
 }

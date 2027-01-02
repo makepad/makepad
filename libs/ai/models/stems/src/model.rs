@@ -5,11 +5,12 @@
 
 use crate::config::*;
 use crate::graph::{build_graph, StemsGraph};
-use crate::stft::Stft;
+use crate::stft::{Stft, StftScratch};
 use crate::weights::{StemsWeights, DEFAULT_GRAPH_EXTRA_BYTES};
 use makepad_ai_common::backend::{
     BufferStorageMode, DeviceGraphSession, DeviceRuntime, GraphDevice,
 };
+use makepad_ai_common::resident::resident_zeros;
 use makepad_ai_common::{DiffusionError, Result, TensorId};
 use std::path::Path;
 
@@ -70,6 +71,22 @@ fn parse_istft_threads(value: Option<&str>, cores: usize) -> usize {
     (cores / 2).clamp(1, tasks)
 }
 
+/// What one worker needs to turn a masked spectrum back into samples, kept by
+/// the model so that a chunk after the first allocates none of it.
+pub(crate) struct IstftWorker {
+    pub masked: Vec<f32>,
+    pub scratch: StftScratch,
+}
+
+impl IstftWorker {
+    pub fn new(stft: &Stft, geometry: ChunkGeometry) -> Self {
+        Self {
+            masked: resident_zeros(FREQ_BINS * geometry.frames * 2),
+            scratch: stft.scratch(geometry.samples),
+        }
+    }
+}
+
 /// Planar stereo audio: one `Vec` per channel, equal length.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StereoBuf {
@@ -82,6 +99,15 @@ impl StereoBuf {
         Self {
             left: vec![0.0; frames],
             right: vec![0.0; frames],
+        }
+    }
+
+    /// [`silence`](Self::silence) for a buffer that is about to be written in
+    /// full, its pages already in memory.
+    pub(crate) fn resident(frames: usize) -> Self {
+        Self {
+            left: resident_zeros(frames),
+            right: resident_zeros(frames),
         }
     }
 
@@ -135,7 +161,9 @@ pub struct StemsModel {
     /// Reused per chunk so a long demix does not churn the allocator.
     features: Vec<f32>,
     spectrum: [Vec<f32>; AUDIO_CHANNELS],
-    istft_threads: usize,
+    workers: Vec<IstftWorker>,
+    /// The stems of the last chunk.
+    stems: StemSet,
 }
 
 impl StemsModel {
@@ -198,18 +226,18 @@ impl StemsModel {
             BufferStorageMode::Shared,
         )?;
         let frames = geometry.frames;
+        let stft = Stft::bs_roformer();
+        let threads = istft_threads().min(NUM_STEMS * AUDIO_CHANNELS);
         Ok(Self {
             geometry,
             weights,
             graph,
             session,
-            stft: Stft::bs_roformer(),
-            features: vec![0.0; FEATURES * frames],
-            spectrum: [
-                vec![0.0; FREQ_BINS * frames * 2],
-                vec![0.0; FREQ_BINS * frames * 2],
-            ],
-            istft_threads: istft_threads(),
+            features: resident_zeros(FEATURES * frames),
+            spectrum: std::array::from_fn(|_| resident_zeros(FREQ_BINS * frames * 2)),
+            workers: (0..threads).map(|_| IstftWorker::new(&stft, geometry)).collect(),
+            stems: std::array::from_fn(|_| StereoBuf::resident(geometry.samples)),
+            stft,
         })
     }
 
@@ -226,7 +254,9 @@ impl StemsModel {
     ///
     /// `chunk` must already be padded to that length — the caller owns the
     /// reference's reflect/constant padding rules (see `demix.rs`).
-    pub fn separate_chunk(&mut self, chunk: &StereoBuf) -> Result<StemSet> {
+    ///
+    /// The stems are the model's own buffers, overwritten by the next chunk.
+    pub fn separate_chunk_ref(&mut self, chunk: &StereoBuf) -> Result<&StemSet> {
         let samples = self.geometry.samples;
         let frames = self.geometry.frames;
         if chunk.left.len() != samples || chunk.right.len() != samples {
@@ -239,13 +269,11 @@ impl StemsModel {
 
         // -- STFT both channels into the graph's feature layout --
         for ch in 0..AUDIO_CHANNELS {
-            let (spec, got) = self.stft.forward(chunk.channel(ch));
-            if got != frames {
-                return Err(DiffusionError::model(format!(
-                    "stems: stft produced {got} frames, expected {frames}"
-                )));
-            }
-            self.spectrum[ch].copy_from_slice(&spec);
+            self.stft.forward_into(
+                chunk.channel(ch),
+                &mut self.workers[0].scratch,
+                &mut self.spectrum[ch],
+            );
         }
         pack_features(&self.spectrum, &mut self.features, frames);
         // -- forward --
@@ -277,45 +305,42 @@ impl StemsModel {
             masks.push(mask);
         }
 
-        let tasks: Vec<(usize, usize)> = (0..NUM_STEMS)
-            .flat_map(|stem| (0..AUDIO_CHANNELS).map(move |ch| (stem, ch)))
+        let mut tasks: Vec<(usize, usize, &mut [f32])> = self
+            .stems
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(stem, out)| [(stem, 0, &mut out.left[..]), (stem, 1, &mut out.right[..])])
             .collect();
         let spectrum = &self.spectrum;
         let stft = &self.stft;
         let masks = &masks;
-        let threads = self.istft_threads.min(tasks.len()).max(1);
-        let per_thread = tasks.len().div_ceil(threads);
-        let mut done: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(tasks.len());
+        let per_thread = tasks.len().div_ceil(self.workers.len());
         std::thread::scope(|scope| -> Result<()> {
-            let mut handles = Vec::with_capacity(threads);
-            for group in tasks.chunks(per_thread) {
+            let mut handles = Vec::with_capacity(self.workers.len());
+            for (group, worker) in tasks.chunks_mut(per_thread).zip(&mut self.workers) {
                 handles.push(scope.spawn(move || {
-                    let mut masked = vec![0.0f32; FREQ_BINS * frames * 2];
-                    group
-                        .iter()
-                        .map(|&(stem, ch)| {
-                            apply_mask(&spectrum[ch], masks[stem], ch, &mut masked, frames);
-                            (stem, ch, stft.inverse(&masked, frames, samples))
-                        })
-                        .collect::<Vec<_>>()
+                    for (stem, ch, out) in group {
+                        apply_mask(&spectrum[*ch], masks[*stem], *ch, &mut worker.masked, frames);
+                        stft.inverse_into(&worker.masked, frames, &mut worker.scratch, out);
+                    }
                 }));
             }
             for handle in handles {
                 // A panic in a worker must surface as an error, not as a
                 // silently short stem set.
-                let part = handle.join().map_err(|_| {
+                handle.join().map_err(|_| {
                     DiffusionError::model("stems: inverse-STFT worker panicked")
                 })?;
-                done.extend(part);
             }
             Ok(())
         })?;
 
-        let mut stems = empty_stem_set(0);
-        for (stem, ch, samples) in done {
-            *stems[stem].channel_mut(ch) = samples;
-        }
-        Ok(stems)
+        Ok(&self.stems)
+    }
+
+    /// [`separate_chunk_ref`](Self::separate_chunk_ref) as buffers of the caller's own.
+    pub fn separate_chunk(&mut self, chunk: &StereoBuf) -> Result<StemSet> {
+        self.separate_chunk_ref(chunk).cloned()
     }
 }
 

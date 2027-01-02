@@ -110,6 +110,7 @@ pub fn domain_what(domain: &str) -> &'static str {
         "upscale" => "Upscales pictures",
         "enhance" => "Upscales and smooths video",
         "body" => "Body pose and shape from a picture",
+        "face" => "Tells faces apart",
         "notes" => "Notes from audio (MIDI)",
         "beats" => "Finds beats and downbeats",
         "stems" => "Splits songs into stems",
